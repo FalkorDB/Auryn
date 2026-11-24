@@ -1,0 +1,231 @@
+"""Compact, budgeted answers (core/compact.py), name resolution, and `ask` (core/ask.py).
+
+Seeds a small hand-built graph shaped like the Python ingestor's output: callables carry
+`qualified_name`/`signature`/`line_start` but no file; their Module carries `file_path`.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from auryn.core import ask as ask_mod
+from auryn.core import compact
+
+
+def _seed(graph) -> None:
+    graph.query(
+        """
+        CREATE (m1:Module {id:'m1', name:'util', file_path:'pkg/util.py'}),
+               (m2:Module {id:'m2', name:'svc', file_path:'pkg/svc.py'}),
+               (mt:Module {id:'mt', name:'test_util', file_path:'tests/test_util.py'}),
+               (t:Function {id:'t', name:'sanitize', qualified_name:'pkg.util.sanitize',
+                            signature:'sanitize(label: str) -> str', line_start:7,
+                            source:'def sanitize(label: str) -> str: return label.strip()'}),
+               (c:Class {id:'c', name:'Store', qualified_name:'pkg.svc.Store', line_start:15}),
+               (a:Method {id:'a', name:'save', qualified_name:'pkg.svc.Store.save',
+                          signature:'save(self, x: int) -> None', line_start:20}),
+               (b:Function {id:'b', name:'helper', qualified_name:'pkg.svc.helper',
+                            signature:'helper() -> str', line_start:40}),
+               (r:Function {id:'r', name:'route', qualified_name:'pkg.svc.route',
+                            signature:'route()', line_start:60}),
+               (tt:Function {id:'tt', name:'test_sanitize', qualified_name:'tests.test_util.test_sanitize',
+                             signature:'test_sanitize()', line_start:3}),
+               (p:Parameter {id:'p', name:'sanitize'}),
+               (x:Function {id:'extern://python/json::dumps', name:'dumps', qualified_name:'json.dumps',
+                            resolved:false}),
+               (e:APIEndpoint {id:'ep', name:'POST /save', route:'/save', http_method:'POST', handler:'route'})
+        CREATE (m1)-[:HAS_FUNCTION]->(t), (m2)-[:HAS_CLASS]->(c), (c)-[:HAS_METHOD]->(a),
+               (m2)-[:HAS_FUNCTION]->(b), (m2)-[:HAS_FUNCTION]->(r), (mt)-[:HAS_FUNCTION]->(tt),
+               (a)-[:CALLS {resolution:'resolved'}]->(t),
+               (b)-[:CALLS {resolution:'inferred'}]->(t),
+               (tt)-[:CALLS {resolution:'resolved'}]->(t),
+               (r)-[:CALLS {resolution:'resolved'}]->(a),
+               (t)-[:CALLS {resolution:'external'}]->(x),
+               (r)-[:EXPOSES_ENDPOINT]->(e)
+        """
+    )
+
+
+# -- the compact format --------------------------------------------------------------------------
+
+
+def test_who_calls_is_one_line_per_caller_grouped_by_file(graph):
+    _seed(graph)
+    text = compact.calls(graph, "sanitize", "callers", 1)
+    lines = text.splitlines()
+
+    assert lines[0] == "callers of pkg.util.sanitize(label: str) -> str  pkg/util.py:7"
+    assert "2 callers in 1 file" in lines[1] and "1 in tests hidden" in lines[1]
+    # grouped under the file; name relative to the module; `self` dropped; inferred flagged
+    assert lines[2:] == [
+        "pkg/svc.py",
+        "  L20  Store.save(x: int) -> None",
+        "  L40  helper() -> str [inferred]",
+    ]
+    # none of the bulk the JSON view carries
+    assert "def sanitize" not in text and "linkage_key" not in text and "'id'" not in text
+
+
+def test_tests_are_hidden_by_default_and_shown_on_request(graph):
+    _seed(graph)
+    assert "test_sanitize" not in compact.calls(graph, "sanitize", "callers", 1)
+
+    shown = compact.calls(graph, "sanitize", "callers", 1, include_tests=True)
+    assert "tests/test_util.py" in shown
+    assert "  L3  test_sanitize() [test]" in shown
+
+
+def test_edges_only_when_the_walk_goes_beyond_one_hop(graph):
+    _seed(graph)
+    assert "edges:" not in compact.calls(graph, "sanitize", "callers", 1)
+
+    deep = compact.calls(graph, "sanitize", "callers", 2)
+    assert "  L60  route() (hop 2)" in deep
+    assert "edges:" in deep
+    assert "  route -> Store.save" in deep.splitlines()
+    # edges into the target itself are implied by the direct callers, so they're left out
+    assert "-> sanitize" not in deep
+
+
+def test_callees_collapse_external_symbols_onto_one_line(graph):
+    _seed(graph)
+    text = compact.calls(graph, "sanitize", "callees", 1)
+    assert "external (1): json.dumps" in text
+    assert "extern://" not in text
+
+
+def _seed_many(graph, direct: int = 5, deep: int = 60) -> None:
+    sig = "(a_fairly_long_parameter_name: int, another_long_parameter: str) -> dict[str, list[int]]"
+    graph.query(
+        "CREATE (m:Module {id:'m', file_path:'pkg/core.py'})-[:HAS_FUNCTION]->"
+        "(:Function {id:'t', name:'target', qualified_name:'pkg.core.target', signature:'target()', line_start:1})"
+    )
+    graph.query(
+        "UNWIND range(1, $n) AS i MATCH (t:Function {id:'t'}) "
+        "CREATE (:Function {id:'d' + toString(i), name:'direct_' + toString(i), "
+        " qualified_name:'pkg.mod' + toString(i) + '.direct_' + toString(i), "
+        " signature:'direct_' + toString(i) + $sig, line_start:i * 10, "
+        " file_path:'pkg/mod' + toString(i) + '.py'})-[:CALLS {resolution:'resolved'}]->(t)",
+        {"n": direct, "sig": sig},
+    )
+    graph.query(
+        "UNWIND range(1, $n) AS i MATCH (d:Function {id:'d' + toString(i % $direct + 1)}) "
+        "CREATE (:Function {id:'h' + toString(i), name:'hop_' + toString(i), "
+        " qualified_name:'pkg.deep' + toString(i % 8) + '.hop_' + toString(i), "
+        " signature:'hop_' + toString(i) + $sig, line_start:i, "
+        " file_path:'pkg/deep' + toString(i % 8) + '.py'})-[:CALLS {resolution:'resolved'}]->(d)",
+        {"n": deep, "direct": direct, "sig": sig},
+    )
+
+
+def test_budget_cuts_the_answer_and_says_what_was_left_out(graph):
+    _seed_many(graph)
+    full = compact.calls(graph, "target", "callers", 2, budget=50_000)
+    assert "+" not in full.splitlines()[-1]  # nothing cut at a large budget
+    assert sum(1 for line in full.splitlines() if line.startswith("  L")) == 65
+
+    cut = compact.calls(graph, "target", "callers", 2, budget=compact.MIN_BUDGET)
+    assert len(cut) <= compact.MIN_BUDGET * compact.CHARS_PER_TOKEN
+    tail = cut.splitlines()[-1]
+    assert tail.startswith("+") and "narrow with max_depth=1" in tail
+    shown = sum(1 for line in cut.splitlines() if line.startswith("  L"))
+    assert shown + int(tail[1:].split()[0]) == 65  # shown + "+N more" accounts for every caller
+    # ranked: direct callers come before anything two hops away, so a cut answer holds only
+    # direct callers and the tail counts the direct ones it had to leave out
+    assert all("(hop 2)" not in line for line in cut.splitlines() if line.startswith("  L"))
+    assert f"({5 - shown} direct;" in tail
+
+
+def test_default_budget_is_about_2000_tokens(graph):
+    _seed_many(graph, direct=5, deep=300)
+    text = compact.calls(graph, "target", "callers", 2)
+    assert len(text) <= compact.DEFAULT_BUDGET * compact.CHARS_PER_TOKEN
+    assert text.splitlines()[-1].startswith("+")
+
+
+# -- names instead of ids ----------------------------------------------------------------------
+
+
+def test_names_resolve_server_side_exact_match_first(graph):
+    _seed(graph)
+    # exact name: the Function wins over a Parameter of the same name and over test code
+    assert compact.resolve(graph, "sanitize")[0].id == "t"
+    assert compact.resolve(graph, "sanitize()")[0].id == "t"
+    assert compact.resolve(graph, "pkg.svc.helper")[0].id == "b"  # qualified name
+    assert compact.resolve(graph, "Store.save")[0].id == "a"  # qualified-name suffix
+    assert compact.resolve(graph, "t")[0].id == "t"  # ids still work
+    with pytest.raises(compact.SymbolNotFound):
+        compact.resolve(graph, "no_such_symbol")
+
+
+def test_ambiguous_name_returns_a_short_candidate_list(graph):
+    _seed(graph)
+    graph.query(
+        "CREATE (:Module {id:'m3', file_path:'pkg/other.py'})-[:HAS_FUNCTION]->"
+        "(:Function {id:'b2', name:'helper', qualified_name:'pkg.other.helper', line_start:5})"
+    )
+    hit, text = compact.resolve(graph, "helper")
+    assert hit is None
+    assert text.splitlines() == [
+        "'helper' matches 2 symbols; call again with one qualified name (or id):",
+        "  pkg.other.helper  Function  pkg/other.py:5",
+        "  pkg.svc.helper  Function  pkg/svc.py:40",
+    ]
+    # the tools answer with the list instead of guessing
+    assert compact.calls(graph, "helper", "callers", 1) == text
+    # ...and a qualified name settles it
+    assert compact.calls(graph, "pkg.svc.helper", "callers", 1).startswith("callers of pkg.svc.helper()")
+
+
+def test_locate_ranks_exact_callables_first_and_hides_parameters_last(graph):
+    _seed(graph)
+    text = compact.locate(graph, "sanitize")
+    body = [line for line in text.splitlines()[1:] if line.startswith("  ")]
+    assert body[0] == "  L7  sanitize(label: str) -> str  Function"
+    assert body[-1].endswith("sanitize  Parameter")
+    assert "1 in tests hidden" in text.splitlines()[0]
+
+
+# -- ask ---------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("question", "starts"),
+    [
+        ("who calls sanitize?", "callers of pkg.util.sanitize"),
+        ("Where is `sanitize` used", "callers of pkg.util.sanitize"),
+        ("what does route call", "callees of pkg.svc.route"),
+        ("what breaks if sanitize changes", "impact of pkg.util.sanitize"),
+        ("trace POST /save", "trace of POST /save"),
+        ("who calls route", "callers of pkg.svc.route"),
+        ("trace route end to end", "trace of pkg.svc.route"),
+    ],
+)
+def test_ask_picks_the_traversal_from_the_question(graph, question, starts):
+    _seed(graph)
+    assert ask_mod.ask(graph, question).startswith(starts)
+
+
+def test_ask_endpoints_reaching_a_symbol_shows_the_chain(graph):
+    _seed(graph)
+    text = ask_mod.ask(graph, "which endpoints reach sanitize")
+    assert "POST /save  pkg/svc.py:60  (2 hops: route -> Store.save -> sanitize)" in text
+
+
+def test_ask_path_between_two_symbols(graph):
+    _seed(graph)
+    text = ask_mod.ask(graph, "path from route to sanitize")
+    assert text.splitlines()[0] == "call path, 2 hop(s):"
+    assert "Store.save(x: int) -> None  pkg/svc.py:20" in text
+
+
+def test_ask_with_just_a_symbol_gives_its_neighbourhood(graph):
+    _seed(graph)
+    text = ask_mod.ask(graph, "sanitize")
+    assert text.startswith("pkg.util.sanitize(label: str) -> str  pkg/util.py:7")
+    assert "2 callers in 1 file" in text and "external (1): json.dumps" in text
+
+
+def test_ask_unknown_symbol_says_so(graph):
+    _seed(graph)
+    assert ask_mod.ask(graph, "who calls frobnicate").startswith("no symbol in")
