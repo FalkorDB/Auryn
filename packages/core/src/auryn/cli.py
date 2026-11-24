@@ -176,14 +176,17 @@ def mcp_serve(
     This is what Claude Code launches after `auryn install`; the graph defaults to one per
     repository (derived from CLAUDE_PROJECT_DIR), and for the local backend the FalkorDB daemon
     is started on demand. See auryn/mcp/server.py for the tool set."""
-    from auryn.core.project import default_graph_name
+    from auryn.core.project import default_graph_name, resolve_project_root
+    from auryn.core.session_hook import graph_name_for
     from auryn.mcp.server import create_server
 
     config = _resolve_connection(host, port, username, password, ssl)
+    # The repo's registered graph first: a linked worktree (or a subdirectory) of an indexed repo
+    # uses the graph its main checkout was indexed into, and a custom --graph-name ingest is found.
+    graph_name = graph_name or graph_name_for(resolve_project_root()) or default_graph_name()
     # An explicit --host is an ad-hoc connection the background embed daemon (which reconnects via
     # the configured backend) might not match, so force inline embedding for this server's ingests.
-    server = create_server(connect_client(config), graph_name or default_graph_name(),
-                           embed=("inline" if host else None))
+    server = create_server(connect_client(config), graph_name, embed=("inline" if host else None))
     server.run("stdio")
 
 
@@ -454,9 +457,13 @@ def _prompt_backend(backend, host, port, username, password, ssl, assume_yes):
                    "saved setting, else commit).")
 @click.option("--git-info", "git_info", type=click.Choice(["on", "off"]), default=None,
               help="Collect full local Git history and public GitHub metadata whenever a repo is ingested.")
+@click.option("--agents-md/--no-agents-md", "agents_md", default=False,
+              help="Also write an Auryn block into ~/AGENTS.md (read by agents in repos without their own "
+                   "CLAUDE.md, indexed or not). Off by default: Claude Code gets session hooks that speak "
+                   "only in indexed repos.")
 @click.option("--yes", "-y", is_flag=True, default=False,
               help="Non-interactive: auto-select the backend (local unless --backend is given) and skip all prompts.")
-def install(backend, host, port, username, password, ssl, trigger, git_info, yes) -> None:
+def install(backend, host, port, username, password, ssl, trigger, git_info, agents_md, yes) -> None:
     """Set up Auryn on this machine: choose a FalkorDB backend and register the MCP server
     with every detected agent (Claude Code, OpenAI Codex, Antigravity, GitHub Copilot, Cursor,
     Windsurf, Gemini CLI), user-scoped. Writes only to ~/.auryn and the agent's own config —
@@ -492,7 +499,7 @@ def install(backend, host, port, username, password, ssl, trigger, git_info, yes
             default=saved.git_info_enabled,
         ) else "off")
     was_git_info_enabled = load_config().git_info_enabled
-    config = do_install(chosen)
+    config = do_install(chosen, agents_md=agents_md)
     set_resync_trigger(trigger)
     watcher.ensure_watcher()  # `uninstall` stopped it, and kept the save-triggered repos on record
     set_git_info_enabled(git_info == "on")
@@ -1540,6 +1547,29 @@ def run(writer, repo, target_sha):
 '''
 
 
+@click.group("hook")
+def hook_group() -> None:
+    """Agent hooks -- run by the agent (registered by `auryn install`), not by hand."""
+
+
+@hook_group.command("session-start")
+def hook_session_start() -> None:
+    """Claude Code SessionStart hook: print a short rule naming the `ask` tool when this repo has
+    a code graph; print nothing otherwise. Always exits 0."""
+    from auryn.core.session_hook import main
+
+    raise SystemExit(main())
+
+
+@hook_group.command("pre-tool-use")
+def hook_pre_tool_use() -> None:
+    """Claude Code PreToolUse hook: on an agent's first Grep/Glob/grep/rg/find that names a symbol
+    or file in this repo's graph, add a one-line pointer to `ask`. Never blocks; always exits 0."""
+    from auryn.core.nudge_hook import main
+
+    raise SystemExit(main())
+
+
 @click.group("hooks")
 def hooks_group() -> None:
     """List and toggle post-ingestion hooks (graph enrichments).
@@ -1626,3 +1656,4 @@ cli.add_command(run)
 cli.add_command(git_sync)
 cli.add_command(ingest_group)
 cli.add_command(hooks_group)
+cli.add_command(hook_group)
