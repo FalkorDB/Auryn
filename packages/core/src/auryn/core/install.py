@@ -29,13 +29,16 @@ def default_server_command() -> list[str]:
     return [sys.executable, "-m", "auryn", "mcp"]
 
 
-def do_install(backend: Backend, *, adapters=None, server_command: list[str] | None = None) -> Config:
+def do_install(
+    backend: Backend, *, adapters=None, server_command: list[str] | None = None, agents_md: bool = False
+) -> Config:
     """Register with every detected agent and persist the config + manifest. Returns the saved
     Config with ``agents`` narrowed to those this run registered (empty if none detected).
 
     Resilient per agent: a detected agent whose registration fails (unreachable CLI, a config
     file we can't safely edit, ...) is logged and skipped so the others still get wired up."""
-    adapters = default_adapters() if adapters is None else adapters
+    if adapters is None:  # the opt-in is passed only when set, so a stand-in default_adapters() still fits
+        adapters = default_adapters(agents_md=True) if agents_md else default_adapters()
     command = server_command or default_server_command()
     load_config()  # an unreadable config.toml fails here, before any agent is touched
     registrations = []
