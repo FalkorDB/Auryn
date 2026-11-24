@@ -229,3 +229,48 @@ def test_ask_with_just_a_symbol_gives_its_neighbourhood(graph):
 def test_ask_unknown_symbol_says_so(graph):
     _seed(graph)
     assert ask_mod.ask(graph, "who calls frobnicate").startswith("no symbol in")
+
+
+# -- call-site evidence on the compact line (#791's CALLS `lines`) --------------------------------
+
+
+def _seed_sites(graph) -> None:
+    graph.query(
+        """
+        CREATE (m1:Module {id:'m1', name:'util', file_path:'pkg/util.py'}),
+               (m2:Module {id:'m2', name:'svc', file_path:'pkg/svc.py'}),
+               (mb:Module {id:'mb', name:'boot', qualified_name:'pkg.boot', file_path:'pkg/boot.py'}),
+               (t:Function {id:'t', name:'sanitize', qualified_name:'pkg.util.sanitize',
+                            signature:'sanitize(label: str) -> str', line_start:7,
+                            source:'def sanitize(label: str) -> str:\\n    return label.strip()'}),
+               (a:Function {id:'a', name:'save', qualified_name:'pkg.svc.save', signature:'save(x)',
+                            line_start:20,
+                            source:'def save(x):\\n    y = 1\\n    return sanitize(x)\\n\\n    sanitize(y)'})
+        CREATE (m1)-[:HAS_FUNCTION]->(t), (m2)-[:HAS_FUNCTION]->(a),
+               (a)-[:CALLS {resolution:'resolved', lines:[22, 24]}]->(t),
+               (mb)-[:CALLS {resolution:'resolved', lines:[3], site_code:['3:sanitize(DEFAULT)']}]->(t)
+        """
+    )
+
+
+def test_who_calls_shows_each_call_site_with_its_code(graph):
+    _seed_sites(graph)
+    lines = compact.calls(graph, "sanitize", "callers", 1).splitlines()
+    # the caller's own source gives the code; the other call lines follow
+    assert "      call L22: return sanitize(x)  (+1: L24)" in lines
+    # a module-level caller has no source: the code comes from the edge's site_code
+    assert "      call L3: sanitize(DEFAULT)" in lines
+    # each site line sits right under its caller's line
+    assert lines[lines.index("      call L22: return sanitize(x)  (+1: L24)") - 1].startswith("  L20  save(x)")
+
+
+def test_callees_show_call_lines_in_the_center_file(graph):
+    _seed_sites(graph)
+    text = compact.calls(graph, "save", "callees", 1)
+    assert "call lines are in pkg/svc.py" in text.splitlines()
+    assert "      call L22: return sanitize(x)  (+1: L24)" in text.splitlines()
+
+
+def test_edges_without_lines_render_as_before(graph):
+    _seed(graph)  # the original seed: no `lines` on any CALLS edge
+    assert "call L" not in compact.calls(graph, "sanitize", "callers", 1)
