@@ -1396,3 +1396,229 @@ def detect_communities(graph: Graph, ids: Sequence[str] | None = None) -> dict:
         ).result_set
     communities = {row[0]: row[1] for row in rows if row[0] is not None}
     return {"communities": communities, "community_count": len(set(communities.values()))}
+
+
+
+
+# -- compact-answer support (core/compact.py) ---------------------------------------------
+#
+# The traversal functions above return full node records for the JSON view. The helpers below
+# return what a one-line-per-node answer needs instead: each reached node with the hop it was
+# first reached at, the resolution of the edge that reached it, and the file it lives in.
+
+# Labels a call-oriented question is about. A name that matches one of these AND a Parameter /
+# Attribute / Module of the same name resolves to the callable.
+CALLABLE_LABELS = ("Function", "Method", "Procedure", "Constructor", "Trigger")
+# Labels never offered as a symbol match: a parameter called `label` is not what "who calls label"
+# means.
+_UNRESOLVABLE_LABELS = ("Parameter",)
+_FILE_PROPS = ("file_path", "path", "file", "source_file")
+_LINE_PROPS = ("line_start", "start_line", "line", "lineno")
+
+
+def node_file(props: dict) -> str | None:
+    for k in _FILE_PROPS:
+        v = props.get(k)
+        if isinstance(v, str) and v:
+            return v
+    return None
+
+
+def node_line(props: dict) -> int | None:
+    for k in _LINE_PROPS:
+        v = props.get(k)
+        if isinstance(v, int):
+            return v
+    return None
+
+
+def is_external(props: dict) -> bool:
+    """An ADR-0004 placeholder for a symbol defined outside the graph (stdlib, third party, or a
+    not-yet-ingested repo)."""
+    node_id = props.get("id") or ""
+    return node_id.startswith("extern://") or props.get("resolved") is False
+
+
+def _containment_types(graph: Graph) -> str | None:
+    """The `HAS_*`/`CONTAINS`/`DEFINES` edge types present, as a Cypher type pattern -- how a
+    nested symbol (a Python method) reaches the node that carries its file path (the Module)."""
+    try:
+        rows = graph.ro_query("CALL db.relationshipTypes()", timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set
+    except Exception:
+        return None
+    types = [
+        r[0] for r in rows
+        if isinstance(r[0], str) and _SAFE_REL_TYPE.match(r[0])
+        and (r[0].startswith("HAS_") or r[0] in ("CONTAINS", "DEFINES", "DECLARES"))
+        and r[0] not in ("HAS_PARAMETER", "HAS_ATTRIBUTE")
+    ]
+    return "|".join(types) or None
+
+
+def file_paths(graph: Graph, ids: Sequence[str]) -> dict[str, str]:
+    """The source file of each node id, for nodes that don't carry one themselves: the nearest
+    container (up to 4 containment hops) with a file property."""
+    ids = [i for i in dict.fromkeys(ids) if i]
+    if not ids:
+        return {}
+    types = _containment_types(graph)
+    if not types:
+        return {}
+    rows = graph.ro_query(
+        f"UNWIND $ids AS nid MATCH (c)-[:{types}*1..4]->(n:Entity {{id: nid}}) "
+        "WHERE c.file_path IS NOT NULL OR c.path IS NOT NULL "
+        "RETURN nid, coalesce(c.file_path, c.path)",
+        {"ids": ids},
+        timeout=DEFAULT_QUERY_TIMEOUT_MS,
+    ).result_set
+    out: dict[str, str] = {}
+    for nid, path in rows:
+        out.setdefault(nid, path)
+    return out
+
+
+def _symbol_rows(graph: Graph, where: str, params: dict, limit: int = 50) -> list[Node]:
+    return [
+        row[0]
+        for row in graph.ro_query(
+            f"MATCH (n:Entity) WHERE {where} RETURN n LIMIT $limit",
+            {**params, "limit": limit},
+            timeout=DEFAULT_QUERY_TIMEOUT_MS,
+        ).result_set
+    ]
+
+
+def find_symbol(graph: Graph, ref: str, limit: int = 50) -> list[Node]:
+    """Nodes a caller-supplied reference names, best tier first: an exact `id`, else an exact
+    `qualified_name`, else an exact `name`, else a qualified name ending in `.ref`/`:ref`/`::ref`
+    (so "GraphRAG.completion" finds `graphrag_sdk.api.main.GraphRAG.completion`), else a
+    case-insensitive name. Returns the first non-empty tier (callers rank within it)."""
+    ref = (ref or "").strip().strip("`")
+    if ref.endswith("()"):
+        ref = ref[:-2]
+    if not ref:
+        return []
+    by_id = _symbol_rows(graph, "n.id = $ref", {"ref": ref}, 1)
+    if by_id:
+        return by_id
+    tiers = [
+        ("n.qualified_name = $ref", {"ref": ref}),
+        ("n.name = $ref", {"ref": ref}),
+        ("n.qualified_name ENDS WITH $dot OR n.qualified_name ENDS WITH $colon",
+         {"dot": "." + ref, "colon": ":" + ref}),
+        ("toLower(n.name) = toLower($ref)", {"ref": ref}),
+    ]
+    for where, params in tiers:
+        rows = [
+            n for n in _symbol_rows(graph, where, params, limit)
+            if first_semantic_label(n.labels) not in _UNRESOLVABLE_LABELS
+        ]
+        if rows:
+            return rows
+    return []
+
+
+def walk_levels(
+    graph: Graph,
+    node_id: str,
+    direction: str,
+    max_depth: int,
+    edge_types: Sequence[str] = DEFAULT_CLOSURE_CALL_EDGE_TYPES,
+    limit: int = DEFAULT_TRAVERSAL_LIMIT,
+) -> dict:
+    """Breadth-first walk from `node_id` over `edge_types`, one hop per query, so each reached
+    node comes back with the hop it was FIRST reached at and the edges that reached it.
+    `direction` "upstream" follows edges inward (callers), "downstream" outward (callees).
+
+    Returns {"hits": [{node, depth, resolutions, edge_types}], "edges": [{from, to, type, props}],
+    "truncated"}; every edge is in its real direction (caller -> callee). `limit` caps the
+    number of distinct nodes reached."""
+    if direction not in ("upstream", "downstream"):
+        raise ValueError(f"direction must be 'upstream' or 'downstream', got {direction!r}")
+    if not 1 <= max_depth <= MAX_ALLOWED_DEPTH:
+        raise ValueError(f"max_depth must be between 1 and {MAX_ALLOWED_DEPTH}, got {max_depth!r}")
+    types = _validated_rel_type_pattern(edge_types)
+    pattern = f"<-[r:{types}]-" if direction == "upstream" else f"-[r:{types}]->"
+    seen = {node_id}
+    hits: dict[str, dict] = {}
+    edges: list[dict] = []
+    edge_seen: set[tuple] = set()
+    frontier = [node_id]
+    truncated = False
+    row_cap = max(limit * 20, 2000)
+    for depth in range(1, max_depth + 1):
+        if not frontier:
+            break
+        rows = graph.ro_query(
+            f"UNWIND $ids AS fid MATCH (n:Entity {{id: fid}}){pattern}(m) "
+            "RETURN n.id, m, type(r), properties(r) LIMIT $cap",
+            {"ids": frontier, "cap": row_cap + 1},
+            timeout=DEFAULT_QUERY_TIMEOUT_MS,
+        ).result_set
+        if len(rows) > row_cap:
+            truncated = True
+            rows = rows[:row_cap]
+        next_frontier: list[str] = []
+        for nid, m, rel_type, rel_props in rows:
+            mid = m.properties.get("id")
+            if mid is None:
+                continue
+            props = _visible_properties(dict(rel_props or {}))
+            frm, to = (mid, nid) if direction == "upstream" else (nid, mid)
+            if (frm, to, rel_type) not in edge_seen:
+                edge_seen.add((frm, to, rel_type))
+                edges.append({"from": frm, "to": to, "type": rel_type, "properties": props})
+            hit = hits.get(mid)
+            if hit is not None:
+                if hit["depth"] == depth:  # another edge reaching it at the same hop
+                    hit["resolutions"].add(props.get("resolution"))
+                    hit["edge_types"].add(rel_type)
+                continue
+            if mid in seen:
+                continue
+            if len(hits) >= limit:
+                truncated = True
+                continue
+            seen.add(mid)
+            hits[mid] = {"node": m, "depth": depth, "resolutions": {props.get("resolution")},
+                         "edge_types": {rel_type}}
+            next_frontier.append(mid)
+        frontier = next_frontier
+    return {"hits": list(hits.values()), "edges": edges, "truncated": truncated}
+
+
+def exposed_endpoints(graph: Graph, ids: Sequence[str]) -> list[tuple[str, Node]]:
+    """(handler id, APIEndpoint node) for every handler among `ids` that EXPOSES an endpoint."""
+    ids = [i for i in dict.fromkeys(ids) if i]
+    if not ids:
+        return []
+    rows = graph.ro_query(
+        "UNWIND $ids AS hid MATCH (h:Entity {id: hid})-[:EXPOSES_ENDPOINT]->(e) RETURN hid, e",
+        {"ids": ids},
+        timeout=DEFAULT_QUERY_TIMEOUT_MS,
+    ).result_set
+    return [(hid, e) for hid, e in rows]
+
+
+def get_node(graph: Graph, node_id: str) -> Node | None:
+    rows = graph.ro_query(
+        "MATCH (n:Entity {id: $id}) RETURN n", {"id": node_id}, timeout=DEFAULT_QUERY_TIMEOUT_MS
+    ).result_set
+    return rows[0][0] if rows else None
+
+
+def name_search(graph: Graph, q: str, label: str | None = None, limit: int = 200) -> list[Node]:
+    """search_nodes' substring match, returning raw nodes (exact names first) for compact ranking."""
+    rows = graph.ro_query(
+        """
+        MATCH (n:Entity)
+        WHERE ($label IS NULL OR $label IN labels(n))
+          AND n.name IS NOT NULL AND toLower(n.name) CONTAINS toLower($q)
+        RETURN n, toLower(n.name) = toLower($q) AS exact
+        ORDER BY exact DESC
+        LIMIT $limit
+        """,
+        {"label": label, "q": q, "limit": limit},
+        timeout=DEFAULT_QUERY_TIMEOUT_MS,
+    ).result_set
+    return [row[0] for row in rows]
