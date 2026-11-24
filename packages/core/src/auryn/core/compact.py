@@ -19,6 +19,9 @@ reads. This module renders the same answer the way a person would write it down:
   lines -- from the `lines` the ingestor stores on CALLS edges (#791): file:line evidence the
   agent can cite without opening the file. A caller's call lines are in its own file (the group
   header); a callee's are in the center's file (named in the head);
+* reachability is the STATIC call graph: answers that follow paths say so, and a call that cannot
+  run as written -- `await` on an async generator, a TypeError at runtime -- is marked `[!]`;
+  a node or endpoint reached only through such a call is marked too (see runtime_flag);
 * edges (`a -> b`) only when the walk went more than one hop;
 * test files hidden unless `include_tests`;
 * ranked (direct before transitive, project before tests/external, resolved before inferred)
@@ -89,6 +92,8 @@ class Hit:
     via: str = ""  # non-CALLS edge type that reached it (impact_of), shown as a tag
     call_lines: list = field(default_factory=list)  # call lines of its edge to the center (direct hits)
     call_code: str | None = None  # the code on call_lines[0]
+    call_flag: str | None = None  # why that call fails as written (runtime_flag), if it does
+    via_broken: bool = False  # reached only through calls that fail as written
 
     @property
     def qualified(self) -> str:
@@ -264,8 +269,84 @@ def _node_text(h: Hit, *, show_depth: bool, show_label: bool, show_test: bool) -
         if rest:
             shown = ", ".join(f"L{n}" for n in rest[:_SITE_MORE_MAX])
             site += f"  (+{len(rest)}: {shown}{', …' if len(rest) > _SITE_MORE_MAX else ''})"
+        if h.call_flag:
+            site += f"  [!] {h.call_flag}"
         text += "\n" + site
+    if h.via_broken:
+        text += " [!] only via a call that fails at runtime"
     return text
+
+
+STATIC_NOTE = ("static call graph: a path shows code wired to make the call, not that it runs; "
+               "[!] marks a call that fails as written")
+
+
+def runtime_flag(caller: dict, callee: dict, edge_props: dict) -> str | None:
+    """Why a CALLS edge can't run as written, or None. Today one precise case: awaiting an async
+    generator (`async def` with `yield`) raises TypeError -- it is consumed with `async for`. Needs
+    the callee's `is_async`/`is_generator` (Python ingestor) and the call's `lines` (#791), whose
+    code comes from the caller's `source`, else the edge's `site_code` (module-level callers)."""
+    if not (callee.get("is_async") and callee.get("is_generator")):
+        return None
+    name = str(callee.get("name") or "")
+    if not name:
+        return None
+    awaited = re.compile(rf"\bawait\s+(?:[\w.\[\]]+\.)?{re.escape(name)}\s*\(")
+    stored = {}
+    for item in edge_props.get("site_code") or []:
+        ln, _, code = str(item).partition(":")
+        if ln.strip().isdigit():
+            stored[int(ln)] = code
+    for ln in edge_props.get("lines") or []:
+        if not isinstance(ln, int):
+            continue
+        code = gq._source_line(caller.get("source"), caller.get("line_start"), ln) or stored.get(ln)
+        if code and awaited.search(code):
+            return f"awaits async generator {name}() at L{ln}: TypeError at runtime"
+    return None
+
+
+def flag_edges(edges: list[dict], props_by_id: dict[str, dict]) -> int:
+    """Set e["flag"] on every CALLS edge runtime_flag condemns; returns how many."""
+    n = 0
+    for e in edges:
+        if e.get("type") != "CALLS":
+            continue
+        a, b = props_by_id.get(e["from"]), props_by_id.get(e["to"])
+        if a is not None and b is not None:
+            why = runtime_flag(a, b, e.get("properties") or {})
+            if why:
+                e["flag"] = why
+                n += 1
+    return n
+
+
+def clean_reach(center_id: str, edges: list[dict], direction: str) -> set[str]:
+    """Node ids the walk reaches from `center_id` without crossing a flagged edge."""
+    step: dict[str, list[str]] = {}
+    for e in edges:
+        if e.get("flag"):
+            continue
+        a, b = (e["to"], e["from"]) if direction == "upstream" else (e["from"], e["to"])
+        step.setdefault(a, []).append(b)
+    seen, todo = {center_id}, [center_id]
+    while todo:
+        for nxt in step.get(todo.pop(), []):
+            if nxt not in seen:
+                seen.add(nxt)
+                todo.append(nxt)
+    return seen
+
+
+def _mark_broken(hits: list[Hit], center: Hit, edges: list[dict], direction: str) -> int:
+    """Flag the walk's edges and mark hits reachable only through a flagged one. Returns how many
+    edges were flagged (0 = nothing to say)."""
+    n = flag_edges(edges, {center.id: center.props, **{h.id: h.props for h in hits}})
+    if n:
+        ok = clean_reach(center.id, edges, direction)
+        for h in hits:
+            h.via_broken = h.id not in ok
+    return n
 
 
 def _attach_call_sites(hits: list[Hit], center: Hit, edges: list[dict], direction: str) -> int:
@@ -273,19 +354,21 @@ def _attach_call_sites(hits: list[Hit], center: Hit, edges: list[dict], directio
     edge to the center, and the code on the first one -- cut from the source of the function that
     makes the call (the caller, or for callees the center), else from the edge's `site_code` (a
     Module/Package caller stores no source). Returns how many hits got call lines."""
-    props_by_other: dict[str, dict] = {}
+    edge_by_other: dict[str, dict] = {}
     for e in edges:
         if e.get("type") != "CALLS":
             continue
         if direction == "callers" and e["to"] == center.id:
-            props_by_other.setdefault(e["from"], e.get("properties") or {})
+            edge_by_other.setdefault(e["from"], e)
         elif direction == "callees" and e["from"] == center.id:
-            props_by_other.setdefault(e["to"], e.get("properties") or {})
+            edge_by_other.setdefault(e["to"], e)
     n = 0
     for h in hits:
-        props = props_by_other.get(h.id)
+        edge = edge_by_other.get(h.id)
+        props = (edge or {}).get("properties") or {}
         if h.depth != 1 or not props:
             continue
+        h.call_flag = (edge or {}).get("flag")
         lines = sorted({int(x) for x in props.get("lines") or [] if isinstance(x, int)})
         if not lines:
             continue
@@ -359,7 +442,8 @@ def render(
             ls = e["properties"].get("lines")
             ln = ls[0] if isinstance(ls, list) and ls else (e["properties"].get("line") or e["properties"].get("line_number"))
             by_src.setdefault(e["from"], []).append(
-                f"{tag}{names[e['to']]}" + (f" (L{ln})" if isinstance(ln, int) else ""))
+                f"{tag}{names[e['to']]}" + (f" (L{ln})" if isinstance(ln, int) else "")
+                + (" [!]" if e.get("flag") else ""))
         edge_lines = [f"  {names[src]} -> {', '.join(dsts)}" for src, dsts in by_src.items()]
         if edge_lines:
             room = limit - _TAIL_RESERVE - used - 7
@@ -435,9 +519,12 @@ def calls(graph, ref: str, direction: str, max_depth: int = 1, *, include_tests:
     walk = gq.walk_levels(graph, center.id, "upstream" if direction == "callers" else "downstream",
                           max_depth, ("CALLS",), limit=gq.DEFAULT_TRAVERSAL_LIMIT * 2)
     hits, hidden = _split_tests(hits_from_walk(graph, walk), include_tests)
+    flagged = _mark_broken(hits, center, walk["edges"], "upstream" if direction == "callers" else "downstream")
     with_sites = _attach_call_sites(hits, center, walk["edges"], direction)
     noun = "callers" if direction == "callers" else "callees"
     head = [f"{noun} of {center_line(center)}", _count_line(noun, hits, hidden, max_depth)]
+    if flagged or max_depth > 1:
+        head.append(STATIC_NOTE)
     if with_sites and direction == "callees" and center.path:
         head.append(f"call lines are in {center.path}")
     if not hits:
@@ -464,9 +551,11 @@ def impact(graph, ref: str, direction: str = "downstream", max_depth: int = gq.D
     for d in dirs:
         walk = gq.walk_levels(graph, center.id, d, max_depth, types, limit=limit)
         hits, hidden = _split_tests(hits_from_walk(graph, walk), include_tests)
+        _mark_broken(hits, center, walk["edges"], d)
         what = "reaches it (upstream)" if d == "upstream" else "it reaches (downstream)"
         head = [f"impact of {center_line(center)}" if not sections else "",
-                f"what {what}: " + _count_line("nodes", hits, hidden, max_depth)]
+                f"what {what}: " + _count_line("nodes", hits, hidden, max_depth),
+                STATIC_NOTE if not sections else ""]
         head = [h for h in head if h]
         if walk["truncated"]:
             head.append(f"(stopped at limit={limit})")
@@ -487,7 +576,7 @@ def trace(graph, ref: str, max_depth: int | None = None, limit: int = gq.DEFAULT
     result = gq.trace_entrypoint(graph, center.id, max_depth, limit)
     hits, hidden = _split_tests(make_hits(graph, [(n, {}) for n in result["functions"]]), include_tests)
     head = [f"trace of {center_line(center)}",
-            _count_line("functions reached", hits, hidden, 1)]
+            _count_line("functions reached", hits, hidden, 1), STATIC_NOTE]
     for key, word in (("tables_read", "reads"), ("tables_written", "writes")):
         names = [t.get("name") or t.get("id") for t in result[key]]
         if names:

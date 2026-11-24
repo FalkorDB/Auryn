@@ -274,3 +274,70 @@ def test_callees_show_call_lines_in_the_center_file(graph):
 def test_edges_without_lines_render_as_before(graph):
     _seed(graph)  # the original seed: no `lines` on any CALLS edge
     assert "call L" not in compact.calls(graph, "sanitize", "callers", 1)
+
+
+# -- static reachability: a call that fails as written -----------------------------------------
+
+
+def _seed_async(graph) -> None:
+    graph.query(
+        """
+        CREATE (m:Module {id:'ml', name:'loader', file_path:'api/loader.py'}),
+               (mr:Module {id:'mr', name:'routes', file_path:'api/routes.py'}),
+               (g:Function {id:'g', name:'load', qualified_name:'api.loader.Loader.load',
+                            signature:'load(url)', line_start:10, is_async:true, is_generator:true}),
+               (sink:Function {id:'sink', name:'load_to_graph', qualified_name:'api.loader.load_to_graph',
+                               signature:'load_to_graph(rows)', line_start:30}),
+               (bad:Function {id:'bad', name:'refresh', qualified_name:'api.loader.Loader.refresh',
+                              signature:'refresh(url)', line_start:50, is_async:true,
+                              source:'async def refresh(url):\\n    await Loader.load(url)'}),
+               (good:Function {id:'good', name:'connect', qualified_name:'api.loader.connect',
+                               signature:'connect(url)', line_start:70, is_async:true,
+                               source:'async def connect(url):\\n    async for _ in Loader.load(url):\\n        pass'}),
+               (rb:Function {id:'rb', name:'refresh_route', qualified_name:'api.routes.refresh_route',
+                             signature:'refresh_route()', line_start:5}),
+               (rg:Function {id:'rg', name:'connect_route', qualified_name:'api.routes.connect_route',
+                             signature:'connect_route()', line_start:15}),
+               (eb:APIEndpoint {id:'eb', name:'POST /refresh', route:'/refresh', http_method:'POST'}),
+               (eg:APIEndpoint {id:'eg', name:'POST /connect', route:'/connect', http_method:'POST'})
+        CREATE (m)-[:HAS_FUNCTION]->(g), (m)-[:HAS_FUNCTION]->(sink), (m)-[:HAS_FUNCTION]->(bad),
+               (m)-[:HAS_FUNCTION]->(good), (mr)-[:HAS_FUNCTION]->(rb), (mr)-[:HAS_FUNCTION]->(rg),
+               (g)-[:CALLS {resolution:'resolved', lines:[12]}]->(sink),
+               (bad)-[:CALLS {resolution:'resolved', lines:[51]}]->(g),
+               (good)-[:CALLS {resolution:'resolved', lines:[71]}]->(g),
+               (rb)-[:CALLS {resolution:'resolved', lines:[6]}]->(bad),
+               (rg)-[:CALLS {resolution:'resolved', lines:[16]}]->(good),
+               (rb)-[:EXPOSES_ENDPOINT]->(eb), (rg)-[:EXPOSES_ENDPOINT]->(eg)
+        """
+    )
+
+
+def test_awaiting_an_async_generator_is_flagged_on_the_call_line(graph):
+    _seed_async(graph)
+    text = compact.calls(graph, "Loader.load", "callers", 1)
+    assert compact.STATIC_NOTE in text
+    lines = text.splitlines()
+    bad = next(l for l in lines if "call L51" in l)
+    good = next(l for l in lines if "call L71" in l)
+    assert "[!] awaits async generator load() at L51: TypeError at runtime" in bad
+    assert "[!]" not in good  # `async for` is how an async generator is consumed
+
+
+def test_endpoints_only_reached_through_a_failing_call_are_called_out(graph):
+    _seed_async(graph)
+    text = ask_mod.ask(graph, "which endpoints reach load_to_graph")
+    assert compact.STATIC_NOTE in text
+    assert "1 only through a call that fails at runtime" in text
+    refresh = next(l for l in text.splitlines() if "POST /refresh" in l)
+    connect = next(l for l in text.splitlines() if "POST /connect" in l)
+    assert "does NOT reach it at runtime: awaits async generator load()" in refresh
+    assert "[!]" not in connect
+
+
+def test_upstream_impact_marks_nodes_reached_only_through_a_failing_call(graph):
+    _seed_async(graph)
+    text = compact.impact(graph, "load_to_graph", "upstream", 3, ["CALLS"])
+    refresh_line = next(l for l in text.splitlines() if "Loader.refresh(" in l)
+    connect_line = next(l for l in text.splitlines() if " connect(" in l)
+    assert "only via a call that fails at runtime" in refresh_line
+    assert "only via" not in connect_line

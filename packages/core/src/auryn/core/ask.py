@@ -168,32 +168,48 @@ def neighbourhood(graph, sym: cx.Hit, budget: int | None) -> str:
 
 
 def endpoints_answer(graph, sym: cx.Hit, budget: int | None, max_depth: int = 8) -> str:
-    """Which HTTP endpoints reach `sym` through the call graph, each with the call chain."""
+    """Which HTTP endpoints reach `sym` through the call graph, each with the call chain. The graph
+    is static: an endpoint whose every path crosses a call that fails as written (cx.runtime_flag)
+    is listed as NOT reaching it at runtime, with the failing call."""
     walk = gq.walk_levels(graph, sym.id, "upstream", max_depth, ("CALLS",), limit=600)
     hits = cx.hits_from_walk(graph, walk)
     by_id = {h.id: h for h in hits}
+    flagged = cx._mark_broken(hits, sym, walk["edges"], "upstream")
+    ok = cx.clean_reach(sym.id, walk["edges"], "upstream") if flagged else None
     depth = {sym.id: 0, **{h.id: h.depth for h in hits}}
     parent: dict[str, str] = {}
-    for e in walk["edges"]:  # caller -> callee; keep the edge that goes one hop closer
+    why: dict[tuple[str, str], str] = {(e["from"], e["to"]): e["flag"] for e in walk["edges"] if e.get("flag")}
+    # caller -> callee, one hop closer; a clean edge wins over a flagged one so the chain shown is
+    # the path that can actually run
+    for e in sorted(walk["edges"], key=lambda e: bool(e.get("flag"))):
         if e["from"] in depth and e["to"] in depth and depth[e["to"]] == depth[e["from"]] - 1:
+            if ok is not None and e["from"] in ok and e["to"] not in ok:
+                continue
             parent.setdefault(e["from"], e["to"])
 
-    def chain(hid: str) -> str:
-        names, cur = [], hid
+    def chain(hid: str) -> tuple[str, str | None]:
+        names, cur, broken = [], hid, None
         while cur in parent and len(names) < max_depth + 1:
             names.append(by_id[cur].short() if cur in by_id else cur)
+            broken = broken or why.get((cur, parent[cur]))
             cur = parent[cur]
-        return " -> ".join(names + [sym.short()])
+        return " -> ".join(names + [sym.short()]), broken
 
     eps = gq.exposed_endpoints(graph, [sym.id, *by_id])
-    head = [f"endpoints reaching {cx.center_line(sym)}"]
-    lines = []
+    head = [f"endpoints reaching {cx.center_line(sym)}", cx.STATIC_NOTE]
+    lines, dead = [], 0
     for hid, ep in sorted(eps, key=lambda p: (depth.get(p[0], 0), str(p[1].properties.get("name")))):
         name = ep.properties.get("name") or ep.properties.get("route") or ep.properties.get("id")
         h = by_id.get(hid, sym)
-        lines.append(f"  {name}  {h.location()}  ({depth.get(hid, 0)} hops: {chain(hid)})")
+        path, broken = chain(hid)
+        line = f"  {name}  {h.location()}  ({depth.get(hid, 0)} hops: {path})"
+        if ok is not None and hid not in ok:
+            dead += 1
+            line += f"  [!] does NOT reach it at runtime: {broken or 'every path crosses a failing call'}"
+        lines.append(line)
     if lines:
-        head.append(f"{len(lines)} endpoint(s) via callers up to {max_depth} hops:")
+        head.append(f"{len(lines)} endpoint(s) via callers up to {max_depth} hops"
+                    + (f", {dead} only through a call that fails at runtime:" if dead else ":"))
         head.extend(lines)
     else:
         head.append(f"no endpoint reaches it through CALLS within {max_depth} hops "
