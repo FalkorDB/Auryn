@@ -33,10 +33,19 @@ import threading
 import time
 from pathlib import Path
 
+from auryn.core import surface
+
 HOOK_EVENT = "PreToolUse"
 HOOK_ARGS = ("hook", "pre-tool-use")
 MATCHER = "Grep|Glob|Bash|mcp__auryn__.*"
 TOOL_NAME = "mcp__auryn__ask"
+# The pointer on PR #791's surface (no `ask`; core/surface.py).
+_EVIDENCE_TOOLS_PHRASE = (
+    "mcp__auryn__locate finds a symbol; mcp__auryn__who_calls, callees and impact_of answer its callers, "
+    "callees and blast radius in one call with file:line and the code at each call; load them with ToolSearch "
+    "select:mcp__auryn__locate,mcp__auryn__who_calls,mcp__auryn__callees,mcp__auryn__impact_of, then read "
+    "only the lines they point to."
+)
 MAX_NUDGES_PER_SESSION = 2
 MAX_TRIES_PER_AGENT = 3
 TIME_BUDGET_S = 0.8
@@ -250,9 +259,11 @@ def nudge_text(graph, symbols: list[str], paths: list[str], roots: list[Path]) -
             ).result_set
             callers, callees = (counts[0] if counts else (0, 0))
             more = f"; {same} more symbol(s) share the name" if same > 0 else ""
+            lead = f"[auryn] `{name}` is at {best.location()} ({callers} callers, {callees} callees{more}). "
+            if not surface.has_ask():  # PR #791's surface
+                return lead + _EVIDENCE_TOOLS_PHRASE
             return (
-                f"[auryn] `{name}` is at {best.location()} ({callers} callers, {callees} callees{more}). "
-                f'{TOOL_NAME}("{name}") gives its callers and callees in one call -- or ask in plain '
+                lead + f'{TOOL_NAME}("{name}") gives its callers and callees in one call -- or ask in plain '
                 f'words ("what breaks if {name} changes", "which endpoints reach {name}"); load it with '
                 f"ToolSearch select:{TOOL_NAME}, then read only the lines it points to."
             )
@@ -267,6 +278,8 @@ def nudge_text(graph, symbols: list[str], paths: list[str], roots: list[Path]) -
             "RETURN coalesce(n.file_path, n.path) LIMIT 1",
             {"p": rel, "tail": "/" + rel}, timeout=500,
         ).result_set
+        if rows and not surface.has_ask():
+            return f"[auryn] {rows[0][0]} is in the code graph. " + _EVIDENCE_TOOLS_PHRASE
         if rows:
             return (
                 f"[auryn] {rows[0][0]} is in the code graph. {TOOL_NAME}(\"<your question>\") answers "
@@ -279,6 +292,8 @@ def nudge_text(graph, symbols: list[str], paths: list[str], roots: list[Path]) -
                 "RETURN count(DISTINCT coalesce(n.file_path, n.path))",
                 {"d": rel + "/"}, timeout=500,
             ).result_set
+            if n and n[0][0] and not surface.has_ask():
+                return f"[auryn] {rel}/ has {n[0][0]} indexed files in the code graph. " + _EVIDENCE_TOOLS_PHRASE
             if n and n[0][0]:
                 return (
                     f"[auryn] {rel}/ has {n[0][0]} indexed files in the code graph. "
