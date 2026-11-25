@@ -361,13 +361,13 @@ def _pre_tool_use(payload, graph_provider, budget_s: float) -> str:
         me["tries"] += 1
         graph_name = state["graph"]
 
-    from auryn.core.session_hook import repo_roots
+    from auryn.core.session_hook import search_roots
 
     def lookup() -> str:
         graph = graph_provider(graph_name)
         if graph is None:
             return ""
-        return nudge_text(graph, terms[0], terms[1], repo_roots(cwd))
+        return nudge_text(graph, terms[0], terms[1], search_roots(cwd))
 
     text = _with_deadline(lookup, budget_s)
     if not text:

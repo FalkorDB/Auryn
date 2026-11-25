@@ -226,3 +226,25 @@ def test_a_failing_graph_fails_open(indexed):
 ])
 def test_search_terms(tool, tool_input, expected):
     assert nudge_hook.search_terms(tool, tool_input) == expected
+
+
+def test_a_folder_of_repos_sharing_the_graph_is_nudged_with_repo_relative_paths(tmp_path, graph):
+    # The agent starts in a plain folder above several repos ingested into one graph (a multi-repo
+    # workspace). The graph is found from the folder, and an absolute path inside one repo is matched
+    # against the graph's repo-relative paths, not against the folder.
+    ws = tmp_path / "ws"
+    for name in ("r0", "r1"):
+        repo = ws / "repos" / "eco" / name
+        repo.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        register_repo(RepoRegistration(local_dir=str(repo.resolve()), graph_name=graph.name))
+    _seed(graph)
+    provider = lambda name: graph if name == graph.name else None  # noqa: E731
+
+    out = nudge_hook.pre_tool_use(_event(ws, "Grep", {"pattern": "sanitize_label"}, session="w1"),
+                                  graph_provider=provider)
+    assert "`sanitize_label` is at pkg/util.py:7" in _context(out)
+    target = (ws / "repos" / "eco" / "r0" / "pkg" / "util.py").resolve()
+    out = nudge_hook.pre_tool_use(_event(ws, "Glob", {"pattern": str(target)}, session="w2"),
+                                  graph_provider=provider)
+    assert _context(out).startswith("[auryn] pkg/util.py is in the code graph.")

@@ -29,6 +29,12 @@ All notable changes to Auryn are documented here. The format is based on
   moves to v6 (one-time reparse).
 
 ### Fixed
+- **A session in a folder of repos that share one graph gets that graph** (#900). An agent started in
+  a plain folder above several repos ingested with the same `--graph-name` (a multi-repo workspace)
+  used to get no graph: `auryn mcp` opened an empty `<folder>-<hash>` graph and the SessionStart hook
+  and grep nudge stayed silent. Now such a folder resolves to the graph of the registered repos below
+  it, when at least two lie below and all share one named graph; repos in different or default
+  graphs still give no graph, and a session inside a repo keeps that repo's own registration.
 - **Rust: methods in `impl LocalTrait for other_crate::Type` blocks get nodes** (#861). They
   used to vanish — unsearchable bodies, diffs inside them mapping to no function, and (after
   #859) the deep pass retiring their call edges with nothing to re-point at. They now land on a
