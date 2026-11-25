@@ -35,6 +35,7 @@ from mcp_types import CallToolResult, TextContent, ToolAnnotations
 
 from auryn.core import ask as ask_mod
 from auryn.core import compact
+from auryn.core import surface
 from auryn.core import graph_queries as gq
 from auryn.core import hooks
 from auryn.core import ingest
@@ -54,6 +55,46 @@ them, and open a file only for lines not shown. Names work wherever an id is ask
 Also: who_calls, callees, impact_of, trace_entrypoint, locate, find_path, get_context.
 Empty graph? index_repository(path=".").
 """
+
+# The other agent surfaces (core/surface.py; AURYN_SURFACE, for ablation benchmarks).
+PROTOTYPE_INSTRUCTIONS = """\
+Code graph of this repository. For structural questions -- who calls X, what X calls, what \
+breaks if X changes, which endpoints reach X, the path from A to B, trace a route -- call \
+`ask` with the question in plain words or a symbol name: one call, a compact answer capped \
+at ~2K tokens, cheaper than grepping and reading files. Names work wherever an id is asked \
+for. Narrower tools: who_calls, callees, impact_of, trace_entrypoint, locate, find_path; \
+format="json" gives full records. Empty graph? index_repository(path=".").
+"""
+EVIDENCE_INSTRUCTIONS = """\
+Code-graph tools over FalkorDB (C, C++, C#, Python, Java, Go, Rust, TS/JS, Ruby, PHP, Kotlin,
+Swift, Julia, Bash, PL/SQL). Use them instead of grepping for structural questions: where is X,
+who calls X, what does X call, what breaks if X changes, what does this endpoint do.
+
+How to use:
+  1. Start with `locate(name=...)` (or `search_code(query=...)` if you don't know the name).
+     `locate` results give `file_path`, `line_start`/`line_end` and `signature`; a `search_code`
+     hit gives `id`, `qualified_name` and a `snippet` -- call `get_context` on its `id` before
+     citing a location.
+  2. Pivot on the returned `id`: `who_calls` / `callees` (each edge carries call `lines` and
+     `sites` = {line, code}), `get_context` (compact view; `lines='a-b'` for exact source lines),
+     `find_path`, `impact_of`, `trace_entrypoint`.
+  3. Cite the file:line evidence these answers give directly. Open a file only for lines the
+     answer doesn't show.
+If a query returns nothing, `auryn_status` tells you whether the graph has data (and
+`index_repository(path=".")` builds it). Check `truncated` before treating a list as complete.
+A `deepening` note means the background deep pass is still landing: re-query before relying on
+precise call edges.
+"""
+_EVIDENCE_DOCS = {
+    "locate": "Find symbols by name (case-insensitive substring), optionally by `kind` (Function, Method, Class, ...). Each result has its `id`, `file_path`, `line_start`/`line_end` and `signature` -- cite them directly, and pass the `id` to the other tools. `graph` picks the graph (default: the session default).",
+    "who_calls": "Who calls this function/method, within `max_depth` hops (1 = direct). Each edge gives the caller's `file`, every call `lines` and up to 3 `sites` ({line, code}) -- cite these as file:line evidence. `graph` picks the graph (default: the session default).",
+    "callees": "What this function/method calls, within `max_depth` hops (1 = direct). Each edge gives the `file`, call `lines` and up to 3 `sites` ({line, code}) in the caller. `graph` picks the graph (default: the session default).",
+    "find_path": "Shortest path from `from_id` to `to_id` (<= `max_depth` hops) -- does X reach Y, and how. `edge_types=['CALLS']` for a pure call chain; `directed=false` to ignore arrow direction. `graph` picks the graph (default: the session default).",
+    "impact_of": "Blast radius of changing one node over CALLS/DEPENDS_ON/READS/WRITES/REFERENCES. `direction`: 'downstream' (what it could break), 'upstream', or 'both'. `graph` picks the graph (default: the session default).",
+    "trace_entrypoint": "Everything an entry point (function, method or APIEndpoint) reaches via CALLS, plus tables read/written. Check `truncated`. `graph` picks the graph (default: the session default).",
+    "get_context": "One node, compactly: `file_path`, `line_start`/`line_end`, `signature`, short `doc`, a numbered `preview` of its first lines, and its callers/callees with call sites (file:line + code). Pass `lines='120-160'` to get exactly those numbered source lines instead of opening the file. `graph` picks the graph (default: the session default)."
+}
+_SURFACE_INSTRUCTIONS = {"combined": INSTRUCTIONS, "prototype": PROTOTYPE_INSTRUCTIONS, "evidence": EVIDENCE_INSTRUCTIONS}
 
 _NOT_FOUND = "no node with id {node_id!r} in graph {graph_name!r} -- call locate() first to find a valid id"
 
@@ -116,8 +157,16 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
     graphs: dict[str, Any] = {default_name: client.select_graph(default_name)}
     state = {"name": default_name}  # the session default; use_graph mutates it
 
-    server = MCPServer(name="auryn", instructions=INSTRUCTIONS, version="0.2.0")
+    surface.validate()
+    mode = surface.current()
+    server = MCPServer(name="auryn", instructions=_SURFACE_INSTRUCTIONS[mode], version="0.2.0")
     exposed = tool_profile(tools)
+    if not surface.has_ask():
+        exposed = exposed - {"ask"}
+
+    def _doc(name: str) -> str | None:
+        """#791's own description for `name` on the evidence surface; else the docstring."""
+        return _EVIDENCE_DOCS.get(name) if mode == "evidence" else None
     graph_listing_hint = ("call list_graphs() to see what's available" if "list_graphs" in exposed
                           else "check the graph name (AURYN_MCP_TOOLS=all adds list_graphs)")
     empty_hint = _EMPTY_HINT if "list_graphs" in exposed else _EMPTY_HINT_AGENT
@@ -196,8 +245,10 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         text = pydantic_core.to_json(payload, fallback=str, indent=2).decode()
         return CallToolResult(content=[TextContent(type="text", text=text)], structured_content=payload)
 
-    def _check_format(fmt: str) -> bool:
-        """True for the JSON view, False for compact text; anything else is an error."""
+    def _check_format(fmt: str | None) -> bool:
+        """True for the JSON view, False for compact text; anything else is an error. No value
+        means the surface's default (JSON on the evidence surface)."""
+        fmt = fmt or surface.default_format()
         if fmt not in ("text", "json"):
             raise ValueError(f'format must be "text" or "json", got {fmt!r}')
         return fmt == "json"
@@ -346,10 +397,10 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
 
     # -- lookup --------------------------------------------------------------------
 
-    @tool(read_only, "read", structured_output=False)
+    @tool(read_only, "read", structured_output=False, description=_doc("locate"))
     def locate(
         name: str, kind: str | None = None, limit: int = 20, include_tests: bool = False,
-        budget: int = compact.DEFAULT_BUDGET, format: str = "text", graph: str | None = None,
+        budget: int = compact.DEFAULT_BUDGET, format: str | None = None, graph: str | None = None,
     ) -> Any:
         """Find symbols by name (substring; exact names first), optionally by `kind` (Function, Method, Class, ...). Text: `L<line>  name(signature)` under each file; `format="json"` adds ids and line ranges. For meaning, use search_code."""
         g, gname = _read_graph(graph)
@@ -397,7 +448,7 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
             )
         return out
 
-    @tool(read_only, "read")
+    @tool(read_only, "read", description=_doc("get_context"))
     def get_context(node_id: str, lines: str | None = None, graph: str | None = None) -> dict[str, Any]:
         """One symbol (id or name), compactly: location, signature, short doc, a numbered preview, and callers/callees with call sites. `lines='120-160'` returns exactly those numbered source lines."""
         g, gname = _read_graph(graph)
@@ -429,10 +480,10 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         g, _gname = _read_graph(graph)
         return _text(g, _deepening(g), ask_mod.ask, g, query, budget)
 
-    @tool(read_only, "read", structured_output=False)
+    @tool(read_only, "read", structured_output=False, description=_doc("who_calls"))
     def who_calls(
         node_id: str, max_depth: int = gq.DEFAULT_CALL_DEPTH, include_tests: bool = False,
-        budget: int = compact.DEFAULT_BUDGET, format: str = "text", graph: str | None = None,
+        budget: int = compact.DEFAULT_BUDGET, format: str | None = None, graph: str | None = None,
     ) -> Any:
         """Callers of a function/method (id or name), up to `max_depth` hops. Text lists each caller under its file with call-site lines and code: cite them. `format="json"` for full records."""
         g, gname = _read_graph(graph)
@@ -448,10 +499,10 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
             raise ValueError(_NOT_FOUND.format(node_id=node_id, graph_name=gname))
         return _json(_attach_deepening(g, {"graph": gname, **result}, deepening))
 
-    @tool(read_only, "read", structured_output=False)
+    @tool(read_only, "read", structured_output=False, description=_doc("callees"))
     def callees(
         node_id: str, max_depth: int = gq.DEFAULT_CALL_DEPTH, include_tests: bool = False,
-        budget: int = compact.DEFAULT_BUDGET, format: str = "text", graph: str | None = None,
+        budget: int = compact.DEFAULT_BUDGET, format: str | None = None, graph: str | None = None,
     ) -> Any:
         """What a function/method (id or name) calls, up to `max_depth` hops, with the line and code of each call. `format="json"` for full records."""
         g, gname = _read_graph(graph)
@@ -467,7 +518,7 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
             raise ValueError(_NOT_FOUND.format(node_id=node_id, graph_name=gname))
         return _json(_attach_deepening(g, {"graph": gname, **result}, deepening))
 
-    @tool(read_only, "read")
+    @tool(read_only, "read", description=_doc("find_path"))
     def find_path(
         from_id: str,
         to_id: str,
@@ -491,7 +542,7 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
             raise ValueError("one of the endpoint ids doesn't exist -- call locate() first")
         return _attach_deepening(g, {"graph": gname, **result}, deepening)
 
-    @tool(read_only, "read", structured_output=False)
+    @tool(read_only, "read", structured_output=False, description=_doc("impact_of"))
     def impact_of(
         node_id: str,
         direction: str = "downstream",
@@ -500,7 +551,7 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         limit: int = gq.DEFAULT_TRAVERSAL_LIMIT,
         include_tests: bool = False,
         budget: int = compact.DEFAULT_BUDGET,
-        format: str = "text",
+        format: str | None = None,
         graph: str | None = None,
     ) -> Any:
         """Change impact over CALLS/DEPENDS_ON/READS/WRITES/REFERENCES, up to `max_depth` hops. `direction`: "upstream" (what reaches X: what breaks if X changes), "downstream" (what X reaches) or "both". `node_id`: id or name."""
@@ -543,10 +594,11 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         report = impact_mod.impact_of_diff(g, changed, max_depth=max_depth)
         return {"graph": gname, "base": base, "head": head, **report}
 
-    @tool(read_only, "read", title="Trace an entry point end-to-end", structured_output=False)
+    @tool(read_only, "read", title="Trace an entry point end-to-end", structured_output=False,
+          description=_doc("trace_entrypoint"))
     def trace_entrypoint(
         entry_id: str, max_depth: int | None = None, limit: int = gq.DEFAULT_TRAVERSAL_LIMIT,
-        include_tests: bool = False, budget: int = compact.DEFAULT_BUDGET, format: str = "text",
+        include_tests: bool = False, budget: int = compact.DEFAULT_BUDGET, format: str | None = None,
         graph: str | None = None,
     ) -> Any:
         """Everything an entry point (function, method or APIEndpoint; id or name) reaches via CALLS, across HTTP seams, plus the tables read or written."""

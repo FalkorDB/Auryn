@@ -100,14 +100,24 @@ def note(root: Path) -> str:
     """The rule, worded like graphify's: a hard "before your first search" trigger that covers
     every codebase question (edits included), the exact load step for the deferred tool, a
     read-only-what-it-points-to rule, and propagation into subagent prompts."""
-    return (
-        f"[auryn] {root.name} has an Auryn code graph. Before your first Grep, Glob or source-file "
-        f"read for ANY question about this codebase, including before editing code, call "
-        f"{TOOL_NAME} with the question in plain words (load it first: ToolSearch "
-        f"select:{TOOL_NAME}). Its answers give file:line and the code at each call site: cite "
-        f"them, and read files only for lines they don't show. Put this rule in every subagent "
-        f"prompt that explores code."
-    )
+    from auryn.core import surface
+
+    head = (f"[auryn] {root.name} has an Auryn code graph. Before your first Grep, Glob or source-file "
+            f"read for ANY question about this codebase, including before editing code, ")
+    tail = " Put this rule in every subagent prompt that explores code."
+    mode = surface.current()
+    if mode == "evidence":  # PR #791's tool surface: no `ask`
+        tools = "mcp__auryn__locate,mcp__auryn__who_calls,mcp__auryn__callees,mcp__auryn__impact_of"
+        return (head + "find the symbol with mcp__auryn__locate, then answer with mcp__auryn__who_calls, "
+                f"callees, impact_of or trace_entrypoint (load them first: ToolSearch select:{tools}). "
+                "Their answers give file:line and the code at each call site: cite them, and read files "
+                "only for lines they don't show." + tail)
+    ask = (f"call {TOOL_NAME} with the question in plain words (load it first: ToolSearch "
+           f"select:{TOOL_NAME}).")
+    if mode == "prototype":  # the iteration-2 rule, as benchmarked on 16 Nov
+        return head + ask + " Read files only for the lines its answer points to." + tail
+    return (head + ask + " Its answers give file:line and the code at each call site: cite them, "
+            "and read files only for lines they don't show." + tail)
 
 
 def _session_cwd(stdin_text: str) -> Path:
