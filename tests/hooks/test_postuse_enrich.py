@@ -112,6 +112,15 @@ def test_bash_query_value_flags_do_not_donate_operands():
     assert h._bash_query("rg --glob | grep build_batch .") == [("grep", "build_batch")]
 
 
+def test_bash_query_value_flags_are_per_program():
+    # `-n` is a boolean line-number flag for grep/rg/cat -- it must NOT consume the pattern/file;
+    # only for head/tail does it take a count (#885 review r2)
+    assert h._bash_query("grep -n build_batch .") == [("grep", "build_batch")]
+    assert h._bash_query("rg -n build_batch src/") == [("grep", "build_batch")]
+    assert h._bash_query("cat -n app/db.py") == [("read", "app/db.py")]
+    assert h._bash_query("tail -n 20 app/db.py") == [("read", "app/db.py")]
+
+
 # ── placeholder filtering (don't enrich on cross-repo/stdlib placeholders) ──────────────────
 
 

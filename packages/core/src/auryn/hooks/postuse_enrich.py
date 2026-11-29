@@ -415,14 +415,20 @@ def _related(ctx: GraphContext, name: str, self_id: str, cfg: HookConfig) -> str
 _BASH_SEARCH = {"rg", "grep", "egrep", "fgrep", "ag", "ack"}
 _BASH_READ = {"cat", "bat", "less", "head", "tail"}
 _BASH_SEP = {"|", "||", "&&", ";", ";;", ">", ">>", "&", "(", ")"}
-# Flags of the programs above that CONSUME the next token as their value -- without skipping it,
+# Flags that CONSUME the next token as their value, PER PROGRAM -- without skipping them,
 # `rg --glob '*.rs' build_batch .` reads `*.rs` as the pattern and `head -n 40 f.rs` reads `40` as
-# the file. `-e/--regexp` is deliberately NOT here: its value IS the pattern, and it lands first
-# in positionals exactly as wanted.
-_BASH_VALUE_FLAGS = {
+# the file. The same letter differs by program (`-n` is value-taking for head/tail but a boolean
+# line-number flag for grep/rg/cat, `-c` is boolean count for grep/rg), so the sets are keyed by
+# program class. `-e/--regexp` is deliberately NOT here: its value IS the pattern, and it lands
+# first in positionals exactly as wanted.
+_SEARCH_VALUE_FLAGS = frozenset({
     "-g", "--glob", "--iglob", "-t", "--type", "-T", "--type-not", "-m", "--max-count",
     "-A", "--after-context", "-B", "--before-context", "-C", "--context",
-    "--include", "--exclude", "--exclude-dir", "-f", "--file", "-n", "-c", "--bytes", "--lines",
+    "--include", "--exclude", "--exclude-dir", "-f", "--file",
+})
+_READ_VALUE_FLAGS = {
+    "head": frozenset({"-n", "-c", "--bytes", "--lines"}),
+    "tail": frozenset({"-n", "-c", "--bytes", "--lines"}),
 }
 
 
@@ -465,10 +471,11 @@ def _bash_query(command: str) -> list[tuple[str, str | None]]:
     while i < len(tokens):
         prog = os.path.basename(tokens[i])
         if prog in _BASH_SEARCH or prog in _BASH_READ:
+            value_flags = _SEARCH_VALUE_FLAGS if prog in _BASH_SEARCH else _READ_VALUE_FLAGS.get(prog, frozenset())
             positionals: list[str] = []
             j = i + 1
             while j < len(tokens) and tokens[j] not in _BASH_SEP:
-                if tokens[j] in _BASH_VALUE_FLAGS:
+                if tokens[j] in value_flags:
                     j += 1  # the flag ...
                     if j < len(tokens) and tokens[j] not in _BASH_SEP:
                         j += 1  # ... plus the value it consumes (never a separator)
