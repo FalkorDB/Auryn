@@ -144,3 +144,30 @@ def test_enrich_grep_non_symbol_is_silent():
 def test_result_token_estimate():
     assert h.EnrichResult(context="abcd" * 10).injected_tokens == 10
     assert h.EnrichResult(context=None).injected_tokens == 0
+
+
+def test_file_defined_symbols_suffix_fallback_runs(monkeypatch):
+    """#869: when the exact-path match finds nothing, the suffix fallback must run. Its queries embed
+    ``semantic_label("n")``, which the module must import -- otherwise building the query tuple raises
+    ``NameError`` (swallowed upstream as ``no-graph-hit``), so any non-exact path silently resolves to
+    nothing. This exercises the fallback with a stub graph and asserts it both runs and resolves."""
+    import auryn.core.impact as impact_mod
+
+    monkeypatch.setattr(impact_mod, "symbols_in_ranges", lambda graph, ranges: ([], {}))
+
+    class _FakeGraph:
+        def __init__(self):
+            self.queries: list[str] = []
+
+        def ro_query(self, q, params):
+            self.queries.append(q)
+            rows = [["id1", "foo", "Function"]] if "n.file_path ENDS WITH" in q else []
+            return type("R", (), {"result_set": rows})()
+
+    g = _FakeGraph()
+    out = h._file_defined_symbols(g, "/abs/root/src/pkg/mod.py")
+
+    # The fallback actually ran (it would have raised NameError at query-build time without the
+    # import), and every query carried the semantic_label expression.
+    assert g.queries and all("[l IN labels(n)" in q for q in g.queries)
+    assert out == [{"id": "id1", "name": "foo", "kind": "Function"}]
