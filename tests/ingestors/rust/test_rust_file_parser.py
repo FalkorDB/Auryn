@@ -141,6 +141,28 @@ def test_call_extraction_free_method_path_and_turbofish():
     assert ("compute", "free", None, None) in calls          # foo::<T>() turbofish unwrapped
 
 
+def test_call_arg_count_captured():
+    # arg_count excludes the receiver (like parameters exclude `self`) and ignores comments; it is
+    # part of the dedup key, so same-name unnameable-receiver calls of different arity both survive (#872).
+    rf = _parse(
+        """
+        fn m(store: &Store) {
+            store.put(1, "x");
+            store.flush();
+            take(a /* two */, b);
+            chain().check();
+            chain().check("x");
+        }
+        """
+    )
+    (m,) = rf.functions
+    by_shape = {(c.name, c.arg_count) for c in m.calls}
+    assert ("put", 2) in by_shape
+    assert ("flush", 0) in by_shape
+    assert ("take", 2) in by_shape  # the comment between args is not an argument
+    assert ("check", 0) in by_shape and ("check", 1) in by_shape  # distinct shapes, both kept
+
+
 def test_nested_modules():
     rf = _parse("mod outer { mod inner { fn f() {} } fn g() {} }")
     (outer,) = rf.modules

@@ -240,6 +240,13 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             return _extract_callee(fieldn(fn, "function"))
         return None
 
+    def _arg_count(args_node) -> int | None:
+        """Arguments at a call site: the `arguments` node's named children minus comments (which
+        tree-sitter surfaces as named nodes, so `f(a /* x */, b)` would otherwise count 3)."""
+        if args_node is None:
+            return None
+        return sum(1 for a in args_node.named_children if not a.type.endswith("_comment"))
+
     def collect_calls(body) -> list[RawCall]:
         if body is None:
             return []
@@ -251,7 +258,11 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             if n.type == "call_expression":
                 call = _extract_callee(fieldn(n, "function"))
                 if call is not None and call.name:
-                    key = (call.name, call.kind, call.receiver, call.qualifier, call.path)
+                    call.arg_count = _arg_count(fieldn(n, "arguments"))
+                    # arg_count is in the key: two unnameable-receiver calls of the same method name
+                    # but different arity (`foo().check()` vs `bar().check("x")`) are distinct call
+                    # shapes that may resolve to distinct methods (#872).
+                    key = (call.name, call.kind, call.receiver, call.qualifier, call.path, call.arg_count)
                     if key not in seen:
                         seen.add(key)
                         out.append(call)

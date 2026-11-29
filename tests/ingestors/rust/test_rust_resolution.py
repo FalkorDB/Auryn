@@ -289,14 +289,57 @@ def test_impl_block_generic_receiver_is_flagged():
     assert _nodes(nodes, "Method")["f"].properties["unresolved_calls"] >= 1
 
 
-def test_ambiguous_unknown_receiver_name_pick_counts():
-    # two project methods named `run`, receiver type unknown -> the name-based pick is a guess (#792)
-    nodes, _ = _resolve({"lib.rs": (
+def test_ambiguous_unknown_receiver_gets_no_edge_and_counts():
+    # two project methods named `run` with the SAME arity, receiver type unknown -> arity can't
+    # disambiguate, so NO edge is emitted (a pick would poison who_calls both ways, #872) and the
+    # site counts as unresolved (#792).
+    nodes, edges = _resolve({"lib.rs": (
         "pub struct A; pub struct B;\n"
         "impl A { pub fn run(&self) {} }\n"
         "impl B { pub fn run(&self) {} }\n"
         "pub fn f() { let x = make(); x.run(); }\n"
     )})
+    assert _nodes(nodes, "Function")["f"].properties["unresolved_calls"] >= 1
+    calls = _edges(edges, "CALLS")
+    assert ("~.fn.f()", "~.struct.a.method.run()") not in calls
+    assert ("~.fn.f()", "~.struct.b.method.run()") not in calls
+
+
+def test_unknown_receiver_disambiguated_by_arity():
+    # #872: `A::check(&self)` takes 0 args, `B::check(&self, name: &str)` takes 1. A zero-arg call on
+    # an unknown receiver can only target A::check -- it must NOT edge to B::check (whose who_calls
+    # would otherwise report callers that never call it), and vice versa for the one-arg call.
+    nodes, edges = _resolve({"lib.rs": (
+        "pub struct A; pub struct B;\n"
+        "impl A { pub const fn check(&self) -> bool { true } }\n"
+        "impl B { pub fn check(&self, name: &str) -> bool { name.is_empty() } }\n"
+        # make/build are project fns so they resolve; a let-binding is still an UNKNOWN receiver
+        # (the fast pass types only fields and params), which is the path under test.
+        "pub fn make() -> A { A }\n"
+        "pub fn build() -> B { B }\n"
+        "pub fn f() { let a = make(); if a.check() {} }\n"
+        "pub fn g() { let b = build(); if b.check(\"x\") {} }\n"
+    )})
+    calls = _edges(edges, "CALLS")
+    assert ("~.fn.f()", "~.struct.a.method.check()") in calls
+    assert ("~.fn.f()", "~.struct.b.method.check(&str)") not in calls
+    assert ("~.fn.g()", "~.struct.b.method.check(&str)") in calls
+    assert ("~.fn.g()", "~.struct.a.method.check()") not in calls
+    # arity made each pick unique -> neither site is flagged unresolved
+    fns = _nodes(nodes, "Function")
+    assert fns["f"].properties["unresolved_calls"] == 0
+    assert fns["g"].properties["unresolved_calls"] == 0
+
+
+def test_unknown_receiver_arity_mismatch_drops_the_call():
+    # every same-named project method has the wrong parameter count -> no edge (the target is some
+    # external type's method), and the site counts as unresolved.
+    nodes, edges = _resolve({"lib.rs": (
+        "pub struct A;\n"
+        "impl A { pub fn check(&self, name: &str) -> bool { name.is_empty() } }\n"
+        "pub fn f() { let x = make(); x.check(); }\n"
+    )})
+    assert not any(to.endswith("method.check(&str)") for _frm, to in _edges(edges, "CALLS"))
     assert _nodes(nodes, "Function")["f"].properties["unresolved_calls"] >= 1
 
 

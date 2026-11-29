@@ -188,12 +188,19 @@ def read_rust_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], n
     ).result_set:
         idx.func_by_name.setdefault(str(fname), []).append((str(fid), str(sid)))
 
-    # Methods (incl. trait-declared) defined by the surviving files -> name -> [(owner_id, mid, owner_name)].
-    for mname, owner_id, mid, owner_name in writer.ro_query(
+    # Methods (incl. trait-declared) defined by the surviving files -> name ->
+    # [(owner_id, mid, owner_name, param_count)]. param_count = the method's Parameter nodes (which
+    # exclude `self`, like a call site's arg_count), counted DISTINCT because a shared method node
+    # with several DEFINES files would otherwise multiply the rows pre-aggregation -- it must equal
+    # the full pass's len(m.parameters) for incremental == full arity disambiguation (#872).
+    for mname, owner_id, mid, owner_name, pcount in writer.ro_query(
         "MATCH (file:File)-[:DEFINES]->(m:Method), (owner)-[:HAS_METHOD]->(m) "
-        "WHERE file.id IN $fids RETURN DISTINCT m.name, owner.id, m.id, owner.name", {"fids": seed_file_ids},
+        "WHERE file.id IN $fids "
+        "OPTIONAL MATCH (m)-[:HAS_PARAMETER]->(p:Parameter) "
+        "RETURN m.name, owner.id, m.id, owner.name, count(DISTINCT p)", {"fids": seed_file_ids},
     ).result_set:
-        idx.method_by_name.setdefault(str(mname), []).append((str(owner_id), str(mid), str(owner_name)))
+        idx.method_by_name.setdefault(str(mname), []).append(
+            (str(owner_id), str(mid), str(owner_name), int(pcount)))
 
     # Project MODULE segments declared by surviving files, so the `_external_path` guard recognizes an
     # intra-project module declared outside the emit set (a `mod x` in a non-emit file) and drops `x::f()`
