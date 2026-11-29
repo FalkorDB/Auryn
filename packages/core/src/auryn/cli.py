@@ -160,6 +160,85 @@ def _purge_git_info_backend() -> int:
     return sum(purge_git_info(GraphWriter(client.select_graph(name))) for name in client.list_graphs())
 
 
+def _migrate_schema_if_stale(host, port, username, password, ssl) -> None:
+    """If this machine last ingested under a schema-incompatible older Auryn (#851), migrate before
+    the normal ingest/sync proceeds. Local DB (no --host + local backend): delete each registered
+    graph and re-ingest every registered repo from scratch -- a one-time clean rebuild that keeps the
+    disk hooks and registry. Remote/shared DB (any --host, or a remote backend): never destroyed,
+    only warned about. Detection is a pure version comparison (schema_migration); no graph is scanned."""
+    from pathlib import Path
+    from auryn.core.app_config import load_backend
+    from auryn.core.project import default_graph_name, resolve_project_root
+    from auryn.core.schema_migration import migrate_schema_if_stale
+
+    is_local = host is None and load_backend().mode == "local"
+
+    def _graph_for(repo) -> str:
+        return repo.graph_name or default_graph_name(resolve_project_root(repo.local_dir))
+
+    def local_migrate(repos) -> bool:
+        """Delete + re-ingest each registered repo; return True iff every graph it ATTEMPTED rebuilt
+        cleanly (only then does the caller advance the schema stamp). A graph is rebuilt only when
+        EVERY repo targeting it has a live source dir -- otherwise deleting it would lose the subgraph
+        of a repo it can't rebuild (so a shared graph with a missing source, or a path that's gone or
+        isn't a directory, is left untouched and warned about, never destroyed). A real deletion
+        failure propagates (aborting before more graphs are cleared); a per-language fast/deep error or
+        a language that doesn't come back (its ingestor was uninstalled) marks the rebuild incomplete."""
+        from auryn.core import ingest as ingest_mod, lifecycle
+
+        client = connect_client(_resolve_connection(host, port, username, password, ssl))
+        # is_dir (not exists): a registered path that's a regular file isn't ingestable either.
+        by_graph: dict[str, list] = {}
+        unrebuildable: dict[str, list[str]] = {}  # graph -> the missing sources that forbid destroying it
+        for r in repos:
+            g = _graph_for(r)
+            if Path(r.local_dir).is_dir():
+                by_graph.setdefault(g, []).append(r)
+            else:
+                unrebuildable.setdefault(g, []).append(r.local_dir)
+
+        existing = set(client.list_graphs())
+        all_ok = True
+        for gname in sorted(set(by_graph) | set(unrebuildable)):
+            if gname in unrebuildable:
+                # A repo targeting this graph has no live source -> rebuilding would drop its data.
+                click.secho(f"  schema migration: NOT rebuilding graph {gname!r} -- registered source(s) "
+                            f"{', '.join(unrebuildable[gname])} are gone/not a dir; left untouched "
+                            f"(`auryn forget` the dead one, or restore it and re-ingest)", fg="yellow", err=True)
+                continue
+            # Capture the graph's current languages BEFORE deleting, so a language that fails to come
+            # back (e.g. its ingestor was uninstalled since) is caught rather than silently dropped.
+            old_langs: set[str] = set()
+            if gname in existing:
+                try:
+                    old_langs = {lang for proj in lifecycle._projects_in(client.select_graph(gname)).values()
+                                for lang in proj.get("langs", ())}
+                except Exception:  # noqa: BLE001 -- best-effort; a read failure just skips the language check
+                    old_langs = set()
+                client.select_graph(gname).delete()  # a transient failure propagates -> aborts the migration
+            built: set[str] = set()
+            for repo in by_graph[gname]:
+                report = ingest_mod.ingest_directory(
+                    GraphWriter(client.select_graph(gname)), str(Path(repo.local_dir)),
+                    project_name=repo.project_name,
+                )
+                built |= {lr.language for lr in report.languages if lr.result is not None}
+                bad = [lr.language for lr in report.languages if lr.error or lr.deep_status == "error"]
+                if bad:
+                    all_ok = False
+                    click.secho(f"  schema migration: {repo.local_dir} rebuilt with errors in {', '.join(bad)}",
+                                fg="yellow", err=True)
+            dropped = old_langs - built
+            if dropped:
+                all_ok = False
+                click.secho(f"  schema migration: graph {gname!r} did not rebuild language(s) "
+                            f"{', '.join(sorted(dropped))} (ingestor unavailable?) -- not marking migrated",
+                            fg="yellow", err=True)
+        return all_ok
+
+    migrate_schema_if_stale(is_local=is_local, local_migrate=local_migrate)
+
+
 @cli.command("view")
 @click.option("--host", default="127.0.0.1", show_default=True, help="Host the viewer's web server binds to.")
 @click.option("--port", default=8080, show_default=True, type=int, help="Port the viewer's web server binds to.")
@@ -480,7 +559,8 @@ def _prompt_backend(backend, host, port, username, password, ssl, assume_yes):
 @click.option("--password", default=None, help="Remote FalkorDB password.")
 @click.option("--ssl", is_flag=True, default=False, help="Connect to the remote FalkorDB over TLS.")
 @click.option("--trigger", type=click.Choice(["manual", "commit", "save"]), default=None,
-              help="How the graph is kept fresh after an edit. Prompted for if omitted (default: commit).")
+              help="How the graph is kept fresh after an edit. Prompted for if omitted (default: the "
+                   "saved setting, else commit).")
 @click.option("--git-info", "git_info", type=click.Choice(["on", "off"]), default=None,
               help="Collect full local Git history and public GitHub metadata whenever a repo is ingested.")
 @click.option("--yes", "-y", is_flag=True, default=False,
@@ -490,20 +570,40 @@ def install(backend, host, port, username, password, ssl, trigger, git_info, yes
     with every detected agent (Claude Code, OpenAI Codex, Antigravity, GitHub Copilot, Cursor,
     Windsurf, Gemini CLI), user-scoped. Writes only to ~/.auryn and the agent's own config —
     never your repo. Re-runnable."""
+    import tomllib
+
+    from auryn.core import watcher
     from auryn.core.app_config import load_config, set_git_info_enabled, set_resync_trigger
+    from auryn.core.home import config_path
     from auryn.core.install import default_server_command, do_install
 
+    try:
+        # Read first: a trigger that isn't passed keeps the saved one (a re-run must not turn a
+        # `save` trigger back into `commit`), and a config.toml we can't read has to stop the
+        # install before any agent is registered against it.
+        saved = load_config()
+    except Exception as e:  # noqa: BLE001 -- invalid TOML, or a section / field of the wrong shape
+        # The type name, and of a TOML error only where it is. Their text can quote the file -- a
+        # URL typed as the port, password and all, or as a table name -- and the repr holds more.
+        reason = type(e).__name__
+        if isinstance(e, tomllib.TOMLDecodeError):  # "... (at line 2, column 23)"
+            reason += f" at {str(e).rpartition(' (at ')[2].removesuffix(')')}"
+        raise click.ClickException(
+            f"{config_path()} can't be read ({reason}). Fix or remove it, then re-run `auryn install`.") from e
     chosen = _prompt_backend(backend, host, port, username, password, ssl, yes)
     if trigger is None:
-        trigger = "commit" if yes else click.prompt(
-            "Keep the graph fresh on", type=click.Choice(["commit", "save", "manual"]), default="commit")
-    if git_info is None:
-        git_info = "off" if yes else ("on" if click.confirm(
-            "Collect full Git history and public GitHub issues, pull requests, releases, and tags?", default=False
+        trigger = saved.resync_trigger if yes else click.prompt(
+            "Keep the graph fresh on", type=click.Choice(["commit", "save", "manual"]),
+            default=saved.resync_trigger)
+    if git_info is None:  # kept as saved too: turning it off purges the history already collected
+        git_info = ("on" if saved.git_info_enabled else "off") if yes else ("on" if click.confirm(
+            "Collect full Git history and public GitHub issues, pull requests, releases, and tags?",
+            default=saved.git_info_enabled,
         ) else "off")
     was_git_info_enabled = load_config().git_info_enabled
     config = do_install(chosen)
     set_resync_trigger(trigger)
+    watcher.ensure_watcher()  # `uninstall` stopped it, and kept the save-triggered repos on record
     set_git_info_enabled(git_info == "on")
     if was_git_info_enabled and git_info == "off":
         _purge_git_info_backend()
@@ -533,11 +633,14 @@ def install(backend, host, port, username, password, ssl, trigger, git_info, yes
 
 @cli.command("uninstall")
 @click.option("--purge", is_flag=True, default=False, help="Also delete ~/.auryn (config + ALL graphs).")
+@click.option("--force", is_flag=True, default=False,
+              help="Finish even when an agent can't be deregistered (its CLI is gone for good): forget it anyway.")
 @click.option("--yes", is_flag=True, default=False, help="Skip the confirmation prompt.")
-def uninstall(purge, yes) -> None:
+def uninstall(purge, force, yes) -> None:
     """Reverse `install`: stop the local server and deregister Auryn from every agent it was
     registered with. Keeps ~/.auryn (your graphs) unless --purge. Your repos are untouched."""
     from auryn.core import watcher
+    from auryn.core.app_config import load_config
     from auryn.core.install import do_uninstall
 
     if not yes:
@@ -547,9 +650,19 @@ def uninstall(purge, yes) -> None:
         if not click.confirm(msg, default=True):
             return
     watcher.stop_watcher()
-    prior = do_uninstall(purge=purge)
-    removed = ", ".join(a.name for a in prior.agents) or "(no agents were registered)"
-    click.echo(f"Deregistered from: {removed}")
+    recorded = load_config().agents
+    removed = do_uninstall(purge=purge, force=force).agents
+    failed = ", ".join(a.name for a in recorded if a not in removed)
+    if removed or not failed:
+        click.echo(f"Deregistered from: {', '.join(a.name for a in removed) or '(no agents were registered)'}")
+    if failed and not force:  # they stay on record, so the next run can retry
+        raise click.ClickException(
+            f"Could not deregister from: {failed} (see the warning above). Kept on record"
+            + (", and ~/.auryn with it" if purge else "")
+            + f" -- run `auryn uninstall{' --purge' if purge else ''}` again once that is fixed, or with --force"
+            " to forget it anyway.")
+    if failed:
+        click.echo(f"Forgot without deregistering: {failed} -- remove Auryn from it by hand.", err=True)
     if purge:
         click.echo("Removed ~/.auryn.")
     click.echo("Remove the CLI itself with:  uv tool uninstall auryn")
@@ -906,10 +1019,11 @@ def sync(path, host, port, username, password, ssl, deep) -> None:
     import dataclasses
 
     from auryn.core.app_config import get_repo
-    from auryn.core.ingest import ingest_directory, join_deep_phase
+    from auryn.core.ingest import ingest_directory
     from auryn.core.project import default_graph_name, resolve_project_root
     from auryn.core.sync_lock import sync_lock
 
+    _migrate_schema_if_stale(host, port, username, password, ssl)  # #851: one-time re-ingest across a schema upgrade
     root = resolve_project_root(path)
     # One sync per repo at a time: the git hooks fire a burst of these (a rebase starts one per
     # commit) and overlapping syncs of one project corrupt its subgraph. See core/sync_lock.py.
@@ -924,15 +1038,16 @@ def sync(path, host, port, username, password, ssl, deep) -> None:
         graph = reg.graph_name if reg and reg.graph_name else default_graph_name(root)
         project = reg.project_name if reg else None
         config = dataclasses.replace(_resolve_connection(host, port, username, password, ssl), graph_name=graph)
-        try:
-            # An explicit --host is an ad-hoc connection the background daemon (which reconnects via
-            # the configured backend) might not match, so embed inline there; otherwise let it
-            # resolve to the default (background).
+        # An explicit --host is an ad-hoc connection the background daemon (which reconnects via
+        # the configured backend) might not match, so embed inline there; otherwise let it
+        # resolve to the default (background). The context manager holds the lock for any `--deep
+        # background` writers (as a finally would) and collects which failed, so a failed background
+        # pass is surfaced like an inline one (#857).
+        with _surfaced_background_deep() as bg:
             report = ingest_directory(GraphWriter(connect(config)), str(root), project_name=project,
                                       deep=deep, auto_install=False, embed=("inline" if host else None))
-        finally:
-            join_deep_phase()  # `--deep background` writers are still this sync: hold the lock for them
-    _echo_ingest_report(report)
+    if _echo_ingest_report(report, background_failures=bg["failed"]):
+        raise SystemExit(1)  # a deep pass failed -> the graph is shallow; signal it, don't exit 0 (#857)
 
 
 @cli.command("watch")
@@ -1147,21 +1262,48 @@ def _ingest_writer(ctx: click.Context, graph_name: str) -> GraphWriter:
     return GraphWriter(connect(config))
 
 
-def _echo_ingest_report(report) -> None:
+def _surfaced_background_deep():
+    """A `--deep background` failure must be surfaced + exit non-zero like an inline one (#857).
+    Thin alias for ingest.deep_failure_scope() (which collects THIS ingest's deep threads race-free
+    and exposes the failed ones on exit) -- kept so the call sites read locally. Use as
+    `with _surfaced_background_deep() as bg: report = ...` then pass bg["failed"] to the report."""
+    from auryn.core import ingest as _ingest
+    return _ingest.deep_failure_scope()
+
+
+def _echo_ingest_report(report, background_failures: "set[str] | None" = None) -> list[str]:
     """A compact end-of-run summary echoed to stdout. The blow-by-blow progress has
     already streamed to stderr via the `auryn.ingest` logger (setup_logging on the
-    top-level group), so this is just the final tally."""
+    top-level group), so this is just the final tally.
+
+    Returns the languages whose DEEP (semantic) pass FAILED. A deep failure leaves a SHALLOW
+    graph (`depth=fast`) that otherwise looks fine in the summary, so it is surfaced loudly here
+    (and the caller exits non-zero) -- otherwise a timed-out/erroring deep pass is invisible and
+    an agent or user queries an incomplete graph without knowing (#857).
+
+    `background_failures` are languages whose `--deep background` pass failed AFTER the report was
+    built (collected by ingest.deep_failure_scope()); the report still records them as "background",
+    so the caller passes them in here to be surfaced as failures too."""
+    bg_failed = background_failures or set()
     d = report.to_dict()
     click.echo(f"Ingested {report.project_name!r} ({report.commit_sha[:12]}) in {d['elapsed_seconds']:.2f}s")
+    deep_failed: list[str] = []
     for lang in d["languages"]:
         if "error" in lang:
             click.echo(f"  {lang['language']}: ERROR {lang['error']}")
             continue
-        click.echo(
+        line = (
             f"  {lang['language']}: nodes +{lang['nodes_added']}/-{lang['nodes_removed']}/~{lang['nodes_updated']}, "
             f"edges +{lang['edges_added']}/-{lang['edges_removed']}/~{lang['edges_updated']} "
             f"({lang['files_parsed']} parsed, {lang['files_cached']} cached)"
         )
+        ds = lang.get("deep_status")
+        if ds == "error" or lang["language"] in bg_failed:
+            deep_failed.append(lang["language"])
+            line += "  [deep: FAILED -> shallow]"
+        elif ds and ds != "inline":  # inline success is the norm; surface async/background/off/skipped
+            line += f"  [deep: {ds}]"
+        click.echo(line)
     if d["unsupported_detected"]:
         detail = ", ".join(f"{u['language']} ({u['files']})" for u in d["unsupported_detected"])
         click.echo(f"  detected-but-unsupported: {detail}")
@@ -1172,6 +1314,22 @@ def _echo_ingest_report(report) -> None:
         f"Totals: nodes +{t['nodes_added']}/-{t['nodes_removed']}/~{t['nodes_updated']}, "
         f"edges +{t['edges_added']}/-{t['edges_removed']}/~{t['edges_updated']}"
     )
+    if deep_failed:
+        click.secho(
+            f"\nWARNING: the deep (semantic) pass FAILED for {', '.join(deep_failed)} -- the graph is "
+            "SHALLOW (depth=fast). Call resolution is name-based, so who_calls / callees / impact_of are "
+            "INCOMPLETE. See the error logged above.",
+            fg="yellow", err=True,
+        )
+        click.secho(
+            "  Auryn already gives writes a long per-query timeout (clamped to the server's "
+            "TIMEOUT_MAX) and splits-and-retries a timed-out batch, so a persistent FalkorDB 'Query "
+            "timed out' here means the server is overloaded or stuck -- reduce concurrent load, or if "
+            "a low TIMEOUT_MAX is pinning the budget raise it (GRAPH.CONFIG SET TIMEOUT_MAX 0), then "
+            "re-ingest.",
+            fg="yellow", err=True,
+        )
+    return deep_failed
 
 
 # Repeatable allow/deny filters (folders + file types), shared by `dir` and `repo`. Directory
@@ -1221,6 +1379,15 @@ _DEEP_OPTION = click.option(
          "thread (long-lived processes only -- a one-shot CLI would kill it; prefer async).",
 )
 
+# Unified parse-pool size for the whole run. Sets AURYN_PARSE_WORKERS (see core.parallel.resolve_workers),
+# which EVERY pool-based parser honours (Python, C#, PL/SQL, oraschema) -- so one knob caps parallelism
+# across all languages an ingest touches. Default (unset) = os.cpu_count(). Useful to spare CPU/RAM on a
+# shared box (the Jedi/Roslyn deep pass starts one worker per core).
+_WORKERS_OPTION = click.option(
+    "--workers", type=int, default=None,
+    help="Parse-pool size (all languages). Default: CPU count. Lower it to spare CPU/RAM on a shared box.",
+)
+
 
 def _effective_deep(deep: str, host: str | None) -> str:
     """`deep="async"` hands the pass to a detached daemon that reconnects to the CONFIGURED backend;
@@ -1238,40 +1405,48 @@ def _effective_deep(deep: str, host: str | None) -> str:
 @_filter_options
 @_hook_options
 @_DEEP_OPTION
+@_WORKERS_OPTION
 @click.pass_context
 def ingest_dir(ctx: click.Context, path: str, project_name: str | None, solution_name: str | None,
                trigger: str | None, include_dirs, exclude_dirs, include_suffixes, exclude_suffixes,
-               only_hooks, skip_hooks, deep: str) -> None:
+               only_hooks, skip_hooks, deep: str, workers: int | None) -> None:
     """Ingest every supported file under a local directory PATH, recursively (all
     nested subfolders) -- no git required."""
+    import os
+
     from auryn.core import ingest
     from auryn.core.app_config import load_config
     from auryn.core.project import default_graph_name, resolve_project_root
     from auryn.core.sync_lock import sync_lock
 
+    if workers is not None:
+        os.environ["AURYN_PARSE_WORKERS"] = str(workers)  # one knob for every language's parse pool
     _validate_hook_names(only_hooks + skip_hooks)
+    o = ctx.obj
+    _migrate_schema_if_stale(o["host"], o["port"], o["username"], o["password"], o["ssl"])  # #851
     graph = ctx.obj["graph_name"] or default_graph_name(resolve_project_root(path))
     writer = _ingest_writer(ctx, graph)
     try:
         # Its turn among this repo's hook / watcher syncs, which write the same project subgraph
         # (core/sync_lock.py) -- e.g. a deep re-ingest while a commit hook fires.
-        with sync_lock(resolve_project_root(path), queue_one=False):
-            try:
-                report = ingest.ingest_directory(
-                    writer, path, project_name=project_name, solution_name=solution_name,
-                    deep=_effective_deep(deep, ctx.obj.get("host")),
-                    # Explicit --host is an ad-hoc connection the background daemon may not match -> inline.
-                    embed=("inline" if ctx.obj.get("host") else None),
-                    include_dirs=include_dirs, exclude_dirs=exclude_dirs,
-                    include_suffixes=include_suffixes, exclude_suffixes=exclude_suffixes,
-                    enrichment_only=only_hooks, enrichment_skip=skip_hooks,
-                )
-            finally:
-                ingest.join_deep_phase()  # `--deep background` writers: hold the lock for them, as `sync` does
+        # The context manager holds the lock for `--deep background` writers, as `sync` does, and
+        # collects any that failed so a failed background pass is surfaced like an inline one (#857).
+        with sync_lock(resolve_project_root(path), queue_one=False), _surfaced_background_deep() as bg:
+            report = ingest.ingest_directory(
+                writer, path, project_name=project_name, solution_name=solution_name,
+                deep=_effective_deep(deep, ctx.obj.get("host")),
+                # Explicit --host is an ad-hoc connection the background daemon may not match -> inline.
+                embed=("inline" if ctx.obj.get("host") else None),
+                include_dirs=include_dirs, exclude_dirs=exclude_dirs,
+                include_suffixes=include_suffixes, exclude_suffixes=exclude_suffixes,
+                enrichment_only=only_hooks, enrichment_skip=skip_hooks,
+            )
     except ValueError as e:  # missing path / not a directory -- a clean CLI error, not a traceback
         raise click.ClickException(str(e)) from e
-    _echo_ingest_report(report)
+    deep_failed = _echo_ingest_report(report, background_failures=bg["failed"])
     _wire_trigger(str(resolve_project_root(path)), graph, project_name, trigger or load_config().resync_trigger)
+    if deep_failed:
+        raise SystemExit(1)  # deep pass failed -> shallow graph; signal it AFTER wiring the trigger (#857)
 
 
 @ingest_group.command("repo")
@@ -1284,11 +1459,12 @@ def ingest_dir(ctx: click.Context, path: str, project_name: str | None, solution
 @_filter_options
 @_hook_options
 @_DEEP_OPTION
+@_WORKERS_OPTION
 @click.pass_context
 def ingest_repo(
     ctx: click.Context, repo_uri: str, ref: str | None, project_name: str | None, solution_name: str | None,
     trigger: str | None, include_dirs, exclude_dirs, include_suffixes, exclude_suffixes,
-    only_hooks, skip_hooks, deep: str
+    only_hooks, skip_hooks, deep: str, workers: int | None
 ) -> None:
     """Ingest a git repository REPO_URI at --ref. A REMOTE URI is `git clone`d into the current
     directory (like `git clone`), then that working copy is ingested — so save/commit triggers
@@ -1303,7 +1479,11 @@ def ingest_repo(
     from auryn.core.app_config import load_config
     from auryn.core.project import default_graph_name, graph_name_for_repo, resolve_project_root
 
+    if workers is not None:
+        os.environ["AURYN_PARSE_WORKERS"] = str(workers)  # one knob for every language's parse pool
     _validate_hook_names(only_hooks + skip_hooks)
+    o = ctx.obj
+    _migrate_schema_if_stale(o["host"], o["port"], o["username"], o["password"], o["ssl"])  # #851
     _filters = dict(include_dirs=include_dirs, exclude_dirs=exclude_dirs,
                     include_suffixes=include_suffixes, exclude_suffixes=exclude_suffixes,
                     enrichment_only=only_hooks, enrichment_skip=skip_hooks)
@@ -1322,28 +1502,34 @@ def ingest_repo(
         click.echo(f"Cloned {repo_uri} → {dest}")
         graph = ctx.obj["graph_name"] or default_graph_name(dest)
         writer = _ingest_writer(ctx, graph)
-        report = ingest.ingest_directory(writer, str(dest), project_name=project_name,
-                                         solution_name=solution_name,
-                                         deep=_effective_deep(deep, ctx.obj.get("host")),
-                                         embed=("inline" if ctx.obj.get("host") else None), **_filters)
-        _echo_ingest_report(report)
+        with _surfaced_background_deep() as bg:
+            report = ingest.ingest_directory(writer, str(dest), project_name=project_name,
+                                             solution_name=solution_name,
+                                             deep=_effective_deep(deep, ctx.obj.get("host")),
+                                             embed=("inline" if ctx.obj.get("host") else None), **_filters)
+        deep_failed = _echo_ingest_report(report, background_failures=bg["failed"])
         _wire_trigger(str(dest.resolve()), graph, project_name, trigger or load_config().resync_trigger)
+        if deep_failed:
+            raise SystemExit(1)  # deep pass failed -> shallow graph; signal it (#857)
         return
 
     # Local path: ingest at --ref (bare-clone cache), then wire the trigger onto the checkout.
     graph = ctx.obj["graph_name"] or graph_name_for_repo(repo_uri)
     writer = _ingest_writer(ctx, graph)
     try:
-        report = ingest.ingest_repository(
-            writer, repo_uri, ref=ref, project_name=project_name, solution_name=solution_name,
-            deep=_effective_deep(deep, ctx.obj.get("host")),
-            embed=("inline" if ctx.obj.get("host") else None), **_filters
-        )
+        with _surfaced_background_deep() as bg:
+            report = ingest.ingest_repository(
+                writer, repo_uri, ref=ref, project_name=project_name, solution_name=solution_name,
+                deep=_effective_deep(deep, ctx.obj.get("host")),
+                embed=("inline" if ctx.obj.get("host") else None), **_filters
+            )
     except (ValueError, git.GitCommandError) as e:  # bad ref / unreachable repo -> clean CLI error
         raise click.ClickException(str(e)) from e
-    _echo_ingest_report(report)
+    deep_failed = _echo_ingest_report(report, background_failures=bg["failed"])
     local_dir = str(resolve_project_root(repo_uri)) if hooks.is_git_repo(repo_uri) else None
     _wire_trigger(local_dir, graph, project_name, trigger or load_config().resync_trigger)
+    if deep_failed:
+        raise SystemExit(1)  # deep pass failed -> shallow graph; signal it (#857)
 
 
 @cli.command("quickstart")
@@ -1415,19 +1601,22 @@ def quickstart(path: str | None, db_path: str | None, graph_name: str, project_n
 
     writer = GraphWriter(client.select_graph(graph_name))
     try:
-        report = ingest.ingest_directory(
-            writer, str(root), project_name=project_name,
-            # Serverless/embedded DB lives in THIS process -- a detached daemon (deep=async / background
-            # embed) couldn't reach it, so deepen AND embed inline here rather than enqueuing a job that
-            # would find nothing.
-            deep=("inline" if deep == "async" else deep),
-            embed="inline",
-            include_dirs=include_dirs, exclude_dirs=exclude_dirs,
-            include_suffixes=include_suffixes, exclude_suffixes=exclude_suffixes,
-        )
+        # Surface a failed `--deep background` pass too (warn only -- quickstart goes on to serve the
+        # graph rather than exit non-zero like the ingest/sync commands do). See #857.
+        with _surfaced_background_deep() as bg:
+            report = ingest.ingest_directory(
+                writer, str(root), project_name=project_name,
+                # Serverless/embedded DB lives in THIS process -- a detached daemon (deep=async /
+                # background embed) couldn't reach it, so deepen AND embed inline here rather than
+                # enqueuing a job that would find nothing.
+                deep=("inline" if deep == "async" else deep),
+                embed="inline",
+                include_dirs=include_dirs, exclude_dirs=exclude_dirs,
+                include_suffixes=include_suffixes, exclude_suffixes=exclude_suffixes,
+            )
     except ValueError as e:  # nothing ingestable / bad path -> clean CLI error
         raise click.ClickException(str(e)) from e
-    _echo_ingest_report(report)
+    _echo_ingest_report(report, background_failures=bg["failed"])
 
     url = f"http://{host}:{port}"
     click.echo(f"Serving graph viewer on {url}  (graph: {graph_name})")

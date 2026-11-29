@@ -31,12 +31,15 @@ every detected agent (e.g. Claude Code).
 - `--host/--port/--username/--password/--ssl` — the remote server (with `--backend remote`).
 - `--trigger manual|commit|save` — how the graph is kept fresh after an edit (prompted if omitted).
 - `--git-info on|off` — collect local Git history and public GitHub metadata after ingestion
-  (prompted if omitted; defaults off; `--yes` defaults off).
-- `-y/--yes` — non-interactive (local backend unless `--backend` is given).
+  (prompted if omitted; defaults to the saved setting, else off).
+- `-y/--yes` — non-interactive (local backend unless `--backend` is given; an omitted `--trigger`
+  or `--git-info` keeps the saved setting).
 
 ### `uninstall`
 Reverse `install`: stop the local server and deregister Auryn from every agent.
-- `--purge` — also delete `~/.auryn` (config **and all graphs**).
+- `--purge` — also delete `~/.auryn` (config **and all graphs**). It is kept, with the agent on
+  record, when an agent can't be deregistered: fix that and re-run, or add `--force`.
+- `--force` — finish even when an agent can't be deregistered (its CLI is gone for good): forget it anyway.
 - `--yes` — skip the confirmation prompt.
 
 ### `serve`
@@ -222,7 +225,11 @@ Build vector + full-text indexes for a graph's callables/types/files — what po
 `search_code` (hybrid: lexical + semantic) tool. Idempotent (only un-embedded nodes are
 processed). `--model` overrides the local embedding model; `--reembed` rebuilds everything (after
 a model change); `--graph-name` + connection options. The local model auto-installs on first use
-(opt-out; `AURYN_AUTO_INSTALL=0`).
+(opt-out; `AURYN_AUTO_INSTALL=0`). Semantic search is local-only: Auryn disables the telemetry that
+onnxruntime and the Hugging Face hub ship on by default — it sets `ORT_DISABLE_TELEMETRY=1` and
+`HF_HUB_DISABLE_TELEMETRY=1` before the model loads and also calls onnxruntime's telemetry-disable
+API (the Windows TraceLogging path the env var doesn't cover), all automatically, no configuration
+needed. To re-enable, export `ORT_DISABLE_TELEMETRY=0` yourself.
 
 ### `impact`
 "What will this change break?" — the blast radius of a diff. Diffs the working tree (or a git

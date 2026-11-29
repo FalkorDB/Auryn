@@ -212,7 +212,7 @@ def _gather_type_members(writer: GraphWriter, pending: list[tuple[str, str, dict
 
 def _gather_container_members(writer: GraphWriter, containers: list[tuple[str, str, dict]]) -> dict[str, list[str]]:
     """Symbol inventory per container id: the names of the callables/types it contains -- via any
-    outgoing edge to a callable/type-labeled node (HAS_FUNCTION/HAS_CLASS/HAS_TYPE/... across
+    outgoing edge to a callable/type-labeled node (HAS_FUNCTION/HAS_TYPE/... across
     languages) and via incoming DEFINED_IN (types/functions that declare themselves in a File).
     `any(l IN labels(x) ...)` (not `labels(x)[0]`) so an already-embedded child -- which also
     carries the shared marker label -- is still recognised."""
@@ -309,6 +309,29 @@ def embed_graph(
     )
     logger.info("Embedding complete: %s", stats.to_dict())
     return stats
+
+
+def build_lexical_index(writer: GraphWriter) -> bool:
+    """Build just the LEXICAL half of search -- the full-text (BM25) index over name+doc -- which
+    needs NO embedding model. Stamps the shared marker label on every embeddable, content-bearing
+    node and (re)creates the full-text index on it. So `search_code`'s lexical and hybrid modes work
+    on a graph ingested with embeddings off, or before a deferred/background vector pass runs (#862).
+
+    Idempotent: an already-labelled node and an existing index are no-ops, so it's safe to call every
+    ingest and alongside the vector pass. `embed_graph` builds this same index as a side effect of
+    writing vectors (the marker label rides along with each vector), so the two paths converge on the
+    same end state. Returns True once the index is operational."""
+    label = writer.SHARED_EMBEDDING_LABEL
+    for scan_label in _SOURCE_BEARING_LABELS + _CONTAINER_SCAN_LABELS:
+        # Only content-bearing nodes, and only those not already labelled (so a resync labels just the
+        # new ones). A single SET per label -- the whole point is to avoid the per-node model compute.
+        writer.query(
+            f"MATCH (n:{scan_label}) WHERE NOT n:{label} "
+            "AND (coalesce(n.name, '') <> '' OR coalesce(n.doc, '') <> '') "
+            f"SET n:{label}"
+        )
+    writer.create_fulltext_index(label, *writer.FULLTEXT_PROPERTIES)
+    return writer.await_indexes(label)
 
 
 def reembed_all(writer: GraphWriter, embedder: Embedder | None = None, *, batch_size: int = _DEFAULT_BATCH) -> EmbedStats:

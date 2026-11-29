@@ -29,11 +29,26 @@ language-specific labels/edges where its concepts genuinely don't map.
 | **`Function`** | A free/top-level callable. |
 | **`Method`** | A callable bound to a type (has a receiver/owner). |
 | **`Parameter`** | A parameter of a function/method; carries a **`type`** property. |
-| `Class` / `Interface` / `Struct` / `Enum` / `Trait` / `Record` … | Named types (which exist depends on the language). |
-| `Field` / `Property` | Members of a type. |
+| `Class` / `Interface` / `Struct` / `Enum` / `Union` / `Record` / `TypeAlias` … | Named types (which exist depends on the language). |
+| `Field` / `Property` | Data members of a type. Languages with a first-class *property* construct (C#/Swift/TS/PHP) label theirs `Property`; the rest use `Field`. A consumer wanting every data member should match both. |
+| `EnumMember` | A member of an enum (every language — never `EnumCase`/`EnumVariant`). |
+| `Const` | A named constant (every language — never `Constant`). |
 
 Callables are always `Function` (free) or `Method` (bound) — never a language-specific name —
 so call-graph traversal is uniform.
+
+**The vocabulary is deliberately minimal — one name per concept, no aliases.** A language reuses the
+shared labels/edges and only introduces its own when the concept *genuinely differs*. Convergences already
+enforced: enum members are `EnumMember` (not `EnumCase`/`EnumVariant`), a constant is `Const`, a type alias
+is `TypeAlias` (not `Typedef`), a Swift protocol / Rust trait is an `Interface` (those languages have no
+separate interface), a class data member is a `Field` (not `Attribute`), and the container→type edge is
+always `HAS_TYPE` (not `HAS_CLASS`/`HAS_INTERFACE`/`HAS_ENUM`/`HAS_TYPE_ALIAS`); a type nested **inside another
+type** uses `HAS_NESTED_TYPE`. The few distinctions that
+*earn* a separate name: **PHP `Trait`/`USES_TRAIT`** (PHP has both traits and interfaces — a `use`d mixin is
+not an `implements`ed contract), and C/C++ **`DEFINES` vs `DECLARES`** (a definition vs a forward
+declaration, load-bearing for incremental resync). A future step folds the remaining type labels
+(`Class`/`Struct`/`Record`/…) into a single `Type` label carrying a `kind` property, extending the
+`Function`/`Method` rule to types.
 
 ### Shared node properties
 
@@ -70,8 +85,10 @@ When `[git_info].enabled = true`, verified public GitHub repositories add a repo
 subgraph. IDs start with `github://<owner>/<repo>` and do not depend on the checked-out branch.
 The current collector writes `GitCheckout` (a local source mapping), `GitRepository`, `GitCommit`,
 `GitUser`, `GitBranch`, `GitTag`, `GitIssue`, `GitPullRequest`, `GitRelease`, `GitCheckSuite`,
-`GitCheckRun`, and `GitHubApp` nodes. A commit links directly to matching code `File` nodes through
-`CHANGED`; paths without a code `File` do not get a synthetic node, while the commit's `changed_files`
+`GitCheckRun`, and `GitHubApp` nodes. A commit links directly to matching code `File` nodes (Python and
+TypeScript: the source file's `Module`) through `CHANGED`; paths without a matching code node (such as
+a Python `__init__.py`, which is a `Package` with no file path) do not get a synthetic node, while the
+commit's `changed_files`
 JSON property preserves their paths and change types (`A`, `M`, or `D`). Renames appear as a deletion
 at the old path and an addition at the new path. Diffs compare against the first parent (root
 commits compare against an empty tree). Check suites and runs come from GitHub's provider-neutral
