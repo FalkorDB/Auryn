@@ -25,7 +25,16 @@ if TYPE_CHECKING:  # annotations only (module has `from __future__ import annota
 from redis.exceptions import RedisError, ResponseError
 
 from auryn.core.graph_model import GraphEdge, GraphNode, NodeSchema
-from auryn.core.graph_sync import EdgeKey, GraphDelta, NodeKey, edge_key, fingerprint, node_key
+from auryn.core.graph_sync import (
+    SYNC_MARKER,
+    EdgeKey,
+    GraphDelta,
+    NodeKey,
+    edge_key,
+    fingerprint,
+    node_key,
+    unstamped,
+)
 from auryn.core.instrument import phase
 
 logger = logging.getLogger(__name__)
@@ -93,8 +102,8 @@ edge equivalent) never uses the range index setup_schema() creates on each
 label's `id` -- it plans as "All Node Scan", full stop, regardless of the WHERE
 clause, since FalkorDB's indexes are per-label and an unlabeled match can't
 consult one. That's why _read_node_fingerprints/_read_edge_fingerprints below
-query per-label (see _prefix_range) -- confirmed via GRAPH.EXPLAIN to plan as
-"Node By Index Scan" instead. This timeout is generous headroom for a single
+query per-label (see _owned_ids) -- confirmed via GRAPH.EXPLAIN to plan as a
+"Node By Label Scan" instead. This timeout is generous headroom for a single
 large label's full, unordered read (no sort -- see _RESULTSET_SIZE) on a
 substantially larger repo than what this was profiled against."""
 
@@ -132,6 +141,41 @@ exists (5000 individual MERGE queries: ~2.9s; one batched UNWIND MERGE: ~0.02s).
 Chunked (rather than one query for an arbitrarily large list) to keep any single
 request/response small regardless of how big a sync's delta is."""
 
+_WRITE_QUERY_TIMEOUT_MS = 30_000
+"""Per-query timeout every write aims for, overriding FalkorDB's server-wide default (the
+`falkordb/falkordb` image ships `TIMEOUT 1000`, i.e. 1s). A single large write batch -- the deep
+(semantic) pass of a big repo lands tens of thousands of inferred-type / resolved-call edges -- can
+exceed 1s, and the write would then die mid-pass with `Query timed out`, leaving a silently shallow
+graph (#857). The read path already overrides the same 1s default (see _SUBGRAPH_QUERY_TIMEOUT_MS);
+this is its write-side counterpart.
+
+The deprecated `TIMEOUT` config is a DEFAULT -- a per-query timeout above it is honoured upward, so
+this simply wins. `TIMEOUT_MAX`, however, is a HARD ceiling: FalkorDB REJECTS (does not clamp) a
+per-query timeout above a nonzero `TIMEOUT_MAX`, with an error that does NOT say "timed out", so it
+would bypass the split-retry and fail every write. _effective_write_timeout_ms() therefore clamps to
+`TIMEOUT_MAX` when one is set, and _write_rows() splits-and-retries a batch that then can't fit in
+the allowed budget -- so writes survive BOTH a low default and a low hard max."""
+
+
+def _config_int(resp) -> int | None:
+    """Parse a `GRAPH.CONFIG GET <name>` reply -- `[name, value]` (tolerating bytes / a nested
+    `[[name, value]]`) -- into the int value, or None if it can't be read."""
+    if isinstance(resp, (list, tuple)):
+        if len(resp) == 2 and not isinstance(resp[1], (list, tuple)):
+            value = resp[1]
+        elif resp and isinstance(resp[0], (list, tuple)) and len(resp[0]) == 2:
+            value = resp[0][1]
+        else:
+            return None
+    else:
+        value = resp
+    if isinstance(value, bytes):
+        value = value.decode()
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
 
 def _chunked(items: list, size: int) -> Iterator[list]:
     for i in range(0, len(items), size):
@@ -155,26 +199,43 @@ def _fulltext_tokens(query: str) -> list[str]:
     return [t for t in toks if len(t) >= 2 and t not in _FT_STOPWORDS]
 
 
-def _prefix_range(prefix: str) -> tuple[str, str]:
-    """(lo, hi) such that `lo <= s < hi` is exactly equivalent to `s STARTS WITH
-    prefix` -- the standard trick for expressing a prefix match as the inequality
-    a range index can actually use. chr(0xFFFF) is near the top of the codepoint
-    range no real id (built entirely from identifiers, ".", "/", ":", "()", ",")
-    would ever contain, so it's safe as a sentinel upper bound."""
-    return prefix, prefix + chr(0xFFFF)
+def _owned_ids(id_prefix: str) -> dict[str, str]:
+    """Query params selecting exactly the ids `id_prefix` owns: the id itself (`$own`) or one
+    that continues it at a boundary -- `/` (`$sub`: `<proj>/file/...`, `<proj>/module/...`) or `.`
+    (`$dot`: a top-level `<proj>.class.x` / `<proj>.func.f()`, every PL/SQL id). The fingerprint
+    reads use this rather than the indexed range `[prefix, prefix + chr(0xFFFF))` because whatever
+    they return and the target doesn't re-emit gets DELETED, and the range is not a project
+    boundary: it also covers a sibling project (`python://api` ... `python://api2/...`), and
+    FalkorDB 4.x -- the engine falkordblite embeds -- returns wrong rows for an indexed string
+    range when ids differ in letter case. Either way a resync of one project deleted another's
+    nodes. `STARTS WITH` is exact on every engine; it costs the index (a per-label scan + filter,
+    ~1.4x on a 500k-node label shared by 20 projects). A name that itself ends in `/` or `.` is
+    no special case: `cpp://api.` owns `cpp://api./...` and `cpp://api..class.x`, never
+    `cpp://api.2`. Both rules also match another project whose NAME continues this one's at a
+    boundary (`Acme.Core` / `Acme.Core.Tests`, `csharp://Sol` / `csharp://Sol/Core`); the reads
+    drop what that one owns -- see GraphWriter._nested_projects."""
+    return {"own": id_prefix, "sub": id_prefix + "/", "dot": id_prefix + "."}
+
+
+def _owned_by(node_id: str, project_ids: tuple[str, ...]) -> bool:
+    """Whether `node_id` is one of `project_ids` or continues it at a `/` or `.` boundary."""
+    return any(node_id == p or node_id.startswith((p + "/", p + ".")) for p in project_ids)
 
 
 def _node_fingerprint_query(label: str) -> str:
     """read_fingerprints()'s whole node read for `label`, one plain query -- pulled
     out as its own function (rather than inlined in _read_node_fingerprints) so a
     test can GRAPH.EXPLAIN this exact query shape and assert it actually plans as
-    an index scan. Fetches only `id` and the stored `_fingerprint` (see
+    a per-label scan. Fetches only `id` and the stored `_fingerprint` (see
     graph_sync.fingerprint()) rather than full properties(n) -- confirmed
     empirically ~4x faster at realistic scale (properties(n) can include a
     multi-KB `source` text field; a fingerprint is a fixed-size hash regardless).
     No ORDER BY/SKIP/LIMIT: see _RESULTSET_SIZE for why paginating this would be
     worse, not better."""
-    return f"MATCH (n:{label}) WHERE n.id >= $lo AND n.id < $hi RETURN n.id, n._fingerprint"
+    return (
+        f"MATCH (n:{label}) WHERE n.id = $own OR n.id STARTS WITH $sub OR n.id STARTS WITH $dot "
+        "RETURN n.id, n._fingerprint"
+    )
 
 
 # ── system-wide labels (never surfaced to a caller) ────────────────────────────────────
@@ -232,8 +293,8 @@ def _edge_fingerprint_query(from_label: str) -> str:
     target never emits (and drop them entirely if the hook is disabled). The call-placeholder namespaces
     (c/csharp/python/go/rust/...) are each fully re-emitted by their ingestor's resolve, so are safe to diff."""
     return (
-        f"MATCH (a:{from_label}) WHERE a.id >= $lo AND a.id < $hi "
-        "MATCH (a)-[r]->(b) WHERE b.id STARTS WITH $prefix "
+        f"MATCH (a:{from_label}) WHERE a.id = $own OR a.id STARTS WITH $sub OR a.id STARTS WITH $dot "
+        "MATCH (a)-[r]->(b) WHERE b.id = $own OR b.id STARTS WITH $sub OR b.id STARTS WITH $dot "
         "   OR (b.id STARTS WITH 'extern://' AND NOT b.id STARTS WITH 'extern://http/') "
         "   OR b.id STARTS WITH 'image://' "
         f"RETURN type(r), {semantic_label('b')}, a.id, b.id, r._fingerprint"
@@ -335,18 +396,34 @@ class GraphWriter:
     def _ensure_shared_node_index(self) -> None:
         """Create the range index on the system-wide :Entity(id) that makes a label-less by-id
         lookup an index seek (see SHARED_NODE_LABEL). New graphs get the label at write time; a
-        graph written before this existed is back-filled ONCE -- tied to the index not existing yet,
-        so the one-time full-node relabel runs exactly once per graph and never again (the relabel is
-        a no-op on an empty new graph)."""
-        created = False
+        graph written before this existed is back-filled ONCE -- the one-time full-node relabel runs
+        exactly once per graph and never again (it is a no-op on an empty new graph).
+
+        The index is created ONLY AFTER the back-fill succeeds, so index-existence is a RELIABLE
+        done-marker: the relabel runs first, and the marker index is laid down only once it finishes.
+        A timed-out/failed relabel therefore leaves no index, and the next ingest retries it -- never
+        the "index exists but relabel never ran" trap, which matters because every read filters on the
+        label (`MATCH (n:Entity {id: ...})` in graph_queries), so an un-relabelled node would be
+        INVISIBLE, not merely slow (#857 review)."""
         try:
-            self._graph.create_node_range_index(SHARED_NODE_LABEL, "id")
-            created = True
+            rows = self._graph.ro_query(
+                "CALL db.indexes() YIELD label, entitytype RETURN label, entitytype"
+            ).result_set
+        except ResponseError as e:
+            if "empty" not in str(e).lower():
+                raise  # a real/transient error -> propagate; never mark done without relabeling
+            rows = None  # genuinely empty graph key -> no pre-existing nodes to relabel
+        if rows is not None and any(r[0] == SHARED_NODE_LABEL and r[1] == "NODE" for r in rows):
+            return  # the index is present -> a prior run's back-fill already succeeded
+        if rows is not None:
+            # Graph key exists: relabel any pre-existing (pre-:Entity) nodes BEFORE the marker index.
+            # A failure here raises (no index created) so the next ingest retries, rather than leaving
+            # the graph silently missing those nodes from indexed reads.
+            self._write(f"MATCH (n) WHERE n.id IS NOT NULL SET n:{SHARED_NODE_LABEL}")
+        try:
+            self._graph.create_node_range_index(SHARED_NODE_LABEL, "id")  # the durable done-marker
         except ResponseError:
-            pass  # already exists -> already back-filled
-        if created:
-            # Pre-existing nodes (from before the shared label) get it now; new/empty graphs no-op.
-            self._graph.query(f"MATCH (n) WHERE n.id IS NOT NULL SET n:{SHARED_NODE_LABEL}")
+            pass  # raced with a concurrent writer that created it first -> fine
 
     def _create_range_index(self, label: str, prop: str) -> None:
         try:
@@ -429,11 +506,62 @@ class GraphWriter:
             time.sleep(max(0.0, min(pause, deadline - time.monotonic())))  # never past the deadline
             pause = min(pause * 2, _INDEX_POLL_MAX_INTERVAL_S)
 
+    def _effective_write_timeout_ms(self) -> int:
+        """The per-query write timeout to actually submit: _WRITE_QUERY_TIMEOUT_MS, clamped to the
+        server's `TIMEOUT_MAX` if one is configured (nonzero). A value above a nonzero `TIMEOUT_MAX`
+        is REJECTED by FalkorDB, not clamped, so submitting 30s on such a server would fail every
+        write; clamping keeps every write valid and leaves _write_rows() to split a batch that can't
+        fit the allowed budget. Cached per writer -- the config doesn't change mid-ingest. Falls back
+        to the full value if the config can't be read (older servers lack `TIMEOUT_MAX`, and lacking
+        it they also don't reject an over-max value)."""
+        cached = getattr(self, "_write_timeout_ms_cache", None)
+        if cached is not None:
+            return cached
+        timeout = _WRITE_QUERY_TIMEOUT_MS
+        try:
+            limit = _config_int(self._graph.execute_command("GRAPH.CONFIG", "GET", "TIMEOUT_MAX"))
+            if limit and limit > 0:
+                timeout = min(timeout, limit)
+        except Exception:  # noqa: BLE001 -- config unreadable -> keep the default; no TIMEOUT_MAX => no rejection
+            pass
+        self._write_timeout_ms_cache = timeout
+        return timeout
+
+    def _write(self, cypher: str, params: dict | None = None):
+        """Every write funnels through here so it carries a generous per-query timeout (see
+        _WRITE_QUERY_TIMEOUT_MS / _effective_write_timeout_ms) rather than inheriting FalkorDB's 1s
+        server default, which a large batch easily exceeds -- the failure mode in #857, where a deep
+        pass died mid-write with `Query timed out` and left a silently shallow graph."""
+        return self._graph.query(cypher, params or {}, timeout=self._effective_write_timeout_ms())
+
+    def _write_rows(self, cypher: str, rows: list, param: str = "rows") -> int:
+        """Run an `UNWIND $<param> AS ...` batched write (param defaults to `rows`) and return the
+        scalar it RETURNs summed across rows (0 when the query returns nothing -- e.g. a MERGE/DELETE
+        with no RETURN). If the batch still times out despite the generous per-query timeout (a
+        server pinned to a low TIMEOUT_MAX, or a pathologically dense batch), split it in half and
+        retry each half, down to a single row, so the pass completes instead of failing (#857). A
+        lone row that still times out is a genuine server problem and is re-raised."""
+        try:
+            result = self._write(cypher, {param: rows})
+            return result.result_set[0][0] if result.result_set else 0
+        except ResponseError as exc:
+            if len(rows) <= 1 or "timed out" not in str(exc).lower():
+                raise
+            mid = len(rows) // 2
+            logger.warning(
+                "batched write of %d rows timed out; splitting into %d + %d and retrying (#857)",
+                len(rows), mid, len(rows) - mid,
+            )
+            return (self._write_rows(cypher, rows[:mid], param)
+                    + self._write_rows(cypher, rows[mid:], param))
+
     def query(self, cypher: str, params: dict | None = None):
         """Escape hatch for passes that need arbitrary Cypher (reads, or targeted
         deletes) beyond the structured merge/delta helpers -- e.g. a graph-enrichment
-        ingestor resolving nodes and recomputing its own derived layer."""
-        return self._graph.query(cypher, params or {})
+        ingestor resolving nodes and recomputing its own derived layer. Carries the same generous
+        write timeout (a legitimately slow read or targeted delete shouldn't hit the 1s default
+        either); a runaway query is still bounded by _WRITE_QUERY_TIMEOUT_MS."""
+        return self._write(cypher, params)
 
     def ro_query(self, cypher: str, params: dict | None = None):
         """Read-only Cypher (rejected by FalkorDB if it contains a write clause)."""
@@ -445,6 +573,20 @@ class GraphWriter:
         graph already has what they need before writing dangling edges to it."""
         result = self._graph.query(f"MATCH (n:{label} {{id: $id}}) RETURN count(n)", {"id": node_id})
         return result.result_set[0][0] > 0
+
+    def set_if(self, label: str, node_id: str, prop: str, value, guard_prop: str, guard_value) -> bool:
+        """Atomically SET `n.<prop> = value` on the node with this id ONLY if `n.<guard_prop> ==
+        guard_value`, returning whether the guard matched. One GRAPH.QUERY is atomic (FalkorDB/redis is
+        single-threaded), so this is a compare-and-set for a single property. The two-phase deep pass
+        stamps depth="deep" through here guarded on commit_sha: a concurrent ingest that moved the commit
+        while the (background/async) deep pass ran leaves depth at "fast" instead of a stale deep claim --
+        closing the read-then-decide TOCTOU in the depth short-circuit. `prop`/`guard_prop` are
+        format-interpolated, so this is for trusted internal property names only, never user input."""
+        result = self._write(
+            f"MATCH (n:{label} {{id: $id}}) WHERE n.{guard_prop} = $gv SET n.{prop} = $v RETURN count(n)",
+            {"id": node_id, "gv": guard_value, "v": value},
+        )
+        return bool(result.result_set and result.result_set[0][0])
 
     def merge_node(self, node: GraphNode) -> None:
         key_clause = ", ".join(f"{k}: ${k}" for k in node.key)
@@ -460,7 +602,7 @@ class GraphWriter:
         params.update(extra)
 
         query = f"MERGE (n:{node.label} {{{key_clause}}}){set_clause}"
-        self._graph.query(query, params)
+        self._write(query, params)
 
     def merge_edge(self, edge: GraphEdge) -> None:
         from_params = {f"from_{k}": v for k, v in edge.from_key.items()}
@@ -478,7 +620,7 @@ class GraphWriter:
             f"MERGE (a)-[r:{edge.rel_type}]->(b){set_clause} "
             "RETURN count(a)"
         )
-        result = self._graph.query(query, params)
+        result = self._write(query, params)
         if result.result_set[0][0] == 0:
             # MATCH found neither/either endpoint -- MERGE silently no-ops in that case
             # rather than erroring, which would otherwise hide bugs like a wrong label
@@ -523,7 +665,7 @@ class GraphWriter:
                 f"UNWIND $rows AS row MERGE (n:{label} {{{key_clause}}}) "
                 f"SET n:{SHARED_NODE_LABEL}, n += row.plain{_intern_clause('n', rows)}"
             )
-            self._graph.query(query, {"rows": rows})
+            self._write_rows(query, rows)
 
     def merge_edges(self, edges: list[GraphEdge]) -> None:
         """Batched equivalent of merge_edge -- groups by (rel_type, from_label,
@@ -560,8 +702,7 @@ class GraphWriter:
                 f"MERGE (a)-[r:{rel_type}]->(b) SET r += row.plain{_intern_clause('r', rows)} "
                 "RETURN count(r)"
             )
-            result = self._graph.query(query, {"rows": rows})
-            matched = result.result_set[0][0]
+            matched = self._write_rows(query, rows)
             if matched < len(chunk):
                 logger.warning(
                     "merge_edges: %d of %d %s edges (%s -> %s) had a missing endpoint and were skipped",
@@ -585,7 +726,7 @@ class GraphWriter:
 
     def delete_node(self, label: str, key: dict) -> None:
         key_clause = ", ".join(f"{k}: ${k}" for k in key)
-        self._graph.query(f"MATCH (n:{label} {{{key_clause}}}) DETACH DELETE n", dict(key))
+        self._write(f"MATCH (n:{label} {{{key_clause}}}) DETACH DELETE n", dict(key))
 
     def delete_edge(self, rel_type: str, from_label: str, from_key: dict, to_label: str, to_key: dict) -> None:
         from_params = {f"from_{k}": v for k, v in from_key.items()}
@@ -593,7 +734,7 @@ class GraphWriter:
         from_clause = ", ".join(f"{k}: $from_{k}" for k in from_key)
         to_clause = ", ".join(f"{k}: $to_{k}" for k in to_key)
         query = f"MATCH (a:{from_label} {{{from_clause}}})-[r:{rel_type}]->(b:{to_label} {{{to_clause}}}) DELETE r"
-        self._graph.query(query, {**from_params, **to_params})
+        self._write(query, {**from_params, **to_params})
 
     def delete_nodes(self, items: list[tuple[str, dict]]) -> None:
         """Batched equivalent of delete_node -- groups by label, one UNWIND-based
@@ -606,7 +747,7 @@ class GraphWriter:
             key_clause = ", ".join(f"{k}: row.{k}" for k in key_cols)
             for chunk in _chunked(keys, _WRITE_BATCH_SIZE):
                 query = f"UNWIND $rows AS row MATCH (n:{label} {{{key_clause}}}) DETACH DELETE n"
-                self._graph.query(query, {"rows": chunk})
+                self._write_rows(query, chunk)
 
     def delete_edges(self, items: list[tuple[str, str, dict, str, dict]]) -> None:
         """Batched equivalent of delete_edge -- groups by (rel_type, from_label,
@@ -626,11 +767,13 @@ class GraphWriter:
                     f"MATCH (a:{from_label} {{{from_clause}}})-[r:{rel_type}]->(b:{to_label} {{{to_clause}}}) "
                     "DELETE r"
                 )
-                self._graph.query(query, {"rows": rows})
+                self._write_rows(query, rows)
 
     def read_fingerprints(self, id_prefix: str, node_labels: list[str]) -> tuple[dict[NodeKey, str], dict[EdgeKey, str]]:
         """The live graph's current (key -> fingerprint) for every node/edge (both
-        endpoints, for edges) whose id starts with `id_prefix` -- the lightweight
+        endpoints, for edges) that `id_prefix` owns -- the id itself and every id that
+        continues it at a `/` or `.` boundary, never a sibling whose name merely starts
+        with it (see _owned_ids) -- the lightweight
         current-state counterpart to a freshly computed target state, for
         graph_sync.compute_delta(). Fetches only `id` and the stored `_fingerprint`
         (see graph_sync.fingerprint()), not full properties -- a node/edge whose
@@ -641,7 +784,7 @@ class GraphWriter:
         spanning two different projects' nodes.
 
         `node_labels` (a project's own NODE_SCHEMAS labels) is required, not
-        discovered, because of how this is queried -- see _prefix_range below.
+        discovered, because of how this is queried -- see _SUBGRAPH_QUERY_TIMEOUT_MS.
 
         Issues one query per (label, node-or-edge) pair concurrently -- these
         reads are all independent and nothing writes to the graph in between, so
@@ -659,12 +802,40 @@ class GraphWriter:
                 node_fingerprints.update(future.result())
             for future in edge_futures:
                 edge_fingerprints.update(future.result())
+            theirs = self._nested_projects(id_prefix)  # after every read has its rows -- see there
+        if theirs:
+            node_fingerprints = {
+                k: fp for k, fp in node_fingerprints.items() if not _owned_by(dict(k[1])["id"], theirs)
+            }
+            edge_fingerprints = {
+                k: fp for k, fp in edge_fingerprints.items()
+                if not (_owned_by(dict(k[2])["id"], theirs) or _owned_by(dict(k[4])["id"], theirs))
+            }
         return node_fingerprints, edge_fingerprints
 
-    def _read_node_fingerprints(self, label: str, id_prefix: str) -> dict[NodeKey, str]:
-        lo, hi = _prefix_range(id_prefix)
+    def _nested_projects(self, id_prefix: str) -> tuple[str, ...]:
+        """Ids of the OTHER projects whose name continues `id_prefix` at a boundary --
+        `Acme.Core.Tests` next to `Acme.Core`, or `csharp://Sol/Core` (a project in solution `Sol`)
+        next to a project that is itself named `Sol`. Every id of such a project matches
+        _owned_ids, shaped just like this project's own `<proj>.class.x` / `<proj>/file/...`; only
+        its Project node tells the two apart. What it owns is left out of the reads (so never
+        diffed away as this project's leftovers) -- where an id could be either's, it stays.
+
+        read_fingerprints looks this up once, AFTER every read has its rows: a language ingestor's
+        sync writes its Project node before its other nodes, so a project another session creates in
+        the meantime is already visible here by the time any of its rows could have been read. The
+        compose, k8s, terraform, helm, kustomize and ci ingestors write it last, so a brand-new
+        project of theirs can still have its first batch read as leftovers."""
+        owned = _owned_ids(id_prefix)
         rows = self._graph.ro_query(
-            _node_fingerprint_query(label), {"lo": lo, "hi": hi}, timeout=_SUBGRAPH_QUERY_TIMEOUT_MS
+            "MATCH (p:Project) WHERE p.id STARTS WITH $sub OR p.id STARTS WITH $dot RETURN p.id",
+            {"sub": owned["sub"], "dot": owned["dot"]},
+        ).result_set
+        return tuple(row[0] for row in rows)
+
+    def _read_node_fingerprints(self, label: str, id_prefix: str) -> dict[NodeKey, str]:
+        rows = self._graph.ro_query(
+            _node_fingerprint_query(label), _owned_ids(id_prefix), timeout=_SUBGRAPH_QUERY_TIMEOUT_MS
         ).result_set
         return {node_key(GraphNode(label, {"id": node_id}, {})): fp for node_id, fp in rows}
 
@@ -674,10 +845,9 @@ class GraphWriter:
         project's own labels as `from_label` in read_fingerprints() above therefore
         covers every edge the project owns exactly once, since every node this
         project ever creates has exactly one of those labels."""
-        lo, hi = _prefix_range(id_prefix)
         rows = self._graph.ro_query(
             _edge_fingerprint_query(from_label),
-            {"lo": lo, "hi": hi, "prefix": id_prefix},
+            _owned_ids(id_prefix),
             timeout=_SUBGRAPH_QUERY_TIMEOUT_MS,
         ).result_set
         return {
@@ -686,19 +856,36 @@ class GraphWriter:
         }
 
     def apply_delta(self, delta: GraphDelta) -> None:
+        # The node carrying SYNC_MARKER is what the next sync short-circuits on (see
+        # graph_sync.SYNC_MARKER): its stamp is cleared before anything else is written, and the
+        # node is merged whole -- stamp included -- only once the rest of the delta is applied.
+        markers = [n for n in delta.nodes_to_upsert if SYNC_MARKER in n.properties]
         with phase("write"):
+            if markers:
+                self.merge_nodes([unstamped(n) for n in markers])
             if delta.nodes_to_upsert:
-                self.merge_nodes(delta.nodes_to_upsert)
-                # Content-changed nodes keep their now-stale embedding through the merge (it isn't
-                # in the ingestor's property set) -- clear it so the worker re-embeds. New nodes
-                # in this set have no embedding, so clearing them is a no-op.
-                self.invalidate_embeddings((n.label, n.key["id"]) for n in delta.nodes_to_upsert)
+                # Content-changed nodes keep their now-stale embedding through the merge (it isn't in
+                # the ingestor's property set) -- clear it so the worker re-embeds. New nodes have none.
+                stale = [(n.label, n.key["id"]) for n in delta.nodes_to_upsert]
+                try:
+                    self.merge_nodes([n for n in delta.nodes_to_upsert if SYNC_MARKER not in n.properties])
+                except BaseException:
+                    # Partial (split-retry) merge committed some nodes before raising: clear their
+                    # stale embeddings best-effort (don't mask the original error), then re-raise (#857).
+                    self._invalidate_embeddings_best_effort(stale)
+                    raise
+                else:
+                    # Success: clear stale embeddings and let a failure here SURFACE, else a committed
+                    # new fingerprint keeps an old vector the next (unchanged-fingerprint) sync never refreshes.
+                    self.invalidate_embeddings(stale)
             if delta.edges_to_upsert:
                 self.merge_edges(delta.edges_to_upsert)
             if delta.edges_to_remove:
                 self.delete_edges(delta.edges_to_remove)
             if delta.nodes_to_remove:
                 self.delete_nodes(delta.nodes_to_remove)
+            if markers:
+                self.merge_nodes(markers)
 
     # -- embeddings (semantic search) -------------------------------------------------------
     #
@@ -735,7 +922,7 @@ class GraphWriter:
                     "WHERE coalesce(n._fingerprint, '') = row.fp "
                     f"SET n:{self.SHARED_EMBEDDING_LABEL}, n.{self.EMBEDDING_PROPERTY} = vecf32(row.vec)"
                 )
-                self._graph.query(query, {"rows": rows})
+                self._write_rows(query, rows)
 
     def clear_embeddings(self, items: list[tuple[str, str]]) -> None:
         """Remove the vector + marker label from nodes so the embed worker re-embeds them -- used
@@ -750,13 +937,13 @@ class GraphWriter:
                     f"UNWIND $ids AS id MATCH (n:{kind_label} {{id: id}}) "
                     f"REMOVE n:{self.SHARED_EMBEDDING_LABEL}, n.{self.EMBEDDING_PROPERTY}"
                 )
-                self._graph.query(query, {"ids": chunk})
+                self._write_rows(query, chunk, param="ids")
 
     def clear_all_embeddings(self) -> None:
         """Remove every vector + the shared marker label from the graph -- the data half of a model
         switch (pair with drop_vector_index, which removes the index half). The embed worker then
         recomputes every node from scratch under the new model's dimension."""
-        self._graph.query(
+        self._write(
             f"MATCH (n:{self.SHARED_EMBEDDING_LABEL}) "
             f"REMOVE n:{self.SHARED_EMBEDDING_LABEL}, n.{self.EMBEDDING_PROPERTY}"
         )
@@ -772,6 +959,16 @@ class GraphWriter:
         pairs = [(label, node_id) for label, node_id in items if label in EMBEDDABLE_LABELS]
         if pairs:
             self.clear_embeddings(pairs)
+
+    def _invalidate_embeddings_best_effort(self, items) -> None:
+        """invalidate_embeddings for a `finally` clause: it runs while another exception may already
+        be propagating (a partial/split write that failed), so its own failure is logged, not raised
+        -- re-raising here would mask the original write error (#857 review)."""
+        try:
+            self.invalidate_embeddings(items)
+        except Exception:  # noqa: BLE001
+            logger.warning("Clearing stale embeddings after a write failure did not complete; the "
+                           "embed worker may keep a stale vector until the node next changes", exc_info=True)
 
     def knn_search(
         self, query_vec: list[float], k: int, *, return_properties: tuple[str, ...] = ()

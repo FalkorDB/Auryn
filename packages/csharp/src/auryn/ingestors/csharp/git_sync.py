@@ -23,7 +23,7 @@ from pathlib import Path
 
 from auryn.core import progress
 from auryn.core.git_source import DEFAULT_CACHE_ROOT, GitRepoCache, cache_home, repos_cache_dir
-from auryn.core.parallel import make_process_pool
+from auryn.core.parallel import make_process_pool, resolve_workers
 from auryn.core.graph_client import GraphWriter
 from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.core.graph_sync import stream_apply
@@ -268,7 +268,7 @@ def _treesitter_sync_at(
     proj_id: str,
     started: float,
 ) -> SyncStats:
-    workers = config.workers or os.cpu_count() or 1
+    workers = resolve_workers(config.workers)
     parse_cache_dir = (cache_root or cache_home()) / f"parse_cache_csharp.v{_PARSE_CACHE_VERSION}"
     raw_files, files_parsed, files_cached = _build_raw_files(repo, target_sha, parse_cache_dir, workers)
 
@@ -308,10 +308,15 @@ def _roslyn_sync_at(
     # Swap the tool's root nodes for our canonical ones (full props: repo_uri, ref,
     # dto_name_suffixes) so the Project node matches the tree-sitter engine's exactly.
     body = [item for item in items if not _is_root_item(item)]
-    target_items = _project_items(config, proj_id, target_sha, ref, "deep") + body
+    # Keep the project node at "fast" in the delta; depth is bumped to "deep" atomically AFTER the delta
+    # lands (guarded on commit_sha), so a concurrent ingest that moved the commit can't be overwritten
+    # with a stale deep claim.
+    target_items = _project_items(config, proj_id, target_sha, ref, "fast") + body
     target_items.extend(kendo.extract_ui(repo, target_sha, proj_id, target_items))
-    return _apply(writer, proj_id, target_items, target_sha, started, metrics.get("filesParsed", 0), 0,
-                  diff_extern_edges=diff_extern_edges)
+    result = _apply(writer, proj_id, target_items, target_sha, started, metrics.get("filesParsed", 0), 0,
+                    diff_extern_edges=diff_extern_edges)
+    writer.set_if("Project", proj_id, "depth", "deep", "commit_sha", target_sha)  # atomic depth bump
+    return result
 
 
 def _is_root_item(item: GraphNode | GraphEdge) -> bool:
