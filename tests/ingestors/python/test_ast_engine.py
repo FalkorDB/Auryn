@@ -477,7 +477,8 @@ def test_local_names_are_the_names_a_body_binds_itself():
     # What the jedi engine's fallback must not bind through (see resolution._resolve_call): every
     # way a body binds a name, an `import` in it included -- but not its parameters (kept apart),
     # a nested scope's own names, or a name it only reads. A nested def's defaults and decorators
-    # run in this body, and so does a lambda's (its calls count as this body's).
+    # run in this body, and so do a class's bases and a lambda's body (its calls count as this
+    # body's). A `del` target is a local too.
     m = _module(
         "def f(param, items):\n"
         "    a = b, (c, *d) = param\n"
@@ -510,16 +511,20 @@ def test_local_names_are_the_names_a_body_binds_itself():
         "    def decorated():\n"
         "        pass\n"
         "    run(lambda: (s := make()))\n"
+        "    del t\n"
+        "    class Sub((u := make()), metaclass=(v := Meta)):\n"
+        "        pass\n"
     )
     assert set(m.functions[0].local_names) == (
-        set("abcdeghijklmnpqrs") | {"nested", "Local", "json", "sep", "with_default", "decorated"}
+        set("abcdeghijklmnpqrstuv") | {"nested", "Local", "json", "sep", "with_default", "decorated", "Sub"}
     )
 
 
 def test_module_local_names_are_only_what_the_top_level_code_rebinds():
     # At module scope a def, a class and an import are the module's own names -- what a top-level
     # call resolves to. Only a rebinding shadows one: `db = make()` after `from pkg import db`, or
-    # a second def / class / import under a name one of them already took.
+    # a second def / class / import under a name one of them already took. A class's bases run
+    # here too. A module-level `del` only ends a name (`del _os` once it's used): not a rebinding.
     m = _module(
         "import json\n"
         "import os.path\n"
@@ -548,5 +553,10 @@ def test_module_local_names_are_only_what_the_top_level_code_rebinds():
         "except ImportError:\n"
         "    class Base:\n"
         "        pass\n"
+        "\n"
+        "class Sub((w := make())):\n"
+        "    pass\n"
+        "\n"
+        "del K\n"
     )
-    assert m.local_names == ["Base", "cached", "db", "fetch", "i"]
+    assert m.local_names == ["Base", "cached", "db", "fetch", "i", "w"]

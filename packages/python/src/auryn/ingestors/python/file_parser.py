@@ -415,17 +415,17 @@ def _calls(node: ast.FunctionDef | ast.AsyncFunctionDef) -> list[RawCall]:
 def _local_names(body: list[ast.stmt], *, module_scope: bool = False) -> list[str]:
     """The names a scope's own code binds, parameters aside: an assignment / `for` / `with` /
     walrus target, `except ... as e`, a `case` capture -- and, in a function body, a nested def or
-    class and an `import`. There such a name is that local, whatever the module imports or
-    defines under the same name (see the jedi engine's fallback in resolution._resolve_call).
-    At `module_scope` a def, a class and an import ARE the module's names -- what the ast rules
-    resolve to -- so only a name the top-level code rebinds counts: `db = make()` after
-    `from pkg import db`, or a second def / class / import of a name one of them already bound
-    (`def helper` then `from lib import helper`; `from pkg import db` and, under an `if` or a
-    `try`, `from otherlib import db`) -- the rules don't know which of the two is live. A nested
-    def or class body is its own scope, as in _calls_in_body, but its decorators and defaults run
-    here, and so does a lambda's body, whose calls _calls_in_body counts as this scope's. A
-    comprehension's targets are counted although they end with it -- a call through one, inside
-    it, is just as dynamic."""
+    class, an `import` and a `del` target. There such a name is that local, whatever the module
+    imports or defines under the same name (see the jedi engine's fallback in
+    resolution._resolve_call). At `module_scope` a def, a class and an import ARE the module's
+    names -- what the ast rules resolve to -- so only a name the top-level code rebinds counts:
+    `db = make()` after `from pkg import db`, or a second def / class / import of a name one of
+    them already bound (`def helper` then `from lib import helper`; `from pkg import db` and, under
+    an `if` or a `try`, `from otherlib import db`) -- the rules don't know which of the two is
+    live. A nested def or class body is its own scope, as in _calls_in_body, but its decorators,
+    defaults and a class's bases run here, and so does a lambda's body, whose calls _calls_in_body
+    counts as this scope's. A comprehension's targets are counted although they end with it -- a
+    call through one, inside it, is just as dynamic."""
     names: set[str] = set()
     bound: dict[str, object] = {}  # module scope: what a def / class / import first bound a name to
 
@@ -433,8 +433,9 @@ def _local_names(body: list[ast.stmt], *, module_scope: bool = False) -> list[st
         nested_scope = isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
         if module_scope and isinstance(n, ast.AnnAssign) and n.value is None:
             return  # `fetch: Callable` declares the name, it doesn't bind it (in a function it does)
-        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
-            names.add(n.id)
+        if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)):
+            if isinstance(n.ctx, ast.Store) or not module_scope:  # module-level `del _os` only ends a name
+                names.add(n.id)
         elif isinstance(n, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and n.name:
             names.add(n.name)
         elif isinstance(n, ast.MatchMapping) and n.rest:
@@ -453,7 +454,9 @@ def _local_names(body: list[ast.stmt], *, module_scope: bool = False) -> list[st
                     names.add(local)
         if nested_scope or isinstance(n, ast.Lambda):  # what its definition evaluates, here
             args = getattr(n, "args", None)
-            here = [*getattr(n, "decorator_list", []), *(args.defaults + args.kw_defaults if args else [])]
+            here = [*getattr(n, "decorator_list", []), *getattr(n, "bases", []),
+                    *(k.value for k in getattr(n, "keywords", [])),
+                    *(args.defaults + args.kw_defaults if args else [])]
             for child in here + ([n.body] if isinstance(n, ast.Lambda) else []):
                 if child is not None:  # a keyword-only parameter without a default
                     visit(child)
