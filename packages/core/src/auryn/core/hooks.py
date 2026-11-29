@@ -132,9 +132,13 @@ def _is_shell(text: str) -> bool:
     first = text.split("\n", 1)[0]
     if not first.startswith("#!"):
         return True
-    words = [w for w in first[2:].split() if not w.startswith("-")]
+    words = first[2:].split()
     if words and Path(words[0]).name == "env":
         words = words[1:]
+        if words[:1] == ["-S"]:  # `env -S bash -e`: -S only splits the rest into words
+            words = words[1:]
+        if words and words[0].startswith("-"):  # `env -u sh python3`: an option may take the next word
+            return False
     return bool(words) and Path(words[0]).name in _SHELLS
 
 

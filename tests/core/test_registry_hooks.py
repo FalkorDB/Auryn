@@ -210,6 +210,26 @@ def test_install_leaves_a_non_shell_hook_and_a_disabled_hook_as_they_are(tmp_pat
     assert (d / "post-merge").read_text().startswith("#!/bin/sh\n# >>> auryn resync >>>")
 
 
+def test_an_env_option_value_is_not_taken_for_the_interpreter(tmp_path):
+    """`env -u sh python3` runs Python: `sh` is the value of `-u`. Which word after an option is
+    the interpreter is a guess, so such a hook is skipped -- but `env -S bash -e` is still a shell
+    hook, `-S` only splitting the rest into words."""
+    repo = _init_repo(tmp_path / "r")
+    d = hooks.hooks_dir(repo)
+    python_hook = "#!/usr/bin/env -S -u sh python3\nprint('mine')\n"
+    (d / "post-commit").write_text(python_hook)
+    (d / "post-merge").write_text("#!/usr/bin/env -S bash -e\necho mine\n")
+    for name in ("post-commit", "post-merge"):
+        (d / name).chmod(0o755)
+
+    wired = hooks.install(repo, ["true"])
+
+    assert "post-commit" not in wired
+    assert (d / "post-commit").read_text() == python_hook
+    assert "post-merge" in wired
+    assert (d / "post-merge").read_text().startswith("#!/usr/bin/env -S bash -e\n# >>> auryn resync >>>")
+
+
 def test_install_refuses_a_hooks_dir_outside_the_repos_git_dir(tmp_path):
     """`core.hooksPath` -> a TRACKED dir (husky's `.husky/`, `.githooks/`): our block, carrying this
     machine's interpreter path, would land in the work tree. (A machine-wide hooksPath is the same
