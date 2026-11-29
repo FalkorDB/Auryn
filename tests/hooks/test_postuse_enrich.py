@@ -112,6 +112,21 @@ def test_bash_query_value_flags_do_not_donate_operands():
     assert h._bash_query("rg --glob | grep build_batch .") == [("grep", "build_batch")]
 
 
+def test_bash_query_pattern_file_search_is_unusable():
+    # `-f patterns.txt` supplies the patterns from a file -- the first positional is an INPUT file,
+    # not a symbol; the candidate is unusable and dispatch falls through (#885 review r3)
+    assert h._bash_query("grep -f patterns.txt build_batch") == [("grep", None)]
+    assert h._bash_query("grep -f pats.txt src/; grep -rn build_batch .") == [
+        ("grep", None), ("grep", "build_batch")]
+
+
+def test_bash_query_newline_separates_commands():
+    # bash ends a command at an unquoted newline like `;`, but shlex eats newlines as whitespace --
+    # without the line split, the second command is consumed as the first one's arguments (#885 r3)
+    assert h._bash_query("grep 'alpha|beta' .\ngrep build_batch .") == [
+        ("grep", None), ("grep", "build_batch")]
+
+
 def test_bash_query_value_flags_are_per_program():
     # `-n` is a boolean line-number flag for grep/rg/cat -- it must NOT consume the pattern/file;
     # only for head/tail does it take a count (#885 review r2)

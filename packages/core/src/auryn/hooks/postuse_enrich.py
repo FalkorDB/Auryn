@@ -463,8 +463,20 @@ def _bash_query(command: str) -> list[tuple[str, str | None]]:
     (`--glob '*.rs'`, `head -n 40`) never donates that value as the operand."""
     if not command:
         return []
-    tokens = _bash_tokens(command)
-    if tokens is None:
+    out: list[tuple[str, str | None]] = []
+    # bash ends a command at an unquoted newline exactly like `;`, but shlex treats newlines as
+    # plain whitespace -- so split lines first, or the next line's command is consumed as this
+    # one's arguments. (A newline INSIDE a quoted pattern leaves both halves unparseable -> those
+    # segments contribute nothing; multi-line patterns aren't a candidate we could use anyway.)
+    for segment in command.split("\n"):
+        out.extend(_segment_queries(segment))
+    return out
+
+
+def _segment_queries(segment: str) -> list[tuple[str, str | None]]:
+    """The grep/read candidates of one newline-free command segment (see ``_bash_query``)."""
+    tokens = _bash_tokens(segment)
+    if not tokens:
         return []
     out: list[tuple[str, str | None]] = []
     i = 0
@@ -473,9 +485,12 @@ def _bash_query(command: str) -> list[tuple[str, str | None]]:
         if prog in _BASH_SEARCH or prog in _BASH_READ:
             value_flags = _SEARCH_VALUE_FLAGS if prog in _BASH_SEARCH else _READ_VALUE_FLAGS.get(prog, frozenset())
             positionals: list[str] = []
+            pattern_file = False  # -f/--file: the patterns come from a file, not the command line
             j = i + 1
             while j < len(tokens) and tokens[j] not in _BASH_SEP:
                 if tokens[j] in value_flags:
+                    if prog in _BASH_SEARCH and tokens[j] in ("-f", "--file"):
+                        pattern_file = True
                     j += 1  # the flag ...
                     if j < len(tokens) and tokens[j] not in _BASH_SEP:
                         j += 1  # ... plus the value it consumes (never a separator)
@@ -483,11 +498,15 @@ def _bash_query(command: str) -> list[tuple[str, str | None]]:
                 if not tokens[j].startswith("-"):
                     positionals.append(tokens[j])
                 j += 1
-            if positionals:
-                if prog in _BASH_SEARCH:
+            if prog in _BASH_SEARCH:
+                if pattern_file:
+                    # a pattern-file search has NO inline pattern -- its first positional is an
+                    # input file, not a symbol; unusable, so dispatch falls through to a later one
+                    out.append(("grep", None))
+                elif positionals:
                     out.append(("grep", _extract_identifier(positionals[0])))
-                else:
-                    out.append(("read", positionals[0]))
+            elif positionals:
+                out.append(("read", positionals[0]))
             i = j  # resume at the separator -- this program's own args are consumed
         else:
             i += 1
