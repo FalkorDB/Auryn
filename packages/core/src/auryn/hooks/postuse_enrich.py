@@ -557,6 +557,7 @@ def _file_defined_symbols(graph, path: str) -> list[dict]:
     graph indexed under a different root (src-layout, monorepo subdir) still resolves. Covers the
     same three file<->symbol attachments as ``impact.symbols_in_ranges``."""
     from auryn.core import impact as impact_mod
+    from auryn.core.graph_client import semantic_label  # used only by the suffix-fallback queries below
 
     syms, _mapped = impact_mod.symbols_in_ranges(graph, {path: [(0, 10**9)]})
     if syms:
