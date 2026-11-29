@@ -19,11 +19,55 @@ be added behind `get_embedder` later for higher quality, gated on data-egress co
 
 from __future__ import annotations
 
+import logging
 import os
 from typing import Protocol, runtime_checkable
 
+logger = logging.getLogger(__name__)
+
 DEFAULT_LOCAL_MODEL = "jinaai/jina-embeddings-v2-base-code"
 DEFAULT_LOCAL_DIM = 768
+
+
+def _optout_third_party_telemetry() -> None:
+    """Turn OFF the telemetry that onnxruntime (via fastembed) and the Hugging Face hub enable by
+    DEFAULT in their official builds. onnxruntime's shipped Privacy.md says telemetry is ON and is
+    disabled by setting ``ORT_DISABLE_TELEMETRY`` before onnxruntime initializes; the HF hub reads
+    ``HF_HUB_DISABLE_TELEMETRY`` on import. Auryn's semantic search is meant to be local-only, so we
+    opt the user out automatically -- no configuration, prompt or action required (issue #864).
+
+    ``setdefault`` is the whole mechanism: it never overrides a value the user set themselves, so
+    anyone who deliberately wants telemetry on (``ORT_DISABLE_TELEMETRY=0``) is still honored -- but
+    they have to opt *in*; the default involves them in nothing. Idempotent, so it is safe to call
+    both at import (below) and at each fastembed import site."""
+    os.environ.setdefault("ORT_DISABLE_TELEMETRY", "1")
+    os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
+
+
+def _disable_onnxruntime_telemetry_events() -> None:
+    """Belt to the env var's suspenders, for Windows. ``ORT_DISABLE_TELEMETRY`` disables onnxruntime's
+    1DS SDK path (Linux/macOS) but NOT its legacy Windows TraceLogging/ETW backend -- only the C API
+    ``DisableTelemetryEvents`` (exposed in Python as ``onnxruntime.disable_telemetry_events``) does. So
+    on Windows the env var alone leaves telemetry on; call this too, after onnxruntime is importable
+    and before the first inference session is created.
+
+    Best-effort and cross-platform (harmless where the env var already did the job): a wheel without
+    the API, or any failure, is ignored -- the env default still covers the 1DS path. onnxruntime may
+    still emit one minimal initialization event before this can run. See issue #864."""
+    try:
+        import onnxruntime
+
+        disable = getattr(onnxruntime, "disable_telemetry_events", None)
+        if callable(disable):
+            disable()
+    except Exception:  # noqa: BLE001 -- a telemetry opt-out must never break embedding
+        logger.debug("onnxruntime telemetry-disable API unavailable or failed", exc_info=True)
+
+
+# Run at import: this module is the sole gateway to fastembed/onnxruntime (the only `import
+# fastembed` in the codebase is lazy, inside the functions below), and any path that embeds imports
+# this module first -- so this lands before onnxruntime is ever initialized.
+_optout_third_party_telemetry()
 
 
 def embeddings_enabled(explicit: bool | None = None) -> bool:
@@ -119,6 +163,7 @@ def known_dim(model_id: str, *, auto_install: bool | None = None) -> int:
         return _KNOWN_DIMS[model_id]
     from auryn.core.plugins import ensure_importable
 
+    _optout_third_party_telemetry()  # before fastembed/onnxruntime import (co-located; #864)
     fastembed = ensure_importable("fastembed", "fastembed>=0.4", auto_install=auto_install)
     for spec in fastembed.TextEmbedding.list_supported_models():
         if spec.get("model") == model_id:
@@ -147,7 +192,9 @@ class FastEmbedEmbedder:
         if self._model is None:
             from auryn.core.plugins import ensure_importable
 
+            _optout_third_party_telemetry()  # before fastembed/onnxruntime import (co-located; #864)
             fastembed = ensure_importable("fastembed", "fastembed>=0.4", auto_install=self._auto_install)
+            _disable_onnxruntime_telemetry_events()  # Windows TraceLogging path, before the session (#864)
             self._model = fastembed.TextEmbedding(model_name=self.model_id)
         return self._model
 
