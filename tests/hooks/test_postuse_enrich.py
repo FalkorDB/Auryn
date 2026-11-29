@@ -37,40 +37,63 @@ def test_extract_identifier_phrase_and_short_decline():
 
 
 def test_bash_query_rg_identifier():
-    assert h._bash_query("rg get_connection packages/") == ("grep", "get_connection")
+    assert h._bash_query("rg get_connection packages/") == [("grep", "get_connection")]
 
 
 def test_bash_query_grep_with_flags():
-    assert h._bash_query("grep -rn reverse django/urls/") == ("grep", "reverse")
+    assert h._bash_query("grep -rn reverse django/urls/") == [("grep", "reverse")]
 
 
 def test_bash_query_cat_file():
-    assert h._bash_query("cat app/db.py") == ("read", "app/db.py")
+    assert h._bash_query("cat app/db.py") == [("read", "app/db.py")]
 
 
 def test_bash_query_declines_non_search():
-    assert h._bash_query("python manage.py test") is None
-    assert h._bash_query("git status") is None
-    assert h._bash_query("") is None
+    assert h._bash_query("python manage.py test") == []
+    assert h._bash_query("git status") == []
+    assert h._bash_query("") == []
 
 
 def test_bash_query_only_first_pipeline_stage():
-    # a search piped into something else is still a search
-    assert h._bash_query("rg reverse | head") == ("grep", "reverse")
+    # a search piped into something else is still a search (bare `head` downstream has no args)
+    assert h._bash_query("rg reverse | head") == [("grep", "reverse")]
 
 
 def test_bash_query_pipe_inside_quoted_regex():
     # a `\|` alternation inside quotes must not be mistaken for a shell pipe (real agent behaviour)
     cmd = r'grep -rn "def hybrid_search\|hybrid_search(" --include="*.py" /x | grep -i hybrid_search'
-    assert h._bash_query(cmd) == ("grep", "hybrid_search")
+    assert h._bash_query(cmd)[0] == ("grep", "hybrid_search")
 
 
 def test_bash_query_after_cd_and_sep():
-    assert h._bash_query("cd /x && rg get_connection") == ("grep", "get_connection")
+    assert h._bash_query("cd /x && rg get_connection") == [("grep", "get_connection")]
 
 
 def test_bash_query_grep_dash_e():
-    assert h._bash_query("grep -e get_connection app/db.py") == ("grep", "get_connection")
+    assert h._bash_query("grep -e get_connection app/db.py") == [("grep", "get_connection")]
+
+
+def test_bash_query_chain_keeps_later_searches():
+    # #871: the first search's multi-name pattern is unusable (-> ('grep', None)), but the later
+    # search in the same chained command must still surface as a candidate
+    cmd = r'cd src; grep -rn "fn a\|fn b" . | head; grep -rn build_batch .'
+    assert h._bash_query(cmd) == [("grep", None), ("grep", "build_batch")]
+
+
+def test_bash_query_chain_read_then_grep_yields_both():
+    # #871: a read of a file outside the repo must not swallow the grep after it
+    cmd = "cat ../notes/input.json | head; grep -rn build_batch ."
+    assert h._bash_query(cmd) == [("read", "../notes/input.json"), ("grep", "build_batch")]
+
+
+def test_bash_query_unknown_program_then_grep():
+    # #871: an unrecognised program (sed) is skipped, not a dead end
+    assert h._bash_query("sed -n 1,40p a.rs; grep -rn build_batch .") == [("grep", "build_batch")]
+
+
+def test_bash_query_own_args_not_parsed_as_programs():
+    # an argument that happens to name a read program must not become a candidate
+    assert h._bash_query("rg build_batch cat lib/") == [("grep", "build_batch")]
 
 
 # ── placeholder filtering (don't enrich on cross-repo/stdlib placeholders) ──────────────────
@@ -144,6 +167,79 @@ def test_enrich_grep_non_symbol_is_silent():
 def test_result_token_estimate():
     assert h.EnrichResult(context="abcd" * 10).injected_tokens == 10
     assert h.EnrichResult(context=None).injected_tokens == 0
+
+
+def test_enrich_bash_tries_later_candidates(monkeypatch):
+    """#871: the read candidate yields nothing; enrich must fall through to the later grep."""
+    cfg = h.HookConfig(graph_name="g")
+    ctx = h.GraphContext(cfg)
+    calls: list[tuple[str, str]] = []
+
+    def fake_read(event, fp, c, cf, *, trigger):
+        calls.append(("read", fp))
+        return h.EnrichResult(reason="no-graph-hit")
+
+    def fake_lookup(event, ident, c, cf, *, trigger):
+        calls.append(("grep", ident))
+        return h.EnrichResult(context="CTX", reason="ok")
+
+    monkeypatch.setattr(h, "_enrich_read", fake_read)
+    monkeypatch.setattr(h, "_enrich_symbol_lookup", fake_lookup)
+    event = {"tool_name": "Bash", "tool_input": {"command": "cat ../notes/x.json | head; grep -rn build_batch ."}}
+    r = h.enrich(event, ctx, cfg)
+    assert calls == [("read", "../notes/x.json"), ("grep", "build_batch")]
+    assert r.context == "CTX"
+
+
+def test_enrich_bash_search_not_symbol_reason():
+    # #871: a search WAS present but its pattern names several symbols -> its own reason, not
+    # the generic bash-not-search (which hides how often the hook sees a search and declines)
+    cfg = h.HookConfig()
+    event = {"tool_name": "Bash", "tool_input": {"command": r'grep -rn "fn a\|fn b" src/'}}
+    r = h.enrich(event, h.GraphContext(cfg), cfg)
+    assert not r.fired and r.reason == "bash-search-not-symbol"
+
+
+def test_enrich_read_deduped_by_file(monkeypatch):
+    """#871: a re-read of an already-enriched file (another line range) must not re-send the block."""
+    cfg = h.HookConfig(graph_name="g")
+    ctx = h.GraphContext(cfg)
+    ctx._status = {"has_data": True}
+    monkeypatch.setattr(h, "_repo_relative", lambda event, fp: "app/db.py")
+    monkeypatch.setattr(h, "_load_seen", lambda event, c: {"file:app/db.py"})
+    r = h._enrich_read({}, "app/db.py", ctx, cfg, trigger="Read db.py")
+    assert not r.fired and r.reason == "deduped"
+
+
+def test_loc_falls_back_to_defining_file():
+    # #870: Rust symbol nodes carry no path property of their own -- the locator must come from
+    # the defining File node instead of printing a bare `line 1561`
+    class _FakeGraph:
+        def ro_query(self, q, params):
+            rows = [["graph/src/runtime.rs"]] if q.startswith("MATCH (f:File)-[:DEFINES]") else []
+            return type("R", (), {"result_set": rows})()
+
+    node = {"id": "rust://p/x.fn.f()", "properties": {"line_start": 1561}}
+    assert h._loc(node, _FakeGraph()) == "graph/src/runtime.rs:1561"
+    assert h._loc(node) == "line 1561"  # no graph -> prior behaviour
+
+
+def test_file_defined_symbols_unions_direct_defines(monkeypatch):
+    """#870: ranges found SOME symbols (top-level types), but a Rust file's free functions and impl
+    methods attach only via File-DEFINES -- they must be unioned in, not skipped because the ranges
+    result was non-empty."""
+    import auryn.core.impact as impact_mod
+
+    monkeypatch.setattr(impact_mod, "symbols_in_ranges",
+                        lambda graph, ranges: ([{"id": "t1", "name": "Config", "kind": "Struct"}], {}))
+
+    class _FakeGraph:
+        def ro_query(self, q, params):
+            rows = [["m1", "run", "Method"], ["t1", "Config", "Struct"]] if "{path: $p}" in q else []
+            return type("R", (), {"result_set": rows})()
+
+    out = h._file_defined_symbols(_FakeGraph(), "graph/src/runtime.rs")
+    assert {s["id"] for s in out} == {"t1", "m1"}  # unioned, deduped by id
 
 
 def test_file_defined_symbols_suffix_fallback_runs(monkeypatch):

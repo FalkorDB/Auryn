@@ -173,14 +173,35 @@ class GraphContext:
 # ── small helpers ────────────────────────────────────────────────────────────────────────
 
 
-def _loc(node: dict) -> str:
-    """A ``path:line`` locator for a lean node dict, or ''."""
+def _loc(node: dict, graph=None) -> str:
+    """A ``path:line`` locator for a lean node dict, or ''. Some languages' symbol nodes carry no
+    path of their own (a Rust Function/Method's file lives only on its File node, #870) -- when a
+    graph is given, fall back to the defining File so the locator isn't a bare ``line 1561``."""
     props = node.get("properties") or {}
     path = props.get("file_path") or props.get("path") or props.get("module") or props.get("qualified_name")
     line = props.get("line_start") or props.get("line")
+    if not path and graph is not None:
+        path = _defining_file(graph, node.get("id"))
     if not path:
         return f"line {line}" if line else ""
     return f"{path}:{line}" if line else str(path)
+
+
+def _defining_file(graph, node_id: str | None) -> str | None:
+    """The path of the File that defines ``node_id``, via either file<->symbol attachment."""
+    if not node_id:
+        return None
+    for q in (
+        "MATCH (f:File)-[:DEFINES]->(n {id: $id}) RETURN f.path LIMIT 1",
+        "MATCH (n {id: $id})-[:DEFINED_IN]->(f:File) RETURN f.path LIMIT 1",
+    ):
+        try:
+            rows = graph.ro_query(q, {"id": node_id}).result_set
+        except Exception:
+            continue
+        if rows and rows[0][0]:
+            return str(rows[0][0])
+    return None
 
 
 def _is_real_definition(node: dict) -> bool:
@@ -329,7 +350,7 @@ def _symbol_block(ctx: GraphContext, node: dict, cfg: HookConfig) -> str | None:
     lines: list[str] = []
 
     header = f"{name} → {label}"
-    loc = _loc(node)
+    loc = _loc(node, graph)
     if loc:
         header += f"  {loc}"
     res = _resolution(node)
@@ -396,22 +417,27 @@ _BASH_READ = {"cat", "bat", "less", "head", "tail"}
 _BASH_SEP = {"|", "||", "&&", ";", ">", ">>", "2>", "&"}
 
 
-def _bash_query(command: str) -> tuple[str, str] | None:
-    """Parse a Bash command into ('grep', identifier) or ('read', filepath) when it contains a
-    recognisable ripgrep/grep/cat -- the reflex searches agents run through the shell instead of
-    the Grep/Read tools. Conservative: returns None on anything ambiguous.
+def _bash_query(command: str) -> list[tuple[str, str | None]]:
+    """Parse a Bash command into its ('grep', identifier) / ('read', filepath) candidates, in
+    command order -- the reflex searches agents run through the shell instead of the Grep/Read
+    tools. Agents chain these (`sed -n 1,40p a.rs; grep -rn build_batch .`), and the first
+    search/read is often not the usable one, so EVERY candidate is returned and ``enrich`` tries
+    them until one lands (#871). A search whose pattern isn't a single identifier yields
+    ('grep', None) -- unusable, but it lets the caller report `bash-search-not-symbol` instead of
+    pretending the command held no search at all.
 
-    Tokenised with shlex FIRST (so pipes/metachars inside a quoted regex don't fool us), then we
-    scan for the first search/read program anywhere in the command (handles `cd x && rg foo`,
-    `grep ... | head`) and read its first positional argument up to the next shell separator."""
+    Tokenised with shlex FIRST (so pipes/metachars inside a quoted regex don't fool us); each
+    matched program's arguments are consumed up to the next shell separator, so an argument that
+    happens to name a search/read program (`rg foo cat lib/`) is never parsed as one."""
     if not command:
-        return None
+        return []
     try:
         import shlex
 
         tokens = shlex.split(command)
     except ValueError:
-        return None
+        return []
+    out: list[tuple[str, str | None]] = []
     i = 0
     while i < len(tokens):
         prog = os.path.basename(tokens[i])
@@ -422,14 +448,15 @@ def _bash_query(command: str) -> tuple[str, str] | None:
                 if not tokens[j].startswith("-"):
                     positionals.append(tokens[j])
                 j += 1
-            if not positionals:
-                return None
-            if prog in _BASH_SEARCH:
-                ident = _extract_identifier(positionals[0])
-                return ("grep", ident) if ident else None
-            return ("read", positionals[0])
-        i += 1
-    return None
+            if positionals:
+                if prog in _BASH_SEARCH:
+                    out.append(("grep", _extract_identifier(positionals[0])))
+                else:
+                    out.append(("read", positionals[0]))
+            i = j  # resume at the separator -- this program's own args are consumed
+        else:
+            i += 1
+    return out
 
 
 def enrich(event: dict, ctx: GraphContext, cfg: HookConfig) -> EnrichResult:
@@ -447,13 +474,22 @@ def enrich(event: dict, ctx: GraphContext, cfg: HookConfig) -> EnrichResult:
         return _enrich_symbol_lookup(event, ident, ctx, cfg, trigger=f'Grep "{ti.get("pattern", "")}"')
 
     if tool == "Bash":
-        parsed = _bash_query(ti.get("command", ""))
-        if not parsed:
-            return EnrichResult(reason="bash-not-search")
-        kind, arg = parsed
-        if kind == "grep":
-            return _enrich_symbol_lookup(event, arg, ctx, cfg, trigger=f'Bash grep "{arg}"')
-        return _enrich_read(event, arg, ctx, cfg, trigger=f"Bash cat {arg}")
+        candidates = _bash_query(ti.get("command", ""))
+        usable = [(kind, arg) for kind, arg in candidates if arg]
+        if not usable:
+            # a search WAS present but its pattern wasn't one identifier -> report that honestly,
+            # so metrics show how often the hook sees a search and declines it (#871)
+            return EnrichResult(reason="bash-search-not-symbol" if candidates else "bash-not-search")
+        first: EnrichResult | None = None
+        for kind, arg in usable[:3]:  # bounded: each attempt costs graph queries
+            if kind == "grep":
+                result = _enrich_symbol_lookup(event, arg, ctx, cfg, trigger=f'Bash grep "{arg}"')
+            else:
+                result = _enrich_read(event, arg, ctx, cfg, trigger=f"Bash cat {arg}")
+            if result.context:
+                return result
+            first = first or result
+        return first
 
     if tool == "Read":
         fp = ti.get("file_path")
@@ -502,6 +538,12 @@ def _enrich_read(event: dict, file_path: str, ctx: GraphContext, cfg: HookConfig
     from auryn.core import impact as impact_mod
 
     rel = _repo_relative(event, file_path) or file_path
+    seen = _load_seen(event, cfg)
+    file_key = f"file:{rel}"
+    if file_key in seen:
+        # a re-read of the same file (another line range, a later cat) would re-send the identical
+        # blast-radius block -- dedup by file, the way symbols are deduped by id (#871)
+        return EnrichResult(reason="deduped")
     try:
         syms = _file_defined_symbols(ctx.graph, rel)
     except Exception:
@@ -509,7 +551,6 @@ def _enrich_read(event: dict, file_path: str, ctx: GraphContext, cfg: HookConfig
     if not syms:
         return EnrichResult(reason="no-graph-hit")
 
-    seen = _load_seen(event, cfg)
     from auryn.core import graph_queries as gq
 
     # each symbol's linkage_key twin (where cross-repo caller edges may live) -> unioned in below
@@ -547,31 +588,51 @@ def _enrich_read(event: dict, file_path: str, ctx: GraphContext, cfg: HookConfig
         # nothing outside the file depends on it -- low signal, stay quiet
         return EnrichResult(reason="no-external-deps")
 
+    seen.add(file_key)  # only a FIRED read is deduped; silent files stay cheap to re-check
     _save_seen(event, cfg, seen)
     return EnrichResult(context=_envelope(ctx, cfg, trigger, "\n".join(lines)), reason="ok",
                         symbols=[s["name"] for _t, s, _n in ranked[:shown]])
 
 
+# The File-[:DEFINES]->symbol targets worth listing as a file's surface: callables + named types.
+# Containers (Module/Crate/Package) and leaf members (Const/Field/Parameter) are excluded -- they
+# are not what "this file defines, and who depends on it" means to a reader.
+_DEFINES_SURFACE = "(n:Function OR n:Method OR n:Class OR n:Struct OR n:Enum OR n:Interface)"
+
+
 def _file_defined_symbols(graph, path: str) -> list[dict]:
     """Symbols defined in ``path`` -- exact file match first, then a path-suffix fallback so a
-    graph indexed under a different root (src-layout, monorepo subdir) still resolves. Covers the
-    same three file<->symbol attachments as ``impact.symbols_in_ranges``."""
+    graph indexed under a different root (src-layout, monorepo subdir) still resolves. Unions
+    ``impact.symbols_in_ranges`` with the File node's direct ``DEFINES`` targets: a Rust file's
+    free functions and impl methods attach ONLY there, so ranges alone saw 4 of a file's 56
+    symbols and the hook stayed silent (#870)."""
     from auryn.core import impact as impact_mod
-    from auryn.core.graph_client import semantic_label  # used only by the suffix-fallback queries below
+    from auryn.core.graph_client import semantic_label
 
     syms, _mapped = impact_mod.symbols_in_ranges(graph, {path: [(0, 10**9)]})
-    if syms:
-        return syms
+    found: dict[str, dict] = {s["id"]: s for s in syms}
+    try:
+        for nid, name, kind in graph.ro_query(
+            f"MATCH (f:File {{path: $p}})-[:DEFINES]->(n) WHERE {_DEFINES_SURFACE} "
+            "RETURN n.id, n.name, " + semantic_label("n"), {"p": path},
+        ).result_set:
+            if nid:
+                found.setdefault(str(nid), {"id": str(nid), "name": name, "kind": kind})
+    except Exception:
+        pass
+    if found:
+        return list(found.values())
     segs = [s for s in path.replace("\\", "/").split("/") if s]
     if not segs:
         return []
     suffix = "/" + "/".join(segs[-2:])  # last two components -> specific enough for a hint
-    found: dict[str, dict] = {}
     for q in (
         "MATCH (n) WHERE n.file_path ENDS WITH $s AND n.line_start > 0 RETURN n.id, n.name, " + semantic_label("n"),
         "MATCH (m)-[:HAS_FUNCTION|HAS_METHOD|HAS_PROCEDURE|HAS_TYPE]->(n) "
         "WHERE m.file_path ENDS WITH $s OR m.path ENDS WITH $s RETURN n.id, n.name, " + semantic_label("n"),
         "MATCH (n)-[:DEFINED_IN]->(f) WHERE f.path ENDS WITH $s OR f.file_path ENDS WITH $s "
+        "RETURN n.id, n.name, " + semantic_label("n"),
+        f"MATCH (f:File)-[:DEFINES]->(n) WHERE f.path ENDS WITH $s AND {_DEFINES_SURFACE} "
         "RETURN n.id, n.name, " + semantic_label("n"),
     ):
         try:
