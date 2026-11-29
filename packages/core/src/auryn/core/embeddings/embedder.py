@@ -26,6 +26,27 @@ DEFAULT_LOCAL_MODEL = "jinaai/jina-embeddings-v2-base-code"
 DEFAULT_LOCAL_DIM = 768
 
 
+def _optout_third_party_telemetry() -> None:
+    """Turn OFF the telemetry that onnxruntime (via fastembed) and the Hugging Face hub enable by
+    DEFAULT in their official builds. onnxruntime's shipped Privacy.md says telemetry is ON and is
+    disabled by setting ``ORT_DISABLE_TELEMETRY`` before onnxruntime initializes; the HF hub reads
+    ``HF_HUB_DISABLE_TELEMETRY`` on import. Auryn's semantic search is meant to be local-only, so we
+    opt the user out automatically -- no configuration, prompt or action required (issue #864).
+
+    ``setdefault`` is the whole mechanism: it never overrides a value the user set themselves, so
+    anyone who deliberately wants telemetry on (``ORT_DISABLE_TELEMETRY=0``) is still honored -- but
+    they have to opt *in*; the default involves them in nothing. Idempotent, so it is safe to call
+    both at import (below) and at each fastembed import site."""
+    os.environ.setdefault("ORT_DISABLE_TELEMETRY", "1")
+    os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
+
+
+# Run at import: this module is the sole gateway to fastembed/onnxruntime (the only `import
+# fastembed` in the codebase is lazy, inside the functions below), and any path that embeds imports
+# this module first -- so this lands before onnxruntime is ever initialized.
+_optout_third_party_telemetry()
+
+
 def embeddings_enabled(explicit: bool | None = None) -> bool:
     """Whether the ingest pipeline builds embeddings after a sync. **On by default.** Embeddings are
     built by a detached background daemon, off the ingest critical path (see embeddings.daemon), so
@@ -119,6 +140,7 @@ def known_dim(model_id: str, *, auto_install: bool | None = None) -> int:
         return _KNOWN_DIMS[model_id]
     from auryn.core.plugins import ensure_importable
 
+    _optout_third_party_telemetry()  # before fastembed/onnxruntime import (co-located; #864)
     fastembed = ensure_importable("fastembed", "fastembed>=0.4", auto_install=auto_install)
     for spec in fastembed.TextEmbedding.list_supported_models():
         if spec.get("model") == model_id:
@@ -147,6 +169,7 @@ class FastEmbedEmbedder:
         if self._model is None:
             from auryn.core.plugins import ensure_importable
 
+            _optout_third_party_telemetry()  # before fastembed/onnxruntime import (co-located; #864)
             fastembed = ensure_importable("fastembed", "fastembed>=0.4", auto_install=self._auto_install)
             self._model = fastembed.TextEmbedding(model_name=self.model_id)
         return self._model

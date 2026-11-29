@@ -222,7 +222,10 @@ Build vector + full-text indexes for a graph's callables/types/files — what po
 `search_code` (hybrid: lexical + semantic) tool. Idempotent (only un-embedded nodes are
 processed). `--model` overrides the local embedding model; `--reembed` rebuilds everything (after
 a model change); `--graph-name` + connection options. The local model auto-installs on first use
-(opt-out; `AURYN_AUTO_INSTALL=0`).
+(opt-out; `AURYN_AUTO_INSTALL=0`). Semantic search is local-only: Auryn disables the telemetry that
+onnxruntime and the Hugging Face hub ship on by default (sets `ORT_DISABLE_TELEMETRY=1` and
+`HF_HUB_DISABLE_TELEMETRY=1` before the model loads, automatically — no configuration needed). To
+re-enable, export either variable set to `0` yourself.
 
 ### `impact`
 "What will this change break?" — the blast radius of a diff. Diffs the working tree (or a git
