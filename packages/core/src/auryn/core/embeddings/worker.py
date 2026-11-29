@@ -155,12 +155,21 @@ def _chunked(items: list, size: int):
 def _scan_pending(writer: GraphWriter, labels: tuple[str, ...]) -> list[tuple[str, str, dict]]:
     """(kind_label, node_id, props) for every embeddable node with content but no embedding yet.
     One index-backed query per label; only the properties the document assembler needs are
-    fetched (not full nodes)."""
+    fetched (not full nodes).
+
+    On FalkorDB 4.18 a label scan can still list a deleted node -- one made before the graph grew
+    past 16,384 nodes and deleted through its second label, the way linkage deletes an absorbed
+    `Function:Entity` placeholder by `Entity` (fixed in FalkorDB 4.20). It has no labels and no
+    properties, and reading any property of it fails with "Attempted to access undefined
+    attribute", which would abort the whole run. `size(keys(n)) > 0` skips it, and it has to be
+    the first term of the WHERE: FalkorDB evaluates AND left to right and stops at the first false
+    term."""
     pending: list[tuple[str, str, dict]] = []
     for label in labels:
         query = (
             f"MATCH (n:{label}) "
-            "WHERE n.embedding IS NULL AND (coalesce(n.source, '') <> '' OR coalesce(n.doc, '') <> '') "
+            "WHERE size(keys(n)) > 0 AND n.embedding IS NULL "
+            "AND (coalesce(n.source, '') <> '' OR coalesce(n.doc, '') <> '') "
             "RETURN n.id, n.name, n.qualified_name, n.doc, n.source, n._fingerprint"
         )
         for node_id, name, qname, doc, source, fp in writer.ro_query(query).result_set:
@@ -174,11 +183,12 @@ def _scan_pending(writer: GraphWriter, labels: tuple[str, ...]) -> list[tuple[st
 def _scan_pending_containers(writer: GraphWriter, labels: tuple[str, ...]) -> list[tuple[str, str, dict]]:
     """(kind_label, node_id, props) for every container node (File/Module/Package/...) without an
     embedding yet. Containers store no `source`, so the filter is just embedding-absence; whether
-    a container is worth embedding is decided later, once its symbol inventory is gathered."""
+    a container is worth embedding is decided later, once its symbol inventory is gathered. Deleted
+    nodes a label scan still lists are skipped first (see _scan_pending)."""
     pending: list[tuple[str, str, dict]] = []
     for label in labels:
         query = (
-            f"MATCH (c:{label}) WHERE c.embedding IS NULL "
+            f"MATCH (c:{label}) WHERE size(keys(c)) > 0 AND c.embedding IS NULL "
             "RETURN c.id, c.name, c.qualified_name, c.doc, c._fingerprint"
         )
         for node_id, name, qname, doc, fp in writer.ro_query(query).result_set:
@@ -325,8 +335,9 @@ def build_lexical_index(writer: GraphWriter) -> bool:
     for scan_label in _SOURCE_BEARING_LABELS + _CONTAINER_SCAN_LABELS:
         # Only content-bearing nodes, and only those not already labelled (so a resync labels just the
         # new ones). A single SET per label -- the whole point is to avoid the per-node model compute.
+        # Deleted nodes a label scan still lists are skipped first (see _scan_pending).
         writer.query(
-            f"MATCH (n:{scan_label}) WHERE NOT n:{label} "
+            f"MATCH (n:{scan_label}) WHERE size(keys(n)) > 0 AND NOT n:{label} "
             "AND (coalesce(n.name, '') <> '' OR coalesce(n.doc, '') <> '') "
             f"SET n:{label}"
         )
