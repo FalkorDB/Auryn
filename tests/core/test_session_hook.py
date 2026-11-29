@@ -4,6 +4,7 @@ repo that has a graph, silence everywhere else, and it never fails a session sta
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -36,7 +37,8 @@ def _repo(path: Path) -> Path:
 
 
 def _run_hook(stdin: str, env_home: Path, cwd: Path | None = None) -> subprocess.CompletedProcess:
-    env = {"AURYN_HOME": str(env_home), "PATH": "/usr/bin:/bin", "HOME": str(env_home)}
+    env = {"AURYN_HOME": str(env_home), "PATH": "/usr/bin:/bin", "HOME": str(env_home),
+           "AURYN_SURFACE": os.environ.get("AURYN_SURFACE", "")}  # the surface conftest pins
     return subprocess.run(
         [sys.executable, "-m", "auryn", "hook", "session-start"],
         input=stdin, capture_output=True, text=True, env=env, cwd=cwd, timeout=30,

@@ -50,6 +50,13 @@ def _reap_test_embedded_servers(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _combined_surface_by_default(monkeypatch):
+    """proto/explore-answers makes "explore" the default surface (core/surface.py); the suite was
+    written for "combined", so tests run there unless they set AURYN_SURFACE themselves."""
+    monkeypatch.setenv("AURYN_SURFACE", "combined")
+
+
+@pytest.fixture(autouse=True)
 def _no_auto_install(monkeypatch):
     """Auto-install of missing ingestor plugins is opt-OUT (on by default), so a fixture
     containing a catalogued file type (.c/.go/.ts/...) would otherwise trigger a real PyPI

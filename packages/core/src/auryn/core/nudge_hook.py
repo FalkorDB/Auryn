@@ -262,6 +262,12 @@ def nudge_text(graph, symbols: list[str], paths: list[str], roots: list[Path]) -
             lead = f"[auryn] `{name}` is at {best.location()} ({callers} callers, {callees} callees{more}). "
             if not surface.has_ask():  # PR #791's surface
                 return lead + _EVIDENCE_TOOLS_PHRASE
+            if surface.explore():
+                return (
+                    lead + f'{TOOL_NAME}("{name}") returns its source, line-numbered like Read, with its callers '
+                    f"and callees in one call -- or ask in plain words (\"how does {name} work\"); treat what it "
+                    f"returns as read."
+                )
             return (
                 lead + f'{TOOL_NAME}("{name}") gives its callers and callees in one call -- or ask in plain '
                 f'words ("what breaks if {name} changes", "which endpoints reach {name}"); load it with '
@@ -280,6 +286,10 @@ def nudge_text(graph, symbols: list[str], paths: list[str], roots: list[Path]) -
         ).result_set
         if rows and not surface.has_ask():
             return f"[auryn] {rows[0][0]} is in the code graph. " + _EVIDENCE_TOOLS_PHRASE
+        if rows and surface.explore():
+            return (f"[auryn] {rows[0][0]} is in the code graph. {TOOL_NAME}(\"{rows[0][0]}\") returns its "
+                    "current source, line-numbered like Read, with what it defines -- or ask a question about it "
+                    "in plain words; treat what it returns as read.")
         if rows:
             return (
                 f"[auryn] {rows[0][0]} is in the code graph. {TOOL_NAME}(\"<your question>\") answers "
@@ -294,6 +304,10 @@ def nudge_text(graph, symbols: list[str], paths: list[str], roots: list[Path]) -
             ).result_set
             if n and n[0][0] and not surface.has_ask():
                 return f"[auryn] {rel}/ has {n[0][0]} indexed files in the code graph. " + _EVIDENCE_TOOLS_PHRASE
+            if n and n[0][0] and surface.explore():
+                return (f"[auryn] {rel}/ has {n[0][0]} indexed files in the code graph. {TOOL_NAME}(\"<your "
+                        "question>\") returns the source of the code it needs, line-numbered like Read, in one "
+                        "call; treat what it returns as read.")
             if n and n[0][0]:
                 return (
                     f"[auryn] {rel}/ has {n[0][0]} indexed files in the code graph. "

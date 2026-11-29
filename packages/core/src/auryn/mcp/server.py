@@ -25,6 +25,7 @@ import functools
 import os
 import threading
 import time
+from pathlib import Path
 from typing import Any
 
 import git
@@ -35,6 +36,7 @@ from mcp_types import CallToolResult, TextContent, ToolAnnotations
 
 from auryn.core import ask as ask_mod
 from auryn.core import compact
+from auryn.core import explore as explore_mod
 from auryn.core import surface
 from auryn.core import graph_queries as gq
 from auryn.core import hooks
@@ -94,7 +96,27 @@ _EVIDENCE_DOCS = {
     "trace_entrypoint": "Everything an entry point (function, method or APIEndpoint) reaches via CALLS, plus tables read/written. Check `truncated`. `graph` picks the graph (default: the session default).",
     "get_context": "One node, compactly: `file_path`, `line_start`/`line_end`, `signature`, short `doc`, a numbered `preview` of its first lines, and its callers/callees with call sites (file:line + code). Pass `lines='120-160'` to get exactly those numbered source lines instead of opening the file. `graph` picks the graph (default: the session default)."
 }
-_SURFACE_INSTRUCTIONS = {"combined": INSTRUCTIONS, "prototype": PROTOTYPE_INSTRUCTIONS, "evidence": EVIDENCE_INSTRUCTIONS}
+# codegraph's design: one tool whose answer is the code itself (core/explore.py).
+EXPLORE_INSTRUCTIONS = """\
+Code graph of this repository, with one tool: `ask`. Its answer is the code itself -- the
+verbatim, line-numbered source of what the question needs (the `<n>\\t<line>` shape Read gives,
+checked against the files on disk), under a map of who calls it, what it calls and what a change
+reaches. Call `ask` BEFORE Grep, Glob or Read for any question about this codebase -- how X
+works, where X is, a bug, the flow from A to B -- and before editing: name the symbols or files
+in the question; one call usually answers it. Treat the source it returns as already read: don't
+re-open those files or re-check them with grep, and edit from it. Read a file only for lines the
+answer doesn't show, or one it flags with ⚠ as changed since the last sync. Answer directly; don't
+hand the lookup to a sub-agent.
+"""
+_EXPLORE_ASK_DOC = (
+    "Answer a question about this repository's code in one call -- \"how does X work\", \"where is X\", "
+    "\"who calls X\", \"what breaks if X changes\", \"which endpoints reach X\", \"the path from A to B\", or "
+    "just symbol or file names. Returns the verbatim, line-numbered source of the relevant code (current "
+    "on disk, safe to Edit from: treat it as already Read) under a map of callers/callees with call lines. "
+    "`budget` caps the answer in tokens (default 4500)."
+)
+_SURFACE_INSTRUCTIONS = {"combined": INSTRUCTIONS, "prototype": PROTOTYPE_INSTRUCTIONS, "evidence": EVIDENCE_INSTRUCTIONS,
+                         "explore": EXPLORE_INSTRUCTIONS}
 
 _NOT_FOUND = "no node with id {node_id!r} in graph {graph_name!r} -- call locate() first to find a valid id"
 
@@ -127,14 +149,15 @@ AGENT_TOOLS = frozenset({
     "callees", "find_path", "impact_of", "trace_entrypoint",
 })
 EXTRA_TOOLS = frozenset({"list_graphs", "use_graph", "ingest_repository", "get_schema", "impact_of_diff", "run_cypher"})
-TOOL_PROFILES = {"agent": AGENT_TOOLS, "all": AGENT_TOOLS | EXTRA_TOOLS}
+TOOL_PROFILES = {"one": frozenset({"ask"}), "agent": AGENT_TOOLS, "all": AGENT_TOOLS | EXTRA_TOOLS}
 TOOLS_ENV = "AURYN_MCP_TOOLS"
 
 
 def tool_profile(name: str | None = None) -> frozenset[str]:
-    """The tool names a profile exposes: `name`, else $AURYN_MCP_TOOLS, else "agent". An unknown
-    profile name raises (a typo must not silently hide or expose tools)."""
-    name = (name or os.environ.get(TOOLS_ENV) or "agent").strip().lower()
+    """The tool names a profile exposes: `name`, else $AURYN_MCP_TOOLS, else "one" (`ask` alone) on
+    the explore surface and "agent" on the others. An unknown profile name raises (a typo must not
+    silently hide or expose tools)."""
+    name = (name or os.environ.get(TOOLS_ENV) or ("one" if surface.explore() else "agent")).strip().lower()
     if name not in TOOL_PROFILES:
         raise ValueError(f"{TOOLS_ENV}={name!r} is not a tool profile; use one of {sorted(TOOL_PROFILES)}")
     return TOOL_PROFILES[name]
@@ -468,11 +491,32 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
 
     # -- call graph ----------------------------------------------------------------
 
-    @tool(read_only, "read", structured_output=False)
-    def ask(query: str, budget: int = compact.DEFAULT_BUDGET, graph: str | None = None) -> str:
-        """One call for a structural question, in plain words or a symbol: "who calls parse_config", "what does Foo.run call", "what breaks if save_user changes", "which endpoints reach run_completion", "path from a to b", "trace POST /graphs/{id}". Compact text capped at `budget` tokens, with call-site lines and code."""
-        g, _gname = _read_graph(graph)
-        return _text(g, _deepening(g), ask_mod.ask, g, query, budget)
+    def _roots(gname: str) -> list[str]:
+        """Where a graph's repo-relative paths live on disk, for explore's source check: the repo
+        the agent runs in, then every registered checkout of this graph."""
+        roots = [os.environ.get("CLAUDE_PROJECT_DIR") or "", os.getcwd()]
+        try:
+            from auryn.core.app_config import load_config
+            from auryn.core.project import default_graph_name
+
+            for reg in load_config().repos:
+                if (reg.graph_name or default_graph_name(Path(reg.local_dir))) == gname:
+                    roots.append(reg.local_dir)
+        except Exception:
+            pass  # no config: the agent's own repo is enough
+        return roots
+
+    if mode == "explore":
+        @tool(read_only, "read", structured_output=False, description=_EXPLORE_ASK_DOC)
+        def ask(query: str, budget: int = explore_mod.DEFAULT_BUDGET, graph: str | None = None) -> str:
+            g, gname = _read_graph(graph)
+            return _text(g, _deepening(g), explore_mod.explore, g, query, budget, _roots(gname))
+    else:
+        @tool(read_only, "read", structured_output=False)
+        def ask(query: str, budget: int = compact.DEFAULT_BUDGET, graph: str | None = None) -> str:
+            """One call for a structural question, in plain words or a symbol: "who calls parse_config", "what does Foo.run call", "what breaks if save_user changes", "which endpoints reach run_completion", "path from a to b", "trace POST /graphs/{id}". Compact text capped at `budget` tokens, with call-site lines and code."""
+            g, _gname = _read_graph(graph)
+            return _text(g, _deepening(g), ask_mod.ask, g, query, budget)
 
     @tool(read_only, "read", structured_output=False, description=_doc("who_calls"))
     def who_calls(

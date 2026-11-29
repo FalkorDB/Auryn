@@ -116,6 +116,12 @@ def note(root: Path) -> str:
            f"select:{TOOL_NAME}).")
     if mode == "prototype":  # the iteration-2 rule, as benchmarked on 16 Nov
         return head + ask + " Read files only for the lines its answer points to." + tail
+    if mode == "explore":  # its answer is the source itself (core/explore.py)
+        # No ToolSearch step: this surface's one tool is loaded up front (alwaysLoad), and naming
+        # the step made half the agents spend a turn on it (A/B, 29 Nov).
+        return (head + f"call {TOOL_NAME} with the question in plain words or the symbol/file names. It "
+                "returns the code itself, line-numbered like Read: treat it as read and edit from it; read "
+                "files only for lines it doesn't show." + tail)
     return (head + ask + " Its answers give file:line and the code at each call site: cite them, "
             "and read files only for lines they don't show." + tail)
 

@@ -13,6 +13,7 @@ its budgeted neighbourhood (callers + callees), which answers most "what is X" q
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass, field
 
 from auryn.core import compact as cx
 from auryn.core import graph_queries as gq
@@ -84,15 +85,19 @@ def _candidates(query: str) -> list[str]:
     return list(dict.fromkeys(out + strong + weak + last))
 
 
-def _resolve_first(graph, cands: list[str], n: int = 1, *, prefer_callable: bool = True):
+def _resolve_first(graph, cands: list[str], n: int = 1, *, prefer_callable: bool = True,
+                   skip_external: bool = False):
     """The first `n` candidates that resolve to exactly one symbol, as (hit, the text that named
-    it), plus the first ambiguity seen."""
+    it), plus the first ambiguity seen. `skip_external` passes over names that resolve only to a
+    symbol outside the graph (`SQL` -> psycopg2.sql.SQL)."""
     found: list[tuple[cx.Hit, str]] = []
     ambiguous = None
     for c in cands:
         try:
             hit, amb = cx.resolve(graph, c, prefer_callable=prefer_callable)
         except cx.SymbolNotFound:
+            continue
+        if hit is not None and skip_external and hit.external:
             continue
         if hit is not None:
             if all(h.id != hit.id for h, _ in found):
@@ -104,48 +109,98 @@ def _resolve_first(graph, cands: list[str], n: int = 1, *, prefer_callable: bool
     return found, ambiguous
 
 
-def ask(graph, query: str, budget: int | None = None) -> str:
+@dataclass
+class Plan:
+    """What a question asks for, read from its wording: the traversal (`kind`) and the symbols it
+    names. `ask` renders it as the compact map; core/explore.py also returns the source of the
+    symbols it names. `kind` is one of route, path, ambiguous, none, endpoints, trace, callees,
+    callers, impact, neighbourhood."""
+    kind: str
+    query: str
+    cands: list[str] = field(default_factory=list)
+    sym: cx.Hit | None = None
+    other: cx.Hit | None = None  # the second end of a path
+    endpoint_id: str | None = None  # an endpoint named by its route ("POST /graphs/{id}")
+    depth: int = 1
+    direction: str = "upstream"  # impact only
+    text: str | None = None  # the candidate list of an ambiguous name
+    named: str | None = None  # the text in the question that named `sym`
+
+
+def route(graph, query: str, *, explore: bool = False) -> Plan:
+    """The traversal a question asks for and the symbol(s) it names (no rendering). `explore`
+    (core/explore.py) tries code-like names (`run_confirmed`, `Store.save`, `streamQuery`) before
+    capitalised words (`SQL`, `Flow`) and skips names found only outside the graph."""
     q = (query or "").strip()
     if not q:
         raise ValueError("ask needs a question or a symbol name")
     low = q.lower()
 
-    route = _ROUTE.search(q)
-    if route:
-        ep = _endpoint_by_route(graph, route.group(1).upper(), route.group(2))
+    route_m = _ROUTE.search(q)
+    if route_m:
+        ep = _endpoint_by_route(graph, route_m.group(1).upper(), route_m.group(2))
         if ep is not None:
-            return cx.trace(graph, ep, budget=budget)
+            return Plan("route", q, endpoint_id=ep)
 
     cands = _candidates(q)
+    if explore:
+        ticked = {m.group(1).strip() for m in _TICK.finditer(q)}
+        cands.sort(key=lambda c: 0 if c in ticked else 1 if re.search(r"[_.:]|[a-z][A-Z]", c) else 2)
     if _PATH.search(low):
-        found, _ = _resolve_first(graph, cands, 2)
+        found, _ = _resolve_first(graph, cands, 2, skip_external=explore)
         if len(found) == 2:  # "from A to B": order by where each name appears in the question
             found.sort(key=lambda pair: low.find(pair[1].lower()))
-            return path_answer(graph, found[0][0], found[1][0], budget)
+            return Plan("path", q, cands, sym=found[0][0], other=found[1][0])
 
-    found, ambiguous = _resolve_first(graph, cands, 1)
+    found, ambiguous = _resolve_first(graph, cands, 1, skip_external=explore)
     if not found:
         if ambiguous:
-            return ambiguous
-        return _no_symbol(graph, q, cands, budget)
+            return Plan("ambiguous", q, cands, text=ambiguous)
+        return Plan("none", q, cands)
     sym, named = found[0]
     # Read the intent from the question minus the symbol, so `who calls route` isn't taken as an
     # endpoint question and `trace_request` isn't a trace.
     low = re.sub(rf"(?<![\w.]){re.escape(named.lower())}(?![\w])", " ", low)
-    deep = bool(_DEEP.search(low))
+    depth = 3 if _DEEP.search(low) else 1
 
     if _ENDPOINTS.search(low) and not _TRACE.search(low):
-        return endpoints_answer(graph, sym, budget)
+        return Plan("endpoints", q, cands, sym=sym, named=named)
     if _TRACE.search(low):
-        return cx.trace(graph, sym.id, budget=budget)
+        return Plan("trace", q, cands, sym=sym, named=named)
     if _CALLEES.search(low):
-        return cx.calls(graph, sym.id, "callees", 3 if deep else 1, budget=budget)
+        return Plan("callees", q, cands, sym=sym, depth=depth, named=named)
     if _CALLERS.search(low):
-        return cx.calls(graph, sym.id, "callers", 3 if deep else 1, budget=budget)
+        return Plan("callers", q, cands, sym=sym, depth=depth, named=named)
     if _IMPACT.search(low):
-        direction = "downstream" if "downstream" in low else "upstream"
-        return cx.impact(graph, sym.id, direction, budget=budget)
+        return Plan("impact", q, cands, sym=sym, named=named,
+                    direction="downstream" if "downstream" in low else "upstream")
+    return Plan("neighbourhood", q, cands, sym=sym, named=named)
+
+
+def answer(graph, plan: Plan, budget: int | None = None) -> str:
+    """The compact text answer for a plan (what `ask` returns)."""
+    kind, sym = plan.kind, plan.sym
+    if kind == "route":
+        return cx.trace(graph, plan.endpoint_id, budget=budget)
+    if kind == "path":
+        return path_answer(graph, sym, plan.other, budget)
+    if kind == "ambiguous":
+        return plan.text
+    if kind == "none":
+        return _no_symbol(graph, plan.query, plan.cands, budget)
+    if kind == "endpoints":
+        return endpoints_answer(graph, sym, budget)
+    if kind == "trace":
+        return cx.trace(graph, sym.id, budget=budget)
+    if kind in ("callees", "callers"):
+        return cx.calls(graph, sym.id, kind, plan.depth, budget=budget)
+    if kind == "impact":
+        return cx.impact(graph, sym.id, plan.direction, budget=budget)
     return neighbourhood(graph, sym, budget)
+
+
+def ask(graph, query: str, budget: int | None = None) -> str:
+    return answer(graph, route(graph, query), budget)
 
 
 # -- answers ------------------------------------------------------------------------------------
