@@ -147,6 +147,14 @@ def test_bash_query_newline_separates_commands():
         ("grep", None), ("grep", "build_batch")]
 
 
+def test_bash_query_quoted_newlines_and_continuations():
+    # a newline INSIDE quotes is text, not a command boundary -- the interior line must not read
+    # as a search (#885 review r6) ...
+    assert h._bash_query("printf 'hello\ngrep build_batch .\nworld'") == []
+    # ... and a backslash-newline continuation keeps one command across lines
+    assert h._bash_query("grep \\\nbuild_batch .") == [("grep", "build_batch")]
+
+
 def test_bash_query_value_flags_are_per_program():
     # `-n` is a boolean line-number flag for grep/rg/cat -- it must NOT consume the pattern/file;
     # only for head/tail does it take a count (#885 review r2)

@@ -475,13 +475,46 @@ def _bash_query(command: str) -> list[tuple[str, str | None]]:
     if not command:
         return []
     out: list[tuple[str, str | None]] = []
-    # bash ends a command at an unquoted newline exactly like `;`, but shlex treats newlines as
-    # plain whitespace -- so split lines first, or the next line's command is consumed as this
-    # one's arguments. (A newline INSIDE a quoted pattern leaves both halves unparseable -> those
-    # segments contribute nothing; multi-line patterns aren't a candidate we could use anyway.)
-    for segment in command.split("\n"):
+    # bash ends a command at an UNQUOTED, UNESCAPED newline exactly like `;`, but shlex treats
+    # newlines as plain whitespace -- so split commands first, or the next line's command is
+    # consumed as this one's arguments. Quote-aware: a newline inside quotes is text (a multi-line
+    # printf's interior lines must not read as commands), and a backslash-newline continuation
+    # keeps one command across lines (#885 review).
+    for segment in _split_commands(command):
         out.extend(_segment_queries(segment))
     return out
+
+
+def _split_commands(command: str) -> list[str]:
+    """Split at bash's command-ending newlines only: unquoted and unescaped. A backslash-newline
+    joins its lines into one command; quotes carry their newlines along."""
+    segments: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    i, n = 0, len(command)
+    while i < n:
+        ch = command[i]
+        nxt = command[i + 1] if i + 1 < n else ""
+        if ch == "\\" and quote != "'" and nxt:  # no escapes inside single quotes
+            if nxt == "\n":
+                buf.append(" ")  # line continuation: the command continues
+            else:
+                buf.append(ch)
+                buf.append(nxt)
+            i += 2
+            continue
+        if quote is None and ch in "'\"":
+            quote = ch
+        elif quote == ch:
+            quote = None
+        if ch == "\n" and quote is None:
+            segments.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+        i += 1
+    segments.append("".join(buf))
+    return segments
 
 
 def _segment_queries(segment: str) -> list[tuple[str, str | None]]:
