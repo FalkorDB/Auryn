@@ -621,13 +621,13 @@ def _maybe_embed(writer: GraphWriter, deep: str, embed: str | None = None) -> No
 
     enabled = embeddings_enabled()
     mode = embed_mode(embed) if enabled else "off"
-    # Only the inline vector pass below builds the full-text index synchronously before returning. In
-    # every other case -- embeddings off/disabled, or a deferred background / after-deep vector pass --
-    # build the LEXICAL half now: it needs no model, so search_code's lexical and hybrid modes work on
-    # this graph immediately, not only once the (optional, often deferred) vector pass runs (#862).
-    embedding_inline_now = enabled and mode == "inline" and deep != "background"
-    if not embedding_inline_now:
-        _build_lexical_index_safely(writer)
+    # Build the LEXICAL (full-text) half now, always: it needs no model, so search_code's lexical and
+    # hybrid modes work on this graph immediately rather than only once the (optional, often deferred)
+    # vector pass runs (#862). Unconditional and idempotent on purpose -- even on the inline path it
+    # must run BEFORE embed_graph, because if inline model init or an embedding batch raises, the
+    # contained failure below would otherwise leave the graph with no full-text index at all (#878
+    # review). When inline embedding then succeeds, embed_graph re-creates the same index (a no-op).
+    _build_lexical_index_safely(writer)
 
     if not enabled or mode == "off":
         return
