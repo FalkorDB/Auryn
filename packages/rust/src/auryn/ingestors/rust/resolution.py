@@ -13,7 +13,9 @@ owning struct's fields (plus the method's own params) to type the receiver.
 Name-based only -- this is the fast tree-sitter engine, so every CALLS edge is stamped
 `resolution="name"`. A future deep rust-analyzer/rustc pass would re-emit the same node ids with
 a stronger provenance (the two-phase model). Ambiguous or unresolved references produce no edge
-rather than a wrong guess -- the same trade-off as the Java/C#/PL-SQL ingestors."""
+rather than a wrong guess -- the same trade-off as the Java/C#/PL-SQL ingestors. An unknown-receiver
+method call narrows same-named candidates by ARITY first (Rust has no overloading, so a method with
+a different parameter count can never be the target, #872); what stays ambiguous is dropped."""
 
 from __future__ import annotations
 
@@ -115,7 +117,7 @@ class RustGraphIndex:
 
     types: list = field(default_factory=list)          # _TypeEntry stubs (non-emit types)
     func_by_name: dict = field(default_factory=dict)   # name -> [(func_id, scope_id)]
-    method_by_name: dict = field(default_factory=dict)  # name -> [(owner_type_id, method_id, owner_name)]
+    method_by_name: dict = field(default_factory=dict)  # name -> [(owner_type_id, method_id, owner_name, param_count, takes_self)]
     # Segments of project MODULES declared by surviving (non-emit) files. The `_external_path` guard
     # drops a call whose leading segment names a project module (an intra-project ref), so this set must
     # span the WHOLE project -- emit modules alone (c.module_nodes) would miss a module declared in a
@@ -320,7 +322,10 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
                 type_fields.setdefault(e.type_id, {f.name: f.type for f in e.raw.fields if f.type})
 
     callables: list[_Callable] = []
-    method_index: dict[str, list[tuple[str, str, str]]] = defaultdict(list)  # name -> (owner_id, mid, owner_name)
+    # name -> (owner_id, mid, owner_name, param_count, takes_self) -- param_count excludes `self`,
+    # matching a call site's arg_count, so an unknown-receiver call can be disambiguated by arity;
+    # takes_self lets method syntax (`x.name()`) skip associated fns, which it can never target (#872).
+    method_index: dict[str, list[tuple[str, str, str, int, bool]]] = defaultdict(list)
     function_index: dict[str, list[tuple[str, str]]] = defaultdict(list)  # name -> (func_id, scope_id)
 
     # trait-declared methods bind to the Interface itself.
@@ -330,7 +335,7 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
         for m in e.raw.trait_methods:
             mid = ids.method_id(e.type_id, m.name, [p.type for p in m.parameters])
             callables.append(_Callable(mid, "Method", e.scope_id, e.type_id, e.kind, e.type_id, m, file_id=e.file_id))
-            method_index[m.name].append((e.type_id, mid, e.name))
+            method_index[m.name].append((e.type_id, mid, e.name, len(m.parameters), not m.is_associated))
 
     # impl-block methods bind to their resolved target type (the impl block's own file DEFINES them).
     impl_methods: list[tuple[_TypeEntry, "object", str]] = []  # (owner, RawImpl, impl_file_id) for IMPLEMENTS pass
@@ -343,7 +348,7 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
             mid = ids.method_id(owner.type_id, m.name, [p.type for p in m.parameters], trait_name=impl.trait_name)
             callables.append(_Callable(mid, "Method", owner.scope_id, owner.type_id, owner.kind, owner.type_id, m,
                                        file_id=impl_file_id, impl_generics=tuple(impl.type_parameters)))
-            method_index[m.name].append((owner.type_id, mid, owner.name))
+            method_index[m.name].append((owner.type_id, mid, owner.name, len(m.parameters), not m.is_associated))
 
     # free functions.
     for scope_id, scope_label, fid, fn in c.funcs:
@@ -659,14 +664,33 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
             qualified = f"{head}::{call.name}"
             return _External(ids.extern_function_key(qualified), "Method", call.name, qualified,
                              "external", {"receiver_type": head})
-    cands = method_index.get(call.name)  # unknown receiver -> deterministic name-based pick
-    if cands:
-        pick = sorted(cands, key=lambda x: x[1])[0][1]
-        # >1 project method shares this name and the receiver type is unknown -> the pick is a guess.
-        # Keep the best-effort edge but mark it `_approx` so _resolve_calls counts it as unresolved
-        # (the concrete callee is uncertain). A `_approx` key is internal -- stripped before the edge.
-        return pick, "Method", ({"_approx": True} if len(cands) > 1 else {})
-    return None  # unknown receiver, no project method by that name -> can't name it -> drop
+    cands = method_index.get(call.name)  # unknown receiver -> name-based, arity-disambiguated
+    if not cands:
+        return None  # unknown receiver, no project method by that name -> can't name it -> drop
+    # One entry per method id FIRST: cfg-gated duplicate definitions share the id (one target, not
+    # an ambiguity), and keeping the FIRST entry keeps this judgment aligned with the node the
+    # `_once` dedup authored -- whose is_associated/Parameter props are exactly what the incremental
+    # seed reads back, so full and incremental shape-filter identically (#884 review).
+    by_id: dict[str, tuple] = {}
+    for cand in cands:
+        by_id.setdefault(cand[1], cand)
+    # Method syntax dispatches on a receiver: an associated fn (`Store::new`) can never be the
+    # target of `x.name()`, so it must not block the one method that can be (#872 review).
+    picked = [cand for cand in by_id.values() if cand[4]]
+    if call.arg_count is not None:
+        # Rust has no overloading, so a same-named method with a different parameter count can never
+        # be this call's target -- the zero-arg `a.check()` must not edge to `B::check(&self, name)`
+        # (#872). `param_count` excludes `self`, matching `arg_count`'s receiver exclusion.
+        picked = [cand for cand in picked if cand[3] == call.arg_count]
+    if not picked:
+        return None  # every same-named project method has the wrong shape -> drop, don't guess
+    if len(picked) > 1:
+        # Several same-named, same-arity project methods and no receiver type: a pick would be a
+        # coin flip that poisons `who_calls` in both directions. No edge, per the module contract
+        # ("ambiguous ... produce no edge rather than a wrong guess"); the site still counts as
+        # unresolved via the None return, and the deep rust-analyzer pass resolves it properly.
+        return None
+    return picked[0][1], "Method", {}
 
 
 def _is_incomplete_dispatch(call, member_types: dict[str, str], generics: set[str], in_trait: bool = False) -> bool:
@@ -698,12 +722,12 @@ def _resolve_calls(cal: _Callable, type_fields, type_index, function_index, meth
     """Resolve a callable's call sites ONCE -> (CALLS edges + extern placeholder nodes, unresolved
     count). A call site is counted as unresolved -- meaning this callable's callees (and the callers of
     its unknown targets) may be incomplete -- when:
-      * it produced no edge (unknown receiver / intra-project dangling);
+      * it produced no edge (unknown receiver / intra-project dangling / an ambiguous unknown-receiver
+        call that several same-named, same-arity project methods could satisfy, #872);
       * it's a macro-internal call-like site (`cal.raw.unresolved_macro_calls`);
       * it's a generic / `dyn` / `impl` dispatch (method on such a receiver, or a `T::assoc()` path):
         the edge, if any, targets a type-variable placeholder or a trait decl -- NOT the concrete
-        method -- so this counts EVEN when it resolved to a project node (_is_incomplete_dispatch);
-      * it's an ambiguous unknown-receiver name pick (`_approx`, >1 project method by that name).
+        method -- so this counts EVEN when it resolved to a project node (_is_incomplete_dispatch).
     A plain stdlib/other-crate external (concrete receiver type, or a concrete path) is genuinely
     external and reconciles cross-repo, so it does NOT count. Generics in scope = the method's own +
     its enclosing impl block's + its owning type's (so `impl<T> Foo<T>` method params counted too)."""
@@ -723,14 +747,13 @@ def _resolve_calls(cal: _Callable, type_fields, type_index, function_index, meth
     unresolved = cal.raw.unresolved_macro_calls  # macro-internal calls never produce an edge
     for call in cal.raw.calls:
         hit = _resolve_call(call, cal, member_types, type_index, function_index, method_index, project_modules)
-        approx = isinstance(hit, tuple) and hit[2].pop("_approx", False)  # strip the internal marker
         if hit is None:
             unresolved += 1  # a nameable-but-unresolved call site -> no edge, flag incompleteness
             continue
         # An edge IS emitted below, but count the site as unresolved when it can't name the concrete
         # callee -- a generic/dyn/impl dispatch (even one resolved to a project trait decl, whose real
-        # impls stay unknown) or an ambiguous unknown-receiver name pick. Per call site, before dedup.
-        if approx or _is_incomplete_dispatch(call, member_types, generics, in_trait):
+        # impls stay unknown). Per call site, before dedup.
+        if _is_incomplete_dispatch(call, member_types, generics, in_trait):
             unresolved += 1
         if isinstance(hit, _External):
             # Unresolved but nameable (stdlib / other-crate / external type): a placeholder node
