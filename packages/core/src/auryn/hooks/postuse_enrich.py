@@ -434,6 +434,13 @@ _READ_VALUE_FLAGS = {
 # invocation (`xargs grep foo`, `sudo grep`, `timeout 5 rg`), unlike an ordinary argument that
 # merely names a program (`echo grep build_batch`).
 _BASH_WRAPPERS = {"sudo", "xargs", "timeout", "env", "nice", "command", "nohup", "stdbuf", "time"}
+# Wrapper flags that consume the next token (`sudo -u alice grep …`, `env -u VAR grep …`,
+# `xargs -I {} grep …`) -- without skipping the value, it reads as the wrapped command and the
+# real search after it is never seen.
+_WRAPPER_VALUE_FLAGS = {"-u", "--user", "-g", "--group", "--unset", "-I", "-P", "-k", "-s", "--signal"}
+# A redirect ends the current command's ARGUMENT scan, but what follows it is a FILENAME, not a
+# new command -- `echo done > grep` writes to a file named grep (#885 review).
+_BASH_REDIRECT = {">", ">>"}
 
 
 def _bash_tokens(command: str) -> list[str] | None:
@@ -487,13 +494,19 @@ def _segment_queries(segment: str) -> list[tuple[str, str | None]]:
     cmd_pos = True  # are we at a COMMAND position (segment start / after a separator / wrapper)?
     while i < len(tokens):
         if tokens[i] in _BASH_SEP:
-            cmd_pos = True
+            # a control separator starts a new command; a redirect's successor is a filename
+            cmd_pos = tokens[i] not in _BASH_REDIRECT
             i += 1
             continue
         prog = os.path.basename(tokens[i])
         if not cmd_pos:
             i += 1
             continue  # an ordinary argument that merely NAMES a program (`echo grep x`) is not one
+        if tokens[i] in _WRAPPER_VALUE_FLAGS:
+            i += 1  # the wrapper's flag ...
+            if i < len(tokens) and tokens[i] not in _BASH_SEP:
+                i += 1  # ... plus the value it consumes (`sudo -u alice`) -- still a command position
+            continue
         if prog in _BASH_WRAPPERS or tokens[i].startswith("-") or "=" in tokens[i] or tokens[i].isdigit():
             i += 1  # a wrapper, its option/count, or a `FOO=1` env prefix -- still a command position
             continue
@@ -594,9 +607,12 @@ def _enrich_symbol_lookup(event: dict, ident: str, ctx: GraphContext, cfg: HookC
     if not blocks:
         return EnrichResult(reason="deduped" if symbols else "no-signal", symbols=[s.get("name") for s in symbols])
 
-    _save_seen(event, cfg, seen)
-    body = "\n".join(blocks)
-    return EnrichResult(context=_envelope(ctx, cfg, trigger, body), reason="ok", symbols=used)
+    context = _envelope(ctx, cfg, trigger, "\n".join(blocks))
+    if context is not None:
+        # like the read path: only a lookup that actually FIRED marks its symbols seen -- an
+        # over-budget envelope returns None, and a later event may have the budget (#885 review)
+        _save_seen(event, cfg, seen)
+    return EnrichResult(context=context, reason="ok", symbols=used)
 
 
 def _enrich_read(event: dict, file_path: str, ctx: GraphContext, cfg: HookConfig, *, trigger: str) -> EnrichResult:

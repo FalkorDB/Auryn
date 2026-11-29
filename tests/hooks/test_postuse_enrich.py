@@ -122,6 +122,16 @@ def test_bash_query_program_names_as_arguments_are_ignored():
     assert h._bash_query("FOO=1 grep build_batch src/") == [("grep", "build_batch")]
 
 
+def test_bash_query_wrapper_value_flags_and_redirects():
+    # a wrapper's option value is not the wrapped command (#885 review r5) ...
+    assert h._bash_query("sudo -u alice grep build_batch .") == [("grep", "build_batch")]
+    assert h._bash_query("env -u UNUSED grep build_batch .") == [("grep", "build_batch")]
+    # ... and a redirect's successor is a FILENAME, not a new command
+    assert h._bash_query("echo done > grep build_batch") == []
+    assert h._bash_query("grep build_batch src/ > out.txt; rg other_sym .") == [
+        ("grep", "build_batch"), ("grep", "other_sym")]
+
+
 def test_bash_query_pattern_file_search_is_unusable():
     # `-f patterns.txt` supplies the patterns from a file -- the first positional is an INPUT file,
     # not a symbol; the candidate is unusable and dispatch falls through (#885 review r3)
