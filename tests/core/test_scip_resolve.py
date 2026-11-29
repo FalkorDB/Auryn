@@ -216,6 +216,8 @@ def test_simple_name_strips_rust_analyzer_impl_self_type():
     reference's simple name matches the fast pass's callable node name; ~65% of a real Rust index's
     project method references are this shape, and none resolved before the fix."""
     assert _simple_name("rust-analyzer cargo graph 0.1.0 planner/impl#[Planner]plan_match().") == "plan_match"
+    # A TRAIT impl carries TWO bracketed owner segments (`[Type][Trait]`); strip every leading group:
+    assert _simple_name("rust-analyzer cargo graph 0.1.0 p/impl#[MyStruct][MyTrait]func().") == "func"
     # Shapes without a leading bracket are unchanged across indexers (no over-stripping):
     assert _simple_name("rust-analyzer cargo graph 0.1.0 Fast#Run#run().") == "run"
     assert _simple_name("scip-typescript npm pkg 1.0 src/`lib.ts`/Fast#run().") == "run"

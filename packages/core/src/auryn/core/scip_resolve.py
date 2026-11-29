@@ -120,17 +120,18 @@ def _simple_name(symbol: str) -> str:
     return _strip_impl_self_type(_last_descriptor_component(descriptor))
 
 
-# rust-analyzer encodes an inherent/trait impl method as `…/impl#[Type]name().`, so the final
-# descriptor component keeps the bracketed self type: `[Planner]plan_match`. The callable's real name
-# is `plan_match`, so a reference's simple name never matches the fast pass's node name unless the
-# `[Type]` prefix is stripped -- which is ~65% of project method references on a real Rust index (#859).
-# A single leading `[...]` is removed; no real identifier begins with `[`, so this only fires on this
-# impl-method shape (other indexers/langs are unaffected).
-_IMPL_SELF_TYPE = re.compile(r"^\[[^\]]*\]")
+# rust-analyzer encodes an impl method's final descriptor component with its bracketed owner type(s):
+# an inherent impl is `impl#[Type]name` (one bracket), a TRAIT impl is `impl#[Type][Trait]name` (two).
+# The callable's real name is just `name`, so a reference's simple name never matches the fast pass's
+# node name unless EVERY leading `[...]` group is stripped -- `impl#[Type]name` was ~65% of project
+# method references on a real Rust index (#859), and trait-impl coverage is a stated requirement there.
+# No real identifier begins with `[`, so this only fires on these impl shapes (other indexers/langs are
+# unaffected).
+_IMPL_SELF_TYPE = re.compile(r"^(?:\[[^\]]*\])+")
 
 
 def _strip_impl_self_type(name: str) -> str:
-    return _IMPL_SELF_TYPE.sub("", name, count=1)
+    return _IMPL_SELF_TYPE.sub("", name)
 
 
 def _last_descriptor_component(descriptor: str) -> str:
