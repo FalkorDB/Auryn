@@ -6,7 +6,12 @@ import os
 import subprocess
 import sys
 
-from auryn.core.embeddings.embedder import _optout_third_party_telemetry
+import types
+
+from auryn.core.embeddings.embedder import (
+    _disable_onnxruntime_telemetry_events,
+    _optout_third_party_telemetry,
+)
 
 _VARS = ("ORT_DISABLE_TELEMETRY", "HF_HUB_DISABLE_TELEMETRY")
 
@@ -43,3 +48,23 @@ def test_set_at_import_before_fastembed_loads():
     out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
     assert out.returncode == 0, out.stderr
     assert out.stdout.strip() == "ok"
+
+
+def test_disable_onnxruntime_api_called_when_available(monkeypatch):
+    # The Windows TraceLogging path needs onnxruntime's own disable API, not just the env var.
+    calls = []
+    fake = types.ModuleType("onnxruntime")
+    fake.disable_telemetry_events = lambda: calls.append(True)
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake)
+    _disable_onnxruntime_telemetry_events()
+    assert calls == [True]
+
+
+def test_disable_onnxruntime_api_best_effort(monkeypatch):
+    # A wheel without the API (older/newer onnxruntime) must not raise.
+    fake = types.ModuleType("onnxruntime")  # no disable_telemetry_events attribute
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake)
+    _disable_onnxruntime_telemetry_events()  # no exception
+    # onnxruntime entirely absent must not raise either.
+    monkeypatch.setitem(sys.modules, "onnxruntime", None)
+    _disable_onnxruntime_telemetry_events()

@@ -19,8 +19,11 @@ be added behind `get_embedder` later for higher quality, gated on data-egress co
 
 from __future__ import annotations
 
+import logging
 import os
 from typing import Protocol, runtime_checkable
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_LOCAL_MODEL = "jinaai/jina-embeddings-v2-base-code"
 DEFAULT_LOCAL_DIM = 768
@@ -39,6 +42,26 @@ def _optout_third_party_telemetry() -> None:
     both at import (below) and at each fastembed import site."""
     os.environ.setdefault("ORT_DISABLE_TELEMETRY", "1")
     os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
+
+
+def _disable_onnxruntime_telemetry_events() -> None:
+    """Belt to the env var's suspenders, for Windows. ``ORT_DISABLE_TELEMETRY`` disables onnxruntime's
+    1DS SDK path (Linux/macOS) but NOT its legacy Windows TraceLogging/ETW backend -- only the C API
+    ``DisableTelemetryEvents`` (exposed in Python as ``onnxruntime.disable_telemetry_events``) does. So
+    on Windows the env var alone leaves telemetry on; call this too, after onnxruntime is importable
+    and before the first inference session is created.
+
+    Best-effort and cross-platform (harmless where the env var already did the job): a wheel without
+    the API, or any failure, is ignored -- the env default still covers the 1DS path. onnxruntime may
+    still emit one minimal initialization event before this can run. See issue #864."""
+    try:
+        import onnxruntime
+
+        disable = getattr(onnxruntime, "disable_telemetry_events", None)
+        if callable(disable):
+            disable()
+    except Exception:  # noqa: BLE001 -- a telemetry opt-out must never break embedding
+        logger.debug("onnxruntime telemetry-disable API unavailable or failed", exc_info=True)
 
 
 # Run at import: this module is the sole gateway to fastembed/onnxruntime (the only `import
@@ -171,6 +194,7 @@ class FastEmbedEmbedder:
 
             _optout_third_party_telemetry()  # before fastembed/onnxruntime import (co-located; #864)
             fastembed = ensure_importable("fastembed", "fastembed>=0.4", auto_install=self._auto_install)
+            _disable_onnxruntime_telemetry_events()  # Windows TraceLogging path, before the session (#864)
             self._model = fastembed.TextEmbedding(model_name=self.model_id)
         return self._model
 
