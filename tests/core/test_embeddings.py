@@ -6,7 +6,7 @@ so only the vector-shaping/plumbing logic is exercised.
 from __future__ import annotations
 
 from auryn.core.embeddings import build_document, get_embedder, known_dim
-from auryn.core.embeddings.documents import EMBEDDABLE_LABELS, MAX_CHARS, is_embeddable
+from auryn.core.embeddings.documents import MAX_CHARS, is_embeddable
 from auryn.core.embeddings.embedder import DEFAULT_LOCAL_DIM, DEFAULT_LOCAL_MODEL, FastEmbedEmbedder
 
 
