@@ -6,7 +6,7 @@ so only the vector-shaping/plumbing logic is exercised.
 from __future__ import annotations
 
 from auryn.core.embeddings import build_document, get_embedder, known_dim
-from auryn.core.embeddings.documents import EMBEDDABLE_LABELS, is_embeddable
+from auryn.core.embeddings.documents import EMBEDDABLE_LABELS, MAX_CHARS, is_embeddable
 from auryn.core.embeddings.embedder import DEFAULT_LOCAL_DIM, DEFAULT_LOCAL_MODEL, FastEmbedEmbedder
 
 
@@ -125,5 +125,14 @@ def test_empty_node_returns_none():
 def test_source_is_truncated_to_budget():
     big = "x" * 50_000
     doc = build_document("Function", {"name": "f", "doc": "d", "source": big})
-    assert len(doc) <= 20_000
+    assert len(doc) <= MAX_CHARS
     assert doc.startswith("f\nd\n")
+
+
+def test_long_head_is_capped_even_with_a_body():
+    # #855 review: a head (name+doc) longer than the budget must NOT bypass the cap when a body is
+    # present -- otherwise a long docstring / qualified name yields an over-budget document that the
+    # batcher then embeds alone, blowing the per-document memory ceiling MAX_CHARS exists to hold.
+    doc = build_document("Function", {"name": "f", "doc": "y" * (MAX_CHARS + 5_000), "source": "def f(): pass"})
+    assert len(doc) <= MAX_CHARS
+    assert doc.startswith("f\n")  # the name still leads the (now trimmed) head

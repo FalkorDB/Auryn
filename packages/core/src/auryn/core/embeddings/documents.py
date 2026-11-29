@@ -38,6 +38,12 @@ EMBEDDABLE_LABELS = CALLABLE_LABELS | TYPE_LABELS | CONTAINER_LABELS
 # single document's peak near ~2.9 GB; the batch budget is tied to MAX_CHARS^2 so a whole batch never
 # costs more than one longest document (see worker._batch_char_budget). Was 20_000 (~10 GB/doc), which
 # let the embed daemon reach 12-18 GB and swap-thrash a 32 GB machine (#855).
+#
+# Chars are a proxy for tokens (~3.5-4 chars/token for the code this embeds). Content that encodes to
+# MORE tokens per char -- dense CJK text in comments/strings can reach ~1.3 tokens/char -- costs
+# proportionally more attention memory than this cap assumes; lower AURYN_EMBED_BATCH_BUDGET there.
+# A token-exact budget (tokenizing each document before batching) is the robust follow-up; this char
+# cap already turns the reported ~18 GB code case into ~2.9 GB.
 MAX_CHARS = 8_000
 
 
@@ -71,10 +77,13 @@ def build_document(label: str, properties: dict, *, members: list[str] | None = 
 
 
 def _assemble(name: str, doc: str, body: str, budget: int = MAX_CHARS) -> str:
-    """name + doc kept whole; body trimmed to fit the budget."""
-    head = _join(name, doc)
+    """The assembled document, capped to `budget` chars in every case. `name` leads (so lexical
+    identity survives the trim), then `doc`, then `body` fills what's left. A head (name+doc) that
+    alone reaches the budget is itself trimmed -- the budget is the per-document memory ceiling (#855),
+    so no path, including a very long docstring or qualified name with a body present, may exceed it."""
+    head = _join(name, doc)[:budget]
     if not body:
-        return head[:budget].strip()
+        return head.strip()
     remaining = max(0, budget - len(head) - 1)
     return _join(head, body[:remaining]).strip()
 
