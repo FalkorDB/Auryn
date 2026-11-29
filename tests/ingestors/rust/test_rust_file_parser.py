@@ -95,6 +95,28 @@ def test_impl_methods_self_kinds_and_associated():
     assert methods["modify"].self_kind == "mut_ref"
 
 
+def test_explicitly_typed_self_receiver_excluded_from_parameters():
+    # `self: Self` / `self: &Self` is a `parameter` in the grammar, not a `self_parameter` -- it
+    # must still set self_kind and stay out of the parameter list (#884 review).
+    rf = _parse(
+        """
+        struct C;
+        impl C {
+            fn by_value(self: Self) {}
+            fn by_ref(self: &Self, factor: f64) {}
+            fn by_mut(self: &mut Self) {}
+        }
+        """
+    )
+    (impl,) = rf.impls
+    methods = {m.name: m for m in impl.methods}
+    assert methods["by_value"].self_kind == "value" and methods["by_value"].parameters == []
+    assert methods["by_value"].is_associated is False
+    assert methods["by_ref"].self_kind == "ref"
+    assert [(p.name, p.position) for p in methods["by_ref"].parameters] == [("factor", 0)]
+    assert methods["by_mut"].self_kind == "mut_ref" and methods["by_mut"].parameters == []
+
+
 def test_trait_supertraits_and_required_vs_default_methods():
     rf = _parse(
         """

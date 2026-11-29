@@ -196,6 +196,14 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 name = txt(fieldn(c, "pattern"))
                 if name.startswith("mut "):
                     name = name[4:]
+                if name == "self":
+                    # An explicitly TYPED receiver (`self: Self`, `self: &Self`, `self: Rc<Self>`)
+                    # is a `parameter` in the grammar, not a `self_parameter` -- it is still the
+                    # receiver, so it must set self_kind and stay OUT of the parameter list (else
+                    # the method's arity is off by one and ids embed a bogus param, #884 review).
+                    ty = type_text(fieldn(c, "type")) or ""
+                    self_kind = "mut_ref" if ty.startswith("&mut") else "ref" if ty.startswith("&") else "value"
+                    continue
                 out.append(RawParameter(name=name, type=type_text(fieldn(c, "type")), position=pos))
                 pos += 1
             elif c.type == "variadic_parameter":  # `...` in extern fns

@@ -331,6 +331,51 @@ def test_unknown_receiver_disambiguated_by_arity():
     assert fns["g"].properties["unresolved_calls"] == 0
 
 
+def test_unknown_receiver_skips_associated_fns():
+    # #884 review: `x.check()` is method syntax -- it can never target the no-self associated
+    # `A::check()`, so the one receiver-bearing candidate is unique, not ambiguous.
+    nodes, edges = _resolve({"lib.rs": (
+        "pub struct A; pub struct B;\n"
+        "impl A { pub fn check() -> bool { true } }\n"
+        "impl B { pub fn check(&self) -> bool { true } }\n"
+        "pub fn build() -> B { B }\n"
+        "pub fn f() { let x = build(); x.check(); }\n"
+    )})
+    calls = _edges(edges, "CALLS")
+    assert ("~.fn.f()", "~.struct.b.method.check()") in calls
+    assert ("~.fn.f()", "~.struct.a.method.check()") not in calls
+    assert _nodes(nodes, "Function")["f"].properties["unresolved_calls"] == 0
+
+
+def test_explicitly_typed_receiver_is_not_a_parameter():
+    # #884 review: `fn check(self: Self)` parses the receiver as a `parameter`; it must count as
+    # the receiver (arity 0), not as a one-arg method that a zero-arg call can't match.
+    nodes, edges = _resolve({"lib.rs": (
+        "pub struct A;\n"
+        "impl A { pub fn check(self: Self) -> bool { true } }\n"
+        "pub fn make() -> A { A }\n"
+        "pub fn f() { let x = make(); x.check(); }\n"
+    )})
+    calls = _edges(edges, "CALLS")
+    assert ("~.fn.f()", "~.struct.a.method.check()") in calls
+    assert _nodes(nodes, "Function")["f"].properties["unresolved_calls"] == 0
+    assert _nodes(nodes, "Method")["check"].properties["is_associated"] is False
+
+
+def test_cfg_duplicate_impls_are_one_target_not_ambiguity():
+    # #884 review: two cfg-gated impls of the SAME method append its id twice to the index --
+    # that's one target (the graph dedups to one node), so the call must still get its edge.
+    nodes, edges = _resolve({"lib.rs": (
+        "pub struct A;\n"
+        "impl A { pub fn run(&self) {} }\n"
+        "impl A { pub fn run(&self) {} }\n"
+        "pub fn make() -> A { A }\n"
+        "pub fn f() { let x = make(); x.run(); }\n"
+    )})
+    assert ("~.fn.f()", "~.struct.a.method.run()") in _edges(edges, "CALLS")
+    assert _nodes(nodes, "Function")["f"].properties["unresolved_calls"] == 0
+
+
 def test_unknown_receiver_arity_mismatch_drops_the_call():
     # every same-named project method has the wrong parameter count -> no edge (the target is some
     # external type's method), and the site counts as unresolved.

@@ -117,7 +117,7 @@ class RustGraphIndex:
 
     types: list = field(default_factory=list)          # _TypeEntry stubs (non-emit types)
     func_by_name: dict = field(default_factory=dict)   # name -> [(func_id, scope_id)]
-    method_by_name: dict = field(default_factory=dict)  # name -> [(owner_type_id, method_id, owner_name, param_count)]
+    method_by_name: dict = field(default_factory=dict)  # name -> [(owner_type_id, method_id, owner_name, param_count, takes_self)]
     # Segments of project MODULES declared by surviving (non-emit) files. The `_external_path` guard
     # drops a call whose leading segment names a project module (an intra-project ref), so this set must
     # span the WHOLE project -- emit modules alone (c.module_nodes) would miss a module declared in a
@@ -322,9 +322,10 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
                 type_fields.setdefault(e.type_id, {f.name: f.type for f in e.raw.fields if f.type})
 
     callables: list[_Callable] = []
-    # name -> (owner_id, mid, owner_name, param_count) -- param_count excludes `self`, matching a
-    # call site's arg_count, so an unknown-receiver call can be disambiguated by arity (#872).
-    method_index: dict[str, list[tuple[str, str, str, int]]] = defaultdict(list)
+    # name -> (owner_id, mid, owner_name, param_count, takes_self) -- param_count excludes `self`,
+    # matching a call site's arg_count, so an unknown-receiver call can be disambiguated by arity;
+    # takes_self lets method syntax (`x.name()`) skip associated fns, which it can never target (#872).
+    method_index: dict[str, list[tuple[str, str, str, int, bool]]] = defaultdict(list)
     function_index: dict[str, list[tuple[str, str]]] = defaultdict(list)  # name -> (func_id, scope_id)
 
     # trait-declared methods bind to the Interface itself.
@@ -334,7 +335,7 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
         for m in e.raw.trait_methods:
             mid = ids.method_id(e.type_id, m.name, [p.type for p in m.parameters])
             callables.append(_Callable(mid, "Method", e.scope_id, e.type_id, e.kind, e.type_id, m, file_id=e.file_id))
-            method_index[m.name].append((e.type_id, mid, e.name, len(m.parameters)))
+            method_index[m.name].append((e.type_id, mid, e.name, len(m.parameters), not m.is_associated))
 
     # impl-block methods bind to their resolved target type (the impl block's own file DEFINES them).
     impl_methods: list[tuple[_TypeEntry, "object", str]] = []  # (owner, RawImpl, impl_file_id) for IMPLEMENTS pass
@@ -347,7 +348,7 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
             mid = ids.method_id(owner.type_id, m.name, [p.type for p in m.parameters], trait_name=impl.trait_name)
             callables.append(_Callable(mid, "Method", owner.scope_id, owner.type_id, owner.kind, owner.type_id, m,
                                        file_id=impl_file_id, impl_generics=tuple(impl.type_parameters)))
-            method_index[m.name].append((owner.type_id, mid, owner.name, len(m.parameters)))
+            method_index[m.name].append((owner.type_id, mid, owner.name, len(m.parameters), not m.is_associated))
 
     # free functions.
     for scope_id, scope_label, fid, fn in c.funcs:
@@ -666,20 +667,26 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
     cands = method_index.get(call.name)  # unknown receiver -> name-based, arity-disambiguated
     if not cands:
         return None  # unknown receiver, no project method by that name -> can't name it -> drop
+    # Method syntax dispatches on a receiver: an associated fn (`Store::new`) can never be the
+    # target of `x.name()`, so it must not block the one method that can be (#872 review).
+    cands = [cand for cand in cands if cand[4]]
     if call.arg_count is not None:
         # Rust has no overloading, so a same-named method with a different parameter count can never
         # be this call's target -- the zero-arg `a.check()` must not edge to `B::check(&self, name)`
         # (#872). `param_count` excludes `self`, matching `arg_count`'s receiver exclusion.
         cands = [cand for cand in cands if cand[3] == call.arg_count]
-        if not cands:
-            return None  # every same-named project method has the wrong arity -> drop, don't guess
-    if len(cands) > 1:
+    if not cands:
+        return None  # every same-named project method has the wrong shape -> drop, don't guess
+    # cfg-gated duplicate impls append the SAME method id twice -- one target, not an ambiguity
+    # (and the incremental seed's grouped read-back sees one row: dedup keeps the two paths equal).
+    distinct_ids = sorted({cand[1] for cand in cands})
+    if len(distinct_ids) > 1:
         # Several same-named, same-arity project methods and no receiver type: a pick would be a
         # coin flip that poisons `who_calls` in both directions. No edge, per the module contract
         # ("ambiguous ... produce no edge rather than a wrong guess"); the site still counts as
         # unresolved via the None return, and the deep rust-analyzer pass resolves it properly.
         return None
-    return cands[0][1], "Method", {}
+    return distinct_ids[0], "Method", {}
 
 
 def _is_incomplete_dispatch(call, member_types: dict[str, str], generics: set[str], in_trait: bool = False) -> bool:
