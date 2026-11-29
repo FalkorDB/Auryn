@@ -249,11 +249,13 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         return None
 
     def _arg_count(args_node) -> int | None:
-        """Arguments at a call site: the `arguments` node's named children minus comments (which
-        tree-sitter surfaces as named nodes, so `f(a /* x */, b)` would otherwise count 3)."""
+        """Arguments at a call site: the `arguments` node's named children minus comments and
+        argument attributes -- both are named SIBLINGS of the argument expressions, so
+        `f(a /* x */, b)` and `f(#[cfg(x)] a)` would otherwise over-count."""
         if args_node is None:
             return None
-        return sum(1 for a in args_node.named_children if not a.type.endswith("_comment"))
+        return sum(1 for a in args_node.named_children
+                   if not a.type.endswith("_comment") and a.type != "attribute_item")
 
     def collect_calls(body) -> list[RawCall]:
         if body is None:

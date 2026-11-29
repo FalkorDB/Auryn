@@ -185,6 +185,13 @@ def test_call_arg_count_captured():
     assert ("check", 0) in by_shape and ("check", 1) in by_shape  # distinct shapes, both kept
 
 
+def test_call_arg_count_ignores_argument_attributes():
+    # an attribute on an argument is a named sibling of the expressions -- not an argument (#884 review)
+    rf = _parse("fn m(x: &X) { x.check(#[allow(unused)] 1); }")
+    (m,) = rf.functions
+    assert {(c.name, c.arg_count) for c in m.calls} == {("check", 1)}
+
+
 def test_nested_modules():
     rf = _parse("mod outer { mod inner { fn f() {} } fn g() {} }")
     (outer,) = rf.modules
