@@ -112,12 +112,19 @@ def _simple_name(symbol: str) -> str:
     `scip-typescript npm pkg 1.0 src/`lib.ts`/Fast#run().`   -> `run`
     `cxx . pkg v0$ arithmetic/multiply(9b79fb6aee4c0440).`   -> `multiply`
     `scip-typescript npm pkg 1.0 src/`m.ts`/C#`#priv`().`     -> `#priv`  (TS private member)
+    `rust-analyzer cargo g 1.0 p/impl#[T][Tr]f().`           -> `f`      (impl owner type(s) stripped)
+    `scip-typescript npm p 1.0 `m.ts`/C#`[Symbol.iterator]`().` -> `[Symbol.iterator]` (quoted: kept)
     Takes the descriptor (the 5th space-separated field), strips the trailing `(<disambiguator>?).` method
     group, then returns the last `#`/`/`-delimited component with SCIP's backtick-escaping unwrapped. The
     split respects backticks: a quoted name (a filename, `<constructor>`, `#priv`, `operator()`) may itself
     contain `#`/`/`/`.`, so it is never split."""
     descriptor = _METHOD_SUFFIX.sub("", symbol.split(" ", 4)[-1])
-    return _strip_impl_self_type(_last_descriptor_component(descriptor))
+    name = _last_descriptor_component(descriptor)
+    # The impl owner-type strip applies ONLY to a bare final component (Rust `impl#[Type][Trait]name`).
+    # A backtick-quoted component is a verbatim name that may legitimately contain brackets -- a TS
+    # computed method `[Symbol.iterator]`, `#priv`, an operator -- so it is returned intact (#877). After
+    # the `().` method suffix is stripped, a quoted final component is exactly the descriptor ending `\``.
+    return name if descriptor.endswith("`") else _strip_impl_self_type(name)
 
 
 # rust-analyzer encodes an impl method's final descriptor component with its bracketed owner type(s):

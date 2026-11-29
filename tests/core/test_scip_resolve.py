@@ -222,5 +222,8 @@ def test_simple_name_strips_rust_analyzer_impl_self_type():
     assert _simple_name("rust-analyzer cargo graph 0.1.0 Fast#Run#run().") == "run"
     assert _simple_name("scip-typescript npm pkg 1.0 src/`lib.ts`/Fast#run().") == "run"
     assert _simple_name("cxx . pkg v0$ arithmetic/multiply(9b79fb6aee4c0440).") == "multiply"
-    # A backtick-quoted special name is untouched (it does not start with '['):
+    # A backtick-quoted special name is untouched (the strip applies only to BARE components):
     assert _simple_name("scip-typescript npm pkg 1.0 src/`m.ts`/C#`#priv`().") == "#priv"
+    # A TS computed method name is backtick-quoted and legitimately starts with '[' -- it must survive
+    # intact, NOT be stripped to "" (#877 regression: the owner-type strip must not touch quoted names).
+    assert _simple_name("scip-typescript npm pkg 1.0 src/`m.ts`/C#`[Symbol.iterator]`().") == "[Symbol.iterator]"
