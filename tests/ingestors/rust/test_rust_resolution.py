@@ -376,6 +376,24 @@ def test_cfg_duplicate_impls_are_one_target_not_ambiguity():
     assert _nodes(nodes, "Function")["f"].properties["unresolved_calls"] == 0
 
 
+def test_cfg_shared_id_takes_self_follows_the_node_winner():
+    # #884 review: cfg-exclusive `fn check()` (associated) and `fn check(&self)` share ONE method id
+    # (same name, both zero params). The eligibility judgment must follow the FIRST definition --
+    # the same winner the node dedup keeps and the incremental seed reads back -- so full and
+    # incremental agree. First-wins here = associated -> method syntax gets no edge, site flagged.
+    nodes, edges = _resolve({"lib.rs": (
+        "pub struct A;\n"
+        "impl A { pub fn check() -> bool { true } }\n"
+        "impl A { pub fn check(&self) -> bool { true } }\n"
+        "pub fn make() -> A { A }\n"
+        "pub fn f() { let x = make(); x.check(); }\n"
+    )})
+    assert ("~.fn.f()", "~.struct.a.method.check()") not in _edges(edges, "CALLS")
+    assert _nodes(nodes, "Function")["f"].properties["unresolved_calls"] >= 1
+    # the one node that exists carries the winner's props -- what the incremental seed would read
+    assert _nodes(nodes, "Method")["check"].properties["is_associated"] is True
+
+
 def test_unknown_receiver_arity_mismatch_drops_the_call():
     # every same-named project method has the wrong parameter count -> no edge (the target is some
     # external type's method), and the site counts as unresolved.

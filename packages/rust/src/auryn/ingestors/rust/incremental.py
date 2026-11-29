@@ -194,11 +194,13 @@ def read_rust_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], n
     # method node with several DEFINES files would otherwise multiply the rows pre-aggregation -- it
     # must equal the full pass's len(m.parameters), and takes_self the full pass's
     # `not m.is_associated`, for incremental == full arity/receiver disambiguation (#872).
+    # DISTINCT positions, not nodes: cfg-exclusive same-signature definitions can leave two
+    # same-position Parameter nodes (different names) on the one shared method (#884 review).
     for mname, owner_id, mid, owner_name, pcount, assoc in writer.ro_query(
         "MATCH (file:File)-[:DEFINES]->(m:Method), (owner)-[:HAS_METHOD]->(m) "
         "WHERE file.id IN $fids "
         "OPTIONAL MATCH (m)-[:HAS_PARAMETER]->(p:Parameter) "
-        "RETURN m.name, owner.id, m.id, owner.name, count(DISTINCT p), m.is_associated",
+        "RETURN m.name, owner.id, m.id, owner.name, count(DISTINCT p.position), m.is_associated",
         {"fids": seed_file_ids},
     ).result_set:
         idx.method_by_name.setdefault(str(mname), []).append(

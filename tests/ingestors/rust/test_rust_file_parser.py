@@ -117,6 +117,14 @@ def test_explicitly_typed_self_receiver_excluded_from_parameters():
     assert methods["by_mut"].self_kind == "mut_ref" and methods["by_mut"].parameters == []
 
 
+def test_typed_self_receiver_with_lifetime_is_mut_ref():
+    # a lifetime may sit between `&` and `mut`: `self: &'a mut Self` is still a mut_ref (#884 review)
+    rf = _parse("struct C; impl C { fn change<'a>(self: &'a mut Self) {} }")
+    (impl,) = rf.impls
+    (change,) = impl.methods
+    assert change.self_kind == "mut_ref" and change.parameters == []
+
+
 def test_trait_supertraits_and_required_vs_default_methods():
     rf = _parse(
         """

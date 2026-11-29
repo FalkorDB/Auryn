@@ -202,7 +202,12 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                     # receiver, so it must set self_kind and stay OUT of the parameter list (else
                     # the method's arity is off by one and ids embed a bogus param, #884 review).
                     ty = type_text(fieldn(c, "type")) or ""
-                    self_kind = "mut_ref" if ty.startswith("&mut") else "ref" if ty.startswith("&") else "value"
+                    if ty.startswith("&"):
+                        # a lifetime may sit between `&` and `mut`: `self: &'a mut Self`
+                        base = re.sub(r"^'\w+\s+", "", ty[1:].strip())
+                        self_kind = "mut_ref" if base.startswith("mut") else "ref"
+                    else:
+                        self_kind = "value"
                     continue
                 out.append(RawParameter(name=name, type=type_text(fieldn(c, "type")), position=pos))
                 pos += 1

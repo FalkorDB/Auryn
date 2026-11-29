@@ -667,26 +667,30 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
     cands = method_index.get(call.name)  # unknown receiver -> name-based, arity-disambiguated
     if not cands:
         return None  # unknown receiver, no project method by that name -> can't name it -> drop
+    # One entry per method id FIRST: cfg-gated duplicate definitions share the id (one target, not
+    # an ambiguity), and keeping the FIRST entry keeps this judgment aligned with the node the
+    # `_once` dedup authored -- whose is_associated/Parameter props are exactly what the incremental
+    # seed reads back, so full and incremental shape-filter identically (#884 review).
+    by_id: dict[str, tuple] = {}
+    for cand in cands:
+        by_id.setdefault(cand[1], cand)
     # Method syntax dispatches on a receiver: an associated fn (`Store::new`) can never be the
     # target of `x.name()`, so it must not block the one method that can be (#872 review).
-    cands = [cand for cand in cands if cand[4]]
+    picked = [cand for cand in by_id.values() if cand[4]]
     if call.arg_count is not None:
         # Rust has no overloading, so a same-named method with a different parameter count can never
         # be this call's target -- the zero-arg `a.check()` must not edge to `B::check(&self, name)`
         # (#872). `param_count` excludes `self`, matching `arg_count`'s receiver exclusion.
-        cands = [cand for cand in cands if cand[3] == call.arg_count]
-    if not cands:
+        picked = [cand for cand in picked if cand[3] == call.arg_count]
+    if not picked:
         return None  # every same-named project method has the wrong shape -> drop, don't guess
-    # cfg-gated duplicate impls append the SAME method id twice -- one target, not an ambiguity
-    # (and the incremental seed's grouped read-back sees one row: dedup keeps the two paths equal).
-    distinct_ids = sorted({cand[1] for cand in cands})
-    if len(distinct_ids) > 1:
+    if len(picked) > 1:
         # Several same-named, same-arity project methods and no receiver type: a pick would be a
         # coin flip that poisons `who_calls` in both directions. No edge, per the module contract
         # ("ambiguous ... produce no edge rather than a wrong guess"); the site still counts as
         # unresolved via the None return, and the deep rust-analyzer pass resolves it properly.
         return None
-    return distinct_ids[0], "Method", {}
+    return picked[0][1], "Method", {}
 
 
 def _is_incomplete_dispatch(call, member_types: dict[str, str], generics: set[str], in_trait: bool = False) -> bool:
