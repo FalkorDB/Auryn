@@ -84,8 +84,8 @@ Colour by subsystem, trace a path between two symbols, browse the schema.
 
 ```bash
 auryn ingest dir .                       # ingest the current directory (one graph per dir)
-auryn ingest dir ../api --graph-name platform
-auryn ingest dir ../web --graph-name platform   # …merge several repos into one graph
+auryn ingest --graph-name platform dir ../api
+auryn ingest --graph-name platform dir ../web   # …merge several repos into one graph
 ```
 
 ### 5. Uninstall cleanly
