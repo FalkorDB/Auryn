@@ -91,6 +91,13 @@ def git_diff(repo_dir: str, base: str | None = None, head: str | None = None, *,
         cmd += ["--staged"]
     else:
         cmd += ["HEAD"]
+    # `base`/`head` come from the caller (the impact_of_diff MCP tool, --base/--head). One that
+    # starts with `-` would run as a git option (`--output=<file>` overwrites that file), so it is
+    # refused here the way git refuses any other bad revision. Checked in Python rather than with
+    # git's `--end-of-options`: that flag needs git 2.24, and this must hold on any git.
+    for rev in (base, head):
+        if rev and rev.startswith("-"):
+            raise subprocess.CalledProcessError(129, cmd, stderr=f"fatal: bad revision '{rev}'")
     return subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
 
 
@@ -119,7 +126,7 @@ def symbols_in_ranges(graph, changed: dict[str, list[tuple[int, int]]]) -> tuple
                 "MATCH (n) WHERE n.file_path = $p AND n.line_start <= $hi AND n.line_end >= $lo "
                 "AND n.line_start > 0 RETURN n.id, n.name, " + semantic_label("n"),
                 # (b) symbol under a Module/File container (Python, PL/SQL)
-                "MATCH (m)-[:HAS_FUNCTION|HAS_CLASS|HAS_METHOD|HAS_PROCEDURE|HAS_TYPE]->(n) "
+                "MATCH (m)-[:HAS_FUNCTION|HAS_METHOD|HAS_PROCEDURE|HAS_TYPE]->(n) "
                 "WHERE (m.file_path = $p OR m.path = $p) AND n.line_start <= $hi AND n.line_end >= $lo "
                 "RETURN n.id, n.name, " + semantic_label("n"),
                 # (c) symbol -> File via DEFINED_IN (Go/Java/Rust/PHP)
