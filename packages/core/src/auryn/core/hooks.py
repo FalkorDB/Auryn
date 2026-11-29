@@ -171,13 +171,13 @@ def install(local_dir, sync_cmd: list[str]) -> list[str]:
                 base = "#!/bin/sh\n"  # it held only our block
             # Right after the shebang -- ahead of the user's body, whose `exit` / `exec` would
             # otherwise end the hook before our (backgrounded) line. The file keeps its mode.
+            # The block's lines are LF whatever the hook's: sh reads `(... &)\r` as a syntax error.
             head, _, body = base.partition("\n") if base.startswith("#!") else ("", "", base)
-            eol = "\r\n" if head.endswith("\r") else "\n"  # like the shebang's: sh can't run `(... &)\r`
-            path.write_text((head + "\n" if head else "") + block.replace("\n", eol) + body, newline="")
+            path.write_text((head + "\n" if head else "") + block + body, newline="")
         elif path.is_symlink():  # a dangling link: its target isn't ours to create
             continue
         else:
-            path.write_text("#!/bin/sh\n" + block)
+            path.write_text("#!/bin/sh\n" + block, newline="")  # LF on Windows too
             path.chmod(0o755)
         if os.access(path, os.X_OK):  # git skips a non-executable hook: the block is in, but inert
             wired.append(name)

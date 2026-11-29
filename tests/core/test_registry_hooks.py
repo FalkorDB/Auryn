@@ -375,19 +375,50 @@ def test_a_hook_that_links_to_itself_does_not_stop_the_install(tmp_path):
 
 def test_a_crlf_hook_keeps_its_line_endings(tmp_path):
     """A hook saved with CRLF line endings came back LF once the block went in or out -- every
-    line of a hook that wasn't ours to reformat. Its own lines are written back as they were read."""
+    line of a hook that wasn't ours to reformat. Its own lines are written back as they were read;
+    the block's are LF (see test_a_crlf_hook_still_runs_the_block)."""
     repo = _init_repo(tmp_path / "r")
     path = hooks.hooks_dir(repo) / "post-commit"
     path.write_bytes(b"#!/bin/sh\r\necho mine\r\n")
     path.chmod(0o755)
 
     hooks.install(repo, ["true"])
-    assert path.read_bytes().startswith(b"#!/bin/sh\r\n# >>> auryn resync >>>")
-    assert path.read_bytes().endswith(b"echo mine\r\n")
-    assert b"\n" not in path.read_bytes().replace(b"\r\n", b"")  # the block's lines too
+    assert path.read_bytes().startswith(b"#!/bin/sh\r\n# >>> auryn resync >>>\n")
+    assert path.read_bytes().endswith(b"# <<< auryn resync <<<\necho mine\r\n")
 
     hooks.uninstall(repo)
     assert path.read_bytes() == b"#!/bin/sh\r\necho mine\r\n"
+
+
+@pytest.mark.skipif(os.name == "nt",
+                    reason="the hook holds a Windows backslash path, which git-for-windows' sh doesn't round-trip "
+                           "(as for test_hook_fires_on_commit); test_a_hook_auryn_creates_has_lf_lines runs there")
+def test_a_crlf_hook_still_runs_the_block(tmp_path):
+    """The block took a CRLF hook's line endings: sh reads `(... &)\\r` as a syntax error, so neither
+    the sync nor the user's own lines ran. The block's lines are LF whatever the hook's -- sh runs a
+    file that mixes the two."""
+    repo = _init_repo(tmp_path / "r")
+    path = hooks.hooks_dir(repo) / "post-commit"
+    path.write_bytes(b"#!/bin/sh\r\necho USER-HOOK-RAN\r\n")
+    path.chmod(0o755)
+    sentinel = tmp_path / "fired"
+    hooks.install(repo, ["touch", str(sentinel)])
+
+    run = subprocess.run(["sh", str(path)], capture_output=True, text=True)
+    assert "USER-HOOK-RAN" in run.stdout, run.stderr
+    for _ in range(60):
+        if sentinel.exists():
+            break
+        time.sleep(0.05)
+    assert sentinel.exists(), "the resync block did not run"
+
+
+def test_a_hook_auryn_creates_has_lf_lines(tmp_path):
+    """A hook Auryn creates went through text mode, so on Windows it came out CRLF -- the block line
+    a syntax error to git's sh there. It is written byte for byte."""
+    repo = _init_repo(tmp_path / "r")
+    hooks.install(repo, ["true"])
+    assert b"\r" not in (hooks.hooks_dir(repo) / "post-commit").read_bytes()
 
 
 @pytest.mark.skipif(os.name == "nt",
