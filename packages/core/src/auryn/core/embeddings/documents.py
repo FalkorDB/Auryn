@@ -32,8 +32,13 @@ CONTAINER_LABELS = frozenset({"File", "Module", "Package", "Namespace"})
 
 EMBEDDABLE_LABELS = CALLABLE_LABELS | TYPE_LABELS | CONTAINER_LABELS
 
-# Coarse char budget standing in for the model's token window (~4 chars/token, jina = 8192 tok).
-MAX_CHARS = 20_000
+# Per-document character cap. Not the model's token window (jina handles 8192 tok ~= 28k chars) but a
+# MEMORY cap: transformer attention is quadratic in length, and embedding one document measures at
+# ~1.3 GB baseline + ~25 bytes x chars^2 (~300 bytes/token^2, #855). 8,000 chars (~2.2k tokens) keeps a
+# single document's peak near ~2.9 GB; the batch budget is tied to MAX_CHARS^2 so a whole batch never
+# costs more than one longest document (see worker._batch_char_budget). Was 20_000 (~10 GB/doc), which
+# let the embed daemon reach 12-18 GB and swap-thrash a 32 GB machine (#855).
+MAX_CHARS = 8_000
 
 
 def is_embeddable(label: str) -> bool:
