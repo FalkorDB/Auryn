@@ -41,9 +41,11 @@ EMBEDDABLE_LABELS = CALLABLE_LABELS | TYPE_LABELS | CONTAINER_LABELS
 #
 # Chars are a proxy for tokens (~3.5-4 chars/token for the code this embeds). Content that encodes to
 # MORE tokens per char -- dense CJK text in comments/strings can reach ~1.3 tokens/char -- costs
-# proportionally more attention memory than this cap assumes; lower AURYN_EMBED_BATCH_BUDGET there.
-# A token-exact budget (tokenizing each document before batching) is the robust follow-up; this char
-# cap already turns the reported ~18 GB code case into ~2.9 GB.
+# proportionally more attention memory than this char cap assumes. AURYN_EMBED_BATCH_BUDGET does NOT
+# bound that single-document case (it is clamped up to >= MAX_CHARS**2; it only reins in multi-document
+# batching above that floor) -- only a lower MAX_CHARS, or a token-exact budget (tokenizing each
+# document before batching, the robust follow-up), bounds a dense single document. This char cap already
+# turns the reported ~18 GB code case into ~2.9 GB.
 MAX_CHARS = 8_000
 
 
