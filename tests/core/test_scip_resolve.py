@@ -218,6 +218,12 @@ def test_simple_name_strips_rust_analyzer_impl_self_type():
     assert _simple_name("rust-analyzer cargo graph 0.1.0 planner/impl#[Planner]plan_match().") == "plan_match"
     # A TRAIT impl carries TWO bracketed owner segments (`[Type][Trait]`); strip every leading group:
     assert _simple_name("rust-analyzer cargo graph 0.1.0 p/impl#[MyStruct][MyTrait]func().") == "func"
+    # An owner name with non-identifier chars is backtick-quoted INSIDE its brackets (rust-analyzer's own
+    # SCIP fixtures: `impl#[S][`AddAssign<Self>`]add_assign().`); quoting may hide a `]` from the group:
+    assert _simple_name("rust-analyzer cargo g 1.0 p/impl#[S][`AddAssign<Self>`]add_assign().") == "add_assign"
+    assert _simple_name("rust-analyzer cargo g 1.0 p/impl#[`Buffer<[u8; 4]>`]run().") == "run"
+    # An array self type always arrives quoted (brackets are non-identifier chars), never bare-nested:
+    assert _simple_name("rust-analyzer cargo g 1.0 p/impl#[`[T; N]`]method().") == "method"
     # Shapes without a leading bracket are unchanged across indexers (no over-stripping):
     assert _simple_name("rust-analyzer cargo graph 0.1.0 Fast#Run#run().") == "run"
     assert _simple_name("scip-typescript npm pkg 1.0 src/`lib.ts`/Fast#run().") == "run"

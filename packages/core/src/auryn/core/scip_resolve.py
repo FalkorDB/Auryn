@@ -133,8 +133,11 @@ def _simple_name(symbol: str) -> str:
 # node name unless EVERY leading `[...]` group is stripped -- `impl#[Type]name` was ~65% of project
 # method references on a real Rust index (#859), and trait-impl coverage is a stated requirement there.
 # No real identifier begins with `[`, so this only fires on these impl shapes (other indexers/langs are
-# unaffected).
-_IMPL_SELF_TYPE = re.compile(r"^(?:\[[^\]]*\])+")
+# unaffected). Each group's content is either a bare name or ONE backtick-quoted name (SCIP quotes any
+# name with non-identifier chars, doubling internal backticks), so a quoted owner may contain `]` --
+# `[`Buffer<[u8; 4]>`]run` -- and an array self type can only arrive quoted (`[`[T; N]`]`), never as
+# bare nested brackets.
+_IMPL_SELF_TYPE = re.compile(r"^(?:\[(?:`(?:[^`]|``)*`|[^\]`]*)\])+")
 
 
 def _strip_impl_self_type(name: str) -> str:
