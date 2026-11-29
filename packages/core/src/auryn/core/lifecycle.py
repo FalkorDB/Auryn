@@ -171,8 +171,6 @@ def wire_trigger(
     it): ``commit`` installs the git hooks, ``save`` starts the folder watcher, ``manual`` sets
     up nothing. `local_dir` is None for a remote-URI ingest with no local checkout, in which case
     registry/trigger are skipped. Returns a status dict describing what was wired."""
-    import sys
-
     from auryn.core import hooks
     from auryn.core.app_config import RepoRegistration, load_config, register_repo
 
@@ -199,7 +197,7 @@ def wire_trigger(
 
     if trigger == "commit":
         if hooks.is_git_repo(local_dir):
-            hooks.install(local_dir, [sys.executable, "-m", "auryn", "sync", local_dir])
+            hooks.install(local_dir, resync_command(local_dir))
             status["hooks_installed"] = True
         else:
             status["hooks_installed"] = False
@@ -209,3 +207,43 @@ def wire_trigger(
 
         status["watcher_running"] = bool(watcher.ensure_watcher())
     return status
+
+
+def resync_command(local_dir) -> list[str]:
+    """The command a repo's git hooks run: `auryn sync <local_dir>` on this interpreter."""
+    import sys
+
+    return [sys.executable, "-m", "auryn", "sync", str(local_dir)]
+
+
+def refresh_resync_hooks() -> list[str]:
+    """Re-point the git hooks of every commit-triggered registered repo at this interpreter where
+    they name another (see hooks.refresh). The MCP server calls it on start: an agent's launcher
+    may move Auryn to a new interpreter on any upgrade -- a new `uvx` pin is a new uv cache
+    environment -- and the hooks written by the old one would keep running the old version, or
+    nothing at all once the cache is cleaned. Linked worktrees share one hooks directory; it is
+    refreshed once, for the worktree registered last -- normally the one whose ingest wrote it.
+    A repo whose directory or hooks can't be read is skipped. Returns the repos whose hooks were
+    rewritten."""
+    import subprocess
+
+    from auryn.core import hooks
+    from auryn.core.app_config import load_config
+
+    cfg = load_config()
+    by_hooks_dir: dict = {}
+    for reg in cfg.repos:  # in registration order, so the last one registered wins a shared directory
+        if (reg.trigger or cfg.resync_trigger) != "commit":
+            continue
+        try:
+            by_hooks_dir[hooks.hooks_dir(reg.local_dir).resolve()] = reg.local_dir
+        except (OSError, subprocess.CalledProcessError):  # gone, or no longer a git repo
+            continue
+    refreshed = []
+    for local_dir in by_hooks_dir.values():
+        try:
+            if hooks.refresh(local_dir, resync_command(local_dir)):
+                refreshed.append(local_dir)
+        except (OSError, ValueError, subprocess.CalledProcessError):  # ValueError: a hook that isn't text
+            continue
+    return refreshed

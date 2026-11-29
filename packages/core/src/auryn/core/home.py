@@ -83,6 +83,13 @@ def watcher_log_path() -> Path:
     return run_dir() / "watcher.log"
 
 
+def resync_log_path() -> Path:
+    """Where the git resync hooks (core/hooks.py) log a failed resync: the hook runs it in the
+    background, so its output would otherwise go nowhere. Appended to; a run that succeeds adds
+    nothing."""
+    return run_dir() / "resync.log"
+
+
 def embed_dir() -> Path:
     """Runtime state for the background embedding daemon (lock, pidfile, log, request queue).
     One daemon per machine builds every repo's vectors off the ingest critical path."""

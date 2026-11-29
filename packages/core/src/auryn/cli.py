@@ -285,9 +285,21 @@ def mcp_serve(
     This is what Claude Code launches after `auryn install`; the graph defaults to one per
     repository (derived from CLAUDE_PROJECT_DIR), and for the local backend the FalkorDB daemon
     is started on demand. See auryn/mcp/server.py for the tool set."""
+    import contextlib
+    import threading
+
+    from auryn.core import lifecycle
     from auryn.core.project import default_graph_name
     from auryn.mcp.server import create_server
 
+    def refresh_hooks() -> None:
+        with contextlib.suppress(Exception):  # best effort: it must never take the server down
+            lifecycle.refresh_resync_hooks()
+
+    # This interpreter may be new (an upgraded `uvx` pin, a recreated venv): re-point the resync
+    # hooks of registered repos at it. Off the startup path (a git call or two per repo), and not a
+    # daemon thread, so a server that exits at once still finishes the hook files it started.
+    threading.Thread(target=refresh_hooks, name="refresh-resync-hooks").start()
     config = _resolve_connection(host, port, username, password, ssl)
     # An explicit --host is an ad-hoc connection the background embed daemon (which reconnects via
     # the configured backend) might not match, so force inline embedding for this server's ingests.
@@ -1086,6 +1098,7 @@ def _wire_trigger(local_dir, graph_name: str, project_name: str | None, trigger:
     wrapper over `lifecycle.wire_trigger` so the CLI and the MCP index tools share ONE
     implementation -- the MCP can't drift from the CLI (e.g. silently skip hook installation)."""
     from auryn.core import lifecycle
+    from auryn.core.home import resync_log_path
 
     status = lifecycle.wire_trigger(local_dir, graph_name, project_name, trigger)
     if not status["registered"]:
@@ -1093,7 +1106,7 @@ def _wire_trigger(local_dir, graph_name: str, project_name: str | None, trigger:
         return
     if status["trigger"] == "commit":
         if status.get("hooks_installed"):
-            click.echo("Resync on commit: git hooks installed.")
+            click.echo(f"Resync on commit: git hooks installed (a failed resync is logged to {resync_log_path()}).")
         else:
             click.echo(f"({status.get('note', 'commit hook skipped')})")
     elif status["trigger"] == "save":

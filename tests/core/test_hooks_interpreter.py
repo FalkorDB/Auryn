@@ -1,0 +1,248 @@
+"""The git resync hooks keep working when the interpreter that installed them is gone or replaced
+(core/hooks.py, lifecycle.refresh_resync_hooks): the block falls back to the `auryn` on PATH,
+logs a failed run, and the MCP server re-points stale hooks at its own interpreter on start."""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+from click.testing import CliRunner
+
+from auryn.core import app_config, hooks, lifecycle
+from auryn.core.home import resync_log_path
+
+
+def _git(root: Path, *args: str, env: dict | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True, env=env)
+
+
+def _init_repo(root: Path) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    _git(root, "init", "-q", "-b", "main")
+    _git(root, "config", "user.email", "t@example.com")
+    _git(root, "config", "user.name", "Test")
+    (root / "a.txt").write_text("x")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "init")
+    return root
+
+
+def _commit(repo: Path, env: dict | None = None) -> None:
+    n = len(list(repo.glob("f*.txt")))
+    (repo / f"f{n}.txt").write_text("y")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", f"change {n}", env=env)
+
+
+def _script(path: Path, body: str) -> Path:
+    """An executable shell script at `path` -- a stand-in for an interpreter or for `auryn`."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("#!/bin/sh\n" + body)
+    path.chmod(0o755)
+    return path
+
+
+def _wait_for(path: Path, seconds: float = 5.0) -> bool:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if path.exists() and path.read_text():
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def _resync(python, repo) -> list[str]:
+    return [str(python), "-m", "auryn", "sync", str(repo)]
+
+
+def _path_env(tmp_path: Path, bin_dir: Path) -> dict:
+    """An environment whose PATH is `bin_dir` (with git linked in) and the base system dirs -- so
+    no `auryn` the developer installed can stand in for the one a test provides, or doesn't."""
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    (bin_dir / "git").symlink_to(shutil.which("git"))
+    return {"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(tmp_path)}
+
+
+def test_hook_runs_the_recorded_interpreter(monkeypatch, tmp_path):
+    monkeypatch.setenv("AURYN_HOME", str(tmp_path / "home"))
+    repo = _init_repo(tmp_path / "r")
+    seen = tmp_path / "seen"
+    python = _script(tmp_path / "venv" / "bin" / "python", f'echo "$@" > {seen}\n')
+
+    hooks.install(repo, _resync(python, repo))
+    _commit(repo)
+
+    assert _wait_for(seen)
+    assert seen.read_text().strip() == f"-m auryn sync {repo}"
+    assert not resync_log_path().exists()  # a run that succeeds logs nothing
+
+
+def test_hook_falls_back_to_auryn_on_path_once_the_interpreter_is_gone(monkeypatch, tmp_path):
+    """The uvx launcher's interpreter lives in the uv cache: `uv cache clean` deletes it, and the
+    hook must still resync -- through whichever `auryn` the user's PATH has."""
+    monkeypatch.setenv("AURYN_HOME", str(tmp_path / "home"))
+    repo = _init_repo(tmp_path / "r")
+    seen = tmp_path / "seen"
+    bin_dir = tmp_path / "bin"
+    _script(bin_dir / "auryn", f'echo "$@" > {seen}\n')
+
+    hooks.install(repo, _resync(tmp_path / "cleaned-cache" / "bin" / "python", repo))
+    _commit(repo, env=_path_env(tmp_path, bin_dir))
+
+    assert _wait_for(seen)
+    assert seen.read_text().strip() == f"sync {repo}"
+
+
+def test_failed_resync_is_logged_with_its_output(monkeypatch, tmp_path):
+    monkeypatch.setenv("AURYN_HOME", str(tmp_path / "home"))
+    repo = _init_repo(tmp_path / "r")
+    log = resync_log_path()
+    python = _script(tmp_path / "venv" / "bin" / "python", "echo 'no module named auryn' >&2\nexit 3\n")
+
+    hooks.install(repo, _resync(python, repo))
+    _commit(repo)
+
+    assert _wait_for(log)
+    text = log.read_text()
+    assert f"post-commit in {repo.resolve()}: exit 3" in text
+    assert "no module named auryn" in text
+
+
+def test_missing_interpreter_and_no_auryn_on_path_is_logged(monkeypatch, tmp_path):
+    monkeypatch.setenv("AURYN_HOME", str(tmp_path / "home"))
+    repo = _init_repo(tmp_path / "r")
+    log = resync_log_path()
+
+    hooks.install(repo, _resync(tmp_path / "deleted-venv" / "bin" / "python", repo))
+    _commit(repo, env=_path_env(tmp_path, tmp_path / "bin"))  # no `auryn` on PATH
+
+    assert _wait_for(log)
+    assert ": exit 127" in log.read_text()
+
+
+def test_hook_does_not_hold_gits_output_open(monkeypatch, tmp_path):
+    """Whoever reads git's output (an IDE, `subprocess.run(capture_output=True)`) waits for every
+    writer to close it: the backgrounded sync must not keep the hook's stdio."""
+    monkeypatch.setenv("AURYN_HOME", str(tmp_path / "home"))
+    repo = _init_repo(tmp_path / "r")
+    done = tmp_path / "done"
+    python = _script(tmp_path / "venv" / "bin" / "python", f"echo working; sleep 8; echo x > {done}\n")
+    hooks.install(repo, _resync(python, repo))
+
+    start = time.monotonic()
+    _commit(repo)  # capture_output=True: returns only once the pipes close
+    assert time.monotonic() - start < 4
+    assert not done.exists()
+
+
+def test_refresh_repoints_a_stale_block_and_keeps_the_user_body(monkeypatch, tmp_path):
+    monkeypatch.setenv("AURYN_HOME", str(tmp_path / "home"))
+    repo = _init_repo(tmp_path / "r")
+    d = hooks.hooks_dir(repo)
+    (d / "post-commit").write_text("#!/bin/sh\necho mine\n")
+    (d / "post-commit").chmod(0o755)
+    hooks.install(repo, _resync("/old/uv/archive/bin/python", repo))
+
+    assert hooks.refresh(repo, _resync("/new/uv/archive/bin/python", repo)) is True
+
+    for name in hooks.HOOKS:
+        text = (d / name).read_text()
+        assert "/new/uv/archive/bin/python" in text and "/old/" not in text
+        assert text.count("# >>> auryn resync >>>") == 1
+    assert "echo mine" in (d / "post-commit").read_text()
+    assert hooks.refresh(repo, _resync("/new/uv/archive/bin/python", repo)) is False  # already current
+
+
+def test_refresh_rewrites_the_earlier_block_format(monkeypatch, tmp_path):
+    """Hooks written by earlier releases (no fallback, output to /dev/null) are brought to the
+    current block by the first refresh."""
+    monkeypatch.setenv("AURYN_HOME", str(tmp_path / "home"))
+    repo = _init_repo(tmp_path / "r")
+    d = hooks.hooks_dir(repo)
+    old = f"# >>> auryn resync >>>\n/old/python -m auryn sync {repo} >/dev/null 2>&1 &\n# <<< auryn resync <<<\n"
+    for name in hooks.HOOKS:
+        (d / name).write_text("#!/bin/sh\n" + old)
+        (d / name).chmod(0o755)
+
+    assert hooks.refresh(repo, _resync(sys.executable, repo)) is True
+    text = (d / "post-commit").read_text()
+    assert "/dev/null 2>&1 &\n#" not in text and "/old/python" not in text
+    assert str(resync_log_path()) in text
+
+
+def test_refresh_leaves_a_repo_without_our_block_alone(monkeypatch, tmp_path):
+    monkeypatch.setenv("AURYN_HOME", str(tmp_path / "home"))
+    repo = _init_repo(tmp_path / "r")
+    d = hooks.hooks_dir(repo)
+    (d / "post-commit").write_text("#!/bin/sh\necho mine\n")
+
+    assert hooks.refresh(repo, _resync(sys.executable, repo)) is False
+    assert (d / "post-commit").read_text() == "#!/bin/sh\necho mine\n"
+    assert not (d / "post-merge").exists()
+
+
+def test_refresh_resync_hooks_rewrites_registered_commit_repos_only(monkeypatch, tmp_path):
+    monkeypatch.setenv("AURYN_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(sys, "executable", "/new/python")
+    stale = _init_repo(tmp_path / "stale")
+    saved = _init_repo(tmp_path / "save-trigger")  # carries a block, but its trigger is `save` now
+    hooks.install(stale, _resync("/old/python", stale))
+    hooks.install(saved, _resync("/old/python", saved))
+    app_config.register_repo(app_config.RepoRegistration(local_dir=str(stale)))
+    app_config.register_repo(app_config.RepoRegistration(local_dir=str(saved), trigger="save"))
+    app_config.register_repo(app_config.RepoRegistration(local_dir=str(tmp_path / "deleted")))
+
+    assert lifecycle.refresh_resync_hooks() == [str(stale)]
+    assert "/new/python" in (hooks.hooks_dir(stale) / "post-commit").read_text()
+    assert "/old/python" in (hooks.hooks_dir(saved) / "post-commit").read_text()
+    assert lifecycle.refresh_resync_hooks() == []  # nothing left to rewrite
+
+
+def test_refresh_resync_hooks_settles_on_one_worktree_of_a_shared_hooks_dir(monkeypatch, tmp_path):
+    """Linked worktrees share one hooks directory. Refreshing it per worktree would rewrite it
+    twice on every server start, each worktree undoing the other."""
+    monkeypatch.setenv("AURYN_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(sys, "executable", "/new/python")
+    main = _init_repo(tmp_path / "main")
+    wt = tmp_path / "wt"
+    _git(main, "worktree", "add", "-q", "-b", "side", str(wt))
+    for repo in (main, wt):  # each ingest installs into the shared directory; the last one wins
+        app_config.register_repo(app_config.RepoRegistration(local_dir=str(repo)))
+        hooks.install(repo, _resync("/old/python", repo))
+
+    assert lifecycle.refresh_resync_hooks() == [str(wt)]
+    assert f"sync {wt}" in (hooks.hooks_dir(main) / "post-commit").read_text()
+    assert lifecycle.refresh_resync_hooks() == []
+
+
+def test_mcp_server_refreshes_hooks_on_start_and_starts_when_that_fails(monkeypatch):
+    import auryn.cli as cli_mod
+    import auryn.mcp.server as server_mod
+
+    calls = []
+
+    def failing_refresh():
+        calls.append("refresh")
+        raise RuntimeError("unreadable config")
+
+    class _Server:
+        def run(self, transport):
+            calls.append(f"run:{transport}")
+
+    monkeypatch.setattr(lifecycle, "refresh_resync_hooks", failing_refresh)
+    monkeypatch.setattr(cli_mod, "_resolve_connection", lambda *a: None)
+    monkeypatch.setattr(cli_mod, "connect_client", lambda config: None)
+    monkeypatch.setattr(server_mod, "create_server", lambda *a, **k: _Server())
+
+    res = CliRunner().invoke(cli_mod.cli, ["mcp", "--graph-name", "g"])
+    for t in threading.enumerate():
+        if t.name == "refresh-resync-hooks":
+            t.join(5)
+
+    assert res.exit_code == 0, res.output
+    assert sorted(calls) == ["refresh", "run:stdio"]
