@@ -96,6 +96,22 @@ def test_bash_query_own_args_not_parsed_as_programs():
     assert h._bash_query("rg build_batch cat lib/") == [("grep", "build_batch")]
 
 
+def test_bash_query_attached_separators_still_split():
+    # shlex.split would leave `.;` and `a.py|grep` glued, hiding everything after them (#885 review)
+    assert h._bash_query("sed -n 1,40p a.rs;grep -rn build_batch .") == [("grep", "build_batch")]
+    assert h._bash_query("cat a.py|grep build_batch") == [("read", "a.py"), ("grep", "build_batch")]
+    assert h._bash_query('grep -rn "alpha|beta" .; grep -rn build_batch .') == [
+        ("grep", None), ("grep", "build_batch")]
+
+
+def test_bash_query_value_flags_do_not_donate_operands():
+    # a flag's consumed value must not become the pattern/file (#885 review)
+    assert h._bash_query("rg --glob '*.rs' build_batch .") == [("grep", "build_batch")]
+    assert h._bash_query("head -n 40 src/runtime.rs") == [("read", "src/runtime.rs")]
+    # ... but a value flag dangling at a separator must not eat the next program
+    assert h._bash_query("rg --glob | grep build_batch .") == [("grep", "build_batch")]
+
+
 # ── placeholder filtering (don't enrich on cross-repo/stdlib placeholders) ──────────────────
 
 
@@ -209,6 +225,31 @@ def test_enrich_read_deduped_by_file(monkeypatch):
     monkeypatch.setattr(h, "_load_seen", lambda event, c: {"file:app/db.py"})
     r = h._enrich_read({}, "app/db.py", ctx, cfg, trigger="Read db.py")
     assert not r.fired and r.reason == "deduped"
+
+
+def test_enrich_read_overbudget_envelope_does_not_mark_seen(monkeypatch):
+    """#885 review: an over-budget envelope returns None -- the read did NOT fire, so the file must
+    not be marked seen (a later read may have the budget)."""
+    cfg = h.HookConfig(graph_name="g")
+    ctx = h.GraphContext(cfg)
+    ctx._status = {"has_data": True}
+
+    class _FakeGraph:
+        def ro_query(self, q, params):
+            return type("R", (), {"result_set": []})()
+
+    ctx._graph = _FakeGraph()
+    saved: list[set] = []
+    monkeypatch.setattr(h, "_repo_relative", lambda event, fp: "app/db.py")
+    monkeypatch.setattr(h, "_load_seen", lambda event, c: set())
+    monkeypatch.setattr(h, "_save_seen", lambda event, c, seen: saved.append(set(seen)))
+    monkeypatch.setattr(h, "_file_defined_symbols",
+                        lambda graph, path: [{"id": "s1", "name": "foo", "kind": "Function"}])
+    monkeypatch.setattr(h, "_union_neighbors", lambda graph, fn, ids: [{"id": "ext1", "name": "bar"}])
+    monkeypatch.setattr(h, "_envelope", lambda c, cf, trigger, body: None)
+    r = h._enrich_read({}, "app/db.py", ctx, cfg, trigger="Read db.py")
+    assert r.context is None
+    assert saved == []  # nothing persisted -> the next read is not suppressed as deduped
 
 
 def test_loc_falls_back_to_defining_file():

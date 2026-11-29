@@ -414,7 +414,31 @@ def _related(ctx: GraphContext, name: str, self_id: str, cfg: HookConfig) -> str
 
 _BASH_SEARCH = {"rg", "grep", "egrep", "fgrep", "ag", "ack"}
 _BASH_READ = {"cat", "bat", "less", "head", "tail"}
-_BASH_SEP = {"|", "||", "&&", ";", ">", ">>", "2>", "&"}
+_BASH_SEP = {"|", "||", "&&", ";", ";;", ">", ">>", "&", "(", ")"}
+# Flags of the programs above that CONSUME the next token as their value -- without skipping it,
+# `rg --glob '*.rs' build_batch .` reads `*.rs` as the pattern and `head -n 40 f.rs` reads `40` as
+# the file. `-e/--regexp` is deliberately NOT here: its value IS the pattern, and it lands first
+# in positionals exactly as wanted.
+_BASH_VALUE_FLAGS = {
+    "-g", "--glob", "--iglob", "-t", "--type", "-T", "--type-not", "-m", "--max-count",
+    "-A", "--after-context", "-B", "--before-context", "-C", "--context",
+    "--include", "--exclude", "--exclude-dir", "-f", "--file", "-n", "-c", "--bytes", "--lines",
+}
+
+
+def _bash_tokens(command: str) -> list[str] | None:
+    """shlex-tokenize with shell punctuation split out as its OWN tokens: ``shlex.split`` leaves
+    attached separators glued to their neighbours (`.;` stays one token, `a.py|grep` stays one),
+    which would hide everything after them from the chain scan (#871). Quoted strings (a regex
+    with `\\|`, a glob) survive intact, exactly as with ``shlex.split``. None on unparseable."""
+    import shlex
+
+    try:
+        lex = shlex.shlex(command, posix=True, punctuation_chars=True)
+        lex.whitespace_split = True
+        return list(lex)
+    except ValueError:
+        return None
 
 
 def _bash_query(command: str) -> list[tuple[str, str | None]]:
@@ -426,16 +450,15 @@ def _bash_query(command: str) -> list[tuple[str, str | None]]:
     ('grep', None) -- unusable, but it lets the caller report `bash-search-not-symbol` instead of
     pretending the command held no search at all.
 
-    Tokenised with shlex FIRST (so pipes/metachars inside a quoted regex don't fool us); each
-    matched program's arguments are consumed up to the next shell separator, so an argument that
-    happens to name a search/read program (`rg foo cat lib/`) is never parsed as one."""
+    Tokenised with punctuation-aware shlex FIRST (so pipes/metachars inside a quoted regex don't
+    fool us, and an attached `.;` / `a.py|grep` separator still splits); each matched program's
+    arguments are consumed up to the next shell separator, so an argument that happens to name a
+    search/read program (`rg foo cat lib/`) is never parsed as one, and a flag that takes a value
+    (`--glob '*.rs'`, `head -n 40`) never donates that value as the operand."""
     if not command:
         return []
-    try:
-        import shlex
-
-        tokens = shlex.split(command)
-    except ValueError:
+    tokens = _bash_tokens(command)
+    if tokens is None:
         return []
     out: list[tuple[str, str | None]] = []
     i = 0
@@ -445,6 +468,11 @@ def _bash_query(command: str) -> list[tuple[str, str | None]]:
             positionals: list[str] = []
             j = i + 1
             while j < len(tokens) and tokens[j] not in _BASH_SEP:
+                if tokens[j] in _BASH_VALUE_FLAGS:
+                    j += 1  # the flag ...
+                    if j < len(tokens) and tokens[j] not in _BASH_SEP:
+                        j += 1  # ... plus the value it consumes (never a separator)
+                    continue
                 if not tokens[j].startswith("-"):
                     positionals.append(tokens[j])
                 j += 1
@@ -588,9 +616,13 @@ def _enrich_read(event: dict, file_path: str, ctx: GraphContext, cfg: HookConfig
         # nothing outside the file depends on it -- low signal, stay quiet
         return EnrichResult(reason="no-external-deps")
 
-    seen.add(file_key)  # only a FIRED read is deduped; silent files stay cheap to re-check
-    _save_seen(event, cfg, seen)
-    return EnrichResult(context=_envelope(ctx, cfg, trigger, "\n".join(lines)), reason="ok",
+    context = _envelope(ctx, cfg, trigger, "\n".join(lines))
+    if context is not None:
+        # only a read that actually FIRED is deduped (an over-budget envelope returns None, and a
+        # later read may have the budget); silent files stay cheap to re-check
+        seen.add(file_key)
+        _save_seen(event, cfg, seen)
+    return EnrichResult(context=context, reason="ok",
                         symbols=[s["name"] for _t, s, _n in ranked[:shown]])
 
 
@@ -619,7 +651,7 @@ def _file_defined_symbols(graph, path: str) -> list[dict]:
             if nid:
                 found.setdefault(str(nid), {"id": str(nid), "name": name, "kind": kind})
     except Exception:
-        pass
+        pass  # best-effort: a backend without File/DEFINES just contributes nothing here
     if found:
         return list(found.values())
     segs = [s for s in path.replace("\\", "/").split("/") if s]
@@ -640,7 +672,7 @@ def _file_defined_symbols(graph, path: str) -> list[dict]:
                 if nid:
                     found[nid] = {"id": nid, "name": name, "kind": kind}
         except Exception:
-            pass
+            pass  # best-effort: each fallback shape exists only on some backends; skip the rest
     return list(found.values())
 
 
