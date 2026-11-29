@@ -311,6 +311,29 @@ def embed_graph(
     return stats
 
 
+def build_lexical_index(writer: GraphWriter) -> bool:
+    """Build just the LEXICAL half of search -- the full-text (BM25) index over name+doc -- which
+    needs NO embedding model. Stamps the shared marker label on every embeddable, content-bearing
+    node and (re)creates the full-text index on it. So `search_code`'s lexical and hybrid modes work
+    on a graph ingested with embeddings off, or before a deferred/background vector pass runs (#862).
+
+    Idempotent: an already-labelled node and an existing index are no-ops, so it's safe to call every
+    ingest and alongside the vector pass. `embed_graph` builds this same index as a side effect of
+    writing vectors (the marker label rides along with each vector), so the two paths converge on the
+    same end state. Returns True once the index is operational."""
+    label = writer.SHARED_EMBEDDING_LABEL
+    for scan_label in _SOURCE_BEARING_LABELS + _CONTAINER_SCAN_LABELS:
+        # Only content-bearing nodes, and only those not already labelled (so a resync labels just the
+        # new ones). A single SET per label -- the whole point is to avoid the per-node model compute.
+        writer.query(
+            f"MATCH (n:{scan_label}) WHERE NOT n:{label} "
+            "AND (coalesce(n.name, '') <> '' OR coalesce(n.doc, '') <> '') "
+            f"SET n:{label}"
+        )
+    writer.create_fulltext_index(label, *writer.FULLTEXT_PROPERTIES)
+    return writer.await_indexes(label)
+
+
 def reembed_all(writer: GraphWriter, embedder: Embedder | None = None, *, batch_size: int = _DEFAULT_BATCH) -> EmbedStats:
     """Drop the vector index and every stored vector, then embed the whole graph from scratch.
     This is the model-switch path: the index is fixed-dimension, so a new model needs a fresh

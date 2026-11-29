@@ -592,6 +592,17 @@ def _ingest_from_source(
     )
 
 
+def _build_lexical_index_safely(writer: GraphWriter) -> None:
+    """Build the model-free lexical (full-text) search index, contained like the vector pass: any
+    failure is logged and never fails the ingest (which has already succeeded). See #862."""
+    try:
+        from auryn.core.embeddings.worker import build_lexical_index
+
+        build_lexical_index(writer)
+    except Exception:
+        logger.debug("Lexical index build skipped (non-fatal)", exc_info=True)
+
+
 def _maybe_embed(writer: GraphWriter, deep: str, embed: str | None = None) -> None:
     """Build/refresh embeddings after ingest when opted in (AURYN_EMBED=1), the way `embed`/config
     says to (see embeddings.embedder.embed_mode):
@@ -608,10 +619,17 @@ def _maybe_embed(writer: GraphWriter, deep: str, embed: str | None = None) -> No
     from auryn.core.embeddings import embeddings_enabled
     from auryn.core.embeddings.embedder import embed_mode
 
-    if not embeddings_enabled():
-        return
-    mode = embed_mode(embed)
-    if mode == "off":
+    enabled = embeddings_enabled()
+    mode = embed_mode(embed) if enabled else "off"
+    # Build the LEXICAL (full-text) half now, always: it needs no model, so search_code's lexical and
+    # hybrid modes work on this graph immediately rather than only once the (optional, often deferred)
+    # vector pass runs (#862). Unconditional and idempotent on purpose -- even on the inline path it
+    # must run BEFORE embed_graph, because if inline model init or an embedding batch raises, the
+    # contained failure below would otherwise leave the graph with no full-text index at all (#878
+    # review). When inline embedding then succeeds, embed_graph re-creates the same index (a no-op).
+    _build_lexical_index_safely(writer)
+
+    if not enabled or mode == "off":
         return
 
     graph_name = getattr(getattr(writer, "_graph", None), "_name", None)
