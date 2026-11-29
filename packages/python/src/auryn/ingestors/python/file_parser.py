@@ -422,10 +422,11 @@ def _local_names(body: list[ast.stmt], *, module_scope: bool = False) -> list[st
     `db = make()` after `from pkg import db`, or a second def / class / import of a name one of
     them already bound (`def helper` then `from lib import helper`; `from pkg import db` and, under
     an `if` or a `try`, `from otherlib import db`) -- the rules don't know which of the two is
-    live. A nested def or class body is its own scope, as in _calls_in_body, but its decorators,
-    defaults and a class's bases run here, and so does a lambda's body, whose calls _calls_in_body
-    counts as this scope's. A comprehension's targets are counted although they end with it -- a
-    call through one, inside it, is just as dynamic."""
+    live -- and a name a def at any depth declares `global` (`global db; db = make()`). A nested
+    def or class body is its own scope, as in _calls_in_body, but its decorators, defaults and a
+    class's bases run here, and so does a lambda's body, whose calls _calls_in_body counts as this
+    scope's. A comprehension's targets are counted although they end with it -- a call through
+    one, inside it, is just as dynamic."""
     names: set[str] = set()
     bound: dict[str, object] = {}  # module scope: what a def / class / import first bound a name to
 
@@ -466,6 +467,8 @@ def _local_names(body: list[ast.stmt], *, module_scope: bool = False) -> list[st
 
     for stmt in body:
         visit(stmt)
+    if module_scope:  # a def's `global db` rebinds the module's `db` when the def runs
+        names.update(g for stmt in body for n in ast.walk(stmt) if isinstance(n, ast.Global) for g in n.names)
     return sorted(names)
 
 

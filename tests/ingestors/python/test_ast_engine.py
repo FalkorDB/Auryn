@@ -525,6 +525,7 @@ def test_module_local_names_are_only_what_the_top_level_code_rebinds():
     # call resolves to. Only a rebinding shadows one: `db = make()` after `from pkg import db`, or
     # a second def / class / import under a name one of them already took. A class's bases run
     # here too. A module-level `del` only ends a name (`del _os` once it's used): not a rebinding.
+    # A def that declares a name `global`, at any depth, rebinds it when it runs.
     m = _module(
         "import json\n"
         "import os.path\n"
@@ -558,5 +559,11 @@ def test_module_local_names_are_only_what_the_top_level_code_rebinds():
         "    pass\n"
         "\n"
         "del K\n"
+        "\n"
+        "def init(make):\n"
+        "    def inner():\n"
+        "        global conf\n"
+        "        conf = make()\n"
+        "    inner()\n"
     )
-    assert m.local_names == ["Base", "cached", "db", "fetch", "i", "w"]
+    assert m.local_names == ["Base", "cached", "conf", "db", "fetch", "i", "w"]

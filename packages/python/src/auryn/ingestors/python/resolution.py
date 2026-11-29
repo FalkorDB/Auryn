@@ -8,7 +8,9 @@ by an optional `SemanticOracle`:
     dynamic dispatch is not attempted (`unresolved_calls` stays empty).
   * oracle=<JediOracle> -> the **jedi engine** (default): unannotated types are *inferred*
     at their source position, and calls resolve by inference -- including receiver-typed
-    calls like `conn.execute()` that the ast engine can't reach.
+    calls like `conn.execute()` that the ast engine can't reach. A call Jedi can't bind falls
+    back to the ast rules, unless its name is a local of the calling scope or one the module
+    rebinds (see _resolve_call).
 
 Both share the id scheme (ids.py) and the same node/edge model, so their output is
 interchangeable for the backbone; they differ only in how much they resolve, which the
@@ -635,9 +637,9 @@ def _constructor_call(class_qname: str, ctx: _ModCtx) -> _Call | None:
 def _resolve_call(call: RawCall, ctx: _ModCtx, scope_locals: frozenset = frozenset()) -> _Call | _External | None:
     """Resolve a call. Returns a _Call (bound to a project callable), an _External (nameable but
     not defined in this ingest -> a placeholder node, ADR 0004), or None (dynamic / unnameable).
-    `scope_locals` are the names bound locally in this/enclosing scopes (params + nested defs) -- a
-    call through one of them is a local/shadowed reference and must not bind to a module/import
-    function of the same name."""
+    `scope_locals` are the names bound locally in this/enclosing scopes (params + nested defs, and
+    for the jedi engine every name the body binds) -- a call through one of them is a local/shadowed
+    reference and must not bind to a module/import function of the same name."""
     if ctx.oracle is not None:
         full_name = ctx.oracle.resolve_call(ctx.module_path, call.line, call.col)
         if not full_name:
@@ -649,7 +651,8 @@ def _resolve_call(call: RawCall, ctx: _ModCtx, scope_locals: frozenset = frozens
             # IS the dynamic case (`def run(client): client.get()`, `db = make(); db.get()`), and
             # so is a name the module's top-level code rebinds (`from pkg import db`, then
             # `db = make()`) for every scope of that module -- those stay unresolved.
-            if (call.name if call.is_simple_name else call.receiver) in scope_locals | ctx.rebound:
+            name = call.name if call.is_simple_name else call.receiver
+            if name in scope_locals or name in ctx.rebound:
                 return None
             return _resolve_call_ast(call, ctx, scope_locals)
         target = ctx.idx.callable_by_qname.get(full_name)
