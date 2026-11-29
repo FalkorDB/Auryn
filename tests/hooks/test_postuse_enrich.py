@@ -112,6 +112,16 @@ def test_bash_query_value_flags_do_not_donate_operands():
     assert h._bash_query("rg --glob | grep build_batch .") == [("grep", "build_batch")]
 
 
+def test_bash_query_program_names_as_arguments_are_ignored():
+    # `grep` as an ORDINARY argument (`echo grep x`) is not an invocation; after a wrapper that
+    # runs its argument as a command (`xargs`, `sudo`, `timeout 5`) it IS one (#885 review r4)
+    assert h._bash_query("echo grep build_batch") == []
+    assert h._bash_query("grep 'alpha|beta' .; echo grep build_batch") == [("grep", None)]
+    assert h._bash_query("find . -name '*.rs' | xargs grep build_batch") == [("grep", "build_batch")]
+    assert h._bash_query("timeout 5 grep build_batch src/") == [("grep", "build_batch")]
+    assert h._bash_query("FOO=1 grep build_batch src/") == [("grep", "build_batch")]
+
+
 def test_bash_query_pattern_file_search_is_unusable():
     # `-f patterns.txt` supplies the patterns from a file -- the first positional is an INPUT file,
     # not a symbol; the candidate is unusable and dispatch falls through (#885 review r3)

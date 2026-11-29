@@ -430,6 +430,10 @@ _READ_VALUE_FLAGS = {
     "head": frozenset({"-n", "-c", "--bytes", "--lines"}),
     "tail": frozenset({"-n", "-c", "--bytes", "--lines"}),
 }
+# Wrappers that run their argument AS a command -- a search/read right after one is a real
+# invocation (`xargs grep foo`, `sudo grep`, `timeout 5 rg`), unlike an ordinary argument that
+# merely names a program (`echo grep build_batch`).
+_BASH_WRAPPERS = {"sudo", "xargs", "timeout", "env", "nice", "command", "nohup", "stdbuf", "time"}
 
 
 def _bash_tokens(command: str) -> list[str] | None:
@@ -480,8 +484,19 @@ def _segment_queries(segment: str) -> list[tuple[str, str | None]]:
         return []
     out: list[tuple[str, str | None]] = []
     i = 0
+    cmd_pos = True  # are we at a COMMAND position (segment start / after a separator / wrapper)?
     while i < len(tokens):
+        if tokens[i] in _BASH_SEP:
+            cmd_pos = True
+            i += 1
+            continue
         prog = os.path.basename(tokens[i])
+        if not cmd_pos:
+            i += 1
+            continue  # an ordinary argument that merely NAMES a program (`echo grep x`) is not one
+        if prog in _BASH_WRAPPERS or tokens[i].startswith("-") or "=" in tokens[i] or tokens[i].isdigit():
+            i += 1  # a wrapper, its option/count, or a `FOO=1` env prefix -- still a command position
+            continue
         if prog in _BASH_SEARCH or prog in _BASH_READ:
             value_flags = _SEARCH_VALUE_FLAGS if prog in _BASH_SEARCH else _READ_VALUE_FLAGS.get(prog, frozenset())
             positionals: list[str] = []
@@ -509,6 +524,7 @@ def _segment_queries(segment: str) -> list[tuple[str, str | None]]:
                 out.append(("read", positionals[0]))
             i = j  # resume at the separator -- this program's own args are consumed
         else:
+            cmd_pos = False  # some other command -- what follows (until a separator) is its args
             i += 1
     return out
 
