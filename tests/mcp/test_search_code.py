@@ -123,6 +123,29 @@ def test_search_code_semantic_mode_reports_unavailable_model(falkordb_connection
     assert "unavailable" in content["hint"].lower()
 
 
+@pytest.mark.parametrize("mode", ["semantic", "hybrid"])
+def test_search_code_embeds_the_query_with_the_configured_model(falkordb_connection, graph, monkeypatch, mode):
+    """Regression: the query embedder was built with the default model even when AURYN_EMBED_MODEL
+    picked another one for indexing, so the query vector came from a different model (and
+    dimension) than the stored ones."""
+    built_with = []
+
+    def _fake_get_embedder(model_id=None, **_k):
+        built_with.append(model_id)
+        return FakeEmbedder()
+
+    monkeypatch.setenv("AURYN_EMBED_MODEL", "BAAI/bge-small-en-v1.5")
+    monkeypatch.setattr(server_mod, "get_embedder", _fake_get_embedder)
+    _seed(graph)
+    embed_graph(GraphWriter(graph), FakeEmbedder())
+
+    server = create_server(falkordb_connection, graph.name)
+    content = _call_tool(server, "search_code", {"query": "connect", "mode": mode}).structured_content
+
+    assert built_with == ["BAAI/bge-small-en-v1.5"]
+    assert "f1" in [r["id"] for r in content["results"]]
+
+
 def test_run_cypher_strips_embedding_from_returned_entities(falkordb_connection, graph):
     """Even if an agent bypasses the curated tools and calls run_cypher with `RETURN n`, the raw
     result is reshaped through the LEAN serializer, so the embedding vector never comes back and bulky
