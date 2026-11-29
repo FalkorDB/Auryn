@@ -7,7 +7,7 @@ against a real captured index."""
 
 from __future__ import annotations
 
-from auryn.core.scip_resolve import CallableLocation, resolve_calls
+from auryn.core.scip_resolve import CallableLocation, _simple_name, resolve_calls
 
 # -- a minimal SCIP protobuf encoder (inverse of core.scip's reader) -----------------------------
 # Mirrors the wire layout core.scip decodes: Index.documents(2) / Document{relative_path(1),
@@ -208,3 +208,17 @@ def test_column_precise_splits_a_call_from_a_same_line_value_reference():
     # line-precise only: (run, 3) in called_sites passes BOTH refs -> the value reference spuriously resolves.
     no_cols = _loc("caller", "caller", 1, 10, sites={("run", 3)})
     assert _edges([no_cols, a_run, b_run], occs, require_call_site=True) == {("caller", "a_run"), ("caller", "b_run")}
+
+
+def test_simple_name_strips_rust_analyzer_impl_self_type():
+    """#859: rust-analyzer encodes an impl method as `impl#[Type]name().`, so the final descriptor
+    component keeps the bracketed self type (`[Planner]plan_match`). The bracket must be stripped so a
+    reference's simple name matches the fast pass's callable node name; ~65% of a real Rust index's
+    project method references are this shape, and none resolved before the fix."""
+    assert _simple_name("rust-analyzer cargo graph 0.1.0 planner/impl#[Planner]plan_match().") == "plan_match"
+    # Shapes without a leading bracket are unchanged across indexers (no over-stripping):
+    assert _simple_name("rust-analyzer cargo graph 0.1.0 Fast#Run#run().") == "run"
+    assert _simple_name("scip-typescript npm pkg 1.0 src/`lib.ts`/Fast#run().") == "run"
+    assert _simple_name("cxx . pkg v0$ arithmetic/multiply(9b79fb6aee4c0440).") == "multiply"
+    # A backtick-quoted special name is untouched (it does not start with '['):
+    assert _simple_name("scip-typescript npm pkg 1.0 src/`m.ts`/C#`#priv`().") == "#priv"

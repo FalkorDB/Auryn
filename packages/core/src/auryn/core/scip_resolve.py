@@ -117,7 +117,20 @@ def _simple_name(symbol: str) -> str:
     split respects backticks: a quoted name (a filename, `<constructor>`, `#priv`, `operator()`) may itself
     contain `#`/`/`/`.`, so it is never split."""
     descriptor = _METHOD_SUFFIX.sub("", symbol.split(" ", 4)[-1])
-    return _last_descriptor_component(descriptor)
+    return _strip_impl_self_type(_last_descriptor_component(descriptor))
+
+
+# rust-analyzer encodes an inherent/trait impl method as `…/impl#[Type]name().`, so the final
+# descriptor component keeps the bracketed self type: `[Planner]plan_match`. The callable's real name
+# is `plan_match`, so a reference's simple name never matches the fast pass's node name unless the
+# `[Type]` prefix is stripped -- which is ~65% of project method references on a real Rust index (#859).
+# A single leading `[...]` is removed; no real identifier begins with `[`, so this only fires on this
+# impl-method shape (other indexers/langs are unaffected).
+_IMPL_SELF_TYPE = re.compile(r"^\[[^\]]*\]")
+
+
+def _strip_impl_self_type(name: str) -> str:
+    return _IMPL_SELF_TYPE.sub("", name, count=1)
 
 
 def _last_descriptor_component(descriptor: str) -> str:
