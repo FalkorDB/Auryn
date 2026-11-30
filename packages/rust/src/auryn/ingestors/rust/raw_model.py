@@ -113,6 +113,9 @@ class RawType:
 class RawImpl:
     type_name: str  # the impl's `Self` type, bare simple name (`Store` for `impl Store`)
     trait_name: str | None = None  # implemented trait's simple name; None for an inherent impl
+    type_path: str | None = None  # the `Self` type's written path when QUALIFIED, generics stripped
+    # (`orx_tree::DynNode` for `impl Tr for orx_tree::DynNode<'_, T>`); None for a bare `impl Tr for X`.
+    # Lets resolution key an impl-for-foreign-type's method stub by the real crate path (#861).
     type_parameters: list[str] = field(default_factory=list)  # the impl block's own generics (`impl<T>
     # Foo<T>` -> [T]); a method dispatching on one can't be statically resolved to a concrete method (#792)
     methods: list[RawFunction] = field(default_factory=list)
@@ -136,6 +139,8 @@ class RawModule:
     name: str
     is_declaration: bool = False  # `mod x;` (True, external-file) vs inline `mod x { ... }` (False)
     visibility: str = "private"
+    uses: list[str] = field(default_factory=list)  # module-local `use` paths (own lexical scope);
+    # a nested `impl Trait for foreign::Type` is qualified against ITS module's uses, not the file's (#861)
     types: list[RawType] = field(default_factory=list)
     impls: list[RawImpl] = field(default_factory=list)
     functions: list[RawFunction] = field(default_factory=list)

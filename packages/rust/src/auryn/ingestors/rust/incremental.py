@@ -173,6 +173,12 @@ def read_rust_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], n
         f"MATCH (file:File)-[:DEFINES]->(t) WHERE file.id IN $fids AND (t:Struct OR t:Enum OR t:Interface) "
         f"RETURN DISTINCT t.id, {semantic_label('t')}, t.name, t.type_parameters", {"fids": seed_file_ids},
     ).result_set:
+        if ".externtype." in str(tid):
+            # A foreign-type stub (#861) is never in the full pass's type_index -- seeding it would
+            # diverge resolution (incremental != full). Its METHODS still seed below: the unlabeled
+            # (owner)-[:HAS_METHOD]->(m) read-back returns them with the stub's id/name, which is
+            # all `_foreign_method` keys on.
+            continue
         # type_parameters comes back so an emit method on this (generic) receiver flags dynamic dispatch
         # exactly as a full ingest would -- without it, incremental under-counts unresolved_calls (#792).
         idx.types.append(resolution.make_type_stub(

@@ -166,6 +166,23 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             stack.extend(n.children)
         return None
 
+    def scoped_type_path(node) -> str | None:
+        """The full `::`-joined path a type node WRITES when qualified, generics stripped --
+        `orx_tree::DynNode` for `orx_tree::DynNode<'_, IR, T>` -- or None for an unqualified
+        one (`DynNode`, `&T`, tuples, ...). Feeds RawImpl.type_path (#861)."""
+        if node is None:
+            return None
+        t = node.type
+        if t in ("generic_type", "reference_type"):
+            return scoped_type_path(fieldn(node, "type"))
+        if t == "scoped_type_identifier":
+            name = fieldn(node, "name")
+            if name is None:
+                return None
+            path = fieldn(node, "path")
+            return f"{txt(path)}::{txt(name)}" if path is not None else txt(name)
+        return None
+
     def type_parameters(node) -> list[str]:
         tp = fieldn(node, "type_parameters")
         if tp is None:
@@ -441,6 +458,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         ri = RawImpl(
             type_name=simple_type_name(fieldn(node, "type")) or "",
             trait_name=simple_type_name(fieldn(node, "trait")),
+            type_path=scoped_type_path(fieldn(node, "type")),
             type_parameters=type_parameters(node),  # `impl<T> Foo<T>` -> [T]; drives dynamic-dispatch flagging
             line_start=ls,
             line_end=le,
