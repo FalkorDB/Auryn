@@ -361,10 +361,13 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         # context_view's non-call neighbours are per-edge-type capped (graph_queries._context_neighbors):
         # a hot File can have thousands of CHANGED commits (and Git nodes carry big text), which would
         # otherwise flood the window and crowd out structural neighbors.
+        deepening = _deepening(g)  # snapshot before the read (see _attach_deepening)
         result = gq.context_view(g, node_id, lines)
         if result is None:
             raise ValueError(_NOT_FOUND.format(node_id=node_id, graph_name=gname))
-        return {"graph": gname, **result}
+        # get_context's callers/callees can be incomplete at `fast` depth exactly like who_calls/
+        # callees, so it must carry the same deepening warning -- else an empty list reads as complete.
+        return _attach_deepening(g, {"graph": gname, **result}, deepening)
 
     @tool(read_only, "read")
     def get_schema(graph: str | None = None) -> dict[str, Any]:

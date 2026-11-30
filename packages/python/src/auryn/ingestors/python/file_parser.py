@@ -218,9 +218,15 @@ def _dynamic_import_entries(value: ast.expr, package: str) -> list[RawImport]:
         if not (isinstance(mod, ast.Constant) and isinstance(mod.value, str)) or mod.value == "__module__":
             continue
         name = mod.value
+        # The tuple's FIRST item names the package a relative module resolves against: a literal
+        # string (pydantic 2.11's `('pydantic_core', '.')`) overrides the declaring package, so the
+        # entry links to `pydantic_core.ValidationError`, not a discarded self-ref. The recognized
+        # `__spec__.parent` form and any other non-literal fall back to the declaring package.
+        pkg_node = val.elts[0]
+        base_pkg = pkg_node.value if isinstance(pkg_node, ast.Constant) and isinstance(pkg_node.value, str) else package
         if name.startswith("."):
             level = len(name) - len(name.lstrip("."))
-            base = package
+            base = base_pkg
             for _ in range(level - 1):
                 base = base.rsplit(".", 1)[0] if "." in base else ""
             rest = name[level:]
@@ -235,25 +241,35 @@ def _dynamic_import_entries(value: ast.expr, package: str) -> list[RawImport]:
 def _reexports(tree: ast.Module, package: str) -> list[RawImport]:
     """A package `__init__`'s re-exported names (see RawModule.reexports): top-level and
     `if TYPE_CHECKING:` `from ... import` names, plus a literal `_dynamic_imports` table.
-    A TYPE_CHECKING-only import doesn't exist at runtime, so it only stands for names with NO
-    runtime binding -- a runtime `from .runtime import Foo` must win over a later
-    `if TYPE_CHECKING: from .typing import Foo` (consumers get the runtime object)."""
-    runtime: list[RawImport] = []
+    Three runtime precedences, highest last (add_reexports keeps a name's LAST entry): a
+    TYPE_CHECKING-only import stands only for a name with NO runtime binding; a lazy
+    `_dynamic_imports`/`__getattr__` entry is reached only when normal lookup misses, so an EAGER
+    `from ... import Foo` (incl. the `else:` of a TYPE_CHECKING guard, which runs at runtime) wins
+    over both."""
+    eager: list[RawImport] = []
+    lazy: list[RawImport] = []
     typing_only: list[RawImport] = []
     for node in tree.body:
         if isinstance(node, ast.ImportFrom):
-            runtime.extend(_imports(node, package, True))
+            eager.extend(_imports(node, package, True))
         elif isinstance(node, ast.If) and _is_type_checking(node.test):
-            for sub in node.body:
+            for sub in node.body:  # the `if TYPE_CHECKING:` branch is typing-only
                 if isinstance(sub, ast.ImportFrom):
                     typing_only.extend(_imports(sub, package, True))
+            for sub in node.orelse:  # its `else:` runs at runtime -- an eager binding
+                if isinstance(sub, ast.ImportFrom):
+                    eager.extend(_imports(sub, package, True))
         elif isinstance(node, (ast.Assign, ast.AnnAssign)):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
             if any(isinstance(t, ast.Name) and t.id == "_dynamic_imports" for t in targets) and node.value is not None:
-                runtime.extend(_dynamic_import_entries(node.value, package))
-    bound_at_runtime = {ri.local for ri in runtime}
-    # typing-only entries FIRST, so a same-named runtime binding stays the last (winning) one.
-    return [ri for ri in typing_only if ri.local not in bound_at_runtime] + runtime
+                lazy.extend(_dynamic_import_entries(node.value, package))
+    eager_names = {ri.local for ri in eager}
+    runtime_names = eager_names | {ri.local for ri in lazy}
+    # Order low->high precedence so the winning binding is each name's last entry: typing-only
+    # (unbound names) < lazy `__getattr__` entries (no eager binder) < eager imports.
+    return ([ri for ri in typing_only if ri.local not in runtime_names]
+            + [ri for ri in lazy if ri.local not in eager_names]
+            + eager)
 
 
 def _resolve_from_base(node: ast.ImportFrom, current_dotted: str, is_package: bool) -> str:

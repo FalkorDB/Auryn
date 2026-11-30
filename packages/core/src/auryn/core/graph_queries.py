@@ -224,7 +224,10 @@ def serialize_edge_lean(from_id: str, to_id: str, rel_type: str, rel_props) -> d
 _MAX_SITES = 3  # call sites shown with code per edge (all line numbers stay in `lines`)
 # Containment edges walked up to the defining Module/Package (old-graph file fallback), including
 # nested classes and functions; bounded so a pathological nesting chain can't run away.
-_CONTAINS = "HAS_FUNCTION|HAS_METHOD|HAS_CLASS|HAS_NESTED_CLASS|HAS_NESTED_FUNCTION"
+# The Python ingestor binds classes with HAS_TYPE / HAS_NESTED_TYPE (not HAS_CLASS); both spellings
+# are listed so a class/method in a pre-PR graph still walks up to its defining Module/Package.
+_CONTAINS = ("HAS_FUNCTION|HAS_METHOD|HAS_TYPE|HAS_NESTED_TYPE|HAS_CLASS|HAS_NESTED_CLASS"
+             "|HAS_NESTED_FUNCTION")
 _CONTAINS_DEPTH = 8
 
 
@@ -307,10 +310,15 @@ def _add_call_evidence(graph: Graph, edges: list[dict]) -> list[dict]:
         sites = _sites(source, line_start, e.get("lines"))
         stored = e.pop("_site_code", None)
         if not sites and stored:  # a Module/Package caller: the sites were stored on the edge
-            for item in stored[:_MAX_SITES]:
+            # Keep only snippets whose line is still on the edge, THEN cap: an alias removal can leave
+            # a merged edge's `site_code` describing lines its `lines` no longer has, which would
+            # otherwise surface unrelated evidence (and crowd out the valid sites) (Copilot #886-review).
+            current = {x for x in (e.get("lines") or []) if isinstance(x, int)}
+            for item in stored:
                 ln, _, code = str(item).partition(":")
-                if ln.isdigit():
+                if ln.isdigit() and (not current or int(ln) in current):
                     sites.append({"line": int(ln), "code": code})
+            sites = sites[:_MAX_SITES]
         if sites:
             e["sites"] = sites
     return edges
@@ -419,8 +427,14 @@ def locate_nodes(
             {"label": label, "q": q, "limit": limit},
             timeout=DEFAULT_QUERY_TIMEOUT_MS,
         ).result_set
-    except Exception:  # a never-written graph key (fresh install) -- RO_QUERY rejects it ("empty key");
-        return []      # locate-first must come back empty, not error, so the agent reaches auryn_status
+    except Exception as exc:
+        # A never-written graph key (fresh install) -- RO_QUERY rejects it ("empty key"); locate-first
+        # must come back empty, not error, so the agent reaches auryn_status. ANY OTHER failure (a
+        # connection drop, a query timeout against a real graph) must propagate -- swallowing it would
+        # tell the agent the symbol is absent and hide the real reason (Copilot #886-review).
+        if "empty key" in str(exc):
+            return []
+        raise
     return _attach_file_paths(graph, [serialize_node_compact(row[0]) for row in rows])
 
 
@@ -1002,15 +1016,20 @@ def context_view(graph: Graph, node_id: str, lines: str | None = None) -> dict |
         if rng is not None:
             out["lines"] = _numbered(source, line_start, rng[0], rng[1])
             span_end = line_start + total - 1
+            notes: list[str] = []
+            # The two conditions are independent: a request can both reach outside the stored span
+            # AND be capped at _MAX_RANGE_LINES. Report each on its own so a cap isn't hidden by the
+            # span warning -- else the caller mistakes a partial answer for the whole thing (CodeRabbit).
             if rng[0] < line_start or rng[1] > span_end:
-                out["range_note"] = (f"this node's source spans lines {line_start}-{span_end}; lines outside "
-                                     "it are not stored here -- locate/get_context the enclosing symbol")
-            elif rng_requested_end is not None:
-                # A capped range must say so, or the caller mistakes a partial answer for the whole thing.
+                notes.append(f"this node's source spans lines {line_start}-{span_end}; lines outside "
+                             "it are not stored here -- locate/get_context the enclosing symbol")
+            if rng_requested_end is not None and rng[1] < rng_requested_end:
                 out["lines_truncated"] = True
-                out["range_note"] = (f"ranges are capped at {_MAX_RANGE_LINES} lines: showing {rng[0]}-{rng[1]} "
-                                     f"of the requested {rng[0]}-{rng_requested_end}; ask for "
-                                     f"lines='{rng[1] + 1}-{rng_requested_end}' next")
+                notes.append(f"ranges are capped at {_MAX_RANGE_LINES} lines: showing {rng[0]}-{rng[1]} "
+                             f"of the requested {rng[0]}-{rng_requested_end}; ask for "
+                             f"lines='{rng[1] + 1}-{rng_requested_end}' next")
+            if notes:
+                out["range_note"] = " | ".join(notes)
         else:
             out["preview"] = _numbered(source, line_start, line_start, line_start + _PREVIEW_LINES - 1)
             if total > _PREVIEW_LINES:

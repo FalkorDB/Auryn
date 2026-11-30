@@ -103,10 +103,11 @@ def test_reexported_names_link_to_their_real_definitions(graph, tmp_path, order)
 
 
 def test_exact_definition_wins_over_an_alias(graph, tmp_path):
-    # lib/__init__ DEFINES Foo itself AND re-exports a different Foo-named symbol under another
-    # name; the consumer's `lib::Foo` must link to the exact definition, never through an alias.
+    # lib/__init__ DEFINES Foo itself AND re-exports a different symbol under the SAME name `Foo`
+    # (`from .other import Bar as Foo`), so both candidates key `lib::Foo`; the consumer's
+    # `lib::Foo` must link to the exact class definition, never through the same-keyed alias.
     lib = _write(tmp_path / "libroot", {
-        "lib/__init__.py": "from .other import Bar as Foo2\nclass Foo:\n    pass\n",
+        "lib/__init__.py": "from .other import Bar as Foo\nclass Foo:\n    pass\n",
         "lib/other.py": "class Bar:\n    pass\n",
     })
     app = _write(tmp_path / "approot", {"app/main.py": "from lib import Foo\ndef run():\n    Foo()\n"})
@@ -133,8 +134,10 @@ def test_runtime_reexport_wins_over_a_type_checking_one(graph, tmp_path):
     })
     _ingest(graph, lib, "libproj")
     table = graph.ro_query("MATCH (p:Package {dotted_path: 'lib'}) RETURN p.reexports").result_set[0][0]
-    assert "Foo=extern://python/lib.runtime_mod::Foo" in table
-    assert "lib.typed::Foo" not in table
+    # `table` is a list of "Name=linkage_key" strings: the ONLY Foo entry must be the runtime one,
+    # with no typing-only entry lingering alongside it (a bare-substring check would miss that).
+    foo_entries = [entry for entry in table if entry.startswith("Foo=")]
+    assert foo_entries == ["Foo=extern://python/lib.runtime_mod::Foo"]
 
 
 def test_package_node_records_its_reexports(graph, tmp_path):
@@ -391,3 +394,50 @@ def test_direct_and_alias_calls_share_an_edge_and_split_when_the_alias_goes(grap
         "MATCH (:Function {name: 'run'})-[r:CALLS]->(t) RETURN t.id, r.lines").result_set)
     assert got.get(direct) == [4], got           # the exact call stays where it was
     assert got.get("extern://python/facade::f") == [6], got  # only the alias call is demoted
+
+
+# -- _reexports precedence (unit; PR #791 review follow-ups) ---------------------------------
+
+def _reexport_table(src: str, package: str = "pkg") -> dict[str, str]:
+    import ast as _ast
+
+    from auryn.ingestors.python.file_parser import _reexports
+    out = {}
+    for ri in _reexports(_ast.parse(src), package):
+        out[ri.local] = ri.target  # add_reexports keeps the LAST entry for a name -> last wins
+    return out
+
+
+def test_type_checking_else_branch_is_a_runtime_binding():
+    # #791 review: the `else:` of an `if TYPE_CHECKING` runs at runtime, so it must win over the
+    # typing-only branch (the consumer imports pkg.runtime.Foo, not pkg.typed.Foo).
+    table = _reexport_table(
+        "from typing import TYPE_CHECKING\n"
+        "if TYPE_CHECKING:\n"
+        "    from .typed import Foo\n"
+        "else:\n"
+        "    from .runtime import Foo\n"
+    )
+    assert table["Foo"] == "pkg.runtime.Foo"
+
+
+def test_eager_import_wins_over_a_lazy_dynamic_entry():
+    # #791 review: Python calls module __getattr__ only when normal lookup misses, so an eager
+    # import binds the name ahead of a same-named lazy `_dynamic_imports` entry.
+    table = _reexport_table(
+        "from .runtime import Foo\n"
+        "_dynamic_imports = {'Foo': (__spec__.parent, '.fallback')}\n"
+    )
+    assert table["Foo"] == "pkg.runtime.Foo"
+
+
+def test_lazy_entry_resolves_against_a_literal_tuple_package():
+    # #791 review: pydantic 2.11 declares ValidationError as ('pydantic_core', '.') -- the relative
+    # module resolves against the tuple's literal package, not the declaring one.
+    table = _reexport_table(
+        "_dynamic_imports = {'ValidationError': ('pydantic_core', '.'),"
+        " 'BaseModel': (__spec__.parent, '.main')}\n",
+        package="pydantic",
+    )
+    assert table["ValidationError"] == "pydantic_core.ValidationError"
+    assert table["BaseModel"] == "pydantic.main.BaseModel"  # __spec__.parent still uses declaring pkg
