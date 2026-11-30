@@ -230,6 +230,37 @@ def test_module_scope_excludes_class_expression_method_body():
     assert "helper" not in {c.name for c in rf.module_calls}
 
 
+def test_module_scope_collects_computed_method_name_call():
+    # CodeRabbit #854: a computed member name `[key()]` is evaluated when the class is defined, so its
+    # call is module-scope -- even though the method body itself is pruned.
+    rf = _parse(
+        "function key() { return 'm'; }\n"
+        "const C = class { [key()]() { inBody(); } };\n"
+    )
+    module = {c.name for c in rf.module_calls}
+    assert "key" in module and "inBody" not in module
+
+
+def test_module_scope_excludes_nested_function_declaration_body():
+    # CodeRabbit #854: a function declaration nested in a block is still a declared (hoisted) callable,
+    # not run at module load -- so a call in its body is not a Module call.
+    rf = _parse(
+        "function helper() {}\n"
+        "if (enabled) { function deferred() { helper(); } }\n"
+    )
+    assert "helper" not in {c.name for c in rf.module_calls}
+
+
+def test_module_scope_keeps_block_level_and_iife_calls():
+    # The nested-declaration prune must not swallow ordinary block-level calls or IIFEs, which DO run.
+    rf = _parse(
+        "if (ready) { boot(); }\n"
+        "(() => { startup(); })();\n"
+    )
+    module = {c.name for c in rf.module_calls}
+    assert "boot" in module and "startup" in module
+
+
 def test_http_client_calls_capture_url_and_method():
     # ADR 0006: HTTP-client calls surface (url, method) for the downstream call->endpoint stitch.
     rf = _parse(

@@ -70,10 +70,11 @@ _JSX_ELEMENTS = {"jsx_opening_element", "jsx_self_closing_element"}
 # call collection skips a function declaration / import wholesale. A class is NOT in the wholesale skip: its
 # heritage runs at module-definition time, so `module_scope_calls` walks the class but prunes its body.
 _CALL_OWNING_DECLS = {"import_statement", "function_declaration", *_CLASS_DECLS}
-# A class body walked at module scope: its method bodies are owned by their Method nodes and its members run
-# on use, not at module load -- so `collect_calls` must not descend into it (CodeRabbit #854). Heritage
-# (`extends foo()`) and decorators sit OUTSIDE the body, so they are still collected.
-_CLASS_BODY_PRUNE = ("class_body",)
+# A named (hoisted) function declaration is its own scope wherever it occurs -- including nested in a block
+# (`if (x) { function deferred() {...} }`) -- so its body is never module-scope code (CodeRabbit #854).
+# Anonymous callbacks (`describe(() => ...)`) and IIFEs are function/arrow EXPRESSIONS, not declarations, so
+# they are not listed here and stay module-scope.
+_FUNC_DECLS = {"function_declaration", "generator_function_declaration"}
 
 # HTTP-client call detection (ADR 0006). Kept STRICT to avoid false positives + a per-call
 # perf hit: a bare `x.get(...)` is Map/collection access, NOT HTTP -- a verb-named call counts
@@ -367,7 +368,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
 
     http_client_vars = _configured_client_vars()
 
-    def collect_calls(body, prune_types=()) -> list:
+    def collect_calls(body, prune=None) -> list:
         if body is None:
             return []
         out: list = []
@@ -378,8 +379,8 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         stack = [body]
         while stack:
             n = stack.pop()
-            if n.type in prune_types:
-                continue  # a subtree whose calls belong to another scope (e.g. a class body's members)
+            if prune is not None and prune(n):
+                continue  # a subtree whose calls belong to another scope (a method body, a nested decl)
             if n.type in ("call_expression", "new_expression"):
                 is_new = n.type == "new_expression"
                 callee = field(n, "constructor" if is_new else "function")
@@ -427,16 +428,43 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             return bool(first) and not ("a" <= first <= "z")
         return tag.type == "member_expression"
 
+    def _module_prune(n) -> bool:
+        """Subtrees `collect_calls` must not descend into when gathering module-scope calls -- their calls
+        belong to another scope, not the Module (CodeRabbit #854):
+          * a named/generator function DECLARATION anywhere (even nested in a block) -- hoisted, defined but
+            not run at module load; its body is owned by its own Function node;
+          * a class/object METHOD body (`method_definition` -> `statement_block`) -- owned by its Method node,
+            and run on call, not at definition. Its computed NAME (`[key()]() {}`) is NOT pruned: that key
+            expression evaluates when the class is defined, so its calls stay module-scope;
+          * a class FIELD value (`public_field_definition` value) -- an instance field runs per construction,
+            not at module load, so its initializer/arrow is not a module call. The field NAME is not pruned.
+        Anonymous callbacks (`describe(() => ...)`) and IIFEs are expressions, not declarations, so they are
+        walked normally -- their calls ARE module-scope."""
+        if n.type in _FUNC_DECLS:
+            return True
+        p = n.parent
+        if p is None:
+            return False
+        # A CLASS method body only (parent chain method_definition -> class_body); an object-literal method
+        # body is left walked, so its calls stay module-scope exactly as before this change.
+        if (n.type == "statement_block" and p.type == "method_definition"
+                and p.parent is not None and p.parent.type == "class_body"):
+            return True
+        if p.type == "public_field_definition":
+            val = field(p, "value")
+            return val is not None and n.start_byte == val.start_byte and n.end_byte == val.end_byte
+        return False
+
     def module_scope_calls() -> list:
         """Call sites in module-scope code (see RawFile.module_calls). Declared callables own their bodies'
         calls, so a function declaration and a `const f = () => ...` value are skipped; a re-export and an
         import carry no calls.
 
-        A class is NOT skipped wholesale: its `extends`/heritage (and any decorator) expression runs when the
-        module defines the class, so those calls belong to the Module (`class Page extends makeBase() {}` ->
-        Module CALLS makeBase). But a class BODY is pruned (`_CLASS_BODY_PRUNE`): its method bodies are owned
-        by their Method nodes, and a member runs on use, not at module load -- so `const C = class { m() {
-        helper(); } }` yields no Module->helper edge (CodeRabbit #854)."""
+        A class is NOT skipped wholesale: its `extends`/heritage (and any decorator or computed member name)
+        runs when the module defines the class, so those calls belong to the Module (`class Page extends
+        makeBase() {}` -> Module CALLS makeBase). `_module_prune` keeps the body's method/field contents out
+        (owned by their Method nodes / run on use) while letting those definition-time expressions through,
+        and also excludes nested function declarations (CodeRabbit #854)."""
         out: list = []
         for child in tree.root_node.children:
             node = child
@@ -447,16 +475,16 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 if node is None:
                     continue
             # Skip a function declaration / import wholesale; a class declaration falls through so its
-            # heritage is collected while `collect_calls` prunes the body.
+            # heritage (and computed member names) are collected while `_module_prune` excludes the bodies.
             if node.type in _CALL_OWNING_DECLS and node.type not in _CLASS_DECLS:
                 continue
             if node.type in _LEXICAL:
                 for d in node.children:
                     value = field(d, "value") if d.type == "variable_declarator" else None
                     if value is not None and value.type not in _FUNC_VALUE_KINDS:
-                        out.extend(collect_calls(value, _CLASS_BODY_PRUNE))  # a `= class {...}` value too
+                        out.extend(collect_calls(value, _module_prune))  # a `= class {...}` value too
                 continue
-            out.extend(collect_calls(node, _CLASS_BODY_PRUNE))
+            out.extend(collect_calls(node, _module_prune))
         return out
 
     def method_from(node) -> RawMethod:
