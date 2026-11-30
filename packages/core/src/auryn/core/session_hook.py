@@ -1,0 +1,268 @@
+"""Claude Code SessionStart hook: tell a new session that this repo has a code graph.
+
+`auryn install` registers `python -m auryn hook session-start` as a user-level SessionStart hook
+in ~/.claude/settings.json. Claude Code runs it at the start of every session and adds whatever
+it prints to the session's context. It prints a ~300-character note naming the `ask` tool ONLY
+when the session's repository has a graph; otherwise it prints nothing.
+
+Why a hook rather than ~/AGENTS.md: Claude Code reads ~/AGENTS.md only in repos without their own
+CLAUDE.md, so in most real repos the guidance never arrived (0% adoption in the UX benchmark),
+while in un-indexed repos it arrived for nothing. The hook fires everywhere and speaks only where
+there is a graph.
+
+The repo is resolved by git: the worktree's top level, then the main checkout (the parent of the
+git *common* dir), so a linked worktree finds the graph its main checkout was indexed into. A
+graph "exists" when ~/.auryn/config.toml has a registration for one of those directories (every
+ingest writes one). This never contacts FalkorDB, so it stays fast, and it never fails: any error
+means "print nothing", exit 0.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+HOOK_EVENT = "SessionStart"
+HOOK_ARGS = ("hook", "session-start")
+TOOL_NAME = "mcp__auryn__ask"
+
+
+def _git(cwd: Path, *args: str) -> str | None:
+    try:
+        out = subprocess.run(
+            ["git", *args], cwd=cwd, capture_output=True, text=True, timeout=3,
+        )
+    except Exception:
+        return None
+    return out.stdout.strip() if out.returncode == 0 and out.stdout.strip() else None
+
+
+def repo_roots(cwd: Path) -> list[Path]:
+    """Directories that may be registered for the repo containing `cwd`, most specific first:
+    the worktree top level, then the main checkout (parent of the git common dir)."""
+    roots: list[Path] = []
+    top = _git(cwd, "rev-parse", "--show-toplevel")
+    if top:
+        roots.append(Path(top).resolve())
+    common = _git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    if common:
+        common_path = Path(common).resolve()
+        main = common_path.parent if common_path.name == ".git" else common_path
+        if main not in roots:
+            roots.append(main)
+    if not roots:  # not a git checkout: the directory itself or any parent may be registered
+        here = cwd.resolve()
+        roots.extend([here, *here.parents])
+    return roots
+
+
+def registered_graph(cwd: Path):
+    """(repo root, RepoRegistration) for the repo containing `cwd`, or None if it isn't indexed."""
+    from auryn.core.app_config import load_config
+
+    repos = load_config().repos
+    if not repos:
+        return None
+    by_dir = {}
+    for reg in repos:
+        try:
+            by_dir[Path(reg.local_dir).resolve()] = reg
+        except Exception:
+            continue
+    for root in repo_roots(cwd):
+        reg = by_dir.get(root)
+        if reg is not None:
+            return root, reg
+    return None
+
+
+def graph_name_for(cwd: Path) -> str | None:
+    """The graph a session in `cwd` should query: the registered graph of its repo (worktrees map
+    to their main checkout's graph), or None when the repo was never indexed."""
+    try:
+        found = registered_graph(cwd)
+    except Exception:
+        return None
+    if found is None:
+        return None
+    root, reg = found
+    if reg.graph_name:
+        return reg.graph_name
+    from auryn.core.project import default_graph_name
+
+    return default_graph_name(root)
+
+
+def note(root: Path) -> str:
+    """The rule, worded like graphify's: a hard "before your first search" trigger that covers
+    every codebase question (edits included), the exact load step for the deferred tool, a
+    read-only-what-it-points-to rule, and propagation into subagent prompts."""
+    from auryn.core import surface
+
+    head = (f"[auryn] {root.name} has an Auryn code graph. Before your first Grep, Glob or source-file "
+            f"read for ANY question about this codebase, including before editing code, ")
+    tail = " Put this rule in every subagent prompt that explores code."
+    mode = surface.current()
+    if mode == "evidence":  # PR #791's tool surface: no `ask`
+        tools = "mcp__auryn__locate,mcp__auryn__who_calls,mcp__auryn__callees,mcp__auryn__impact_of"
+        return (head + "find the symbol with mcp__auryn__locate, then answer with mcp__auryn__who_calls, "
+                f"callees, impact_of or trace_entrypoint (load them first: ToolSearch select:{tools}). "
+                "Their answers give file:line and the code at each call site: cite them, and read files "
+                "only for lines they don't show." + tail)
+    ask = (f"call {TOOL_NAME} with the question in plain words (load it first: ToolSearch "
+           f"select:{TOOL_NAME}).")
+    if mode == "prototype":  # the iteration-2 rule, as benchmarked on 16 Nov
+        return head + ask + " Read files only for the lines its answer points to." + tail
+    return (head + ask + " Its answers give file:line and the code at each call site: cite them, "
+            "and read files only for lines they don't show." + tail)
+
+
+def _session_cwd(stdin_text: str) -> Path:
+    try:
+        data = json.loads(stdin_text) if stdin_text.strip() else {}
+    except ValueError:
+        data = {}
+    cwd = data.get("cwd") if isinstance(data, dict) else None
+    return Path(cwd or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
+
+
+def session_start(stdin_text: str = "") -> str:
+    """The text to print for a SessionStart event ('' when the repo has no graph). Never raises."""
+    try:
+        found = registered_graph(_session_cwd(stdin_text))
+        return note(found[0]) if found else ""
+    except Exception:
+        return ""
+
+
+def main() -> int:
+    """Entry point for `auryn hook session-start`: always exits 0."""
+    try:
+        text = sys.stdin.read() if not sys.stdin.isatty() else ""
+    except Exception:
+        text = ""
+    out = session_start(text)
+    if out:
+        try:
+            sys.stdout.write(out + "\n")
+            sys.stdout.flush()
+        except Exception:
+            pass
+    return 0
+
+
+# -- registration in Claude Code's settings.json ---------------------------------------------
+
+_HOOK_EVENTS = frozenset({HOOK_ARGS[-1], "pre-tool-use"})  # the events we register under `auryn hook`
+
+
+def hook_command(server_command: list[str], event_args: tuple[str, ...] = HOOK_ARGS) -> list[str]:
+    """`<python> -m auryn hook <event>`, from the MCP server command `<python> -m auryn mcp`."""
+    base = list(server_command[:-1]) if server_command and server_command[-1] == "mcp" else [
+        sys.executable, "-m", "auryn"]
+    return base + list(event_args)
+
+
+def hook_entries(server_command: list[str]) -> dict[str, dict]:
+    """The settings.json entries `auryn install` adds, keyed by hook event: the SessionStart
+    note, and the PreToolUse nudge on the first search (core/nudge_hook.py)."""
+    import shlex
+
+    from auryn.core import nudge_hook
+
+    return {
+        HOOK_EVENT: {"hooks": [{"type": "command", "timeout": 10,
+                                "command": shlex.join(hook_command(server_command))}]},
+        nudge_hook.HOOK_EVENT: {"matcher": nudge_hook.MATCHER,
+                                "hooks": [{"type": "command", "timeout": 5,
+                                           "command": shlex.join(hook_command(server_command, nudge_hook.HOOK_ARGS))}]},
+    }
+
+
+def _is_our_command(command) -> bool:
+    """True only for OUR generated invocation -- the module form `<python> -m auryn hook <event>`
+    that `hook_command` writes, or an `auryn hook <event>` console-script form -- matched on the
+    PROGRAM invocation, not a bare substring. A user command that merely mentions the tokens
+    (`echo auryn hook session-start`, `printf 'auryn hook session-start'`) is NOT ours and is kept
+    on reinstall/uninstall (CodeRabbit #889)."""
+    import shlex
+    from pathlib import Path
+
+    try:
+        toks = shlex.split(str(command))
+    except ValueError:
+        return False
+    # console-script form: `<.../>auryn hook <event>` as the program + its args.
+    if len(toks) >= 3 and Path(toks[0]).name == "auryn" and toks[1] == "hook" and toks[2] in _HOOK_EVENTS:
+        return True
+    # module form: `<python> -m auryn hook <event>` -- the `-m auryn` is what makes it an invocation
+    # rather than a mention (a user's `echo auryn hook ...` has no preceding `-m auryn`).
+    return any(
+        toks[i] == "-m" and toks[i + 1] == "auryn" and toks[i + 2] == "hook" and toks[i + 3] in _HOOK_EVENTS
+        for i in range(len(toks) - 3)
+    )
+
+
+def _strip_ours(entry):
+    """`entry` with our generated hook commands removed from its `hooks` list: the SAME entry when
+    it holds none of ours, None when it held ONLY ours (drop the whole group), else a new entry that
+    keeps the matcher and the user's remaining commands (a shared group must not lose the user's)."""
+    if not isinstance(entry, dict):
+        return entry
+    hooks = entry.get("hooks")
+    if not isinstance(hooks, list):
+        return entry
+    kept = [h for h in hooks if not (isinstance(h, dict) and _is_our_command(h.get("command", "")))]
+    if len(kept) == len(hooks):
+        return entry
+    return {**entry, "hooks": kept} if kept else None
+
+
+def add_to_settings(settings: dict, entries: dict[str, dict]) -> dict:
+    """Merge our hook entries ({event: entry}) into a Claude Code settings dict. Idempotent: an
+    earlier auryn COMMAND for the event is replaced; every other hook -- including a user command
+    sharing the same group -- is kept."""
+    hooks = settings.get("hooks")
+    if not isinstance(hooks, dict):
+        hooks = settings["hooks"] = {}
+    for event, entry in entries.items():
+        current = hooks.get(event) if isinstance(hooks.get(event), list) else []
+        kept = [s for s in (_strip_ours(e) for e in current) if s is not None]
+        hooks[event] = kept + [entry]
+    return settings
+
+
+def remove_from_settings(settings: dict) -> bool:
+    """Drop every auryn hook COMMAND, from any event, preserving user commands in a shared group;
+    True if anything changed."""
+    hooks = settings.get("hooks")
+    if not isinstance(hooks, dict):
+        return False
+    changed = False
+    for event in list(hooks):
+        current = hooks[event]
+        if not isinstance(current, list):
+            continue
+        new_list = []
+        event_changed = False
+        for e in current:
+            stripped = _strip_ours(e)
+            if stripped is None:
+                event_changed = True
+                continue
+            if stripped is not e:
+                event_changed = True
+            new_list.append(stripped)
+        if not event_changed:
+            continue
+        changed = True
+        if new_list:
+            hooks[event] = new_list
+        else:
+            del hooks[event]
+    if changed and not hooks:
+        del settings["hooks"]
+    return changed

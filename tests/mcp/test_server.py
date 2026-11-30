@@ -76,6 +76,7 @@ def test_server_advertises_its_tools(falkordb_connection, graph):
         "impact_of_diff",
         "trace_entrypoint",
         "run_cypher",
+        "ask",
     }
 
 
@@ -83,7 +84,7 @@ def test_locate_finds_seeded_node(falkordb_connection, graph):
     _seed(graph)
     server = create_server(falkordb_connection, graph.name)
 
-    result = _call_tool(server, "locate", {"name": "Transfer"})
+    result = _call_tool(server, "locate", {"format": "json", "name": "Transfer"})
 
     assert result.is_error is False
     assert result.structured_content["graph"] == graph.name
@@ -140,7 +141,7 @@ def test_who_calls_and_callees(falkordb_connection, graph):
     _seed(graph)
     server = create_server(falkordb_connection, graph.name)
 
-    callers = _call_tool(server, "who_calls", {"node_id": "b"}).structured_content
+    callers = _call_tool(server, "who_calls", {"format": "json", "node_id": "b"}).structured_content
     assert {n["name"] for n in callers["nodes"]} == {"TransferEmployee"}
 
 
@@ -152,8 +153,8 @@ def test_tool_calls_are_recorded_as_usage(falkordb_connection, graph):
     _seed(graph)
     server = create_server(falkordb_connection, graph.name)
 
-    _call_tool(server, "locate", {"name": "Transfer"})              # read, ok, has results
-    _call_tool(server, "who_calls", {"node_id": "b"})               # read, ok
+    _call_tool(server, "locate", {"format": "json", "name": "Transfer"})              # read, ok, has results
+    _call_tool(server, "who_calls", {"format": "json", "node_id": "b"})               # read, ok
     _call_tool(server, "get_context", {"node_id": "nope"})          # read, errors (bad id)
 
     events = usage.read_events(graph=graph.name)
@@ -166,7 +167,7 @@ def test_tool_calls_are_recorded_as_usage(falkordb_connection, graph):
     summary = usage.summarize(events)
     assert summary["total"] >= 3 and summary["errors"] >= 1 and summary["by_op"]["read"] >= 3
 
-    downstream = _call_tool(server, "callees", {"node_id": "a"}).structured_content
+    downstream = _call_tool(server, "callees", {"format": "json", "node_id": "a"}).structured_content
     assert {n["name"] for n in downstream["nodes"]} == {"LogChange"}
 
 
@@ -242,7 +243,7 @@ def test_impact_of_downstream_from_entry(falkordb_connection, graph):
     _seed(graph)
     server = create_server(falkordb_connection, graph.name)
 
-    result = _call_tool(server, "impact_of", {"node_id": "a", "direction": "downstream"})
+    result = _call_tool(server, "impact_of", {"format": "json", "node_id": "a", "direction": "downstream"})
 
     names = {i["node"]["name"] for i in result.structured_content["impacted"]}
     assert names == {"LogChange", "AUDIT_LOG"}
@@ -252,7 +253,7 @@ def test_trace_entrypoint_crosses_into_table(falkordb_connection, graph):
     _seed(graph)
     server = create_server(falkordb_connection, graph.name)
 
-    result = _call_tool(server, "trace_entrypoint", {"entry_id": "a"})
+    result = _call_tool(server, "trace_entrypoint", {"format": "json", "entry_id": "a"})
 
     content = result.structured_content
     assert content["functions"][0]["name"] == "LogChange"
@@ -275,7 +276,7 @@ def test_invalid_direction_surfaces_as_a_tool_error(falkordb_connection, graph):
     _seed(graph)
     server = create_server(falkordb_connection, graph.name)
 
-    result = _call_tool(server, "impact_of", {"node_id": "a", "direction": "sideways"})
+    result = _call_tool(server, "impact_of", {"format": "json", "node_id": "a", "direction": "sideways"})
 
     assert result.is_error is True
 
@@ -297,17 +298,17 @@ def test_per_operation_graph_argument_targets_another_graph(falkordb_connection,
         server = create_server(falkordb_connection, graph.name)
 
         # No graph arg -> the default graph.
-        here = _call_tool(server, "locate", {"name": "Transfer"}).structured_content
+        here = _call_tool(server, "locate", {"format": "json", "name": "Transfer"}).structured_content
         assert here["graph"] == graph.name
         assert here["results"][0]["name"] == "TransferEmployee"
 
         # graph=<other> -> that graph, in the SAME session, no restart.
-        there = _call_tool(server, "locate", {"name": "Other", "graph": other.name}).structured_content
+        there = _call_tool(server, "locate", {"format": "json", "name": "Other", "graph": other.name}).structured_content
         assert there["graph"] == other.name
         assert there["results"][0]["name"] == "OtherProc"
 
         # ...and the default is unchanged afterwards.
-        assert _call_tool(server, "locate", {"name": "Transfer"}).structured_content["graph"] == graph.name
+        assert _call_tool(server, "locate", {"format": "json", "name": "Transfer"}).structured_content["graph"] == graph.name
     finally:
         other.delete()
 
@@ -322,7 +323,7 @@ def test_use_graph_changes_the_session_default(falkordb_connection, graph):
         assert switched["graph"] == other.name and switched["default"] is True
 
         # subsequent no-arg calls now hit `other`
-        assert _call_tool(server, "locate", {"name": "Other"}).structured_content["results"][0]["name"] == "OtherProc"
+        assert _call_tool(server, "locate", {"format": "json", "name": "Other"}).structured_content["results"][0]["name"] == "OtherProc"
         assert _call_tool(server, "list_graphs", {}).structured_content["current"] == other.name
     finally:
         other.delete()
@@ -333,7 +334,7 @@ def test_reading_an_unknown_graph_is_an_error_not_an_empty_result(falkordb_conne
     _seed(graph)
     server = create_server(falkordb_connection, graph.name)
 
-    result = _call_tool(server, "locate", {"name": "Transfer", "graph": "no-such-graph-xyz"})
+    result = _call_tool(server, "locate", {"format": "json", "name": "Transfer", "graph": "no-such-graph-xyz"})
     assert result.is_error is True
     assert "no-such-graph-xyz" in result.content[0].text
 
@@ -551,19 +552,21 @@ def test_deepening_note_while_a_project_is_shallow(falkordb_connection, graph):
     )
     server = create_server(falkordb_connection, graph.name)
 
-    wc = _call_tool(server, "who_calls", {"node_id": "b"}).structured_content
+    wc = _call_tool(server, "who_calls", {"format": "json", "node_id": "b"}).structured_content
     assert wc["deepening"]["depth"] == "fast" and "demo" in wc["deepening"]["projects"]
+    text = _call_tool(server, "who_calls", {"node_id": "b"}).content[0].text
+    assert "'fast' depth" in text.splitlines()[-1] and "demo" in text.splitlines()[-1]
     assert "deepening" in _call_tool(server, "auryn_status", {}).structured_content
 
     graph.query("MATCH (p:Project {id:'py://demo'}) SET p.depth = 'deep'")
-    assert "deepening" not in _call_tool(server, "who_calls", {"node_id": "b"}).structured_content
+    assert "deepening" not in _call_tool(server, "who_calls", {"format": "json", "node_id": "b"}).structured_content
     assert "deepening" not in _call_tool(server, "auryn_status", {}).structured_content
 
 
 # -- agent-evidence design §2/§4: tool profile, definition size, compact get_context ---------------
 
 _AGENT_TOOLS = {
-    "auryn_status", "index_repository", "locate", "search_code", "get_context", "who_calls",
+    "ask", "auryn_status", "index_repository", "locate", "search_code", "get_context", "who_calls",
     "callees", "find_path", "impact_of", "trace_entrypoint",
 }
 

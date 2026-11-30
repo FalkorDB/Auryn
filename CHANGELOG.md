@@ -7,6 +7,15 @@ All notable changes to Auryn are documented here. The format is based on
 ## [Unreleased]
 
 ### Added
+- **Compact, budgeted agent answers + a one-call `ask` tool (#845).** The traversal tools
+  (`who_calls`, `callees`, `impact_of`, `trace_entrypoint`, `locate`, `get_context`) now return
+  compact text by default — one `L<line>  name(signature)` line per node under its file, with the
+  call-site lines and code that make each answer citable, tests hidden, capped at a ~2K-token
+  budget. New `ask(query, budget)` answers a structural question (who calls X, what X calls, what
+  breaks if X changes, which endpoints reach X, the path between two symbols, trace a route) from
+  plain words or a symbol name in a single call. `auryn install` now installs a SessionStart rule
+  and a first-tool-use PreToolUse nudge so agents actually reach for the graph, and `~/AGENTS.md`
+  becomes opt-in rather than always-on.
 - **TypeScript/JavaScript: React component usage and module-scope calls are `CALLS` edges.** A JSX
   element (`<Card />`, `<Tabs.Panel>`) is recorded as a call site of the component -- a function
   component, or a class component's `render` -- so `callers`/`impact` on a component are no longer
@@ -31,6 +40,10 @@ All notable changes to Auryn are documented here. The format is based on
   unchanged.
 
 ### Changed
+- **BREAKING (MCP output): the traversal tools return compact text by default**, not JSON. A
+  client that parses the old structured records must pass `format="json"` to `who_calls`,
+  `callees`, `impact_of`, `trace_entrypoint`, `locate` and `get_context` to get the full-record
+  view back. Interactive agents get the cheaper compact text automatically.
 - Relicensed the project from the Server Side Public License (SSPL-1.0) to the
   **MIT License**. MIT covers Auryn's own code in the repository and all subsequent
   releases; vendored third-party components (e.g. the ANTLR-generated PL/SQL grammar
