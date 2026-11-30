@@ -22,6 +22,12 @@ Every node type / field name below was confirmed empirically against tree-sitter
   / generic_type children); interfaces use `extends_type_clause` ([type] children).
 - calls: `call_expression` [function] (identifier | member_expression [object]/[property]) and
   `new_expression` [constructor]; `super(...)` is a `super` node and is ignored.
+- JSX (tsx grammar): `jsx_opening_element` / `jsx_self_closing_element` [name] is an `identifier`
+  (`<Card>`, `<div>`), a `member_expression` (`<Tabs.Panel>`, `<this.Slot>`), or a
+  `jsx_namespace_name` (`<svg:rect>`); a fragment `<>` has no [name]. `jsx_closing_element` repeats
+  the opening name. Component tags are recorded as call sites (RawCall.is_jsx).
+- module scope: statements of `program` outside a declared callable (expression statements, non-function
+  `const` initializers, `export default <expr>` [value]) yield RawFile.module_calls.
 """
 
 from __future__ import annotations
@@ -58,6 +64,17 @@ _CALLEE_EXPR_NODES = {"identifier", "member_expression", "call_expression", "sub
 _CLASS_DECLS = {"class_declaration", "abstract_class_declaration"}
 _FUNC_VALUE_KINDS = {"arrow_function": "ARROW", "function_expression": "FUNCTION_EXPR"}
 _LEXICAL = {"lexical_declaration", "variable_declaration"}
+# Opening/self-closing tags only: a closing tag repeats the opening tag's name (one element, one call site).
+_JSX_ELEMENTS = {"jsx_opening_element", "jsx_self_closing_element"}
+# Top-level declarations whose bodies already belong to a callable (Function / class Method) -- module-scope
+# call collection skips a function declaration / import wholesale. A class is NOT in the wholesale skip: its
+# heritage runs at module-definition time, so `module_scope_calls` walks the class but prunes its body.
+_CALL_OWNING_DECLS = {"import_statement", "function_declaration", *_CLASS_DECLS}
+# A named (hoisted) function declaration is its own scope wherever it occurs -- including nested in a block
+# (`if (x) { function deferred() {...} }`) -- so its body is never module-scope code (CodeRabbit #854).
+# Anonymous callbacks (`describe(() => ...)`) and IIFEs are function/arrow EXPRESSIONS, not declarations, so
+# they are not listed here and stay module-scope.
+_FUNC_DECLS = {"function_declaration", "generator_function_declaration"}
 
 # HTTP-client call detection (ADR 0006). Kept STRICT to avoid false positives + a per-call
 # perf hit: a bare `x.get(...)` is Map/collection access, NOT HTTP -- a verb-named call counts
@@ -351,7 +368,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
 
     http_client_vars = _configured_client_vars()
 
-    def collect_calls(body) -> list:
+    def collect_calls(body, prune=None) -> list:
         if body is None:
             return []
         out: list = []
@@ -362,6 +379,8 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         stack = [body]
         while stack:
             n = stack.pop()
+            if prune is not None and prune(n):
+                continue  # a subtree whose calls belong to another scope (a method body, a nested decl)
             if n.type in ("call_expression", "new_expression"):
                 is_new = n.type == "new_expression"
                 callee = field(n, "constructor" if is_new else "function")
@@ -385,8 +404,87 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                         if not is_new and _is_http_idiom(nm, recv, http_client_vars):  # gate the arg walk (perf)
                             http_url, http_method = _http_request(n, nm)
                         out.append(RawCall(name=nm, receiver=recv, is_new=is_new, http_url=http_url,
-                                           http_method=http_method, line=line, col=col))
+                                           http_method=http_method, line=line, col=col,
+                                           member_callee=callee is not None and callee.type == "member_expression"))
+            elif n.type in _JSX_ELEMENTS:
+                tag = field(n, "name")
+                if _is_component_tag(tag):
+                    nm, recv = _callee(tag)
+                    if tag.type == "member_expression" and recv is None:
+                        recv = txt(field(tag, "object"))  # `<A.B.C>`: still a member tag, never bare
+                    out.append(RawCall(name=nm, receiver=recv, line=_callee_line(tag), col=_callee_col(tag),
+                                       is_jsx=True))
             stack.extend(n.children)
+        return out
+
+    def _is_component_tag(tag) -> bool:
+        """React's rule for a JSX tag: a lowercase identifier (`div`, `my-el`) is an intrinsic host element,
+        anything else names a component -- a capitalized identifier or a member expression (`<Tabs.Panel>`,
+        `<this.Slot>`). Namespaced tags (`<svg:rect>`) and fragments (no name) are never components."""
+        if tag is None:
+            return False
+        if tag.type == "identifier":
+            first = txt(tag)[:1]
+            return bool(first) and not ("a" <= first <= "z")
+        return tag.type == "member_expression"
+
+    def _module_prune(n) -> bool:
+        """Subtrees `collect_calls` must not descend into when gathering module-scope calls -- their calls
+        belong to another scope, not the Module (CodeRabbit #854):
+          * a named/generator function DECLARATION anywhere (even nested in a block) -- hoisted, defined but
+            not run at module load; its body is owned by its own Function node;
+          * a class/object METHOD body (`method_definition` -> `statement_block`) -- owned by its Method node,
+            and run on call, not at definition. Its computed NAME (`[key()]() {}`) is NOT pruned: that key
+            expression evaluates when the class is defined, so its calls stay module-scope;
+          * a class FIELD value (`public_field_definition` value) -- an instance field runs per construction,
+            not at module load, so its initializer/arrow is not a module call. The field NAME is not pruned.
+        Anonymous callbacks (`describe(() => ...)`) and IIFEs are expressions, not declarations, so they are
+        walked normally -- their calls ARE module-scope."""
+        if n.type in _FUNC_DECLS:
+            return True
+        p = n.parent
+        if p is None:
+            return False
+        # A CLASS method body only (parent chain method_definition -> class_body); an object-literal method
+        # body is left walked, so its calls stay module-scope exactly as before this change.
+        if (n.type == "statement_block" and p.type == "method_definition"
+                and p.parent is not None and p.parent.type == "class_body"):
+            return True
+        if p.type == "public_field_definition":
+            val = field(p, "value")
+            return val is not None and n.start_byte == val.start_byte and n.end_byte == val.end_byte
+        return False
+
+    def module_scope_calls() -> list:
+        """Call sites in module-scope code (see RawFile.module_calls). Declared callables own their bodies'
+        calls, so a function declaration and a `const f = () => ...` value are skipped; a re-export and an
+        import carry no calls.
+
+        A class is NOT skipped wholesale: its `extends`/heritage (and any decorator or computed member name)
+        runs when the module defines the class, so those calls belong to the Module (`class Page extends
+        makeBase() {}` -> Module CALLS makeBase). `_module_prune` keeps the body's method/field contents out
+        (owned by their Method nodes / run on use) while letting those definition-time expressions through,
+        and also excludes nested function declarations (CodeRabbit #854)."""
+        out: list = []
+        for child in tree.root_node.children:
+            node = child
+            if child.type == "export_statement":
+                if field(child, "source") is not None:
+                    continue
+                node = field(child, "declaration") or field(child, "value")
+                if node is None:
+                    continue
+            # Skip a function declaration / import wholesale; a class declaration falls through so its
+            # heritage (and computed member names) are collected while `_module_prune` excludes the bodies.
+            if node.type in _CALL_OWNING_DECLS and node.type not in _CLASS_DECLS:
+                continue
+            if node.type in _LEXICAL:
+                for d in node.children:
+                    value = field(d, "value") if d.type == "variable_declarator" else None
+                    if value is not None and value.type not in _FUNC_VALUE_KINDS:
+                        out.extend(collect_calls(value, _module_prune))  # a `= class {...}` value too
+                continue
+            out.extend(collect_calls(node, _module_prune))
         return out
 
     def method_from(node) -> RawMethod:
@@ -643,4 +741,5 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         else:
             dispatch_declaration(child, exported=False)
 
+    rf.module_calls = module_scope_calls()
     return rf
