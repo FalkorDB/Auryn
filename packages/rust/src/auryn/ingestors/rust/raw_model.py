@@ -44,6 +44,11 @@ class RawCall:
     "crate::model" for `crate::model::helper()`, "Store" for `Store::new()`). Lets resolution build
     a cross-repo qualified name and classify an unresolved call's origin (stdlib vs external) from
     the leading segment (ADR 0004) -- `qualifier` keeps only the immediate one. None otherwise."""
+    arg_count: int | None = None
+    """Number of arguments at the call site (the receiver is NOT counted, matching how method
+    parameters exclude `self`). Rust has no overloading, so when the receiver's type is unknown this
+    disambiguates same-named methods on different types by arity (#872). None only for a RawCall
+    built without a parsed call site."""
 
 
 @dataclass
@@ -55,6 +60,11 @@ class RawFunction:
     return_type: str | None = None
     parameters: list[RawParameter] = field(default_factory=list)  # excludes the self receiver
     calls: list[RawCall] = field(default_factory=list)
+    unresolved_macro_calls: int = 0  # call-like sites inside macro invocations in the body -- the fast
+    # engine can't resolve them (a macro body is a token tree, not parsed expressions), so they produce
+    # no CALLS edge; counted so the function node can flag that its callees may be incomplete (#792)
+    type_parameters: list[str] = field(default_factory=list)  # the fn's own generics (`fn f<T>()` -> T);
+    # a method called on a `T`/`dyn`/`impl` receiver can't be statically dispatched to a concrete method
     is_associated: bool = False  # a method with no self receiver (e.g. `Store::new`)
     self_kind: str | None = None  # "value" (self) | "ref" (&self) | "mut_ref" (&mut self) | None
     has_body: bool = True  # False for a trait's required method (function_signature_item)
@@ -85,14 +95,14 @@ class RawVariant:
 
 @dataclass
 class RawType:
-    kind: str  # "Struct" | "Enum" | "Trait"
+    kind: str  # "Struct" | "Enum" | "Interface"
     name: str
     visibility: str = "private"
     type_parameters: list[str] = field(default_factory=list)
-    supertraits: list[str] = field(default_factory=list)  # Trait only (`trait Foo: Bar + Baz`)
+    supertraits: list[str] = field(default_factory=list)  # Interface only (`trait Foo: Bar + Baz`)
     fields: list[RawField] = field(default_factory=list)  # Struct only
     variants: list[RawVariant] = field(default_factory=list)  # Enum only
-    trait_methods: list[RawFunction] = field(default_factory=list)  # Trait only (sig + default)
+    trait_methods: list[RawFunction] = field(default_factory=list)  # Interface only (sig + default)
     source: str = ""
     doc: str = ""  # shared `doc` property: the leading `///`/`//`/`/** */` comment, cleaned
     line_start: int = 0
@@ -103,6 +113,8 @@ class RawType:
 class RawImpl:
     type_name: str  # the impl's `Self` type, bare simple name (`Store` for `impl Store`)
     trait_name: str | None = None  # implemented trait's simple name; None for an inherent impl
+    type_parameters: list[str] = field(default_factory=list)  # the impl block's own generics (`impl<T>
+    # Foo<T>` -> [T]); a method dispatching on one can't be statically resolved to a concrete method (#792)
     methods: list[RawFunction] = field(default_factory=list)
     line_start: int = 0
     line_end: int = 0

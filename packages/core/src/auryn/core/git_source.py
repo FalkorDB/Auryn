@@ -22,7 +22,6 @@ quirks documented in ingestors/csharp/file_parser.py). In particular:
 
 from __future__ import annotations
 
-import fnmatch
 import hashlib
 import logging
 import os
@@ -51,6 +50,15 @@ def cache_home() -> Path:
     several processes writing the one shared `~/.cache/auryn`."""
     env = os.environ.get("AURYN_CACHE_HOME")
     return Path(env) if env else DEFAULT_CACHE_ROOT
+
+
+def refuse_option_like(rev: str) -> None:
+    """Refuse a revision git would read as an option -- `--output=<file>` makes `git diff`
+    overwrite that file -- with the error git raises for any other bad revision. Checked here
+    rather than with git's `--end-of-options`: that flag only exists from git 2.24, and this has
+    to hold with whatever git is installed."""
+    if rev.startswith("-"):
+        raise git.GitCommandError(("git", "diff", rev), 129, f"fatal: bad revision '{rev}'")
 
 
 def parse_name_status(out: str, suffix: str) -> dict:
@@ -208,13 +216,14 @@ class GitRepoCache:
     def list_files_glob(
         self, sha: str, patterns: tuple[str, ...], excluded_dir_names: set[str]
     ) -> list[tuple[str, str]]:
-        """Every blob whose BASENAME matches any of `patterns` (fnmatch, case-sensitive), excluding
-        `excluded_dir_names` -- the glob-aware counterpart of `list_files` (basename variants + exact
-        anchors a bare suffix can't express), over the same cached one-time tree traversal."""
+        """Every blob matching any of `patterns` (basename fnmatch; a pattern with a `/` matches the
+        relative path -- see registry.glob_matches), excluding `excluded_dir_names` -- the glob-aware
+        counterpart of `list_files`, over the same cached one-time tree traversal."""
+        from auryn.core.registry import glob_matches
+
         return [
             (path, blob_sha) for path, blob_sha in self._all_files(sha)
-            if any(fnmatch.fnmatchcase(path.rsplit("/", 1)[-1], pat) for pat in patterns)
-            and not (excluded_dir_names & set(path.split("/")[:-1]))
+            if glob_matches(path, patterns) and not (excluded_dir_names & set(path.split("/")[:-1]))
         ]
 
     def read_blob(self, blob_sha: str) -> bytes:
@@ -232,6 +241,8 @@ class GitRepoCache:
         orchestrator intersects these paths with the live file listing (which is filtered),
         so an excluded or already-gone path simply drops out there."""
         repo = git.Repo(str(self._path))
+        for sha in (old_sha, new_sha):  # `old_sha` is read back from the graph: never an option
+            refuse_option_like(sha)
         out = repo.git.diff("-M", "--name-status", old_sha, new_sha)
         return parse_name_status(out, suffix)
 

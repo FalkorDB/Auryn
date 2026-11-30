@@ -31,9 +31,33 @@ Every node type / field name below was confirmed empirically against tree-sitter
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from auryn.core.docstrings import clean_comment
+
+# A call-like site `ident(` -- an identifier immediately followed by `(`. Applied to a macro
+# invocation's text to count the calls inside it the name pass can't see (the macro name itself is
+# `name!(`, so the `!` keeps it from matching). A variant constructor (`Some(`) counts too -- a
+# conservative over-count is the safe direction for an "answer may be incomplete" signal (#792).
+# A call-like site: an identifier (optionally with a single-level turbofish, `helper::<u32>(`) followed
+# by `(`. The macro name `name!(` carries a `!` and so never matches (it isn't a call).
+_MACRO_CALL_RE = re.compile(r"[A-Za-z_]\w*(?:::<[^<>()]*>)?\s*\(")
+# String/char literals and comments inside a macro's token tree -- blanked before counting call-like
+# sites, so a `(` inside a format string (`println!("helper()")`) isn't mistaken for a call, while real
+# calls AFTER a literal stay visible. Order matters: a raw/byte-raw string (`r"..."`, `r#"..."#`,
+# `br##"..."##`) is matched FIRST with hash-balanced delimiters (its body may contain bare `"`), so it
+# isn't mis-terminated by a normal-string match. The raw `r`/`br` must start a token (`(?<!\w)`), so the
+# `r` in `for"x"` isn't mistaken for a raw string. A char literal needs a closing `'`, so a lifetime
+# (`'a`, no close) is left intact.
+_MACRO_NOISE_RE = re.compile(
+    r'(?<!\w)b?r(#*)"(?:(?!"\1).)*"\1'   # raw / byte-raw string with matching # delimiters
+    r'|b?"(?:\\.|[^"\\])*"'              # normal / byte string (with escapes)
+    r"|'(?:\\.|[^'\\])'"                 # char literal (a lifetime `'a` has no closing ' -> not matched)
+    r'|//[^\n]*'                         # line comment
+    r'|/\*.*?\*/',                       # block comment
+    re.S,
+)
 from auryn.ingestors.rust.grammar import new_parser
 from auryn.ingestors.rust.raw_model import (
     RawCall,
@@ -48,7 +72,7 @@ from auryn.ingestors.rust.raw_model import (
     RawVariant,
 )
 
-_TYPE_ITEMS = {"struct_item": "Struct", "enum_item": "Enum", "trait_item": "Trait"}
+_TYPE_ITEMS = {"struct_item": "Struct", "enum_item": "Enum", "trait_item": "Interface"}
 
 
 def parse_file(path: str) -> RawFile:
@@ -172,6 +196,19 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 name = txt(fieldn(c, "pattern"))
                 if name.startswith("mut "):
                     name = name[4:]
+                if name == "self":
+                    # An explicitly TYPED receiver (`self: Self`, `self: &Self`, `self: Rc<Self>`)
+                    # is a `parameter` in the grammar, not a `self_parameter` -- it is still the
+                    # receiver, so it must set self_kind and stay OUT of the parameter list (else
+                    # the method's arity is off by one and ids embed a bogus param, #884 review).
+                    ty = type_text(fieldn(c, "type")) or ""
+                    if ty.startswith("&"):
+                        # a lifetime may sit between `&` and `mut`: `self: &'a mut Self`
+                        base = re.sub(r"^'\w+\s+", "", ty[1:].strip())
+                        self_kind = "mut_ref" if base.startswith("mut") else "ref"
+                    else:
+                        self_kind = "value"
+                    continue
                 out.append(RawParameter(name=name, type=type_text(fieldn(c, "type")), position=pos))
                 pos += 1
             elif c.type == "variadic_parameter":  # `...` in extern fns
@@ -216,6 +253,15 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             return _extract_callee(fieldn(fn, "function"))
         return None
 
+    def _arg_count(args_node) -> int | None:
+        """Arguments at a call site: the `arguments` node's named children minus comments and
+        argument attributes -- both are named SIBLINGS of the argument expressions, so
+        `f(a /* x */, b)` and `f(#[cfg(x)] a)` would otherwise over-count."""
+        if args_node is None:
+            return None
+        return sum(1 for a in args_node.named_children
+                   if not a.type.endswith("_comment") and a.type != "attribute_item")
+
     def collect_calls(body) -> list[RawCall]:
         if body is None:
             return []
@@ -227,12 +273,33 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             if n.type == "call_expression":
                 call = _extract_callee(fieldn(n, "function"))
                 if call is not None and call.name:
-                    key = (call.name, call.kind, call.receiver, call.qualifier, call.path)
+                    call.arg_count = _arg_count(fieldn(n, "arguments"))
+                    # arg_count is in the key: two unnameable-receiver calls of the same method name
+                    # but different arity (`foo().check()` vs `bar().check("x")`) are distinct call
+                    # shapes that may resolve to distinct methods (#872).
+                    key = (call.name, call.kind, call.receiver, call.qualifier, call.path, call.arg_count)
                     if key not in seen:
                         seen.add(key)
                         out.append(call)
             stack.extend(n.children)
         return out
+
+    def count_macro_calls(body) -> int:
+        """Number of call-like sites inside macro invocations in the body. A macro expands to a token
+        tree the fast engine doesn't parse as expressions, so a call written inside it (`format!("{}",
+        f())`, `assert!(x.is_empty())`) produces no CALLS edge -- counted so the function can flag that
+        its callees may be incomplete. A nested macro is counted once (via the outer's text)."""
+        if body is None:
+            return 0
+        total, stack = 0, [body]
+        while stack:
+            n = stack.pop()
+            if n.type == "macro_invocation":
+                body_txt = _MACRO_NOISE_RE.sub(" ", txt(n))  # blank strings/comments so their `(` don't count
+                total += len(_MACRO_CALL_RE.findall(body_txt))  # the macro name is `name!(` -> not matched
+                continue  # its contents are tokens, not real call_expressions -- don't descend
+            stack.extend(n.children)
+        return total
 
     def build_function(node, kind: str, has_body: bool) -> RawFunction:
         params, self_kind = parameters(fieldn(node, "parameters"))
@@ -245,6 +312,8 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             return_type=type_text(fieldn(node, "return_type")) or None,
             parameters=params,
             calls=collect_calls(fieldn(node, "body")),
+            unresolved_macro_calls=count_macro_calls(fieldn(node, "body")),
+            type_parameters=type_parameters(node),
             is_associated=(kind == "METHOD" and self_kind is None),
             self_kind=self_kind,
             has_body=has_body,
@@ -343,7 +412,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
     def build_trait(node) -> RawType:
         ls, le = lines(node)
         rt = RawType(
-            kind="Trait",
+            kind="Interface",
             name=txt(fieldn(node, "name")),
             visibility=visibility(node),
             type_parameters=type_parameters(node),
@@ -372,6 +441,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         ri = RawImpl(
             type_name=simple_type_name(fieldn(node, "type")) or "",
             trait_name=simple_type_name(fieldn(node, "trait")),
+            type_parameters=type_parameters(node),  # `impl<T> Foo<T>` -> [T]; drives dynamic-dispatch flagging
             line_start=ls,
             line_end=le,
         )

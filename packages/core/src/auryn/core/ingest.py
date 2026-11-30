@@ -26,7 +26,11 @@ subgraph never aborts the whole source.
 
 from __future__ import annotations
 
+import contextlib
 import logging
+import os
+import subprocess
+import sys
 import threading
 import time
 from collections.abc import Iterable
@@ -54,21 +58,37 @@ logger = logging.getLogger("auryn.ingest")
 # consumes, so the shared core below is duck-typed over the two.
 Source = GitRepoCache | LocalDirectorySource
 
-# How the *deep* phase of a two-phase (dynamic) language runs, once the fast phase has made
-# the graph queryable. A language declares it's two-phase by registering a GitLanguage with a
-# `deep_sync` (see core/registry.py); today only Python does (fast=stdlib-ast, deep=Jedi).
-#   "inline"     -- run the deep upgrade synchronously before returning (default: the graph
-#                   is fully deep when the call completes; preserves pre-two-phase behavior).
-#   "background" -- return as soon as the fast graph is written and upgrade it in a daemon
-#                   thread on a sibling writer. For a long-lived process (the MCP server) an
-#                   agent can start querying the shallow graph immediately. A one-shot CLI
-#                   would exit before it finishes, so CLI stays on "inline".
+# How the *deep* phase of a two-phase (dynamic) language runs, once the fast phase has made the
+# graph queryable. A language declares it's two-phase by registering a GitLanguage with a `deep_sync`
+# (see core/registry.py): Python (ast->Jedi), C# (tree-sitter->Roslyn), Rust (tree-sitter->SCIP).
+#   "async"      -- DEFAULT. Return as soon as the fast graph is written and deepen it in a DETACHED
+#                   daemon (core/deepen) that survives this process exiting -- so the graph is
+#                   queryable at fast-pass speed and deepens in the background even from a one-shot
+#                   CLI. Falls back to "inline" when there's no re-ingestable local dir (remote-URI
+#                   ingest) or the backend is an in-process embedded DB a daemon can't reach.
+#   "inline"     -- run the deep upgrade synchronously before returning (the graph is fully deep when
+#                   the call completes; for CI/batch that must not query until resolution is done).
+#   "background" -- deepen in a daemon THREAD on a sibling writer -- long-lived processes only (a
+#                   one-shot CLI would kill the thread; prefer "async").
 #   "off"        -- fast phase only; leave the graph shallow.
-DEEP_MODES = ("inline", "background", "off")
+DEEP_MODES = ("inline", "background", "async", "off")
 
 # Background deep passes started by this process (daemon threads). join_deep_phase() awaits
-# them -- optional for a server, used by tests and any caller that must not exit early.
+# them -- optional for a server, used by tests and any caller that must not exit early. Each thread
+# carries its own `.deep_outcome` {"lang","error"} so a caller can tell which of ITS passes failed
+# (deep_failures()) without a shared mutable list that a concurrent ingest or the embed-waiter could
+# consume -- see _spawn_deep / #857.
 _deep_threads: list[threading.Thread] = []
+# Guards _deep_threads so a spawn's publish+start is atomic with join_deep_phase()'s snapshot+prune
+# -- otherwise a concurrent join could prune a just-appended, not-yet-started thread (is_alive() is
+# False) or try to join an unstarted one (RuntimeError), losing track of a running deep writer (#857).
+_deep_lock = threading.Lock()
+
+# Thread-local collector for deep_failure_scope(): while a scope is active on THIS thread, every deep
+# thread _spawn_deep starts (synchronously, on this thread) is appended here, so the scope joins and
+# reads exactly its own ingest's passes -- race-free across concurrent ingests, and immune to the
+# embed-waiter pruning the shared _deep_threads list (#857).
+_tls = threading.local()
 
 
 def _build_filter(include_dirs, exclude_dirs, include_suffixes, exclude_suffixes):
@@ -209,7 +229,7 @@ def ingest_repository(
     solution_name: str | None = None,
     cache_root: Path | None = None,
     auto_install: bool | None = None,
-    deep: str = "inline",
+    deep: str = "async",
     embed: str | None = None,
     include_dirs: tuple[str, ...] = (),
     exclude_dirs: tuple[str, ...] = (),
@@ -250,6 +270,9 @@ def ingest_repository(
         started=started,
         auto_install=auto_install,
         deep=deep,
+        # A git repo is pinned to `ref` (a bare-clone cache, not the working tree); the daemon's
+        # working-tree replay would index HEAD + uncommitted changes instead, so never async here.
+        async_eligible=False,
         embed=embed,
         enrichment_only=enrichment_only,
         enrichment_skip=enrichment_skip,
@@ -264,7 +287,7 @@ def ingest_directory(
     solution_name: str | None = None,
     cache_root: Path | None = None,
     auto_install: bool | None = None,
-    deep: str = "inline",
+    deep: str = "async",
     embed: str | None = None,
     include_dirs: tuple[str, ...] = (),
     exclude_dirs: tuple[str, ...] = (),
@@ -318,6 +341,9 @@ def ingest_directory(
         started=started,
         auto_install=auto_install,
         deep=deep,
+        # async's daemon replays `ingest_directory(local_dir, deep="inline")` with DEFAULT filters and
+        # no solution wrapper -- so it faithfully reproduces this ingest only when those are default.
+        async_eligible=file_filter.is_empty() and not solution_name,
         embed=embed,
         enrichment_only=enrichment_only,
         enrichment_skip=enrichment_skip,
@@ -375,7 +401,8 @@ def _ingest_from_source(
     cache_root: Path | None,
     started: float,
     auto_install: bool | None = None,
-    deep: str = "inline",
+    deep: str = "async",
+    async_eligible: bool = True,
     embed: str | None = None,
     enrichment_only: tuple[str, ...] = (),
     enrichment_skip: tuple[str, ...] = (),
@@ -431,7 +458,8 @@ def _ingest_from_source(
             # nodes (incremental != full). So if it has NO files now but DOES have nodes already in the
             # graph, still run its sync -- it recomputes to empty and deletes the stale subgraph. A fresh
             # or genuinely-absent language has no such nodes, so it still skips (no wasted engine import).
-            scheme = {"c": "c://", "cpp": "cpp://", "helm": "helm://", "kustomize": "kustomize://"}.get(lang.language)
+            scheme = {"c": "c://", "cpp": "cpp://", "helm": "helm://",
+                      "kustomize": "kustomize://", "ci": "ci://"}.get(lang.language)
             has_stale = bool(scheme) and _graph_has_prefix(writer, scheme)
             if not has_stale:
                 logger.info("No %s files in this source -- skipping", lang.language)
@@ -451,7 +479,8 @@ def _ingest_from_source(
 
     # PHASE 2 (deep): upgrade two-phase languages whose fast pass succeeded, per `deep`.
     to_deepen = [lang for lang, _ in present if lang.is_two_phase() and fast[lang.language][1] is None]
-    deep_results, deep_status = _run_deep_phase(writer, source, target_sha, to_deepen, deep, *ctx)
+    deep_results, deep_status = _run_deep_phase(writer, source, target_sha, to_deepen, deep, *ctx,
+                                                async_eligible=async_eligible, embed=embed)
 
     # A C/C++ cleanup sync (above) deletes a now-fileless language's symbols but leaves its Project node,
     # which a full recompute of the same state never creates. Sweep a c:// / cpp:// Project that has NO
@@ -510,6 +539,35 @@ def _ingest_from_source(
         skip=enrichment_skip,
     )
 
+    # Provenance is opt-in and kept in its own labels/IDs so the code delta engine never
+    # owns or removes it. Run the potentially large history/API pass off the ingest path, just
+    # like deep analysis: callers can query the code graph immediately while provenance fills in.
+    from auryn.core.app_config import load_config
+    if load_config().git_info_enabled:
+        if isinstance(source, GitRepoCache):
+            git_repo_path = source._path
+        elif isinstance(source, WorkingTreeSource):
+            git_repo_path = source._root
+        else:
+            git_repo_path = None
+        sib = writer.sibling()
+        # Detach to a subprocess only when a config-based reconnect will reach THIS backend: a
+        # network FalkorDB (client has select_graph), not an ad-hoc --host (embed forced "inline")
+        # or an embedded in-process DB. Otherwise run inline so it still completes.
+        detachable = (embed != "inline" and os.name == "posix"
+                      and hasattr(getattr(getattr(sib, "_graph", None), "client", None), "select_graph"))
+        _spawn_git_info(sib, git_repo_path, source_uri, detachable=detachable)
+    else:
+        # The setting describes graph contents as well as future collection. This also
+        # reconciles a direct config.toml edit on the next ingest.
+        try:
+            from auryn.core.git_info import purge_git_info
+            removed = purge_git_info(writer)
+            if removed:
+                logger.info("Git information disabled; removed %d provenance nodes", removed)
+        except Exception:
+            logger.exception("Git information cleanup failed; code ingestion succeeded")
+
     # Opt-in semantic layer: once every language's graph is settled, build/refresh embeddings so
     # the MCP `search_code` tool works. Off by default; enable with AURYN_EMBED=1 (see
     # embeddings.embedder.embeddings_enabled). By default the heavy compute is handed to the
@@ -534,6 +592,17 @@ def _ingest_from_source(
     )
 
 
+def _build_lexical_index_safely(writer: GraphWriter) -> None:
+    """Build the model-free lexical (full-text) search index, contained like the vector pass: any
+    failure is logged and never fails the ingest (which has already succeeded). See #862."""
+    try:
+        from auryn.core.embeddings.worker import build_lexical_index
+
+        build_lexical_index(writer)
+    except Exception:
+        logger.debug("Lexical index build skipped (non-fatal)", exc_info=True)
+
+
 def _maybe_embed(writer: GraphWriter, deep: str, embed: str | None = None) -> None:
     """Build/refresh embeddings after ingest when opted in (AURYN_EMBED=1), the way `embed`/config
     says to (see embeddings.embedder.embed_mode):
@@ -550,10 +619,17 @@ def _maybe_embed(writer: GraphWriter, deep: str, embed: str | None = None) -> No
     from auryn.core.embeddings import embeddings_enabled
     from auryn.core.embeddings.embedder import embed_mode
 
-    if not embeddings_enabled():
-        return
-    mode = embed_mode(embed)
-    if mode == "off":
+    enabled = embeddings_enabled()
+    mode = embed_mode(embed) if enabled else "off"
+    # Build the LEXICAL (full-text) half now, always: it needs no model, so search_code's lexical and
+    # hybrid modes work on this graph immediately rather than only once the (optional, often deferred)
+    # vector pass runs (#862). Unconditional and idempotent on purpose -- even on the inline path it
+    # must run BEFORE embed_graph, because if inline model init or an embedding batch raises, the
+    # contained failure below would otherwise leave the graph with no full-text index at all (#878
+    # review). When inline embedding then succeeds, embed_graph re-creates the same index (a no-op).
+    _build_lexical_index_safely(writer)
+
+    if not enabled or mode == "off":
         return
 
     graph_name = getattr(getattr(writer, "_graph", None), "_name", None)
@@ -654,6 +730,16 @@ def _run_phase(
     return result, None
 
 
+def _daemon_can_reach(writer: GraphWriter) -> bool:
+    """Whether a detached deepen daemon could reach this writer's graph. The daemon reconnects to the
+    CONFIGURED backend, so it can only reach a graph on a real server -- never an in-process embedded
+    (falkordblite) DB (serverless quickstart, tests). The embedded client's `g.client` is raw Redis
+    with no `select_graph`, while a server client's has it (see GraphWriter.sibling) -- that tells them
+    apart without threading a config flag down. So an embedded ingest deepens inline instead."""
+    client = getattr(getattr(writer, "_graph", None), "client", None)
+    return client is not None and hasattr(client, "select_graph")
+
+
 def _run_deep_phase(
     writer: GraphWriter,
     source: Source,
@@ -665,9 +751,16 @@ def _run_deep_phase(
     solution_name: str | None,
     ref: str | None,
     cache_root: Path | None,
+    async_eligible: bool = True,
+    embed: str | None = None,
 ) -> tuple[dict[str, LanguageIngestResult], dict[str, str]]:
     """Second, deeper pass over the two-phase languages whose fast pass succeeded. Returns
-    (deep_results, deep_status) keyed by language. See DEEP_MODES for the `deep` values."""
+    (deep_results, deep_status) keyed by language. See DEEP_MODES for the `deep` values.
+
+    `async_eligible` is False when the daemon's replay (`ingest_directory(local_dir, deep="inline")`)
+    couldn't faithfully reproduce THIS ingest -- a git ref-pinned source (replay would index the
+    working tree's HEAD), non-default source filters, or a solution_name (both change the file set /
+    node ids). Then async downgrades to inline rather than deepen a different graph."""
     deep_results: dict[str, LanguageIngestResult] = {}
     deep_status: dict[str, str] = {}
     if not to_deepen:
@@ -689,6 +782,24 @@ def _run_deep_phase(
         logger.info("Deep phase upgrading in the background for: %s", names)
         return deep_results, deep_status
 
+    if deep == "async":
+        # Hand the deep pass to the detached deepen daemon so it SURVIVES this (possibly one-shot CLI)
+        # process exiting -- unlike "background"'s in-process thread. The daemon re-runs the ingest with
+        # deep="inline" (the fast phase short-circuits), upgrading the graph in place. Falls back to
+        # inline when there's no re-ingestable local dir (a remote-URI ingest with no checkout), no
+        # graph name, or the platform can't host the daemon (needs the configured backend + fcntl).
+        from auryn.core.deepen.daemon import daemon_supported, request_deepen
+
+        local_dir = _source_local_dir(source, source_uri)
+        graph_name = getattr(getattr(writer, "_graph", None), "_name", None)
+        if async_eligible and local_dir and graph_name and daemon_supported() and _daemon_can_reach(writer):
+            request_deepen(graph_name, local_dir, project_name, embed)
+            logger.info("Deep phase queued to the background deepen daemon for: %s", names)
+            return deep_results, {lang.language: "async" for lang in to_deepen}
+        logger.info("Deep async unavailable (ref-pinned/filtered/solution source, no local dir / graph / "
+                    "daemon, or embedded backend); running inline for: %s", names)
+        # fall through to the inline path below
+
     # "inline" (default): run each deep upgrade now, synchronously.
     for lang in to_deepen:
         result, error = _run_phase(writer, source, target_sha, lang, lang.deep_sync, "deep",
@@ -702,30 +813,139 @@ def _run_deep_phase(
 
 
 def _spawn_deep(writer, source, target_sha, lang, *ctx) -> None:
-    """Start (and track) a daemon thread running a language's deep upgrade in the
-    background. Exceptions inside are contained by _run_phase (logged, not raised)."""
+    """Start (and track) a daemon thread running a language's deep upgrade in the background.
+    Exceptions inside are contained by _run_phase (logged, not raised), and its (result, error)
+    outcome is stored ON the thread (`.deep_outcome`) so a caller can see which of ITS background
+    passes FAILED via deep_failures() -- otherwise a `--deep background` timeout would leave the
+    graph shallow while the command still exited 0, the exact silent failure #857 is about. Keeping
+    the outcome on the thread (not a shared list) means a concurrent ingest's join, or the
+    embed-after-deep waiter, can't consume or mis-attribute it."""
+    outcome: dict[str, str | None] = {"lang": lang.language, "error": None}
 
     def _target() -> None:
-        _run_phase(writer, source, target_sha, lang, lang.deep_sync, "deep(background)", *ctx)
+        _, error = _run_phase(writer, source, target_sha, lang, lang.deep_sync, "deep(background)", *ctx)
+        outcome["error"] = error
 
     thread = threading.Thread(target=_target, name=f"deep-{lang.language}", daemon=True)
-    thread.start()
-    _deep_threads.append(thread)
+    thread.deep_outcome = outcome  # type: ignore[attr-defined]
+    collector = getattr(_tls, "collector", None)  # an active deep_failure_scope() on this thread (local)
+    if collector is not None:
+        collector.append(thread)
+    # Publish + start under the lock so join_deep_phase()'s snapshot never catches this thread
+    # registered-but-unstarted (which it could prune as not-alive, or fail to join). Clean up on error.
+    with _deep_lock:
+        _deep_threads.append(thread)
+        try:
+            thread.start()
+        except BaseException:
+            _deep_threads.remove(thread)
+            if collector is not None:
+                collector.remove(thread)
+            raise
+
+
+def _spawn_git_info(writer: GraphWriter, repo_path: str | None, source_uri: str,
+                    *, detachable: bool = False, force_remote: bool = False) -> None:
+    """Collect repository provenance OFF the code-ingest critical path.
+
+    On a network-reachable configured backend (`detachable`), spawn a DETACHED `auryn git-info sync`
+    subprocess that OUTLIVES this process -- so a one-shot `auryn ingest` doesn't kill the collection
+    mid-flight (a plain daemon thread dies on interpreter exit). The worker is single-flight per graph,
+    so overlapping triggers never collect twice. Otherwise -- an embedded in-process DB, an ad-hoc
+    `--host`, or a platform without detach -- run it inline (blocking) so it still completes."""
+    if repo_path is None:
+        try:
+            from auryn.core.git_info import remove_git_info_for_source
+            remove_git_info_for_source(writer, source_uri)
+            logger.info("Git information skipped: source is not a Git repository")
+        except Exception:
+            logger.exception("Git information unlink failed; code ingestion succeeded")
+        return
+
+    graph_name = getattr(getattr(writer, "_graph", None), "_name", None)
+    if detachable and graph_name:
+        try:
+            from auryn.core.home import run_dir
+            run_dir().mkdir(parents=True, exist_ok=True)
+            argv = [sys.executable, "-m", "auryn", "git-info", "sync", "--graph", graph_name,
+                    "--force-remote" if force_remote else "--no-force-remote",
+                    "--source-uri", source_uri, str(repo_path)]
+            # `with` closes the PARENT's fd right after Popen returns (the child already dup'd it) --
+            # avoids leaking a descriptor on every detached ingest. The whole spawn is guarded so an
+            # unwritable run dir logs and returns instead of failing the already-written code graph.
+            with open(run_dir() / "git-info.log", "ab") as log:
+                subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                                 start_new_session=True, close_fds=True)
+            logger.info("Git information sync spawned (detached) for graph %r", graph_name)
+        except Exception:
+            logger.exception("Git information spawn failed; code ingestion succeeded")
+        return
+
+    try:  # inline (blocking) -- the only way an embedded / ad-hoc-host backend completes reliably
+        from auryn.core.git_info import sync_git_info
+        summary = sync_git_info(writer, repo_path, source_uri=source_uri, force_remote=force_remote)
+        logger.info("Git information synced (inline): %s", summary)
+    except Exception:
+        logger.exception("Git information sync failed; code ingestion succeeded")
 
 
 def deep_threads() -> list[threading.Thread]:
     """The background deep passes this process has started and not yet joined -- so a caller can
     tell the ones its own ingest started from another repo's (see mcp/server.py)."""
-    return list(_deep_threads)
+    with _deep_lock:
+        return list(_deep_threads)
 
 
 def join_deep_phase(timeout: float | None = None) -> None:
     """Block until the background deep passes started by this process finish. Optional for a
     long-lived server (the daemon threads upgrade the graph on their own); used by tests and
-    by any caller that must not exit before the deep graph is ready."""
-    for thread in list(_deep_threads):
-        thread.join(timeout)
-    _deep_threads[:] = [t for t in _deep_threads if t.is_alive()]
+    by any caller that must not exit before the deep graph is ready. Pairs with deep_failures() to
+    tell which (if any) failed -- this only waits (and is safe to call from several places, e.g. the
+    embed-after-deep waiter, without consuming that signal)."""
+    with _deep_lock:  # snapshot under the lock (consistent with _spawn_deep's publish+start)
+        snapshot = list(_deep_threads)
+    for thread in snapshot:
+        thread.join(timeout)  # join OUTSIDE the lock so a spawn isn't blocked for the whole wait
+    with _deep_lock:
+        _deep_threads[:] = [t for t in _deep_threads if t.is_alive()]
+
+
+def deep_failures(threads: list[threading.Thread]) -> list[str]:
+    """The languages whose background deep pass FAILED, among `threads`. Reads the outcome each
+    thread carries; call AFTER joining so every outcome is final. Non-consuming -- the caller owns
+    the list, so repeated or concurrent readers don't race (#857)."""
+    failed = [
+        t.deep_outcome["lang"]  # type: ignore[attr-defined]
+        for t in threads
+        if getattr(t, "deep_outcome", None) and t.deep_outcome.get("error") is not None  # type: ignore[attr-defined]
+    ]
+    return sorted(set(failed))
+
+
+@contextlib.contextmanager
+def deep_failure_scope():
+    """Surface `--deep background` failures of the ingest run INSIDE this scope. While active, every
+    deep thread spawned on this thread is collected (see _tls); on exit the scope joins exactly those
+    threads (holding any caller lock for them, as a bare join_deep_phase() would) and fills the
+    yielded holder's "failed" with their failed languages. Thread-local + caller-owned, so it is
+    race-free across concurrent ingests and the embed-after-deep waiter can't consume the signal --
+    the robust replacement for diffing the shared thread list (#857).
+
+        with deep_failure_scope() as bg:
+            report = ingest_directory(...)
+        _echo_ingest_report(report, background_failures=bg["failed"])
+    """
+    collected: list[threading.Thread] = []
+    prev = getattr(_tls, "collector", None)
+    _tls.collector = collected
+    holder: dict[str, set[str]] = {"failed": set()}
+    try:
+        yield holder
+    finally:
+        _tls.collector = prev
+        for thread in collected:
+            thread.join()
+        holder["failed"] = set(deep_failures(collected))
 
 
 def _graph_has_prefix(writer: GraphWriter, id_prefix: str) -> bool:

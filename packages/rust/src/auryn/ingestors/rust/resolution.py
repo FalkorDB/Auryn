@@ -13,7 +13,9 @@ owning struct's fields (plus the method's own params) to type the receiver.
 Name-based only -- this is the fast tree-sitter engine, so every CALLS edge is stamped
 `resolution="name"`. A future deep rust-analyzer/rustc pass would re-emit the same node ids with
 a stronger provenance (the two-phase model). Ambiguous or unresolved references produce no edge
-rather than a wrong guess -- the same trade-off as the Java/C#/PL-SQL ingestors."""
+rather than a wrong guess -- the same trade-off as the Java/C#/PL-SQL ingestors. An unknown-receiver
+method call narrows same-named candidates by ARITY first (Rust has no overloading, so a method with
+a different parameter count can never be the target, #872); what stays ambiguous is dropped."""
 
 from __future__ import annotations
 
@@ -49,7 +51,7 @@ _NON_TYPE_TOKENS = frozenset(
 @dataclass
 class _TypeEntry:
     type_id: str
-    kind: str  # "Struct" | "Enum" | "Trait"
+    kind: str  # "Struct" | "Enum" | "Interface"
     name: str
     scope_id: str
     scope_label: str  # "Module" | "Project"
@@ -67,6 +69,8 @@ class _Callable:
     owner_id: str | None
     raw: RawFunction
     file_id: str = ""  # the File that DEFINES this callable (per-file provenance for delta-sync, ADR 0005)
+    impl_generics: tuple[str, ...] = ()  # generics from the enclosing impl block (`impl<T> Foo<T>`),
+    # merged with the method's own + owning-type generics when flagging dynamic dispatch (#792)
 
 
 @dataclass
@@ -113,7 +117,7 @@ class RustGraphIndex:
 
     types: list = field(default_factory=list)          # _TypeEntry stubs (non-emit types)
     func_by_name: dict = field(default_factory=dict)   # name -> [(func_id, scope_id)]
-    method_by_name: dict = field(default_factory=dict)  # name -> [(owner_type_id, method_id, owner_name)]
+    method_by_name: dict = field(default_factory=dict)  # name -> [(owner_type_id, method_id, owner_name, param_count, takes_self)]
     # Segments of project MODULES declared by surviving (non-emit) files. The `_external_path` guard
     # drops a call whose leading segment names a project module (an intra-project ref), so this set must
     # span the WHOLE project -- emit modules alone (c.module_nodes) would miss a module declared in a
@@ -122,12 +126,14 @@ class RustGraphIndex:
     project_module_names: set = field(default_factory=set)
 
 
-def make_type_stub(type_id: str, kind: str, name: str, fields: list) -> _TypeEntry:
+def make_type_stub(type_id: str, kind: str, name: str, fields: list, type_parameters=()) -> _TypeEntry:
     """A lightweight `_TypeEntry` for a NON-emit type the seed provides: id/kind/name (to point an
-    edge at it) + `fields` (name/type) so an emit method whose receiver is this type can still
-    resolve field-typed calls. Never emitted -- it lives only in the resolution index."""
+    edge at it) + `fields` (name/type) so an emit method whose receiver is this type can still resolve
+    field-typed calls + `type_parameters` so an emit method on this (generic) receiver still flags
+    dynamic dispatch exactly as a full ingest would (incremental == full, #792). Never emitted."""
     return _TypeEntry(type_id=type_id, kind=kind, name=name, scope_id="", scope_label="",
-                      file_id="", raw=RawType(kind=kind, name=name, fields=fields))
+                      file_id="", raw=RawType(kind=kind, name=name, fields=fields,
+                                              type_parameters=list(type_parameters)))
 
 
 def resolve(raw_files, project_id: str) -> Iterator[GraphNode | GraphEdge]:
@@ -139,6 +145,70 @@ def resolve_incremental(emit_raws, project_id: str, index: RustGraphIndex) -> li
     `index` (graph-seeded non-emit symbols) merged with the emit files' own. The blast-radius
     analogue of resolve() (ADR 0005): same emitters, indices seeded rather than whole-project."""
     return list(_resolve(emit_raws, project_id, seed=index))
+
+
+@dataclass(frozen=True)
+class CallableLocation:
+    """Where a project callable lives, keyed by its graph node id -- the join the deep (rust-analyzer /
+    SCIP) pass needs. Structurally matches core.scip_resolve.CallableLocation (id/label/rel_path/1-based
+    line span/name/called_names), which `resolve_calls` consumes by duck-typing -- declared standalone
+    (not a subclass) so importing this fast-pass module never requires core.scip_resolve, keeping the fast
+    graph buildable even against an older auryn-core. Adds Rust's `macro_calls`: call-like sites inside
+    macro invocations the fast parse can't name (not in `called_names`; counted, not parsed as RawCalls);
+    the deep pass reconciles these against SCIP's macro-expanded refs when recomputing unresolved_calls
+    (git_sync._recompute_unresolved)."""
+
+    id: str
+    label: str  # "Function" | "Method"
+    rel_path: str
+    line_start: int  # 1-based inclusive
+    line_end: int
+    name: str
+    called_names: frozenset[str]
+    macro_calls: int = 0
+
+
+def callable_locations(raw_files, project_id: str) -> list[CallableLocation]:
+    """Every project callable's (graph id, file, 1-based line span, name). Reuses the SAME collection
+    and id functions as `resolve()` so the ids are byte-identical -- deep-pass CALLS edges built from
+    these land on the real nodes the fast pass authored (ids embed only syntactic signatures, never
+    resolved types, so this needs no type inference)."""
+    raw_files = sorted(raw_files, key=lambda rf: _norm(rf.path))
+    c = _Collected()
+    fid_to_path: dict[str, str] = {}
+    for rf in raw_files:
+        fid = ids.file_id(project_id, rf.path)
+        fid_to_path[fid] = _norm(rf.path)
+        ct = cargo.crate_target_for_path(rf.path)
+        cid = ids.crate_id(project_id, ct.package_dir, ct.kind, ct.name)
+        _collect(rf, cid, "Crate", cid, fid, "", c)
+
+    type_index: dict[str, list[_TypeEntry]] = defaultdict(list)
+    for e in c.types:
+        type_index[e.name].append(e)
+
+    out: list[CallableLocation] = []
+
+    def add(node_id: str, label: str, file_id: str, raw) -> None:
+        out.append(CallableLocation(node_id, label, fid_to_path.get(file_id, ""),
+                                    raw.line_start, raw.line_end, raw.name,
+                                    frozenset(c.name for c in raw.calls), raw.unresolved_macro_calls))
+
+    for e in c.types:  # trait-declared methods bind to the Interface itself (mirror of _resolve)
+        if e.kind != "Interface":
+            continue
+        for m in e.raw.trait_methods:
+            add(ids.method_id(e.type_id, m.name, [p.type for p in m.parameters]), "Method", e.file_id, m)
+    for impl_file_id, impl in c.impls:
+        owner = _resolve_target(impl.type_name, type_index)
+        if owner is None:
+            continue
+        for m in impl.methods:
+            add(ids.method_id(owner.type_id, m.name, [p.type for p in m.parameters], trait_name=impl.trait_name),
+                "Method", impl_file_id, m)
+    for scope_id, _scope_label, fid, fn in c.funcs:
+        add(ids.function_id(scope_id, fn.name, [p.type for p in fn.parameters]), "Function", fid, fn)
+    return out
 
 
 def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Iterator[GraphNode | GraphEdge]:
@@ -252,17 +322,20 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
                 type_fields.setdefault(e.type_id, {f.name: f.type for f in e.raw.fields if f.type})
 
     callables: list[_Callable] = []
-    method_index: dict[str, list[tuple[str, str, str]]] = defaultdict(list)  # name -> (owner_id, mid, owner_name)
+    # name -> (owner_id, mid, owner_name, param_count, takes_self) -- param_count excludes `self`,
+    # matching a call site's arg_count, so an unknown-receiver call can be disambiguated by arity;
+    # takes_self lets method syntax (`x.name()`) skip associated fns, which it can never target (#872).
+    method_index: dict[str, list[tuple[str, str, str, int, bool]]] = defaultdict(list)
     function_index: dict[str, list[tuple[str, str]]] = defaultdict(list)  # name -> (func_id, scope_id)
 
-    # trait-declared methods bind to the Trait itself.
+    # trait-declared methods bind to the Interface itself.
     for e in c.types:
-        if e.kind != "Trait":
+        if e.kind != "Interface":
             continue
         for m in e.raw.trait_methods:
             mid = ids.method_id(e.type_id, m.name, [p.type for p in m.parameters])
             callables.append(_Callable(mid, "Method", e.scope_id, e.type_id, e.kind, e.type_id, m, file_id=e.file_id))
-            method_index[m.name].append((e.type_id, mid, e.name))
+            method_index[m.name].append((e.type_id, mid, e.name, len(m.parameters), not m.is_associated))
 
     # impl-block methods bind to their resolved target type (the impl block's own file DEFINES them).
     impl_methods: list[tuple[_TypeEntry, "object", str]] = []  # (owner, RawImpl, impl_file_id) for IMPLEMENTS pass
@@ -274,8 +347,8 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
         for m in impl.methods:
             mid = ids.method_id(owner.type_id, m.name, [p.type for p in m.parameters], trait_name=impl.trait_name)
             callables.append(_Callable(mid, "Method", owner.scope_id, owner.type_id, owner.kind, owner.type_id, m,
-                                       file_id=impl_file_id))
-            method_index[m.name].append((owner.type_id, mid, owner.name))
+                                       file_id=impl_file_id, impl_generics=tuple(impl.type_parameters)))
+            method_index[m.name].append((owner.type_id, mid, owner.name, len(m.parameters), not m.is_associated))
 
     # free functions.
     for scope_id, scope_label, fid, fn in c.funcs:
@@ -310,11 +383,8 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
         for it in _emit_type(e):
             if _once(it):
                 yield it
-    for cal in callables:
-        cal_crate = crate_name_of_fid.get(cal.file_id) or project_id.split("://", 1)[-1]
-        for it in _emit_callable_node(cal, _real_linkage(cal, cal_crate, dotted_by_id, type_by_id)):
-            if _once(it):
-                yield it
+    # callable NODES are emitted in pass 2 (below), once their calls are resolved -- the node carries an
+    # `unresolved_calls` count that is only known after resolution (#792).
     for scope_id, scope_label, file_id, rc in c.consts:
         for it in _emit_const(scope_id, scope_label, file_id, rc):
             if _once(it):
@@ -324,28 +394,33 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
     for owner, impl, impl_file_id in impl_methods:
         if impl.trait_name:
             trait = _resolve_target(impl.trait_name, type_index)
-            if trait is not None and trait.kind == "Trait" and trait.type_id != owner.type_id:
+            if trait is not None and trait.kind == "Interface" and trait.type_id != owner.type_id:
                 # Stamp the authoring file: `impl Trait for Type` can live in a file that defines NEITHER
                 # the type NOR the trait (Rust's orphan rule allows it anywhere in the crate), and a
                 # methodless impl leaves no method node to attribute it. The incremental read-back uses
                 # `_src_file` to tell whether the emit set re-authors this edge, so it never deletes an
                 # IMPLEMENTS edge whose (unchanged) impl file wasn't re-emitted (see incremental_scoped).
-                yield GraphEdge("IMPLEMENTS", owner.kind, {"id": owner.type_id}, "Trait", {"id": trait.type_id},
+                yield GraphEdge("IMPLEMENTS", owner.kind, {"id": owner.type_id}, "Interface", {"id": trait.type_id},
                                 {"_src_file": impl_file_id})
     for e in c.types:
-        if e.kind == "Trait":
+        if e.kind == "Interface":
             for st in e.raw.supertraits:
                 target = _resolve_target(st, type_index)
-                if target is not None and target.kind == "Trait" and target.type_id != e.type_id:
-                    yield GraphEdge("EXTENDS", "Trait", {"id": e.type_id}, "Trait", {"id": target.type_id})
+                if target is not None and target.kind == "Interface" and target.type_id != e.type_id:
+                    yield GraphEdge("EXTENDS", "Interface", {"id": e.type_id}, "Interface", {"id": target.type_id})
         # struct field type references.
         for f in e.raw.fields:
             fid = ids.field_id(e.type_id, f.name)
             yield from _depends_on("Field", fid, [f.type], type_index, e.type_id)
 
     for cal in callables:
-        yield from _emit_calls(cal, type_fields, type_index, function_index, method_index,
-                               project_modules, emitted_externs)
+        cal_crate = crate_name_of_fid.get(cal.file_id) or project_id.split("://", 1)[-1]
+        call_items, unresolved_calls = _resolve_calls(cal, type_fields, type_index, function_index,
+                                                      method_index, project_modules, emitted_externs, type_by_id)
+        for it in _emit_callable_node(cal, _real_linkage(cal, cal_crate, dotted_by_id, type_by_id), unresolved_calls):
+            if _once(it):
+                yield it
+        yield from call_items
         type_texts = [cal.raw.return_type] + [p.type for p in cal.raw.parameters]
         yield from _depends_on(cal.label, cal.id, type_texts, type_index, cal.self_type_id)
 
@@ -393,7 +468,7 @@ def _emit_type(e: _TypeEntry) -> Iterator[GraphNode | GraphEdge]:
         "line_start": rt.line_start,
         "line_end": rt.line_end,
     }
-    if e.kind == "Trait":
+    if e.kind == "Interface":
         props["supertraits"] = list(rt.supertraits)
     yield GraphNode(e.kind, {"id": e.type_id}, props)
     yield GraphEdge("HAS_TYPE", e.scope_label, {"id": e.scope_id}, e.kind, {"id": e.type_id})
@@ -413,11 +488,11 @@ def _emit_type(e: _TypeEntry) -> Iterator[GraphNode | GraphEdge]:
     elif e.kind == "Enum":
         for v in rt.variants:
             vid = ids.variant_id(e.type_id, v.name)
-            yield GraphNode("EnumVariant", {"id": vid}, {"name": v.name, "kind": v.kind})
-            yield GraphEdge("HAS_VARIANT", "Enum", {"id": e.type_id}, "EnumVariant", {"id": vid})
+            yield GraphNode("EnumMember", {"id": vid}, {"name": v.name, "kind": v.kind})
+            yield GraphEdge("HAS_ENUM_MEMBER", "Enum", {"id": e.type_id}, "EnumMember", {"id": vid})
 
 
-def _emit_callable_node(cal: _Callable, linkage_key: str | None) -> Iterator[GraphNode | GraphEdge]:
+def _emit_callable_node(cal: _Callable, linkage_key: str | None, unresolved_calls: int = 0) -> Iterator[GraphNode | GraphEdge]:
     fn = cal.raw
     props = {
         "name": fn.name,
@@ -430,6 +505,10 @@ def _emit_callable_node(cal: _Callable, linkage_key: str | None) -> Iterator[Gra
         "doc": fn.doc,
         "line_start": fn.line_start,
         "line_end": fn.line_end,
+        # Call sites the name pass couldn't resolve (an unknown-receiver/ambiguous call, or a call
+        # inside a macro): > 0 means this callable's CALLES (and the callers of its unknown targets)
+        # may be incomplete. A future deep rust-analyzer pass would resolve these and set it to 0 (#792).
+        "unresolved_calls": unresolved_calls,
     }
     if linkage_key is not None:  # ADR 0004: a `pub` callable is externally visible -> cross-repo key
         props["linkage_key"] = linkage_key
@@ -585,24 +664,97 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
             qualified = f"{head}::{call.name}"
             return _External(ids.extern_function_key(qualified), "Method", call.name, qualified,
                              "external", {"receiver_type": head})
-    cands = method_index.get(call.name)  # unknown receiver -> deterministic name-based pick
-    if cands:
-        return sorted(cands, key=lambda x: x[1])[0][1], "Method", {}
-    return None  # unknown receiver, no project method by that name -> can't name it -> drop
+    cands = method_index.get(call.name)  # unknown receiver -> name-based, arity-disambiguated
+    if not cands:
+        return None  # unknown receiver, no project method by that name -> can't name it -> drop
+    # One entry per method id FIRST: cfg-gated duplicate definitions share the id (one target, not
+    # an ambiguity), and keeping the FIRST entry keeps this judgment aligned with the node the
+    # `_once` dedup authored -- whose is_associated/Parameter props are exactly what the incremental
+    # seed reads back, so full and incremental shape-filter identically (#884 review).
+    by_id: dict[str, tuple] = {}
+    for cand in cands:
+        by_id.setdefault(cand[1], cand)
+    # Method syntax dispatches on a receiver: an associated fn (`Store::new`) can never be the
+    # target of `x.name()`, so it must not block the one method that can be (#872 review).
+    picked = [cand for cand in by_id.values() if cand[4]]
+    if call.arg_count is not None:
+        # Rust has no overloading, so a same-named method with a different parameter count can never
+        # be this call's target -- the zero-arg `a.check()` must not edge to `B::check(&self, name)`
+        # (#872). `param_count` excludes `self`, matching `arg_count`'s receiver exclusion.
+        picked = [cand for cand in picked if cand[3] == call.arg_count]
+    if not picked:
+        return None  # every same-named project method has the wrong shape -> drop, don't guess
+    if len(picked) > 1:
+        # Several same-named, same-arity project methods and no receiver type: a pick would be a
+        # coin flip that poisons `who_calls` in both directions. No edge, per the module contract
+        # ("ambiguous ... produce no edge rather than a wrong guess"); the site still counts as
+        # unresolved via the None return, and the deep rust-analyzer pass resolves it properly.
+        return None
+    return picked[0][1], "Method", {}
 
 
-def _emit_calls(cal: _Callable, type_fields, type_index, function_index, method_index,
-                project_modules, emitted_externs: set[str]) -> Iterator[GraphNode | GraphEdge]:
+def _is_incomplete_dispatch(call, member_types: dict[str, str], generics: set[str], in_trait: bool = False) -> bool:
+    """True when a call's edge (if any) can't name the CONCRETE callee -- so `who_calls` on the real
+    target still misses this caller (#792):
+      * a method on a GENERIC-param / `dyn Trait` / `impl Trait` receiver (keyed by the type variable or
+        trait, not the monomorphized/vtable target -- even when it resolves to a project trait's decl);
+      * a path call qualified by a generic param (`T::default()` -> keyed by `T`, not the concrete impl);
+      * a `self.m()` call inside a TRAIT default method (`self` is the unknown implementor -- it binds to
+        the trait's decl, not the overriding impl).
+    A concrete receiver type or a concrete path (`std::mem::swap`, `String::new`), and `self.m()` in a
+    concrete `impl`, are genuinely resolvable, so they are NOT flagged (counting them would be noise)."""
+    if call.kind == "path":
+        return call.qualifier in generics  # `T::default()` where T is a generic in scope
+    if call.kind != "method":
+        return False
+    if call.receiver == "self":
+        return in_trait  # trait default method: the concrete implementor is unknown; concrete impl is fine
+    rt = member_types.get(call.receiver or "", "")
+    if "dyn " in rt or "impl " in rt:
+        return True
+    base = re.sub(r"^'\w+\s+", "", rt.lstrip("&").strip())  # drop a reference lifetime: `&'a T` -> `T`
+    base = base.replace("mut ", "").strip().split("<", 1)[0].strip()
+    return base in generics
+
+
+def _resolve_calls(cal: _Callable, type_fields, type_index, function_index, method_index,
+                   project_modules, emitted_externs: set[str], type_by_id) -> tuple[list[GraphNode | GraphEdge], int]:
+    """Resolve a callable's call sites ONCE -> (CALLS edges + extern placeholder nodes, unresolved
+    count). A call site is counted as unresolved -- meaning this callable's callees (and the callers of
+    its unknown targets) may be incomplete -- when:
+      * it produced no edge (unknown receiver / intra-project dangling / an ambiguous unknown-receiver
+        call that several same-named, same-arity project methods could satisfy, #872);
+      * it's a macro-internal call-like site (`cal.raw.unresolved_macro_calls`);
+      * it's a generic / `dyn` / `impl` dispatch (method on such a receiver, or a `T::assoc()` path):
+        the edge, if any, targets a type-variable placeholder or a trait decl -- NOT the concrete
+        method -- so this counts EVEN when it resolved to a project node (_is_incomplete_dispatch).
+    A plain stdlib/other-crate external (concrete receiver type, or a concrete path) is genuinely
+    external and reconciles cross-repo, so it does NOT count. Generics in scope = the method's own +
+    its enclosing impl block's + its owning type's (so `impl<T> Foo<T>` method params counted too)."""
     member_types: dict[str, str] = {}
     if cal.self_type_id:
         member_types.update(type_fields.get(cal.self_type_id, {}))
     member_types.update({p.name: p.type for p in cal.raw.parameters if p.type})
+    generics = set(cal.raw.type_parameters) | set(cal.impl_generics)  # fn + enclosing-impl generics
+    if cal.self_type_id:  # + the owning type's own generics (`struct Foo<T>` / `trait Bar<T>`)
+        owner = type_by_id.get(cal.self_type_id)
+        if owner is not None:
+            generics |= set(getattr(owner.raw, "type_parameters", ()))
+    in_trait = cal.owner_label == "Interface"  # a trait default method: self dispatches to an unknown impl
 
+    items: list[GraphNode | GraphEdge] = []
     emitted: set[str] = set()
+    unresolved = cal.raw.unresolved_macro_calls  # macro-internal calls never produce an edge
     for call in cal.raw.calls:
         hit = _resolve_call(call, cal, member_types, type_index, function_index, method_index, project_modules)
         if hit is None:
+            unresolved += 1  # a nameable-but-unresolved call site -> no edge, flag incompleteness
             continue
+        # An edge IS emitted below, but count the site as unresolved when it can't name the concrete
+        # callee -- a generic/dyn/impl dispatch (even one resolved to a project trait decl, whose real
+        # impls stay unknown). Per call site, before dedup.
+        if _is_incomplete_dispatch(call, member_types, generics, in_trait):
+            unresolved += 1
         if isinstance(hit, _External):
             # Unresolved but nameable (stdlib / other-crate / external type): a placeholder node
             # keyed by its cross-repo linkage, reached by an ordinary CALLS edge (ADR 0004). A
@@ -612,19 +764,20 @@ def _emit_calls(cal: _Callable, type_fields, type_index, function_index, method_
             emitted.add(hit.eid)
             if hit.eid not in emitted_externs:
                 emitted_externs.add(hit.eid)
-                yield GraphNode(hit.label, {"id": hit.eid}, {
+                items.append(GraphNode(hit.label, {"id": hit.eid}, {
                     "name": hit.name, "qualified_name": hit.qualified, "resolved": False,
                     "origin": hit.origin, "linkage_key": hit.eid,
-                })
-            yield GraphEdge("CALLS", cal.label, {"id": cal.id}, hit.label, {"id": hit.eid},
-                            {"resolution": "external", **hit.extra})
+                }))
+            items.append(GraphEdge("CALLS", cal.label, {"id": cal.id}, hit.label, {"id": hit.eid},
+                                   {"resolution": "external", **hit.extra}))
             continue
         target_id, target_label, extra = hit
         if target_id == cal.id or target_id in emitted:
             continue
         emitted.add(target_id)
-        yield GraphEdge("CALLS", cal.label, {"id": cal.id}, target_label, {"id": target_id},
-                        {"resolution": "name", **extra})
+        items.append(GraphEdge("CALLS", cal.label, {"id": cal.id}, target_label, {"id": target_id},
+                               {"resolution": "name", **extra}))
+    return items, unresolved
 
 
 def _depends_on(source_label: str, source_id: str, type_texts, type_index, skip_type_id: str | None) -> Iterator[GraphEdge]:

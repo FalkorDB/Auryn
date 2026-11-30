@@ -250,6 +250,46 @@ def emit_streaming(plan: StreamPlan, load_fn, proj_id: str):
         del rf, buf
 
 
+def callable_locations(files, proj_id: str):
+    """Every project callable's SCIP-join location (graph id, file, 1-based line span, name, called
+    names) -- the bridge the deep (scip-typescript / SCIP) pass needs. Reuses the SAME id builders as
+    the fast pass (module/function/class/interface ids + method ids embed param names via _param_names),
+    so deep-pass CALLS edges built from these land byte-identically on the nodes the fast pass authored
+    -- no type inference here. `files` is an iterable of RawFile with `.path` set (the deep pass streams
+    them from the parse cache, re-stamping path exactly as build_plan/emit_streaming do); each RawFile is
+    dropped after its locations are extracted, so only the small location list stays resident. Interface
+    methods are included -- they have no body (no calls) but can be deep-resolved call TARGETS. The
+    core.scip_resolve import is deferred to here (deep-only) so the fast pass never requires it -- the fast
+    graph stays buildable even against an older auryn-core without scip_resolve."""
+    from auryn.core.scip_resolve import CallableLocation
+
+    out: list = []
+    for rf in files:
+        mid = ids.module_id(proj_id, rf.path)
+        rel = _norm(rf.path)
+        for fn in rf.functions:
+            out.append(CallableLocation(
+                ids.function_id(mid, fn.name, _param_names(fn)), "Function", rel,
+                fn.line_start, fn.line_end, fn.name, frozenset(c.name for c in fn.calls),
+                frozenset((c.name, c.line) for c in fn.calls),
+                frozenset((c.line, c.col, c.name) for c in fn.calls)))
+        for c in rf.classes:
+            cid = ids.class_id(mid, c.name)
+            for m in c.methods:
+                out.append(CallableLocation(
+                    ids.method_id(cid, m.name, _param_names(m)), "Method", rel,
+                    m.line_start, m.line_end, m.name, frozenset(cc.name for cc in m.calls),
+                    frozenset((cc.name, cc.line) for cc in m.calls),
+                    frozenset((cc.line, cc.col, cc.name) for cc in m.calls)))
+        for it in rf.interfaces:
+            iid = ids.interface_id(mid, it.name)
+            for m in it.methods:
+                out.append(CallableLocation(
+                    ids.method_id(iid, m.name, _param_names(m)), "Method", rel,
+                    m.line_start, m.line_end, m.name, frozenset()))
+    return out
+
+
 # -- emitters -----------------------------------------------------------------------------
 
 def _emit_classes(files, scope: _Scope, items: list) -> None:
@@ -264,7 +304,7 @@ def _emit_classes(files, scope: _Scope, items: list) -> None:
                 "type_parameters": c.type_parameters, "source": c.source, "doc": c.doc,
                 **_loc(rf.path, c.line_start, c.line_end),
             }))
-            items.append(GraphEdge("HAS_CLASS", "Module", {"id": mid}, "Class", {"id": cid}))
+            items.append(GraphEdge("HAS_TYPE", "Module", {"id": mid}, "Class", {"id": cid}))
             _emit_heritage(c, cid, "Class", scope, items)
             _emit_properties(c.properties, cid, "Class", rf, scope, items)
             for m in c.methods:
@@ -282,7 +322,7 @@ def _emit_interfaces(files, scope: _Scope, items: list) -> None:
                 "is_exported": it.is_exported, "type_parameters": it.type_parameters,
                 "source": it.source, "doc": it.doc, **_loc(rf.path, it.line_start, it.line_end),
             }))
-            items.append(GraphEdge("HAS_INTERFACE", "Module", {"id": mid}, "Interface", {"id": iid}))
+            items.append(GraphEdge("HAS_TYPE", "Module", {"id": mid}, "Interface", {"id": iid}))
             _emit_heritage(it, iid, "Interface", scope, items)
             _emit_properties(it.properties, iid, "Interface", rf, scope, items)
             for m in it.methods:  # method_signature -- no body, so no CALLS
@@ -299,7 +339,7 @@ def _emit_enums(files, scope: _Scope, items: list) -> None:
                 "is_const": en.is_const, "is_exported": en.is_exported, "members": en.members,
                 "source": en.source, "doc": en.doc, **_loc(rf.path, en.line_start, en.line_end),
             }))
-            items.append(GraphEdge("HAS_ENUM", "Module", {"id": mid}, "Enum", {"id": eid}))
+            items.append(GraphEdge("HAS_TYPE", "Module", {"id": mid}, "Enum", {"id": eid}))
             for pos, member in enumerate(en.members):
                 memid = ids.enum_member_id(eid, member)
                 items.append(GraphNode("EnumMember", {"id": memid}, {"name": member, "position": pos}))
@@ -316,7 +356,7 @@ def _emit_type_aliases(files, scope: _Scope, items: list) -> None:
                 "value": ta.value, "is_exported": ta.is_exported, "source": ta.source, "doc": ta.doc,
                 **_loc(rf.path, ta.line_start, ta.line_end),
             }))
-            items.append(GraphEdge("HAS_TYPE_ALIAS", "Module", {"id": mid}, "TypeAlias", {"id": tid}))
+            items.append(GraphEdge("HAS_TYPE", "Module", {"id": mid}, "TypeAlias", {"id": tid}))
             # a type alias referencing project types (`type X = A | B`)
             for ref in _dedup(ta.type_refs):
                 hit = scope.type_index.get(ref)

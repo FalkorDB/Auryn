@@ -57,6 +57,8 @@ How to use:
      answer doesn't show.
 If a query returns nothing, `auryn_status` tells you whether the graph has data (and
 `index_repository(path=".")` builds it). Check `truncated` before treating a list as complete.
+A `deepening` note means the background deep pass is still landing: re-query before relying on
+precise call edges.
 """
 
 _NOT_FOUND = "no node with id {node_id!r} in graph {graph_name!r} -- call locate() first to find a valid id"
@@ -157,6 +159,43 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
             state["embedder"] = get_embedder()
         return state["embedder"]
 
+    def _deepening(g) -> dict | None:
+        """A note when any Project is still at depth="fast": call resolution is name-based, so deep-only
+        edges (trait/generic dispatch, untyped-receiver and cross-module/crate calls) may be missing.
+        With deep analysis async by default a fast project usually has a deep pass (jedi / Roslyn /
+        rust-analyzer) still landing -- but "fast" is ALSO the final depth when deep is disabled or its
+        tool is unavailable, so the note names the state and lets the agent poll rather than promising a
+        pass is inbound. Returns None once every two-phase project is "deep" (single-phase projects set no
+        depth, so they never trip this). This is what tells an agent a who_calls/impact result might be
+        incomplete."""
+        try:
+            rows = g.ro_query("MATCH (p:Project) WHERE p.depth = 'fast' RETURN DISTINCT p.name").result_set
+        except Exception:
+            return None  # a malformed/empty graph must never break a read
+        pending = sorted({str(r[0]) for r in rows if r and r[0] is not None})
+        if not pending:
+            return None
+        return {"depth": "fast", "projects": pending,
+                "note": "these projects are at 'fast' depth: call resolution is name-based, so deep-only "
+                        "edges (trait/generic dispatch, untyped-receiver and cross-module/crate calls) may "
+                        "be missing. With deep analysis async by default this usually means a deep pass is "
+                        "still landing -- poll auryn_status until depth is 'deep'. If deep is disabled or "
+                        "unavailable here, 'fast' is the final depth."}
+
+    def _attach_deepening(g, out: dict, note_before: dict | None) -> dict:
+        """Attach the deepening note to a call-resolution-dependent result, closing the TOCTOU in BOTH
+        directions around the traversal. `note_before` is _deepening(g) snapshotted BEFORE the traversal:
+        it catches a project that was shallow when the traversal read it even if a deep pass has since
+        landed (a conservative, still-correct note). If that was clean -- every project looked deep -- we
+        re-check AFTER the traversal too, because a concurrent resync could have downgraded a project to
+        "fast" between the snapshot and the traversal, and we'd otherwise hand back a shallow result with
+        no warning. The re-check costs one extra (cheap, Project-only) read, and only in the steady
+        all-deep state; while anything is still deepening, note_before already carries the note."""
+        note = note_before if note_before is not None else _deepening(g)
+        if note is not None:
+            out["deepening"] = note
+        return out
+
     def tool(annotations: ToolAnnotations, op: str, **tool_kwargs):
         """Register a tool AND record each call as a usage event (core/usage.py) -- so every graph
         access is counted by operation type. `tool_kwargs` (e.g. `title=`) pass through to the MCP
@@ -197,11 +236,12 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
     def auryn_status(graph: str | None = None) -> dict[str, Any]:
         """Does the graph have data? Returns `has_data`, node counts and the indexed `projects`. Only needed if a query comes back empty. `graph` picks the graph (default: the session default)."""
         g, gname = _read_graph(graph)
+        deepening = _deepening(g)  # snapshot before the read, so a deep pass landing mid-call keeps the note
         status = gq.graph_status(g)
         out = {"graph": gname, **status}
         if not status.get("has_data"):
             out["hint"] = empty_hint
-        return out
+        return _attach_deepening(g, out, deepening)  # surface whether a background deep pass is still landing
 
     @tool(read_only, "read")
     def list_graphs() -> dict[str, Any]:
@@ -220,19 +260,22 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
 
     @tool(writes, "write")
     def index_repository(
-        path: str = ".", project_name: str | None = None, deep: str = "inline", graph: str | None = None
+        path: str = ".", project_name: str | None = None, deep: str = "async", graph: str | None = None
     ) -> dict[str, Any]:
-        """Build or update the graph for a LOCAL directory (`path`, default '.'); re-running applies only the delta. Use `graph=` to add a related repo to the same graph (cross-repo calls resolve) or a new name to isolate it. `deep`: 'inline' (default), 'background', or 'off'. `graph` picks the graph (default: the session default)."""
+        """Build or update the graph for a LOCAL directory (`path`, default '.'); re-running applies only the delta. Use `graph=` to add a related repo to the same graph (cross-repo calls resolve) or a new name to isolate it. `deep`: 'async' (default: query now, precise calls land in the background), 'inline' (wait for them) or 'off'. Registers the repo and wires the install-time resync trigger, reported under `resync`. `graph` picks the graph (default: the session default)."""
         g, gname = _write_graph(graph)
         # Its turn among this repo's hook / watcher syncs, which write the same project subgraph
         # (core/sync_lock.py).
         with contextlib.ExitStack() as turn:
             turn.enter_context(sync_lock(resolve_project_root(path), queue_one=False))
             others = ingest.deep_threads()  # other repos' background deep passes, still running
+            # An ad-hoc (`--host`) server connection is one a detached daemon may not match (embed is
+            # forced inline for the same reason) -> deepen inline rather than queue a job it can't reach.
+            _deep = "inline" if deep == "async" and embed == "inline" else deep
             try:
-                report = ingest.ingest_directory(GraphWriter(g), path, project_name=project_name, deep=deep, embed=embed)
+                report = ingest.ingest_directory(GraphWriter(g), path, project_name=project_name, deep=_deep, embed=embed)
             finally:
-                if deep == "background":
+                if _deep == "background":
                     # That pass still writes the subgraph after this call has answered: a thread
                     # takes the lock over, waits for this call's pass (not the others') and only
                     # then releases it.
@@ -248,12 +291,13 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
     @tool(writes, "write")
     def ingest_repository(
         repo_uri: str, ref: str | None = None, project_name: str | None = None,
-        deep: str = "inline", graph: str | None = None
+        deep: str = "async", graph: str | None = None
     ) -> dict[str, Any]:
-        """Like `index_repository` but clones a git `repo_uri` first (`ref` picks a branch/tag/commit). `graph` picks the graph (default: the session default)."""
+        """Like `index_repository` but clones a git `repo_uri` first (`ref` picks a branch/tag/commit); `deep` works the same. Only a local path gets commit/save resync. `graph` picks the graph (default: the session default)."""
         g, gname = _write_graph(graph)
+        _deep = "inline" if deep == "async" and embed == "inline" else deep  # ad-hoc -> daemon can't reach
         try:
-            report = ingest.ingest_repository(GraphWriter(g), repo_uri, ref=ref, project_name=project_name, deep=deep, embed=embed)
+            report = ingest.ingest_repository(GraphWriter(g), repo_uri, ref=ref, project_name=project_name, deep=_deep, embed=embed)
         except git.GitCommandError as e:
             raise ValueError(f"couldn't access git repository {repo_uri!r}: {e}") from e
         # Parity with the CLI: wire the resync trigger onto a local checkout when the URI is one;
@@ -314,6 +358,9 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
     def get_context(node_id: str, lines: str | None = None, graph: str | None = None) -> dict[str, Any]:
         """One node, compactly: `file_path`, `line_start`/`line_end`, `signature`, short `doc`, a numbered `preview` of its first lines, and its callers/callees with call sites (file:line + code). Pass `lines='120-160'` to get exactly those numbered source lines instead of opening the file. `graph` picks the graph (default: the session default)."""
         g, gname = _read_graph(graph)
+        # context_view's non-call neighbours are per-edge-type capped (graph_queries._context_neighbors):
+        # a hot File can have thousands of CHANGED commits (and Git nodes carry big text), which would
+        # otherwise flood the window and crowd out structural neighbors.
         result = gq.context_view(g, node_id, lines)
         if result is None:
             raise ValueError(_NOT_FOUND.format(node_id=node_id, graph_name=gname))
@@ -331,19 +378,21 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
     def who_calls(node_id: str, max_depth: int = gq.DEFAULT_CALL_DEPTH, graph: str | None = None) -> dict[str, Any]:
         """Who calls this function/method, within `max_depth` hops (1 = direct). Each edge gives the caller's `file`, every call `lines` and up to 3 `sites` ({line, code}) -- cite these as file:line evidence. `graph` picks the graph (default: the session default)."""
         g, gname = _read_graph(graph)
+        deepening = _deepening(g)  # snapshot before the traversal (see _attach_deepening)
         result = gq.callers(g, node_id, max_depth)
         if result is None:
             raise ValueError(_NOT_FOUND.format(node_id=node_id, graph_name=gname))
-        return {"graph": gname, **result}
+        return _attach_deepening(g, {"graph": gname, **result}, deepening)
 
     @tool(read_only, "read")
     def callees(node_id: str, max_depth: int = gq.DEFAULT_CALL_DEPTH, graph: str | None = None) -> dict[str, Any]:
         """What this function/method calls, within `max_depth` hops (1 = direct). Each edge gives the `file`, call `lines` and up to 3 `sites` ({line, code}) in the caller. `graph` picks the graph (default: the session default)."""
         g, gname = _read_graph(graph)
+        deepening = _deepening(g)  # snapshot before the traversal (see _attach_deepening)
         result = gq.callees(g, node_id, max_depth)
         if result is None:
             raise ValueError(_NOT_FOUND.format(node_id=node_id, graph_name=gname))
-        return {"graph": gname, **result}
+        return _attach_deepening(g, {"graph": gname, **result}, deepening)
 
     @tool(read_only, "read")
     def find_path(
@@ -356,10 +405,11 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
     ) -> dict[str, Any]:
         """Shortest path from `from_id` to `to_id` (<= `max_depth` hops) -- does X reach Y, and how. `edge_types=['CALLS']` for a pure call chain; `directed=false` to ignore arrow direction. `graph` picks the graph (default: the session default)."""
         g, gname = _read_graph(graph)
+        deepening = _deepening(g)  # snapshot before the traversal (see _attach_deepening)
         result = gq.shortest_path(g, from_id, to_id, max_depth, directed, edge_types)
         if result is None:
             raise ValueError("one of the endpoint ids doesn't exist -- call locate() first")
-        return {"graph": gname, **result}
+        return _attach_deepening(g, {"graph": gname, **result}, deepening)
 
     @tool(read_only, "read")
     def impact_of(
@@ -372,10 +422,11 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
     ) -> dict[str, Any]:
         """Blast radius of changing one node over CALLS/DEPENDS_ON/READS/WRITES/REFERENCES. `direction`: 'downstream' (what it could break), 'upstream', or 'both'. `graph` picks the graph (default: the session default)."""
         g, gname = _read_graph(graph)
+        deepening = _deepening(g)  # snapshot before the traversal (see _attach_deepening)
         result = gq.impact_of(g, node_id, direction, max_depth, edge_types, limit)
         if result is None:
             raise ValueError(_NOT_FOUND.format(node_id=node_id, graph_name=gname))
-        return {"graph": gname, **result}
+        return _attach_deepening(g, {"graph": gname, **result}, deepening)
 
     @tool(read_only, "read", title="What will this change break?")
     def impact_of_diff(
@@ -410,10 +461,11 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
     ) -> dict[str, Any]:
         """Everything an entry point (function, method or APIEndpoint) reaches via CALLS, plus tables read/written. Check `truncated`. `graph` picks the graph (default: the session default)."""
         g, gname = _read_graph(graph)
+        deepening = _deepening(g)  # snapshot before the traversal (see _attach_deepening)
         result = gq.trace_entrypoint(g, entry_id, max_depth, limit)
         if result is None:
             raise ValueError(_NOT_FOUND.format(node_id=entry_id, graph_name=gname))
-        return {"graph": gname, **result}
+        return _attach_deepening(g, {"graph": gname, **result}, deepening)
 
     # -- escape hatch --------------------------------------------------------------
 
@@ -421,6 +473,8 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
     def run_cypher(query: str, graph: str | None = None) -> dict[str, Any]:
         """Run any READ-ONLY Cypher query; returns {nodes, edges} plus `columns`/`rows`. Call `get_schema` first. `graph` picks the graph (default: the session default)."""
         g, gname = _read_graph(graph)
-        return {"graph": gname, **gq.run_read_query(g, query)}
+        # lean graph-view nodes so `MATCH (c:GitCommit) RETURN c` can't flood the window with
+        # commit messages / changed_files; the tabular `rows` are already lean.
+        return {"graph": gname, **gq.run_read_query(g, query, lean=True)}
 
     return server

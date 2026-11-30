@@ -8,14 +8,15 @@ The commands fall into six groups:
 | group | commands |
 |-------|----------|
 | **Set up / tear down** | `install`, `uninstall`, `serve`, `stop` |
-| **Ingest** | `ingest dir`, `ingest repo`, `quickstart`, `run <ingestor>`, `git-sync <ingestor>`, `enrich` |
+| **Ingest** | `ingest dir`, `ingest repo`, `quickstart`, `run <ingestor>`, `git-sync <ingestor>`, `git-info sync`, `enrich` |
 | **Hooks** | `hooks list`, `hooks new`, `hooks enable`, `hooks disable` |
 | **Keep fresh** | `sync`, `watch` |
 | **Manage what's ingested** | `list`, `forget`, `stats` |
 | **Use the graph** | `mcp`, `view` |
 
 **Shared FalkorDB connection options** (on the connecting commands): `--host`, `--port`,
-`--username`, `--password`, `--ssl`, and (where a single graph is targeted) `--graph-name`.
+`--username`, `--password`, `--ssl`, and (where a single graph is targeted) `--graph-name` (the
+`git-info sync`/`git-info watch` commands spell this option `--graph`).
 Omit them and the command uses the backend chosen at `install` time (a local bundled FalkorDB is
 started on demand); the default graph is one per repository/directory.
 
@@ -29,11 +30,16 @@ every detected agent (e.g. Claude Code).
 - `--backend local|remote` — bundled falkordb-lite vs. an existing server (prompted if omitted).
 - `--host/--port/--username/--password/--ssl` — the remote server (with `--backend remote`).
 - `--trigger manual|commit|save` — how the graph is kept fresh after an edit (prompted if omitted).
-- `-y/--yes` — non-interactive (local backend unless `--backend` is given).
+- `--git-info on|off` — collect local Git history and public GitHub metadata after ingestion
+  (prompted if omitted; defaults to the saved setting, else off).
+- `-y/--yes` — non-interactive (local backend unless `--backend` is given; an omitted `--trigger`
+  or `--git-info` keeps the saved setting).
 
 ### `uninstall`
 Reverse `install`: stop the local server and deregister Auryn from every agent.
-- `--purge` — also delete `~/.auryn` (config **and all graphs**).
+- `--purge` — also delete `~/.auryn` (config **and all graphs**). It is kept, with the agent on
+  record, when an agent can't be deregistered: fix that and re-run, or add `--force`.
+- `--force` — finish even when an agent can't be deregistered (its CLI is gone for good): forget it anyway.
 - `--yes` — skip the confirmation prompt.
 
 ### `serve`
@@ -89,6 +95,9 @@ Zero-setup: ingest `PATH` into an **embedded** FalkorDB and open the viewer — 
 - `--host/--port` (viewer bind), `--no-open`, and the same `--include-*/--exclude-*/--deep` filters.
 
 ### `run <ingestor>` (shared: `--host/--port/--username/--password/--ssl/--graph-name`)
+With no `--host`, `run` and `git-sync` use the configured backend (the local one starts on demand),
+like every other command. `--port`, `--username`, `--password` and `--ssl` need `--host`.
+
 - **`run sql`** — reflect a live SQL database's schema (tables, columns, FKs, indexes,
   constraints, views, sequences). `--dsn` (SQLAlchemy URL), `--database-name`, `--schema` (repeatable).
 - **`run oracle`** — Oracle PL/SQL from a **live** DB (packages, procedures, functions, triggers,
@@ -156,6 +165,20 @@ Reads the git diff + graph blast radius; re-parses only what changed. Post [hook
 the tail (honouring install-wide/per-repo disables). `--deep off|inline|background`
 (default `off` = the fast freshness path) + connection options.
 
+### `git-info sync [<path>]`
+For a repository verified as **public** on GitHub, collect all reachable commits, contributors, local
+branches/tags, issues, pull requests, releases, and remote tags. A private or unverifiable repository
+contributes nothing — the entire layer (local history included) is skipped. Git information collection is opt-in
+through `auryn install --git-info on`; when enabled, normal ingestion also refreshes it. `git-info
+enable [<path>]` changes the machine-wide setting and immediately syncs that checkout. `git-info disable`
+turns it off and removes Git-information nodes from existing graphs without touching code nodes.
+`git-info watch --interval <seconds>` is a **multi-project** daemon: each interval it force-refreshes
+GitHub metadata for **every registered repository across every graph** (re-reading the registry each
+tick, so newly ingested repos are picked up automatically), so new issues/PRs/releases/CI are seen even
+when the code isn't changing. Pass a `<path>` to watch a single checkout instead. One watcher runs per
+machine (a second invocation exits immediately); run it in the foreground under a process manager
+(systemd, nohup, a container) alongside the ingest client.
+
 ### `watch`
 The save-trigger watcher daemon: resyncs a repo's graph when its files change (ADR 0003).
 - `--foreground` (run in this process, blocking), `--stop`, `--status`. Normally managed
@@ -192,13 +215,21 @@ connection options. Normally launched by the agent, not by hand.
 ### `view`
 Serve a web UI for browsing every graph on a FalkorDB instance. `--host/--port` (viewer bind) and
 `--falkordb-host/--falkordb-port/--falkordb-username/--falkordb-password/--falkordb-ssl`.
+Bound to loopback (the default), the viewer answers only loopback Host names (`localhost`,
+`127.0.0.1`) and the `--host` name itself; any other name gets 403 "Host not allowed". Through an
+SSH port forward, open it as `localhost`. A name that resolves to loopback on the viewer's own
+machine (an `/etc/hosts` alias there) works when given as `--host`.
 
 ### `embed`
 Build vector + full-text indexes for a graph's callables/types/files — what powers the MCP
 `search_code` (hybrid: lexical + semantic) tool. Idempotent (only un-embedded nodes are
 processed). `--model` overrides the local embedding model; `--reembed` rebuilds everything (after
 a model change); `--graph-name` + connection options. The local model auto-installs on first use
-(opt-out; `AURYN_AUTO_INSTALL=0`).
+(opt-out; `AURYN_AUTO_INSTALL=0`). Semantic search is local-only: Auryn disables the telemetry that
+onnxruntime and the Hugging Face hub ship on by default — it sets `ORT_DISABLE_TELEMETRY=1` and
+`HF_HUB_DISABLE_TELEMETRY=1` before the model loads and also calls onnxruntime's telemetry-disable
+API (the Windows TraceLogging path the env var doesn't cover), all automatically, no configuration
+needed. To re-enable, export `ORT_DISABLE_TELEMETRY=0` yourself.
 
 ### `impact`
 "What will this change break?" — the blast radius of a diff. Diffs the working tree (or a git

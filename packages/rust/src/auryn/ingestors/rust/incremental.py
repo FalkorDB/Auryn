@@ -3,7 +3,7 @@ ADR 0005) -- the fourth language on it (after C, Go, Java), validating again tha
 fixes (definition ownership, order-independent multi-definer winner, v2 blast-radius narrowing)
 carry over with only per-language glue and NO core changes.
 
-Rust is authored-shared like Go/Java but with a hierarchical MODULE tier: a Struct/Enum/Trait/
+Rust is authored-shared like Go/Java but with a hierarchical MODULE tier: a Struct/Enum/Interface/
 Function/Method/Const is keyed under its containing module (`rust://<proj>/module/<dotted>...`) or,
 for a crate-root item, directly under the project id -- NOT under a file. Many files feed the
 crate-root scope (and each `mod`), and a type's methods live in separate `impl` blocks that may sit
@@ -58,10 +58,10 @@ __all__ = ["ChangeSet", "RUST_SPEC", "read_rust_index", "incremental_rust_sync"]
 _PROVENANCE_RELS = ("DEFINES",)
 _LATERAL_RELS = ("CALLS", "DEPENDS_ON", "IMPLEMENTS", "EXTENDS", "DEFINED_IN")
 _CONTAINMENT_RELS = ("HAS_PACKAGE", "HAS_TARGET", "HAS_MODULE", "HAS_SUBMODULE", "HAS_FILE",
-                     "HAS_TYPE", "HAS_FUNCTION", "HAS_METHOD", "HAS_FIELD", "HAS_VARIANT",
+                     "HAS_TYPE", "HAS_FUNCTION", "HAS_METHOD", "HAS_FIELD", "HAS_ENUM_MEMBER",
                      "HAS_PARAMETER", "HAS_CONST")
 _SYMBOL_REF_RELS = ("CALLS", "DEPENDS_ON", "IMPLEMENTS", "EXTENDS")
-_TARGETABLE = ("Struct", "Enum", "Trait", "Function", "Method")
+_TARGETABLE = ("Struct", "Enum", "Interface", "Function", "Method")
 
 
 def _scope_key(path: str) -> str:
@@ -161,19 +161,24 @@ def read_rust_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], n
     if not seed_file_ids:
         return idx
 
-    # Named types (Struct/Enum/Trait) defined by the surviving files -> _TypeEntry stubs, with a
+    # Named types (Struct/Enum/Interface) defined by the surviving files -> _TypeEntry stubs, with a
     # struct's fields attached (so an emit method on a non-emit receiver types field calls).
     fields_by_tid: dict[str, list] = defaultdict(list)
     for tid, fname, ftype in writer.ro_query(
-        "MATCH (t)-[:HAS_FIELD]->(fld:Field) WHERE (t:Struct OR t:Enum OR t:Trait) "
+        "MATCH (t)-[:HAS_FIELD]->(fld:Field) WHERE (t:Struct OR t:Enum OR t:Interface) "
         "AND t.id >= $lo AND t.id < $hi RETURN t.id, fld.name, fld.type", {"lo": lo, "hi": hi},
     ).result_set:
         fields_by_tid[str(tid)].append(RawField(name=str(fname), type=str(ftype) if ftype is not None else ""))
-    for tid, label, tname in writer.ro_query(
-        f"MATCH (file:File)-[:DEFINES]->(t) WHERE file.id IN $fids AND (t:Struct OR t:Enum OR t:Trait) "
-        f"RETURN DISTINCT t.id, {semantic_label('t')}, t.name", {"fids": seed_file_ids},
+    for tid, label, tname, tparams in writer.ro_query(
+        f"MATCH (file:File)-[:DEFINES]->(t) WHERE file.id IN $fids AND (t:Struct OR t:Enum OR t:Interface) "
+        f"RETURN DISTINCT t.id, {semantic_label('t')}, t.name, t.type_parameters", {"fids": seed_file_ids},
     ).result_set:
-        idx.types.append(resolution.make_type_stub(str(tid), str(label), str(tname), fields_by_tid.get(str(tid), [])))
+        # type_parameters comes back so an emit method on this (generic) receiver flags dynamic dispatch
+        # exactly as a full ingest would -- without it, incremental under-counts unresolved_calls (#792).
+        idx.types.append(resolution.make_type_stub(
+            str(tid), str(label), str(tname), fields_by_tid.get(str(tid), []),
+            [str(p) for p in tparams] if tparams else (),
+        ))
 
     # Free functions defined by the surviving files -> name -> [(func_id, scope_id)] (scope = the
     # HAS_FUNCTION source: a Module or the Project).
@@ -183,12 +188,23 @@ def read_rust_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], n
     ).result_set:
         idx.func_by_name.setdefault(str(fname), []).append((str(fid), str(sid)))
 
-    # Methods (incl. trait-declared) defined by the surviving files -> name -> [(owner_id, mid, owner_name)].
-    for mname, owner_id, mid, owner_name in writer.ro_query(
+    # Methods (incl. trait-declared) defined by the surviving files -> name ->
+    # [(owner_id, mid, owner_name, param_count, takes_self)]. param_count = the method's Parameter
+    # nodes (which exclude `self`, like a call site's arg_count), counted DISTINCT because a shared
+    # method node with several DEFINES files would otherwise multiply the rows pre-aggregation -- it
+    # must equal the full pass's len(m.parameters), and takes_self the full pass's
+    # `not m.is_associated`, for incremental == full arity/receiver disambiguation (#872).
+    # DISTINCT positions, not nodes: cfg-exclusive same-signature definitions can leave two
+    # same-position Parameter nodes (different names) on the one shared method (#884 review).
+    for mname, owner_id, mid, owner_name, pcount, assoc in writer.ro_query(
         "MATCH (file:File)-[:DEFINES]->(m:Method), (owner)-[:HAS_METHOD]->(m) "
-        "WHERE file.id IN $fids RETURN DISTINCT m.name, owner.id, m.id, owner.name", {"fids": seed_file_ids},
+        "WHERE file.id IN $fids "
+        "OPTIONAL MATCH (m)-[:HAS_PARAMETER]->(p:Parameter) "
+        "RETURN m.name, owner.id, m.id, owner.name, count(DISTINCT p.position), m.is_associated",
+        {"fids": seed_file_ids},
     ).result_set:
-        idx.method_by_name.setdefault(str(mname), []).append((str(owner_id), str(mid), str(owner_name)))
+        idx.method_by_name.setdefault(str(mname), []).append(
+            (str(owner_id), str(mid), str(owner_name), int(pcount), not bool(assoc)))
 
     # Project MODULE segments declared by surviving files, so the `_external_path` guard recognizes an
     # intra-project module declared outside the emit set (a `mod x` in a non-emit file) and drops `x::f()`
@@ -240,7 +256,7 @@ RUST_SPEC = ScopedSpec(
     # OtherCrate::Type` (an orphan impl keyed under the foreign type). So when a type is touched, pull
     # its method-definer files via HAS_METHOD, re-authoring the type's full method set + IMPLEMENTS
     # edges together (else resyncing a file that merely references the type deletes those cross-file
-    # methods/edges -- the real-repo data loss this closes). HAS_FIELD/HAS_VARIANT/HAS_CONST are
+    # methods/edges -- the real-repo data loss this closes). HAS_FIELD/HAS_ENUM_MEMBER/HAS_CONST are
     # single-file (declared with the type) so they're not needed here.
     type_member_rels=("HAS_METHOD",),
     # A METHODLESS `impl Trait for Type {}` carries an IMPLEMENTS edge but no method node, and the impl

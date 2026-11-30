@@ -5,11 +5,19 @@ touching a real agent config."""
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 
 import pytest
 
-from auryn.core.app_config import AgentRegistration, Backend, load_config
+from auryn.core.app_config import (
+    AgentRegistration,
+    Backend,
+    Config,
+    RepoRegistration,
+    load_config,
+    save_config,
+)
 from auryn.core.install import do_install, do_uninstall
 
 
@@ -70,6 +78,117 @@ def test_uninstall_reverses_manifest_and_clears(tmp_path, monkeypatch):
     assert load_config().agents == ()  # manifest cleared, backend kept
 
 
+def test_reinstall_and_uninstall_keep_the_rest_of_the_config(tmp_path, monkeypatch):
+    """`install` is re-runnable and a plain `uninstall` keeps the data: both rewrite the backend /
+    agents only. The repo registry, a disabled hook and the embed setting must survive -- losing
+    the registry orphans every ingested repo's graph name and hook target."""
+    monkeypatch.setenv("AURYN_HOME", str(tmp_path / "cg"))
+    repo = RepoRegistration(local_dir="/work/api", graph_name="shared", project_name="api", trigger="save")
+    save_config(Config(repos=(repo,), disabled_hooks=("http-endpoints",), embed_mode="inline"))
+
+    agent = _FakeAgent()
+    do_install(Backend(mode="remote", host="db", port=6400), adapters=[agent], server_command=["x"])
+    cfg = load_config()
+    assert (cfg.backend.mode, cfg.backend.host, [a.name for a in cfg.agents]) == ("remote", "db", ["fake"])
+    assert (cfg.repos, cfg.disabled_hooks, cfg.embed_mode) == ((repo,), ("http-endpoints",), "inline")
+
+    do_uninstall(adapters=[agent])
+    cfg = load_config()
+    assert (cfg.agents, cfg.backend.host) == ((), "db")
+    assert (cfg.repos, cfg.disabled_hooks, cfg.embed_mode) == ((repo,), ("http-endpoints",), "inline")
+
+
+def test_reinstall_keeps_an_agent_this_run_did_not_register(tmp_path, monkeypatch):
+    """The manifest is what `uninstall` reverses, so a re-run must not drop an agent an earlier run
+    registered just because it isn't detected now (its CLI off PATH in this shell): the entry
+    would stay in that agent's config for good. The returned Config still lists this run only."""
+    monkeypatch.setenv("AURYN_HOME", str(tmp_path / "cg"))
+    save_config(Config(agents=(AgentRegistration(name="cursor", config_path="/home/u/.cursor/mcp.json"),)))
+
+    for _ in range(2):  # a second re-run replaces `fake`'s entry, never duplicates it
+        cfg = do_install(Backend(mode="local"), adapters=[_FakeAgent()], server_command=["x"])
+        assert [a.name for a in cfg.agents] == ["fake"]
+        assert [a.name for a in load_config().agents] == ["cursor", "fake"]
+
+
+def test_install_stops_on_an_unreadable_config_before_touching_any_agent(tmp_path, monkeypatch):
+    """A config.toml that isn't valid TOML: `install` used to register every agent and only then
+    crash reading it -- agents wired up, no manifest to reverse them. It now stops first (the CLI
+    with one line naming the file) and leaves both the agents and the file alone."""
+    import tomllib
+
+    from click.testing import CliRunner
+
+    from auryn.cli import cli
+
+    home = tmp_path / "cg"
+    home.mkdir()
+    (home / "config.toml").write_text("[backend\n")
+    monkeypatch.setenv("AURYN_HOME", str(home))
+    agent = _FakeAgent()
+    monkeypatch.setattr("auryn.core.install.default_adapters", lambda: [agent])
+
+    with pytest.raises(tomllib.TOMLDecodeError):
+        do_install(Backend(mode="local"), adapters=[agent], server_command=["x"])
+    # not TOML; TOML, but not a section; not text -- an error whose repr holds the whole file; an
+    # agent name that isn't text (it failed only after registering); a URL in the port's place;
+    # one typed as a table name, twice -- the TOML error repeats the name
+    for unreadable in (b"[backend\n", b"backend = 1\n", b'[backend]\npassword = "hunter2"\n\xff',
+                       b'[[install.agents]]\nname = ["cursor"]\n',
+                       b'["redis://u:hunter2@h"]\n["redis://u:hunter2@h"]\n',
+                       b'[backend]\nmode = "remote"\nport = "redis://u:hunter2@h"\n'):
+        (home / "config.toml").write_bytes(unreadable)
+        result = CliRunner().invoke(cli, ["install", "-y"])
+
+        assert result.exit_code == 1 and "config.toml can't be read" in result.output
+        assert "hunter2" not in result.output
+        assert agent.registered_command is None
+        assert (home / "config.toml").read_bytes() == unreadable
+
+
+@pytest.mark.parametrize("way_out", ["`claude` is back on PATH", "--force"])
+def test_uninstall_goes_on_past_an_agent_it_cannot_deregister(tmp_path, monkeypatch, way_out):
+    """A recorded agent whose CLI is gone (`claude` off PATH, the agent removed) raises on
+    deregister. That must not stop the uninstall: the agents after it are still reversed. The
+    one that failed stays in the manifest -- and `--purge` keeps the home dir with it -- so the
+    next run has something to retry from; the CLI names only what it did deregister, and fails.
+    When the agent is gone for good no retry can ever succeed: `--force` forgets it all the same."""
+    from click.testing import CliRunner
+
+    from auryn.cli import cli
+
+    monkeypatch.setenv("AURYN_HOME", str(tmp_path / "cg"))
+
+    class _Gone(_FakeAgent):
+        name = "gone"
+
+        def deregister(self, reg):
+            raise FileNotFoundError("claude")
+
+    gone, agent = _Gone(), _FakeAgent()
+    monkeypatch.setattr("auryn.core.install.default_adapters", lambda: [gone, agent])
+    do_install(Backend(mode="local"), server_command=["x"])
+
+    result = CliRunner().invoke(cli, ["uninstall", "--yes", "--purge"])
+
+    assert agent.deregistered is not None
+    assert [a.name for a in load_config().agents] == ["gone"]
+    assert result.exit_code == 1 and "Deregistered from: fake\n" in result.output
+    assert "Could not deregister from: gone" in result.output and "Removed ~/.auryn" not in result.output
+    assert "run `auryn uninstall --purge` again" in result.output and "--force" in result.output  # finishes what was asked
+
+    if way_out == "--force":
+        result = CliRunner().invoke(cli, ["uninstall", "--yes", "--purge", "--force"])
+        assert "Forgot without deregistering: gone" in result.output and "Deregistered from" not in result.output
+    else:
+        monkeypatch.setattr(_Gone, "deregister", lambda self, reg: None)
+        result = CliRunner().invoke(cli, ["uninstall", "--yes", "--purge"])
+        assert "Deregistered from: gone\n" in result.output
+
+    assert result.exit_code == 0
+    assert not (tmp_path / "cg").exists()
+
+
 def test_uninstall_purge_removes_home(tmp_path, monkeypatch):
     home = tmp_path / "cg"
     monkeypatch.setenv("AURYN_HOME", str(home))
@@ -103,6 +222,73 @@ def test_claudecode_register_then_deregister(tmp_path):
     cc.deregister(reg)
     assert ["claude", "mcp", "remove", "-s", "user", "auryn"] in ran
     assert not (tmp_path / "skills" / "auryn").exists()  # skill removed
+
+
+def test_claudecode_deregister_leaves_the_users_own_files_in_the_skill_dir(tmp_path):
+    # Uninstall removes what install copied -- not the whole folder: a file the user added next
+    # to the bundled skill (a note, their own variant) is theirs and must survive.
+    from auryn.core.agents import ClaudeCode
+
+    skill = tmp_path / "skills" / "auryn"
+    skill.mkdir(parents=True)
+    (skill / "MINE.md").write_text("mine")
+
+    cc = ClaudeCode(run=_ok, skills_dir=tmp_path / "skills")
+    reg = cc.register(["PY", "-m", "auryn", "mcp"])
+    assert (skill / "SKILL.md").exists()
+
+    cc.deregister(reg)
+    assert not (skill / "SKILL.md").exists()  # ours: gone
+    assert (skill / "MINE.md").read_text() == "mine"  # theirs: untouched
+
+
+@pytest.mark.skipif(os.name == "nt", reason="creating a symlink needs privilege on Windows (os.symlink raises)")
+def test_claudecode_never_reaches_through_a_symlinked_skill_dir(tmp_path):
+    # After install the user replaces the skill folder with a link to a skill they maintain
+    # elsewhere. Its SKILL.md has the bundled file's name but is theirs: a re-install must not
+    # copy the bundled skill over it through the link (it still registers the MCP server), and
+    # uninstall must not follow the link and delete it.
+    from auryn.core.agents import ClaudeCode
+
+    cc = ClaudeCode(run=_ok, skills_dir=tmp_path / "skills")
+    reg = cc.register(["PY", "-m", "auryn", "mcp"])
+
+    theirs = tmp_path / "my-skill"
+    theirs.mkdir()
+    (theirs / "SKILL.md").write_text("mine")
+    skill = tmp_path / "skills" / "auryn"
+    (skill / "SKILL.md").unlink()
+    skill.rmdir()
+    skill.symlink_to(theirs, target_is_directory=True)
+
+    reinstalled = cc.register(["PY", "-m", "auryn", "mcp"])
+    assert reinstalled.skill_path is None and reinstalled.server_name == "auryn"
+    assert [p.name for p in theirs.iterdir()] == ["SKILL.md"]
+    assert (theirs / "SKILL.md").read_text() == "mine"
+
+    cc.deregister(reg)
+    cc.deregister(reinstalled)
+    assert (theirs / "SKILL.md").read_text() == "mine"
+
+
+@pytest.mark.parametrize("denied_call", ["unlink", "is_symlink"])
+def test_claudecode_deregister_carries_on_past_a_file_it_cannot_remove(tmp_path, monkeypatch, denied_call):
+    # Best-effort, as the rmtree(ignore_errors=True) it replaced: an unremovable skill file -- or a
+    # skills folder it cannot even look into -- must not raise out of deregister and strand the
+    # agents and the manifest after it.
+    from pathlib import Path
+
+    from auryn.core.agents import ClaudeCode
+
+    cc = ClaudeCode(run=_ok, skills_dir=tmp_path / "skills")
+    reg = cc.register(["PY", "-m", "auryn", "mcp"])
+
+    def denied(self, *a, **k):
+        raise PermissionError("read-only")
+
+    monkeypatch.setattr(Path, denied_call, denied)
+    cc.deregister(reg)  # does not raise
+    assert (tmp_path / "skills" / "auryn" / "SKILL.md").exists()  # and leaves what it couldn't check
 
 
 def test_claudecode_register_sets_always_load(tmp_path):
@@ -218,6 +404,7 @@ def test_write_config_preserves_mode_and_is_clean(tmp_path):
     assert not list(tmp_path.glob("*.tmp"))  # no leftover temp files
 
 
+@pytest.mark.skipif(os.name == "nt", reason="creating a symlink needs privilege on Windows (os.symlink raises)")
 def test_write_config_follows_symlink(tmp_path):
     # A symlinked config (e.g. managed dotfiles) must be updated at its target, not have the link
     # replaced by a regular file -- which a naive atomic rename would do.
@@ -279,12 +466,20 @@ def test_codex_register_raises_when_add_fails():
 
 
 # ── `install -y` auto-selection (the flag resolves a backend with no prompts) ─
+@pytest.mark.skipif(os.name == "nt",
+                    reason="local backend is unsupported on native Windows, so -y raises instead of "
+                           "auto-selecting local; that native-Windows branch is covered by "
+                           "test_platform_support.test_prompt_backend_yes_without_remote_errors_on_native_windows")
 def test_yes_auto_selects_local():
     from auryn.cli import _prompt_backend
 
     assert _prompt_backend(None, None, None, None, None, False, assume_yes=True).mode == "local"
 
 
+@pytest.mark.skipif(os.name == "nt",
+                    reason="local backend is unsupported on native Windows, so --backend local raises; that "
+                           "native-Windows branch is covered by "
+                           "test_platform_support.test_prompt_backend_explicit_local_errors_on_native_windows")
 def test_explicit_backend_local_needs_no_prompt():
     from auryn.cli import _prompt_backend
 
@@ -303,6 +498,59 @@ def test_yes_remote_honors_explicit_connection():
 
     b = _prompt_backend("remote", "db.example", 6400, "u", "p", True, assume_yes=True)
     assert (b.mode, b.host, b.port, b.username, b.password, b.ssl) == ("remote", "db.example", 6400, "u", "p", True)
+
+
+def test_uninstall_keeps_an_agent_this_version_has_no_adapter_for(tmp_path, monkeypatch):
+    """An agent recorded by another version of Auryn, one this version doesn't know: nothing here
+    can deregister it, so it stays on record like any agent that failed -- only `--force` forgets it."""
+    monkeypatch.setenv("AURYN_HOME", str(tmp_path / "cg"))
+    save_config(Config(agents=(AgentRegistration(name="future-agent", scope="user", server_name="auryn"),)))
+
+    do_uninstall(adapters=[])
+    assert [a.name for a in load_config().agents] == ["future-agent"]
+    do_uninstall(adapters=[], force=True)
+    assert load_config().agents == ()
+
+
+def test_yes_keeps_the_saved_trigger(tmp_path, monkeypatch):
+    """`install -y` re-run on a configured machine: a trigger that isn't passed keeps what
+    config.toml already says. It used to fall back to `commit`, which silently turned a
+    save-triggered repo's watcher off. So does git info: falling back to `off` also purged the
+    history already collected. An explicit option still wins."""
+    from click.testing import CliRunner
+
+    from auryn.cli import cli
+
+    monkeypatch.setenv("AURYN_HOME", str(tmp_path / "cg"))
+    monkeypatch.setattr("auryn.core.install.default_adapters", lambda: [_FakeAgent()])
+    purged = []
+    monkeypatch.setattr("auryn.cli._purge_git_info_backend", lambda: purged.append(1) or 0)
+    save_config(Config(resync_trigger="save", git_info_enabled=True))
+
+    # --backend remote: native Windows has no local backend for -y to pick
+    assert CliRunner().invoke(cli, ["install", "-y", "--backend", "remote"]).exit_code == 0
+    assert load_config().resync_trigger == "save"
+    assert load_config().git_info_enabled and purged == []
+
+    assert CliRunner().invoke(cli, ["install", "-y", "--backend", "remote", "--trigger", "manual"]).exit_code == 0
+    assert load_config().resync_trigger == "manual"
+
+
+def test_reinstall_starts_the_watcher_for_the_repos_kept_on_record(tmp_path, monkeypatch):
+    """A plain `uninstall` stops the save watcher but keeps the repos on record. A re-install said
+    "a watcher resyncs on save" and left it stopped: edits went unsynced until the next ingest."""
+    from click.testing import CliRunner
+
+    from auryn.cli import cli
+
+    monkeypatch.setenv("AURYN_HOME", str(tmp_path / "cg"))
+    monkeypatch.setattr("auryn.core.install.default_adapters", lambda: [_FakeAgent()])
+    started = []
+    monkeypatch.setattr("auryn.core.watcher.ensure_watcher", lambda: started.append(1) or True)
+    save_config(Config(repos=(RepoRegistration(local_dir="/work/api", graph_name="api"),), resync_trigger="save"))
+
+    assert CliRunner().invoke(cli, ["install", "-y", "--backend", "remote"]).exit_code == 0
+    assert started == [1]
 
 
 # ── File-config agents (Antigravity / Copilot / Cursor / Windsurf) ────────────
@@ -363,6 +611,21 @@ def test_mcp_config_agent_refuses_to_clobber_invalid_json(tmp_path):
     with pytest.raises(RuntimeError, match="not valid JSON"):
         agent.register(["cairn", "mcp"])
     assert "// a comment" in cfg.read_text()  # left untouched
+
+
+@pytest.mark.parametrize("content", ['[{"theirs": 1}]', '{"mcpServers": [{"name": "theirs"}], "note": 1}'])
+def test_mcp_config_agent_refuses_to_clobber_a_config_of_another_shape(tmp_path, content):
+    # Valid JSON, but not the `{"mcpServers": {...}}` object we know how to merge one entry into:
+    # it used to be replaced wholesale by a config holding only our server.
+    from auryn.core.agents import McpConfigAgent
+
+    cfg = tmp_path / "mcp.json"
+    cfg.write_text(content)
+    agent = McpConfigAgent("cursor", tmp_path, cfg)
+
+    with pytest.raises(RuntimeError, match="refusing to overwrite"):
+        agent.register(["cairn", "mcp"])
+    assert cfg.read_text() == content  # left untouched
 
 
 def test_default_adapters_cover_the_agents():
@@ -520,6 +783,54 @@ def test_agents_md_deregister_keeps_file_when_it_predated_us(tmp_path):
     reg = agent.register(["cairn", "mcp"])
     agent.deregister(reg)
     assert md.exists() and md.read_text() == "# Preexisting\n"
+
+
+def test_mcp_config_agent_treats_a_null_servers_map_as_absent(tmp_path):
+    # `"mcpServers": null` holds nothing to preserve, unlike a map of another shape: merge into
+    # it as if the key weren't there, and keep the rest of the file.
+    from auryn.core.agents import McpConfigAgent
+
+    cfg = tmp_path / "mcp.json"
+    cfg.write_text('{"mcpServers": null, "note": 1}')
+    McpConfigAgent("cursor", tmp_path, cfg).register(["cairn", "mcp"])
+
+    data = json.loads(cfg.read_text())
+    assert data["note"] == 1 and data["mcpServers"]["auryn"]["command"] == "cairn"
+
+
+def test_agents_md_deregister_keeps_an_empty_file_that_predated_us(tmp_path):
+    # "Predated us" holds for an EMPTY file too: with only our section left it looked like a file
+    # install had created, and was deleted. Also after a re-install in between.
+    from auryn.core.agents import AgentsMdAgent
+
+    md = tmp_path / "AGENTS.md"
+    md.write_text("")
+    agent = AgentsMdAgent("agents-md", md)
+    agent.register(["cairn", "mcp"])
+    reg = agent.register(["cairn", "mcp"])  # re-run of install
+    agent.deregister(reg)
+    assert md.exists() and md.read_text() == ""
+
+
+@pytest.mark.parametrize("editor_added_a_bom", [False, True])
+def test_agents_md_deregister_removes_a_file_install_created(tmp_path, monkeypatch, editor_added_a_bom):
+    # ...while a file that exists only because install wrote it is removed again -- also after a
+    # re-install in between (the block is still the file's first byte), and also when an editor
+    # has since put a byte-order mark in front of it. Under a locale that isn't UTF-8 (Windows'
+    # cp1252, as patched here) too: the file is read back as the UTF-8 it was written in.
+    import io
+
+    from auryn.core.agents import AgentsMdAgent
+
+    monkeypatch.setattr(io, "text_encoding", lambda encoding, stacklevel=2: encoding or "cp1252")
+    md = tmp_path / "AGENTS.md"
+    agent = AgentsMdAgent("agents-md", md)
+    agent.register(["cairn", "mcp"])
+    reg = agent.register(["cairn", "mcp"])  # re-run of install
+    if editor_added_a_bom:
+        md.write_text("\ufeff" + md.read_text(encoding="utf-8"), encoding="utf-8")
+    agent.deregister(reg)
+    assert not md.exists()
 
 
 def test_do_install_skips_a_failing_adapter(tmp_path, monkeypatch):

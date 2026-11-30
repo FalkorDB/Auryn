@@ -95,6 +95,36 @@ def test_impl_methods_self_kinds_and_associated():
     assert methods["modify"].self_kind == "mut_ref"
 
 
+def test_explicitly_typed_self_receiver_excluded_from_parameters():
+    # `self: Self` / `self: &Self` is a `parameter` in the grammar, not a `self_parameter` -- it
+    # must still set self_kind and stay out of the parameter list (#884 review).
+    rf = _parse(
+        """
+        struct C;
+        impl C {
+            fn by_value(self: Self) {}
+            fn by_ref(self: &Self, factor: f64) {}
+            fn by_mut(self: &mut Self) {}
+        }
+        """
+    )
+    (impl,) = rf.impls
+    methods = {m.name: m for m in impl.methods}
+    assert methods["by_value"].self_kind == "value" and methods["by_value"].parameters == []
+    assert methods["by_value"].is_associated is False
+    assert methods["by_ref"].self_kind == "ref"
+    assert [(p.name, p.position) for p in methods["by_ref"].parameters] == [("factor", 0)]
+    assert methods["by_mut"].self_kind == "mut_ref" and methods["by_mut"].parameters == []
+
+
+def test_typed_self_receiver_with_lifetime_is_mut_ref():
+    # a lifetime may sit between `&` and `mut`: `self: &'a mut Self` is still a mut_ref (#884 review)
+    rf = _parse("struct C; impl C { fn change<'a>(self: &'a mut Self) {} }")
+    (impl,) = rf.impls
+    (change,) = impl.methods
+    assert change.self_kind == "mut_ref" and change.parameters == []
+
+
 def test_trait_supertraits_and_required_vs_default_methods():
     rf = _parse(
         """
@@ -105,7 +135,7 @@ def test_trait_supertraits_and_required_vs_default_methods():
         """
     )
     (t,) = rf.types
-    assert t.kind == "Trait" and t.supertraits == ["Named", "Clone"]
+    assert t.kind == "Interface" and t.supertraits == ["Named", "Clone"]
     methods = {m.name: m for m in t.trait_methods}
     assert methods["area"].has_body is False  # required (function_signature_item)
     assert methods["describe"].has_body is True  # default-bodied
@@ -139,6 +169,35 @@ def test_call_extraction_free_method_path_and_turbofish():
     assert ("new", "path", None, "Store") in calls          # Type::assoc()
     assert ("helper", "path", None, "other") in calls        # mod::func()
     assert ("compute", "free", None, None) in calls          # foo::<T>() turbofish unwrapped
+
+
+def test_call_arg_count_captured():
+    # arg_count excludes the receiver (like parameters exclude `self`) and ignores comments; it is
+    # part of the dedup key, so same-name unnameable-receiver calls of different arity both survive (#872).
+    rf = _parse(
+        """
+        fn m(store: &Store) {
+            store.put(1, "x");
+            store.flush();
+            take(a /* two */, b);
+            chain().check();
+            chain().check("x");
+        }
+        """
+    )
+    (m,) = rf.functions
+    by_shape = {(c.name, c.arg_count) for c in m.calls}
+    assert ("put", 2) in by_shape
+    assert ("flush", 0) in by_shape
+    assert ("take", 2) in by_shape  # the comment between args is not an argument
+    assert ("check", 0) in by_shape and ("check", 1) in by_shape  # distinct shapes, both kept
+
+
+def test_call_arg_count_ignores_argument_attributes():
+    # an attribute on an argument is a named sibling of the expressions -- not an argument (#884 review)
+    rf = _parse("fn m(x: &X) { x.check(#[allow(unused)] 1); }")
+    (m,) = rf.functions
+    assert {(c.name, c.arg_count) for c in m.calls} == {("check", 1)}
 
 
 def test_nested_modules():
@@ -252,3 +311,38 @@ def test_blank_line_between_comment_and_decl_is_not_doc():
         """
     )
     assert next(f for f in rf.functions if f.name == "loose").doc == ""
+
+
+def test_macro_internal_calls_are_counted():
+    # calls inside macros produce no CALLS edge (a macro body is a token tree) -- counted for #792
+    rf = _parse('fn f() { let x = format!("{}", helper()); assert!(x.is_empty()); }')
+    fn = {f.name: f for f in rf.functions}["f"]
+    assert fn.unresolved_macro_calls == 2  # helper() + is_empty()
+
+
+def test_macro_without_a_call_counts_zero():
+    rf = _parse('fn f() { println!("hello"); let v = vec![1, 2, 3]; }')
+    assert {f.name: f for f in rf.functions}["f"].unresolved_macro_calls == 0
+
+
+def test_macro_internal_turbofish_call_is_counted():
+    # a turbofish call inside a macro (`helper::<u32>()`) is still a call the engine can't see -- counted
+    rf = _parse('fn f() { println!("{}", helper::<u32>()); }')
+    assert {f.name: f for f in rf.functions}["f"].unresolved_macro_calls == 1
+
+
+def test_macro_string_literal_parens_are_not_counted():
+    # a `(` inside a macro's format/string literal is not a call -- it must not inflate the count
+    rf = _parse('fn f() { println!("example: helper()"); }')
+    assert {f.name: f for f in rf.functions}["f"].unresolved_macro_calls == 0
+
+
+def test_macro_raw_string_does_not_hide_following_call():
+    # a raw string `r#"..."#` may contain a bare `"`; it must not swallow a real call after it
+    rf = _parse('fn f() { format!(r#"a" {} {}"#, helper(), other()); }')
+    assert {f.name: f for f in rf.functions}["f"].unresolved_macro_calls == 2  # helper() + other()
+
+
+def test_macro_raw_string_with_embedded_quote_counts_zero_when_callfree():
+    rf = _parse('fn f() { println!(r#"value "{}" done"#); }')
+    assert {f.name: f for f in rf.functions}["f"].unresolved_macro_calls == 0
