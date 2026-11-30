@@ -117,6 +117,26 @@ def test_exact_definition_wins_over_an_alias(graph, tmp_path):
     assert tid == exact
 
 
+def test_runtime_reexport_wins_over_a_type_checking_one(graph, tmp_path):
+    # `from .runtime_mod import Foo` followed by `if TYPE_CHECKING: from .typed import Foo`: at
+    # runtime the consumer gets runtime_mod.Foo, so the re-export table must keep THAT binding --
+    # a typing-only import can never override a runtime one, whatever their source order.
+    lib = _write(tmp_path / "libroot", {
+        "lib/__init__.py": (
+            "from typing import TYPE_CHECKING\n"
+            "from .runtime_mod import Foo\n"
+            "if TYPE_CHECKING:\n"
+            "    from .typed import Foo\n"
+        ),
+        "lib/runtime_mod.py": "class Foo:\n    pass\n",
+        "lib/typed.py": "class Foo:\n    pass\n",
+    })
+    _ingest(graph, lib, "libproj")
+    table = graph.ro_query("MATCH (p:Package {dotted_path: 'lib'}) RETURN p.reexports").result_set[0][0]
+    assert "Foo=extern://python/lib.runtime_mod::Foo" in table
+    assert "lib.typed::Foo" not in table
+
+
 def test_package_node_records_its_reexports(graph, tmp_path):
     lib = _write(tmp_path / "libroot", _LIB_FILES)
     _ingest(graph, lib, "libproj")

@@ -407,17 +407,20 @@ def locate_nodes(
     """search_nodes for the agent-facing `locate` tool: same matches, each in the compact shape
     (serialize_node_compact) with `file_path` filled from the defining module when the node lacks
     it. search_nodes itself keeps its lean shape for the web viewer."""
-    rows = graph.ro_query(
-        """
-        MATCH (n)
-        WHERE ($label IS NULL OR $label IN labels(n))
-          AND ($q IS NULL OR (n.name IS NOT NULL AND toLower(n.name) CONTAINS toLower($q)))
-        RETURN n
-        LIMIT $limit
-        """,
-        {"label": label, "q": q, "limit": limit},
-        timeout=DEFAULT_QUERY_TIMEOUT_MS,
-    ).result_set
+    try:
+        rows = graph.ro_query(
+            """
+            MATCH (n)
+            WHERE ($label IS NULL OR $label IN labels(n))
+              AND ($q IS NULL OR (n.name IS NOT NULL AND toLower(n.name) CONTAINS toLower($q)))
+            RETURN n
+            LIMIT $limit
+            """,
+            {"label": label, "q": q, "limit": limit},
+            timeout=DEFAULT_QUERY_TIMEOUT_MS,
+        ).result_set
+    except Exception:  # a never-written graph key (fresh install) -- RO_QUERY rejects it ("empty key");
+        return []      # locate-first must come back empty, not error, so the agent reaches auryn_status
     return _attach_file_paths(graph, [serialize_node_compact(row[0]) for row in rows])
 
 
@@ -968,12 +971,15 @@ def context_view(graph: Graph, node_id: str, lines: str | None = None) -> dict |
     numbers, capped at _MAX_RANGE_LINES) so an agent never needs to open the file for a range the
     graph holds. None if the node doesn't exist."""
     rng = None
+    rng_requested_end = None  # the end the caller asked for, when the cap shortened it
     if lines is not None:
         m = _RANGE_RE.match(str(lines))
         if not m or int(m.group(1)) < 1 or int(m.group(2)) < int(m.group(1)):
             raise ValueError(f"lines must look like '120-160' (start-end, start <= end), got {lines!r}")
-        first = int(m.group(1))
-        rng = (first, min(int(m.group(2)), first + _MAX_RANGE_LINES - 1))
+        first, requested_end = int(m.group(1)), int(m.group(2))
+        rng = (first, min(requested_end, first + _MAX_RANGE_LINES - 1))
+        if rng[1] < requested_end:
+            rng_requested_end = requested_end
 
     rows = graph.ro_query(
         "MATCH (n:Entity {id: $id}) RETURN n", {"id": node_id}, timeout=DEFAULT_QUERY_TIMEOUT_MS
@@ -999,6 +1005,12 @@ def context_view(graph: Graph, node_id: str, lines: str | None = None) -> dict |
             if rng[0] < line_start or rng[1] > span_end:
                 out["range_note"] = (f"this node's source spans lines {line_start}-{span_end}; lines outside "
                                      "it are not stored here -- locate/get_context the enclosing symbol")
+            elif rng_requested_end is not None:
+                # A capped range must say so, or the caller mistakes a partial answer for the whole thing.
+                out["lines_truncated"] = True
+                out["range_note"] = (f"ranges are capped at {_MAX_RANGE_LINES} lines: showing {rng[0]}-{rng[1]} "
+                                     f"of the requested {rng[0]}-{rng_requested_end}; ask for "
+                                     f"lines='{rng[1] + 1}-{rng_requested_end}' next")
         else:
             out["preview"] = _numbered(source, line_start, line_start, line_start + _PREVIEW_LINES - 1)
             if total > _PREVIEW_LINES:

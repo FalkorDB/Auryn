@@ -234,20 +234,26 @@ def _dynamic_import_entries(value: ast.expr, package: str) -> list[RawImport]:
 
 def _reexports(tree: ast.Module, package: str) -> list[RawImport]:
     """A package `__init__`'s re-exported names (see RawModule.reexports): top-level and
-    `if TYPE_CHECKING:` `from ... import` names, plus a literal `_dynamic_imports` table."""
-    out: list[RawImport] = []
+    `if TYPE_CHECKING:` `from ... import` names, plus a literal `_dynamic_imports` table.
+    A TYPE_CHECKING-only import doesn't exist at runtime, so it only stands for names with NO
+    runtime binding -- a runtime `from .runtime import Foo` must win over a later
+    `if TYPE_CHECKING: from .typing import Foo` (consumers get the runtime object)."""
+    runtime: list[RawImport] = []
+    typing_only: list[RawImport] = []
     for node in tree.body:
         if isinstance(node, ast.ImportFrom):
-            out.extend(_imports(node, package, True))
+            runtime.extend(_imports(node, package, True))
         elif isinstance(node, ast.If) and _is_type_checking(node.test):
             for sub in node.body:
                 if isinstance(sub, ast.ImportFrom):
-                    out.extend(_imports(sub, package, True))
+                    typing_only.extend(_imports(sub, package, True))
         elif isinstance(node, (ast.Assign, ast.AnnAssign)):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
             if any(isinstance(t, ast.Name) and t.id == "_dynamic_imports" for t in targets) and node.value is not None:
-                out.extend(_dynamic_import_entries(node.value, package))
-    return out
+                runtime.extend(_dynamic_import_entries(node.value, package))
+    bound_at_runtime = {ri.local for ri in runtime}
+    # typing-only entries FIRST, so a same-named runtime binding stays the last (winning) one.
+    return [ri for ri in typing_only if ri.local not in bound_at_runtime] + runtime
 
 
 def _resolve_from_base(node: ast.ImportFrom, current_dotted: str, is_package: bool) -> str:
