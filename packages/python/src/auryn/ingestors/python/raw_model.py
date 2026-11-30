@@ -24,12 +24,14 @@ class RawImport:
     `from a.b import C as D`  -> local="D", target="a.b.C", is_module=False
     `import a.b as m`         -> local="m", target="a.b",   is_module=True
     `import a`                -> local="a", target="a",     is_module=True
-    Relative imports are resolved to absolute `target` at parse time when possible.
+    `aliased` is True for an `import ... as` -- `import a.b as a` binds `a.b`, a plain `import a.b`
+    binds `a`. Relative imports are resolved to absolute `target` at parse time when possible.
     """
 
     local: str
     target: str
     is_module: bool
+    aliased: bool = False
 
 
 @dataclass
@@ -66,6 +68,9 @@ class RawCall:
     is_simple_name: bool  # True when the callee is a bare Name (not an attribute access)
     line: int = 0  # position of the callee name, for the Jedi oracle
     col: int = 0
+    # The stripped source line of a MODULE-scope call (its caller, a Module/Package node, stores no
+    # `source`), kept so the CALLS edge can carry citable code; None for calls inside a def.
+    code: str | None = None
 
 
 @dataclass
@@ -79,6 +84,7 @@ class RawFunction:
     line_start: int = 0
     line_end: int = 0
     calls: list[RawCall] = field(default_factory=list)
+    local_names: list[str] = field(default_factory=list)  # names the body binds itself (file_parser._local_names)
     self_attrs: list[RawAttribute] = field(default_factory=list)  # methods only: self.x = ... targets
     source: str = ""  # the def's source text (shared `source` property, as C/C#/PL-SQL store it)
     doc: str = ""  # shared `doc` property: leading `#` comment block above the def, cleaned
@@ -108,4 +114,10 @@ class RawModule:
     classes: list[RawClass] = field(default_factory=list)
     functions: list[RawFunction] = field(default_factory=list)
     calls: list[RawCall] = field(default_factory=list)  # module-scope (top-level) call sites
+    local_names: list[str] = field(default_factory=list)  # names the top-level code rebinds (file_parser._local_names)
+    # Package re-exports (`__init__.py` only): every `from .x import Y [as Z]` the package exposes as
+    # `pkg.Z`, incl. those inside `if TYPE_CHECKING:` and a lazy `_dynamic_imports` table. Kept apart
+    # from `imports` (which drives call resolution) -- used only to publish linkage aliases so a
+    # consumer's `from pkg import Z` placeholder can link to Z's real definition (cross-repo).
+    reexports: list[RawImport] = field(default_factory=list)
     parse_ok: bool = True  # False if the file failed to parse (SyntaxError) -- see file_parser

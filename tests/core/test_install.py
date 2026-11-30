@@ -721,15 +721,16 @@ def test_vscode_adapter_targets_user_mcp_json(tmp_path, monkeypatch):
 
 def test_agents_md_adapter_merges_idempotently_and_preserves_text(tmp_path, monkeypatch):
     # Generic AGENTS.md target: merge a delimited `auryn` section into ~/AGENTS.md, idempotent
-    # on re-run, never clobbering surrounding text. Detection is always-True (universal fallback).
+    # on re-run, never clobbering surrounding text. Opt-in: detected only with --agents-md.
     from auryn.core import agents
 
     monkeypatch.setattr(agents, "_home", lambda: tmp_path)
-    adapter = agents.agents_md_adapter()
+    assert agents.agents_md_adapter().detect() is False  # off by default
+    adapter = agents.agents_md_adapter(enabled=True)
     md = tmp_path / "AGENTS.md"
 
     assert adapter.name == "agents-md" and adapter.path == md
-    assert adapter.detect() is True  # generic fallback: applies everywhere
+    assert adapter.detect() is True  # opted in
 
     md.write_text("# House rules\n\nAlways write tests.\n")
     reg = adapter.register(["cairn", "mcp"])
@@ -851,3 +852,67 @@ def test_do_install_skips_a_failing_adapter(tmp_path, monkeypatch):
     cfg = do_install(Backend(mode="local"), adapters=[_Boom(), good], server_command=["x"])
     assert [a.name for a in cfg.agents] == ["fake"]  # only the good one survived
     assert [a.name for a in load_config().agents] == ["fake"]
+
+
+def test_agents_md_priming_points_at_file_line_evidence_not_status_first():
+    # agent-evidence design §5: no "auryn_status first" turn; tell the agent the answers carry
+    # citable file:line evidence.
+    from auryn.core import agents
+
+    block = agents._agents_md_block(["auryn", "mcp"])
+    assert "locate(name=...)" in block and "file:line" in block
+    assert "`auryn_status` ->" not in block
+    assert block.index("locate(") < block.index("auryn_status")
+    skill = (agents._skill_source() / "SKILL.md").read_text()
+    assert "file:line" in skill and "lines=\"a-b\"" in skill
+    assert "1. **`auryn_status`**" not in skill
+
+
+def test_session_note_survives_a_reinstall(tmp_path, monkeypatch):
+    # The SessionStart hook decides "this repo has a graph" from the [[repo]] registrations, so a
+    # re-install that dropped them would silence it in every repo until each was re-indexed.
+    from auryn.core import session_hook
+    from auryn.core.app_config import RepoRegistration, register_repo
+
+    monkeypatch.setenv("AURYN_HOME", str(tmp_path / "cg"))
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    do_install(Backend(mode="local"), adapters=[], server_command=["x"])
+    register_repo(RepoRegistration(local_dir=str(repo.resolve())))
+    event = json.dumps({"cwd": str(repo)})
+    assert "mcp__auryn__ask" in session_hook.session_start(event)
+
+    do_install(Backend(mode="local"), adapters=[_FakeAgent()], server_command=["x"])
+    assert "mcp__auryn__ask" in session_hook.session_start(event)
+
+
+def test_claude_code_register_adds_both_session_hooks_and_deregister_removes_them(tmp_path):
+    from auryn.core import agents
+
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps({"theme": "dark"}))
+    calls = []
+    adapter = agents.ClaudeCode(run=lambda cmd: calls.append(cmd) or subprocess.CompletedProcess(cmd, 0, "", ""),
+                                skills_dir=tmp_path / "skills", settings_path=settings)
+    reg = adapter.register(["/py", "-m", "auryn", "mcp"])
+    data = json.loads(settings.read_text())
+    assert data["theme"] == "dark"  # every other setting kept
+    commands = [h["command"] for ev in ("SessionStart", "PreToolUse") for e in data["hooks"][ev] for h in e["hooks"]]
+    assert any("auryn hook session-start" in c for c in commands)
+    assert any("auryn hook pre-tool-use" in c for c in commands)
+
+    adapter.deregister(reg)
+    data = json.loads(settings.read_text())
+    assert data["theme"] == "dark" and not data.get("hooks", {}).get("SessionStart")
+
+
+def test_read_config_rejects_invalid_utf8_as_runtime_error(tmp_path):
+    # CodeRabbit #889: a non-UTF-8 settings file must raise RuntimeError (not a raw
+    # UnicodeDecodeError), so best-effort callers that catch (RuntimeError, OSError) stay best-effort.
+    from auryn.core import agents
+    bad = tmp_path / "settings.json"
+    bad.write_bytes(b"\xff\xfe not utf-8")
+    import pytest
+    with pytest.raises(RuntimeError):
+        agents._read_config(bad)

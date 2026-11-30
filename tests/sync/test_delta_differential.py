@@ -669,6 +669,44 @@ def _build_rust(repo: GitRepo) -> list[str]:
     repo.write({"caller.rs": "pub fn use_it() -> i32 {\n    widgets::missing() + 1\n}\n"})  # edit caller ONLY; modhost stays seed
     shas.append(repo.commit("c21 edit caller.rs only -> widgets (seed module) guard must drop the call, no stale extern"))
 
+    # -- impl-for-FOREIGN-type lifecycle (#861) ---------------------------------------------
+    # `impl LocalTrait for orx_tree::DynNode` lands its methods on a per-crate foreign-type STUB
+    # (resolved=false Struct). The stub must stay incremental == full through: creation, a
+    # caller-only edit (the impl file stays in the SEED -- the receiver-typed call must resolve
+    # through the graph-seeded method index, and the stub must NOT leak into the seeded type
+    # stubs), a method rename (old method GC'd under the same stub), and deletion of the impl
+    # file (stub + methods refcount-GC'd).
+    repo.write({
+        "foreign_impl.rs": (
+            "use orx_tree::DynNode;\n\n"
+            "pub trait GetVars {\n    fn get_vars(&self) -> i32;\n}\n\n"
+            "impl GetVars for DynNode {\n    fn get_vars(&self) -> i32 {\n        7\n    }\n}\n"
+        ),
+        "foreign_caller.rs": (
+            "use orx_tree::DynNode;\n\n"
+            "pub fn consume(node: DynNode) -> i32 {\n    node.get_vars()\n}\n"
+        ),
+    })
+    shas.append(repo.commit("c22 add impl GetVars for orx_tree::DynNode (foreign stub) + receiver-typed caller"))
+
+    repo.write({"foreign_caller.rs": (
+        "use orx_tree::DynNode;\n\n"
+        "pub fn consume(node: DynNode) -> i32 {\n    node.get_vars() + 1\n}\n"
+    )})
+    shas.append(repo.commit("c23 edit foreign_caller.rs ONLY -> call resolves via the seeded stub methods"))
+
+    repo.write({"foreign_impl.rs": (
+        "use orx_tree::DynNode;\n\n"
+        "pub trait GetVars {\n    fn get_vars(&self) -> i32;\n    fn get_more(&self) -> i32;\n}\n\n"
+        "impl GetVars for DynNode {\n    fn get_vars(&self) -> i32 {\n        8\n    }\n"
+        "    fn get_more(&self) -> i32 {\n        9\n    }\n}\n"
+    )})
+    shas.append(repo.commit("c24 grow the foreign impl (new method under the same stub)"))
+
+    repo.rm("foreign_impl.rs")
+    repo.write({"foreign_caller.rs": "pub fn consume() -> i32 {\n    2\n}\n"})
+    shas.append(repo.commit("c25 delete the foreign impl -> stub + its methods refcount-GC'd"))
+
     return shas
 
 

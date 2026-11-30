@@ -6,13 +6,54 @@ All notable changes to Auryn are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+- **Compact, budgeted agent answers + a one-call `ask` tool (#845).** The traversal tools
+  (`who_calls`, `callees`, `impact_of`, `trace_entrypoint`, `locate`, `get_context`) now return
+  compact text by default — one `L<line>  name(signature)` line per node under its file, with the
+  call-site lines and code that make each answer citable, tests hidden, capped at a ~2K-token
+  budget. New `ask(query, budget)` answers a structural question (who calls X, what X calls, what
+  breaks if X changes, which endpoints reach X, the path between two symbols, trace a route) from
+  plain words or a symbol name in a single call. `auryn install` now installs a SessionStart rule
+  and a first-tool-use PreToolUse nudge so agents actually reach for the graph, and `~/AGENTS.md`
+  becomes opt-in rather than always-on.
+- **TypeScript/JavaScript: React component usage and module-scope calls are `CALLS` edges.** A JSX
+  element (`<Card />`, `<Tabs.Panel>`) is recorded as a call site of the component -- a function
+  component, or a class component's `render` -- so `callers`/`impact` on a component are no longer
+  empty. Code with no enclosing callable (test `describe`/`it` callbacks, `createRoot(..).render(<App />)`,
+  route tables, `export default memo(Page)`) calls from its `Module`, as Python's top-level code
+  already does. The fast pass resolves only unambiguous names; a `Module` caller resolves only plain
+  `f()`, `new X()` and bare component tags (guessed module-scope edges would never be corrected --
+  Modules are not deep-pass callers). The deep pass retires wrong guesses inside declared callables
+  and resolves member tags for `function`-declared components; module-scope sites, arrow-const
+  components and class components get no edge from either pass yet (known gaps). The TS parse cache
+  moves to v6 (one-time reparse).
+
+### Fixed
+- **Rust: methods in `impl LocalTrait for other_crate::Type` blocks get nodes** (#861). They
+  used to vanish — unsearchable bodies, diffs inside them mapping to no function, and (after
+  #859) the deep pass retiring their call edges with nothing to re-point at. They now land on a
+  per-crate foreign-type stub (`Struct` with `resolved: false` and the type's written or
+  `use`-resolved path), carry full source/line spans, `IMPLEMENTS` the local trait, and are
+  resolved as call targets when the receiver's type is known (`node.get_vars()` on a
+  `DynNode`-typed value) or via path syntax (`DynNode::make()`). Unknown-receiver calls still
+  conservatively bind to the trait declaration; blanket impls (`impl<T> Tr for T`) are
+  unchanged.
+
 ### Changed
+- **BREAKING (MCP output): the traversal tools return compact text by default**, not JSON. A
+  client that parses the old structured records must pass `format="json"` to `who_calls`,
+  `callees`, `impact_of`, `trace_entrypoint`, `locate` and `get_context` to get the full-record
+  view back. Interactive agents get the cheaper compact text automatically.
 - Relicensed the project from the Server Side Public License (SSPL-1.0) to the
   **MIT License**. MIT covers Auryn's own code in the repository and all subsequent
   releases; vendored third-party components (e.g. the ANTLR-generated PL/SQL grammar
   in `auryn-oracle`) retain their own licenses — see that package's `LICENSE`. The
   already-published 0.1.0 packages on PyPI keep their original SSPL metadata (PyPI
   releases are immutable).
+- `auryn run` and `auryn git-sync` use the configured backend when `--host` isn't given, like
+  every other command; they used to connect to `localhost:6379`. Pass
+  `--host localhost --port 6379` for the old behaviour. A `--port`, `--username`, `--password`
+  or `--ssl` given without `--host` is now an error instead of being applied to that default.
 
 ## [0.1.0] — Initial public release
 

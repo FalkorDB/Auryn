@@ -84,6 +84,9 @@ def _line_starts(data: bytes) -> list[int]:
     return starts
 
 
+_MAX_SITE_CODE = 200  # chars of a module-scope call's source line kept for its CALLS edge
+
+
 class _Source:
     """A file's text prepared once for cheap, repeated source extraction.
 
@@ -136,6 +139,12 @@ def parse_module(source: bytes | str, path: str, package_dirs: frozenset[str] | 
                 elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     module.functions.append(_function(node, src))
             module.calls = _module_calls(tree)
+            module.local_names = _local_names(tree.body, module_scope=True)
+            for call in module.calls:  # module-scope callers store no source: keep each call's line
+                if 0 < call.line <= len(src._lines):
+                    call.code = src._lines[call.line - 1].strip()[:_MAX_SITE_CODE]
+            if module.is_package:
+                module.reexports = _reexports(tree, dotted)
         return module
     except SyntaxError as e:
         # Broken (mid-edit) code: flag it so the resync can preserve the file's last-good
@@ -175,7 +184,7 @@ def _imports(node: ast.Import | ast.ImportFrom, current_dotted: str, is_package:
     if isinstance(node, ast.Import):
         for alias in node.names:
             local = alias.asname or alias.name.split(".")[0]
-            out.append(RawImport(local=local, target=alias.name, is_module=True))
+            out.append(RawImport(local=local, target=alias.name, is_module=True, aliased=bool(alias.asname)))
         return out
 
     base = _resolve_from_base(node, current_dotted, is_package)
@@ -185,6 +194,83 @@ def _imports(node: ast.Import | ast.ImportFrom, current_dotted: str, is_package:
         target = f"{base}.{alias.name}" if base else alias.name
         out.append(RawImport(local=alias.asname or alias.name, target=target, is_module=False))
     return out
+
+
+def _is_type_checking(test: ast.expr) -> bool:
+    return (isinstance(test, ast.Name) and test.id == "TYPE_CHECKING") or (
+        isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
+    )
+
+
+def _dynamic_import_entries(value: ast.expr, package: str) -> list[RawImport]:
+    """`{'Name': (<anything>, '.sub.mod'), ...}` -- the lazy-import table some packages (pydantic)
+    resolve in `__getattr__`. Read as a literal only; nothing is imported or evaluated. A relative
+    module ('.x', '..x') is resolved against `package`; '__module__' (the entry IS a submodule) and
+    any non-literal entry are skipped."""
+    out: list[RawImport] = []
+    if not isinstance(value, ast.Dict):
+        return out
+    for key, val in zip(value.keys, value.values):
+        if not (isinstance(key, ast.Constant) and isinstance(key.value, str)):
+            continue
+        if not (isinstance(val, ast.Tuple) and len(val.elts) == 2):
+            continue
+        mod = val.elts[1]
+        if not (isinstance(mod, ast.Constant) and isinstance(mod.value, str)) or mod.value == "__module__":
+            continue
+        name = mod.value
+        # The tuple's FIRST item names the package a relative module resolves against: a literal
+        # string (pydantic 2.11's `('pydantic_core', '.')`) overrides the declaring package, so the
+        # entry links to `pydantic_core.ValidationError`, not a discarded self-ref. The recognized
+        # `__spec__.parent` form and any other non-literal fall back to the declaring package.
+        pkg_node = val.elts[0]
+        base_pkg = pkg_node.value if isinstance(pkg_node, ast.Constant) and isinstance(pkg_node.value, str) else package
+        if name.startswith("."):
+            level = len(name) - len(name.lstrip("."))
+            base = base_pkg
+            for _ in range(level - 1):
+                base = base.rsplit(".", 1)[0] if "." in base else ""
+            rest = name[level:]
+            module_path = f"{base}.{rest}" if base and rest else (base or rest)
+        else:
+            module_path = name
+        if module_path:
+            out.append(RawImport(local=key.value, target=f"{module_path}.{key.value}", is_module=False))
+    return out
+
+
+def _reexports(tree: ast.Module, package: str) -> list[RawImport]:
+    """A package `__init__`'s re-exported names (see RawModule.reexports): top-level and
+    `if TYPE_CHECKING:` `from ... import` names, plus a literal `_dynamic_imports` table.
+    Three runtime precedences, highest last (add_reexports keeps a name's LAST entry): a
+    TYPE_CHECKING-only import stands only for a name with NO runtime binding; a lazy
+    `_dynamic_imports`/`__getattr__` entry is reached only when normal lookup misses, so an EAGER
+    `from ... import Foo` (incl. the `else:` of a TYPE_CHECKING guard, which runs at runtime) wins
+    over both."""
+    eager: list[RawImport] = []
+    lazy: list[RawImport] = []
+    typing_only: list[RawImport] = []
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom):
+            eager.extend(_imports(node, package, True))
+        elif isinstance(node, ast.If) and _is_type_checking(node.test):
+            for sub in node.body:  # the `if TYPE_CHECKING:` branch is typing-only
+                if isinstance(sub, ast.ImportFrom):
+                    typing_only.extend(_imports(sub, package, True))
+            for sub in node.orelse:  # its `else:` runs at runtime -- an eager binding
+                if isinstance(sub, ast.ImportFrom):
+                    eager.extend(_imports(sub, package, True))
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if any(isinstance(t, ast.Name) and t.id == "_dynamic_imports" for t in targets) and node.value is not None:
+                lazy.extend(_dynamic_import_entries(node.value, package))
+    eager_names = {ri.local for ri in eager}
+    runtime_names = eager_names | {ri.local for ri in lazy}
+    # Order low->high precedence so the winning binding is each name's last entry: typing-only
+    # (unbound names) < lazy `__getattr__` entries (no eager binder) < eager imports.
+    return ([ri for ri in typing_only if ri.local not in runtime_names]
+            + [ri for ri in lazy if ri.local not in eager_names]
+            + eager)
 
 
 def _resolve_from_base(node: ast.ImportFrom, current_dotted: str, is_package: bool) -> str:
@@ -252,6 +338,7 @@ def _function(node: ast.FunctionDef | ast.AsyncFunctionDef, src: _Source, *, in_
         line_start=node.lineno,
         line_end=node.end_lineno or node.lineno,
         calls=_calls(node),
+        local_names=_local_names(node.body),
         source=src.segment(node),
         doc=src.leading_comment(_decl_top_line(node)),
         nested=_nested_functions(node.body, src),
@@ -408,6 +495,66 @@ def _calls(node: ast.FunctionDef | ast.AsyncFunctionDef) -> list[RawCall]:
     the decorators/defaults on the `def` (they run in the enclosing scope) and any nested def's
     body (its own scope)."""
     return _calls_in_body(node.body)
+
+
+def _local_names(body: list[ast.stmt], *, module_scope: bool = False) -> list[str]:
+    """The names a scope's own code binds, parameters aside: an assignment / `for` / `with` /
+    walrus target, `except ... as e`, a `case` capture -- and, in a function body, a nested def or
+    class, an `import` and a `del` target. There such a name is that local, whatever the module
+    imports or defines under the same name (see the jedi engine's fallback in
+    resolution._resolve_call). At `module_scope` a def, a class and an import ARE the module's
+    names -- what the ast rules resolve to -- so only a name the top-level code rebinds counts:
+    `db = make()` after `from pkg import db`, or a second def / class / import of a name one of
+    them already bound (`def helper` then `from lib import helper`; `from pkg import db` and, under
+    an `if` or a `try`, `from otherlib import db`) -- the rules don't know which of the two is
+    live -- and a name a def at any depth declares `global` (`global db; db = make()`). A nested
+    def or class body is its own scope, as in _calls_in_body, but its decorators, defaults and a
+    class's bases run here, and so does a lambda's body, whose calls _calls_in_body counts as this
+    scope's. A comprehension's targets are counted although they end with it -- a call through
+    one, inside it, is just as dynamic."""
+    names: set[str] = set()
+    bound: dict[str, object] = {}  # module scope: what a def / class / import first bound a name to
+
+    def visit(n: ast.AST) -> None:
+        nested_scope = isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        if module_scope and isinstance(n, ast.AnnAssign) and n.value is None:
+            return  # `fetch: Callable` declares the name, it doesn't bind it (in a function it does)
+        if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)):
+            if isinstance(n.ctx, ast.Store) or not module_scope:  # module-level `del _os` only ends a name
+                names.add(n.id)
+        elif isinstance(n, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and n.name:
+            names.add(n.name)
+        elif isinstance(n, ast.MatchMapping) and n.rest:
+            names.add(n.rest)
+        elif nested_scope:
+            if not module_scope or bound.setdefault(n.name, n) is not n:
+                names.add(n.name)
+        elif isinstance(n, (ast.Import, ast.ImportFrom)):
+            for alias in n.names:
+                local = (alias.asname or alias.name).split(".")[0]
+                # `import a.b` and `import a.c` both bind `a`, to the same package: no rebinding;
+                # nor does `import a as a`, which is `import a`
+                plain = isinstance(n, ast.Import) and alias.asname in (None, alias.name)
+                to = local if plain else (getattr(n, "module", None), getattr(n, "level", 0), alias.name)
+                if not module_scope or bound.setdefault(local, to) != to:
+                    names.add(local)
+        if nested_scope or isinstance(n, ast.Lambda):  # what its definition evaluates, here
+            args = getattr(n, "args", None)
+            here = [*getattr(n, "decorator_list", []), *getattr(n, "bases", []),
+                    *(k.value for k in getattr(n, "keywords", [])),
+                    *(args.defaults + args.kw_defaults if args else [])]
+            for child in here + ([n.body] if isinstance(n, ast.Lambda) else []):
+                if child is not None:  # a keyword-only parameter without a default
+                    visit(child)
+        else:
+            for child in ast.iter_child_nodes(n):
+                visit(child)
+
+    for stmt in body:
+        visit(stmt)
+    if module_scope:  # a def's `global db` rebinds the module's `db` when the def runs
+        names.update(g for stmt in body for n in ast.walk(stmt) if isinstance(n, ast.Global) for g in n.names)
+    return sorted(names)
 
 
 def _module_calls(tree: ast.Module) -> list[RawCall]:

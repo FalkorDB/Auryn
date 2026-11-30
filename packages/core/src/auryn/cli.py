@@ -3,9 +3,10 @@ server + skill with detected agents; choose local-lite vs remote FalkorDB) and `
 (the lazy local FalkorDB daemon). Core: `auryn run <name>`, `view`, `mcp`,
 `git-sync <name>`, `ingest <dir|repo>`, and `quickstart <dir>` (zero-setup embedded ingest+view).
 
-For the local backend, `view`/`mcp`/`ingest` resolve their connection via ensure_server(), which
-starts the bundled FalkorDB on demand; the graph defaults to one per repository (CLAUDE_PROJECT_DIR
-for the agent-spawned MCP server, else the path/cwd).
+For the local backend, `view`/`mcp`/`ingest`/`run`/`git-sync` resolve their connection via
+ensure_server(), which starts the bundled FalkorDB on demand; the graph defaults to one per
+repository (CLAUDE_PROJECT_DIR for the agent-spawned MCP server, else the path/cwd) -- except for
+`run`/`git-sync`, which aren't tied to a repo and keep their `--graph-name` default of `auryn`.
 
 Adding a new ingestor never requires touching this file: `run` dynamically attaches
 a subcommand for every ingestor discovered by discover_ingestors() that implements
@@ -20,8 +21,10 @@ the CLI twin of the MCP `ingest_repository`/`ingest_directory` tools.
 
 from __future__ import annotations
 
+import dataclasses
 import io
 import sys
+from collections.abc import Iterator, Mapping
 
 import click
 
@@ -66,9 +69,45 @@ def cli(verbose: bool) -> None:
         progress.set_verbose(True)
 
 
+class _LazyConnection(Mapping):
+    """`ctx.obj` for the `run` / `git-sync` groups: a one-key mapping whose `falkordb_config` is
+    resolved on first READ, not in the group callback. click runs that callback even for
+    `auryn run <name> --help`, and resolving the configured backend starts the local FalkorDB
+    (see _resolve_connection). Asking whether the key is there resolves nothing."""
+
+    def __init__(self, host, port, username, password, ssl, graph_name) -> None:
+        self._args = (host, port, username, password, ssl)
+        self._graph_name = graph_name
+        self._config: FalkorDBConfig | None = None
+
+    def __getitem__(self, key: str) -> FalkorDBConfig:
+        if key != "falkordb_config":
+            raise KeyError(key)
+        if self._config is None:
+            host, port, username, password, ssl = self._args
+            # "given", not "truthy": `--port 0` or an empty `--password ""` was still asked for
+            if not host and (port is not None or username is not None or password is not None or ssl):
+                # These used to apply to the old `localhost` default. Dropping them silently would
+                # send the run to the configured backend instead of the server they describe.
+                raise click.UsageError(
+                    "--port / --username / --password / --ssl need --host as well; "
+                    "without --host the configured backend is used.")
+            self._config = dataclasses.replace(_resolve_connection(*self._args), graph_name=self._graph_name)
+        return self._config
+
+    def __contains__(self, key: object) -> bool:
+        return key == "falkordb_config"
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(("falkordb_config",))
+
+    def __len__(self) -> int:
+        return 1
+
+
 @click.group()
-@click.option("--host", default="localhost", show_default=True, help="FalkorDB host.")
-@click.option("--port", default=6379, show_default=True, type=int, help="FalkorDB port.")
+@click.option("--host", default=None, help="FalkorDB host. Default: the configured backend (local starts on demand).")
+@click.option("--port", default=None, type=int, help="FalkorDB port (only with --host).")
 @click.option("--username", default=None, help="FalkorDB username, if auth is enabled.")
 @click.option("--password", default=None, help="FalkorDB password, if auth is enabled.")
 @click.option("--ssl", is_flag=True, default=False, help="Connect to FalkorDB over TLS.")
@@ -76,27 +115,18 @@ def cli(verbose: bool) -> None:
 @click.pass_context
 def run(
     ctx: click.Context,
-    host: str,
-    port: int,
+    host: str | None,
+    port: int | None,
     username: str | None,
     password: str | None,
     ssl: bool,
     graph_name: str,
 ) -> None:
     """Run a registered ingestor against a FalkorDB instance."""
-    # Deliberately just stashes the config, without connecting -- connecting here
-    # would run even for `auryn run <name> --help`, since click invokes a group's
+    # Deliberately just stashes how to reach FalkorDB, without resolving or connecting --
+    # that would run even for `auryn run <name> --help`, since click invokes a group's
     # callback before dispatching to its subcommand.
-    ctx.obj = {
-        "falkordb_config": FalkorDBConfig(
-            host=host,
-            port=port,
-            username=username,
-            password=password,
-            ssl=ssl,
-            graph_name=graph_name,
-        )
-    }
+    ctx.obj = _LazyConnection(host, port, username, password, ssl, graph_name)
 
 
 def _attach_ingestor_commands() -> None:
@@ -255,14 +285,17 @@ def mcp_serve(
     This is what Claude Code launches after `auryn install`; the graph defaults to one per
     repository (derived from CLAUDE_PROJECT_DIR), and for the local backend the FalkorDB daemon
     is started on demand. See auryn/mcp/server.py for the tool set."""
-    from auryn.core.project import default_graph_name
+    from auryn.core.project import default_graph_name, resolve_project_root
+    from auryn.core.session_hook import graph_name_for
     from auryn.mcp.server import create_server
 
     config = _resolve_connection(host, port, username, password, ssl)
+    # The repo's registered graph first: a linked worktree (or a subdirectory) of an indexed repo
+    # uses the graph its main checkout was indexed into, and a custom --graph-name ingest is found.
+    graph_name = graph_name or graph_name_for(resolve_project_root()) or default_graph_name()
     # An explicit --host is an ad-hoc connection the background embed daemon (which reconnects via
     # the configured backend) might not match, so force inline embedding for this server's ingests.
-    server = create_server(connect_client(config), graph_name or default_graph_name(),
-                           embed=("inline" if host else None))
+    server = create_server(connect_client(config), graph_name, embed=("inline" if host else None))
     server.run("stdio")
 
 
@@ -533,9 +566,13 @@ def _prompt_backend(backend, host, port, username, password, ssl, assume_yes):
                    "saved setting, else commit).")
 @click.option("--git-info", "git_info", type=click.Choice(["on", "off"]), default=None,
               help="Collect full local Git history and public GitHub metadata whenever a repo is ingested.")
+@click.option("--agents-md/--no-agents-md", "agents_md", default=False,
+              help="Also write an Auryn block into ~/AGENTS.md (read by agents in repos without their own "
+                   "CLAUDE.md, indexed or not). Off by default: Claude Code gets session hooks that speak "
+                   "only in indexed repos.")
 @click.option("--yes", "-y", is_flag=True, default=False,
               help="Non-interactive: auto-select the backend (local unless --backend is given) and skip all prompts.")
-def install(backend, host, port, username, password, ssl, trigger, git_info, yes) -> None:
+def install(backend, host, port, username, password, ssl, trigger, git_info, agents_md, yes) -> None:
     """Set up Auryn on this machine: choose a FalkorDB backend and register the MCP server
     with every detected agent (Claude Code, OpenAI Codex, Antigravity, GitHub Copilot, Cursor,
     Windsurf, Gemini CLI), user-scoped. Writes only to ~/.auryn and the agent's own config —
@@ -571,7 +608,7 @@ def install(backend, host, port, username, password, ssl, trigger, git_info, yes
             default=saved.git_info_enabled,
         ) else "off")
     was_git_info_enabled = load_config().git_info_enabled
-    config = do_install(chosen)
+    config = do_install(chosen, agents_md=agents_md)
     set_resync_trigger(trigger)
     watcher.ensure_watcher()  # `uninstall` stopped it, and kept the save-triggered repos on record
     set_git_info_enabled(git_info == "on")
@@ -608,8 +645,9 @@ def install(backend, host, port, username, password, ssl, trigger, git_info, yes
 @click.option("--yes", is_flag=True, default=False, help="Skip the confirmation prompt.")
 def uninstall(purge, force, yes) -> None:
     """Reverse `install`: stop the local server and deregister Auryn from every agent it was
-    registered with. Keeps ~/.auryn (your graphs) unless --purge. Your repos are untouched."""
-    from auryn.core import watcher
+    registered with. Keeps ~/.auryn (your graphs) unless --purge. In your repos, only Auryn's
+    resync block comes out of their git hooks; a repo where it can't is named, and the exit code is 1."""
+    from auryn.core import hooks, watcher
     from auryn.core.app_config import load_config
     from auryn.core.install import do_uninstall
 
@@ -620,11 +658,15 @@ def uninstall(purge, force, yes) -> None:
         if not click.confirm(msg, default=True):
             return
     watcher.stop_watcher()
-    recorded = load_config().agents
+    recorded = load_config()
     removed = do_uninstall(purge=purge, force=force).agents
-    failed = ", ".join(a.name for a in recorded if a not in removed)
+    failed = ", ".join(a.name for a in recorded.agents if a not in removed)
     if removed or not failed:
         click.echo(f"Deregistered from: {', '.join(a.name for a in removed) or '(no agents were registered)'}")
+    stuck = [repo.local_dir for repo in recorded.repos if hooks.is_installed(repo.local_dir)]
+    for local_dir in stuck:  # a hook we couldn't clean: its next commit runs `auryn sync` again
+        click.echo(f"Could not take Auryn's resync block out of the git hooks of {local_dir} -- "
+                   "remove it by hand.", err=True)
     if failed and not force:  # they stay on record, so the next run can retry
         raise click.ClickException(
             f"Could not deregister from: {failed} (see the warning above). Kept on record"
@@ -636,6 +678,8 @@ def uninstall(purge, force, yes) -> None:
     if purge:
         click.echo("Removed ~/.auryn.")
     click.echo("Remove the CLI itself with:  uv tool uninstall auryn")
+    if stuck:  # named above; a script sees it too
+        raise SystemExit(1)
 
 
 @cli.group("git-info")
@@ -925,7 +969,7 @@ def forget(path, graph_opt, project, host, port, username, password, ssl, yes, d
     pass --project to remove just that repo's subgraph (inbound cross-repo edges are cleaned up
     too). Your files are never touched."""
     from auryn.core import lifecycle
-    from auryn.core.app_config import get_repo
+    from auryn.core.app_config import get_repo, unregister_repo
     from auryn.core.project import default_graph_name, resolve_project_root
 
     client = connect_client(_resolve_connection(host, port, username, password, ssl))
@@ -957,13 +1001,23 @@ def forget(path, graph_opt, project, host, port, username, password, ssl, yes, d
     if not yes and not click.confirm("Proceed?", default=False):
         click.echo("Aborted.")
         return
-    lifecycle.execute_forget(client, plan)
-    _deregister_repo(path, graph_opt, project, plan.graph_name)
+    local_dir = _unhook_repo(path, graph_opt, project, plan.graph_name)
+    try:
+        lifecycle.execute_forget(client, plan)
+    except Exception:
+        if local_dir:  # still registered, but no longer resynced on commit
+            click.echo(f"The resync hooks of {local_dir} are already removed -- run `auryn forget` again "
+                       "to finish.", err=True)
+        raise
+    if local_dir:
+        unregister_repo(local_dir)
     click.echo(f"Forgot {target}.")
 
 
-def _deregister_repo(path, graph_opt, project, graph_name) -> None:
-    """Remove a forgotten repo's git hooks + registry entry."""
+def _unhook_repo(path, graph_opt, project, graph_name) -> str | None:
+    """Take a repo's resync block out of its git hooks ahead of `forget`'s delete, and return its
+    folder, whose registry entry goes once the delete is done (None when no repo maps there). A
+    hook we can't clean stops `forget` here, with nothing deleted, so running it again retries."""
     from auryn.core import app_config, hooks
     from auryn.core.project import resolve_project_root
 
@@ -974,8 +1028,12 @@ def _deregister_repo(path, graph_opt, project, graph_name) -> None:
                       if r.graph_name == graph_name and (project is None or r.project_name == project)), None)
         local_dir = match.local_dir if match else None
     if local_dir:
-        hooks.uninstall(local_dir)
-        app_config.unregister_repo(local_dir)
+        try:
+            hooks.uninstall(local_dir)
+        except (OSError, ValueError) as e:  # a hook we may not write, or a stray marker
+            raise click.ClickException(f"Could not remove the resync hooks from {local_dir} ({e}). Nothing was "
+                                       "deleted: fix that, then run `auryn forget` again.") from e
+    return local_dir
 
 
 @cli.command("sync")
@@ -1074,8 +1132,8 @@ def _wire_trigger(local_dir, graph_name: str, project_name: str | None, trigger:
 
 
 @click.group("git-sync")
-@click.option("--host", default="localhost", show_default=True, help="FalkorDB host.")
-@click.option("--port", default=6379, show_default=True, type=int, help="FalkorDB port.")
+@click.option("--host", default=None, help="FalkorDB host. Default: the configured backend (local starts on demand).")
+@click.option("--port", default=None, type=int, help="FalkorDB port (only with --host).")
 @click.option("--username", default=None, help="FalkorDB username, if auth is enabled.")
 @click.option("--password", default=None, help="FalkorDB password, if auth is enabled.")
 @click.option("--ssl", is_flag=True, default=False, help="Connect to FalkorDB over TLS.")
@@ -1083,19 +1141,15 @@ def _wire_trigger(local_dir, graph_name: str, project_name: str | None, trigger:
 @click.pass_context
 def git_sync(
     ctx: click.Context,
-    host: str,
-    port: int,
+    host: str | None,
+    port: int | None,
     username: str | None,
     password: str | None,
     ssl: bool,
     graph_name: str,
 ) -> None:
     """Ingest, or move to a different commit/branch/tag, a git-tracked project's graph."""
-    ctx.obj = {
-        "falkordb_config": FalkorDBConfig(
-            host=host, port=port, username=username, password=password, ssl=ssl, graph_name=graph_name
-        )
-    }
+    ctx.obj = _LazyConnection(host, port, username, password, ssl, graph_name)
 
 
 @git_sync.command("csharp")
@@ -1695,6 +1749,29 @@ def run(writer, repo, target_sha):
 '''
 
 
+@click.group("hook")
+def hook_group() -> None:
+    """Agent hooks -- run by the agent (registered by `auryn install`), not by hand."""
+
+
+@hook_group.command("session-start")
+def hook_session_start() -> None:
+    """Claude Code SessionStart hook: print a short rule naming the `ask` tool when this repo has
+    a code graph; print nothing otherwise. Always exits 0."""
+    from auryn.core.session_hook import main
+
+    raise SystemExit(main())
+
+
+@hook_group.command("pre-tool-use")
+def hook_pre_tool_use() -> None:
+    """Claude Code PreToolUse hook: on an agent's first Grep/Glob/grep/rg/find that names a symbol
+    or file in this repo's graph, add a one-line pointer to `ask`. Never blocks; always exits 0."""
+    from auryn.core.nudge_hook import main
+
+    raise SystemExit(main())
+
+
 @click.group("hooks")
 def hooks_group() -> None:
     """List and toggle post-ingestion hooks (graph enrichments).
@@ -1781,3 +1858,4 @@ cli.add_command(run)
 cli.add_command(git_sync)
 cli.add_command(ingest_group)
 cli.add_command(hooks_group)
+cli.add_command(hook_group)
