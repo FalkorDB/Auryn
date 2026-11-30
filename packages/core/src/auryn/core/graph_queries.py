@@ -1154,6 +1154,10 @@ def callees(graph: Graph, node_id: str, max_depth: int = DEFAULT_CALL_DEPTH, lim
 DEFAULT_PATH_DEPTH = 6
 
 
+# Frontier ids sent per one-hop expansion query in the undirected path search.
+_PATH_EXPAND_BATCH = 500
+
+
 def _undirected_shortest_path(
     graph: Graph, from_id: str, to_id: str, max_depth: int, inner: str
 ) -> tuple[list[Node], list[dict]] | None:
@@ -1163,17 +1167,19 @@ def _undirected_shortest_path(
     Why not Cypher: FalkorDB has no undirected `shortestPath()`, and the obvious stand-in --
     `MATCH p = (a {id: $from})-[*d..d]-(b {id: $to}) RETURN p LIMIT 1` per depth d --
     segfaults FalkorDB 4.22 (#891). So this is a bidirectional BFS in Python: each step
-    expands the smaller frontier by one hop with a plain one-hop query (`inner` keeps the
-    edge-type filter), recording each newly reached node's parent and connecting edge. A full
-    level is expanded before checking for a meet, so the first meet is a shortest path. Only
+    expands the smaller frontier by one hop with plain one-hop queries (`inner` keeps the
+    edge-type filter), recording each newly reached node's parent. A full level is expanded
+    before checking for a meet, so the first meet is a shortest path.
+
+    Bounded result sets: the frontier is sent in batches of `_PATH_EXPAND_BATCH` ids, and each
+    query aggregates to ONE row per distinct neighbour (`RETURN m.id, min(n.id)`), so a hub's
+    thousands of parallel/incident edges never come back as rows -- a reply is at most one row
+    per node reached, and nothing is truncated, so a level is always expanded completely. Only
     ids travel during the search; one final query fetches the path's nodes and edges."""
     if from_id == to_id:
         return None
-    # node id -> (parent id, internal relationship id, depth from that side's root)
-    sides: list[dict[str, tuple[str | None, int | None, int]]] = [
-        {from_id: (None, None, 0)},
-        {to_id: (None, None, 0)},
-    ]
+    # node id -> (parent id, depth from that side's root)
+    sides: list[dict[str, tuple[str | None, int]]] = [{from_id: (None, 0)}, {to_id: (None, 0)}]
     frontiers = [[from_id], [to_id]]
     depths = [0, 0]
     meet = None
@@ -1181,49 +1187,49 @@ def _undirected_shortest_path(
         side = 0 if len(frontiers[0]) <= len(frontiers[1]) else 1
         seen, other = sides[side], sides[1 - side]
         depths[side] += 1
-        rows = graph.ro_query(
-            f"UNWIND $ids AS fid MATCH (n:Entity {{id: fid}})-[r{inner}]-(m:Entity) "
-            "RETURN n.id, m.id, id(r)",
-            {"ids": frontiers[side]},
-            timeout=DEFAULT_QUERY_TIMEOUT_MS,
-        ).result_set
+        frontier = frontiers[side]
         next_frontier: list[str] = []
         best = None
-        for nid, mid, rid in rows:
-            if mid is None or mid in seen:
-                continue
-            seen[mid] = (nid, rid, depths[side])
-            next_frontier.append(mid)
-            if mid in other and (best is None or other[mid][2] < other[best][2]):
-                best = mid
+        for i in range(0, len(frontier), _PATH_EXPAND_BATCH):
+            rows = graph.ro_query(
+                f"UNWIND $ids AS fid MATCH (n:Entity {{id: fid}})-[{inner}]-(m:Entity) "
+                "RETURN m.id, min(n.id)",
+                {"ids": frontier[i:i + _PATH_EXPAND_BATCH]},
+                timeout=DEFAULT_QUERY_TIMEOUT_MS,
+            ).result_set
+            for mid, nid in rows:
+                if mid is None or mid in seen:
+                    continue
+                seen[mid] = (nid, depths[side])
+                next_frontier.append(mid)
+                if mid in other and (best is None or other[mid][1] < other[best][1]):
+                    best = mid
         frontiers[side] = next_frontier
         meet = best
     if meet is None:
         return None
 
     # Stitch the two half-paths together at `meet`: from_id ... meet ... to_id.
-    ids, rels = [meet], []
+    ids = [meet]
     cur = meet
-    while sides[0][cur][0] is not None:
-        parent, rid, _ = sides[0][cur]
+    while (parent := sides[0][cur][0]) is not None:
         ids.insert(0, parent)
-        rels.insert(0, rid)
         cur = parent
     cur = meet
-    while sides[1][cur][0] is not None:
-        parent, rid, _ = sides[1][cur]
+    while (parent := sides[1][cur][0]) is not None:
         ids.append(parent)
-        rels.append(rid)
         cur = parent
 
+    # One edge per hop (any of the parallel edges between the pair that passes the type filter).
     rows = graph.ro_query(
-        "UNWIND range(0, size($rels) - 1) AS i "
-        "MATCH (x:Entity {id: $ids[i]})-[r]-(y:Entity {id: $ids[i + 1]}) WHERE id(r) = $rels[i] "
+        "UNWIND range(0, size($ids) - 2) AS i "
+        f"MATCH (x:Entity {{id: $ids[i]}})-[r{inner}]-(y:Entity {{id: $ids[i + 1]}}) "
+        "WITH i, x, y, collect(r)[0] AS r "
         "RETURN i, x, y, startNode(r).id, endNode(r).id, type(r), properties(r) ORDER BY i",
-        {"ids": ids, "rels": rels},
+        {"ids": ids},
         timeout=DEFAULT_QUERY_TIMEOUT_MS,
     ).result_set
-    if len(rows) != len(rels):  # graph changed under us between the search and the fetch
+    if len(rows) != len(ids) - 1:  # graph changed under us between the search and the fetch
         return None
     nodes = [row[1] for row in rows] + [rows[-1][2]]
     edges = [
