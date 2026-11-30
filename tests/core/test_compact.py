@@ -341,3 +341,39 @@ def test_upstream_impact_marks_nodes_reached_only_through_a_failing_call(graph):
     connect_line = next(l for l in text.splitlines() if " connect(" in l)
     assert "only via a call that fails at runtime" in refresh_line
     assert "only via" not in connect_line
+
+
+# -- per-site edge flagging (#889 review: one failing site must not exclude a valid one) --------
+
+_ASYNC_GEN = {"name": "load", "is_async": True, "is_generator": True}
+
+
+def test_runtime_flag_mixed_sites_warns_without_breaking_reach():
+    # The same caller awaits load() (fails) AND async-fors it (valid) -- one CALLS edge, two lines.
+    src = "async def use():\n    a = await load()\n    async for x in load():\n        pass\n"
+    caller = {"source": src, "line_start": 1}
+    why, breaks = compact.runtime_flag(caller, _ASYNC_GEN, {"lines": [2, 3]})
+    assert why and "async generator load" in why
+    assert breaks is False  # a valid site remains -> reachability preserved
+
+
+def test_runtime_flag_all_sites_fail_breaks_reach():
+    src = "async def use():\n    a = await load()\n    b = await load()\n"
+    why, breaks = compact.runtime_flag({"source": src, "line_start": 1}, _ASYNC_GEN, {"lines": [2, 3]})
+    assert why and breaks is True
+
+
+def test_flag_edges_and_clean_reach_keep_a_valid_site():
+    src = "async def use():\n    a = await load()\n    async for x in load():\n        pass\n"
+    props = {"u": {"source": src, "line_start": 1}, "load": _ASYNC_GEN}
+    edge = {"type": "CALLS", "from": "u", "to": "load", "properties": {"lines": [2, 3]}}
+    compact.flag_edges([edge], props)
+    assert edge.get("flag") and not edge.get("flag_breaks_reach")
+    # downstream from 'u', 'load' stays reachable because the edge isn't reach-breaking
+    assert "load" in compact.clean_reach("u", [edge], "downstream")
+
+    allfail = {"type": "CALLS", "from": "u", "to": "load", "properties": {"lines": [2]}}
+    compact.flag_edges([allfail], {"u": {"source": "async def use():\n    a = await load()\n",
+                                         "line_start": 1}, "load": _ASYNC_GEN})
+    assert allfail.get("flag") and allfail.get("flag_breaks_reach")
+    assert "load" not in compact.clean_reach("u", [allfail], "downstream")

@@ -282,51 +282,68 @@ STATIC_NOTE = ("static call graph: a path shows code wired to make the call, not
                "[!] marks a call that fails as written")
 
 
-def runtime_flag(caller: dict, callee: dict, edge_props: dict) -> str | None:
-    """Why a CALLS edge can't run as written, or None. Today one precise case: awaiting an async
-    generator (`async def` with `yield`) raises TypeError -- it is consumed with `async for`. Needs
-    the callee's `is_async`/`is_generator` (Python ingestor) and the call's `lines` (#791), whose
-    code comes from the caller's `source`, else the edge's `site_code` (module-level callers)."""
+def runtime_flag(caller: dict, callee: dict, edge_props: dict) -> tuple[str | None, bool]:
+    """`(why, breaks_reach)` for a CALLS edge: `why` warns when ANY of the edge's call sites can't
+    run as written; `breaks_reach` is True only when EVERY code-resolved site fails, so the edge is
+    excluded from reachability only then. Today one precise case: awaiting an async generator
+    (`async def` with `yield`) raises TypeError -- it's consumed with `async for`. A caller that both
+    `await`s and `async for`s the same callee (two lines, one CALLS edge) keeps its reachability
+    through the valid site (#889 review). Needs the callee's `is_async`/`is_generator` (Python
+    ingestor) and the call's `lines` (#791), whose code comes from the caller's `source`, else the
+    edge's `site_code` (module-level callers)."""
     if not (callee.get("is_async") and callee.get("is_generator")):
-        return None
+        return None, False
     name = str(callee.get("name") or "")
     if not name:
-        return None
+        return None, False
     awaited = re.compile(rf"\bawait\s+(?:[\w.\[\]]+\.)?{re.escape(name)}\s*\(")
     stored = {}
     for item in edge_props.get("site_code") or []:
         ln, _, code = str(item).partition(":")
         if ln.strip().isdigit():
             stored[int(ln)] = code
+    resolved = 0
+    failing: list[int] = []
     for ln in edge_props.get("lines") or []:
         if not isinstance(ln, int):
             continue
         code = gq._source_line(caller.get("source"), caller.get("line_start"), ln) or stored.get(ln)
-        if code and awaited.search(code):
-            return f"awaits async generator {name}() at L{ln}: TypeError at runtime"
-    return None
+        if not code:
+            continue  # couldn't fetch the site's code -> can't condemn it; leave reachability intact
+        resolved += 1
+        if awaited.search(code):
+            failing.append(ln)
+    if not failing:
+        return None, False
+    why = f"awaits async generator {name}() at L{min(failing)}: TypeError at runtime"
+    return why, len(failing) == resolved  # breaks reach only if no resolved site is valid
 
 
 def flag_edges(edges: list[dict], props_by_id: dict[str, dict]) -> int:
-    """Set e["flag"] on every CALLS edge runtime_flag condemns; returns how many."""
+    """Set e["flag"] (a warning) on every CALLS edge with a call site that can't run as written, and
+    e["flag_breaks_reach"] when EVERY resolved site fails; returns how many were warned."""
     n = 0
     for e in edges:
         if e.get("type") != "CALLS":
             continue
         a, b = props_by_id.get(e["from"]), props_by_id.get(e["to"])
         if a is not None and b is not None:
-            why = runtime_flag(a, b, e.get("properties") or {})
+            why, breaks_reach = runtime_flag(a, b, e.get("properties") or {})
             if why:
                 e["flag"] = why
+                if breaks_reach:
+                    e["flag_breaks_reach"] = True
                 n += 1
     return n
 
 
 def clean_reach(center_id: str, edges: list[dict], direction: str) -> set[str]:
-    """Node ids the walk reaches from `center_id` without crossing a flagged edge."""
+    """Node ids the walk reaches from `center_id` without crossing an edge whose every call site
+    fails (`flag_breaks_reach`). An edge merely warned (one failing site among valid ones) is still
+    traversable, so reachability through its valid site is preserved (#889 review)."""
     step: dict[str, list[str]] = {}
     for e in edges:
-        if e.get("flag"):
+        if e.get("flag_breaks_reach"):
             continue
         a, b = (e["to"], e["from"]) if direction == "upstream" else (e["from"], e["to"])
         step.setdefault(a, []).append(b)

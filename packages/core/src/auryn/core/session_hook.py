@@ -156,7 +156,7 @@ def main() -> int:
 
 # -- registration in Claude Code's settings.json ---------------------------------------------
 
-_OURS = "auryn hook "  # every hook command we register runs `... -m auryn hook <event>`
+_HOOK_EVENTS = frozenset({HOOK_ARGS[-1], "pre-tool-use"})  # the events we register under `auryn hook`
 
 
 def hook_command(server_command: list[str], event_args: tuple[str, ...] = HOOK_ARGS) -> list[str]:
@@ -182,28 +182,55 @@ def hook_entries(server_command: list[str]) -> dict[str, dict]:
     }
 
 
-def _is_ours(entry: dict) -> bool:
-    hooks = entry.get("hooks") if isinstance(entry, dict) else None
-    return isinstance(hooks, list) and any(
-        isinstance(h, dict) and _OURS in str(h.get("command", "")) for h in hooks
+def _is_our_command(command) -> bool:
+    """True only for OUR generated invocation -- `<python> -m auryn hook <event>` (or the
+    `auryn hook <event>` console-script form) -- matched on consecutive tokens, so a user command
+    that merely mentions the text (`printf 'auryn hook session-start'`, one quoted token) is not
+    mistaken for ours."""
+    import shlex
+
+    try:
+        toks = shlex.split(str(command))
+    except ValueError:
+        return False
+    return any(
+        toks[i] == "auryn" and toks[i + 1] == "hook" and toks[i + 2] in _HOOK_EVENTS
+        for i in range(len(toks) - 2)
     )
+
+
+def _strip_ours(entry):
+    """`entry` with our generated hook commands removed from its `hooks` list: the SAME entry when
+    it holds none of ours, None when it held ONLY ours (drop the whole group), else a new entry that
+    keeps the matcher and the user's remaining commands (a shared group must not lose the user's)."""
+    if not isinstance(entry, dict):
+        return entry
+    hooks = entry.get("hooks")
+    if not isinstance(hooks, list):
+        return entry
+    kept = [h for h in hooks if not (isinstance(h, dict) and _is_our_command(h.get("command", "")))]
+    if len(kept) == len(hooks):
+        return entry
+    return {**entry, "hooks": kept} if kept else None
 
 
 def add_to_settings(settings: dict, entries: dict[str, dict]) -> dict:
     """Merge our hook entries ({event: entry}) into a Claude Code settings dict. Idempotent: an
-    earlier auryn entry for the event is replaced; every other hook is kept."""
+    earlier auryn COMMAND for the event is replaced; every other hook -- including a user command
+    sharing the same group -- is kept."""
     hooks = settings.get("hooks")
     if not isinstance(hooks, dict):
         hooks = settings["hooks"] = {}
     for event, entry in entries.items():
-        current = hooks.get(event)
-        kept = [e for e in current if not _is_ours(e)] if isinstance(current, list) else []
+        current = hooks.get(event) if isinstance(hooks.get(event), list) else []
+        kept = [s for s in (_strip_ours(e) for e in current) if s is not None]
         hooks[event] = kept + [entry]
     return settings
 
 
 def remove_from_settings(settings: dict) -> bool:
-    """Drop every auryn hook entry, from any event; True if anything changed."""
+    """Drop every auryn hook COMMAND, from any event, preserving user commands in a shared group;
+    True if anything changed."""
     hooks = settings.get("hooks")
     if not isinstance(hooks, dict):
         return False
@@ -212,12 +239,21 @@ def remove_from_settings(settings: dict) -> bool:
         current = hooks[event]
         if not isinstance(current, list):
             continue
-        kept = [e for e in current if not _is_ours(e)]
-        if len(kept) == len(current):
+        new_list = []
+        event_changed = False
+        for e in current:
+            stripped = _strip_ours(e)
+            if stripped is None:
+                event_changed = True
+                continue
+            if stripped is not e:
+                event_changed = True
+            new_list.append(stripped)
+        if not event_changed:
             continue
         changed = True
-        if kept:
-            hooks[event] = kept
+        if new_list:
+            hooks[event] = new_list
         else:
             del hooks[event]
     if changed and not hooks:

@@ -5,6 +5,7 @@ most twice per session, never blocking, silent without a graph, and robust to an
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import time
@@ -13,6 +14,21 @@ from pathlib import Path
 import pytest
 
 from auryn.core import nudge_hook
+
+# OS-essential env vars the child interpreter needs to START (beyond the isolated HOME/AURYN_HOME +
+# minimal PATH this suite deliberately uses to prove the hook shells out to nothing). On Windows,
+# `import auryn` pulls in asyncio -> `_overlapped`, whose Winsock init fails without SystemRoot
+# (WinError 10106); a real Claude Code hook inherits the full user env, so carry these through.
+_OS_ESSENTIAL_ENV = (
+    "SystemRoot", "SYSTEMROOT", "SystemDrive", "windir", "PATHEXT", "COMSPEC",
+    "TEMP", "TMP", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "APPDATA", "LOCALAPPDATA",
+)
+
+
+def _hook_env(home: Path) -> dict:
+    env = {"AURYN_HOME": str(home), "HOME": str(home), "PATH": "/usr/bin:/bin"}
+    env.update({k: os.environ[k] for k in _OS_ESSENTIAL_ENV if k in os.environ})
+    return env
 from auryn.core.app_config import RepoRegistration, register_repo
 
 
@@ -68,7 +84,7 @@ def _context(out: str) -> str:
 def _run_hook(stdin: str, home: Path) -> subprocess.CompletedProcess:
     return subprocess.run(
         [sys.executable, "-m", "auryn", "hook", "pre-tool-use"], input=stdin, capture_output=True,
-        text=True, env={"AURYN_HOME": str(home), "HOME": str(home), "PATH": "/usr/bin:/bin"}, timeout=30,
+        text=True, env=_hook_env(home), timeout=30,
     )
 
 

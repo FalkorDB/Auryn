@@ -1426,6 +1426,10 @@ CALLABLE_LABELS = ("Function", "Method", "Procedure", "Constructor", "Trigger")
 # Labels never offered as a symbol match: a parameter called `label` is not what "who calls label"
 # means.
 _UNRESOLVABLE_LABELS = ("Parameter",)
+# The same exclusion as a Cypher predicate, so a name tier drops these labels BEFORE `LIMIT` rather
+# than after -- else 50 Parameters named `config` can starve the row budget and hide a `config`
+# Function beyond it (#889 review). `first_semantic_label(n.labels) == "Parameter"` iff `n:Parameter`.
+_LABEL_EXCLUSION = " AND ".join(f"NOT n:{lbl}" for lbl in _UNRESOLVABLE_LABELS)
 _FILE_PROPS = ("file_path", "path", "file", "source_file")
 _LINE_PROPS = ("line_start", "start_line", "line", "lineno")
 
@@ -1523,10 +1527,8 @@ def find_symbol(graph: Graph, ref: str, limit: int = 50) -> list[Node]:
         ("toLower(n.name) = toLower($ref)", {"ref": ref}),
     ]
     for where, params in tiers:
-        rows = [
-            n for n in _symbol_rows(graph, where, params, limit)
-            if first_semantic_label(n.labels) not in _UNRESOLVABLE_LABELS
-        ]
+        clause = f"({where}) AND {_LABEL_EXCLUSION}" if _LABEL_EXCLUSION else where
+        rows = _symbol_rows(graph, clause, params, limit)
         if rows:
             return rows
     return []

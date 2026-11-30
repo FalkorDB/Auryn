@@ -98,7 +98,15 @@ class ClaudeCode:
         if self._settings_path is not None:
             return self._settings_path
         env = os.environ.get("AURYN_CLAUDE_SETTINGS")  # test/override hook
-        return Path(env).expanduser() if env else Path.home() / ".claude" / "settings.json"
+        if env:
+            return Path(env).expanduser()
+        # Honor CLAUDE_CONFIG_DIR so the hooks land in the SAME profile `claude mcp add` targeted:
+        # Claude Code reads user settings from $CLAUDE_CONFIG_DIR/settings.json when set, else
+        # ~/.claude/settings.json. Writing to the default profile when another is active would both
+        # miss the active profile and add hooks the user didn't intend to the default one.
+        cfg_dir = os.environ.get("CLAUDE_CONFIG_DIR")
+        base = Path(cfg_dir).expanduser() if cfg_dir else Path.home() / ".claude"
+        return base / "settings.json"
 
     def _install_hook(self, server_command: list[str]) -> None:
         """Merge our SessionStart + PreToolUse hooks into settings.json, keeping every other
@@ -196,8 +204,10 @@ class ClaudeCode:
         dest = self._skills_root() / _SKILL_NAME
         if dest.is_symlink():
             # The user pointed the skill at a folder of their own (see _remove_skill): a copy would
-            # go through the link and replace their files. The MCP server is registered regardless.
+            # go through the link and replace their files. The MCP server is registered regardless,
+            # and the hooks still install -- they're independent of the skill (install on both paths).
             logger.warning("Kept your own skill at %s (a symlink); the bundled one was not copied", dest)
+            self._install_hook(server_command)
             return AgentRegistration(name=self.name, scope="user", server_name=_SERVER_NAME)
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copytree(_skill_source(), dest, dirs_exist_ok=True)

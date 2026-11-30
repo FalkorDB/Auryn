@@ -4,6 +4,7 @@ repo that has a graph, silence everywhere else, and it never fails a session sta
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -12,6 +13,15 @@ import pytest
 
 from auryn.core import session_hook
 from auryn.core.app_config import RepoRegistration, register_repo
+
+# OS-essential env vars the child interpreter needs to START (beyond the isolated HOME/AURYN_HOME +
+# minimal PATH this suite deliberately uses). On Windows, `import auryn` pulls in asyncio ->
+# `_overlapped`, whose Winsock init fails without SystemRoot (WinError 10106); a real Claude Code
+# hook inherits the full user env, so carry these through.
+_OS_ESSENTIAL_ENV = (
+    "SystemRoot", "SYSTEMROOT", "SystemDrive", "windir", "PATHEXT", "COMSPEC",
+    "TEMP", "TMP", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "APPDATA", "LOCALAPPDATA",
+)
 
 
 @pytest.fixture(autouse=True)
@@ -37,6 +47,7 @@ def _repo(path: Path) -> Path:
 
 def _run_hook(stdin: str, env_home: Path, cwd: Path | None = None) -> subprocess.CompletedProcess:
     env = {"AURYN_HOME": str(env_home), "PATH": "/usr/bin:/bin", "HOME": str(env_home)}
+    env.update({k: os.environ[k] for k in _OS_ESSENTIAL_ENV if k in os.environ})
     return subprocess.run(
         [sys.executable, "-m", "auryn", "hook", "session-start"],
         input=stdin, capture_output=True, text=True, env=env, cwd=cwd, timeout=30,
@@ -145,3 +156,52 @@ def test_agents_md_is_opt_in(tmp_path, monkeypatch):
     by_name = {a.name: a for a in agents.default_adapters()}
     assert by_name["agents-md"].detect() is False  # still listed, so uninstall can clean up
     assert {a.name: a for a in agents.default_adapters(agents_md=True)}["agents-md"].detect() is True
+
+
+# -- hook ownership (#889 review: preserve user commands in a shared group; no substring match) ---
+
+_SERVER_CMD = ["/py", "-m", "auryn", "mcp"]
+
+
+def test_remove_preserves_a_user_command_sharing_our_group():
+    settings = {"hooks": {"PreToolUse": [
+        {"matcher": "Grep|Glob|Bash|mcp__auryn__.*", "hooks": [
+            {"type": "command", "command": "my-linter"},
+            {"type": "command", "command": "/py -m auryn hook pre-tool-use"},
+        ]},
+    ]}}
+    assert session_hook.remove_from_settings(settings) is True
+    group = settings["hooks"]["PreToolUse"][0]
+    cmds = [h["command"] for h in group["hooks"]]
+    assert "my-linter" in cmds and not any("auryn hook" in c for c in cmds)
+    assert group["matcher"] == "Grep|Glob|Bash|mcp__auryn__.*"  # matcher survives
+
+
+def test_remove_drops_a_group_that_held_only_ours():
+    settings = {"hooks": {"SessionStart": [
+        {"hooks": [{"type": "command", "command": "/py -m auryn hook session-start"}]},
+    ]}}
+    assert session_hook.remove_from_settings(settings) is True
+    assert "hooks" not in settings  # the only event's only group is gone
+
+
+def test_a_user_command_that_merely_mentions_ours_is_not_removed():
+    settings = {"hooks": {"SessionStart": [
+        {"hooks": [{"type": "command", "command": "printf '%s' 'auryn hook session-start'"}]},
+    ]}}
+    assert session_hook.remove_from_settings(settings) is False
+    assert settings["hooks"]["SessionStart"]  # the look-alike user hook is intact
+
+
+def test_add_replaces_our_command_but_keeps_the_user_one():
+    settings = {"hooks": {"SessionStart": [
+        {"hooks": [
+            {"type": "command", "command": "user-start"},
+            {"type": "command", "command": "/old -m auryn hook session-start"},
+        ]},
+    ]}}
+    session_hook.add_to_settings(settings, session_hook.hook_entries(_SERVER_CMD))
+    cmds = [h["command"] for g in settings["hooks"]["SessionStart"] for h in g["hooks"]]
+    assert "user-start" in cmds
+    ours = [c for c in cmds if "auryn hook session-start" in c]
+    assert len(ours) == 1 and "/py" in ours[0]  # old auryn command replaced, exactly one remains
