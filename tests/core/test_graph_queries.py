@@ -317,6 +317,51 @@ class TestShortestPath:
         result = gq.shortest_path(graph, "a", "z", directed=False)
         assert result["found"] is False
 
+    def test_undirected_sends_no_variable_length_pattern(self, graph):
+        # #891: `MATCH p = (a {id: $from})-[*d..d]-(b {id: $to})` segfaults FalkorDB 4.22, so the
+        # undirected search must stick to one-hop queries.
+        self._seed(graph)
+        real_ro_query = graph.ro_query
+        sent = []
+
+        def spy(q, *args, **kwargs):
+            sent.append(q)
+            return real_ro_query(q, *args, **kwargs)
+
+        graph.ro_query = spy
+        assert gq.shortest_path(graph, "d", "a", max_depth=6, directed=False)["found"] is True
+        assert sent and not [q for q in sent if "*" in q]
+
+    def test_undirected_prefers_the_shortest_of_several_paths(self, graph):
+        # a long route s->x1->x2->x3->t and a short one with arrows pointing both ways s<-m->t
+        graph.query(
+            """
+            CREATE (s:Class {id: 's', name: 'S'}), (t:Class {id: 't', name: 'T'}),
+                   (x1:Class {id: 'x1', name: 'X1'}), (x2:Class {id: 'x2', name: 'X2'}),
+                   (x3:Class {id: 'x3', name: 'X3'}), (m:Class {id: 'm', name: 'M'})
+            CREATE (s)-[:CALLS]->(x1), (x1)-[:CALLS]->(x2), (x2)-[:CALLS]->(x3), (x3)-[:CALLS]->(t)
+            CREATE (m)-[:REFERENCES]->(s), (m)-[:IMPORTS]->(t)
+            """
+        )
+
+        result = gq.shortest_path(graph, "s", "t", max_depth=6, directed=False)
+        assert result["hops"] == 2
+        assert [n["name"] for n in result["nodes"]] == ["S", "M", "T"]
+        assert [(e["from"], e["type"], e["to"]) for e in result["edges"]] == [
+            ("m", "REFERENCES", "s"), ("m", "IMPORTS", "t"),
+        ]
+
+        # restricting to CALLS forces the long route, walked in order
+        calls = gq.shortest_path(graph, "t", "s", max_depth=6, directed=False, edge_types=["CALLS"])
+        assert calls["hops"] == 4
+        assert [n["name"] for n in calls["nodes"]] == ["T", "X3", "X2", "X1", "S"]
+        assert gq.shortest_path(graph, "t", "s", max_depth=3, directed=False, edge_types=["CALLS"])["found"] is False
+
+    def test_undirected_depth_bound_is_inclusive(self, graph):
+        self._seed(graph)
+        assert gq.shortest_path(graph, "d", "a", max_depth=3, directed=False)["hops"] == 3
+        assert gq.shortest_path(graph, "d", "a", max_depth=2, directed=False)["found"] is False
+
     def test_missing_endpoint_returns_none(self, graph):
         self._seed(graph)
         assert gq.shortest_path(graph, "a", "does-not-exist") is None

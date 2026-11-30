@@ -1154,6 +1154,85 @@ def callees(graph: Graph, node_id: str, max_depth: int = DEFAULT_CALL_DEPTH, lim
 DEFAULT_PATH_DEPTH = 6
 
 
+def _undirected_shortest_path(
+    graph: Graph, from_id: str, to_id: str, max_depth: int, inner: str
+) -> tuple[list[Node], list[dict]] | None:
+    """Shortest undirected path from `from_id` to `to_id` within `max_depth` hops, as
+    (ordered nodes, edges in their real stored direction), or None if there is none.
+
+    Why not Cypher: FalkorDB has no undirected `shortestPath()`, and the obvious stand-in --
+    `MATCH p = (a {id: $from})-[*d..d]-(b {id: $to}) RETURN p LIMIT 1` per depth d --
+    segfaults FalkorDB 4.22 (#891). So this is a bidirectional BFS in Python: each step
+    expands the smaller frontier by one hop with a plain one-hop query (`inner` keeps the
+    edge-type filter), recording each newly reached node's parent and connecting edge. A full
+    level is expanded before checking for a meet, so the first meet is a shortest path. Only
+    ids travel during the search; one final query fetches the path's nodes and edges."""
+    if from_id == to_id:
+        return None
+    # node id -> (parent id, internal relationship id, depth from that side's root)
+    sides: list[dict[str, tuple[str | None, int | None, int]]] = [
+        {from_id: (None, None, 0)},
+        {to_id: (None, None, 0)},
+    ]
+    frontiers = [[from_id], [to_id]]
+    depths = [0, 0]
+    meet = None
+    while meet is None and frontiers[0] and frontiers[1] and depths[0] + depths[1] < max_depth:
+        side = 0 if len(frontiers[0]) <= len(frontiers[1]) else 1
+        seen, other = sides[side], sides[1 - side]
+        depths[side] += 1
+        rows = graph.ro_query(
+            f"UNWIND $ids AS fid MATCH (n:Entity {{id: fid}})-[r{inner}]-(m:Entity) "
+            "RETURN n.id, m.id, id(r)",
+            {"ids": frontiers[side]},
+            timeout=DEFAULT_QUERY_TIMEOUT_MS,
+        ).result_set
+        next_frontier: list[str] = []
+        best = None
+        for nid, mid, rid in rows:
+            if mid is None or mid in seen:
+                continue
+            seen[mid] = (nid, rid, depths[side])
+            next_frontier.append(mid)
+            if mid in other and (best is None or other[mid][2] < other[best][2]):
+                best = mid
+        frontiers[side] = next_frontier
+        meet = best
+    if meet is None:
+        return None
+
+    # Stitch the two half-paths together at `meet`: from_id ... meet ... to_id.
+    ids, rels = [meet], []
+    cur = meet
+    while sides[0][cur][0] is not None:
+        parent, rid, _ = sides[0][cur]
+        ids.insert(0, parent)
+        rels.insert(0, rid)
+        cur = parent
+    cur = meet
+    while sides[1][cur][0] is not None:
+        parent, rid, _ = sides[1][cur]
+        ids.append(parent)
+        rels.append(rid)
+        cur = parent
+
+    rows = graph.ro_query(
+        "UNWIND range(0, size($rels) - 1) AS i "
+        "MATCH (x:Entity {id: $ids[i]})-[r]-(y:Entity {id: $ids[i + 1]}) WHERE id(r) = $rels[i] "
+        "RETURN i, x, y, startNode(r).id, endNode(r).id, type(r), properties(r) ORDER BY i",
+        {"ids": ids, "rels": rels},
+        timeout=DEFAULT_QUERY_TIMEOUT_MS,
+    ).result_set
+    if len(rows) != len(rels):  # graph changed under us between the search and the fetch
+        return None
+    nodes = [row[1] for row in rows] + [rows[-1][2]]
+    edges = [
+        {"from": src, "to": dst, "type": rel_type, "properties": _visible_properties(dict(props or {}))}
+        for _, _, _, src, dst, rel_type, props in rows
+    ]
+    return nodes, edges
+
+
 def shortest_path(
     graph: Graph,
     from_id: str,
@@ -1183,12 +1262,10 @@ def shortest_path(
     on a dense hub. Two short-circuiting strategies instead:
       - directed: FalkorDB's native `shortestPath()` -- a BFS that stops at the
         first (shortest) path. It is only valid in a WITH/RETURN clause, not MATCH.
-      - undirected: FalkorDB has no undirected `shortestPath()`, so iterate the
-        depth d = 1, 2, ... and take the first *exactly-d* match with `LIMIT 1`
-        (no ORDER BY, so the engine returns the first path it finds and stops).
-        The first d that yields anything is by construction the shortest, and the
-        common case -- a short path -- is found without ever exploring the deep
-        frontier. The query timeout still backstops a pathological deep search."""
+      - undirected: FalkorDB has no undirected `shortestPath()`, and an undirected
+        variable-length MATCH between two bound endpoints crashes FalkorDB 4.22
+        (#891), so run a bidirectional BFS here with one-hop queries -- see
+        `_undirected_shortest_path`."""
     if not 1 <= max_depth <= MAX_ALLOWED_DEPTH:
         raise ValueError(f"max_depth must be between 1 and {MAX_ALLOWED_DEPTH}, got {max_depth!r}")
     start = node_summary(graph, from_id)
@@ -1200,7 +1277,7 @@ def shortest_path(
     inner = f":{type_pattern}" if type_pattern else ""  # "" or ":CALLS|WRITES"
     echo_types = list(edge_types) if edge_types else None
 
-    path = None
+    found: tuple[list[Node], list[dict]] | None = None
     if directed:
         rows = graph.ro_query(
             f"MATCH (a:Entity {{id: $from}}), (b:Entity {{id: $to}}) "
@@ -1210,42 +1287,32 @@ def shortest_path(
         ).result_set
         if rows and Path is not None and isinstance(rows[0][0], Path):
             path = rows[0][0]
+            # A relationship carries only its endpoints' *internal* ids; map them back to
+            # the real string ids via the path's own nodes.
+            internal_to_real = {n.id: n.properties.get("id") for n in path.nodes()}
+            found = path.nodes(), [
+                {
+                    "from": internal_to_real.get(e.src_node),
+                    "to": internal_to_real.get(e.dest_node),
+                    "type": e.relation,
+                    "properties": _visible_properties(dict(e.properties)),
+                }
+                for e in path.edges()
+            ]
     else:
-        for depth in range(1, max_depth + 1):
-            rows = graph.ro_query(
-                f"MATCH p = (a:Entity {{id: $from}})-[{inner}*{depth}..{depth}]-(b:Entity {{id: $to}}) "
-                "RETURN p LIMIT 1",
-                {"from": from_id, "to": to_id},
-                timeout=DEFAULT_QUERY_TIMEOUT_MS,
-            ).result_set
-            if rows and Path is not None and isinstance(rows[0][0], Path):
-                path = rows[0][0]
-                break
+        found = _undirected_shortest_path(graph, from_id, to_id, max_depth, inner)
 
-    if path is None:
+    if found is None:
         return {
             "from": start, "to": end, "directed": directed, "edge_types": echo_types,
             "found": False, "hops": 0, "nodes": [], "edges": [],
         }
 
+    nodes, edges = found
     # NB: serialize_node_LEAN (not _min) here -- shortest_path also backs the viewer's /path endpoint,
     # whose nodes replace cached data the inspector reads from node.properties; min would strip the
     # id/qualified_name/signature the viewer shows. Paths are short, so the token cost is negligible.
-    path_nodes = [serialize_node_lean(n) for n in path.nodes()]
-    # A relationship carries only its endpoints' *internal* ids; map them back to
-    # the real string ids via the path's own nodes so each edge renders with its
-    # true direction (which, for an undirected match, may run opposite to the way
-    # the path was walked).
-    internal_to_real = {n.id: n.properties.get("id") for n in path.nodes()}
-    edges = [
-        {
-            "from": internal_to_real.get(e.src_node),
-            "to": internal_to_real.get(e.dest_node),
-            "type": e.relation,
-            "properties": _visible_properties(dict(e.properties)),
-        }
-        for e in path.edges()
-    ]
+    path_nodes = [serialize_node_lean(n) for n in nodes]
     return {
         "from": start,
         "to": end,
