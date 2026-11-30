@@ -905,3 +905,14 @@ def test_claude_code_register_adds_both_session_hooks_and_deregister_removes_the
     adapter.deregister(reg)
     data = json.loads(settings.read_text())
     assert data["theme"] == "dark" and not data.get("hooks", {}).get("SessionStart")
+
+
+def test_read_config_rejects_invalid_utf8_as_runtime_error(tmp_path):
+    # CodeRabbit #889: a non-UTF-8 settings file must raise RuntimeError (not a raw
+    # UnicodeDecodeError), so best-effort callers that catch (RuntimeError, OSError) stay best-effort.
+    from auryn.core import agents
+    bad = tmp_path / "settings.json"
+    bad.write_bytes(b"\xff\xfe not utf-8")
+    import pytest
+    with pytest.raises(RuntimeError):
+        agents._read_config(bad)

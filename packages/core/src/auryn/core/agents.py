@@ -262,7 +262,12 @@ def _read_config(path: Path) -> dict:
     servers."""
     if not path.exists():
         return {}
-    text = path.read_text(encoding="utf-8")
+    try:
+        text = path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as e:
+        # not valid UTF-8 -> can't round-trip; same "refuse to clobber" contract as bad JSON. A
+        # RuntimeError (not the raw ValueError-subclass) so best-effort callers catch it uniformly.
+        raise RuntimeError(f"{path} is not valid UTF-8; refusing to overwrite it") from e
     if not text.strip():
         return {}
     try:

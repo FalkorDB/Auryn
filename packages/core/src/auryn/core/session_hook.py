@@ -183,19 +183,26 @@ def hook_entries(server_command: list[str]) -> dict[str, dict]:
 
 
 def _is_our_command(command) -> bool:
-    """True only for OUR generated invocation -- `<python> -m auryn hook <event>` (or the
-    `auryn hook <event>` console-script form) -- matched on consecutive tokens, so a user command
-    that merely mentions the text (`printf 'auryn hook session-start'`, one quoted token) is not
-    mistaken for ours."""
+    """True only for OUR generated invocation -- the module form `<python> -m auryn hook <event>`
+    that `hook_command` writes, or an `auryn hook <event>` console-script form -- matched on the
+    PROGRAM invocation, not a bare substring. A user command that merely mentions the tokens
+    (`echo auryn hook session-start`, `printf 'auryn hook session-start'`) is NOT ours and is kept
+    on reinstall/uninstall (CodeRabbit #889)."""
     import shlex
+    from pathlib import Path
 
     try:
         toks = shlex.split(str(command))
     except ValueError:
         return False
+    # console-script form: `<.../>auryn hook <event>` as the program + its args.
+    if len(toks) >= 3 and Path(toks[0]).name == "auryn" and toks[1] == "hook" and toks[2] in _HOOK_EVENTS:
+        return True
+    # module form: `<python> -m auryn hook <event>` -- the `-m auryn` is what makes it an invocation
+    # rather than a mention (a user's `echo auryn hook ...` has no preceding `-m auryn`).
     return any(
-        toks[i] == "auryn" and toks[i + 1] == "hook" and toks[i + 2] in _HOOK_EVENTS
-        for i in range(len(toks) - 2)
+        toks[i] == "-m" and toks[i + 1] == "auryn" and toks[i + 2] == "hook" and toks[i + 3] in _HOOK_EVENTS
+        for i in range(len(toks) - 3)
     )
 
 

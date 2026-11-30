@@ -193,6 +193,24 @@ def test_a_user_command_that_merely_mentions_ours_is_not_removed():
     assert settings["hooks"]["SessionStart"]  # the look-alike user hook is intact
 
 
+def test_an_unquoted_mention_of_our_tokens_is_not_removed():
+    # CodeRabbit #889: `echo auryn hook session-start` splits into the bare tokens but is a USER
+    # command, not our `-m auryn hook` / console-script invocation -- it must survive reinstall.
+    settings = {"hooks": {"SessionStart": [
+        {"hooks": [{"type": "command", "command": "echo auryn hook session-start"}]},
+    ]}}
+    assert session_hook.remove_from_settings(settings) is False
+    assert settings["hooks"]["SessionStart"][0]["hooks"][0]["command"] == "echo auryn hook session-start"
+
+
+def test_both_generated_forms_are_recognized_as_ours():
+    assert session_hook._is_our_command("/usr/bin/python3 -m auryn hook session-start")
+    assert session_hook._is_our_command("auryn hook pre-tool-use")           # console-script
+    assert session_hook._is_our_command("/opt/venv/bin/auryn hook session-start")  # path'd console-script
+    assert not session_hook._is_our_command("echo auryn hook session-start")  # mention
+    assert not session_hook._is_our_command("python -m auryn mcp && echo auryn hook session-start")
+
+
 def test_add_replaces_our_command_but_keeps_the_user_one():
     settings = {"hooks": {"SessionStart": [
         {"hooks": [
