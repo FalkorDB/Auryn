@@ -153,6 +153,35 @@ def serialize_node_min(node: Node) -> dict:
     }
 
 
+# Properties a symbol's COMPACT answer (locate results, the get_context center) never needs: the
+# list-tool drop set minus `qualified_name` (worth showing once per symbol), plus the bulky/internal
+# linkage tables.
+_COMPACT_DROP_KEYS = (_MIN_NODE_DROP_KEYS - {"qualified_name"}) | {"reexports", "linkage_aliases"}
+_SIGNATURE_CHARS = 400
+
+
+def serialize_node_compact(node: Node) -> dict:
+    """One symbol for an agent: id/label/name, its location (file_path, line_start/line_end) and
+    `signature` ALWAYS kept (a long annotated signature is trimmed to _SIGNATURE_CHARS, never
+    dropped -- the lean 200-char rule would otherwise drop it exactly where it matters), plus the
+    other small identifying props. No source, no doc, no internal/linkage keys."""
+    label = first_semantic_label(node.labels)
+    props = _visible_properties(node.properties)
+    kept = {
+        k: v for k, v in _lean_props(props).items()
+        if k not in _COMPACT_DROP_KEYS and v not in ("", [], {}, None)
+    }
+    sig = props.get("signature")
+    if isinstance(sig, str) and sig:
+        kept["signature"] = sig if len(sig) <= _SIGNATURE_CHARS else sig[:_SIGNATURE_CHARS] + "..."
+    return {
+        "id": props.get("id"),
+        "label": label,
+        "name": props.get("name") or props.get("id"),
+        "properties": kept,
+    }
+
+
 def serialize_edge(from_id: str, to_id: str, rel_type: str, rel_props) -> dict:
     """One edge in the canonical shape every edge-returning tool uses: explicit **direction**
     (`from` -> `to`), the relation `type`, and -- lifted to the top level so a caller never has to
@@ -180,7 +209,119 @@ def serialize_edge_lean(from_id: str, to_id: str, rel_type: str, rel_props) -> d
         edge["resolution"] = props["resolution"]
     if "via" in props:
         edge["via"] = props["via"]
+    if props.get("lines"):
+        edge["lines"] = sorted(props["lines"])  # cross-repo heals may union lines out of order
+    if props.get("site_code"):
+        edge["_site_code"] = props["site_code"]  # consumed by _add_call_evidence, never returned
     return edge
+
+
+# -- evidence helpers (agent-evidence design §1-§3) -----------------------------------------------
+# Every answer an agent gets should carry the evidence it would otherwise grep for: the file, the
+# line, and the code on that line. The code is cut from the node's stored `source` (no filesystem
+# read): line N of a node is `source.splitlines()[N - line_start]`.
+
+_MAX_SITES = 3  # call sites shown with code per edge (all line numbers stay in `lines`)
+# Containment edges walked up to the defining Module/Package (old-graph file fallback), including
+# nested classes and functions; bounded so a pathological nesting chain can't run away.
+# The Python ingestor binds classes with HAS_TYPE / HAS_NESTED_TYPE (not HAS_CLASS); both spellings
+# are listed so a class/method in a pre-PR graph still walks up to its defining Module/Package.
+_CONTAINS = ("HAS_FUNCTION|HAS_METHOD|HAS_TYPE|HAS_NESTED_TYPE|HAS_CLASS|HAS_NESTED_CLASS"
+             "|HAS_NESTED_FUNCTION")
+_CONTAINS_DEPTH = 8
+
+
+def _source_line(source, line_start, line) -> str | None:
+    """The stripped code on absolute `line` of a node whose `source` starts at `line_start`, or
+    None when that line is outside the stored source (decorators, a stale line, no source)."""
+    if not isinstance(source, str) or not isinstance(line_start, int) or not isinstance(line, int):
+        return None
+    idx = line - line_start
+    if idx < 0:
+        return None
+    rows = source.splitlines()
+    return rows[idx].strip() if idx < len(rows) else None
+
+
+def _sites(source, line_start, lines) -> list[dict]:
+    """Up to _MAX_SITES `{line, code}` call sites; lines whose code isn't in `source` are skipped."""
+    out = []
+    for ln in lines or []:
+        code = _source_line(source, line_start, ln)
+        if code is not None:
+            out.append({"line": ln, "code": code})
+            if len(out) == _MAX_SITES:
+                break
+    return out
+
+
+def _file_paths(graph: Graph, node_ids: list[str]) -> dict[str, str]:
+    """`file_path` per node id, normalised across ingestors: the node's own `file_path` (Python and
+    most others) or `file` (Roslyn C#); else the `path` of the File that DEFINES it (Go); else the
+    nearest containing Module/Package with a `file_path` (a Python node ingested before definitions
+    carried one -- the old-graph fallback, nested classes/functions included)."""
+    if not node_ids:
+        return {}
+    rows = graph.ro_query(
+        "MATCH (n:Entity) WHERE n.id IN $ids "
+        "OPTIONAL MATCH (f:File)-[:DEFINES]->(n) "
+        "WITH n, head(collect(f.path)) AS defined_in "
+        f"OPTIONAL MATCH (n)<-[:{_CONTAINS}*1..{_CONTAINS_DEPTH}]-(m) WHERE m.file_path IS NOT NULL "
+        "RETURN n.id, coalesce(n.file_path, n.file), defined_in, head(collect(m.file_path))",
+        {"ids": list(node_ids)},
+        timeout=DEFAULT_QUERY_TIMEOUT_MS,
+    ).result_set
+    out = {}
+    for nid, own, defined_in, inherited in rows:
+        path = own or defined_in or inherited
+        if path:
+            out[str(nid)] = str(path)
+    return out
+
+
+def _attach_file_paths(graph: Graph, nodes: list[dict]) -> list[dict]:
+    """Fill `properties.file_path` on serialized nodes that lack it (old-graph fallback)."""
+    missing = [n["id"] for n in nodes if n.get("id") and "file_path" not in n.get("properties", {})]
+    found = _file_paths(graph, missing)
+    for n in nodes:
+        if n.get("id") in found:
+            n.setdefault("properties", {})["file_path"] = found[n["id"]]
+    return nodes
+
+
+def _add_call_evidence(graph: Graph, edges: list[dict]) -> list[dict]:
+    """Add the caller's `file` and code `sites` to CALLS edges (serialize_edge_lean shape)."""
+    callers_ = sorted({e["from"] for e in edges if e.get("type") == "CALLS"})
+    if not callers_:
+        return edges
+    rows = graph.ro_query(
+        "MATCH (n:Entity) WHERE n.id IN $ids RETURN n.id, n.source, n.line_start",
+        {"ids": callers_},
+        timeout=DEFAULT_QUERY_TIMEOUT_MS,
+    ).result_set
+    src = {str(nid): (source, line_start) for nid, source, line_start in rows}
+    files = _file_paths(graph, callers_)
+    for e in edges:
+        if e.get("type") != "CALLS":
+            continue
+        if e["from"] in files:
+            e["file"] = files[e["from"]]
+        source, line_start = src.get(e["from"], (None, None))
+        sites = _sites(source, line_start, e.get("lines"))
+        stored = e.pop("_site_code", None)
+        if not sites and stored:  # a Module/Package caller: the sites were stored on the edge
+            # Keep only snippets whose line is still on the edge, THEN cap: an alias removal can leave
+            # a merged edge's `site_code` describing lines its `lines` no longer has, which would
+            # otherwise surface unrelated evidence (and crowd out the valid sites) (Copilot #886-review).
+            current = {x for x in (e.get("lines") or []) if isinstance(x, int)}
+            for item in stored:
+                ln, _, code = str(item).partition(":")
+                if ln.isdigit() and (not current or int(ln) in current):
+                    sites.append({"line": int(ln), "code": code})
+            sites = sites[:_MAX_SITES]
+        if sites:
+            e["sites"] = sites
+    return edges
 
 
 def _label_counts(graph: Graph) -> list[tuple[str, int]]:
@@ -265,7 +406,36 @@ def search_nodes(
         {"label": label, "q": q, "limit": limit},
         timeout=DEFAULT_QUERY_TIMEOUT_MS,
     ).result_set
-    return [serialize_node_lean(row[0]) for row in rows]
+    return _attach_file_paths(graph, [serialize_node_lean(row[0]) for row in rows])
+
+
+def locate_nodes(
+    graph: Graph, label: str | None, q: str | None, limit: int = DEFAULT_SEARCH_LIMIT
+) -> list[dict]:
+    """search_nodes for the agent-facing `locate` tool: same matches, each in the compact shape
+    (serialize_node_compact) with `file_path` filled from the defining module when the node lacks
+    it. search_nodes itself keeps its lean shape for the web viewer."""
+    try:
+        rows = graph.ro_query(
+            """
+            MATCH (n)
+            WHERE ($label IS NULL OR $label IN labels(n))
+              AND ($q IS NULL OR (n.name IS NOT NULL AND toLower(n.name) CONTAINS toLower($q)))
+            RETURN n
+            LIMIT $limit
+            """,
+            {"label": label, "q": q, "limit": limit},
+            timeout=DEFAULT_QUERY_TIMEOUT_MS,
+        ).result_set
+    except Exception as exc:
+        # A never-written graph key (fresh install) -- RO_QUERY rejects it ("empty key"); locate-first
+        # must come back empty, not error, so the agent reaches auryn_status. ANY OTHER failure (a
+        # connection drop, a query timeout against a real graph) must propagate -- swallowing it would
+        # tell the agent the symbol is absent and hide the real reason (Copilot #886-review).
+        if "empty key" in str(exc):
+            return []
+        raise
+    return _attach_file_paths(graph, [serialize_node_compact(row[0]) for row in rows])
 
 
 def all_nodes_and_edges(graph: Graph, limit: int = DEFAULT_ALL_LIMIT) -> dict:
@@ -786,6 +956,146 @@ def trace_entrypoint(
     }
 
 
+_PREVIEW_LINES = 40
+_MAX_RANGE_LINES = 200
+_DOC_CHARS = 300
+_CONTEXT_CALLS = 10
+_CONTEXT_NEIGHBORS = 25
+_PER_TYPE_NEIGHBORS = 10  # per edge type within a direction, so one hot type can't fill the budget
+_RANGE_RE = re.compile(r"^\s*(\d+)\s*-\s*(\d+)\s*$")
+
+
+def _numbered(source: str, line_start: int, first: int, last: int) -> list[dict]:
+    """`{line, code}` rows for absolute lines first..last (inclusive) that exist in `source`."""
+    rows = source.splitlines()
+    out = []
+    for ln in range(max(first, line_start), last + 1):
+        idx = ln - line_start
+        if idx >= len(rows):
+            break
+        out.append({"line": ln, "code": rows[idx]})
+    return out
+
+
+def context_view(graph: Graph, node_id: str, lines: str | None = None) -> dict | None:
+    """get_context's answer (agent-evidence design §2): a COMPACT package for one node instead of
+    its full source -- location (file_path, line_start/line_end), signature, a short doc, a
+    numbered `preview` of the first lines, its callers/callees WITH call sites, and lean 1-hop
+    neighbours. `lines="a-b"` returns exactly those numbered source lines (absolute line
+    numbers, capped at _MAX_RANGE_LINES) so an agent never needs to open the file for a range the
+    graph holds. None if the node doesn't exist."""
+    rng = None
+    rng_requested_end = None  # the end the caller asked for, when the cap shortened it
+    if lines is not None:
+        m = _RANGE_RE.match(str(lines))
+        if not m or int(m.group(1)) < 1 or int(m.group(2)) < int(m.group(1)):
+            raise ValueError(f"lines must look like '120-160' (start-end, start <= end), got {lines!r}")
+        first, requested_end = int(m.group(1)), int(m.group(2))
+        rng = (first, min(requested_end, first + _MAX_RANGE_LINES - 1))
+        if rng[1] < requested_end:
+            rng_requested_end = requested_end
+
+    rows = graph.ro_query(
+        "MATCH (n:Entity {id: $id}) RETURN n", {"id": node_id}, timeout=DEFAULT_QUERY_TIMEOUT_MS
+    ).result_set
+    if not rows:
+        return None
+    node = rows[0][0]
+    full = _visible_properties(node.properties)
+    center = serialize_node_compact(node)
+    doc = full.get("doc")
+    if isinstance(doc, str) and doc.strip():
+        center["properties"]["doc"] = doc.strip()[:_DOC_CHARS]
+    _attach_file_paths(graph, [center])
+
+    out: dict = {"center": center}
+    source, line_start = full.get("source"), full.get("line_start")
+    if isinstance(source, str) and source and isinstance(line_start, int):
+        total = len(source.splitlines())
+        out["source_lines_total"] = total
+        if rng is not None:
+            out["lines"] = _numbered(source, line_start, rng[0], rng[1])
+            span_end = line_start + total - 1
+            notes: list[str] = []
+            # The two conditions are independent: a request can both reach outside the stored span
+            # AND be capped at _MAX_RANGE_LINES. Report each on its own so a cap isn't hidden by the
+            # span warning -- else the caller mistakes a partial answer for the whole thing (CodeRabbit).
+            if rng[0] < line_start or rng[1] > span_end:
+                notes.append(f"this node's source spans lines {line_start}-{span_end}; lines outside "
+                             "it are not stored here -- locate/get_context the enclosing symbol")
+            if rng_requested_end is not None and rng[1] < rng_requested_end:
+                out["lines_truncated"] = True
+                notes.append(f"ranges are capped at {_MAX_RANGE_LINES} lines: showing {rng[0]}-{rng[1]} "
+                             f"of the requested {rng[0]}-{rng_requested_end}; ask for "
+                             f"lines='{rng[1] + 1}-{rng_requested_end}' next")
+            if notes:
+                out["range_note"] = " | ".join(notes)
+        else:
+            out["preview"] = _numbered(source, line_start, line_start, line_start + _PREVIEW_LINES - 1)
+            if total > _PREVIEW_LINES:
+                out["preview_note"] = (f"first {_PREVIEW_LINES} of {total} lines; pass lines='a-b' "
+                                       "for any other range")
+    elif isinstance(source, str) and source:
+        # Source without an absolute line origin (e.g. the fast C# ingestor): still show it, unnumbered.
+        rows_ = source.splitlines()
+        out["source_lines_total"] = len(rows_)
+        out["preview"] = [{"code": r} for r in rows_[:_PREVIEW_LINES]]
+        out["preview_note"] = "this node stores no line numbers; the preview is unnumbered"
+        if rng is not None:
+            out["lines"] = []
+            out["range_note"] = "this node has no stored line numbers, so a line range can't be cut"
+    elif rng is not None:
+        out["lines"] = []
+        out["range_note"] = "this node has no stored source with line numbers"
+
+    calls_in = callers(graph, node_id, 1, _CONTEXT_CALLS) or {}
+    calls_out = callees(graph, node_id, 1, _CONTEXT_CALLS) or {}
+    out["callers"] = calls_in.get("edges", [])
+    out["callees"] = calls_out.get("edges", [])
+
+    # Non-call neighbours (parameters, the containing class/module, endpoints, tables...), one entry
+    # per relationship and direction (a procedure that reads AND writes one table lists both).
+    # CALLS/INVOKES are filtered in the query, before the limit, since callers/callees cover them.
+    hood = _context_neighbors(graph, node_id, _CONTEXT_NEIGHBORS)
+    out["neighbors"] = hood["neighbors"]
+    out["truncated"] = bool(hood["truncated"]
+                            or any(c.get("truncated") or c.get("edges_truncated") for c in (calls_in, calls_out)))
+    return out
+
+
+def _context_neighbors(graph: Graph, node_id: str, limit: int) -> dict:
+    """Non-call 1-hop neighbours of `node_id` for get_context: `{neighbors, truncated}`, each entry
+    `{id, label, name, rel, dir, properties}` -- one per relationship and direction, each direction
+    bounded at `limit` AFTER CALLS/INVOKES are excluded. Within a direction each edge TYPE is capped
+    at `_PER_TYPE_NEIGHBORS` first, so one hot relationship (a File's thousands of CHANGED commits)
+    can't crowd every structural neighbour out of the window."""
+    entries: list[dict] = []
+    truncated = False
+    for direction, pattern in (("out", "-[r]->"), ("in", "<-[r]-")):
+        grouped = graph.ro_query(
+            f"MATCH (n:Entity {{id: $id}}){pattern}(m) WHERE NOT type(r) IN ['CALLS', 'INVOKES'] "
+            "WITH type(r) AS rel, collect(m) AS ms RETURN rel, ms[0..$cap], size(ms) ORDER BY rel",
+            {"id": node_id, "cap": _PER_TYPE_NEIGHBORS},
+            timeout=DEFAULT_QUERY_TIMEOUT_MS,
+        ).result_set
+        rows = []
+        for rel_type, ms, total in grouped:
+            if total > _PER_TYPE_NEIGHBORS:
+                truncated = True
+            rows.extend((rel_type, m) for m in ms)
+        if len(rows) > limit:
+            truncated = True
+            rows = rows[:limit]
+        for rel_type, m in rows:
+            n = serialize_node(m)
+            entries.append({
+                "id": n["id"], "label": n["label"], "name": n["name"], "rel": rel_type, "dir": direction,
+                "properties": {k: v for k, v in _lean_props(n["properties"]).items()
+                               if k not in _COMPACT_DROP_KEYS and v not in ("", [], {}, None)},
+            })
+    return {"neighbors": entries, "truncated": truncated}
+
+
 DEFAULT_CALL_DEPTH = 1
 
 
@@ -817,7 +1127,7 @@ def _call_neighbors(graph: Graph, node_id: str, direction: str, max_depth: int, 
         {"id": node_id, "elimit": edge_limit + 1},
         timeout=DEFAULT_QUERY_TIMEOUT_MS,
     ).result_set
-    edges = [serialize_edge_lean(f, t, ty, p) for f, t, ty, p in edge_rows[:edge_limit]]
+    edges = _add_call_evidence(graph, [serialize_edge_lean(f, t, ty, p) for f, t, ty, p in edge_rows[:edge_limit]])
     return {
         "center": center,
         "direction": direction,
