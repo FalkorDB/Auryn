@@ -53,17 +53,23 @@ def _ts_project_node(project_name, repo_uri, proj_id, target_sha, ref) -> GraphN
 
 def _ts_referenced_names(rf) -> set[str]:
     """A generous superset of the simple names a file references cross-file: call
-    names/receivers (+ `constructor` for `new X()`), heritage names, and every type ref.
-    Over-collecting is safe; the equivalence oracle catches any under-collection."""
+    names/receivers (+ `constructor` for `new X()`, `render` for a JSX element), heritage names,
+    module-scope calls, and every type ref. Over-collecting is safe; the equivalence oracle catches
+    any under-collection."""
     names: set[str] = set()
 
-    def callable_(c) -> None:
-        for call in c.calls:
+    def calls_(calls) -> None:
+        for call in calls:
             names.add(call.name)
             if call.receiver:
                 names.add(call.receiver)
             if getattr(call, "is_new", False):
                 names.add("constructor")
+            if getattr(call, "is_jsx", False):
+                names.add("render")
+
+    def callable_(c) -> None:
+        calls_(c.calls)
         names.update(c.return_type_refs)
         for p in c.params:
             names.update(p.type_refs)
@@ -85,6 +91,7 @@ def _ts_referenced_names(rf) -> set[str]:
             callable_(m)
     for ta in rf.type_aliases:
         names.update(ta.type_refs)
+    calls_(getattr(rf, "module_calls", []))
     return names
 
 
@@ -155,7 +162,11 @@ def _ts_is_broken(rf) -> bool:
     ``has_error`` files). A total parse failure (no symbols recovered) still preserves last-good."""
     if not rf.has_error:
         return False
-    return not (rf.functions or rf.classes or rf.interfaces or rf.type_aliases or rf.enums)
+    # module_calls count as recovered content too: test files and entry points often have ONLY
+    # module-scope code, and valid TS can still set has_error (e.g. Vitest's
+    # `await importOriginal<typeof import('./x')>()`) -- without this, incremental kept such a
+    # file's last-good subgraph while a full ingest emitted it (incremental != full, PR #854 review).
+    return not (rf.functions or rf.classes or rf.interfaces or rf.type_aliases or rf.enums or rf.module_calls)
 
 
 TS_SPEC = ScopedSpec(

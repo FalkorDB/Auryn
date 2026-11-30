@@ -84,6 +84,9 @@ def _line_starts(data: bytes) -> list[int]:
     return starts
 
 
+_MAX_SITE_CODE = 200  # chars of a module-scope call's source line kept for its CALLS edge
+
+
 class _Source:
     """A file's text prepared once for cheap, repeated source extraction.
 
@@ -137,6 +140,11 @@ def parse_module(source: bytes | str, path: str, package_dirs: frozenset[str] | 
                     module.functions.append(_function(node, src))
             module.calls = _module_calls(tree)
             module.local_names = _local_names(tree.body, module_scope=True)
+            for call in module.calls:  # module-scope callers store no source: keep each call's line
+                if 0 < call.line <= len(src._lines):
+                    call.code = src._lines[call.line - 1].strip()[:_MAX_SITE_CODE]
+            if module.is_package:
+                module.reexports = _reexports(tree, dotted)
         return module
     except SyntaxError as e:
         # Broken (mid-edit) code: flag it so the resync can preserve the file's last-good
@@ -186,6 +194,83 @@ def _imports(node: ast.Import | ast.ImportFrom, current_dotted: str, is_package:
         target = f"{base}.{alias.name}" if base else alias.name
         out.append(RawImport(local=alias.asname or alias.name, target=target, is_module=False))
     return out
+
+
+def _is_type_checking(test: ast.expr) -> bool:
+    return (isinstance(test, ast.Name) and test.id == "TYPE_CHECKING") or (
+        isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
+    )
+
+
+def _dynamic_import_entries(value: ast.expr, package: str) -> list[RawImport]:
+    """`{'Name': (<anything>, '.sub.mod'), ...}` -- the lazy-import table some packages (pydantic)
+    resolve in `__getattr__`. Read as a literal only; nothing is imported or evaluated. A relative
+    module ('.x', '..x') is resolved against `package`; '__module__' (the entry IS a submodule) and
+    any non-literal entry are skipped."""
+    out: list[RawImport] = []
+    if not isinstance(value, ast.Dict):
+        return out
+    for key, val in zip(value.keys, value.values):
+        if not (isinstance(key, ast.Constant) and isinstance(key.value, str)):
+            continue
+        if not (isinstance(val, ast.Tuple) and len(val.elts) == 2):
+            continue
+        mod = val.elts[1]
+        if not (isinstance(mod, ast.Constant) and isinstance(mod.value, str)) or mod.value == "__module__":
+            continue
+        name = mod.value
+        # The tuple's FIRST item names the package a relative module resolves against: a literal
+        # string (pydantic 2.11's `('pydantic_core', '.')`) overrides the declaring package, so the
+        # entry links to `pydantic_core.ValidationError`, not a discarded self-ref. The recognized
+        # `__spec__.parent` form and any other non-literal fall back to the declaring package.
+        pkg_node = val.elts[0]
+        base_pkg = pkg_node.value if isinstance(pkg_node, ast.Constant) and isinstance(pkg_node.value, str) else package
+        if name.startswith("."):
+            level = len(name) - len(name.lstrip("."))
+            base = base_pkg
+            for _ in range(level - 1):
+                base = base.rsplit(".", 1)[0] if "." in base else ""
+            rest = name[level:]
+            module_path = f"{base}.{rest}" if base and rest else (base or rest)
+        else:
+            module_path = name
+        if module_path:
+            out.append(RawImport(local=key.value, target=f"{module_path}.{key.value}", is_module=False))
+    return out
+
+
+def _reexports(tree: ast.Module, package: str) -> list[RawImport]:
+    """A package `__init__`'s re-exported names (see RawModule.reexports): top-level and
+    `if TYPE_CHECKING:` `from ... import` names, plus a literal `_dynamic_imports` table.
+    Three runtime precedences, highest last (add_reexports keeps a name's LAST entry): a
+    TYPE_CHECKING-only import stands only for a name with NO runtime binding; a lazy
+    `_dynamic_imports`/`__getattr__` entry is reached only when normal lookup misses, so an EAGER
+    `from ... import Foo` (incl. the `else:` of a TYPE_CHECKING guard, which runs at runtime) wins
+    over both."""
+    eager: list[RawImport] = []
+    lazy: list[RawImport] = []
+    typing_only: list[RawImport] = []
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom):
+            eager.extend(_imports(node, package, True))
+        elif isinstance(node, ast.If) and _is_type_checking(node.test):
+            for sub in node.body:  # the `if TYPE_CHECKING:` branch is typing-only
+                if isinstance(sub, ast.ImportFrom):
+                    typing_only.extend(_imports(sub, package, True))
+            for sub in node.orelse:  # its `else:` runs at runtime -- an eager binding
+                if isinstance(sub, ast.ImportFrom):
+                    eager.extend(_imports(sub, package, True))
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if any(isinstance(t, ast.Name) and t.id == "_dynamic_imports" for t in targets) and node.value is not None:
+                lazy.extend(_dynamic_import_entries(node.value, package))
+    eager_names = {ri.local for ri in eager}
+    runtime_names = eager_names | {ri.local for ri in lazy}
+    # Order low->high precedence so the winning binding is each name's last entry: typing-only
+    # (unbound names) < lazy `__getattr__` entries (no eager binder) < eager imports.
+    return ([ri for ri in typing_only if ri.local not in runtime_names]
+            + [ri for ri in lazy if ri.local not in eager_names]
+            + eager)
 
 
 def _resolve_from_base(node: ast.ImportFrom, current_dotted: str, is_package: bool) -> str:

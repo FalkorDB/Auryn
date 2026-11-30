@@ -13,7 +13,9 @@ owning struct's fields (plus the method's own params) to type the receiver.
 Name-based only -- this is the fast tree-sitter engine, so every CALLS edge is stamped
 `resolution="name"`. A future deep rust-analyzer/rustc pass would re-emit the same node ids with
 a stronger provenance (the two-phase model). Ambiguous or unresolved references produce no edge
-rather than a wrong guess -- the same trade-off as the Java/C#/PL-SQL ingestors."""
+rather than a wrong guess -- the same trade-off as the Java/C#/PL-SQL ingestors. An unknown-receiver
+method call narrows same-named candidates by ARITY first (Rust has no overloading, so a method with
+a different parameter count can never be the target, #872); what stays ambiguous is dropped."""
 
 from __future__ import annotations
 
@@ -115,7 +117,7 @@ class RustGraphIndex:
 
     types: list = field(default_factory=list)          # _TypeEntry stubs (non-emit types)
     func_by_name: dict = field(default_factory=dict)   # name -> [(func_id, scope_id)]
-    method_by_name: dict = field(default_factory=dict)  # name -> [(owner_type_id, method_id, owner_name)]
+    method_by_name: dict = field(default_factory=dict)  # name -> [(owner_type_id, method_id, owner_name, param_count, takes_self)]
     # Segments of project MODULES declared by surviving (non-emit) files. The `_external_path` guard
     # drops a call whose leading segment names a project module (an intra-project ref), so this set must
     # span the WHOLE project -- emit modules alone (c.module_nodes) would miss a module declared in a
@@ -174,16 +176,19 @@ def callable_locations(raw_files, project_id: str) -> list[CallableLocation]:
     raw_files = sorted(raw_files, key=lambda rf: _norm(rf.path))
     c = _Collected()
     fid_to_path: dict[str, str] = {}
+    cid_of_fid: dict[str, str] = {}
     for rf in raw_files:
         fid = ids.file_id(project_id, rf.path)
         fid_to_path[fid] = _norm(rf.path)
         ct = cargo.crate_target_for_path(rf.path)
         cid = ids.crate_id(project_id, ct.package_dir, ct.kind, ct.name)
+        cid_of_fid[fid] = cid
         _collect(rf, cid, "Crate", cid, fid, "", c)
 
     type_index: dict[str, list[_TypeEntry]] = defaultdict(list)
     for e in c.types:
         type_index[e.name].append(e)
+    project_modules = {segment for _mid, segment, _dotted, _decl in c.module_nodes}
 
     out: list[CallableLocation] = []
 
@@ -197,9 +202,18 @@ def callable_locations(raw_files, project_id: str) -> list[CallableLocation]:
             continue
         for m in e.raw.trait_methods:
             add(ids.method_id(e.type_id, m.name, [p.type for p in m.parameters]), "Method", e.file_id, m)
-    for impl_file_id, impl in c.impls:
-        owner = _resolve_target(impl.type_name, type_index)
+    for impl_file_id, impl, impl_uses in c.impls:
+        qualified, explicit = _foreign_type_qualified(impl, impl_uses, type_index, project_modules)
+        owner = None if explicit else _resolve_target(impl.type_name, type_index)
         if owner is None:
+            # Foreign-type impl (#861): key the methods under the SAME per-crate stub id the full
+            # pass authors, so deep-pass CALLS edges land on the real nodes (byte-identical ids).
+            if qualified is None:
+                continue
+            stub_tid = ids.foreign_type_id(cid_of_fid.get(impl_file_id, ""), qualified)
+            for m in impl.methods:
+                add(ids.method_id(stub_tid, m.name, [p.type for p in m.parameters], trait_name=impl.trait_name),
+                    "Method", impl_file_id, m)
             continue
         for m in impl.methods:
             add(ids.method_id(owner.type_id, m.name, [p.type for p in m.parameters], trait_name=impl.trait_name),
@@ -225,6 +239,7 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
     file_ids: dict[str, str] = {}
     crate_id_of: dict[str, str] = {}        # file path -> owning crate id (the scope root)
     crate_name_of_fid: dict[str, str] = {}  # file id   -> owning crate name (for ADR 0004 linkage)
+    crate_id_of_fid: dict[str, str] = {}    # file id   -> owning crate id (foreign-stub keying, #861)
     c = _Collected()
     for rf in raw_files:
         fid = ids.file_id(project_id, rf.path)
@@ -242,6 +257,7 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
         cname = ct.name if ct.package_dir else project_id.split("://", 1)[-1]
         crate_id_of[rf.path] = cid
         crate_name_of_fid[fid] = cname
+        crate_id_of_fid[fid] = cid
         c.package_nodes.setdefault(pid, (_package_name(ct.package_dir, project_id), ct.package_dir))
         c.crate_nodes.setdefault(cid, (cname, ct.kind, ct.package_dir, pid))
         c.crate_defs.add((fid, cid))
@@ -320,7 +336,10 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
                 type_fields.setdefault(e.type_id, {f.name: f.type for f in e.raw.fields if f.type})
 
     callables: list[_Callable] = []
-    method_index: dict[str, list[tuple[str, str, str]]] = defaultdict(list)  # name -> (owner_id, mid, owner_name)
+    # name -> (owner_id, mid, owner_name, param_count, takes_self) -- param_count excludes `self`,
+    # matching a call site's arg_count, so an unknown-receiver call can be disambiguated by arity;
+    # takes_self lets method syntax (`x.name()`) skip associated fns, which it can never target (#872).
+    method_index: dict[str, list[tuple[str, str, str, int, bool]]] = defaultdict(list)
     function_index: dict[str, list[tuple[str, str]]] = defaultdict(list)  # name -> (func_id, scope_id)
 
     # trait-declared methods bind to the Interface itself.
@@ -330,20 +349,46 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
         for m in e.raw.trait_methods:
             mid = ids.method_id(e.type_id, m.name, [p.type for p in m.parameters])
             callables.append(_Callable(mid, "Method", e.scope_id, e.type_id, e.kind, e.type_id, m, file_id=e.file_id))
-            method_index[m.name].append((e.type_id, mid, e.name))
+            method_index[m.name].append((e.type_id, mid, e.name, len(m.parameters), not m.is_associated))
 
     # impl-block methods bind to their resolved target type (the impl block's own file DEFINES them).
+    # An impl whose `Self` type is NOT a project type -- `impl LocalTrait for orx_tree::DynNode` --
+    # still defines real local methods (#861): they bind to a per-crate FOREIGN-TYPE STUB (a Struct
+    # node with resolved=false, emitted in pass 1), keyed by the type's written/`use`-resolved path.
+    # That makes the bodies searchable, lets a diff map to them, and gives the deep (SCIP) pass a
+    # landing node to re-point trait-decl edges at. The stub never enters type_index: project-type
+    # resolution, the `_external_path` guard and DEPENDS_ON must behave exactly as before (and as
+    # resolve_incremental's graph seed reproduces -- see read_rust_index's `.externtype.` filter).
     impl_methods: list[tuple[_TypeEntry, "object", str]] = []  # (owner, RawImpl, impl_file_id) for IMPLEMENTS pass
-    for impl_file_id, impl in c.impls:
-        owner = _resolve_target(impl.type_name, type_index)
+    foreign_stubs: dict[str, tuple[_TypeEntry, str, str]] = {}  # stub id -> (entry, qualified, origin)
+    foreign_defs: set[tuple[str, str]] = set()  # (file_id, stub_id): File-DEFINES provenance (ADR 0005)
+    for impl_file_id, impl, impl_uses in c.impls:
+        qualified, explicit = _foreign_type_qualified(impl, impl_uses, type_index, project_modules)
+        # A project type wins ONLY for a non-explicit (bare, non-use-bound) name -- an ordinary
+        # inherent/trait impl on a local type. An explicitly qualified/`use`-bound foreign target
+        # skips the project lookup so a same-named project type can't capture its methods (#886).
+        owner = None if explicit else _resolve_target(impl.type_name, type_index)
         if owner is None:
-            continue  # impl targets a non-project type -> its methods have no landing node
+            if qualified is None or not impl.methods:
+                continue  # blanket/primitive/project-dangling impl, or nothing to land -- as before
+            stub_id = ids.foreign_type_id(crate_id_of_fid.get(impl_file_id, ""), qualified)
+            known = foreign_stubs.get(stub_id)
+            if known is not None:
+                owner = known[0]
+            else:
+                origin = "stdlib" if qualified.split("::", 1)[0] in _STDLIB_ROOTS else "external"
+                owner = _TypeEntry(stub_id, "Struct", impl.type_name,
+                                   scope_id=crate_id_of_fid.get(impl_file_id, ""), scope_label="Crate",
+                                   file_id=impl_file_id, raw=RawType(kind="Struct", name=impl.type_name))
+                foreign_stubs[stub_id] = (owner, qualified, origin)
+                type_by_id.setdefault(stub_id, owner)  # _real_linkage's owner lookup; NOT type_index
+            foreign_defs.add((impl_file_id, stub_id))
         impl_methods.append((owner, impl, impl_file_id))
         for m in impl.methods:
             mid = ids.method_id(owner.type_id, m.name, [p.type for p in m.parameters], trait_name=impl.trait_name)
             callables.append(_Callable(mid, "Method", owner.scope_id, owner.type_id, owner.kind, owner.type_id, m,
                                        file_id=impl_file_id, impl_generics=tuple(impl.type_parameters)))
-            method_index[m.name].append((owner.type_id, mid, owner.name))
+            method_index[m.name].append((owner.type_id, mid, owner.name, len(m.parameters), not m.is_associated))
 
     # free functions.
     for scope_id, scope_label, fid, fn in c.funcs:
@@ -378,6 +423,20 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
         for it in _emit_type(e):
             if _once(it):
                 yield it
+    # Foreign-type stubs (#861): a landing node per (crate, foreign type) for impl-for-foreign-type
+    # methods. resolved=false marks it a stand-in (the real definition lives in another crate);
+    # origin classifies the path root like `_external_path` does. No HAS_TYPE/DEFINED_IN -- the type
+    # isn't declared in any project scope; the per-impl-file DEFINES is the ownership handle the
+    # delta-sync engine GCs it by when the last impl file drops it (ADR 0005). No linkage_key:
+    # this repo does NOT define the type, so cross-repo healing must never land on the stub.
+    for stub_id in sorted(foreign_stubs):
+        entry, qualified, origin = foreign_stubs[stub_id]
+        node = GraphNode("Struct", {"id": stub_id}, {
+            "name": entry.name, "qualified_name": qualified, "resolved": False, "origin": origin})
+        if _once(node):
+            yield node
+    for fid, sid in sorted(foreign_defs):
+        yield GraphEdge("DEFINES", "File", {"id": fid}, "Struct", {"id": sid})
     # callable NODES are emitted in pass 2 (below), once their calls are resolved -- the node carries an
     # `unresolved_calls` count that is only known after resolution (#792).
     for scope_id, scope_label, file_id, rc in c.consts:
@@ -410,8 +469,13 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
 
     for cal in callables:
         cal_crate = crate_name_of_fid.get(cal.file_id) or project_id.split("://", 1)[-1]
+        # The caller's crate id keys any foreign-type stub it reaches (#861): a foreign stub is
+        # per-crate, and a local `impl ... for foreign::Type` is only visible to callers in its
+        # own crate, so a qualified receiver/path resolves against this crate's stub ids (#886).
+        caller_crate_id = crate_id_of_fid.get(cal.file_id, "")
         call_items, unresolved_calls = _resolve_calls(cal, type_fields, type_index, function_index,
-                                                      method_index, project_modules, emitted_externs, type_by_id)
+                                                      method_index, project_modules, emitted_externs,
+                                                      type_by_id, caller_crate_id)
         for it in _emit_callable_node(cal, _real_linkage(cal, cal_crate, dotted_by_id, type_by_id), unresolved_calls):
             if _once(it):
                 yield it
@@ -434,7 +498,10 @@ def _collect(scope, scope_id: str, scope_label: str, root_id: str, file_id: str,
     for rc in getattr(scope, "consts", []):
         c.consts.append((scope_id, scope_label, file_id, rc))
     for impl in getattr(scope, "impls", []):
-        c.impls.append((file_id, impl))
+        # Carry the impl's IMMEDIATE lexical scope's `use` paths (the file's, or an inline `mod`'s
+        # own -- Rust modules don't inherit the parent's imports): they qualify an
+        # `impl Trait for foreign::Type` to the crate the type really comes from (#861).
+        c.impls.append((file_id, impl, tuple(getattr(scope, "uses", ()))))
     for m in getattr(scope, "modules", []):
         child_dotted = f"{dotted}.{m.name}" if dotted else m.name
         mid = ids.module_id(root_id, child_dotted)  # root_id is the owning crate id (stays constant
@@ -557,6 +624,88 @@ def _method_on_type(type_id: str, name: str, method_index) -> str | None:
     return sorted(matches, key=lambda c: c[1])[0][1] if matches else None
 
 
+def _use_path_for(name: str, uses) -> str | None:
+    """The full path this file's `use` declarations bind `name` to -- `a::b::Name` for
+    `use a::b::Name` / `use a::b::{Name, ...}` / `use a::b::Real as Name` -- or None (glob
+    imports, prelude types). Lexicographically-first match, so the pick is order-independent."""
+    hits = []
+    for u in uses:
+        path, _, alias = u.partition(" as ")
+        path = path.strip()
+        bound = alias.strip() if alias else path.rsplit("::", 1)[-1]
+        if bound == name and "::" in path:
+            hits.append(path)
+    return min(hits) if hits else None
+
+
+def _foreign_type_qualified(impl, uses, type_index, project_modules) -> tuple[str | None, bool]:
+    """`(qualified, explicit)` for keying an impl-for-FOREIGN-type stub (#861).
+
+    `qualified` is None when the impl must get no stub: a blanket impl (`impl<T> Trait for T`), a
+    primitive/keyword target, or a project-rooted/relative path (an intra-project dangling ref a
+    resync cleans up, not materializes -- the same rules as `_external_path`).
+
+    `explicit` is True when the target is DEFINITELY foreign -- a written qualified path
+    (`impl Tr for orx_tree::DynNode` -> "orx_tree::DynNode") or a `use`-bound external name. An
+    explicit foreign target binds to a stub even when a project type shares the simple name (the
+    qualification disambiguates it -- Copilot #886). `explicit` is False for a bare, non-`use`-bound
+    name (`impl Tr for DynNode`): a project type of that name wins, and only with none does the bare
+    name become a glob/prelude-import stub."""
+    name = impl.type_name
+    if not name or name in impl.type_parameters or name in _NON_TYPE_TOKENS:
+        return None, False
+    path = impl.type_path or _use_path_for(name, uses)
+    if path is not None:
+        first = path.split("::", 1)[0]
+        if first in _PROJECT_PATH_ROOTS or first in project_modules or first in type_index:
+            return None, False  # project-relative / names a project module or type -> not foreign
+        return path, True  # written-qualified or `use`-bound -> definitely foreign
+    return name, False  # bare fallback name -> only a stub if no project type claims it
+
+
+def _qualified_receiver_path(type_text: str | None) -> str | None:
+    """The `::`-qualified type path a receiver/qualifier writes (`&foo::Thing<'a>` -> "foo::Thing"),
+    or None if it names no qualified foreign type (bare `Thing`, a primitive, or a project-rooted
+    `crate::X`). Lets a known qualified receiver disambiguate two foreign types that share a simple
+    name (Copilot #886)."""
+    if not type_text:
+        return None
+    base = type_text.lstrip("&").strip()
+    base = re.sub(r"^'\w+\s+", "", base)            # drop a reference lifetime
+    base = base.replace("mut ", "").strip()
+    base = base.split("<", 1)[0].strip()            # drop generic arguments
+    if "::" not in base:
+        return None
+    if base.split("::", 1)[0] in _PROJECT_PATH_ROOTS:
+        return None
+    return base
+
+
+def _foreign_method(name: str, method_index, *, owner_type_id: str | None = None,
+                    owner_name: str | None = None, arg_count: int | None = None,
+                    require_self: bool = False) -> str | None:
+    """A method some local `impl ... for <foreign type>` block defined (#861), on a foreign-type
+    stub (ids carry the `.externtype.` marker). `owner_type_id` matches the EXACT per-crate stub
+    (a fully-qualified receiver/path -- disambiguates two same-leaf foreign types, #886);
+    `owner_name` matches by the stub's simple name (a bare receiver). Mirrors the project-type
+    rules: method syntax skips associated fns (require_self) and disambiguates by arity (#872);
+    a tie resolves to nothing, falling back to the extern-placeholder path -- exactly what
+    happened before the stub existed."""
+    cands = [c for c in method_index.get(name, ()) if ".externtype." in c[0]]
+    if owner_type_id is not None:
+        cands = [c for c in cands if c[0] == owner_type_id]
+    elif owner_name is not None:
+        cands = [c for c in cands if c[2] == owner_name]
+    if require_self:
+        cands = [c for c in cands if c[4]]
+    if arg_count is not None:
+        cands = [c for c in cands if c[3] == arg_count]
+    by_id: dict[str, tuple] = {}
+    for c in cands:
+        by_id.setdefault(c[1], c)
+    return next(iter(by_id)) if len(by_id) == 1 else None
+
+
 def _referenced_names(type_text: str | None) -> list[str]:
     if not type_text:
         return []
@@ -604,7 +753,7 @@ def _external_path(call, type_index, project_modules) -> "_External | None":
 
 
 def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index, function_index,
-                  method_index, project_modules):
+                  method_index, project_modules, caller_crate_id: str = ""):
     """A resolved local target `(target_id, target_label, extra_props)`, an `_External` placeholder
     for a nameable out-of-project callee (ADR 0004), or None to drop (unnameable, or an
     intra-project dangling reference a resync should clean up rather than materialize)."""
@@ -627,6 +776,21 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
                 mid = _method_on_type(tgt.type_id, call.name, method_index)
                 if mid:
                     return mid, "Method", {"receiver_type": tgt.name}
+            else:
+                # `DynNode::assoc()` / `foo::Thing::assoc()` where the type is a foreign one a local
+                # impl extends (#861). A fully-qualified path keys the exact per-crate stub first, so
+                # two same-leaf foreign types don't collide (#886); a bare qualifier falls back to a
+                # leaf-name match. No arity filter, matching the project-type path above (path syntax
+                # may pass the receiver as the first argument, so arg_count isn't comparable).
+                qpath = _qualified_receiver_path(call.path)
+                if qpath is not None:
+                    mid = _foreign_method(call.name, method_index,
+                                          owner_type_id=ids.foreign_type_id(caller_crate_id, qpath))
+                    if mid:
+                        return mid, "Method", {"receiver_type": q}
+                mid = _foreign_method(call.name, method_index, owner_name=q)
+                if mid:
+                    return mid, "Method", {"receiver_type": q}
         cands = function_index.get(call.name)  # a `module::func()` free-function call
         if cands:
             return sorted(cands)[0][0], "Function", {}
@@ -650,6 +814,23 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
                     mid = _method_on_type(tgt.type_id, call.name, method_index)
                     if mid:
                         return mid, "Method", {"receiver_type": tgt.name}
+            # A foreign receiver type whose method a local `impl Trait for <foreign>` block defined
+            # (#861) -- resolve to the real method instead of an extern placeholder. A fully-qualified
+            # receiver (`x: foo::Thing`) keys the exact per-crate stub, so two same-leaf foreign types
+            # don't collide (#886); a bare receiver falls back to a leaf-name match. Method syntax:
+            # skip associated fns, arity-disambiguate (#872); a tie falls through to the placeholder.
+            qpath = _qualified_receiver_path(rtype)
+            if qpath is not None:
+                mid = _foreign_method(call.name, method_index,
+                                      owner_type_id=ids.foreign_type_id(caller_crate_id, qpath),
+                                      arg_count=call.arg_count, require_self=True)
+                if mid:
+                    return mid, "Method", {"receiver_type": qpath.rsplit("::", 1)[-1]}
+            for tn in names:
+                mid = _foreign_method(call.name, method_index, owner_name=tn,
+                                      arg_count=call.arg_count, require_self=True)
+                if mid:
+                    return mid, "Method", {"receiver_type": tn}
             # Receiver's type is known but no project type owns the method. If its head (outermost)
             # type is a project type, this is an intra-project dangling call -> drop; otherwise the
             # receiver is an external type (`String`, `Vec`, another crate's) -> a nameable method.
@@ -659,14 +840,37 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
             qualified = f"{head}::{call.name}"
             return _External(ids.extern_function_key(qualified), "Method", call.name, qualified,
                              "external", {"receiver_type": head})
-    cands = method_index.get(call.name)  # unknown receiver -> deterministic name-based pick
-    if cands:
-        pick = sorted(cands, key=lambda x: x[1])[0][1]
-        # >1 project method shares this name and the receiver type is unknown -> the pick is a guess.
-        # Keep the best-effort edge but mark it `_approx` so _resolve_calls counts it as unresolved
-        # (the concrete callee is uncertain). A `_approx` key is internal -- stripped before the edge.
-        return pick, "Method", ({"_approx": True} if len(cands) > 1 else {})
-    return None  # unknown receiver, no project method by that name -> can't name it -> drop
+    # Unknown receiver -> name-based, arity-disambiguated. Foreign-type stub methods (#861) stay
+    # OUT of this: the trait's own declaration is the conservative pre-stub target and must keep
+    # winning (counting the stub's method too would make every such call ambiguous -> dropped,
+    # a recall regression; the deep pass re-points trait-decl edges at the concrete impl).
+    cands = [cand for cand in method_index.get(call.name, ()) if ".externtype." not in cand[0]]
+    if not cands:
+        return None  # unknown receiver, no project method by that name -> can't name it -> drop
+    # One entry per method id FIRST: cfg-gated duplicate definitions share the id (one target, not
+    # an ambiguity), and keeping the FIRST entry keeps this judgment aligned with the node the
+    # `_once` dedup authored -- whose is_associated/Parameter props are exactly what the incremental
+    # seed reads back, so full and incremental shape-filter identically (#884 review).
+    by_id: dict[str, tuple] = {}
+    for cand in cands:
+        by_id.setdefault(cand[1], cand)
+    # Method syntax dispatches on a receiver: an associated fn (`Store::new`) can never be the
+    # target of `x.name()`, so it must not block the one method that can be (#872 review).
+    picked = [cand for cand in by_id.values() if cand[4]]
+    if call.arg_count is not None:
+        # Rust has no overloading, so a same-named method with a different parameter count can never
+        # be this call's target -- the zero-arg `a.check()` must not edge to `B::check(&self, name)`
+        # (#872). `param_count` excludes `self`, matching `arg_count`'s receiver exclusion.
+        picked = [cand for cand in picked if cand[3] == call.arg_count]
+    if not picked:
+        return None  # every same-named project method has the wrong shape -> drop, don't guess
+    if len(picked) > 1:
+        # Several same-named, same-arity project methods and no receiver type: a pick would be a
+        # coin flip that poisons `who_calls` in both directions. No edge, per the module contract
+        # ("ambiguous ... produce no edge rather than a wrong guess"); the site still counts as
+        # unresolved via the None return, and the deep rust-analyzer pass resolves it properly.
+        return None
+    return picked[0][1], "Method", {}
 
 
 def _is_incomplete_dispatch(call, member_types: dict[str, str], generics: set[str], in_trait: bool = False) -> bool:
@@ -694,16 +898,17 @@ def _is_incomplete_dispatch(call, member_types: dict[str, str], generics: set[st
 
 
 def _resolve_calls(cal: _Callable, type_fields, type_index, function_index, method_index,
-                   project_modules, emitted_externs: set[str], type_by_id) -> tuple[list[GraphNode | GraphEdge], int]:
+                   project_modules, emitted_externs: set[str], type_by_id,
+                   caller_crate_id: str = "") -> tuple[list[GraphNode | GraphEdge], int]:
     """Resolve a callable's call sites ONCE -> (CALLS edges + extern placeholder nodes, unresolved
     count). A call site is counted as unresolved -- meaning this callable's callees (and the callers of
     its unknown targets) may be incomplete -- when:
-      * it produced no edge (unknown receiver / intra-project dangling);
+      * it produced no edge (unknown receiver / intra-project dangling / an ambiguous unknown-receiver
+        call that several same-named, same-arity project methods could satisfy, #872);
       * it's a macro-internal call-like site (`cal.raw.unresolved_macro_calls`);
       * it's a generic / `dyn` / `impl` dispatch (method on such a receiver, or a `T::assoc()` path):
         the edge, if any, targets a type-variable placeholder or a trait decl -- NOT the concrete
-        method -- so this counts EVEN when it resolved to a project node (_is_incomplete_dispatch);
-      * it's an ambiguous unknown-receiver name pick (`_approx`, >1 project method by that name).
+        method -- so this counts EVEN when it resolved to a project node (_is_incomplete_dispatch).
     A plain stdlib/other-crate external (concrete receiver type, or a concrete path) is genuinely
     external and reconciles cross-repo, so it does NOT count. Generics in scope = the method's own +
     its enclosing impl block's + its owning type's (so `impl<T> Foo<T>` method params counted too)."""
@@ -722,15 +927,15 @@ def _resolve_calls(cal: _Callable, type_fields, type_index, function_index, meth
     emitted: set[str] = set()
     unresolved = cal.raw.unresolved_macro_calls  # macro-internal calls never produce an edge
     for call in cal.raw.calls:
-        hit = _resolve_call(call, cal, member_types, type_index, function_index, method_index, project_modules)
-        approx = isinstance(hit, tuple) and hit[2].pop("_approx", False)  # strip the internal marker
+        hit = _resolve_call(call, cal, member_types, type_index, function_index, method_index,
+                            project_modules, caller_crate_id)
         if hit is None:
             unresolved += 1  # a nameable-but-unresolved call site -> no edge, flag incompleteness
             continue
         # An edge IS emitted below, but count the site as unresolved when it can't name the concrete
         # callee -- a generic/dyn/impl dispatch (even one resolved to a project trait decl, whose real
-        # impls stay unknown) or an ambiguous unknown-receiver name pick. Per call site, before dedup.
-        if approx or _is_incomplete_dispatch(call, member_types, generics, in_trait):
+        # impls stay unknown). Per call site, before dedup.
+        if _is_incomplete_dispatch(call, member_types, generics, in_trait):
             unresolved += 1
         if isinstance(hit, _External):
             # Unresolved but nameable (stdlib / other-crate / external type): a placeholder node
