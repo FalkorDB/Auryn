@@ -6,6 +6,17 @@ All notable changes to Auryn are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+- **Rust: methods in `impl LocalTrait for other_crate::Type` blocks get nodes** (#861). They
+  used to vanish — unsearchable bodies, diffs inside them mapping to no function, and (after
+  #859) the deep pass retiring their call edges with nothing to re-point at. They now land on a
+  per-crate foreign-type stub (`Struct` with `resolved: false` and the type's written or
+  `use`-resolved path), carry full source/line spans, `IMPLEMENTS` the local trait, and are
+  resolved as call targets when the receiver's type is known (`node.get_vars()` on a
+  `DynNode`-typed value) or via path syntax (`DynNode::make()`). Unknown-receiver calls still
+  conservatively bind to the trait declaration; blanket impls (`impl<T> Tr for T`) are
+  unchanged.
+
 ### Changed
 - Relicensed the project from the Server Side Public License (SSPL-1.0) to the
   **MIT License**. MIT covers Auryn's own code in the repository and all subsequent

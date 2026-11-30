@@ -346,3 +346,18 @@ def test_macro_raw_string_does_not_hide_following_call():
 def test_macro_raw_string_with_embedded_quote_counts_zero_when_callfree():
     rf = _parse('fn f() { println!(r#"value "{}" done"#); }')
     assert {f.name: f for f in rf.functions}["f"].unresolved_macro_calls == 0
+
+
+def test_impl_type_path_captures_qualified_self_type():
+    # #861: the written path of the impl's Self type, generics stripped; None when unqualified.
+    rf = parse_source(
+        b"pub trait Tr { fn go(&self); }\n"
+        b"impl Tr for orx_tree::DynNode<'_, u32> { fn go(&self) {} }\n"
+        b"impl Tr for Plain { fn go(&self) {} }\n",
+        "a.rs",
+    )
+    by_name = {}
+    for impl in rf.impls:
+        by_name.setdefault(impl.type_name, impl)
+    assert by_name["DynNode"].type_path == "orx_tree::DynNode"
+    assert by_name["Plain"].type_path is None

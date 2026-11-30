@@ -434,3 +434,125 @@ def test_incremental_seed_carries_owner_generics():
     methods = {n.properties.get("name"): n for n in items
                if type(n).__name__ == "GraphNode" and n.label == "Method"}
     assert methods["f"].properties["unresolved_calls"] >= 1
+
+
+# -- impl-for-foreign-type methods (#861) ----------------------------------------------------
+
+_FOREIGN_IMPL = {
+    "runtime.rs": (
+        "use orx_tree::DynNode;\n"
+        "pub trait GetVariables { fn get_variables(&self) -> u32; }\n"
+        "impl<T> GetVariables for orx_tree::DynNode<'_, T> {\n"
+        "    fn get_variables(&self) -> u32 { 42 }\n"
+        "}\n"
+    ),
+}
+_STUB = "~.externtype.orx_tree.dynnode"
+_STUB_METHOD = _STUB + ".method.get_variables()#getvariables"
+
+
+def test_foreign_impl_methods_get_nodes_under_a_stub():
+    # The issue's shape: `impl LocalTrait for other_crate::Type` -- the methods are real local
+    # definitions and must land as Method nodes (searchable source, line spans, DEFINES provenance),
+    # owned by a per-crate foreign-type stub marked resolved=false.
+    nodes, edges = _resolve(_FOREIGN_IMPL)
+    stub = next(n for n in nodes if n.label == "Struct" and n.key["id"].endswith(".externtype.orx_tree.dynnode"))
+    assert stub.properties["name"] == "DynNode"
+    assert stub.properties["qualified_name"] == "orx_tree::DynNode"
+    assert stub.properties["resolved"] is False
+    assert stub.properties["origin"] == "external"
+    assert (_STUB, _STUB_METHOD) in _edges(edges, "HAS_METHOD")
+    method = next(n for n in nodes if n.label == "Method" and n.key["id"].endswith("#getvariables"))
+    assert method.properties["line_start"] == 4 and "42" in method.properties["source"]
+    defines = _edges(edges, "DEFINES")
+    assert any(dst == _STUB for (_src, dst) in defines)          # File -DEFINES-> stub (GC handle)
+    assert any(dst == _STUB_METHOD for (_src, dst) in defines)   # File -DEFINES-> method
+    # the stub IMPLEMENTS the local trait, like any project type would
+    assert (_STUB, "~.trait.getvariables") in _edges(edges, "IMPLEMENTS")
+
+
+def test_foreign_impl_qualified_by_use_declaration():
+    # Unqualified `impl Tr for DynNode` + `use orx_tree::DynNode` -> same stub key as the written path.
+    nodes, _ = _resolve({"a.rs": (
+        "use orx_tree::DynNode;\n"
+        "pub trait Tr { fn go(&self); }\n"
+        "impl Tr for DynNode { fn go(&self) {} }\n"
+    )})
+    assert any(n.key["id"].endswith(".externtype.orx_tree.dynnode") for n in nodes if n.label == "Struct")
+
+
+def test_foreign_impl_qualified_by_use_alias():
+    # `use x::Real as Z; impl Tr for Z` keys the stub by the real path, not the alias.
+    nodes, _ = _resolve({"a.rs": (
+        "use orx_tree::Real as Z;\n"
+        "pub trait Tr { fn go(&self); }\n"
+        "impl Tr for Z { fn go(&self) {} }\n"
+    )})
+    assert any(n.key["id"].endswith(".externtype.orx_tree.real") for n in nodes if n.label == "Struct")
+
+
+def test_foreign_impl_bare_name_and_stdlib_origin():
+    nodes, _ = _resolve({"a.rs": (
+        "pub trait Tr { fn go(&self); }\n"
+        "impl Tr for GlobImported { fn go(&self) {} }\n"      # no use -> bare-name key, external
+        "impl Tr for std::vec::Vec<u8> { fn go(&self) {} }\n"  # std path -> origin stdlib
+    )})
+    stubs = {n.key["id"].split(".externtype.")[-1]: n.properties
+             for n in nodes if n.label == "Struct" and ".externtype." in n.key["id"]}
+    assert stubs["globimported"]["origin"] == "external"
+    assert stubs["std.vec.vec"]["origin"] == "stdlib"
+
+
+def test_blanket_and_project_dangling_impls_still_get_nothing():
+    nodes, edges = _resolve({"a.rs": (
+        "pub trait Tr { fn go(&self); }\n"
+        "impl<T> Tr for T { fn go(&self) {} }\n"            # blanket: target is a type variable
+        "impl Tr for crate::gone::Thing { fn go(&self) {} }\n"  # project-rooted dangling ref
+    )})
+    assert not any(".externtype." in n.key["id"] for n in nodes if n.label == "Struct")
+    # only the trait's own declared method exists
+    assert sum(1 for n in nodes if n.label == "Method") == 1
+
+
+def test_receiver_typed_call_resolves_to_foreign_impl_method():
+    files = dict(_FOREIGN_IMPL)
+    files["caller.rs"] = (
+        "use orx_tree::DynNode;\n"
+        "pub fn consume(node: DynNode<'_, u32>) -> u32 { node.get_variables() }\n"
+    )
+    nodes, edges = _resolve(files)
+    calls = _edges(edges, "CALLS")
+    assert calls[("~.fn.consume(dynnode<'_, u32>)", _STUB_METHOD)]["receiver_type"] == "DynNode"
+    # and no extern placeholder stands in for a call we resolved locally
+    assert not any(n.key["id"] == "extern://rust/DynNode::get_variables" for n in nodes)
+
+
+def test_unknown_receiver_still_prefers_the_trait_declaration():
+    # Pre-stub behavior must survive (#861 must not regress recall): with no receiver type, the
+    # trait's own declaration keeps winning; the deep pass re-points it at the concrete impl.
+    files = dict(_FOREIGN_IMPL)
+    files["caller.rs"] = "pub fn consume() -> u32 { let n = make(); n.get_variables() }\n"
+    _, edges = _resolve(files)
+    targets = [dst for (_src, dst) in _edges(edges, "CALLS") if dst.endswith("get_variables()")]
+    assert targets == ["~.trait.getvariables.method.get_variables()"]
+
+
+def test_path_call_resolves_to_foreign_assoc_fn():
+    nodes, edges = _resolve({"a.rs": (
+        "pub trait Maker { fn make() -> u32; }\n"
+        "impl Maker for orx_tree::DynNode<'_> { fn make() -> u32 { 3 } }\n"
+        "pub fn go() -> u32 { DynNode::make() }\n"
+    )})
+    calls = _edges(edges, "CALLS")
+    assert ("~.fn.go()", "~.externtype.orx_tree.dynnode.method.make()#maker") in calls
+
+
+def test_callable_locations_include_foreign_impl_methods():
+    # The deep (SCIP) pass joins by these ids -- they must be byte-identical to resolve()'s.
+    raw = [parse_source(src.encode(), path) for path, src in _FOREIGN_IMPL.items()]
+    locs = resolution.callable_locations(raw, _PROJ)
+    foreign = [loc for loc in locs if ".externtype." in loc.id]
+    assert len(foreign) == 1 and foreign[0].name == "get_variables"
+    nodes, _ = _resolve(_FOREIGN_IMPL)
+    emitted = {n.key["id"] for n in nodes if n.label == "Method"}
+    assert foreign[0].id in emitted
