@@ -56,18 +56,24 @@ memory via `_memory_aware_batches` below, so this only caps the short-document c
 
 def _batch_char_budget() -> int:
     """Ceiling on `len(batch) * longest_doc_chars**2` per model call. fastembed pads a batch to its
-    longest encoding, and transformer attention costs `batch * heads * L**2 * 4 bytes` -- so one long
-    document in a large batch can allocate hundreds of GB (issue #835: a 217 GB fused-MatMul alloc).
-    Bounding batch*chars^2 caps that quadratic term. The default keeps peak attention near ~2 GB for
-    the default 12-head model (~3.5 chars/token); override with AURYN_EMBED_BATCH_BUDGET on a smaller
-    or larger machine. Kept >= MAX_CHARS**2 so a single longest document always fits a batch alone."""
+    longest encoding and transformer attention is quadratic in length, so one long document in a large
+    batch can allocate hundreds of GB (issue #835: a 217 GB fused-MatMul alloc). Bounding batch*chars^2
+    caps that quadratic term.
+
+    The real cost is ~25 bytes * chars^2 (~300 bytes/token^2 measured for jina-v2-base-code via
+    fastembed, #855 -- ~6x the one-score-matrix estimate the old 5e8 default assumed, which actually
+    allowed ~12-13 GB). The DEFAULT is now MAX_CHARS**2, so a whole batch never costs more memory than a
+    single longest document (~2.9 GB = ~1.3 GB baseline + ~1.6 GB attention at MAX_CHARS=8,000) -- short
+    documents still batch together up to that same ceiling. Override with AURYN_EMBED_BATCH_BUDGET to
+    trade memory for throughput on a bigger machine; an override below one document's window is clamped
+    up (a single longest document is a batch's unavoidable minimum)."""
     try:
         override = int(os.environ.get("AURYN_EMBED_BATCH_BUDGET", "") or 0)
     except ValueError:
         override = 0
-    # Never below MAX_CHARS**2: one longest document is a batch's unavoidable minimum window, so a
-    # smaller override can't help (it would still yield that doc alone) -- clamp so the bound holds.
-    return max(override or 500_000_000, MAX_CHARS * MAX_CHARS)  # default 5e8 char^2; floor 4e8
+    # Default == floor == MAX_CHARS**2: one longest document is the minimum window, and the default
+    # keeps a batch no costlier than that so peak memory tracks a single document, not the batch size.
+    return max(override, MAX_CHARS * MAX_CHARS)
 
 
 def _memory_aware_batches(documents: list, char_budget: int, max_count: int):
@@ -309,6 +315,29 @@ def embed_graph(
     )
     logger.info("Embedding complete: %s", stats.to_dict())
     return stats
+
+
+def build_lexical_index(writer: GraphWriter) -> bool:
+    """Build just the LEXICAL half of search -- the full-text (BM25) index over name+doc -- which
+    needs NO embedding model. Stamps the shared marker label on every embeddable, content-bearing
+    node and (re)creates the full-text index on it. So `search_code`'s lexical and hybrid modes work
+    on a graph ingested with embeddings off, or before a deferred/background vector pass runs (#862).
+
+    Idempotent: an already-labelled node and an existing index are no-ops, so it's safe to call every
+    ingest and alongside the vector pass. `embed_graph` builds this same index as a side effect of
+    writing vectors (the marker label rides along with each vector), so the two paths converge on the
+    same end state. Returns True once the index is operational."""
+    label = writer.SHARED_EMBEDDING_LABEL
+    for scan_label in _SOURCE_BEARING_LABELS + _CONTAINER_SCAN_LABELS:
+        # Only content-bearing nodes, and only those not already labelled (so a resync labels just the
+        # new ones). A single SET per label -- the whole point is to avoid the per-node model compute.
+        writer.query(
+            f"MATCH (n:{scan_label}) WHERE NOT n:{label} "
+            "AND (coalesce(n.name, '') <> '' OR coalesce(n.doc, '') <> '') "
+            f"SET n:{label}"
+        )
+    writer.create_fulltext_index(label, *writer.FULLTEXT_PROPERTIES)
+    return writer.await_indexes(label)
 
 
 def reembed_all(writer: GraphWriter, embedder: Embedder | None = None, *, batch_size: int = _DEFAULT_BATCH) -> EmbedStats:
