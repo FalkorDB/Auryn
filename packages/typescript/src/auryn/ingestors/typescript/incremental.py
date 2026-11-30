@@ -162,7 +162,11 @@ def _ts_is_broken(rf) -> bool:
     ``has_error`` files). A total parse failure (no symbols recovered) still preserves last-good."""
     if not rf.has_error:
         return False
-    return not (rf.functions or rf.classes or rf.interfaces or rf.type_aliases or rf.enums)
+    # module_calls count as recovered content too: test files and entry points often have ONLY
+    # module-scope code, and valid TS can still set has_error (e.g. Vitest's
+    # `await importOriginal<typeof import('./x')>()`) -- without this, incremental kept such a
+    # file's last-good subgraph while a full ingest emitted it (incremental != full, PR #854 review).
+    return not (rf.functions or rf.classes or rf.interfaces or rf.type_aliases or rf.enums or rf.module_calls)
 
 
 TS_SPEC = ScopedSpec(

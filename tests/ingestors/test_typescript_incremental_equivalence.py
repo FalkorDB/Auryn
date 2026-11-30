@@ -180,6 +180,20 @@ CASES: list[Case] = [
          lambda r: _edit(r, _SPEC, "helper(1);", "helper(1);\n    greet(2);"),
          ChangeSet(modified=[_SPEC]),
          extra_baseline=_REACT),
+    # A has_error file whose only recovered content is module-scope calls (Vitest's partial-mock
+    # idiom sets has_error on valid TS): _ts_is_broken must count module_calls, else incremental
+    # keeps the last-good subgraph while a full ingest emits the file (PR #854 review).
+    Case("module_only_has_error_file",
+         lambda r: _edit(r, "src/mocked.test.ts", "helper(1);", "helper(1);\n    greet(2);"),
+         ChangeSet(modified=["src/mocked.test.ts"]),
+         extra_baseline={"src/mocked.test.ts": (
+             "import { helper } from './util';\n"
+             "import { greet } from './service';\n\n"
+             "vi.mock('./util', async (importOriginal) => ({\n"
+             "  ...(await importOriginal<typeof import('./util')>()),\n"
+             "}));\n\n"
+             "describe('x', () => {\n  it('y', () => {\n    helper(1);\n  });\n});\n"
+         )}),
 ]
 
 

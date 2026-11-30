@@ -396,7 +396,8 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                         if not is_new and _is_http_idiom(nm, recv, http_client_vars):  # gate the arg walk (perf)
                             http_url, http_method = _http_request(n, nm)
                         out.append(RawCall(name=nm, receiver=recv, is_new=is_new, http_url=http_url,
-                                           http_method=http_method, line=line, col=col))
+                                           http_method=http_method, line=line, col=col,
+                                           member_callee=callee is not None and callee.type == "member_expression"))
             elif n.type in _JSX_ELEMENTS:
                 tag = field(n, "name")
                 if _is_component_tag(tag):

@@ -48,6 +48,11 @@ class RawCall:
     """A JSX element (`<Card />`, `<Layout.Header>`): React invokes the component, so it is a call site of
     the component function. Only component tags are recorded -- a lowercase `<div>` is an intrinsic host
     element and a fragment has no name. `line`/`col` point at the tag-name identifier, as for a call."""
+    member_callee: bool = False
+    """The callee was a member expression -- `x.m()`, `a.b.m()`, `x().m()`, `a[0].m()` -- even when the
+    object was too complex to name, leaving `receiver` None. Module-scope resolution refuses to treat
+    such a call as a bare function reference: Modules are not deep-pass callers, so a guessed edge
+    there is never retired (PR #854 review)."""
 
 
 @dataclass

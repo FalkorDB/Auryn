@@ -12,8 +12,12 @@ All notable changes to Auryn are documented here. The format is based on
   component, or a class component's `render` -- so `callers`/`impact` on a component are no longer
   empty. Code with no enclosing callable (test `describe`/`it` callbacks, `createRoot(..).render(<App />)`,
   route tables, `export default memo(Page)`) calls from its `Module`, as Python's top-level code
-  already does. Member tags and ambiguous names are left to the deep pass, which resolves JSX
-  occurrences like any other call. The TS parse cache moves to v5 (one-time reparse).
+  already does. The fast pass resolves only unambiguous names; a `Module` caller resolves only plain
+  `f()`, `new X()` and bare component tags (guessed module-scope edges would never be corrected --
+  Modules are not deep-pass callers). The deep pass retires wrong guesses inside declared callables
+  and resolves member tags for `function`-declared components; module-scope sites, arrow-const
+  components and class components get no edge from either pass yet (known gaps). The TS parse cache
+  moves to v6 (one-time reparse).
 
 ### Changed
 - Relicensed the project from the Server Side Public License (SSPL-1.0) to the

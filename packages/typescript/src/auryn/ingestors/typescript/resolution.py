@@ -47,6 +47,9 @@ class _Scope:
     method_index: dict[str, list[str]]  # method name -> [Method id, ...] (class methods only)
     class_by_name: dict[str, str]  # unambiguous class name -> Class id
     methods_of_class: dict[str, dict[str, str]]  # Class id -> {method name -> Method id}
+    class_counts: dict[str, int] = field(default_factory=dict)  # class name -> how many classes carry it
+    # (class_by_name keeps only unambiguous names, so _resolve_jsx needs the raw count to tell
+    # "one function + one class" (ambiguous -> no edge) from "one function, no class")
     callables: list = field(default_factory=list)  # _Callable, filled during emission
     emitted_externs: set = field(default_factory=set)  # placeholder ids emitted this pass (ADR 0004)
 
@@ -145,6 +148,7 @@ def _build_scope(files, module_ids, proj_id, seed: GraphIndex | None = None) -> 
         method_index=dict(method_index),
         class_by_name={n: v[0] for n, v in class_by_name.items() if len(v) == 1},
         methods_of_class=methods_of_class,
+        class_counts={n: len(v) for n, v in class_by_name.items()},
     )
 
 
@@ -218,6 +222,7 @@ def build_plan(file_refs, load_fn, proj_id: str) -> StreamPlan:
         method_index=dict(method_index),
         class_by_name={n: v[0] for n, v in class_by_name.items() if len(v) == 1},
         methods_of_class=methods_of_class,
+        class_counts={n: len(v) for n, v in class_by_name.items()},
     )
     return StreamPlan(scope=scope, file_refs=file_refs, broken=sorted(broken))
 
@@ -463,7 +468,8 @@ def _emit_calls(scope: _Scope, items: list) -> None:
         for call in call_owner.calls:
             if call.http_url:
                 _emit_http_call(call_owner, call, http_seen, items)
-            hit = _resolve_call(call, call_owner.receiver_types, scope)
+            hit = _resolve_call(call, call_owner.receiver_types, scope,
+                                module_scope=call_owner.label == "Module")
             if hit is None:
                 continue
             label, target, extra = hit
@@ -556,12 +562,21 @@ def _emit_type_edges(callable_obj, owner_id: str, owner_label: str, scope: _Scop
 
 # -- call resolution ----------------------------------------------------------------------
 
-def _resolve_call(call, receiver_types: dict[str, str], scope: _Scope):
+def _resolve_call(call, receiver_types: dict[str, str], scope: _Scope, module_scope: bool = False):
     """(target_label, target_id, extra_props) or None. `new X()` -> X's constructor;
     `foo()` -> a unique project function; `recv.m()` -> a method, preferring the receiver's
-    declared type, else a unique method name. A JSX element is resolved by `_resolve_jsx`."""
+    declared type, else a unique method name. A JSX element is resolved by `_resolve_jsx`.
+
+    A Module caller (`module_scope`) resolves only plain `f()`, `new X()` and bare JSX tags.
+    Module-scope code has no receiver types, and Modules are not deep-pass callers, so a guessed
+    edge here is never retired -- a chained/subscript/nested-member callee (`createRoot(el)
+    .render(…)`, `a[0].m()`, `a.b.m()`) must not degrade to a bare-name lookup, and the
+    unique-method fallback must not fire (ambiguous -> NO edge, as in #884). Inside a declared
+    callable the fallbacks stay: the deep pass retires wrong guesses there."""
     if call.is_jsx:
         return _resolve_jsx(call, scope)
+    if module_scope and (call.member_callee or call.receiver is not None):
+        return None
     if call.is_new:
         cid = scope.class_by_name.get(call.name)
         if cid is not None:
@@ -589,13 +604,21 @@ def _resolve_call(call, receiver_types: dict[str, str], scope: _Scope):
 
 def _resolve_jsx(call, scope: _Scope):
     """`<Card />` -> a unique project function component, else a unique class component's `render`
-    (React invokes it, as `new X()` targets X's constructor). A member tag (`<Tabs.Panel>`) names a
-    property of a value, not a class method, so the fast pass leaves it to the deep pass rather than
-    guess a same-named method."""
+    (React invokes it, as `new X()` targets X's constructor). Resolves only when the functions and
+    classes sharing the tag name total EXACTLY one -- a `function Card` next to a `class Card`
+    (anywhere in the project) is a coin flip the deep pass cannot correct: SCIP's reference to a
+    class component is the class symbol (`Card#`), which the overlay's callable gate skips, so a
+    wrong fast edge would survive. A member tag (`<Tabs.Panel>`) names a property of a value, not a
+    class method, so the fast pass leaves it to the deep pass rather than guess a same-named method.
+    Three JSX shapes get no edge from either pass (known gaps): module-scope sites (Modules are not
+    deep-pass callers), arrow-const components (SCIP gives them a term descriptor), and class
+    components (the class-symbol reference above)."""
     if call.receiver is not None:
         return None
-    hits = scope.func_index.get(call.name)
-    if hits and len(hits) == 1:
+    hits = scope.func_index.get(call.name) or ()
+    if len(hits) + scope.class_counts.get(call.name, 0) != 1:
+        return None
+    if hits:
         return ("Function", hits[0], {})
     cid = scope.class_by_name.get(call.name)
     if cid is not None:
