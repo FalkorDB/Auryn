@@ -210,6 +210,26 @@ def test_module_scope_export_default_callable_value():
     assert [c.name for c in rf.module_calls] == ["boot"]
 
 
+def test_module_scope_collects_class_heritage_call():
+    # CodeRabbit #854: a class's `extends` expression runs when the module defines the class, so the
+    # heritage call belongs to the Module even though the class body is skipped.
+    rf = _parse(
+        "function makeBase() { return class {}; }\n"
+        "class Page extends makeBase() {}\n"
+    )
+    assert "makeBase" in {c.name for c in rf.module_calls}
+
+
+def test_module_scope_excludes_class_expression_method_body():
+    # CodeRabbit #854: a class member body is a separate callable scope -- even in an anonymous class
+    # expression assigned to a const -- so it must not add a Module->helper edge.
+    rf = _parse(
+        "function helper() {}\n"
+        "const C = class { m() { helper(); } };\n"
+    )
+    assert "helper" not in {c.name for c in rf.module_calls}
+
+
 def test_http_client_calls_capture_url_and_method():
     # ADR 0006: HTTP-client calls surface (url, method) for the downstream call->endpoint stitch.
     rf = _parse(
