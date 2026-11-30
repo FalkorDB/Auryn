@@ -19,16 +19,21 @@ X", "what does this endpoint/handler do end to end", "list the public API / entr
 ## Workflow
 
 0. **Load the tools if needed.** If the `auryn_*` tools aren't in your tool list, they're
-   deferred — call the `ToolSearch` tool (query "auryn", or
-   `select:mcp__auryn__locate,mcp__auryn__who_calls,mcp__auryn__impact_of`) to load them first.
-1. **`locate(name=...)`** — find the symbol; or **`search_code(query=...)`** when you don't
-   know its name. A `locate` result already has `file_path`, `line_start`/`line_end` and
-   `signature`, plus the `id` every other tool takes. A `search_code` hit has the `id`,
+   deferred — call the `ToolSearch` tool (`select:mcp__auryn__ask`, or query "auryn") to load
+   them first.
+1. **`ask(query)`** — the question in plain words or just a symbol name ("who calls
+   parse_config", "what breaks if save_user changes", "path from a to b"): one call, a compact
+   answer. Each line is `L<line>  name(signature)` under its file, and under each caller its
+   call line and code (`call L<n>: <code>`) — your file:line evidence. Use the narrower tools
+   below when you need a specific traversal; they all take names as well as ids.
+2. **`locate(name=...)`** — find the symbol; or **`search_code(query=...)`** when you don't
+   know its name. A `locate` line already has the file, `L<line>` and the signature
+   (`format="json"` adds `line_end` and the `id`). A `search_code` hit has the `id`,
    `qualified_name` and a `snippet` only: call `get_context(id)` before citing its location.
-2. Answer with the smallest tool that fits:
-   - **`who_calls(id)`** / **`callees(id)`** — callers / callees. Every edge carries the call
-     `lines` and `sites` (`{line, code}`) in the caller's `file`: that is your file:line
-     evidence. `max_depth` for transitive.
+3. Answer with the smallest tool that fits:
+   - **`who_calls(id)`** / **`callees(id)`** — callers / callees, with the call line and code
+     of each call. `max_depth` for transitive; `format="json"` gives each edge's `file`,
+     `lines` and `sites` (`{line, code}`).
    - **`get_context(id)`** — a compact view: location, signature, a numbered preview, and
      callers/callees with call sites. **`get_context(id, lines="a-b")`** returns exactly those
      numbered source lines, so you rarely need to open the file.
@@ -37,7 +42,7 @@ X", "what does this endpoint/handler do end to end", "list the public API / entr
    - **`impact_of(id, direction=...)`** — change blast radius across "uses" edges.
    - **`trace_entrypoint(id)`** — the full call-closure of a handler, function or
      `APIEndpoint`.
-3. If a query comes back empty, **`auryn_status`** tells you whether the graph has data;
+4. If a query comes back empty, **`auryn_status`** tells you whether the graph has data;
    **`index_repository(path=".")`** builds it once.
 
 ## Rules
