@@ -127,10 +127,11 @@ class ClaudeCode:
         path = self._settings()
         try:
             data = _read_config(path)
-        except RuntimeError:
-            return
-        if session_hook.remove_from_settings(data):
-            _write_config(path, data)
+            if session_hook.remove_from_settings(data):
+                _write_config(path, data)
+        except (RuntimeError, OSError) as e:  # best-effort: a bad/unreadable/unwritable settings file
+            # must not break deregister after MCP + skill removal already ran
+            logger.warning("Skipped removing the Claude Code session hooks (%s): %s", path, e)
 
     def detect(self) -> bool:
         """Present iff the `claude` CLI is on PATH."""
