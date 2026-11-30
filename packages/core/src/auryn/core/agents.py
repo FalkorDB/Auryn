@@ -77,16 +77,61 @@ def _remove_skill(dest: Path) -> None:
 
 # ── Claude Code (CLI-based) ───────────────────────────────────────────────────
 class ClaudeCode:
-    """Claude Code integration via its `claude mcp` CLI."""
+    """Claude Code integration via its `claude mcp` CLI, plus two user-level hooks in
+    ~/.claude/settings.json, both silent outside indexed repos: SessionStart
+    (`auryn hook session-start`, core/session_hook.py) states the use-`ask`-first rule, and
+    PreToolUse (`auryn hook pre-tool-use`, core/nudge_hook.py) nudges once on the first search
+    that names a symbol or file in the graph."""
 
     name = "claude-code"
 
     def __init__(
-        self, run: Runner = _default_run, skills_dir: Path | None = None, config_path: Path | None = None
+        self, run: Runner = _default_run, skills_dir: Path | None = None, config_path: Path | None = None,
+        settings_path: Path | None = None,
     ) -> None:
         self._run = run
         self._skills_dir = skills_dir
         self._config_path = config_path
+        self._settings_path = settings_path
+
+    def _settings(self) -> Path:
+        if self._settings_path is not None:
+            return self._settings_path
+        env = os.environ.get("AURYN_CLAUDE_SETTINGS")  # test/override hook
+        if env:
+            return Path(env).expanduser()
+        # Honor CLAUDE_CONFIG_DIR so the hooks land in the SAME profile `claude mcp add` targeted:
+        # Claude Code reads user settings from $CLAUDE_CONFIG_DIR/settings.json when set, else
+        # ~/.claude/settings.json. Writing to the default profile when another is active would both
+        # miss the active profile and add hooks the user didn't intend to the default one.
+        cfg_dir = os.environ.get("CLAUDE_CONFIG_DIR")
+        base = Path(cfg_dir).expanduser() if cfg_dir else Path.home() / ".claude"
+        return base / "settings.json"
+
+    def _install_hook(self, server_command: list[str]) -> None:
+        """Merge our SessionStart + PreToolUse hooks into settings.json, keeping every other
+        setting. Best-effort: a settings file we can't parse is left alone (the MCP registration
+        still stands)."""
+        from auryn.core import session_hook
+
+        path = self._settings()
+        try:
+            data = _read_config(path)
+            _write_config(path, session_hook.add_to_settings(data, session_hook.hook_entries(server_command)))
+        except Exception as e:  # noqa: BLE001
+            logger.warning("Skipped the Claude Code session hooks (%s): %s", path, e)
+
+    def _remove_hook(self) -> None:
+        from auryn.core import session_hook
+
+        path = self._settings()
+        try:
+            data = _read_config(path)
+            if session_hook.remove_from_settings(data):
+                _write_config(path, data)
+        except (RuntimeError, OSError) as e:  # best-effort: a bad/unreadable/unwritable settings file
+            # must not break deregister after MCP + skill removal already ran
+            logger.warning("Skipped removing the Claude Code session hooks (%s): %s", path, e)
 
     def detect(self) -> bool:
         """Present iff the `claude` CLI is on PATH."""
@@ -160,19 +205,23 @@ class ClaudeCode:
         dest = self._skills_root() / _SKILL_NAME
         if dest.is_symlink():
             # The user pointed the skill at a folder of their own (see _remove_skill): a copy would
-            # go through the link and replace their files. The MCP server is registered regardless.
+            # go through the link and replace their files. The MCP server is registered regardless,
+            # and the hooks still install -- they're independent of the skill (install on both paths).
             logger.warning("Kept your own skill at %s (a symlink); the bundled one was not copied", dest)
+            self._install_hook(server_command)
             return AgentRegistration(name=self.name, scope="user", server_name=_SERVER_NAME)
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copytree(_skill_source(), dest, dirs_exist_ok=True)
+        self._install_hook(server_command)
         return AgentRegistration(name=self.name, scope="user", server_name=_SERVER_NAME, skill_path=str(dest))
 
     def deregister(self, reg: AgentRegistration) -> None:
-        """Reverse a register(): remove the MCP server and delete the installed skill. Best-effort
-        and idempotent -- a no-op if the user already removed either."""
+        """Reverse a register(): remove the MCP server, the installed skill and the session hooks.
+        Best-effort and idempotent -- a no-op if the user already removed any of them."""
         self._run(["claude", "mcp", "remove", "-s", reg.scope, reg.server_name])
         if reg.skill_path:
             _remove_skill(Path(reg.skill_path))
+        self._remove_hook()
 
 
 # ── OpenAI Codex (CLI-based) ──────────────────────────────────────────────────
@@ -213,7 +262,12 @@ def _read_config(path: Path) -> dict:
     servers."""
     if not path.exists():
         return {}
-    text = path.read_text(encoding="utf-8")
+    try:
+        text = path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as e:
+        # not valid UTF-8 -> can't round-trip; same "refuse to clobber" contract as bad JSON. A
+        # RuntimeError (not the raw ValueError-subclass) so best-effort callers catch it uniformly.
+        raise RuntimeError(f"{path} is not valid UTF-8; refusing to overwrite it") from e
     if not text.strip():
         return {}
     try:
@@ -369,16 +423,17 @@ def _agents_md_block(server_command: list[str]) -> str:
     cmd = " ".join(server_command)
     body = f"""## Auryn (MCP server: `{_SERVER_NAME}`)
 
-This repository can be indexed into a queryable **code graph** exposed by the `{_SERVER_NAME}` MCP
-server (start command: `{cmd}`). For any *structural* question about the codebase -- where a symbol
-is defined, who calls it / what it calls, the path between two symbols, or the blast radius of a
-change -- **query the code graph first** instead of grepping and reading whole files. One query
-returns the precise answer with node ids, at a fraction of the tokens.
+Repositories indexed by Auryn have a queryable **code graph** behind the `{_SERVER_NAME}` MCP server
+(start command: `{cmd}`). For a *structural* question -- who calls X, what X calls, what breaks if X
+changes, which endpoints reach X, the path between two symbols -- call its `ask` tool with the
+question in plain words before grepping and reading files: one call, a compact answer. Or start with
+`locate(name=...)`; `who_calls`, `callees`, `impact_of`, `trace_entrypoint` and `get_context` take
+symbol names too.
 
-Typical flow: `auryn_status` -> `index_repository(path=".")` if it reports no data ->
-`locate(name=...)` to turn a symbol name into its id -> answer with the smallest tool that fits
-(`who_calls`, `callees`, `find_path`, `impact_of`, `trace_entrypoint`, `get_context`). Cite the
-node id the graph returns as your evidence.
+Answers carry evidence: `L<line>` on every symbol and, under each caller, the call line and its code.
+**Cite that file:line evidence directly**; `get_context(id, lines="a-b")` returns exact source lines,
+so open a file only for lines the answer does not show. If a query returns nothing, `auryn_status`
+says whether the graph has data (`index_repository(path=".")` builds it).
 
 Agents that read this file but do not speak MCP (e.g. Aider) still benefit: prefer the graph's
 structural view over ad-hoc file spelunking when reasoning about the code."""
@@ -459,12 +514,15 @@ class AgentsMdAgent:
             path.write_text("", encoding="utf-8")  # an empty file that predated us (see _merge_md_section): still the user's
 
 
-def agents_md_adapter() -> AgentsMdAgent:
+def agents_md_adapter(enabled: bool = False) -> AgentsMdAgent:
     # Generic AGENTS.md target: the emerging cross-agent convention is a Markdown instructions file
-    # many tools read. Install is user-scoped, so we write a user-global ~/AGENTS.md. Detection is
-    # deliberately always-True: this is the agent-agnostic fallback, and merging an idempotent,
-    # delimited section into ~/AGENTS.md is harmless even if nothing reads it.
-    return AgentsMdAgent("agents-md", _home() / "AGENTS.md")
+    # many tools read. Install is user-scoped, so it would be a user-global ~/AGENTS.md -- which
+    # Claude Code (and others) load in EVERY repo under $HOME that lacks its own CLAUDE.md, telling
+    # agents to query a graph that usually doesn't exist for that repo, while repos that do have a
+    # CLAUDE.md never see it. So it's opt-in (`auryn install --agents-md`); Claude Code gets the
+    # graph-aware session hooks instead. The adapter is always listed so uninstall can still
+    # remove a block an earlier install wrote.
+    return AgentsMdAgent("agents-md", _home() / "AGENTS.md", detector=lambda: enabled)
 
 
 def aider_adapter() -> AgentsMdAgent:
@@ -477,8 +535,9 @@ def aider_adapter() -> AgentsMdAgent:
     return AgentsMdAgent("aider", _home() / "CONVENTIONS.md", detector=lambda: shutil.which("aider") is not None)
 
 
-def default_adapters() -> list:
-    """Every agent install/uninstall considers; only *detected* ones are actually registered."""
+def default_adapters(*, agents_md: bool = False) -> list:
+    """Every agent install/uninstall considers; only *detected* ones are actually registered.
+    `agents_md` opts into the generic ~/AGENTS.md block (off by default)."""
     return [
         ClaudeCode(),
         CodexCli(),
@@ -488,6 +547,6 @@ def default_adapters() -> list:
         windsurf_adapter(),
         gemini_cli_adapter(),
         vscode_adapter(),
-        agents_md_adapter(),
+        agents_md_adapter(agents_md),
         aider_adapter(),
     ]

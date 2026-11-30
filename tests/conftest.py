@@ -59,6 +59,14 @@ def _no_auto_install(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _isolate_claude_settings(tmp_path, monkeypatch):
+    """The Claude Code adapter merges SessionStart + PreToolUse hooks into ~/.claude/settings.json on
+    register (and removes them on deregister). Point it at a per-test file so no test can ever
+    rewrite the developer's real Claude Code settings; `ClaudeCode._settings()` reads this at call time."""
+    monkeypatch.setenv("AURYN_CLAUDE_SETTINGS", str(tmp_path / "claude-settings.json"))
+
+
+@pytest.fixture(autouse=True)
 def _isolate_cache_home(tmp_path, monkeypatch):
     """Point the on-disk caches -- the git clone cache (`repos/`) and the per-language parse caches --
     at a per-test directory instead of the shared `~/.cache/auryn`. A test that doesn't pass an

@@ -86,6 +86,18 @@ def const_id(scope_id: str, name: str) -> str:
     return f"{scope_id}.const.{name.lower()}"
 
 
+def foreign_type_id(crate_id: str, qualified: str) -> str:
+    """A stub node standing in for a type from ANOTHER crate that a local `impl` block targets
+    (#861): `impl LocalTrait for orx_tree::DynNode` needs a landing node for its methods. Keyed
+    under the impl's own CRATE -- project-scoped, deliberately NOT `extern://` (the methods are
+    real local definitions; two repos' impls of the same foreign type must not collapse into one
+    node, and ADR 0004 reserves `extern://` ids for placeholders). `qualified` is the type's
+    written path (`orx_tree::DynNode`) or its bare name when nothing qualifies it. Type ARGUMENTS
+    are instantiations, not identity, so they are never embedded -- every `impl ... for Foo<X>`
+    in a crate shares one stub."""
+    return f"{crate_id}.externtype.{qualified.replace('::', '.').lower()}"
+
+
 # -- cross-repo linkage (ADR 0004) -------------------------------------------------------
 # Project-INDEPENDENT key for an externally-visible callable, stored as the `linkage_key`
 # property on real `pub` definitions and as the id of the placeholder that stands in for an
