@@ -139,6 +139,8 @@ class RawModule:
     name: str
     is_declaration: bool = False  # `mod x;` (True, external-file) vs inline `mod x { ... }` (False)
     visibility: str = "private"
+    uses: list[str] = field(default_factory=list)  # module-local `use` paths (own lexical scope);
+    # a nested `impl Trait for foreign::Type` is qualified against ITS module's uses, not the file's (#861)
     types: list[RawType] = field(default_factory=list)
     impls: list[RawImpl] = field(default_factory=list)
     functions: list[RawFunction] = field(default_factory=list)

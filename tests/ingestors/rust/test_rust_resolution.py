@@ -556,3 +556,88 @@ def test_callable_locations_include_foreign_impl_methods():
     nodes, _ = _resolve(_FOREIGN_IMPL)
     emitted = {n.key["id"] for n in nodes if n.label == "Method"}
     assert foreign[0].id in emitted
+
+
+# -- #886 Copilot review fixes --------------------------------------------------------------
+
+def test_explicit_foreign_impl_not_captured_by_same_named_project_type():
+    # Copilot #886.1: a project type named DynNode must NOT capture the methods of
+    # `impl Tr for orx_tree::DynNode` -- the qualification proves it's the foreign one.
+    nodes, edges = _resolve({"a.rs": (
+        "pub struct DynNode;\n"                                  # project type, same simple name
+        "pub trait Tr { fn go(&self); }\n"
+        "impl Tr for orx_tree::DynNode<'_> { fn go(&self) {} }\n"  # foreign target
+    )})
+    hm = _edges(edges, "HAS_METHOD")
+    # the project DynNode keeps NO method; the method lands on the foreign stub
+    assert not any(src == "~.struct.dynnode" for (src, _dst) in hm)
+    assert ("~.externtype.orx_tree.dynnode", "~.externtype.orx_tree.dynnode.method.go()#tr") in hm
+
+
+def test_bare_impl_on_project_type_still_wins_the_project_node():
+    # The converse: a BARE `impl Tr for Local` (no path, no use) must still bind to the project type.
+    _, edges = _resolve({"a.rs": (
+        "pub struct Local;\n"
+        "pub trait Tr { fn go(&self); }\n"
+        "impl Tr for Local { fn go(&self) {} }\n"
+    )})
+    hm = _edges(edges, "HAS_METHOD")
+    assert ("~.struct.local", "~.struct.local.method.go()#tr") in hm
+    assert not any(".externtype." in dst for (_s, dst) in hm)
+
+
+def test_module_local_use_qualifies_foreign_impl():
+    # Copilot #886.2: a `use` INSIDE an inline module must qualify an impl in that module -- the
+    # file-root use environment doesn't apply. Keyed by the module-local path, not the bare alias.
+    nodes, _ = _resolve({"a.rs": (
+        "pub mod inner {\n"
+        "    use orx_tree::Real as Alias;\n"
+        "    pub trait Tr { fn go(&self); }\n"
+        "    impl Tr for Alias { fn go(&self) {} }\n"
+        "}\n"
+    )})
+    stub_ids = [n.key["id"] for n in nodes if n.label == "Struct" and ".externtype." in n.key["id"]]
+    assert any(sid.endswith(".externtype.orx_tree.real") for sid in stub_ids)
+    assert not any(sid.endswith(".externtype.alias") for sid in stub_ids)
+
+
+def test_same_leaf_foreign_types_disambiguated_by_qualified_receiver():
+    # Copilot #886.3: two foreign types sharing a leaf ("Thing") must not collapse -- a fully
+    # qualified receiver resolves to the right one's method instead of falling to a placeholder.
+    nodes, edges = _resolve({"a.rs": (
+        "pub trait Tr { fn go(&self) -> i32; }\n"
+        "impl Tr for foo::Thing { fn go(&self) -> i32 { 1 } }\n"
+        "impl Tr for bar::Thing { fn go(&self) -> i32 { 2 } }\n"
+        "pub fn call_foo(x: foo::Thing) -> i32 { x.go() }\n"
+        "pub fn call_bar(x: bar::Thing) -> i32 { x.go() }\n"
+    )})
+    calls = _edges(edges, "CALLS")
+    assert ("~.fn.call_foo(foo::thing)", "~.externtype.foo.thing.method.go()#tr") in calls
+    assert ("~.fn.call_bar(bar::thing)", "~.externtype.bar.thing.method.go()#tr") in calls
+    # neither call fell through to an extern placeholder
+    assert not any(n.key["id"].startswith("extern://rust/Thing") for n in nodes)
+
+
+def test_same_leaf_foreign_types_disambiguated_by_qualified_path_call():
+    nodes, edges = _resolve({"a.rs": (
+        "pub trait Maker { fn make() -> i32; }\n"
+        "impl Maker for foo::Thing { fn make() -> i32 { 1 } }\n"
+        "impl Maker for bar::Thing { fn make() -> i32 { 2 } }\n"
+        "pub fn go() -> i32 { foo::Thing::make() }\n"
+    )})
+    calls = _edges(edges, "CALLS")
+    assert ("~.fn.go()", "~.externtype.foo.thing.method.make()#maker") in calls
+    assert not any(dst == "~.externtype.bar.thing.method.make()#maker" for (_s, dst) in calls)
+
+
+def test_bare_receiver_ambiguous_same_leaf_foreign_drops_to_placeholder():
+    # With two same-leaf foreign stubs and a BARE receiver, the leaf match is ambiguous -> no
+    # local edge (the module contract's "ambiguous -> no edge"); an extern placeholder stands in.
+    nodes, edges = _resolve({"a.rs": (
+        "pub trait Tr { fn go(&self) -> i32; }\n"
+        "impl Tr for foo::Thing { fn go(&self) -> i32 { 1 } }\n"
+        "impl Tr for bar::Thing { fn go(&self) -> i32 { 2 } }\n"
+        "pub fn amb(x: Thing) -> i32 { x.go() }\n"   # bare `Thing` -- can't tell foo from bar
+    )})
+    calls = _edges(edges, "CALLS")
+    assert not any(src == "~.fn.amb(thing)" and ".externtype." in dst for (src, dst) in calls)
