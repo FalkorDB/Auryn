@@ -47,6 +47,7 @@ from auryn.ingestors.go.raw_model import (
     RawImport,
     RawParameter,
     RawReceiver,
+    RawRoute,
     RawType,
     RawTypeMethod,
 )
@@ -69,6 +70,13 @@ _BUILTIN_FUNCS = frozenset(
         "make", "max", "min", "new", "panic", "print", "println", "real", "recover",
     }
 )
+
+# ADR 0006 HTTP seam. Verb-named router registrations across the common Go routers (gin `GET`,
+# chi/echo `Get`, gorilla `HandleFunc(...).Methods(...)`) -- matched case-insensitively on the
+# selector field. `http.Get/Post/...` client funcs whose NAME is the verb.
+_HTTP_VERBS = frozenset({"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"})
+_HTTP_CLIENT_VERBS = {"Get": "GET", "Post": "POST", "Head": "HEAD", "PostForm": "POST"}
+_HTTP_HANDLE = frozenset({"HandleFunc", "Handle"})  # net/http & mux: verb unspecified -> "ANY"
 
 
 def parse_file(path: str) -> RawFile:
@@ -198,8 +206,105 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 return None
         return None
 
+    def str_lit(node):
+        """The string value of a Go string-literal node (quotes/backticks stripped), or None."""
+        if node is not None and node.type in ("interpreted_string_literal", "raw_string_literal"):
+            s = txt(node)
+            return s[1:-1] if len(s) >= 2 else ""
+        return None
+
+    def route_str(node):
+        """The route a path argument denotes, following `+` concatenation and collecting its
+        string-literal parts -- the dominant Go idiom `baseUrl + "/product/{id}"` (a base-path
+        VARIABLE prefixing a literal). A non-literal operand contributes nothing (base vars are
+        usually empty/a prefix); None when NO literal part exists (a fully dynamic path)."""
+        if node is None:
+            return None
+        if node.type in ("interpreted_string_literal", "raw_string_literal"):
+            return str_lit(node)
+        if node.type == "binary_expression":
+            parts = [route_str(fieldn(node, "left")), route_str(fieldn(node, "right"))]
+            lits = [p for p in parts if p is not None]
+            return "".join(lits) if lits else None
+        if node.type == "parenthesized_expression":
+            return route_str(node.named_children[0]) if node.named_children else None
+        return None
+
+    def call_args(call_node):
+        a = fieldn(call_node, "arguments")
+        return list(a.named_children) if a is not None else []
+
+    def handler_ref(node):
+        """A handler function-reference arg -> (name, receiver). `home` -> ("home", None);
+        `h.List` -> ("List", "h"); anything else (a closure, a chain) -> (None, None)."""
+        if node is None:
+            return (None, None)
+        if node.type == "identifier":
+            return (txt(node), None)
+        if node.type == "selector_expression":
+            op, fld = fieldn(node, "operand"), fieldn(node, "field")
+            recv = txt(op) if op is not None and op.type == "identifier" else None
+            return (txt(fld) if fld is not None else None, recv)
+        return (None, None)
+
+    def http_client(recv, field, args):
+        """(url, method) for a net/http client call, else (None, None). `http.Get(url)` ->
+        (url, GET); `http.NewRequest(method, url, ...)` / `...WithContext(ctx, method, url, ...)`."""
+        if recv != "http":
+            return (None, None)
+        if field in _HTTP_CLIENT_VERBS:
+            return (route_str(args[0]) if args else None, _HTTP_CLIENT_VERBS[field])
+        if field in ("NewRequest", "NewRequestWithContext"):
+            off = 1 if field == "NewRequestWithContext" else 0  # skip ctx
+            method = _verb_arg(args[off]) if len(args) > off else None
+            url = route_str(args[off + 1]) if len(args) > off + 1 else None
+            return (url, (method or "ANY").upper()) if url else (None, None)
+        return (None, None)
+
+    def _verb_arg(node):
+        """An HTTP method from a NewRequest arg: a `"POST"` literal or an `http.MethodPost` selector."""
+        lit = str_lit(node)
+        if lit:
+            return lit
+        if node is not None and node.type == "selector_expression":
+            fld = fieldn(node, "field")
+            fname = txt(fld) if fld is not None else ""
+            if fname.startswith("Method"):  # http.MethodPost -> POST
+                return fname[len("Method"):]
+        return None
+
+    def route_registration(field, args):
+        """A RawRoute for a verb-named / HandleFunc router registration, else None. The route is the
+        first string-literal arg; the handler is the last reference arg (`.Methods()` verb-refinement
+        on gorilla/mux is a separate chained call -> left as ANY here)."""
+        verb = field.upper() if field.upper() in _HTTP_VERBS else ("ANY" if field in _HTTP_HANDLE else None)
+        if verb is None or not args:
+            return None
+        route = route_str(args[0])
+        if route is None:
+            return None  # dynamic/non-literal route -> don't guess
+        hname, hrecv = handler_ref(args[-1]) if len(args) > 1 else (None, None)
+        return RawRoute(http_method=verb, route=route, handler_name=hname, handler_receiver=hrecv)
+
+    def local_var_type(rhs):
+        """The owner type a local-var RHS denotes, for `x := …`: `new(T)` -> T, `&T{…}`/`T{…}` -> T.
+        Powers handler resolution (`svc := new(S); r.GET(p, svc.H)`) and local-receiver method calls."""
+        if rhs is None:
+            return None
+        if rhs.type == "call_expression":
+            fn = fieldn(rhs, "function")
+            if fn is not None and fn.type == "identifier" and txt(fn) == "new":
+                args = call_args(rhs)
+                return simple_type_name(args[0]) if args else None
+            return None
+        if rhs.type == "unary_expression":  # &T{...}
+            return local_var_type(rhs.named_children[-1]) if rhs.named_children else None
+        if rhs.type == "composite_literal":  # T{...}
+            return simple_type_name(fieldn(rhs, "type"))
+        return None
+
     def collect_calls(body):
-        """(calls, construct_refs, call_sites) from a function/method body. A selector call keeps its
+        """(calls, construct_refs, call_sites, routes, local_vars) from a function/method body. A selector call keeps its
         operand identifier as the receiver; construction (`T{}`, `&T{}`, `new(T)`) yields type refs, not
         calls (Go has no constructor to CALL). `call_sites` records (name, callee-identifier line) for EVERY
         syntactic call -- chained-selector (`svc.store.Put()`), parenthesized (`(helper)()`), a shadowed
@@ -209,8 +314,10 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         calls: list[RawCall] = []
         construct_refs: list[str] = []
         call_sites: list[tuple[str, int]] = []
+        routes: list[RawRoute] = []
+        local_vars: dict[str, str] = {}
         if body is None:
-            return calls, construct_refs, call_sites
+            return calls, construct_refs, call_sites, routes, local_vars
         seen: set = set()
         stack = [body]
         while stack:
@@ -236,11 +343,19 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                     operand = fieldn(fn, "operand")
                     name = txt(fieldn(fn, "field"))
                     recv = txt(operand) if operand is not None and operand.type == "identifier" else None
+                    # ADR 0006 HTTP seam: a route registration (`r.GET("/x", h)`) or a client call
+                    # (`http.Get(url)`). Both ride on top of the normal CALLS capture below.
+                    args = call_args(n)
+                    route = route_registration(name, args)
+                    if route is not None:
+                        routes.append(route)
+                    http_url, http_method = http_client(recv, name, args)
                     if name and recv is not None:
                         key = (name, recv)
                         if key not in seen:
                             seen.add(key)
-                            calls.append(RawCall(name=name, receiver=recv))
+                            calls.append(RawCall(name=name, receiver=recv,
+                                                 http_url=http_url, http_method=http_method))
             elif n.type == "type_conversion_expression":
                 # `F[T](x)` / `x.M[T](y)` parse as a conversion over a generic_type, NOT a call_expression;
                 # record the generic callee's site so require_call_site accepts scip-go's resolution (SCIP
@@ -252,8 +367,17 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                         call_sites.append(site)
             elif n.type == "composite_literal":
                 construct_refs.extend(type_refs(fieldn(n, "type")))
+            elif n.type == "short_var_declaration":  # `x := new(T)` / `x := &T{}` -> x's owner type
+                left, right = fieldn(n, "left"), fieldn(n, "right")
+                if left is not None and right is not None:
+                    names, rhs = left.named_children, right.named_children
+                    for i, nm in enumerate(names):
+                        if nm.type == "identifier" and i < len(rhs):
+                            t = local_var_type(rhs[i])
+                            if t:
+                                local_vars.setdefault(txt(nm), t)
             stack.extend(n.children)
-        return calls, construct_refs, call_sites
+        return calls, construct_refs, call_sites, routes, local_vars
 
     # -- functions / methods ----------------------------------------------------------------
 
@@ -275,7 +399,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
     def build_function(node, receiver) -> RawFunction:
         params = parameters(fieldn(node, "parameters"))
         result = fieldn(node, "result")
-        calls, construct_refs, call_sites = collect_calls(fieldn(node, "body"))
+        calls, construct_refs, call_sites, routes, local_vars = collect_calls(fieldn(node, "body"))
         ls, le = lines(node)
         refs = signature_refs(fieldn(node, "parameters"), result)
         refs.extend(construct_refs)
@@ -286,6 +410,8 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             return_type=type_text(result),
             type_refs=refs,
             calls=calls,
+            routes=routes,
+            local_vars=local_vars,
             call_sites=call_sites,
             source=txt(node),
             doc=leading_comment(node, source),

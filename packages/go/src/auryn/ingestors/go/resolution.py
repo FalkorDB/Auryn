@@ -28,6 +28,7 @@ from collections import defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 
+from auryn.core import http_seam
 from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.ingestors.go import gomod, ids
 from auryn.ingestors.go.raw_model import RawFile, RawFunction, RawType
@@ -393,6 +394,9 @@ def _resolve(raw_files: list[RawFile], project_id: str, seed: "GoGraphIndex | No
         for it in _emit_calls(f, resolver):  # extern placeholder nodes also dedup by id
             if _once(it):
                 yield it
+        for it in _emit_routes(f, resolver):  # ADR 0006: route-keyed APIEndpoint nodes dedup by id
+            if _once(it):
+                yield it
 
 
 # -- resolver ------------------------------------------------------------------------------
@@ -576,10 +580,68 @@ def _depends(from_label, from_id, refs, from_import_path, import_paths, skip_typ
         yield GraphEdge("DEPENDS_ON", from_label, {"id": from_id}, target.kind, {"id": target.type_id})
 
 
+def _http_endpoint_node(method: str, route: str) -> tuple[str, GraphNode]:
+    """ADR 0006: the shared route-keyed APIEndpoint placeholder id + node (same keying as C#/TS)."""
+    endpoint_id = http_seam.endpoint_placeholder_key(method, route)
+    return endpoint_id, GraphNode("APIEndpoint", {"id": endpoint_id},
+                                  {"name": f"{method} {route}", "route": route, "http_method": method,
+                                   "resolved": False, "provenance": "http-derived"})
+
+
+def _emit_routes(f: _Func, r: _Resolver) -> Iterator[GraphNode | GraphEdge]:
+    """ADR 0006 server side: each route this body registers becomes the route-keyed APIEndpoint a
+    caller of the same route+verb converges on, and the resolved handler EXPOSES_ENDPOINT it. Mirrors
+    C#'s attribute-routed emission -- a declaration node has NO `resolved:false`/`provenance` (the
+    stitch hook sets `resolved` when a handler exposes it)."""
+    member_types = _member_types(f)
+    for route in f.raw.routes:
+        norm = http_seam.normalize_route(route.route)
+        if not norm:
+            continue
+        endpoint_id = http_seam.endpoint_placeholder_key(route.http_method, norm)
+        yield GraphNode("APIEndpoint", {"id": endpoint_id},
+                        {"name": f"{route.http_method} {norm}", "route": norm, "http_method": route.http_method})
+        handler = _resolve_handler(route, f, member_types, r)
+        if handler is not None:
+            hid, hlabel = handler
+            yield GraphEdge("EXPOSES_ENDPOINT", hlabel, {"id": hid}, "APIEndpoint", {"id": endpoint_id})
+
+
+def _resolve_handler(route, f: _Func, member_types: dict, r: _Resolver):
+    """(handler_id, label) for the function/method a route registers, or None. A bare `home` -> a
+    same-package free function; `h.List` where `h` is a receiver/param/field of a known project type
+    -> that type's method -- the same name-based rules as a call target."""
+    name = route.handler_name
+    if not name:
+        return None
+    if route.handler_receiver is None:
+        cands = sorted(fid for (fid, ip) in r.func_by_name.get(name, []) if ip == f.import_path)
+        return (cands[0], "Function") if cands else None
+    type_ref = member_types.get(route.handler_receiver)
+    if type_ref is None:
+        return None
+    owner = r.resolve_type_ref(type_ref, f.import_path, f.import_paths)
+    if owner is None:
+        return None
+    cands = sorted(mid for (owner_id, mid) in r.method_by_name.get(name, []) if owner_id == owner.type_id)
+    return (cands[0], "Method") if cands else None
+
+
 def _emit_calls(f: _Func, r: _Resolver) -> Iterator[GraphNode | GraphEdge]:
     member_types = _member_types(f)
     emitted: set[str] = set()
+    http_emitted: set[str] = set()
     for call in f.raw.calls:
+        if call.http_url:  # ADR 0006 client side: route-keyed placeholder + CALLS_API
+            route = http_seam.normalize_route(call.http_url)
+            if route:
+                method = (call.http_method or "ANY").upper()
+                endpoint_id, node = _http_endpoint_node(method, route)
+                if endpoint_id not in http_emitted:
+                    http_emitted.add(endpoint_id)
+                    yield node
+                    yield GraphEdge("CALLS_API", f.label, {"id": f.func_id}, "APIEndpoint",
+                                    {"id": endpoint_id}, {"resolution": "name", "provenance": "http-derived"})
         hit = _resolve_call(call, f, member_types, r)
         if hit is not None:
             target_id, target_label = hit
@@ -621,6 +683,8 @@ def _member_types(f: _Func) -> dict:
     if f.owner is not None:
         for fld in f.owner.raw.fields:
             out.setdefault(fld.name, fld.type)
+    for name, type_name in rfn.local_vars.items():  # `x := new(T)` locals (handler/receiver typing)
+        out.setdefault(name, type_name)
     return out
 
 
