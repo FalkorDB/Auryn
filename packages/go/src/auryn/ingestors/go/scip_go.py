@@ -42,10 +42,22 @@ def _tool_command() -> list[str]:
         env_var="AURYN_SCIP_GO", which="scip-go", unavailable=ScipGoUnavailable, hint=_INSTALL_HINT)
 
 
-def run_scip(root: str) -> bytes:
+def ensure_tool() -> None:
+    """Raise ScipGoUnavailable if scip-go can't be located AT ALL -- lets a multi-module caller tell the
+    "tool missing" case (fall back to the fast pass entirely) from a per-module index failure (skip that
+    module, keep the rest). A no-op when scip-go is present."""
+    _tool_command()
+
+
+def run_scip(root: str, containment_root: str | None = None) -> bytes:
     """Run `scip-go index` over the module at `root` and return the raw `index.scip` bytes. Raises
     ScipGoUnavailable on any failure (tool missing, timeout, no output) so the caller can fall back to the
     fast pass. `root` must be a Go module directory (a go.mod) on disk.
+
+    `containment_root` (default `root`) is the trust boundary for the tool-location check: we refuse a
+    scip-go binary that lives inside it. The per-module caller passes the WHOLE repo checkout here, so a
+    binary planted at the repo root or in a sibling module is still rejected when indexing one module --
+    without it, narrowing the check to `root` would re-admit repo-supplied tools (CodeRabbit/Copilot #895).
 
     `--module-root=root -o <tmp>` keeps the output out of the indexed tree (scip-go writes no stray files,
     unlike scip-typescript); `-q` keeps stdout clean. scip-go's exit code is lenient (it emits a partial
@@ -56,7 +68,8 @@ def run_scip(root: str) -> bytes:
     made scip-go emit an occurrence-less index here; it defaults version to the git short-sha, or "." with
     no git, which is fine for the containment join -- paths, not versions, drive it.)"""
     cmd = _tool_command()
-    if scip_runner.is_inside(cmd[0], root):  # never run a scip-go that lives inside the (untrusted) tree
+    guard_root = containment_root if containment_root is not None else root
+    if scip_runner.is_inside(cmd[0], guard_root):  # never run a scip-go that lives inside the (untrusted) tree
         raise ScipGoUnavailable(f"refusing to run scip-go from inside the indexed tree: {cmd[0]}")
     env = {**os.environ}
     env.setdefault("GOTOOLCHAIN", "auto")

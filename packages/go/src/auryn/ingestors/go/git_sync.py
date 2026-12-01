@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import itertools
 import logging
+import os
 import time
+from collections import defaultdict
 from dataclasses import dataclass
 
 from auryn.core.graph_model import GraphNode
@@ -129,6 +131,79 @@ def sync_at(writer, source, target_sha: str, project_name: str, repo_uri: str, r
 
 
 
+def _deep_resolve_modules(workdir: str, modules, locations):
+    """Run scip-go once PER Go MODULE (each `go.mod` is its own `--module-root`) and merge the resolved
+    CALLS. scip-go is whole-module: a multi-module repo (microservices in one tree, a Go workspace) resolves
+    nothing when scip-go runs at the repo ROOT -- so e.g. a gRPC client call `pb.NewFooClient(c).Bar()` never
+    resolves to the generated stub method, and the gRPC seam gets no client side. Indexing per module fixes
+    it; each module's SCIP document paths are module-relative, re-based to repo-relative via
+    `path_prefix=<module dir>`. A module that won't index is SKIPPED (its calls keep the fast edges); returns
+    None only when NO module produced an index. A single-module repo (one dir, "") behaves exactly as before.
+
+    DIRECT cross-module calls within one repo (a Go workspace where module A imports module B's package)
+    stay on the FAST edge: B's def isn't in A's index, so scip-go marks the call external for A. Crucially
+    we must NOT let that external mark drop the fast edge -- the callee is a real project callable in B. So a
+    module's `seen_by_caller` is propagated for a name only when that module either resolved it IN-SOURCE (a
+    deep edge replaces the fast one) or the name is a genuine external (no project definition in any OTHER
+    module). A name whose project definition lives in a different module is a cross-module false-external and
+    is withheld, so `should_drop_name_edge` keeps the fast edge (CodeRabbit/Copilot #895). Single-module repos
+    are unchanged: with one module, no name is ever "defined in another module", so nothing is withheld."""
+    from auryn.core.scip_resolve import DeepCalls, resolve_calls
+    from auryn.ingestors.go import scip_go
+
+    mod_dirs = sorted({str(getattr(m, "dir", "") or "").replace("\\", "/").strip("/") for m in modules}) or [""]
+    loc_by_id = {loc.id: loc for loc in locations}
+    # name -> set of module dirs that DEFINE a project callable of that name (to spot cross-module targets).
+    ordered_dirs = sorted((d for d in mod_dirs if d), key=len, reverse=True)
+
+    def _module_of(rel_path: str) -> str:
+        p = str(rel_path).replace("\\", "/").lstrip("/")
+        for d in ordered_dirs:
+            if p == d or p.startswith(d + "/"):
+                return d
+        return ""  # root module
+
+    defn_modules: dict[str, set[str]] = defaultdict(set)
+    for loc in locations:
+        defn_modules[loc.name].add(_module_of(loc.rel_path))
+
+    edges: dict[tuple, object] = {}
+    seen: dict[str, set[str]] = defaultdict(set)
+    covered: set[str] = set()
+    metrics: dict[str, int] = defaultdict(int)
+    any_index = False
+    for mdir in mod_dirs:
+        mod_root = os.path.join(workdir, mdir) if mdir else workdir
+        try:
+            scip_bytes = scip_go.run_scip(mod_root, containment_root=workdir)
+        except scip_go.ScipGoUnavailable as exc:
+            logger.warning("go deep pass: module %r did not index (%s); skipping", mdir or ".", exc)
+            continue
+        any_index = True
+        dc = resolve_calls(scip_bytes, locations, require_call_site=True, path_prefix=mdir)
+        # Names this module RESOLVED in-source (a deep edge to a project callable) -> the fast edge is safe
+        # to drop (the deep edge replaces it). Edges to extern:// placeholders have no loc and don't count.
+        resolved_names: dict[str, set[str]] = defaultdict(set)
+        for e in dc.edges:
+            edges.setdefault((e.rel_type, str(e.from_key.get("id")), str(e.to_key.get("id"))), e)
+            callee_loc = loc_by_id.get(str(e.to_key.get("id")))
+            if callee_loc is not None:
+                resolved_names[str(e.from_key.get("id"))].add(callee_loc.name)
+        for cid, names in dc.seen_by_caller.items():
+            for n in names:
+                # drop the fast edge only if deep replaced it here, OR `n` names no project callable in
+                # another module (a genuine external the fast pass wrongly guessed local).
+                if n in resolved_names.get(cid, ()) or defn_modules.get(n, set()) <= {mdir}:
+                    seen[cid].add(n)
+                # else: cross-module project callee -> withhold, so the fast name-edge survives.
+        covered |= dc.covered_ids
+        for k, v in dc.metrics.items():
+            metrics[k] += v
+    if not any_index:
+        return None
+    return DeepCalls(list(edges.values()), dict(seen), covered, dict(metrics))
+
+
 def _deep_sync_at(writer, source, target_sha: str, files, module_map, modules, proj_id: str,
                   project_name: str, repo_uri: str, ref: str | None, started: float, *,
                   is_upgrade: bool, entry_sha) -> "SyncStats | None":
@@ -145,6 +220,13 @@ def _deep_sync_at(writer, source, target_sha: str, files, module_map, modules, p
         logger.warning("go deep pass: this auryn-core lacks core.scip_resolve (upgrade auryn-core); "
                        "falling back to tree-sitter")
         return None
+    import inspect
+    if "path_prefix" not in inspect.signature(resolve_calls).parameters:
+        # an older auryn-core (the Go plugin pins it unversioned) has resolve_calls without path_prefix;
+        # per-module indexing passes it, which would TypeError past the ScipGoUnavailable handler -> fall back.
+        logger.warning("go deep pass: this auryn-core's resolve_calls lacks path_prefix (upgrade auryn-core); "
+                       "falling back to tree-sitter")
+        return None
     from auryn.ingestors.go import scip_go
 
     def moved() -> "str | None":
@@ -159,26 +241,21 @@ def _deep_sync_at(writer, source, target_sha: str, files, module_map, modules, p
             return SyncStats(commit_sha=live or target_sha, elapsed_seconds=time.monotonic() - started)
         return None
 
+    locations = resolution.callable_locations(files, proj_id)
     try:
         # scip-go needs an on-disk module checkout. A git source yields an immutable checkout at
         # target_sha; a LOCAL directory yields the live tree (as the fast parse also reads it), so an edit
         # landing between the parse and this SCIP read can skew the join -- worst case a few calls fall
         # back to fast. A content snapshot would close that live-dir window (v2).
+        scip_go.ensure_tool()  # tool-missing -> fall back entirely; a single module's failure only skips it
         with source.working_tree(target_sha) as workdir:
-            scip_bytes = scip_go.run_scip(str(workdir))
+            deep = _deep_resolve_modules(str(workdir), modules, locations)
     except scip_go.ScipGoUnavailable as exc:
         logger.warning("go deep pass unavailable (%s); falling back to tree-sitter", exc)
         return _fall_back()
 
-    locations = resolution.callable_locations(files, proj_id)
-    # require_call_site (#802): Go records every syntactic call's (name, line) in `called_sites` -- INCLUDING
-    # the chained-selector calls (`svc.store.Put()`) its fast `calls` list omits (receiver too complex to
-    # name) -- so the line-precise gate keeps those genuine deep-resolved method dispatches (the deep pass's
-    # main win) while dropping a callable used as a VALUE (`return helper`): a SCIP reference on a line with
-    # no syntactic call of that name is a value use, not a call, so it no longer yields a spurious edge.
-    deep = resolve_calls(scip_bytes, locations, require_call_site=True)
-    if locations and not deep.covered_ids:
-        # scip-go ran but analyzed none of our callables (module won't load, no toolchain): don't make a
+    if deep is None or (locations and not deep.covered_ids):
+        # scip-go ran but analyzed none of our callables (no module loaded, no toolchain): don't make a
         # hollow depth="deep" claim -- fall back to the fast graph.
         logger.warning("go deep pass: scip-go covered no callables; falling back to tree-sitter")
         return _fall_back()

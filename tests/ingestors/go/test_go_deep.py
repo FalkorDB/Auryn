@@ -183,7 +183,7 @@ def _depth(graph, name):
 
 
 def test_deep_falls_back_to_treesitter_when_unavailable(graph, monkeypatch):
-    def _boom(_root):
+    def _boom(_root, containment_root=None):
         raise scip_go.ScipGoUnavailable("forced: no scip-go in this test")
 
     monkeypatch.setattr(scip_go, "run_scip", _boom)
@@ -247,3 +247,124 @@ def test_deep_inline_resolves_calls_end_to_end(graph, tmp_path):
         "WHERE f.id CONTAINS '.func.New' RETURN 1"
     ).result_set
     assert real == [[1]]
+
+
+# -- multi-module deep pass (#895 review: containment, cross-module retention, path_prefix) --------------
+import dataclasses
+
+from auryn.core.graph_model import GraphEdge as _GraphEdge
+from auryn.core.scip_resolve import DeepCalls as _DeepCalls
+from auryn.ingestors.go import git_sync as _gs
+
+
+class _Mod:
+    def __init__(self, d):
+        self.dir = d
+
+
+def _loc(nid, name, rel_path):
+    from auryn.core.scip_resolve import CallableLocation
+    return CallableLocation(id=nid, label="Function", rel_path=rel_path,
+                            line_start=1, line_end=9, name=name, called_names=frozenset())
+
+
+def _calls_edge(frm, to):
+    return _GraphEdge("CALLS", "Function", {"id": frm}, "Function", {"id": to}, {"resolution": "resolved"})
+
+
+def test_path_prefix_rebases_module_relative_scip_paths():
+    # resolve_calls(path_prefix="sub") must match a module-relative SCIP doc path `x.go` to a repo-relative
+    # location `sub/x.go` -- yielding the SAME resolved edges as the unprefixed fixture.
+    base_locs = _fixture_locations()
+    base = resolve_calls(_SCIP.read_bytes(), base_locs, require_call_site=True)
+    pref_locs = [dataclasses.replace(loc, rel_path="sub/" + loc.rel_path) for loc in base_locs]
+    pref = resolve_calls(_SCIP.read_bytes(), pref_locs, require_call_site=True, path_prefix="sub")
+    key = lambda d: sorted((e.from_key["id"], e.to_key["id"]) for e in d.edges)
+    assert pref.edges and key(pref) == key(base)
+
+
+def test_deep_resolve_modules_unions_edges_and_guards_repo_root(monkeypatch):
+    mods = [_Mod("svca"), _Mod("svcb")]
+    locs = [_loc("svca.fn.A", "A", "svca/a.go"), _loc("svca.fn.hA", "hA", "svca/a.go"),
+            _loc("svcb.fn.B", "B", "svcb/b.go"), _loc("svcb.fn.hB", "hB", "svcb/b.go")]
+    seen_calls = []
+
+    def fake_run(root, containment_root=None):
+        seen_calls.append(("run", containment_root))
+        return b"idx:" + os.path.basename(root).encode()
+
+    def fake_resolve(scip_bytes, locations, require_call_site=True, path_prefix=""):
+        seen_calls.append(("resolve", path_prefix))
+        if path_prefix == "svca":
+            return _DeepCalls([_calls_edge("svca.fn.A", "svca.fn.hA")], {"svca.fn.A": {"hA"}},
+                              {"svca.fn.A", "svca.fn.hA"}, {"resolved": 1})
+        return _DeepCalls([_calls_edge("svcb.fn.B", "svcb.fn.hB")], {"svcb.fn.B": {"hB"}},
+                          {"svcb.fn.B", "svcb.fn.hB"}, {"resolved": 1})
+
+    monkeypatch.setattr("auryn.ingestors.go.scip_go.run_scip", fake_run)
+    monkeypatch.setattr("auryn.core.scip_resolve.resolve_calls", fake_resolve)
+    deep = _gs._deep_resolve_modules("/repo/checkout", mods, locs)
+    assert sorted((e.from_key["id"], e.to_key["id"]) for e in deep.edges) == \
+        [("svca.fn.A", "svca.fn.hA"), ("svcb.fn.B", "svcb.fn.hB")]
+    assert sorted(p for t, p in seen_calls if t == "resolve") == ["svca", "svcb"]
+    # the tool-trust check must use the WHOLE repo checkout, not the per-module dir (security #895)
+    assert all(c == "/repo/checkout" for t, c in seen_calls if t == "run")
+
+
+def test_deep_resolve_modules_skips_a_module_that_fails_to_index(monkeypatch):
+    mods = [_Mod("svca"), _Mod("svcb")]
+    locs = [_loc("svca.fn.A", "A", "svca/a.go"), _loc("svca.fn.hA", "hA", "svca/a.go")]
+
+    def fake_run(root, containment_root=None):
+        if root.endswith("svcb"):
+            raise scip_go.ScipGoUnavailable("svcb won't load")
+        return b"ok"
+
+    def fake_resolve(scip_bytes, locations, require_call_site=True, path_prefix=""):
+        return _DeepCalls([_calls_edge("svca.fn.A", "svca.fn.hA")], {"svca.fn.A": {"hA"}},
+                          {"svca.fn.A", "svca.fn.hA"}, {"resolved": 1})
+
+    monkeypatch.setattr("auryn.ingestors.go.scip_go.run_scip", fake_run)
+    monkeypatch.setattr("auryn.core.scip_resolve.resolve_calls", fake_resolve)
+    deep = _gs._deep_resolve_modules("/repo", mods, locs)
+    assert deep is not None  # one module failing doesn't sink the pass
+    assert [(e.from_key["id"], e.to_key["id"]) for e in deep.edges] == [("svca.fn.A", "svca.fn.hA")]
+
+    # but if EVERY module fails, return None (full fast fallback)
+    monkeypatch.setattr("auryn.ingestors.go.scip_go.run_scip",
+                        lambda root, containment_root=None: (_ for _ in ()).throw(scip_go.ScipGoUnavailable("x")))
+    assert _gs._deep_resolve_modules("/repo", mods, locs) is None
+
+
+def test_cross_module_fast_edge_is_retained(monkeypatch):
+    # module A calls `Bar`, defined in module B. A's index marks Bar external (B not in A's index). That
+    # external mark must NOT propagate (the fast A->Bar project edge has no deep replacement) -- while a
+    # genuine external (`Printf`, no project def) still propagates so its wrong-local guess is dropped.
+    mods = [_Mod("svca"), _Mod("svcb")]
+    locs = [_loc("svca.fn.A", "A", "svca/a.go"), _loc("svcb.fn.Bar", "Bar", "svcb/b.go")]
+
+    def fake_run(root, containment_root=None):
+        return b"ok"
+
+    def fake_resolve(scip_bytes, locations, require_call_site=True, path_prefix=""):
+        if path_prefix == "svca":
+            return _DeepCalls([], {"svca.fn.A": {"Bar", "Printf"}}, {"svca.fn.A"}, {"external": 2})
+        return _DeepCalls([], {}, {"svcb.fn.Bar"}, {})
+
+    monkeypatch.setattr("auryn.ingestors.go.scip_go.run_scip", fake_run)
+    monkeypatch.setattr("auryn.core.scip_resolve.resolve_calls", fake_resolve)
+    deep = _gs._deep_resolve_modules("/repo", mods, locs)
+    # Bar (cross-module project callable) withheld -> fast edge survives; Printf (true external) kept -> dropped
+    assert deep.seen_by_caller.get("svca.fn.A") == {"Printf"}
+
+
+def test_deep_sync_falls_back_when_core_resolve_calls_lacks_path_prefix(monkeypatch):
+    # an older auryn-core whose resolve_calls has no path_prefix would TypeError past the ScipGoUnavailable
+    # handler; the inspect guard must detect it and return None so the tree-sitter fallback runs.
+    def old_resolve(scip_bytes, locations, require_call_site=True):  # no path_prefix
+        return _DeepCalls([], {}, set(), {})
+
+    monkeypatch.setattr("auryn.core.scip_resolve.resolve_calls", old_resolve)
+    out = _gs._deep_sync_at(None, None, "sha", [], {}, [], _PROJ, "p", "uri", None, 0.0,
+                            is_upgrade=False, entry_sha=None)
+    assert out is None
