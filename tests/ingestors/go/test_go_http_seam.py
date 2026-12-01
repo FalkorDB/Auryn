@@ -132,3 +132,67 @@ def test_caller_and_handler_converge_on_one_endpoint():
     assert len(eps) == 1  # merged -- one node, both CALLS_API and EXPOSES_ENDPOINT point at it
     eid = http_seam.endpoint_placeholder_key("GET", "/api/x")
     assert eid in _calls_api(edges) and eid in _exposes(edges)
+
+
+# -- review hardening (#898) -----------------------------------------------------------------
+
+def test_aliased_net_http_import_is_recognized():
+    _, edges = _resolve({"m.go": 'package app\nimport sh "net/http"\nfunc f() { sh.Get("/api/x") }\n'})
+    assert http_seam.endpoint_placeholder_key("GET", "/api/x") in _calls_api(edges)
+
+
+def test_local_package_named_http_is_not_net_http():
+    # a third-party package whose name is `http` (path != net/http) must NOT mint a client CALLS_API
+    _, edges = _resolve({"m.go": 'package app\nimport "example.com/foo/http"\nfunc f() { http.Get("/api/x") }\n'})
+    assert _calls_api(edges) == set()
+
+
+def test_two_distinct_client_urls_both_survive():
+    _, edges = _resolve({"m.go": 'package app\nimport "net/http"\nfunc f() { http.Get("/a"); http.Get("/b") }\n'})
+    ca = _calls_api(edges)
+    assert http_seam.endpoint_placeholder_key("GET", "/a") in ca
+    assert http_seam.endpoint_placeholder_key("GET", "/b") in ca
+
+
+def test_escaped_route_literal_decodes():
+    _, edges = _resolve({"m.go": 'package app\nimport "net/http"\nfunc f() { http.Get("\\x2fhealth") }\n'})
+    assert http_seam.endpoint_placeholder_key("GET", "/health") in _calls_api(edges)
+
+
+def test_dynamic_suffix_route_not_guessed():
+    # "/items/" + id is dynamic -- must NOT collapse to a static GET /items
+    _, edges = _resolve({"m.go": 'package app\nimport "net/http"\nfunc f(id string) { http.Get("/items/" + id) }\n'})
+    assert _calls_api(edges) == set()
+
+
+def test_non_router_verb_method_is_not_a_route():
+    # cache.Get("user") / rdb.Get(ctx, "key") have no handler arg -> NOT HTTP routes
+    nodes, _ = _resolve({"m.go": 'package app\nfunc f(cache C, ctx X, rdb R) { cache.Get("user"); rdb.Get(ctx, "key") }\n'})
+    assert all(n.label != "APIEndpoint" for n in nodes)
+
+
+def test_echo_route_handler_is_before_trailing_middleware():
+    # e.GET(path, handler, middleware...) -> EXPOSES the handler (s.Handle), not the trailing `auth`.
+    # Also exercises pointer-type normalization: s is `*S`, owner resolves to type S (#898).
+    _, edges = _resolve({"m.go": (
+        "package app\ntype S struct{}\nfunc (s *S) Handle(c X) {}\nfunc auth(c X) {}\n"
+        "func setup(e E, s *S) { e.GET(\"/x\", s.Handle, auth) }\n")})
+    exp_from = {e.from_key["id"] for e in edges if e.rel_type == "EXPOSES_ENDPOINT"}
+    assert any("method.Handle" in fid for fid in exp_from)
+    assert not any("auth" in fid for fid in exp_from)
+
+
+def test_complex_receiver_handler_not_resolved_to_free_function():
+    # r.GET("/x", cfg.api.Handle): the receiver cfg.api can't be represented -> no bogus EXPOSES to
+    # an unrelated free function named Handle. The route endpoint may still exist.
+    _, edges = _resolve({"m.go": (
+        "package app\nfunc Handle(c X) {}\nfunc setup(r R, cfg C) { r.GET(\"/x\", cfg.api.Handle) }\n")})
+    exp_from = {e.from_key["id"] for e in edges if e.rel_type == "EXPOSES_ENDPOINT"}
+    assert not any("handle" in fid.lower() for fid in exp_from)
+
+
+def test_ambiguous_sibling_local_var_is_unresolved():
+    rf = parse_source(
+        b"package app\nfunc f(c bool) {\n"
+        b"  if c { svc := new(A); svc.H() } else { svc := new(B); svc.H() }\n}\n", "m.go")
+    assert "svc" not in rf.functions[0].local_vars  # conflicting sibling-block decls -> dropped

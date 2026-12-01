@@ -207,50 +207,90 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         return None
 
     def str_lit(node):
-        """The string value of a Go string-literal node (quotes/backticks stripped), or None."""
-        if node is not None and node.type in ("interpreted_string_literal", "raw_string_literal"):
-            s = txt(node)
-            return s[1:-1] if len(s) >= 2 else ""
-        return None
-
-    def route_str(node):
-        """The route a path argument denotes, following `+` concatenation and collecting its
-        string-literal parts -- the dominant Go idiom `baseUrl + "/product/{id}"` (a base-path
-        VARIABLE prefixing a literal). A non-literal operand contributes nothing (base vars are
-        usually empty/a prefix); None when NO literal part exists (a fully dynamic path)."""
+        """The string value of a Go string-literal node, or None. An interpreted literal (`"..."`) is
+        escape-DECODED (`"\\x2fhealth"` -> `/health`) so it keys identically to the plain spelling; a
+        raw literal (backticks) is verbatim (Go raw strings have no escapes)."""
         if node is None:
             return None
-        if node.type in ("interpreted_string_literal", "raw_string_literal"):
-            return str_lit(node)
-        if node.type == "binary_expression":
-            parts = [route_str(fieldn(node, "left")), route_str(fieldn(node, "right"))]
-            lits = [p for p in parts if p is not None]
-            return "".join(lits) if lits else None
-        if node.type == "parenthesized_expression":
-            return route_str(node.named_children[0]) if node.named_children else None
+        if node.type == "raw_string_literal":
+            s = txt(node)
+            return s[1:-1] if len(s) >= 2 else ""
+        if node.type == "interpreted_string_literal":
+            s = txt(node)
+            inner = s[1:-1] if len(s) >= 2 else ""
+            if "\\" not in inner:
+                return inner
+            try:  # decode Go escapes (\xHH, \n, \uXXXX, \\, \") so equivalent literals share a key
+                return inner.encode("latin-1", "backslashreplace").decode("unicode_escape")
+            except (UnicodeDecodeError, ValueError):
+                return inner
         return None
+
+    def _route_parts(node):
+        """Flatten a `+` path expression to its operands in left-to-right order: a string value for a
+        literal operand, None for a non-literal (a base var, a dynamic segment)."""
+        if node is None:
+            return [None]
+        if node.type in ("interpreted_string_literal", "raw_string_literal"):
+            return [str_lit(node)]
+        if node.type == "binary_expression":
+            return _route_parts(fieldn(node, "left")) + _route_parts(fieldn(node, "right"))
+        if node.type == "parenthesized_expression":
+            return _route_parts(node.named_children[0]) if node.named_children else [None]
+        return [None]
+
+    def route_str(node):
+        """The STATIC route a path argument denotes, or None. Supports the dominant idiom
+        `baseUrl + "/product/{id}"` (a base-path VARIABLE prefixing literals) by joining the literal
+        parts. But a non-literal operand AFTER a literal (`"/items/" + id`) is a DYNAMIC segment, not a
+        static prefix -- return None rather than collapse it to `/items/` (which would mis-key to the
+        collection handler). Fully-dynamic / no-literal -> None."""
+        parts = _route_parts(node)
+        lits = [p for p in parts if p is not None]
+        if not lits:
+            return None
+        first_lit = next(i for i, p in enumerate(parts) if p is not None)
+        if any(p is None for p in parts[first_lit:]):  # a dynamic operand follows a literal -> dynamic route
+            return None
+        return "".join(lits)
 
     def call_args(call_node):
         a = fieldn(call_node, "arguments")
         return list(a.named_children) if a is not None else []
 
+    _http_pkg_cache: list = []  # memoized local name for net/http (computed once, after imports parse)
+
+    def _http_pkg():
+        """The local name bound to `net/http` in this file (alias, else `http`), or None when it
+        isn't imported -- so an aliased `stdhttp "net/http"` IS recognised and a local/third-party
+        package aliased `http` is NOT mistaken for the stdlib (Copilot #898). rf.imports is complete
+        by the time any function body is parsed (imports precede funcs in Go source)."""
+        if _http_pkg_cache:
+            return _http_pkg_cache[0]
+        name = next((imp.alias or "http" for imp in rf.imports if imp.path == "net/http"), None)
+        _http_pkg_cache.append(name)
+        return name
+
     def handler_ref(node):
         """A handler function-reference arg -> (name, receiver). `home` -> ("home", None);
-        `h.List` -> ("List", "h"); anything else (a closure, a chain) -> (None, None)."""
+        `h.List` -> ("List", "h"). A receiver that is NOT a simple identifier (`cfg.api.Handle`) can't
+        be represented, so returns (None, None) rather than a bare `("Handle", None)` that would
+        resolve an unrelated same-named free function (CodeRabbit #898). Closures/chains -> (None, None)."""
         if node is None:
             return (None, None)
         if node.type == "identifier":
             return (txt(node), None)
         if node.type == "selector_expression":
             op, fld = fieldn(node, "operand"), fieldn(node, "field")
-            recv = txt(op) if op is not None and op.type == "identifier" else None
-            return (txt(fld) if fld is not None else None, recv)
+            if op is None or op.type != "identifier":  # complex receiver -> unrepresentable, no handler ref
+                return (None, None)
+            return (txt(fld) if fld is not None else None, txt(op))
         return (None, None)
 
     def http_client(recv, field, args):
         """(url, method) for a net/http client call, else (None, None). `http.Get(url)` ->
         (url, GET); `http.NewRequest(method, url, ...)` / `...WithContext(ctx, method, url, ...)`."""
-        if recv != "http":
+        if recv is None or recv != _http_pkg():
             return (None, None)
         if field in _HTTP_CLIENT_VERBS:
             return (route_str(args[0]) if args else None, _HTTP_CLIENT_VERBS[field])
@@ -273,17 +313,26 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 return fname[len("Method"):]
         return None
 
-    def route_registration(field, args):
-        """A RawRoute for a verb-named / HandleFunc router registration, else None. The route is the
-        first string-literal arg; the handler is the last reference arg (`.Methods()` verb-refinement
-        on gorilla/mux is a separate chained call -> left as ANY here)."""
+    def route_registration(recv, field, args):
+        """A RawRoute for a verb-named / HandleFunc router registration, else None. Requires EVIDENCE
+        it is a router registration rather than any `.Get(...)`-named method: (1) a static route
+        string first arg, AND (2) the arg right after it being HANDLER-SHAPED. The handler is at
+        index 1 for every supported router -- gin/echo/chi/HandleFunc all put it after the path, with
+        middleware/extra FOLLOWING (so `args[-1]` would wrongly pick Echo's trailing middleware,
+        Copilot #898); a string/number there means this isn't a route (`cache.Get("k")`,
+        `redis.Get(ctx, "k")`, CodeRabbit #898). A `net/http` CLIENT verb (`http.Get(url)`) is a call,
+        never a route. (`.Methods()` gorilla/mux verb-refinement is a separate chained call -> ANY.)"""
+        if recv is not None and recv == _http_pkg() and field in _HTTP_CLIENT_VERBS:
+            return None  # http.Get/Post/... is a client call, handled by http_client -- not a route
         verb = field.upper() if field.upper() in _HTTP_VERBS else ("ANY" if field in _HTTP_HANDLE else None)
-        if verb is None or not args:
-            return None
+        if verb is None or len(args) < 2:
+            return None  # a router registration needs (path, handler, ...)
         route = route_str(args[0])
         if route is None:
             return None  # dynamic/non-literal route -> don't guess
-        hname, hrecv = handler_ref(args[-1]) if len(args) > 1 else (None, None)
+        if args[1].type not in ("identifier", "selector_expression", "func_literal"):
+            return None  # the arg after the path isn't a handler -> not a route registration
+        hname, hrecv = handler_ref(args[1])
         return RawRoute(http_method=verb, route=route, handler_name=hname, handler_receiver=hrecv)
 
     def local_var_type(rhs):
@@ -316,6 +365,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         call_sites: list[tuple[str, int]] = []
         routes: list[RawRoute] = []
         local_vars: dict[str, str] = {}
+        ambiguous_vars: set = set()  # names declared with conflicting types across sibling blocks
         if body is None:
             return calls, construct_refs, call_sites, routes, local_vars
         seen: set = set()
@@ -346,12 +396,15 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                     # ADR 0006 HTTP seam: a route registration (`r.GET("/x", h)`) or a client call
                     # (`http.Get(url)`). Both ride on top of the normal CALLS capture below.
                     args = call_args(n)
-                    route = route_registration(name, args)
+                    route = route_registration(recv, name, args)
                     if route is not None:
                         routes.append(route)
                     http_url, http_method = http_client(recv, name, args)
                     if name and recv is not None:
-                        key = (name, recv)
+                        # Include the HTTP url/method in the dedup key for client calls so two distinct
+                        # requests (`http.Get("/a"); http.Get("/b")`) both survive -- the plain
+                        # (name, recv) key would keep only the first and drop the other CALLS_API (#898).
+                        key = (name, recv, http_url, http_method) if http_url else (name, recv)
                         if key not in seen:
                             seen.add(key)
                             calls.append(RawCall(name=name, receiver=recv,
@@ -374,8 +427,19 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                     for i, nm in enumerate(names):
                         if nm.type == "identifier" and i < len(rhs):
                             t = local_var_type(rhs[i])
-                            if t:
-                                local_vars.setdefault(txt(nm), t)
+                            if not t:
+                                continue
+                            key_nm = txt(nm)
+                            if key_nm in ambiguous_vars:
+                                continue
+                            if key_nm in local_vars and local_vars[key_nm] != t:
+                                # sibling blocks declare the same name with DIFFERENT types -- one
+                                # function-wide entry would mis-type at least one use site, so leave it
+                                # UNRESOLVED rather than guess the traversal-first decl (CodeRabbit #898).
+                                del local_vars[key_nm]
+                                ambiguous_vars.add(key_nm)
+                            elif key_nm not in local_vars:
+                                local_vars[key_nm] = t
             stack.extend(n.children)
         return calls, construct_refs, call_sites, routes, local_vars
 

@@ -432,6 +432,7 @@ class _Resolver:
         """A "Name" (same-package only) or "pkg.Name" (cross-package via the import block) ref -> a
         project type, or None. Bare names never resolve across packages (Go forbids unqualified
         cross-package references), so no wrong-package guess is possible."""
+        ref = ref.lstrip("*").strip()  # a `*Server` pointer ref resolves to the `Server` type (CodeRabbit #898)
         if "." in ref:
             qualifier, name = ref.split(".", 1)
             ip = self.ip_for_qualifier(qualifier, import_paths)
@@ -680,11 +681,11 @@ def _member_types(f: _Func) -> dict:
     for p in rfn.parameters:
         if p.name:
             out[p.name] = p.type
-    if f.owner is not None:
+    for name, type_name in rfn.local_vars.items():  # `x := new(T)` locals (handler/receiver typing)
+        out.setdefault(name, type_name)             # lexical locals take precedence over receiver FIELDS
+    if f.owner is not None:                          # (a local `svc := new(B)` shadows a field `svc`, #898)
         for fld in f.owner.raw.fields:
             out.setdefault(fld.name, fld.type)
-    for name, type_name in rfn.local_vars.items():  # `x := new(T)` locals (handler/receiver typing)
-        out.setdefault(name, type_name)
     return out
 
 
