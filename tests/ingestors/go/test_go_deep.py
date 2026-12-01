@@ -311,6 +311,44 @@ def test_deep_resolve_modules_unions_edges_and_guards_repo_root(monkeypatch):
     assert all(c == "/repo/checkout" for t, c in seen_calls if t == "run")
 
 
+def test_deep_resolve_modules_runs_scip_in_parallel(monkeypatch):
+    # The per-module scip-go subprocesses run CONCURRENTLY -> wall time ~= the slowest module, not the sum.
+    import threading
+    import time
+    mods = [_Mod(f"svc{i}") for i in range(4)]
+    locs = [_loc(f"svc{i}.fn.A", "A", f"svc{i}/a.go") for i in range(4)]
+    lock = threading.Lock()
+    live = [0]
+    peak = [0]
+
+    def fake_run(root, containment_root=None):
+        with lock:
+            live[0] += 1
+            peak[0] = max(peak[0], live[0])
+        time.sleep(0.25)
+        with lock:
+            live[0] -= 1
+        return b"idx"
+
+    def fake_resolve(scip_bytes, locations, require_call_site=True, path_prefix=""):
+        return _DeepCalls([_calls_edge(f"{path_prefix}.fn.A", f"{path_prefix}.fn.B")], {}, set(), {})
+
+    monkeypatch.setattr("auryn.ingestors.go.scip_go.run_scip", fake_run)
+    monkeypatch.setattr("auryn.core.scip_resolve.resolve_calls", fake_resolve)
+    t0 = time.monotonic()
+    deep = _gs._deep_resolve_modules("/repo", mods, locs)
+    elapsed = time.monotonic() - t0
+    assert peak[0] >= 2                 # several modules indexed at once (concurrency engaged)
+    assert elapsed < 0.25 * len(mods) * 0.7   # comfortably under the sequential sum (1.0s)
+    assert len(deep.edges) == 4         # every module's result still merged
+
+    # the AURYN_SCIP_GO_CONCURRENCY=1 override forces the old sequential path (peak stays 1)
+    peak[0] = 0
+    monkeypatch.setenv("AURYN_SCIP_GO_CONCURRENCY", "1")
+    _gs._deep_resolve_modules("/repo", mods, locs)
+    assert peak[0] == 1
+
+
 def test_deep_resolve_modules_skips_a_module_that_fails_to_index(monkeypatch):
     mods = [_Mod("svca"), _Mod("svcb")]
     locs = [_loc("svca.fn.A", "A", "svca/a.go"), _loc("svca.fn.hA", "hA", "svca/a.go")]

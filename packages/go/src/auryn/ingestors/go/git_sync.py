@@ -18,6 +18,7 @@ import logging
 import os
 import time
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 from auryn.core.graph_model import GraphNode
@@ -131,6 +132,16 @@ def sync_at(writer, source, target_sha: str, project_name: str, repo_uri: str, r
 
 
 
+def _scip_concurrency() -> int:
+    """How many per-module scip-go subprocesses to run at once. `AURYN_SCIP_GO_CONCURRENCY` (a positive
+    int) overrides; default is the CPU count. Each scip-go `go build`s its module, so this trades memory
+    for wall-time -- lower it on a RAM-constrained host/CI. The caller further caps it at the module count."""
+    raw = os.environ.get("AURYN_SCIP_GO_CONCURRENCY", "")
+    if raw.isdigit() and int(raw) > 0:
+        return int(raw)
+    return os.cpu_count() or 1
+
+
 def _deep_resolve_modules(workdir: str, modules, locations):
     """Run scip-go once PER Go MODULE (each `go.mod` is its own `--module-root`) and merge the resolved
     CALLS. scip-go is whole-module: a multi-module repo (microservices in one tree, a Go workspace) resolves
@@ -172,15 +183,35 @@ def _deep_resolve_modules(workdir: str, modules, locations):
     covered: set[str] = set()
     metrics: dict[str, int] = defaultdict(int)
     any_index = False
-    for mdir in mod_dirs:
+
+    def _index_module(mdir: str):
+        """Per-module SCIP acquire + parse -- PURE (reads shared read-only `locations`, returns a fresh
+        DeepCalls), so it is safe to run concurrently; the merge of its result into the shared dicts stays
+        sequential below. Returns (mdir, DeepCalls|None); None = this module didn't index (skipped)."""
         mod_root = os.path.join(workdir, mdir) if mdir else workdir
         try:
             scip_bytes = scip_go.run_scip(mod_root, containment_root=workdir)
         except scip_go.ScipGoUnavailable as exc:
             logger.warning("go deep pass: module %r did not index (%s); skipping", mdir or ".", exc)
+            return mdir, None
+        return mdir, resolve_calls(scip_bytes, locations, require_call_site=True, path_prefix=mdir)
+
+    # scip-go is a per-module whole-module `go build`+index -- the dominant cost of the deep pass -- and the
+    # runs are independent blocking SUBPROCESSES (the GIL is released), so a multi-module repo indexes its
+    # modules in PARALLEL across threads (~module-count speedup). Bounded by cores/module-count so N
+    # dep-heavy builds don't exhaust memory; AURYN_SCIP_GO_CONCURRENCY overrides for low-mem/CI. A
+    # single-module repo (or concurrency=1) runs inline, byte-identical to the old sequential path.
+    workers = min(len(mod_dirs), _scip_concurrency())
+    if workers > 1:
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="scip-go") as ex:
+            results = list(ex.map(_index_module, mod_dirs))
+    else:
+        results = [_index_module(m) for m in mod_dirs]
+
+    for mdir, dc in results:
+        if dc is None:
             continue
         any_index = True
-        dc = resolve_calls(scip_bytes, locations, require_call_site=True, path_prefix=mdir)
         # Names this module RESOLVED in-source (a deep edge to a project callable) -> the fast edge is safe
         # to drop (the deep edge replaces it). Edges to extern:// placeholders have no loc and don't count.
         resolved_names: dict[str, set[str]] = defaultdict(set)
