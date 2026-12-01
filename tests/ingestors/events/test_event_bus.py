@@ -46,6 +46,12 @@ def test_extract_go_capitalised_broker_calls():
     assert subs == {"orders.created"}   # the topic, not the "workers" queue group
     # a capitalised Publish with NO string topic (e.g. MediatR `_mediator.Publish(notification)`) is ignored
     assert _extract("void M() { _mediator.Publish(notification); }") == (set(), set())
+    # a VARIABLE topic with a string payload must NOT mis-capture the payload (topic held in a var is deferred)
+    assert _extract('func f() { nc.Publish(subject, "payload") }') == (set(), set())
+    assert _extract('func f() { nc.Subscribe(subject, "handlerName") }') == (set(), set())
+    # a CONCATENATED topic is not a complete literal -> ignored, not captured as the prefix
+    assert _extract('func f() { nc.Publish("orders." + tenant, data) }') == (set(), set())
+    assert _extract('func f() { nc.Subscribe("orders." + tenant, h) }') == (set(), set())
 
 
 def test_stitch_links_go_nats_publisher_and_subscriber(graph):

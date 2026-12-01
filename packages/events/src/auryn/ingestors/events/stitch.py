@@ -40,11 +40,14 @@ _BASIC_PUB = re.compile(r"""\bbasic_publish\s*\([^)]*routing_key\s*=\s*["']([^"'
 # Subscribe calls: a list or single topic; @KafkaListener/@RabbitListener topic/queue set; pika consume.
 _SUBSCRIBE = re.compile(r"""\.subscribe\s*\(\s*(\[[^\]]*\]|["'][^"']*["'])""")
 # Go-style CAPITALISED broker calls (NATS `nc.Publish("s", d)`, go-redis `rdb.Publish(ctx, "ch", m)`,
-# `nc.Subscribe("s", cb)` / `nc.QueueSubscribe("s", "q", cb)`). The optional leading non-string arg skips
-# a `ctx`/`context.Background()` first parameter so the TOPIC string is captured whether it is the 1st
-# (NATS) or 2nd (go-redis) arg. `_valid_topic` still gates junk; also helps any capitalised `.Publish(`.
-_SEND_CAP = re.compile(r"""\.(?:Publish|Produce)\s*\(\s*(?:[A-Za-z_][\w.]*(?:\([^)]*\))?\s*,\s*)?["']([^"']+)["']""")
-_SUBSCRIBE_CAP = re.compile(r"""\.(?:Subscribe|QueueSubscribe)\s*\(\s*(?:[A-Za-z_][\w.]*(?:\([^)]*\))?\s*,\s*)?["']([^"']+)["']""")
+# `nc.Subscribe("s", cb)` / `nc.QueueSubscribe("s", "q", cb)`). The optional leading slot skips ONLY a
+# `ctx`/`context.X()` first parameter (go-redis puts the topic 2nd) -- NOT an arbitrary variable, so
+# `Publish(subject, "payload")` (variable topic, deferred) doesn't mis-capture the payload. The
+# `(?=[,)])` after the closing quote (like `_SEND`) requires a COMPLETE literal, so a concatenated
+# `"orders." + tenant` is ignored rather than captured as `orders.`. `_valid_topic` still gates junk.
+_CTX = r"(?:ctx\w*|context\.\w+\([^)]*\))"  # a leading Go context argument
+_SEND_CAP = re.compile(rf"""\.(?:Publish|Produce)\s*\(\s*(?:{_CTX}\s*,\s*)?["']([^"']+)["']\s*(?=[,)])""")
+_SUBSCRIBE_CAP = re.compile(rf"""\.(?:Subscribe|QueueSubscribe)\s*\(\s*(?:{_CTX}\s*,\s*)?["']([^"']+)["']\s*(?=[,)])""")
 _LISTENER = re.compile(r"""@(?:KafkaListener|RabbitListener)\s*\([^)]*(?:topics|queues)\s*=\s*(\{[^}]*\}|["'][^"']*["'])""")
 _BASIC_CONSUME = re.compile(r"""\bbasic_consume\s*\([^)]*queue\s*=\s*["']([^"']+)["']""")
 
