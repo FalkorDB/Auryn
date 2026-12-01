@@ -166,13 +166,19 @@ def _stitch_servers(writer, rpc_by_key, rpcsets, present) -> list[GraphEdge]:
        Ruby `superclass`). A type may implement SEVERAL services (multiple matching bases) -- all kept.
     2. METHOD SET (fallback): a non-generated Class/Struct whose methods cover every rpc of a >=2-rpc
        service implements it -- catches servers whose generated base is EXCLUDED as generated code."""
-    # all candidate types + name + methods, fetched once (the enrichment only runs when .proto exist).
+    # Candidate HANDLER types + name + methods, fetched once (the enrichment only runs when .proto
+    # exist). An Interface is a CONTRACT, not an implementation -- the generated `<S>Client`/`<S>Server`
+    # stub interfaces declare the rpc method set verbatim, so without this filter they'd method-set-match
+    # their own service and pollute IMPLEMENTS_RPC with signature nodes (dozens of spurious handlers once
+    # the generated grpc stub files are retained). A real handler is always a concrete Class/Struct/Record.
     type_name: dict[str, str] = {}
     type_methods: dict[str, list[tuple[str, str, str]]] = {}  # id -> [(method id, name, label)]
-    for cid, cname, mid, mname, mlabel in writer.ro_query(
+    for cid, cname, clabel, mid, mname, mlabel in writer.ro_query(
         f"MATCH (c)-[:HAS_METHOD]->(m) WHERE {_TYPE_LABELS} "
-        f"RETURN c.id, c.name, m.id, m.name, {semantic_label('m')}"
+        f"RETURN c.id, c.name, {semantic_label('c')}, m.id, m.name, {semantic_label('m')}"
     ).result_set:
+        if str(clabel) == "Interface":  # a contract, never a handler
+            continue
         type_name[str(cid)] = str(cname) if cname is not None else ""
         type_methods.setdefault(str(cid), []).append((str(mid), str(mname), str(mlabel)))
 
