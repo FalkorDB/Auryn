@@ -42,6 +42,13 @@ def _tool_command() -> list[str]:
         env_var="AURYN_SCIP_GO", which="scip-go", unavailable=ScipGoUnavailable, hint=_INSTALL_HINT)
 
 
+def ensure_tool() -> None:
+    """Raise ScipGoUnavailable if scip-go can't be located AT ALL -- lets a multi-module caller tell the
+    "tool missing" case (fall back to the fast pass entirely) from a per-module index failure (skip that
+    module, keep the rest). A no-op when scip-go is present."""
+    _tool_command()
+
+
 def run_scip(root: str) -> bytes:
     """Run `scip-go index` over the module at `root` and return the raw `index.scip` bytes. Raises
     ScipGoUnavailable on any failure (tool missing, timeout, no output) so the caller can fall back to the

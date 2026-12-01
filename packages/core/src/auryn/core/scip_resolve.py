@@ -179,7 +179,7 @@ def _span(loc: CallableLocation) -> int:
 
 def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
                   *, require_syntactic_call: bool = False, require_call_site: bool = False,
-                  emit_self_calls: bool = False) -> DeepCalls:
+                  emit_self_calls: bool = False, path_prefix: str = "") -> DeepCalls:
     """Derive precise intra-project CALLS from a SCIP index + the fast pass's callable locations.
 
     A reference occurrence of a callable symbol is attributed to a containing callable (preferring one
@@ -218,6 +218,15 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
     recursive edge with a precise one AND so real recursion survives even when a duplicate-named fast guess
     was dropped; languages whose fast pass omits self-CALLS (Rust) leave it False to stay consistent."""
     documents = scip.parse_index(scip_bytes)
+    # `path_prefix` re-bases a SCIP index produced for a SUB-DIRECTORY (e.g. scip-go run per Go module with
+    # `--module-root=<dir>`, whose document paths are module-relative) back onto the repo-relative paths the
+    # `CallableLocation`s carry, so the containment join lines up. Default "" = the index is already
+    # repo-relative (every single-root caller: Rust/TS/Java/C++ and single-module Go) -- no change.
+    _prefix = _norm_path(path_prefix).rstrip("/")
+
+    def _doc_path(rel: str) -> str:
+        return _norm_path(f"{_prefix}/{rel}") if _prefix else _norm_path(rel)
+
     by_path: dict[str, list[CallableLocation]] = defaultdict(list)
     for loc in locations:
         by_path[_norm_path(loc.rel_path)].append(loc)
@@ -243,7 +252,7 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
     symbol_to_loc: dict[str, CallableLocation] = {}
     ambiguous_defs: set[str] = set()  # same-line same-name defs we couldn't pin -> leave to the fast pass
     for doc in documents:
-        locs = by_path.get(_norm_path(doc.relative_path), [])
+        locs = by_path.get(_doc_path(doc.relative_path), [])
         for occ in doc.occurrences:
             if not (occ.is_definition and _is_callable_symbol(occ.symbol)):
                 continue
@@ -264,7 +273,7 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
     seen_by_caller: dict[str, set[str]] = defaultdict(set)
     metrics = {"resolved": 0, "external": 0, "ambiguous": 0, "unattributed": 0}
     for doc in documents:
-        locs = by_path.get(_norm_path(doc.relative_path), [])
+        locs = by_path.get(_doc_path(doc.relative_path), [])
         for occ in doc.occurrences:
             if occ.is_definition or not _is_callable_symbol(occ.symbol):
                 continue

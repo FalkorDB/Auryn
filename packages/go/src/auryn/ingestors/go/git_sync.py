@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import itertools
 import logging
+import os
 import time
+from collections import defaultdict
 from dataclasses import dataclass
 
 from auryn.core.graph_model import GraphNode
@@ -129,6 +131,49 @@ def sync_at(writer, source, target_sha: str, project_name: str, repo_uri: str, r
 
 
 
+def _deep_resolve_modules(workdir: str, modules, locations):
+    """Run scip-go once PER Go MODULE (each `go.mod` is its own `--module-root`) and merge the resolved
+    CALLS. scip-go is whole-module: a multi-module repo (microservices in one tree, a Go workspace) resolves
+    nothing when scip-go runs at the repo ROOT -- so e.g. a gRPC client call `pb.NewFooClient(c).Bar()` never
+    resolves to the generated stub method, and the gRPC seam gets no client side. Indexing per module fixes
+    it; each module's SCIP document paths are module-relative, re-based to repo-relative via
+    `path_prefix=<module dir>`. A module that won't index is SKIPPED (its calls keep the fast edges); returns
+    None only when NO module produced an index. A single-module repo (one dir, "") behaves exactly as before.
+
+    Deferred (v1): a DIRECT cross-module call within one repo (a Go workspace where module A imports module B's
+    package) -- its callee's definition lives in B's index, not A's, so this per-module join doesn't resolve
+    it; the fast name-edge is kept. Cross-module calls are overwhelmingly gRPC/HTTP (handled by the seams) or
+    external deps, so this is a minor gap."""
+    from auryn.core.scip_resolve import DeepCalls, resolve_calls
+    from auryn.ingestors.go import scip_go
+
+    mod_dirs = sorted({str(getattr(m, "dir", "") or "").replace("\\", "/").strip("/") for m in modules}) or [""]
+    edges: dict[tuple, object] = {}
+    seen: dict[str, set[str]] = defaultdict(set)
+    covered: set[str] = set()
+    metrics: dict[str, int] = defaultdict(int)
+    any_index = False
+    for mdir in mod_dirs:
+        mod_root = os.path.join(workdir, mdir) if mdir else workdir
+        try:
+            scip_bytes = scip_go.run_scip(mod_root)
+        except scip_go.ScipGoUnavailable as exc:
+            logger.warning("go deep pass: module %r did not index (%s); skipping", mdir or ".", exc)
+            continue
+        any_index = True
+        dc = resolve_calls(scip_bytes, locations, require_call_site=True, path_prefix=mdir)
+        for e in dc.edges:
+            edges.setdefault((e.rel_type, str(e.from_key.get("id")), str(e.to_key.get("id"))), e)
+        for cid, names in dc.seen_by_caller.items():
+            seen[cid] |= names
+        covered |= dc.covered_ids
+        for k, v in dc.metrics.items():
+            metrics[k] += v
+    if not any_index:
+        return None
+    return DeepCalls(list(edges.values()), dict(seen), covered, dict(metrics))
+
+
 def _deep_sync_at(writer, source, target_sha: str, files, module_map, modules, proj_id: str,
                   project_name: str, repo_uri: str, ref: str | None, started: float, *,
                   is_upgrade: bool, entry_sha) -> "SyncStats | None":
@@ -159,26 +204,21 @@ def _deep_sync_at(writer, source, target_sha: str, files, module_map, modules, p
             return SyncStats(commit_sha=live or target_sha, elapsed_seconds=time.monotonic() - started)
         return None
 
+    locations = resolution.callable_locations(files, proj_id)
     try:
         # scip-go needs an on-disk module checkout. A git source yields an immutable checkout at
         # target_sha; a LOCAL directory yields the live tree (as the fast parse also reads it), so an edit
         # landing between the parse and this SCIP read can skew the join -- worst case a few calls fall
         # back to fast. A content snapshot would close that live-dir window (v2).
+        scip_go.ensure_tool()  # tool-missing -> fall back entirely; a single module's failure only skips it
         with source.working_tree(target_sha) as workdir:
-            scip_bytes = scip_go.run_scip(str(workdir))
+            deep = _deep_resolve_modules(str(workdir), modules, locations)
     except scip_go.ScipGoUnavailable as exc:
         logger.warning("go deep pass unavailable (%s); falling back to tree-sitter", exc)
         return _fall_back()
 
-    locations = resolution.callable_locations(files, proj_id)
-    # require_call_site (#802): Go records every syntactic call's (name, line) in `called_sites` -- INCLUDING
-    # the chained-selector calls (`svc.store.Put()`) its fast `calls` list omits (receiver too complex to
-    # name) -- so the line-precise gate keeps those genuine deep-resolved method dispatches (the deep pass's
-    # main win) while dropping a callable used as a VALUE (`return helper`): a SCIP reference on a line with
-    # no syntactic call of that name is a value use, not a call, so it no longer yields a spurious edge.
-    deep = resolve_calls(scip_bytes, locations, require_call_site=True)
-    if locations and not deep.covered_ids:
-        # scip-go ran but analyzed none of our callables (module won't load, no toolchain): don't make a
+    if deep is None or (locations and not deep.covered_ids):
+        # scip-go ran but analyzed none of our callables (no module loaded, no toolchain): don't make a
         # hollow depth="deep" claim -- fall back to the fast graph.
         logger.warning("go deep pass: scip-go covered no callables; falling back to tree-sitter")
         return _fall_back()
