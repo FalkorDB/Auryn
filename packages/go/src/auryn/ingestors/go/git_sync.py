@@ -140,14 +140,33 @@ def _deep_resolve_modules(workdir: str, modules, locations):
     `path_prefix=<module dir>`. A module that won't index is SKIPPED (its calls keep the fast edges); returns
     None only when NO module produced an index. A single-module repo (one dir, "") behaves exactly as before.
 
-    Deferred (v1): a DIRECT cross-module call within one repo (a Go workspace where module A imports module B's
-    package) -- its callee's definition lives in B's index, not A's, so this per-module join doesn't resolve
-    it; the fast name-edge is kept. Cross-module calls are overwhelmingly gRPC/HTTP (handled by the seams) or
-    external deps, so this is a minor gap."""
+    DIRECT cross-module calls within one repo (a Go workspace where module A imports module B's package)
+    stay on the FAST edge: B's def isn't in A's index, so scip-go marks the call external for A. Crucially
+    we must NOT let that external mark drop the fast edge -- the callee is a real project callable in B. So a
+    module's `seen_by_caller` is propagated for a name only when that module either resolved it IN-SOURCE (a
+    deep edge replaces the fast one) or the name is a genuine external (no project definition in any OTHER
+    module). A name whose project definition lives in a different module is a cross-module false-external and
+    is withheld, so `should_drop_name_edge` keeps the fast edge (CodeRabbit/Copilot #895). Single-module repos
+    are unchanged: with one module, no name is ever "defined in another module", so nothing is withheld."""
     from auryn.core.scip_resolve import DeepCalls, resolve_calls
     from auryn.ingestors.go import scip_go
 
     mod_dirs = sorted({str(getattr(m, "dir", "") or "").replace("\\", "/").strip("/") for m in modules}) or [""]
+    loc_by_id = {loc.id: loc for loc in locations}
+    # name -> set of module dirs that DEFINE a project callable of that name (to spot cross-module targets).
+    ordered_dirs = sorted((d for d in mod_dirs if d), key=len, reverse=True)
+
+    def _module_of(rel_path: str) -> str:
+        p = str(rel_path).replace("\\", "/").lstrip("/")
+        for d in ordered_dirs:
+            if p == d or p.startswith(d + "/"):
+                return d
+        return ""  # root module
+
+    defn_modules: dict[str, set[str]] = defaultdict(set)
+    for loc in locations:
+        defn_modules[loc.name].add(_module_of(loc.rel_path))
+
     edges: dict[tuple, object] = {}
     seen: dict[str, set[str]] = defaultdict(set)
     covered: set[str] = set()
@@ -156,16 +175,27 @@ def _deep_resolve_modules(workdir: str, modules, locations):
     for mdir in mod_dirs:
         mod_root = os.path.join(workdir, mdir) if mdir else workdir
         try:
-            scip_bytes = scip_go.run_scip(mod_root)
+            scip_bytes = scip_go.run_scip(mod_root, containment_root=workdir)
         except scip_go.ScipGoUnavailable as exc:
             logger.warning("go deep pass: module %r did not index (%s); skipping", mdir or ".", exc)
             continue
         any_index = True
         dc = resolve_calls(scip_bytes, locations, require_call_site=True, path_prefix=mdir)
+        # Names this module RESOLVED in-source (a deep edge to a project callable) -> the fast edge is safe
+        # to drop (the deep edge replaces it). Edges to extern:// placeholders have no loc and don't count.
+        resolved_names: dict[str, set[str]] = defaultdict(set)
         for e in dc.edges:
             edges.setdefault((e.rel_type, str(e.from_key.get("id")), str(e.to_key.get("id"))), e)
+            callee_loc = loc_by_id.get(str(e.to_key.get("id")))
+            if callee_loc is not None:
+                resolved_names[str(e.from_key.get("id"))].add(callee_loc.name)
         for cid, names in dc.seen_by_caller.items():
-            seen[cid] |= names
+            for n in names:
+                # drop the fast edge only if deep replaced it here, OR `n` names no project callable in
+                # another module (a genuine external the fast pass wrongly guessed local).
+                if n in resolved_names.get(cid, ()) or defn_modules.get(n, set()) <= {mdir}:
+                    seen[cid].add(n)
+                # else: cross-module project callee -> withhold, so the fast name-edge survives.
         covered |= dc.covered_ids
         for k, v in dc.metrics.items():
             metrics[k] += v
@@ -188,6 +218,13 @@ def _deep_sync_at(writer, source, target_sha: str, files, module_map, modules, p
         from auryn.core.scip_resolve import resolve_calls
     except ImportError:  # a plugin-only upgrade left an older auryn-core without the resolver
         logger.warning("go deep pass: this auryn-core lacks core.scip_resolve (upgrade auryn-core); "
+                       "falling back to tree-sitter")
+        return None
+    import inspect
+    if "path_prefix" not in inspect.signature(resolve_calls).parameters:
+        # an older auryn-core (the Go plugin pins it unversioned) has resolve_calls without path_prefix;
+        # per-module indexing passes it, which would TypeError past the ScipGoUnavailable handler -> fall back.
+        logger.warning("go deep pass: this auryn-core's resolve_calls lacks path_prefix (upgrade auryn-core); "
                        "falling back to tree-sitter")
         return None
     from auryn.ingestors.go import scip_go
