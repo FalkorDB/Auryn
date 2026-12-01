@@ -335,6 +335,9 @@ def test_deep_resolve_modules_runs_scip_in_parallel(monkeypatch):
 
     monkeypatch.setattr("auryn.ingestors.go.scip_go.run_scip", fake_run)
     monkeypatch.setattr("auryn.core.scip_resolve.resolve_calls", fake_resolve)
+    # Force concurrency so the test is deterministic regardless of the runner's CPU count (the
+    # real default is min(modules, cpu_count), which is 1 on a single-core CI box) -- CodeRabbit/Copilot.
+    monkeypatch.setenv("AURYN_SCIP_GO_CONCURRENCY", "4")
     t0 = time.monotonic()
     deep = _gs._deep_resolve_modules("/repo", mods, locs)
     elapsed = time.monotonic() - t0
