@@ -126,12 +126,13 @@ class RustGraphIndex:
     project_module_names: set = field(default_factory=set)
 
 
-def make_type_stub(type_id: str, kind: str, name: str, fields: list, type_parameters=()) -> _TypeEntry:
+def make_type_stub(type_id: str, kind: str, name: str, fields: list, type_parameters=(),
+                   scope_id: str = "") -> _TypeEntry:
     """A lightweight `_TypeEntry` for a NON-emit type the seed provides: id/kind/name (to point an
     edge at it) + `fields` (name/type) so an emit method whose receiver is this type can still resolve
     field-typed calls + `type_parameters` so an emit method on this (generic) receiver still flags
     dynamic dispatch exactly as a full ingest would (incremental == full, #792). Never emitted."""
-    return _TypeEntry(type_id=type_id, kind=kind, name=name, scope_id="", scope_label="",
+    return _TypeEntry(type_id=type_id, kind=kind, name=name, scope_id=scope_id, scope_label="",
                       file_id="", raw=RawType(kind=kind, name=name, fields=fields,
                                               type_parameters=list(type_parameters)))
 
@@ -183,7 +184,7 @@ def callable_locations(raw_files, project_id: str) -> list[CallableLocation]:
         ct = cargo.crate_target_for_path(rf.path)
         cid = ids.crate_id(project_id, ct.package_dir, ct.kind, ct.name)
         cid_of_fid[fid] = cid
-        _collect(rf, cid, "Crate", cid, fid, "", c)
+        _collect_file(rf, cid, fid, c)
 
     type_index: dict[str, list[_TypeEntry]] = defaultdict(list)
     for e in c.types:
@@ -202,9 +203,9 @@ def callable_locations(raw_files, project_id: str) -> list[CallableLocation]:
             continue
         for m in e.raw.trait_methods:
             add(ids.method_id(e.type_id, m.name, [p.type for p in m.parameters]), "Method", e.file_id, m)
-    for impl_file_id, impl, impl_uses in c.impls:
+    for impl_file_id, impl_scope_id, impl, impl_uses in c.impls:
         qualified, explicit = _foreign_type_qualified(impl, impl_uses, type_index, project_modules)
-        owner = None if explicit else _resolve_target(impl.type_name, type_index)
+        owner = None if explicit else _resolve_target(impl.type_name, type_index, scope_id=impl_scope_id)
         if owner is None:
             # Foreign-type impl (#861): key the methods under the SAME per-crate stub id the full
             # pass authors, so deep-pass CALLS edges land on the real nodes (byte-identical ids).
@@ -263,10 +264,10 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
         c.crate_defs.add((fid, cid))
         c.package_defs.add((fid, pid))
 
-    # -- collect every scope's items (crate-root scope = Crate; each `mod` = Module) --------
+    # -- collect every scope's items (crate-root scope = Crate; each file/inline `mod` = Module)
     for rf in raw_files:
         cid = crate_id_of[rf.path]
-        _collect(rf, cid, "Crate", cid, file_ids[rf.path], "", c)
+        _collect_file(rf, cid, file_ids[rf.path], c)
 
     # Cargo-tier nodes + backbone + provenance. Props are id-derived (name/kind follow from the id),
     # so a crate/package authored by several files reduces to one identical node -- the same
@@ -362,12 +363,12 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
     impl_methods: list[tuple[_TypeEntry, "object", str]] = []  # (owner, RawImpl, impl_file_id) for IMPLEMENTS pass
     foreign_stubs: dict[str, tuple[_TypeEntry, str, str]] = {}  # stub id -> (entry, qualified, origin)
     foreign_defs: set[tuple[str, str]] = set()  # (file_id, stub_id): File-DEFINES provenance (ADR 0005)
-    for impl_file_id, impl, impl_uses in c.impls:
+    for impl_file_id, impl_scope_id, impl, impl_uses in c.impls:
         qualified, explicit = _foreign_type_qualified(impl, impl_uses, type_index, project_modules)
         # A project type wins ONLY for a non-explicit (bare, non-use-bound) name -- an ordinary
         # inherent/trait impl on a local type. An explicitly qualified/`use`-bound foreign target
         # skips the project lookup so a same-named project type can't capture its methods (#886).
-        owner = None if explicit else _resolve_target(impl.type_name, type_index)
+        owner = None if explicit else _resolve_target(impl.type_name, type_index, scope_id=impl_scope_id)
         if owner is None:
             if qualified is None or not impl.methods:
                 continue  # blanket/primitive/project-dangling impl, or nothing to land -- as before
@@ -486,6 +487,24 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
 
 # -- collection ----------------------------------------------------------------------------
 
+def _collect_file(rf, cid: str, fid: str, c: _Collected) -> None:
+    """Enter a file at its path-derived module scope under `cid` (#860): `src/lib.rs` starts at
+    the Crate root; `src/runtime/functions/agg.rs` materializes the `runtime` -> `runtime.functions`
+    -> `runtime.functions.agg` module chain and scopes the file's items under it."""
+    scope_id, scope_label, dotted = cid, "Crate", ""
+    for seg in cargo.module_path_for_path(rf.path):
+        dotted = f"{dotted}.{seg}" if dotted else seg
+        mid = ids.module_id(cid, dotted)
+        c.module_defs.add((fid, mid))
+        if mid not in c.module_ids:
+            c.module_ids.add(mid)
+            c.module_nodes.append((mid, seg, dotted, False))
+            rel = "HAS_SUBMODULE" if scope_label == "Module" else "HAS_MODULE"
+            c.module_edges.append((rel, scope_label, scope_id, mid))
+        scope_id, scope_label = mid, "Module"
+    _collect(rf, scope_id, scope_label, cid, fid, dotted, c)
+
+
 def _collect(scope, scope_id: str, scope_label: str, root_id: str, file_id: str, dotted: str, c: _Collected) -> None:
     for rt in getattr(scope, "types", []):
         c.types.append(_TypeEntry(
@@ -498,10 +517,10 @@ def _collect(scope, scope_id: str, scope_label: str, root_id: str, file_id: str,
     for rc in getattr(scope, "consts", []):
         c.consts.append((scope_id, scope_label, file_id, rc))
     for impl in getattr(scope, "impls", []):
-        # Carry the impl's IMMEDIATE lexical scope's `use` paths (the file's, or an inline `mod`'s
-        # own -- Rust modules don't inherit the parent's imports): they qualify an
-        # `impl Trait for foreign::Type` to the crate the type really comes from (#861).
-        c.impls.append((file_id, impl, tuple(getattr(scope, "uses", ()))))
+        # Carry the impl's IMMEDIATE lexical scope's id + `use` paths (the file's, or an inline
+        # `mod`'s own -- Rust modules don't inherit the parent's imports): scope_id prefers a
+        # same-module target type (#860), uses qualify an `impl Trait for foreign::Type` (#861).
+        c.impls.append((file_id, scope_id, impl, tuple(getattr(scope, "uses", ()))))
     for m in getattr(scope, "modules", []):
         child_dotted = f"{dotted}.{m.name}" if dotted else m.name
         mid = ids.module_id(root_id, child_dotted)  # root_id is the owning crate id (stays constant
@@ -610,12 +629,17 @@ def _scope_label_of(scope_id: str) -> str:
 
 # -- pass 2: calls + type references -------------------------------------------------------
 
-def _resolve_target(name: str | None, type_index: dict[str, list[_TypeEntry]]) -> _TypeEntry | None:
+def _resolve_target(name: str | None, type_index: dict[str, list[_TypeEntry]],
+                    scope_id: str | None = None) -> _TypeEntry | None:
     if not name:
         return None
     matches = type_index.get(name)
     if not matches:
         return None
+    if scope_id:
+        same = [m for m in matches if m.scope_id == scope_id]
+        if same:
+            matches = same
     return sorted(matches, key=lambda m: m.type_id)[0]  # deterministic on ambiguity
 
 
@@ -752,6 +776,43 @@ def _external_path(call, type_index, project_modules) -> "_External | None":
     return _External(ids.extern_function_key(qualified), "Function", call.name, qualified, origin)
 
 
+def _match_path_candidates(cands, call, caller_scope_id: str, caller_crate_id: str):
+    """Narrow `function_index` candidates for a module-qualified path call (`mod::func()`,
+    `crate::a::b::func()`, `crate::func()`, `self::func()`) using the path segments against each
+    candidate's module scope id (#860)."""
+    segs = _path_segments(call)
+    if not segs:
+        return []
+    if segs == ["self"]:
+        return [c for c in cands if c[1] == caller_scope_id]
+    if segs == ["crate"]:
+        hits = [c for c in cands if "/module/" not in c[1]]
+    else:
+        mod_segs = [s.lower() for s in segs if s not in _PROJECT_PATH_ROOTS]
+        if not mod_segs:
+            return []
+
+        def _by_suffix(suffix: str):
+            out = []
+            for c in cands:
+                sid = c[1]
+                if "/module/" not in sid:
+                    continue
+                cand_mod = sid.split("/module/", 1)[1]
+                if cand_mod == suffix or cand_mod.endswith("." + suffix):
+                    out.append(c)
+            return out
+
+        hits = _by_suffix(".".join(mod_segs))
+        if not hits and len(mod_segs) > 1:
+            hits = _by_suffix(mod_segs[-1])
+    if len(hits) > 1 and caller_crate_id:
+        same_crate = [c for c in hits if c[1] == caller_crate_id or c[1].startswith(caller_crate_id + "/module/")]
+        if same_crate:
+            return same_crate
+    return hits
+
+
 def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index, function_index,
                   method_index, project_modules, caller_crate_id: str = ""):
     """A resolved local target `(target_id, target_label, extra_props)`, an `_External` placeholder
@@ -793,7 +854,8 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
                     return mid, "Method", {"receiver_type": q}
         cands = function_index.get(call.name)  # a `module::func()` free-function call
         if cands:
-            return sorted(cands)[0][0], "Function", {}
+            matched = _match_path_candidates(cands, call, cal.scope_id, caller_crate_id)
+            return sorted(matched or cands)[0][0], "Function", {}
         return _external_path(call, type_index, project_modules)  # `std::mem::swap`, `Type::new`, ...
 
     # method call: receiver.name()

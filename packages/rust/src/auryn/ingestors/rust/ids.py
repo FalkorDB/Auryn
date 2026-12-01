@@ -58,6 +58,15 @@ def type_id(scope_id: str, kind: str, name: str, type_parameters: list[str]) -> 
     return f"{scope_id}.{_KIND_SLUG[kind]}.{name.lower()}{_arity(type_parameters)}"
 
 
+def type_scope_id(tid: str, kind: str) -> str:
+    """Recover the owning `scope_id` embedded in a `type_id` ("" if not a standard type id)."""
+    slug = _KIND_SLUG.get(kind)
+    if not slug:
+        return ""
+    sep = f".{slug}."
+    return tid.rsplit(sep, 1)[0] if sep in tid else ""
+
+
 def function_id(scope_id: str, name: str, param_types: list[str]) -> str:
     signature = ",".join((t or "").lower() for t in param_types)
     return f"{scope_id}.fn.{name.lower()}({signature})"

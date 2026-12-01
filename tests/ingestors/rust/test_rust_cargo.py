@@ -36,6 +36,25 @@ def test_crate_target_hyphen_normalized():
     assert cargo.crate_target_for_path("crates/my-api/src/lib.rs").name == "my_api"
 
 
+def test_module_path_for_path_layout():
+    mp = cargo.module_path_for_path
+    assert mp("src/lib.rs") == ()
+    assert mp("src/main.rs") == ()
+    assert mp("src/math.rs") == ("math",)
+    assert mp("src/math/mod.rs") == ("math",)
+    assert mp("graph/src/runtime/functions/mod.rs") == ("runtime", "functions")
+    assert mp("graph/src/runtime/functions/aggregation.rs") == ("runtime", "functions", "aggregation")
+    assert mp("crates/api/src/bin/tool.rs") == ()
+    assert mp("crates/api/src/bin/tool/main.rs") == ()
+    assert mp("crates/api/src/bin/tool/helpers.rs") == ("helpers",)
+    assert mp("crates/api/src/bin/tool/sub/mod.rs") == ("sub",)
+    assert mp("crates/api/tests/it.rs") == ()
+    assert mp("crates/api/tests/it/main.rs") == ()
+    assert mp("crates/api/tests/it/helpers.rs") == ("helpers",)
+    assert mp("build.rs") == ()
+    assert mp("a.rs") == ()
+
+
 # -- pure: manifest parsing + model --------------------------------------------------------
 
 def test_parse_manifest_and_model_dependencies():
