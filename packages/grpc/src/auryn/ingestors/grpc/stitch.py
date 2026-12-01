@@ -171,6 +171,20 @@ def _stitch_servers(writer, rpc_by_key, rpcsets, present) -> list[GraphEdge]:
     # stub interfaces declare the rpc method set verbatim, so without this filter they'd method-set-match
     # their own service and pollute IMPLEMENTS_RPC with signature nodes (dozens of spurious handlers once
     # the generated grpc stub files are retained). A real handler is always a concrete Class/Struct/Record.
+    # Types that LIVE in a generated gRPC stub file/module are the retained contract surface
+    # (`<S>Client`/`<S>Server`, Python's static-method `<S>` client helper, ...) -- kept so a client
+    # call resolves (CALLS_RPC), but NEVER a real handler. A concrete helper (e.g. Python's `class
+    # CartService` in `*_pb2_grpc.py`, named exactly the service, no stub suffix) would otherwise
+    # method-set-match its own service. Owner is a File (Go `*_grpc.pb.go`, by path) or a Module
+    # (Python `*_pb2_grpc`, by name) -- pattern mirrors core.generated._GRPC_SERVICE_STUB_RE.
+    stub_owned: set[str] = {
+        str(cid) for (cid,) in writer.ro_query(
+            f"MATCH (c)-[:DEFINES|HAS_TYPE|DEFINED_IN]-(o) WHERE {_TYPE_LABELS} "
+            "AND (o.path ENDS WITH '_grpc.pb.go' OR o.path ENDS WITH '_pb2_grpc.py' "
+            "OR o.name ENDS WITH '_pb2_grpc') "  # FalkorDB has no =~; ENDS WITH mirrors _GRPC_SERVICE_STUB_RE
+            "RETURN DISTINCT c.id"
+        ).result_set
+    }
     type_name: dict[str, str] = {}
     type_methods: dict[str, list[tuple[str, str, str]]] = {}  # id -> [(method id, name, label)]
     for cid, cname, clabel, mid, mname, mlabel in writer.ro_query(
@@ -178,6 +192,8 @@ def _stitch_servers(writer, rpc_by_key, rpcsets, present) -> list[GraphEdge]:
         f"RETURN c.id, c.name, {semantic_label('c')}, m.id, m.name, {semantic_label('m')}"
     ).result_set:
         if str(clabel) == "Interface":  # a contract, never a handler
+            continue
+        if str(cid) in stub_owned:  # a generated stub helper from a retained grpc file, not a handler
             continue
         type_name[str(cid)] = str(cname) if cname is not None else ""
         type_methods.setdefault(str(cid), []).append((str(mid), str(mname), str(mlabel)))

@@ -114,6 +114,42 @@ def test_stitch_builds_contract_and_links_server_and_client(graph):
     assert q("MATCH (:Function {name:'do_call'})-[:CALLS_RPC]->(m:RpcMethod {name:'GetUser'}) RETURN 1") == [1]
 
 
+def _seed_generated_py_helper(w: GraphWriter):
+    """Modern grpcio codegen emits a `class UserService` static-method CLIENT helper in
+    `*_pb2_grpc.py` -- named EXACTLY the service, no `*Stub`/`*Servicer` suffix -- covering every
+    rpc. Owned by the generated `user_pb2_grpc` Module (HAS_TYPE). It must NOT be an IMPLEMENTS_RPC
+    handler: a type living in a retained grpc stub file/module is the contract surface, not a
+    handler (the ownership exclusion). Methods cover BOTH rpcs so the method-set fallback WOULD
+    match it without the filter."""
+    w.merge_node(GraphNode("Module", {"id": "python://app/user_pb2_grpc"}, {"name": "user_pb2_grpc"}))
+    w.merge_node(GraphNode("Class", {"id": "python://app/user_pb2_grpc.UserService"}, {"name": "UserService"}))
+    w.merge_edge(GraphEdge("HAS_TYPE", "Module", {"id": "python://app/user_pb2_grpc"},
+                           "Class", {"id": "python://app/user_pb2_grpc.UserService"}))
+    for rpc in ("GetUser", "ListUsers"):
+        mid = f"python://app/user_pb2_grpc.UserService.{rpc}"
+        w.merge_node(GraphNode("Method", {"id": mid}, {"name": rpc}))
+        w.merge_edge(GraphEdge("HAS_METHOD", "Class", {"id": "python://app/user_pb2_grpc.UserService"},
+                               "Method", {"id": mid}))
+
+
+def test_generated_stub_helper_is_not_an_rpc_handler(graph):
+    # #897: a generated helper owned by a `*_pb2_grpc` Module must be excluded from IMPLEMENTS_RPC
+    # (it would otherwise method-set-match its own service), while a REAL handler is kept.
+    w = GraphWriter(graph)
+    _seed_server(w)              # real handler UserServiceImpl EXTENDS the servicer
+    _seed_generated_py_helper(w)  # generated UserService helper in a *_pb2_grpc module
+    stitch(w, _FakeSource({"proto/user.proto": _PROTO}), "sha")
+
+    def q(cypher):
+        return [r[0] for r in graph.query(cypher).result_set]
+
+    # the generated helper's methods have NO IMPLEMENTS_RPC edge
+    assert q("MATCH (h)-[:IMPLEMENTS_RPC]->() WHERE h.id STARTS WITH 'python://app/user_pb2_grpc' RETURN 1") == []
+    # the real handler is unaffected
+    assert q("MATCH (:Method {id:'python://app/UserServiceImpl.GetUser'})-[:IMPLEMENTS_RPC]->"
+             "(:RpcMethod {name:'GetUser'}) RETURN 1") == [1]
+
+
 def test_stitch_is_idempotent(graph):
     w = GraphWriter(graph)
     _seed_server(w)
