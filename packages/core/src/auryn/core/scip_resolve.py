@@ -75,6 +75,13 @@ class CallableLocation:
     (scip-ts = UTF-16 code units, rust-analyzer = UTF-8 bytes) so it compares directly to
     `Occurrence.start_char` with no conversion. Line is 1-based (matching `called_sites`); column is 0-based (as
     SCIP emits). Empty when a language records only lines -- then the (name, line) `called_sites` gate applies."""
+    is_interface_method: bool = False
+    """True for an interface method SPEC (a signature, no body). SCIP encodes these as *term* descriptors
+    (`Type#Method.`, not `Method().`), so the normal callable gate rejects them; when a location sets this,
+    `resolve_calls` additionally maps that term form to this node -- so a call through an interface-typed
+    receiver (gRPC `stub.Method()`, any `iface.Method()`) resolves to the interface method. Scoped: only
+    flagged locations accept the term form, so languages that don't set it are unchanged. Kept LAST so
+    positional constructors (e.g. test helpers, duck-typed locations) are unaffected by its addition."""
 
 
 @dataclass
@@ -104,6 +111,18 @@ def _is_callable_symbol(symbol: str) -> bool:
     consts emit a term descriptor, so they're conservatively not deep-upgraded -- their fast name-edges are
     kept.)"""
     return symbol.endswith(").")
+
+
+def _is_interface_term_symbol(symbol: str) -> bool:
+    """A SCIP *term* descriptor that can name an interface method: `<owner>#<name>.` -- ends `.` (not `).`,
+    which is a concrete method, nor `#`, a type, nor `)`, a parameter), with a `#` owner in the descriptor.
+    This shape is shared with a struct FIELD (`Type#field.`), so it is only ACTED ON when a flagged
+    interface-method location at the same line/name exists -- the guard lives at the call site in
+    resolve_calls, keeping this a cheap pre-filter."""
+    if symbol.endswith(").") or not symbol.endswith("."):
+        return False
+    descriptor = symbol.split(" ", 4)[-1]
+    return "#" in descriptor
 
 
 def _simple_name(symbol: str) -> str:
@@ -254,10 +273,22 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
     for doc in documents:
         locs = by_path.get(_doc_path(doc.relative_path), [])
         for occ in doc.occurrences:
-            if not (occ.is_definition and _is_callable_symbol(occ.symbol)):
+            if not occ.is_definition:
                 continue
+            is_callable = _is_callable_symbol(occ.symbol)
+            # An interface method's term descriptor is accepted ONLY for flagged interface-method locations
+            # (and a concrete callable only for non-interface ones), so a struct method and a same-named
+            # interface method on one line never cross-map, and non-Go languages (no flagged locations) are
+            # unchanged. The term's name carries a trailing `.` that `_simple_name` leaves on -- strip it.
+            is_iface_term = (not is_callable) and _is_interface_term_symbol(occ.symbol)
+            if not (is_callable or is_iface_term):
+                continue
+            nm = _simple_name(occ.symbol)
+            if is_iface_term:
+                nm = nm[:-1] if nm.endswith(".") else nm
             hits = sorted((loc for loc in locs if loc.line_start <= occ.start_line + 1 <= loc.line_end
-                           and loc.name == _simple_name(occ.symbol)), key=_span)
+                           and loc.name == nm
+                           and bool(getattr(loc, "is_interface_method", False)) == is_iface_term), key=_span)
             if not hits:
                 continue
             if len(hits) >= 2:
@@ -275,9 +306,19 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
     for doc in documents:
         locs = by_path.get(_doc_path(doc.relative_path), [])
         for occ in doc.occurrences:
-            if occ.is_definition or not _is_callable_symbol(occ.symbol):
+            if occ.is_definition:
+                continue
+            is_callable = _is_callable_symbol(occ.symbol)
+            # Accept an interface-method term reference too (an `iface.Method()` dispatch). It only resolves
+            # if the def side mapped the same term to a flagged interface-method location; the require_call_site
+            # gate below still drops a mere field/value reference. Strip the term's trailing `.` so the gate's
+            # (name, line) compare and `seen_by_caller` use the plain method name the fast parse recorded.
+            is_iface_term = (not is_callable) and _is_interface_term_symbol(occ.symbol)
+            if not (is_callable or is_iface_term):
                 continue
             callee_name = _simple_name(occ.symbol)
+            if is_iface_term and callee_name.endswith("."):
+                callee_name = callee_name[:-1]
             ref_line = occ.start_line + 1
             ref_col = occ.start_char
             caller = attribute(locs, ref_line, ref_col, callee_name)

@@ -233,3 +233,30 @@ def test_simple_name_strips_rust_analyzer_impl_self_type():
     # A TS computed method name is backtick-quoted and legitimately starts with '[' -- it must survive
     # intact, NOT be stripped to "" (#877 regression: the owner-type strip must not touch quoted names).
     assert _simple_name("scip-typescript npm pkg 1.0 src/`m.ts`/C#`[Symbol.iterator]`().") == "[Symbol.iterator]"
+
+
+def test_interface_method_term_resolves_to_a_flagged_location():
+    # scip-go encodes an interface method as a TERM descriptor (`Iface#Method.`, not `Method().`). A
+    # flagged interface-method location accepts that form, so an `iface.Method()` dispatch (a gRPC
+    # `stub.Method()` among them) resolves to the interface method node.
+    iface_m = CallableLocation("iface_m", "Method", _FILE, 20, 20, "Do",
+                               frozenset(), frozenset(), frozenset(), is_interface_method=True)
+    caller = _loc("caller", "caller", 1, 10, sites={("Do", 3)})
+    term = "scip x pkg v Impl#Do."
+    occs = [
+        _occ(_sym("caller"), 0, is_def=True),
+        _occ(term, 2),                 # reference at line 3 -- the iface.Do() dispatch
+        _occ(term, 19, is_def=True),   # definition at line 20 -- the interface method spec
+    ]
+    assert _edges([caller, iface_m], occs, require_call_site=True) == {("caller", "iface_m")}
+
+
+def test_term_descriptor_is_ignored_without_a_flagged_location():
+    # A struct FIELD is also a `Type#name.` term. With no flagged interface-method location, a term
+    # reference must NOT resolve -- this is what keeps the exclusion's spurious-edge risk contained
+    # (and leaves non-Go languages, which flag nothing, entirely unchanged).
+    field_loc = _loc("fld", "val", 20, 20)  # not flagged
+    caller = _loc("caller", "caller", 1, 10, sites={("val", 3)})
+    term = "scip x pkg v Thing#val."
+    occs = [_occ(_sym("caller"), 0, is_def=True), _occ(term, 2), _occ(term, 19, is_def=True)]
+    assert _edges([caller, field_loc], occs, require_call_site=True) == set()

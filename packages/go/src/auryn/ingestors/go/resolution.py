@@ -124,10 +124,13 @@ def callable_locations(raw_files: list[RawFile], project_id: str):
     are a subset of resolve()'s Function/Method node ids. The core.scip_resolve import is deferred here
     (deep-only) so the fast pass never requires it (buildable against an older auryn-core).
 
-    Interface method SPECS are deliberately excluded: scip-go encodes them as *term* descriptors
-    (`Reader#Read.`, not `Read().`), so they never match the callable-symbol gate and a call through an
-    interface-typed receiver resolves (in scip-go) to the interface term rather than a concrete method --
-    interface-dispatch deep resolution is a follow-up, so including these locations would be dead weight."""
+    Interface method SPECS are included as `is_interface_method=True` locations: scip-go encodes them as
+    *term* descriptors (`Reader#Read.`, not `Read().`), and `core.scip_resolve` maps that term form onto a
+    flagged location -- so a call through an interface-typed receiver (a gRPC client `stub.Method()`, or any
+    `iface.Method()`) resolves to the interface method node. Their ids match `_emit_type`'s interface-method
+    nodes, so the deep edge lands byte-identically. This is interface-DISPATCH resolution: the edge targets
+    the interface method, not the (statically unknown) concrete implementation -- the correct representation,
+    and what the gRPC seam turns into a client-side CALLS_RPC."""
     from auryn.core.scip_resolve import CallableLocation
 
     raw_files = sorted(raw_files, key=lambda rf: _norm(rf.path))
@@ -161,6 +164,18 @@ def callable_locations(raw_files: list[RawFile], project_id: str):
             out.append(CallableLocation(cid, label, rel, rfn.line_start, rfn.line_end, rfn.name,
                                         frozenset(name for name, _ in rfn.call_sites),
                                         frozenset(rfn.call_sites)))
+        # Interface method specs -> flagged locations, so a call through an interface-typed receiver
+        # deep-resolves to the interface method (gRPC client dispatch). Id matches _emit_type's.
+        for rt in rf.types:
+            if rt.kind != "Interface":
+                continue
+            owner_tid = type_id_by_pkey_name.get((pkey, rt.name))
+            if owner_tid is None:
+                continue
+            for m in rt.methods:
+                mid = ids.method_id(owner_tid, m.name, [p.type for p in m.parameters])
+                out.append(CallableLocation(mid, "Method", rel, m.line_start, m.line_end, m.name,
+                                            frozenset(), frozenset(), is_interface_method=True))
     return out
 
 
