@@ -260,3 +260,18 @@ def test_term_descriptor_is_ignored_without_a_flagged_location():
     term = "scip x pkg v Thing#val."
     occs = [_occ(_sym("caller"), 0, is_def=True), _occ(term, 2), _occ(term, 19, is_def=True)]
     assert _edges([caller, field_loc], occs, require_call_site=True) == set()
+
+
+def test_term_without_a_flagged_location_is_a_complete_no_op():
+    # Copilot #896: an unflagged term reference must not merely skip the EDGE -- it must not touch
+    # seen_by_caller (which drives which fast edges the overlay DROPS) or the metrics either. A TS
+    # interface-method term (no language but Go flags) would otherwise be recorded as an external call
+    # and silently drop the caller's fast edge with no deep replacement.
+    field_loc = _loc("fld", "val", 20, 20)  # not flagged -> no deep location for the term
+    caller = _loc("caller", "caller", 1, 10, sites={("val", 3)})
+    term = "scip x pkg v Thing#val."
+    occs = [_occ(_sym("caller"), 0, is_def=True), _occ(term, 2), _occ(term, 19, is_def=True)]
+    deep = resolve_calls(_index(_FILE, occs), [caller, field_loc], require_call_site=True)
+    assert deep.edges == []
+    assert deep.seen_by_caller.get("caller", set()) == set()  # the fast edge is KEPT, not dropped
+    assert deep.metrics["external"] == 0 and deep.metrics["ambiguous"] == 0

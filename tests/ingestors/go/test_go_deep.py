@@ -368,3 +368,65 @@ def test_deep_sync_falls_back_when_core_resolve_calls_lacks_path_prefix(monkeypa
     out = _gs._deep_sync_at(None, None, "sha", [], {}, [], _PROJ, "p", "uri", None, 0.0,
                             is_upgrade=False, entry_sha=None)
     assert out is None
+
+
+# -- interface-method flag + Go->core term-dispatch bridge (Copilot #896) -------------------------
+# A regression that dropped `is_interface_method=True` in callable_locations would leave every Go
+# interface / gRPC client `stub.Method()` dispatch unresolved while the other tests still pass. These
+# guard the flag AND exercise the term occurrence resolving THROUGH the Go-produced location.
+
+def _vi(n):
+    out = bytearray()
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        out.append(b | 0x80 if n else b)
+        if not n:
+            return bytes(out)
+
+
+def _lf(fn, payload):
+    return _vi((fn << 3) | 2) + _vi(len(payload)) + payload
+
+
+def _scip_occ(symbol, line0, is_def=False):
+    body = _lf(1, _vi(line0) + _vi(0) + _vi(0)) + _lf(2, symbol.encode())
+    if is_def:
+        body += _vi((3 << 3) | 0) + _vi(0x1)
+    return body
+
+
+def _scip_index(path, occs):
+    return _lf(2, _lf(1, path.encode()) + b"".join(_lf(2, o) for o in occs))
+
+
+_IFACE_SRC = b"""package app
+
+type Greeter interface {
+\tHello() string
+}
+
+func useGreeter(g Greeter) string {
+\treturn g.Hello()
+}
+"""
+
+
+def test_interface_method_spec_is_flagged_in_callable_locations():
+    locs = resolution.callable_locations([parse_source(_IFACE_SRC, "app/svc.go")], _PROJ)
+    hello = next(loc for loc in locs if loc.name == "Hello")
+    assert hello.is_interface_method is True
+    # the caller is NOT flagged -- only interface specs are
+    assert next(loc for loc in locs if loc.name == "useGreeter").is_interface_method is False
+
+
+def test_term_occurrence_resolves_through_the_go_interface_location():
+    from auryn.core.scip_resolve import resolve_calls
+    locs = resolution.callable_locations([parse_source(_IFACE_SRC, "app/svc.go")], _PROJ)
+    hello = next(loc for loc in locs if loc.name == "Hello")
+    useg = next(loc for loc in locs if loc.name == "useGreeter")
+    term = "scip-go gomod ex 0 `ex/app`/Greeter#Hello."
+    occs = [_scip_occ(term, 3, is_def=True),  # the Hello spec, line 4
+            _scip_occ(term, 7)]               # the g.Hello() dispatch, line 8 (inside useGreeter)
+    deep = resolve_calls(_scip_index("app/svc.go", occs), locs, require_call_site=True)
+    assert (useg.id, hello.id) in {(e.from_key["id"], e.to_key["id"]) for e in deep.edges}

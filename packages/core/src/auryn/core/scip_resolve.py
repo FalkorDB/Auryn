@@ -309,11 +309,16 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
             if occ.is_definition:
                 continue
             is_callable = _is_callable_symbol(occ.symbol)
-            # Accept an interface-method term reference too (an `iface.Method()` dispatch). It only resolves
-            # if the def side mapped the same term to a flagged interface-method location; the require_call_site
-            # gate below still drops a mere field/value reference. Strip the term's trailing `.` so the gate's
-            # (name, line) compare and `seen_by_caller` use the plain method name the fast parse recorded.
-            is_iface_term = (not is_callable) and _is_interface_term_symbol(occ.symbol)
+            # Accept an interface-method term reference too (an `iface.Method()` dispatch) -- but ONLY when the
+            # def side actually tied this term to a flagged interface-method location (`symbol_to_loc` for a
+            # resolved one, `ambiguous_defs` for a same-line ambiguous one). A term with no flagged location
+            # (e.g. a TypeScript interface-method or field term -- no language but Go emits the flag) must be a
+            # COMPLETE no-op here: otherwise its reference would fall through to `target is None` and add the
+            # name to `seen_by_caller`, dropping a fast edge with no deep replacement -- a behavior change this
+            # flag is meant to isolate to Go (Copilot #896). Strip the term's trailing `.` so the require_call_site
+            # gate's (name, line) compare and `seen_by_caller` use the plain method name the fast parse recorded.
+            is_iface_term = ((not is_callable) and _is_interface_term_symbol(occ.symbol)
+                             and (occ.symbol in symbol_to_loc or occ.symbol in ambiguous_defs))
             if not (is_callable or is_iface_term):
                 continue
             callee_name = _simple_name(occ.symbol)
