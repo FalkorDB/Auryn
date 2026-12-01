@@ -39,11 +39,18 @@ _CONVERT = re.compile(r"\bconvertAndSend\s*\(([^)]*)\)")                        
 _BASIC_PUB = re.compile(r"""\bbasic_publish\s*\([^)]*routing_key\s*=\s*["']([^"']+)["']""")  # pika
 # Subscribe calls: a list or single topic; @KafkaListener/@RabbitListener topic/queue set; pika consume.
 _SUBSCRIBE = re.compile(r"""\.subscribe\s*\(\s*(\[[^\]]*\]|["'][^"']*["'])""")
+# Go-style CAPITALISED broker calls (NATS `nc.Publish("s", d)`, go-redis `rdb.Publish(ctx, "ch", m)`,
+# `nc.Subscribe("s", cb)` / `nc.QueueSubscribe("s", "q", cb)`). The optional leading non-string arg skips
+# a `ctx`/`context.Background()` first parameter so the TOPIC string is captured whether it is the 1st
+# (NATS) or 2nd (go-redis) arg. `_valid_topic` still gates junk; also helps any capitalised `.Publish(`.
+_SEND_CAP = re.compile(r"""\.(?:Publish|Produce)\s*\(\s*(?:[A-Za-z_][\w.]*(?:\([^)]*\))?\s*,\s*)?["']([^"']+)["']""")
+_SUBSCRIBE_CAP = re.compile(r"""\.(?:Subscribe|QueueSubscribe)\s*\(\s*(?:[A-Za-z_][\w.]*(?:\([^)]*\))?\s*,\s*)?["']([^"']+)["']""")
 _LISTENER = re.compile(r"""@(?:KafkaListener|RabbitListener)\s*\([^)]*(?:topics|queues)\s*=\s*(\{[^}]*\}|["'][^"']*["'])""")
 _BASIC_CONSUME = re.compile(r"""\bbasic_consume\s*\([^)]*queue\s*=\s*["']([^"']+)["']""")
 
 _KEYWORDS = (".send(", ".produce(", ".publish(", "convertAndSend", "basic_publish",
-             ".subscribe(", "KafkaListener", "RabbitListener", "basic_consume")
+             ".subscribe(", "KafkaListener", "RabbitListener", "basic_consume",
+             ".Publish(", ".Produce(", ".Subscribe(", ".QueueSubscribe(")  # Go-style capitalised
 
 _BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.DOTALL)
 _LINE_COMMENT = re.compile(r"(?m)^[ \t]*(?:#|//).*$")       # a FULL-line comment (a commented-out call)
@@ -70,6 +77,8 @@ def _extract(src: str) -> tuple[set[str], set[str]]:
     subs: set[str] = set()
     for m in _SEND.finditer(src):
         pubs.add(m.group(1))
+    for m in _SEND_CAP.finditer(src):
+        pubs.add(m.group(1))
     for m in _CONVERT.finditer(src):
         strs = _ARG_STR.findall(m.group(1))
         if strs:
@@ -78,6 +87,8 @@ def _extract(src: str) -> tuple[set[str], set[str]]:
         pubs.add(m.group(1))
     for m in _SUBSCRIBE.finditer(src):
         subs.update(_ARG_STR.findall(m.group(1)))
+    for m in _SUBSCRIBE_CAP.finditer(src):
+        subs.add(m.group(1))
     for m in _LISTENER.finditer(src):
         subs.update(_ARG_STR.findall(m.group(1)))
     for m in _BASIC_CONSUME.finditer(src):
