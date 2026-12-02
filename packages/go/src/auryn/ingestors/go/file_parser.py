@@ -290,17 +290,20 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
     def unwrap_handler(node):
         """Peel any middleware wrappers around a route's handler arg down to the function-reference
         they wrap -- the dominant real-world Go idiom `r.HandleFunc(path, a.sessionRequired(a.handleX))`
-        / `a.attachSession(a.handleX, false)` (and nested wrappers) registers the REAL handler as the
-        wrapper call's first handler-shaped argument. Returns that handler-ref node (identifier /
-        selector_expression / func_literal), or None when the arg isn't handler-shaped even through a
-        wrapper (so route_registration rejects a non-route call like `cache.Get("k", compute())`). A
-        bare, unwrapped handler ref is returned unchanged."""
+        / `a.attachSession(a.handleX, false)` (and nested wrappers) registers the REAL handler inside
+        the wrapper call. Among the wrapper's args, PREFER a `recv.Method` / closure / nested-wrapper
+        argument over a bare identifier, so a leading config/policy argument isn't mistaken for the
+        handler (`auth.Require(policy, a.handleX)` -> `a.handleX`, not `policy`); a bare identifier is
+        taken only when no method-ref/closure/call arg exists (`mw(handleHome)`). Returns the handler-ref
+        node (identifier / selector_expression / func_literal), or None when the arg isn't handler-shaped
+        even through a wrapper (so route_registration rejects `cache.Get("k", compute())`). A bare,
+        unwrapped handler ref is returned unchanged."""
         seen = 0
         while node is not None and node.type == "call_expression" and seen < 8:  # bound pathological nesting
+            args = call_args(node)
+            node = next((a for a in args if a.type in ("selector_expression", "func_literal", "call_expression")),
+                        None) or next((a for a in args if a.type == "identifier"), None)
             seen += 1
-            node = next((a for a in call_args(node)
-                         if a.type in ("identifier", "selector_expression", "func_literal", "call_expression")),
-                        None)
         return node if node is not None and node.type in ("identifier", "selector_expression", "func_literal") else None
 
     def http_client(recv, field, args):
@@ -453,7 +456,9 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                     # ADR 0006 HTTP seam: a route registration (`r.GET("/x", h)`) or a client call
                     # (`http.Get(url)`). Both ride on top of the normal CALLS capture below.
                     args = call_args(n)
-                    record_forwards(name, recv, n)  # `a.registerX(apiv2)` -> propagate a mount prefix
+                    if recv is not None:  # `a.registerX(apiv2)`; skip a chained `cfg.api.registerX(v2)`
+                        record_forwards(name, recv, n)  # (recv None here means an unrepresentable receiver,
+                        # NOT a free function -- recording it would mis-resolve to a same-named package func)
                     route = route_registration(recv, name, args)
                     if route is not None:
                         routes.append(route)
@@ -486,7 +491,12 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                         if nm.type == "identifier" and i < len(rhs):
                             sub = subrouter_def(rhs[i])  # `x := base.PathPrefix("/api").Subrouter()`
                             if sub is not None:
-                                subrouters[txt(nm)] = sub
+                                sk = txt(nm)
+                                if sk in subrouters and subrouters[sk] != sub:
+                                    subrouters[sk] = None  # sibling blocks mount the SAME var at different
+                                    # prefixes -- a function-wide entry would mis-prefix one; drop (don't guess)
+                                elif sk not in subrouters:
+                                    subrouters[sk] = sub
                             t = local_var_type(rhs[i])
                             if not t:
                                 continue
@@ -507,7 +517,8 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         # a parameter). resolution.py reconstructs each route's full prefix from these -- uniformly for
         # the intra-function case (mount + registration in one body) and the inter-procedural case (the
         # mount forwarded into a helper's router parameter), where this body alone can't see the prefix.
-        subrouter_list = [(var, base, lit) for var, (base, lit) in subrouters.items()]
+        subrouter_list = [(var, base, lit) for var, sub in subrouters.items() if sub is not None
+                          for (base, lit) in [sub]]
         known = subrouters.keys() | set(param_names)
         router_forwards = [fwd for fwd in forward_cands if fwd[3] in known]
         return calls, construct_refs, call_sites, routes, local_vars, subrouter_list, router_forwards

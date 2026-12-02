@@ -597,7 +597,18 @@ def _apply_route_prefixes(funcs: list[_Func], r: _Resolver) -> None:
     handlers are registered in helper functions that receive that subrouter as a PARAMETER
     (`a.registerBoardsRoutes(apiv2)` -> `func (a *API) registerBoardsRoutes(r *mux.Router) { r.HandleFunc(...) }`).
     The intra-function case (mount + registration in one body) needs no propagation; the inter-procedural
-    case is resolved by a small fixpoint over the router-forwarding call sites. Mutates `route.route`."""
+    case is resolved by a small fixpoint over the router-forwarding call sites. Records the result on
+    `route.prefix` (idempotent SET) -- it never mutates `route.route`, because stream_apply re-runs
+    resolution for its node pass and again for its edge pass over these SAME raw objects, and an in-place
+    prepend would double-apply on the second pass (`_emit_routes` composes prefix + route at emit time).
+
+    Known limitations (both conservative -- they under-prefix rather than mis-prefix, and a full ingest is
+    always correct): (1) a helper mounted under TWO different routers (`register(r)` AND `register(v2)`)
+    binds one prefix per parameter, so a route it registers is emitted once, under whichever prefix won
+    the fixpoint -- not once per mount. (2) An INCREMENTAL resync passes only the changed files here; a
+    forward whose source function is in an unchanged (graph-seeded) file is invisible, so a route whose
+    prefix comes from across that boundary can be emitted bare until the next full ingest. Both are
+    uncommon (helpers are mounted once; routing files change rarely) and tracked for follow-up."""
     by_id = {f.func_id: f for f in funcs}
 
     def local_prefix(fid: str, var: str, table: dict, seen: frozenset) -> str:

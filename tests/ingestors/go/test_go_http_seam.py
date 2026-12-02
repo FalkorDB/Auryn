@@ -164,6 +164,42 @@ def test_middleware_wrapper_with_trailing_args_unwraps_first_handler():
     assert "method.handleGetBoard(" in (_exposer_of(edges, ep.key["id"]) or "")
 
 
+def test_wrapper_with_leading_config_arg_binds_the_method_ref_not_the_config():
+    # `auth.Require(policy, a.handleX)` -- the handler is NOT the first arg; unwrap must prefer the
+    # method-ref/closure over a bare leading identifier, so EXPOSES lands on handleX, not `policy`.
+    nodes, edges = _resolve({"main.go": (
+        "package app\n"
+        "type API struct{}\n"
+        "func (a *API) handleX(w http.ResponseWriter, r *http.Request) {}\n"
+        "func (a *API) setup(r *mux.Router) {\n"
+        "  r.HandleFunc(\"/x\", auth.Require(policy, a.handleX)).Methods(\"GET\")\n"
+        "}\n"
+    )})
+    ep = _endpoint(nodes, "ANY", "/x")
+    assert ep is not None
+    assert "method.handleX(" in (_exposer_of(edges, ep.key["id"]) or "")  # not `policy`
+
+
+def test_sibling_block_subrouter_name_collision_yields_no_guessed_prefix():
+    # Two blocks mount the SAME var name at different prefixes -- a function-wide entry could mis-prefix
+    # one, so we drop it: the routes survive BARE rather than carry a wrong (/v1 or /v2) prefix.
+    nodes, _ = _resolve({"main.go": (
+        "package app\nfunc h(w http.ResponseWriter, r *http.Request) {}\n"
+        "func setup(cond bool, r *mux.Router) {\n"
+        "  if cond {\n"
+        "    api := r.PathPrefix(\"/v1\").Subrouter()\n"
+        "    api.HandleFunc(\"/x\", h)\n"
+        "  } else {\n"
+        "    api := r.PathPrefix(\"/v2\").Subrouter()\n"
+        "    api.HandleFunc(\"/x\", h)\n"
+        "  }\n"
+        "}\n"
+    )})
+    assert _endpoint(nodes, "ANY", "/x") is not None       # bare survives (conservative)
+    assert _endpoint(nodes, "ANY", "/v1/x") is None         # no guessed prefix either way
+    assert _endpoint(nodes, "ANY", "/v2/x") is None
+
+
 def test_verb_named_method_with_non_handler_call_arg_is_not_a_route():
     # Guard the unwrap doesn't over-capture: `c.Get("key", compute())` is NOT a route -- compute()
     # exposes no handler-shaped argument, so unwrap yields nothing and route_registration bails.
