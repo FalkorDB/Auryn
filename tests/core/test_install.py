@@ -864,7 +864,7 @@ def test_agents_md_priming_points_at_file_line_evidence_not_status_first():
     assert "`auryn_status` ->" not in block
     assert block.index("locate(") < block.index("auryn_status")
     skill = (agents._skill_source() / "SKILL.md").read_text()
-    assert "file:line" in skill and "lines=\"a-b\"" in skill
+    assert "file:line" in skill and "related(" in skill  # points at evidence + the new traversal tool
     assert "1. **`auryn_status`**" not in skill
 
 
@@ -881,10 +881,10 @@ def test_session_note_survives_a_reinstall(tmp_path, monkeypatch):
     do_install(Backend(mode="local"), adapters=[], server_command=["x"])
     register_repo(RepoRegistration(local_dir=str(repo.resolve())))
     event = json.dumps({"cwd": str(repo)})
-    assert "mcp__auryn__ask" in session_hook.session_start(event)
+    assert "mcp__auryn__related" in session_hook.session_start(event)
 
     do_install(Backend(mode="local"), adapters=[_FakeAgent()], server_command=["x"])
-    assert "mcp__auryn__ask" in session_hook.session_start(event)
+    assert "mcp__auryn__related" in session_hook.session_start(event)
 
 
 def test_claude_code_register_adds_both_session_hooks_and_deregister_removes_them(tmp_path):

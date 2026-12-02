@@ -1,5 +1,5 @@
 """The Claude Code PreToolUse nudge (core/nudge_hook.py): on an agent's first search that names a
-symbol or file in the repo's graph, one `additionalContext` pointer to `ask` -- once per agent, at
+symbol or file in the repo's graph, one `additionalContext` pointer to `related` -- once per agent, at
 most twice per session, never blocking, silent without a graph, and robust to any payload."""
 
 from __future__ import annotations
@@ -134,9 +134,9 @@ def test_first_search_naming_a_graph_symbol_gets_one_nudge(indexed):
     text = _context(nudge_hook.pre_tool_use(
         _event(repo, "Grep", {"pattern": r"def sanitize_label\("}), graph_provider=provider))
     assert text.startswith("[auryn] `sanitize_label` is at pkg/util.py:7 (2 callers, 0 callees)")
-    assert 'mcp__auryn__ask("sanitize_label")' in text
-    assert "ToolSearch select:mcp__auryn__ask" in text
-    assert len(text) <= 500
+    assert 'mcp__auryn__related("sanitize_label"' in text
+    assert "ToolSearch select:mcp__auryn__locate,mcp__auryn__related,mcp__auryn__get_entities" in text
+    assert len(text) <= 550
 
     # once per session for the main agent, however many more searches follow
     for tin in ({"pattern": "sanitize_label"}, {"pattern": "save"}):
@@ -174,7 +174,7 @@ def test_each_subagent_gets_its_own_nudge_up_to_two_per_session(indexed):
 def test_an_agent_that_already_used_auryn_is_not_nudged(indexed):
     repo, provider = indexed
     assert nudge_hook.pre_tool_use(
-        _event(repo, "mcp__auryn__ask", {"query": "who calls save"}), graph_provider=provider) == ""
+        _event(repo, "mcp__auryn__related", {"node_id": "save"}), graph_provider=provider) == ""
     assert nudge_hook.pre_tool_use(
         _event(repo, "Grep", {"pattern": "sanitize_label"}), graph_provider=provider) == ""
     # ...but a subagent that hasn't is
