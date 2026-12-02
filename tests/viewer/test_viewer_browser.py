@@ -1,0 +1,191 @@
+"""Browser smoke test of the viewer UI: the real Flask app over a seeded graph, driven
+with real mouse/keyboard input in Chromium, Firefox and WebKit (Safari's engine).
+
+Covers what a user does first: load and settle, click (highlight + inspector), shift-click
+(multi-select), ctrl-drag lasso, Delete, double-click expand (existing nodes stay put),
+hover focus -- with no JS errors along the way.
+
+Needs Playwright and its browsers (`pip install playwright && playwright install`);
+skipped otherwise, and per browser when that browser isn't installed.
+"""
+
+from __future__ import annotations
+
+import threading
+
+import pytest
+
+sync_api = pytest.importorskip("playwright.sync_api")
+
+from werkzeug.serving import make_server  # noqa: E402
+
+from auryn.core.graph_client import GraphWriter  # noqa: E402
+from auryn.ingestors.sql.config import SQLSourceConfig  # noqa: E402
+from auryn.ingestors.sql.ingestor import SQLIngestor  # noqa: E402
+from auryn.viewer.app import create_app  # noqa: E402
+
+import sqlalchemy as sa  # noqa: E402
+
+
+def _build_sample_db(db_path) -> str:
+    """Two tables and a foreign key: ~11 nodes once ingested (as in test_api.py)."""
+    dsn = f"sqlite:///{db_path}"
+    engine = sa.create_engine(dsn)
+    metadata = sa.MetaData()
+    sa.Table("authors", metadata,
+             sa.Column("id", sa.Integer, primary_key=True),
+             sa.Column("name", sa.String(100), nullable=False))
+    sa.Table("books", metadata,
+             sa.Column("id", sa.Integer, primary_key=True),
+             sa.Column("title", sa.String(200), nullable=False),
+             sa.Column("author_id", sa.Integer, sa.ForeignKey("authors.id"), nullable=False))
+    metadata.create_all(engine)
+    engine.dispose()
+    return dsn
+
+
+# Screen position (page CSS px) of a node, and the ids of the drawn nodes.
+_JS_HELPERS = """
+window.__t = {
+  ids: () => { const ids = []; __gv.g.forEachNode((n) => { ids.push(n.id); }); return ids; },
+  at: (id) => {
+    const v = __gv.viva, p = v.layout.getNodePosition(id), s = v.view.toScreen(p.x, p.y);
+    const r = v.canvas.getBoundingClientRect();
+    return { x: r.left + s.x, y: r.top + s.y };
+  },
+  pos: () => {
+    const out = {}; const L = __gv.viva.layout;
+    __gv.g.forEachNode((n) => { const p = L.getNodePosition(n.id); out[n.id] = [p.x, p.y]; });
+    return out;
+  },
+  canvas: () => { const r = __gv.viva.canvas.getBoundingClientRect(); return [r.left, r.top, r.width, r.height]; },
+  // a linked pair of nodes, each the one a click on its centre hits
+  pair: () => {
+    const v = __gv.viva;
+    const hits = (id) => {
+      const p = v.layout.getNodePosition(id), s = v.view.toScreen(p.x, p.y);
+      const h = v.view.pick(s.x, s.y);
+      return !!h && !!h.node && h.node.id === id;
+    };
+    let pick = null;
+    __gv.g.forEachLink((l) => {
+      if (!pick && l.fromId !== l.toId && hits(l.fromId) && hits(l.toId)) pick = [l.fromId, l.toId];
+    });
+    return pick;
+  },
+};
+"""
+
+
+@pytest.fixture
+def viewer_url(tmp_path, graph, falkordb_connection):
+    dsn = _build_sample_db(tmp_path / "sample.db")
+    SQLIngestor(SQLSourceConfig(dsn=dsn, database_name="sample")).run(GraphWriter(graph))
+    server = make_server("127.0.0.1", 0, create_app(falkordb_connection), threaded=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}/", graph.name
+    finally:
+        server.shutdown()
+
+
+@pytest.fixture(scope="module")
+def playwright():
+    with sync_api.sync_playwright() as pw:
+        yield pw
+
+
+@pytest.mark.parametrize("browser_name", ["chromium", "firefox", "webkit"])
+def test_viewer_core_interactions(browser_name, playwright, viewer_url):
+    url, graph_name = viewer_url
+    try:
+        browser = getattr(playwright, browser_name).launch()
+    except Exception as exc:  # browser not installed (`playwright install <name>`)
+        pytest.skip(f"{browser_name} unavailable: {exc}")
+    try:
+        page = browser.new_page(viewport={"width": 1400, "height": 900})
+        errors: list[str] = []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        page.add_init_script(f"localStorage.setItem('auryn.lastGraph', {graph_name!r});")
+        page.goto(url)
+
+        # loads, draws and stops moving
+        page.wait_for_function("window.__gv && __gv.order() > 0", timeout=20_000)
+        page.wait_for_function("!__gv.viva.isRunning()", timeout=20_000)
+        page.evaluate(_JS_HELPERS)
+        # Captions off: a click on a caption picks its node, which would make the
+        # clicks below depend on where labels happen to land.
+        page.evaluate("""() => { const c = document.getElementById('pref-captions');
+                                  c.checked = false; c.dispatchEvent(new Event('change')); }""")
+        order = page.evaluate("__gv.order()")
+        assert order == len(page.evaluate("__t.ids()")) >= 5
+        page.wait_for_timeout(800)  # past the final fit
+        settled = page.evaluate("__t.pos()")
+        page.wait_for_timeout(500)
+        assert page.evaluate("__t.pos()") == settled, "the drawing kept moving after it settled"
+
+        a, b = page.evaluate("__t.pair()")
+
+        # hover focuses a node (it and its neighbours stay lit)
+        pa = page.evaluate("(id) => __t.at(id)", a)
+        page.mouse.move(pa["x"], pa["y"])
+        page.wait_for_function("(id) => __gv.hoveredId === id", arg=a, timeout=3_000)
+        assert page.evaluate("(id) => !!(__gv._focus && __gv._focus.nodes && __gv._focus.nodes.has(id))", b)
+
+        # click: single highlight + inspector, no multi-selection
+        page.mouse.click(pa["x"], pa["y"])
+        page.wait_for_function("(id) => __gv.selectedId === id", arg=a, timeout=3_000)
+        assert page.evaluate("__gv.selectionCount()") == 0
+
+        # right-click opens the inspector on that node
+        page.mouse.click(pa["x"], pa["y"], button="right")
+        page.wait_for_selector("#inspector.open", timeout=3_000)
+
+        # shift-click toggles nodes in the multi-selection; the selection bar shows it
+        pb = page.evaluate("(id) => __t.at(id)", b)
+        page.keyboard.down("Shift")
+        page.mouse.click(pb["x"], pb["y"])
+        page.keyboard.up("Shift")
+        page.wait_for_function("__gv.selectionCount() >= 1", timeout=3_000)
+        assert b in page.evaluate("__gv.getSelection().nodes")
+
+        # click on empty space clears it
+        left, top, width, height = page.evaluate("__t.canvas()")
+        page.mouse.click(left + 5, top + height - 5)
+        page.wait_for_function("__gv.selectionCount() === 0 && !__gv.selectedId", timeout=3_000)
+
+        # Delete removes the selected node; double-click on its neighbour brings it back,
+        # and the nodes already drawn don't move
+        page.keyboard.down("Shift")
+        page.mouse.click(pb["x"], pb["y"])
+        page.keyboard.up("Shift")
+        page.wait_for_function("__gv.selectionCount() === 1", timeout=3_000)
+        page.keyboard.press("Delete")
+        page.wait_for_function("(n) => __gv.order() === n - 1", arg=order, timeout=3_000)
+        before = page.evaluate("__t.pos()")
+        pa = page.evaluate("(id) => __t.at(id)", a)
+        page.mouse.dblclick(pa["x"], pa["y"])
+        page.wait_for_function("(id) => !!__gv.g.getNode(id)", arg=b, timeout=10_000)
+        page.wait_for_function("!__gv.viva.isRunning()", timeout=10_000)
+        after = page.evaluate("__t.pos()")
+        moved = [i for i, p in before.items() if i in after and after[i] != p]
+        assert not moved, f"expanding moved existing nodes: {moved}"
+
+        # ctrl-drag lasso over the whole canvas selects every node
+        page.mouse.move(left + 2, top + 2)
+        page.keyboard.down("Control")
+        page.mouse.down()
+        page.mouse.move(left + width / 2, top + height / 2, steps=5)
+        page.mouse.move(left + width - 2, top + height - 2, steps=5)
+        page.mouse.up()
+        page.keyboard.up("Control")
+        page.wait_for_function("__gv.selectionCount() >= __gv.order()", timeout=3_000)
+
+        # ...and Delete clears the canvas
+        page.keyboard.press("Delete")
+        page.wait_for_function("__gv.order() === 0", timeout=3_000)
+
+        assert not errors, errors
+    finally:
+        browser.close()
