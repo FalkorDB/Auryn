@@ -77,6 +77,22 @@ window.__t = {
 """
 
 
+def _wait_camera_still(page, timeout_ms=5_000):
+    """Until a fit is over: the view stops following the drawing (it re-frames for ~0.7 s
+    after a fit, e.g. when the inspector opens) and a node's screen position holds."""
+    page.wait_for_function("!__gv._fitter.following()", timeout=timeout_ms)
+    probe = "() => { const id = __t.ids()[0]; const p = __t.at(id); return [Math.round(p.x), Math.round(p.y)]; }"
+    last, waited = None, 0
+    while waited < timeout_ms:
+        now = page.evaluate(probe)
+        if now == last:
+            return
+        last = now
+        page.wait_for_timeout(200)
+        waited += 200
+    raise AssertionError("the camera kept moving")
+
+
 @pytest.fixture
 def viewer_url(tmp_path, graph, falkordb_connection):
     dsn = _build_sample_db(tmp_path / "sample.db")
@@ -132,6 +148,7 @@ def test_viewer_core_interactions(browser_name, playwright, viewer_url):
         cat.click()
         page.wait_for_function("() => { let n = 0; __gv.g.forEachNode((x) => { n++; }); return n === __gv.order(); }")
         assert page.evaluate("__t.pos()") == settled, "re-shown nodes didn't return to their places"
+        _wait_camera_still(page)  # a category toggle re-fits the view (animated)
 
         pair = page.evaluate("__t.pair()")
         assert pair, "no linked node pair whose centres are both clickable"
