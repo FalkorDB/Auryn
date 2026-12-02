@@ -158,6 +158,23 @@ def test_names_resolve_server_side_exact_match_first(graph):
         compact.resolve(graph, "no_such_symbol")
 
 
+def test_an_id_ending_in_parens_resolves_as_given(graph):
+    """Regression: a Rust function's id ends in `()`. The name forms drop a trailing `()`, and that
+    cut the id too, so `ask "who calls <a Rust method>"` -- which passes the id on -- found nothing."""
+    graph.query(
+        """
+        CREATE (m:Entity:Method {id: 'rust://p/crate/lib.p.struct.b.method.adopt()', name: 'adopt',
+                                 file_path: 'src/b.rs', line_start: 7}),
+               (c:Entity:Function {id: 'rust://p/crate/lib.p.fn.build()', name: 'build',
+                                   file_path: 'src/b.rs', line_start: 20})
+        CREATE (c)-[:CALLS {lines: [21]}]->(m)
+        """
+    )
+    assert compact.resolve(graph, "rust://p/crate/lib.p.struct.b.method.adopt()")[0].id.endswith("adopt()")
+    answer = ask_mod.ask(graph, "who calls adopt")
+    assert answer.startswith("callers of adopt  src/b.rs:7") and "L20  build" in answer
+
+
 def test_ambiguous_name_returns_a_short_candidate_list(graph):
     _seed(graph)
     graph.query(
