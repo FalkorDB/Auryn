@@ -136,9 +136,9 @@ def test_viewer_core_interactions(browser_name, playwright, viewer_url):
                                   c.checked = false; c.dispatchEvent(new Event('change')); }""")
         order = page.evaluate("__gv.order()")
         assert order == len(page.evaluate("__t.ids()")) >= 5
-        page.wait_for_timeout(800)  # past the final fit
+        _wait_camera_still(page)  # past the final fit
         settled = page.evaluate("__t.pos()")
-        page.wait_for_timeout(500)
+        page.wait_for_timeout(500)  # an observation window, on purpose: nothing may drift during it
         assert page.evaluate("__t.pos()") == settled, "the drawing kept moving after it settled"
 
         # hiding a category and showing it again puts its nodes back where they were

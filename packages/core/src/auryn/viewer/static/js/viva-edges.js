@@ -759,6 +759,8 @@ export const vivaEdges = {
       /** Labels read link data: call after it changes */
       refreshLabels() { labelText = new Map(); redraw(); },
       hovered: () => hovered,
+      /** Forget the hovered edge (the graph was cleared under it) */
+      clearHover() { setHover(null); },
       dispose() {
         if (hoverRAF) cancelAnimationFrame(hoverRAF);
         overlay.remove();

@@ -555,7 +555,8 @@ export class GraphView {
       const d = want.get(pk);
       if (!d) { stale.push(link); return; }
       const cur = link.data || {};
-      if (!cur.keys || cur.keys.length !== d.keys.length) {
+      const same = (x, y) => !!x && !!y && x.length === y.length && x.every((v, i) => v === y[i]);
+      if (!same(cur.keys, d.keys) || !same(cur.types, d.types)) {
         link.data = { types: d.types, keys: d.keys };
         relabel = true;
       }
@@ -735,6 +736,7 @@ export class GraphView {
     this.selectedId = null;
     this.selectedEdgeKey = null;
     this.hoveredId = null;
+    this._edges.clearHover();
     this._parked = new Map();
     this._selNodes = new Set();
     this._selEdges = new Set();
@@ -753,6 +755,7 @@ export class GraphView {
     if (!this.nodeData.has(id)) return;
     const before = this.selectionCount();
     this.nodeData.delete(id);
+    this._parked.delete(id); // a later re-add is a newcomer, not a returning node
     if (this.selectedId === id) this.selectedId = null;
     this._dropEdgesOf(id); // (its selected edges go too)
     this._selNodes.delete(id);
@@ -771,6 +774,7 @@ export class GraphView {
     this._selEdges = new Set();
     for (const id of ids) {
       this.nodeData.delete(id);
+      this._parked.delete(id);
       this._dropEdgesOf(id);
       if (this.selectedId === id) this.selectedId = null;
     }
@@ -871,7 +875,8 @@ export class GraphView {
   _fitAfterLayout(ids) {
     const token = this._layoutToken;
     const step = () => {
-      if (this.viva.isRunning() && token === this._layoutToken) { setTimeout(step, 80); return; }
+      if (token !== this._layoutToken) return; // superseded by a newer layout/clear
+      if (this.viva.isRunning()) { setTimeout(step, 80); return; }
       this.fit(500, ids);
     };
     setTimeout(step, 50);
