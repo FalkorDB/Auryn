@@ -9,9 +9,12 @@
 //   - Viva.render() owns the frame loop, the force layout (WebGPU from ~2k nodes),
 //     labels, hover, drag, box-select, keyboard navigation and camera fitting.
 //
-// Known gaps vs. Sigma, deliberately left open for this comparison: no edge
-// picking (no edge inspector / edge selection), no arrowheads, no edge labels.
-// Multiple relationships between the same two nodes draw as one line.
+// Edges: arrowheads, edge picking (hover / click / right-click → inspector),
+// highlighted edges and relationship labels come from the viva-edges module.
+// Several relationships between the same two nodes in the same direction share
+// one drawn link (its data lists every type and key); A→B and B→A are two links.
+
+import { vivaEdges } from "./viva-edges.js";
 
 const Viva = window.Viva;
 
@@ -21,6 +24,8 @@ const COMMUNITY_PALETTE = [
   "#8fbf6a", "#ef8b6a", "#7f9cf5", "#d98ad6", "#6ac2b3", "#c98f7a", "#9aa7ff",
 ];
 const COMMUNITY_OTHER = "#5a6270";
+
+const edgeKey = (e) => `${e.from}|${e.type}|${e.to}`;
 
 export class GraphView {
   constructor(container, opts = {}) {
@@ -38,7 +43,10 @@ export class GraphView {
     this.nodeData = new Map(); // id -> serialized node {id,label,name,properties}
     this.edgeData = new Map(); // "from|type|to" -> {from,to,type,properties}
     this.selectedId = null;
+    this.selectedEdgeKey = null;   // single edge highlight (plain click)
+    this._selEdges = new Set();    // multi-selected edge keys
     this._pathNodes = null;
+    this._pathEdgeKeys = null;
     this._colorMode = "category";
     this._nodeCommunity = new Map();
     this._communityColor = new Map();
@@ -55,6 +63,23 @@ export class GraphView {
     this._select = this.view.getModule("select");
     this._fitter = this.view.getModule("fit");
     this._captionsOn = true;
+    this._edges = this.view.use(vivaEdges, {
+      canvas: this.viva.canvas,
+      labelOf: (link) => (link.data && link.data.types ? link.data.types.join(" · ") : ""),
+      onTap: (link, e) => {
+        const key = this._keyOf(link);
+        if (!key) return;
+        if (e.shiftKey || e.metaKey || e.ctrlKey) this.toggleSelectEdge(key);
+        else this.selectEdge(key);
+      },
+      onContextMenu: (link) => {
+        const key = this._keyOf(link);
+        if (!key) return;
+        this.selectEdge(key);
+        this.onInspectEdge(key);
+      },
+    });
+    this._edges.setShowAllLabels(!!this.prefs.edgeLabels);
     this._wireEvents(container);
   }
 
@@ -66,11 +91,20 @@ export class GraphView {
       const mod = e.shiftKey || e.metaKey || e.ctrlKey;
       if (e.node) {
         this._plainTap = !mod;
-        if (!mod) { this.selectedId = e.node.id; this.onSelect(e.node.id); }
+        if (!mod) {
+          this.selectedId = e.node.id;
+          if (this.selectedEdgeKey) { this.selectedEdgeKey = null; this._updateEdgeHighlight(); }
+          this.onSelect(e.node.id);
+        }
       } else if (!mod) {
+        // A click on an edge isn't a click on empty space: the edges module takes it.
+        if (this._edges.pickEdge(e.x, e.y)) return;
         this._plainTap = true;
-        const had = this.selectedId;
+        const had = this.selectedId || this.selectedEdgeKey;
         this.selectedId = null;
+        this.selectedEdgeKey = null;
+        if (this._selEdges.size) { this._selEdges = new Set(); this._reportSelectionSoon(); }
+        this._updateEdgeHighlight();
         if (had) this.onSelect(null);
       }
     });
@@ -86,8 +120,10 @@ export class GraphView {
       this.onInspect(e.node.id);
     });
     // 'select' fires before the change is kept; report once it has landed.
-    v.on("select", () => setTimeout(() => this._reportSelection(), 0));
+    v.on("select", () => this._reportSelectionSoon());
   }
+
+  _reportSelectionSoon() { setTimeout(() => this._reportSelection(), 0); }
 
   _reportSelection() {
     const n = this._select.get().length;
@@ -95,7 +131,43 @@ export class GraphView {
     // "highlight", not a multi-selection, so don't raise the selection bar for it.
     const multi = this._plainTap && n <= 1 ? 0 : n;
     this._plainTap = false;
-    this.onSelectionChanged(multi, 0);
+    this.onSelectionChanged(multi, this._selEdges.size);
+  }
+
+  // ---- edges ------------------------------------------------------------
+  // The first relationship a drawn link stands for (the inspector shows one).
+  _keyOf(link) {
+    const keys = link && link.data && link.data.keys;
+    return keys && keys.length ? keys[0] : null;
+  }
+
+  _pairsOf(keys) {
+    const pairs = [];
+    for (const k of keys) {
+      const e = this.edgeData.get(k);
+      if (e) pairs.push([e.from, e.to]);
+    }
+    return pairs;
+  }
+
+  _updateEdgeHighlight() {
+    const sel = new Set(this._selEdges);
+    if (this.selectedEdgeKey) sel.add(this.selectedEdgeKey);
+    this._edges.setSelected(this._pairsOf(sel));
+    this._edges.setPath(this._pathEdgeKeys ? this._pairsOf(this._pathEdgeKeys) : []);
+  }
+
+  selectEdge(key) {
+    this.selectedEdgeKey = this.edgeData.has(key) ? key : null;
+    if (this.selectedId) { this.selectedId = null; this._plainTap = true; this._select.clear(); }
+    this._updateEdgeHighlight();
+  }
+
+  toggleSelectEdge(key) {
+    if (!this.edgeData.has(key)) return;
+    this._selEdges.has(key) ? this._selEdges.delete(key) : this._selEdges.add(key);
+    this._updateEdgeHighlight();
+    this._reportSelectionSoon();
   }
 
   // ---- colour -----------------------------------------------------------
@@ -139,7 +211,8 @@ export class GraphView {
       || (this._forceSel && this._forceSel.has(id));
   }
 
-  // Make the ngraph graph match the visible part of the model.
+  // Make the ngraph graph match the visible part of the model. One drawn link
+  // per direction; its data carries every relationship type and key it stands for.
   _sync() {
     const g = this.g;
     g.beginUpdate();
@@ -150,19 +223,47 @@ export class GraphView {
       if (!this._wanted(id) || g.getNode(id)) continue;
       g.addNode(id, { label: n.name, category: n.label });
     }
-    for (const e of this.edgeData.values()) {
+    const want = new Map(); // "from\u0000to" -> {from, to, types, keys}
+    for (const [k, e] of this.edgeData) {
       if (e.from === e.to) continue;
       if (!g.getNode(e.from) || !g.getNode(e.to)) continue;
-      if (g.hasLink(e.from, e.to) || g.hasLink(e.to, e.from)) continue;
-      g.addLink(e.from, e.to, { type: e.type });
+      const pk = e.from + "\u0000" + e.to;
+      let d = want.get(pk);
+      if (!d) want.set(pk, (d = { from: e.from, to: e.to, types: [], keys: [] }));
+      if (!d.types.includes(e.type)) d.types.push(e.type);
+      d.keys.push(k);
     }
+    const stale = [];
+    let relabel = false;
+    g.forEachLink((link) => {
+      const d = want.get(link.fromId + "\u0000" + link.toId);
+      if (!d) { stale.push(link); return; }
+      const cur = link.data || {};
+      if (!cur.keys || cur.keys.length !== d.keys.length) {
+        link.data = { types: d.types, keys: d.keys };
+        relabel = true;
+      }
+      want.delete(link.fromId + "\u0000" + link.toId);
+    });
+    for (const link of stale) g.removeLink(link);
+    for (const d of want.values()) g.addLink(d.from, d.to, { types: d.types, keys: d.keys });
     g.endUpdate();
+    if (relabel) this._edges.refreshLabels();
   }
 
   _emitCounts() {
     const counts = {};
     for (const n of this.nodeData.values()) counts[n.label] = (counts[n.label] || 0) + 1;
     this.onCountsChanged(this.nodeData.size, this.edgeData.size, counts);
+  }
+
+  _dropEdgesOf(id) {
+    for (const [k, e] of this.edgeData) {
+      if (e.from !== id && e.to !== id) continue;
+      this.edgeData.delete(k);
+      this._selEdges.delete(k);
+      if (this.selectedEdgeKey === k) this.selectedEdgeKey = null;
+    }
   }
 
   // ---- data mutation ----------------------------------------------------
@@ -175,7 +276,7 @@ export class GraphView {
     }
     for (const e of edges) {
       if (!this.nodeData.has(e.from) || !this.nodeData.has(e.to)) continue;
-      this.edgeData.set(`${e.from}|${e.type}|${e.to}`, e);
+      this.edgeData.set(edgeKey(e), e);
     }
     if (added > 0 && this._pathNodes && !this._showingPath) this.clearPath();
     const had = new Set();
@@ -208,12 +309,16 @@ export class GraphView {
     this.nodeData.clear();
     this.edgeData.clear();
     this.selectedId = null;
+    this.selectedEdgeKey = null;
+    this._selEdges = new Set();
     this._pathNodes = null;
+    this._pathEdgeKeys = null;
     this._colorMode = "category";
     this._nodeCommunity = new Map();
     this._communityColor = new Map();
     this._select.clear();
     this.g.clear();
+    this._updateEdgeHighlight();
     this.onSelectionChanged(0, 0);
     this._emitCounts();
   }
@@ -221,23 +326,28 @@ export class GraphView {
   hideNode(id) {
     if (!this.nodeData.has(id)) return;
     this.nodeData.delete(id);
-    for (const [k, e] of this.edgeData) if (e.from === id || e.to === id) this.edgeData.delete(k);
+    this._dropEdgesOf(id);
     if (this.selectedId === id) this.selectedId = null;
     this._sync();
+    this._updateEdgeHighlight();
     this._emitCounts();
   }
 
   removeSelection() {
     const ids = this._select.get().map((n) => n.id);
+    const edgeKeys = [...this._selEdges];
     this._select.clear();
+    for (const k of edgeKeys) this.edgeData.delete(k);
+    this._selEdges = new Set();
     for (const id of ids) {
       this.nodeData.delete(id);
-      for (const [k, e] of this.edgeData) if (e.from === id || e.to === id) this.edgeData.delete(k);
+      this._dropEdgesOf(id);
     }
     this._sync();
+    this._updateEdgeHighlight();
     this._emitCounts();
     this.onSelectionChanged(0, 0);
-    return { nodes: ids.length, edges: 0 };
+    return { nodes: ids.length, edges: edgeKeys.length };
   }
 
   nodeIds() { return [...this.nodeData.keys()]; }
@@ -255,54 +365,71 @@ export class GraphView {
   select(id) {
     this.selectedId = id || null;
     this._plainTap = true;
+    if (this.selectedEdgeKey) { this.selectedEdgeKey = null; this._updateEdgeHighlight(); }
     if (id && this.g.getNode(id)) this._select.set([id]);
     else this._select.clear();
   }
-  selectEdge() { /* no edge picking in VivaGraph 1.0-alpha */ }
   toggleSelect(id) {
     if (!this.g.getNode(id)) return;
     const ids = new Set(this._select.get().map((n) => n.id));
     ids.has(id) ? ids.delete(id) : ids.add(id);
     this._select.set(ids);
   }
-  addToSelection(nodeIds = []) {
+  addToSelection(nodeIds = [], edgeKeys = []) {
     const ids = new Set(this._select.get().map((n) => n.id));
     for (const id of nodeIds) if (this.nodeData.has(id)) ids.add(id);
+    for (const k of edgeKeys) if (this.edgeData.has(k)) this._selEdges.add(k);
     this._forceSel = ids; // selected nodes are drawn even in hidden categories
     this._sync();
     this._select.set(ids);
     this._forceSel = null;
+    this._updateEdgeHighlight();
+    this._reportSelectionSoon();
   }
-  setSelection(nodeIds = [], _edgeKeys = [], { fit = false } = {}) {
+  setSelection(nodeIds = [], edgeKeys = [], { fit = false } = {}) {
     this._plainTap = false;
     const ids = nodeIds.filter((id) => this.nodeData.has(id));
+    this._selEdges = new Set(edgeKeys.filter((k) => this.edgeData.has(k)));
     this._forceSel = new Set(ids); // drawn even if their category is hidden
     this._sync();
     this._select.set(ids);
     this._forceSel = null;
+    this._updateEdgeHighlight();
+    this._reportSelectionSoon();
     if (fit && ids.length) this.fit(650, new Set(ids));
   }
-  clearSelection() { this._select.clear(); this._sync(); }
-  getSelection() { return { nodes: this._select.get().map((n) => n.id), edges: [] }; }
-  selectionCount() { return this._select.get().length; }
+  clearSelection() {
+    this._select.clear();
+    this._selEdges = new Set();
+    this._sync();
+    this._updateEdgeHighlight();
+    this._reportSelectionSoon();
+  }
+  getSelection() { return { nodes: this._select.get().map((n) => n.id), edges: [...this._selEdges] }; }
+  selectionCount() { return this._select.get().length + this._selEdges.size; }
 
   // ---- path -------------------------------------------------------------
-  // Path = its nodes merged in and selected (labelled, rest dimmed).
+  // Path = its nodes merged in and selected (labelled, rest dimmed), its edges
+  // drawn highlighted with their relationship labels.
   showPath(nodes = [], edges = []) {
     this._showingPath = true;
     try { this.merge(nodes, edges); } finally { this._showingPath = false; }
     this._pathNodes = new Set(nodes.map((n) => n.id));
+    this._pathEdgeKeys = edges.map(edgeKey);
     this._sync();
     this._plainTap = false;
     this._select.set([...this._pathNodes]);
+    this._updateEdgeHighlight();
     this.fit(650, this._pathNodes);
   }
   hasPath() { return !!this._pathNodes; }
   clearPath() {
     if (!this._pathNodes) return;
     this._pathNodes = null;
+    this._pathEdgeKeys = null;
     this._select.clear();
     this._sync();
+    this._updateEdgeHighlight();
   }
 
   // ---- colour mode ------------------------------------------------------
@@ -356,7 +483,10 @@ export class GraphView {
     if (want && !labels) this.view.use(Viva.labelNodes);
     this._captionsOn = want;
   }
-  applyPrefs() { this._applyCaptions(); } // edge labels: not supported by VivaGraph
+  applyPrefs() {
+    this._applyCaptions();
+    this._edges.setShowAllLabels(!!this.prefs.edgeLabels);
+  }
   repaint() {
     this._applyCaptions();
     this._restyle();
