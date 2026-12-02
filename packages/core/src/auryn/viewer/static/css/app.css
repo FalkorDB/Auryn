@@ -96,7 +96,7 @@ select:focus-visible,
     radial-gradient(1200px 800px at 68% 18%, #10141c 0%, var(--bg) 62%);
 }
 /* The interactive canvas occupies only the clear area to the right of the left
-   panel, so Sigma auto-fits the graph there — nicely framed with no camera
+   panel, so fitting frames the graph there — nicely framed with no camera
    motion on load, and nothing ever renders behind the panel. The full-bleed
    #stage keeps the immersive dark backdrop behind the panel. */
 #graph { position: absolute; top: 0; bottom: 0; left: 360px; right: 0; }

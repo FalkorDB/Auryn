@@ -1,8 +1,9 @@
 // Bootstrap + wiring. Owns app state and the DOM element references; delegates
-// rendering to render.js (the WebGL view) and panels.js (the floating panels).
+// rendering to render.js (the WebGL view, on VivaGraph) and panels.js (the floating panels).
 
 import { Api } from "./api.js";
 import { Palette } from "./palette.js";
+
 import { GraphView } from "./render.js";
 import * as P from "./panels.js";
 
