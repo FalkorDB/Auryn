@@ -109,10 +109,11 @@ def import_path_for_dir(file_dir: str, module_map: dict[str, str]) -> str:
     distinctly by directory, just without a module prefix)."""
     d = _norm(file_dir)
     owner = owning_module_dir(d, module_map.keys())
+    if owner is None:
+        return d  # no module -> no Go vendoring possible; best-effort repo-relative dir (a
+        #            module-less `vendor/foo` is an ordinary package, not the import path `foo`)
     rel = d[len(owner):].lstrip("/") if owner else d
     if rel.startswith("vendor/"):  # Go vendoring: the import path is the dir below vendor/
         return rel[len("vendor/"):]
-    if owner is None:
-        return d  # no module: best-effort repo-relative dir
     module_path = module_map[owner]
     return f"{module_path}/{rel}" if rel else module_path
