@@ -287,6 +287,22 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             return (txt(fld) if fld is not None else None, txt(op))
         return (None, None)
 
+    def unwrap_handler(node):
+        """Peel any middleware wrappers around a route's handler arg down to the function-reference
+        they wrap -- the dominant real-world Go idiom `r.HandleFunc(path, a.sessionRequired(a.handleX))`
+        / `a.attachSession(a.handleX, false)` (and nested wrappers) registers the REAL handler as the
+        wrapper call's first handler-shaped argument. Returns that handler-ref node (identifier /
+        selector_expression / func_literal), or None when the arg isn't handler-shaped even through a
+        wrapper (so route_registration rejects a non-route call like `cache.Get("k", compute())`). A
+        bare, unwrapped handler ref is returned unchanged."""
+        seen = 0
+        while node is not None and node.type == "call_expression" and seen < 8:  # bound pathological nesting
+            seen += 1
+            node = next((a for a in call_args(node)
+                         if a.type in ("identifier", "selector_expression", "func_literal", "call_expression")),
+                        None)
+        return node if node is not None and node.type in ("identifier", "selector_expression", "func_literal") else None
+
     def http_client(recv, field, args):
         """(url, method) for a net/http client call, else (None, None). `http.Get(url)` ->
         (url, GET); `http.NewRequest(method, url, ...)` / `...WithContext(ctx, method, url, ...)`."""
@@ -330,10 +346,39 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         route = route_str(args[0])
         if route is None:
             return None  # dynamic/non-literal route -> don't guess
-        if args[1].type not in ("identifier", "selector_expression", "func_literal"):
-            return None  # the arg after the path isn't a handler -> not a route registration
-        hname, hrecv = handler_ref(args[1])
-        return RawRoute(http_method=verb, route=route, handler_name=hname, handler_receiver=hrecv)
+        handler_node = unwrap_handler(args[1])
+        if handler_node is None:
+            return None  # the arg after the path isn't a handler (even through a middleware wrapper)
+        hname, hrecv = handler_ref(handler_node)
+        return RawRoute(http_method=verb, route=route, handler_name=hname, handler_receiver=hrecv,
+                        router_receiver=recv)
+
+    def subrouter_def(rhs):
+        """For a `x := <sub>` whose RHS mounts a subrouter/group, return (base_router_var, prefix),
+        else None. Handles gorilla/mux `base.PathPrefix("/api").Subrouter()` and gin/echo/chi-style
+        `base.Group("/api")`. `base_router_var` chains so nested mounts compose their prefixes."""
+        if rhs is None or rhs.type != "call_expression":
+            return None
+        fn = fieldn(rhs, "function")
+        if fn is None or fn.type != "selector_expression":
+            return None
+        fld = txt(fieldn(fn, "field"))
+        operand = fieldn(fn, "operand")
+        if fld == "Subrouter":  # gorilla/mux: base.PathPrefix("/x").Subrouter()
+            if operand is not None and operand.type == "call_expression":
+                ifn = fieldn(operand, "function")
+                if ifn is not None and ifn.type == "selector_expression" and txt(fieldn(ifn, "field")) == "PathPrefix":
+                    base = fieldn(ifn, "operand")
+                    iargs = call_args(operand)
+                    lit = route_str(iargs[0]) if iargs else None
+                    if lit is not None:
+                        return (txt(base) if base is not None and base.type == "identifier" else None, lit)
+        elif fld == "Group":  # gin / echo: base.Group("/x")
+            gargs = call_args(rhs)
+            lit = route_str(gargs[0]) if gargs else None
+            if lit is not None:
+                return (txt(operand) if operand is not None and operand.type == "identifier" else None, lit)
+        return None
 
     def local_var_type(rhs):
         """The owner type a local-var RHS denotes, for `x := …`: `new(T)` -> T, `&T{…}`/`T{…}` -> T.
@@ -352,8 +397,9 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             return simple_type_name(fieldn(rhs, "type"))
         return None
 
-    def collect_calls(body):
-        """(calls, construct_refs, call_sites, routes, local_vars) from a function/method body. A selector call keeps its
+    def collect_calls(body, param_names):
+        """(calls, construct_refs, call_sites, routes, local_vars, subrouters, router_forwards) from a function/method
+        body (`param_names` = this body's parameter names, for router-forward capture). A selector call keeps its
         operand identifier as the receiver; construction (`T{}`, `&T{}`, `new(T)`) yields type refs, not
         calls (Go has no constructor to CALL). `call_sites` records (name, callee-identifier line) for EVERY
         syntactic call -- chained-selector (`svc.store.Put()`), parenthesized (`(helper)()`), a shadowed
@@ -365,10 +411,20 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         call_sites: list[tuple[str, int]] = []
         routes: list[RawRoute] = []
         local_vars: dict[str, str] = {}
+        subrouters: dict[str, tuple[str | None, str]] = {}  # var -> (base router var, path prefix)
+        forward_cands: list[tuple[str, str | None, int, str]] = []  # (callee, recv, arg_index, arg_var) candidates
         ambiguous_vars: set = set()  # names declared with conflicting types across sibling blocks
         if body is None:
-            return calls, construct_refs, call_sites, routes, local_vars
+            return calls, construct_refs, call_sites, routes, local_vars, [], []
         seen: set = set()
+
+        def record_forwards(cname, crecv, call_node):
+            """Record each bare-identifier positional arg of a call as a candidate router forward; the
+            post-walk filter keeps only those naming a local subrouter var or this body's parameter."""
+            for j, a in enumerate(call_args(call_node)):
+                if a.type == "identifier":
+                    forward_cands.append((cname, crecv, j, txt(a)))
+
         stack = [body]
         while stack:
             n = stack.pop()
@@ -385,6 +441,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                             first = next((a for a in args.named_children), None)
                             construct_refs.extend(type_refs(first))
                     elif name and name not in _BUILTIN_FUNCS:
+                        record_forwards(name, None, n)  # `registerX(apiv2)` -> propagate a mount prefix
                         key = (name, None)
                         if key not in seen:
                             seen.add(key)
@@ -396,6 +453,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                     # ADR 0006 HTTP seam: a route registration (`r.GET("/x", h)`) or a client call
                     # (`http.Get(url)`). Both ride on top of the normal CALLS capture below.
                     args = call_args(n)
+                    record_forwards(name, recv, n)  # `a.registerX(apiv2)` -> propagate a mount prefix
                     route = route_registration(recv, name, args)
                     if route is not None:
                         routes.append(route)
@@ -426,6 +484,9 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                     names, rhs = left.named_children, right.named_children
                     for i, nm in enumerate(names):
                         if nm.type == "identifier" and i < len(rhs):
+                            sub = subrouter_def(rhs[i])  # `x := base.PathPrefix("/api").Subrouter()`
+                            if sub is not None:
+                                subrouters[txt(nm)] = sub
                             t = local_var_type(rhs[i])
                             if not t:
                                 continue
@@ -441,7 +502,15 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                             elif key_nm not in local_vars:
                                 local_vars[key_nm] = t
             stack.extend(n.children)
-        return calls, construct_refs, call_sites, routes, local_vars
+
+        # Export the mounts + the forwards that name a router this body knows (a local subrouter var or
+        # a parameter). resolution.py reconstructs each route's full prefix from these -- uniformly for
+        # the intra-function case (mount + registration in one body) and the inter-procedural case (the
+        # mount forwarded into a helper's router parameter), where this body alone can't see the prefix.
+        subrouter_list = [(var, base, lit) for var, (base, lit) in subrouters.items()]
+        known = subrouters.keys() | set(param_names)
+        router_forwards = [fwd for fwd in forward_cands if fwd[3] in known]
+        return calls, construct_refs, call_sites, routes, local_vars, subrouter_list, router_forwards
 
     # -- functions / methods ----------------------------------------------------------------
 
@@ -463,7 +532,8 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
     def build_function(node, receiver) -> RawFunction:
         params = parameters(fieldn(node, "parameters"))
         result = fieldn(node, "result")
-        calls, construct_refs, call_sites, routes, local_vars = collect_calls(fieldn(node, "body"))
+        calls, construct_refs, call_sites, routes, local_vars, subrouters, router_forwards = collect_calls(
+            fieldn(node, "body"), [p.name for p in params if p.name])
         ls, le = lines(node)
         refs = signature_refs(fieldn(node, "parameters"), result)
         refs.extend(construct_refs)
@@ -475,6 +545,8 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             type_refs=refs,
             calls=calls,
             routes=routes,
+            subrouters=subrouters,
+            router_forwards=router_forwards,
             local_vars=local_vars,
             call_sites=call_sites,
             source=txt(node),

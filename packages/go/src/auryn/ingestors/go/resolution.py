@@ -31,7 +31,7 @@ from dataclasses import dataclass, field
 from auryn.core import http_seam
 from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.ingestors.go import gomod, ids
-from auryn.ingestors.go.raw_model import RawFile, RawFunction, RawType
+from auryn.ingestors.go.raw_model import RawCall, RawFile, RawFunction, RawType
 
 # ADR 0004: a best-effort Go standard-library root set. An unresolved call into an imported
 # package whose import path's FIRST segment is one of these is surfaced with origin="stdlib" (a
@@ -384,6 +384,7 @@ def _resolve(raw_files: list[RawFile], project_id: str, seed: "GoGraphIndex | No
 
     resolver = _Resolver(project_import_paths, type_by_import_path, type_by_name,
                          func_by_name, method_by_name, qualifier_to_ip)
+    _apply_route_prefixes(funcs, resolver)  # ADR 0006: reconstruct each route's full (sub)router prefix
     for t in types:
         if t.raw is None:
             continue  # a seed stub (non-emit type) -- not re-emitted, only a resolution target
@@ -589,6 +590,79 @@ def _http_endpoint_node(method: str, route: str) -> tuple[str, GraphNode]:
                                    "resolved": False, "provenance": "http-derived"})
 
 
+def _apply_route_prefixes(funcs: list[_Func], r: _Resolver) -> None:
+    """ADR 0006 / cross-language HTTP seam: rewrite each route's path to its FULL prefix by resolving the
+    (sub)router it was registered on back to its mount point. Covers the dominant real-world Go idiom
+    where the prefix is established in one body (`apiv2 := r.PathPrefix("/api/v2").Subrouter()`) but the
+    handlers are registered in helper functions that receive that subrouter as a PARAMETER
+    (`a.registerBoardsRoutes(apiv2)` -> `func (a *API) registerBoardsRoutes(r *mux.Router) { r.HandleFunc(...) }`).
+    The intra-function case (mount + registration in one body) needs no propagation; the inter-procedural
+    case is resolved by a small fixpoint over the router-forwarding call sites. Mutates `route.route`."""
+    by_id = {f.func_id: f for f in funcs}
+
+    def local_prefix(fid: str, var: str, table: dict, seen: frozenset) -> str:
+        """The mount prefix `var` carries inside function `fid`: a local subrouter var composes its base's
+        prefix + its own literal; a parameter carries whatever a caller forwarded it (`table`); the root
+        router / an unknown name carries none. `seen` breaks any var->base cycle."""
+        f = by_id.get(fid)
+        if f is None or var in seen:
+            return ""
+        for v, base, lit in f.raw.subrouters:
+            if v == var:
+                return (local_prefix(fid, base, table, seen | {var}) + lit) if base else lit
+        return table.get((fid, var), "")
+
+    # Resolve each forward ONCE (name-based, reusing the call resolver) to (caller, arg_var, callee_id,
+    # bound-parameter-name). A forward whose callee or bound parameter can't be named is dropped.
+    forwards: list[tuple[str, str, str, str]] = []
+    for f in funcs:
+        if not f.raw.router_forwards:
+            continue
+        member_types = _member_types(f)
+        for cname, crecv, arg_index, arg_var in f.raw.router_forwards:
+            hit = _resolve_call(RawCall(name=cname, receiver=crecv), f, member_types, r)
+            if hit is None:
+                continue
+            callee = by_id.get(hit[0])
+            if callee is None:
+                continue
+            params = callee.raw.parameters
+            if arg_index < len(params) and params[arg_index].name:
+                forwards.append((f.func_id, arg_var, callee.func_id, params[arg_index].name))
+
+    # Fixpoint: a prefixed argument binds its prefix to the callee's parameter; the callee may forward
+    # that parameter onward. Each pass fully recomputes the bindings from the previous pass's table, so a
+    # parameter forwarded two DIFFERENT prefixes converges to none (ambiguous -> don't guess). Bounded by
+    # the forward chain depth (real chains are 1-2 hops).
+    param_prefix: dict[tuple[str, str], str] = {}
+    for _ in range(len(forwards) + 1):
+        nxt: dict[tuple[str, str], str] = {}
+        conflict: set[tuple[str, str]] = set()
+        for caller_id, arg_var, callee_id, param_name in forwards:
+            p = local_prefix(caller_id, arg_var, param_prefix, frozenset())
+            if not p:
+                continue
+            key = (callee_id, param_name)
+            if key in nxt and nxt[key] != p:
+                conflict.add(key)
+            else:
+                nxt[key] = p
+        for key in conflict:
+            nxt.pop(key, None)
+        if nxt == param_prefix:
+            break
+        param_prefix = nxt
+
+    # Record the resolved prefix on each route by SETTING `route.prefix` (never mutating `route.route`):
+    # stream_apply re-runs resolution for its node pass and again for its edge pass, so an in-place
+    # prepend would double-apply on the second pass and the EXPOSES edge would point at a double-prefixed
+    # endpoint id the node pass never wrote. Setting is idempotent; `_emit_routes` composes the two.
+    for f in funcs:
+        for route in f.raw.routes:
+            route.prefix = local_prefix(f.func_id, route.router_receiver, param_prefix, frozenset()) \
+                if route.router_receiver else ""
+
+
 def _emit_routes(f: _Func, r: _Resolver) -> Iterator[GraphNode | GraphEdge]:
     """ADR 0006 server side: each route this body registers becomes the route-keyed APIEndpoint a
     caller of the same route+verb converges on, and the resolved handler EXPOSES_ENDPOINT it. Mirrors
@@ -596,7 +670,9 @@ def _emit_routes(f: _Func, r: _Resolver) -> Iterator[GraphNode | GraphEdge]:
     stitch hook sets `resolved` when a handler exposes it)."""
     member_types = _member_types(f)
     for route in f.raw.routes:
-        norm = http_seam.normalize_route(route.route)
+        full = "/" + "/".join(s for s in (route.prefix.strip("/"), route.route.strip("/")) if s) \
+            if route.prefix else route.route
+        norm = http_seam.normalize_route(full)
         if not norm:
             continue
         endpoint_id = http_seam.endpoint_placeholder_key(route.http_method, norm)
