@@ -32,6 +32,7 @@ from pathlib import Path
 import git
 
 from auryn.core import generated
+from auryn.core.dep_policy import effective_excluded_dirs
 from auryn.core.local_source import log_skipped_generated
 from auryn.core.source_filter import SourceFilter
 
@@ -207,7 +208,9 @@ class GitRepoCache:
     def list_files(self, sha: str, suffix: str, excluded_dir_names: set[str]) -> list[tuple[str, str]]:
         """Every blob at `sha` whose path ends with `suffix`, excluding anything under a directory
         named in `excluded_dir_names` -- returns (relative_path, blob_sha) pairs. A cheap suffix/dir
-        filter over the cached one-time tree traversal (`_all_files`)."""
+        filter over the cached one-time tree traversal (`_all_files`). With dependency ingestion on
+        (AURYN_INGEST_DEPS), dependency dirs (vendor, node_modules, ...) are kept."""
+        excluded_dir_names = effective_excluded_dirs(excluded_dir_names)
         return [
             (path, blob_sha) for path, blob_sha in self._all_files(sha)
             if path.endswith(suffix) and not (excluded_dir_names & set(path.split("/")[:-1]))
@@ -221,6 +224,7 @@ class GitRepoCache:
         counterpart of `list_files`, over the same cached one-time tree traversal."""
         from auryn.core.registry import glob_matches
 
+        excluded_dir_names = effective_excluded_dirs(excluded_dir_names)
         return [
             (path, blob_sha) for path, blob_sha in self._all_files(sha)
             if glob_matches(path, patterns) and not (excluded_dir_names & set(path.split("/")[:-1]))

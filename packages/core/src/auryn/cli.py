@@ -566,13 +566,17 @@ def _prompt_backend(backend, host, port, username, password, ssl, assume_yes):
                    "saved setting, else commit).")
 @click.option("--git-info", "git_info", type=click.Choice(["on", "off"]), default=None,
               help="Collect full local Git history and public GitHub metadata whenever a repo is ingested.")
+@click.option("--include-deps", "include_deps_global", type=click.Choice(["on", "off"]), default=None,
+              help="Machine-wide default: also ingest dependency source (vendor, node_modules, ...) on every "
+                   "ingest and resync. A per-ingest `auryn ingest --include-deps/--no-include-deps` overrides "
+                   "it. Default: keep the saved setting (off). Makes graphs much larger.")
 @click.option("--agents-md/--no-agents-md", "agents_md", default=False,
               help="Also write an Auryn block into ~/AGENTS.md (read by agents in repos without their own "
                    "CLAUDE.md, indexed or not). Off by default: Claude Code gets session hooks that speak "
                    "only in indexed repos.")
 @click.option("--yes", "-y", is_flag=True, default=False,
               help="Non-interactive: auto-select the backend (local unless --backend is given) and skip all prompts.")
-def install(backend, host, port, username, password, ssl, trigger, git_info, agents_md, yes) -> None:
+def install(backend, host, port, username, password, ssl, trigger, git_info, include_deps_global, agents_md, yes) -> None:
     """Set up Auryn on this machine: choose a FalkorDB backend and register the MCP server
     with every detected agent (Claude Code, OpenAI Codex, Antigravity, GitHub Copilot, Cursor,
     Windsurf, Gemini CLI), user-scoped. Writes only to ~/.auryn and the agent's own config —
@@ -580,7 +584,9 @@ def install(backend, host, port, username, password, ssl, trigger, git_info, age
     import tomllib
 
     from auryn.core import watcher
-    from auryn.core.app_config import load_config, set_git_info_enabled, set_resync_trigger
+    from auryn.core.app_config import (
+        load_config, set_git_info_enabled, set_ingest_deps, set_resync_trigger,
+    )
     from auryn.core.home import config_path
     from auryn.core.install import default_server_command, do_install
 
@@ -614,6 +620,8 @@ def install(backend, host, port, username, password, ssl, trigger, git_info, age
     set_git_info_enabled(git_info == "on")
     if was_git_info_enabled and git_info == "off":
         _purge_git_info_backend()
+    if include_deps_global is not None:  # omitted -> keep the saved machine-wide default
+        set_ingest_deps(include_deps_global == "on")
     # Semantic embeddings are always on (built in the background, off the ingest critical path) --
     # no install choice for it.
     click.echo("Semantic embeddings: on (built in the background on every ingest)")
@@ -1254,6 +1262,11 @@ def git_sync_plsql(
 @click.option("--ssl", is_flag=True, default=False, help="Connect to FalkorDB over TLS.")
 @click.option("--graph-name", default=None,
               help="Target graph. Default: one per repo/dir. Set it to ingest several codebases into one graph.")
+@click.option("--include-deps/--no-include-deps", "include_deps", default=None,
+              help="Override the machine-wide default FOR THIS INGEST: also ingest (or skip) dependency "
+                   "SOURCE in the tree (vendor, node_modules, site-packages, .venv, Pods, ...), including "
+                   "gitignored ones, so call/reachability traversals can follow app -> dependency paths. "
+                   "Default: the `[ingest] deps` config (off unless set). Makes the graph much larger.")
 @click.pass_context
 def ingest_group(
     ctx: click.Context,
@@ -1263,6 +1276,7 @@ def ingest_group(
     password: str | None,
     ssl: bool,
     graph_name: str | None,
+    include_deps: bool | None,
 ) -> None:
     """Ingest every supported language from one source into a graph, in a single pass.
 
@@ -1273,6 +1287,11 @@ def ingest_group(
     # Stash raw options only -- do NOT resolve the connection here: click runs this group
     # callback even for `ingest dir --help`, and resolving would start the local daemon. The
     # subcommand resolves it (and the per-repo graph name) once it's actually about to ingest.
+    if include_deps is not None:  # per-ingest override; env so deep-pass subprocesses (scip-*) inherit it
+        import os
+
+        from auryn.core import dep_policy
+        os.environ[dep_policy.ENV] = "1" if include_deps else "0"
     ctx.obj = {"host": host, "port": port, "username": username, "password": password,
                "ssl": ssl, "graph_name": graph_name}
 
