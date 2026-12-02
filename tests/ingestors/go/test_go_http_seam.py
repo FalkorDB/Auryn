@@ -477,3 +477,35 @@ def test_intra_function_routing_edit_stays_incremental():
 def test_non_routing_edit_stays_incremental():
     files = {"util.go": "package api\nfunc Add(a int, b int) int { return a + b }\n"}
     assert _forces_full(files, ["util.go"]) is False
+
+
+def test_wrapper_with_leading_config_call_still_finds_the_handler():
+    # `auth.Require(loadPolicy(), a.handleX)` -- first arg is a CALL that dead-ends; unwrap must keep
+    # trying the remaining args and land on a.handleX rather than dropping the route (CodeRabbit #907).
+    nodes, edges = _resolve({"main.go": (
+        "package app\ntype API struct{}\n"
+        "func (a *API) handleX(w http.ResponseWriter, r *http.Request) {}\n"
+        "func (a *API) setup(r *mux.Router) {\n"
+        "  r.HandleFunc(\"/x\", auth.Require(loadPolicy(), a.handleX)).Methods(\"GET\")\n"
+        "}\n"
+    )})
+    ep = _endpoint(nodes, "ANY", "/x")
+    assert ep is not None
+    assert "method.handleX(" in (_exposer_of(edges, ep.key["id"]) or "")
+
+
+def test_reassigned_router_var_drops_its_prefix():
+    # `api := r.Group("/v1"); ...; api = r.Group("/v2")` -- a reassigned router var can't carry ONE
+    # prefix; routes must NOT be mis-prefixed with the first mount (conservative: emitted bare).
+    nodes, _ = _resolve({"main.go": (
+        "package app\nfunc h(c *Ctx) {}\n"
+        "func setup(r *Engine) {\n"
+        "  api := r.Group(\"/v1\")\n"
+        "  api.GET(\"/a\", h)\n"
+        "  api = r.Group(\"/v2\")\n"
+        "  api.GET(\"/b\", h)\n"
+        "}\n"
+    )})
+    assert _endpoint(nodes, "GET", "/v1/b") is None    # the mis-prefix must not happen
+    assert _endpoint(nodes, "GET", "/a") is not None    # conservative: bare survives
+    assert _endpoint(nodes, "GET", "/b") is not None

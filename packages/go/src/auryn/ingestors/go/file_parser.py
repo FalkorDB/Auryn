@@ -287,24 +287,30 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             return (txt(fld) if fld is not None else None, txt(op))
         return (None, None)
 
-    def unwrap_handler(node):
+    def unwrap_handler(node, depth=0):
         """Peel any middleware wrappers around a route's handler arg down to the function-reference
         they wrap -- the dominant real-world Go idiom `r.HandleFunc(path, a.sessionRequired(a.handleX))`
         / `a.attachSession(a.handleX, false)` (and nested wrappers) registers the REAL handler inside
-        the wrapper call. Among the wrapper's args, PREFER a `recv.Method` / closure / nested-wrapper
-        argument over a bare identifier, so a leading config/policy argument isn't mistaken for the
-        handler (`auth.Require(policy, a.handleX)` -> `a.handleX`, not `policy`); a bare identifier is
-        taken only when no method-ref/closure/call arg exists (`mw(handleHome)`). Returns the handler-ref
-        node (identifier / selector_expression / func_literal), or None when the arg isn't handler-shaped
-        even through a wrapper (so route_registration rejects `cache.Get("k", compute())`). A bare,
-        unwrapped handler ref is returned unchanged."""
-        seen = 0
-        while node is not None and node.type == "call_expression" and seen < 8:  # bound pathological nesting
+        the wrapper call. A bare handler ref is returned unchanged; for a wrapper CALL, try each argument
+        -- PREFERRING a `recv.Method` / closure / nested-wrapper arg over a bare identifier -- and return
+        the FIRST that unwraps to a handler ref. Trying the rest matters: a leading config/policy arg,
+        whether a value (`auth.Require(policy, a.handleX)`) or a dead-ending call (`Require(loadPolicy(),
+        handleX)`), must not discard the valid later handler. Returns the handler-ref node (identifier /
+        selector_expression / func_literal), or None when nothing handler-shaped survives (so
+        route_registration rejects `cache.Get("k", compute())`)."""
+        if node is None or depth > 8:  # bound pathological nesting
+            return None
+        if node.type in ("identifier", "selector_expression", "func_literal"):
+            return node
+        if node.type == "call_expression":
             args = call_args(node)
-            node = next((a for a in args if a.type in ("selector_expression", "func_literal", "call_expression")),
-                        None) or next((a for a in args if a.type == "identifier"), None)
-            seen += 1
-        return node if node is not None and node.type in ("identifier", "selector_expression", "func_literal") else None
+            ordered = ([a for a in args if a.type in ("selector_expression", "func_literal", "call_expression")]
+                       + [a for a in args if a.type == "identifier"])
+            for a in ordered:
+                h = unwrap_handler(a, depth + 1)
+                if h is not None:
+                    return h
+        return None
 
     def http_client(recv, field, args):
         """(url, method) for a net/http client call, else (None, None). `http.Get(url)` ->
@@ -415,6 +421,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         routes: list[RawRoute] = []
         local_vars: dict[str, str] = {}
         subrouters: dict[str, tuple[str | None, str]] = {}  # var -> (base router var, path prefix)
+        reassigned_vars: set = set()  # vars reassigned via `=` -> their mount can't be a single prefix (drop)
         forward_cands: list[tuple[str, str | None, int, str]] = []  # (callee, recv, arg_index, arg_var) candidates
         ambiguous_vars: set = set()  # names declared with conflicting types across sibling blocks
         if body is None:
@@ -511,7 +518,17 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                                 ambiguous_vars.add(key_nm)
                             elif key_nm not in local_vars:
                                 local_vars[key_nm] = t
+            elif n.type == "assignment_statement":  # `api = r.Group("/v2")` reassigns an existing var;
+                left = fieldn(n, "left")             # a router var reassigned this way can't carry ONE prefix
+                for nm in (left.named_children if left is not None else []):
+                    if nm.type == "identifier":
+                        reassigned_vars.add(txt(nm))
             stack.extend(n.children)
+
+        # A subrouter var later reassigned via `=` has no single mount prefix -> drop it (don't guess),
+        # order-independently (the `=` may be walked before the `:=`).
+        for v in reassigned_vars & subrouters.keys():
+            subrouters[v] = None
 
         # Export the mounts + the forwards that name a router this body knows (a local subrouter var or
         # a parameter). resolution.py reconstructs each route's full prefix from these -- uniformly for
