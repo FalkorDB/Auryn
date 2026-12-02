@@ -75,13 +75,14 @@ def test_each_surface_has_its_own_instructions(falkordb_connection, graph, monke
         assert server.instructions == expected
 
 
-def test_session_rule_names_the_tools_of_each_surface(tmp_path, monkeypatch):
+def test_session_rule_names_the_default_tools(tmp_path, monkeypatch):
     from pathlib import Path
     root = Path(tmp_path / "repo")
-    monkeypatch.setenv("AURYN_SURFACE", "evidence")
-    assert "mcp__auryn__locate" in session_hook.note(root) and "mcp__auryn__ask" not in session_hook.note(root)
-    monkeypatch.setenv("AURYN_SURFACE", "prototype")
-    assert "Read files only for the lines its answer points to." in session_hook.note(root)
-    monkeypatch.setenv("AURYN_SURFACE", "combined")
-    assert "code at each call site" in session_hook.note(root) and "mcp__auryn__ask" in session_hook.note(root)
+    # note() is surface-independent now: it names the default tools (locate/related/get_entities),
+    # never the demoted `ask`, in every AURYN_SURFACE mode.
+    for mode in ("evidence", "prototype", "combined"):
+        monkeypatch.setenv("AURYN_SURFACE", mode)
+        note = session_hook.note(root)
+        assert "mcp__auryn__locate" in note and "mcp__auryn__related" in note
+        assert "mcp__auryn__ask" not in note
     assert surface.current() == "combined"

@@ -108,7 +108,7 @@ Restart your agent and ask:
 > **Agent:** One direct caller: `create_charge` in `app/api.py`, which handles **POST /charges**, so the endpoint's contract changes with it. `charge_card` itself calls `get_account`, `_guard_limit` and `Connection.execute`. None of them are affected by a signature change. Update `create_charge` and the `/charges` request shape together.
 > *(cites `app/api.py:15`, `app/billing.py:9`)*
 
-No raw Cypher, no file dumps, no guessing. One hop, id-backed. Each repo gets its own graph.
+No file dumps, no guessing — id-backed answers you can cite. Each repo gets its own graph.
 
 <details>
 <summary><b>The tools your agent gets</b></summary>

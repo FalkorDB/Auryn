@@ -1,4 +1,4 @@
-"""The Claude Code SessionStart hook (core/session_hook.py): a short note naming `ask` only in a
+"""The Claude Code SessionStart hook (core/session_hook.py): a short note naming the tools only in a
 repo that has a graph, silence everywhere else, and it never fails a session start."""
 
 from __future__ import annotations
@@ -79,16 +79,16 @@ def test_never_fails_on_a_corrupt_config(tmp_path):
     assert proc.returncode == 0 and proc.stdout == ""
 
 
-def test_prints_a_short_note_naming_ask_for_an_indexed_repo(tmp_path):
+def test_prints_a_short_note_naming_related_for_an_indexed_repo(tmp_path):
     repo = _repo(tmp_path / "indexed")
     register_repo(RepoRegistration(local_dir=str(repo.resolve())))
 
     note = session_hook.session_start(json.dumps({"cwd": str(repo / ".")}))
-    assert "indexed" in note and len(note) <= 500
+    assert "indexed" in note and len(note) <= 650
     # worded as a rule with a trigger, the load step, and subagent propagation
-    assert "Before your first Grep, Glob or source-file read for ANY question" in note
-    assert "including before editing code" in note
-    assert "ToolSearch select:mcp__auryn__ask" in note
+    assert "Before your first Grep, Glob or source-file read for ANY codebase question" in note
+    assert "editing included" in note
+    assert "ToolSearch select:mcp__auryn__locate,mcp__auryn__related,mcp__auryn__get_entities" in note
     assert "every subagent prompt" in note
 
     proc = _run_hook(json.dumps({"cwd": str(repo)}), tmp_path / "auryn-home")
@@ -102,7 +102,7 @@ def test_a_linked_worktree_finds_its_main_checkouts_graph(tmp_path):
     sub = tmp_path / "wt" / "deep"
     sub.mkdir()
 
-    assert "mcp__auryn__ask" in session_hook.session_start(json.dumps({"cwd": str(sub)}))
+    assert "mcp__auryn__related" in session_hook.session_start(json.dumps({"cwd": str(sub)}))
     # the MCP server resolves the same graph (instead of an empty per-worktree one)
     assert session_hook.graph_name_for(sub) == "custom-graph"
     assert session_hook.graph_name_for(_repo(tmp_path / "other")) is None

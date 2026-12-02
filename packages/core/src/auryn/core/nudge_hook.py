@@ -1,12 +1,12 @@
-"""Claude Code PreToolUse hook: a one-time nudge toward `ask` at the moment an agent starts
-searching the code by hand.
+"""Claude Code PreToolUse hook: a one-time nudge toward the code graph at the moment an agent
+starts searching the code by hand.
 
 `auryn install` registers `python -m auryn hook pre-tool-use` in ~/.claude/settings.json with the
 matcher `Grep|Glob|Bash|mcp__auryn__.*`. For a Grep or Glob call, or a Bash call that runs
 grep/rg/find (or ag/ack/fd/git grep), it looks the pattern and path up in the repo's graph. When
 they name a symbol or an indexed file, it answers with `hookSpecificOutput.additionalContext`:
 one or two lines saying where that symbol is, how many callers it has, and that
-`mcp__auryn__ask` answers the question in one call (with the ToolSearch load step).
+`mcp__auryn__related` answers callers/callees/impact in one call (with the ToolSearch load step).
 
 Limits, so it helps without nagging:
 * one nudge per agent -- the main session and each subagent (`agent_id`) get their own -- and at
@@ -33,19 +33,11 @@ import threading
 import time
 from pathlib import Path
 
-from auryn.core import surface
-
 HOOK_EVENT = "PreToolUse"
 HOOK_ARGS = ("hook", "pre-tool-use")
 MATCHER = "Grep|Glob|Bash|mcp__auryn__.*"
-TOOL_NAME = "mcp__auryn__ask"
-# The pointer on PR #791's surface (no `ask`; core/surface.py).
-_EVIDENCE_TOOLS_PHRASE = (
-    "mcp__auryn__locate finds a symbol; mcp__auryn__who_calls, callees and impact_of answer its callers, "
-    "callees and blast radius in one call with file:line and the code at each call; load them with ToolSearch "
-    "select:mcp__auryn__locate,mcp__auryn__who_calls,mcp__auryn__callees,mcp__auryn__impact_of, then read "
-    "only the lines they point to."
-)
+# The default tool surface: find a node, then explore its connections, then hydrate ids.
+_TOOLS_LOAD = "mcp__auryn__locate,mcp__auryn__related,mcp__auryn__get_entities"
 MAX_NUDGES_PER_SESSION = 2
 MAX_TRIES_PER_AGENT = 3
 TIME_BUDGET_S = 0.8
@@ -260,12 +252,11 @@ def nudge_text(graph, symbols: list[str], paths: list[str], roots: list[Path]) -
             callers, callees = (counts[0] if counts else (0, 0))
             more = f"; {same} more symbol(s) share the name" if same > 0 else ""
             lead = f"[auryn] `{name}` is at {best.location()} ({callers} callers, {callees} callees{more}). "
-            if not surface.has_ask():  # PR #791's surface
-                return lead + _EVIDENCE_TOOLS_PHRASE
             return (
-                lead + f'{TOOL_NAME}("{name}") gives its callers and callees in one call -- or ask in plain '
-                f'words ("what breaks if {name} changes", "which endpoints reach {name}"); load it with '
-                f"ToolSearch select:{TOOL_NAME}, then read only the lines it points to."
+                lead + f'mcp__auryn__related("{name}", direction="in") gives its callers (direction="out" '
+                f"its callees; edge_types/max_depth for subtypes or transitive impact), then hydrate ids "
+                f"with mcp__auryn__get_entities; load them with ToolSearch select:{_TOOLS_LOAD}, then read "
+                "only the lines they point to."
             )
 
     for raw in paths:
@@ -278,13 +269,11 @@ def nudge_text(graph, symbols: list[str], paths: list[str], roots: list[Path]) -
             "RETURN coalesce(n.file_path, n.path) LIMIT 1",
             {"p": rel, "tail": "/" + rel}, timeout=500,
         ).result_set
-        if rows and not surface.has_ask():
-            return f"[auryn] {rows[0][0]} is in the code graph. " + _EVIDENCE_TOOLS_PHRASE
         if rows:
             return (
-                f"[auryn] {rows[0][0]} is in the code graph. {TOOL_NAME}(\"<your question>\") answers "
-                f"who-calls / what-breaks / which-endpoints questions about it in one call with file:line; "
-                f"load it with ToolSearch select:{TOOL_NAME}, then read only the lines it points to."
+                f"[auryn] {rows[0][0]} is in the code graph. Find a node with mcp__auryn__locate, then "
+                f"mcp__auryn__related for its callers / callees / blast radius (file:line + code); load them "
+                f"with ToolSearch select:{_TOOLS_LOAD}, then read only the lines they point to."
             )
         if not _SOURCE_EXT.search(rel):  # a directory
             n = graph.ro_query(
@@ -292,13 +281,11 @@ def nudge_text(graph, symbols: list[str], paths: list[str], roots: list[Path]) -
                 "RETURN count(DISTINCT coalesce(n.file_path, n.path))",
                 {"d": rel + "/"}, timeout=500,
             ).result_set
-            if n and n[0][0] and not surface.has_ask():
-                return f"[auryn] {rel}/ has {n[0][0]} indexed files in the code graph. " + _EVIDENCE_TOOLS_PHRASE
             if n and n[0][0]:
                 return (
                     f"[auryn] {rel}/ has {n[0][0]} indexed files in the code graph. "
-                    f"{TOOL_NAME}(\"<your question>\") answers structural questions about them in one call "
-                    f"with file:line; load it with ToolSearch select:{TOOL_NAME}."
+                    f"Find a node with mcp__auryn__locate, then explore with mcp__auryn__related "
+                    f"(file:line + code); load them with ToolSearch select:{_TOOLS_LOAD}."
                 )
     return ""
 
