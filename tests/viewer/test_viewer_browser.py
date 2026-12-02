@@ -150,6 +150,25 @@ def test_viewer_core_interactions(browser_name, playwright, viewer_url):
         page.wait_for_function("__gv.selectionCount() >= 1", timeout=3_000)
         assert b in page.evaluate("__gv.getSelection().nodes")
 
+        # dragging a selected node moves only that node, even with others selected
+        page.keyboard.down("Shift")
+        page.mouse.click(pa["x"], pa["y"])
+        page.keyboard.up("Shift")
+        page.wait_for_function("(ids) => ids.every((i) => __gv.getSelection().nodes.includes(i))", arg=[a, b])
+        before = page.evaluate("__t.pos()")
+        page.mouse.move(pb["x"], pb["y"])
+        page.mouse.down()
+        page.mouse.move(pb["x"] + 40, pb["y"] + 30, steps=6)
+        page.mouse.move(pb["x"] + 80, pb["y"] + 60, steps=6)
+        page.mouse.up()
+        after = page.evaluate("__t.pos()")
+        moved = sorted(i for i in before if after.get(i) != before[i])
+        assert moved == [b], f"drag moved {moved}, expected only {b}"
+        pb = page.evaluate("(id) => __t.at(id)", b)
+        page.keyboard.down("Shift")
+        page.mouse.click(pa["x"], pa["y"])  # back to just b selected
+        page.keyboard.up("Shift")
+
         # click on empty space clears it
         left, top, width, height = page.evaluate("__t.canvas()")
         page.mouse.click(left + 5, top + height - 5)

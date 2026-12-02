@@ -119,6 +119,11 @@ export class GraphView {
     });
     this._edges.setShowAllLabels(!!this.prefs.edgeLabels);
     this.view.use(this._lassoModule());
+    // Viva's drag module carries every selected node along with a selected one;
+    // here a drag moves only the node under the pointer (as the Sigma view did).
+    const drag = this.view.getModule("drag");
+    if (drag && drag.dispose) drag.dispose();
+    this.view.use(this._dragModule());
     this.view.use(this._hoverModule());
     this._wireEvents(container);
   }
@@ -229,6 +234,63 @@ export class GraphView {
           cancel() { close(); },
         });
         return { dispose: close };
+      },
+    };
+  }
+
+  // Drag a node: only that node moves, and it stays where it is dropped. The node
+  // is picked at the press point (Viva's press node can be stale, see _wireEvents).
+  _dragModule() {
+    const self = this;
+    return {
+      name: "node-drag",
+      attach(ctx) {
+        const DRAGGED = 4;
+        const drags = new Map(); // pointerId -> {node, layout, wasPinned, ox, oy}
+        const nodeAt = (p) => {
+          const hit = ctx.view.pick(p.downX, p.downY, { pointerType: p.pointerType });
+          return hit && hit.node ? hit.node : null;
+        };
+        const end = (pointerId) => {
+          const d = drags.get(pointerId);
+          if (!d) return;
+          drags.delete(pointerId);
+          const alive = !!self.g.getNode(d.node.id);
+          if (alive && d.layout === ctx.layout && !d.wasPinned) d.layout.pinNode(d.node, false);
+          if (alive) ctx.flags.set(d.node.id, DRAGGED, false);
+          ctx.setCursor(null, 2);
+        };
+        ctx.input.add({
+          name: "node-drag",
+          priority: 20,
+          cursor: "grab",
+          // modifier presses are clicks/lassos: shift/⌘/ctrl toggle, ⌘/ctrl-drag lassoes
+          press: (p) => p.button === 0 && !p.shiftKey && !p.ctrlKey && !p.metaKey && !!nodeAt(p),
+          dragstart(p) {
+            const node = nodeAt(p);
+            if (!node) return false;
+            const layout = ctx.layout;
+            const pos = layout.getNodePosition(node.id);
+            const at = ctx.toScreen(pos.x, pos.y, 0);
+            const wasPinned = layout.isNodePinned(node);
+            layout.pinNode(node, true); // a running layout must not pull it away
+            ctx.flags.set(node.id, DRAGGED, true);
+            drags.set(p.id, { node, layout, wasPinned, ox: at ? at.x - p.downX : 0, oy: at ? at.y - p.downY : 0 });
+            ctx.setCursor("grabbing", 2);
+            return true;
+          },
+          drag(p) {
+            const d = drags.get(p.id);
+            if (!d || d.layout !== ctx.layout || !self.g.getNode(d.node.id)) return;
+            const to = ctx.fromScreen(p.x + d.ox, p.y + d.oy);
+            if (!to) return;
+            d.layout.setNodePosition(d.node.id, to[0], to[1]);
+            ctx.view.invalidate();
+          },
+          dragend(p) { end(p.id); },
+          cancel(p) { end(p.id); },
+        });
+        return { dispose() { for (const id of [...drags.keys()]) end(id); } };
       },
     };
   }
