@@ -86,6 +86,7 @@ export class GraphView {
     this._nodeCommunity = new Map();
     this._communityColor = new Map();
     this._layoutToken = 0;
+    this._parked = new Map(); // id -> [x, y] of nodes hidden by a category filter
     this._pinned = null;
     this.hoveredId = null;
     this._focus = null; // {nodes:Set|null, links:Set} while something is in focus
@@ -521,10 +522,21 @@ export class GraphView {
     g.beginUpdate();
     const drop = [];
     g.forEachNode((node) => { if (!this.nodeData.has(node.id) || !this._wanted(node.id)) drop.push(node.id); });
-    for (const id of drop) g.removeNode(id);
+    const layout = this.viva.layout;
+    for (const id of drop) {
+      // Hidden by a filter (still in the model): remember where it was, so showing
+      // its category again puts it back there instead of at the layout's origin.
+      if (this.nodeData.has(id) && layout && layout.getBody(id)) {
+        const p = layout.getNodePosition(id);
+        this._parked.set(id, [p.x, p.y]);
+      }
+      g.removeNode(id);
+    }
+    const unparked = [];
     for (const [id, n] of this.nodeData) {
       if (!this._wanted(id) || g.getNode(id)) continue;
       g.addNode(id, { label: n.name, category: n.label });
+      if (this._parked.has(id)) unparked.push(id);
     }
     const want = new Map(); // "from\u0000to" -> {from, to, types, keys}
     for (const [k, e] of this.edgeData) {
@@ -552,6 +564,14 @@ export class GraphView {
     for (const link of stale) g.removeLink(link);
     for (const d of want.values()) g.addLink(d.from, d.to, { types: d.types, keys: d.keys });
     g.endUpdate();
+    if (unparked.length && layout) {
+      for (const id of unparked) {
+        const [x, y] = this._parked.get(id);
+        this._parked.delete(id);
+        layout.setNodePosition(id, x, y);
+      }
+      this.view.invalidate();
+    }
     if (relabel) this._edges.refreshLabels();
     this._applyHighlight();
   }
@@ -578,6 +598,7 @@ export class GraphView {
   _layout({ fresh = false, pinned = null } = {}) {
     const token = ++this._layoutToken;
     clearTimeout(this._polishTimer);
+    if (this._offSettled) { this._offSettled(); this._offSettled = null; } // a restart mid-polish
     this._unpin();
     this.viva.pause();
     if (this.g.getNodesCount() === 0) return;
@@ -713,6 +734,8 @@ export class GraphView {
     this.edgeData.clear();
     this.selectedId = null;
     this.selectedEdgeKey = null;
+    this.hoveredId = null;
+    this._parked = new Map();
     this._selNodes = new Set();
     this._selEdges = new Set();
     this._pathNodes = null;
@@ -728,12 +751,13 @@ export class GraphView {
 
   hideNode(id) {
     if (!this.nodeData.has(id)) return;
+    const before = this.selectionCount();
     this.nodeData.delete(id);
-    this._dropEdgesOf(id);
     if (this.selectedId === id) this.selectedId = null;
-    const wasSel = this._selNodes.delete(id);
+    this._dropEdgesOf(id); // (its selected edges go too)
+    this._selNodes.delete(id);
     this._sync();
-    if (wasSel) this._reportSelection();
+    if (this.selectionCount() !== before) this._reportSelection();
     this._emitCounts();
   }
 

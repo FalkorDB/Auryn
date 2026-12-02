@@ -125,7 +125,17 @@ def test_viewer_core_interactions(browser_name, playwright, viewer_url):
         page.wait_for_timeout(500)
         assert page.evaluate("__t.pos()") == settled, "the drawing kept moving after it settled"
 
-        a, b = page.evaluate("__t.pair()")
+        # hiding a category and showing it again puts its nodes back where they were
+        cat = page.locator('.cat[data-label="Column"]')
+        cat.click()
+        page.wait_for_function("() => { let n = 0; __gv.g.forEachNode((x) => { n++; }); return n < __gv.order(); }")
+        cat.click()
+        page.wait_for_function("() => { let n = 0; __gv.g.forEachNode((x) => { n++; }); return n === __gv.order(); }")
+        assert page.evaluate("__t.pos()") == settled, "re-shown nodes didn't return to their places"
+
+        pair = page.evaluate("__t.pair()")
+        assert pair, "no linked node pair whose centres are both clickable"
+        a, b = pair
 
         # hover focuses a node (it and its neighbours stay lit)
         pa = page.evaluate("(id) => __t.at(id)", a)

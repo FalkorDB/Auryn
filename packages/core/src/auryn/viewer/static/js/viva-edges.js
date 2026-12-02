@@ -366,7 +366,7 @@ export const vivaEdges = {
     // ---- drawing -----------------------------------------------------------
     function drawPass(frame, buf, count, geo, verts, mode, color, useFlags, arrowLen, lineWidth) {
       if (!count) return;
-      const u = prog.u, st = frame.style, dc = frame.drawContext;
+      const u = prog.u, st = frame.style;
       gl.uniform1f(u.mode, mode);
       gl.uniform4fv(u.color, color);
       gl.uniform1f(u.useFlags, useFlags);
