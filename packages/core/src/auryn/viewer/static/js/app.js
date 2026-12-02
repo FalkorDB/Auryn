@@ -3,7 +3,20 @@
 
 import { Api } from "./api.js";
 import { Palette } from "./palette.js";
-import { GraphView } from "./render.js";
+
+// Renderer: Sigma (default) or VivaGraph 1.0-alpha (`?renderer=viva`), both
+// behind the same GraphView surface. The Viva bundle is only fetched when used.
+const RENDERER = new URLSearchParams(location.search).get("renderer") === "viva" ? "viva" : "sigma";
+function loadScript(src) {
+  return new Promise((resolve, reject) => {
+    const el = document.createElement("script");
+    el.src = src; el.onload = resolve; el.onerror = () => reject(new Error(`failed to load ${src}`));
+    document.head.appendChild(el);
+  });
+}
+const { GraphView } = RENDERER === "viva"
+  ? await loadScript("/js/vendor/vivagraph.min.js").then(() => import("./render-viva.js"))
+  : await import("./render.js");
 import * as P from "./panels.js";
 
 const $ = (id) => document.getElementById(id);
@@ -756,6 +769,14 @@ function wire() {
   $("pref-captions").addEventListener("change", (e) => { prefs.captions = e.target.checked; view.repaint(); });
   $("pref-edge-labels").addEventListener("change", (e) => { prefs.edgeLabels = e.target.checked; view.applyPrefs(); });
   $("pref-communities").addEventListener("change", (e) => setCommunityColoring(e.target.checked));
+  const rendererPick = $("pref-renderer");
+  rendererPick.value = RENDERER;
+  rendererPick.addEventListener("change", (e) => {
+    const url = new URL(location.href);
+    if (e.target.value === "viva") url.searchParams.set("renderer", "viva");
+    else url.searchParams.delete("renderer");
+    location.href = url.toString();
+  });
 
   // category toolbar
   $("cats-all").addEventListener("click", () => { palette.showAll(); reRenderCats(); refreshEmptyState(); });
