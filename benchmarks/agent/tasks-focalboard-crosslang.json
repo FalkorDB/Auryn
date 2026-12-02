@@ -1,0 +1,61 @@
+{
+  "target_repo": "https://github.com/mattermost/focalboard",
+  "graph_name": "ds_focalboard_xlang",
+  "project_name": "focalboard",
+  "notes": "Cross-language HTTP reachability category: a TypeScript frontend (webapp/src/octoClient.ts) calls a Go backend (server/api/*.go) over HTTP, and the two sides share NO lexical token a grep can join. The TS side builds each URL as a template string (`${this.getBaseURL()}/api/v2/boards/${boardId}/undelete`); the Go side registers the handler with (a) a MIDDLEWARE-WRAPPED handler arg -- `apiv2.HandleFunc('/boards/{boardID}/undelete', a.sessionRequired(a.handleUndeleteBoard)).Methods('POST')` -- so the handler name is buried inside a wrapper call, and (b) only the suffix `/boards/{boardID}/undelete`; the `/api/v2` prefix is established in a DIFFERENT function (server/api/api.go: `apiv2 := r.PathPrefix('/api/v2').Subrouter()`) and the handlers are registered in helper functions that receive `apiv2` as a parameter (`a.registerBoardsRoutes(apiv2)`). So no single file, and no single grep, contains both the full route and the handler. A bare agent must (1) guess the TS->route mapping from string interpolation, (2) find the Go suffix registration, (3) discover the subrouter prefix in a separate function, and (4) peel the middleware wrapper -- across >=3 files and two languages, impractical reliably. Auryn answers each with ONE traversal over the language-agnostic HTTP seam: (ts caller)-[:INVOKES|CALLS_API]->(:APIEndpoint)<-[:EXPOSES_ENDPOINT]-(go handler). Gold was built by querying the graph (ds_focalboard_xlang: focalboard server/ Go + webapp/src TS in one graph) for the three UNAMBIGUOUS 1-caller/1-handler bridges and cross-checked against source (blocks.go:24, boards.go:22, content_blocks.go:13; octoClient.ts undeleteBlock/undeleteBoard/moveBlockTo; api.go:65 PathPrefix). These Go HandleFunc routes are captured method-agnostic (verb ANY) -- the HTTP method in gold comes from the TS call + the `.Methods()` refinement, stated here for grading, not required of the graph.",
+  "tasks": [
+    {
+      "id": "FBX1_undeleteBoard_to_handler",
+      "capability": "cross-language HTTP resolution (grep-defeating)",
+      "question": "The web frontend's API client (webapp/src/octoClient.ts) exposes an `undeleteBoard` method. When the UI calls it, which Go function on the server ultimately handles that HTTP request, and at what full route path and HTTP method?",
+      "gold_facts": [
+        "The Go handler is `handleUndeleteBoard` (server/api/boards.go)",
+        "The full route is POST /api/v2/boards/{boardID}/undelete",
+        "The `/api/v2` prefix is NOT in boards.go -- it comes from the `r.PathPrefix(\"/api/v2\").Subrouter()` mount in server/api/api.go, forwarded into the registerBoardsRoutes helper",
+        "The handler is registered wrapped in the `a.sessionRequired(...)` middleware, so the real handler is the inner argument, not sessionRequired"
+      ]
+    },
+    {
+      "id": "FBX2_undeleteBlock_to_handler",
+      "capability": "cross-language HTTP resolution (grep-defeating)",
+      "question": "Trace the frontend's `undeleteBlock(boardId, blockId)` call (webapp/src/octoClient.ts) across the HTTP boundary to the backend. What Go handler function serves it, and what is the full route?",
+      "gold_facts": [
+        "The Go handler is `handleUndeleteBlock` (server/api/blocks.go)",
+        "The full route is POST /api/v2/boards/{boardID}/blocks/{blockID}/undelete",
+        "The handler is registered behind the `a.sessionRequired(...)` middleware wrapper on the `/api/v2` subrouter",
+        "The frontend and backend share no literal string: the TS builds the URL by interpolation and the Go route prefix lives in a different function than the registration"
+      ]
+    },
+    {
+      "id": "FBX3_moveBlockTo_to_handler",
+      "capability": "cross-language HTTP resolution (grep-defeating)",
+      "question": "The frontend calls `moveBlockTo(blockId, where, dstBlockId)`. Which Go server handler processes this request end-to-end, and what is the route template?",
+      "gold_facts": [
+        "The Go handler is `handleMoveBlockTo` (server/api/content_blocks.go)",
+        "The route is POST /api/v2/content-blocks/{blockID}/moveto/{where}/{dstBlockID}",
+        "It is mounted under the /api/v2 subrouter (api.go) and registered via the sessionRequired middleware wrapper"
+      ]
+    },
+    {
+      "id": "FBX4_reverse_handler_to_caller",
+      "capability": "reverse cross-language resolution (grep-defeating)",
+      "question": "Starting from the Go server handler `handleMoveBlockTo`, which TypeScript function in the web frontend's API client initiates the request this handler serves?",
+      "gold_facts": [
+        "The TypeScript caller is `moveBlockTo` in webapp/src/octoClient.ts",
+        "The link crosses the HTTP seam: the TS method issues POST /api/v2/content-blocks/{blockID}/moveto/{where}/{dstBlockID}, which the Go handler exposes",
+        "No direct call edge exists between the two -- they are connected only through the shared route, across the language boundary"
+      ]
+    },
+    {
+      "id": "FBX5_count_resolved_bridges",
+      "capability": "whole-graph cross-language aggregate (grep-impossible)",
+      "question": "Across the whole codebase, identify frontend octoClient API calls that resolve unambiguously (one caller, one handler) to a specific Go backend handler across the HTTP boundary. Name at least three such frontend->backend handler pairs.",
+      "gold_facts": [
+        "`undeleteBoard` (TS) resolves to `handleUndeleteBoard` (Go)",
+        "`undeleteBlock` (TS) resolves to `handleUndeleteBlock` (Go)",
+        "`moveBlockTo` (TS) resolves to `handleMoveBlockTo` (Go)",
+        "These are unambiguous 1-to-1 bridges; most other board/block routes map a single TS call to several Go handlers because Go's HandleFunc registrations are HTTP-method-agnostic (one route path, multiple verb handlers)"
+      ]
+    }
+  ]
+}
