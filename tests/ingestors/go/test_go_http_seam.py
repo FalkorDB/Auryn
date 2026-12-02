@@ -7,9 +7,11 @@ EXPOSES_ENDPOINT, same as the other languages."""
 from __future__ import annotations
 
 from auryn.core import http_seam
+from auryn.core.incremental_scoped import ChangeSet
 from auryn.ingestors.go import resolution
 from auryn.ingestors.go.file_parser import parse_source
 from auryn.ingestors.go.ids import project_id
+from auryn.ingestors.go.incremental import _routing_change_forces_full
 
 _PROJ = project_id("demo")
 
@@ -416,3 +418,62 @@ def test_ambiguous_sibling_local_var_is_unresolved():
         b"package app\nfunc f(c bool) {\n"
         b"  if c { svc := new(A); svc.H() } else { svc := new(B); svc.H() }\n}\n", "m.go")
     assert "svc" not in rf.functions[0].local_vars  # conflicting sibling-block decls -> dropped
+
+
+# -- incremental parity: a cross-file routing edit forces a full recompute (full == incremental) ----
+
+class _FakeSource:
+    """Minimal source for the incremental fallback predicate: blob sha == path, bytes in a dict."""
+    def __init__(self, files: dict[str, str]):
+        self._files = {p: s.encode() for p, s in files.items()}
+
+    def list_files(self, _sha, suffix, _excluded):
+        return [(p, p) for p in self._files if p.endswith(suffix)]
+
+    def read_blob(self, blob):
+        return self._files[blob]
+
+
+def _forces_full(files: dict[str, str], changed: list[str]) -> bool:
+    return _routing_change_forces_full(ChangeSet(modified=changed), _FakeSource(files), "sha")
+
+
+def test_interprocedural_routing_edit_forces_full_recompute():
+    # Editing the forwarding file (holds the subrouter mount + forwards it) must fall back to full,
+    # because the helper that registers routes on the forwarded param lives elsewhere.
+    files = {"api.go": (
+        "package api\ntype API struct{}\n"
+        "func (a *API) RegisterRoutes(r *mux.Router) {\n"
+        "  apiv2 := r.PathPrefix(\"/api/v2\").Subrouter()\n"
+        "  a.registerBoards(apiv2)\n"
+        "}\n"
+    )}
+    assert _forces_full(files, ["api.go"]) is True
+
+
+def test_register_helper_edit_forces_full_recompute():
+    # Editing the helper (registers routes on a router PARAMETER) must also fall back -- its prefix
+    # comes from the caller in another file.
+    files = {"boards.go": (
+        "package api\nfunc (a *API) registerBoards(r *mux.Router) {\n"
+        "  r.HandleFunc(\"/boards\", h).Methods(\"GET\")\n"
+        "}\n"
+    )}
+    assert _forces_full(files, ["boards.go"]) is True
+
+
+def test_intra_function_routing_edit_stays_incremental():
+    # A self-contained mount (subrouter defined AND used in one body) resolves from the emit set alone,
+    # so it must NOT force a full recompute.
+    files = {"self.go": (
+        "package api\nfunc setup(r *mux.Router) {\n"
+        "  api := r.PathPrefix(\"/api/v2\").Subrouter()\n"
+        "  api.HandleFunc(\"/x\", h).Methods(\"GET\")\n"
+        "}\n"
+    )}
+    assert _forces_full(files, ["self.go"]) is False
+
+
+def test_non_routing_edit_stays_incremental():
+    files = {"util.go": "package api\nfunc Add(a int, b int) int { return a + b }\n"}
+    assert _forces_full(files, ["util.go"]) is False
