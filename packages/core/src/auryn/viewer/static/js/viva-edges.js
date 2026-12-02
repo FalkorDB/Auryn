@@ -653,7 +653,7 @@ export const vivaEdges = {
         overlay.width = Math.round(W * dpr); overlay.height = Math.round(H * dpr);
         overlay.style.width = W + "px"; overlay.style.height = H + "px";
       }
-      const lists = [groups.hover.links, groups.selected.links, groups.path.links];
+      const lists = [groups.hover.links, groups.path.links];
       const want = lists.some((l) => l.length) || showAll;
       if (!want && overlayEmpty) return; // nothing drawn, nothing to draw: skip the clear
       g2.setTransform(1, 0, 0, 1, 0, 0);
@@ -702,7 +702,9 @@ export const vivaEdges = {
         return true;
       };
       for (const l of groups.hover.links) draw(l, "#dfe6f3", true);
-      for (const l of groups.selected.links) draw(l, "#b8c8ea", true);
+      // Selected edges are labelled only with "Relationship labels" on (as in Sigma),
+      // first in line and without overlapping each other.
+      if (showAll) for (const l of groups.selected.links) draw(l, "#b8c8ea", false);
       for (const l of groups.path.links) draw(l, "#b8c8ea", true);
       if (showAll) {
         if (performance.now() - chosenAt > LABEL_PICK_MS || !chosen.length) chooseAll(proj);
