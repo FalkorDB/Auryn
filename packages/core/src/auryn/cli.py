@@ -1254,6 +1254,11 @@ def git_sync_plsql(
 @click.option("--ssl", is_flag=True, default=False, help="Connect to FalkorDB over TLS.")
 @click.option("--graph-name", default=None,
               help="Target graph. Default: one per repo/dir. Set it to ingest several codebases into one graph.")
+@click.option("--include-deps", is_flag=True, default=False,
+              help="Also ingest dependency SOURCE present in the tree (vendor, node_modules, site-packages, "
+                   ".venv, Pods, ...), including gitignored ones, so call/reachability traversals can follow "
+                   "app -> dependency -> dependency paths. Default: off (deps are skipped). Makes the graph "
+                   "much larger.")
 @click.pass_context
 def ingest_group(
     ctx: click.Context,
@@ -1263,6 +1268,7 @@ def ingest_group(
     password: str | None,
     ssl: bool,
     graph_name: str | None,
+    include_deps: bool,
 ) -> None:
     """Ingest every supported language from one source into a graph, in a single pass.
 
@@ -1273,6 +1279,11 @@ def ingest_group(
     # Stash raw options only -- do NOT resolve the connection here: click runs this group
     # callback even for `ingest dir --help`, and resolving would start the local daemon. The
     # subcommand resolves it (and the per-repo graph name) once it's actually about to ingest.
+    if include_deps:  # process-wide so the deep-pass subprocesses (scip-*) inherit it too
+        import os
+
+        from auryn.core import dep_policy
+        os.environ[dep_policy.ENV] = "1"
     ctx.obj = {"host": host, "port": port, "username": username, "password": password,
                "ssl": ssl, "graph_name": graph_name}
 

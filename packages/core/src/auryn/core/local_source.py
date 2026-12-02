@@ -30,6 +30,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from auryn.core import generated
+from auryn.core.dep_policy import effective_excluded_dirs, ingest_deps_enabled
 from auryn.core.source_filter import SourceFilter
 
 logger = logging.getLogger(__name__)
@@ -111,6 +112,7 @@ class LocalDirectorySource:
         anything under a directory named in `excluded_dir_names` -- returns
         (relative_path, content_hash) pairs, matching GitRepoCache.list_files exactly
         (there content_hash is the git blob sha; here it's a sha256 of the bytes)."""
+        excluded_dir_names = effective_excluded_dirs(excluded_dir_names)
         self._walk()
         out: list[tuple[str, str]] = []
         for rel, content_hash in self._entries:
@@ -133,6 +135,7 @@ class LocalDirectorySource:
         suffix can't express) used by detection and the ingestors."""
         from auryn.core.registry import glob_matches
 
+        excluded_dir_names = effective_excluded_dirs(excluded_dir_names)
         self._walk()
         out: list[tuple[str, str]] = []
         for rel, content_hash in self._entries:
@@ -205,8 +208,16 @@ class WorkingTreeSource(LocalDirectorySource):
         `.venv` on every ingest, even though the per-language dir filter drops it afterwards.) This
         also keeps `tree_sha` -- and thus the re-ingest no-op check -- keyed on exactly the working
         set we ingest. Falls back to the base full walk if git can't answer."""
+        # With dependency ingestion on, drop `--exclude-standard` so gitignored dependency trees
+        # (node_modules, .venv, a gitignored vendor/, ...) ARE listed -- they'd otherwise be hidden
+        # before the per-language dir filter runs. Gitignored build/output dirs come back too, but
+        # they're not dependency dirs so the per-language exclusion (effective_excluded_dirs) still
+        # drops them in list_files; they're just read once here.
+        ls_args = ["--cached", "--others", "-z"]
+        if not ingest_deps_enabled():
+            ls_args.insert(2, "--exclude-standard")
         try:
-            out = self._repo().git.ls_files("--cached", "--others", "--exclude-standard", "-z")
+            out = self._repo().git.ls_files(*ls_args)
         except Exception as e:  # git missing / corrupt repo / unusual worktree -> don't lose the ingest
             logger.warning("git ls-files failed (%s); walking the full directory instead", e)
             yield from super()._iter_candidate_files()
