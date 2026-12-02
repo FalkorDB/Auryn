@@ -42,12 +42,39 @@ DEPENDENCY_DIR_NAMES: frozenset[str] = frozenset({
 ENV = "AURYN_INGEST_DEPS"
 
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
+_FALSY = frozenset({"0", "false", "no", "off"})
+
+# The machine-wide default ([ingest] deps in ~/.auryn/config.toml) is read once per process:
+# ingest_deps_enabled() is called per-file during an ingest, so re-reading the config each time
+# would be wasteful. A long-running daemon picks up a config change on restart. Tests clear this.
+_global_cache: dict[str, bool] = {}
+
+
+def _global_default() -> bool:
+    if "v" not in _global_cache:
+        try:
+            from auryn.core.app_config import load_config
+            _global_cache["v"] = bool(load_config().ingest_deps)
+        except Exception:
+            _global_cache["v"] = False  # a missing/malformed config must never break an ingest
+    return _global_cache["v"]
 
 
 def ingest_deps_enabled() -> bool:
-    """True when dependency-source ingestion is on (``AURYN_INGEST_DEPS`` truthy). Off by
-    default. The ``auryn ingest --include-deps`` flag sets the env var for the process."""
-    return os.environ.get(ENV, "").strip().lower() in _TRUTHY
+    """Whether dependency-source ingestion is on. Precedence:
+    1. an explicit PER-INGEST override -- ``AURYN_INGEST_DEPS`` truthy/falsy, set by
+       ``auryn ingest --include-deps`` / ``--no-include-deps`` -- wins (so one ingest can
+       opt in or out regardless of the global default);
+    2. else the machine-wide ``[ingest] deps`` config (durable in ~/.auryn/config.toml);
+    3. else off (the default)."""
+    v = os.environ.get(ENV)
+    if v is not None:
+        v = v.strip().lower()
+        if v in _TRUTHY:
+            return True
+        if v in _FALSY:
+            return False
+    return _global_default()
 
 
 def effective_excluded_dirs(excluded_dir_names) -> frozenset[str]:

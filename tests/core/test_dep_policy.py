@@ -23,6 +23,17 @@ def _build(root, files: dict[str, str]) -> None:
         p.write_text(content)
 
 
+@pytest.fixture(autouse=True)
+def _isolate(tmp_path, monkeypatch):
+    """Isolate the machine config (a fresh AURYN_HOME with no config -> global default off), the
+    per-ingest env override, and dep_policy's cached global read, so these never touch ~/.auryn."""
+    monkeypatch.setenv("AURYN_HOME", str(tmp_path / "home"))
+    monkeypatch.delenv(dep_policy.ENV, raising=False)
+    dep_policy._global_cache.clear()
+    yield
+    dep_policy._global_cache.clear()
+
+
 @pytest.mark.parametrize(
     "val,expected",
     [(None, False), ("", False), ("0", False), ("off", False), ("no", False),
@@ -91,3 +102,37 @@ def test_working_tree_lists_gitignored_vendor_only_when_deps_on(tmp_path, monkey
     monkeypatch.setenv(dep_policy.ENV, "1")
     on = {rel for rel, _ in WorkingTreeSource(root).list_files(_SHA, ".go", excluded)}
     assert "vendor/dep/d.go" in on       # ...and listed when dependency ingestion is on
+
+
+# -- precedence: per-ingest override > machine-wide [ingest] deps config > off ------------------
+
+def test_global_config_is_used_when_no_override(monkeypatch):
+    from auryn.core.app_config import set_ingest_deps
+    assert dep_policy.ingest_deps_enabled() is False  # fresh home -> global default off
+    set_ingest_deps(True)
+    dep_policy._global_cache.clear()                  # re-read the persisted global
+    assert dep_policy.ingest_deps_enabled() is True
+
+
+def test_per_ingest_override_beats_global_config(monkeypatch):
+    from auryn.core.app_config import set_ingest_deps
+    set_ingest_deps(True)                 # global ON
+    dep_policy._global_cache.clear()
+    monkeypatch.setenv(dep_policy.ENV, "0")           # ...but this ingest opts OUT
+    assert dep_policy.ingest_deps_enabled() is False
+    monkeypatch.setenv(dep_policy.ENV, "1")
+    assert dep_policy.ingest_deps_enabled() is True
+
+
+def test_override_on_with_global_off(monkeypatch):
+    monkeypatch.setenv(dep_policy.ENV, "1")           # global off (fresh home), this ingest opts IN
+    assert dep_policy.ingest_deps_enabled() is True
+
+
+def test_ingest_deps_config_round_trips(monkeypatch):
+    from auryn.core.app_config import load_config, set_ingest_deps
+    assert load_config().ingest_deps is False
+    set_ingest_deps(True)
+    assert load_config().ingest_deps is True          # persisted to ~/.auryn/config.toml and reloaded
+    set_ingest_deps(False)
+    assert load_config().ingest_deps is False
