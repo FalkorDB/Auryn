@@ -272,7 +272,7 @@ def nudge_text(graph, symbols: list[str], paths: list[str], roots: list[Path]) -
         if rows:
             return (
                 f"[auryn] {rows[0][0]} is in the code graph. Find a node with mcp__auryn__locate, then "
-                f"mcp__auryn__related for its callers / callees / blast radius (file:line + code); load them "
+                f"mcp__auryn__related for its callers / callees / blast radius (file:line); load them "
                 f"with ToolSearch select:{_TOOLS_LOAD}, then read only the lines they point to."
             )
         if not _SOURCE_EXT.search(rel):  # a directory
@@ -285,7 +285,7 @@ def nudge_text(graph, symbols: list[str], paths: list[str], roots: list[Path]) -
                 return (
                     f"[auryn] {rel}/ has {n[0][0]} indexed files in the code graph. "
                     f"Find a node with mcp__auryn__locate, then explore with mcp__auryn__related "
-                    f"(file:line + code); load them with ToolSearch select:{_TOOLS_LOAD}."
+                    f"(file:line); load them with ToolSearch select:{_TOOLS_LOAD}."
                 )
     return ""
 

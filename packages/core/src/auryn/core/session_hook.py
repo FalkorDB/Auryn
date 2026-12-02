@@ -99,7 +99,7 @@ def note(root: Path) -> str:
     """The rule, worded like graphify's: a hard "before your first search" trigger that covers
     every codebase question (edits included), the exact load step for the deferred tools, a
     read-only-what-it-points-to rule, and propagation into subagent prompts."""
-    tools = "mcp__auryn__locate,mcp__auryn__related,mcp__auryn__get_entities"
+    tools = "mcp__auryn__locate,mcp__auryn__search_code,mcp__auryn__related,mcp__auryn__get_entities"
     return (
         f"[auryn] {root.name} has an Auryn code graph. Before your first Grep, Glob or source-file "
         f"read for ANY codebase question (editing included), find the node with mcp__auryn__locate "

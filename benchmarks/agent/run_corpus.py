@@ -43,7 +43,7 @@ _CORPUS_CLAUDE_MD = (
     "  ToolSearch  select:mcp__auryn__auryn_status,mcp__auryn__locate,mcp__auryn__search_code,"
     "mcp__auryn__related,mcp__auryn__path_between,mcp__auryn__get_entities,"
     "mcp__auryn__get_schema,mcp__auryn__run_cypher\n\n"
-    "Then: `locate(name)` -> id; `related(id, direction=\"in\")` to find EVERY caller/site "
+    "Then: `locate(name)` -> id; `related(id, direction=\"in\", edge_types=[\"CALLS\"])` to find EVERY caller/site "
     "before changing shared code; `path_between(a, b)` to trace how one function reaches another "
     "through the dispatchers; `get_entities([id])` to read a symbol. Prefer the graph over grep "
     "for structure and impact.\n"

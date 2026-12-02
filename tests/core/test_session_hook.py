@@ -88,7 +88,7 @@ def test_prints_a_short_note_naming_related_for_an_indexed_repo(tmp_path):
     # worded as a rule with a trigger, the load step, and subagent propagation
     assert "Before your first Grep, Glob or source-file read for ANY codebase question" in note
     assert "editing included" in note
-    assert "ToolSearch select:mcp__auryn__locate,mcp__auryn__related,mcp__auryn__get_entities" in note
+    assert "ToolSearch select:mcp__auryn__locate,mcp__auryn__search_code,mcp__auryn__related,mcp__auryn__get_entities" in note
     assert "every subagent prompt" in note
 
     proc = _run_hook(json.dumps({"cwd": str(repo)}), tmp_path / "auryn-home")
