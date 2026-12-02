@@ -323,7 +323,7 @@ export class GraphView {
   }
 
   // Captions as Sigma shows them: everything (by Viva's density rules) at rest;
-  // in focus only the focused node, a small selection, and a shown path.
+  // in focus only the focused node, the selection, and a shown path.
   _labelText(node) {
     const text = (node.data && node.data.label) || "";
     const f = this._focus;
@@ -331,7 +331,9 @@ export class GraphView {
     const id = node.id;
     if (id === (this.hoveredId || this.selectedId)) return text;
     if (this._pathNodes && this._pathNodes.has(id)) return text;
-    if (this._selNodes.size <= 25 && this._selNodes.has(id)) return text;
+    // Every selected node is captioned (Viva's label placement keeps them from
+    // overlapping, as Sigma's label grid does for a big selection).
+    if (this._selNodes.has(id)) return text;
     return "";
   }
 
