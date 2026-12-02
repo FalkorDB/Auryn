@@ -84,7 +84,8 @@ def build_mcp_config(graph_name: str, out_dir: Path) -> Path:
         "mcpServers": {
             "auryn": {
                 "command": "uv",
-                "args": ["run", "--directory", str(_AURYN_REPO), "auryn", "mcp", "--graph-name", graph_name],
+                "args": ["run", "--directory", str(_AURYN_REPO), "auryn", "mcp",
+                         "--host", "localhost", "--port", "6379", "--graph-name", graph_name],
             }
         }
     }
@@ -94,21 +95,23 @@ def build_mcp_config(graph_name: str, out_dir: Path) -> Path:
 
 
 def build_priming() -> str:
-    """The Arm-B system-prompt injection: a CONCISE, tool-selecting directive (kept short so
-    it doesn't inflate per-turn context). It steers transitive/closure/impact questions to the
-    ONE-SHOT tools -- the biggest inefficiency in round 1 was the agent walking the call graph
-    hop-by-hop with many small queries instead of a single behavioral_inventory/impact_of."""
+    """The Arm-B system-prompt injection: a CONCISE, GENERAL tool-selecting directive for the
+    minimal tool surface (locate/search_code -> related/path_between -> get_entities -> run_cypher).
+    It describes the WORKFLOW and what each tool does, NOT task-specific queries (handing the answer
+    query would be cheating); the agent discovers edge-type names from get_schema."""
     return (
         "This repository has a queryable code graph via the `auryn` MCP server (tools named "
-        "`mcp__auryn__*`). For ANY question about code structure or relationships, use the "
-        "graph INSTEAD OF grepping/reading files:\n"
-        "- start: mcp__auryn__auryn_status, then mcp__auryn__locate(name) to get a node id;\n"
-        "- 'who calls X / what uses X': mcp__auryn__who_calls (pass max_depth>1 for TRANSITIVE callers) -- one call, not many;\n"
-        "- 'what does X call / trace X end to end / X's full behavior': mcp__auryn__behavioral_inventory(id) -- ONE call returns the ENTIRE transitive call-closure; do NOT walk it hop by hop;\n"
-        "- 'everything affected if X changes': mcp__auryn__impact_of(id, direction='upstream', max_depth=N);\n"
-        "- 'does X reach Y': mcp__auryn__find_path(a, b) (any edge type; edge_types=['CALLS'] for a call chain); subclasses/inheritance or anything custom: mcp__auryn__get_schema then mcp__auryn__run_cypher (e.g. MATCH (c:Class)-[:EXTENDS*1..]->(b:Class {name:'...'}) RETURN c.qualified_name).\n"
-        "Prefer ONE closure/impact/who_calls(max_depth) call over many small queries. Only read files "
-        "if the graph genuinely lacks the answer, and cite the ids/paths it returns as evidence."
+        "`mcp__auryn__*`). For questions about code structure or relationships, use the graph "
+        "INSTEAD OF grepping/reading files. Four moves cover everything:\n"
+        "1. FIND a node -> its id: mcp__auryn__locate(name) by name, or mcp__auryn__search_code(query) by meaning.\n"
+        "2. EXPLORE from an id: mcp__auryn__related(node_id, direction, edge_types?, max_depth?) returns the SET "
+        "of connected nodes with hop distance -- direction='in' = nodes pointing AT it, 'out' = nodes it points "
+        "at; edge_types blank = ANY edge type (narrow to specific types to scope); raise max_depth for "
+        "TRANSITIVE/multi-hop. Or mcp__auryn__path_between(a, b) for how two specific nodes connect. One such "
+        "call, not many small ones.\n"
+        "3. HYDRATE ids: mcp__auryn__get_entities([ids], fields?) returns full records (or chosen attributes) for a list of ids.\n"
+        "4. AGGREGATE / anything bespoke: mcp__auryn__run_cypher(query); call mcp__auryn__get_schema() first to see the node labels and edge types.\n"
+        "Only read files if the graph genuinely lacks the answer, and cite the ids/paths it returns as evidence."
     )
 
 
@@ -401,7 +404,7 @@ def main() -> None:
     ap.add_argument("--limit", type=int, default=None, help="only the first N tasks (pilot)")
     ap.add_argument("--model", default="sonnet", help="agent model (alias or id); opus is more representative but pricier")
     ap.add_argument("--judge-model", default="sonnet")
-    ap.add_argument("--max-turns", type=int, default=14)
+    ap.add_argument("--max-turns", type=int, default=25)
     ap.add_argument("--timeout", type=int, default=300)
     ap.add_argument("--out", default=str(_HERE / "results"))
     ap.add_argument("--dry-run", action="store_true", help="print the plan and the first command, don't run agents")

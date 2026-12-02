@@ -1,0 +1,97 @@
+{
+  "target_repo": "https://github.com/temporalio/temporal",
+  "graph_name": "ds_temporal",
+  "project_name": "temporal",
+  "notes": "Category #4 (cross-service / microservice interaction) on the Temporal server's internal gRPC mesh (HistoryService/MatchingService/FrontendService/AdminService/SchedulerService). Go-only (the server; a Temporal SDK repo could be co-located for a polyglot variant). Gold is built from the 85 in-repo .proto contracts and VERIFIED directly against the graph with test edges excluded. Cross-service calls are modeled as (caller)-[:CALLS {kind:'rpc'}]->(:RpcMethod)<-[:HAS_RPC]-(:RpcService) (the former CALLS_RPC edge was folded into CALLS{kind:'rpc'} to keep the schema small; who_calls/impact_of now surface it for free). NOTE on name overloading: several RPC names (e.g. DescribeMutableState) exist on BOTH HistoryService and AdminService with disjoint caller sets -- tasks that target such an RPC MUST name the owning service, and gold is scoped to that service's RpcMethod via HAS_RPC. A bare agent must resolve generated gRPC stub calls across a 3,343-file repo; Auryn answers via CALLS{kind:'rpc'}/IMPLEMENTS_RPC/HAS_RPC/find_path. Each task runs bare vs Auryn, scored on wall-time, tokens, accuracy (gold-fact coverage) and correctness.",
+  "tasks": [
+    {
+      "id": "XS1_callers_startworkflow",
+      "capability": "cross-service consumers (enumerable -> precision/recall)",
+      "question": "Which functions in the codebase issue the HistoryService (via FrontendService) StartWorkflowExecution RPC? List every caller, excluding tests.",
+      "gold_facts": [
+        "StartBatchOperation and StartAdminBatchOperation (service/frontend/workflow_handler.go, admin_handler.go) call StartWorkflowExecution",
+        "createScheduleWorkflow and writeSchedulerWorkflowSentinel (frontend scheduler path) call it",
+        "startChildWorkflow calls it",
+        "StartWorkerDeployment and StartWorkerDeploymentVersion call it",
+        "the scheduler chasm Execute path calls it; ~8 distinct real (non-test) callers total"
+      ]
+    },
+    {
+      "id": "XS2_frontend_fanout",
+      "capability": "service-to-service edges (enumerable)",
+      "question": "The frontend service (service/frontend/*) calls into which other Temporal backend services over gRPC? Name each service.",
+      "gold_facts": [
+        "frontend calls HistoryService",
+        "frontend calls MatchingService",
+        "frontend calls AdminService",
+        "frontend calls SchedulerService",
+        "frontend calls NamespaceReplicationService"
+      ]
+    },
+    {
+      "id": "XS3_consumers_describemutablestate",
+      "capability": "cross-service consumers (name-overloaded RPC, service-scoped)",
+      "question": "Who are the production (non-test) consumers of the HistoryService DescribeMutableState gRPC RPC -- which functions/files issue it? Note: this is the INTERNAL HistoryService RPC, distinct from the AdminService RPC of the same name; answer only for the HistoryService one.",
+      "gold_facts": [
+        "service/frontend/admin_handler.go calls HistoryService.DescribeMutableState (via a DescribeMutableState wrapper method)",
+        "service/worker/migration/activities.go (checkSkipWorkflowExecution) calls it",
+        "service/worker/scanner/history/scavenger.go (handleTask) calls it",
+        "it is a cross-service gRPC call through the generated HistoryServiceClient, resolved via the RpcMethod contract (not an in-process call); the HistoryService variant has ~3 production callers, disjoint from the AdminService RPC of the same name"
+      ]
+    },
+    {
+      "id": "XS4_matching_surface",
+      "capability": "contract surface + consumers",
+      "question": "What RPCs does MatchingService expose, and which services call its task-dispatch RPCs (AddWorkflowTask / AddActivityTask)?",
+      "gold_facts": [
+        "MatchingService exposes ~44 RPCs incl. AddWorkflowTask, AddActivityTask, PollWorkflowTaskQueue, PollActivityTaskQueue, QueryWorkflow",
+        "AddWorkflowTask / AddActivityTask are called by the history service (task transfer) and the frontend",
+        "MatchingService also exposes task-queue user-data RPCs (GetTaskQueueUserData, ApplyTaskQueueUserDataReplicationEvent)"
+      ]
+    },
+    {
+      "id": "XS5_reach_frontend_history",
+      "capability": "reachability (boolean + path)",
+      "question": "Can a frontend StartBatchOperation request reach the history service? If so, through which RPC?",
+      "gold_facts": [
+        "yes -- frontend StartBatchOperation reaches HistoryService",
+        "the hop is the StartWorkflowExecution RPC (frontend -> history)",
+        "it is a direct cross-service CALLS_RPC edge, not a local call"
+      ]
+    },
+    {
+      "id": "XS6_trace_workflow_start",
+      "capability": "end-to-end cross-service trace",
+      "question": "When the frontend's workflow_handler processes workflow operations, which backend services does it reach over gRPC?",
+      "gold_facts": [
+        "service/frontend/workflow_handler.go reaches HistoryService",
+        "it reaches MatchingService",
+        "it reaches SchedulerService",
+        "these are gRPC cross-service calls through generated clients, not in-process calls"
+      ]
+    },
+    {
+      "id": "XS7_blastradius_describemutablestate",
+      "capability": "blast radius / change impact (service-scoped)",
+      "question": "If the AdminService DescribeMutableState RPC contract changed, which services and functions would be affected (its production callers)? Note: this is the operator/admin RPC, distinct from the internal HistoryService RPC of the same name; answer for the AdminService one.",
+      "gold_facts": [
+        "service/history/ndc_standby_task_util.go (executionExistsOnSource) is affected",
+        "service/worker/migration/activities.go (verifySingleReplicationTask) is affected",
+        "the tdbg operator CLI (tools/tdbg/: describeMutableState, describeWorkflowTypeName, describeSchedulerChasmState, inspectExecution) is affected",
+        "the worker-deployment tooling (AdminDescribeWorkerDeployment in tools/tdbg/worker_deployment_commands.go) is affected",
+        "impact spans the history service, the replication/migration worker, and operator tooling -- not a single service"
+      ]
+    },
+    {
+      "id": "XS8_mesh_overview",
+      "capability": "architecture comprehension (mixed)",
+      "question": "Describe Temporal's internal gRPC service mesh: the main services and their relative sizes (RPC counts).",
+      "gold_facts": [
+        "HistoryService is the largest (~79 RPCs)",
+        "AdminService (~52 RPCs) and MatchingService (~44 RPCs) are the next largest",
+        "smaller services include ActivityService, SchedulerService, NexusOperationService, WorkerService, NamespaceReplicationService",
+        "the frontend is the entry point; it fans out to history, matching, scheduler, admin and namespace-replication"
+      ]
+    }
+  ]
+}

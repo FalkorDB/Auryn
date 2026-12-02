@@ -47,7 +47,8 @@ def test_evidence_surface_is_791s_json_without_ask(falkordb_connection, graph, m
     monkeypatch.setenv("AURYN_SURFACE", "evidence")
     monkeypatch.delenv("AURYN_MCP_TOOLS", raising=False)
     _seed(graph)
-    server = create_server(falkordb_connection, graph.name)
+    # who_calls is an EXTRA tool now -> tools="all" to exercise it; the evidence surface still strips `ask`.
+    server = create_server(falkordb_connection, graph.name, tools="all")
     tools = _client_call(server, lambda c: c.list_tools()).tools
     names = {t.name for t in tools}
     assert "ask" not in names and "who_calls" in names

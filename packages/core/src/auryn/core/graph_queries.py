@@ -816,6 +816,95 @@ def impact_of(
     }
 
 
+def related(
+    graph: Graph,
+    node_id: str,
+    direction: str = "in",
+    edge_types: Sequence[str] | None = None,
+    max_depth: int = 1,
+    limit: int = DEFAULT_TRAVERSAL_LIMIT,
+) -> dict | None:
+    """Single-source neighbourhood traversal -- the one general "what connects to this
+    node" operation the structural list-tools (who_calls/callees/impact/subtypes/
+    supertypes) are all special cases of. Every node connected to `node_id` within
+    `max_depth` hops over `edge_types` (blank/None = ANY edge type), each with its hop
+    distance. `direction`: "in" (nodes pointing AT node_id -- callers over CALLS,
+    subtypes over EXTENDS/IMPLEMENTS, upstream/what-breaks-if-it-changes), "out" (nodes
+    node_id points at -- callees, supertypes, downstream), or "both". Minimal node
+    records (serialize_node_min); hydrate ids with get_entities. None if node_id is
+    unknown; `truncated` set if either direction hit `limit`."""
+    center = node_summary(graph, node_id)
+    if center is None:
+        return None
+    if direction not in ("in", "out", "both"):
+        raise ValueError(f"direction must be 'in', 'out', or 'both', got {direction!r}")
+    if not 1 <= max_depth <= MAX_ALLOWED_DEPTH:
+        raise ValueError(f"max_depth must be between 1 and {MAX_ALLOWED_DEPTH}, got {max_depth!r}")
+
+    tp = (":" + _validated_rel_type_pattern(edge_types)) if edge_types else ""
+    specs: list[tuple[str, str]] = []
+    if direction in ("in", "both"):
+        specs.append(("in", f"(n {{id: $id}})<-[{tp}*1..{max_depth}]-(m)"))
+    if direction in ("out", "both"):
+        specs.append(("out", f"(n {{id: $id}})-[{tp}*1..{max_depth}]->(m)"))
+
+    seen: dict[str, dict] = {}
+    truncated = False
+    for dir_label, pattern in specs:
+        rows = graph.ro_query(
+            f"MATCH p={pattern} WITH m, min(length(p)) AS depth "
+            f"RETURN m, depth ORDER BY depth LIMIT $limit",
+            {"id": node_id, "limit": limit + 1},
+        ).result_set
+        if len(rows) > limit:
+            truncated = True
+            rows = rows[:limit]
+        for node, depth in rows:
+            rec = serialize_node_min(node)
+            rec["depth"] = depth
+            rec["direction"] = dir_label
+            prev = seen.get(rec["id"])  # a node reachable both ways keeps the shallower hit
+            if prev is None or depth < prev["depth"]:
+                seen[rec["id"]] = rec
+
+    related_nodes = sorted(seen.values(), key=lambda r: (r["depth"], (r.get("name") or "")))
+    return {
+        "center": center,
+        "direction": direction,
+        "edge_types": list(edge_types) if edge_types else "any",
+        "max_depth": max_depth,
+        "related": related_nodes,
+        "total": len(related_nodes),
+        "truncated": truncated,
+    }
+
+
+def get_entities(graph: Graph, ids: Sequence[str], fields: Sequence[str] | None = None) -> dict:
+    """The hydrate step: full records (or a chosen subset of attributes) for a LIST of
+    node ids -- what you call after related/locate/search/path_between hand back ids and
+    minimal records. `fields` picks property keys (id/label/name are always kept); omit
+    for the whole node (including `source`). Unknown ids are returned in `missing`; input
+    order is preserved."""
+    ids = list(ids)
+    if not ids:
+        return {"entities": [], "missing": []}
+    rows = graph.ro_query("MATCH (n) WHERE n.id IN $ids RETURN n", {"ids": ids}).result_set
+    want = set(fields) if fields is not None else None
+    by_id: dict[str, dict] = {}
+    for (node,) in rows:
+        full = serialize_node(node)
+        if want is not None:
+            props = full.get("properties", {})
+            full = {
+                "id": full["id"], "label": full["label"], "name": full["name"],
+                "properties": {k: v for k, v in props.items() if k in want},
+            }
+        by_id[full["id"]] = full
+    entities = [by_id[i] for i in ids if i in by_id]
+    missing = [i for i in ids if i not in by_id]
+    return {"entities": entities, "missing": missing}
+
+
 _VALIDATIONS_NOT_EXTRACTED_NOTE = (
     "Validation/branch-condition extraction doesn't exist in the current PL/SQL or C# "
     "ingestors -- this closure covers CALLS reachability and READS/WRITES table usage "

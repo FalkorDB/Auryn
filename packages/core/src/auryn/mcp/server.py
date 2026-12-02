@@ -47,23 +47,24 @@ from auryn.core.project import resolve_project_root
 from auryn.core.sync_lock import sync_lock
 
 INSTRUCTIONS = """\
-Code graph of this repository. For structural questions (who calls X, what X calls, what
-breaks if X changes, which endpoints reach X, the path from A to B) call `ask` with the
-question or a symbol name: one call, a compact answer of at most ~2K tokens. Lines read
-`L<line>  name(signature)` under their file, with `call L<n>: <code>` for call sites: cite
-them, and open a file only for lines not shown. Names work wherever an id is asked for.
-Also: who_calls, callees, impact_of, trace_entrypoint, locate, find_path, get_context.
+Code graph of this repo -- query it, don't grep, for structural questions. Four moves: \
+(1) FIND a node id: locate(name) or search_code(query). (2) EXPLORE an id with \
+related(id, direction, edge_types?, max_depth?) -> the SET of connected nodes (direction \
+"in"=points at it: callers, subtypes; "out"=it points at: callees, supertypes; edge_types \
+blank=any edge; raise max_depth for transitive), or path_between(a, b). (3) HYDRATE ids: \
+get_entities([ids], fields?). (4) AGGREGATE: run_cypher (get_schema first). \
 Empty graph? index_repository(path=".").
 """
 
 # The other agent surfaces (core/surface.py; AURYN_SURFACE, for ablation benchmarks).
 PROTOTYPE_INSTRUCTIONS = """\
-Code graph of this repository. For structural questions -- who calls X, what X calls, what \
-breaks if X changes, which endpoints reach X, the path from A to B, trace a route -- call \
-`ask` with the question in plain words or a symbol name: one call, a compact answer capped \
-at ~2K tokens, cheaper than grepping and reading files. Names work wherever an id is asked \
-for. Narrower tools: who_calls, callees, impact_of, trace_entrypoint, locate, find_path; \
-format="json" gives full records. Empty graph? index_repository(path=".").
+Code graph of this repository -- query it instead of grepping for structural questions. \
+Find a node: locate(name) or search_code(query) -> an id. Explore from an id: \
+related(id, direction, edge_types?, max_depth?) for the SET of connected nodes (callers/callees \
+over CALLS, sub/supertypes over EXTENDS|IMPLEMENTS; edge_types blank=any edge, raise max_depth \
+for transitive), or path_between(a, b) for how two nodes connect. Hydrate ids with \
+get_entities([ids], fields?); aggregate or anything bespoke with run_cypher (get_schema first). \
+Empty graph? index_repository(path=".").
 """
 EVIDENCE_INSTRUCTIONS = """\
 Code-graph tools over FalkorDB (C, C++, C#, Python, Java, Go, Rust, TS/JS, Ruby, PHP, Kotlin,
@@ -73,11 +74,13 @@ who calls X, what does X call, what breaks if X changes, what does this endpoint
 How to use:
   1. Start with `locate(name=...)` (or `search_code(query=...)` if you don't know the name).
      `locate` results give `file_path`, `line_start`/`line_end` and `signature`; a `search_code`
-     hit gives `id`, `qualified_name` and a `snippet` -- call `get_context` on its `id` before
-     citing a location.
-  2. Pivot on the returned `id`: `who_calls` / `callees` (each edge carries call `lines` and
-     `sites` = {line, code}), `get_context` (compact view; `lines='a-b'` for exact source lines),
-     `find_path`, `impact_of`, `trace_entrypoint`.
+     hit gives `id`, `qualified_name` and a `snippet` -- call `get_entities([id])` for its full
+     record before citing a location.
+  2. Pivot on the returned `id`: `related(id, direction, edge_types?, max_depth?)` for the SET of
+     connected nodes (direction "in" = callers/subtypes, "out" = callees/supertypes; edge_types
+     blank = any edge, e.g. ["CALLS"] or ["EXTENDS","IMPLEMENTS"]; raise max_depth for transitive),
+     `path_between(a, b)` for how two nodes connect, `get_entities([ids], fields?)` for the full
+     records of ids, and `run_cypher` (after `get_schema`) for aggregates.
   3. Cite the file:line evidence these answers give directly. Open a file only for lines the
      answer doesn't show.
 If a query returns nothing, `auryn_status` tells you whether the graph has data (and
@@ -89,7 +92,9 @@ _EVIDENCE_DOCS = {
     "locate": "Find symbols by name (case-insensitive substring), optionally by `kind` (Function, Method, Class, ...). Each result has its `id`, `file_path`, `line_start`/`line_end` and `signature` -- cite them directly, and pass the `id` to the other tools. `graph` picks the graph (default: the session default).",
     "who_calls": "Who calls this function/method, within `max_depth` hops (1 = direct). Each edge gives the caller's `file`, every call `lines` and up to 3 `sites` ({line, code}) -- cite these as file:line evidence. `graph` picks the graph (default: the session default).",
     "callees": "What this function/method calls, within `max_depth` hops (1 = direct). Each edge gives the `file`, call `lines` and up to 3 `sites` ({line, code}) in the caller. `graph` picks the graph (default: the session default).",
-    "find_path": "Shortest path from `from_id` to `to_id` (<= `max_depth` hops) -- does X reach Y, and how. `edge_types=['CALLS']` for a pure call chain; `directed=false` to ignore arrow direction. `graph` picks the graph (default: the session default).",
+    "related": "The SET of nodes connected to one node (id or name), each with its hop distance. `direction`: 'in' (nodes pointing AT it -- callers over CALLS, subtypes over EXTENDS/IMPLEMENTS), 'out' (nodes it points at -- callees, supertypes), or 'both'. `edge_types` blank = ANY edge; e.g. ['CALLS'] or ['EXTENDS','IMPLEMENTS']. Raise `max_depth` for transitive. Minimal records -- hydrate with get_entities. `graph` picks the graph (default: the session default).",
+    "path_between": "The connecting path between two nodes `from_id` and `to_id` (<= `max_depth` hops) -- does X reach Y, and how. Edge-agnostic by default; `edge_types=['CALLS']` for a pure call chain; `directed=false` ignores arrow direction. `graph` picks the graph (default: the session default).",
+    "get_entities": "Full records (or just the `fields` you name) for a LIST of node ids -- the hydrate step after related/locate/search_code/path_between return ids. Omit `fields` for the whole node incl. source. Unknown ids come back in `missing`. `graph` picks the graph (default: the session default).",
     "impact_of": "Blast radius of changing one node over CALLS/DEPENDS_ON/READS/WRITES/REFERENCES. `direction`: 'downstream' (what it could break), 'upstream', or 'both'. `graph` picks the graph (default: the session default).",
     "trace_entrypoint": "Everything an entry point (function, method or APIEndpoint) reaches via CALLS, plus tables read/written. Check `truncated`. `graph` picks the graph (default: the session default).",
     "get_context": "One node, compactly: `file_path`, `line_start`/`line_end`, `signature`, short `doc`, a numbered `preview` of its first lines, and its callers/callees with call sites (file:line + code). Pass `lines='120-160'` to get exactly those numbered source lines instead of opening the file. `graph` picks the graph (default: the session default)."
@@ -122,11 +127,20 @@ def _snippet(hit: dict) -> str:
 # Tool profiles (AURYN_MCP_TOOLS). Every advertised tool's definition is sent to the agent on EVERY
 # request, so the default exposes only what agents use to answer code questions; the graph-admin
 # and escape-hatch tools come back with AURYN_MCP_TOOLS=all.
+# The default surface is deliberately SMALL and general (9 tools, each a distinct purpose): find a
+# node (locate/search_code), explore its connections (related = the one point->set traversal that
+# subsumes who_calls/callees/impact/sub+supertypes; path_between = point->point), hydrate ids
+# (get_entities), aggregate/escape (run_cypher), and the vocabulary (get_schema). The older
+# call-graph-specific verbs (ask/who_calls/callees/impact_of/trace_entrypoint/get_context) stay
+# available under AURYN_MCP_TOOLS=all but aren't advertised -- they're special cases of `related`.
 AGENT_TOOLS = frozenset({
-    "ask", "auryn_status", "index_repository", "locate", "search_code", "get_context", "who_calls",
-    "callees", "find_path", "impact_of", "trace_entrypoint",
+    "auryn_status", "index_repository", "locate", "search_code",
+    "related", "path_between", "get_entities", "get_schema", "run_cypher",
 })
-EXTRA_TOOLS = frozenset({"list_graphs", "use_graph", "ingest_repository", "get_schema", "impact_of_diff", "run_cypher"})
+EXTRA_TOOLS = frozenset({
+    "list_graphs", "use_graph", "ingest_repository", "impact_of_diff",
+    "ask", "who_calls", "callees", "impact_of", "trace_entrypoint", "get_context",
+})
 TOOL_PROFILES = {"agent": AGENT_TOOLS, "all": AGENT_TOOLS | EXTRA_TOOLS}
 TOOLS_ENV = "AURYN_MCP_TOOLS"
 
@@ -518,8 +532,8 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
             raise ValueError(_NOT_FOUND.format(node_id=node_id, graph_name=gname))
         return _json(_attach_deepening(g, {"graph": gname, **result}, deepening))
 
-    @tool(read_only, "read", description=_doc("find_path"))
-    def find_path(
+    @tool(read_only, "read", description=_doc("path_between"))
+    def path_between(
         from_id: str,
         to_id: str,
         max_depth: int = 8,
@@ -527,7 +541,7 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         edge_types: list[str] | None = None,
         graph: str | None = None,
     ) -> dict[str, Any]:
-        """Shortest path between two symbols (ids or names), up to `max_depth` hops: does X reach Y, and how. `edge_types=['CALLS']` for a call chain; `directed=false` ignores direction."""
+        """The connecting path between TWO specific nodes (ids or names): does X reach Y, and how. Edge-agnostic by default; `edge_types=['CALLS']` restricts to a call chain, `directed=false` ignores direction. For the SET of things connected to ONE node, use related."""
         g, gname = _read_graph(graph)
         deepening = _deepening(g)  # snapshot before the traversal (see _attach_deepening)
         ids = []
@@ -541,6 +555,32 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         if result is None:
             raise ValueError("one of the endpoint ids doesn't exist -- call locate() first")
         return _attach_deepening(g, {"graph": gname, **result}, deepening)
+
+    @tool(read_only, "read")
+    def related(
+        node_id: str,
+        direction: str = "in",
+        edge_types: list[str] | None = None,
+        max_depth: int = 1,
+        limit: int = gq.DEFAULT_TRAVERSAL_LIMIT,
+        graph: str | None = None,
+    ) -> dict[str, Any]:
+        """The SET of nodes connected to ONE node (id or name), each with its hop distance -- the general traversal that covers callers/callees, subtypes/supertypes and change-impact. `direction`: "in" = nodes pointing AT it (callers, subtypes, what-breaks-if-it-changes); "out" = nodes it points at (callees, supertypes). `edge_types` blank = ANY edge; ["CALLS"] = calls, ["EXTENDS","IMPLEMENTS"] = type hierarchy. Raise `max_depth` for TRANSITIVE (e.g. all subtypes). Returns minimal records -- hydrate ids with get_entities."""
+        g, gname = _read_graph(graph)
+        deepening = _deepening(g)  # snapshot before the traversal (see _attach_deepening)
+        node_id, ambiguous = _node_ref(g, gname, node_id, prefer_callable=False)
+        if ambiguous:
+            return ambiguous
+        result = gq.related(g, node_id, direction, edge_types, max_depth, limit)
+        if result is None:
+            raise ValueError(_NOT_FOUND.format(node_id=node_id, graph_name=gname))
+        return _attach_deepening(g, {"graph": gname, **result}, deepening)
+
+    @tool(read_only, "read")
+    def get_entities(ids: list[str], fields: list[str] | None = None, graph: str | None = None) -> dict[str, Any]:
+        """Full records (or just the `fields` you name) for a LIST of node ids -- the hydrate step after related / locate / search_code / path_between hand back ids. Omit `fields` for the whole node incl. source; pass e.g. ["signature","file_path","doc"] for a lean subset. Unknown ids come back in `missing`."""
+        g, gname = _read_graph(graph)
+        return {"graph": gname, **gq.get_entities(g, ids, fields)}
 
     @tool(read_only, "read", structured_output=False, description=_doc("impact_of"))
     def impact_of(

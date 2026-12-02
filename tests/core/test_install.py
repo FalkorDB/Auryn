@@ -864,7 +864,7 @@ def test_agents_md_priming_points_at_file_line_evidence_not_status_first():
     assert "`auryn_status` ->" not in block
     assert block.index("locate(") < block.index("auryn_status")
     skill = (agents._skill_source() / "SKILL.md").read_text()
-    assert "file:line" in skill and "lines=\"a-b\"" in skill
+    assert "file:line" in skill and "related(" in skill  # points at evidence + the new traversal tool
     assert "1. **`auryn_status`**" not in skill
 
 

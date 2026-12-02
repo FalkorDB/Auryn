@@ -71,7 +71,9 @@ def test_server_advertises_its_tools(falkordb_connection, graph):
         "get_schema",
         "who_calls",
         "callees",
-        "find_path",
+        "path_between",
+        "related",
+        "get_entities",
         "impact_of",
         "impact_of_diff",
         "trace_entrypoint",
@@ -139,7 +141,7 @@ def test_list_graphs_reports_repositories_across_graphs(falkordb_connection, gra
 
 def test_who_calls_and_callees(falkordb_connection, graph):
     _seed(graph)
-    server = create_server(falkordb_connection, graph.name)
+    server = create_server(falkordb_connection, graph.name, tools="all")  # who_calls/callees are EXTRA now
 
     callers = _call_tool(server, "who_calls", {"format": "json", "node_id": "b"}).structured_content
     assert {n["name"] for n in callers["nodes"]} == {"TransferEmployee"}
@@ -151,7 +153,7 @@ def test_tool_calls_are_recorded_as_usage(falkordb_connection, graph):
     from auryn.core import usage
 
     _seed(graph)
-    server = create_server(falkordb_connection, graph.name)
+    server = create_server(falkordb_connection, graph.name, tools="all")  # exercises who_calls/callees/get_context (EXTRA)
 
     _call_tool(server, "locate", {"format": "json", "name": "Transfer"})              # read, ok, has results
     _call_tool(server, "who_calls", {"format": "json", "node_id": "b"})               # read, ok
@@ -177,7 +179,7 @@ def test_find_path_call_chain_via_edge_types(falkordb_connection, graph):
     server = create_server(falkordb_connection, graph.name)
 
     content = _call_tool(
-        server, "find_path", {"from_id": "a", "to_id": "b", "edge_types": ["CALLS"]}
+        server, "path_between", {"from_id": "a", "to_id": "b", "edge_types": ["CALLS"]}
     ).structured_content
     assert content["found"] is True
     assert [n["name"] for n in content["nodes"]] == ["TransferEmployee", "LogChange"]
@@ -189,7 +191,7 @@ def test_find_path_crosses_non_call_edges(falkordb_connection, graph):
     _seed(graph)
     server = create_server(falkordb_connection, graph.name)
 
-    content = _call_tool(server, "find_path", {"from_id": "a", "to_id": "t"}).structured_content
+    content = _call_tool(server, "path_between", {"from_id": "a", "to_id": "t"}).structured_content
     assert content["found"] is True
     assert [n["name"] for n in content["nodes"]] == ["TransferEmployee", "LogChange", "AUDIT_LOG"]
     assert [e["type"] for e in content["edges"]] == ["CALLS", "WRITES"]
@@ -200,14 +202,45 @@ def test_find_path_direction_matters(falkordb_connection, graph):
     server = create_server(falkordb_connection, graph.name)
 
     # nothing points from the table back up to the procedure...
-    directed = _call_tool(server, "find_path", {"from_id": "t", "to_id": "a"}).structured_content
+    directed = _call_tool(server, "path_between", {"from_id": "t", "to_id": "a"}).structured_content
     assert directed["found"] is False
     # ...but undirected walks the edges backwards and connects them.
     undirected = _call_tool(
-        server, "find_path", {"from_id": "t", "to_id": "a", "directed": False}
+        server, "path_between", {"from_id": "t", "to_id": "a", "directed": False}
     ).structured_content
     assert undirected["found"] is True
     assert undirected["hops"] == 2
+
+
+def test_related_covers_callers_and_callees(falkordb_connection, graph):
+    # `related` is the one general traversal: direction "in" + edge_types=["CALLS"] gives the callers
+    # (what who_calls returned); "out" gives the callees (what callees returned). It's a default tool.
+    _seed(graph)
+    server = create_server(falkordb_connection, graph.name)
+
+    callers = _call_tool(
+        server, "related", {"node_id": "b", "direction": "in", "edge_types": ["CALLS"]}
+    ).structured_content
+    assert {r["name"] for r in callers["related"]} == {"TransferEmployee"}
+
+    callees = _call_tool(
+        server, "related", {"node_id": "a", "direction": "out", "edge_types": ["CALLS"]}
+    ).structured_content
+    assert {r["name"] for r in callees["related"]} == {"LogChange"}
+
+
+def test_get_entities_hydrates_ids(falkordb_connection, graph):
+    # The hydrate step after a traversal returns ids: whole records for a list of ids, a chosen-fields
+    # subset, and unknown ids reported in `missing` (input order preserved).
+    _seed(graph)
+    server = create_server(falkordb_connection, graph.name)
+
+    full = _call_tool(server, "get_entities", {"ids": ["a", "b"]}).structured_content
+    assert {e["name"] for e in full["entities"]} == {"TransferEmployee", "LogChange"} and full["missing"] == []
+
+    lean = _call_tool(server, "get_entities", {"ids": ["a", "nope"], "fields": ["name"]}).structured_content
+    assert lean["entities"][0]["properties"] == {"name": "TransferEmployee"}
+    assert lean["missing"] == ["nope"]
 
 
 def test_get_schema_and_run_cypher(falkordb_connection, graph):
@@ -229,7 +262,7 @@ def test_get_schema_and_run_cypher(falkordb_connection, graph):
 
 def test_get_context_returns_node_and_neighbors(falkordb_connection, graph):
     _seed(graph)
-    server = create_server(falkordb_connection, graph.name)
+    server = create_server(falkordb_connection, graph.name, tools="all")  # get_context is EXTRA now
 
     result = _call_tool(server, "get_context", {"node_id": "a"})
 
@@ -241,7 +274,7 @@ def test_get_context_returns_node_and_neighbors(falkordb_connection, graph):
 
 def test_impact_of_downstream_from_entry(falkordb_connection, graph):
     _seed(graph)
-    server = create_server(falkordb_connection, graph.name)
+    server = create_server(falkordb_connection, graph.name, tools="all")  # impact_of is EXTRA now
 
     result = _call_tool(server, "impact_of", {"format": "json", "node_id": "a", "direction": "downstream"})
 
@@ -251,7 +284,7 @@ def test_impact_of_downstream_from_entry(falkordb_connection, graph):
 
 def test_trace_entrypoint_crosses_into_table(falkordb_connection, graph):
     _seed(graph)
-    server = create_server(falkordb_connection, graph.name)
+    server = create_server(falkordb_connection, graph.name, tools="all")  # trace_entrypoint is EXTRA now
 
     result = _call_tool(server, "trace_entrypoint", {"format": "json", "entry_id": "a"})
 
@@ -264,7 +297,7 @@ def test_trace_entrypoint_crosses_into_table(falkordb_connection, graph):
 
 def test_missing_node_surfaces_as_a_tool_error_not_a_crash(falkordb_connection, graph):
     _seed(graph)
-    server = create_server(falkordb_connection, graph.name)
+    server = create_server(falkordb_connection, graph.name, tools="all")  # get_context is EXTRA now
 
     result = _call_tool(server, "get_context", {"node_id": "does-not-exist"})
 
@@ -274,7 +307,7 @@ def test_missing_node_surfaces_as_a_tool_error_not_a_crash(falkordb_connection, 
 
 def test_invalid_direction_surfaces_as_a_tool_error(falkordb_connection, graph):
     _seed(graph)
-    server = create_server(falkordb_connection, graph.name)
+    server = create_server(falkordb_connection, graph.name, tools="all")  # impact_of is EXTRA now
 
     result = _call_tool(server, "impact_of", {"format": "json", "node_id": "a", "direction": "sideways"})
 
@@ -550,7 +583,7 @@ def test_deepening_note_while_a_project_is_shallow(falkordb_connection, graph):
         "(a:Function {id:'a', name:'caller'}), (b:Function {id:'b', name:'helper'}) "
         "CREATE (a)-[:CALLS]->(b)"
     )
-    server = create_server(falkordb_connection, graph.name)
+    server = create_server(falkordb_connection, graph.name, tools="all")  # who_calls is EXTRA now
 
     wc = _call_tool(server, "who_calls", {"format": "json", "node_id": "b"}).structured_content
     assert wc["deepening"]["depth"] == "fast" and "demo" in wc["deepening"]["projects"]
@@ -566,8 +599,8 @@ def test_deepening_note_while_a_project_is_shallow(falkordb_connection, graph):
 # -- agent-evidence design §2/§4: tool profile, definition size, compact get_context ---------------
 
 _AGENT_TOOLS = {
-    "ask", "auryn_status", "index_repository", "locate", "search_code", "get_context", "who_calls",
-    "callees", "find_path", "impact_of", "trace_entrypoint",
+    "auryn_status", "index_repository", "locate", "search_code",
+    "related", "path_between", "get_entities", "get_schema", "run_cypher",
 }
 
 # Characters of tool descriptions + input schemas + INSTRUCTIONS for all 16 tools BEFORE the
@@ -598,8 +631,8 @@ def test_env_all_exposes_every_tool(falkordb_connection, graph, monkeypatch):
     monkeypatch.setenv("AURYN_MCP_TOOLS", "all")
     _seed(graph)
     names = _list_tool_names(create_server(falkordb_connection, graph.name))
-    assert names == _AGENT_TOOLS | {"list_graphs", "use_graph", "ingest_repository", "get_schema",
-                                    "impact_of_diff", "run_cypher"}
+    assert names == _AGENT_TOOLS | {"list_graphs", "use_graph", "ingest_repository", "impact_of_diff",
+                                    "ask", "who_calls", "callees", "impact_of", "trace_entrypoint", "get_context"}
 
 
 def test_unknown_profile_is_rejected(falkordb_connection, graph, monkeypatch):
@@ -611,7 +644,8 @@ def test_unknown_profile_is_rejected(falkordb_connection, graph, monkeypatch):
 def test_hidden_tool_cannot_be_called(falkordb_connection, graph, monkeypatch):
     monkeypatch.delenv("AURYN_MCP_TOOLS", raising=False)
     _seed(graph)
-    result = _call_tool(create_server(falkordb_connection, graph.name), "run_cypher", {"query": "RETURN 1"})
+    # who_calls is an EXTRA tool now (only under AURYN_MCP_TOOLS=all), so it isn't callable by default
+    result = _call_tool(create_server(falkordb_connection, graph.name), "who_calls", {"node_id": "a"})
     assert result.is_error is True
 
 
@@ -636,7 +670,7 @@ def test_get_context_is_compact_and_serves_line_ranges(falkordb_connection, grap
         f"CREATE (:Function {{id: 'big', name: 'big', line_start: 10, file_path: 'p/big.py', "
         f"signature: 'big()', source: '{src}'}})"
     )
-    server = create_server(falkordb_connection, graph.name)
+    server = create_server(falkordb_connection, graph.name, tools="all")  # get_context is EXTRA now
     view = _call_tool(server, "get_context", {"node_id": "big"}).structured_content
     assert "source" not in view["center"]["properties"]
     assert view["center"]["properties"]["file_path"] == "p/big.py"

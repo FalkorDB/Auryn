@@ -101,7 +101,7 @@ Restart your agent and ask:
 ● auryn_status()          → no graph for this repo yet
 ● index_repository(path=".")   → indexed: functions, calls, endpoints, inheritance
 ● locate(name="charge_card")   → Function  app/billing.py:9  id: python://…charge_card(...)
-● impact_of(id="python://…charge_card(...)", edge_types=["CALLS"])
+● related(id="python://…charge_card(...)", direction="in")
     → create_charge (app/api.py) -[EXPOSES_ENDPOINT]->  POST /charges
 ```
 
@@ -119,16 +119,14 @@ No raw Cypher, no file dumps, no guessing. One hop, id-backed. Each repo gets it
 |---|---|---|
 | `auryn_status` | read | Is there a graph yet, and what's in it? **Called first.** |
 | `index_repository` / `ingest_repository` | **write** | Build or update the graph for a local dir or git repo. |
-| `locate` | read | Find symbols by name. The entry point: other tools take the `id` it returns. |
-| `search_code` | read | Semantic (vector) search by meaning when you don't know the name. On by default — the vector index builds automatically in the background. |
-| `get_context` | read | One node's properties, source, and 1-hop neighbours. |
-| `who_calls` / `callees` | read | Inbound callers / outbound callees within N hops. |
-| `find_path` | read | Shortest path between two nodes: does X reach Y, and how. |
-| `impact_of` | read | Blast radius over `CALLS`/`DEPENDS_ON`/`READS`/`WRITES`. |
-| `trace_entrypoint` | read | Full call closure of an entry point, plus every table it touches. |
-| `get_schema` / `run_cypher` | read | The meta-model, and arbitrary **read-only** Cypher. |
+| `locate` | read | Find a node by name → its `id`. The entry point: other tools take the `id` it returns. |
+| `search_code` | read | Find a node by meaning (semantic/vector) when you don't know the name. On by default — the vector index builds automatically in the background. |
+| `related` | read | The **set** of nodes connected to one node — callers/callees (`CALLS`), sub/supertypes (`EXTENDS`/`IMPLEMENTS`), change-impact. `direction` in/out/both, `edge_types` (blank = any edge), `max_depth` for transitive. |
+| `path_between` | read | How two specific nodes connect: does X reach Y, and how. |
+| `get_entities` | read | Full records (or just the attributes you name) for a list of ids — the hydrate step after a traversal returns ids. |
+| `get_schema` / `run_cypher` | read | The meta-model, and arbitrary **read-only** Cypher for aggregates. |
 
-`list_graphs` / `use_graph` switch between multiple graphs on one instance.
+`list_graphs` / `use_graph` switch between multiple graphs on one instance. `AURYN_MCP_TOOLS=all` adds call-graph shorthands (`who_calls`, `callees`, `impact_of`, `trace_entrypoint`, `get_context`, `ask`) — each a special case of `related`.
 
 </details>
 

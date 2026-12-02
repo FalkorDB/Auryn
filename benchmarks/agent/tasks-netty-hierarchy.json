@@ -1,0 +1,76 @@
+{
+  "target_repo": "https://github.com/netty/netty",
+  "graph_name": "ds_netty",
+  "project_name": "netty",
+  "notes": "Type-hierarchy category: deep, WIDE inheritance/implementation trees where grep is structurally defeated. Netty's base types fan out through many intermediate abstract adapters: e.g. ChannelHandler has 3 DIRECT implementers but 600 TRANSITIVE ones spread across depths 2-7; ReferenceCounted 14 direct / 204 transitive; ByteBufHolder 20 / 97. A bare agent can grep 'implements X' (one hop) but cannot assemble the transitive closure without iteratively grepping every intermediate class across 5-7 levels -- impractical in any turn budget. Auryn answers each question with ONE run_cypher over EXTENDS|IMPLEMENTS* (reliably captured by the fast Java pass: 4203 Class, 442 Interface, 2237 EXTENDS, 722 IMPLEMENTS). Gold was built by querying ds_netty directly (test classes excluded in enumerations) -- NOT from assumptions. Each task runs bare (A) vs Auryn (B), scored on gold-fact coverage, tokens, time. Every question maps to a single graph query (low thrash risk) and has zero stdlib-noise (pure project type graph)."
+  ,
+  "tasks": [
+    {
+      "id": "NH1_most_implemented_interface",
+      "capability": "whole-graph aggregate (grep-impossible)",
+      "question": "Which interface in this codebase has the most implementations -- i.e. the most classes that implement it directly or transitively? Name it, give the approximate count, and the next few most-implemented interfaces.",
+      "gold_facts": [
+        "ChannelHandler is the most-implemented interface, with ~600 transitive implementations",
+        "ChannelInboundHandler is next (~489), then ReferenceCounted (~204)",
+        "ChannelOutboundHandler (~195) and ChannelOutboundInvoker (~111) round out the top five",
+        "only ~3 classes implement ChannelHandler DIRECTLY; the other ~597 reach it transitively through intermediate adapters such as ChannelHandlerAdapter and ChannelInboundHandlerAdapter",
+        "answering this requires counting transitive implementers across the entire type graph, which a text search cannot do"
+      ]
+    },
+    {
+      "id": "NH2_byteprocessor_impls",
+      "capability": "transitive implementers enumeration (mid-sized)",
+      "question": "List the classes that implement the ByteProcessor interface, directly or transitively (exclude test classes).",
+      "gold_facts": [
+        "ByteProcessor is implemented, directly or transitively, by ~19 non-test classes",
+        "search/index processors: ByteBufProcessor, IndexOfProcessor, IndexNotOfProcessor, SearchProcessor, MultiSearchProcessor",
+        "codec/parser processors: HeaderParser, Utf8Validator, Utf8LineParser, HpackHuffmanDecoder, QpackHuffmanDecoder",
+        "other processors: UrlDecoder, UrlEncodedDetector, ToPositiveLongProcessor, EncodeProcessor, EncodedLengthProcessor, HttpChunkLineValidatingByteProcessor",
+        "many are reached transitively (e.g. through intermediate Processor/Decoder interfaces), not via a direct 'implements ByteProcessor'"
+      ]
+    },
+    {
+      "id": "NH3_nioeventloop_ancestry",
+      "capability": "full ancestry of a deep concrete class",
+      "question": "List the complete set of supertypes of the NioEventLoop class -- every class and interface it extends or implements, directly or transitively, up to the root interfaces.",
+      "gold_facts": [
+        "superclasses: SingleThreadIoEventLoop, SingleThreadEventLoop, SingleThreadEventExecutor, AbstractScheduledEventExecutor, AbstractEventExecutor",
+        "superinterfaces: EventLoop, IoEventLoop, EventLoopGroup, IoEventLoopGroup, EventExecutor, OrderedEventExecutor, EventExecutorGroup, ThreadAwareExecutor",
+        "the hierarchy is ~7 levels deep (NioEventLoop -> SingleThreadIoEventLoop -> ... -> EventExecutor)",
+        "there are 13 distinct supertypes in total"
+      ]
+    },
+    {
+      "id": "NH4_reachability_path",
+      "capability": "reachability + inheritance path",
+      "question": "Does NioEventLoop implement the EventExecutor interface? If so, through exactly what inheritance chain?",
+      "gold_facts": [
+        "yes -- NioEventLoop implements EventExecutor transitively, not directly",
+        "the chain is NioEventLoop -> SingleThreadIoEventLoop -> IoEventLoop -> EventLoop -> OrderedEventExecutor -> EventExecutor",
+        "it is reached through ~5 inheritance hops via intermediate interfaces, so a direct text search for 'implements EventExecutor' on NioEventLoop finds nothing"
+      ]
+    },
+    {
+      "id": "NH5_eventloopgroup_impls",
+      "capability": "transitive implementers enumeration (second interface)",
+      "question": "Which classes implement the EventLoopGroup interface, directly or transitively (exclude test classes)?",
+      "gold_facts": [
+        "~29 non-test classes implement EventLoopGroup transitively",
+        "concrete event loops: NioEventLoop, EpollEventLoop, KQueueEventLoop, DefaultEventLoop, ThreadPerChannelEventLoop, EmbeddedEventLoop, SingleThreadIoEventLoop",
+        "group classes: NioEventLoopGroup, EpollEventLoopGroup, KQueueEventLoopGroup, DefaultEventLoopGroup, MultithreadEventLoopGroup, MultiThreadIoEventLoopGroup, OioEventLoopGroup, ThreadPerChannelEventLoopGroup, LocalEventLoopGroup",
+        "abstract bases: AbstractEventLoop, AbstractEventLoopGroup, SingleThreadEventLoop",
+        "most are reached transitively through EventLoop / IoEventLoop / MultithreadEventLoopGroup, not a direct 'implements EventLoopGroup'"
+      ]
+    },
+    {
+      "id": "NH6_closest_common_supertype",
+      "capability": "closest common supertype (LCA)",
+      "question": "What is the closest common supertype shared by NioEventLoop and EpollEventLoop (the nearest class or interface both inherit from)?",
+      "gold_facts": [
+        "the closest common supertype is SingleThreadIoEventLoop",
+        "both NioEventLoop and EpollEventLoop extend SingleThreadIoEventLoop DIRECTLY -- they are siblings",
+        "above it they further share SingleThreadEventLoop, SingleThreadEventExecutor and the EventLoop / IoEventLoop / EventExecutor interface hierarchy"
+      ]
+    }
+  ]
+}
