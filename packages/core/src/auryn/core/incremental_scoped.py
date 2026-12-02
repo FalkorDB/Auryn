@@ -197,6 +197,14 @@ class ScopedSpec:
     # the source's declaration (Go EMBEDS, C/Java/C++ inheritance, Rust EXTENDS): there the source's file
     # is always in the emit set when the source is claimed, so the edge is re-authored, never orphaned.
     type_impl_rels: tuple[str, ...] = ()
+    # Optional: given the change set (paths only) + the source + target sha, return True to ABANDON the
+    # incremental resync and fall back to a full recompute. The escape hatch for a change whose CORRECT
+    # result depends on INTER-FILE state the scoped emit set can't see -- i.e. where incremental != full
+    # is unavoidable without re-analyzing untouched files. Go uses it for cross-file HTTP route prefixes
+    # (a route's `/api/v2` mount can be forwarded into a handler-registering file from a DIFFERENT,
+    # unchanged file; editing only one side would under-prefix). Checked in route_incremental AFTER the
+    # ChangeSet is built, before the engine runs. None (the default) never forces a fallback.
+    force_full_on_changes: Callable[["ChangeSet", object, str], bool] | None = None
 
 
 def _range(prefix: str) -> tuple[str, str]:
@@ -1314,6 +1322,9 @@ def route_incremental(writer, spec, source, target_sha, ref, current_sha, *, pro
         changes = _worktree_changeset(source, raw, _prev_dirty(writer, proj_id))
         logger.info("Incremental resync (%s working tree, base %s): %d changed, %d deleted",
                     spec.language, base[:12], len(changes.modified), len(changes.deleted))
+        if spec.force_full_on_changes and spec.force_full_on_changes(changes, source, target_sha):
+            logger.info("Incremental resync (%s): change set requires a full recompute; falling back", spec.language)
+            return None
         return engine(writer, spec, source, target_sha, changes,
                       project_name=project_name, repo_uri=repo_uri, ref=ref)
 
@@ -1329,6 +1340,9 @@ def route_incremental(writer, spec, source, target_sha, ref, current_sha, *, pro
     logger.info("Incremental resync (%s) from %s: %d modified, %d added, %d deleted, %d renamed",
                 spec.language, current_sha[:12], len(changes.modified), len(changes.added),
                 len(changes.deleted), len(changes.renamed))
+    if spec.force_full_on_changes and spec.force_full_on_changes(changes, source, target_sha):
+        logger.info("Incremental resync (%s): change set requires a full recompute; falling back", spec.language)
+        return None
     return engine(writer, spec, source, target_sha, changes,
                   project_name=project_name, repo_uri=repo_uri, ref=ref)
 
