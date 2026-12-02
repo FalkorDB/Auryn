@@ -13,8 +13,7 @@
         "ChannelHandler is the most-implemented interface, with ~600 transitive implementations",
         "ChannelInboundHandler is next (~489), then ReferenceCounted (~204)",
         "ChannelOutboundHandler (~195) and ChannelOutboundInvoker (~111) round out the top five",
-        "only ~3 classes implement ChannelHandler DIRECTLY; the other ~597 reach it transitively through intermediate adapters such as ChannelHandlerAdapter and ChannelInboundHandlerAdapter",
-        "answering this requires counting transitive implementers across the entire type graph, which a text search cannot do"
+        "only ~3 classes implement ChannelHandler DIRECTLY; the other ~597 reach it transitively through intermediate adapters such as ChannelHandlerAdapter and ChannelInboundHandlerAdapter"
       ]
     },
     {

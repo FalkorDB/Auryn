@@ -9,13 +9,13 @@ an optional `graph` argument naming the graph to act on, so one session can quer
 index across ALL graphs on the instance without restarting. `use_graph` changes the
 default so you don't have to repeat the argument.
 
-The tool set is deliberately shaped for an agent working inside a repository: `ask` answers a
-structural question (who calls X, what does Y call, what breaks if X changes, which endpoints
-reach X, the path between two symbols) in one call from plain words; the narrower traversal
-tools take a symbol name or an id. Traversal answers are compact, budgeted text by default
-(core/compact.py) -- one `L<line>  name(signature)` line per node under its file, with the
-call-site lines and code that make it citable -- and `format="json"` returns the full records;
-`run_cypher` and `get_schema` are the escape hatch for anything else (AURYN_MCP_TOOLS=all).
+The default tool set is deliberately small and general, shaped around three question shapes:
+find a node (`locate` by name, `search_code` by meaning), explore from its id (`related` -- the
+one point->set traversal over any edge type, covering callers/callees, sub/supertypes and
+change-impact; `path_between` for how two specific nodes connect), and hydrate ids
+(`get_entities`). `get_schema` + `run_cypher` cover aggregates and anything bespoke. The
+call-graph-specific shorthands (ask/who_calls/callees/impact_of/trace_entrypoint/get_context)
+remain under AURYN_MCP_TOOLS=all -- each a special case of `related`.
 """
 
 from __future__ import annotations
@@ -49,7 +49,7 @@ from auryn.core.sync_lock import sync_lock
 INSTRUCTIONS = """\
 Code graph of this repo -- query it, don't grep, for structural questions. Four moves: \
 (1) FIND a node id: locate(name) or search_code(query). (2) EXPLORE an id with \
-related(id, direction, edge_types?, max_depth?) -> the SET of connected nodes (direction \
+related(node_id, direction, edge_types?, max_depth?) -> the SET of connected nodes (direction \
 "in"=points at it: callers, subtypes; "out"=it points at: callees, supertypes; edge_types \
 blank=any edge; raise max_depth for transitive), or path_between(a, b). (3) HYDRATE ids: \
 get_entities([ids], fields?). (4) AGGREGATE: run_cypher (get_schema first). \
@@ -60,7 +60,7 @@ Empty graph? index_repository(path=".").
 PROTOTYPE_INSTRUCTIONS = """\
 Code graph of this repository -- query it instead of grepping for structural questions. \
 Find a node: locate(name) or search_code(query) -> an id. Explore from an id: \
-related(id, direction, edge_types?, max_depth?) for the SET of connected nodes (callers/callees \
+related(node_id, direction, edge_types?, max_depth?) for the SET of connected nodes (callers/callees \
 over CALLS, sub/supertypes over EXTENDS|IMPLEMENTS; edge_types blank=any edge, raise max_depth \
 for transitive), or path_between(a, b) for how two nodes connect. Hydrate ids with \
 get_entities([ids], fields?); aggregate or anything bespoke with run_cypher (get_schema first). \
@@ -76,7 +76,7 @@ How to use:
      `locate` results give `file_path`, `line_start`/`line_end` and `signature`; a `search_code`
      hit gives `id`, `qualified_name` and a `snippet` -- call `get_entities([id])` for its full
      record before citing a location.
-  2. Pivot on the returned `id`: `related(id, direction, edge_types?, max_depth?)` for the SET of
+  2. Pivot on the returned `id`: `related(node_id, direction, edge_types?, max_depth?)` for the SET of
      connected nodes (direction "in" = callers/subtypes, "out" = callees/supertypes; edge_types
      blank = any edge, e.g. ["CALLS"] or ["EXTENDS","IMPLEMENTS"]; raise max_depth for transitive),
      `path_between(a, b)` for how two nodes connect, `get_entities([ids], fields?)` for the full
@@ -92,7 +92,7 @@ _EVIDENCE_DOCS = {
     "locate": "Find symbols by name (case-insensitive substring), optionally by `kind` (Function, Method, Class, ...). Each result has its `id`, `file_path`, `line_start`/`line_end` and `signature` -- cite them directly, and pass the `id` to the other tools. `graph` picks the graph (default: the session default).",
     "who_calls": "Who calls this function/method, within `max_depth` hops (1 = direct). Each edge gives the caller's `file`, every call `lines` and up to 3 `sites` ({line, code}) -- cite these as file:line evidence. `graph` picks the graph (default: the session default).",
     "callees": "What this function/method calls, within `max_depth` hops (1 = direct). Each edge gives the `file`, call `lines` and up to 3 `sites` ({line, code}) in the caller. `graph` picks the graph (default: the session default).",
-    "related": "The SET of nodes connected to one node (id or name), each with its hop distance. `direction`: 'in' (nodes pointing AT it -- callers over CALLS, subtypes over EXTENDS/IMPLEMENTS), 'out' (nodes it points at -- callees, supertypes), or 'both'. `edge_types` blank = ANY edge; e.g. ['CALLS'] or ['EXTENDS','IMPLEMENTS']. Raise `max_depth` for transitive. Minimal records -- hydrate with get_entities. `graph` picks the graph (default: the session default).",
+    "related": "The SET of nodes connected to one node (id or name). `direction`: 'in' (nodes pointing AT it -- callers over CALLS, subtypes over EXTENDS/IMPLEMENTS), 'out' (nodes it points at -- callees, supertypes), or 'both'. `edge_types` blank = ANY edge; e.g. ['CALLS'] or ['EXTENDS','IMPLEMENTS']. Raise `max_depth` for transitive. Minimal records -- hydrate with get_entities. `graph` picks the graph (default: the session default).",
     "path_between": "The connecting path between two nodes `from_id` and `to_id` (<= `max_depth` hops) -- does X reach Y, and how. Edge-agnostic by default; `edge_types=['CALLS']` for a pure call chain; `directed=false` ignores arrow direction. `graph` picks the graph (default: the session default).",
     "get_entities": "Full records (or just the `fields` you name) for a LIST of node ids -- the hydrate step after related/locate/search_code/path_between return ids. Omit `fields` for the whole node incl. source. Unknown ids come back in `missing`. `graph` picks the graph (default: the session default).",
     "impact_of": "Blast radius of changing one node over CALLS/DEPENDS_ON/READS/WRITES/REFERENCES. `direction`: 'downstream' (what it could break), 'upstream', or 'both'. `graph` picks the graph (default: the session default).",

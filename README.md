@@ -101,7 +101,7 @@ Restart your agent and ask:
 ● auryn_status()          → no graph for this repo yet
 ● index_repository(path=".")   → indexed: functions, calls, endpoints, inheritance
 ● locate(name="charge_card")   → Function  app/billing.py:9  id: python://…charge_card(...)
-● related(id="python://…charge_card(...)", direction="in")
+● related(node_id="python://…charge_card(...)", direction="in")
     → create_charge (app/api.py) -[EXPOSES_ENDPOINT]->  POST /charges
 ```
 

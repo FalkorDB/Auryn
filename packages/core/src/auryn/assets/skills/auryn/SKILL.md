@@ -26,12 +26,12 @@ X", "what does this endpoint/handler do end to end", "list the public API / entr
    by meaning when you don't know the name (a hit has the `id`, `qualified_name` and a `snippet`).
    Names work wherever an id is asked for.
 2. **EXPLORE from an id.**
-   - **`related(id, direction, edge_types?, max_depth?)`** — the SET of nodes connected to one
+   - **`related(node_id, direction, edge_types?, max_depth?)`** — the SET of nodes connected to one
      node. `direction="in"` = nodes pointing AT it (callers over `CALLS`, subtypes over
      `EXTENDS`/`IMPLEMENTS`, what-breaks-if-it-changes); `direction="out"` = nodes it points at
      (callees, supertypes). `edge_types` blank = any edge; e.g. `["CALLS"]` or
      `["EXTENDS","IMPLEMENTS"]`. Raise `max_depth` for transitive (e.g. all subtypes). One call,
-     not many hops. Minimal records, each with its `depth`.
+     not many hops; returns minimal records (ids) — hydrate the ones you want with `get_entities`.
    - **`path_between(from_id, to_id)`** — how two specific nodes connect (does X reach Y, and how;
      `edge_types=["CALLS"]` for a pure call chain).
 3. **HYDRATE ids.** **`get_entities([ids], fields?)`** — the full records (or just the `fields`

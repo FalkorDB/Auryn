@@ -844,30 +844,31 @@ def related(
     tp = (":" + _validated_rel_type_pattern(edge_types)) if edge_types else ""
     specs: list[tuple[str, str]] = []
     if direction in ("in", "both"):
-        specs.append(("in", f"(n {{id: $id}})<-[{tp}*1..{max_depth}]-(m)"))
+        specs.append(("in", f"(n:Entity {{id: $id}})<-[{tp}*1..{max_depth}]-(m)"))
     if direction in ("out", "both"):
-        specs.append(("out", f"(n {{id: $id}})-[{tp}*1..{max_depth}]->(m)"))
+        specs.append(("out", f"(n:Entity {{id: $id}})-[{tp}*1..{max_depth}]->(m)"))
 
     seen: dict[str, dict] = {}
     truncated = False
     for dir_label, pattern in specs:
+        # `RETURN DISTINCT m LIMIT` -- NOT a path enumeration: FalkorDB can stop once `limit`
+        # distinct neighbours are found, so an edge-agnostic or high-max_depth traversal on a
+        # hot node can't explode before the limit applies (the earlier `p=...min(length(p))`
+        # form did). `:Entity {id}` is an index seek; the query timeout is a further backstop.
         rows = graph.ro_query(
-            f"MATCH p={pattern} WITH m, min(length(p)) AS depth "
-            f"RETURN m, depth ORDER BY depth LIMIT $limit",
+            f"MATCH {pattern} RETURN DISTINCT m LIMIT $limit",
             {"id": node_id, "limit": limit + 1},
+            timeout=DEFAULT_QUERY_TIMEOUT_MS,
         ).result_set
         if len(rows) > limit:
             truncated = True
             rows = rows[:limit]
-        for node, depth in rows:
+        for (node,) in rows:
             rec = serialize_node_min(node)
-            rec["depth"] = depth
             rec["direction"] = dir_label
-            prev = seen.get(rec["id"])  # a node reachable both ways keeps the shallower hit
-            if prev is None or depth < prev["depth"]:
-                seen[rec["id"]] = rec
+            seen.setdefault(rec["id"], rec)  # reachable both ways -> keep the first (in before out)
 
-    related_nodes = sorted(seen.values(), key=lambda r: (r["depth"], (r.get("name") or "")))
+    related_nodes = sorted(seen.values(), key=lambda r: (r.get("name") or ""))
     return {
         "center": center,
         "direction": direction,
@@ -888,7 +889,11 @@ def get_entities(graph: Graph, ids: Sequence[str], fields: Sequence[str] | None 
     ids = list(ids)
     if not ids:
         return {"entities": [], "missing": []}
-    rows = graph.ro_query("MATCH (n) WHERE n.id IN $ids RETURN n", {"ids": ids}).result_set
+    # `:Entity` makes this an id-index seek over the ids, not a graph-wide scan.
+    rows = graph.ro_query(
+        "MATCH (n:Entity) WHERE n.id IN $ids RETURN n", {"ids": ids},
+        timeout=DEFAULT_QUERY_TIMEOUT_MS,
+    ).result_set
     want = set(fields) if fields is not None else None
     by_id: dict[str, dict] = {}
     for (node,) in rows:
