@@ -30,7 +30,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from auryn.core import generated
-from auryn.core.dep_policy import effective_excluded_dirs, ingest_deps_enabled
+from auryn.core.dep_policy import DEPENDENCY_DIR_NAMES, effective_excluded_dirs, ingest_deps_enabled
 from auryn.core.source_filter import SourceFilter
 
 logger = logging.getLogger(__name__)
@@ -208,23 +208,26 @@ class WorkingTreeSource(LocalDirectorySource):
         `.venv` on every ingest, even though the per-language dir filter drops it afterwards.) This
         also keeps `tree_sha` -- and thus the re-ingest no-op check -- keyed on exactly the working
         set we ingest. Falls back to the base full walk if git can't answer."""
-        # With dependency ingestion on, drop `--exclude-standard` so gitignored dependency trees
-        # (node_modules, .venv, a gitignored vendor/, ...) ARE listed -- they'd otherwise be hidden
-        # before the per-language dir filter runs. Gitignored build/output dirs come back too, but
-        # they're not dependency dirs so the per-language exclusion (effective_excluded_dirs) still
-        # drops them in list_files; they're just read once here.
-        ls_args = ["--cached", "--others", "-z"]
-        if not ingest_deps_enabled():
-            ls_args.insert(2, "--exclude-standard")
         try:
-            out = self._repo().git.ls_files(*ls_args)
+            repo = self._repo()
+            # tracked + untracked-but-not-ignored (the default, gitignore honored)
+            rels = [r for r in repo.git.ls_files("--cached", "--others", "--exclude-standard", "-z").split("\0") if r]
+            if ingest_deps_enabled():
+                # Additionally surface gitignored files, but ONLY under a dependency dir (node_modules,
+                # a gitignored vendor/, .venv, ...) -- NOT every ignored build/output tree, so
+                # `_entries`/tree_sha stay meaningful. Deps are usually gitignored, so this is what
+                # makes --include-deps actually see them.
+                ignored = repo.git.ls_files("--others", "-z").split("\0")
+                seen = set(rels)
+                rels.extend(r for r in ignored if r and r not in seen
+                            and DEPENDENCY_DIR_NAMES & set(r.split("/")[:-1]))
         except Exception as e:  # git missing / corrupt repo / unusual worktree -> don't lose the ingest
             logger.warning("git ls-files failed (%s); walking the full directory instead", e)
             yield from super()._iter_candidate_files()
             return
         pruned = _ALWAYS_SKIPPED_DIRS | self._filter.exclude_dirs
-        for rel in out.split("\0"):
-            if not rel or pruned.intersection(rel.split("/")[:-1]):
+        for rel in rels:
+            if pruned.intersection(rel.split("/")[:-1]):
                 continue
             path = self._root / rel
             if path.is_file():  # a submodule gitlink or a tracked-but-deleted path is not a file

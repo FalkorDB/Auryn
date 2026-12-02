@@ -21,17 +21,22 @@ import os
 # Directory names that hold third-party DEPENDENCY SOURCE across the supported languages.
 # (Build/output dirs like build/dist/target/bin/out and VCS/editor junk are deliberately NOT
 # here -- they are never ingested regardless of this policy.)
+# Kept in sync with the dependency dirs the language plugins list in their own
+# EXCLUDED_DIR_NAMES and with generated._VENDORED_DIRS (the generated/vendored drop). Extra
+# names here are harmless -- effective_excluded_dirs only SUBTRACTS, so a name no plugin
+# excludes is a no-op -- but every dependency dir a plugin DOES exclude must appear here or
+# --include-deps won't reach it.
 DEPENDENCY_DIR_NAMES: frozenset[str] = frozenset({
     "vendor",            # Go, PHP, Ruby (vendor/bundle), Rust (cargo vendor)
     "node_modules",      # JavaScript / TypeScript
     "bower_components",  # legacy JavaScript
-    "site-packages",     # Python (installed packages)
-    ".venv", "venv",     # Python virtualenvs
+    "site-packages",     # Python (installed packages, under a virtualenv)
+    ".venv", "venv",     # Python virtualenvs (gitignored; surfaced via the surgical gitignore path)
     "Pods",              # Swift / Obj-C CocoaPods
     "Carthage",          # Swift / Obj-C Carthage
     "third_party",       # C / C++ vendored deps
     "external",          # C / C++ vendored deps (bazel-style)
-    ".bundle",           # Ruby
+    "_deps",             # C / C++ CMake FetchContent (also in generated._VENDORED_DIRS)
 })
 
 ENV = "AURYN_INGEST_DEPS"
