@@ -287,11 +287,16 @@ export const vivaEdges = {
     const all = { ends: gl.createBuffer(), sizes: gl.createBuffer(), pid: gl.createBuffer(), count: 0, links: [], inst: [] };
     // Highlight groups: small, rebuilt when the highlight set changes.
     const groups = {
+      // edges in focus (hovered/clicked node's neighbourhood, between selected nodes)
+      focus: { links: [], color: hexToVec4(opts.highlightColor, 1), width: 2.4, ends: gl.createBuffer(), sizes: gl.createBuffer(), count: 0 },
       path: { links: [], color: hexToVec4(opts.pathColor, 0.95), width: 3, ends: gl.createBuffer(), sizes: gl.createBuffer(), count: 0 },
       selected: { links: [], color: hexToVec4(opts.selectedColor, 0.95), width: 3, ends: gl.createBuffer(), sizes: gl.createBuffer(), count: 0 },
       hover: { links: [], color: hexToVec4(opts.highlightColor, 1), width: 2.5, ends: gl.createBuffer(), sizes: gl.createBuffer(), count: 0 },
     };
     const arrowColor = hexToVec4(opts.arrowColor, 0.6);
+    // While something is in focus, arrows outside it recede with their lines.
+    const dimArrowColor = hexToVec4(opts.dimColor || "#171b23", 1);
+    let focusOn = false;
     // Arrows take the links' ink: the style module thins link alpha where the drawing
     // crowds (a 100k-edge hairball gets ~1/255), so arrows thin out with their lines.
     const arrowAlpha = () => {
@@ -411,11 +416,13 @@ export const vivaEdges = {
         gl.uniform4fv(u.litColor, st.litColor);
 
         if (arrowsOn) {
-          arrowColor[3] = arrowAlpha();
-          // always drawn: arrows touching a hovered/selected node are lit even when the rest is faint
-          drawPass(frame, all, all.count, arrowGeo, 3, 0, arrowColor, 1, 7 * ratio, 0);
+          if (focusOn) drawPass(frame, all, all.count, arrowGeo, 3, 0, dimArrowColor, 0, 7 * ratio, 0);
+          else {
+            arrowColor[3] = arrowAlpha();
+            drawPass(frame, all, all.count, arrowGeo, 3, 0, arrowColor, 0, 7 * ratio, 0);
+          }
         }
-        for (const key of ["path", "selected", "hover"]) {
+        for (const key of ["focus", "path", "selected", "hover"]) {
           const g = groups[key];
           if (!g.count) continue;
           drawPass(frame, g, g.count, lineGeo, 6, 1, g.color, 0, 9 * ratio, g.width * ratio);
@@ -695,7 +702,7 @@ export const vivaEdges = {
         return true;
       };
       for (const l of groups.hover.links) draw(l, "#dfe6f3", true);
-      for (const l of groups.selected.links) draw(l, "#ffd27a", true);
+      for (const l of groups.selected.links) draw(l, "#b8c8ea", true);
       for (const l of groups.path.links) draw(l, "#b8c8ea", true);
       if (showAll) {
         if (performance.now() - chosenAt > LABEL_PICK_MS || !chosen.length) chooseAll(proj);
@@ -738,6 +745,13 @@ export const vivaEdges = {
       setSelected(pairs) { groups.selected.links = linksFor(pairs); groupsDirty = true; redraw(); },
       /** [[fromId, toId], ...] of a highlighted path */
       setPath(pairs) { groups.path.links = linksFor(pairs); groupsDirty = true; redraw(); },
+      /** Links in focus (drawn lit), or null when nothing is: everything at full ink */
+      setFocus(links) {
+        focusOn = !!links;
+        groups.focus.links = links || [];
+        groupsDirty = true;
+        redraw();
+      },
       setShowAllLabels(on) { showAll = !!on; chosen = []; redraw(); },
       setArrows(on) { arrowsOn = !!on; redraw(); },
       /** Labels read link data: call after it changes */

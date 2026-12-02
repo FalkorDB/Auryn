@@ -35,6 +35,21 @@ const COMMUNITY_PALETTE = [
 const COMMUNITY_OTHER = "#5a6270";
 const SELECTED = 2; // the view's flag bit (flags.js)
 
+// Focus look — the same as the Sigma view (render.js): focused nodes keep their
+// colour, everything else greys out; lit edges are slate blue, the rest recede.
+// Colours are 0xRRGGBBAA.
+const DIM_NODE = 0x878c96ff;  // how Sigma's rgba(120,128,140,0.16) actually shows
+const EDGE_HL = 0x7290c8ff;   // #7290c8
+const EDGE_DIM = 0x171b23ff;  // #171b23
+const EDGE_GONE = 0x171b2301; // (alpha 0 would mean "default colour" to Viva)
+// Viva's own selection look (amber fill, rings, alpha dimming) is switched off:
+// the colours above say what is in focus; flags only enlarge nodes.
+const FLAT_STYLES = {
+  pointedColor: 0, selectedColor: 0, pointedRing: 0, selectedRing: 0, focusedRing: 0,
+  ringGap: 0, ringWidth: 0, litLinkColor: 0, litLinkAlpha: 0, dimAlpha: 1,
+  pointedScale: 1.5, pointedMinSize: 10, selectedScale: 1.4, selectedMinSize: 10,
+};
+
 // Layout budgets (ms). Off-screen = synchronous steps before the next paint.
 const FRESH_OFFSCREEN_MS = 350;
 const FRESH_POLISH_MS = 1200;
@@ -72,6 +87,8 @@ export class GraphView {
     this._communityColor = new Map();
     this._layoutToken = 0;
     this._pinned = null;
+    this.hoveredId = null;
+    this._focus = null; // {nodes:Set|null, links:Set} while something is in focus
 
     this.g = Viva.createGraph();
     this.viva = Viva.render(this.g, container, {
@@ -83,14 +100,19 @@ export class GraphView {
       style: { colorBy: (n) => this._colorKey(n), palette: this._paletteMap() },
     });
     this.view = this.viva.view;
+    this._installFocusStyling();
     this._fitter = this.view.getModule("fit");
     // Viva's select module makes every click a selection; Auryn separates the
     // single highlight from the multi-selection, so selection is ours.
     const sel = this.view.getModule("select");
     if (sel && sel.dispose) sel.dispose();
+    this._restyle(); // re-apply the style module through the focus wrappers
     this._captionsOn = true;
+    const labels = this.view.getModule("labels");
+    if (labels) labels.update({ text: (n) => this._labelText(n) });
     this._edges = this.view.use(vivaEdges, {
       canvas: this.viva.canvas,
+      selectedColor: "#7290c8",
       labelOf: (link) => (link.data && link.data.types ? link.data.types.join(" · ") : ""),
       onTap: (link, e) => {
         const key = this._keyOf(link);
@@ -107,6 +129,7 @@ export class GraphView {
     });
     this._edges.setShowAllLabels(!!this.prefs.edgeLabels);
     this.view.use(this._lassoModule());
+    this.view.use(this._hoverModule());
     this._wireEvents(container);
   }
 
@@ -193,9 +216,128 @@ export class GraphView {
     };
   }
 
+  // Hovering a node focuses it like Sigma does: it and its neighbours stay lit.
+  _hoverModule() {
+    const self = this;
+    return {
+      name: "hover-focus",
+      attach(ctx) {
+        let raf = 0, point = null;
+        const onFrame = () => {
+          raf = 0;
+          const dragging = ctx.input.dragging && ctx.input.dragging();
+          const hit = point && !dragging ? ctx.pick(point.x, point.y, { pointerType: point.pointerType }) : null;
+          const id = hit && hit.node ? hit.node.id : null;
+          if (id !== self.hoveredId) { self.hoveredId = id; self._applyFocus(); }
+        };
+        ctx.input.add({
+          name: "hover-focus",
+          priority: 25,
+          hover(p) { point = p; if (!raf) raf = requestAnimationFrame(onFrame); },
+        });
+        return { dispose() { if (raf) cancelAnimationFrame(raf); } };
+      },
+    };
+  }
+
+  // Route the style module's colours through a focus filter, and keep Viva's own
+  // selection styling off. The style module calls these on every graph change.
+  _installFocusStyling() {
+    const v = this.view;
+    const setNode = v.setNodeColor.bind(v), setLink = v.setLinkColor.bind(v), setStyles = v.setStyles.bind(v);
+    let baseNode, baseLink;
+    const call = (c, x) => (typeof c === "function" ? c(x) : c);
+    const nodeFn = (node) => {
+      const f = this._focus;
+      return f && f.nodes && !f.nodes.has(node.id) ? DIM_NODE : call(baseNode, node);
+    };
+    const linkFn = (link) => {
+      const f = this._focus;
+      if (!f) return call(baseLink, link);
+      if (f.links.has(link)) return EDGE_HL;
+      // Viva draws links of flagged (selected / hovered) nodes in its on-top pass,
+      // over other nodes; a dim one there would streak across them (Sigma keeps
+      // edges under nodes), so it fades out instead — it's background-dark anyway.
+      return f.raised.has(link.fromId) || f.raised.has(link.toId) ? EDGE_GONE : EDGE_DIM;
+    };
+    v.setNodeColor = (c) => { baseNode = c; setNode(nodeFn); };
+    v.setLinkColor = (c) => { baseLink = c; setLink(linkFn); };
+    v.setStyles = (st) => setStyles({ ...st, ...FLAT_STYLES });
+    setStyles(FLAT_STYLES);
+    this._repaintFocus = () => { setNode(nodeFn); setLink(linkFn); };
+  }
+
+  // What is in focus, by Sigma's rules (render.js _recomputeHood + reducers):
+  // the hovered — else clicked — node with its neighbourhood, or a clicked edge's
+  // ends; plus the multi-selection and a shown path. null: nothing, full colour.
+  _computeFocus() {
+    const g = this.g;
+    let hoodN = null, hoodL = null;
+    const focusId = (this.hoveredId && g.getNode(this.hoveredId)) ? this.hoveredId : this.selectedId;
+    if (focusId && g.getNode(focusId)) {
+      hoodN = new Set([focusId]); hoodL = new Set();
+      g.forEachLinkedNode(focusId, (other, link) => { hoodN.add(other.id); hoodL.add(link); });
+    } else if (this.selectedEdgeKey) {
+      const e = this.edgeData.get(this.selectedEdgeKey);
+      const l = e && g.getLink(e.from, e.to);
+      if (l) { hoodN = new Set([e.from, e.to]); hoodL = new Set([l]); }
+    }
+    const nodeFocus = this._selNodes.size > 0 || !!this._pathNodes || !!hoodN;
+    const linkFocus = nodeFocus || this._selEdges.size > 0;
+    if (!linkFocus) return null;
+    const links = new Set(hoodL || []);
+    const addKeys = (keys) => {
+      for (const k of keys) {
+        const e = this.edgeData.get(k);
+        const l = e && g.getLink(e.from, e.to);
+        if (l) links.add(l);
+      }
+    };
+    addKeys(this._selEdges);
+    if (this._pathEdgeKeys) addKeys(this._pathEdgeKeys);
+    for (const id of this._selNodes) {
+      if (!g.getNode(id)) continue;
+      g.forEachLinkedNode(id, (other, link) => { if (this._selNodes.has(other.id)) links.add(link); });
+    }
+    let nodes = null;
+    if (nodeFocus) {
+      nodes = new Set(hoodN || []);
+      for (const id of this._selNodes) nodes.add(id);
+      if (this._pathNodes) for (const id of this._pathNodes) nodes.add(id);
+    }
+    const raised = new Set(this._selNodes);
+    if (this.selectedId) raised.add(this.selectedId);
+    if (this.hoveredId) raised.add(this.hoveredId);
+    if (this._pathNodes) for (const id of this._pathNodes) raised.add(id);
+    return { nodes, links, raised };
+  }
+
+  _applyFocus() {
+    const was = this._focus;
+    this._focus = this._computeFocus();
+    if (!was && !this._focus) return;
+    this._repaintFocus();
+    this._edges.setFocus(this._focus ? [...this._focus.links] : null);
+    const labels = this.view.getModule("labels");
+    if (labels && labels.refresh) labels.refresh();
+  }
+
+  // Captions as Sigma shows them: everything (by Viva's density rules) at rest;
+  // in focus only the focused node, a small selection, and a shown path.
+  _labelText(node) {
+    const text = (node.data && node.data.label) || "";
+    const f = this._focus;
+    if (!f || !f.nodes) return text;
+    const id = node.id;
+    if (id === (this.hoveredId || this.selectedId)) return text;
+    if (this._pathNodes && this._pathNodes.has(id)) return text;
+    if (this._selNodes.size <= 25 && this._selNodes.has(id)) return text;
+    return "";
+  }
+
   // ---- highlight & selection flags ---------------------------------------
-  // The view's SELECTED flag shows: the multi-selection, the single highlight,
-  // and a shown path. Viva lights their links and dims the rest while any is set.
+  // The view's SELECTED flag marks the multi-selection, the single highlight and
+  // a shown path (it only enlarges them; the focus colours come from _applyFocus).
   _applyHighlight() {
     const want = new Set(this._selNodes);
     if (this.selectedId) want.add(this.selectedId);
@@ -204,6 +346,7 @@ export class GraphView {
     for (const id of f.ids(SELECTED)) if (!want.has(id)) f.set(id, SELECTED, false);
     for (const id of want) if (this.g.getNode(id)) f.set(id, SELECTED, true);
     this._updateEdgeHighlight();
+    this._applyFocus();
   }
 
   _reportSelection() {
@@ -667,7 +810,7 @@ export class GraphView {
     if (want === this._captionsOn) return;
     const labels = this.view.getModule("labels");
     if (!want && labels) labels.dispose();
-    if (want && !labels) this.view.use(Viva.labelNodes);
+    if (want && !labels) this.view.use(Viva.labelNodes, { text: (n) => this._labelText(n) });
     this._captionsOn = want;
   }
   applyPrefs() {
