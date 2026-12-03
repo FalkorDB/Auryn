@@ -584,9 +584,11 @@ def test_term_occurrence_resolves_through_the_go_interface_location():
 def test_run_scip_forces_vendor_mode_only_when_indexing_deps(monkeypatch):
     # When dep patterns are passed (the graph has vendored code), scip-go must resolve those import paths
     # to the VENDORED tree, not the module cache, or the SCIP paths won't join the vendored nodes (cubic
-    # #909). We force that with GOFLAGS=-mod=vendor -- but only for the dep-indexing run.
+    # #909). We force that with GOFLAGS=-mod=vendor -- but only for the dep-indexing run, and preserving
+    # the caller's other GOFLAGS. Clear the ambient GOFLAGS so the test doesn't depend on the dev's env.
     from auryn.core import scip_runner
 
+    monkeypatch.delenv("GOFLAGS", raising=False)
     captured = {}
     monkeypatch.setattr(scip_go, "_tool_command", lambda: ["scip-go"])
     monkeypatch.setattr(scip_runner, "is_inside", lambda *a, **k: False)
@@ -600,7 +602,12 @@ def test_run_scip_forces_vendor_mode_only_when_indexing_deps(monkeypatch):
 
     scip_go.run_scip("/repo/mod", patterns=("github.com/acme/dep/...",))
     assert "./..." in captured["argv"] and "github.com/acme/dep/..." in captured["argv"]
-    assert captured["env"].get("GOFLAGS") == "-mod=vendor"  # forced to the vendored tree
+    assert captured["env"]["GOFLAGS"] == "-mod=vendor"  # forced to the vendored tree
 
     scip_go.run_scip("/repo/mod")  # no deps -> no forced vendor mode (a non-vendored repo has no vendor/)
-    assert captured["env"].get("GOFLAGS") != "-mod=vendor"
+    assert "GOFLAGS" not in captured["env"]
+
+    # the caller's other GOFLAGS are preserved; only -mod is overridden (our -mod=vendor wins).
+    monkeypatch.setenv("GOFLAGS", "-tags=integration -mod=mod")
+    scip_go.run_scip("/repo/mod", patterns=("x/y/...",))
+    assert captured["env"]["GOFLAGS"] == "-tags=integration -mod=vendor"
