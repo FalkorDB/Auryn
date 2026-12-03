@@ -40,6 +40,20 @@ def test_non_route_decorators_are_ignored():
     assert parse_routes("property") == []
 
 
+def test_mock_patch_decorators_are_not_routes():
+    # unittest.mock's @mock.patch("a.b") is a verb-named attribute call, not an HTTP PATCH route
+    assert parse_routes("mock.patch('time.time')") == []
+    assert parse_routes("mock.patch('os.path.isdir', return_value=True)") == []
+    assert parse_routes("unittest.mock.patch('nova.utils.execute')") == []
+    assert parse_routes("mocker.patch('/etc/hosts')") == []
+
+
+def test_verb_decorator_path_must_look_like_a_url():
+    # a route path is "/..." (or "" under a router prefix); a dotted target is not a route
+    assert parse_routes("client.get('some.dotted.name')") == []
+    assert parse_routes("router.get('')") == [RouteInfo("GET", "", "fastapi")]
+
+
 # -- enrichment against a live graph -----------------------------------------------
 
 _HANDLER = "python://demo/module/app.api.func.create_widget(name)"

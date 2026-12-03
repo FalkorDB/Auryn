@@ -52,7 +52,11 @@ def parse_routes(decorator: str) -> list[RouteInfo]:
         return []
     attr = expr.func.attr.lower()
     path = _first_str_arg(expr)
-    if path is None:
+    if path is None or _is_mock_receiver(expr.func.value):
+        return []
+    # A route path is "/..." (or "" under a router prefix). Anything else -- e.g. the dotted
+    # target of a `@x.patch("pkg.mod.func")` test decorator -- is not an HTTP route.
+    if path and not path.startswith("/"):
         return []
     if attr in _METHOD_VERBS:
         return [RouteInfo(attr.upper(), path, "fastapi")]
@@ -60,6 +64,18 @@ def parse_routes(decorator: str) -> list[RouteInfo]:
         methods = _methods_kwarg(expr) or ["GET"]
         return [RouteInfo(m, path, "flask") for m in methods]
     return []
+
+
+def _is_mock_receiver(node: ast.expr) -> bool:
+    """True for `mock`, `unittest.mock`, `mocker`, `requests_mock`, ... -- test doubles whose
+    `.patch(...)`/`.get(...)` are not route registrations."""
+    names = []
+    while isinstance(node, ast.Attribute):
+        names.append(node.attr)
+        node = node.value
+    if isinstance(node, ast.Name):
+        names.append(node.id)
+    return any("mock" in n.lower() for n in names)
 
 
 def _first_str_arg(call: ast.Call) -> str | None:
