@@ -210,6 +210,7 @@ def _deep_resolve_modules(workdir: str, modules, locations):
                 f"{r.module_path}/..." for r in getattr(m, "requires", ()) if r.module_path)
 
     edges: dict[tuple, object] = {}
+    impl_edges: dict[tuple, object] = {}
     seen: dict[str, set[str]] = defaultdict(set)
     covered: set[str] = set()
     metrics: dict[str, int] = defaultdict(int)
@@ -226,7 +227,8 @@ def _deep_resolve_modules(workdir: str, modules, locations):
         except scip_go.ScipGoUnavailable as exc:
             logger.warning("go deep pass: module %r did not index (%s); skipping", mdir or ".", exc)
             return mdir, None
-        return mdir, resolve_calls(scip_bytes, locations, require_call_site=True, path_prefix=mdir)
+        return mdir, resolve_calls(scip_bytes, locations, require_call_site=True, path_prefix=mdir,
+                                   emit_implements=True)
 
     # scip-go is a per-module whole-module `go build`+index -- the dominant cost of the deep pass -- and the
     # runs are independent blocking SUBPROCESSES (the GIL is released), so a multi-module repo indexes its
@@ -240,8 +242,10 @@ def _deep_resolve_modules(workdir: str, modules, locations):
     else:
         results = [_index_module(m) for m in mod_dirs]
 
+    skipped = 0
     for mdir, dc in results:
         if dc is None:
+            skipped += 1  # this module didn't index -> the deep result is PARTIAL (see the depth guard below)
             continue
         any_index = True
         # Names this module RESOLVED in-source (a deep edge to a project callable) -> the fast edge is safe
@@ -252,6 +256,11 @@ def _deep_resolve_modules(workdir: str, modules, locations):
             callee_loc = loc_by_id.get(str(e.to_key.get("id")))
             if callee_loc is not None:
                 resolved_names[str(e.from_key.get("id"))].add(callee_loc.name)
+        # IMPLEMENTS edges (interface-dispatch bridge) are structural, not CALLS, so they bypass the
+        # resolved_names/seen fast-edge-drop bookkeeping above and merge straight in (keyed by id, so a pair
+        # reported by two modules de-dups).
+        for e in dc.impl_edges:
+            impl_edges.setdefault((e.rel_type, str(e.from_key.get("id")), str(e.to_key.get("id"))), e)
         for cid, names in dc.seen_by_caller.items():
             for n in names:
                 # drop the fast edge only if deep replaced it here, OR `n` names no project callable in
@@ -264,7 +273,8 @@ def _deep_resolve_modules(workdir: str, modules, locations):
             metrics[k] += v
     if not any_index:
         return None
-    return DeepCalls(list(edges.values()), dict(seen), covered, dict(metrics))
+    metrics["skipped_modules"] = skipped  # >0 => PARTIAL deep: caller must NOT claim depth="deep"
+    return DeepCalls(list(edges.values()), dict(seen), covered, dict(metrics), list(impl_edges.values()))
 
 
 def _deep_sync_at(writer, source, target_sha: str, files, module_map, modules, proj_id: str,
@@ -284,11 +294,16 @@ def _deep_sync_at(writer, source, target_sha: str, files, module_map, modules, p
                        "falling back to tree-sitter")
         return None
     import inspect
-    if "path_prefix" not in inspect.signature(resolve_calls).parameters:
-        # an older auryn-core (the Go plugin pins it unversioned) has resolve_calls without path_prefix;
-        # per-module indexing passes it, which would TypeError past the ScipGoUnavailable handler -> fall back.
-        logger.warning("go deep pass: this auryn-core's resolve_calls lacks path_prefix (upgrade auryn-core); "
-                       "falling back to tree-sitter")
+    _resolve_params = inspect.signature(resolve_calls).parameters
+    # The Go plugin pins auryn-core UNVERSIONED, so a plugin-only upgrade can leave an older core whose
+    # resolve_calls predates a keyword this pass passes. Check EVERY such keyword (not just path_prefix):
+    # _deep_resolve_modules passes both `path_prefix` (#802) and `emit_implements` (interface dispatch), and
+    # an unknown keyword would TypeError INSIDE the module worker -- past the ScipGoUnavailable handler -- so
+    # the deep pass would crash instead of taking the documented tree-sitter fallback. Fall back cleanly.
+    _missing = [kw for kw in ("path_prefix", "emit_implements") if kw not in _resolve_params]
+    if _missing:
+        logger.warning("go deep pass: this auryn-core's resolve_calls lacks %s (upgrade auryn-core); "
+                       "falling back to tree-sitter", ", ".join(_missing))
         return None
     from auryn.ingestors.go import scip_go
 
@@ -336,6 +351,7 @@ def _deep_sync_at(writer, source, target_sha: str, files, module_map, modules, p
                 continue  # deep identified this call -> drop the fast name-edge (deep edge replaces it)
             yield item
         yield from deep.edges
+        yield from deep.impl_edges  # interface-dispatch bridge (concrete method -> interface method)
 
     live = moved()  # freshness guard before the write: discard a stale revision rather than clobber a newer one
     if live is not None:
@@ -345,8 +361,18 @@ def _deep_sync_at(writer, source, target_sha: str, files, module_map, modules, p
 
     result = _apply(writer, proj_id, make_target, target_sha, started, files_parsed=len(files),
                     diff_extern_edges=not is_upgrade)
-    # Atomically stamp depth="deep" only if the graph is STILL at this commit (GraphWriter.set_if).
-    writer.set_if("Project", proj_id, "depth", "deep", "commit_sha", target_sha)
+    # Atomically stamp depth="deep" only if the graph is STILL at this commit (GraphWriter.set_if) AND the
+    # deep result is COMPLETE. In a multi-module repo a module whose scip-go failed is skipped, so the target
+    # carries deep CALLS/IMPLEMENTS only from the modules that indexed -- and the recompute-delta would drop
+    # the skipped module's deep-only IMPLEMENTS edges (which, unlike CALLS, have no fast-pass fallback). Leaving
+    # depth at "fast" on a partial result keeps that honest (the MCP `deepening` note fires) and self-heals: a
+    # later deep trigger re-runs and restores the skipped module once it indexes (Copilot #915).
+    skipped = deep.metrics.get("skipped_modules", 0)
+    if not skipped:
+        writer.set_if("Project", proj_id, "depth", "deep", "commit_sha", target_sha)
+    else:
+        logger.warning("go deep: %d module(s) failed to index -- leaving depth=fast (partial deep); a later "
+                       "deep run will complete it", skipped)
     logger.info("go deep: %d resolved / %d external CALLS over %d/%d callables covered",
                 deep.metrics["resolved"], deep.metrics["external"], len(deep.covered_ids), len(locations))
     _reconcile_gomod(writer, proj_id, modules)

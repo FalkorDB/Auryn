@@ -40,9 +40,25 @@ def _occ(symbol: str, line0: int, *, is_def: bool = False, col: int = 0) -> byte
     return body
 
 
-def _index(path: str, occs: list[bytes]) -> bytes:
+def _sym_info(symbol: str, implements: list[str] = ()) -> bytes:
+    # SymbolInformation{symbol(1), relationships(4)} with each relationship flagged is_implementation(3).
+    body = _len_field(1, symbol.encode())
+    for impl in implements:
+        rel = _len_field(1, impl.encode()) + _varint_field(3, 0x1)  # Relationship{symbol(1), is_implementation(3)}
+        body += _len_field(4, rel)
+    return body
+
+
+def _index(path: str, occs: list[bytes], symbols: list[bytes] = ()) -> bytes:
     doc = _len_field(1, path.encode()) + b"".join(_len_field(2, o) for o in occs)
+    doc += b"".join(_len_field(3, s) for s in symbols)  # Document.symbols(3)
     return _len_field(2, doc)
+
+
+def _term(name: str, owner: str, pkg_path: str = "") -> str:
+    # an interface-method TERM descriptor -- `<owner>#<name>.` (ends `.`, not `).`); shares its shape with a
+    # struct field, so it maps to a location only when that location set is_interface_method.
+    return f"scip x pkg v {pkg_path}{owner}#{name}."
 
 
 def _sym(name: str, pkg_path: str = "") -> str:
@@ -208,6 +224,73 @@ def test_column_precise_splits_a_call_from_a_same_line_value_reference():
     # line-precise only: (run, 3) in called_sites passes BOTH refs -> the value reference spuriously resolves.
     no_cols = _loc("caller", "caller", 1, 10, sites={("run", 3)})
     assert _edges([no_cols, a_run, b_run], occs, require_call_site=True) == {("caller", "a_run"), ("caller", "b_run")}
+
+
+# -- method-level IMPLEMENTS (emit_implements): the interface-dispatch reachability bridge ---------
+
+def _iface_loc(node_id: str, name: str, line_start: int, line_end: int) -> CallableLocation:
+    # a flagged interface-method SPEC location -- the only shape the interface side of an implements pair maps
+    return CallableLocation(node_id, "Method", _FILE, line_start, line_end, name,
+                            frozenset(), is_interface_method=True)
+
+
+def _impl_edges(locations, occs, symbols, **kw):
+    dc = resolve_calls(_index(_FILE, occs, symbols), locations, emit_implements=True, **kw)
+    return {(e.rel_type, e.from_key["id"], e.to_key["id"]) for e in dc.impl_edges}
+
+
+def test_emit_implements_bridges_a_concrete_method_to_its_interface_method():
+    # `Impl#Render().` is_implementation of `Iface#Render.`: both map to a location (the interface spec is
+    # flagged), so a concrete -> interface IMPLEMENTS edge is emitted -- the bridge reachability crosses when
+    # an interface-dispatched call resolves only to the bodiless interface spec.
+    iface = _iface_loc("iface.Render", "Render", 2, 2)
+    concrete = _loc("impl.Render", "Render", 10, 12)
+    occs = [
+        _occ(_term("Render", "Iface"), 1, is_def=True),     # interface spec def, line 2 (flagged loc)
+        _occ(_sym("Render", "Impl#"), 9, is_def=True),      # concrete method def, line 10
+    ]
+    symbols = [_sym_info(_sym("Render", "Impl#"), implements=[_term("Render", "Iface")])]
+    assert _impl_edges([iface, concrete], occs, symbols) == {
+        ("IMPLEMENTS", "impl.Render", "iface.Render")}
+
+
+def test_emit_implements_skips_a_type_level_pair_whose_symbols_are_not_callables():
+    # scip-go ALSO reports a type-level `Impl#` is_implementation `Iface#` pair. Types aren't callables, so
+    # neither maps to a location -> no edge (the method-level pair is the only one that bridges dispatch).
+    iface = _iface_loc("iface.Render", "Render", 2, 2)
+    concrete = _loc("impl.Render", "Render", 10, 12)
+    occs = [
+        _occ(_term("Render", "Iface"), 1, is_def=True),
+        _occ(_sym("Render", "Impl#"), 9, is_def=True),
+    ]
+    symbols = [_sym_info("scip x pkg v Impl#", implements=["scip x pkg v Iface#"])]  # TYPE-level pair
+    assert _impl_edges([iface, concrete], occs, symbols) == set()
+
+
+def test_emit_implements_is_a_no_op_for_a_language_that_does_not_flag_interface_methods():
+    # Without a flagged interface-method location, the interface-term symbol maps to nothing, so the pair is
+    # dropped -- scoping method-level IMPLEMENTS to Go (the only flagging language) by construction.
+    concrete = _loc("impl.Render", "Render", 10, 12)          # a plain (unflagged) location
+    unflagged_iface = _loc("iface.Render", "Render", 2, 2)    # NOT is_interface_method
+    occs = [
+        _occ(_term("Render", "Iface"), 1, is_def=True),
+        _occ(_sym("Render", "Impl#"), 9, is_def=True),
+    ]
+    symbols = [_sym_info(_sym("Render", "Impl#"), implements=[_term("Render", "Iface")])]
+    assert _impl_edges([unflagged_iface, concrete], occs, symbols) == set()
+
+
+def test_emit_implements_defaults_off():
+    # The opt-in is off by default: the Go deep pass passes emit_implements=True; other languages don't, and
+    # must see no impl_edges even when the index carries implementation relationships.
+    iface = _iface_loc("iface.Render", "Render", 2, 2)
+    concrete = _loc("impl.Render", "Render", 10, 12)
+    occs = [
+        _occ(_term("Render", "Iface"), 1, is_def=True),
+        _occ(_sym("Render", "Impl#"), 9, is_def=True),
+    ]
+    symbols = [_sym_info(_sym("Render", "Impl#"), implements=[_term("Render", "Iface")])]
+    assert resolve_calls(_index(_FILE, occs, symbols), [iface, concrete]).impl_edges == []
 
 
 def test_simple_name_strips_rust_analyzer_impl_self_type():
