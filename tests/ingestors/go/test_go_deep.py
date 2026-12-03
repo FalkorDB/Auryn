@@ -358,6 +358,47 @@ def test_deep_skips_dep_indexing_without_vendored_code(monkeypatch):
     assert seen["patterns"] == ()
 
 
+def test_deep_does_not_treat_a_myvendor_dir_as_vendored(monkeypatch):
+    # "vendor/" must match a DIRECTORY component, not a substring: an ordinary `myvendor/helper.go` holds no
+    # vendored dep code, so it must NOT trigger dependency indexing (CodeRabbit).
+    from auryn.ingestors.go.gomod import GoRequire
+    mods = [_ModReq("", [GoRequire("github.com/acme/dep", "v1.0.0", False)])]
+    locs = [_loc("app.fn.A", "A", "myvendor/helper.go")]  # "vendor" is a SUBSTRING, not a path segment
+    seen = {}
+
+    def fake_run(root, containment_root=None, patterns=()):
+        seen["patterns"] = patterns
+        return b"idx"
+
+    monkeypatch.setattr("auryn.ingestors.go.scip_go.run_scip", fake_run)
+    monkeypatch.setattr("auryn.core.scip_resolve.resolve_calls",
+                        lambda *a, **k: _DeepCalls([], {}, set(), {"resolved": 0}))
+    _gs._deep_resolve_modules("/repo", mods, locs)
+    assert seen["patterns"] == ()
+
+
+def test_deep_gates_dep_indexing_per_module(monkeypatch):
+    # Only the module that OWNS vendored code gets its requires expanded: a vendored `svca` must not force a
+    # non-vendored `svcb` to index its dependency packages (Copilot/CodeRabbit).
+    from auryn.ingestors.go.gomod import GoRequire
+    mods = [_ModReq("svca", [GoRequire("github.com/acme/dep", "v1.0.0", False)]),
+            _ModReq("svcb", [GoRequire("golang.org/x/text", "v0.3.0", False)])]
+    locs = [_loc("svca.dep.X", "X", "svca/vendor/github.com/acme/dep/x.go"),  # svca HAS vendored code
+            _loc("svcb.fn.B", "B", "svcb/b.go")]                               # svcb does NOT
+    seen = {}
+
+    def fake_run(root, containment_root=None, patterns=()):
+        seen[os.path.basename(root)] = patterns
+        return b"idx"
+
+    monkeypatch.setattr("auryn.ingestors.go.scip_go.run_scip", fake_run)
+    monkeypatch.setattr("auryn.core.scip_resolve.resolve_calls",
+                        lambda *a, **k: _DeepCalls([], {}, set(), {"resolved": 0}))
+    _gs._deep_resolve_modules("/repo", mods, locs)
+    assert seen["svca"] == ("github.com/acme/dep/...",)  # owns vendored code -> requires expanded
+    assert seen["svcb"] == ()                            # no vendored code -> not expanded
+
+
 def test_deep_resolve_modules_runs_scip_in_parallel(monkeypatch):
     # The per-module scip-go subprocesses run CONCURRENTLY -> wall time ~= the slowest module, not the sum.
     import threading
