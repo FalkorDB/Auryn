@@ -430,3 +430,39 @@ def test_flag_edges_and_clean_reach_keep_a_valid_site():
                                          "line_start": 1}, "load": _ASYNC_GEN})
     assert allfail.get("flag") and allfail.get("flag_breaks_reach")
     assert "load" not in compact.clean_reach("u", [allfail], "downstream")
+
+
+def _seed_two_delete_if_exists(graph) -> None:
+    """Two same-named functions plus a Project whose name the question also mentions."""
+    graph.query(
+        """
+        CREATE (pr:Project {id:'proj', name:'oslo.utils'}),
+               (fu:Module {id:'fu', name:'fileutils', file_path:'oslo_utils/fileutils.py'}),
+               (nu:Module {id:'nu', name:'utils', file_path:'nova/utils.py'}),
+               (cm:Module {id:'cm', name:'images', file_path:'nova/images.py'}),
+               (d1:Function {id:'d1', name:'delete_if_exists', qualified_name:'oslo_utils.fileutils.delete_if_exists',
+                             signature:'delete_if_exists(path)', line_start:30}),
+               (d2:Function {id:'d2', name:'delete_if_exists', qualified_name:'nova.utils.delete_if_exists',
+                             signature:'delete_if_exists(path)', line_start:90}),
+               (c1:Function {id:'c1', name:'fetch_image', qualified_name:'nova.images.fetch_image',
+                             signature:'fetch_image()', line_start:5})
+        CREATE (fu)-[:HAS_FUNCTION]->(d1), (nu)-[:HAS_FUNCTION]->(d2), (cm)-[:HAS_FUNCTION]->(c1),
+               (c1)-[:CALLS {resolution:'resolved'}]->(d1)
+        """
+    )
+
+
+def test_ask_uses_a_qualifier_in_the_question_to_pick_the_symbol(graph):
+    # The question names the function and, in passing, where it lives. The hint narrows the
+    # ambiguous function -- it isn't the subject itself (a Project has no callers).
+    _seed_two_delete_if_exists(graph)
+    text = ask_mod.ask(graph, "who calls delete_if_exists (oslo.utils fileutils), up to 3 hops")
+    assert text.startswith("callers of oslo_utils.fileutils.delete_if_exists"), text
+    assert "fetch_image" in text
+
+
+def test_ask_never_answers_for_a_project_when_the_named_function_is_ambiguous(graph):
+    _seed_two_delete_if_exists(graph)
+    text = ask_mod.ask(graph, "who calls delete_if_exists in oslo.utils or nova")
+    assert "callers of oslo.utils" not in text
+    assert "delete_if_exists" in text

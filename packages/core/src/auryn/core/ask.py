@@ -131,8 +131,16 @@ def _resolve_first(graph, cands: list[str], n: int = 1, *, prefer_callable: bool
     ambiguous = None
     for c in cands:
         try:
-            hit, amb = cx.resolve(graph, c, prefer_callable=prefer_callable)
+            pool, total = cx.resolve_hits(graph, c, prefer_callable=prefer_callable)
         except cx.SymbolNotFound:
+            continue
+        if len(pool) > 1:  # other names in the question ("in oslo.utils", "fileutils") may pick one
+            pool = _narrow_by_qualifiers(pool, [o for o in cands if o != c]) or pool
+        hit = pool[0] if len(pool) == 1 else None
+        amb = None if hit else cx.ambiguous_text(c, pool, total=total)
+        if hit is not None and ambiguous is not None and hit.label not in gq.CALLABLE_LABELS:
+            # A container named in passing (a Project/Module hint) is never the subject when a
+            # callable the question named first is still ambiguous: ask to disambiguate instead.
             continue
         if hit is not None:
             if all(h.id != hit.id for h, _ in found):
@@ -142,6 +150,26 @@ def _resolve_first(graph, cands: list[str], n: int = 1, *, prefer_callable: bool
         elif ambiguous is None:
             ambiguous = amb
     return found, ambiguous
+
+
+def _narrow_by_qualifiers(pool: list[cx.Hit], others: list[str]) -> list[cx.Hit] | None:
+    """The one hit (as a list) whose qualified name or file every matching qualifier points at, or
+    None. `oslo.utils` matches `oslo_utils.fileutils...` and `oslo_utils/fileutils.py`."""
+    def forms(q: str) -> set[str]:
+        q = q.lower().strip("()")
+        return {q, q.replace(".", "_"), q.replace(".", "/"), q.replace("-", "_")}
+
+    def haystack(h: cx.Hit) -> str:
+        return " ".join(filter(None, (str(h.props.get("qualified_name") or ""), h.path or "", h.id))).lower()
+
+    narrowed = pool
+    for q in others:
+        keep = [h for h in narrowed if any(f in haystack(h) for f in forms(q))]
+        if keep:
+            narrowed = keep
+        if len(narrowed) == 1:
+            return narrowed
+    return None
 
 
 def ask(graph, query: str, budget: int | None = None) -> str:
