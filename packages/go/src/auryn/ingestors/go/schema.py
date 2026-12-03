@@ -15,7 +15,7 @@ The shared cross-ingestor contract is honoured: callables are `Function` (free) 
 satisfaction is structural/implicit and cannot be decided without real type info; the deep pass
 derives method-level IMPLEMENTS (a concrete method -> the interface method it satisfies) from
 scip-go's implementation relationships, so an interface-dispatched call can be followed across to
-the concrete body (see git_sync._deep_resolve_modules / core.scip_resolve.emit_implements). It is
+the concrete body (see git_sync._deep_resolve_modules / core.scip_resolve.resolve_calls(emit_implements=True)). It is
 listed in EDGE_SCHEMAS for registry completeness, but NOT in incremental.py's fast-pass relation
 sets: the fast incremental resync never produces it, and the deep pass reconciles it in full
 (read_fingerprints is rel-type-agnostic), exactly like the deep `resolution:"resolved"` CALLS."""

@@ -21,9 +21,10 @@ hand rather than taking a `protobuf` dependency. Field numbers are from scip.pro
 Newer indexers (scip-go, and the scip-code/scip schema generally) emit the TYPED `single_line_range`(8) /
 `multi_line_range`(9) instead of the deprecated packed `range`(1); rust-analyzer / scip-typescript still
 emit `range`(1). We read whichever is present (typed takes precedence, per the proto) -- only the start
-line is needed for the containment join. Everything else in the index (symbols, relationships,
-diagnostics, external_symbols) is ignored -- the deep passes derive calls from occurrence containment,
-not from the symbol table (see core.scip_resolve)."""
+line is needed for the containment join. The deep passes derive CALLS from occurrence containment, not
+from the symbol table; the only symbol-table data we read is `Document.symbols` ->
+`SymbolInformation.relationships` with `is_implementation` set, exposed as `Document.implementations`
+for the interface-dispatch bridge (see core.scip_resolve). Diagnostics / external_symbols are ignored."""
 
 from __future__ import annotations
 

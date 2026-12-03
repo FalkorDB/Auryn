@@ -288,6 +288,7 @@ def test_deep_resolve_modules_unions_edges_and_guards_repo_root(monkeypatch):
     locs = [_loc("svca.fn.A", "A", "svca/a.go"), _loc("svca.fn.hA", "hA", "svca/a.go"),
             _loc("svcb.fn.B", "B", "svcb/b.go"), _loc("svcb.fn.hB", "hB", "svcb/b.go")]
     seen_calls = []
+    emit_flags = []
 
     def fake_run(root, containment_root=None, patterns=()):
         seen_calls.append(("run", containment_root))
@@ -295,6 +296,7 @@ def test_deep_resolve_modules_unions_edges_and_guards_repo_root(monkeypatch):
 
     def fake_resolve(scip_bytes, locations, require_call_site=True, path_prefix="", emit_implements=False):
         seen_calls.append(("resolve", path_prefix))
+        emit_flags.append(emit_implements)  # guard: the deep pass must keep forwarding emit_implements=True
         if path_prefix == "svca":
             return _DeepCalls([_calls_edge("svca.fn.A", "svca.fn.hA")], {"svca.fn.A": {"hA"}},
                               {"svca.fn.A", "svca.fn.hA"}, {"resolved": 1})
@@ -309,6 +311,8 @@ def test_deep_resolve_modules_unions_edges_and_guards_repo_root(monkeypatch):
     assert sorted(p for t, p in seen_calls if t == "resolve") == ["svca", "svcb"]
     # the tool-trust check must use the WHOLE repo checkout, not the per-module dir (security #895)
     assert all(c == "/repo/checkout" for t, c in seen_calls if t == "run")
+    # every module's resolve is asked for IMPLEMENTS (the interface-dispatch bridge, #915)
+    assert emit_flags == [True, True]
 
 
 class _ModReq:
