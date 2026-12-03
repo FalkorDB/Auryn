@@ -740,3 +740,47 @@ def test_bare_receiver_ambiguous_same_leaf_foreign_drops_to_placeholder():
     )})
     calls = _edges(edges, "CALLS")
     assert not any(src == "~.fn.amb(thing)" and ".externtype." in dst for (src, dst) in calls)
+
+
+def test_unknown_receiver_std_method_name_is_ambiguous():
+    # A project method that shares its name and arity with a std method (`Option::map`,
+    # `Iterator::map`, `HashMap::insert`, `Mutex::lock`) is not the unique candidate for an
+    # unknown-receiver call: the receiver is far more often the std type. `opt.map(f)` on a
+    # let-binding and `xs.iter().map(f)` on a chained receiver must NOT edge to the one project
+    # `map` -- on a real repo that sent every `.map(` to one method. No edge, counted unresolved.
+    nodes, edges = _resolve({"lib.rs": (
+        "pub struct Combined<T> { v: T }\n"
+        "impl<T> Combined<T> { pub fn map<U>(self, f: impl Fn(T) -> U) -> Combined<U> { todo!() } }\n"
+        "pub fn f() { let opt = Some(1); let _ = opt.map(|x| x + 1); }\n"
+        "pub fn g(xs: &[u32]) -> Vec<u32> { xs.iter().map(|x| x + 1).collect() }\n"
+    )})
+    calls = _edges(edges, "CALLS")
+    assert not [k for k in calls if ".method.map(" in k[1]], calls
+    fns = _nodes(nodes, "Function")
+    assert fns["f"].properties["unresolved_calls"] >= 1
+    assert fns["g"].properties["unresolved_calls"] >= 1
+
+
+def test_unknown_receiver_project_only_name_still_resolves():
+    # The std-name guard must not cost recall on names std never uses: a unique project method
+    # with a project-only name still resolves on an unknown receiver.
+    _, edges = _resolve({"lib.rs": (
+        "pub struct Graph;\n"
+        "impl Graph { pub fn node_has_label_id(&self, n: u64, l: u64) -> bool { true } }\n"
+        "pub fn make() -> Graph { Graph }\n"
+        "pub fn f() { let g = make(); g.node_has_label_id(1, 2); }\n"
+    )})
+    assert ("~.fn.f()", "~.struct.graph.method.node_has_label_id(u64,u64)") in _edges(edges, "CALLS")
+
+
+def test_unknown_receiver_std_name_with_other_arity_still_resolves():
+    # Arity keeps the guard narrow: std's `iter()` takes no arguments, so a 3-arg `t.iter(a, b, c)`
+    # can only be the project method and stays resolved (same rule as #872's arity filter).
+    nodes, edges = _resolve({"lib.rs": (
+        "pub struct Tensor;\n"
+        "impl Tensor { pub fn iter(&self, a: u64, b: u64, t: bool) {} }\n"
+        "pub fn make() -> Tensor { Tensor }\n"
+        "pub fn f() { let t = make(); t.iter(1, 2, true); }\n"
+    )})
+    assert ("~.fn.f()", "~.struct.tensor.method.iter(u64,u64,bool)") in _edges(edges, "CALLS")
+    assert _nodes(nodes, "Function")["f"].properties["unresolved_calls"] == 0
