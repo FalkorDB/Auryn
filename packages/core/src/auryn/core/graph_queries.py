@@ -1589,16 +1589,20 @@ def file_paths(graph: Graph, ids: Sequence[str]) -> dict[str, str]:
     if not types:
         return {}
     rows = graph.ro_query(
-        f"UNWIND $ids AS nid MATCH (c)-[:{types}*1..4]->(n:Entity {{id: nid}}) "
+        f"UNWIND $ids AS nid MATCH p = (c)-[:{types}*1..4]->(n:Entity {{id: nid}}) "
         "WHERE c.file_path IS NOT NULL OR c.path IS NOT NULL "
-        "RETURN nid, coalesce(c.file_path, c.path)",
+        "RETURN nid, coalesce(c.file_path, c.path), length(p)",
         {"ids": ids},
         timeout=DEFAULT_QUERY_TIMEOUT_MS,
     ).result_set
-    out: dict[str, str] = {}
-    for nid, path in rows:
-        out.setdefault(nid, path)
-    return out
+    # The nearest container wins: a Java or Rust method is DEFINED by its own file one hop away, but
+    # every other file of its package or module DEFINES that package too, a few hops further up.
+    # Rows come back in no particular order; ties break on the path so the answer is stable.
+    best: dict[str, tuple[int, str]] = {}
+    for nid, path, hops in rows:
+        if nid not in best or (hops, path) < best[nid]:
+            best[nid] = (hops, path)
+    return {nid: path for nid, (_, path) in best.items()}
 
 
 def _symbol_rows(graph: Graph, where: str, params: dict, limit: int = 50) -> list[Node]:

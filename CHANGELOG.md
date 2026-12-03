@@ -29,6 +29,10 @@ All notable changes to Auryn are documented here. The format is based on
   moves to v6 (one-time reparse).
 
 ### Fixed
+- **Answers name the file that defines a symbol, not a sibling file of its package.** (#911) A Java, Go or
+  Rust method or function that stores no file of its own got its file from the first container the
+  lookup returned, often another file of the same package or module, so `ask`, `locate`, `who_calls`
+  and `callees` printed the right line next to the wrong file. The nearest container now wins.
 - **Rust: methods in `impl LocalTrait for other_crate::Type` blocks get nodes** (#861). They
   used to vanish — unsearchable bodies, diffs inside them mapping to no function, and (after
   #859) the deep pass retiring their call edges with nothing to re-point at. They now land on a
