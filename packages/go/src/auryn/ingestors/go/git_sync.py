@@ -210,6 +210,7 @@ def _deep_resolve_modules(workdir: str, modules, locations):
                 f"{r.module_path}/..." for r in getattr(m, "requires", ()) if r.module_path)
 
     edges: dict[tuple, object] = {}
+    impl_edges: dict[tuple, object] = {}
     seen: dict[str, set[str]] = defaultdict(set)
     covered: set[str] = set()
     metrics: dict[str, int] = defaultdict(int)
@@ -226,7 +227,8 @@ def _deep_resolve_modules(workdir: str, modules, locations):
         except scip_go.ScipGoUnavailable as exc:
             logger.warning("go deep pass: module %r did not index (%s); skipping", mdir or ".", exc)
             return mdir, None
-        return mdir, resolve_calls(scip_bytes, locations, require_call_site=True, path_prefix=mdir)
+        return mdir, resolve_calls(scip_bytes, locations, require_call_site=True, path_prefix=mdir,
+                                   emit_implements=True)
 
     # scip-go is a per-module whole-module `go build`+index -- the dominant cost of the deep pass -- and the
     # runs are independent blocking SUBPROCESSES (the GIL is released), so a multi-module repo indexes its
@@ -252,6 +254,11 @@ def _deep_resolve_modules(workdir: str, modules, locations):
             callee_loc = loc_by_id.get(str(e.to_key.get("id")))
             if callee_loc is not None:
                 resolved_names[str(e.from_key.get("id"))].add(callee_loc.name)
+        # IMPLEMENTS edges (interface-dispatch bridge) are structural, not CALLS, so they bypass the
+        # resolved_names/seen fast-edge-drop bookkeeping above and merge straight in (keyed by id, so a pair
+        # reported by two modules de-dups).
+        for e in dc.impl_edges:
+            impl_edges.setdefault((e.rel_type, str(e.from_key.get("id")), str(e.to_key.get("id"))), e)
         for cid, names in dc.seen_by_caller.items():
             for n in names:
                 # drop the fast edge only if deep replaced it here, OR `n` names no project callable in
@@ -264,7 +271,7 @@ def _deep_resolve_modules(workdir: str, modules, locations):
             metrics[k] += v
     if not any_index:
         return None
-    return DeepCalls(list(edges.values()), dict(seen), covered, dict(metrics))
+    return DeepCalls(list(edges.values()), dict(seen), covered, dict(metrics), list(impl_edges.values()))
 
 
 def _deep_sync_at(writer, source, target_sha: str, files, module_map, modules, proj_id: str,
@@ -336,6 +343,7 @@ def _deep_sync_at(writer, source, target_sha: str, files, module_map, modules, p
                 continue  # deep identified this call -> drop the fast name-edge (deep edge replaces it)
             yield item
         yield from deep.edges
+        yield from deep.impl_edges  # interface-dispatch bridge (concrete method -> interface method)
 
     live = moved()  # freshness guard before the write: discard a stale revision rather than clobber a newer one
     if live is not None:

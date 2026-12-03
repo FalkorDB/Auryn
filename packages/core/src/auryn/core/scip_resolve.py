@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from auryn.core import scip
 from auryn.core.graph_model import GraphEdge
@@ -95,6 +95,11 @@ class DeepCalls:
     # (drop it) -- while a NON-identified call (ambiguous same-line def / fn-pointer) keeps its fast edge.
     covered_ids: set[str]                # callable ids SCIP defined (analyzed) -- the overlay scope
     metrics: dict
+    impl_edges: list[GraphEdge] = field(default_factory=list)  # method-level IMPLEMENTS (a concrete method ->
+    # the interface method it satisfies), emitted only when resolve_calls(emit_implements=True). Kept OUT of
+    # `edges` because those are CALLS that drive the overlay's fast-edge drop logic; an IMPLEMENTS edge must
+    # not. Lets reachability cross an interface-dispatched call: the call resolves to the interface-method spec
+    # (a bodiless dead-end), and this edge bridges to the concrete impls that carry the reaching body.
 
 
 # A method/function descriptor in SCIP is `<name> '(' <disambiguator>? ')' '.'` -- it always ends `).`.
@@ -198,7 +203,8 @@ def _span(loc: CallableLocation) -> int:
 
 def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
                   *, require_syntactic_call: bool = False, require_call_site: bool = False,
-                  emit_self_calls: bool = False, path_prefix: str = "") -> DeepCalls:
+                  emit_self_calls: bool = False, path_prefix: str = "",
+                  emit_implements: bool = False) -> DeepCalls:
     """Derive precise intra-project CALLS from a SCIP index + the fast pass's callable locations.
 
     A reference occurrence of a callable symbol is attributed to a containing callable (preferring one
@@ -235,7 +241,16 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
     `emit_self_calls`: when True, a call resolved to the ENCLOSING callable yields a self-edge (recursion).
     Languages whose fast pass emits self-CALLS (TypeScript) pass True so the overlay can replace a fast
     recursive edge with a precise one AND so real recursion survives even when a duplicate-named fast guess
-    was dropped; languages whose fast pass omits self-CALLS (Rust) leave it False to stay consistent."""
+    was dropped; languages whose fast pass omits self-CALLS (Rust) leave it False to stay consistent.
+
+    `emit_implements`: when True, derive method-level IMPLEMENTS edges from the SCIP implementation
+    relationships (`DeepCalls.impl_edges`): for each (implementer, implemented) symbol pair where BOTH map to
+    a fast-pass callable (the concrete method and the interface method it satisfies), emit a concrete ->
+    interface IMPLEMENTS edge. This bridges an interface-dispatched call, which resolves only to the bodiless
+    interface-method spec, across to the concrete implementations that carry the reaching body -- so
+    reachability (CALLS u IMPLEMENTS) can cross the dispatch. Opt-in and scoped by construction to languages
+    that flag interface-method locations (only Go today): the interface side of a pair maps to a location only
+    when that location set `is_interface_method`, so a language that doesn't flag them emits nothing here."""
     documents = scip.parse_index(scip_bytes)
     # `path_prefix` re-bases a SCIP index produced for a SUB-DIRECTORY (e.g. scip-go run per Go module with
     # `--module-root=<dir>`, whose document paths are module-relative) back onto the repo-relative paths the
@@ -369,4 +384,28 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
                     {"resolution": "resolved"},
                 )
                 metrics["resolved"] += 1
-    return DeepCalls(list(edges.values()), dict(seen_by_caller), covered_ids, metrics)
+
+    impl_edges: list[GraphEdge] = []
+    if emit_implements:
+        # A concrete method's SymbolInformation carries an is_implementation relationship to each interface
+        # method it satisfies. Map both symbols through `symbol_to_loc` (the interface side resolves only for a
+        # flagged interface-method location, so this is a no-op for non-flagging languages) and emit a
+        # concrete -> interface IMPLEMENTS edge. De-dup across documents (scip-go can report the same pair in
+        # more than one document) and skip a method that "implements" itself.
+        impl_seen: set[tuple[str, str]] = set()
+        for doc in documents:
+            for implementer_sym, implemented_sym in doc.implementations:
+                src = symbol_to_loc.get(implementer_sym)
+                dst = symbol_to_loc.get(implemented_sym)
+                if src is None or dst is None or src.id == dst.id:
+                    continue
+                k = (src.id, dst.id)
+                if k in impl_seen:
+                    continue
+                impl_seen.add(k)
+                impl_edges.append(GraphEdge(
+                    "IMPLEMENTS", src.label, {"id": src.id}, dst.label, {"id": dst.id},
+                    {"resolution": "resolved"},
+                ))
+
+    return DeepCalls(list(edges.values()), dict(seen_by_caller), covered_ids, metrics, impl_edges)

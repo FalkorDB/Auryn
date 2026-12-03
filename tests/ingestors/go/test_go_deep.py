@@ -293,7 +293,7 @@ def test_deep_resolve_modules_unions_edges_and_guards_repo_root(monkeypatch):
         seen_calls.append(("run", containment_root))
         return b"idx:" + os.path.basename(root).encode()
 
-    def fake_resolve(scip_bytes, locations, require_call_site=True, path_prefix=""):
+    def fake_resolve(scip_bytes, locations, require_call_site=True, path_prefix="", emit_implements=False):
         seen_calls.append(("resolve", path_prefix))
         if path_prefix == "svca":
             return _DeepCalls([_calls_edge("svca.fn.A", "svca.fn.hA")], {"svca.fn.A": {"hA"}},
@@ -438,7 +438,7 @@ def test_deep_resolve_modules_runs_scip_in_parallel(monkeypatch):
             live[0] -= 1
         return b"idx"
 
-    def fake_resolve(scip_bytes, locations, require_call_site=True, path_prefix=""):
+    def fake_resolve(scip_bytes, locations, require_call_site=True, path_prefix="", emit_implements=False):
         return _DeepCalls([_calls_edge(f"{path_prefix}.fn.A", f"{path_prefix}.fn.B")], {}, set(), {})
 
     monkeypatch.setattr("auryn.ingestors.go.scip_go.run_scip", fake_run)
@@ -469,7 +469,7 @@ def test_deep_resolve_modules_skips_a_module_that_fails_to_index(monkeypatch):
             raise scip_go.ScipGoUnavailable("svcb won't load")
         return b"ok"
 
-    def fake_resolve(scip_bytes, locations, require_call_site=True, path_prefix=""):
+    def fake_resolve(scip_bytes, locations, require_call_site=True, path_prefix="", emit_implements=False):
         return _DeepCalls([_calls_edge("svca.fn.A", "svca.fn.hA")], {"svca.fn.A": {"hA"}},
                           {"svca.fn.A", "svca.fn.hA"}, {"resolved": 1})
 
@@ -495,7 +495,7 @@ def test_cross_module_fast_edge_is_retained(monkeypatch):
     def fake_run(root, containment_root=None, patterns=()):
         return b"ok"
 
-    def fake_resolve(scip_bytes, locations, require_call_site=True, path_prefix=""):
+    def fake_resolve(scip_bytes, locations, require_call_site=True, path_prefix="", emit_implements=False):
         if path_prefix == "svca":
             return _DeepCalls([], {"svca.fn.A": {"Bar", "Printf"}}, {"svca.fn.A"}, {"external": 2})
         return _DeepCalls([], {}, {"svcb.fn.Bar"}, {})
@@ -545,8 +545,16 @@ def _scip_occ(symbol, line0, is_def=False):
     return body
 
 
-def _scip_index(path, occs):
-    return _lf(2, _lf(1, path.encode()) + b"".join(_lf(2, o) for o in occs))
+def _scip_sym_info(symbol, implements=()):
+    body = _lf(1, symbol.encode())
+    for impl in implements:
+        body += _lf(4, _lf(1, impl.encode()) + _vi((3 << 3) | 0) + _vi(0x1))  # Relationship{symbol, is_impl}
+    return body
+
+
+def _scip_index(path, occs, symbols=()):
+    doc = _lf(1, path.encode()) + b"".join(_lf(2, o) for o in occs) + b"".join(_lf(3, s) for s in symbols)
+    return _lf(2, doc)
 
 
 _IFACE_SRC = b"""package app
@@ -611,3 +619,78 @@ def test_run_scip_forces_vendor_mode_only_when_indexing_deps(monkeypatch):
     monkeypatch.setenv("GOFLAGS", "-tags=integration -mod=mod")
     scip_go.run_scip("/repo/mod", patterns=("x/y/...",))
     assert captured["env"]["GOFLAGS"] == "-tags=integration -mod=vendor"
+
+
+_IFACE_IMPL_SRC = b"""package app
+
+type Greeter interface {
+\tHello() string
+}
+
+type HTMLGreeter struct{}
+
+func (h HTMLGreeter) Hello() string { return sink() }
+
+func sink() string { return "x" }
+
+func useGreeter(g Greeter) string { return g.Hello() }
+"""
+
+
+def test_emit_implements_bridges_interface_dispatch_to_the_concrete_impl():
+    # The end-to-end interface-dispatch reachability bridge on a real Go fixture: the `g.Hello()` dispatch
+    # resolves only to the bodiless interface spec (Greeter.Hello), which reaches nothing; the concrete
+    # HTMLGreeter.Hello carries the body that reaches sink(). The IMPLEMENTS edge SCIP emits from the
+    # implementation relationship lets reachability cross the dispatch (useGreeter -> sink).
+    from auryn.core.scip_resolve import resolve_calls
+    locs = resolution.callable_locations([parse_source(_IFACE_IMPL_SRC, "app/svc.go")], _PROJ)
+    spec = next(loc for loc in locs if loc.name == "Hello" and loc.is_interface_method)
+    impl = next(loc for loc in locs if loc.name == "Hello" and not loc.is_interface_method)
+    sink = next(loc for loc in locs if loc.name == "sink")
+    useg = next(loc for loc in locs if loc.name == "useGreeter")
+    spec_term = "scip-go gomod ex 0 `ex/app`/Greeter#Hello."
+    impl_meth = "scip-go gomod ex 0 `ex/app`/HTMLGreeter#Hello()."
+    sink_fn = "scip-go gomod ex 0 `ex/app`/sink()."
+    occs = [
+        _scip_occ(spec_term, 3, is_def=True),   # interface spec Hello, line 4
+        _scip_occ(impl_meth, 8, is_def=True),   # concrete HTMLGreeter.Hello, line 9
+        _scip_occ(sink_fn, 8),                  # sink() call inside the concrete body, line 9
+        _scip_occ(sink_fn, 10, is_def=True),    # sink def, line 11
+        _scip_occ(spec_term, 12),               # g.Hello() dispatch inside useGreeter, line 13
+    ]
+    symbols = [_scip_sym_info(impl_meth, implements=[spec_term])]
+    deep = resolve_calls(_scip_index("app/svc.go", occs, symbols), locs,
+                         require_call_site=True, emit_implements=True)
+    calls = {(e.from_key["id"], e.to_key["id"]) for e in deep.edges}
+    impls = {(e.rel_type, e.from_key["id"], e.to_key["id"]) for e in deep.impl_edges}
+    # the dispatch resolves to the spec; the concrete body reaches sink; IMPLEMENTS bridges spec<->impl
+    assert (useg.id, spec.id) in calls
+    assert (impl.id, sink.id) in calls
+    assert ("IMPLEMENTS", impl.id, spec.id) in impls
+    # reachability over CALLS u IMPLEMENTS (crossable either way): useGreeter -> sink
+    adj = {}
+    for a, b in calls:
+        adj.setdefault(a, set()).add(b)
+    for _, a, b in impls:
+        adj.setdefault(a, set()).add(b)
+        adj.setdefault(b, set()).add(a)
+    seen, stack = set(), [useg.id]
+    while stack:
+        n = stack.pop()
+        if n in seen:
+            continue
+        seen.add(n)
+        stack.extend(adj.get(n, ()))
+    assert sink.id in seen  # bridged
+    # and WITHOUT the bridge it does not reach -- the dispatch is a dead-end at the spec
+    adj_calls = {}
+    for a, b in calls:
+        adj_calls.setdefault(a, set()).add(b)
+    seen2, stack2 = set(), [useg.id]
+    while stack2:
+        n = stack2.pop()
+        if n in seen2:
+            continue
+        seen2.add(n)
+        stack2.extend(adj_calls.get(n, ()))
+    assert sink.id not in seen2

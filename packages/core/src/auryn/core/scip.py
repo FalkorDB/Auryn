@@ -53,6 +53,11 @@ class Document:
     occurrences: tuple[Occurrence, ...]
     language: str = ""  # Document.language(4): the indexer's language name ("TypeScript", "go", "CPP", ...),
     # casing varies by indexer; "" when the index omits it. Used by the generic importer to tag File nodes.
+    implementations: tuple[tuple[str, str], ...] = ()  # (implementer_symbol, implemented_symbol) pairs from
+    # Document.symbols(3) SymbolInformation.relationships(4) where is_implementation(3) is set -- e.g. a
+    # concrete method `T#M().` is_implementation of an interface method `I#M.`. Lets the deep pass bridge an
+    # interface-dispatched call (which resolves only to the interface method spec, a dead-end for
+    # reachability) across to the concrete implementations that actually carry the body (see scip_resolve).
 
 
 def _read_varint(data: bytes, i: int) -> tuple[int, int]:
@@ -144,10 +149,35 @@ def _parse_occurrence(data: bytes) -> Occurrence | None:
                       is_definition=bool(roles & SYMBOL_ROLE_DEFINITION))
 
 
+def _parse_symbol_information(data: bytes) -> tuple[str, tuple[str, ...]]:
+    """Decode a SymbolInformation{symbol=1, relationships=4} into (symbol, implemented_symbols) -- the
+    symbols it IS AN IMPLEMENTATION OF. Each Relationship{symbol=1, is_implementation=3(bool)} names a
+    related symbol; we keep only those flagged is_implementation. scip-go sets this on a concrete method
+    for each interface method it satisfies (`T#M().` -> `I#M.`); emitting nothing for types without an
+    implements relationship keeps the pairs method-level, which is what reachability needs."""
+    symbol = ""
+    implemented: list[str] = []
+    for field_num, wire, value in _fields(data):
+        if field_num == 1 and wire == _WIRE_LEN:  # symbol
+            symbol = value.decode("utf-8", "replace")
+        elif field_num == 4 and wire == _WIRE_LEN:  # relationships (repeated Relationship)
+            rel_symbol = ""
+            is_impl = False
+            for rf, rw, rv in _fields(value):
+                if rf == 1 and rw == _WIRE_LEN:  # Relationship.symbol
+                    rel_symbol = rv.decode("utf-8", "replace")
+                elif rf == 3 and rw == _WIRE_VARINT:  # Relationship.is_implementation
+                    is_impl = bool(rv)
+            if is_impl and rel_symbol:
+                implemented.append(rel_symbol)
+    return symbol, tuple(implemented)
+
+
 def _parse_document(data: bytes) -> Document:
     relative_path = ""
     language = ""
     occurrences: list[Occurrence] = []
+    implementations: list[tuple[str, str]] = []
     for field_num, wire, value in _fields(data):
         if field_num == 1 and wire == _WIRE_LEN:  # relative_path
             relative_path = value.decode("utf-8", "replace")
@@ -155,9 +185,14 @@ def _parse_document(data: bytes) -> Document:
             occ = _parse_occurrence(value)
             if occ is not None:
                 occurrences.append(occ)
+        elif field_num == 3 and wire == _WIRE_LEN:  # symbols (repeated SymbolInformation)
+            sym, implemented = _parse_symbol_information(value)
+            if sym:
+                implementations.extend((sym, impl) for impl in implemented)
         elif field_num == 4 and wire == _WIRE_LEN:  # language
             language = value.decode("utf-8", "replace")
-    return Document(relative_path=relative_path, occurrences=tuple(occurrences), language=language)
+    return Document(relative_path=relative_path, occurrences=tuple(occurrences), language=language,
+                    implementations=tuple(implementations))
 
 
 def parse_index(data: bytes) -> list[Document]:
