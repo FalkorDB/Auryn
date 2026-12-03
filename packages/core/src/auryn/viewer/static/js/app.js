@@ -14,19 +14,36 @@ const SIDE_DEFAULT_W = 328;
 const SIDE_MIN_W = 300;
 const SIDE_MAX_W = 720;
 const SIDE_KEY_STEP = 16;
+const GRAPH_MIN_W = 48;
 let preferredSideWidth = SIDE_DEFAULT_W;
 
 function maxSidePanelWidth() {
-  return Math.max(SIDE_MIN_W, Math.min(SIDE_MAX_W, window.innerWidth - 2 * 16 - 48));
+  const gap = parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--gap"));
+  return Math.max(0, Math.min(SIDE_MAX_W, window.innerWidth - 2 * gap - GRAPH_MIN_W));
+}
+
+function minSidePanelWidth() {
+  return Math.min(SIDE_MIN_W, maxSidePanelWidth());
 }
 
 function clampSideWidth(width) {
   const value = Number.isFinite(width) ? width : SIDE_DEFAULT_W;
-  return Math.round(Math.min(maxSidePanelWidth(), Math.max(SIDE_MIN_W, value)));
+  return Math.round(Math.min(maxSidePanelWidth(), Math.max(minSidePanelWidth(), value)));
 }
 
 function sidePanelWidth() {
-  return parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--side-w")) || SIDE_DEFAULT_W;
+  const width = parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--side-w"));
+  return Number.isFinite(width) ? width : SIDE_DEFAULT_W;
+}
+
+function withStorage(action) {
+  try {
+    return action(localStorage);
+  } catch (error) {
+    if (!(error instanceof DOMException) || !["SecurityError", "QuotaExceededError"].includes(error.name)) throw error;
+    console.warn("Viewer preferences could not be saved or restored:", error);
+    return null;
+  }
 }
 
 function setSidePanelWidth(width, { persist = true } = {}) {
@@ -34,11 +51,11 @@ function setSidePanelWidth(width, { persist = true } = {}) {
   document.documentElement.style.setProperty("--side-w", `${clamped}px`);
   const handle = $("side-resizer");
   handle.setAttribute("aria-valuenow", String(clamped));
-  handle.setAttribute("aria-valuemin", String(SIDE_MIN_W));
+  handle.setAttribute("aria-valuemin", String(minSidePanelWidth()));
   handle.setAttribute("aria-valuemax", String(maxSidePanelWidth()));
   if (persist) {
-    preferredSideWidth = clamped;
-    localStorage.setItem(SIDE_WIDTH_KEY, String(clamped));
+    preferredSideWidth = Math.round(Math.min(SIDE_MAX_W, Math.max(SIDE_MIN_W, width)));
+    withStorage((storage) => storage.setItem(SIDE_WIDTH_KEY, String(preferredSideWidth)));
   }
 }
 
@@ -52,7 +69,7 @@ function setSidePanelOpen(open) {
 }
 
 function initSidePanel() {
-  const storedWidth = Number(localStorage.getItem(SIDE_WIDTH_KEY));
+  const storedWidth = Number(withStorage((storage) => storage.getItem(SIDE_WIDTH_KEY)));
   preferredSideWidth = Number.isFinite(storedWidth) && storedWidth > 0 ? storedWidth : SIDE_DEFAULT_W;
   setSidePanelWidth(preferredSideWidth, { persist: false });
   setSidePanelOpen(window.innerWidth > 820);
@@ -78,14 +95,14 @@ function initSidePanel() {
   });
   window.addEventListener("pointermove", (event) => {
     if (event.pointerId !== pointerId) return;
-    dragWidth = startWidth + event.clientX - startX;
+    dragWidth = clampSideWidth(startWidth + event.clientX - startX);
     setSidePanelWidth(dragWidth, { persist: false });
   });
   const finishResize = (event) => {
     if (event.pointerId !== pointerId) return;
     pointerId = null;
     document.body.classList.remove("side-resizing");
-    setSidePanelWidth(sidePanelWidth());
+    setSidePanelWidth(dragWidth);
   };
   window.addEventListener("pointerup", finishResize);
   window.addEventListener("pointercancel", finishResize);
@@ -93,7 +110,7 @@ function initSidePanel() {
     let width;
     if (event.key === "ArrowLeft") width = sidePanelWidth() - SIDE_KEY_STEP;
     else if (event.key === "ArrowRight") width = sidePanelWidth() + SIDE_KEY_STEP;
-    else if (event.key === "Home") width = SIDE_MIN_W;
+    else if (event.key === "Home") width = minSidePanelWidth();
     else if (event.key === "End") width = maxSidePanelWidth();
     else return;
     event.preventDefault();
@@ -223,7 +240,7 @@ async function loadGraphList() {
   refs.picker.innerHTML =
     `<option value="">No graph</option>` +
     graphs.map((g) => `<option value="${P.esc(g)}">${P.esc(g)}</option>`).join("");
-  const last = localStorage.getItem(LAST_GRAPH_KEY);
+  const last = withStorage((storage) => storage.getItem(LAST_GRAPH_KEY));
   const pick = graphs.includes(last) ? last : graphs.length === 1 ? graphs[0] : "";
   if (pick) { refs.picker.value = pick; selectGraph(pick); }
 }
@@ -239,7 +256,7 @@ async function selectGraph(name) {
   resetCommunityColoring();
 
   if (!name) {
-    localStorage.removeItem(LAST_GRAPH_KEY);
+    withStorage((storage) => storage.removeItem(LAST_GRAPH_KEY));
     refs.status.hidden = true; refs.controls.hidden = true;
     P.renderCategories(refs.cats, refs.catsEmpty, { nodes: [] }, palette, () => {});
     P.renderRelationships(refs.rels, refs.relsEmpty, { edges: [] });
@@ -247,7 +264,7 @@ async function selectGraph(name) {
     setVeil(true, "Select a graph to begin");
     return;
   }
-  localStorage.setItem(LAST_GRAPH_KEY, name);
+  withStorage((storage) => storage.setItem(LAST_GRAPH_KEY, name));
   refs.status.hidden = false; refs.controls.hidden = false;
   setVeil(true, "Loading…");
 

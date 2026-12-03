@@ -72,7 +72,9 @@ def test_graph_status_counts_are_inside_the_left_panel(falkordb_connection):
 
 
 def test_status_footer_stays_hidden_until_a_graph_is_loaded(falkordb_connection):
-    css = _client(falkordb_connection).get("/css/app.css").get_data(as_text=True)
+    client = _client(falkordb_connection)
+    assert "hidden" in _page(client)["status"]["attrs"]
+    css = client.get("/css/app.css").get_data(as_text=True)
 
     assert ".status[hidden] { display: none; }" in css
 
