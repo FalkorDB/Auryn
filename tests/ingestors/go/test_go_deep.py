@@ -183,7 +183,7 @@ def _depth(graph, name):
 
 
 def test_deep_falls_back_to_treesitter_when_unavailable(graph, monkeypatch):
-    def _boom(_root, containment_root=None):
+    def _boom(_root, containment_root=None, patterns=()):
         raise scip_go.ScipGoUnavailable("forced: no scip-go in this test")
 
     monkeypatch.setattr(scip_go, "run_scip", _boom)
@@ -289,7 +289,7 @@ def test_deep_resolve_modules_unions_edges_and_guards_repo_root(monkeypatch):
             _loc("svcb.fn.B", "B", "svcb/b.go"), _loc("svcb.fn.hB", "hB", "svcb/b.go")]
     seen_calls = []
 
-    def fake_run(root, containment_root=None):
+    def fake_run(root, containment_root=None, patterns=()):
         seen_calls.append(("run", containment_root))
         return b"idx:" + os.path.basename(root).encode()
 
@@ -311,6 +311,114 @@ def test_deep_resolve_modules_unions_edges_and_guards_repo_root(monkeypatch):
     assert all(c == "/repo/checkout" for t, c in seen_calls if t == "run")
 
 
+class _ModReq:
+    def __init__(self, d, reqs):
+        self.dir = d
+        self.requires = reqs
+
+
+def test_deep_indexes_vendored_deps_when_present(monkeypatch):
+    # With --include-deps the parse set includes vendored files (a location with a vendor/ path), so scip-go
+    # must be told to index each required module's packages too -- its default ./... skips vendor/, leaving
+    # every call INTO a dependency unresolved (the app->dep reachability gap this fix closes).
+    from auryn.ingestors.go.gomod import GoRequire
+    mods = [_ModReq("", [GoRequire("github.com/acme/dep", "v1.0.0", False),
+                         GoRequire("golang.org/x/text", "v0.3.0", True)])]
+    locs = [_loc("app.fn.A", "A", "main.go"),
+            _loc("dep.fn.X", "X", "vendor/github.com/acme/dep/x.go")]  # a VENDORED callable -> has_vendored
+    seen = {}
+
+    def fake_run(root, containment_root=None, patterns=()):
+        seen["patterns"] = patterns
+        return b"idx"
+
+    monkeypatch.setattr("auryn.ingestors.go.scip_go.run_scip", fake_run)
+    monkeypatch.setattr("auryn.core.scip_resolve.resolve_calls",
+                        lambda *a, **k: _DeepCalls([], {}, set(), {"resolved": 0}))
+    _gs._deep_resolve_modules("/repo", mods, locs)
+    assert seen["patterns"] == ("github.com/acme/dep/...", "golang.org/x/text/...")
+
+
+def test_deep_skips_dep_indexing_without_vendored_code(monkeypatch):
+    # No vendored code in the graph (the default -- no --include-deps) -> no dep patterns, so we don't pay
+    # to index dependencies whose nodes aren't even present. Byte-identical to the pre-fix behaviour.
+    from auryn.ingestors.go.gomod import GoRequire
+    mods = [_ModReq("", [GoRequire("github.com/acme/dep", "v1.0.0", False)])]
+    locs = [_loc("app.fn.A", "A", "main.go")]  # no vendor/ path
+    seen = {}
+
+    def fake_run(root, containment_root=None, patterns=()):
+        seen["patterns"] = patterns
+        return b"idx"
+
+    monkeypatch.setattr("auryn.ingestors.go.scip_go.run_scip", fake_run)
+    monkeypatch.setattr("auryn.core.scip_resolve.resolve_calls",
+                        lambda *a, **k: _DeepCalls([], {}, set(), {"resolved": 0}))
+    _gs._deep_resolve_modules("/repo", mods, locs)
+    assert seen["patterns"] == ()
+
+
+def test_deep_does_not_treat_a_myvendor_dir_as_vendored(monkeypatch):
+    # "vendor/" must match a DIRECTORY component, not a substring: an ordinary `myvendor/helper.go` holds no
+    # vendored dep code, so it must NOT trigger dependency indexing (CodeRabbit).
+    from auryn.ingestors.go.gomod import GoRequire
+    mods = [_ModReq("", [GoRequire("github.com/acme/dep", "v1.0.0", False)])]
+    locs = [_loc("app.fn.A", "A", "myvendor/helper.go")]  # "vendor" is a SUBSTRING, not a path segment
+    seen = {}
+
+    def fake_run(root, containment_root=None, patterns=()):
+        seen["patterns"] = patterns
+        return b"idx"
+
+    monkeypatch.setattr("auryn.ingestors.go.scip_go.run_scip", fake_run)
+    monkeypatch.setattr("auryn.core.scip_resolve.resolve_calls",
+                        lambda *a, **k: _DeepCalls([], {}, set(), {"resolved": 0}))
+    _gs._deep_resolve_modules("/repo", mods, locs)
+    assert seen["patterns"] == ()
+
+
+def test_deep_does_not_treat_a_nested_vendor_package_as_vendored(monkeypatch):
+    # Go vendors a module's deps ONLY at its root (`<module>/vendor/...`). An ordinary package directory
+    # that happens to be named `vendor` deeper in the tree (`store/vendor/helper.go`) is NOT vendored
+    # dependency code, so it must not trigger dependency indexing (Copilot). The check is module-relative.
+    from auryn.ingestors.go.gomod import GoRequire
+    mods = [_ModReq("", [GoRequire("github.com/acme/dep", "v1.0.0", False)])]
+    locs = [_loc("app.fn.A", "A", "store/vendor/helper.go")]  # `vendor` is NOT at the module root
+    seen = {}
+
+    def fake_run(root, containment_root=None, patterns=()):
+        seen["patterns"] = patterns
+        return b"idx"
+
+    monkeypatch.setattr("auryn.ingestors.go.scip_go.run_scip", fake_run)
+    monkeypatch.setattr("auryn.core.scip_resolve.resolve_calls",
+                        lambda *a, **k: _DeepCalls([], {}, set(), {"resolved": 0}))
+    _gs._deep_resolve_modules("/repo", mods, locs)
+    assert seen["patterns"] == ()
+
+
+def test_deep_gates_dep_indexing_per_module(monkeypatch):
+    # Only the module that OWNS vendored code gets its requires expanded: a vendored `svca` must not force a
+    # non-vendored `svcb` to index its dependency packages (Copilot/CodeRabbit).
+    from auryn.ingestors.go.gomod import GoRequire
+    mods = [_ModReq("svca", [GoRequire("github.com/acme/dep", "v1.0.0", False)]),
+            _ModReq("svcb", [GoRequire("golang.org/x/text", "v0.3.0", False)])]
+    locs = [_loc("svca.dep.X", "X", "svca/vendor/github.com/acme/dep/x.go"),  # svca HAS vendored code
+            _loc("svcb.fn.B", "B", "svcb/b.go")]                               # svcb does NOT
+    seen = {}
+
+    def fake_run(root, containment_root=None, patterns=()):
+        seen[os.path.basename(root)] = patterns
+        return b"idx"
+
+    monkeypatch.setattr("auryn.ingestors.go.scip_go.run_scip", fake_run)
+    monkeypatch.setattr("auryn.core.scip_resolve.resolve_calls",
+                        lambda *a, **k: _DeepCalls([], {}, set(), {"resolved": 0}))
+    _gs._deep_resolve_modules("/repo", mods, locs)
+    assert seen["svca"] == ("github.com/acme/dep/...",)  # owns vendored code -> requires expanded
+    assert seen["svcb"] == ()                            # no vendored code -> not expanded
+
+
 def test_deep_resolve_modules_runs_scip_in_parallel(monkeypatch):
     # The per-module scip-go subprocesses run CONCURRENTLY -> wall time ~= the slowest module, not the sum.
     import threading
@@ -321,7 +429,7 @@ def test_deep_resolve_modules_runs_scip_in_parallel(monkeypatch):
     live = [0]
     peak = [0]
 
-    def fake_run(root, containment_root=None):
+    def fake_run(root, containment_root=None, patterns=()):
         with lock:
             live[0] += 1
             peak[0] = max(peak[0], live[0])
@@ -356,7 +464,7 @@ def test_deep_resolve_modules_skips_a_module_that_fails_to_index(monkeypatch):
     mods = [_Mod("svca"), _Mod("svcb")]
     locs = [_loc("svca.fn.A", "A", "svca/a.go"), _loc("svca.fn.hA", "hA", "svca/a.go")]
 
-    def fake_run(root, containment_root=None):
+    def fake_run(root, containment_root=None, patterns=()):
         if root.endswith("svcb"):
             raise scip_go.ScipGoUnavailable("svcb won't load")
         return b"ok"
@@ -373,7 +481,7 @@ def test_deep_resolve_modules_skips_a_module_that_fails_to_index(monkeypatch):
 
     # but if EVERY module fails, return None (full fast fallback)
     monkeypatch.setattr("auryn.ingestors.go.scip_go.run_scip",
-                        lambda root, containment_root=None: (_ for _ in ()).throw(scip_go.ScipGoUnavailable("x")))
+                        lambda root, containment_root=None, patterns=(): (_ for _ in ()).throw(scip_go.ScipGoUnavailable("x")))
     assert _gs._deep_resolve_modules("/repo", mods, locs) is None
 
 
@@ -384,7 +492,7 @@ def test_cross_module_fast_edge_is_retained(monkeypatch):
     mods = [_Mod("svca"), _Mod("svcb")]
     locs = [_loc("svca.fn.A", "A", "svca/a.go"), _loc("svcb.fn.Bar", "Bar", "svcb/b.go")]
 
-    def fake_run(root, containment_root=None):
+    def fake_run(root, containment_root=None, patterns=()):
         return b"ok"
 
     def fake_resolve(scip_bytes, locations, require_call_site=True, path_prefix=""):
@@ -471,3 +579,35 @@ def test_term_occurrence_resolves_through_the_go_interface_location():
             _scip_occ(term, 7)]               # the g.Hello() dispatch, line 8 (inside useGreeter)
     deep = resolve_calls(_scip_index("app/svc.go", occs), locs, require_call_site=True)
     assert (useg.id, hello.id) in {(e.from_key["id"], e.to_key["id"]) for e in deep.edges}
+
+
+def test_run_scip_forces_vendor_mode_only_when_indexing_deps(monkeypatch):
+    # When dep patterns are passed (the graph has vendored code), scip-go must resolve those import paths
+    # to the VENDORED tree, not the module cache, or the SCIP paths won't join the vendored nodes (cubic
+    # #909). We force that with GOFLAGS=-mod=vendor -- but only for the dep-indexing run, and preserving
+    # the caller's other GOFLAGS. Clear the ambient GOFLAGS so the test doesn't depend on the dev's env.
+    from auryn.core import scip_runner
+
+    monkeypatch.delenv("GOFLAGS", raising=False)
+    captured = {}
+    monkeypatch.setattr(scip_go, "_tool_command", lambda: ["scip-go"])
+    monkeypatch.setattr(scip_runner, "is_inside", lambda *a, **k: False)
+
+    def fake_run_indexer(argv, *, cwd, out_path, timeout, tool, unavailable, env):
+        captured["argv"] = list(argv)
+        captured["env"] = dict(env)
+        return b"idx"
+
+    monkeypatch.setattr(scip_runner, "run_indexer", fake_run_indexer)
+
+    scip_go.run_scip("/repo/mod", patterns=("github.com/acme/dep/...",))
+    assert "./..." in captured["argv"] and "github.com/acme/dep/..." in captured["argv"]
+    assert captured["env"]["GOFLAGS"] == "-mod=vendor"  # forced to the vendored tree
+
+    scip_go.run_scip("/repo/mod")  # no deps -> no forced vendor mode (a non-vendored repo has no vendor/)
+    assert "GOFLAGS" not in captured["env"]
+
+    # the caller's other GOFLAGS are preserved; only -mod is overridden (our -mod=vendor wins).
+    monkeypatch.setenv("GOFLAGS", "-tags=integration -mod=mod")
+    scip_go.run_scip("/repo/mod", patterns=("x/y/...",))
+    assert captured["env"]["GOFLAGS"] == "-tags=integration -mod=vendor"

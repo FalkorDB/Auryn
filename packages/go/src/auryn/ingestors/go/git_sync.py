@@ -178,6 +178,37 @@ def _deep_resolve_modules(workdir: str, modules, locations):
     for loc in locations:
         defn_modules[loc.name].add(_module_of(loc.rel_path))
 
+    # When the graph HAS vendored dependency code (--include-deps: the fast pass parsed vendor/ files, so
+    # `locations` include vendored callables), tell scip-go to index that module's required packages too --
+    # otherwise its default `./...` skips vendor/ and every call INTO a dependency is marked external and
+    # can't resolve to the vendored node (the app->dep reachability gap).
+    #
+    # Gate it PER MODULE, two ways, so we never pay to index deps whose nodes aren't in the graph:
+    #  - a path is vendored only when its MODULE-RELATIVE remainder starts with `vendor/` (Go vendors a
+    #    module's deps at its ROOT, `<module>/vendor/...`) -- NOT any `vendor` path segment, which would
+    #    misread an ordinary `myvendor/helper.go` OR a nested package dir `store/vendor/helper.go` as
+    #    vendored (CodeRabbit/Copilot). This mirrors gomod.import_path_for_dir's vendor rule;
+    #  - only a module that actually OWNS vendored code gets its requires expanded, so a vendored `svca`
+    #    doesn't force a non-vendored `svcb` to index its dependency/cache packages (Copilot/CodeRabbit).
+    # No vendored code -> empty patterns -> byte-identical to the old behaviour.
+    def _vendored_module(rel_path: str) -> "str | None":
+        mdir = _module_of(rel_path)
+        p = str(rel_path or "").replace("\\", "/").lstrip("/")
+        rest = p[len(mdir):].lstrip("/") if mdir else p  # path relative to its owning module root
+        return mdir if rest.startswith("vendor/") else None
+
+    modules_with_vendor: set[str] = set()
+    for loc in locations:
+        owner = _vendored_module(loc.rel_path)
+        if owner is not None:
+            modules_with_vendor.add(owner)
+    dep_patterns_by_dir: dict[str, tuple[str, ...]] = {}
+    for m in modules:
+        mdir = str(getattr(m, "dir", "") or "").replace("\\", "/").strip("/")
+        if mdir in modules_with_vendor:
+            dep_patterns_by_dir[mdir] = tuple(
+                f"{r.module_path}/..." for r in getattr(m, "requires", ()) if r.module_path)
+
     edges: dict[tuple, object] = {}
     seen: dict[str, set[str]] = defaultdict(set)
     covered: set[str] = set()
@@ -190,7 +221,8 @@ def _deep_resolve_modules(workdir: str, modules, locations):
         sequential below. Returns (mdir, DeepCalls|None); None = this module didn't index (skipped)."""
         mod_root = os.path.join(workdir, mdir) if mdir else workdir
         try:
-            scip_bytes = scip_go.run_scip(mod_root, containment_root=workdir)
+            scip_bytes = scip_go.run_scip(mod_root, containment_root=workdir,
+                                          patterns=dep_patterns_by_dir.get(mdir, ()))
         except scip_go.ScipGoUnavailable as exc:
             logger.warning("go deep pass: module %r did not index (%s); skipping", mdir or ".", exc)
             return mdir, None
