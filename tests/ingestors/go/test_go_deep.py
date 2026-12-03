@@ -183,7 +183,7 @@ def _depth(graph, name):
 
 
 def test_deep_falls_back_to_treesitter_when_unavailable(graph, monkeypatch):
-    def _boom(_root, containment_root=None):
+    def _boom(_root, containment_root=None, patterns=()):
         raise scip_go.ScipGoUnavailable("forced: no scip-go in this test")
 
     monkeypatch.setattr(scip_go, "run_scip", _boom)
@@ -289,7 +289,7 @@ def test_deep_resolve_modules_unions_edges_and_guards_repo_root(monkeypatch):
             _loc("svcb.fn.B", "B", "svcb/b.go"), _loc("svcb.fn.hB", "hB", "svcb/b.go")]
     seen_calls = []
 
-    def fake_run(root, containment_root=None):
+    def fake_run(root, containment_root=None, patterns=()):
         seen_calls.append(("run", containment_root))
         return b"idx:" + os.path.basename(root).encode()
 
@@ -311,6 +311,53 @@ def test_deep_resolve_modules_unions_edges_and_guards_repo_root(monkeypatch):
     assert all(c == "/repo/checkout" for t, c in seen_calls if t == "run")
 
 
+class _ModReq:
+    def __init__(self, d, reqs):
+        self.dir = d
+        self.requires = reqs
+
+
+def test_deep_indexes_vendored_deps_when_present(monkeypatch):
+    # With --include-deps the parse set includes vendored files (a location with a vendor/ path), so scip-go
+    # must be told to index each required module's packages too -- its default ./... skips vendor/, leaving
+    # every call INTO a dependency unresolved (the app->dep reachability gap this fix closes).
+    from auryn.ingestors.go.gomod import GoRequire
+    mods = [_ModReq("", [GoRequire("github.com/acme/dep", "v1.0.0", False),
+                         GoRequire("golang.org/x/text", "v0.3.0", True)])]
+    locs = [_loc("app.fn.A", "A", "main.go"),
+            _loc("dep.fn.X", "X", "vendor/github.com/acme/dep/x.go")]  # a VENDORED callable -> has_vendored
+    seen = {}
+
+    def fake_run(root, containment_root=None, patterns=()):
+        seen["patterns"] = patterns
+        return b"idx"
+
+    monkeypatch.setattr("auryn.ingestors.go.scip_go.run_scip", fake_run)
+    monkeypatch.setattr("auryn.core.scip_resolve.resolve_calls",
+                        lambda *a, **k: _DeepCalls([], {}, set(), {"resolved": 0}))
+    _gs._deep_resolve_modules("/repo", mods, locs)
+    assert seen["patterns"] == ("github.com/acme/dep/...", "golang.org/x/text/...")
+
+
+def test_deep_skips_dep_indexing_without_vendored_code(monkeypatch):
+    # No vendored code in the graph (the default -- no --include-deps) -> no dep patterns, so we don't pay
+    # to index dependencies whose nodes aren't even present. Byte-identical to the pre-fix behaviour.
+    from auryn.ingestors.go.gomod import GoRequire
+    mods = [_ModReq("", [GoRequire("github.com/acme/dep", "v1.0.0", False)])]
+    locs = [_loc("app.fn.A", "A", "main.go")]  # no vendor/ path
+    seen = {}
+
+    def fake_run(root, containment_root=None, patterns=()):
+        seen["patterns"] = patterns
+        return b"idx"
+
+    monkeypatch.setattr("auryn.ingestors.go.scip_go.run_scip", fake_run)
+    monkeypatch.setattr("auryn.core.scip_resolve.resolve_calls",
+                        lambda *a, **k: _DeepCalls([], {}, set(), {"resolved": 0}))
+    _gs._deep_resolve_modules("/repo", mods, locs)
+    assert seen["patterns"] == ()
+
+
 def test_deep_resolve_modules_runs_scip_in_parallel(monkeypatch):
     # The per-module scip-go subprocesses run CONCURRENTLY -> wall time ~= the slowest module, not the sum.
     import threading
@@ -321,7 +368,7 @@ def test_deep_resolve_modules_runs_scip_in_parallel(monkeypatch):
     live = [0]
     peak = [0]
 
-    def fake_run(root, containment_root=None):
+    def fake_run(root, containment_root=None, patterns=()):
         with lock:
             live[0] += 1
             peak[0] = max(peak[0], live[0])
@@ -356,7 +403,7 @@ def test_deep_resolve_modules_skips_a_module_that_fails_to_index(monkeypatch):
     mods = [_Mod("svca"), _Mod("svcb")]
     locs = [_loc("svca.fn.A", "A", "svca/a.go"), _loc("svca.fn.hA", "hA", "svca/a.go")]
 
-    def fake_run(root, containment_root=None):
+    def fake_run(root, containment_root=None, patterns=()):
         if root.endswith("svcb"):
             raise scip_go.ScipGoUnavailable("svcb won't load")
         return b"ok"
@@ -373,7 +420,7 @@ def test_deep_resolve_modules_skips_a_module_that_fails_to_index(monkeypatch):
 
     # but if EVERY module fails, return None (full fast fallback)
     monkeypatch.setattr("auryn.ingestors.go.scip_go.run_scip",
-                        lambda root, containment_root=None: (_ for _ in ()).throw(scip_go.ScipGoUnavailable("x")))
+                        lambda root, containment_root=None, patterns=(): (_ for _ in ()).throw(scip_go.ScipGoUnavailable("x")))
     assert _gs._deep_resolve_modules("/repo", mods, locs) is None
 
 
@@ -384,7 +431,7 @@ def test_cross_module_fast_edge_is_retained(monkeypatch):
     mods = [_Mod("svca"), _Mod("svcb")]
     locs = [_loc("svca.fn.A", "A", "svca/a.go"), _loc("svcb.fn.Bar", "Bar", "svcb/b.go")]
 
-    def fake_run(root, containment_root=None):
+    def fake_run(root, containment_root=None, patterns=()):
         return b"ok"
 
     def fake_resolve(scip_bytes, locations, require_call_site=True, path_prefix=""):

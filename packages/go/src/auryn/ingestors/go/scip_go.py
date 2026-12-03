@@ -49,10 +49,18 @@ def ensure_tool() -> None:
     _tool_command()
 
 
-def run_scip(root: str, containment_root: str | None = None) -> bytes:
+def run_scip(root: str, containment_root: str | None = None, patterns: "tuple[str, ...]" = ()) -> bytes:
     """Run `scip-go index` over the module at `root` and return the raw `index.scip` bytes. Raises
     ScipGoUnavailable on any failure (tool missing, timeout, no output) so the caller can fall back to the
     fast pass. `root` must be a Go module directory (a go.mod) on disk.
+
+    `patterns` = extra package patterns to index BEYOND the module's own `./...`. scip-go's default
+    (`./...`) EXCLUDES `vendor/` (Go tooling treats it specially), so a vendored dependency's functions are
+    never INDEXED -- a call into one is marked `external` and can't resolve to the vendored node the fast
+    pass ingested (the app->dep reachability gap). Passing each required module's `<path>/...` pattern makes
+    scip-go emit SCIP documents for those (vendored) packages too, so calls into them resolve. Only passed
+    when the graph actually HAS the dep nodes (`--include-deps`); indexing deps is the dominant cost, so it
+    is opt-in per that.
 
     `containment_root` (default `root`) is the trust boundary for the tool-location check: we refuse a
     scip-go binary that lives inside it. The per-module caller passes the WHOLE repo checkout here, so a
@@ -76,5 +84,7 @@ def run_scip(root: str, containment_root: str | None = None) -> bytes:
     with tempfile.TemporaryDirectory() as tmp:
         out_path = os.path.join(tmp, "index.scip")
         argv = [*cmd, "index", "-q", f"--module-root={root}", "-o", out_path]
+        if patterns:  # explicit patterns must re-list the module's own packages (./...) alongside the deps
+            argv += ["./...", *patterns]
         return scip_runner.run_indexer(argv, cwd=root, out_path=out_path, timeout=_SCIP_TIMEOUT_SECONDS,
                                        tool="scip-go", unavailable=ScipGoUnavailable, env=env)

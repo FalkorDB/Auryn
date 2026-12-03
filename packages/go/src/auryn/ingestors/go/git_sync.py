@@ -178,6 +178,21 @@ def _deep_resolve_modules(workdir: str, modules, locations):
     for loc in locations:
         defn_modules[loc.name].add(_module_of(loc.rel_path))
 
+    # When the graph HAS vendored dependency code (--include-deps: the fast pass parsed vendor/ files, so
+    # `locations` include vendored callables), tell scip-go to index each required module's packages too --
+    # otherwise its default `./...` skips vendor/ and every call INTO a dependency is marked external and
+    # can't resolve to the vendored node (the app->dep reachability gap). Keyed by the same normalized
+    # module dir as `mod_dirs`, so a per-module index gets exactly its own requires. No vendored code in the
+    # graph -> empty patterns -> byte-identical to the old behaviour (and we don't pay to index deps whose
+    # nodes aren't even present).
+    has_vendored = any("vendor/" in (loc.rel_path or "") for loc in locations)
+    dep_patterns_by_dir: dict[str, tuple[str, ...]] = {}
+    if has_vendored:
+        for m in modules:
+            mdir = str(getattr(m, "dir", "") or "").replace("\\", "/").strip("/")
+            dep_patterns_by_dir[mdir] = tuple(
+                f"{r.module_path}/..." for r in getattr(m, "requires", ()) if r.module_path)
+
     edges: dict[tuple, object] = {}
     seen: dict[str, set[str]] = defaultdict(set)
     covered: set[str] = set()
@@ -190,7 +205,8 @@ def _deep_resolve_modules(workdir: str, modules, locations):
         sequential below. Returns (mdir, DeepCalls|None); None = this module didn't index (skipped)."""
         mod_root = os.path.join(workdir, mdir) if mdir else workdir
         try:
-            scip_bytes = scip_go.run_scip(mod_root, containment_root=workdir)
+            scip_bytes = scip_go.run_scip(mod_root, containment_root=workdir,
+                                          patterns=dep_patterns_by_dir.get(mdir, ()))
         except scip_go.ScipGoUnavailable as exc:
             logger.warning("go deep pass: module %r did not index (%s); skipping", mdir or ".", exc)
             return mdir, None
