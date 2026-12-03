@@ -86,5 +86,13 @@ def run_scip(root: str, containment_root: str | None = None, patterns: "tuple[st
         argv = [*cmd, "index", "-q", f"--module-root={root}", "-o", out_path]
         if patterns:  # explicit patterns must re-list the module's own packages (./...) alongside the deps
             argv += ["./...", *patterns]
+            # The dep patterns only pay off against the VENDORED copies (their SCIP paths must be
+            # `vendor/<import-path>/...` to join the fast pass's vendored nodes). Go uses the vendored
+            # tree automatically only for a module whose go directive is >=1.14 and when -mod isn't
+            # overridden; an older directive or a `GOFLAGS=-mod=mod` would load from the module CACHE
+            # instead, whose `$GOPATH/pkg/mod/...` paths don't match and so resolve nothing (cubic #909).
+            # Force vendor mode for this run so the paths always line up (we only reach here when the
+            # graph HAS vendored code, so a vendor/ dir is guaranteed to exist).
+            env["GOFLAGS"] = "-mod=vendor"
         return scip_runner.run_indexer(argv, cwd=root, out_path=out_path, timeout=_SCIP_TIMEOUT_SECONDS,
                                        tool="scip-go", unavailable=ScipGoUnavailable, env=env)
