@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 import os
 from collections.abc import Sequence
+from concurrent.futures import FIRST_COMPLETED, wait
 from pathlib import Path
 
 import jedi
@@ -206,6 +207,49 @@ def _batches(items: list, size: int) -> list[list]:
     return [items[i : i + size] for i in range(0, len(items), size)]
 
 
+_STALL_SECONDS = 900.0  # no batch finished for this long -> the pool is wedged, not slow
+
+
+def _stall_seconds() -> float:
+    try:
+        return float(os.environ.get("AURYN_POOL_STALL_SECONDS", "")) or _STALL_SECONDS
+    except ValueError:
+        return _STALL_SECONDS
+
+
+def _run_pool(source_dir: str, payloads: list, workers: int) -> list:
+    """Run the batches on a process pool, in input order. If no batch finishes for
+    `_stall_seconds()` (workers that never started or wedged: the pass used to sit at 0% CPU
+    forever), abandon the pool and run the batches inline -- slower, but it finishes."""
+    stall = _stall_seconds()
+    # Preload this module (it imports jedi) into the forkserver control process so workers
+    # inherit the heavy import via COW instead of re-importing it each -- see core.parallel.
+    pool = make_process_pool(workers, preload=[__name__])
+    try:
+        futures = [pool.submit(_infer_worker, p) for p in payloads]
+        pending = set(futures)
+        while pending:
+            done, pending = wait(pending, timeout=stall, return_when=FIRST_COMPLETED)
+            if not done:
+                logger.warning("Jedi worker pool made no progress for %.0fs; finishing the deep pass "
+                               "inline on one worker instead", stall)
+                _abandon(pool)
+                return _infer_worker((source_dir, [f for _, batch in payloads for f in batch]))
+        return [r for f in futures for r in f.result()]
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
+def _abandon(pool) -> None:
+    """Stop a wedged pool without waiting on it: cancel queued work, kill its workers."""
+    pool.shutdown(wait=False, cancel_futures=True)
+    for proc in list((getattr(pool, "_processes", None) or {}).values()):
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
 def build_precomputed_oracle(source_dir: str, modules: list[RawModule], workers: int | None = None) -> PrecomputedOracle:
     """Fan per-file Jedi inference across a process pool, then return a lookup-only oracle.
     `workers=1` (or a single file) runs inline, skipping pool overhead."""
@@ -217,11 +261,7 @@ def build_precomputed_oracle(source_dir: str, modules: list[RawModule], workers:
         results = _infer_worker((source_dir, per_file))
     else:
         payloads = [(source_dir, batch) for batch in _batches(per_file, _BATCH_SIZE)]
-        # Preload this module (it imports jedi) into the forkserver control process so workers
-        # inherit the heavy import via COW instead of re-importing it each -- see core.parallel.
-        with make_process_pool(workers, preload=[__name__]) as pool:
-            for batch_result in pool.map(_infer_worker, payloads):
-                results.extend(batch_result)
+        results = _run_pool(source_dir, payloads, workers)
 
     types: dict[tuple[str, int, int], str] = {}
     calls: dict[tuple[str, int, int], str] = {}

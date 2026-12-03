@@ -357,3 +357,38 @@ def test_collect_queries_includes_module_scope_calls():
     assert m.calls  # the parser captured the module-scope call
     _types, call_positions = _collect_queries(m)
     assert (m.calls[0].line, m.calls[0].col) in call_positions
+
+
+def test_a_stalled_pool_falls_back_to_inline_instead_of_hanging(tmp_path, monkeypatch):
+    """A worker pool that never finishes a batch (workers that never start, or wedge) must not hang
+    the deep pass forever: after the stall timeout it is abandoned and the batches run inline."""
+    from concurrent.futures import Future
+
+    from auryn.ingestors.python import jedi_engine
+
+    class _StuckPool:
+        def __init__(self, *a, **k):
+            self.shut = False
+
+        def submit(self, fn, *args):
+            return Future()  # never completes
+
+        def shutdown(self, wait=True, cancel_futures=False):
+            self.shut = True
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.shutdown()
+
+    files = {f"pkg/m{i}.py": f"def f{i}():\n    return {i}\n\n\ndef g{i}():\n    return f{i}()\n" for i in range(12)}
+    files["pkg/__init__.py"] = ""
+    modules = _materialize(tmp_path, files)
+    expected = build_precomputed_oracle(str(tmp_path), modules, workers=1)
+
+    monkeypatch.setattr(jedi_engine, "make_process_pool", _StuckPool)
+    monkeypatch.setenv("AURYN_POOL_STALL_SECONDS", "0.2")
+    got = build_precomputed_oracle(str(tmp_path), modules, workers=3)
+
+    assert got._calls == expected._calls and got._calls
