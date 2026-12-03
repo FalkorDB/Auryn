@@ -14,8 +14,7 @@ find a node (`locate` by name, `search_code` by meaning), explore from its id (`
 one point->set traversal over any edge type, covering callers/callees, sub/supertypes and
 change-impact; `path_between` for how two specific nodes connect), and hydrate ids
 (`get_entities`). `get_schema` + `run_cypher` cover aggregates and anything bespoke. The
-call-graph-specific shorthands (ask/who_calls/callees/impact_of/trace_entrypoint/get_context)
-remain under AURYN_MCP_TOOLS=all -- each a special case of `related`.
+natural-language `ask` and the graph-admin tools remain under AURYN_MCP_TOOLS=all.
 """
 
 from __future__ import annotations
@@ -35,7 +34,6 @@ from mcp_types import CallToolResult, TextContent, ToolAnnotations
 
 from auryn.core import ask as ask_mod
 from auryn.core import compact
-from auryn.core import surface
 from auryn.core import graph_queries as gq
 from auryn.core import hooks
 from auryn.core import ingest
@@ -55,51 +53,6 @@ blank=any edge; raise max_depth for transitive), or path_between(a, b). (3) HYDR
 get_entities([ids], fields?). (4) AGGREGATE: run_cypher (get_schema first). \
 Empty graph? index_repository(path=".").
 """
-
-# The other agent surfaces (core/surface.py; AURYN_SURFACE, for ablation benchmarks).
-PROTOTYPE_INSTRUCTIONS = """\
-Code graph of this repository -- query it instead of grepping for structural questions. \
-Find a node: locate(name) or search_code(query) -> an id. Explore from an id: \
-related(node_id, direction, edge_types?, max_depth?) for the SET of connected nodes (callers/callees \
-over CALLS, sub/supertypes over EXTENDS|IMPLEMENTS; edge_types blank=any edge, raise max_depth \
-for transitive), or path_between(a, b) for how two nodes connect. Hydrate ids with \
-get_entities([ids], fields?); aggregate or anything bespoke with run_cypher (get_schema first). \
-Empty graph? index_repository(path=".").
-"""
-EVIDENCE_INSTRUCTIONS = """\
-Code-graph tools over FalkorDB (C, C++, C#, Python, Java, Go, Rust, TS/JS, Ruby, PHP, Kotlin,
-Swift, Julia, Bash, PL/SQL). Use them instead of grepping for structural questions: where is X,
-who calls X, what does X call, what breaks if X changes, what does this endpoint do.
-
-How to use:
-  1. Start with `locate(name=...)` (or `search_code(query=...)` if you don't know the name).
-     `locate` results give `file_path`, `line_start`/`line_end` and `signature`; a `search_code`
-     hit gives `id`, `qualified_name` and a `snippet` -- call `get_entities([id])` for its full
-     record before citing a location.
-  2. Pivot on the returned `id`: `related(node_id, direction, edge_types?, max_depth?)` for the SET of
-     connected nodes (direction "in" = callers/subtypes, "out" = callees/supertypes; edge_types
-     blank = any edge, e.g. ["CALLS"] or ["EXTENDS","IMPLEMENTS"]; raise max_depth for transitive),
-     `path_between(a, b)` for how two nodes connect, `get_entities([ids], fields?)` for the full
-     records of ids, and `run_cypher` (after `get_schema`) for aggregates.
-  3. Cite the file:line evidence these answers give directly. Open a file only for lines the
-     answer doesn't show.
-If a query returns nothing, `auryn_status` tells you whether the graph has data (and
-`index_repository(path=".")` builds it). Check `truncated` before treating a list as complete.
-A `deepening` note means the background deep pass is still landing: re-query before relying on
-precise call edges.
-"""
-_EVIDENCE_DOCS = {
-    "locate": "Find symbols by name (case-insensitive substring), optionally by `kind` (Function, Method, Class, ...). Each result has its `id`, `file_path`, `line_start`/`line_end` and `signature` -- cite them directly, and pass the `id` to the other tools. `graph` picks the graph (default: the session default).",
-    "who_calls": "Who calls this function/method, within `max_depth` hops (1 = direct). Each edge gives the caller's `file`, every call `lines` and up to 3 `sites` ({line, code}) -- cite these as file:line evidence. `graph` picks the graph (default: the session default).",
-    "callees": "What this function/method calls, within `max_depth` hops (1 = direct). Each edge gives the `file`, call `lines` and up to 3 `sites` ({line, code}) in the caller. `graph` picks the graph (default: the session default).",
-    "related": "The SET of nodes connected to one node (id or name). `direction`: 'in' (nodes pointing AT it -- callers over CALLS, subtypes over EXTENDS/IMPLEMENTS), 'out' (nodes it points at -- callees, supertypes), or 'both'. `edge_types` blank = ANY edge; e.g. ['CALLS'] or ['EXTENDS','IMPLEMENTS']. Raise `max_depth` for transitive. Minimal records -- hydrate with get_entities. `graph` picks the graph (default: the session default).",
-    "path_between": "The connecting path between two nodes `from_id` and `to_id` (<= `max_depth` hops) -- does X reach Y, and how. Edge-agnostic by default; `edge_types=['CALLS']` for a pure call chain; `directed=false` ignores arrow direction. `graph` picks the graph (default: the session default).",
-    "get_entities": "Full records (or just the `fields` you name) for a LIST of node ids -- the hydrate step after related/locate/search_code/path_between return ids. Omit `fields` for the whole node incl. source. Unknown ids come back in `missing`. `graph` picks the graph (default: the session default).",
-    "impact_of": "Blast radius of changing one node over CALLS/DEPENDS_ON/READS/WRITES/REFERENCES. `direction`: 'downstream' (what it could break), 'upstream', or 'both'. `graph` picks the graph (default: the session default).",
-    "trace_entrypoint": "Everything an entry point (function, method or APIEndpoint) reaches via CALLS, plus tables read/written. Check `truncated`. `graph` picks the graph (default: the session default).",
-    "get_context": "One node, compactly: `file_path`, `line_start`/`line_end`, `signature`, short `doc`, a numbered `preview` of its first lines, and its callers/callees with call sites (file:line + code). Pass `lines='120-160'` to get exactly those numbered source lines instead of opening the file. `graph` picks the graph (default: the session default)."
-}
-_SURFACE_INSTRUCTIONS = {"combined": INSTRUCTIONS, "prototype": PROTOTYPE_INSTRUCTIONS, "evidence": EVIDENCE_INSTRUCTIONS}
 
 _NOT_FOUND = "no node with id {node_id!r} in graph {graph_name!r} -- call locate() first to find a valid id"
 
@@ -129,17 +82,17 @@ def _snippet(hit: dict) -> str:
 # and escape-hatch tools come back with AURYN_MCP_TOOLS=all.
 # The default surface is deliberately SMALL and general (9 tools, each a distinct purpose): find a
 # node (locate/search_code), explore its connections (related = the one point->set traversal that
-# subsumes who_calls/callees/impact/sub+supertypes; path_between = point->point), hydrate ids
-# (get_entities), aggregate/escape (run_cypher), and the vocabulary (get_schema). The older
-# call-graph-specific verbs (ask/who_calls/callees/impact_of/trace_entrypoint/get_context) stay
-# available under AURYN_MCP_TOOLS=all but aren't advertised -- they're special cases of `related`.
+# subsumes callers/callees/impact/sub+supertypes; path_between = point->point), hydrate ids
+# (get_entities), aggregate/escape (run_cypher), and the vocabulary (get_schema). The
+# natural-language `ask` and the graph-admin/escape tools stay available under AURYN_MCP_TOOLS=all
+# but aren't advertised. (The old call-graph verbs -- who_calls/callees/impact_of/trace_entrypoint/
+# get_context -- were removed: each was a strict special case of `related`/`path_between`.)
 AGENT_TOOLS = frozenset({
     "auryn_status", "index_repository", "locate", "search_code",
     "related", "path_between", "get_entities", "get_schema", "run_cypher",
 })
 EXTRA_TOOLS = frozenset({
-    "list_graphs", "use_graph", "ingest_repository", "impact_of_diff",
-    "ask", "who_calls", "callees", "impact_of", "trace_entrypoint", "get_context",
+    "list_graphs", "use_graph", "ingest_repository", "impact_of_diff", "ask",
 })
 TOOL_PROFILES = {"agent": AGENT_TOOLS, "all": AGENT_TOOLS | EXTRA_TOOLS}
 TOOLS_ENV = "AURYN_MCP_TOOLS"
@@ -171,16 +124,9 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
     graphs: dict[str, Any] = {default_name: client.select_graph(default_name)}
     state = {"name": default_name}  # the session default; use_graph mutates it
 
-    surface.validate()
-    mode = surface.current()
-    server = MCPServer(name="auryn", instructions=_SURFACE_INSTRUCTIONS[mode], version="0.2.0")
+    server = MCPServer(name="auryn", instructions=INSTRUCTIONS, version="0.2.0")
     exposed = tool_profile(tools)
-    if not surface.has_ask():
-        exposed = exposed - {"ask"}
 
-    def _doc(name: str) -> str | None:
-        """#791's own description for `name` on the evidence surface; else the docstring."""
-        return _EVIDENCE_DOCS.get(name) if mode == "evidence" else None
     graph_listing_hint = ("call list_graphs() to see what's available" if "list_graphs" in exposed
                           else "check the graph name (AURYN_MCP_TOOLS=all adds list_graphs)")
     empty_hint = _EMPTY_HINT if "list_graphs" in exposed else _EMPTY_HINT_AGENT
@@ -261,8 +207,8 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
 
     def _check_format(fmt: str | None) -> bool:
         """True for the JSON view, False for compact text; anything else is an error. No value
-        means the surface's default (JSON on the evidence surface)."""
-        fmt = fmt or surface.default_format()
+        means compact text (the default)."""
+        fmt = fmt or "text"
         if fmt not in ("text", "json"):
             raise ValueError(f'format must be "text" or "json", got {fmt!r}')
         return fmt == "json"
@@ -411,7 +357,7 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
 
     # -- lookup --------------------------------------------------------------------
 
-    @tool(read_only, "read", structured_output=False, description=_doc("locate"))
+    @tool(read_only, "read", structured_output=False)
     def locate(
         name: str, kind: str | None = None, limit: int = 20, include_tests: bool = False,
         budget: int = compact.DEFAULT_BUDGET, format: str | None = None, graph: str | None = None,
@@ -462,24 +408,6 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
             )
         return out
 
-    @tool(read_only, "read", description=_doc("get_context"))
-    def get_context(node_id: str, lines: str | None = None, graph: str | None = None) -> dict[str, Any]:
-        """One symbol (id or name), compactly: location, signature, short doc, a numbered preview, and callers/callees with call sites. `lines='120-160'` returns exactly those numbered source lines."""
-        g, gname = _read_graph(graph)
-        node_id, ambiguous = _node_ref(g, gname, node_id, prefer_callable=False)
-        if ambiguous:
-            return ambiguous
-        # context_view's non-call neighbours are per-edge-type capped (graph_queries._context_neighbors):
-        # a hot File can have thousands of CHANGED commits (and Git nodes carry big text), which would
-        # otherwise flood the window and crowd out structural neighbors.
-        deepening = _deepening(g)  # snapshot before the read (see _attach_deepening)
-        result = gq.context_view(g, node_id, lines)
-        if result is None:
-            raise ValueError(_NOT_FOUND.format(node_id=node_id, graph_name=gname))
-        # get_context's callers/callees can be incomplete at `fast` depth exactly like who_calls/
-        # callees, so it must carry the same deepening warning -- else an empty list reads as complete.
-        return _attach_deepening(g, {"graph": gname, **result}, deepening)
-
     @tool(read_only, "read")
     def get_schema(graph: str | None = None) -> dict[str, Any]:
         """The graph's labels, edge types, `(From)-[TYPE]->(To)` patterns and property keys -- read before writing `run_cypher`."""
@@ -494,45 +422,7 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         g, _gname = _read_graph(graph)
         return _text(g, _deepening(g), ask_mod.ask, g, query, budget)
 
-    @tool(read_only, "read", structured_output=False, description=_doc("who_calls"))
-    def who_calls(
-        node_id: str, max_depth: int = gq.DEFAULT_CALL_DEPTH, include_tests: bool = False,
-        budget: int = compact.DEFAULT_BUDGET, format: str | None = None, graph: str | None = None,
-    ) -> Any:
-        """Callers of a function/method (id or name), up to `max_depth` hops. Text lists each caller under its file with call-site lines and code: cite them. `format="json"` for full records."""
-        g, gname = _read_graph(graph)
-        deepening = _deepening(g)  # snapshot before the traversal (see _attach_deepening)
-        if not _check_format(format):
-            return _text(g, deepening, compact.calls, g, node_id, "callers", max_depth,
-                         include_tests=include_tests, budget=budget)
-        node_id, ambiguous = _node_ref(g, gname, node_id)
-        if ambiguous:
-            return _json(ambiguous)
-        result = gq.callers(g, node_id, max_depth)
-        if result is None:
-            raise ValueError(_NOT_FOUND.format(node_id=node_id, graph_name=gname))
-        return _json(_attach_deepening(g, {"graph": gname, **result}, deepening))
-
-    @tool(read_only, "read", structured_output=False, description=_doc("callees"))
-    def callees(
-        node_id: str, max_depth: int = gq.DEFAULT_CALL_DEPTH, include_tests: bool = False,
-        budget: int = compact.DEFAULT_BUDGET, format: str | None = None, graph: str | None = None,
-    ) -> Any:
-        """What a function/method (id or name) calls, up to `max_depth` hops, with the line and code of each call. `format="json"` for full records."""
-        g, gname = _read_graph(graph)
-        deepening = _deepening(g)  # snapshot before the traversal (see _attach_deepening)
-        if not _check_format(format):
-            return _text(g, deepening, compact.calls, g, node_id, "callees", max_depth,
-                         include_tests=include_tests, budget=budget)
-        node_id, ambiguous = _node_ref(g, gname, node_id)
-        if ambiguous:
-            return _json(ambiguous)
-        result = gq.callees(g, node_id, max_depth)
-        if result is None:
-            raise ValueError(_NOT_FOUND.format(node_id=node_id, graph_name=gname))
-        return _json(_attach_deepening(g, {"graph": gname, **result}, deepening))
-
-    @tool(read_only, "read", description=_doc("path_between"))
+    @tool(read_only, "read")
     def path_between(
         from_id: str,
         to_id: str,
@@ -582,32 +472,6 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         g, gname = _read_graph(graph)
         return {"graph": gname, **gq.get_entities(g, ids, fields)}
 
-    @tool(read_only, "read", structured_output=False, description=_doc("impact_of"))
-    def impact_of(
-        node_id: str,
-        direction: str = "downstream",
-        max_depth: int = gq.DEFAULT_MAX_DEPTH,
-        edge_types: list[str] | None = None,
-        limit: int = gq.DEFAULT_TRAVERSAL_LIMIT,
-        include_tests: bool = False,
-        budget: int = compact.DEFAULT_BUDGET,
-        format: str | None = None,
-        graph: str | None = None,
-    ) -> Any:
-        """Change impact over CALLS/DEPENDS_ON/READS/WRITES/REFERENCES, up to `max_depth` hops. `direction`: "upstream" (what reaches X: what breaks if X changes), "downstream" (what X reaches) or "both". `node_id`: id or name."""
-        g, gname = _read_graph(graph)
-        deepening = _deepening(g)  # snapshot before the traversal (see _attach_deepening)
-        if not _check_format(format):
-            return _text(g, deepening, compact.impact, g, node_id, direction, max_depth, edge_types,
-                         include_tests=include_tests, budget=budget, limit=limit)
-        node_id, ambiguous = _node_ref(g, gname, node_id)
-        if ambiguous:
-            return _json(ambiguous)
-        result = gq.impact_of(g, node_id, direction, max_depth, edge_types, limit)
-        if result is None:
-            raise ValueError(_NOT_FOUND.format(node_id=node_id, graph_name=gname))
-        return _json(_attach_deepening(g, {"graph": gname, **result}, deepening))
-
     @tool(read_only, "read", title="What will this change break?")
     def impact_of_diff(
         base: str | None = None,
@@ -633,27 +497,6 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
                     "hint": "empty diff -- nothing changed in the given range."}
         report = impact_mod.impact_of_diff(g, changed, max_depth=max_depth)
         return {"graph": gname, "base": base, "head": head, **report}
-
-    @tool(read_only, "read", title="Trace an entry point end-to-end", structured_output=False,
-          description=_doc("trace_entrypoint"))
-    def trace_entrypoint(
-        entry_id: str, max_depth: int | None = None, limit: int = gq.DEFAULT_TRAVERSAL_LIMIT,
-        include_tests: bool = False, budget: int = compact.DEFAULT_BUDGET, format: str | None = None,
-        graph: str | None = None,
-    ) -> Any:
-        """Everything an entry point (function, method or APIEndpoint; id or name) reaches via CALLS, across HTTP seams, plus the tables read or written."""
-        g, gname = _read_graph(graph)
-        deepening = _deepening(g)  # snapshot before the traversal (see _attach_deepening)
-        if not _check_format(format):
-            return _text(g, deepening, compact.trace, g, entry_id, max_depth, limit,
-                         include_tests=include_tests, budget=budget)
-        entry_id, ambiguous = _node_ref(g, gname, entry_id, prefer_callable=False)
-        if ambiguous:
-            return _json(ambiguous)
-        result = gq.trace_entrypoint(g, entry_id, max_depth, limit)
-        if result is None:
-            raise ValueError(_NOT_FOUND.format(node_id=entry_id, graph_name=gname))
-        return _json(_attach_deepening(g, {"graph": gname, **result}, deepening))
 
     # -- escape hatch --------------------------------------------------------------
 

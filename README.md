@@ -126,7 +126,7 @@ No file dumps, no guessing — id-backed answers you can cite. Each repo gets it
 | `get_entities` | read | Full records (or just the attributes you name) for a list of ids — the hydrate step after a traversal returns ids. |
 | `get_schema` / `run_cypher` | read | The meta-model, and arbitrary **read-only** Cypher for aggregates. |
 
-`list_graphs` / `use_graph` switch between multiple graphs on one instance. `AURYN_MCP_TOOLS=all` adds call-graph shorthands (`who_calls`, `callees`, `impact_of`, `trace_entrypoint`, `get_context`, `ask`) — each a special case of `related`.
+`list_graphs` / `use_graph` switch between multiple graphs on one instance. `AURYN_MCP_TOOLS=all` adds the natural-language `ask` tool plus graph-admin tools (`ingest_repository`, `impact_of_diff`).
 
 </details>
 
