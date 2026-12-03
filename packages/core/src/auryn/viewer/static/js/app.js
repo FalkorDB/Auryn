@@ -9,6 +9,89 @@ import * as P from "./panels.js";
 
 const $ = (id) => document.getElementById(id);
 const LAST_GRAPH_KEY = "auryn.lastGraph";
+const SIDE_WIDTH_KEY = "auryn.sidePanelWidth";
+const SIDE_DEFAULT_W = 328;
+const SIDE_MIN_W = 300;
+const SIDE_MAX_W = 720;
+const SIDE_KEY_STEP = 16;
+
+function maxSidePanelWidth() {
+  return Math.max(SIDE_MIN_W, Math.min(SIDE_MAX_W, window.innerWidth - 2 * 16 - 48));
+}
+
+function clampSideWidth(width) {
+  const value = Number.isFinite(width) ? width : SIDE_DEFAULT_W;
+  return Math.round(Math.min(maxSidePanelWidth(), Math.max(SIDE_MIN_W, value)));
+}
+
+function sidePanelWidth() {
+  return parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--side-w")) || SIDE_DEFAULT_W;
+}
+
+function setSidePanelWidth(width, { persist = true } = {}) {
+  const clamped = clampSideWidth(width);
+  document.documentElement.style.setProperty("--side-w", `${clamped}px`);
+  const handle = $("side-resizer");
+  handle.setAttribute("aria-valuenow", String(clamped));
+  handle.setAttribute("aria-valuemin", String(SIDE_MIN_W));
+  handle.setAttribute("aria-valuemax", String(maxSidePanelWidth()));
+  if (persist) localStorage.setItem(SIDE_WIDTH_KEY, String(clamped));
+}
+
+function setSidePanelOpen(open) {
+  document.body.classList.toggle("side-collapsed", !open);
+  const toggle = $("panel-toggle");
+  const label = open ? "Hide panel" : "Show panel";
+  toggle.setAttribute("aria-expanded", String(open));
+  toggle.setAttribute("aria-label", label);
+  toggle.title = label;
+}
+
+function initSidePanel() {
+  const storedWidth = Number(localStorage.getItem(SIDE_WIDTH_KEY));
+  setSidePanelWidth(Number.isFinite(storedWidth) && storedWidth > 0 ? storedWidth : SIDE_DEFAULT_W, { persist: false });
+  setSidePanelOpen(window.innerWidth > 820);
+
+  $("panel-toggle").addEventListener("click", () => {
+    setSidePanelOpen(document.body.classList.contains("side-collapsed"));
+  });
+
+  const handle = $("side-resizer");
+  let pointerId = null;
+  let startX = 0;
+  let startWidth = 0;
+  handle.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0) return;
+    pointerId = event.pointerId;
+    startX = event.clientX;
+    startWidth = sidePanelWidth();
+    document.body.classList.add("side-resizing");
+    handle.setPointerCapture(pointerId);
+    event.preventDefault();
+  });
+  window.addEventListener("pointermove", (event) => {
+    if (event.pointerId === pointerId) setSidePanelWidth(startWidth + event.clientX - startX, { persist: false });
+  });
+  const finishResize = (event) => {
+    if (event.pointerId !== pointerId) return;
+    pointerId = null;
+    document.body.classList.remove("side-resizing");
+    setSidePanelWidth(sidePanelWidth());
+  };
+  window.addEventListener("pointerup", finishResize);
+  window.addEventListener("pointercancel", finishResize);
+  handle.addEventListener("keydown", (event) => {
+    let width;
+    if (event.key === "ArrowLeft") width = sidePanelWidth() - SIDE_KEY_STEP;
+    else if (event.key === "ArrowRight") width = sidePanelWidth() + SIDE_KEY_STEP;
+    else if (event.key === "Home") width = SIDE_MIN_W;
+    else if (event.key === "End") width = maxSidePanelWidth();
+    else return;
+    event.preventDefault();
+    setSidePanelWidth(width);
+  });
+  window.addEventListener("resize", () => setSidePanelWidth(sidePanelWidth(), { persist: false }));
+}
 
 const state = { graphName: null, semantic: false };
 const prefs = { captions: true, edgeLabels: false };
@@ -826,5 +909,6 @@ function reRenderCats() {
   view.repaint();
 }
 
+initSidePanel();
 wire();
 loadGraphList();
