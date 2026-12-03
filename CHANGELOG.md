@@ -7,10 +7,10 @@ All notable changes to Auryn are documented here. The format is based on
 ## [Unreleased]
 
 ### Added
-- **Compact, budgeted agent answers + a one-call `ask` tool (#845).** The traversal tools
-  (`who_calls`, `callees`, `impact_of`, `trace_entrypoint`, `locate`, `get_context`) now return
-  compact text by default — one `L<line>  name(signature)` line per node under its file, with the
-  call-site lines and code that make each answer citable, tests hidden, capped at a ~2K-token
+- **Compact, budgeted agent answers + a one-call `ask` tool (#845).** `locate` and the
+  natural-language `ask` tool return compact text by default — one `L<line>  name(signature)` line
+  per node under its file, with the call-site lines and code that make each answer citable, tests
+  hidden, capped at a ~2K-token
   budget. New `ask(query, budget)` answers a structural question (who calls X, what X calls, what
   breaks if X changes, which endpoints reach X, the path between two symbols, trace a route) from
   plain words or a symbol name in a single call. `auryn install` now installs a SessionStart rule
@@ -27,6 +27,21 @@ All notable changes to Auryn are documented here. The format is based on
   and resolves member tags for `function`-declared components; module-scope sites, arrow-const
   components and class components get no edge from either pass yet (known gaps). The TS parse cache
   moves to v6 (one-time reparse).
+- **Go: app→dependency reachability — vendored dependencies are deep-indexed (#909).** `scip-go`'s
+  default `./...` skips `vendor/`, so a call *into* a dependency used to dead-end at an `external`
+  marker. The deep pass now indexes each `go.mod` requirement's packages (forcing `-mod=vendor` so
+  Go reads the vendored tree, not the module cache), so an app→dependency call resolves to the real
+  vendored function. On the GitHub CLI (`cli/cli`), deep coverage went 18%→90% (3,465→17,298
+  callables) and resolved CALLS 10k→36k. Opt-in with `--include-deps` (the dependency source must be
+  in the graph). A partial multi-module deep (one module's `scip-go` failed) stays `depth="fast"`
+  and self-heals on the next deep run instead of applying an incomplete result.
+- **Go: interface dispatch is crossable for reachability (#915).** A dispatched call (`r.Render()`,
+  `sub.Connect()`) resolves only to the bodiless interface-method spec. The deep pass now emits a
+  method-level `IMPLEMENTS` edge (concrete method → the interface method it satisfies) from
+  `scip-go`'s implementation relationships, so the edge-agnostic `related` / `path_between` tools
+  cross the dispatch to the concrete body with no new parameters. On gh CLI this bridges 2,627 edges
+  (2,305 into vendored deps); the govulncheck chain `grpc.DialContext → golang.org/x/net
+  http2.Framer.ReadFrame` now resolves end-to-end.
 
 ### Fixed
 - **Rust: methods in `impl LocalTrait for other_crate::Type` blocks get nodes** (#861). They
@@ -40,9 +55,8 @@ All notable changes to Auryn are documented here. The format is based on
   unchanged.
 
 ### Changed
-- **BREAKING (MCP output): the traversal tools return compact text by default**, not JSON. A
-  client that parses the old structured records must pass `format="json"` to `who_calls`,
-  `callees`, `impact_of`, `trace_entrypoint`, `locate` and `get_context` to get the full-record
+- **BREAKING (MCP output): `locate` returns compact text by default**, not JSON. A client that
+  parses the old structured records must pass `format="json"` to `locate` to get the full-record
   view back. Interactive agents get the cheaper compact text automatically.
 - Relicensed the project from the Server Side Public License (SSPL-1.0) to the
   **MIT License**. MIT covers Auryn's own code in the repository and all subsequent
@@ -54,6 +68,18 @@ All notable changes to Auryn are documented here. The format is based on
   every other command; they used to connect to `localhost:6379`. Pass
   `--host localhost --port 6379` for the old behaviour. A `--port`, `--username`, `--password`
   or `--ssl` given without `--host` is now an error instead of being applied to that default.
+
+### Removed
+- **BREAKING (MCP): the superseded call-graph verbs `who_calls`, `callees`, `impact_of`,
+  `trace_entrypoint` and `get_context` (#916).** Each was a strict special case of the
+  edge-agnostic `related` / `path_between`, which answer the same questions over any edge type
+  (including the new `IMPLEMENTS` bridge). `AURYN_MCP_TOOLS=all` now adds only the natural-language
+  `ask` tool plus the graph-admin tools. Migrate: `who_calls(x)` → `related(x, direction="in",
+  edge_types=["CALLS"])`, `callees(x)` → `related(x, direction="out", edge_types=["CALLS"])`,
+  `impact_of(x)` → `related(x, …, edge_types=["CALLS","DEPENDS_ON","READS","WRITES","REFERENCES"])`,
+  `trace_entrypoint` / `get_context` → `path_between` / `related` + `get_entities`.
+- The ablation-only `AURYN_SURFACE` surfaces (`evidence`, `prototype`) (#916). The default
+  `combined` behavior is now the only surface.
 
 ## [0.1.0] — Initial public release
 
