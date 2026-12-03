@@ -603,6 +603,17 @@ def _build_lexical_index_safely(writer: GraphWriter) -> None:
         logger.debug("Lexical index build skipped (non-fatal)", exc_info=True)
 
 
+def embed_after_ingest(writer: GraphWriter, deep: str, embed: str | None = None) -> None:
+    """Public entry for the post-ingest embedding pass, to be called OUTSIDE the per-repo sync lock. The
+    vector pass can be slow and is forced INLINE on an ad-hoc `--host` (the detached daemon reconnects via
+    config, which an ad-hoc connection may not match) -- running it under the sync lock would hold that lock
+    for the whole embed and block a concurrent/queued resync (a commit hook or the save watcher), and it
+    once deadlocked a follow-up deep pass. Embedding only adds vectors to already-settled nodes, so it never
+    needs the write lock: CLI commands pass `embed="off"` into `ingest_directory` under the lock and call
+    this right after the lock releases. A no-op when embeddings are off."""
+    _maybe_embed(writer, deep, embed)
+
+
 def _maybe_embed(writer: GraphWriter, deep: str, embed: str | None = None) -> None:
     """Build/refresh embeddings after ingest when opted in (AURYN_EMBED=1), the way `embed`/config
     says to (see embeddings.embedder.embed_mode):
