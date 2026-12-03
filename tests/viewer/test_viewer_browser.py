@@ -113,6 +113,82 @@ def playwright():
 
 
 @pytest.mark.parametrize("browser_name", ["chromium", "firefox", "webkit"])
+def test_side_panel_interactions(browser_name, playwright, viewer_url):
+    url, graph_name = viewer_url
+    try:
+        browser = getattr(playwright, browser_name).launch()
+    except Exception as exc:
+        pytest.skip(f"{browser_name} unavailable: {exc}")
+    try:
+        page = browser.new_page(viewport={"width": 1400, "height": 900})
+        page.add_init_script(f"localStorage.setItem('auryn.lastGraph', {graph_name!r});")
+        page.goto(url)
+        page.wait_for_function("window.__gv && __gv.order() > 0", timeout=20_000)
+        toggle = page.locator("#panel-toggle")
+        panel = page.locator("#side-panel")
+        handle = page.locator("#side-resizer")
+        assert toggle.get_attribute("aria-expanded") == "true"
+        assert panel.is_visible()
+        assert page.locator("#status").is_visible()
+        assert page.locator("#stat-nodes").inner_text().strip()
+        assert page.locator("#stat-edges").inner_text().strip()
+        assert page.locator("#graph").bounding_box()["x"] > 0
+
+        toggle.click()
+        assert toggle.get_attribute("aria-expanded") == "false"
+        assert not panel.is_visible()
+        assert page.locator("#graph").bounding_box()["x"] == 0
+        toggle.click()
+        assert panel.is_visible()
+
+        box = handle.bounding_box()
+        x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+        page.mouse.move(x, y)
+        page.mouse.down()
+        page.mouse.move(x + 200, y, steps=5)
+        page.mouse.up()
+        assert handle.get_attribute("aria-valuenow") == "528"
+        handle.focus()
+        page.keyboard.press("ArrowRight")
+        assert handle.get_attribute("aria-valuenow") == "544"
+        assert page.evaluate("localStorage.getItem('auryn.sidePanelWidth')") == "544"
+
+        page.reload()
+        page.wait_for_function("window.__gv && __gv.order() > 0", timeout=20_000)
+        assert handle.get_attribute("aria-valuenow") == "544"
+        page.set_viewport_size({"width": 500, "height": 900})
+        page.wait_for_function("document.querySelector('#side-resizer').getAttribute('aria-valuenow') === '420'")
+        assert page.evaluate("localStorage.getItem('auryn.sidePanelWidth')") == "544"
+        page.set_viewport_size({"width": 1400, "height": 900})
+        page.wait_for_function("document.querySelector('#side-resizer').getAttribute('aria-valuenow') === '544'", timeout=5_000)
+
+        box = handle.bounding_box()
+        x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+        page.mouse.move(x, y)
+        page.mouse.down()
+        page.mouse.move(x + 40, y)
+        assert handle.get_attribute("aria-valuenow") == "584"
+        page.set_viewport_size({"width": 500, "height": 900})
+        page.wait_for_function("document.querySelector('#side-resizer').getAttribute('aria-valuenow') === '420'")
+        page.set_viewport_size({"width": 1400, "height": 900})
+        page.wait_for_function("document.querySelector('#side-resizer').getAttribute('aria-valuenow') === '584'")
+        page.mouse.up()
+        assert page.evaluate("localStorage.getItem('auryn.sidePanelWidth')") == "584"
+
+        mobile = browser.new_page(viewport={"width": 600, "height": 900})
+        mobile.goto(url)
+        mobile.wait_for_function("document.querySelector('#panel-toggle').getAttribute('aria-expanded') === 'false'")
+        assert mobile.locator("#panel-toggle").get_attribute("aria-expanded") == "false"
+        assert not mobile.locator("#side-panel").is_visible()
+        mobile.locator("#panel-toggle").click()
+        assert mobile.locator("#side-panel").is_visible()
+        assert mobile.locator("#graph").bounding_box()["x"] > 0
+        mobile.close()
+    finally:
+        browser.close()
+
+
+@pytest.mark.parametrize("browser_name", ["chromium", "firefox", "webkit"])
 def test_viewer_core_interactions(browser_name, playwright, viewer_url):
     url, graph_name = viewer_url
     try:

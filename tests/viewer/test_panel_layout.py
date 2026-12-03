@@ -88,26 +88,3 @@ def test_left_panel_css_reserves_canvas_space_without_stretching_on_mobile(falko
     assert ".command, .legend, .inspector { width: calc(100vw" not in css
     assert "#graph { left: 0; }" not in css.replace("body.side-collapsed #graph { left: 0; }", "")
     assert "@media (max-width: 820px)" in css
-
-
-def test_panel_resize_is_wired_for_pointer_keyboard_and_persistence(falkordb_connection):
-    source = _client(falkordb_connection).get("/js/app.js").get_data(as_text=True)
-
-    assert "const SIDE_DEFAULT_W = 328;" in source
-    assert "const SIDE_MIN_W = 300;" in source
-    assert "const SIDE_MAX_W = 720;" in source
-    assert 'const SIDE_WIDTH_KEY = "auryn.sidePanelWidth";' in source
-    assert 'handle.addEventListener("pointerdown"' in source
-    assert 'window.addEventListener("pointermove"' in source
-    assert 'window.addEventListener("pointerup"' in source
-    assert 'handle.addEventListener("keydown"' in source
-    assert "setSidePanelWidth(" in source
-    assert "setSidePanelOpen(window.innerWidth > 820)" in source
-
-
-def test_panel_resize_clamps_to_minimum_maximum_and_canvas_reserve(falkordb_connection):
-    source = _client(falkordb_connection).get("/js/app.js").get_data(as_text=True)
-
-    assert "const SIDE_KEY_STEP = 16;" in source
-    assert "window.innerWidth - 2 * 16 - 48" in source
-    assert "Math.max(SIDE_MIN_W" in source

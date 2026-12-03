@@ -14,6 +14,7 @@ const SIDE_DEFAULT_W = 328;
 const SIDE_MIN_W = 300;
 const SIDE_MAX_W = 720;
 const SIDE_KEY_STEP = 16;
+let preferredSideWidth = SIDE_DEFAULT_W;
 
 function maxSidePanelWidth() {
   return Math.max(SIDE_MIN_W, Math.min(SIDE_MAX_W, window.innerWidth - 2 * 16 - 48));
@@ -35,7 +36,10 @@ function setSidePanelWidth(width, { persist = true } = {}) {
   handle.setAttribute("aria-valuenow", String(clamped));
   handle.setAttribute("aria-valuemin", String(SIDE_MIN_W));
   handle.setAttribute("aria-valuemax", String(maxSidePanelWidth()));
-  if (persist) localStorage.setItem(SIDE_WIDTH_KEY, String(clamped));
+  if (persist) {
+    preferredSideWidth = clamped;
+    localStorage.setItem(SIDE_WIDTH_KEY, String(clamped));
+  }
 }
 
 function setSidePanelOpen(open) {
@@ -49,7 +53,8 @@ function setSidePanelOpen(open) {
 
 function initSidePanel() {
   const storedWidth = Number(localStorage.getItem(SIDE_WIDTH_KEY));
-  setSidePanelWidth(Number.isFinite(storedWidth) && storedWidth > 0 ? storedWidth : SIDE_DEFAULT_W, { persist: false });
+  preferredSideWidth = Number.isFinite(storedWidth) && storedWidth > 0 ? storedWidth : SIDE_DEFAULT_W;
+  setSidePanelWidth(preferredSideWidth, { persist: false });
   setSidePanelOpen(window.innerWidth > 820);
 
   $("panel-toggle").addEventListener("click", () => {
@@ -60,17 +65,21 @@ function initSidePanel() {
   let pointerId = null;
   let startX = 0;
   let startWidth = 0;
+  let dragWidth = 0;
   handle.addEventListener("pointerdown", (event) => {
     if (event.button !== 0) return;
     pointerId = event.pointerId;
     startX = event.clientX;
     startWidth = sidePanelWidth();
+    dragWidth = startWidth;
     document.body.classList.add("side-resizing");
     handle.setPointerCapture(pointerId);
     event.preventDefault();
   });
   window.addEventListener("pointermove", (event) => {
-    if (event.pointerId === pointerId) setSidePanelWidth(startWidth + event.clientX - startX, { persist: false });
+    if (event.pointerId !== pointerId) return;
+    dragWidth = startWidth + event.clientX - startX;
+    setSidePanelWidth(dragWidth, { persist: false });
   });
   const finishResize = (event) => {
     if (event.pointerId !== pointerId) return;
@@ -90,7 +99,9 @@ function initSidePanel() {
     event.preventDefault();
     setSidePanelWidth(width);
   });
-  window.addEventListener("resize", () => setSidePanelWidth(sidePanelWidth(), { persist: false }));
+  window.addEventListener("resize", () => {
+    setSidePanelWidth(pointerId === null ? preferredSideWidth : dragWidth, { persist: false });
+  });
 }
 
 const state = { graphName: null, semantic: false };
