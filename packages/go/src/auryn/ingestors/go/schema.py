@@ -11,9 +11,14 @@ The shared cross-ingestor contract is honoured: callables are `Function` (free) 
 (bound), the call edge is `CALLS` (carrying a `resolution` provenance), and `Parameter`/
 `HAS_PARAMETER`/`DEPENDS_ON` match the other ingestors.
 
-**IMPLEMENTS is intentionally absent from this fast pass.** Go interface satisfaction is
-structural/implicit and cannot be decided without real type info; it is deferred to a future
-deep (go/types or gopls) pass, exactly as Java defers its JDT pass (see plugin.py/resolution.py)."""
+**IMPLEMENTS is emitted ONLY by the deep (scip-go) pass, never the fast pass.** Go interface
+satisfaction is structural/implicit and cannot be decided without real type info; the deep pass
+derives method-level IMPLEMENTS (a concrete method -> the interface method it satisfies) from
+scip-go's implementation relationships, so an interface-dispatched call can be followed across to
+the concrete body (see git_sync._deep_resolve_modules / core.scip_resolve.emit_implements). It is
+listed in EDGE_SCHEMAS for registry completeness, but NOT in incremental.py's fast-pass relation
+sets: the fast incremental resync never produces it, and the deep pass reconciles it in full
+(read_fingerprints is rel-type-agnostic), exactly like the deep `resolution:"resolved"` CALLS."""
 
 from __future__ import annotations
 
@@ -56,7 +61,11 @@ EDGE_SCHEMAS = [
     # (param/return/field refs, from resolution) AND a Module -> Module require (from go.mod, added
     # by the git_sync reconcile; carries {kind, resolution}).
     EdgeSchema(rel_type="DEPENDS_ON"),
-    # NOTE: no IMPLEMENTS -- structural interface satisfaction is deferred to the deep pass.
+    # IMPLEMENTS is DEEP-pass only (method-level: concrete Method -> the Interface Method it satisfies),
+    # derived from scip-go implementation relationships so reachability can cross an interface dispatch.
+    # Registered here for completeness; reconciled by the deep full-recompute delta, not the fast
+    # incremental resync (see the module docstring + incremental.py).
+    EdgeSchema(rel_type="IMPLEMENTS"),
 ]
 
 # Every label that can be an EMBEDS/HAS_TYPE/DEPENDS_ON type endpoint.

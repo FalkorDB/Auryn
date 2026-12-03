@@ -291,11 +291,16 @@ def _deep_sync_at(writer, source, target_sha: str, files, module_map, modules, p
                        "falling back to tree-sitter")
         return None
     import inspect
-    if "path_prefix" not in inspect.signature(resolve_calls).parameters:
-        # an older auryn-core (the Go plugin pins it unversioned) has resolve_calls without path_prefix;
-        # per-module indexing passes it, which would TypeError past the ScipGoUnavailable handler -> fall back.
-        logger.warning("go deep pass: this auryn-core's resolve_calls lacks path_prefix (upgrade auryn-core); "
-                       "falling back to tree-sitter")
+    _resolve_params = inspect.signature(resolve_calls).parameters
+    # The Go plugin pins auryn-core UNVERSIONED, so a plugin-only upgrade can leave an older core whose
+    # resolve_calls predates a keyword this pass passes. Check EVERY such keyword (not just path_prefix):
+    # _deep_resolve_modules passes both `path_prefix` (#802) and `emit_implements` (interface dispatch), and
+    # an unknown keyword would TypeError INSIDE the module worker -- past the ScipGoUnavailable handler -- so
+    # the deep pass would crash instead of taking the documented tree-sitter fallback. Fall back cleanly.
+    _missing = [kw for kw in ("path_prefix", "emit_implements") if kw not in _resolve_params]
+    if _missing:
+        logger.warning("go deep pass: this auryn-core's resolve_calls lacks %s (upgrade auryn-core); "
+                       "falling back to tree-sitter", ", ".join(_missing))
         return None
     from auryn.ingestors.go import scip_go
 
