@@ -431,10 +431,10 @@ then `related(id, direction, edge_types?)` for its callers/callees/sub- or super
 `path_between(a, b)` for how two symbols connect; `get_entities([ids])` hydrates ids and `run_cypher`
 (after `get_schema`) answers aggregates.
 
-Answers carry evidence: `L<line>` on every symbol and, under each caller, the call line and its code.
-**Cite that file:line evidence directly**, so open a file only for lines the answer does not show. If a
-query returns nothing, `auryn_status` says whether the graph has data (`index_repository(path=".")`
-builds it).
+Each result carries its `file_path` and `L<line>` location: **cite that file:line directly**, and
+`get_entities([id])` hydrates the full source only when you need it -- so open a file only for lines
+the answer does not show. If a query returns nothing, `auryn_status` says whether the graph has data
+(`index_repository(path=".")` builds it).
 
 Agents that read this file but do not speak MCP (e.g. Aider) still benefit: prefer the graph's
 structural view over ad-hoc file spelunking when reasoning about the code."""
