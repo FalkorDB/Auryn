@@ -377,6 +377,26 @@ def test_deep_does_not_treat_a_myvendor_dir_as_vendored(monkeypatch):
     assert seen["patterns"] == ()
 
 
+def test_deep_does_not_treat_a_nested_vendor_package_as_vendored(monkeypatch):
+    # Go vendors a module's deps ONLY at its root (`<module>/vendor/...`). An ordinary package directory
+    # that happens to be named `vendor` deeper in the tree (`store/vendor/helper.go`) is NOT vendored
+    # dependency code, so it must not trigger dependency indexing (Copilot). The check is module-relative.
+    from auryn.ingestors.go.gomod import GoRequire
+    mods = [_ModReq("", [GoRequire("github.com/acme/dep", "v1.0.0", False)])]
+    locs = [_loc("app.fn.A", "A", "store/vendor/helper.go")]  # `vendor` is NOT at the module root
+    seen = {}
+
+    def fake_run(root, containment_root=None, patterns=()):
+        seen["patterns"] = patterns
+        return b"idx"
+
+    monkeypatch.setattr("auryn.ingestors.go.scip_go.run_scip", fake_run)
+    monkeypatch.setattr("auryn.core.scip_resolve.resolve_calls",
+                        lambda *a, **k: _DeepCalls([], {}, set(), {"resolved": 0}))
+    _gs._deep_resolve_modules("/repo", mods, locs)
+    assert seen["patterns"] == ()
+
+
 def test_deep_gates_dep_indexing_per_module(monkeypatch):
     # Only the module that OWNS vendored code gets its requires expanded: a vendored `svca` must not force a
     # non-vendored `svcb` to index its dependency packages (Copilot/CodeRabbit).

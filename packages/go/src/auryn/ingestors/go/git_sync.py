@@ -184,16 +184,24 @@ def _deep_resolve_modules(workdir: str, modules, locations):
     # can't resolve to the vendored node (the app->dep reachability gap).
     #
     # Gate it PER MODULE, two ways, so we never pay to index deps whose nodes aren't in the graph:
-    #  - a path is vendored only when it has a `vendor/` DIRECTORY component (Go puts a module's vendored
-    #    deps at <module>/vendor/...), matched on path SEGMENTS -- not a "vendor/" substring, which would
-    #    misfire on an ordinary `myvendor/helper.go` (CodeRabbit);
+    #  - a path is vendored only when its MODULE-RELATIVE remainder starts with `vendor/` (Go vendors a
+    #    module's deps at its ROOT, `<module>/vendor/...`) -- NOT any `vendor` path segment, which would
+    #    misread an ordinary `myvendor/helper.go` OR a nested package dir `store/vendor/helper.go` as
+    #    vendored (CodeRabbit/Copilot). This mirrors gomod.import_path_for_dir's vendor rule;
     #  - only a module that actually OWNS vendored code gets its requires expanded, so a vendored `svca`
     #    doesn't force a non-vendored `svcb` to index its dependency/cache packages (Copilot/CodeRabbit).
     # No vendored code -> empty patterns -> byte-identical to the old behaviour.
-    def _is_vendored(rel_path: str) -> bool:
-        return "vendor" in str(rel_path or "").replace("\\", "/").split("/")
+    def _vendored_module(rel_path: str) -> "str | None":
+        mdir = _module_of(rel_path)
+        p = str(rel_path or "").replace("\\", "/").lstrip("/")
+        rest = p[len(mdir):].lstrip("/") if mdir else p  # path relative to its owning module root
+        return mdir if rest.startswith("vendor/") else None
 
-    modules_with_vendor = {_module_of(loc.rel_path) for loc in locations if _is_vendored(loc.rel_path)}
+    modules_with_vendor: set[str] = set()
+    for loc in locations:
+        owner = _vendored_module(loc.rel_path)
+        if owner is not None:
+            modules_with_vendor.add(owner)
     dep_patterns_by_dir: dict[str, tuple[str, ...]] = {}
     for m in modules:
         mdir = str(getattr(m, "dir", "") or "").replace("\\", "/").strip("/")
