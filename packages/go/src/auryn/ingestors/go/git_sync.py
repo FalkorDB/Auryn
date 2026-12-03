@@ -242,8 +242,10 @@ def _deep_resolve_modules(workdir: str, modules, locations):
     else:
         results = [_index_module(m) for m in mod_dirs]
 
+    skipped = 0
     for mdir, dc in results:
         if dc is None:
+            skipped += 1  # this module didn't index -> the deep result is PARTIAL (see the depth guard below)
             continue
         any_index = True
         # Names this module RESOLVED in-source (a deep edge to a project callable) -> the fast edge is safe
@@ -271,6 +273,7 @@ def _deep_resolve_modules(workdir: str, modules, locations):
             metrics[k] += v
     if not any_index:
         return None
+    metrics["skipped_modules"] = skipped  # >0 => PARTIAL deep: caller must NOT claim depth="deep"
     return DeepCalls(list(edges.values()), dict(seen), covered, dict(metrics), list(impl_edges.values()))
 
 
@@ -358,8 +361,18 @@ def _deep_sync_at(writer, source, target_sha: str, files, module_map, modules, p
 
     result = _apply(writer, proj_id, make_target, target_sha, started, files_parsed=len(files),
                     diff_extern_edges=not is_upgrade)
-    # Atomically stamp depth="deep" only if the graph is STILL at this commit (GraphWriter.set_if).
-    writer.set_if("Project", proj_id, "depth", "deep", "commit_sha", target_sha)
+    # Atomically stamp depth="deep" only if the graph is STILL at this commit (GraphWriter.set_if) AND the
+    # deep result is COMPLETE. In a multi-module repo a module whose scip-go failed is skipped, so the target
+    # carries deep CALLS/IMPLEMENTS only from the modules that indexed -- and the recompute-delta would drop
+    # the skipped module's deep-only IMPLEMENTS edges (which, unlike CALLS, have no fast-pass fallback). Leaving
+    # depth at "fast" on a partial result keeps that honest (the MCP `deepening` note fires) and self-heals: a
+    # later deep trigger re-runs and restores the skipped module once it indexes (Copilot #915).
+    skipped = deep.metrics.get("skipped_modules", 0)
+    if not skipped:
+        writer.set_if("Project", proj_id, "depth", "deep", "commit_sha", target_sha)
+    else:
+        logger.warning("go deep: %d module(s) failed to index -- leaving depth=fast (partial deep); a later "
+                       "deep run will complete it", skipped)
     logger.info("go deep: %d resolved / %d external CALLS over %d/%d callables covered",
                 deep.metrics["resolved"], deep.metrics["external"], len(deep.covered_ids), len(locations))
     _reconcile_gomod(writer, proj_id, modules)

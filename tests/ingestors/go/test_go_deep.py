@@ -478,6 +478,9 @@ def test_deep_resolve_modules_skips_a_module_that_fails_to_index(monkeypatch):
     deep = _gs._deep_resolve_modules("/repo", mods, locs)
     assert deep is not None  # one module failing doesn't sink the pass
     assert [(e.from_key["id"], e.to_key["id"]) for e in deep.edges] == [("svca.fn.A", "svca.fn.hA")]
+    # the PARTIAL result is flagged so _deep_sync_at keeps depth=fast (not "deep"): the skipped module's
+    # deep-only IMPLEMENTS would otherwise be silently dropped while claiming full depth (#915).
+    assert deep.metrics["skipped_modules"] == 1
 
     # but if EVERY module fails, return None (full fast fallback)
     monkeypatch.setattr("auryn.ingestors.go.scip_go.run_scip",
