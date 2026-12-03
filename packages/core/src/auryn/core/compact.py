@@ -1,5 +1,5 @@
-"""Compact, budgeted text answers for the call-graph tools (who_calls, callees, impact_of,
-trace_entrypoint, locate) and for `ask`.
+"""Compact, budgeted text answers for `locate` and the natural-language `ask` tool (which routes
+to the callers/callees/impact/trace renderers below).
 
 The JSON view of a traversal carries every node's full property bag -- for 32 direct callers
 that was ~50K characters, most of it ids, linkage keys, flags and source text the agent never
@@ -529,7 +529,7 @@ def _split_tests(hits: list[Hit], include_tests: bool) -> tuple[list[Hit], int]:
 
 def calls(graph, ref: str, direction: str, max_depth: int = 1, *, include_tests: bool = False,
           budget: int | None = None) -> str:
-    """who_calls (direction="callers") / callees (direction="callees") as text."""
+    """Callers (direction="callers") / callees (direction="callees") as compact text (for `ask`)."""
     center, ambiguous = resolve(graph, ref)
     if ambiguous:
         return ambiguous
@@ -627,7 +627,7 @@ def locate(graph, name: str, kind: str | None = None, limit: int = 20, *, includ
     head = [f"{len(hits)} symbol(s) named like {name!r}" + (f" (kind={kind})" if kind else "")
             + (f"; {exact} exact" if exact else "")
             + (f"; {hidden} in tests hidden" if hidden else "")
-            + ("; pass a name below to who_calls/callees/impact_of/ask" if hits else "")]
+            + ("; pass an id below to related / path_between / get_entities" if hits else "")]
     for i, h in enumerate(shown):
         h.depth = i  # keep the relevance order through render()'s ranking
     return render(head, shown, budget=budget, show_label=True, show_test=include_tests,

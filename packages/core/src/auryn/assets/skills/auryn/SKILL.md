@@ -48,7 +48,5 @@ X", "what does this endpoint/handler do end to end", "list the public API / entr
 - The graph is honest about confidence: call/inheritance edges carry `resolution`
   (resolved | inferred | external). Trust `resolved` over `inferred`, and say so when it
   matters. Check `truncated` on traversal results before calling them complete.
-- `AURYN_MCP_TOOLS=all` adds the admin/escape-hatch tools (`list_graphs`, `use_graph`,
-  `impact_of_diff`, `ingest_repository`) and the call-graph-specific shorthands
-  (`who_calls`, `callees`, `impact_of`, `trace_entrypoint`, `get_context`, `ask`) — each a
-  special case of `related` you rarely need now.
+- `AURYN_MCP_TOOLS=all` adds the natural-language `ask` tool and the admin/escape-hatch tools
+  (`list_graphs`, `use_graph`, `impact_of_diff`, `ingest_repository`).

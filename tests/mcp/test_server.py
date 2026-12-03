@@ -142,15 +142,17 @@ def test_tool_calls_are_recorded_as_usage(falkordb_connection, graph):
     _seed(graph)
     server = create_server(falkordb_connection, graph.name)
 
-    _call_tool(server, "locate", {"format": "json", "name": "Transfer"})  # read, ok, has results
-    _call_tool(server, "related", {"node_id": "b", "direction": "in"})    # read, ok
-    _call_tool(server, "related", {"node_id": "nope"})                    # read, errors (bad id)
+    # three DISTINCT tools so by_tool keeps each event: two ok + one error (bad id).
+    _call_tool(server, "locate", {"format": "json", "name": "Transfer"})           # read, ok, has results
+    _call_tool(server, "related", {"node_id": "b", "direction": "in"})             # read, ok
+    _call_tool(server, "path_between", {"from_id": "nope", "to_id": "alsonope"})   # read, errors (bad id)
 
     events = usage.read_events(graph=graph.name)
     by_tool = {e["tool"]: e for e in events}
     assert by_tool["locate"]["op"] == "read" and by_tool["locate"]["status"] == "ok"
     assert by_tool["locate"]["result_size"] >= 1
-    assert by_tool["related"]["status"] in ("ok", "error")  # two related calls recorded (ok + error)
+    assert by_tool["related"]["status"] == "ok"
+    assert by_tool["path_between"]["status"] == "error"  # the finally-block still records the failed call
 
     summary = usage.summarize(events)
     assert summary["total"] >= 3 and summary["errors"] >= 1 and summary["by_op"]["read"] >= 3

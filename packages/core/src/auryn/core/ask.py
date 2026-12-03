@@ -223,7 +223,7 @@ def endpoints_answer(graph, sym: cx.Hit, budget: int | None, max_depth: int = 8)
     rest, hidden = cx._split_tests(hits, False)
     head.append("all callers: " + cx._count_line("nodes", rest, hidden, max_depth))
     return cx.render(head, rest, budget=budget, edges=None, show_depth=True,
-                     narrow='impact_of(..., direction="upstream", max_depth=3) or budget=<more>')
+                     narrow='related(id, direction="in", edge_types=["CALLS"], max_depth=3) or budget=<more>')
 
 
 def path_answer(graph, a: cx.Hit, b: cx.Hit, budget: int | None) -> str:

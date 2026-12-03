@@ -1364,8 +1364,8 @@ def _echo_ingest_report(report, background_failures: "set[str] | None" = None) -
     if deep_failed:
         click.secho(
             f"\nWARNING: the deep (semantic) pass FAILED for {', '.join(deep_failed)} -- the graph is "
-            "SHALLOW (depth=fast). Call resolution is name-based, so call-graph queries (related / "
-            "path_between over CALLS) are INCOMPLETE. See the error logged above.",
+            "SHALLOW (depth=fast). Call resolution is name-based, so any CALLS-based query (related / "
+            "path_between / impact_of_diff / ask over the call graph) is INCOMPLETE. See the error above.",
             fg="yellow", err=True,
         )
         click.secho(

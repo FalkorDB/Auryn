@@ -425,15 +425,16 @@ def _agents_md_block(server_command: list[str]) -> str:
 
 Repositories indexed by Auryn have a queryable **code graph** behind the `{_SERVER_NAME}` MCP server
 (start command: `{cmd}`). For a *structural* question -- who calls X, what X calls, what breaks if X
-changes, which endpoints reach X, the path between two symbols -- call its `ask` tool with the
-question in plain words before grepping and reading files: one call, a compact answer. Or start with
-`locate(name=...)`; `who_calls`, `callees`, `impact_of`, `trace_entrypoint` and `get_context` take
-symbol names too.
+changes, which endpoints reach X, the path between two symbols -- query the graph before grepping and
+reading files. Start with `locate(name=...)` (or `search_code(query=...)` by meaning) for a node id,
+then `related(id, direction, edge_types?)` for its callers/callees/sub- or supertypes, or
+`path_between(a, b)` for how two symbols connect; `get_entities([ids])` hydrates ids and `run_cypher`
+(after `get_schema`) answers aggregates.
 
 Answers carry evidence: `L<line>` on every symbol and, under each caller, the call line and its code.
-**Cite that file:line evidence directly**; `get_context(id, lines="a-b")` returns exact source lines,
-so open a file only for lines the answer does not show. If a query returns nothing, `auryn_status`
-says whether the graph has data (`index_repository(path=".")` builds it).
+**Cite that file:line evidence directly**, so open a file only for lines the answer does not show. If a
+query returns nothing, `auryn_status` says whether the graph has data (`index_repository(path=".")`
+builds it).
 
 Agents that read this file but do not speak MCP (e.g. Aider) still benefit: prefer the graph's
 structural view over ad-hoc file spelunking when reasoning about the code."""
