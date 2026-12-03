@@ -357,3 +357,27 @@ def test_collect_queries_includes_module_scope_calls():
     assert m.calls  # the parser captured the module-scope call
     _types, call_positions = _collect_queries(m)
     assert (m.calls[0].line, m.calls[0].col) in call_positions
+
+
+@pytest.mark.parametrize("oracle_kind", ["inline", "precomputed"])
+def test_call_through_a_module_level_alias_reaches_the_aliased_function(tmp_path, oracle_kind):
+    """neutron's `agent/common/utils.py` re-exports helpers by assignment (`execute = utils.execute`)
+    and callers go through that module (`utils.execute(...)`). Jedi's goto stops at the assignment,
+    which is no callable node -- the call must follow the alias to the real function, not vanish."""
+    modules = _materialize(tmp_path, {
+        "pkg/__init__.py": "",
+        "pkg/linux/__init__.py": "",
+        "pkg/linux/utils.py": "def execute(cmd):\n    return cmd\n",
+        "pkg/common/__init__.py": "",
+        "pkg/common/utils.py": "from pkg.linux import utils\n\nexecute = utils.execute\n",
+        "pkg/agent.py": "from pkg.common import utils\n\n\ndef run():\n    return utils.execute('ls')\n",
+    })
+    if oracle_kind == "inline":
+        oracle = JediOracle(str(tmp_path), modules)
+    else:
+        oracle = build_precomputed_oracle(str(tmp_path), modules, workers=1)
+    items = list(resolution.resolve(modules, _PROJ, oracle=oracle))
+
+    targets = {str(e.to_key["id"]) for e in _edges_of(items, "CALLS")
+               if e.from_key["id"] == "python://demo/module/pkg.agent.func.run()"}
+    assert targets == {"python://demo/module/pkg.linux.utils.func.execute(cmd)"}

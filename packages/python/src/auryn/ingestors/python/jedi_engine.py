@@ -86,9 +86,9 @@ class JediOracle:
         if not line:
             return None
         try:
-            for d in self._script(module_path).goto(line, col, follow_imports=True):
-                if d.full_name:
-                    return _callee_name(d.full_name, d.module_name, str(d.module_path), self._dotted_by_file)
+            hit = _goto_callee(self._script(module_path), line, col)
+            if hit:
+                return _callee_name(hit[0], hit[1], hit[2], self._dotted_by_file)
         except Exception as e:
             logger.debug("jedi.goto failed at %s:%d:%d (%s)", module_path, line, col, e)
         return None
@@ -155,6 +155,21 @@ def _collect_queries(module: RawModule) -> tuple[list[tuple[int, int]], list[tup
     return type_positions, call_positions
 
 
+def _goto_callee(script: "jedi.Script", line: int, col: int) -> tuple[str, str, str] | None:
+    """(full_name, module_name, module_path) of the callable a call at (line, col) binds to.
+    goto stops at a module-level alias (`execute = utils.execute`), which is no callable node,
+    so for an assignment we follow the value with infer to the function/class it names."""
+    for d in script.goto(line, col, follow_imports=True):
+        if not d.full_name:
+            continue
+        if d.type == "statement":
+            for v in script.infer(line, col):
+                if v.type in ("function", "class") and v.full_name:
+                    return (v.full_name, v.module_name, str(v.module_path))
+        return (d.full_name, d.module_name, str(d.module_path))
+    return None
+
+
 def _infer_one(script: "jedi.Script", type_positions, call_positions):
     types: dict[tuple[int, int], str] = {}
     for line, col in type_positions:
@@ -172,10 +187,9 @@ def _infer_one(script: "jedi.Script", type_positions, call_positions):
         if not line:
             continue
         try:
-            for d in script.goto(line, col, follow_imports=True):
-                if d.full_name:
-                    calls[(line, col)] = (d.full_name, d.module_name, str(d.module_path))
-                    break
+            hit = _goto_callee(script, line, col)
+            if hit:
+                calls[(line, col)] = hit
         except Exception:
             pass
     return types, calls
