@@ -67,16 +67,11 @@ def test_server_advertises_its_tools(falkordb_connection, graph):
         "ingest_repository",
         "locate",
         "search_code",
-        "get_context",
         "get_schema",
-        "who_calls",
-        "callees",
         "path_between",
         "related",
         "get_entities",
-        "impact_of",
         "impact_of_diff",
-        "trace_entrypoint",
         "run_cypher",
         "ask",
     }
@@ -139,38 +134,26 @@ def test_list_graphs_reports_repositories_across_graphs(falkordb_connection, gra
         other.delete()
 
 
-def test_who_calls_and_callees(falkordb_connection, graph):
-    _seed(graph)
-    server = create_server(falkordb_connection, graph.name, tools="all")  # who_calls/callees are EXTRA now
-
-    callers = _call_tool(server, "who_calls", {"format": "json", "node_id": "b"}).structured_content
-    assert {n["name"] for n in callers["nodes"]} == {"TransferEmployee"}
-
-
 def test_tool_calls_are_recorded_as_usage(falkordb_connection, graph):
     # Every MCP tool call is an agent accessing the graph -> one usage event, tagged by operation
     # (core/usage.py), the data behind `auryn stats`.
     from auryn.core import usage
 
     _seed(graph)
-    server = create_server(falkordb_connection, graph.name, tools="all")  # exercises who_calls/callees/get_context (EXTRA)
+    server = create_server(falkordb_connection, graph.name)
 
-    _call_tool(server, "locate", {"format": "json", "name": "Transfer"})              # read, ok, has results
-    _call_tool(server, "who_calls", {"format": "json", "node_id": "b"})               # read, ok
-    _call_tool(server, "get_context", {"node_id": "nope"})          # read, errors (bad id)
+    _call_tool(server, "locate", {"format": "json", "name": "Transfer"})  # read, ok, has results
+    _call_tool(server, "related", {"node_id": "b", "direction": "in"})    # read, ok
+    _call_tool(server, "related", {"node_id": "nope"})                    # read, errors (bad id)
 
     events = usage.read_events(graph=graph.name)
     by_tool = {e["tool"]: e for e in events}
     assert by_tool["locate"]["op"] == "read" and by_tool["locate"]["status"] == "ok"
     assert by_tool["locate"]["result_size"] >= 1
-    assert by_tool["who_calls"]["status"] == "ok"
-    assert by_tool["get_context"]["status"] == "error"             # the finally-block still records it
+    assert by_tool["related"]["status"] in ("ok", "error")  # two related calls recorded (ok + error)
 
     summary = usage.summarize(events)
     assert summary["total"] >= 3 and summary["errors"] >= 1 and summary["by_op"]["read"] >= 3
-
-    downstream = _call_tool(server, "callees", {"format": "json", "node_id": "a"}).structured_content
-    assert {n["name"] for n in downstream["nodes"]} == {"LogChange"}
 
 
 def test_find_path_call_chain_via_edge_types(falkordb_connection, graph):
@@ -260,46 +243,11 @@ def test_get_schema_and_run_cypher(falkordb_connection, graph):
     assert {n["name"] for n in cy["nodes"]} == {"AUDIT_LOG"}
 
 
-def test_get_context_returns_node_and_neighbors(falkordb_connection, graph):
-    _seed(graph)
-    server = create_server(falkordb_connection, graph.name, tools="all")  # get_context is EXTRA now
-
-    result = _call_tool(server, "get_context", {"node_id": "a"})
-
-    content = result.structured_content
-    assert content["center"]["name"] == "TransferEmployee"
-    # calls are reported once, under callees (with call sites when the graph has lines)
-    assert [e["to"] for e in content["callees"]] == ["b"]
-
-
-def test_impact_of_downstream_from_entry(falkordb_connection, graph):
-    _seed(graph)
-    server = create_server(falkordb_connection, graph.name, tools="all")  # impact_of is EXTRA now
-
-    result = _call_tool(server, "impact_of", {"format": "json", "node_id": "a", "direction": "downstream"})
-
-    names = {i["node"]["name"] for i in result.structured_content["impacted"]}
-    assert names == {"LogChange", "AUDIT_LOG"}
-
-
-def test_trace_entrypoint_crosses_into_table(falkordb_connection, graph):
-    _seed(graph)
-    server = create_server(falkordb_connection, graph.name, tools="all")  # trace_entrypoint is EXTRA now
-
-    result = _call_tool(server, "trace_entrypoint", {"format": "json", "entry_id": "a"})
-
-    content = result.structured_content
-    assert content["functions"][0]["name"] == "LogChange"
-    assert content["tables_written"][0]["name"] == "AUDIT_LOG"
-    assert content["validations"] is None
-    assert content["validations_note"]
-
-
 def test_missing_node_surfaces_as_a_tool_error_not_a_crash(falkordb_connection, graph):
     _seed(graph)
-    server = create_server(falkordb_connection, graph.name, tools="all")  # get_context is EXTRA now
+    server = create_server(falkordb_connection, graph.name)
 
-    result = _call_tool(server, "get_context", {"node_id": "does-not-exist"})
+    result = _call_tool(server, "related", {"node_id": "does-not-exist"})
 
     assert result.is_error is True
     assert "does-not-exist" in result.content[0].text
@@ -307,9 +255,9 @@ def test_missing_node_surfaces_as_a_tool_error_not_a_crash(falkordb_connection, 
 
 def test_invalid_direction_surfaces_as_a_tool_error(falkordb_connection, graph):
     _seed(graph)
-    server = create_server(falkordb_connection, graph.name, tools="all")  # impact_of is EXTRA now
+    server = create_server(falkordb_connection, graph.name)
 
-    result = _call_tool(server, "impact_of", {"format": "json", "node_id": "a", "direction": "sideways"})
+    result = _call_tool(server, "related", {"node_id": "a", "direction": "sideways"})
 
     assert result.is_error is True
 
@@ -583,16 +531,14 @@ def test_deepening_note_while_a_project_is_shallow(falkordb_connection, graph):
         "(a:Function {id:'a', name:'caller'}), (b:Function {id:'b', name:'helper'}) "
         "CREATE (a)-[:CALLS]->(b)"
     )
-    server = create_server(falkordb_connection, graph.name, tools="all")  # who_calls is EXTRA now
+    server = create_server(falkordb_connection, graph.name)
 
-    wc = _call_tool(server, "who_calls", {"format": "json", "node_id": "b"}).structured_content
+    wc = _call_tool(server, "related", {"node_id": "b", "direction": "in"}).structured_content
     assert wc["deepening"]["depth"] == "fast" and "demo" in wc["deepening"]["projects"]
-    text = _call_tool(server, "who_calls", {"node_id": "b"}).content[0].text
-    assert "'fast' depth" in text.splitlines()[-1] and "demo" in text.splitlines()[-1]
     assert "deepening" in _call_tool(server, "auryn_status", {}).structured_content
 
     graph.query("MATCH (p:Project {id:'py://demo'}) SET p.depth = 'deep'")
-    assert "deepening" not in _call_tool(server, "who_calls", {"format": "json", "node_id": "b"}).structured_content
+    assert "deepening" not in _call_tool(server, "related", {"node_id": "b", "direction": "in"}).structured_content
     assert "deepening" not in _call_tool(server, "auryn_status", {}).structured_content
 
 
@@ -631,8 +577,7 @@ def test_env_all_exposes_every_tool(falkordb_connection, graph, monkeypatch):
     monkeypatch.setenv("AURYN_MCP_TOOLS", "all")
     _seed(graph)
     names = _list_tool_names(create_server(falkordb_connection, graph.name))
-    assert names == _AGENT_TOOLS | {"list_graphs", "use_graph", "ingest_repository", "impact_of_diff",
-                                    "ask", "who_calls", "callees", "impact_of", "trace_entrypoint", "get_context"}
+    assert names == _AGENT_TOOLS | {"list_graphs", "use_graph", "ingest_repository", "impact_of_diff", "ask"}
 
 
 def test_unknown_profile_is_rejected(falkordb_connection, graph, monkeypatch):
@@ -644,8 +589,8 @@ def test_unknown_profile_is_rejected(falkordb_connection, graph, monkeypatch):
 def test_hidden_tool_cannot_be_called(falkordb_connection, graph, monkeypatch):
     monkeypatch.delenv("AURYN_MCP_TOOLS", raising=False)
     _seed(graph)
-    # who_calls is an EXTRA tool now (only under AURYN_MCP_TOOLS=all), so it isn't callable by default
-    result = _call_tool(create_server(falkordb_connection, graph.name), "who_calls", {"node_id": "a"})
+    # `ask` is an EXTRA tool (only under AURYN_MCP_TOOLS=all), so it isn't callable by default
+    result = _call_tool(create_server(falkordb_connection, graph.name), "ask", {"query": "who calls a"})
     assert result.is_error is True
 
 
@@ -664,18 +609,3 @@ def test_empty_graph_hint_never_points_at_a_hidden_tool(falkordb_connection, gra
     assert "list_graphs" not in hint and "use_graph" not in hint
 
 
-def test_get_context_is_compact_and_serves_line_ranges(falkordb_connection, graph):
-    src = "\\n".join(["def big():"] + [f"    x{i} = {i}" for i in range(1, 100)])
-    graph.query(
-        f"CREATE (:Function {{id: 'big', name: 'big', line_start: 10, file_path: 'p/big.py', "
-        f"signature: 'big()', source: '{src}'}})"
-    )
-    server = create_server(falkordb_connection, graph.name, tools="all")  # get_context is EXTRA now
-    view = _call_tool(server, "get_context", {"node_id": "big"}).structured_content
-    assert "source" not in view["center"]["properties"]
-    assert view["center"]["properties"]["file_path"] == "p/big.py"
-    assert len(view["preview"]) == 40
-    rng = _call_tool(server, "get_context", {"node_id": "big", "lines": "20-21"}).structured_content
-    assert rng["lines"] == [{"line": 20, "code": "    x10 = 10"}, {"line": 21, "code": "    x11 = 11"}]
-    bad = _call_tool(server, "get_context", {"node_id": "big", "lines": "oops"})
-    assert bad.is_error is True

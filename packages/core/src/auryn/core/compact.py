@@ -39,7 +39,6 @@ from dataclasses import dataclass, field
 from falkordb.node import Node
 
 from auryn.core import graph_queries as gq
-from auryn.core import surface
 from auryn.core.graph_client import first_semantic_label
 
 CHARS_PER_TOKEN = 4  # the usual rough yardstick for English/code text
@@ -358,9 +357,7 @@ def clean_reach(center_id: str, edges: list[dict], direction: str) -> set[str]:
 
 def _mark_broken(hits: list[Hit], center: Hit, edges: list[dict], direction: str) -> int:
     """Flag the walk's edges and mark hits reachable only through a flagged one. Returns how many
-    edges were flagged (0 = nothing to say). Off on the prototype surface (core/surface.py)."""
-    if not surface.runtime_flag():
-        return 0
+    edges were flagged (0 = nothing to say)."""
     n = flag_edges(edges, {center.id: center.props, **{h.id: h.props for h in hits}})
     if n:
         ok = clean_reach(center.id, edges, direction)
@@ -373,10 +370,7 @@ def _attach_call_sites(hits: list[Hit], center: Hit, edges: list[dict], directio
     """Put #791's call-site evidence on each DIRECT caller/callee: the sorted `lines` of its CALLS
     edge to the center, and the code on the first one -- cut from the source of the function that
     makes the call (the caller, or for callees the center), else from the edge's `site_code` (a
-    Module/Package caller stores no source). Returns how many hits got call lines. Off on the
-    prototype surface (core/surface.py)."""
-    if not surface.call_sites():
-        return 0
+    Module/Package caller stores no source). Returns how many hits got call lines."""
     edge_by_other: dict[str, dict] = {}
     for e in edges:
         if e.get("type") != "CALLS":
@@ -546,7 +540,7 @@ def calls(graph, ref: str, direction: str, max_depth: int = 1, *, include_tests:
     with_sites = _attach_call_sites(hits, center, walk["edges"], direction)
     noun = "callers" if direction == "callers" else "callees"
     head = [f"{noun} of {center_line(center)}", _count_line(noun, hits, hidden, max_depth)]
-    if (flagged or max_depth > 1) and surface.runtime_flag():
+    if flagged or max_depth > 1:
         head.append(STATIC_NOTE)
     if with_sites and direction == "callees" and center.path:
         head.append(f"call lines are in {center.path}")
@@ -578,7 +572,7 @@ def impact(graph, ref: str, direction: str = "downstream", max_depth: int = gq.D
         what = "reaches it (upstream)" if d == "upstream" else "it reaches (downstream)"
         head = [f"impact of {center_line(center)}" if not sections else "",
                 f"what {what}: " + _count_line("nodes", hits, hidden, max_depth),
-                STATIC_NOTE if not sections and surface.runtime_flag() else ""]
+                STATIC_NOTE if not sections else ""]
         head = [h for h in head if h]
         if walk["truncated"]:
             head.append(f"(stopped at limit={limit})")
@@ -599,7 +593,7 @@ def trace(graph, ref: str, max_depth: int | None = None, limit: int = gq.DEFAULT
     result = gq.trace_entrypoint(graph, center.id, max_depth, limit)
     hits, hidden = _split_tests(make_hits(graph, [(n, {}) for n in result["functions"]]), include_tests)
     head = [f"trace of {center_line(center)}",
-            _count_line("functions reached", hits, hidden, 1)] + ([STATIC_NOTE] if surface.runtime_flag() else [])
+            _count_line("functions reached", hits, hidden, 1), STATIC_NOTE]
     for key, word in (("tables_read", "reads"), ("tables_written", "writes")):
         names = [t.get("name") or t.get("id") for t in result[key]]
         if names:
