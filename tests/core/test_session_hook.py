@@ -223,3 +223,52 @@ def test_add_replaces_our_command_but_keeps_the_user_one():
     assert "user-start" in cmds
     ours = [c for c in cmds if "auryn hook session-start" in c]
     assert len(ours) == 1 and "/py" in ours[0]  # old auryn command replaced, exactly one remains
+
+
+# -- a folder of repos sharing one graph (multi-repo workspace) -------------------------------
+
+
+def _workspace(tmp_path: Path, graphs: tuple[str | None, ...]) -> Path:
+    """`ws/repos/eco/r<i>`, each a git repo registered into graphs[i] (None: its default graph)."""
+    ws = tmp_path / "ws"
+    for i, graph in enumerate(graphs):
+        repo = _repo(ws / "repos" / "eco" / f"r{i}")
+        register_repo(RepoRegistration(local_dir=str(repo.resolve()), graph_name=graph))
+    return ws
+
+
+def test_a_folder_of_repos_in_one_shared_graph_gets_that_graph(tmp_path):
+    ws = _workspace(tmp_path, ("shared", "shared"))
+
+    assert session_hook.graph_name_for(ws) == "shared"
+    assert session_hook.graph_name_for(ws / "repos") == "shared"
+    note = session_hook.session_start(json.dumps({"cwd": str(ws)}))
+    assert note.startswith("[auryn] ws has an Auryn code graph") and "mcp__auryn__ask" in note
+    # inside one of the repos, its own registration still wins
+    assert session_hook.graph_name_for(ws / "repos" / "eco" / "r0") == "shared"
+    proc = _run_hook(json.dumps({"cwd": str(ws)}), tmp_path / "auryn-home")
+    assert proc.returncode == 0 and proc.stdout.strip() == note
+
+
+@pytest.mark.parametrize("graphs", [("a", "b"), (None, None), ("shared",)],
+                         ids=["different-graphs", "default-graphs", "single-repo"])
+def test_a_folder_gets_no_graph_unless_its_repos_share_one(tmp_path, graphs):
+    ws = _workspace(tmp_path, graphs)
+    assert session_hook.graph_name_for(ws) is None
+    assert session_hook.session_start(json.dumps({"cwd": str(ws)})) == ""
+
+
+def test_a_git_checkout_above_indexed_repos_stays_its_own(tmp_path):
+    ws = _workspace(tmp_path, ("shared", "shared"))
+    _git(ws, "init", "-q")  # the folder is itself an (unindexed) repo
+    assert session_hook.graph_name_for(ws) is None
+
+
+def test_search_roots_put_the_repos_below_first(tmp_path):
+    ws = _workspace(tmp_path, ("shared", "shared"))
+    roots = session_hook.search_roots(ws)
+    repos = sorted((ws / "repos" / "eco" / f"r{i}").resolve() for i in range(2))
+    assert roots[:2] == repos and roots[2] == ws.resolve()
+    # outside a workspace nothing changes
+    plain = _repo(tmp_path / "plain")
+    assert session_hook.search_roots(plain) == session_hook.repo_roots(plain)

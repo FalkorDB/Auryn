@@ -13,8 +13,10 @@ there is a graph.
 The repo is resolved by git: the worktree's top level, then the main checkout (the parent of the
 git *common* dir), so a linked worktree finds the graph its main checkout was indexed into. A
 graph "exists" when ~/.auryn/config.toml has a registration for one of those directories (every
-ingest writes one). This never contacts FalkorDB, so it stays fast, and it never fails: any error
-means "print nothing", exit 0.
+ingest writes one). A session opened in a plain folder above several repos that were ingested
+into one shared graph (`--graph-name`) gets that graph: a multi-repo workspace, where the agent
+starts above the repos. This never contacts FalkorDB, so it stays fast, and it never fails: any
+error means "print nothing", exit 0.
 """
 
 from __future__ import annotations
@@ -58,24 +60,69 @@ def repo_roots(cwd: Path) -> list[Path]:
     return roots
 
 
-def registered_graph(cwd: Path):
-    """(repo root, RepoRegistration) for the repo containing `cwd`, or None if it isn't indexed."""
+def _registrations() -> dict[Path, object]:
+    """Every registered repo, keyed by its resolved directory."""
     from auryn.core.app_config import load_config
 
-    repos = load_config().repos
-    if not repos:
-        return None
     by_dir = {}
-    for reg in repos:
+    for reg in load_config().repos:
         try:
             by_dir[Path(reg.local_dir).resolve()] = reg
         except Exception:
             continue
+    return by_dir
+
+
+def _shared_graph_below(cwd: Path, by_dir: dict) -> tuple[str, list[Path]] | None:
+    """The graph a folder of repos shares, and those repos' directories, for a session opened in
+    a plain folder that holds them (a multi-repo workspace: `.../repos/a`, `.../repos/b`, each
+    ingested with the same `--graph-name`). None unless at least two registered repos lie below
+    `cwd`, all in one explicitly named graph, and `cwd` itself is not inside a git checkout: repos
+    in their own default graphs, or in different graphs, leave the session without a graph rather
+    than a guess, and a session inside a repo is that repo's, however its subfolders are indexed."""
+    here = cwd.resolve()
+    below = [(d, reg) for d, reg in by_dir.items() if here in d.parents]
+    if len(below) < 2:
+        return None
+    graphs = {reg.graph_name for _, reg in below}
+    if len(graphs) != 1 or None in graphs:
+        return None
+    if _git(cwd, "rev-parse", "--show-toplevel"):
+        return None
+    return graphs.pop(), sorted(d for d, _ in below)
+
+
+def registered_graph(cwd: Path):
+    """(root, RepoRegistration) for the repo containing `cwd`, or None if it isn't indexed.
+
+    A plain folder above several repos that share one graph counts too (see _shared_graph_below):
+    the root is then the folder itself, with a registration naming the shared graph."""
+    from auryn.core.app_config import RepoRegistration
+
+    by_dir = _registrations()
+    if not by_dir:
+        return None
     for root in repo_roots(cwd):
         reg = by_dir.get(root)
         if reg is not None:
             return root, reg
+    shared = _shared_graph_below(cwd, by_dir)
+    if shared is not None:
+        here = cwd.resolve()
+        return here, RepoRegistration(local_dir=str(here), graph_name=shared[0])
     return None
+
+
+def search_roots(cwd: Path) -> list[Path]:
+    """Directories a searched path is made relative to before it is matched against the graph,
+    most specific first: for a folder of repos sharing a graph, each repo below it (graph paths
+    are repo-relative), then the roots of the repo containing `cwd`."""
+    roots = repo_roots(cwd)
+    try:
+        shared = _shared_graph_below(cwd, _registrations())
+    except Exception:
+        shared = None
+    return [*(shared[1] if shared else []), *roots]
 
 
 def graph_name_for(cwd: Path) -> str | None:
