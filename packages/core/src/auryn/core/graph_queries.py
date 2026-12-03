@@ -1618,6 +1618,13 @@ def find_symbol(graph: Graph, ref: str, limit: int = 50) -> list[Node]:
     (so "GraphRAG.completion" finds `graphrag_sdk.api.main.GraphRAG.completion`), else a
     case-insensitive name. Returns the first non-empty tier (callers rank within it)."""
     ref = (ref or "").strip().strip("`")
+    if not ref:
+        return []
+    # The exact id first, as given: a Rust function's id ends in `()` itself, which the name
+    # forms below drop ("parse_config()" is the name parse_config).
+    by_id = _symbol_rows(graph, "n.id = $ref", {"ref": ref}, 1)
+    if by_id:
+        return by_id
     if ref.endswith("()"):
         ref = ref[:-2]
     if not ref:

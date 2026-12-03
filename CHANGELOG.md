@@ -29,6 +29,10 @@ All notable changes to Auryn are documented here. The format is based on
   moves to v6 (one-time reparse).
 
 ### Fixed
+- **`ask` and the call tools work on Rust functions again.** (#912) A Rust function's id ends in `()`, and
+  symbol lookup dropped a trailing `()` before trying the id, so the callers/callees/impact answers of
+  `ask` (which pass the resolved id on) reported "no symbol" for every Rust function. The id is now
+  tried exactly as given first.
 - **Rust: methods in `impl LocalTrait for other_crate::Type` blocks get nodes** (#861). They
   used to vanish — unsearchable bodies, diffs inside them mapping to no function, and (after
   #859) the deep pass retiring their call edges with nothing to re-point at. They now land on a
