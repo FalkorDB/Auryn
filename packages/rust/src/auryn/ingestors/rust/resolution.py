@@ -758,6 +758,11 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
     for a nameable out-of-project callee (ADR 0004), or None to drop (unnameable, or an
     intra-project dangling reference a resync should clean up rather than materialize)."""
     if call.kind == "free":
+        # A parameter shadows the same-named function in the value namespace. Calls through
+        # that parameter don't identify a static target, even if the project defines one.
+        name = call.name.removeprefix("r#")
+        if any(param.name.removeprefix("r#") == name for param in cal.raw.parameters):
+            return None
         cands = function_index.get(call.name)
         if not cands:
             return None  # a bare `foo()` -- no module/crate to name it by -> drop

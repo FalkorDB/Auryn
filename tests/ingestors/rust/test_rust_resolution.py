@@ -39,6 +39,26 @@ def _nodes(nodes, label):
     return {n.properties.get("name"): n for n in nodes if n.label == label}
 
 
+def test_bare_call_to_parameter_does_not_resolve_to_shadowed_function():
+    nodes, edges = _resolve({
+        "lib.rs": """
+            pub fn callback() {}
+            pub fn dispatch(callback: impl Fn()) { callback(); }
+            pub fn dispatch_pointer(callback: fn()) { callback(); }
+            pub fn dispatch_raw(r#callback: fn()) { callback(); }
+            pub fn dispatch_global(callback: fn()) { crate::callback(); }
+        """,
+    })
+    calls = _edges(edges, "CALLS")
+    functions = _nodes(nodes, "Function")
+    for name in ("dispatch", "dispatch_pointer", "dispatch_raw"):
+        caller = functions[name]
+        caller_id = caller.key["id"].replace(_ROOT_CRATE, "~")
+        assert (caller_id, "~.fn.callback()") not in calls
+        assert caller.properties["unresolved_calls"] == 1
+    assert ("~.fn.dispatch_global(fn())", "~.fn.callback()") in calls
+
+
 def test_module_tier_materialized():
     _, edges = _resolve({
         "lib.rs": "pub mod geometry { pub mod shapes { pub struct C; } }",
