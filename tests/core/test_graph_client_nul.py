@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from auryn.core.graph_client import GraphWriter, _replace_nul
 from auryn.core.graph_model import GraphEdge, GraphNode, NodeSchema
-from auryn.core.graph_sync import fingerprint, stream_apply
+from auryn.core.graph_sync import GraphDelta, fingerprint, stream_apply
 
 
 def _prop(graph, label: str, node_id: str, prop: str):
@@ -149,6 +149,18 @@ def test_edge_with_nul_endpoint_key_is_skipped_and_lookalike_edge_kept(graph):
     assert _edge_prop(graph, "EXTENDS", "note") == "keep"
 
 
+def test_apply_delta_nul_key_node_keeps_lookalike_embedding(graph):
+    # The skipped NUL-key upsert must not clear the embedding of a U+FFFD lookalike either.
+    writer = GraphWriter(graph)
+    writer.merge_node(GraphNode("Function", {"id": "f\ufffd"}, {"source": "keep"}))
+    writer.write_embeddings([("Function", "f\ufffd", [0.1, 0.2, 0.3], fingerprint({"source": "keep"}))])
+    assert graph.query("MATCH (n:Function) RETURN n.embedding IS NOT NULL").result_set == [[True]]
+    writer.apply_delta(GraphDelta(nodes_to_upsert=[GraphNode("Function", {"id": "f\x00"}, {"source": "new"})]))
+    rows = graph.query("MATCH (n:Function {id: $id}) RETURN n.source, n.embedding IS NOT NULL", {"id": "f\ufffd"})
+    assert rows.result_set == [["keep", True]]
+    assert graph.query("MATCH (n:Function) RETURN count(n)").result_set == [[1]]
+
+
 _STREAM_LABELS = ["Class", "Method"]
 _P = "plsql://Proj"
 
@@ -173,3 +185,21 @@ def test_stream_apply_resync_with_nul_properties_is_a_noop_fingerprint(graph):
 
     assert stats == type(stats)()  # every count zero: the stored fingerprints match the raw ones
     assert _prop(graph, "Class", f"{_P}.a", "source") == "a\ufffdb"
+
+
+def test_stream_apply_resync_skips_nul_key_node_each_run_fingerprint(graph):
+    # A NUL-key node is never stored, so every sync counts it as added again (and logs the skip);
+    # nothing is written for it and the U+FFFD lookalike next to it is left alone.
+    writer = GraphWriter(graph)
+    writer.setup_schema([NodeSchema("Class"), NodeSchema("Method")])
+    items = [
+        GraphNode("Class", {"id": f"{_P}.a\ufffd"}, {"source": "keep"}),
+        GraphNode("Class", {"id": f"{_P}.a\x00"}, {"source": "new"}),
+    ]
+    stream_apply(writer, _P, _STREAM_LABELS, _fresh(items))
+
+    stats, _, _ = stream_apply(writer, _P, _STREAM_LABELS, _fresh(items))
+
+    assert stats == type(stats)(nodes_added=1)
+    assert _prop(graph, "Class", f"{_P}.a\ufffd", "source") == "keep"
+    assert graph.query("MATCH (n:Class) RETURN count(n)").result_set == [[1]]

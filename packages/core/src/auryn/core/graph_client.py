@@ -958,7 +958,9 @@ class GraphWriter:
         pending for the next pass. (Nodes written without a fingerprint, e.g. in tests, compare
         '' = '' and still take the vector.)"""
         by_label: dict[str, list[tuple[str, list[float], str | None]]] = defaultdict(list)
-        for kind_label, node_id, vector, fingerprint in items:
+        for kind_label, node_id, vector, fingerprint in _skip_nul_keys(
+            items, lambda item: ({"id": item[1]},), "embeddings"
+        ):
             by_label[kind_label].append((node_id, vector, fingerprint))
         for kind_label, group in by_label.items():
             for chunk in _chunked(group, _WRITE_BATCH_SIZE):
@@ -975,7 +977,9 @@ class GraphWriter:
         when an incremental resync changes a node's content. `items` is (kind_label, node_id)
         pairs. Grouped by label + batched."""
         by_label: dict[str, list[str]] = defaultdict(list)
-        for kind_label, node_id in items:
+        # A NUL id was never stored (see _key_has_nul); sent through _write it would become U+FFFD and
+        # clear the embedding of a different node whose id holds that character.
+        for kind_label, node_id in _skip_nul_keys(items, lambda item: ({"id": item[1]},), "embedding clears"):
             by_label[kind_label].append(node_id)
         for kind_label, ids in by_label.items():
             for chunk in _chunked(ids, _WRITE_BATCH_SIZE):
