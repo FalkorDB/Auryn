@@ -707,6 +707,37 @@ def _build_rust(repo: GitRepo) -> list[str]:
     repo.write({"foreign_caller.rs": "pub fn consume() -> i32 {\n    2\n}\n"})
     shas.append(repo.commit("c25 delete the foreign impl -> stub + its methods refcount-GC'd"))
 
+    # -- file-module lifecycle (#860) -------------------------------------------------------
+    # Two sibling file modules under src/ defining same-named `fn register`: distinct module-scoped
+    # ids, incremental edit of one sibling, and deletion + Module refcount-GC of the other.
+    repo.write({
+        "src/runtime/functions/mod.rs": (
+            "pub mod agg;\n"
+            "pub mod algo;\n"
+            "pub fn register_all(f: &mut Functions) {\n"
+            "    agg::register(f);\n"
+            "    algo::register(f);\n"
+            "}\n"
+        ),
+        "src/runtime/functions/agg.rs": "pub fn register(f: &mut Functions) {\n    let _ = 1;\n}\n",
+        "src/runtime/functions/algo.rs": "pub fn register(f: &mut Functions) {\n    let _ = 2;\n}\n",
+    })
+    shas.append(repo.commit("c26 add sibling file modules under src/runtime/functions with same-named register"))
+
+    repo.write({"src/runtime/functions/agg.rs": "pub fn register(f: &mut Functions) {\n    let _ = 10;\n}\n"})
+    shas.append(repo.commit("c27 edit agg.rs only -> distinct module-scoped id stays incremental == full"))
+
+    repo.rm("src/runtime/functions/algo.rs")
+    repo.write({
+        "src/runtime/functions/mod.rs": (
+            "pub mod agg;\n"
+            "pub fn register_all(f: &mut Functions) {\n"
+            "    agg::register(f);\n"
+            "}\n"
+        ),
+    })
+    shas.append(repo.commit("c28 delete algo.rs -> algo Module + register GC'd, runtime.functions survives"))
+
     return shas
 
 

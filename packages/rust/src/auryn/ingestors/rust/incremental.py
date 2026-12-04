@@ -136,11 +136,14 @@ def _rust_defined_symbol_ids(raw, proj_id: str) -> list[tuple[str, str]]:
             child = f"{dotted}.{m.name}" if dotted else m.name
             walk(m, ids.module_id(root_id, child), root_id, child)
 
-    # The file's scope root is its crate (issue #5), keyed from the path alone -- identical to what
-    # resolution._resolve computes, so these ids match the emitted ones (the v2 narrowing's premise).
+    # The file's scope root is its crate (issue #5), plus its path-derived file-module scope
+    # (#860) -- identical to what resolution._collect_file computes, so these ids match the
+    # emitted ones (the v2 narrowing's premise).
     ct = cargo.crate_target_for_path(raw.path)
     cid = ids.crate_id(proj_id, ct.package_dir, ct.kind, ct.name)
-    walk(raw, cid, cid, "")
+    dotted = ".".join(cargo.module_path_for_path(raw.path))
+    scope_id = ids.module_id(cid, dotted) if dotted else cid
+    walk(raw, scope_id, cid, dotted)
     return out
 
 
@@ -184,6 +187,7 @@ def read_rust_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], n
         idx.types.append(resolution.make_type_stub(
             str(tid), str(label), str(tname), fields_by_tid.get(str(tid), []),
             [str(p) for p in tparams] if tparams else (),
+            scope_id=ids.type_scope_id(str(tid), str(label)),
         ))
 
     # Free functions defined by the surviving files -> name -> [(func_id, scope_id)] (scope = the

@@ -641,3 +641,89 @@ def test_bare_receiver_ambiguous_same_leaf_foreign_drops_to_placeholder():
     )})
     calls = _edges(edges, "CALLS")
     assert not any(src == "~.fn.amb(thing)" and ".externtype." in dst for (src, dst) in calls)
+
+
+# -- file-module scoping (#860) -------------------------------------------------------------
+
+def test_file_modules_scope_same_named_functions_separately():
+    # #860: sibling file modules under src/ defining same-named functions must get distinct
+    # module-scoped ids instead of collapsing onto one crate-root node.
+    files = {
+        "graph/src/lib.rs": "pub mod runtime;\n",
+        "graph/src/runtime/mod.rs": "pub mod functions;\n",
+        "graph/src/runtime/functions/mod.rs": (
+            "pub mod aggregation;\n"
+            "pub mod algo_procedures;\n"
+            "pub fn register_all(f: &mut Functions) {\n"
+            "    aggregation::register(f);\n"
+            "    algo_procedures::register(f);\n"
+            "}\n"
+        ),
+        "graph/src/runtime/functions/aggregation.rs": "pub fn register(f: &mut Functions) { let _ = 1; }\n",
+        "graph/src/runtime/functions/algo_procedures.rs": "pub fn register(f: &mut Functions) { let _ = 2; }\n",
+    }
+    nodes, edges = _resolve(files)
+    crate = crate_id(_PROJ, "graph", "lib", "graph")
+    agg_id = f"{crate}/module/runtime.functions.aggregation.fn.register(&mut functions)"
+    algo_id = f"{crate}/module/runtime.functions.algo_procedures.fn.register(&mut functions)"
+    reg_all_id = f"{crate}/module/runtime.functions.fn.register_all(&mut functions)"
+
+    fn_nodes = {n.key["id"]: n for n in nodes if n.label == "Function"}
+    assert agg_id in fn_nodes and algo_id in fn_nodes
+    assert "let _ = 1" in fn_nodes[agg_id].properties["source"]
+    assert "let _ = 2" in fn_nodes[algo_id].properties["source"]
+    assert fn_nodes[agg_id].properties["linkage_key"] == "extern://rust/graph::runtime::functions::aggregation::register"
+
+    # Each register node is DEFINED by only its own file, not both.
+    defines = [(e.from_key["id"], e.to_key["id"]) for e in edges if e.rel_type == "DEFINES" and e.to_label == "Function"]
+    assert sum(1 for _, dst in defines if dst == agg_id) == 1
+    assert sum(1 for _, dst in defines if dst == algo_id) == 1
+
+    # Module-qualified calls target each sibling separately.
+    calls = {(e.from_key["id"], e.to_key["id"]) for e in edges if e.rel_type == "CALLS"}
+    assert (reg_all_id, agg_id) in calls
+    assert (reg_all_id, algo_id) in calls
+
+    # callable_locations (SCIP join) computes the identical ids.
+    raw = [parse_source(src.encode(), path) for path, src in files.items()]
+    loc_ids = {loc.id for loc in resolution.callable_locations(raw, _PROJ)}
+    assert {agg_id, algo_id, reg_all_id} <= loc_ids
+
+
+def test_file_modules_scope_same_named_types_and_impls_separately():
+    # Same-named structs + inherent impls in sibling file modules stay distinct and each impl
+    # attaches its method to its own module's struct.
+    files = {
+        "src/lib.rs": "pub mod a; pub mod b;\n",
+        "src/a.rs": "pub struct Cfg; impl Cfg { pub fn load(&self) -> i32 { 1 } }\n",
+        "src/b.rs": "pub struct Cfg; impl Cfg { pub fn load(&self) -> i32 { 2 } }\n",
+    }
+    nodes, edges = _resolve(files)
+    structs = {n.key["id"] for n in nodes if n.label == "Struct" and n.properties["name"] == "Cfg"}
+    assert structs == {
+        f"{_ROOT_CRATE}/module/a.struct.cfg",
+        f"{_ROOT_CRATE}/module/b.struct.cfg",
+    }
+    methods = {n.key["id"]: n for n in nodes if n.label == "Method" and n.properties["name"] == "load"}
+    assert set(methods) == {
+        f"{_ROOT_CRATE}/module/a.struct.cfg.method.load()",
+        f"{_ROOT_CRATE}/module/b.struct.cfg.method.load()",
+    }
+    assert "1" in methods[f"{_ROOT_CRATE}/module/a.struct.cfg.method.load()"].properties["source"]
+    assert "2" in methods[f"{_ROOT_CRATE}/module/b.struct.cfg.method.load()"].properties["source"]
+
+
+def test_inline_module_inside_file_module_nests_under_file_module():
+    # `mod tests {}` inside `src/a.rs` and `src/b.rs` nest as `a.tests` and `b.tests`.
+    files = {
+        "src/a.rs": "mod tests { fn check() {} }\n",
+        "src/b.rs": "mod tests { fn check() {} }\n",
+    }
+    nodes, edges = _resolve(files)
+    fn_ids = {n.key["id"] for n in nodes if n.label == "Function" and n.properties["name"] == "check"}
+    assert fn_ids == {
+        f"{_ROOT_CRATE}/module/a.tests.fn.check()",
+        f"{_ROOT_CRATE}/module/b.tests.fn.check()",
+    }
+    submods = _edges(edges, "HAS_SUBMODULE")
+    assert ("a", "a.tests") in submods and ("b", "b.tests") in submods
