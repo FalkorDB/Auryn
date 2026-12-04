@@ -34,7 +34,7 @@ import git
 from auryn.core import generated
 from auryn.core.dep_policy import effective_excluded_dirs
 from auryn.core.local_source import log_skipped_generated
-from auryn.core.source_filter import SourceFilter
+from auryn.core.source_filter import SourceFilter, is_storable_path, log_skipped_unstorable
 
 logger = logging.getLogger(__name__)
 
@@ -187,10 +187,14 @@ class GitRepoCache:
         detect_generated = generated.detection_enabled()
         files: list[tuple[str, str]] = []
         skipped: list[tuple[str, str]] = []
+        unstorable: list[str] = []
         for item in commit.tree.traverse():
             if item.type != "blob":
                 continue
             if not self._filter.allows(item.path):  # user include/exclude (dirs + suffixes)
+                continue
+            if not is_storable_path(item.path):  # a non-UTF-8 name (GitPython: surrogateescape)
+                unstorable.append(item.path)
                 continue
             if detect_generated:
                 # Read only the head -- a generator banner is at the top -- so this stays cheap.
@@ -202,6 +206,7 @@ class GitRepoCache:
             files.append((item.path, item.hexsha))
         if skipped:
             log_skipped_generated(sorted(skipped))
+        log_skipped_unstorable(sorted(unstorable))
         self._blob_cache[sha] = files
         return files
 

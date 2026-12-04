@@ -44,6 +44,14 @@ All notable changes to Auryn are documented here. The format is based on
   http2.Framer.ReadFrame` now resolves end-to-end.
 
 ### Fixed
+- **One bad value or filename no longer takes down an ingest.** Follow-up to #921. A file whose
+  name isn't valid UTF-8 (possible on Linux, and in any git tree) crashed the *whole* ingest with
+  `UnicodeEncodeError` (every language, exit 1). Such a file is now skipped with one warning naming
+  it, since no graph string can hold the name. Separately, a row-level bad value (NaN, +/-inf, a lone
+  surrogate) made FalkorDB reject the whole batched write, dropping a whole language. The batch is
+  now split to isolate the bad row, like the #857 timeout split, and only that row is skipped, with
+  a warning naming its id. Errors raised while a query runs (such as a map-valued property, which is
+  an ingestor bug) still fail loudly. No cost on the happy path.
 - **A NUL character in source no longer drops a whole language from the graph (#921).** A
   literal U+0000 in any string Auryn writes (for example a NUL byte inside a TypeScript template
   literal) made FalkorDB reject the batch with `Failed to parse query parameter 'rows' value`, so

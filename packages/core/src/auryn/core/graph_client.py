@@ -195,6 +195,42 @@ def _replace_nul(value):
     return value
 
 
+# Errors that come from the VALUES of one row rather than from the query or the server, so splitting the
+# batch isolates them (see GraphWriter._write_rows): the client can't encode the row (a lone surrogate,
+# which no graph string can hold), or the server can't parse the params header (NaN, +/-inf). Both fail
+# before the query runs, so nothing of the batch was written -- and the rest of the batch used to be
+# lost with the bad row, so one value could drop a whole language. Deliberately NOT here: errors raised
+# while the query runs (e.g. "Property values can only be of primitive types" for a map value). That is
+# an ingestor bug (properties are primitives/lists) to fail loudly on, and FalkorDB <= 4.18's rollback of
+# such a query can leave the graph's attribute table inconsistent, so a retry could store a node without
+# its id.
+_ROW_LEVEL_RESPONSE_ERRORS = (
+    "failed to parse query parameter",         # FalkorDB 4.x: NaN, +/-inf (and NUL, now replaced in _write)
+    "failed to parse the value of parameter",  # FalkorDB 6.x: the same, reworded
+    "invalid parameter expression",            # FalkorDB 6.x: NaN, +/-inf
+)
+
+
+def _is_row_level_error(exc: Exception) -> bool:
+    if isinstance(exc, UnicodeEncodeError):
+        return True
+    return isinstance(exc, ResponseError) and any(m in str(exc).lower() for m in _ROW_LEVEL_RESPONSE_ERRORS)
+
+
+def _row_label(row) -> str:
+    """A short name for a skipped row in the warning: the node id, or `from -> to` for an edge."""
+    if isinstance(row, str):  # clear_embeddings sends bare ids
+        return repr(row)
+    if isinstance(row, dict):
+        if isinstance(row.get("key"), dict):
+            row = row["key"]
+        if isinstance(row.get("from_key"), dict) and isinstance(row.get("to_key"), dict):
+            return f"{row['from_key'].get('id')!r} -> {row['to_key'].get('id')!r}"
+        if "id" in row:
+            return repr(row["id"])
+    return f"<{type(row).__name__}>"
+
+
 def _key_has_nul(*keys: dict) -> bool:
     """Whether any string value of these node keys holds a U+0000. Such a node or edge is skipped
     (with a warning) instead of written: _write would turn the NUL into U+FFFD, and the replaced key
@@ -579,18 +615,36 @@ class GraphWriter:
         with no RETURN). If the batch still times out despite the generous per-query timeout (a
         server pinned to a low TIMEOUT_MAX, or a pathologically dense batch), split it in half and
         retry each half, down to a single row, so the pass completes instead of failing (#857). A
-        lone row that still times out is a genuine server problem and is re-raised."""
+        lone row that still times out is a genuine server problem and is re-raised.
+
+        A row-level error (see _is_row_level_error: a value the client can't encode or the server
+        can't take) is split the same way, so one bad row no longer loses the rest of its batch -- and
+        with it a whole language. The lone bad row is skipped with a warning naming it and the error.
+        Any other error is re-raised as before. Nothing extra runs unless a batch has already failed."""
         try:
             result = self._write(cypher, {param: rows}, replace_nul=replace_nul)
             return result.result_set[0][0] if result.result_set else 0
-        except ResponseError as exc:
-            if len(rows) <= 1 or "timed out" not in str(exc).lower():
+        except (ResponseError, UnicodeEncodeError) as exc:
+            row_level = _is_row_level_error(exc)
+            timed_out = isinstance(exc, ResponseError) and "timed out" in str(exc).lower()
+            if not (row_level or timed_out):
                 raise
+            if len(rows) <= 1:
+                if timed_out:
+                    raise
+                logger.warning(
+                    "skipped a row the graph can't store (id %s): %s: %s",
+                    _row_label(rows[0]), type(exc).__name__, str(exc)[:200],
+                )
+                return 0
             mid = len(rows) // 2
-            logger.warning(
-                "batched write of %d rows timed out; splitting into %d + %d and retrying (#857)",
-                len(rows), mid, len(rows) - mid,
-            )
+            if timed_out:
+                logger.warning(
+                    "batched write of %d rows timed out; splitting into %d + %d and retrying (#857)",
+                    len(rows), mid, len(rows) - mid,
+                )
+            else:
+                logger.debug("batched write of %d rows hit a row-level error (%s); isolating it", len(rows), exc)
             return (self._write_rows(cypher, rows[:mid], param, replace_nul=replace_nul)
                     + self._write_rows(cypher, rows[mid:], param, replace_nul=replace_nul))
 
