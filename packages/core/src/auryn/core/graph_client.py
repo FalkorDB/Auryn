@@ -182,6 +182,19 @@ def _chunked(items: list, size: int) -> Iterator[list]:
         yield items[i : i + size]
 
 
+def _replace_nul(value):
+    """`value` with every U+0000 in a str replaced by U+FFFD, recursing into dict values (keys are
+    left as they are) and list/tuple items; any other type (int, float, bool, None) is returned
+    unchanged. Other control characters write fine, so they are left alone."""
+    if isinstance(value, str):
+        return value.replace("\x00", "\ufffd")
+    if isinstance(value, dict):
+        return {k: _replace_nul(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_replace_nul(v) for v in value]
+    return value
+
+
 # A small stopword set for the lexical (full-text) ranker -- dropped so a natural-language query
 # ("how do I open a database connection") reduces to its content terms. RediSearch has its own
 # stopword list too; this just keeps the OR-query focused.
@@ -531,8 +544,12 @@ class GraphWriter:
         """Every write funnels through here so it carries a generous per-query timeout (see
         _WRITE_QUERY_TIMEOUT_MS / _effective_write_timeout_ms) rather than inheriting FalkorDB's 1s
         server default, which a large batch easily exceeds -- the failure mode in #857, where a deep
-        pass died mid-write with `Query timed out` and left a silently shallow graph."""
-        return self._graph.query(cypher, params or {}, timeout=self._effective_write_timeout_ms())
+        pass died mid-write with `Query timed out` and left a silently shallow graph. String params
+        have U+0000 replaced with U+FFFD first (see _replace_nul): FalkorDB's CYPHER params header
+        cannot carry U+0000, so one character in one file used to drop a whole language's batch."""
+        return self._graph.query(
+            cypher, _replace_nul(params or {}), timeout=self._effective_write_timeout_ms()
+        )
 
     def _write_rows(self, cypher: str, rows: list, param: str = "rows") -> int:
         """Run an `UNWIND $<param> AS ...` batched write (param defaults to `rows`) and return the

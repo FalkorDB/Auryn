@@ -44,6 +44,12 @@ All notable changes to Auryn are documented here. The format is based on
   http2.Framer.ReadFrame` now resolves end-to-end.
 
 ### Fixed
+- **A NUL character in source no longer drops a whole language from the graph (#921).** A
+  literal U+0000 in any string Auryn writes (for example a NUL byte inside a TypeScript template
+  literal) made FalkorDB reject the batch with `Failed to parse query parameter 'rows' value`, so
+  every node of that language went missing. `GraphWriter._write` now
+  replaces U+0000 with U+FFFD in every string parameter (one character for one, so offsets stay
+  aligned). Fingerprints are still computed from the raw properties, so a resync stays a no-op.
 - **Rust: methods in `impl LocalTrait for other_crate::Type` blocks get nodes** (#861). They
   used to vanish — unsearchable bodies, diffs inside them mapping to no function, and (after
   #859) the deep pass retiring their call edges with nothing to re-point at. They now land on a
