@@ -190,6 +190,26 @@ def test_merge_edges_and_deletes_skip_only_the_bad_row(graph, caplog):
     assert graph.query("MATCH ()-[r:EXTENDS]->() RETURN count(r)").result_set == [[0]]
 
 
+def test_skipped_row_and_missing_endpoint_are_each_reported(graph, caplog):
+    # In one batch: a row skipped as unstorable (own warning) and an edge whose endpoint really is
+    # missing (still reported as such, counted once).
+    writer = GraphWriter(graph)
+    writer.merge_nodes([GraphNode("Class", {"id": i}, {}) for i in ("a", "b")])
+    with caplog.at_level(logging.WARNING):
+        writer.merge_edges([
+            GraphEdge("EXTENDS", "Class", {"id": "a"}, "Class", {"id": "b"}, {"note": math.nan}),
+            GraphEdge("EXTENDS", "Class", {"id": "b"}, "Class", {"id": "gone"}, {}),
+            GraphEdge("EXTENDS", "Class", {"id": "b"}, "Class", {"id": "a"}, {}),
+        ])
+    assert "skipped a row the graph can't store (id 'a' -> 'b')" in caplog.text
+    assert "1 of 3 EXTENDS edges (Class -> Class) had a missing endpoint" in caplog.text
+    rows = writer._write_rows_counted(
+        "UNWIND $rows AS row MERGE (n:Function {id: row.id}) SET n.v = row.v RETURN count(n)",
+        [{"id": "x", "v": 1}, {"id": "y", "v": math.inf}, {"id": "z", "v": 2}],
+    )
+    assert rows == (2, 1)  # (written, skipped) for this call alone
+
+
 def test_isolating_one_bad_row_costs_a_logarithmic_number_of_queries(graph, monkeypatch):
     # No extra work unless a batch already failed, and then ~2 queries per halving -- not one per row.
     writer = GraphWriter(graph)

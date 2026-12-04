@@ -433,9 +433,6 @@ class GraphWriter:
 
     def __init__(self, graph: Graph) -> None:
         self._graph = graph
-        # Rows _write_rows skipped as unstorable, so a caller that counts matches (merge_edges) can
-        # tell a skipped row from a missing endpoint.
-        self._rows_skipped = 0
 
     def sibling(self) -> "GraphWriter":
         """A second writer bound to the *same* graph via a fresh Graph object on the same
@@ -617,6 +614,12 @@ class GraphWriter:
         return self._graph.query(cypher, params, timeout=self._effective_write_timeout_ms())
 
     def _write_rows(self, cypher: str, rows: list, param: str = "rows", *, replace_nul: bool = True) -> int:
+        """The summed RETURN scalar of a batched write; see _write_rows_counted."""
+        return self._write_rows_counted(cypher, rows, param, replace_nul=replace_nul)[0]
+
+    def _write_rows_counted(
+        self, cypher: str, rows: list, param: str = "rows", *, replace_nul: bool = True
+    ) -> tuple[int, int]:
         """Run an `UNWIND $<param> AS ...` batched write (param defaults to `rows`) and return the
         scalar it RETURNs summed across rows (0 when the query returns nothing -- e.g. a MERGE/DELETE
         with no RETURN). If the batch still times out despite the generous per-query timeout (a
@@ -627,10 +630,12 @@ class GraphWriter:
         A row-level error (see _is_row_level_error: a value the client can't encode or the server
         can't take) is split the same way, so one bad row no longer loses the rest of its batch -- and
         with it a whole language. The lone bad row is skipped with a warning naming it and the error.
-        Any other error is re-raised as before. Nothing extra runs unless a batch has already failed."""
+        Any other error is re-raised as before. Nothing extra runs unless a batch has already failed.
+        Returns (summed scalar, rows skipped) -- the count is per call, so a writer shared across
+        threads can't misattribute it."""
         try:
             result = self._write(cypher, {param: rows}, replace_nul=replace_nul)
-            return result.result_set[0][0] if result.result_set else 0
+            return (result.result_set[0][0] if result.result_set else 0), 0
         except (ResponseError, UnicodeEncodeError) as exc:
             row_level = _is_row_level_error(exc)
             timed_out = isinstance(exc, ResponseError) and "timed out" in str(exc).lower()
@@ -643,8 +648,7 @@ class GraphWriter:
                     "skipped a row the graph can't store (id %s): %s: %s",
                     _row_label(rows[0]), type(exc).__name__, str(exc)[:200],
                 )
-                self._rows_skipped += 1
-                return 0
+                return 0, 1
             mid = len(rows) // 2
             if timed_out:
                 logger.warning(
@@ -653,8 +657,9 @@ class GraphWriter:
                 )
             else:
                 logger.debug("batched write of %d rows hit a row-level error (%s); isolating it", len(rows), exc)
-            return (self._write_rows(cypher, rows[:mid], param, replace_nul=replace_nul)
-                    + self._write_rows(cypher, rows[mid:], param, replace_nul=replace_nul))
+            left = self._write_rows_counted(cypher, rows[:mid], param, replace_nul=replace_nul)
+            right = self._write_rows_counted(cypher, rows[mid:], param, replace_nul=replace_nul)
+            return left[0] + right[0], left[1] + right[1]
 
     def query(self, cypher: str, params: dict | None = None):
         """Escape hatch for passes that need arbitrary Cypher (reads, or targeted
@@ -807,10 +812,10 @@ class GraphWriter:
                 f"MERGE (a)-[r:{rel_type}]->(b) SET r += row.plain{_intern_clause('r', rows)} "
                 "RETURN count(r)"
             )
-            skipped_before = self._rows_skipped
-            matched = self._write_rows(query, rows)
             # Rows skipped as unstorable already got their own warning: don't blame them on endpoints.
-            unmatched = len(chunk) - matched - (self._rows_skipped - skipped_before)
+            # Counted per call, not on the writer: background deep passes share one across threads.
+            matched, skipped = self._write_rows_counted(query, rows)
+            unmatched = len(chunk) - matched - skipped
             if unmatched > 0:
                 logger.warning(
                     "merge_edges: %d of %d %s edges (%s -> %s) had a missing endpoint and were skipped",
