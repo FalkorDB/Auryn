@@ -967,14 +967,18 @@ class GraphWriter:
             by_label[kind_label].append((node_id, vector, fingerprint))
         for kind_label, group in by_label.items():
             for chunk in _chunked(group, _WRITE_BATCH_SIZE):
-                rows = [{"id": nid, "vec": list(vec), "fp": fp or ""} for nid, vec, fp in chunk]
+                # Only the short strings go through _replace_nul (fp is a hex digest in practice, but
+                # this is a public method); the vectors are floats, so the write below skips the walk.
+                rows = [
+                    {"id": nid, "vec": list(vec), "fp": _replace_nul(fp or "")} for nid, vec, fp in chunk
+                ]
                 query = (
                     f"UNWIND $rows AS row MATCH (n:{kind_label} {{id: row.id}}) "
                     "WHERE coalesce(n._fingerprint, '') = row.fp "
                     f"SET n:{self.SHARED_EMBEDDING_LABEL}, n.{self.EMBEDDING_PROPERTY} = vecf32(row.vec)"
                 )
-                # No NUL can be left in these rows: NUL ids were skipped above, and the fingerprint is
-                # a hex digest. Skip the walk over the vectors (~60ms per 500x768d batch otherwise).
+                # No NUL can be left in these rows (NUL ids skipped above, fp replaced just above), so
+                # skip the walk over the vectors (~60ms per 500x768d batch otherwise).
                 self._write_rows(query, rows, replace_nul=False)
 
     def clear_embeddings(self, items: list[tuple[str, str]]) -> None:

@@ -176,9 +176,22 @@ def test_write_embeddings_skips_the_nul_walk_over_vectors(graph, monkeypatch):
         ("Function", "f", [0.1, 0.2, 0.3], fingerprint({"source": "s"})),
         ("Function", "f\x00", [0.4, 0.5, 0.6], ""),
     ])
-    assert walked == []
+    assert not any(isinstance(v, (list, dict)) for v in walked)  # only the fp strings, never a vector
     assert graph.query("MATCH (n:Function {id: 'f'}) RETURN n.embedding IS NOT NULL").result_set == [[True]]
     assert graph.query("MATCH (n:Function) RETURN count(n)").result_set == [[1]]
+
+
+def test_write_embeddings_nul_in_fingerprint_does_not_reject_the_batch(graph):
+    # A NUL fingerprint can't match the stored one, so that row takes no vector -- but it must not make
+    # FalkorDB reject the whole batch and drop the clean row's vector with it.
+    writer = GraphWriter(graph)
+    writer.merge_nodes([GraphNode("Function", {"id": i}, {"source": i}) for i in ("a", "b")])
+    writer.write_embeddings([
+        ("Function", "a", [0.1, 0.2, 0.3], fingerprint({"source": "a"})),
+        ("Function", "b", [0.4, 0.5, 0.6], "bad\x00fp"),
+    ])
+    rows = graph.query("MATCH (n:Function) RETURN n.id, n.embedding IS NOT NULL ORDER BY n.id").result_set
+    assert rows == [["a", True], ["b", False]]
 
 
 _STREAM_LABELS = ["Class", "Method"]
