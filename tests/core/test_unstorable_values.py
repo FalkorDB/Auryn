@@ -74,9 +74,10 @@ def _repo_with_non_utf8_file(tmp_path):
         ["git", "hash-object", "-w", "--stdin"], cwd=repo, input=b"def bad():\n    return 2\n",
         check=True, capture_output=True,
     ).stdout.strip()
+    # The name goes through stdin, not argv: Windows can't pass non-UTF-8 bytes as an argument.
     subprocess.run(
-        [b"git", b"update-index", b"--add", b"--cacheinfo", b"100644," + blob + b",bad\xff.py"],
-        cwd=repo, check=True, capture_output=True,
+        ["git", "update-index", "--index-info"], cwd=repo, input=b"100644 " + blob + b"\tbad\xff.py\n",
+        check=True, capture_output=True,
     )
     _git(repo, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init")
     return repo
@@ -91,6 +92,25 @@ def test_git_source_skips_non_utf8_name(tmp_path, caplog):
         files = cache.list_files(sha, ".py", set())
     assert [path for path, _ in files] == ["good.py"]
     assert "b'bad\\xff.py'" in caplog.text
+
+
+def test_git_materialize_leaves_out_non_utf8_name(tmp_path):
+    # Deep passes read the materialized tree: the bad name must not reach it (and macOS/Windows
+    # can't even create it, so extracting it used to fail the deep pass there).
+    repo = _repo_with_non_utf8_file(tmp_path)
+    cache = GitRepoCache(str(repo), tmp_path / "cache")
+    cache.fetch()
+    sha = _git(repo, "rev-parse", "HEAD").decode().strip()
+    with cache.working_tree(sha) as tree:
+        assert sorted(p.name for p in tree.iterdir()) == ["good.py"]
+
+
+def test_skip_warning_never_raises_on_any_lone_surrogate(caplog):
+    from auryn.core.source_filter import log_skipped_unstorable
+
+    with caplog.at_level(logging.WARNING):
+        log_skipped_unstorable(["a\udcff.py", "b\ud800.py"])  # \ud800: outside surrogateescape's range
+    assert "b'a\\xff.py'" in caplog.text and "ud800" in caplog.text
 
 
 def test_ingest_repository_with_non_utf8_file_keeps_the_rest(graph, tmp_path):
@@ -161,6 +181,7 @@ def test_merge_edges_and_deletes_skip_only_the_bad_row(graph, caplog):
     rows = graph.query("MATCH (a)-[:EXTENDS]->(b) RETURN a.id, b.id ORDER BY a.id, b.id").result_set
     assert rows == [["a", "b"], ["b", "c"]]
     assert "'a' -> 'c'" in caplog.text
+    assert "missing endpoint" not in caplog.text  # the skipped row is not blamed on its endpoints
     writer.delete_nodes([("Class", {"id": "x\udcff"}), ("Class", {"id": "c"})])
     writer.delete_edges([("EXTENDS", "Class", {"id": "a"}, "Class", {"id": "y\udcff"}),
                          ("EXTENDS", "Class", {"id": "a"}, "Class", {"id": "b"})])
@@ -182,6 +203,12 @@ def test_isolating_one_bad_row_costs_a_logarithmic_number_of_queries(graph, monk
     writer.merge_nodes(nodes)
     assert len(calls) <= 2 * 10 + 1  # log2(1024) = 10
     assert graph.query("MATCH (n:Function) RETURN count(n)").result_set == [[1024]]  # n700 from the 1st write
+
+
+def test_row_label_names_edges_without_an_id_key():
+    row = {"from_key": {"name": "a"}, "to_key": {"name": "b"}, "plain": {}}
+    assert gc._row_label(row) == "{'name': 'a'} -> {'name': 'b'}"
+    assert gc._row_label({"key": {"id": "n"}}) == "'n'"
 
 
 def test_row_level_errors_are_recognised_across_falkordb_versions():

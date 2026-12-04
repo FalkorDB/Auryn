@@ -225,10 +225,14 @@ def _row_label(row) -> str:
         if isinstance(row.get("key"), dict):
             row = row["key"]
         if isinstance(row.get("from_key"), dict) and isinstance(row.get("to_key"), dict):
-            return f"{row['from_key'].get('id')!r} -> {row['to_key'].get('id')!r}"
-        if "id" in row:
-            return repr(row["id"])
+            return f"{_key_label(row['from_key'])} -> {_key_label(row['to_key'])}"
+        return _key_label(row)
     return f"<{type(row).__name__}>"
+
+
+def _key_label(key: dict) -> str:
+    """`id` when the key has one (every node in practice), else the whole key."""
+    return repr(key["id"]) if "id" in key else repr(key)
 
 
 def _key_has_nul(*keys: dict) -> bool:
@@ -429,6 +433,9 @@ class GraphWriter:
 
     def __init__(self, graph: Graph) -> None:
         self._graph = graph
+        # Rows _write_rows skipped as unstorable, so a caller that counts matches (merge_edges) can
+        # tell a skipped row from a missing endpoint.
+        self._rows_skipped = 0
 
     def sibling(self) -> "GraphWriter":
         """A second writer bound to the *same* graph via a fresh Graph object on the same
@@ -636,6 +643,7 @@ class GraphWriter:
                     "skipped a row the graph can't store (id %s): %s: %s",
                     _row_label(rows[0]), type(exc).__name__, str(exc)[:200],
                 )
+                self._rows_skipped += 1
                 return 0
             mid = len(rows) // 2
             if timed_out:
@@ -799,11 +807,14 @@ class GraphWriter:
                 f"MERGE (a)-[r:{rel_type}]->(b) SET r += row.plain{_intern_clause('r', rows)} "
                 "RETURN count(r)"
             )
+            skipped_before = self._rows_skipped
             matched = self._write_rows(query, rows)
-            if matched < len(chunk):
+            # Rows skipped as unstorable already got their own warning: don't blame them on endpoints.
+            unmatched = len(chunk) - matched - (self._rows_skipped - skipped_before)
+            if unmatched > 0:
                 logger.warning(
                     "merge_edges: %d of %d %s edges (%s -> %s) had a missing endpoint and were skipped",
-                    len(chunk) - matched,
+                    unmatched,
                     len(chunk),
                     rel_type,
                     from_label,

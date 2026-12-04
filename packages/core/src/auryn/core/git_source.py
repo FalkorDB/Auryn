@@ -272,7 +272,10 @@ class GitRepoCache:
             repo.archive(archive, treeish=sha)
             archive.seek(0)
             with tarfile.open(fileobj=archive) as tar:
-                tar.extractall(dest, filter="data")
+                # Leave out a non-UTF-8 name (see is_storable_path), as the listing does: a deep pass
+                # would only trip on it, and macOS/Windows can't even create it.
+                members = [m for m in tar if is_storable_path(m.name)]
+                tar.extractall(dest, members=members, filter="data")
 
     @contextmanager
     def working_tree(self, sha: str) -> Iterator[Path]:

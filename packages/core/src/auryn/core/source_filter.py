@@ -92,10 +92,19 @@ def is_storable_path(rel: str) -> bool:
     return True
 
 
+def _path_bytes(path: str) -> str:
+    """The name as the raw bytes it came from (surrogateescape round-trips U+DC80..U+DCFF); any
+    other lone surrogate (possible in a Windows name) is shown escaped. Never raises."""
+    try:
+        return repr(path.encode("utf-8", "surrogateescape"))
+    except UnicodeEncodeError:
+        return repr(path.encode("utf-8", "backslashreplace"))
+
+
 def log_skipped_unstorable(paths: list[str]) -> None:
     """One warning for the files skipped by is_storable_path, naming them (escaped, as raw bytes)."""
     if paths:
-        shown = ", ".join(repr(p.encode("utf-8", "surrogateescape")) for p in paths[:5])
+        shown = ", ".join(_path_bytes(p) for p in paths[:5])
         more = f" (+{len(paths) - 5} more)" if len(paths) > 5 else ""
         logger.warning(
             "skipped %d file(s) whose name isn't valid UTF-8, so it can't be stored in the graph: %s%s",
