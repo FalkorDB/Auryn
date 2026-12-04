@@ -120,12 +120,14 @@ def test_change_set_leaves_out_non_utf8_names():
     # side degrades to an add/delete of the storable side.
     from auryn.core.git_source import parse_name_status
 
-    out = "\n".join([
-        "M\tgood.py", f"A\t{BAD}", f"D\t{BAD}", f"M\t{BAD}",
-        f"R100\told.py\t{BAD}", f"R100\t{BAD}\tnew.py", "R090\ta.py\tb.py",
-    ])
+    # `git diff --name-status -z`: STATUS\0path\0, or STATUS\0old\0new\0 for a rename/copy.
+    out = "\0".join([
+        "M", "good.py", "M", "café.py", "A", BAD, "D", BAD, "M", BAD,
+        "R100", "old.py", BAD, "R100", BAD, "new.py", "R090", "a.py", "b.py", "C100", "a.py", "copy.py",
+    ]) + "\0"
     assert parse_name_status(out, ".py") == {
-        "modified": ["good.py"], "added": ["new.py"], "deleted": ["old.py"], "renamed": [("a.py", "b.py")],
+        "modified": ["good.py", "café.py"], "added": ["new.py", "copy.py"], "deleted": ["old.py"],
+        "renamed": [("a.py", "b.py")],
     }
 
 
@@ -136,6 +138,7 @@ def test_incremental_resync_survives_adding_a_non_utf8_file(graph, tmp_path, mon
     monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
     monkeypatch.setenv("GIT_CONFIG_KEY_0", "core.quotePath")
     monkeypatch.setenv("GIT_CONFIG_VALUE_0", "false")
+    diffs = _spy_diffs(monkeypatch)
     repo = tmp_path / "src"
     repo.mkdir()
     _git(repo, "init", "-q")
@@ -157,6 +160,66 @@ def test_incremental_resync_survives_adding_a_non_utf8_file(graph, tmp_path, mon
     ts = next(lang for lang in report.languages if lang.language == "typescript")
     assert ts.error is None
     assert any("good2" in i for i in _ids(graph, "Function"))
+    # ... and it went through the incremental diff (not a full-resync fallback), minus the bad name.
+    assert {"modified": ["good.ts"], "added": [], "deleted": [], "renamed": []} in diffs
+
+
+def _spy_diffs(monkeypatch) -> list:
+    """Record every change set GitRepoCache.diff_changed_files returns."""
+    seen: list = []
+    real = GitRepoCache.diff_changed_files
+
+    def spy(self, old_sha, new_sha, suffix):
+        result = real(self, old_sha, new_sha, suffix)
+        seen.append(result)
+        return result
+
+    monkeypatch.setattr(GitRepoCache, "diff_changed_files", spy)
+    return seen
+
+
+def _functions(graph) -> list[str]:
+    return sorted(r[0] for r in graph.query("MATCH (n:Function) RETURN n.name").result_set)
+
+
+def test_incremental_resync_sees_edits_to_a_non_ascii_filename(graph, tmp_path, monkeypatch):
+    # Without `-z`, git's default core.quotePath printed `café.ts` as `"caf\\303\\251.ts"`, which
+    # failed the suffix match: edits to any non-ASCII-named file were silently never resynced.
+    diffs = _spy_diffs(monkeypatch)
+    repo = tmp_path / "src"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    (repo / "café.ts").write_text("export function one(): number { return 1; }\n")
+    _git(repo, "add", "-A")
+    _git(repo, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "1")
+    writer = GraphWriter(graph)
+    kw = {"project_name": "p", "cache_root": tmp_path / "cache", "deep": "off", "embed": "off"}
+    ingest.ingest_repository(writer, str(repo), **kw)
+    (repo / "café.ts").write_text("export function one(): number { return 1; }\nexport function two(): number { return 2; }\n")
+    _git(repo, "add", "-A")
+    _git(repo, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "2")
+    ingest.ingest_repository(writer, str(repo), **kw)
+    assert {"modified": ["café.ts"], "added": [], "deleted": [], "renamed": []} in diffs
+    assert _functions(graph) == ["one", "two"]
+
+
+def test_working_tree_change_set_sees_non_ascii_names(tmp_path):
+    # The working-tree source (`ingest dir` on a git checkout): a modified tracked file and a new
+    # untracked one, both with non-ASCII names.
+    from auryn.core.local_source import WorkingTreeSource
+
+    repo = tmp_path / "src"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    (repo / "café.ts").write_text("export const a = 1;\n")
+    _git(repo, "add", "-A")
+    _git(repo, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "1")
+    base = _git(repo, "rev-parse", "HEAD").decode().strip()
+    (repo / "café.ts").write_text("export const a = 2;\n")
+    (repo / "naïve.ts").write_text("export const b = 1;\n")
+    changes = WorkingTreeSource(repo).changed_since(base, ".ts")
+    assert changes["modified"] == ["café.ts"]
+    assert changes["added"] == ["naïve.ts"]
 
 
 def test_ingest_repository_with_non_utf8_file_keeps_the_rest(graph, tmp_path):

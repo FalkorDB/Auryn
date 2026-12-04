@@ -63,37 +63,53 @@ def refuse_option_like(rev: str) -> None:
 
 
 def parse_name_status(out: str, suffix: str) -> dict:
-    """Parse `git diff --name-status -M` output into {modified, added, deleted, renamed} of
+    """Parse `git diff -M --name-status -z` output into {modified, added, deleted, renamed} of
     `suffix` paths -- shared by GitRepoCache (commit-to-commit) and the working-tree source
     (worktree-vs-base). A rename crossing the suffix boundary degrades to add/delete of the
-    matching side. A path that can't be stored (a non-UTF-8 name, which the full listing skips too:
-    see is_storable_path) is left out the same way -- git prints it raw under core.quotePath=false,
-    and it would otherwise reach graph queries as an id the client can't encode."""
+    matching side.
+
+    `-z` because without it git C-quotes any path with a non-ASCII byte under the default
+    core.quotePath (`café.ts` -> `"caf\\303\\251.ts"`), which then failed the suffix match: such
+    files silently dropped out of every incremental change set. With `-z` paths come raw, NUL-
+    separated: `STATUS\0path\0`, or `STATUS\0old\0new\0` for a rename/copy. A path that can't be
+    stored (a non-UTF-8 name, which the full listing skips too: see is_storable_path) is then left
+    out here as well -- it would otherwise reach graph queries as an id the client can't encode."""
     modified: list[str] = []
     added: list[str] = []
     deleted: list[str] = []
     renamed: list[tuple[str, str]] = []
+
     def keep(p: str) -> bool:
         return p.endswith(suffix) and is_storable_path(p)
 
-    for line in out.splitlines():
-        parts = line.split("\t")
-        code = parts[0][0] if parts and parts[0] else ""
-        if code == "R" and len(parts) >= 3:
-            old_p, new_p = parts[1], parts[2]
-            if keep(old_p) and keep(new_p):
+    tokens = out.split("\0")
+    i = 0
+    while i < len(tokens):
+        status = tokens[i]
+        if not status:  # trailing separator (or blank output)
+            i += 1
+            continue
+        code = status[0]
+        if code in ("R", "C"):
+            old_p, new_p = (tokens[i + 1:i + 3] + ["", ""])[:2]
+            i += 3
+            if code == "R" and keep(old_p) and keep(new_p):
                 renamed.append((old_p, new_p))
-            elif keep(old_p):
+            elif code == "R" and keep(old_p):
                 deleted.append(old_p)
-            elif keep(new_p):
+            elif keep(new_p):  # a copy only adds its destination
                 added.append(new_p)
-        elif len(parts) >= 2 and keep(parts[1]):
-            if code in ("A", "C"):
-                added.append(parts[1])
-            elif code == "D":
-                deleted.append(parts[1])
-            else:  # M, T (type change) -> re-process content
-                modified.append(parts[1])
+            continue
+        path = tokens[i + 1] if i + 1 < len(tokens) else ""
+        i += 2
+        if not keep(path):
+            continue
+        if code == "A":
+            added.append(path)
+        elif code == "D":
+            deleted.append(path)
+        else:  # M, T (type change) -> re-process content
+            modified.append(path)
     return {"modified": modified, "added": added, "deleted": deleted, "renamed": renamed}
 
 
@@ -257,7 +273,7 @@ class GitRepoCache:
         repo = git.Repo(str(self._path))
         for sha in (old_sha, new_sha):  # `old_sha` is read back from the graph: never an option
             refuse_option_like(sha)
-        out = repo.git.diff("-M", "--name-status", old_sha, new_sha)
+        out = repo.git.diff("-M", "--name-status", "-z", old_sha, new_sha)
         return parse_name_status(out, suffix)
 
     def materialize(self, sha: str, dest_dir: Path) -> None:
