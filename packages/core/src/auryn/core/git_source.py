@@ -71,7 +71,7 @@ def parse_name_status(out: str, suffix: str) -> dict:
     `-z` because without it git C-quotes any path with a non-ASCII byte under the default
     core.quotePath (`café.ts` -> `"caf\\303\\251.ts"`), which then failed the suffix match: such
     files silently dropped out of every incremental change set. With `-z` paths come raw, NUL-
-    separated: `STATUS\0path\0`, or `STATUS\0old\0new\0` for a rename/copy. A path that can't be
+    separated: `STATUS\\0path\\0`, or `STATUS\\0old\\0new\\0` for a rename/copy. A path that can't be
     stored (a non-UTF-8 name, which the full listing skips too: see is_storable_path) is then left
     out here as well -- it would otherwise reach graph queries as an id the client can't encode."""
     modified: list[str] = []
