@@ -2,7 +2,8 @@
 
 FalkorDB's CYPHER params header cannot carry U+0000, so one NUL in one file's source used to raise
 ResponseError and drop a whole language's batch. GraphWriter._write now replaces it with U+FFFD
-(other control characters write fine and are left alone). The stored `_fingerprint` is still
+(other control characters write fine and are left alone). A node or edge whose KEY holds a NUL is
+skipped instead, so the replaced key can never land on a different node. The stored `_fingerprint` is still
 computed from the RAW properties by the callers, before the replacement, so a resync of the same
 input is a no-op."""
 
@@ -110,6 +111,42 @@ def test_edge_fingerprint_is_computed_from_raw_properties(graph):
     graph.query("MATCH ()-[r:CALLS]->() DELETE r")
     writer.merge_edges([GraphEdge("CALLS", "Function", {"id": "a"}, "Function", {"id": "b"}, props)])
     assert _edge_prop(graph, "CALLS", "_fingerprint") == fingerprint(props)
+
+
+
+def test_merge_nodes_skips_nul_key_node_and_leaves_lookalike_alone(graph):
+    # A NUL in a key would become U+FFFD and could MERGE into a different node: skip it instead.
+    writer = GraphWriter(graph)
+    writer.merge_node(GraphNode("Function", {"id": "f\ufffd"}, {"source": "keep"}))
+    writer.merge_nodes([
+        GraphNode("Function", {"id": "f\x00"}, {"source": "new"}),
+        GraphNode("Function", {"id": "g"}, {"source": "g"}),
+    ])
+    writer.merge_node(GraphNode("Function", {"id": "f\x00"}, {"source": "new"}))
+    assert _prop(graph, "Function", "f\ufffd", "source") == "keep"
+    assert _prop(graph, "Function", "g", "source") == "g"
+    assert graph.query("MATCH (n:Function) RETURN count(n)").result_set == [[2]]
+
+
+def test_delete_node_with_nul_key_does_not_delete_lookalike(graph):
+    writer = GraphWriter(graph)
+    writer.merge_node(GraphNode("Function", {"id": "f\ufffd"}, {"source": "keep"}))
+    writer.delete_node("Function", {"id": "f\x00"})
+    writer.delete_nodes([("Function", {"id": "f\x00"})])
+    assert _prop(graph, "Function", "f\ufffd", "source") == "keep"
+
+
+def test_edge_with_nul_endpoint_key_is_skipped_and_lookalike_edge_kept(graph):
+    writer = GraphWriter(graph)
+    writer.merge_nodes([GraphNode("Class", {"id": i}, {}) for i in ("a", "c\ufffd")])
+    writer.merge_edge(GraphEdge("EXTENDS", "Class", {"id": "a"}, "Class", {"id": "c\ufffd"}, {"note": "keep"}))
+    nul_edge = GraphEdge("EXTENDS", "Class", {"id": "a"}, "Class", {"id": "c\x00"}, {"note": "new"})
+    writer.merge_edges([nul_edge])
+    writer.merge_edge(nul_edge)
+    assert _edge_prop(graph, "EXTENDS", "note") == "keep"
+    writer.delete_edges([("EXTENDS", "Class", {"id": "a"}, "Class", {"id": "c\x00"})])
+    writer.delete_edge("EXTENDS", "Class", {"id": "a"}, "Class", {"id": "c\x00"})
+    assert _edge_prop(graph, "EXTENDS", "note") == "keep"
 
 
 _STREAM_LABELS = ["Class", "Method"]

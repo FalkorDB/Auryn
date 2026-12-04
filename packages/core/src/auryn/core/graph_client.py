@@ -195,6 +195,23 @@ def _replace_nul(value):
     return value
 
 
+def _key_has_nul(*keys: dict) -> bool:
+    """Whether any string value of these node keys holds a U+0000. Such a node or edge is skipped
+    (with a warning) instead of written: _write would turn the NUL into U+FFFD, and the replaced key
+    could then MERGE into, or DELETE, a different node whose id already holds that U+FFFD. Emitting
+    nothing is better than touching the wrong node."""
+    return any(isinstance(v, str) and "\x00" in v for key in keys for v in key.values())
+
+
+def _skip_nul_keys(items: list, keys_of, what: str) -> list:
+    """`items` without the ones whose keys (from `keys_of(item)`) hold a NUL, logging how many were
+    dropped (see _key_has_nul)."""
+    kept = [item for item in items if not _key_has_nul(*keys_of(item))]
+    if len(kept) < len(items):
+        logger.warning("skipped %d %s whose key holds a NUL character", len(items) - len(kept), what)
+    return kept
+
+
 # A small stopword set for the lexical (full-text) ranker -- dropped so a natural-language query
 # ("how do I open a database connection") reduces to its content terms. RediSearch has its own
 # stopword list too; this just keeps the OR-query focused.
@@ -546,7 +563,9 @@ class GraphWriter:
         server default, which a large batch easily exceeds -- the failure mode in #857, where a deep
         pass died mid-write with `Query timed out` and left a silently shallow graph. String params
         have U+0000 replaced with U+FFFD first (see _replace_nul): FalkorDB's CYPHER params header
-        cannot carry U+0000, so one character in one file used to drop a whole language's batch."""
+        cannot carry U+0000, so one character in one file used to drop a whole language's batch.
+        The merge/delete helpers drop items whose key holds a NUL before they get here (see
+        _key_has_nul), so the replacement never rewrites a key."""
         return self._graph.query(
             cypher, _replace_nul(params or {}), timeout=self._effective_write_timeout_ms()
         )
@@ -606,6 +625,8 @@ class GraphWriter:
         return bool(result.result_set and result.result_set[0][0])
 
     def merge_node(self, node: GraphNode) -> None:
+        if not _skip_nul_keys([node], lambda n: (n.key,), "node"):
+            return
         key_clause = ", ".join(f"{k}: ${k}" for k in node.key)
         params = dict(node.key)
 
@@ -622,6 +643,8 @@ class GraphWriter:
         self._write(query, params)
 
     def merge_edge(self, edge: GraphEdge) -> None:
+        if not _skip_nul_keys([edge], lambda e: (e.from_key, e.to_key), "edge"):
+            return
         from_params = {f"from_{k}": v for k, v in edge.from_key.items()}
         to_params = {f"to_{k}": v for k, v in edge.to_key.items()}
         from_clause = ", ".join(f"{k}: $from_{k}" for k in edge.from_key)
@@ -657,7 +680,7 @@ class GraphWriter:
         parametrize a label) and issues one UNWIND-based MERGE per chunk instead of
         one query per node."""
         by_label: dict[str, list[GraphNode]] = defaultdict(list)
-        for node in nodes:
+        for node in _skip_nul_keys(nodes, lambda n: (n.key,), "nodes"):
             by_label[node.label].append(node)
         for label, group in by_label.items():
             self._merge_node_chunk(label, group)
@@ -692,7 +715,7 @@ class GraphWriter:
         the mismatch is only detected in aggregate (a chunk-level count), so this
         can't name which specific edge was missing an endpoint."""
         by_group: dict[tuple[str, str, str], list[GraphEdge]] = defaultdict(list)
-        for edge in edges:
+        for edge in _skip_nul_keys(edges, lambda e: (e.from_key, e.to_key), "edges"):
             by_group[(edge.rel_type, edge.from_label, edge.to_label)].append(edge)
         for (rel_type, from_label, to_label), group in by_group.items():
             self._merge_edge_chunk(rel_type, from_label, to_label, group)
@@ -742,10 +765,14 @@ class GraphWriter:
         return result.result_set[0][0]
 
     def delete_node(self, label: str, key: dict) -> None:
+        if not _skip_nul_keys([key], lambda k: (k,), "node delete"):
+            return
         key_clause = ", ".join(f"{k}: ${k}" for k in key)
         self._write(f"MATCH (n:{label} {{{key_clause}}}) DETACH DELETE n", dict(key))
 
     def delete_edge(self, rel_type: str, from_label: str, from_key: dict, to_label: str, to_key: dict) -> None:
+        if not _skip_nul_keys([(from_key, to_key)], lambda fk_tk: fk_tk, "edge delete"):
+            return
         from_params = {f"from_{k}": v for k, v in from_key.items()}
         to_params = {f"to_{k}": v for k, v in to_key.items()}
         from_clause = ", ".join(f"{k}: $from_{k}" for k in from_key)
@@ -757,7 +784,7 @@ class GraphWriter:
         """Batched equivalent of delete_node -- groups by label, one UNWIND-based
         DETACH DELETE per chunk instead of one query per node."""
         by_label: dict[str, list[dict]] = defaultdict(list)
-        for label, key in items:
+        for label, key in _skip_nul_keys(items, lambda item: (item[1],), "node deletes"):
             by_label[label].append(key)
         for label, keys in by_label.items():
             key_cols = list(keys[0])
@@ -770,7 +797,9 @@ class GraphWriter:
         """Batched equivalent of delete_edge -- groups by (rel_type, from_label,
         to_label), one UNWIND-based DELETE per chunk instead of one query per edge."""
         by_group: dict[tuple[str, str, str], list[tuple[dict, dict]]] = defaultdict(list)
-        for rel_type, from_label, from_key, to_label, to_key in items:
+        for rel_type, from_label, from_key, to_label, to_key in _skip_nul_keys(
+            items, lambda item: (item[2], item[4]), "edge deletes"
+        ):
             by_group[(rel_type, from_label, to_label)].append((from_key, to_key))
         for (rel_type, from_label, to_label), pairs in by_group.items():
             from_cols = list(pairs[0][0])
