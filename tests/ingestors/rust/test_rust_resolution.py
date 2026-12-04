@@ -59,6 +59,61 @@ def test_bare_call_to_parameter_does_not_resolve_to_shadowed_function():
     assert ("~.fn.dispatch_global(fn())", "~.fn.callback()") in calls
 
 
+def test_destructured_parameters_bind_values_without_binding_field_labels():
+    nodes, edges = _resolve({
+        "lib.rs": """
+            struct Callbacks { callback: fn(), shorthand: fn() }
+            pub fn callback() {}
+            pub fn alias() {}
+            pub fn shorthand() {}
+            pub fn from_tuple((mut callback,): (fn(),)) { callback(); }
+            fn from_struct(Callbacks { callback: alias, shorthand }: Callbacks) {
+                callback();
+                alias();
+                shorthand();
+            }
+        """,
+    })
+    calls = _edges(edges, "CALLS")
+    functions = _nodes(nodes, "Function")
+    tuple_caller = functions["from_tuple"].key["id"].replace(_ROOT_CRATE, "~")
+    assert (tuple_caller, "~.fn.callback()") not in calls
+    assert functions["from_tuple"].properties["unresolved_calls"] == 1
+    assert ("~.fn.from_struct(callbacks)", "~.fn.callback()") in calls
+    assert ("~.fn.from_struct(callbacks)", "~.fn.alias()") not in calls
+    assert ("~.fn.from_struct(callbacks)", "~.fn.shorthand()") not in calls
+    assert functions["from_struct"].properties["unresolved_calls"] == 2
+
+
+def test_closure_parameter_shadowing_applies_only_inside_its_body():
+    nodes, edges = _resolve({
+        "lib.rs": """
+            pub fn callback() {}
+            pub fn closure_only() {
+                let _closure = |(callback,): (fn(),)| callback();
+            }
+            pub fn inferred_parameters() {
+                let _closure: fn(fn()) = |callback| callback();
+            }
+            pub fn before_and_after_closure() {
+                callback();
+                let _closure = |callback: fn()| {
+                    let _nested = || callback();
+                };
+                callback();
+            }
+        """,
+    })
+    calls = _edges(edges, "CALLS")
+    functions = _nodes(nodes, "Function")
+    assert ("~.fn.closure_only()", "~.fn.callback()") not in calls
+    assert functions["closure_only"].properties["unresolved_calls"] == 1
+    assert ("~.fn.inferred_parameters()", "~.fn.callback()") not in calls
+    assert functions["inferred_parameters"].properties["unresolved_calls"] == 1
+    assert ("~.fn.before_and_after_closure()", "~.fn.callback()") in calls
+    assert functions["before_and_after_closure"].properties["unresolved_calls"] == 1
+
+
 def test_module_tier_materialized():
     _, edges = _resolve({
         "lib.rs": "pub mod geometry { pub mod shapes { pub struct C; } }",
