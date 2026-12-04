@@ -317,6 +317,89 @@ class TestShortestPath:
         result = gq.shortest_path(graph, "a", "z", directed=False)
         assert result["found"] is False
 
+    def test_undirected_sends_no_variable_length_pattern(self, graph):
+        # #891: `MATCH p = (a {id: $from})-[*d..d]-(b {id: $to})` segfaults FalkorDB 4.22, so the
+        # undirected search must stick to one-hop queries.
+        self._seed(graph)
+        real_ro_query = graph.ro_query
+        sent = []
+
+        def spy(q, *args, **kwargs):
+            sent.append(q)
+            return real_ro_query(q, *args, **kwargs)
+
+        graph.ro_query = spy
+        assert gq.shortest_path(graph, "d", "a", max_depth=6, directed=False)["found"] is True
+        assert sent and not [q for q in sent if "*" in q]
+
+    def test_undirected_prefers_the_shortest_of_several_paths(self, graph):
+        # a long route s->x1->x2->x3->t and a short one with arrows pointing both ways s<-m->t
+        graph.query(
+            """
+            CREATE (s:Class {id: 's', name: 'S'}), (t:Class {id: 't', name: 'T'}),
+                   (x1:Class {id: 'x1', name: 'X1'}), (x2:Class {id: 'x2', name: 'X2'}),
+                   (x3:Class {id: 'x3', name: 'X3'}), (m:Class {id: 'm', name: 'M'})
+            CREATE (s)-[:CALLS]->(x1), (x1)-[:CALLS]->(x2), (x2)-[:CALLS]->(x3), (x3)-[:CALLS]->(t)
+            CREATE (m)-[:REFERENCES]->(s), (m)-[:IMPORTS]->(t)
+            """
+        )
+
+        result = gq.shortest_path(graph, "s", "t", max_depth=6, directed=False)
+        assert result["hops"] == 2
+        assert [n["name"] for n in result["nodes"]] == ["S", "M", "T"]
+        assert [(e["from"], e["type"], e["to"]) for e in result["edges"]] == [
+            ("m", "REFERENCES", "s"), ("m", "IMPORTS", "t"),
+        ]
+
+        # restricting to CALLS forces the long route, walked in order
+        calls = gq.shortest_path(graph, "t", "s", max_depth=6, directed=False, edge_types=["CALLS"])
+        assert calls["hops"] == 4
+        assert [n["name"] for n in calls["nodes"]] == ["T", "X3", "X2", "X1", "S"]
+        assert gq.shortest_path(graph, "t", "s", max_depth=3, directed=False, edge_types=["CALLS"])["found"] is False
+
+    def test_undirected_expansion_returns_one_row_per_neighbour_in_batches(self, graph, monkeypatch):
+        # s has 6 neighbours n1..n6, each linked to s by 21 parallel edges; t has 6 leaves w1..w6
+        # plus u, and the only route is s - n6 - u - t. Each expansion reply must be bounded by the
+        # distinct nodes reached (not by edges), and a frontier wider than the batch is paged.
+        graph.query(
+            """
+            CREATE (s:Class {id: 's', name: 'S'}), (t:Class {id: 't', name: 'T'}),
+                   (u:Class {id: 'u', name: 'U'})
+            CREATE (u)-[:CALLS]->(t)
+            WITH s, t
+            UNWIND range(1, 6) AS k
+            CREATE (s)-[:CALLS]->(:Class {id: 'n' + toString(k), name: 'N'}),
+                   (t)-[:CALLS]->(:Class {id: 'w' + toString(k), name: 'W'})
+            """
+        )
+        graph.query("MATCH (s {id: 's'}), (n:Class) WHERE n.id STARTS WITH 'n' "
+                    "UNWIND range(1, 20) AS _ CREATE (s)-[:REFERENCES]->(n)")
+        graph.query("MATCH (n {id: 'n6'}), (u {id: 'u'}) CREATE (n)-[:CALLS]->(u)")
+        monkeypatch.setattr(gq, "_PATH_EXPAND_BATCH", 2)
+        real_ro_query = graph.ro_query
+        expansions = []
+
+        def spy(q, params=None, *args, **kwargs):
+            result = real_ro_query(q, params, *args, **kwargs)
+            if q.startswith("UNWIND $ids"):
+                expansions.append((len(params["ids"]), len(result.result_set)))
+            return result
+
+        graph.ro_query = spy
+        result = gq.shortest_path(graph, "s", "t", max_depth=4, directed=False)
+        assert [n["id"] for n in result["nodes"]] == ["s", "n6", "u", "t"]
+        assert [(e["from"], e["type"], e["to"]) for e in result["edges"]][1:] == [
+            ("n6", "CALLS", "u"), ("u", "CALLS", "t"),
+        ]
+        assert all(batch <= 2 for batch, _ in expansions)
+        assert len(expansions) >= 5  # the 6-wide frontier of s's neighbours went out in 3 batches
+        assert expansions[0][1] == 6  # s: 126 incident edges, but one row per distinct neighbour
+
+    def test_undirected_depth_bound_is_inclusive(self, graph):
+        self._seed(graph)
+        assert gq.shortest_path(graph, "d", "a", max_depth=3, directed=False)["hops"] == 3
+        assert gq.shortest_path(graph, "d", "a", max_depth=2, directed=False)["found"] is False
+
     def test_missing_endpoint_returns_none(self, graph):
         self._seed(graph)
         assert gq.shortest_path(graph, "a", "does-not-exist") is None
