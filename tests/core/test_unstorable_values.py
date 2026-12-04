@@ -114,6 +114,51 @@ def test_skip_warning_never_raises_on_any_lone_surrogate(caplog):
     assert "b'a\\xff.py'" in caplog.text and "ud800" in caplog.text
 
 
+def test_change_set_leaves_out_non_utf8_names():
+    # Under core.quotePath=false git prints such a name raw, so it reaches the incremental change set
+    # as surrogates; it must drop out there as it does from the full listing. A rename with one bad
+    # side degrades to an add/delete of the storable side.
+    from auryn.core.git_source import parse_name_status
+
+    out = "\n".join([
+        "M\tgood.py", f"A\t{BAD}", f"D\t{BAD}", f"M\t{BAD}",
+        f"R100\told.py\t{BAD}", f"R100\t{BAD}\tnew.py", "R090\ta.py\tb.py",
+    ])
+    assert parse_name_status(out, ".py") == {
+        "modified": ["good.py"], "added": ["new.py"], "deleted": ["old.py"], "renamed": [("a.py", "b.py")],
+    }
+
+
+def test_incremental_resync_survives_adding_a_non_utf8_file(graph, tmp_path, monkeypatch):
+    # End to end on the git source, through a diff-driven ingestor (TypeScript): a later commit adds
+    # a bad file -- raw in `git diff` under core.quotePath=false -- next to a valid change, which must
+    # still land. Set via the environment so the bare cache clone the diff runs in sees it too.
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "core.quotePath")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "false")
+    repo = tmp_path / "src"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    (repo / "good.ts").write_text("export function good(): number { return 1; }\n")
+    _git(repo, "add", "good.ts")
+    _git(repo, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init")
+    writer = GraphWriter(graph)
+    kw = {"project_name": "p", "cache_root": tmp_path / "cache", "deep": "off", "embed": "off"}
+    ingest.ingest_repository(writer, str(repo), **kw)
+
+    (repo / "good.ts").write_text("export function good(): number { return 1; }\nexport function good2(): number { return 2; }\n")
+    _git(repo, "add", "good.ts")
+    blob = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=repo, input=b"export const x = 1;\n",
+                          check=True, capture_output=True).stdout.strip()
+    subprocess.run(["git", "update-index", "--index-info"], cwd=repo,
+                   input=b"100644 " + blob + b"\tbad\xfe.ts\n", check=True, capture_output=True)
+    _git(repo, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "good2 + a bad file")
+    report = ingest.ingest_repository(writer, str(repo), **kw)
+    ts = next(lang for lang in report.languages if lang.language == "typescript")
+    assert ts.error is None
+    assert any("good2" in i for i in _ids(graph, "Function"))
+
+
 def test_ingest_repository_with_non_utf8_file_keeps_the_rest(graph, tmp_path):
     # End to end, on every platform: the bad file used to fail the whole language.
     repo = _repo_with_non_utf8_file(tmp_path)

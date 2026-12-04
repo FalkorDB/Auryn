@@ -252,6 +252,6 @@ class WorkingTreeSource(LocalDirectorySource):
         refuse_option_like(base_commit)  # read back from the graph: never let it run as an option
         changes = parse_name_status(repo.git.diff("-M", "--name-status", base_commit), suffix)
         for rel in repo.git.ls_files("--others", "--exclude-standard").splitlines():
-            if rel.endswith(suffix):
+            if rel.endswith(suffix) and is_storable_path(rel):
                 changes["added"].append(rel)
         return changes

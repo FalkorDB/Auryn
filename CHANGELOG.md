@@ -47,7 +47,8 @@ All notable changes to Auryn are documented here. The format is based on
 - **One bad value or filename no longer takes down an ingest.** Follow-up to #921. A file whose
   name isn't valid UTF-8 (possible on Linux, and in any git tree) crashed the *whole* ingest with
   `UnicodeEncodeError` (every language, exit 1). Such a file is now skipped with one warning naming
-  it, since no graph string can hold the name. Separately, a row-level bad value (NaN, +/-inf, a lone
+  it, since no graph string can hold the name. This covers the full listing, incremental change sets
+  (`git diff` prints the name raw under `core.quotePath=false`) and the tree materialized for deep passes. Separately, a row-level bad value (NaN, +/-inf, a lone
   surrogate) made FalkorDB reject the whole batched write, dropping a whole language. The batch is
   now split to isolate the bad row, like the #857 timeout split, and only that row is skipped, with
   a warning naming its id. Errors raised while a query runs (such as a map-valued property, which is

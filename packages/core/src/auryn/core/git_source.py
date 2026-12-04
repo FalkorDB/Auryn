@@ -66,23 +66,28 @@ def parse_name_status(out: str, suffix: str) -> dict:
     """Parse `git diff --name-status -M` output into {modified, added, deleted, renamed} of
     `suffix` paths -- shared by GitRepoCache (commit-to-commit) and the working-tree source
     (worktree-vs-base). A rename crossing the suffix boundary degrades to add/delete of the
-    matching side."""
+    matching side. A path that can't be stored (a non-UTF-8 name, which the full listing skips too:
+    see is_storable_path) is left out the same way -- git prints it raw under core.quotePath=false,
+    and it would otherwise reach graph queries as an id the client can't encode."""
     modified: list[str] = []
     added: list[str] = []
     deleted: list[str] = []
     renamed: list[tuple[str, str]] = []
+    def keep(p: str) -> bool:
+        return p.endswith(suffix) and is_storable_path(p)
+
     for line in out.splitlines():
         parts = line.split("\t")
         code = parts[0][0] if parts and parts[0] else ""
         if code == "R" and len(parts) >= 3:
             old_p, new_p = parts[1], parts[2]
-            if old_p.endswith(suffix) and new_p.endswith(suffix):
+            if keep(old_p) and keep(new_p):
                 renamed.append((old_p, new_p))
-            elif old_p.endswith(suffix):
+            elif keep(old_p):
                 deleted.append(old_p)
-            elif new_p.endswith(suffix):
+            elif keep(new_p):
                 added.append(new_p)
-        elif len(parts) >= 2 and parts[1].endswith(suffix):
+        elif len(parts) >= 2 and keep(parts[1]):
             if code in ("A", "C"):
                 added.append(parts[1])
             elif code == "D":
