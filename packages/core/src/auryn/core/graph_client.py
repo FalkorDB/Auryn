@@ -182,6 +182,36 @@ def _chunked(items: list, size: int) -> Iterator[list]:
         yield items[i : i + size]
 
 
+def _replace_nul(value):
+    """`value` with every U+0000 in a str replaced by U+FFFD, recursing into dict values (keys are
+    left as they are) and list/tuple items; any other type (int, float, bool, None) is returned
+    unchanged. Other control characters write fine, so they are left alone."""
+    if isinstance(value, str):
+        return value.replace("\x00", "\ufffd")
+    if isinstance(value, dict):
+        return {k: _replace_nul(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_replace_nul(v) for v in value]
+    return value
+
+
+def _key_has_nul(*keys: dict) -> bool:
+    """Whether any string value of these node keys holds a U+0000. Such a node or edge is skipped
+    (with a warning) instead of written: _write would turn the NUL into U+FFFD, and the replaced key
+    could then MERGE into, or DELETE, a different node whose id already holds that U+FFFD. Emitting
+    nothing is better than touching the wrong node."""
+    return any(isinstance(v, str) and "\x00" in v for key in keys for v in key.values())
+
+
+def _skip_nul_keys(items: list, keys_of, what: str) -> list:
+    """`items` without the ones whose keys (from `keys_of(item)`) hold a NUL, logging how many were
+    dropped (see _key_has_nul)."""
+    kept = [item for item in items if not _key_has_nul(*keys_of(item))]
+    if len(kept) < len(items):
+        logger.warning("skipped %d %s whose key holds a NUL character", len(items) - len(kept), what)
+    return kept
+
+
 # A small stopword set for the lexical (full-text) ranker -- dropped so a natural-language query
 # ("how do I open a database connection") reduces to its content terms. RediSearch has its own
 # stopword list too; this just keeps the OR-query focused.
@@ -527,14 +557,23 @@ class GraphWriter:
         self._write_timeout_ms_cache = timeout
         return timeout
 
-    def _write(self, cypher: str, params: dict | None = None):
+    def _write(self, cypher: str, params: dict | None = None, *, replace_nul: bool = True):
         """Every write funnels through here so it carries a generous per-query timeout (see
         _WRITE_QUERY_TIMEOUT_MS / _effective_write_timeout_ms) rather than inheriting FalkorDB's 1s
         server default, which a large batch easily exceeds -- the failure mode in #857, where a deep
-        pass died mid-write with `Query timed out` and left a silently shallow graph."""
-        return self._graph.query(cypher, params or {}, timeout=self._effective_write_timeout_ms())
+        pass died mid-write with `Query timed out` and left a silently shallow graph. String params
+        have U+0000 replaced with U+FFFD first (see _replace_nul): FalkorDB's CYPHER params header
+        cannot carry U+0000, so one character in one file used to drop a whole language's batch.
+        The merge/delete helpers drop items whose key holds a NUL before they get here (see
+        _key_has_nul), so the replacement never rewrites a key. `replace_nul=False` skips that walk
+        for a caller whose params provably hold no NUL (write_embeddings: NUL ids already dropped, and
+        the rest is float vectors, whose element-by-element walk is the dominant cost of the batch)."""
+        params = params or {}
+        if replace_nul:
+            params = _replace_nul(params)
+        return self._graph.query(cypher, params, timeout=self._effective_write_timeout_ms())
 
-    def _write_rows(self, cypher: str, rows: list, param: str = "rows") -> int:
+    def _write_rows(self, cypher: str, rows: list, param: str = "rows", *, replace_nul: bool = True) -> int:
         """Run an `UNWIND $<param> AS ...` batched write (param defaults to `rows`) and return the
         scalar it RETURNs summed across rows (0 when the query returns nothing -- e.g. a MERGE/DELETE
         with no RETURN). If the batch still times out despite the generous per-query timeout (a
@@ -542,7 +581,7 @@ class GraphWriter:
         retry each half, down to a single row, so the pass completes instead of failing (#857). A
         lone row that still times out is a genuine server problem and is re-raised."""
         try:
-            result = self._write(cypher, {param: rows})
+            result = self._write(cypher, {param: rows}, replace_nul=replace_nul)
             return result.result_set[0][0] if result.result_set else 0
         except ResponseError as exc:
             if len(rows) <= 1 or "timed out" not in str(exc).lower():
@@ -552,8 +591,8 @@ class GraphWriter:
                 "batched write of %d rows timed out; splitting into %d + %d and retrying (#857)",
                 len(rows), mid, len(rows) - mid,
             )
-            return (self._write_rows(cypher, rows[:mid], param)
-                    + self._write_rows(cypher, rows[mid:], param))
+            return (self._write_rows(cypher, rows[:mid], param, replace_nul=replace_nul)
+                    + self._write_rows(cypher, rows[mid:], param, replace_nul=replace_nul))
 
     def query(self, cypher: str, params: dict | None = None):
         """Escape hatch for passes that need arbitrary Cypher (reads, or targeted
@@ -589,6 +628,8 @@ class GraphWriter:
         return bool(result.result_set and result.result_set[0][0])
 
     def merge_node(self, node: GraphNode) -> None:
+        if not _skip_nul_keys([node], lambda n: (n.key,), "node"):
+            return
         key_clause = ", ".join(f"{k}: ${k}" for k in node.key)
         params = dict(node.key)
 
@@ -605,6 +646,8 @@ class GraphWriter:
         self._write(query, params)
 
     def merge_edge(self, edge: GraphEdge) -> None:
+        if not _skip_nul_keys([edge], lambda e: (e.from_key, e.to_key), "edge"):
+            return
         from_params = {f"from_{k}": v for k, v in edge.from_key.items()}
         to_params = {f"to_{k}": v for k, v in edge.to_key.items()}
         from_clause = ", ".join(f"{k}: $from_{k}" for k in edge.from_key)
@@ -640,7 +683,7 @@ class GraphWriter:
         parametrize a label) and issues one UNWIND-based MERGE per chunk instead of
         one query per node."""
         by_label: dict[str, list[GraphNode]] = defaultdict(list)
-        for node in nodes:
+        for node in _skip_nul_keys(nodes, lambda n: (n.key,), "nodes"):
             by_label[node.label].append(node)
         for label, group in by_label.items():
             self._merge_node_chunk(label, group)
@@ -675,7 +718,7 @@ class GraphWriter:
         the mismatch is only detected in aggregate (a chunk-level count), so this
         can't name which specific edge was missing an endpoint."""
         by_group: dict[tuple[str, str, str], list[GraphEdge]] = defaultdict(list)
-        for edge in edges:
+        for edge in _skip_nul_keys(edges, lambda e: (e.from_key, e.to_key), "edges"):
             by_group[(edge.rel_type, edge.from_label, edge.to_label)].append(edge)
         for (rel_type, from_label, to_label), group in by_group.items():
             self._merge_edge_chunk(rel_type, from_label, to_label, group)
@@ -725,10 +768,14 @@ class GraphWriter:
         return result.result_set[0][0]
 
     def delete_node(self, label: str, key: dict) -> None:
+        if not _skip_nul_keys([key], lambda k: (k,), "node delete"):
+            return
         key_clause = ", ".join(f"{k}: ${k}" for k in key)
         self._write(f"MATCH (n:{label} {{{key_clause}}}) DETACH DELETE n", dict(key))
 
     def delete_edge(self, rel_type: str, from_label: str, from_key: dict, to_label: str, to_key: dict) -> None:
+        if not _skip_nul_keys([(from_key, to_key)], lambda fk_tk: fk_tk, "edge delete"):
+            return
         from_params = {f"from_{k}": v for k, v in from_key.items()}
         to_params = {f"to_{k}": v for k, v in to_key.items()}
         from_clause = ", ".join(f"{k}: $from_{k}" for k in from_key)
@@ -740,7 +787,7 @@ class GraphWriter:
         """Batched equivalent of delete_node -- groups by label, one UNWIND-based
         DETACH DELETE per chunk instead of one query per node."""
         by_label: dict[str, list[dict]] = defaultdict(list)
-        for label, key in items:
+        for label, key in _skip_nul_keys(items, lambda item: (item[1],), "node deletes"):
             by_label[label].append(key)
         for label, keys in by_label.items():
             key_cols = list(keys[0])
@@ -753,7 +800,9 @@ class GraphWriter:
         """Batched equivalent of delete_edge -- groups by (rel_type, from_label,
         to_label), one UNWIND-based DELETE per chunk instead of one query per edge."""
         by_group: dict[tuple[str, str, str], list[tuple[dict, dict]]] = defaultdict(list)
-        for rel_type, from_label, from_key, to_label, to_key in items:
+        for rel_type, from_label, from_key, to_label, to_key in _skip_nul_keys(
+            items, lambda item: (item[2], item[4]), "edge deletes"
+        ):
             by_group[(rel_type, from_label, to_label)].append((from_key, to_key))
         for (rel_type, from_label, to_label), pairs in by_group.items():
             from_cols = list(pairs[0][0])
@@ -912,24 +961,34 @@ class GraphWriter:
         pending for the next pass. (Nodes written without a fingerprint, e.g. in tests, compare
         '' = '' and still take the vector.)"""
         by_label: dict[str, list[tuple[str, list[float], str | None]]] = defaultdict(list)
-        for kind_label, node_id, vector, fingerprint in items:
+        for kind_label, node_id, vector, fingerprint in _skip_nul_keys(
+            items, lambda item: ({"id": item[1]},), "embeddings"
+        ):
             by_label[kind_label].append((node_id, vector, fingerprint))
         for kind_label, group in by_label.items():
             for chunk in _chunked(group, _WRITE_BATCH_SIZE):
-                rows = [{"id": nid, "vec": list(vec), "fp": fp or ""} for nid, vec, fp in chunk]
+                # Only the short strings go through _replace_nul (fp is a hex digest in practice, but
+                # this is a public method); the vectors are floats, so the write below skips the walk.
+                rows = [
+                    {"id": nid, "vec": list(vec), "fp": _replace_nul(fp or "")} for nid, vec, fp in chunk
+                ]
                 query = (
                     f"UNWIND $rows AS row MATCH (n:{kind_label} {{id: row.id}}) "
                     "WHERE coalesce(n._fingerprint, '') = row.fp "
                     f"SET n:{self.SHARED_EMBEDDING_LABEL}, n.{self.EMBEDDING_PROPERTY} = vecf32(row.vec)"
                 )
-                self._write_rows(query, rows)
+                # No NUL can be left in these rows (NUL ids skipped above, fp replaced just above), so
+                # skip the walk over the vectors (~60ms per 500x768d batch otherwise).
+                self._write_rows(query, rows, replace_nul=False)
 
     def clear_embeddings(self, items: list[tuple[str, str]]) -> None:
         """Remove the vector + marker label from nodes so the embed worker re-embeds them -- used
         when an incremental resync changes a node's content. `items` is (kind_label, node_id)
         pairs. Grouped by label + batched."""
         by_label: dict[str, list[str]] = defaultdict(list)
-        for kind_label, node_id in items:
+        # A NUL id was never stored (see _key_has_nul); sent through _write it would become U+FFFD and
+        # clear the embedding of a different node whose id holds that character.
+        for kind_label, node_id in _skip_nul_keys(items, lambda item: ({"id": item[1]},), "embedding clears"):
             by_label[kind_label].append(node_id)
         for kind_label, ids in by_label.items():
             for chunk in _chunked(ids, _WRITE_BATCH_SIZE):
