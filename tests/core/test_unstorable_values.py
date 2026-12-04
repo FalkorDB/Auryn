@@ -94,15 +94,16 @@ def test_git_source_skips_non_utf8_name(tmp_path, caplog):
     assert "b'bad\\xff.py'" in caplog.text
 
 
-def test_git_materialize_leaves_out_non_utf8_name(tmp_path):
+def test_git_materialize_leaves_out_non_utf8_name(tmp_path, caplog):
     # Deep passes read the materialized tree: the bad name must not reach it (and macOS/Windows
     # can't even create it, so extracting it used to fail the deep pass there).
     repo = _repo_with_non_utf8_file(tmp_path)
     cache = GitRepoCache(str(repo), tmp_path / "cache")
     cache.fetch()
     sha = _git(repo, "rev-parse", "HEAD").decode().strip()
-    with cache.working_tree(sha) as tree:
+    with caplog.at_level(logging.WARNING), cache.working_tree(sha) as tree:
         assert sorted(p.name for p in tree.iterdir()) == ["good.py"]
+    assert "b'bad\\xff.py'" in caplog.text  # logged here too, not dropped silently
 
 
 def test_skip_warning_never_raises_on_any_lone_surrogate(caplog):
