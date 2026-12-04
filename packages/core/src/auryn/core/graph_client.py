@@ -557,7 +557,7 @@ class GraphWriter:
         self._write_timeout_ms_cache = timeout
         return timeout
 
-    def _write(self, cypher: str, params: dict | None = None):
+    def _write(self, cypher: str, params: dict | None = None, *, replace_nul: bool = True):
         """Every write funnels through here so it carries a generous per-query timeout (see
         _WRITE_QUERY_TIMEOUT_MS / _effective_write_timeout_ms) rather than inheriting FalkorDB's 1s
         server default, which a large batch easily exceeds -- the failure mode in #857, where a deep
@@ -565,12 +565,15 @@ class GraphWriter:
         have U+0000 replaced with U+FFFD first (see _replace_nul): FalkorDB's CYPHER params header
         cannot carry U+0000, so one character in one file used to drop a whole language's batch.
         The merge/delete helpers drop items whose key holds a NUL before they get here (see
-        _key_has_nul), so the replacement never rewrites a key."""
-        return self._graph.query(
-            cypher, _replace_nul(params or {}), timeout=self._effective_write_timeout_ms()
-        )
+        _key_has_nul), so the replacement never rewrites a key. `replace_nul=False` skips that walk
+        for a caller whose params provably hold no NUL (write_embeddings: NUL ids already dropped, and
+        the rest is float vectors, whose element-by-element walk is the dominant cost of the batch)."""
+        params = params or {}
+        if replace_nul:
+            params = _replace_nul(params)
+        return self._graph.query(cypher, params, timeout=self._effective_write_timeout_ms())
 
-    def _write_rows(self, cypher: str, rows: list, param: str = "rows") -> int:
+    def _write_rows(self, cypher: str, rows: list, param: str = "rows", *, replace_nul: bool = True) -> int:
         """Run an `UNWIND $<param> AS ...` batched write (param defaults to `rows`) and return the
         scalar it RETURNs summed across rows (0 when the query returns nothing -- e.g. a MERGE/DELETE
         with no RETURN). If the batch still times out despite the generous per-query timeout (a
@@ -578,7 +581,7 @@ class GraphWriter:
         retry each half, down to a single row, so the pass completes instead of failing (#857). A
         lone row that still times out is a genuine server problem and is re-raised."""
         try:
-            result = self._write(cypher, {param: rows})
+            result = self._write(cypher, {param: rows}, replace_nul=replace_nul)
             return result.result_set[0][0] if result.result_set else 0
         except ResponseError as exc:
             if len(rows) <= 1 or "timed out" not in str(exc).lower():
@@ -588,8 +591,8 @@ class GraphWriter:
                 "batched write of %d rows timed out; splitting into %d + %d and retrying (#857)",
                 len(rows), mid, len(rows) - mid,
             )
-            return (self._write_rows(cypher, rows[:mid], param)
-                    + self._write_rows(cypher, rows[mid:], param))
+            return (self._write_rows(cypher, rows[:mid], param, replace_nul=replace_nul)
+                    + self._write_rows(cypher, rows[mid:], param, replace_nul=replace_nul))
 
     def query(self, cypher: str, params: dict | None = None):
         """Escape hatch for passes that need arbitrary Cypher (reads, or targeted
@@ -970,7 +973,9 @@ class GraphWriter:
                     "WHERE coalesce(n._fingerprint, '') = row.fp "
                     f"SET n:{self.SHARED_EMBEDDING_LABEL}, n.{self.EMBEDDING_PROPERTY} = vecf32(row.vec)"
                 )
-                self._write_rows(query, rows)
+                # No NUL can be left in these rows: NUL ids were skipped above, and the fingerprint is
+                # a hex digest. Skip the walk over the vectors (~60ms per 500x768d batch otherwise).
+                self._write_rows(query, rows, replace_nul=False)
 
     def clear_embeddings(self, items: list[tuple[str, str]]) -> None:
         """Remove the vector + marker label from nodes so the embed worker re-embeds them -- used

@@ -161,6 +161,26 @@ def test_apply_delta_nul_key_node_keeps_lookalike_embedding(graph):
     assert graph.query("MATCH (n:Function) RETURN count(n)").result_set == [[1]]
 
 
+def test_write_embeddings_skips_the_nul_walk_over_vectors(graph, monkeypatch):
+    # Embedding rows hold no NUL (NUL ids are dropped first, the fingerprint is a hex digest), so the
+    # write skips _replace_nul -- whose element-by-element walk of every 768-d vector would otherwise
+    # dominate the batch. A NUL id is still skipped, not written.
+    import auryn.core.graph_client as gc
+
+    writer = GraphWriter(graph)
+    writer.merge_node(GraphNode("Function", {"id": "f"}, {"source": "s"}))
+    walked = []
+    real = gc._replace_nul
+    monkeypatch.setattr(gc, "_replace_nul", lambda v: walked.append(v) or real(v))
+    writer.write_embeddings([
+        ("Function", "f", [0.1, 0.2, 0.3], fingerprint({"source": "s"})),
+        ("Function", "f\x00", [0.4, 0.5, 0.6], ""),
+    ])
+    assert walked == []
+    assert graph.query("MATCH (n:Function {id: 'f'}) RETURN n.embedding IS NOT NULL").result_set == [[True]]
+    assert graph.query("MATCH (n:Function) RETURN count(n)").result_set == [[1]]
+
+
 _STREAM_LABELS = ["Class", "Method"]
 _P = "plsql://Proj"
 
