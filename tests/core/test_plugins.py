@@ -235,3 +235,58 @@ def test_ensure_importable_raises_when_install_fails(monkeypatch):
     monkeypatch.setattr(plugins, "install_plugin", lambda *a, **k: False)  # install "fails"
     with pytest.raises(ImportError, match="Auto-install of 'still-missing"):
         plugins.ensure_importable("still_missing_mod", "still-missing>=1", auto_install=True)
+
+
+# ── a >= floor is enforced on an already-installed dependency ────────────────
+def _fake_installed(monkeypatch, versions: dict[str, str]):
+    def version(name):
+        if name in versions:
+            return versions[name]
+        raise plugins.importlib.metadata.PackageNotFoundError(name)
+
+    monkeypatch.setattr(plugins.importlib.metadata, "version", version)
+
+
+def test_ensure_importable_upgrades_an_installed_version_below_the_floor(monkeypatch):
+    # falkordblite 0.10 imports fine, but can't start its server on Ubuntu 22.04: upgrade it.
+    _fake_installed(monkeypatch, {"json-dist": "0.10.0"})
+    installed: list[str] = []
+    monkeypatch.setattr(plugins, "install_plugin", lambda spec, label="plugin": installed.append(spec) or True)
+    import json as json_mod
+
+    assert plugins.ensure_importable("json", "json-dist>=0.13.1", auto_install=True) is json_mod
+    assert installed == ["json-dist>=0.13.1"]
+
+
+def test_ensure_importable_leaves_a_satisfying_version_alone(monkeypatch):
+    _fake_installed(monkeypatch, {"json-dist": "0.13.1"})
+    monkeypatch.setattr(plugins, "install_plugin", lambda *a, **k: pytest.fail("must not reinstall"))
+    plugins.ensure_importable("json", "json-dist>=0.13.1", auto_install=True)
+    _fake_installed(monkeypatch, {"json-dist": "1.0rc1"})  # pre-release tags compare by release
+    plugins.ensure_importable("json", "json-dist>=0.13.1", auto_install=True)
+
+
+def test_ensure_importable_keeps_an_old_version_with_a_warning_when_install_is_off(monkeypatch, caplog):
+    _fake_installed(monkeypatch, {"json-dist": "0.10.0"})
+    monkeypatch.setattr(plugins, "install_plugin", lambda *a, **k: pytest.fail("must not install when disabled"))
+    import json as json_mod
+
+    with caplog.at_level("WARNING", logger=plugins.logger.name):
+        assert plugins.ensure_importable("json", "json-dist>=0.13.1", auto_install=False) is json_mod
+    assert "pip install -U 'json-dist>=0.13.1'" in caplog.text
+
+
+def test_ensure_importable_keeps_an_old_version_when_the_upgrade_fails(monkeypatch, caplog):
+    _fake_installed(monkeypatch, {"json-dist": "0.10.0"})
+    monkeypatch.setattr(plugins, "install_plugin", lambda *a, **k: False)
+    with caplog.at_level("WARNING", logger=plugins.logger.name):
+        plugins.ensure_importable("json", "json-dist>=0.13.1", auto_install=True)
+    assert "continuing with 0.10.0" in caplog.text
+
+
+def test_version_floor_parses_only_plain_minimums():
+    assert plugins._version_floor("falkordblite>=0.13.1") == ("falkordblite", (0, 13, 1))
+    assert plugins._version_floor("watchdog >= 4") == ("watchdog", (4,))
+    assert plugins._version_floor("json") is None
+    assert plugins._version_floor("pkg==1.0") is None
+    assert plugins._version_floor("pkg>=1.0,<2") is None

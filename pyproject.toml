@@ -41,9 +41,9 @@ classifiers = [
 # language plugin + the cross-ingestor hooks (their tree-sitter deps ship prebuilt wheels for every
 # platform, incl. Windows). Deliberately NOT hard-depended on here:
 #   * the embedded FalkorDB (`auryn-core[embedded]` -> falkordblite) -- POSIX-only, with wheels only for
-#     recent-glibc Linux + macOS, so forcing it would break `pip install` on Windows and older-glibc
-#     Linux (Ubuntu 22.04 etc.). `auryn quickstart` auto-fetches it at runtime where supported; on
-#     native Windows or older-glibc Linux it errors, so point at a remote FalkorDB there. `[embedded]`
+#     Linux with glibc >= 2.34 (Ubuntu 22.04+, Debian 12+, RHEL 9+) and Apple-silicon macOS, so forcing
+#     it would break `pip install` on Windows, Intel macOS and older-glibc Linux. `auryn quickstart`
+#     auto-fetches it at runtime where supported; elsewhere it errors, so point at a remote FalkorDB. `[embedded]`
 #     pre-installs it opt-in (handy for offline / first-run speed; the runtime fetch targets the
 #     running interpreter, so it also works under `uv tool install` -- see core.plugins._install_command).
 #   * the COMPILED live-DB drivers (oracledb / postgres / mysql) -- opt-in via `[all]`/`[oracle-live]`/

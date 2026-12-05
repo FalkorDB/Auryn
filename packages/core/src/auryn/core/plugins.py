@@ -24,6 +24,7 @@ import importlib
 import importlib.metadata
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -157,13 +158,18 @@ def ensure_importable(module: str, pip_spec: str | None = None, *, auto_install:
     packaging extra without the file-based ingestors ever carrying them: a lean install omits
     them, and the first live run pulls just the one needed -- no manual pip step. The pip spec
     is always hardcoded by the caller (never derived from untrusted input), so the security
-    posture matches install_plugin (see module docstring)."""
+    posture matches install_plugin (see module docstring).
+
+    A spec with a `>=` floor is also enforced on an install that is already there: an older
+    version is upgraded (same opt-out), or, when that is off or fails, kept with a warning naming
+    the upgrade -- e.g. falkordblite below 0.13.1 can't start its server on Ubuntu 22.04."""
+    spec = pip_spec or module
+    _ensure_version_floor(spec, auto_install)
     try:
         return importlib.import_module(module)
     except ImportError:
         pass
 
-    spec = pip_spec or module
     if not auto_install_enabled(auto_install):
         raise ImportError(
             f"'{module}' is required for this ingestor but is not installed, and auto-install "
@@ -176,3 +182,41 @@ def ensure_importable(module: str, pip_spec: str | None = None, *, auto_install:
             f"manually with:  pip install '{spec}'."
         )
     return importlib.import_module(module)
+
+
+def _version_floor(spec: str) -> tuple[str, tuple[int, ...]] | None:
+    """(distribution, floor) for a plain `name>=X.Y.Z` spec; None for anything else (no floor,
+    or a form this deliberately simple check doesn't parse -- those are never enforced)."""
+    match = re.fullmatch(r"\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*>=\s*(\d+(?:\.\d+)*)\s*", spec)
+    if not match:
+        return None
+    return match.group(1), tuple(int(part) for part in match.group(2).split("."))
+
+
+def _release(version: str) -> tuple[int, ...]:
+    """The leading numeric release of a version string: '0.13.1rc1' -> (0, 13, 1)."""
+    match = re.match(r"\d+(?:\.\d+)*", version)
+    return tuple(int(part) for part in match.group(0).split(".")) if match else ()
+
+
+def _ensure_version_floor(spec: str, auto_install: bool | None) -> None:
+    """Upgrade an installed distribution that is older than `spec`'s `>=` floor. Checked BEFORE the
+    import, so the upgraded code is what gets imported. Never raises: an old version that can't be
+    upgraded is kept (it may work fine elsewhere) and a warning names the fix."""
+    floor = _version_floor(spec)
+    if floor is None:
+        return
+    name, minimum = floor
+    try:
+        installed = importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        return  # not installed: the import fails and the regular install path handles it
+    if _release(installed) >= minimum:
+        return
+    if auto_install_enabled(auto_install) and install_plugin(spec, label="dependency"):
+        logger.info("Upgraded %s %s -> %r", name, installed, spec)
+        return
+    logger.warning(
+        "%s %s is installed but Auryn needs %r; continuing with %s. Upgrade with:  pip install -U '%s'",
+        name, installed, spec, installed, spec,
+    )
