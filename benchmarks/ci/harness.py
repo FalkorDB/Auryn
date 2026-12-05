@@ -248,8 +248,10 @@ def main() -> None:
     def ingest() -> None:
         report = ingest_directory(writer, str(corpus), project_name="bench", deep="off", embed="off",
                                   auto_install=False, cache_root=work / "cache")
-        # A language whose ingest failed is reported, not raised -- and would read as less work.
-        failed = [(lr.language, lr.error) for lr in getattr(report, "languages", ()) if getattr(lr, "error", None)]
+        # A failed language or post-ingest hook is reported, not raised -- and would read as less work.
+        # (No getattr defaults: if the report's shape changes, this should break loudly, not go quiet.)
+        failed = [(lr.language, lr.error) for lr in report.languages if lr.error]
+        failed += [(name, r["error"]) for name, r in report.enrichments.items() if isinstance(r, dict) and r.get("error")]
         if failed:
             raise RuntimeError(f"ingest failed for {failed}")
 
