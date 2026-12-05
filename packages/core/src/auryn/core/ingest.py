@@ -1066,7 +1066,7 @@ class _HookStamp:
                 ("include_dirs", "exclude_dirs", "include_suffixes", "exclude_suffixes")]
         self._inputs = [target_sha, sorted(disabled), sorted(only), sorted(skip), filt]
         graph_name = getattr(getattr(writer, "_graph", None), "_name", "") or ""
-        key = hashlib.sha256(json.dumps([graph_name, project_name]).encode()).hexdigest()[:24]
+        key = hashlib.sha256(json.dumps([_backend_id(writer), graph_name, project_name]).encode()).hexdigest()[:24]
         self._path = run_dir() / "hook-stamps" / key
 
     def _value(self) -> str | None:
@@ -1087,7 +1087,7 @@ class _HookStamp:
         if catalog is _CATALOG_UNREADABLE:
             return None
         catalog = sorted(json.dumps(row, sort_keys=True, default=str) for row in catalog or ())
-        hooks = sorted((name, _module_digest(h.run)) for name, h in hooks_now.items() if h.pure)
+        hooks = sorted((name, h.phase, _module_digest(h.run)) for name, h in hooks_now.items() if h.pure)
         return json.dumps([*self._inputs, ingest_deps_enabled(), hooks, enrichment_plugin_versions(),
                            totals, catalog])
 
@@ -1115,6 +1115,21 @@ class _HookStamp:
             tmp.replace(self._path)
         except OSError:
             logger.debug("Couldn't record the post-hook stamp (the next no-op re-runs hooks)", exc_info=True)
+
+
+def _backend_id(writer) -> str:
+    """Which server the graph lives on (host:port), so two servers holding a graph of the same name
+    don't share a stamp. (The local daemon's port changes when it restarts: the hooks then re-run
+    once.) Empty for an in-process embedded database -- its socket is per process and its file may
+    move; the stamp's AURYN_HOME scopes it -- and when it can't be told."""
+    client = getattr(getattr(writer, "_graph", None), "client", None)
+    if getattr(client, "db", None):  # redislite (in-process)
+        return ""
+    try:
+        kw = client.connection_pool.connection_kwargs
+    except AttributeError:
+        return ""
+    return str(kw.get("path") or f"{kw.get('host', '')}:{kw.get('port', '')}")
 
 
 _MODULE_DIGESTS: dict[int, tuple[object, str]] = {}  # id(fn) -> (fn, digest); fn kept so the id isn't reused
