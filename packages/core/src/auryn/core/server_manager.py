@@ -211,7 +211,7 @@ def run_server(port: int | None = None, db_path: str | None = None) -> None:
     # policy as the live-DB drivers -- a remote-only machine never needs it.
     from auryn.core.plugins import ensure_importable
 
-    module = ensure_importable("redislite.falkordb_client", "falkordblite>=0.10")
+    module = ensure_importable("redislite.falkordb_client", "falkordblite>=0.13.1")
     server = module.FalkorDB(str(db), serverconfig={"port": str(port), "bind": _LOOPBACK})
     server.list_graphs()  # force the round-trip that confirms the server is actually up
     server_pid = getattr(getattr(server, "connection", None), "pid", None)  # the redis-server pid

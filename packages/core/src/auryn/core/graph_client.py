@@ -420,7 +420,7 @@ def _connect_embedded(db_path: str | None) -> FalkorDB:
     client above (verified against the full GraphWriter/viewer surface)."""
     from auryn.core.plugins import ensure_importable
 
-    module = ensure_importable("redislite.falkordb_client", "falkordblite>=0.10")
+    module = ensure_importable("redislite.falkordb_client", "falkordblite>=0.13.1")
     return module.FalkorDB(db_path)
 
 
