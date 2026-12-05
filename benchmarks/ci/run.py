@@ -87,7 +87,16 @@ def measure(python: str, corpus: Path, scratch: Path, *, valgrind: bool) -> dict
         stages["startup"] = {"wall_s": round(time.perf_counter() - started, 4)}
         return stages
 
+    timings: dict[str, float] = {}
+
     def stage_instructions(stage: str) -> tuple[str, int | None]:
+        t0 = time.perf_counter()
+        try:
+            return _stage_instructions(stage)
+        finally:
+            timings[f"cachegrind:{stage}"] = round(time.perf_counter() - t0, 1)
+
+    def _stage_instructions(stage: str) -> tuple[str, int | None]:
         if stage == "startup":  # the whole hook process IS the measurement
             out = scratch / "cg-startup.out"
             subprocess.run([*_valgrind(out, at_start=True), python, "-c", _HOOK_CODE], input=_HOOK_EVENT,
@@ -106,7 +115,9 @@ def measure(python: str, corpus: Path, scratch: Path, *, valgrind: bool) -> dict
     # CPU shared with valgrind. Then every cachegrind process at once (instruction counts don't care
     # about contention), longest first: cold ingest is the biggest instrumented stage, and `queries`
     # replays every earlier stage before its own.
+    t0 = time.perf_counter()
     stages = native()
+    timings["native"] = round(time.perf_counter() - t0, 1)
     with ThreadPoolExecutor(max_workers=8) as pool:
         order = ("ingest_cold", "queries", "resync_edit", "resync_noop", "startup")
         f_instr = [pool.submit(stage_instructions, st) for st in order] if vgmark else []
@@ -117,7 +128,8 @@ def measure(python: str, corpus: Path, scratch: Path, *, valgrind: bool) -> dict
     return {
         "env": {"python": subprocess.run([python, "-c", "import sys; print(sys.version.split()[0])"],
                                          check=False, capture_output=True, text=True).stdout.strip(),
-                "machine": platform.machine(), "instructions": bool(vgmark)},
+                "machine": platform.machine(), "instructions": bool(vgmark),
+                "seconds": timings},
         "stages": stages,
     }
 
