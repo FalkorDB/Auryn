@@ -51,6 +51,10 @@ All notable changes to Auryn are documented here. The format is based on
   http2.Framer.ReadFrame` now resolves end-to-end.
 
 ### Fixed
+- **Go functions are reachable by id again.** A Go function's id ends in `()` (`…/go.func.Handler()`),
+  and symbol lookup dropped a trailing `()` before matching ids, so `related`, `path_between` and
+  `ask` answered "no symbol" for the exact id `locate` had just returned. The id is now matched as
+  given first.
 - **One bad value or filename no longer takes down an ingest.** Follow-up to #921. A file whose
   name isn't valid UTF-8 (possible on Linux, and in any git tree) crashed the *whole* ingest with
   `UnicodeEncodeError` (every language, exit 1). Such a file is now skipped, with a warning naming

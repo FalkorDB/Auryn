@@ -158,6 +158,16 @@ def test_names_resolve_server_side_exact_match_first(graph):
         compact.resolve(graph, "no_such_symbol")
 
 
+def test_an_id_ending_in_parentheses_resolves_exactly(graph):
+    # Go function ids end in "()": stripping it before the id lookup made every such id unfindable.
+    graph.query("CREATE (:Function {id:'go://p/mux/go.func.Handler()', name:'Handler', "
+                "qualified_name:'mux.Handler'})")
+    assert compact.resolve(graph, "go://p/mux/go.func.Handler()")[0].id == "go://p/mux/go.func.Handler()"
+    assert compact.resolve(graph, "Handler()")[0].id == "go://p/mux/go.func.Handler()"  # call syntax still works
+    with pytest.raises(compact.SymbolNotFound):
+        compact.resolve(graph, "()")
+
+
 def test_ambiguous_name_returns_a_short_candidate_list(graph):
     _seed(graph)
     graph.query(
