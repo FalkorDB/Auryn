@@ -1,5 +1,9 @@
 # Auryn benchmarks
 
+> **Looking for the CI gate?** The per-PR performance check (deterministic work counts, fails on a
+> >10% regression) lives in [`ci/`](ci/README.md). This page covers the larger, wall-clock benchmarks
+> you run by hand.
+
 A baseline for "is this ingestor fast, and is it getting faster or slower over
 time" -- something none of `tests/`, `demo/`, or the ingestors' own
 `IngestionStats`/`SyncStats` answer on their own: they report a single wall-clock
