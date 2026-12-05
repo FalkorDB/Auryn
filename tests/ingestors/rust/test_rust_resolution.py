@@ -114,6 +114,30 @@ def test_closure_parameter_shadowing_applies_only_inside_its_body():
     assert functions["before_and_after_closure"].properties["unresolved_calls"] == 1
 
 
+def test_nested_function_calls_are_not_attributed_to_enclosing_function():
+    nodes, edges = _resolve({
+        "lib.rs": """
+            pub fn callback() -> bool { true }
+            fn helper() -> bool { true }
+            pub fn outer(handler: fn() -> bool) {
+                fn dispatch(callback: fn() -> bool) {
+                    callback();
+                    assert!(callback());
+                }
+                fn uncalled() { crate::callback(); }
+                handler();
+                helper();
+                assert!(helper());
+            }
+        """,
+    })
+    calls = _edges(edges, "CALLS")
+    outer = _nodes(nodes, "Function")["outer"]
+    outer_id = outer.key["id"].replace(_ROOT_CRATE, "~")
+    assert {target for source, target in calls if source == outer_id} == {"~.fn.helper()"}
+    assert outer.properties["unresolved_calls"] == 2  # handler() and assert!(helper())
+
+
 def test_module_tier_materialized():
     _, edges = _resolve({
         "lib.rs": "pub mod geometry { pub mod shapes { pub struct C; } }",

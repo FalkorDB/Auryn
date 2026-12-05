@@ -310,6 +310,9 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         stack = [(body, bindings)]
         while stack:
             n, visible = stack.pop()
+            if n.type == "function_item":
+                # A nested named function has its own scope and no node in the fast graph.
+                continue
             if n.type == "closure_expression":
                 closure_bindings = visible | parameter_bindings(fieldn(n, "parameters"))
                 closure_body = fieldn(n, "body")
@@ -343,6 +346,8 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         total, stack = 0, [body]
         while stack:
             n = stack.pop()
+            if n.type == "function_item":
+                continue  # match collect_calls: these sites belong to the nested function
             if n.type == "macro_invocation":
                 body_txt = _MACRO_NOISE_RE.sub(" ", txt(n))  # blank strings/comments so their `(` don't count
                 total += len(_MACRO_CALL_RE.findall(body_txt))  # the macro name is `name!(` -> not matched
