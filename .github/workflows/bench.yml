@@ -44,10 +44,12 @@ jobs:
         run: |
           git -C head worktree add --detach ../base HEAD^1
           echo "Base: $(git -C base log -1 --format='%h %s')"
-          (cd base && uv sync --frozen -q) || echo "::warning::base commit failed to install -- no baseline"
+          (cd base && uv sync --frozen -q --compile-bytecode) || echo "::warning::base commit failed to install -- no baseline"
 
       - name: Install the PR
-        run: cd head && uv sync --frozen -q
+        # --compile-bytecode: an installed Auryn ships bytecode; without it every measured process would
+        # also be compiling Auryn's source on import (2-3x the startup instructions).
+        run: cd head && uv sync --frozen -q --compile-bytecode
 
       - name: Restore the corpus
         uses: actions/cache@v4

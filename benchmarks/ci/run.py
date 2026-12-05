@@ -102,11 +102,13 @@ def measure(python: str, corpus: Path, scratch: Path, *, valgrind: bool) -> dict
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return stage, _cachegrind_total(out)
 
-    # Instruction counts don't care about CPU contention, so every process runs at once.
+    # Native first, ALONE: its wall times feed the history charts, and they mean nothing measured on a
+    # CPU shared with valgrind. Then every cachegrind process at once (instruction counts don't care
+    # about contention), longest first: the `queries` process replays every earlier stage.
+    stages = native()
     with ThreadPoolExecutor(max_workers=8) as pool:
-        f_native = pool.submit(native)
-        f_instr = [pool.submit(stage_instructions, st) for st in (*STAGES, "startup")] if vgmark else []
-        stages = f_native.result()
+        order = ("queries", "resync_edit", "resync_noop", "ingest_cold", "startup")
+        f_instr = [pool.submit(stage_instructions, st) for st in order] if vgmark else []
         instr = dict(f.result() for f in f_instr)
     for stage, n in instr.items():
         if n is not None:
