@@ -21,6 +21,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -59,13 +60,21 @@ def _run(tool: str, argv: list[str]) -> int:
     record = os.environ.get("BENCH_SCIP_RECORD")
     if record:  # run the real indexer, keep its output
         real = os.environ[f"BENCH_SCIP_REAL_{tool.replace('-', '_').upper()}"]
+        fallback = Path.cwd() / "index.scip"  # where an indexer that ignores --output writes instead
+        fallback_existed = fallback.exists()
         code = subprocess.run([real, *argv], check=False).returncode
-        if code == 0 and out.exists():
-            Path(record).mkdir(parents=True, exist_ok=True)
+        produced = out if out.exists() else fallback if fallback.exists() and not fallback_existed else None
+        if code == 0 and produced:
+            target = Path(record) / f"{tool}.scip.gz"
+            if target.exists():
+                # One pinned index per tool: a second run (e.g. a second Go module) would replay the
+                # wrong index for one of them, so refuse rather than measure the wrong work.
+                print(f"{tool} ran twice while recording: the deep corpus must be one project per tool",
+                      file=sys.stderr)
+                return 1
             # mtime=0: the same index compresses to the same bytes, so a re-record diffs clean
-            with open(Path(record) / f"{tool}.scip.gz", "wb") as raw, \
-                    gzip.GzipFile(fileobj=raw, mode="wb", mtime=0) as gz:
-                gz.write(out.read_bytes())
+            with open(target, "wb") as raw, gzip.GzipFile(fileobj=raw, mode="wb", mtime=0) as gz:
+                gz.write(produced.read_bytes())
         return code
     pinned = Path(os.environ.get("BENCH_SCIP_DIR") or PINNED) / f"{tool}.scip.gz"
     if not pinned.exists():
@@ -84,23 +93,29 @@ RECORD_WORK = Path("/tmp/auryn-bench-scip")
 def _record(corpus: Path, work: Path = RECORD_WORK) -> None:
     """Re-record benchmarks/ci/scip/ by running a deep ingest of the deep corpus with the real tools."""
     shutil.rmtree(work, ignore_errors=True)
-    for tool in TOOLS:
+    for tool, override in TOOLS.items():
         var = f"BENCH_SCIP_REAL_{tool.replace('-', '_').upper()}"
-        if not os.environ.get(var):
-            found = shutil.which(tool)
-            if not found:
-                raise SystemExit(f"{tool} not found: put it on PATH or set {var}")
-            os.environ[var] = found
+        # The indexer Auryn itself would use: its own override first, then PATH.
+        found = os.environ.get(var) or os.environ.get(override) or shutil.which(tool)
+        if not found:
+            raise SystemExit(f"{tool} not found: put it on PATH or set {override}")
+        os.environ[var] = found
     os.environ.update(wrappers(work / "bin"))
-    os.environ["BENCH_SCIP_RECORD"] = str(PINNED)
-    shutil.rmtree(PINNED, ignore_errors=True)
-    env = dict(os.environ, BENCH_WORKDIR=str(work / "run"), AURYN_HOME=str(work / "home"),
-               PYTHONHASHSEED="0", AURYN_PARSE_WORKERS="1", AURYN_AUTO_INSTALL="0", AURYN_EMBED="0")
-    subprocess.run([sys.executable, str(HERE / "harness.py"), "native:deep", str(corpus), str(work / "out.json")],
-                   env=env, check=True)
-    missing = [t for t in TOOLS if not (PINNED / f"{t}.scip.gz").exists()]
-    if missing:
-        raise SystemExit(f"no index recorded for {missing} (did the indexer fail? see its output above)")
+    staged = Path(tempfile.mkdtemp(prefix="scip-", dir=PINNED.parent))  # the pins change only on success
+    try:
+        env = dict(os.environ, BENCH_SCIP_RECORD=str(staged), BENCH_WORKDIR=str(work / "run"),
+                   AURYN_HOME=str(work / "home"), PYTHONHASHSEED="0", AURYN_PARSE_WORKERS="1",
+                   AURYN_AUTO_INSTALL="0", AURYN_EMBED="0",
+                   BENCH_REQUIRE_DEEP="1")  # an index the deep pass can't use must not be pinned
+        subprocess.run([sys.executable, str(HERE / "harness.py"), "native:deep", str(corpus),
+                        str(work / "out.json")], env=env, check=True)
+        missing = [t for t in TOOLS if not (staged / f"{t}.scip.gz").exists()]
+        if missing:
+            raise SystemExit(f"no index recorded for {missing} (did the indexer fail? see its output above)")
+        shutil.rmtree(PINNED, ignore_errors=True)
+        staged.rename(PINNED)
+    finally:
+        shutil.rmtree(staged, ignore_errors=True)
     for f in sorted(PINNED.iterdir()):
         print(f"{f.name}: {f.stat().st_size:,} bytes")
 

@@ -98,13 +98,15 @@ class _DbMeter:
         meter = self
 
         def ro_query(g, q, params=None, *a, **kw):
+            poll = "db.indexes()" in q and "status" in q
             try:
                 res = meter._ro(g, q, params, *a, **kw)
             except Exception:
-                with meter._lock:  # a query the server rejects is still a round trip it handled
-                    meter.read_queries += 1
+                if not poll:
+                    with meter._lock:  # a query the server rejects is still a round trip it handled
+                        meter.read_queries += 1
                 raise
-            if "db.indexes()" in q and "status" in q:
+            if poll:
                 # A readiness poll (GraphWriter.await_indexes waits for a background index build until
                 # its `status` is OPERATIONAL): how many polls it takes depends on server timing, not on
                 # the work, so it isn't counted -- on a loaded runner it was one more or one fewer
@@ -208,7 +210,7 @@ def _queries(server_factory, client, graph_name: str, ids: list[str]) -> int:
         return func(*args)
 
     anyio.to_thread.run_sync = _inline
-    import auryn.mcp.server as mcp_server
+    from auryn.mcp import server as mcp_server
 
     mcp_server.get_embedder = lambda *_a, **_kw: _StubEmbedder()  # semantic search_code, deterministic
 
@@ -234,6 +236,12 @@ def _queries(server_factory, client, graph_name: str, ids: list[str]) -> int:
                 res = await c.call_tool(name, args)
                 if getattr(res, "is_error", False):
                     raise RuntimeError(f"{name}({args}) failed: {res.content}")
+                if name == "search_code" and args["mode"] != "lexical":
+                    # search_code degrades to an empty answer instead of erroring (an index still
+                    # building, a failed vector query): on this corpus that's a broken search, not less work
+                    payload = json.loads("".join(getattr(p, "text", "") or "" for p in res.content))
+                    if not payload.get("results"):
+                        raise RuntimeError(f"search_code({args}) found nothing: {payload.get('hint', '')}")
                 total += sum(len((getattr(p, "text", "") or "").encode()) for p in res.content)
         return total
 
@@ -321,15 +329,19 @@ def main() -> None:
             if os.environ.get("BENCH_REQUIRE_DEEP"):
                 # A deep pass that silently fell back to fast would read as a big "improvement": on
                 # the real corpus (whose indexes are pinned) every project must have gone deep.
-                shallow = [r for r in deep_graph.ro_query(
-                    "MATCH (p:Project) WHERE coalesce(p.depth, '') <> 'deep' RETURN p.id, p.depth").result_set]
-                if shallow:
-                    raise RuntimeError(f"the deep pass didn't take: {shallow}")
+                depths = dict(deep_graph.ro_query("MATCH (p:Project) RETURN p.id, p.depth").result_set)
+                expected = {f"{lang}://bench-deep" for lang in ("go", "rust", "ts")}
+                if set(depths) != expected or any(d != "deep" for d in depths.values()):
+                    raise RuntimeError(f"the deep pass didn't take: expected {sorted(expected)} all deep, got {depths}")
             return None
         if stage == "embed":
             from auryn.core.embeddings.worker import embed_graph
 
-            return embed_graph(writer, _StubEmbedder())
+            stats = embed_graph(writer, _StubEmbedder())
+            # A pass that embedded nothing, or whose index never came up, would read as less work.
+            if not stats.embedded or not stats.index_ready:
+                raise RuntimeError(f"the embed pass didn't take: {stats.to_dict()}")
+            return stats
         return ingest()
 
     def edit() -> None:
@@ -368,8 +380,9 @@ def main() -> None:
         if meter:
             _cur, peak = tracemalloc.get_traced_memory()
             tracemalloc.stop()
+            counts = meter.snapshot()  # raises on an unprofiled read, in a setup step too
         if meter and stage not in UNMEASURED:
-            results[stage] = {**meter.snapshot(), "py_peak_bytes": peak, "wall_s": round(wall, 4)}
+            results[stage] = {**counts, "py_peak_bytes": peak, "wall_s": round(wall, 4)}
             if stage == "queries":
                 results[stage]["answer_bytes"] = answer
             if stage in ("ingest_cold", "resync_edit", "deep", "embed"):

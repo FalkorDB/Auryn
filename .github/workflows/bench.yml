@@ -31,6 +31,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
+      fail-fast: false   # a base that breaks must not cancel the PR's measurement: it means "no baseline"
       matrix:
         side: [head, base]
     steps:

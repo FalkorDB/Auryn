@@ -151,6 +151,8 @@ def measure(python: str, corpus: Path, scratch: Path, *, valgrind: bool) -> dict
         "env": {"python": subprocess.run([python, "-c", "import sys; print(sys.version.split()[0])"],
                                          check=False, capture_output=True, text=True).stdout.strip(),
                 "machine": platform.machine(), "instructions": bool(vgmark),
+                "valgrind": subprocess.run(["valgrind", "--version"], check=False, capture_output=True,
+                                           text=True).stdout.strip() if vgmark else None,
                 "seconds": timings},
         "stages": stages,
     }

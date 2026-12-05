@@ -13,7 +13,7 @@ suite and takes about two minutes.
 | One-commit resync | Edit two files (Python, Go), then re-ingest |
 | Deep pass (SCIP) | The deep pass over a separate Go + Rust + TypeScript project (its own graph): reading each SCIP index, resolving symbols, the overlay writes. The indexers themselves are replayed (below) |
 | Embeddings | Embed the graph (documents, batching, vector writes, the vector and full-text indexes) with a stand-in model (below) |
-| Agent queries | ~35 MCP tool calls (`locate`, lexical, semantic and hybrid `search_code`, `ask`, `related`, `path_between`, `get_entities`) through the real MCP server |
+| Agent queries | ~30 MCP tool calls (`locate`, lexical, semantic and hybrid `search_code`, `ask`, `related`, `path_between`, `get_entities`) through the real MCP server |
 | Hook startup | One `auryn hook pre-tool-use` process: what an agent pays on every tool call |
 
 | Metric | How | Gated |
@@ -111,5 +111,6 @@ run inside `ubuntu:24.04` with `apt install valgrind gcc`.
   counts, not by its CPU time.
 - The corpus is small, so it doesn't exercise scale. A quadratic slowdown that only appears on large
   repos can pass. Scaling checks (1× vs 2× corpus) are a possible next step.
-- The viewer, Python's deep pass (jedi), the C#/Java/C++ deep passes and embedding-model inference
-  aren't measured (see "Stand-ins" above).
+- Not measured: the viewer; embedding-model inference and Python's deep pass (jedi), for the reasons
+  under "Stand-ins" above; and the C#, Java and C++ deep passes, which run the project's own build
+  (opt-in in Auryn too) -- not something to execute on every PR.

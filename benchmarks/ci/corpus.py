@@ -24,8 +24,8 @@ from pathlib import Path
 # (corpus dir, repo, pinned commit, path inside the repo, include globs, exclude globs). Globs match
 # the path RELATIVE to that directory, so "*/*" excludes every subdirectory. `main/` is what every
 # stage but `deep` ingests; `deep/` is a separate project for the deep (SCIP) pass: the languages
-# whose deep analysis is a SCIP indexer, laid out as real packages (manifests included) so the
-# indexers that recorded `scip/*.scip` could build them. Sized for the CI budget:
+# whose deep analysis is a SCIP indexer, laid out so the indexers that recorded `scip/*.scip.gz`
+# could build them (go.mod and a minimal Cargo.toml; Auryn infers a tsconfig for TypeScript). Sized for the CI budget:
 # cold ingest under cachegrind is one single-threaded process and the critical path (~5 B instructions
 # for these ~60 files on the GitHub runner).
 _MUX, _MUX_SHA = "gorilla/mux", "db9d1d0073d27a0a2d9a8c1bc52aa0af4374d265"
