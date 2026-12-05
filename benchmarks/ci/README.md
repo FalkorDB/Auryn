@@ -31,7 +31,7 @@ suite and takes about two minutes.
   so 3 → 4 queries (+33%) isn't a failure.
 - **The base is measured in the same job**, by the PR's harness and on the PR's corpus. A stored
   baseline would drift with runner images; this can't.
-- **The corpus is pinned** to exact commits of small public repos (`corpus.py`): about 100 files of
+- **The corpus is pinned** to exact commits of small public repos (`corpus.py`): about 60 files of
   Python, Go, TypeScript, Rust, Java and C.
 
 ## When it fails
@@ -42,6 +42,9 @@ When the PR merges, its numbers become the new baseline.
 
 The summary also notes when the resulting graph differs from the base's. A big drop in work next to
 an output change is usually an output change, not a speedup.
+
+A measurement that breaks also fails the check: a tool call that errors, a query the profiler
+can't take, or a metric the base had and the PR lost. A broken benchmark can't pass as a fast one.
 
 If the base can't be measured (for example, an Auryn entry point the harness uses changed), the run
 reports "no baseline" and passes.
@@ -55,7 +58,8 @@ are at `https://falkordb.github.io/Auryn/bench/`.
 
 ## Run it locally
 
-Database counts, answer size and memory work anywhere:
+Database counts, answer size and memory need only the embedded FalkorDB, so they run wherever it
+does: macOS and recent Linux, not native Windows or Linux older than glibc 2.39 (Ubuntu 22.04):
 
 ```bash
 python benchmarks/ci/corpus.py /tmp/bench-corpus
@@ -70,7 +74,8 @@ run inside `ubuntu:24.04` with `apt install valgrind gcc`.
 
 - **Add a stage:** add it to `harness.STAGES` and `run.STAGES`, and give it a title in
   `compare.STAGE_TITLES`.
-- **Change the corpus or the query list:** this resets every baseline, so do it in its own PR.
+- **Change the corpus or the query list:** the PR gate is unaffected (it measures both sides on the
+  PR's corpus and queries), but the history charts step, so do it in its own PR.
 - `tests/benchmarks_ci/` runs in the normal suite. It checks that the counts repeat and that an
   injected regression fails the gate.
 

@@ -2,7 +2,8 @@
 
 Pinned so a number only moves when Auryn changes, never because upstream code did. Fetched (not
 vendored) from GitHub's tarball endpoint; CI caches the result keyed on this file, so the network is
-touched once per change to the spec. Change the spec only on purpose: it resets every baseline.
+touched once per change to the spec. A spec change is safe for the PR gate (both sides are measured on
+the PR's corpus) but breaks the continuity of the history charts, so make it on purpose.
 
     python benchmarks/ci/corpus.py DEST     # materialize the corpus into DEST (idempotent)
 """
@@ -10,6 +11,7 @@ touched once per change to the spec. Change the spec only on purpose: it resets 
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import io
 import shutil
 import sys
@@ -51,14 +53,27 @@ def _download(repo: str, sha: str) -> bytes:
     raise AssertionError("unreachable")
 
 
+def _fingerprint() -> str:
+    return hashlib.sha256(repr(SPEC).encode()).hexdigest()[:16]
+
+
 def materialize(dest: Path) -> Path:
+    """Build the corpus into DEST (idempotent). The `.complete` marker records the spec it was built
+    from: a different spec rebuilds it. DEST is only ever deleted when it holds a corpus this script
+    built (a marker), never an unrelated directory; the build goes to a sibling and is renamed into
+    place, so an interrupted run leaves no half-built corpus behind."""
     marker = dest / ".complete"
     if marker.exists():
-        return dest
-    if dest.exists():
+        if marker.read_text().strip() == _fingerprint():
+            return dest
         shutil.rmtree(dest)
+    elif dest.exists() and any(dest.iterdir()):
+        raise SystemExit(f"{dest} exists and isn't a benchmark corpus: refusing to overwrite it")
+    build = dest.with_name(dest.name + ".partial")
+    shutil.rmtree(build, ignore_errors=True)
     for name, repo, sha, sub, globs, excludes in SPEC:
-        out = dest / name
+        out = (build / name).resolve()
+        count = 0
         with tarfile.open(fileobj=io.BytesIO(_download(repo, sha)), mode="r:gz") as tar:
             for member in tar.getmembers():
                 if not member.isfile():
@@ -72,10 +87,18 @@ def materialize(dest: Path) -> Path:
                     continue
                 if any(fnmatch.fnmatch(rel, g) for g in excludes) or "/test" in f"/{rel}":
                     continue
-                target = out / rel
+                target = (out / rel).resolve()
+                if not target.is_relative_to(out):  # a "../" member: never write outside the corpus
+                    raise SystemExit(f"{repo}: archive member {member.name!r} escapes the corpus")
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(tar.extractfile(member).read())
-    marker.write_text("ok\n")
+                count += 1
+        if not count:  # a wrong path or glob must not shrink the corpus silently
+            raise SystemExit(f"{repo}@{sha[:8]}: no file matched {sub or '.'}/{globs}")
+    (build / ".complete").write_text(_fingerprint() + "\n")
+    if dest.exists():
+        dest.rmdir()  # empty (checked above)
+    build.rename(dest)
     return dest
 
 

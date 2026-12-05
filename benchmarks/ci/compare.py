@@ -53,34 +53,42 @@ class Row:
     stage: str
     metric: str
     base: float | None
-    head: float
-    status: str  # "regression" | "improvement" | "ok" | "new" | "info"
+    head: float | None
+    status: str  # "regression" | "missing" | "improvement" | "ok" | "new" | "info"
 
     @property
     def change(self) -> float | None:
-        return None if not self.base else (self.head - self.base) / self.base
+        return None if not self.base or self.head is None else (self.head - self.base) / self.base
 
 
 def compare(base: dict | None, head: dict) -> list[Row]:
     rows: list[Row] = []
     base_stages = (base or {}).get("stages", {})
     order = {s: i for i, s in enumerate(STAGE_TITLES)}
-    for stage in sorted(head["stages"], key=lambda s: order.get(s, len(order))):
-        metrics = head["stages"][stage]
+    stages = set(head["stages"]) | set(base_stages)
+    for stage in sorted(stages, key=lambda s: (order.get(s, len(order)), s)):
+        metrics = head["stages"].get(stage, {})
         for name, spec in METRICS.items():
             value = metrics.get(name)
-            if not isinstance(value, (int, float)):
-                continue
             b = base_stages.get(stage, {}).get(name)
+            if not isinstance(value, (int, float)):
+                # Measured on the base but not on the PR: a measurement broke (or a metric was
+                # renamed). Failing is the only safe reading -- skipping it would drop the gate.
+                if spec.gated and isinstance(b, (int, float)):
+                    rows.append(Row(stage, name, b, None, "missing"))
+                continue
             if b is None:
                 rows.append(Row(stage, name, None, value, "new"))
                 continue
             delta = value - b
+            # Relative to the base, or -- from a base of zero -- any growth past the noise floor.
+            worse = delta > spec.floor and (b == 0 or delta / b > THRESHOLD)
+            better = -delta > spec.floor and b > 0 and -delta / b > THRESHOLD
             if not spec.gated:
                 status = "info"
-            elif b and delta / b > THRESHOLD and delta > spec.floor:
+            elif worse:
                 status = "regression"
-            elif b and -delta / b > THRESHOLD and -delta > spec.floor:
+            elif better:
                 status = "improvement"
             else:
                 status = "ok"
@@ -108,11 +116,12 @@ def _fmt(value: float | None, unit: str) -> str:
     return f"{value:,.0f}"
 
 
-_ICON = {"regression": "🔴 regression", "improvement": "🟢 improvement", "new": "new", "ok": "", "info": ""}
+FAILING = ("regression", "missing")
+_ICON = {"regression": "🔴 regression", "missing": "🔴 not measured", "improvement": "🟢 improvement", "new": "new", "ok": "", "info": ""}
 
 
 def render(rows: list[Row], *, base_ok: bool, accepted: bool, changed: list[str], head_env: dict) -> str:
-    regressions = [r for r in rows if r.status == "regression"]
+    regressions = [r for r in rows if r.status in FAILING]
     if not base_ok:
         verdict = "⚪ **No baseline** — the base commit couldn't be measured, so nothing is gated this run."
     elif regressions and accepted:
@@ -138,7 +147,7 @@ def render(rows: list[Row], *, base_ok: bool, accepted: bool, changed: list[str]
         return out
 
     # Up front: what moved (gated metrics beyond 1%, plus anything flagged); everything else folded.
-    notable = [r for r in rows if r.status in ("regression", "improvement")
+    notable = [r for r in rows if r.status in (*FAILING, "improvement")
                or (METRICS[r.metric].gated and r.change is not None and abs(r.change) >= 0.01)]
     if notable:
         lines += table(notable)
@@ -184,7 +193,7 @@ def main(argv: list[str] | None = None) -> int:
         args.summary.write_text(text)
     if args.history:
         args.history.write_text(json.dumps(history(head), indent=2))
-    failed = base is not None and not args.accept and any(r.status == "regression" for r in rows)
+    failed = base is not None and not args.accept and any(r.status in FAILING for r in rows)
     return 1 if failed else 0
 
 

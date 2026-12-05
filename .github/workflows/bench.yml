@@ -17,11 +17,14 @@ permissions:
 
 concurrency:
   group: bench-${{ github.ref }}
-  cancel-in-progress: true
+  # A newer push supersedes a PR's run; on main every merge's numbers belong in the history, so queue.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   bench:
-    # Pinned image: valgrind's version is part of the measurement (ubuntu-24.04 ships 3.22).
+    # Pinned image: valgrind's version is part of the measurement, and ubuntu-24.04's archive carries
+    # 3.22 (a point update could still move it -- the base and the PR always share one, so only the
+    # history charts would see a step).
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -31,7 +34,10 @@ jobs:
           fetch-depth: 2   # HEAD^1 is the base: main's tip for a PR's merge commit, the previous commit on push
 
       - name: Install valgrind
-        run: sudo apt-get install -y -qq valgrind >/dev/null
+        # The image's package lists are usually fresh enough; refresh them only if the install fails.
+        run: |
+          sudo apt-get install -y -qq valgrind >/dev/null \
+            || { sudo apt-get update -qq && sudo apt-get install -y -qq valgrind >/dev/null; }
 
       - name: Install uv (with cache)
         uses: astral-sh/setup-uv@v6
@@ -44,12 +50,14 @@ jobs:
         run: |
           git -C head worktree add --detach ../base HEAD^1
           echo "Base: $(git -C base log -1 --format='%h %s')"
-          (cd base && uv sync --frozen -q --compile-bytecode) || echo "::warning::base commit failed to install -- no baseline"
+          (cd base && uv sync --frozen -q --compile-bytecode && .venv/bin/python -m compileall -q -j 0 packages) \
+            || echo "::warning::base commit failed to install -- no baseline"
 
       - name: Install the PR
-        # --compile-bytecode: an installed Auryn ships bytecode; without it every measured process would
-        # also be compiling Auryn's source on import (2-3x the startup instructions).
-        run: cd head && uv sync --frozen -q --compile-bytecode
+        # Bytecode up front, like an installed Auryn: otherwise every measured process would also be
+        # compiling source on import (2-3x the startup instructions). --compile-bytecode covers the
+        # dependencies; the workspace's own packages are editable installs, so compileall covers them.
+        run: cd head && uv sync --frozen -q --compile-bytecode && .venv/bin/python -m compileall -q -j 0 packages
 
       - name: Restore the corpus
         uses: actions/cache@v4
@@ -125,7 +133,7 @@ jobs:
         with:
           name: bench-results
 
-      - uses: benchmark-action/github-action-benchmark@v1
+      - uses: benchmark-action/github-action-benchmark@4322e5726e6334590d251fc4f92bec0efafc45dc  # v1
         with:
           name: Auryn benchmarks
           tool: customSmallerIsBetter

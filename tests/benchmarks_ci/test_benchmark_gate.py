@@ -15,6 +15,9 @@ from pathlib import Path
 
 import pytest
 
+# The harness runs on embedded FalkorDB, which the backend-free (Windows) job doesn't install.
+pytest.importorskip("redislite.falkordb_client")
+
 ROOT = Path(__file__).resolve().parents[2]
 HARNESS = ROOT / "benchmarks" / "ci" / "harness.py"
 
@@ -69,20 +72,23 @@ def corpus(tmp_path):
     return root
 
 
-def _run(corpus: Path, tmp_path: Path, name: str, prelude: str | None = None) -> dict:
+def _run(corpus: Path, tmp_path: Path, name: str, prelude: str | None = None, mode: str = "native",
+         **extra: str) -> dict:
     env = dict(os.environ, PYTHONHASHSEED="0", AURYN_PARSE_WORKERS="1", AURYN_AUTO_INSTALL="0",
-               AURYN_EMBED="0", AURYN_HOME=str(tmp_path / f"home-{name}"), BENCH_WORKDIR=str(tmp_path / f"w-{name}"))
+               AURYN_EMBED="0", AURYN_HOME=str(tmp_path / f"home-{name}"), BENCH_WORKDIR=str(tmp_path / f"w-{name}"),
+               **extra)
     if prelude:
         (tmp_path / "prelude.py").write_text(prelude)
         env["BENCH_PRELUDE"] = str(tmp_path / "prelude.py")
     out = tmp_path / f"{name}.json"
-    subprocess.run([sys.executable, str(HARNESS), "native", str(corpus), str(out)], env=env, check=True,
-                   capture_output=True, timeout=300)
+    res = subprocess.run([sys.executable, str(HARNESS), mode, str(corpus), str(out)], env=env,
+                         capture_output=True, text=True, timeout=300, check=False)
+    assert res.returncode == 0, res.stderr[-3000:]
     return {"env": {}, "stages": json.loads(out.read_text())["stages"]}
 
 
 def test_metrics_repeat_and_an_injected_regression_fails_the_gate(corpus, tmp_path):
-    first = _run(corpus, tmp_path, "a")
+    first = _run(corpus, tmp_path, "a", BENCH_SNAPSHOTS=str(tmp_path / "snaps"))
     second = _run(corpus, tmp_path, "b")
     deterministic = ("db_read_queries", "db_read_records", "db_write_queries", "db_write_items",
                      "answer_bytes", "graph_hash")
@@ -93,6 +99,15 @@ def test_metrics_repeat_and_an_injected_regression_fails_the_gate(corpus, tmp_pa
     assert first["stages"]["ingest_cold"]["db_write_items"] > 0
     assert first["stages"]["queries"]["answer_bytes"] > 0
     assert not [r for r in compare.compare(first, second) if r.status == "regression"]
+
+    # A stage restored from a snapshot into another directory (how run.py's cachegrind processes
+    # start) reads and answers exactly what the stage did in place.
+    for stage, previous in (("resync_noop", "ingest_cold"), ("resync_edit", "resync_noop"), ("queries", "resync_edit")):
+        moved = _run(corpus, tmp_path, f"moved-{stage}", mode=f"native:{stage}",
+                     BENCH_RESTORE=str(tmp_path / "snaps" / previous))["stages"][stage]
+        for name in ("db_read_queries", "db_read_records", "db_write_queries", "answer_bytes", "graph_hash"):
+            if name in moved:
+                assert moved[name] == first["stages"][stage][name], (stage, name)
 
     slow = _run(corpus, tmp_path, "slow", prelude=_INJECT)
     regressed = {(r.stage, r.metric) for r in compare.compare(first, slow) if r.status == "regression"}
@@ -119,6 +134,19 @@ def test_gate_thresholds_floors_and_acceptance(tmp_path):
     assert compare.main([*args, "--accept"]) == 0
     # No usable baseline (the base commit couldn't be measured) never fails.
     assert compare.main(["--base", str(tmp_path / "missing.json"), "--head", str(tmp_path / "h.json")]) == 0
+
+
+def test_growth_from_zero_and_a_lost_metric_fail_the_gate():
+    base = _result(resync_noop={"db_write_queries": 0, "db_read_records": 2_000},
+                   startup={"instructions": 1_000_000_000})
+    head = _result(resync_noop={"db_write_queries": 51, "db_read_records": 2_000})  # startup lost
+    status = {(r.stage, r.metric): r.status for r in compare.compare(base, head)}
+    assert status == {("resync_noop", "db_write_queries"): "regression",
+                      ("resync_noop", "db_read_records"): "ok",
+                      ("startup", "instructions"): "missing"}
+    # ...but a few units from zero stays under the noise floor
+    head["stages"]["resync_noop"]["db_write_queries"] = 3
+    assert [r.status for r in compare.compare(base, head) if r.metric == "db_write_queries"] == ["ok"]
 
 
 def test_improvement_and_history_format():

@@ -30,6 +30,7 @@ import gc
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -101,10 +102,9 @@ class _DbMeter:
         self.read_queries = self.read_records = self.write_queries = self.write_items = 0
 
     def _profile(self, g, q, params) -> int:
-        try:
-            plan = g.profile(q, params)
-        except Exception:  # noqa: BLE001 -- a query the profiler can't take: count it, add no records
-            return 0
+        # No try/except: a query the profiler can't take would count as zero work and hide a
+        # regression, so it fails the measurement instead.
+        plan = g.profile(q, params)
         total, stack = 0, [plan.structured_plan]
         while stack:
             op = stack.pop()
@@ -117,15 +117,28 @@ class _DbMeter:
                 "db_write_queries": self.write_queries, "db_write_items": self.write_items}
 
 
-def _graph_hash(graph) -> str:
-    """A digest of the graph's shape (labels, ids, edges): lets the report say "the output changed"
-    next to a performance change, so a big drop in work isn't mistaken for a pure speedup."""
+# Properties that differ between two identical runs: timestamps, and Auryn's internal `_`-prefixed
+# bookkeeping (a `_fingerprint` hashes the absolute source path).
+_VOLATILE = re.compile(r"(_at|_time|timestamp|_ts|mtime)$")
+
+
+def _graph_hash(graph, root: pathlib.Path) -> str:
+    """A digest of the graph: labels, ids, edges and every property. Lets the report say "the output
+    changed" next to a performance change, so a big drop in work isn't mistaken for a pure speedup.
+    The run's own working path is replaced by a placeholder, so the base's and the PR's graphs (built
+    in different directories) hash alike when they hold the same thing."""
     import hashlib
 
-    nodes = graph.ro_query("MATCH (n) RETURN labels(n), n.id").result_set
-    edges = graph.ro_query("MATCH (a)-[r]->(b) RETURN a.id, type(r), b.id").result_set
+    def norm(props: dict) -> str:
+        kept = {k: v for k, v in sorted(props.items()) if not (_VOLATILE.search(k) or k.startswith("_") or k == "embedding")}
+        return repr(kept).replace(str(root), "<root>")
+
+    nodes = graph.ro_query("MATCH (n) RETURN labels(n), properties(n)").result_set
+    edges = graph.ro_query("MATCH (a)-[r]->(b) RETURN a.id, type(r), b.id, properties(r)").result_set
+    rows = [f"{sorted(lab)}{norm(p)}" for lab, p in nodes]
+    rows += [f"{a}-{t}->{b}{norm(p)}" for a, t, b, p in edges]
     h = hashlib.sha256()
-    for row in sorted(repr(r) for r in nodes) + sorted(repr(r) for r in edges):
+    for row in sorted(rows):
         h.update(row.encode())
     return h.hexdigest()[:16]
 
@@ -159,12 +172,12 @@ def _queries(server_factory, client, graph_name: str, ids: list[str]) -> int:
         total = 0
         async with Client(server) as c:
             for name, args in calls:
-                try:
-                    res = await c.call_tool(name, args)
-                    parts = [getattr(p, "text", "") or "" for p in res.content]
-                except Exception as e:  # noqa: BLE001 -- a tool error is an answer too (e.g. "not found")
-                    parts = [str(e)]
-                total += sum(len(p.encode()) for p in parts)
+                # A tool error raises and fails the measurement: an error string counted as an answer
+                # would make a broken tool look like a cheaper one.
+                res = await c.call_tool(name, args)
+                if getattr(res, "is_error", False):
+                    raise RuntimeError(f"{name}({args}) failed: {res.content}")
+                total += sum(len((getattr(p, "text", "") or "").encode()) for p in res.content)
         return total
 
     return asyncio.run(run())
@@ -172,8 +185,11 @@ def _queries(server_factory, client, graph_name: str, ids: list[str]) -> int:
 
 def main() -> None:
     mode, corpus_src, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
-    measured = mode.split(":", 1)[1] if mode.startswith("cachegrind:") else None
-    marks = _Marks(os.environ.get("BENCH_VGMARK") if measured else None, measured)
+    # "native" runs every stage; "native:<stage>" / "cachegrind:<stage>" run one stage (from the
+    # previous stage's snapshot when BENCH_RESTORE is set).
+    kind, _, measured = mode.partition(":")
+    measured = measured or None
+    marks = _Marks(os.environ.get("BENCH_VGMARK") if kind == "cachegrind" else None, measured)
 
     prelude = os.environ.get("BENCH_PRELUDE")
     if prelude:  # e.g. the self-test injecting a known regression (tests/benchmarks_ci)
@@ -203,14 +219,16 @@ def main() -> None:
         work.mkdir(parents=True)
         shutil.copytree(corpus_src, corpus)
         git = ["git", "-c", "user.name=bench", "-c", "user.email=bench@example.com", "-C", str(corpus)]
+        # Fixed dates: the commit's sha lands in the graph (`base_commit`), so it must repeat.
+        genv = dict(os.environ, GIT_AUTHOR_DATE="2026-01-01T00:00:00Z", GIT_COMMITTER_DATE="2026-01-01T00:00:00Z")
         subprocess.run([*git, "init", "-q"], check=True)
         subprocess.run([*git, "add", "-A"], check=True)
-        subprocess.run([*git, "commit", "-qm", "corpus"], check=True)
+        subprocess.run([*git, "commit", "-qm", "corpus"], check=True, env=genv)
 
     client = _connect_embedded(str(work / "db.rdb"))
     graph = client.select_graph("bench")
     writer = GraphWriter(graph)
-    meter = _DbMeter(graph) if mode == "native" else None
+    meter = _DbMeter(graph) if kind == "native" else None
 
     def ingest() -> None:
         ingest_directory(writer, str(corpus), project_name="bench", deep="off", embed="off",
@@ -256,7 +274,7 @@ def main() -> None:
             if stage == "queries":
                 results[stage]["answer_bytes"] = answer
             if stage in ("ingest_cold", "resync_edit"):
-                results[stage]["graph_hash"] = _graph_hash(graph)
+                results[stage]["graph_hash"] = _graph_hash(graph, work)
         if snapshots:
             client.connection.save()
             shutil.copytree(work, pathlib.Path(snapshots) / stage / "work")
