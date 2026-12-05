@@ -210,9 +210,21 @@ def _satisfies(version: str, minimum: tuple[int, ...]) -> bool:
     return not re.match(r"(a|alpha|b|beta|c|rc|pre|preview|dev)\d*", suffix)
 
 
-def _shell_command(argv: list[str]) -> str:
-    """`argv` quoted for copy-paste into the user's shell (`>=` must not become a redirect)."""
-    return subprocess.list2cmdline(argv) if os.name == "nt" else shlex.join(argv)
+_WINDOWS_SHELL_SPECIAL = set(' \t<>|&^()%!;,"\'')
+
+
+def _shell_command(argv: list[str], *, windows: bool | None = None) -> str:
+    """`argv` quoted for copy-paste into the user's shell (`>=` must not become a redirect).
+    On Windows, double-quote any argument with a cmd.exe/PowerShell metacharacter (list2cmdline
+    only quotes whitespace, so it would leave `pkg>=1.0` bare)."""
+    if windows is None:
+        windows = os.name == "nt"
+    if not windows:
+        return shlex.join(argv)
+    return " ".join(
+        '"' + arg.replace('"', '\\"') + '"' if not arg or set(arg) & _WINDOWS_SHELL_SPECIAL else arg
+        for arg in argv
+    )
 
 
 def _ensure_version_floor(spec: str, auto_install: bool | None, module: str | None = None) -> None:

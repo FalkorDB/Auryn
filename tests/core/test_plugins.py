@@ -298,9 +298,20 @@ def test_ensure_importable_keeps_an_old_version_with_a_warning_when_install_is_o
     with caplog.at_level("WARNING", logger=plugins.logger.name):
         assert plugins.ensure_importable("json", "json-dist>=0.13.1", auto_install=False) is json_mod
     # the full command for Auryn's own interpreter (uv pip --python <exe> / <exe> -m pip), not bare pip
-    assert plugins._shell_command(plugins._install_command("-U", "json-dist>=0.13.1")) in caplog.text
-    assert "'json-dist>=0.13.1'" in caplog.text or '"json-dist>=0.13.1"' in caplog.text  # quoted: no redirect
+    command = plugins._shell_command(plugins._install_command("-U", "json-dist>=0.13.1"))
+    assert command in caplog.text
+    assert not command.endswith(" json-dist>=0.13.1")  # the spec itself is quoted: no redirect
     assert plugins.sys.executable in caplog.text
+
+
+def test_shell_command_quotes_the_spec_for_posix_and_windows_shells():
+    argv = ["C:\\Program Files\\py.exe", "-m", "pip", "install", "-U", "falkordblite>=0.13.1"]
+    assert plugins._shell_command(argv, windows=True) == (
+        '"C:\\Program Files\\py.exe" -m pip install -U "falkordblite>=0.13.1"'
+    )
+    assert plugins._shell_command(["/usr/bin/python3", "-U", "falkordblite>=0.13.1"], windows=False) == (
+        "/usr/bin/python3 -U 'falkordblite>=0.13.1'"
+    )
 
 
 def test_ensure_importable_keeps_an_old_version_when_the_upgrade_fails(monkeypatch, caplog):
