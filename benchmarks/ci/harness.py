@@ -186,15 +186,26 @@ def main() -> None:
     # A FIXED working path when given: a random temp path is a string that lands in the graph and in
     # hashed sets, so it would perturb iteration order -- and with it the counts -- run to run.
     work = pathlib.Path(os.environ.get("BENCH_WORKDIR") or tempfile.mkdtemp(prefix="auryn-bench-"))
+    home = pathlib.Path(os.environ["AURYN_HOME"])
     if work.exists():
         shutil.rmtree(work)
-    work.mkdir(parents=True)
     corpus = work / "corpus"
-    shutil.copytree(corpus_src, corpus)
-    git = ["git", "-c", "user.name=bench", "-c", "user.email=bench@example.com", "-C", str(corpus)]
-    subprocess.run([*git, "init", "-q"], check=True)
-    subprocess.run([*git, "add", "-A"], check=True)
-    subprocess.run([*git, "commit", "-qm", "corpus"], check=True)
+    # Snapshots (see run.py): the native pass saves the state after every stage into BENCH_SNAPSHOTS;
+    # a cachegrind process restores the previous stage's (BENCH_RESTORE) and runs only its own stage,
+    # instead of replaying every earlier one under valgrind. Like a real `auryn sync`, it starts cold.
+    snapshots = os.environ.get("BENCH_SNAPSHOTS")
+    restore = os.environ.get("BENCH_RESTORE")
+    if restore:
+        shutil.copytree(pathlib.Path(restore) / "work", work)
+        shutil.rmtree(home, ignore_errors=True)
+        shutil.copytree(pathlib.Path(restore) / "home", home)
+    else:
+        work.mkdir(parents=True)
+        shutil.copytree(corpus_src, corpus)
+        git = ["git", "-c", "user.name=bench", "-c", "user.email=bench@example.com", "-C", str(corpus)]
+        subprocess.run([*git, "init", "-q"], check=True)
+        subprocess.run([*git, "add", "-A"], check=True)
+        subprocess.run([*git, "commit", "-qm", "corpus"], check=True)
 
     client = _connect_embedded(str(work / "db.rdb"))
     graph = client.select_graph("bench")
@@ -212,7 +223,8 @@ def main() -> None:
 
     results: dict[str, dict] = {}
     ids: list[str] = []
-    for stage in STAGES:
+    to_run = [measured] if (measured and restore) else list(STAGES)
+    for stage in to_run:
         if stage == "resync_edit":
             edit()
         if stage == "queries":
@@ -245,6 +257,11 @@ def main() -> None:
                 results[stage]["answer_bytes"] = answer
             if stage in ("ingest_cold", "resync_edit"):
                 results[stage]["graph_hash"] = _graph_hash(graph)
+        if snapshots:
+            client.connection.save()
+            shutil.copytree(work, pathlib.Path(snapshots) / stage / "work")
+            home.mkdir(parents=True, exist_ok=True)  # Auryn creates it lazily; snapshot it either way
+            shutil.copytree(home, pathlib.Path(snapshots) / stage / "home")
         if stage == measured:
             break  # nothing after the measured stage matters to this process
     with contextlib.suppress(Exception):

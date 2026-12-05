@@ -24,6 +24,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 STAGES = ("ingest_cold", "resync_noop", "resync_edit", "queries")  # mirrors harness.STAGES
+_PREVIOUS = dict(zip(STAGES[1:], STAGES[:-1]))  # each stage starts from the one before's snapshot
 # The startup probe: what an agent pays on EVERY tool call, since the PreToolUse hook is a fresh
 # `auryn` process each time. A Grep that names nothing in any graph -- the common case.
 _HOOK_EVENT = json.dumps({"hook_event_name": "PreToolUse", "tool_name": "Grep",
@@ -78,6 +79,7 @@ def measure(python: str, corpus: Path, scratch: Path, *, valgrind: bool) -> dict
     def native() -> dict:
         out = scratch / "native.json"
         env = _env(scratch / "home-native", scratch / "work-native")
+        env["BENCH_SNAPSHOTS"] = str(scratch / "snapshots")
         subprocess.run([python, str(HERE / "harness.py"), "native", str(corpus), str(out)],
                        env=env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         stages = json.loads(out.read_text())["stages"]
@@ -106,6 +108,9 @@ def measure(python: str, corpus: Path, scratch: Path, *, valgrind: bool) -> dict
         out = scratch / f"cg-{stage}.out"
         env = _env(scratch / f"home-cg-{stage}", scratch / f"work-cg-{stage}")
         env["BENCH_VGMARK"] = str(vgmark)
+        previous = _PREVIOUS.get(stage)
+        if previous:  # start from the state the native pass saved after the previous stage
+            env["BENCH_RESTORE"] = str(scratch / "snapshots" / previous)
         subprocess.run([*_valgrind(out, at_start=False), python, str(HERE / "harness.py"), f"cachegrind:{stage}",
                         str(corpus), str(scratch / f"cg-{stage}.json")], env=env, check=True,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -113,13 +118,13 @@ def measure(python: str, corpus: Path, scratch: Path, *, valgrind: bool) -> dict
 
     # Native first, ALONE: its wall times feed the history charts, and they mean nothing measured on a
     # CPU shared with valgrind. Then every cachegrind process at once (instruction counts don't care
-    # about contention), longest first: cold ingest is the biggest instrumented stage, and `queries`
-    # replays every earlier stage before its own.
+    # about contention), longest first. Each starts from the snapshot the native pass saved after the
+    # stage before it, so none replays earlier stages under valgrind.
     t0 = time.perf_counter()
     stages = native()
     timings["native"] = round(time.perf_counter() - t0, 1)
     with ThreadPoolExecutor(max_workers=8) as pool:
-        order = ("ingest_cold", "queries", "resync_edit", "resync_noop", "startup")
+        order = ("ingest_cold", "resync_edit", "startup", "queries", "resync_noop")
         f_instr = [pool.submit(stage_instructions, st) for st in order] if vgmark else []
         instr = dict(f.result() for f in f_instr)
     for stage, n in instr.items():
