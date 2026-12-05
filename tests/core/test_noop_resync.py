@@ -273,3 +273,13 @@ def test_an_unhashable_pure_hook_callable_is_fine(graph, tmp_path):
         assert hook.n == 1
     finally:
         registry._ENRICHMENT_REGISTRY.pop("zz-unhashable", None)
+
+
+def test_a_callable_objects_digest_follows_its_class_module():
+    from auryn.core.ingest import _module_digest
+
+    class Hook:
+        def __call__(self, *a):
+            pass
+
+    assert _module_digest(Hook()) == _module_digest(test_a_callable_objects_digest_follows_its_class_module) != ""

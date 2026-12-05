@@ -1131,7 +1131,8 @@ def _module_digest(fn) -> str:
     hit = _MODULE_DIGESTS.get(id(fn))
     if hit is None or hit[0] is not fn:
         try:
-            digest = hashlib.sha256(Path(inspect.getsourcefile(fn) or "").read_bytes()).hexdigest()[:16]
+            defined = fn if inspect.isroutine(fn) else type(fn)  # a callable object: its class's module
+            digest = hashlib.sha256(Path(inspect.getsourcefile(defined) or "").read_bytes()).hexdigest()[:16]
         except (OSError, TypeError):
             digest = ""
         hit = _MODULE_DIGESTS[id(fn)] = (fn, digest)

@@ -340,8 +340,10 @@ def enrichment_plugin_versions() -> list[tuple[str, str]]:
         _load_group(_ENRICHMENT_GROUP)
 
     def version(dist) -> str:
-        path = getattr(dist, "_path", None)  # e.g. .../auryn_http-0.8.17.dist-info
-        return getattr(path, "name", "") or (getattr(dist, "version", "") or "")
+        name = getattr(getattr(dist, "_path", None), "name", "") or ""  # .../auryn_http-0.8.17.dist-info
+        if name.endswith(".dist-info"):
+            return name
+        return f"{getattr(dist, 'name', '') or ''}-{getattr(dist, 'version', '') or ''}"  # e.g. .egg-info
 
     return sorted((ep.name, version(ep.dist)) for ep in _GROUP_EPS[_ENRICHMENT_GROUP])
 
