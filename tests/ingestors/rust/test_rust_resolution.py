@@ -138,6 +138,72 @@ def test_nested_function_calls_are_not_attributed_to_enclosing_function():
     assert outer.properties["unresolved_calls"] == 2  # handler() and assert!(helper())
 
 
+def test_let_callback_binding_starts_after_its_initializer():
+    nodes, edges = _resolve({
+        "lib.rs": """
+            pub fn callback() -> usize { 1 }
+            pub fn dispatch() -> usize {
+                let callback = {
+                    let before = callback();
+                    move || before + 1
+                };
+                callback()
+            }
+        """,
+    })
+    assert ("~.fn.dispatch()", "~.fn.callback()") in _edges(edges, "CALLS")
+    assert _nodes(nodes, "Function")["dispatch"].properties["unresolved_calls"] == 1
+
+
+def test_let_callback_binding_ends_at_the_block_boundary():
+    nodes, edges = _resolve({
+        "lib.rs": """
+            pub fn callback() -> usize { 1 }
+            pub fn dispatch() -> usize {
+                {
+                    let callback = || 2;
+                    callback();
+                }
+                callback()
+            }
+        """,
+    })
+    assert ("~.fn.dispatch()", "~.fn.callback()") in _edges(edges, "CALLS")
+    assert _nodes(nodes, "Function")["dispatch"].properties["unresolved_calls"] == 1
+
+
+def test_let_destructured_raw_binding_is_visible_in_a_capturing_closure():
+    nodes, edges = _resolve({
+        "lib.rs": """
+            pub fn callback() -> usize { 1 }
+            pub fn dispatch() -> usize {
+                let (r#callback,) = (|| 2,);
+                let capture = || callback();
+                capture()
+            }
+        """,
+    })
+    assert ("~.fn.dispatch()", "~.fn.callback()") not in _edges(edges, "CALLS")
+    assert _nodes(nodes, "Function")["dispatch"].properties["unresolved_calls"] == 2
+
+
+def test_let_else_callback_binding_is_invisible_in_the_else_block():
+    nodes, edges = _resolve({
+        "lib.rs": """
+            pub fn callback() -> usize { 1 }
+            pub fn dispatch(value: Option<fn() -> usize>) -> usize {
+                let Some(callback) = value else { return callback(); };
+                callback()
+            }
+        """,
+    })
+    calls = _edges(edges, "CALLS")
+    dispatch = _nodes(nodes, "Function")["dispatch"]
+    dispatch_id = dispatch.key["id"].replace(_ROOT_CRATE, "~")
+    assert (dispatch_id, "~.fn.callback()") in calls
+    assert dispatch.properties["unresolved_calls"] == 1
+
+
 def test_module_tier_materialized():
     _, edges = _resolve({
         "lib.rs": "pub mod geometry { pub mod shapes { pub struct C; } }",

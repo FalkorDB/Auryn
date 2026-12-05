@@ -233,28 +233,28 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 pos += 1
         return out, self_kind
 
-    def parameter_bindings(params) -> frozenset[str]:
-        """Identifiers bound by function or closure parameter patterns, excluding field labels."""
-        def bindings(node):
-            if node is None:
-                return
-            if node.type in ("identifier", "shorthand_field_identifier"):
-                yield txt(node).removeprefix("r#")
-            elif node.type == "parameter":
-                yield from bindings(fieldn(node, "pattern"))
-            elif node.type == "field_pattern":
-                yield from bindings(fieldn(node, "pattern") or fieldn(node, "name"))
-            elif node.type in ("tuple_pattern", "tuple_struct_pattern", "struct_pattern",
-                               "slice_pattern", "reference_pattern", "ref_pattern",
-                               "mut_pattern", "captured_pattern", "or_pattern"):
-                constructor = fieldn(node, "type")
-                for child in node.named_children:
-                    if child != constructor:
-                        yield from bindings(child)
+    def pattern_bindings(node):
+        """Identifiers bound by a pattern, excluding field labels and constructor paths."""
+        if node is None:
+            return
+        if node.type in ("identifier", "shorthand_field_identifier"):
+            yield txt(node).removeprefix("r#")
+        elif node.type == "parameter":
+            yield from pattern_bindings(fieldn(node, "pattern"))
+        elif node.type == "field_pattern":
+            yield from pattern_bindings(fieldn(node, "pattern") or fieldn(node, "name"))
+        elif node.type in ("tuple_pattern", "tuple_struct_pattern", "struct_pattern",
+                           "slice_pattern", "reference_pattern", "ref_pattern",
+                           "mut_pattern", "captured_pattern", "or_pattern"):
+            constructor = fieldn(node, "type")
+            for child in node.named_children:
+                if child != constructor:
+                    yield from pattern_bindings(child)
 
+    def parameter_bindings(params) -> frozenset[str]:
         if params is None:
             return frozenset()
-        return frozenset(name for param in params.named_children for name in bindings(param))
+        return frozenset(name for param in params.named_children for name in pattern_bindings(param))
 
     def _extract_callee(fn) -> RawCall | None:
         if fn is None:
@@ -312,6 +312,13 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             n, visible = stack.pop()
             if n.type == "function_item":
                 # A nested named function has its own scope and no node in the fast graph.
+                continue
+            if n.type == "block":
+                for child in n.named_children:
+                    # The declaration (including its initializer and else block) uses the old scope.
+                    stack.append((child, visible))
+                    if child.type == "let_declaration":
+                        visible = visible.union(pattern_bindings(fieldn(child, "pattern")))
                 continue
             if n.type == "closure_expression":
                 closure_bindings = visible | parameter_bindings(fieldn(n, "parameters"))

@@ -827,7 +827,7 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
     for a nameable out-of-project callee (ADR 0004), or None to drop (unnameable, or an
     intra-project dangling reference a resync should clean up rather than materialize)."""
     if call.kind == "indirect":
-        return None  # a call through a parameter doesn't identify a static target
+        return None  # a call through a binding doesn't identify a static target by name
     if call.kind == "free":
         cands = function_index.get(call.name)
         if not cands:
