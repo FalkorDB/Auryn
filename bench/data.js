@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796467492204,
+  "lastUpdate": 1796468144632,
   "repoUrl": "https://github.com/FalkorDB/Auryn",
   "entries": {
     "Auryn benchmarks": [
@@ -178,6 +178,185 @@ window.BENCHMARK_DATA = {
           {
             "name": "Hook startup — Wall time (not gated)",
             "value": 0.1875,
+            "unit": "s"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "swilly22@users.noreply.github.com",
+            "name": "Roi Lipman",
+            "username": "swilly22"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "7c2a4f43c27119fa838c1ddaa6a28c0a7b976a6c",
+          "message": "chore(deps): require falkordblite>=0.13.1 so embedded mode works on Ubuntu 22.04 (#926)\n\n* chore(deps): require falkordblite>=0.13.1 so embedded mode works on Ubuntu 22.04\n\nfalkordblite 0.13.1 ships manylinux_2_34 wheels that bundle FalkorDB's RHEL 9\nmodule (glibc 2.34). Embedded mode now works on Ubuntu 22.04, Debian 12,\nRHEL 9 and Amazon Linux 2023. Before it, pip fell back to the sdist there and\nthe server failed to load the module (GLIBCXX_3.4.31 not found).\n\nRaises the floor in the embedded extra, the dev dependency group, and both\nauto-install specs. The lock moves from falkordblite 0.10.0 (FalkorDB 4.x) to\n0.13.1 (FalkorDB 6.2), so CI now tests the engine that fresh installs get.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(core): upgrade an installed optional dependency older than its floor\n\nensure_importable only installed a missing module, so an existing\nfalkordblite 0.10 (which can't start its server on Ubuntu 22.04) was never\nupgraded to 0.13.1. A plain `name>=X` spec is now checked against the\ninstalled distribution before the import. An older version is upgraded\nunder the same opt-out as auto-install, or kept with a warning that names\nthe upgrade.\n\nAlso corrects the platform notes in the root pyproject and README:\nembedded runs on glibc >= 2.34 Linux and Apple-silicon macOS.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(deps): skip falkordblite on Intel macOS; upgrade hint targets Auryn's env\n\nfalkordblite 0.13.1 has no Intel-macOS wheel and refuses to build there, so\nan unconditional dependency broke `uv sync` (and `[embedded]` installs) on\nIntel Macs. The 0.10 wheel installed there but held arm64-only binaries.\nThe dev dependency and the embedded extra now skip Intel macOS.\n\nThe keep-old-version warning now prints the install command for Auryn's own\ninterpreter (uv pip --python / python -m pip), not a bare `pip` that can hit\nanother environment, e.g. under `uv tool install`.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(core): gate embedded mode to where falkordblite ships; PEP 440 floor\n\n- falkordblite markers: Linux or Apple-silicon macOS. `sys_platform !=\n  'darwin'` also matched native Windows, which has no falkordblite build.\n- Intel macOS is gated like native Windows (IS_INTEL_MAC): install,\n  ensure_server, serve and quickstart stop with a message that points to a\n  remote FalkorDB, instead of attempting an install that can't succeed.\n- The version floor treats a pre-release or dev build of the floor release\n  (0.13.1rc1 for >=0.13.1) as below it, as PEP 440 does.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* test: skip DB-backed tests wherever there's no embedded FalkorDB\n\nThe embedded test fixture skipped only on native Windows. With falkordblite\nnow absent on Intel macOS, it uses local_backend_supported() so DB-backed\ntests skip there too, instead of raising RuntimeError. The keep-old-version\nwarning test now asserts the full interpreter-targeted install command.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(core): name the real unsupported platform; gate old-glibc Linux\n\n- platform_support.unsupported_platform() names why the local backend can't\n  run: native Windows, an Intel Mac, an x86_64 Python under Rosetta (it\n  suggests a native arm64 Python), or Linux with glibc older than 2.34. The\n  install prompt, quickstart and server_manager all use it. Before, the\n  install prompt said \"Native Windows\" and suggested WSL2 on Intel Macs.\n- Old-glibc Linux (Ubuntu 20.04, RHEL 8) is gated with a friendly message\n  instead of falling back to a source build. glibc is read via\n  os.confstr(\"CS_GNU_LIBC_VERSION\"), and an unknown libc is never gated.\n- A version-floor upgrade whose installer can't start (OSError) keeps the\n  importable old version instead of failing the import.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix: interactive install on Windows still offers WSL2; ask for a restart after upgrading a loaded module\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix: quote the printed upgrade command so >= isn't a shell redirect\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix: quote the upgrade command's spec for cmd.exe/PowerShell too\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-05T12:53:40+02:00",
+          "tree_id": "789a7ed1cecf2f893b046f06357e5097e7972ab4",
+          "url": "https://github.com/FalkorDB/Auryn/commit/7c2a4f43c27119fa838c1ddaa6a28c0a7b976a6c"
+        },
+        "date": 1796468143912,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Cold ingest — DB read queries",
+            "value": 284,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — DB records read",
+            "value": 26902,
+            "unit": "records"
+          },
+          {
+            "name": "Cold ingest — DB items written",
+            "value": 49019,
+            "unit": "items"
+          },
+          {
+            "name": "Cold ingest — DB write queries",
+            "value": 318,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — CPU instructions",
+            "value": 6336113553,
+            "unit": "instr"
+          },
+          {
+            "name": "Cold ingest — Python peak memory",
+            "value": 21206252,
+            "unit": "bytes"
+          },
+          {
+            "name": "Cold ingest — Wall time (not gated)",
+            "value": 4.1614,
+            "unit": "s"
+          },
+          {
+            "name": "Agent queries (MCP) — Answer size",
+            "value": 99501,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — DB read queries",
+            "value": 160,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — DB records read",
+            "value": 46899,
+            "unit": "records"
+          },
+          {
+            "name": "Agent queries (MCP) — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "Agent queries (MCP) — DB write queries",
+            "value": 0,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — CPU instructions",
+            "value": 468112885,
+            "unit": "instr"
+          },
+          {
+            "name": "Agent queries (MCP) — Python peak memory",
+            "value": 4035733,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — Wall time (not gated)",
+            "value": 0.4757,
+            "unit": "s"
+          },
+          {
+            "name": "One-commit resync — DB read queries",
+            "value": 195,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — DB records read",
+            "value": 43945,
+            "unit": "records"
+          },
+          {
+            "name": "One-commit resync — DB items written",
+            "value": 72,
+            "unit": "items"
+          },
+          {
+            "name": "One-commit resync — DB write queries",
+            "value": 89,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — CPU instructions",
+            "value": 1679005231,
+            "unit": "instr"
+          },
+          {
+            "name": "One-commit resync — Python peak memory",
+            "value": 3373313,
+            "unit": "bytes"
+          },
+          {
+            "name": "One-commit resync — Wall time (not gated)",
+            "value": 1.1199,
+            "unit": "s"
+          },
+          {
+            "name": "No-op resync — DB read queries",
+            "value": 52,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — DB records read",
+            "value": 22947,
+            "unit": "records"
+          },
+          {
+            "name": "No-op resync — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "No-op resync — DB write queries",
+            "value": 51,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — CPU instructions",
+            "value": 708915383,
+            "unit": "instr"
+          },
+          {
+            "name": "No-op resync — Python peak memory",
+            "value": 224620,
+            "unit": "bytes"
+          },
+          {
+            "name": "No-op resync — Wall time (not gated)",
+            "value": 0.2212,
+            "unit": "s"
+          },
+          {
+            "name": "Hook startup — CPU instructions",
+            "value": 957994022,
+            "unit": "instr"
+          },
+          {
+            "name": "Hook startup — Wall time (not gated)",
+            "value": 0.2327,
             "unit": "s"
           }
         ]
