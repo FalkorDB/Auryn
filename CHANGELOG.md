@@ -57,6 +57,12 @@ All notable changes to Auryn are documented here. The format is based on
   `core.quotePath`, `git diff` printed `café.ts` as `"caf\303\251.ts"`, which failed the suffix match,
   so edits to such a file were silently never resynced (only a full re-ingest picked them up). Change
   sets now come from `git diff -z` / `git ls-files -z`, which print names unquoted.
+- **Rust: a bare call through a parameter no longer resolves to a same-named function (#924).** In
+  `fn dispatch(callback: impl Fn()) { callback(); }` the fast pass used to emit a false `CALLS` edge to
+  a project `fn callback()`. Function and closure parameters (including destructured and `r#` raw
+  identifiers) now shadow project functions; the call counts toward `unresolved_calls` instead.
+  Qualified calls (`crate::callback()`) still resolve. Calls inside a nested `fn` are no longer
+  attributed to the enclosing function.
 - **A NUL character in source no longer drops a whole language from the graph (#921).** A
   literal U+0000 in any string Auryn writes (for example a NUL byte inside a TypeScript template
   literal) made FalkorDB reject the batch with `Failed to parse query parameter 'rows' value`, so
