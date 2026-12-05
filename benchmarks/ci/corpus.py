@@ -19,20 +19,21 @@ import urllib.request
 from pathlib import Path
 
 # (corpus dir, repo, pinned commit, path inside the repo, include globs, exclude globs). Globs match
-# the path RELATIVE to that directory, so "*/*" excludes every subdirectory. Sized so the whole run
-# stays inside the CI budget under valgrind (~1.5 s of native work): ~150 files, six languages.
+# the path RELATIVE to that directory, so "*/*" excludes every subdirectory. Sized for the CI budget:
+# cold ingest under cachegrind is one single-threaded process and the critical path (~5 B instructions
+# for these ~60 files on the GitHub runner).
 _PY_FILES = tuple(f"{m}.py" for m in (
-    "ingest", "graph_client", "graph_queries", "graph_sync", "incremental_scoped", "compact", "ask",
-    "linkage", "local_source", "git_source", "source_filter", "registry", "plugins", "parallel",
-    "project", "hooks", "impact", "lifecycle", "app_config", "progress"))
+    "ingest", "graph_client", "graph_queries", "compact", "ask", "linkage", "local_source",
+    "source_filter", "registry", "hooks"))
 SPEC: tuple[tuple[str, str, str, str, tuple[str, ...], tuple[str, ...]], ...] = (
     ("pycore", "FalkorDB/Auryn", "1a95a0abece8ecf9670a2cb8c61bd6912bcaf693",  # v0.8.16
      "packages/core/src/auryn/core", _PY_FILES, ("*/*",)),
     ("go", "gorilla/mux", "db9d1d0073d27a0a2d9a8c1bc52aa0af4374d265", "", ("*.go",), ("*_test.go", "*/*")),
-    ("ts", "sindresorhus/ky", "3541888878c4d303a8bc2ad61815f4e048f55a5d", "source", ("*.ts",), ()),
+    ("ts", "sindresorhus/ky", "3541888878c4d303a8bc2ad61815f4e048f55a5d", "source",
+     ("index.ts", "core/*.ts", "utils/*.ts"), ()),
     ("rust", "dtolnay/semver", "280ebcb6edac3aa4cdc545dbff8a26c5ac4861fe", "src", ("*.rs",), ()),
     ("java", "google/gson", "33f760fa9e8de65ea0baebd017bb16074025f9b5",
-     "gson/src/main/java/com/google/gson", ("*.java",), ("*/*",)),
+     "gson/src/main/java/com/google/gson", ("Gson*.java", "Json*.java"), ("*/*",)),
     ("c", "DaveGamble/cJSON", "6d9f2443ab071f86e5d9b43025a40929ec41c46c", "", ("cJSON*.c", "cJSON*.h"), ("*/*",)),
 )
 
