@@ -107,6 +107,7 @@ function initSidePanel() {
     document.body.classList.remove("side-resizing");
     // A click without a drag changes nothing: don't save the (possibly viewport-clamped) display width.
     if (dragMoved) setSidePanelWidth(dragWidth);
+    else setSidePanelWidth(preferredSideWidth, { persist: false });  // the viewport may have changed mid-press
   };
   window.addEventListener("pointerup", finishResize);
   window.addEventListener("pointercancel", finishResize);

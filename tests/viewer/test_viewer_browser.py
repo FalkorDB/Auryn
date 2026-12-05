@@ -165,6 +165,15 @@ def test_side_panel_interactions(browser_name, playwright, viewer_url):
         page.keyboard.press("ArrowRight")  # blocked by the viewport clamp: must not overwrite the saved width
         assert handle.get_attribute("aria-valuenow") == "420"
         assert page.evaluate("localStorage.getItem('auryn.sidePanelWidth')") == "544"
+        box = handle.bounding_box()  # press, widen the window mid-press, release without moving
+        page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+        page.mouse.down()
+        page.set_viewport_size({"width": 1400, "height": 900})
+        page.wait_for_function("document.querySelector('#side-resizer').getAttribute('aria-valuenow') === '420'")
+        page.mouse.up()
+        assert handle.get_attribute("aria-valuenow") == "544"  # restored on release, not on some later resize
+        page.set_viewport_size({"width": 500, "height": 900})
+        page.wait_for_function("document.querySelector('#side-resizer').getAttribute('aria-valuenow') === '420'")
         handle.click()  # a click without a drag must not save the viewport-clamped width either
         assert page.evaluate("localStorage.getItem('auryn.sidePanelWidth')") == "544"
         page.set_viewport_size({"width": 1400, "height": 900})
@@ -231,7 +240,7 @@ def test_side_panel_narrow_viewport_preserves_graph_space(browser_name, playwrig
 
 @pytest.mark.parametrize("browser_name", ["chromium", "firefox", "webkit"])
 def test_side_panel_when_storage_is_blocked(browser_name, playwright, viewer_url):
-    url, _ = viewer_url
+    url, graph_name = viewer_url
     try:
         browser = getattr(playwright, browser_name).launch()
     except Exception as exc:
@@ -246,6 +255,10 @@ def test_side_panel_when_storage_is_blocked(browser_name, playwright, viewer_url
           get() { throw new DOMException('Access denied', 'SecurityError'); }
         });""")
         page.goto(url)
+        # Blocked storage can't restore the last graph, and a shared server may hold several: pick it.
+        page.wait_for_function(f"[...document.querySelectorAll('#graph-picker option')].some(o => o.value === {graph_name!r})")
+        if page.locator("#graph-picker").input_value() != graph_name:
+            page.locator("#graph-picker").select_option(graph_name)
         page.wait_for_function("window.__gv && __gv.order() > 0", timeout=20_000)
         page.locator("#panel-toggle").click()
         assert page.locator("#panel-toggle").get_attribute("aria-expanded") == "false"
