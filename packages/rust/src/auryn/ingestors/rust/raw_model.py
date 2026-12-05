@@ -31,7 +31,7 @@ class RawParameter:
 @dataclass
 class RawCall:
     name: str  # the callee's simple name (final path segment / method name)
-    kind: str  # "free" (foo()) | "method" (x.m()) | "path" (Type::assoc() / mod::func())
+    kind: str  # "free" (foo()) | "method" (x.m()) | "path" (mod::func()) | "indirect" (parameter)
     receiver: str | None = None
     """For a `method` call, the receiver key resolution.py resolves against: "self", a bare
     variable/param name ("store" for `store.m()`), or a field name ("store" for

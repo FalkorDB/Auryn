@@ -233,6 +233,29 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 pos += 1
         return out, self_kind
 
+    def parameter_bindings(params) -> frozenset[str]:
+        """Identifiers bound by function or closure parameter patterns, excluding field labels."""
+        def bindings(node):
+            if node is None:
+                return
+            if node.type in ("identifier", "shorthand_field_identifier"):
+                yield txt(node).removeprefix("r#")
+            elif node.type == "parameter":
+                yield from bindings(fieldn(node, "pattern"))
+            elif node.type == "field_pattern":
+                yield from bindings(fieldn(node, "pattern") or fieldn(node, "name"))
+            elif node.type in ("tuple_pattern", "tuple_struct_pattern", "struct_pattern",
+                               "slice_pattern", "reference_pattern", "ref_pattern",
+                               "mut_pattern", "captured_pattern", "or_pattern"):
+                constructor = fieldn(node, "type")
+                for child in node.named_children:
+                    if child != constructor:
+                        yield from bindings(child)
+
+        if params is None:
+            return frozenset()
+        return frozenset(name for param in params.named_children for name in bindings(param))
+
     def _extract_callee(fn) -> RawCall | None:
         if fn is None:
             return None
@@ -279,17 +302,29 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         return sum(1 for a in args_node.named_children
                    if not a.type.endswith("_comment") and a.type != "attribute_item")
 
-    def collect_calls(body) -> list[RawCall]:
+    def collect_calls(body, bindings: frozenset[str]) -> list[RawCall]:
         if body is None:
             return []
         out: list[RawCall] = []
         seen: set = set()
-        stack = [body]
+        stack = [(body, bindings)]
         while stack:
-            n = stack.pop()
+            n, visible = stack.pop()
+            if n.type == "function_item":
+                # A nested named function has its own scope and no node in the fast graph.
+                continue
+            if n.type == "closure_expression":
+                closure_bindings = visible | parameter_bindings(fieldn(n, "parameters"))
+                closure_body = fieldn(n, "body")
+                stack.extend((child, closure_bindings if child == closure_body else visible)
+                             for child in n.children)
+                continue
             if n.type == "call_expression":
                 call = _extract_callee(fieldn(n, "function"))
                 if call is not None and call.name:
+                    if call.kind == "free" and call.name.removeprefix("r#") in visible:
+                        # Keep indirect and static calls separate when deduplicating by call shape.
+                        call.kind = "indirect"
                     call.arg_count = _arg_count(fieldn(n, "arguments"))
                     # arg_count is in the key: two unnameable-receiver calls of the same method name
                     # but different arity (`foo().check()` vs `bar().check("x")`) are distinct call
@@ -298,7 +333,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                     if key not in seen:
                         seen.add(key)
                         out.append(call)
-            stack.extend(n.children)
+            stack.extend((child, visible) for child in n.children)
         return out
 
     def count_macro_calls(body) -> int:
@@ -311,6 +346,8 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         total, stack = 0, [body]
         while stack:
             n = stack.pop()
+            if n.type == "function_item":
+                continue  # match collect_calls: these sites belong to the nested function
             if n.type == "macro_invocation":
                 body_txt = _MACRO_NOISE_RE.sub(" ", txt(n))  # blank strings/comments so their `(` don't count
                 total += len(_MACRO_CALL_RE.findall(body_txt))  # the macro name is `name!(` -> not matched
@@ -319,7 +356,8 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         return total
 
     def build_function(node, kind: str, has_body: bool) -> RawFunction:
-        params, self_kind = parameters(fieldn(node, "parameters"))
+        param_list = fieldn(node, "parameters")
+        params, self_kind = parameters(param_list)
         ls, le = lines(node)
         return RawFunction(
             name=txt(fieldn(node, "name")),
@@ -328,7 +366,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             modifiers=modifiers(node),
             return_type=type_text(fieldn(node, "return_type")) or None,
             parameters=params,
-            calls=collect_calls(fieldn(node, "body")),
+            calls=collect_calls(fieldn(node, "body"), parameter_bindings(param_list)),
             unresolved_macro_calls=count_macro_calls(fieldn(node, "body")),
             type_parameters=type_parameters(node),
             is_associated=(kind == "METHOD" and self_kind is None),
