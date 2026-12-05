@@ -154,3 +154,11 @@ def test_improvement_and_history_format():
     head = _result(queries={"answer_bytes": 50_000})
     assert [r.status for r in compare.compare(base, head)] == ["improvement"]
     assert compare.history(head) == [{"name": "Agent queries (MCP) — Answer size", "unit": "bytes", "value": 50_000}]
+
+
+def test_growth_from_zero_renders_as_from_zero():
+    base = _result(resync_noop={"db_write_queries": 0})
+    head = _result(resync_noop={"db_write_queries": 51})
+    rows = compare.compare(base, head)
+    text = compare.render(rows, base_ok=True, accepted=False, changed=[], head_env={"instructions": True})
+    assert "| from 0 |" in text and "🔴" in text

@@ -53,8 +53,11 @@ def _download(repo: str, sha: str) -> bytes:
     raise AssertionError("unreachable")
 
 
+_MARKER_TAG = "auryn-bench-corpus"
+
+
 def _fingerprint() -> str:
-    return hashlib.sha256(repr(SPEC).encode()).hexdigest()[:16]
+    return f"{_MARKER_TAG} {hashlib.sha256(repr(SPEC).encode()).hexdigest()[:16]}"
 
 
 def materialize(dest: Path) -> Path:
@@ -64,9 +67,12 @@ def materialize(dest: Path) -> Path:
     place, so an interrupted run leaves no half-built corpus behind."""
     marker = dest / ".complete"
     if marker.exists():
-        if marker.read_text().strip() == _fingerprint():
+        written = marker.read_text(errors="replace").strip()
+        if written == _fingerprint():
             return dest
-        shutil.rmtree(dest)
+        if not written.startswith(_MARKER_TAG + " "):  # someone else's `.complete`: not ours to delete
+            raise SystemExit(f"{dest} exists and isn't a benchmark corpus: refusing to overwrite it")
+        shutil.rmtree(dest)  # a corpus this script built from an older spec
     elif dest.exists() and any(dest.iterdir()):
         raise SystemExit(f"{dest} exists and isn't a benchmark corpus: refusing to overwrite it")
     build = dest.with_name(dest.name + ".partial")

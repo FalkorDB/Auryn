@@ -58,7 +58,11 @@ class Row:
 
     @property
     def change(self) -> float | None:
-        return None if not self.base or self.head is None else (self.head - self.base) / self.base
+        if self.base is None or self.head is None:
+            return None
+        if self.base == 0:  # growth from nothing has no ratio: infinite, or no change at all
+            return float("inf") if self.head > 0 else 0.0
+        return (self.head - self.base) / self.base
 
 
 def compare(base: dict | None, head: dict) -> list[Row]:
@@ -141,7 +145,7 @@ def render(rows: list[Row], *, base_ok: bool, accepted: bool, changed: list[str]
         out = ["| Stage | Metric | Base | PR | Change | |", "|---|---|---:|---:|---:|---|"]
         for r in subset:
             spec = METRICS[r.metric]
-            change = "—" if r.change is None else f"{r.change:+.1%}"
+            change = "—" if r.change is None else "from 0" if r.change == float("inf") else f"{r.change:+.1%}"
             out.append(f"| {STAGE_TITLES.get(r.stage, r.stage)} | {spec.label} | {_fmt(r.base, spec.unit)} | "
                        f"{_fmt(r.head, spec.unit)} | {change} | {_ICON[r.status]} |")
         return out

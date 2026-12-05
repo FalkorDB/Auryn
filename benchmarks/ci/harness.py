@@ -78,10 +78,11 @@ class _DbMeter:
 
         def ro_query(g, q, params=None, *a, **kw):
             res = meter._ro(g, q, params, *a, **kw)
-            if "db.indexes()" in q:
-                # A readiness poll (GraphWriter.await_indexes waits for a background index build):
-                # how many polls it takes depends on server timing, not on the work, so it isn't
-                # counted -- on a loaded runner it was one more or one fewer query run to run.
+            if "db.indexes()" in q and "status" in q:
+                # A readiness poll (GraphWriter.await_indexes waits for a background index build until
+                # its `status` is OPERATIONAL): how many polls it takes depends on server timing, not on
+                # the work, so it isn't counted -- on a loaded runner it was one more or one fewer
+                # query run to run. (setup_schema's own db.indexes() read is real work and counts.)
                 return res
             n = meter._profile(g, q, params)
             with meter._lock:

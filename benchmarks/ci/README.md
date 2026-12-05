@@ -41,7 +41,7 @@ The job summary lists what moved. If the regression is an intended trade-off, ad
 When the PR merges, its numbers become the new baseline.
 
 The summary also notes when the resulting graph differs from the base's: any label, id, edge or
-property, ignoring timestamps and Auryn's internal `_`-prefixed bookkeeping. A big drop in work next
+property, ignoring timestamps, embedding vectors and Auryn's internal `_`-prefixed bookkeeping. A big drop in work next
 to an output change is usually an output change, not a speedup.
 
 A measurement that breaks also fails the check: a tool call that errors, a query the profiler
