@@ -164,11 +164,11 @@ def test_an_incomplete_pass_is_not_stamped(graph, tmp_path, probes, monkeypatch)
     from auryn.core import ingest
 
     writer, repo = GraphWriter(graph), _repo(tmp_path)
-    monkeypatch.setattr(ingest, "_build_lexical_index_safely", lambda w: False)  # index not confirmed
-    _ingest(writer, repo)
-    _ingest(writer, repo)
-    assert probes["pure"] == 2
-    monkeypatch.undo()
+    with monkeypatch.context() as patch:  # (undo() would also drop conftest's isolated AURYN_HOME)
+        patch.setattr(ingest, "_build_lexical_index_safely", lambda w: False)  # index not confirmed
+        _ingest(writer, repo)
+        _ingest(writer, repo)
+        assert probes["pure"] == 2
 
     # A dropped index (here: the lexical one) changes the catalog, so the next sync rebuilds it.
     _ingest(writer, repo)
@@ -232,3 +232,22 @@ def test_a_hook_reports_a_db_failure_instead_of_an_empty_result(module):
     assert stitch(Failing("ERR operation on empty key")) is None
     with pytest.raises(RuntimeError, match="connection reset"):
         stitch(Failing("connection reset"))
+
+
+def test_a_queued_async_deep_pass_is_not_stamped(graph, tmp_path, probes, monkeypatch):
+    # The daemon's replay records the stamp after the deep pass; until then each sync re-runs hooks.
+    from auryn.core import ingest
+
+    writer, repo = GraphWriter(graph), _repo(tmp_path)
+    monkeypatch.setattr(ingest, "_run_deep_phase", lambda *a, **kw: ({}, {"python": "async"}))
+    _ingest(writer, repo)
+    _ingest(writer, repo)
+    assert probes["pure"] == 2
+
+
+def test_the_dependency_policy_is_part_of_the_stamp(graph, tmp_path, probes, monkeypatch):
+    writer, repo = GraphWriter(graph), _repo(tmp_path)
+    _ingest(writer, repo)
+    monkeypatch.setenv("AURYN_INGEST_DEPS", "1")  # vendored files become visible to the hooks
+    _ingest(writer, repo)
+    assert probes["pure"] == 2

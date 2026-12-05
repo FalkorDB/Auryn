@@ -561,6 +561,10 @@ def _ingest_from_source(
                       and all(_no_delta(r) for r in deep_results.values()))
     stamp = _HookStamp(writer, target_sha, project_name, disabled, enrichment_only, enrichment_skip,
                        getattr(source, "_filter", None))
+    # A deep pass queued to the daemon ("async") hasn't changed the graph yet: this run may still
+    # skip on a matching stamp, but it doesn't record one -- the daemon's replay, which runs the hooks
+    # after the deep pass, does.
+    deep_settled = "async" not in deep_status.values()
     noop = (code_unchanged and not enrichment_only and not _force_hooks() and stamp.matches())
     if noop:
         logger.info("No-op resync: code and hook inputs unchanged -- skipping pure post hooks")
@@ -608,8 +612,11 @@ def _ingest_from_source(
     # embeddings.embedder.embeddings_enabled). By default the heavy compute is handed to the
     # detached embed daemon ("background"), so this returns -- and the graph is queryable -- the
     # moment it's built, rather than blocking on every vector.
-    lexical_ok = _maybe_embed(writer, deep, embed, lexical=not noop)
-    if (not noop and code_ok and lexical_ok
+    # A non-pure hook that ran may have changed nodes, so the lexical backfill then runs too.
+    impure_ran = any(not e.pure for e in select_enrichments(
+        discover_graph_enrichments(), disabled=disabled, only=enrichment_only, skip=enrichment_skip))
+    lexical_ok = _maybe_embed(writer, deep, embed, lexical=not noop or impure_ran)
+    if (not noop and code_ok and deep_settled and lexical_ok
             and not any(isinstance(r, dict) and "error" in r for r in enrichments.values())):
         stamp.record()  # only a fully successful pass may let the next no-op skip it
 
@@ -1026,7 +1033,8 @@ class _HookStamp:
 
     - the target tree sha -- for a working tree, a hash of every git-visible file's content, so an
       uncommitted edit (or a `.proto` no language owns) changes it;
-    - the source filter (include/exclude dirs and suffixes: what the hooks' file listings see);
+    - the source filter and the dependency policy (include/exclude dirs and suffixes, whether vendored
+      deps are kept: what the hooks' file listings see);
     - the hook set and toggles, each hook plugin's version and a hash of each pure hook's module (an
       upgrade or an edited local hook re-runs);
     - the graph's node and edge totals (O(1) in FalkorDB) -- catching another repo's ingest or an
@@ -1056,22 +1064,23 @@ class _HookStamp:
     def _value(self) -> str | None:
         import json
 
-        from auryn.core.registry import discover_graph_enrichments, enrichment_plugin_versions
-
+        from auryn.core.dep_policy import ingest_deps_enabled
         from auryn.core.graph_client import _CATALOG_UNREADABLE
+        from auryn.core.registry import discover_graph_enrichments, enrichment_plugin_versions
 
         try:
             totals = [self._writer.ro_query("MATCH (n) RETURN count(n)").result_set[0][0],
                       self._writer.ro_query("MATCH ()-[r]->() RETURN count(r)").result_set[0][0]]
+            catalog = self._writer._read_catalog()
         except Exception:
-            return None  # an unreadable graph never matches
-        catalog = self._writer._read_catalog()
+            return None  # an unreadable graph never matches (and is never recorded)
         if catalog is _CATALOG_UNREADABLE:
             return None
         catalog = sorted(json.dumps(row, sort_keys=True, default=str) for row in catalog or ())
         hooks = sorted((name, _module_digest(h.run)) for name, h in discover_graph_enrichments().items()
                        if h.pure)
-        return json.dumps([*self._inputs, hooks, enrichment_plugin_versions(), totals, catalog])
+        return json.dumps([*self._inputs, ingest_deps_enabled(), hooks, enrichment_plugin_versions(),
+                           totals, catalog])
 
     def clear(self) -> None:
         try:
@@ -1099,15 +1108,22 @@ class _HookStamp:
             logger.debug("Couldn't record the post-hook stamp (the next no-op re-runs hooks)", exc_info=True)
 
 
+_MODULE_DIGESTS: dict[object, str] = {}
+
+
 def _module_digest(fn) -> str:
-    """A hash of the file defining `fn` -- so editing a pure local hook (no version to bump) re-runs it."""
+    """A hash of the file defining `fn` -- so editing a pure local hook (no version to bump) re-runs it.
+    Taken once per loaded function: a long-lived process keeps running the code it loaded, so it must
+    not stamp a later edit of the file it hasn't loaded (after a restart the edit then re-runs)."""
     import hashlib
     import inspect
 
-    try:
-        return hashlib.sha256(Path(inspect.getsourcefile(fn) or "").read_bytes()).hexdigest()[:16]
-    except (OSError, TypeError):
-        return ""
+    if fn not in _MODULE_DIGESTS:
+        try:
+            _MODULE_DIGESTS[fn] = hashlib.sha256(Path(inspect.getsourcefile(fn) or "").read_bytes()).hexdigest()[:16]
+        except (OSError, TypeError):
+            _MODULE_DIGESTS[fn] = ""
+    return _MODULE_DIGESTS[fn]
 
 
 def _detect(source: Source, target_sha: str, lang: GitLanguage) -> int:
