@@ -421,6 +421,24 @@ def test_stitch_shared_handler_links_every_rpc(graph, tmp_path):
     assert linked == ["Charge", "Refund"]
 
 
+def test_stitch_node_handlers_through_ts_wrappers(graph, tmp_path):
+    """TS transparent wrappers around the registration args must not hide the handler: a parenthesized
+    handler object `({ charge: handle })` and a type-asserted descriptor `(pkg.X.service as any)` are both
+    unwrapped before the object gate / descriptor read, so the handler still links to its rpc."""
+    (tmp_path / "shop.proto").write_text(_NODE_PROTO)
+    (tmp_path / "server.ts").write_text(
+        "function handle(call: any, cb: any) {}\n"
+        "const server = new Server();\n"
+        "server.addService(pkg.PaymentService.service as any, ({ charge: handle }));\n"
+    )
+    ingest.ingest_directory(GraphWriter(graph), str(tmp_path), project_name="shop")
+
+    linked = sorted(r[0] for r in graph.query(
+        "MATCH (:Function {name:'handle'})-[:IMPLEMENTS_RPC]->(m:RpcMethod) RETURN m.name"
+    ).result_set)
+    assert linked == ["Charge"]
+
+
 def test_stitch_ambiguous_handler_name_not_linked(graph, tmp_path):
     """A handler reference whose simple name matches BOTH a function and an unrelated method is ambiguous
     under the fast name-based pass -- we never guess, so NO link is emitted (a deep pass would resolve it
@@ -485,6 +503,8 @@ def test_service_in_descriptor_requires_authoritative_marker():
     present = {"payment", "paymentservice"}
     assert _service_in_descriptor("payment.PaymentService.service", present) == "paymentservice"
     assert _service_in_descriptor("pkg.PaymentService.getServiceDescriptor()", present) == "paymentservice"
+    # a nested namespace can itself be `service` -> the TERMINAL marker is the real one
+    assert _service_in_descriptor("pkg.service.PaymentService.service", {"paymentservice"}) == "paymentservice"
     # marker present but its service isn't a known contract -> None (not a fallback to the package)
     assert _service_in_descriptor("payment.UnknownService.service", {"payment"}) is None
     # no marker -> not a gRPC descriptor

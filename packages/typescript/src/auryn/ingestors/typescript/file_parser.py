@@ -370,6 +370,17 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             return txt(prop) if prop is not None else None
         return None  # arrow_function / function_expression (anonymous) / anything else
 
+    def _unwrap_arg(node):
+        """Peel TS transparent wrappers off a positional arg so the object gate and the descriptor see
+        through them: `({m: fn})` -> the object; `pkg.Foo.service as any` -> the member expression. The
+        value is the first named child, except `<T>x` (type_assertion) where it is the last."""
+        while node is not None and node.type in _TRANSPARENT_CALLEES:
+            kids = node.named_children
+            if not kids:
+                return None
+            node = kids[-1] if node.type == "type_assertion" else kids[0]
+        return node
+
     def _handler_args(call_node) -> tuple[list, str | None]:
         """Handlers REGISTERED by a call that passes an object-literal of callables -- the gRPC
         `server.addService(desc, {method: fn})` shape (and config objects with callback values).
@@ -380,26 +391,28 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         args = field(call_node, "arguments")
         if args is None:
             return [], None
-        pos = [a for a in args.children if a.type not in (",", "(", ")")]
+        pos = [u for a in args.children if a.type not in (",", "(", ")") and (u := _unwrap_arg(a)) is not None]
         if not any(a.type == "object" for a in pos):
             return [], None
-        bindings: list = []
+        bindings: dict[str, str] = {}   # key -> handler name; a duplicate key keeps the LAST (JS semantics)
+        order: list[str] = []
         target = None
         for a in pos:
             if a.type == "object":
                 for prop in a.children:
+                    key = hname = None
                     if prop.type == "pair":
                         key = txt(field(prop, "key")).strip("\"'`")
                         hname = _callable_ref_name(field(prop, "value"))
-                        if key and hname:
-                            bindings.append((key, hname))
                     elif prop.type in ("shorthand_property_identifier", "shorthand_property_identifier_pattern"):
-                        nm = txt(prop)
-                        if nm:
-                            bindings.append((nm, nm))
+                        key = hname = txt(prop) or None
+                    if key and hname:
+                        if key not in bindings:
+                            order.append(key)
+                        bindings[key] = hname  # last duplicate wins
             elif target is None and a.type not in ("arrow_function", "function_expression"):
                 target = txt(a)  # skip a leading inline callable; the descriptor is the first non-callable arg
-        return bindings, (target or None)
+        return [(k, bindings[k]) for k in order], (target or None)
 
     def _configured_client_vars() -> frozenset[str]:
         """Names bound to a configured HTTP client -- `const api = axios.create(...)` -- so a later

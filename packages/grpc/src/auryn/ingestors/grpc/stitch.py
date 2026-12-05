@@ -365,8 +365,11 @@ def _service_in_descriptor(target: str, present: set[str]) -> str | None:
     for i, seg in enumerate(segs):
         if i > 0 and seg.lower().rstrip("()") in ("service", "getservicedescriptor"):
             cand = segs[i - 1].lower()
-            return cand if cand in present else None
-    return None
+            if cand in present:  # a marker whose predecessor is a known service wins immediately
+                return cand
+            # otherwise keep scanning: a nested namespace can itself be `...service...`
+            # (`pkg.service.PaymentService.service`), so the TERMINAL marker is the real one.
+    return None  # no marker's preceding segment is a known service (authoritative: never a package fallback)
 
 
 def _service_from_stub(name: str) -> str | None:
