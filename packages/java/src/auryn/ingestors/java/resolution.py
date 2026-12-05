@@ -316,13 +316,13 @@ def _type_properties(rt: RawType) -> dict:
         "line_start": rt.line_start,
         "line_end": rt.line_end,
     }
-    # Preserve supertype NAMES even when the base/interface is external (e.g. a build-generated gRPC
-    # `*ImplBase` not in the repo): resolution only emits EXTENDS/IMPLEMENTS edges for IN-PROJECT targets,
-    # so without this the inheritance signal is lost for generated-at-build bases. Mirrors Python `bases`.
-    if rt.superclass:
-        props["superclass"] = rt.superclass
-    if rt.interfaces:
-        props["interfaces"] = list(rt.interfaces)
+    # Preserve supertype NAMES even when the base/interface is EXTERNAL (a build-generated gRPC `*ImplBase`
+    # not in the repo): resolution emits EXTENDS/IMPLEMENTS edges only for IN-PROJECT targets, so without
+    # this the inheritance signal is lost for generated-at-build bases (grpc.stitch reads these). Emitted
+    # UNCONDITIONALLY (None / absent when there is none) so an incremental edit that REMOVES a supertype
+    # CLEARS the stale value -- `SET n += props` is additive, so a dropped key would otherwise linger.
+    props["superclass"] = rt.superclass or None
+    props["interfaces"] = list(rt.interfaces) or None
     if rt.kind == "Class":
         props.update(is_abstract="abstract" in rt.modifiers, is_final="final" in rt.modifiers,
                      is_static="static" in rt.modifiers)

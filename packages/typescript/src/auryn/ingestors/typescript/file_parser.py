@@ -349,7 +349,10 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
 
     def _callable_ref_name(node) -> str | None:
         """Simple name of a callable REFERENCE value: `fn` -> 'fn'; `a.b.Handler` -> 'Handler';
-        `X.Handler.bind(this)` / `.call` / `.apply` -> 'Handler'. Anonymous arrow/function -> None."""
+        `X.Handler.bind(this)` / `.call` / `.apply` -> 'Handler'; `handler as Handler` / `(handler)` /
+        `handler!` -> 'handler' (TS wrappers). Anonymous arrow/function -> None."""
+        while node is not None and node.type in _TRANSPARENT_CALLEES:  # `h as T`, `(h)`, `h!`, `<T>h`
+            node = next((c for c in node.named_children if c.type in _CALLEE_EXPR_NODES), None)
         if node is not None and node.type == "call_expression":  # unwrap `handler.bind(this)`
             callee = field(node, "function")
             if (callee is not None and callee.type == "member_expression"
@@ -369,8 +372,10 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
     def _handler_args(call_node) -> tuple[list, str | None]:
         """Handlers REGISTERED by a call that passes an object-literal of callables -- the gRPC
         `server.addService(desc, {method: fn})` shape (and config objects with callback values).
-        Returns `([(binding, handler_name)], first-non-object-arg text)`. Named callables only; the
-        gate (an object arg must be present) keeps the arg walk off the hot path of ordinary calls."""
+        Returns `([(binding, handler_name)], register-target text)`, where the target is the first
+        argument that is neither the handler object nor an inline function -- the gRPC service descriptor
+        (`pkg.Foo.service`), an HTTP route, an event name. Named callables only; the gate (an object arg
+        must be present) keeps the arg walk off the hot path of ordinary calls."""
         args = field(call_node, "arguments")
         if args is None:
             return [], None
@@ -391,8 +396,8 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                         nm = txt(prop)
                         if nm:
                             bindings.append((nm, nm))
-            elif target is None:
-                target = txt(a)
+            elif target is None and a.type not in ("arrow_function", "function_expression"):
+                target = txt(a)  # skip a leading inline callable; the descriptor is the first non-callable arg
         return bindings, (target or None)
 
     def _configured_client_vars() -> frozenset[str]:

@@ -67,6 +67,12 @@ def _ts_referenced_names(rf) -> set[str]:
                 names.add("constructor")
             if getattr(call, "is_jsx", False):
                 names.add("render")
+            # Registered handler refs (`addService(desc, {m: handler})`) resolve cross-file: a changed
+            # registrar must pull its handler symbols into the index AND mark the dependency so a handler
+            # edit re-resolves the registrar (its Module carries the resolved handler_registrations).
+            for _binding, hname in getattr(call, "handler_args", ()):
+                if hname:
+                    names.add(hname)
 
     def callable_(c) -> None:
         calls_(c.calls)

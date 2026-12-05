@@ -10,7 +10,7 @@ from auryn.core import ingest
 from auryn.core.graph_client import GraphWriter
 from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.ingestors.grpc.proto_parser import parse_proto
-from auryn.ingestors.grpc.stitch import stitch
+from auryn.ingestors.grpc.stitch import _service_in_descriptor, stitch
 
 
 def _commit(repo_dir, files, message):
@@ -371,8 +371,9 @@ service PaymentService {
 def test_stitch_node_object_literal_handlers(graph, tmp_path):
     """Node registers gRPC handlers as an OBJECT LITERAL -- `server.addService(pkg.PaymentService.service,
     {charge: Handler.bind(this)})` -- a bare function in a map, not a class, so neither inheritance nor
-    method-set can see it. The TS ingestor stamps `registered_as`/`register_target` on the handler node;
-    the stitch reads the service out of the descriptor and links the handler. (Online Boutique's payment.)"""
+    method-set can see it. The TS ingestor records the wiring on the REGISTRAR's Module node
+    (`handler_registrations`, resolved to the handler's id); the stitch reads the service out of the
+    descriptor and links the handler. (Online Boutique's payment.)"""
     (tmp_path / "shop.proto").write_text(_NODE_PROTO)
     (tmp_path / "server.js").write_text(
         "class ShopServer {\n"
@@ -390,6 +391,101 @@ def test_stitch_node_object_literal_handlers(graph, tmp_path):
         "MATCH (:Method {name:'ChargeHandler'})-[:IMPLEMENTS_RPC]->(m:RpcMethod) RETURN m.name"
     ).result_set)
     assert linked == ["Charge"]
+
+
+_SHARED_PROTO = """
+syntax = "proto3";
+package wallet;
+service PaymentService {
+  rpc Charge(Req) returns (Resp);
+  rpc Refund(Req) returns (Resp);
+}
+"""
+
+
+def test_stitch_shared_handler_links_every_rpc(graph, tmp_path):
+    """One handler registered for SEVERAL rpcs must link to EVERY one -- the registration is a LIST on the
+    registrar's Module node, so no wiring is dropped (a scalar would keep only the last). Also exercises a
+    TS wrapper around the handler ref (`handle as any`), which must unwrap to the same callable."""
+    (tmp_path / "wallet.proto").write_text(_SHARED_PROTO)
+    (tmp_path / "server.ts").write_text(
+        "function handle(call: any, cb: any) {}\n"
+        "const server = new Server();\n"
+        "server.addService(pkg.PaymentService.service, { charge: handle, refund: (handle as any) });\n"
+    )
+    ingest.ingest_directory(GraphWriter(graph), str(tmp_path), project_name="wallet")
+
+    linked = sorted(r[0] for r in graph.query(
+        "MATCH (:Function {name:'handle'})-[:IMPLEMENTS_RPC]->(m:RpcMethod) RETURN m.name"
+    ).result_set)
+    assert linked == ["Charge", "Refund"]
+
+
+def test_stitch_ambiguous_handler_name_not_linked(graph, tmp_path):
+    """A handler reference whose simple name matches BOTH a function and an unrelated method is ambiguous
+    under the fast name-based pass -- we never guess, so NO link is emitted (a deep pass would resolve it
+    precisely). Documents the conservative 'unique across combined method+function candidates' rule."""
+    (tmp_path / "shop.proto").write_text(_NODE_PROTO)
+    (tmp_path / "server.ts").write_text(
+        "function charge(call: any, cb: any) {}\n"
+        "class Unrelated { charge() {} }\n"
+        "const server = new Server();\n"
+        "server.addService(pkg.PaymentService.service, { charge: charge });\n"
+    )
+    ingest.ingest_directory(GraphWriter(graph), str(tmp_path), project_name="shop")
+
+    assert graph.query(
+        "MATCH ()-[r:IMPLEMENTS_RPC]->() RETURN count(r)"
+    ).result_set == [[0]]
+
+
+_PINGER_PROTO = """
+syntax = "proto3";
+package cross;
+service Pinger {
+  rpc Ping(Req) returns (Resp);
+}
+"""
+
+
+def test_stitch_cross_package_base_no_false_link(graph, tmp_path):
+    """Same-named bases in different packages must NOT cross-link. `pkgA.Base(PingerServicer)` is a real
+    servicer base; `pkgB.Base` (same simple name) is NOT. `pkgB.BImpl(pkgB.Base)` must stay unlinked -- the
+    inheritance walk follows EXACT edge-target ids, so it can't wander from pkgB.Base into pkgA.Base by name.
+    Single-rpc so only the walk (not the >=2-rpc method-set fallback) is in play."""
+    (tmp_path / "cross.proto").write_text(_PINGER_PROTO)
+    pkg_a = tmp_path / "pkga"
+    pkg_a.mkdir()
+    (pkg_a / "a.py").write_text(
+        "import grpc_gen\n\n"
+        "class Base(grpc_gen.PingerServicer):\n    pass\n\n"
+        "class AImpl(Base):\n"
+        "    def Ping(self, request, context):\n        return None\n"
+    )
+    pkg_b = tmp_path / "pkgb"
+    pkg_b.mkdir()
+    (pkg_b / "b.py").write_text(
+        "class Base:\n    pass\n\n"
+        "class BImpl(Base):\n"
+        "    def Ping(self, request, context):\n        return None\n"
+    )
+    ingest.ingest_directory(GraphWriter(graph), str(tmp_path), project_name="cross")
+
+    linked = sorted(r[0] for r in graph.query(
+        "MATCH (c)-[:HAS_METHOD]->(:Method)-[:IMPLEMENTS_RPC]->(:RpcMethod) RETURN DISTINCT c.name"
+    ).result_set)
+    assert linked == ["AImpl"]  # BImpl's lookalike base must not resolve
+
+
+def test_service_in_descriptor_prefers_marker_segment():
+    """The descriptor's service is the segment before `.service`/`.getServiceDescriptor()`, not just any
+    segment that happens to match a present service -- so a PACKAGE sharing a service's name can't win."""
+    present = {"payment", "paymentservice"}
+    assert _service_in_descriptor("payment.PaymentService.service", present) == "paymentservice"
+    assert _service_in_descriptor("pkg.PaymentService.getServiceDescriptor()", present) == "paymentservice"
+    # no marker -> fall back to any segment matching a present service
+    assert _service_in_descriptor("pkg.PaymentService", {"paymentservice"}) == "paymentservice"
+    assert _service_in_descriptor("nothing.matches.here", {"paymentservice"}) is None
 
 
 def test_grpc_links_track_incremental_resync(graph, tmp_path):
@@ -438,4 +534,48 @@ def test_grpc_links_track_incremental_resync(graph, tmp_path):
         "MATCH (:Class {name:'UserServiceImpl'})-[:HAS_METHOD]->(:Method)-[:IMPLEMENTS_RPC]->(m:RpcMethod) "
         "RETURN m.name").result_set) == ["GetUser"]
     # exactly one IMPLEMENTS_RPC edge total -- no stale/duplicate link accumulated across the resync.
+    assert graph.query("MATCH ()-[r:IMPLEMENTS_RPC]->() RETURN count(r)").result_set == [[1]]
+
+
+def test_grpc_node_registration_incremental_crossfile(graph, tmp_path):
+    """The registration signal lives on the REGISTRAR's Module node (not the handler's), so a CROSS-FILE
+    wiring stays correct through an incremental resync: the handlers sit in an UNCHANGED file while the
+    registration is edited in another. Dropping one wiring from server.ts (handlers.ts untouched) must clear
+    exactly that stale IMPLEMENTS_RPC and keep the other -- the resync re-emits only server.ts, whose Module
+    carries the re-derived list. This is the case a handler-node property could not do incrementally."""
+    w = GraphWriter(graph)
+    repo = tmp_path / "svc"
+    repo.mkdir()
+    (repo / "pay.proto").write_text(_SHARED_PROTO)   # PaymentService { Charge, Refund }
+    (repo / "handlers.ts").write_text(               # handlers live here, unchanged across the resync
+        "export function charge(call: any, cb: any) {}\n"
+        "export function refund(call: any, cb: any) {}\n"
+    )
+    server = repo / "server.ts"
+    server.write_text(
+        "import { charge, refund } from './handlers';\n"
+        "const server = new Server();\n"
+        "server.addService(pkg.PaymentService.service, { charge, refund });\n"
+    )
+    _commit(repo, ["pay.proto", "handlers.ts", "server.ts"], "v1")
+    ingest.ingest_directory(w, str(repo), project_name="svc", deep="off", auto_install=False)
+    assert sorted(r[0] for r in graph.query(
+        "MATCH (:Function)-[:IMPLEMENTS_RPC]->(m:RpcMethod) RETURN m.name").result_set) == ["Charge", "Refund"]
+
+    # v2: drop the refund wiring from server.ts ONLY; handlers.ts (where refund is defined) is untouched.
+    server.write_text(
+        "import { charge } from './handlers';\n"
+        "const server = new Server();\n"
+        "server.addService(pkg.PaymentService.service, { charge });\n"
+    )
+    _commit(repo, ["server.ts"], "v2 -- dropped refund wiring")
+    report = ingest.ingest_directory(w, str(repo), project_name="svc", deep="off", auto_install=False)
+
+    # PROVE the resync was INCREMENTAL (handlers.ts cached, not re-parsed by a full recompute).
+    ts = next(r for r in report.languages if r.language == "typescript")
+    assert ts.result.files_cached >= 1, f"expected a partial re-parse, cached {ts.result.files_cached}"
+
+    # only the surviving wiring is linked; the dropped one's edge is cleared though its handler still exists.
+    assert sorted(r[0] for r in graph.query(
+        "MATCH (:Function)-[:IMPLEMENTS_RPC]->(m:RpcMethod) RETURN m.name").result_set) == ["Charge"]
     assert graph.query("MATCH ()-[r:IMPLEMENTS_RPC]->() RETURN count(r)").result_set == [[1]]

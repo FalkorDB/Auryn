@@ -57,12 +57,14 @@ class RawCall:
     """Handlers REGISTERED by this call: `[(binding_name | None, handler_callable_simple_name)]` -- the
     callable values of an object-literal argument (`addService(svc, {charge: ChargeHandler})` ->
     `[("charge", "ChargeHandler")]`; shorthand `{convert}` -> `[("convert", "convert")]`). A generic
-    registration signal the gRPC / HTTP / event seams consume: resolution stamps `registered_as` /
-    `register_target` PROPERTIES on each resolved handler node (no new edge type). Anonymous
+    registration signal the gRPC / HTTP / event seams consume: resolution resolves each handler name to a
+    node id and records it on the REGISTRAR's Module node as a `handler_registrations` list entry -- on the
+    registrar (re-emitted) side so an incremental resync stays correct, with no new edge type. Anonymous
     (arrow/function-expression) values are skipped -- no name to resolve."""
     register_target: str | None = None
-    """Text of the registration call's first NON-callable argument -- the gRPC service descriptor
-    (`pkg.PaymentService.service`), an HTTP route, an event name. The seam reads the service/route out."""
+    """Text of the registration call's first argument that is neither the handler object nor an inline
+    function -- the gRPC service descriptor (`pkg.PaymentService.service`), an HTTP route, an event name.
+    The seam reads the service/route out."""
 
 
 @dataclass
