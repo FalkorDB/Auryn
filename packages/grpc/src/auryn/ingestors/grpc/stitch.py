@@ -70,6 +70,18 @@ def stitch(writer: GraphWriter, source, target_sha: str) -> dict | None:
     link_edges = (_stitch_servers(writer, rpc_by_key, rpcsets, present)
                   + _stitch_clients(writer, rpc_by_key, present)
                   + _stitch_registrations(writer, rpc_by_key, present))
+    # The three stitchers can each surface the SAME (handler, rpc) pair -- a handler matched by both its
+    # inheritance and its method-set, or by both a base and a registration. merge_edges would collapse the
+    # duplicates into one stored edge anyway, but dedup here so the report counts DISTINCT links (not the
+    # inflated pre-merge total) and we don't issue redundant writes.
+    seen_edges: set[tuple] = set()
+    deduped: list[GraphEdge] = []
+    for e in link_edges:
+        key = (e.rel_type, e.from_key.get("id"), e.to_key.get("id"))
+        if key not in seen_edges:
+            seen_edges.add(key)
+            deduped.append(e)
+    link_edges = deduped
     if link_edges:
         writer.merge_edges(link_edges)
 

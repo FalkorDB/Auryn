@@ -349,14 +349,15 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
 
     def _callable_ref_name(node) -> str | None:
         """Simple name of a callable REFERENCE value: `fn` -> 'fn'; `a.b.Handler` -> 'Handler';
-        `X.Handler.bind(this)` / `.call` / `.apply` -> 'Handler'; `handler as Handler` / `(handler)` /
-        `handler!` -> 'handler' (TS wrappers). Anonymous arrow/function -> None."""
+        `X.Handler.bind(this)` -> 'Handler'; `handler as Handler` / `(handler)` / `handler!` -> 'handler'
+        (TS wrappers). Anonymous arrow/function -> None. Note `.call(...)`/`.apply(...)` INVOKE the callable
+        (the value is its return, e.g. a factory result), so they are NOT bound references and stay None."""
         while node is not None and node.type in _TRANSPARENT_CALLEES:  # `h as T`, `(h)`, `h!`, `<T>h`
             node = next((c for c in node.named_children if c.type in _CALLEE_EXPR_NODES), None)
-        if node is not None and node.type == "call_expression":  # unwrap `handler.bind(this)`
+        if node is not None and node.type == "call_expression":  # unwrap `handler.bind(this)` only
             callee = field(node, "function")
             if (callee is not None and callee.type == "member_expression"
-                    and txt(field(callee, "property")) in ("bind", "call", "apply")):
+                    and txt(field(callee, "property")) == "bind"):
                 node = field(callee, "object")
             else:
                 return None
