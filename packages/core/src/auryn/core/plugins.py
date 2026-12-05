@@ -223,9 +223,15 @@ def _ensure_version_floor(spec: str, auto_install: bool | None) -> None:
         return  # not installed: the import fails and the regular install path handles it
     if _satisfies(installed, minimum):
         return
-    if auto_install_enabled(auto_install) and install_plugin(spec, label="dependency"):
-        logger.info("Upgraded %s %s -> %r", name, installed, spec)
-        return
+    if auto_install_enabled(auto_install):
+        try:
+            upgraded = install_plugin(spec, label="dependency")
+        except OSError as exc:  # the installer itself couldn't start (e.g. a broken uv launcher)
+            logger.warning("Could not run the installer to upgrade %s: %s", name, exc)
+            upgraded = False
+        if upgraded:
+            logger.info("Upgraded %s %s -> %r", name, installed, spec)
+            return
     logger.warning(
         "%s %s is installed but Auryn needs %r; continuing with %s. Upgrade it in Auryn's own "
         "environment with:  %s",

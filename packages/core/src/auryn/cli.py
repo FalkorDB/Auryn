@@ -512,24 +512,28 @@ def _prompt_backend(backend, host, port, username, password, ssl, assume_yes):
     remote connection detail falls back to a default (localhost:6379, no creds). Without it,
     the choice and any unspecified detail are asked interactively."""
     from auryn.core.app_config import Backend
-    from auryn.core.platform_support import LOCAL_UNSUPPORTED_MESSAGE, local_backend_supported
+    from auryn.core.platform_support import local_unsupported_message, unsupported_platform
 
-    if not local_backend_supported():
-        # Native Windows can't run the local backend -- remote is the only option here. An explicit
+    unsupported = unsupported_platform()
+    if unsupported:
+        # The local backend can't run here (native Windows, x86_64 macOS, old glibc) -- remote is the
+        # only option. An explicit
         # --backend local is an error; otherwise force remote (and, non-interactively with no
         # connection given, tell them what to pass since we can't guess a server).
         if backend == "local":
-            raise click.ClickException(LOCAL_UNSUPPORTED_MESSAGE)
+            raise click.ClickException(local_unsupported_message())
         if backend is None:
             if assume_yes:
+                where, alternative = unsupported
                 raise click.ClickException(
-                    "Native Windows can't run the local backend, so -y has nothing to auto-select. "
+                    f"The local backend can't run on {where}, so -y has nothing to auto-select. "
                     "Re-run with an explicit remote:\n"
-                    "  auryn install -y --backend remote --host HOST --port PORT\n"
-                    "or run auryn inside WSL2 (where the local backend works)."
+                    "  auryn install -y --backend remote --host HOST --port PORT"
+                    + (f"\nor {alternative}." if alternative else "")
                 )
-            click.echo("Native Windows detected — the local (falkordb-lite) backend isn't available here.")
-            click.echo("Using a remote FalkorDB instead (start one in Docker/WSL2, or point at an existing server).")
+            click.echo(f"{unsupported[0][0].upper()}{unsupported[0][1:]} detected — the local (falkordb-lite) "
+                       "backend isn't available here.")
+            click.echo("Using a remote FalkorDB instead (start one in Docker, or point at an existing server).")
             backend = "remote"
 
     if backend is None:
@@ -1608,17 +1612,16 @@ def quickstart(path: str | None, db_path: str | None, graph_name: str, project_n
     from pathlib import Path
 
     from auryn.core import ingest
-    from auryn.core.platform_support import local_backend_supported
+    from auryn.core.platform_support import unsupported_platform
     from auryn.viewer.app import create_app
 
-    if not local_backend_supported():  # no embedded falkordb-lite here (Windows, Intel Mac); no remote fallback
-        from auryn.core.platform_support import IS_INTEL_MAC
-
-        where = "Intel macOS" if IS_INTEL_MAC else "native Windows"
-        alternative = "Use" if IS_INTEL_MAC else "Run it inside WSL2, or use"
+    unsupported = unsupported_platform()
+    if unsupported:  # no embedded falkordb-lite here; quickstart has no remote fallback
+        where, alternative = unsupported
         raise click.ClickException(
             f"quickstart needs the embedded falkordb-lite, which isn't supported on {where}. "
-            f"{alternative} a remote FalkorDB with the split workflow:\n"
+            + (f"Either {alternative}, or use" if alternative else "Use")
+            + " a remote FalkorDB with the split workflow:\n"
             "  auryn install --backend remote --host HOST --port PORT\n"
             "  auryn ingest PATH  &&  auryn view"
         )

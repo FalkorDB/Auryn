@@ -307,3 +307,17 @@ def test_version_floor_parses_only_plain_minimums():
     assert plugins._version_floor("json") is None
     assert plugins._version_floor("pkg==1.0") is None
     assert plugins._version_floor("pkg>=1.0,<2") is None
+
+
+def test_ensure_importable_keeps_an_old_version_when_the_installer_cannot_start(monkeypatch, caplog):
+    _fake_installed(monkeypatch, {"json-dist": "0.10.0"})
+
+    def broken_installer(*a, **k):
+        raise FileNotFoundError("uv launcher interpreter is missing")
+
+    monkeypatch.setattr(plugins, "install_plugin", broken_installer)
+    import json as json_mod
+
+    with caplog.at_level("WARNING", logger=plugins.logger.name):
+        assert plugins.ensure_importable("json", "json-dist>=0.13.1", auto_install=True) is json_mod
+    assert "Could not run the installer" in caplog.text and "continuing with 0.10.0" in caplog.text
