@@ -82,27 +82,31 @@ function initSidePanel() {
   let pointerId = null;
   let startX = 0;
   let startWidth = 0;
-  let dragWidth = 0;
+  let dragWidth = 0;  // the pointer-requested width, NOT viewport-clamped (the display clamps)
+  let dragMoved = false;
   handle.addEventListener("pointerdown", (event) => {
     if (event.button !== 0) return;
     pointerId = event.pointerId;
     startX = event.clientX;
     startWidth = sidePanelWidth();
     dragWidth = startWidth;
+    dragMoved = false;
     document.body.classList.add("side-resizing");
     handle.setPointerCapture(pointerId);
     event.preventDefault();
   });
   window.addEventListener("pointermove", (event) => {
     if (event.pointerId !== pointerId) return;
-    dragWidth = clampSideWidth(startWidth + event.clientX - startX);
+    dragWidth = startWidth + event.clientX - startX;
+    dragMoved = dragMoved || event.clientX !== startX;
     setSidePanelWidth(dragWidth, { persist: false });
   });
   const finishResize = (event) => {
     if (event.pointerId !== pointerId) return;
     pointerId = null;
     document.body.classList.remove("side-resizing");
-    setSidePanelWidth(dragWidth);
+    // A click without a drag changes nothing: don't save the (possibly viewport-clamped) display width.
+    if (dragMoved) setSidePanelWidth(dragWidth);
   };
   window.addEventListener("pointerup", finishResize);
   window.addEventListener("pointercancel", finishResize);

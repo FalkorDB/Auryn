@@ -165,6 +165,8 @@ def test_side_panel_interactions(browser_name, playwright, viewer_url):
         page.keyboard.press("ArrowRight")  # blocked by the viewport clamp: must not overwrite the saved width
         assert handle.get_attribute("aria-valuenow") == "420"
         assert page.evaluate("localStorage.getItem('auryn.sidePanelWidth')") == "544"
+        handle.click()  # a click without a drag must not save the viewport-clamped width either
+        assert page.evaluate("localStorage.getItem('auryn.sidePanelWidth')") == "544"
         page.set_viewport_size({"width": 1400, "height": 900})
         page.wait_for_function("document.querySelector('#side-resizer').getAttribute('aria-valuenow') === '544'", timeout=5_000)
 
@@ -176,6 +178,7 @@ def test_side_panel_interactions(browser_name, playwright, viewer_url):
         assert handle.get_attribute("aria-valuenow") == "584"
         page.set_viewport_size({"width": 650, "height": 900})
         page.wait_for_function("document.querySelector('#side-resizer').getAttribute('aria-valuenow') === '570'")
+        page.mouse.move(x + 40, y + 5)  # a later move while clamped keeps the requested 584, not 570
         page.mouse.up()
         assert page.evaluate("localStorage.getItem('auryn.sidePanelWidth')") == "584"
         page.set_viewport_size({"width": 1400, "height": 900})
