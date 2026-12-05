@@ -1,0 +1,312 @@
+"""One benchmark run of every stage, against whichever Auryn is installed in THIS interpreter.
+
+Run by `run.py`, never imported by Auryn itself: `run.py` launches it with the base commit's
+interpreter and with the PR's, so this file must only use long-stable Auryn entry points
+(`ingest_directory`, `GraphWriter`, `create_server`).
+
+Two modes, each a separate process, so neither measurement disturbs the other:
+
+  * ``native``   -- database work and memory. Every read query is ALSO profiled (GRAPH.PROFILE),
+    and the records each plan operator produced are summed: a deterministic count of how much work
+    the database did (a plan that scans every node shows up here, even though it costs the Python
+    process nothing). Write queries are counted with the rows/properties they wrote. Python peak
+    memory comes from tracemalloc. Wall-clock time is recorded for the history charts, never gated.
+  * ``cachegrind:<stage>`` -- CPU instructions of this Python process for ONE stage. Run under
+    ``valgrind --tool=cachegrind --instr-at-start=no``; a tiny C helper (``vgmark.c``) switches
+    instrumentation on for that stage only, so the stages before it run uninstrumented (several
+    times faster) and the process stops right after it. One process per stage, because cachegrind
+    reports a single total. Instruction counts repeat to ~0.1% run to run (fixed hash seed, no parse
+    pool), unlike wall-clock time. (callgrind could split stages in one process, but its call-graph
+    bookkeeping blows up on the Python interpreter: >4 GB and >10x slower.)
+
+Prints one JSON object: ``{"stages": {stage: {metric: value}}}``.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import ctypes
+import gc
+import json
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import tracemalloc
+
+STAGES = ("ingest_cold", "resync_noop", "resync_edit", "queries")
+
+# The edit made between `resync_noop` and `resync_edit`: one body change and one new function in a
+# Python file, plus a body change in a Go file -- the shape of an ordinary commit.
+_EDITS = (
+    ("pycore/ingest.py", "\n\ndef _bench_added(x):\n    return run_post_hooks(x)\n"),
+    ("go/mux.go", "\n\nfunc benchAdded() int { return 1 }\n"),
+)
+
+
+class _Marks:
+    """Switches cachegrind instrumentation on for one stage; a no-op natively."""
+
+    def __init__(self, lib: str | None, stage: str | None) -> None:
+        self._lib = ctypes.CDLL(lib) if lib else None
+        self.stage = stage
+
+    def start(self, stage: str) -> None:
+        if self._lib and stage == self.stage:
+            self._lib.bench_start()
+
+    def stop(self, stage: str) -> None:
+        if self._lib and stage == self.stage:
+            self._lib.bench_stop()
+
+
+class _DbMeter:
+    """Wraps the graph's query methods to count database work (native mode only)."""
+
+    def __init__(self, graph) -> None:
+        self.graph = graph
+        self._lock = threading.Lock()  # Auryn reads fingerprints on a thread pool: += must not race
+        self.reset()
+        cls = type(graph)
+        self._ro, self._q = cls.ro_query, cls.query
+        meter = self
+
+        def ro_query(g, q, params=None, *a, **kw):
+            res = meter._ro(g, q, params, *a, **kw)
+            if "db.indexes()" in q and "status" in q:
+                # A readiness poll (GraphWriter.await_indexes waits for a background index build until
+                # its `status` is OPERATIONAL): how many polls it takes depends on server timing, not on
+                # the work, so it isn't counted -- on a loaded runner it was one more or one fewer
+                # query run to run. (setup_schema's own db.indexes() read is real work and counts.)
+                return res
+            n = meter._profile(g, q, params)
+            with meter._lock:
+                meter.read_queries += 1
+                meter.read_records += n
+            if os.environ.get("BENCH_TRACE"):
+                print(f"TRACE\t{n}\t{q[:160]!r}", file=sys.stderr)
+            return res
+
+        def query(g, q, params=None, *a, **kw):
+            res = meter._q(g, q, params, *a, **kw)
+            items = sum(int(getattr(res, stat, 0) or 0) for stat in (
+                "nodes_created", "relationships_created", "properties_set", "nodes_deleted",
+                "relationships_deleted"))
+            with meter._lock:
+                meter.write_queries += 1
+                meter.write_items += items
+            return res
+
+        cls.ro_query, cls.query = ro_query, query
+
+    def reset(self) -> None:
+        self.read_queries = self.read_records = self.write_queries = self.write_items = 0
+        self.profile_failures: list[str] = []
+
+    def _profile(self, g, q, params) -> int:
+        # A query the profiler can't take would count as zero work and hide a regression. It raises,
+        # AND is remembered: Auryn's own code may catch the exception and carry on, so snapshot()
+        # refuses to report counts that are missing a read.
+        try:
+            plan = g.profile(q, params)
+        except Exception as e:
+            with self._lock:
+                self.profile_failures.append(f"{q[:120]!r}: {e}")
+            raise
+        total, stack = 0, [plan.structured_plan]
+        while stack:
+            op = stack.pop()
+            total += int(getattr(op.profile_stats, "records_produced", 0) or 0)
+            stack.extend(op.children)
+        return total
+
+    def snapshot(self) -> dict:
+        if self.profile_failures:
+            raise RuntimeError(f"couldn't profile {len(self.profile_failures)} read(s): {self.profile_failures[:3]}")
+        return {"db_read_queries": self.read_queries, "db_read_records": self.read_records,
+                "db_write_queries": self.write_queries, "db_write_items": self.write_items}
+
+
+# Properties that differ between two identical runs: timestamps, and Auryn's internal `_`-prefixed
+# bookkeeping (a `_fingerprint` hashes the absolute source path).
+_VOLATILE = re.compile(r"(_at|_time|timestamp|_ts|mtime)$")
+
+
+def _graph_hash(graph, root: pathlib.Path) -> str:
+    """A digest of the graph: labels, ids, edges and every property. Lets the report say "the output
+    changed" next to a performance change, so a big drop in work isn't mistaken for a pure speedup.
+    The run's own working path is replaced by a placeholder, so the base's and the PR's graphs (built
+    in different directories) hash alike when they hold the same thing."""
+    import hashlib
+
+    def norm(props: dict) -> str:
+        kept = {k: v for k, v in sorted(props.items()) if not (_VOLATILE.search(k) or k.startswith("_") or k == "embedding")}
+        return repr(kept).replace(str(root), "<root>")
+
+    nodes = graph.ro_query("MATCH (n) RETURN labels(n), properties(n)").result_set
+    edges = graph.ro_query("MATCH (a)-[r]->(b) RETURN a.id, type(r), b.id, properties(r)").result_set
+    rows = [f"{sorted(lab)}{norm(p)}" for lab, p in nodes]
+    rows += [f"{a}-{t}->{b}{norm(p)}" for a, t, b, p in edges]
+    h = hashlib.sha256()
+    for row in sorted(rows):
+        h.update(row.encode())
+    return h.hexdigest()[:16]
+
+
+def _queries(server_factory, client, graph_name: str, ids: list[str]) -> int:
+    """The agent-facing query workload, through the real MCP server. Returns answer bytes."""
+    import asyncio
+
+    import anyio.to_thread
+    from mcp.client import Client
+
+    # The MCP server runs each sync tool on a worker thread; run it inline instead, so the measured
+    # work stays on one thread with one schedule (same tool code, no thread hand-off in the count).
+    async def _inline(func, *args, **_kw):
+        return func(*args)
+
+    anyio.to_thread.run_sync = _inline
+
+    server = server_factory(client, graph_name, tools="all")
+    calls = [("locate", {"name": n}) for n in ("ingest_directory", "GraphWriter", "Handler", "resolve")]
+    calls += [("search_code", {"query": q, "mode": "lexical"}) for q in ("graph writer", "parse file")]
+    calls += [("ask", {"query": q}) for q in ("who calls ingest_directory", "what does run_post_hooks call")]
+    calls += [("related", {"node_id": i, "direction": "both"}) for i in ids[:12]]
+    calls += [("related", {"node_id": i, "direction": "in", "edge_types": ["CALLS"], "max_depth": 3}) for i in ids[:1]]
+    calls += [("path_between", {"from_id": ids[i], "to_id": ids[i + 1], "directed": False})
+              for i in range(0, min(8, len(ids) - 1), 2)]
+    calls += [("get_entities", {"ids": ids[:20], "fields": ["signature", "file_path", "line_start"]})]
+    calls += [("get_entities", {"ids": ids[20:30] or ids[:10]})]
+
+    async def run() -> int:
+        total = 0
+        async with Client(server) as c:
+            for name, args in calls:
+                # A tool error raises and fails the measurement: an error string counted as an answer
+                # would make a broken tool look like a cheaper one.
+                res = await c.call_tool(name, args)
+                if getattr(res, "is_error", False):
+                    raise RuntimeError(f"{name}({args}) failed: {res.content}")
+                total += sum(len((getattr(p, "text", "") or "").encode()) for p in res.content)
+        return total
+
+    return asyncio.run(run())
+
+
+def main() -> None:
+    mode, corpus_src, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
+    # "native" runs every stage; "native:<stage>" / "cachegrind:<stage>" run one stage (from the
+    # previous stage's snapshot when BENCH_RESTORE is set).
+    kind, _, measured = mode.partition(":")
+    measured = measured or None
+    marks = _Marks(os.environ.get("BENCH_VGMARK") if kind == "cachegrind" else None, measured)
+
+    prelude = os.environ.get("BENCH_PRELUDE")
+    if prelude:  # e.g. the self-test injecting a known regression (tests/benchmarks_ci)
+        exec(compile(pathlib.Path(prelude).read_text(), prelude, "exec"), {"__name__": "bench_prelude"})  # noqa: S102
+
+    from auryn.core.graph_client import GraphWriter, _connect_embedded
+    from auryn.core.ingest import ingest_directory
+    from auryn.mcp.server import create_server
+
+    # A FIXED working path when given: a random temp path is a string that lands in the graph and in
+    # hashed sets, so it would perturb iteration order -- and with it the counts -- run to run.
+    work = pathlib.Path(os.environ.get("BENCH_WORKDIR") or tempfile.mkdtemp(prefix="auryn-bench-"))
+    home = pathlib.Path(os.environ["AURYN_HOME"])
+    if work.exists():
+        shutil.rmtree(work)
+    corpus = work / "corpus"
+    # Snapshots (see run.py): the native pass saves the state after every stage into BENCH_SNAPSHOTS;
+    # a cachegrind process restores the previous stage's (BENCH_RESTORE) and runs only its own stage,
+    # instead of replaying every earlier one under valgrind. Like a real `auryn sync`, it starts cold.
+    snapshots = os.environ.get("BENCH_SNAPSHOTS")
+    restore = os.environ.get("BENCH_RESTORE")
+    if restore:
+        shutil.copytree(pathlib.Path(restore) / "work", work)
+        shutil.rmtree(home, ignore_errors=True)
+        shutil.copytree(pathlib.Path(restore) / "home", home)
+    else:
+        work.mkdir(parents=True)
+        shutil.copytree(corpus_src, corpus)
+        git = ["git", "-c", "user.name=bench", "-c", "user.email=bench@example.com", "-C", str(corpus)]
+        # Fixed dates: the commit's sha lands in the graph (`base_commit`), so it must repeat.
+        genv = dict(os.environ, GIT_AUTHOR_DATE="2026-01-01T00:00:00Z", GIT_COMMITTER_DATE="2026-01-01T00:00:00Z")
+        subprocess.run([*git, "init", "-q"], check=True)
+        subprocess.run([*git, "add", "-A"], check=True)
+        subprocess.run([*git, "commit", "-qm", "corpus"], check=True, env=genv)
+
+    client = _connect_embedded(str(work / "db.rdb"))
+    graph = client.select_graph("bench")
+    writer = GraphWriter(graph)
+    meter = _DbMeter(graph) if kind == "native" else None
+
+    def ingest() -> None:
+        report = ingest_directory(writer, str(corpus), project_name="bench", deep="off", embed="off",
+                                  auto_install=False, cache_root=work / "cache")
+        # A failed language or post-ingest hook is reported, not raised -- and would read as less work.
+        # (No getattr defaults: if the report's shape changes, this should break loudly, not go quiet.)
+        failed = [(lr.language, lr.error) for lr in report.languages if lr.error]
+        failed += [(name, r["error"]) for name, r in report.enrichments.items() if isinstance(r, dict) and r.get("error")]
+        if failed:
+            raise RuntimeError(f"ingest failed for {failed}")
+
+    def edit() -> None:
+        for rel, text in _EDITS:
+            with open(corpus / rel, "a") as fh:
+                fh.write(text)
+
+    results: dict[str, dict] = {}
+    ids: list[str] = []
+    to_run = [measured] if (measured and restore) else list(STAGES)
+    for stage in to_run:
+        if stage == "resync_edit":
+            edit()
+        if stage == "queries":
+            ids = [r[0] for r in graph.ro_query(
+                "MATCH (n) WHERE n:Function OR n:Method RETURN n.id ORDER BY n.id").result_set]
+            ids = ids[::7] if len(ids) > 70 else ids  # an even sample on the real corpus; all of a tiny one
+        if meter:
+            meter.reset()
+            tracemalloc.start()
+        # The garbage collector fires on allocation counts, which drift with timing (how a socket read
+        # happens to chunk), and one extra full collection is ~4% of a stage. So: start each stage from
+        # a frozen heap with automatic collection off, and pay for the stage's garbage with ONE
+        # explicit collection at its end, inside the measured window.
+        gc.collect()
+        gc.freeze()
+        gc.disable()
+        started = time.perf_counter()
+        marks.start(stage)
+        answer = _queries(create_server, client, "bench", ids) if stage == "queries" else ingest()
+        gc.collect()
+        marks.stop(stage)
+        gc.enable()
+        gc.unfreeze()
+        wall = time.perf_counter() - started
+        if meter:
+            _cur, peak = tracemalloc.get_traced_memory()
+            tracemalloc.stop()
+            results[stage] = {**meter.snapshot(), "py_peak_bytes": peak, "wall_s": round(wall, 4)}
+            if stage == "queries":
+                results[stage]["answer_bytes"] = answer
+            if stage in ("ingest_cold", "resync_edit"):
+                results[stage]["graph_hash"] = _graph_hash(graph, work)
+        if snapshots:
+            client.connection.save()
+            shutil.copytree(work, pathlib.Path(snapshots) / stage / "work")
+            home.mkdir(parents=True, exist_ok=True)  # Auryn creates it lazily; snapshot it either way
+            shutil.copytree(home, pathlib.Path(snapshots) / stage / "home")
+        if stage == measured:
+            break  # nothing after the measured stage matters to this process
+    with contextlib.suppress(Exception):
+        client.connection.shutdown(nosave=True)
+    pathlib.Path(out_path).write_text(json.dumps({"stages": results}, indent=2, sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()
