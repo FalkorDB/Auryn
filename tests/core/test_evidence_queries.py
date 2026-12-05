@@ -306,3 +306,17 @@ def test_get_entities_returns_the_defining_file_when_asked(graph):
     assert asked["properties"] == {"file_path": "src/a.rs"}
     # A field list that leaves `file_path` out still gets only what it named.
     assert gq.get_entities(graph, ["a"], ["line_start"])["entities"][0]["properties"] == {"line_start": 3}
+
+
+def test_callers_and_callees_name_the_defining_file_of_every_node(graph):
+    _seed_defined_only(graph)
+    assert [n["properties"]["file_path"] for n in gq.callers(graph, "b")["nodes"]] == ["src/a.rs"]
+    assert [n["properties"]["file_path"] for n in gq.callees(graph, "a")["nodes"]] == ["src/b.rs"]
+
+
+def test_file_path_is_deterministic_when_several_files_define_a_symbol(graph):
+    graph.query(
+        "CREATE (:File {id: 'f2', path: 'src/z.rs'})-[:DEFINES]->(s:Function {id: 's', name: 's'}), "
+        "(:File {id: 'f1', path: 'src/a.rs'})-[:DEFINES]->(s)"
+    )
+    assert gq.get_entities(graph, ["s"], ["file_path"])["entities"][0]["properties"] == {"file_path": "src/a.rs"}

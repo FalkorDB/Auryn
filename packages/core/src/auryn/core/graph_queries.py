@@ -266,7 +266,8 @@ def _file_paths(graph: Graph, node_ids: list[str]) -> dict[str, str]:
     rows = graph.ro_query(
         "MATCH (n:Entity) WHERE n.id IN $ids "
         "OPTIONAL MATCH (f:File)-[:DEFINES]->(n) "
-        "RETURN n.id, coalesce(n.file_path, n.file), head(collect(f.path))",
+        # min(), not head(collect()): deterministic when several Files DEFINE the same node.
+        "RETURN n.id, coalesce(n.file_path, n.file), min(f.path)",
         {"ids": list(node_ids)},
         timeout=DEFAULT_QUERY_TIMEOUT_MS,
     ).result_set
@@ -1255,7 +1256,7 @@ def _call_neighbors(graph: Graph, node_id: str, direction: str, max_depth: int, 
         "center": center,
         "direction": direction,
         "max_depth": max_depth,
-        "nodes": [serialize_node_min(row[0]) for row in rows[:limit]],
+        "nodes": _attach_file_paths(graph, [serialize_node_min(row[0]) for row in rows[:limit]]),
         "edges": edges,
         "edges_truncated": len(edge_rows) > edge_limit,
         "truncated": truncated,
