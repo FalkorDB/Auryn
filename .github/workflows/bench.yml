@@ -126,7 +126,7 @@ jobs:
             git switch --orphan gh-pages
             git commit --allow-empty -m "Benchmark history"
             git push origin gh-pages
-            git switch -
+            git checkout -q --detach "$GITHUB_SHA"   # back to the commit (a detached checkout has no `-`)
           fi
 
       - uses: actions/download-artifact@v4
