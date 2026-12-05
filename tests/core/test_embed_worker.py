@@ -11,7 +11,7 @@ import pytest
 
 pytest.importorskip("redislite.falkordb_client", reason="falkordblite (embedded extra) not installed")
 
-from auryn.core.embeddings.worker import embed_graph
+from auryn.core.embeddings.worker import build_lexical_index, embed_graph
 from auryn.core.graph_client import FalkorDBConfig, GraphWriter, connect_client
 
 
@@ -231,3 +231,38 @@ def test_parameter_nodes_are_never_embedded(writer):
     embed_graph(writer, FakeEmbedder())
     rows = writer.ro_query("MATCH (n:Parameter {id:'p1'}) RETURN n.embedding").result_set
     assert rows[0][0] is None
+
+
+
+def _leave_a_deleted_function_in_the_label_scan(writer):
+    """On FalkorDB 4.18, a node made before the graph grows past 16,384 nodes and then deleted
+    through its second label -- the way linkage deletes an absorbed `Function:Entity` placeholder
+    by `Entity` -- stays in the scan of its first label, with no labels and no properties. Reading
+    a property of it fails. Newer FalkorDB deletes the node cleanly, and the tests that use this
+    pass either way. The id indexes are the ones an ingest lays down, so matching a node by id is
+    an index seek, not a scan."""
+    for label in ("Entity", "Function", "Class"):
+        writer.query(f"CREATE INDEX FOR (n:{label}) ON (n.id)")
+    writer.query("CREATE (:Function:Entity {id: 'gone', name: 'gone', source: 'def gone(): ...'})")
+    _seed(writer)
+    writer.query("UNWIND range(1, 16384) AS i CREATE (:Parameter:Entity {id: 'p' + toString(i), name: 'x'})")
+    writer.query("MATCH (n:Entity {id: 'gone'}) DETACH DELETE n")
+
+
+def test_embed_graph_skips_a_deleted_node_a_label_scan_still_lists(writer):
+    """The deleted node aborted the whole embed pass (see
+    _leave_a_deleted_function_in_the_label_scan); the pass skips it instead."""
+    _leave_a_deleted_function_in_the_label_scan(writer)
+
+    stats = embed_graph(writer, FakeEmbedder())
+
+    assert stats.embedded == 2 and stats.index_ready  # the seeded Function and Class
+
+
+def test_build_lexical_index_skips_a_deleted_node_a_label_scan_still_lists(writer):
+    """The deleted node stopped the lexical index build before it created the full-text index, so
+    `search_code` had no lexical index on that graph; the build skips it instead."""
+    _leave_a_deleted_function_in_the_label_scan(writer)
+
+    assert build_lexical_index(writer) is True
+    assert [hit["id"] for hit in writer.fulltext_search("connect", 5)] == ["f1"]
