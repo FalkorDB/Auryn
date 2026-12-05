@@ -355,25 +355,28 @@ def test_block_local_function_shadows_same_named_global_for_the_entire_block():
 
 
 @pytest.mark.parametrize("expression", [
-    "if let Some(callback) = Some(|| 2) { callback(); }",
-    "let mut value = Some(|| 2); while let Some(callback) = value.take() { callback(); }",
+    "if let Some(callback) = value { callback(); }",
+    "while let Some(callback) = value { callback(); break; }",
     "for callback in [|| 2] { callback(); }",
-    "match Some(|| 2) { Some(callback) if callback() == 2 => { callback(); }, _ => {} }",
-    "if let Some(callback) = Some(|| 2) && callback() == 2 { callback(); }",
-    "match Some(|| 2) { Some(bound) if let Some(callback) = Some(bound) && callback() == 2"
+    "match value { Some(callback) if callback() == 2 => { callback(); }, _ => {} }",
+    "if let Some(callback) = value && callback() == 2 { callback(); }",
+    "match [value] { [bound] if let Some(callback) = bound && callback() == 2"
     " => { callback(); }, _ => {} }",
 ], ids=["if-let", "while-let", "for", "match-guard", "let-chain", "guard-let-chain"])
 def test_control_flow_patterns_shadow_competing_block_imports(expression):
-    _, edges = _resolve({
+    nodes, edges = _resolve({
         "lib.rs": f"""
             mod api {{ pub fn actual() -> usize {{ 1 }} }}
-            pub fn dispatch() {{
+            pub fn dispatch(value: Option<fn() -> usize>) {{
                 let callback = || 0;
                 {{ use crate::api::actual as callback; {expression} }}
             }}
         """,
     })
-    assert ("~.fn.dispatch()", "api.fn.actual()") not in _edges(edges, "CALLS")
+    dispatch = _nodes(nodes, "Function")["dispatch"]
+    caller_id = dispatch.key["id"].replace(_ROOT_CRATE, "~")
+    assert (caller_id, "api.fn.actual()") not in _edges(edges, "CALLS")
+    assert dispatch.properties["unresolved_calls"] == 1
 
 
 def test_condition_bindings_preserve_initializer_else_and_other_match_arms():
