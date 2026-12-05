@@ -1128,7 +1128,7 @@ class _HookStamp:
                 if f != self._path and f.stat().st_mtime < cutoff:
                     f.unlink(missing_ok=True)
         except OSError:
-            pass
+            logger.debug("Couldn't prune old post-hook stamps (harmless)", exc_info=True)
 
 
 def _backend_id(writer) -> str:
