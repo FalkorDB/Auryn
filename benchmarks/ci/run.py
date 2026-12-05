@@ -22,10 +22,13 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-STAGES = ("ingest_cold", "resync_noop", "resync_edit", "queries")  # mirrors harness.STAGES
+# Mirrors harness.STAGES / harness.UNMEASURED (this script runs under any Python, without Auryn).
+STAGES = ("ingest_cold", "resync_noop", "resync_edit", "deep_prep", "deep", "embed", "queries")
+UNMEASURED = ("deep_prep",)
 _PREVIOUS = dict(zip(STAGES[1:], STAGES[:-1]))  # each stage starts from the one before's snapshot
-# Cachegrind start order, the critical path first. Every stage must appear here (.index raises if not).
-_LONGEST_FIRST = ("ingest_cold", "resync_edit", "startup", "queries", "resync_noop")
+# Cachegrind start order, the critical path first. Every measured stage must appear here (.index
+# raises if not).
+_LONGEST_FIRST = ("ingest_cold", "deep", "resync_edit", "startup", "queries", "embed", "resync_noop")
 # The startup probe: what an agent pays on EVERY tool call, since the PreToolUse hook is a fresh
 # `auryn` process each time. Run from a directory no graph covers, so it measures the floor every
 # call pays -- interpreter, imports, CLI dispatch, the "nothing to add" exit -- not a graph lookup
@@ -46,6 +49,7 @@ def _env(home: Path, workdir: Path) -> dict[str, str]:
         AURYN_HOME=str(home),
         BENCH_WORKDIR=str(workdir),
         PYTHONDONTWRITEBYTECODE="1",
+        BENCH_REQUIRE_DEEP="1",      # the real corpus's deep projects must all go deep (harness.py)
     )
     return env
 
@@ -138,7 +142,7 @@ def measure(python: str, corpus: Path, scratch: Path, *, valgrind: bool) -> dict
     t0 = time.perf_counter()
     stages = native()
     with ThreadPoolExecutor(max_workers=8) as pool:
-        order = sorted((*STAGES, "startup"), key=_LONGEST_FIRST.index)
+        order = sorted((*(s for s in STAGES if s not in UNMEASURED), "startup"), key=_LONGEST_FIRST.index)
         f_instr = [pool.submit(stage_instructions, st) for st in order] if vgmark else []
         instr = dict(f.result() for f in f_instr)
     for stage, n in instr.items():
@@ -147,6 +151,8 @@ def measure(python: str, corpus: Path, scratch: Path, *, valgrind: bool) -> dict
         "env": {"python": subprocess.run([python, "-c", "import sys; print(sys.version.split()[0])"],
                                          check=False, capture_output=True, text=True).stdout.strip(),
                 "machine": platform.machine(), "instructions": bool(vgmark),
+                "valgrind": subprocess.run(["valgrind", "--version"], check=False, capture_output=True,
+                                           text=True).stdout.strip() if vgmark else None,
                 "seconds": timings},
         "stages": stages,
     }

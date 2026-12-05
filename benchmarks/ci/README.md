@@ -1,6 +1,6 @@
 # CI benchmark gate
 
-Every PR is measured against its base commit, on the same runner and the same pinned corpus. The
+Every PR is measured against its base commit, on the same runner image and the same pinned corpus. The
 `bench` check fails if a **work count** got more than **10%** worse. It runs in parallel with the test
 suite and takes about two minutes.
 
@@ -11,17 +11,37 @@ suite and takes about two minutes.
 | Cold ingest | Ingest the corpus into an empty graph (fast pass, all languages, enrichments) |
 | No-op resync | Re-ingest the unchanged corpus |
 | One-commit resync | Edit two files (Python, Go), then re-ingest |
-| Agent queries | ~30 MCP tool calls (`locate`, lexical `search_code`, `ask`, `related`, `path_between`, `get_entities`) through the real MCP server |
+| Deep pass (SCIP) | The deep pass over a separate Go + Rust + TypeScript project (its own graph): reading each SCIP index, resolving symbols, the overlay writes. The indexers themselves are replayed (below) |
+| Embeddings | Embed the graph (documents, batching, vector writes, the vector and full-text indexes) with a stand-in model (below) |
+| Agent queries | ~30 MCP tool calls (`locate`, lexical, semantic and hybrid `search_code`, `ask`, `related`, `path_between`, `get_entities`) through the real MCP server |
 | Hook startup | One `auryn hook pre-tool-use` process: what an agent pays on every tool call |
 
 | Metric | How | Gated |
 |---|---|---|
 | CPU instructions | valgrind cachegrind, per stage | yes |
 | DB records read | `GRAPH.PROFILE` of every read query: records produced by each plan operator, summed. Catches slow query plans (an all-node scan) that cost the Python process nothing | yes |
-| DB read / write queries, items written | Counted at the graph client | yes |
+| DB read / write queries, items written | Counted at the graph client, including queries the server rejects (an index create answered "already exists" is still a round trip) | yes |
 | Answer size | Bytes of MCP tool output, what an agent's context pays | yes |
 | Python peak memory | tracemalloc | yes |
 | Wall time | Shown and charted, **never gated**: it varies more than 10% between identical runs on shared runners | no |
+
+## Stand-ins for what isn't Auryn's code
+
+The deep pass and embeddings each lean on something external and heavy. The benchmark replaces that
+part, deterministically, and measures everything of Auryn's around it:
+
+- **SCIP indexers** (scip-go, rust-analyzer, scip-typescript). Auryn finds each through its env
+  override (`AURYN_SCIP_GO`, ...); the benchmark points those at `scip_tool.py`, which writes a pinned
+  index from `scip/` instead of running the toolchain. The harness checks that every deep project
+  really went deep, so a broken deep pass fails rather than looking fast. After changing the deep
+  corpus, re-record (needs the three indexers):
+  `python benchmarks/ci/scip_tool.py --corpus /tmp/bench-corpus`.
+- **The embedding model.** A stub returns small vectors hashed from the text. The model's inference is
+  third-party and far too slow under valgrind; what's measured is Auryn's embedding pipeline and the
+  searches that use it.
+
+Python's deep pass (jedi) isn't covered: it isn't SCIP, it's in-process third-party inference, and it
+alone would take minutes under valgrind.
 
 ## Why it doesn't flake
 
@@ -29,10 +49,11 @@ suite and takes about two minutes.
   with a fixed hash seed and no parse pool. The database counts and answer sizes repeat exactly.
 - **Each metric has a noise floor**, an absolute change it must also exceed (`compare.py` `METRICS`),
   so 3 → 4 queries (+33%) isn't a failure.
-- **The base is measured in the same job**, by the PR's harness and on the PR's corpus. A stored
+- **The base is measured in the same run** (a parallel job on the same image), by the PR's harness and on the PR's corpus. A stored
   baseline would drift with runner images; this can't.
 - **The corpus is pinned** to exact commits of small public repos (`corpus.py`): about 60 files of
-  Python, Go, TypeScript, Rust, Java and C.
+  Python, Go, TypeScript, Rust, Java and C, plus about 30 for the deep project. So are the SCIP
+  indexes and the embedding stand-in.
 
 ## When it fails
 
@@ -90,5 +111,6 @@ run inside `ubuntu:24.04` with `apt install valgrind gcc`.
   counts, not by its CPU time.
 - The corpus is small, so it doesn't exercise scale. A quadratic slowdown that only appears on large
   repos can pass. Scaling checks (1× vs 2× corpus) are a possible next step.
-- Embeddings, deep (SCIP) passes and the viewer aren't measured. They need models or toolchains the
-  runner doesn't have.
+- Not measured: the viewer; embedding-model inference and Python's deep pass (jedi), for the reasons
+  under "Stand-ins" above; and the C#, Java and C++ deep passes, which build the project (Roslyn needs the .NET SDK; Java and
+  C++ run the project's own build, opt-in in Auryn too) -- not something to execute on every PR.
