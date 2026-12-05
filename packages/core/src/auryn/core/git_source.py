@@ -34,7 +34,7 @@ import git
 from auryn.core import generated
 from auryn.core.dep_policy import effective_excluded_dirs
 from auryn.core.local_source import log_skipped_generated
-from auryn.core.source_filter import SourceFilter
+from auryn.core.source_filter import SourceFilter, is_storable_path, log_skipped_unstorable
 
 logger = logging.getLogger(__name__)
 
@@ -63,32 +63,53 @@ def refuse_option_like(rev: str) -> None:
 
 
 def parse_name_status(out: str, suffix: str) -> dict:
-    """Parse `git diff --name-status -M` output into {modified, added, deleted, renamed} of
+    """Parse `git diff -M --name-status -z` output into {modified, added, deleted, renamed} of
     `suffix` paths -- shared by GitRepoCache (commit-to-commit) and the working-tree source
     (worktree-vs-base). A rename crossing the suffix boundary degrades to add/delete of the
-    matching side."""
+    matching side.
+
+    `-z` because without it git C-quotes any path with a non-ASCII byte under the default
+    core.quotePath (`café.ts` -> `"caf\\303\\251.ts"`), which then failed the suffix match: such
+    files silently dropped out of every incremental change set. With `-z` paths come raw, NUL-
+    separated: `STATUS\\0path\\0`, or `STATUS\\0old\\0new\\0` for a rename/copy. A path that can't be
+    stored (a non-UTF-8 name, which the full listing skips too: see is_storable_path) is then left
+    out here as well -- it would otherwise reach graph queries as an id the client can't encode."""
     modified: list[str] = []
     added: list[str] = []
     deleted: list[str] = []
     renamed: list[tuple[str, str]] = []
-    for line in out.splitlines():
-        parts = line.split("\t")
-        code = parts[0][0] if parts and parts[0] else ""
-        if code == "R" and len(parts) >= 3:
-            old_p, new_p = parts[1], parts[2]
-            if old_p.endswith(suffix) and new_p.endswith(suffix):
+
+    def keep(p: str) -> bool:
+        return p.endswith(suffix) and is_storable_path(p)
+
+    tokens = out.split("\0")
+    i = 0
+    while i < len(tokens):
+        status = tokens[i]
+        if not status:  # trailing separator (or blank output)
+            i += 1
+            continue
+        code = status[0]
+        if code in ("R", "C"):
+            old_p, new_p = (tokens[i + 1:i + 3] + ["", ""])[:2]
+            i += 3
+            if code == "R" and keep(old_p) and keep(new_p):
                 renamed.append((old_p, new_p))
-            elif old_p.endswith(suffix):
+            elif code == "R" and keep(old_p):
                 deleted.append(old_p)
-            elif new_p.endswith(suffix):
+            elif keep(new_p):  # a copy only adds its destination
                 added.append(new_p)
-        elif len(parts) >= 2 and parts[1].endswith(suffix):
-            if code in ("A", "C"):
-                added.append(parts[1])
-            elif code == "D":
-                deleted.append(parts[1])
-            else:  # M, T (type change) -> re-process content
-                modified.append(parts[1])
+            continue
+        path = tokens[i + 1] if i + 1 < len(tokens) else ""
+        i += 2
+        if not keep(path):
+            continue
+        if code == "A":
+            added.append(path)
+        elif code == "D":
+            deleted.append(path)
+        else:  # M, T (type change) -> re-process content
+            modified.append(path)
     return {"modified": modified, "added": added, "deleted": deleted, "renamed": renamed}
 
 
@@ -187,10 +208,14 @@ class GitRepoCache:
         detect_generated = generated.detection_enabled()
         files: list[tuple[str, str]] = []
         skipped: list[tuple[str, str]] = []
+        unstorable: list[str] = []
         for item in commit.tree.traverse():
             if item.type != "blob":
                 continue
             if not self._filter.allows(item.path):  # user include/exclude (dirs + suffixes)
+                continue
+            if not is_storable_path(item.path):  # a non-UTF-8 name (GitPython: surrogateescape)
+                unstorable.append(item.path)
                 continue
             if detect_generated:
                 # Read only the head -- a generator banner is at the top -- so this stays cheap.
@@ -202,6 +227,7 @@ class GitRepoCache:
             files.append((item.path, item.hexsha))
         if skipped:
             log_skipped_generated(sorted(skipped))
+        log_skipped_unstorable(sorted(unstorable))
         self._blob_cache[sha] = files
         return files
 
@@ -247,7 +273,7 @@ class GitRepoCache:
         repo = git.Repo(str(self._path))
         for sha in (old_sha, new_sha):  # `old_sha` is read back from the graph: never an option
             refuse_option_like(sha)
-        out = repo.git.diff("-M", "--name-status", old_sha, new_sha)
+        out = repo.git.diff("-M", "--name-status", "-z", old_sha, new_sha)
         return parse_name_status(out, suffix)
 
     def materialize(self, sha: str, dest_dir: Path) -> None:
@@ -267,7 +293,13 @@ class GitRepoCache:
             repo.archive(archive, treeish=sha)
             archive.seek(0)
             with tarfile.open(fileobj=archive) as tar:
-                tar.extractall(dest, filter="data")
+                # Leave out a non-UTF-8 name (see is_storable_path), as the listing does: a deep pass
+                # would only trip on it, and macOS/Windows can't even create it.
+                members, unstorable = [], []
+                for m in tar:
+                    (members if is_storable_path(m.name) else unstorable).append(m)
+                log_skipped_unstorable(sorted(m.name for m in unstorable))
+                tar.extractall(dest, members=members, filter="data")
 
     @contextmanager
     def working_tree(self, sha: str) -> Iterator[Path]:
