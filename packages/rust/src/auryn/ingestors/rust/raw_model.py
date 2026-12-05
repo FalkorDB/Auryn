@@ -20,6 +20,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+SourceRange = tuple[tuple[int, int], tuple[int, int]]
+
 
 @dataclass
 class RawParameter:
@@ -72,6 +74,7 @@ class RawFunction:
     doc: str = ""  # shared `doc` property: the leading `///`/`//`/`/** */` comment, cleaned
     line_start: int = 0
     line_end: int = 0
+    nested_function_ranges: tuple[SourceRange, ...] = ()  # half-open, 0-based rows and UTF-8 byte columns
 
 
 @dataclass

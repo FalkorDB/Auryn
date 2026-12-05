@@ -70,6 +70,7 @@ from auryn.ingestors.rust.raw_model import (
     RawParameter,
     RawType,
     RawVariant,
+    SourceRange,
 )
 
 _TYPE_ITEMS = {"struct_item": "Struct", "enum_item": "Enum", "trait_item": "Interface"}
@@ -302,16 +303,18 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         return sum(1 for a in args_node.named_children
                    if not a.type.endswith("_comment") and a.type != "attribute_item")
 
-    def collect_calls(body, bindings: frozenset[str]) -> list[RawCall]:
+    def collect_calls(body, bindings: frozenset[str]) -> tuple[list[RawCall], tuple[SourceRange, ...]]:
         if body is None:
-            return []
+            return [], ()
         out: list[RawCall] = []
+        nested_ranges: list[SourceRange] = []
         seen: set = set()
         stack = [(body, bindings)]
         while stack:
             n, visible = stack.pop()
             if n.type == "function_item":
                 # A nested named function has its own scope and no node in the fast graph.
+                nested_ranges.append((tuple(n.start_point), tuple(n.end_point)))
                 continue
             if n.type == "closure_expression":
                 closure_bindings = visible | parameter_bindings(fieldn(n, "parameters"))
@@ -334,7 +337,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                         seen.add(key)
                         out.append(call)
             stack.extend((child, visible) for child in n.children)
-        return out
+        return out, tuple(nested_ranges)
 
     def count_macro_calls(body) -> int:
         """Number of call-like sites inside macro invocations in the body. A macro expands to a token
@@ -358,6 +361,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
     def build_function(node, kind: str, has_body: bool) -> RawFunction:
         param_list = fieldn(node, "parameters")
         params, self_kind = parameters(param_list)
+        calls, nested_ranges = collect_calls(fieldn(node, "body"), parameter_bindings(param_list))
         ls, le = lines(node)
         return RawFunction(
             name=txt(fieldn(node, "name")),
@@ -366,7 +370,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             modifiers=modifiers(node),
             return_type=type_text(fieldn(node, "return_type")) or None,
             parameters=params,
-            calls=collect_calls(fieldn(node, "body"), parameter_bindings(param_list)),
+            calls=calls,
             unresolved_macro_calls=count_macro_calls(fieldn(node, "body")),
             type_parameters=type_parameters(node),
             is_associated=(kind == "METHOD" and self_kind is None),
@@ -376,6 +380,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             doc=doc_of(node),
             line_start=ls,
             line_end=le,
+            nested_function_ranges=nested_ranges,
         )
 
     def struct_fields(body) -> list[RawField]:

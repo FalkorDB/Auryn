@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 
 from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.ingestors.rust import cargo, ids
-from auryn.ingestors.rust.raw_model import RawConst, RawField, RawFunction, RawType
+from auryn.ingestors.rust.raw_model import RawConst, RawField, RawFunction, RawType, SourceRange
 
 _IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 # ADR 0004 -- classifying an unresolved (nameable) call. A path whose leading segment is one of
@@ -235,6 +235,7 @@ class CallableLocation:
     name: str
     called_names: frozenset[str]
     macro_calls: int = 0
+    excluded_reference_ranges: tuple[SourceRange, ...] = ()
 
 
 def callable_locations(raw_files, project_id: str) -> list[CallableLocation]:
@@ -264,7 +265,8 @@ def callable_locations(raw_files, project_id: str) -> list[CallableLocation]:
     def add(node_id: str, label: str, file_id: str, raw) -> None:
         out.append(CallableLocation(node_id, label, fid_to_path.get(file_id, ""),
                                     raw.line_start, raw.line_end, raw.name,
-                                    frozenset(c.name for c in raw.calls), raw.unresolved_macro_calls))
+                                    frozenset(c.name for c in raw.calls), raw.unresolved_macro_calls,
+                                    raw.nested_function_ranges))
 
     for e in c.types:  # trait-declared methods bind to the Interface itself (mirror of _resolve)
         if e.kind != "Interface":
