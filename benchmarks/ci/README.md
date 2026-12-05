@@ -1,6 +1,6 @@
 # CI benchmark gate
 
-Every PR is measured against its base commit, on the same runner and the same pinned corpus. The
+Every PR is measured against its base commit, on the same runner image and the same pinned corpus. The
 `bench` check fails if a **work count** got more than **10%** worse. It runs in parallel with the test
 suite and takes about two minutes.
 
@@ -49,7 +49,7 @@ alone would take minutes under valgrind.
   with a fixed hash seed and no parse pool. The database counts and answer sizes repeat exactly.
 - **Each metric has a noise floor**, an absolute change it must also exceed (`compare.py` `METRICS`),
   so 3 → 4 queries (+33%) isn't a failure.
-- **The base is measured in the same job**, by the PR's harness and on the PR's corpus. A stored
+- **The base is measured in the same run** (a parallel job on the same image), by the PR's harness and on the PR's corpus. A stored
   baseline would drift with runner images; this can't.
 - **The corpus is pinned** to exact commits of small public repos (`corpus.py`): about 60 files of
   Python, Go, TypeScript, Rust, Java and C, plus about 30 for the deep project. So are the SCIP
