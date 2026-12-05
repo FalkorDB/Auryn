@@ -113,6 +113,213 @@ def playwright():
 
 
 @pytest.mark.parametrize("browser_name", ["chromium", "firefox", "webkit"])
+def test_side_panel_interactions(browser_name, playwright, viewer_url):
+    url, graph_name = viewer_url
+    try:
+        browser = getattr(playwright, browser_name).launch()
+    except Exception as exc:
+        pytest.skip(f"{browser_name} unavailable: {exc}")
+    try:
+        page = browser.new_page(viewport={"width": 1400, "height": 900})
+        errors: list[str] = []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        page.add_init_script(f"localStorage.setItem('auryn.lastGraph', {graph_name!r});")
+        page.goto(url)
+        page.wait_for_function("window.__gv && __gv.order() > 0", timeout=20_000)
+        toggle = page.locator("#panel-toggle")
+        panel = page.locator("#side-panel")
+        handle = page.locator("#side-resizer")
+        assert toggle.get_attribute("aria-expanded") == "true"
+        assert panel.is_visible()
+        assert page.locator("#status").is_visible()
+        assert page.locator("#stat-nodes").inner_text().strip()
+        assert page.locator("#stat-edges").inner_text().strip()
+        assert page.locator("#graph").bounding_box()["x"] > 0
+
+        toggle.click()
+        assert toggle.get_attribute("aria-expanded") == "false"
+        assert not panel.is_visible()
+        assert page.locator("#graph").bounding_box()["x"] == 0
+        toggle.click()
+        assert panel.is_visible()
+
+        box = handle.bounding_box()
+        x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+        page.mouse.move(x, y)
+        page.mouse.down()
+        page.mouse.move(x + 200, y, steps=5)
+        page.mouse.up()
+        assert handle.get_attribute("aria-valuenow") == "528"
+        handle.focus()
+        page.keyboard.press("ArrowRight")
+        assert handle.get_attribute("aria-valuenow") == "544"
+        assert page.evaluate("localStorage.getItem('auryn.sidePanelWidth')") == "544"
+
+        page.reload()
+        page.wait_for_function("window.__gv && __gv.order() > 0", timeout=20_000)
+        assert handle.get_attribute("aria-valuenow") == "544"
+        page.set_viewport_size({"width": 500, "height": 900})
+        page.wait_for_function("document.querySelector('#side-resizer').getAttribute('aria-valuenow') === '420'")
+        assert page.evaluate("localStorage.getItem('auryn.sidePanelWidth')") == "544"
+        handle.focus()
+        page.keyboard.press("ArrowRight")  # blocked by the viewport clamp: must not overwrite the saved width
+        assert handle.get_attribute("aria-valuenow") == "420"
+        assert page.evaluate("localStorage.getItem('auryn.sidePanelWidth')") == "544"
+        box = handle.bounding_box()  # press, widen the window mid-press, release without moving
+        page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+        page.mouse.down()
+        page.set_viewport_size({"width": 1400, "height": 900})
+        page.wait_for_function("document.querySelector('#side-resizer').getAttribute('aria-valuenow') === '420'")
+        page.mouse.up()
+        assert handle.get_attribute("aria-valuenow") == "544"  # restored on release, not on some later resize
+        page.set_viewport_size({"width": 500, "height": 900})
+        page.wait_for_function("document.querySelector('#side-resizer').getAttribute('aria-valuenow') === '420'")
+        handle.click()  # a click without a drag must not save the viewport-clamped width either
+        assert page.evaluate("localStorage.getItem('auryn.sidePanelWidth')") == "544"
+        page.set_viewport_size({"width": 1400, "height": 900})
+        page.wait_for_function("document.querySelector('#side-resizer').getAttribute('aria-valuenow') === '544'", timeout=5_000)
+
+        box = handle.bounding_box()
+        x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+        page.mouse.move(x, y)
+        page.mouse.down()
+        page.mouse.move(x + 40, y)
+        assert handle.get_attribute("aria-valuenow") == "584"
+        page.set_viewport_size({"width": 650, "height": 900})
+        page.wait_for_function("document.querySelector('#side-resizer').getAttribute('aria-valuenow') === '570'")
+        page.mouse.move(x + 40, y + 5)  # a later move while clamped keeps the requested 584, not 570
+        page.mouse.up()
+        assert page.evaluate("localStorage.getItem('auryn.sidePanelWidth')") == "584"
+        page.set_viewport_size({"width": 1400, "height": 900})
+        page.wait_for_function("document.querySelector('#side-resizer').getAttribute('aria-valuenow') === '584'")
+
+        mobile = browser.new_page(viewport={"width": 600, "height": 900})
+        mobile.on("pageerror", lambda e: errors.append(str(e)))
+        mobile.add_init_script(f"localStorage.setItem('auryn.lastGraph', {graph_name!r});")
+        mobile.goto(url)
+        mobile.wait_for_function("window.__gv && __gv.order() > 0", timeout=20_000)
+        mobile.wait_for_function("document.querySelector('#panel-toggle').getAttribute('aria-expanded') === 'false'")
+        assert mobile.locator("#panel-toggle").get_attribute("aria-expanded") == "false"
+        assert not mobile.locator("#side-panel").is_visible()
+        mobile.locator("#panel-toggle").click()
+        assert mobile.locator("#side-panel").is_visible()
+        assert mobile.locator("#graph").bounding_box()["x"] > 0
+        mobile.close()
+        assert not errors, errors
+    finally:
+        browser.close()
+
+
+@pytest.mark.parametrize("browser_name", ["chromium", "firefox", "webkit"])
+def test_side_panel_narrow_viewport_preserves_graph_space(browser_name, playwright, viewer_url):
+    url, _ = viewer_url
+    try:
+        browser = getattr(playwright, browser_name).launch()
+    except Exception as exc:
+        pytest.skip(f"{browser_name} unavailable: {exc}")
+    try:
+        page = browser.new_page(viewport={"width": 320, "height": 900})
+        page.goto(url)
+        page.wait_for_function("document.querySelector('#panel-toggle').getAttribute('aria-expanded') === 'false'")
+        page.locator("#panel-toggle").click()
+        handle = page.locator("#side-resizer")
+        assert handle.get_attribute("aria-valuenow") == "240"
+        assert handle.get_attribute("aria-valuemin") == "240"
+        assert page.locator("#graph").bounding_box()["width"] == 48
+        page.evaluate("""() => {
+          document.documentElement.style.setProperty('--gap', '20px');
+          window.dispatchEvent(new Event('resize'));
+        }""")
+        assert handle.get_attribute("aria-valuenow") == "232"
+        assert page.locator("#graph").bounding_box()["width"] == 48
+        page.set_viewport_size({"width": 1400, "height": 900})
+        page.wait_for_function("document.querySelector('#side-resizer').getAttribute('aria-valuenow') === '328'")
+    finally:
+        browser.close()
+
+
+@pytest.mark.parametrize("browser_name", ["chromium", "firefox", "webkit"])
+def test_side_panel_when_storage_is_blocked(browser_name, playwright, viewer_url):
+    url, graph_name = viewer_url
+    try:
+        browser = getattr(playwright, browser_name).launch()
+    except Exception as exc:
+        pytest.skip(f"{browser_name} unavailable: {exc}")
+    try:
+        page = browser.new_page(viewport={"width": 1400, "height": 900})
+        errors: list[str] = []
+        warnings: list[str] = []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        page.on("console", lambda msg: warnings.append(msg.text) if msg.type == "warning" else None)
+        page.add_init_script("""Object.defineProperty(window, 'localStorage', {
+          get() { throw new DOMException('Access denied', 'SecurityError'); }
+        });""")
+        page.goto(url)
+        # Blocked storage can't restore the last graph, and a shared server may hold several: pick it.
+        page.wait_for_function(f"[...document.querySelectorAll('#graph-picker option')].some(o => o.value === {graph_name!r})")
+        if page.locator("#graph-picker").input_value() != graph_name:
+            page.locator("#graph-picker").select_option(graph_name)
+        page.wait_for_function("window.__gv && __gv.order() > 0", timeout=20_000)
+        page.locator("#panel-toggle").click()
+        assert page.locator("#panel-toggle").get_attribute("aria-expanded") == "false"
+        page.locator("#panel-toggle").click()
+        page.locator("#side-resizer").focus()
+        page.keyboard.press("ArrowRight")
+        assert page.locator("#side-resizer").get_attribute("aria-valuenow") == "344"
+        assert warnings
+        assert not errors, errors
+    finally:
+        browser.close()
+
+
+@pytest.mark.parametrize("browser_name", ["chromium", "firefox", "webkit"])
+def test_side_panel_updates_canvas_and_picking(browser_name, playwright, viewer_url):
+    url, graph_name = viewer_url
+    try:
+        browser = getattr(playwright, browser_name).launch()
+    except Exception as exc:
+        pytest.skip(f"{browser_name} unavailable: {exc}")
+    try:
+        page = browser.new_page(viewport={"width": 1400, "height": 900})
+        page.add_init_script(f"localStorage.setItem('auryn.lastGraph', {graph_name!r});")
+        page.goto(url)
+        page.wait_for_function("window.__gv && __gv.order() > 0 && !__gv.viva.isRunning()", timeout=20_000)
+        page.evaluate(_JS_HELPERS)
+
+        def verify_canvas():
+            page.wait_for_function("""() => {
+              const c = __gv.viva.canvas;
+              return c.width === Math.round(c.offsetWidth * devicePixelRatio) &&
+                     c.height === Math.round(c.offsetHeight * devicePixelRatio);
+            }""", timeout=5_000)
+            _wait_camera_still(page)
+            pair = page.evaluate("__t.pair()")
+            assert pair
+            point = page.evaluate("(id) => __t.at(id)", pair[0])
+            page.evaluate("__gv.select(null)")
+            page.mouse.click(point["x"], point["y"])
+            page.wait_for_function("(id) => __gv.selectedId === id", arg=pair[0], timeout=3_000)
+
+        page.locator("#panel-toggle").click()
+        verify_canvas()
+        page.locator("#panel-toggle").click()
+        verify_canvas()
+        handle = page.locator("#side-resizer")
+        handle.focus()
+        page.keyboard.press("ArrowRight")
+        verify_canvas()
+        box = handle.bounding_box()
+        x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+        page.mouse.move(x, y)
+        page.mouse.down()
+        page.mouse.move(x + 150, y, steps=5)
+        page.mouse.up()
+        verify_canvas()
+    finally:
+        browser.close()
+
+
+@pytest.mark.parametrize("browser_name", ["chromium", "firefox", "webkit"])
 def test_viewer_core_interactions(browser_name, playwright, viewer_url):
     url, graph_name = viewer_url
     try:

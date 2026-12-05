@@ -11,6 +11,13 @@ All notable changes to Auryn are documented here. The format is based on
   natural-language `ask` tool return compact text by default — one `L<line>  name(signature)` line
   per node under its file, with the call-site lines and code that make each answer citable, tests
   hidden, capped at a ~2K-token
+- **Viewer: collapsible, resizable side panel (#918).** Hide the left panel with a toggle, or drag
+  or arrow-key its edge to resize it; the width is remembered across sessions and clamped (not
+  overwritten) on narrow viewports. Node/edge counts move into the panel.
+- **Compact, budgeted agent answers + a one-call `ask` tool (#845).** The traversal tools
+  (`who_calls`, `callees`, `impact_of`, `trace_entrypoint`, `locate`, `get_context`) now return
+  compact text by default — one `L<line>  name(signature)` line per node under its file, with the
+  call-site lines and code that make each answer citable, tests hidden, capped at a ~2K-token
   budget. New `ask(query, budget)` answers a structural question (who calls X, what X calls, what
   breaks if X changes, which endpoints reach X, the path between two symbols, trace a route) from
   plain words or a symbol name in a single call. `auryn install` now installs a SessionStart rule
