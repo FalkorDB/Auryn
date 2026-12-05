@@ -258,6 +258,15 @@ def test_ensure_importable_upgrades_an_installed_version_below_the_floor(monkeyp
     assert installed == ["json-dist>=0.13.1"]
 
 
+def test_an_upgrade_of_an_already_imported_module_asks_for_a_restart(monkeypatch, caplog):
+    # json is already in sys.modules: the upgraded files on disk aren't what's running.
+    _fake_installed(monkeypatch, {"json-dist": "0.10.0"})
+    monkeypatch.setattr(plugins, "install_plugin", lambda spec, label="plugin": True)
+    with caplog.at_level("WARNING", logger=plugins.logger.name):
+        plugins.ensure_importable("json", "json-dist>=0.13.1", auto_install=True)
+    assert "restart Auryn" in caplog.text
+
+
 def test_ensure_importable_leaves_a_satisfying_version_alone(monkeypatch):
     _fake_installed(monkeypatch, {"json-dist": "0.13.1"})
     monkeypatch.setattr(plugins, "install_plugin", lambda *a, **k: pytest.fail("must not reinstall"))

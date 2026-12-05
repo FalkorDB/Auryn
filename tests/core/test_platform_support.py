@@ -80,6 +80,15 @@ def test_install_prompt_names_the_actual_platform(monkeypatch):
     assert "Intel macOS" in str(excinfo.value.message) and "WSL2" not in str(excinfo.value.message)
 
 
+def test_interactive_install_on_native_windows_still_offers_wsl2(native_windows, capsys):
+    from auryn.cli import _prompt_backend
+
+    backend = _prompt_backend(None, "db.example", 6400, "u", "p", False, assume_yes=False)
+    assert backend.mode == "remote"
+    out = capsys.readouterr().out
+    assert "Native Windows detected" in out and "WSL2" in out
+
+
 def test_ensure_server_local_raises_on_native_windows(native_windows, tmp_path, monkeypatch):
     monkeypatch.setenv("AURYN_HOME", str(tmp_path / "cg"))
     with pytest.raises(RuntimeError, match="native Windows"):

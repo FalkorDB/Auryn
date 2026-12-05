@@ -164,7 +164,7 @@ def ensure_importable(module: str, pip_spec: str | None = None, *, auto_install:
     version is upgraded (same opt-out), or, when that is off or fails, kept with a warning naming
     the upgrade -- e.g. falkordblite below 0.13.1 can't start its server on Ubuntu 22.04."""
     spec = pip_spec or module
-    _ensure_version_floor(spec, auto_install)
+    _ensure_version_floor(spec, auto_install, module)
     try:
         return importlib.import_module(module)
     except ImportError:
@@ -209,7 +209,7 @@ def _satisfies(version: str, minimum: tuple[int, ...]) -> bool:
     return not re.match(r"(a|alpha|b|beta|c|rc|pre|preview|dev)\d*", suffix)
 
 
-def _ensure_version_floor(spec: str, auto_install: bool | None) -> None:
+def _ensure_version_floor(spec: str, auto_install: bool | None, module: str | None = None) -> None:
     """Upgrade an installed distribution that is older than `spec`'s `>=` floor. Checked BEFORE the
     import, so the upgraded code is what gets imported. Never raises: an old version that can't be
     upgraded is kept (it may work fine elsewhere) and a warning names the fix."""
@@ -230,7 +230,12 @@ def _ensure_version_floor(spec: str, auto_install: bool | None) -> None:
             logger.warning("Could not run the installer to upgrade %s: %s", name, exc)
             upgraded = False
         if upgraded:
-            logger.info("Upgraded %s %s -> %r", name, installed, spec)
+            if module is not None and module in sys.modules:
+                # already imported earlier in this process: the old code stays loaded until restart
+                logger.warning("Upgraded %s %s -> %r; restart Auryn to use the new version.",
+                               name, installed, spec)
+            else:
+                logger.info("Upgraded %s %s -> %r", name, installed, spec)
             return
     logger.warning(
         "%s %s is installed but Auryn needs %r; continuing with %s. Upgrade it in Auryn's own "

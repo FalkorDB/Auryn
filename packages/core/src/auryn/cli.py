@@ -533,7 +533,8 @@ def _prompt_backend(backend, host, port, username, password, ssl, assume_yes):
                 )
             click.echo(f"{unsupported[0][0].upper()}{unsupported[0][1:]} detected — the local (falkordb-lite) "
                        "backend isn't available here.")
-            click.echo("Using a remote FalkorDB instead (start one in Docker, or point at an existing server).")
+            click.echo("Using a remote FalkorDB instead (start one in Docker, or point at an existing server)."
+                       + (f" Alternatively, {unsupported[1]}." if unsupported[1] else ""))
             backend = "remote"
 
     if backend is None:
