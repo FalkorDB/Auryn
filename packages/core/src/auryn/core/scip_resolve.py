@@ -28,13 +28,16 @@ is a direct integer compare against `Occurrence.start_char`, no conversion here 
 from __future__ import annotations
 
 import re
+from bisect import bisect_right
 from collections import defaultdict
 from dataclasses import dataclass, field
+from operator import itemgetter
 
 from auryn.core import scip
 from auryn.core.graph_model import GraphEdge
 
 ScipRange = tuple[tuple[int, int], tuple[int, int]]
+_RANGE_START = itemgetter(0)
 
 
 @dataclass(frozen=True)
@@ -206,6 +209,18 @@ def _span(loc: CallableLocation) -> int:
     return loc.line_end - loc.line_start
 
 
+def _merge_ranges(ranges: list[ScipRange]) -> list[ScipRange]:
+    """Return sorted, disjoint half-open ranges for predecessor lookup."""
+    merged: list[ScipRange] = []
+    for start, end in sorted(ranges):
+        if merged and start <= merged[-1][1]:
+            previous_start, previous_end = merged[-1]
+            merged[-1] = (previous_start, max(previous_end, end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
 def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
                   *, require_syntactic_call: bool = False, require_call_site: bool = False,
                   emit_self_calls: bool = False, path_prefix: str = "",
@@ -273,6 +288,7 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
         by_path[path].append(loc)
         if ranges := getattr(loc, "excluded_reference_ranges", ()):
             excluded_by_path[path].extend(ranges)
+    merged_exclusions = {path: _merge_ranges(ranges) for path, ranges in excluded_by_path.items()}
 
     # (caller id, call-site line, call-site column) -> the FAST callee name recorded there. Built from every
     # location's `call_cols`; drives the column-precise gate (position membership) and supplies the fast name
@@ -330,7 +346,7 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
     for doc in documents:
         path = _doc_path(doc.relative_path)
         locs = by_path.get(path, [])
-        excluded = excluded_by_path.get(path, ())
+        excluded = merged_exclusions.get(path, ())
         for occ in doc.occurrences:
             if occ.is_definition:
                 continue
@@ -349,7 +365,8 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
                 continue
             if excluded:
                 position = (occ.start_line, occ.start_char)
-                if any(start <= position < end for start, end in excluded):
+                index = bisect_right(excluded, position, key=_RANGE_START) - 1
+                if index >= 0 and position < excluded[index][1]:
                     continue
             callee_name = _simple_name(occ.symbol)
             if is_iface_term and callee_name.endswith("."):
