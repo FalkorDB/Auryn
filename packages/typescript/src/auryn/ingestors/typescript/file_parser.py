@@ -392,7 +392,8 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         args = field(call_node, "arguments")
         if args is None:
             return [], None
-        pos = [u for a in args.children if a.type not in (",", "(", ")") and (u := _unwrap_arg(a)) is not None]
+        pos = [u for a in args.children
+               if a.type not in (",", "(", ")", "comment") and (u := _unwrap_arg(a)) is not None]
         if not any(a.type == "object" for a in pos):
             return [], None
         bindings: dict[str, str] = {}
@@ -406,6 +407,13 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 last: dict[str, str | None] = {}
                 seq: list[str] = []
                 for prop in a.children:
+                    if prop.type == "spread_element":
+                        # `{...other}` can inject or overwrite ANY key, so every key declared BEFORE it is
+                        # now uncertain -> drop them. Keys declared AFTER the spread still win, so they are
+                        # recorded normally below (another spread would drop them again).
+                        last.clear()
+                        seq.clear()
+                        continue
                     key = val = None
                     if prop.type == "pair":
                         key = txt(field(prop, "key")).strip("\"'`")
