@@ -44,6 +44,7 @@ from auryn.core.graph_client import GraphWriter
 from auryn.core.local_source import LocalDirectorySource, WorkingTreeSource
 from auryn.core.registry import (
     GitLanguage,
+    GraphEnrichment,
     LanguageIngestResult,
     discover_git_languages,
     discover_graph_enrichments,
@@ -370,6 +371,7 @@ def run_post_hooks(
     only: Iterable[str] = (),
     skip: Iterable[str] = (),
     skip_pure: bool = False,
+    hooks: dict[str, GraphEnrichment] | None = None,
 ) -> dict[str, object]:
     """Run the enabled post hooks (graph enrichments) over the finished graph, returning
     {name: report}. Shared by the full-ingest tail and the incremental resync join so
@@ -380,7 +382,9 @@ def run_post_hooks(
     changed since they last ran -- until a non-pure hook has run, which may have changed what the
     pure hooks after it read, so from there on every hook runs."""
     reports: dict[str, object] = {}
-    for enrichment in select_enrichments(discover_graph_enrichments(), disabled=disabled, only=only, skip=skip):
+    if hooks is None:
+        hooks = discover_graph_enrichments()
+    for enrichment in select_enrichments(hooks, disabled=disabled, only=only, skip=skip):
         if skip_pure and enrichment.pure:
             continue
         if not enrichment.pure:
@@ -559,8 +563,9 @@ def _ingest_from_source(
                and not {"error", "background"} & set(deep_status.values()))
     code_unchanged = (code_ok and not cleaned and all(_no_delta(res) for res, _ in fast.values())
                       and all(_no_delta(r) for r in deep_results.values()))
+    hooks = discover_graph_enrichments()  # once: each discovery rescans the installed entry points
     stamp = _HookStamp(writer, target_sha, project_name, disabled, enrichment_only, enrichment_skip,
-                       getattr(source, "_filter", None))
+                       getattr(source, "_filter", None), hooks)
     # A deep pass queued to the daemon ("async") hasn't changed the graph yet: this run may still
     # skip on a matching stamp, but it doesn't record one -- the daemon's replay, which runs the hooks
     # after the deep pass, does.
@@ -576,6 +581,7 @@ def _ingest_from_source(
         only=enrichment_only,
         skip=enrichment_skip,
         skip_pure=noop,
+        hooks=hooks,
     )
 
     # Provenance is opt-in and kept in its own labels/IDs so the code delta engine never
@@ -614,7 +620,7 @@ def _ingest_from_source(
     # moment it's built, rather than blocking on every vector.
     # A non-pure hook that ran may have changed nodes, so the lexical backfill then runs too.
     impure_ran = any(not e.pure for e in select_enrichments(
-        discover_graph_enrichments(), disabled=disabled, only=enrichment_only, skip=enrichment_skip))
+        hooks, disabled=disabled, only=enrichment_only, skip=enrichment_skip))
     lexical_ok = _maybe_embed(writer, deep, embed, lexical=not noop or impure_ran)
     if (not noop and code_ok and deep_settled and lexical_ok
             and not any(isinstance(r, dict) and "error" in r for r in enrichments.values())):
@@ -1047,13 +1053,15 @@ class _HookStamp:
     Written only after every hook succeeded and the lexical index was built, so a failure or a crash
     between the language sync and the hooks is retried by the next sync."""
 
-    def __init__(self, writer, target_sha, project_name, disabled, only, skip, file_filter=None) -> None:
+    def __init__(self, writer, target_sha, project_name, disabled, only, skip, file_filter=None,
+                 hooks=None) -> None:
         import hashlib
         import json
 
         from auryn.core.home import run_dir
 
         self._writer = writer
+        self._hooks = hooks
         filt = [sorted(getattr(file_filter, f, ()) or ()) for f in
                 ("include_dirs", "exclude_dirs", "include_suffixes", "exclude_suffixes")]
         self._inputs = [target_sha, sorted(disabled), sorted(only), sorted(skip), filt]
@@ -1068,6 +1076,8 @@ class _HookStamp:
         from auryn.core.graph_client import _CATALOG_UNREADABLE
         from auryn.core.registry import discover_graph_enrichments, enrichment_plugin_versions
 
+        hooks_now = self._hooks if self._hooks is not None else discover_graph_enrichments()
+
         try:
             totals = [self._writer.ro_query("MATCH (n) RETURN count(n)").result_set[0][0],
                       self._writer.ro_query("MATCH ()-[r]->() RETURN count(r)").result_set[0][0]]
@@ -1077,8 +1087,7 @@ class _HookStamp:
         if catalog is _CATALOG_UNREADABLE:
             return None
         catalog = sorted(json.dumps(row, sort_keys=True, default=str) for row in catalog or ())
-        hooks = sorted((name, _module_digest(h.run)) for name, h in discover_graph_enrichments().items()
-                       if h.pure)
+        hooks = sorted((name, _module_digest(h.run)) for name, h in hooks_now.items() if h.pure)
         return json.dumps([*self._inputs, ingest_deps_enabled(), hooks, enrichment_plugin_versions(),
                            totals, catalog])
 

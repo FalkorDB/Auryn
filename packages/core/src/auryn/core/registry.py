@@ -165,6 +165,7 @@ _AURYN_GROUP = "auryn.ingestors"       # register_ingestor (live-source BaseInge
 _ALL_GROUPS = (_LANGUAGE_GROUP, _ENRICHMENT_GROUP, _AURYN_GROUP)
 
 _bare_tree_loaded = False
+_GROUP_EPS: dict[str, list] = {}  # entry points each group's last load found (enrichment_plugin_versions)
 
 
 def _load_group(group: str) -> None:
@@ -179,6 +180,7 @@ def _load_group(group: str) -> None:
     from importlib.metadata import entry_points
 
     eps = list(entry_points(group=group))
+    _GROUP_EPS[group] = eps
     if eps:
         for ep in eps:
             ep.load()  # importing the target module runs its registration side effect
@@ -329,13 +331,19 @@ def discover_graph_enrichments() -> dict[str, GraphEnrichment]:
     return dict(_ENRICHMENT_REGISTRY)
 
 
-def enrichment_plugin_versions() -> list[tuple[str, str, str]]:
-    """(entry point, distribution, version) for every installed hook plugin: what a no-op resync's
-    stamp records, so upgrading a plugin re-runs its hooks even though the repo didn't change."""
-    from importlib.metadata import entry_points
+def enrichment_plugin_versions() -> list[tuple[str, str]]:
+    """(entry point, distribution and version) for every installed hook plugin: what a no-op resync's
+    stamp records, so upgrading a plugin re-runs its hooks even though the repo didn't change. Reuses
+    the entry points discovery found, and reads a version from the dist-info directory's name (which
+    carries it) rather than parsing every plugin's METADATA: this runs on every sync."""
+    if _ENRICHMENT_GROUP not in _GROUP_EPS:
+        _load_group(_ENRICHMENT_GROUP)
 
-    return sorted((ep.name, getattr(ep.dist, "name", "") or "", getattr(ep.dist, "version", "") or "")
-                  for ep in entry_points(group=_ENRICHMENT_GROUP))
+    def version(dist) -> str:
+        path = getattr(dist, "_path", None)  # e.g. .../auryn_http-0.8.17.dist-info
+        return getattr(path, "name", "") or (getattr(dist, "version", "") or "")
+
+    return sorted((ep.name, version(ep.dist)) for ep in _GROUP_EPS[_ENRICHMENT_GROUP])
 
 
 def local_hook_errors() -> dict[str, str]:
