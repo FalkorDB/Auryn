@@ -16,6 +16,7 @@ import io
 import shutil
 import sys
 import tarfile
+import tempfile
 import time
 import urllib.request
 from pathlib import Path
@@ -64,7 +65,8 @@ def materialize(dest: Path) -> Path:
     """Build the corpus into DEST (idempotent). The `.complete` marker records the spec it was built
     from: a different spec rebuilds it. DEST is only ever deleted when it holds a corpus this script
     built (a marker), never an unrelated directory; the build goes to a sibling and is renamed into
-    place, so an interrupted run leaves no half-built corpus behind."""
+    place, so an interrupted run leaves no half-built corpus behind (and never touches a directory it didn't
+    create)."""
     marker = dest / ".complete"
     if marker.exists():
         written = marker.read_text(errors="replace").strip()
@@ -75,8 +77,20 @@ def materialize(dest: Path) -> Path:
         shutil.rmtree(dest)  # a corpus this script built from an older spec
     elif dest.exists() and any(dest.iterdir()):
         raise SystemExit(f"{dest} exists and isn't a benchmark corpus: refusing to overwrite it")
-    build = dest.with_name(dest.name + ".partial")
-    shutil.rmtree(build, ignore_errors=True)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    build = Path(tempfile.mkdtemp(prefix=dest.name + ".partial-", dir=dest.parent))  # ours alone
+    try:
+        _fill(build)
+    except BaseException:
+        shutil.rmtree(build, ignore_errors=True)
+        raise
+    if dest.exists():
+        dest.rmdir()  # empty (checked above)
+    build.rename(dest)
+    return dest
+
+
+def _fill(build: Path) -> None:
     for name, repo, sha, sub, globs, excludes in SPEC:
         out = (build / name).resolve()
         count = 0
@@ -102,10 +116,6 @@ def materialize(dest: Path) -> Path:
         if not count:  # a wrong path or glob must not shrink the corpus silently
             raise SystemExit(f"{repo}@{sha[:8]}: no file matched {sub or '.'}/{globs}")
     (build / ".complete").write_text(_fingerprint() + "\n")
-    if dest.exists():
-        dest.rmdir()  # empty (checked above)
-    build.rename(dest)
-    return dest
 
 
 if __name__ == "__main__":

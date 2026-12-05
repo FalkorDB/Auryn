@@ -106,11 +106,18 @@ class _DbMeter:
 
     def reset(self) -> None:
         self.read_queries = self.read_records = self.write_queries = self.write_items = 0
+        self.profile_failures: list[str] = []
 
     def _profile(self, g, q, params) -> int:
-        # No try/except: a query the profiler can't take would count as zero work and hide a
-        # regression, so it fails the measurement instead.
-        plan = g.profile(q, params)
+        # A query the profiler can't take would count as zero work and hide a regression. It raises,
+        # AND is remembered: Auryn's own code may catch the exception and carry on, so snapshot()
+        # refuses to report counts that are missing a read.
+        try:
+            plan = g.profile(q, params)
+        except Exception as e:
+            with self._lock:
+                self.profile_failures.append(f"{q[:120]!r}: {e}")
+            raise
         total, stack = 0, [plan.structured_plan]
         while stack:
             op = stack.pop()
@@ -119,6 +126,8 @@ class _DbMeter:
         return total
 
     def snapshot(self) -> dict:
+        if self.profile_failures:
+            raise RuntimeError(f"couldn't profile {len(self.profile_failures)} read(s): {self.profile_failures[:3]}")
         return {"db_read_queries": self.read_queries, "db_read_records": self.read_records,
                 "db_write_queries": self.write_queries, "db_write_items": self.write_items}
 
@@ -237,8 +246,12 @@ def main() -> None:
     meter = _DbMeter(graph) if kind == "native" else None
 
     def ingest() -> None:
-        ingest_directory(writer, str(corpus), project_name="bench", deep="off", embed="off",
-                         auto_install=False, cache_root=work / "cache")
+        report = ingest_directory(writer, str(corpus), project_name="bench", deep="off", embed="off",
+                                  auto_install=False, cache_root=work / "cache")
+        # A language whose ingest failed is reported, not raised -- and would read as less work.
+        failed = [(lr.language, lr.error) for lr in getattr(report, "languages", ()) if getattr(lr, "error", None)]
+        if failed:
+            raise RuntimeError(f"ingest failed for {failed}")
 
     def edit() -> None:
         for rel, text in _EDITS:
