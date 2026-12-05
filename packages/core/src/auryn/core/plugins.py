@@ -217,6 +217,7 @@ def _ensure_version_floor(spec: str, auto_install: bool | None) -> None:
         logger.info("Upgraded %s %s -> %r", name, installed, spec)
         return
     logger.warning(
-        "%s %s is installed but Auryn needs %r; continuing with %s. Upgrade with:  pip install -U '%s'",
-        name, installed, spec, installed, spec,
+        "%s %s is installed but Auryn needs %r; continuing with %s. Upgrade it in Auryn's own "
+        "environment with:  %s",
+        name, installed, spec, installed, " ".join(_install_command("-U", spec)),
     )

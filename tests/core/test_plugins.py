@@ -273,7 +273,7 @@ def test_ensure_importable_keeps_an_old_version_with_a_warning_when_install_is_o
 
     with caplog.at_level("WARNING", logger=plugins.logger.name):
         assert plugins.ensure_importable("json", "json-dist>=0.13.1", auto_install=False) is json_mod
-    assert "pip install -U 'json-dist>=0.13.1'" in caplog.text
+    assert "-U json-dist>=0.13.1" in caplog.text  # the command targets Auryn's own interpreter
 
 
 def test_ensure_importable_keeps_an_old_version_when_the_upgrade_fails(monkeypatch, caplog):

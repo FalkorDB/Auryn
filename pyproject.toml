@@ -185,7 +185,9 @@ dev = [
     "auryn-kotlin",
     "auryn-swift",
     "auryn-bash",
-    "falkordblite>=0.13.1",   # so the embedded/serverless FalkorDB path (auryn quickstart) is exercised in CI
+    # so the embedded/serverless FalkorDB path (auryn quickstart) is exercised in CI. Not on Intel
+    # macOS, where falkordblite has no wheel and refuses to build: `uv sync` still works there.
+    "falkordblite>=0.13.1; sys_platform != 'darwin' or platform_machine == 'arm64'",
     "pytest>=8.0",
     "pytest-benchmark>=5.2.3",
     "pytest-cov>=5.0",
