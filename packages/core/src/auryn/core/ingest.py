@@ -1117,22 +1117,25 @@ class _HookStamp:
             logger.debug("Couldn't record the post-hook stamp (the next no-op re-runs hooks)", exc_info=True)
 
 
-_MODULE_DIGESTS: dict[object, str] = {}
+_MODULE_DIGESTS: dict[int, tuple[object, str]] = {}  # id(fn) -> (fn, digest); fn kept so the id isn't reused
 
 
 def _module_digest(fn) -> str:
     """A hash of the file defining `fn` -- so editing a pure local hook (no version to bump) re-runs it.
     Taken once per loaded function: a long-lived process keeps running the code it loaded, so it must
-    not stamp a later edit of the file it hasn't loaded (after a restart the edit then re-runs)."""
+    not stamp a later edit of the file it hasn't loaded (after a restart the edit then re-runs). Keyed
+    by identity: a hook's `run` may be any callable, hashable or not."""
     import hashlib
     import inspect
 
-    if fn not in _MODULE_DIGESTS:
+    hit = _MODULE_DIGESTS.get(id(fn))
+    if hit is None or hit[0] is not fn:
         try:
-            _MODULE_DIGESTS[fn] = hashlib.sha256(Path(inspect.getsourcefile(fn) or "").read_bytes()).hexdigest()[:16]
+            digest = hashlib.sha256(Path(inspect.getsourcefile(fn) or "").read_bytes()).hexdigest()[:16]
         except (OSError, TypeError):
-            _MODULE_DIGESTS[fn] = ""
-    return _MODULE_DIGESTS[fn]
+            digest = ""
+        hit = _MODULE_DIGESTS[id(fn)] = (fn, digest)
+    return hit[1]
 
 
 def _detect(source: Source, target_sha: str, lang: GitLanguage) -> int:

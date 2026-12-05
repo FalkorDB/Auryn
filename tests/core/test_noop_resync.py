@@ -247,7 +247,29 @@ def test_a_queued_async_deep_pass_is_not_stamped(graph, tmp_path, probes, monkey
 
 def test_the_dependency_policy_is_part_of_the_stamp(graph, tmp_path, probes, monkeypatch):
     writer, repo = GraphWriter(graph), _repo(tmp_path)
+    monkeypatch.setenv("AURYN_INGEST_DEPS", "0")
     _ingest(writer, repo)
     monkeypatch.setenv("AURYN_INGEST_DEPS", "1")  # vendored files become visible to the hooks
     _ingest(writer, repo)
     assert probes["pure"] == 2
+
+
+def test_an_unhashable_pure_hook_callable_is_fine(graph, tmp_path):
+    from dataclasses import dataclass
+
+    @dataclass
+    class Hook:  # eq=True, not frozen: unhashable
+        n: int = 0
+
+        def __call__(self, writer, repo, target_sha):
+            self.n += 1
+
+    hook = Hook()
+    registry.register_graph_enrichment(GraphEnrichment("zz-unhashable", hook, order=996, pure=True))
+    try:
+        writer, repo = GraphWriter(graph), _repo(tmp_path)
+        _ingest(writer, repo)
+        _ingest(writer, repo)
+        assert hook.n == 1
+    finally:
+        registry._ENRICHMENT_REGISTRY.pop("zz-unhashable", None)
