@@ -25,6 +25,7 @@ import importlib.metadata
 import logging
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -209,6 +210,11 @@ def _satisfies(version: str, minimum: tuple[int, ...]) -> bool:
     return not re.match(r"(a|alpha|b|beta|c|rc|pre|preview|dev)\d*", suffix)
 
 
+def _shell_command(argv: list[str]) -> str:
+    """`argv` quoted for copy-paste into the user's shell (`>=` must not become a redirect)."""
+    return subprocess.list2cmdline(argv) if os.name == "nt" else shlex.join(argv)
+
+
 def _ensure_version_floor(spec: str, auto_install: bool | None, module: str | None = None) -> None:
     """Upgrade an installed distribution that is older than `spec`'s `>=` floor. Checked BEFORE the
     import, so the upgraded code is what gets imported. Never raises: an old version that can't be
@@ -240,5 +246,5 @@ def _ensure_version_floor(spec: str, auto_install: bool | None, module: str | No
     logger.warning(
         "%s %s is installed but Auryn needs %r; continuing with %s. Upgrade it in Auryn's own "
         "environment with:  %s",
-        name, installed, spec, installed, " ".join(_install_command("-U", spec)),
+        name, installed, spec, installed, _shell_command(_install_command("-U", spec)),
     )
