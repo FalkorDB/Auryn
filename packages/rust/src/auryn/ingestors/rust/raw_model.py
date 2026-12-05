@@ -31,7 +31,7 @@ class RawParameter:
 @dataclass
 class RawCall:
     name: str  # the callee's simple name (final path segment / method name)
-    kind: str  # "free" (foo()) | "method" (x.m()) | "path" (mod::func()) | "indirect" (binding)
+    kind: str  # "free" | "method" | "path" | "indirect" (binding) | "block_import" (competing use)
     receiver: str | None = None
     """For a `method` call, the receiver key resolution.py resolves against: "self", a bare
     variable/param name ("store" for `store.m()`), or a field name ("store" for
@@ -43,7 +43,8 @@ class RawCall:
     """For a `path` call, the FULL qualifier path as written ("std::mem" for `std::mem::swap()`,
     "crate::model" for `crate::model::helper()`, "Store" for `Store::new()`). Lets resolution build
     a cross-repo qualified name and classify an unresolved call's origin (stdlib vs external) from
-    the leading segment (ADR 0004) -- `qualifier` keeps only the immediate one. None otherwise."""
+    the leading segment (ADR 0004) -- `qualifier` keeps only the immediate one. For a `block_import`
+    call, this is the full imported path, including the original name. None otherwise."""
     arg_count: int | None = None
     """Number of arguments at the call site (the receiver is NOT counted, matching how method
     parameters exclude `self`). Rust has no overloading, so when the receiver's type is unknown this

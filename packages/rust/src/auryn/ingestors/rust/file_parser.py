@@ -302,36 +302,141 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         return sum(1 for a in args_node.named_children
                    if not a.type.endswith("_comment") and a.type != "attribute_item")
 
+    def cfg_attribute(node):
+        return any(attr.type == "attribute" and any(
+            part.type == "identifier" and txt(part) in ("cfg", "cfg_attr")
+            for part in attr.named_children
+        ) for attr in node.named_children)
+
+    def conditionally_present(node):
+        prev = node.prev_named_sibling
+        while prev is not None:
+            if prev.type == "attribute_item":
+                if cfg_attribute(prev):
+                    return True
+            elif not prev.type.endswith("_comment"):
+                break
+            prev = prev.prev_named_sibling
+        return False
+
+    def crate_functions(scope, prefix="crate::"):
+        if scope is None or any(child.type == "inner_attribute_item" and cfg_attribute(child)
+                                for child in scope.named_children):
+            return
+        for item in scope.named_children:
+            if (item.type in ("function_item", "mod_item") and not item.has_error
+                    and not conditionally_present(item)):
+                path = prefix + txt(fieldn(item, "name"))
+                if item.type == "function_item":
+                    yield path
+                else:
+                    yield from crate_functions(fieldn(item, "body"), path + "::")
+
+    path_parts = Path(path_label.replace("\\", "/")).parts
+    crate_entry_file = path_parts in (("lib.rs",), ("main.rs",)) or (
+        path_parts[-2:] in (("src", "lib.rs"), ("src", "main.rs")) and "src" not in path_parts[:-2]
+    )
+    authored_functions = None
+
+    def proven_import(path):
+        nonlocal authored_functions
+        # File-module definitions can share a crate-root graph scope. Only recover a call if
+        # its imported path is authored in this conventional crate entry file or its inline modules.
+        if not crate_entry_file:
+            return False
+        if authored_functions is None:
+            authored_functions = set(crate_functions(tree.root_node))
+        return path in authored_functions
+
     def collect_calls(body, bindings: frozenset[str]) -> list[RawCall]:
         if body is None:
             return []
         out: list[RawCall] = []
         seen: set = set()
-        stack = [(body, bindings)]
+        # Empty strings denote locals. An explicit competing import must prove a value target
+        # in resolution; a type-only import does not turn a call through a local into a static call.
+        visible = dict.fromkeys(bindings, "")
+
+        def restore(previous):
+            for name, target in previous.items():
+                if target is None:
+                    del visible[name]
+                else:
+                    visible[name] = target
+
+        def block_children(block):
+            children = block.named_children
+            previous_items = {}
+            for child in children:
+                if child.type == "use_declaration":
+                    uncertain = child.has_error or conditionally_present(child)
+                    for imported in _expand_use(fieldn(child, "argument")):
+                        parts = re.split(r"\s+as\s+", imported, maxsplit=1)
+                        path = "::".join(part.strip() for part in parts[0].split("::"))
+                        name = (parts[1] if len(parts) == 2 else path.rsplit("::", 1)[-1]).removeprefix("r#")
+                        if name in visible:
+                            previous_items.setdefault(name, visible[name])
+                            visible[name] = path if not uncertain and proven_import(path) else ""
+                elif child.type in ("function_item", "const_item", "static_item"):
+                    name = txt(fieldn(child, "name")).removeprefix("r#")
+                    if name in visible:
+                        previous_items.setdefault(name, visible[name])
+                        visible[name] = ""  # block-local items have no graph nodes
+
+            # Preserve reverse traversal order. Install each local once, then undo it just before
+            # visiting its first declaration (initializer and else see the preceding scope).
+            introduced = set()
+            resets = {}
+            for child in children:
+                if child.type == "let_declaration":
+                    previous = {}
+                    for name in pattern_bindings(fieldn(child, "pattern")):
+                        if name not in introduced:
+                            introduced.add(name)
+                            previous[name] = visible.get(name)
+                            visible[name] = ""
+                    resets[child] = previous
+            for child in reversed(children):
+                if child.type == "let_declaration":
+                    restore(resets[child])
+                yield child
+            restore(previous_items)
+
+        def closure_children(closure):
+            closure_body = fieldn(closure, "body")
+            for child in reversed(closure.children):
+                if child == closure_body:
+                    names = parameter_bindings(fieldn(closure, "parameters"))
+                    previous = {name: visible.get(name) for name in names}
+                    visible.update(dict.fromkeys(names, ""))
+                    yield child
+                    restore(previous)
+                else:
+                    yield child
+
+        stack = [iter((body,))]
         while stack:
-            n, visible = stack.pop()
+            n = next(stack[-1], None)
+            if n is None:
+                stack.pop()
+                continue
             if n.type == "function_item":
                 # A nested named function has its own scope and no node in the fast graph.
                 continue
             if n.type == "block":
-                for child in n.named_children:
-                    # The declaration (including its initializer and else block) uses the old scope.
-                    stack.append((child, visible))
-                    if child.type == "let_declaration":
-                        visible = visible.union(pattern_bindings(fieldn(child, "pattern")))
+                stack.append(block_children(n))
                 continue
             if n.type == "closure_expression":
-                closure_bindings = visible | parameter_bindings(fieldn(n, "parameters"))
-                closure_body = fieldn(n, "body")
-                stack.extend((child, closure_bindings if child == closure_body else visible)
-                             for child in n.children)
+                stack.append(closure_children(n))
                 continue
             if n.type == "call_expression":
                 call = _extract_callee(fieldn(n, "function"))
                 if call is not None and call.name:
-                    if call.kind == "free" and call.name.removeprefix("r#") in visible:
-                        # Keep indirect and static calls separate when deduplicating by call shape.
-                        call.kind = "indirect"
+                    if call.kind == "free":
+                        target = visible.get(call.name.removeprefix("r#"))
+                        if target is not None:
+                            call.kind = "block_import" if target else "indirect"
+                            call.path = target or None
                     call.arg_count = _arg_count(fieldn(n, "arguments"))
                     # arg_count is in the key: two unnameable-receiver calls of the same method name
                     # but different arity (`foo().check()` vs `bar().check("x")`) are distinct call
@@ -340,7 +445,8 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                     if key not in seen:
                         seen.add(key)
                         out.append(call)
-            stack.extend((child, visible) for child in n.children)
+            if n.child_count:
+                stack.append(iter(reversed(n.children)))
         return out
 
     def count_macro_calls(body) -> int:

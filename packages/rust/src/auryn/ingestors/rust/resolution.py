@@ -828,6 +828,16 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
     intra-project dangling reference a resync should clean up rather than materialize)."""
     if call.kind == "indirect":
         return None  # a call through a binding doesn't identify a static target by name
+    if call.kind == "block_import":
+        # A competing use can name a type instead of a value. Require an exact, known
+        # crate-relative function before overriding the inherited binding.
+        parts = [segment.strip() for segment in _path_segments(call)]
+        if len(parts) < 2 or parts[0] != "crate" or not caller_crate_id:
+            return None
+        module = ".".join(parts[1:-1])
+        scope = ids.module_id(caller_crate_id, module) if module else caller_crate_id
+        matches = [fid for fid, owner in function_index.get(parts[-1], ()) if owner == scope]
+        return (matches[0], "Function", {}) if len(matches) == 1 else None
     if call.kind == "free":
         cands = function_index.get(call.name)
         if not cands:

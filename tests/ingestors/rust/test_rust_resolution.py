@@ -204,6 +204,126 @@ def test_let_else_callback_binding_is_invisible_in_the_else_block():
     assert dispatch.properties["unresolved_calls"] == 1
 
 
+def test_explicit_block_import_can_shadow_inherited_let_callback():
+    nodes, edges = _resolve({
+        "lib.rs": """
+            pub fn callback() -> usize { 1 }
+            mod api { pub fn actual() -> usize { 3 } }
+            pub fn from_import() -> (usize, usize, usize) {
+                let callback = || 2;
+                let (before, after) = {
+                    let before = callback();
+                    use crate::callback;
+                    let callback = || 4;
+                    (before, callback())
+                };
+                (before, after, callback())
+            }
+            pub fn from_alias() -> usize {
+                let callback = || 2;
+                {
+                    use crate::api::{actual as callback};
+                    callback()
+                }
+            }
+        """,
+    })
+    calls = _edges(edges, "CALLS")
+    assert ("~.fn.from_import()", "~.fn.callback()") in calls
+    assert _nodes(nodes, "Function")["from_import"].properties["unresolved_calls"] == 1
+    assert ("~.fn.from_alias()", "api.fn.actual()") in calls
+    assert ("~.fn.from_alias()", "~.fn.callback()") not in calls
+
+
+def test_block_imports_without_a_proven_function_do_not_guess_global_callback():
+    nodes, edges = _resolve({
+        "lib.rs": """
+            pub fn callback() -> usize { 1 }
+            mod types { pub struct Payload { pub count: usize } }
+            pub fn from_type_import() -> usize {
+                let callback = || 2;
+                {
+                    use crate::types::Payload as callback;
+                    callback()
+                }
+            }
+            pub fn from_conditional_import() -> usize {
+                let callback = || 2;
+                {
+                    #[cfg(any())]
+                    use crate::callback;
+                    callback()
+                }
+            }
+            pub fn from_external_import() {
+                let callback = |_: usize| ();
+                {
+                    use std::mem::drop as callback;
+                    callback(2);
+                }
+            }
+            pub fn from_nested_function() -> usize {
+                let callback = || 2;
+                {
+                    use crate::callback;
+                    {
+                        fn callback() -> usize { 3 }
+                        callback()
+                    }
+                }
+            }
+        """,
+    })
+    calls = _edges(edges, "CALLS")
+    functions = _nodes(nodes, "Function")
+    for name in ("from_type_import", "from_conditional_import", "from_external_import", "from_nested_function"):
+        assert (f"~.fn.{name}()", "~.fn.callback()") not in calls
+        assert functions[name].properties["unresolved_calls"] == 1
+
+
+def test_block_import_does_not_treat_reexports_as_local_function_definitions():
+    nodes, edges = _resolve({
+        "src/lib.rs": """
+            pub mod api { pub fn actual() -> usize { 3 } }
+            mod wrong;
+            pub use api::actual as callback;
+            pub use api::actual as conditional;
+            #[cfg(any())]
+            pub fn conditional() -> usize { 4 }
+            pub fn from_reexport() -> usize {
+                let callback = || 2;
+                { use crate::callback; callback() }
+            }
+            pub fn from_conditional_definition() -> usize {
+                let conditional = || 2;
+                { use crate::conditional; conditional() }
+            }
+        """,
+        # Without file-module identities, this appears as a crate-root function in the graph.
+        "src/wrong.rs": "pub fn callback() -> usize { 1 }",
+    })
+    calls = _edges(edges, "CALLS")
+    functions = _nodes(nodes, "Function")
+    assert ("~.fn.from_reexport()", "~.fn.callback()") not in calls
+    assert ("~.fn.from_conditional_definition()", "~.fn.conditional()") not in calls
+    assert functions["from_reexport"].properties["unresolved_calls"] == 1
+    assert functions["from_conditional_definition"].properties["unresolved_calls"] == 1
+
+
+def test_malformed_use_does_not_override_the_let_binding():
+    nodes, edges = _resolve({
+        "lib.rs": """
+            pub fn callback() -> usize { 1 }
+            pub fn dispatch() -> usize {
+                let callback = || 2;
+                { use crate::callback as ; callback() }
+            }
+        """,
+    })
+    assert ("~.fn.dispatch()", "~.fn.callback()") not in _edges(edges, "CALLS")
+    assert _nodes(nodes, "Function")["dispatch"].properties["unresolved_calls"] == 1
+
+
 def test_module_tier_materialized():
     _, edges = _resolve({
         "lib.rs": "pub mod geometry { pub mod shapes { pub struct C; } }",
