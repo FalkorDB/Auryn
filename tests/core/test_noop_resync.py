@@ -127,3 +127,84 @@ def test_git_info_purge_does_not_write_when_there_is_nothing_to_purge(graph):
     writer.query = lambda *a, **kw: (writes.append(a[0]), real(*a, **kw))[1]
     assert purge_git_info(writer) == 0
     assert writes == []
+
+
+def test_a_pure_hook_after_a_non_pure_one_still_runs(graph, tmp_path, probes):
+    # A non-pure hook may change what a later pure hook reads, so from there on nothing is skipped.
+    writer, repo = GraphWriter(graph), _repo(tmp_path)
+    late = {"n": 0}
+
+    def run(writer, repo, target_sha):
+        late["n"] += 1
+
+    registry.register_graph_enrichment(GraphEnrichment("zzz-late-pure", run, order=1000, pure=True))
+    try:
+        _ingest(writer, repo)
+        _ingest(writer, repo)
+        assert probes["pure"] == 1      # before the non-pure hook: skipped
+        assert late["n"] == 2           # after it: run
+    finally:
+        registry._ENRICHMENT_REGISTRY.pop("zzz-late-pure", None)
+
+
+def test_the_stamp_covers_the_source_filter_and_the_hooks_code(graph, tmp_path, probes, monkeypatch):
+    from auryn.core import ingest
+
+    writer, repo = GraphWriter(graph), _repo(tmp_path)
+    (repo / "api.proto").write_text("syntax = \"proto3\";\n")
+    _ingest(writer, repo)
+    _ingest(writer, repo, exclude_suffixes=(".proto",))  # what the hooks' file listings see changed
+    assert probes["pure"] == 2
+    monkeypatch.setattr(ingest, "_module_digest", lambda fn: "edited")  # e.g. a local hook was edited
+    _ingest(writer, repo, exclude_suffixes=(".proto",))
+    assert probes["pure"] == 3
+
+
+def test_an_incomplete_pass_is_not_stamped(graph, tmp_path, probes, monkeypatch):
+    from auryn.core import ingest
+
+    writer, repo = GraphWriter(graph), _repo(tmp_path)
+    monkeypatch.setattr(ingest, "_build_lexical_index_safely", lambda w: False)  # index not confirmed
+    _ingest(writer, repo)
+    _ingest(writer, repo)
+    assert probes["pure"] == 2
+    monkeypatch.undo()
+
+    # A dropped index (here: the lexical one) changes the catalog, so the next sync rebuilds it.
+    _ingest(writer, repo)
+    _ingest(writer, repo)
+    assert probes["pure"] == 3
+    for label, prop in graph.query("CALL db.indexes() YIELD label, properties, types "
+                                   "UNWIND properties AS p WITH label, p, types "
+                                   "WHERE 'FULLTEXT' IN types[p] RETURN label, p").result_set:
+        graph.query(f"CALL db.idx.fulltext.drop('{label}')")
+        break
+    else:
+        pytest.skip("no full-text index to drop")
+    _ingest(writer, repo)
+    assert probes["pure"] == 4
+
+
+def test_force_hooks_flag_is_process_local(graph, tmp_path, probes, monkeypatch):
+    import os
+
+    from auryn.core import ingest
+
+    writer, repo = GraphWriter(graph), _repo(tmp_path)
+    _ingest(writer, repo)
+    monkeypatch.setattr(ingest, "FORCE_HOOKS", True)
+    _ingest(writer, repo)
+    assert probes["pure"] == 2
+    assert "AURYN_FORCE_HOOKS" not in os.environ  # nothing a spawned daemon would inherit
+
+
+@pytest.mark.parametrize("status", ["background", "error"])
+def test_pending_or_failed_deep_work_is_never_a_noop(graph, tmp_path, probes, monkeypatch, status):
+    from auryn.core import ingest
+
+    writer, repo = GraphWriter(graph), _repo(tmp_path)
+    _ingest(writer, repo)
+    monkeypatch.setattr(ingest, "_run_deep_phase", lambda *a, **kw: ({}, {"python": status}))
+    _ingest(writer, repo)
+    _ingest(writer, repo)
+    assert probes["pure"] == 3  # nor stamped: still re-run on the next sync

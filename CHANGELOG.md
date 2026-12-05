@@ -52,15 +52,19 @@ All notable changes to Auryn are documented here. The format is based on
 
 ### Fixed
 - **A no-op resync is nearly free (#928).** Re-syncing an unchanged tree read about as many
-  records as a cold ingest and issued ~200 queries that changed nothing. Now it writes nothing and
-  reads a few dozen records (on the benchmark corpus: 51 → 0 writes, ~23,000 → 47 records read), and
-  a one-commit resync reads ~37% fewer records. Built-in post hooks declare themselves `pure` and are
-  skipped when neither the tree, the hook set and versions, nor the graph changed since they last
-  succeeded. Local and third-party hooks still run every time unless they declare `pure=True`, and
-  `--force-hooks` (or `AURYN_FORCE_HOOKS=1`) runs everything. The stale-language check is an index
-  seek on this project's own Project node: it no longer scans every node, and another repo's C/C++
-  nodes no longer trigger this repo's cleanup. Schema setup creates only missing indexes, and the
-  git-info purge skips its deletes when there's nothing to purge. No graph schema change.
+  records as a cold ingest and issued ~200 queries that changed nothing. With the built-in hooks it
+  now writes nothing and reads a few dozen records (on the benchmark corpus: 215 → 0 write queries,
+  ~23,000 → 47 records read), and a one-commit resync reads ~37% fewer records. Built-in post hooks
+  declare themselves `pure` and are skipped when nothing they read changed since they last fully
+  succeeded: the tree, the source filter, the hook set, versions and code, the graph's node/edge
+  totals and its indexes. A property-only edit by a writer other than Auryn isn't detected; use
+  `--force-hooks` (or `AURYN_FORCE_HOOKS=1`) to run the selected hooks anyway. Local and third-party
+  hooks still run every time unless they declare `pure=True`, and a pure hook ordered after one that
+  isn't runs too. The stale-language check is an index seek on this project's own Project node: it
+  no longer scans every node, and another repo's C/C++ nodes no longer trigger this repo's cleanup.
+  Schema setup creates only missing indexes, and the git-info purge skips its deletes when there's
+  nothing to purge. The docker, ORM and gRPC hooks now report a database or listing failure instead
+  of returning an empty result. No graph schema change.
 - **Embedded mode now works on Ubuntu 22.04, Debian 12, RHEL 9 and Amazon Linux 2023.** The
   `embedded` extra now requires `falkordblite>=0.13.1`. It ships `manylinux_2_34` wheels and
   bundles FalkorDB's RHEL 9 module, which needs glibc 2.34 instead of 2.39. Before that release,

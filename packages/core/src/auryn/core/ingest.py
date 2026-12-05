@@ -377,11 +377,14 @@ def run_post_hooks(
     called per hook, each isolated in try/except -- one failing never aborts the rest.
     `disabled` (config) and `skip` (per-run) both suppress; `only` (per-run) overrides both.
     `skip_pure` (a verified no-op resync) leaves out the hooks declared `pure`: nothing they read
-    changed since they last ran."""
+    changed since they last ran -- until a non-pure hook has run, which may have changed what the
+    pure hooks after it read, so from there on every hook runs."""
     reports: dict[str, object] = {}
     for enrichment in select_enrichments(discover_graph_enrichments(), disabled=disabled, only=only, skip=skip):
         if skip_pure and enrichment.pure:
             continue
+        if not enrichment.pure:
+            skip_pure = False
         try:
             report = enrichment.run(writer, source, target_sha)
         except Exception as e:  # one hook failing must not abort ingestion/resync
@@ -550,13 +553,19 @@ def _ingest_from_source(
     # layer over the whole graph, so a no-op used to cost about as much database work as a cold
     # ingest (#928). Non-pure hooks (local drop-ins, plugins that don't declare `pure`) always run.
     disabled = effective_disabled_hooks(_source_local_dir(source, source_uri))
-    code_unchanged = not cleaned and all(
-        err is None and res is not None and _no_delta(res) for res, err in fast.values()
-    ) and all(r is None or _no_delta(r) for r in deep_results.values())
-    stamp = _HookStamp(writer, target_sha, project_name, disabled, enrichment_only, enrichment_skip)
+    # Every language synced, and no deep pass failed or is still changing the graph in this process
+    # (a "background" thread runs after the hooks; the async daemon re-runs the hooks itself).
+    code_ok = (all(err is None and res is not None for res, err in fast.values())
+               and not {"error", "background"} & set(deep_status.values()))
+    code_unchanged = (code_ok and not cleaned and all(_no_delta(res) for res, _ in fast.values())
+                      and all(_no_delta(r) for r in deep_results.values()))
+    stamp = _HookStamp(writer, target_sha, project_name, disabled, enrichment_only, enrichment_skip,
+                       getattr(source, "_filter", None))
     noop = (code_unchanged and not enrichment_only and not _force_hooks() and stamp.matches())
     if noop:
         logger.info("No-op resync: code and hook inputs unchanged -- skipping pure post hooks")
+    else:
+        stamp.clear()  # a run that fails part-way must not leave the last success's stamp to match
     enrichments = run_post_hooks(
         writer, source, target_sha,
         disabled=disabled,
@@ -600,7 +609,8 @@ def _ingest_from_source(
     # detached embed daemon ("background"), so this returns -- and the graph is queryable -- the
     # moment it's built, rather than blocking on every vector.
     lexical_ok = _maybe_embed(writer, deep, embed, lexical=not noop)
-    if not noop and lexical_ok and not any(isinstance(r, dict) and "error" in r for r in enrichments.values()):
+    if (not noop and code_ok and lexical_ok
+            and not any(isinstance(r, dict) and "error" in r for r in enrichments.values())):
         stamp.record()  # only a fully successful pass may let the next no-op skip it
 
     elapsed = time.monotonic() - started
@@ -623,12 +633,11 @@ def _ingest_from_source(
 def _build_lexical_index_safely(writer: GraphWriter) -> bool:
     """Build the model-free lexical (full-text) search index, contained like the vector pass: any
     failure is logged and never fails the ingest (which has already succeeded). See #862. Returns
-    whether it was built."""
+    whether it was built and is ready."""
     try:
         from auryn.core.embeddings.worker import build_lexical_index
 
-        build_lexical_index(writer)
-        return True
+        return bool(build_lexical_index(writer))  # False: the index's readiness couldn't be confirmed
     except Exception:
         logger.debug("Lexical index build skipped (non-fatal)", exc_info=True)
         return False
@@ -999,9 +1008,14 @@ def _no_delta(result: LanguageIngestResult) -> bool:
                 or result.edges_added or result.edges_updated or result.edges_removed)
 
 
+# Set by the CLI's --force-hooks for this process only (an env var would be inherited by the daemons
+# it spawns, forcing hooks for every later sync they run).
+FORCE_HOOKS = False
+
+
 def _force_hooks() -> bool:
-    """`--force-hooks` (or AURYN_FORCE_HOOKS=1): run every post hook even on a no-op resync."""
-    return os.environ.get("AURYN_FORCE_HOOKS", "").strip().lower() in ("1", "true", "yes", "on")
+    """`--force-hooks` (or AURYN_FORCE_HOOKS=1): run the selected post hooks even on a no-op resync."""
+    return FORCE_HOOKS or os.environ.get("AURYN_FORCE_HOOKS", "").strip().lower() in ("1", "true", "yes", "on")
 
 
 class _HookStamp:
@@ -1012,22 +1026,29 @@ class _HookStamp:
 
     - the target tree sha -- for a working tree, a hash of every git-visible file's content, so an
       uncommitted edit (or a `.proto` no language owns) changes it;
-    - the hook set and toggles, and each hook plugin's version (an upgrade re-runs its hooks);
+    - the source filter (include/exclude dirs and suffixes: what the hooks' file listings see);
+    - the hook set and toggles, each hook plugin's version and a hash of each pure hook's module (an
+      upgrade or an edited local hook re-runs);
     - the graph's node and edge totals (O(1) in FalkorDB) -- catching another repo's ingest or an
-      importer writing to the same graph, which a cross-repo hook (the gRPC contract, HTTP seam) reads.
-      A property-only change by another writer isn't caught; `--force-hooks` covers that.
+      importer writing to the same graph, which a cross-repo hook (the gRPC contract, HTTP seam) reads;
+    - the graph's index catalog (a dropped lexical index is rebuilt).
+
+    A property-only change by a writer other than Auryn isn't caught (Auryn's own ingests run the
+    hooks themselves); `--force-hooks` covers that.
 
     Written only after every hook succeeded and the lexical index was built, so a failure or a crash
     between the language sync and the hooks is retried by the next sync."""
 
-    def __init__(self, writer, target_sha, project_name, disabled, only, skip) -> None:
+    def __init__(self, writer, target_sha, project_name, disabled, only, skip, file_filter=None) -> None:
         import hashlib
         import json
 
         from auryn.core.home import run_dir
 
         self._writer = writer
-        self._inputs = [target_sha, sorted(disabled), sorted(only), sorted(skip)]
+        filt = [sorted(getattr(file_filter, f, ()) or ()) for f in
+                ("include_dirs", "exclude_dirs", "include_suffixes", "exclude_suffixes")]
+        self._inputs = [target_sha, sorted(disabled), sorted(only), sorted(skip), filt]
         graph_name = getattr(getattr(writer, "_graph", None), "_name", "") or ""
         key = hashlib.sha256(json.dumps([graph_name, project_name]).encode()).hexdigest()[:24]
         self._path = run_dir() / "hook-stamps" / key
@@ -1037,13 +1058,26 @@ class _HookStamp:
 
         from auryn.core.registry import discover_graph_enrichments, enrichment_plugin_versions
 
+        from auryn.core.graph_client import _CATALOG_UNREADABLE
+
         try:
             totals = [self._writer.ro_query("MATCH (n) RETURN count(n)").result_set[0][0],
                       self._writer.ro_query("MATCH ()-[r]->() RETURN count(r)").result_set[0][0]]
         except Exception:
             return None  # an unreadable graph never matches
-        hooks = sorted(name for name, h in discover_graph_enrichments().items() if h.pure)
-        return json.dumps([*self._inputs, hooks, enrichment_plugin_versions(), totals])
+        catalog = self._writer._read_catalog()
+        if catalog is _CATALOG_UNREADABLE:
+            return None
+        catalog = sorted(json.dumps(row, sort_keys=True, default=str) for row in catalog or ())
+        hooks = sorted((name, _module_digest(h.run)) for name, h in discover_graph_enrichments().items()
+                       if h.pure)
+        return json.dumps([*self._inputs, hooks, enrichment_plugin_versions(), totals, catalog])
+
+    def clear(self) -> None:
+        try:
+            self._path.unlink(missing_ok=True)
+        except OSError:
+            logger.debug("Couldn't clear the post-hook stamp", exc_info=True)
 
     def matches(self) -> bool:
         try:
@@ -1063,6 +1097,17 @@ class _HookStamp:
             tmp.replace(self._path)
         except OSError:
             logger.debug("Couldn't record the post-hook stamp (the next no-op re-runs hooks)", exc_info=True)
+
+
+def _module_digest(fn) -> str:
+    """A hash of the file defining `fn` -- so editing a pure local hook (no version to bump) re-runs it."""
+    import hashlib
+    import inspect
+
+    try:
+        return hashlib.sha256(Path(inspect.getsourcefile(fn) or "").read_bytes()).hexdigest()[:16]
+    except (OSError, TypeError):
+        return ""
 
 
 def _detect(source: Source, target_sha: str, lang: GitLanguage) -> int:
