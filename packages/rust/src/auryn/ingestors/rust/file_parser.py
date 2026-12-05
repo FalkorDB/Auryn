@@ -357,12 +357,33 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         # in resolution; a type-only import does not turn a call through a local into a static call.
         visible = dict.fromkeys(bindings, "")
 
+        def bind(names):
+            previous = {name: visible.get(name) for name in names}
+            visible.update(dict.fromkeys(previous, ""))
+            return previous
+
         def restore(previous):
             for name, target in previous.items():
                 if target is None:
                     del visible[name]
                 else:
                     visible[name] = target
+
+        def let_children(children, declaration_type):
+            # Preserve reverse traversal order. Install each local once, then undo it just before
+            # visiting its first declaration (initializer and else see the preceding scope).
+            introduced = set()
+            resets = {}
+            for child in children:
+                if child.type == declaration_type:
+                    names = pattern_bindings(fieldn(child, "pattern"))
+                    previous = bind(name for name in names if name not in introduced)
+                    introduced.update(previous)
+                    resets[child] = previous
+            for child in reversed(children):
+                if child.type == declaration_type:
+                    restore(resets[child])
+                yield child
 
         def block_children(block):
             children = block.named_children
@@ -379,38 +400,48 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                             visible[name] = path if not uncertain and proven_import(path) else ""
                 elif child.type in ("function_item", "const_item", "static_item"):
                     name = txt(fieldn(child, "name")).removeprefix("r#")
-                    if name in visible:
-                        previous_items.setdefault(name, visible[name])
-                        visible[name] = ""  # block-local items have no graph nodes
+                    if name:
+                        previous_items.setdefault(name, visible.get(name))
+                        # Block-local items have no graph nodes. A conditional item may be active.
+                        visible[name] = ""
 
-            # Preserve reverse traversal order. Install each local once, then undo it just before
-            # visiting its first declaration (initializer and else see the preceding scope).
-            introduced = set()
-            resets = {}
-            for child in children:
-                if child.type == "let_declaration":
-                    previous = {}
-                    for name in pattern_bindings(fieldn(child, "pattern")):
-                        if name not in introduced:
-                            introduced.add(name)
-                            previous[name] = visible.get(name)
-                            visible[name] = ""
-                    resets[child] = previous
-            for child in reversed(children):
-                if child.type == "let_declaration":
-                    restore(resets[child])
-                yield child
+            yield from let_children(children, "let_declaration")
             restore(previous_items)
 
-        def closure_children(closure):
-            closure_body = fieldn(closure, "body")
-            for child in reversed(closure.children):
-                if child == closure_body:
-                    names = parameter_bindings(fieldn(closure, "parameters"))
-                    previous = {name: visible.get(name) for name in names}
-                    visible.update(dict.fromkeys(names, ""))
+        def scoped_body_children(node, body, names):
+            for child in reversed(node.children):
+                if child == body:
+                    previous = bind(names)
                     yield child
                     restore(previous)
+                else:
+                    yield child
+
+        def condition_and_body(condition, body):
+            # The ordered operands and the success body share the condition's let bindings.
+            operands = [] if condition is None else (
+                condition.named_children if condition.type == "let_chain" else [condition]
+            )
+            yield from let_children([*operands, body], "let_condition")
+
+        def conditional_children(node, condition, body):
+            for child in reversed(node.children):
+                if child == body:
+                    yield from condition_and_body(condition, body)
+                elif child != condition:
+                    yield child
+
+        def match_arm_children(arm, pattern, value):
+            guard = fieldn(pattern, "condition")
+            patterns = [child for child in pattern.named_children if child != guard]
+            for child in reversed(arm.children):
+                if child == value:
+                    # An arm's own pattern bindings are in scope in its guard and its value.
+                    previous = bind(name for part in patterns for name in pattern_bindings(part))
+                    yield from condition_and_body(guard, value)
+                    restore(previous)
+                elif child == pattern:
+                    yield from reversed(patterns)
                 else:
                     yield child
 
@@ -427,8 +458,23 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 stack.append(block_children(n))
                 continue
             if n.type == "closure_expression":
-                stack.append(closure_children(n))
+                stack.append(scoped_body_children(n, fieldn(n, "body"),
+                                                  parameter_bindings(fieldn(n, "parameters"))))
                 continue
+            if n.type == "for_expression":
+                stack.append(scoped_body_children(n, fieldn(n, "body"), pattern_bindings(fieldn(n, "pattern"))))
+                continue
+            if n.type in ("if_expression", "while_expression"):
+                condition = fieldn(n, "condition")
+                body = fieldn(n, "consequence" if n.type == "if_expression" else "body")
+                if condition is not None and body is not None and condition.type in ("let_condition", "let_chain"):
+                    stack.append(conditional_children(n, condition, body))
+                    continue
+            if n.type == "match_arm":
+                pattern, value = fieldn(n, "pattern"), fieldn(n, "value")
+                if pattern is not None and value is not None:
+                    stack.append(match_arm_children(n, pattern, value))
+                    continue
             if n.type == "call_expression":
                 call = _extract_callee(fieldn(n, "function"))
                 if call is not None and call.name:

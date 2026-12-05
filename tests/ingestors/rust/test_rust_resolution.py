@@ -12,6 +12,8 @@ multi-crate collision/target coverage."""
 
 from __future__ import annotations
 
+import pytest
+
 from auryn.ingestors.rust.file_parser import parse_source
 from auryn.ingestors.rust import resolution
 from auryn.ingestors.rust.ids import crate_id, project_id
@@ -322,6 +324,102 @@ def test_malformed_use_does_not_override_the_let_binding():
     })
     assert ("~.fn.dispatch()", "~.fn.callback()") not in _edges(edges, "CALLS")
     assert _nodes(nodes, "Function")["dispatch"].properties["unresolved_calls"] == 1
+
+
+def test_block_local_function_shadows_same_named_global_for_the_entire_block():
+    nodes, edges = _resolve({
+        "lib.rs": """
+            pub fn callback() -> usize { 1 }
+            pub fn from_local() -> usize {
+                let result = callback();
+                fn callback() -> usize { 2 }
+                result
+            }
+            pub fn after_block() -> usize {
+                { fn callback() -> usize { 2 } callback(); }
+                callback()
+            }
+            pub fn type_only() -> usize {
+                struct callback { value: usize }
+                callback()
+            }
+        """,
+    })
+    calls = _edges(edges, "CALLS")
+    functions = _nodes(nodes, "Function")
+    assert ("~.fn.from_local()", "~.fn.callback()") not in calls
+    assert ("~.fn.after_block()", "~.fn.callback()") in calls
+    assert ("~.fn.type_only()", "~.fn.callback()") in calls
+    assert functions["from_local"].properties["unresolved_calls"] == 1
+    assert functions["after_block"].properties["unresolved_calls"] == 1
+
+
+@pytest.mark.parametrize("expression", [
+    "if let Some(callback) = Some(|| 2) { callback(); }",
+    "let mut value = Some(|| 2); while let Some(callback) = value.take() { callback(); }",
+    "for callback in [|| 2] { callback(); }",
+    "match Some(|| 2) { Some(callback) if callback() == 2 => { callback(); }, _ => {} }",
+    "if let Some(callback) = Some(|| 2) && callback() == 2 { callback(); }",
+    "match Some(|| 2) { Some(bound) if let Some(callback) = Some(bound) && callback() == 2"
+    " => { callback(); }, _ => {} }",
+], ids=["if-let", "while-let", "for", "match-guard", "let-chain", "guard-let-chain"])
+def test_control_flow_patterns_shadow_competing_block_imports(expression):
+    _, edges = _resolve({
+        "lib.rs": f"""
+            mod api {{ pub fn actual() -> usize {{ 1 }} }}
+            pub fn dispatch() {{
+                let callback = || 0;
+                {{ use crate::api::actual as callback; {expression} }}
+            }}
+        """,
+    })
+    assert ("~.fn.dispatch()", "api.fn.actual()") not in _edges(edges, "CALLS")
+
+
+def test_condition_bindings_preserve_initializer_else_and_other_match_arms():
+    nodes, edges = _resolve({
+        "lib.rs": """
+            mod api { pub fn actual() -> Option<fn()> { None } }
+            pub fn in_initializer() {
+                let callback = || ();
+                {
+                    use crate::api::actual as callback;
+                    if let Some(callback) = callback() { callback(); }
+                }
+            }
+            pub fn in_else(value: Option<fn()>) {
+                let callback = || ();
+                {
+                    use crate::api::actual as callback;
+                    if let Some(callback) = value { callback(); } else { callback(); }
+                }
+            }
+            pub fn in_other_arm(value: Option<fn()>) {
+                let callback = || ();
+                {
+                    use crate::api::actual as callback;
+                    match value { Some(callback) => callback(), None => { callback(); } }
+                }
+            }
+            pub fn in_guard_initializer(value: Option<fn()>) {
+                let callback = || ();
+                {
+                    use crate::api::actual as callback;
+                    match value {
+                        Some(_) if let Some(callback) = callback() => callback(),
+                        _ => (),
+                    }
+                }
+            }
+        """,
+    })
+    calls = _edges(edges, "CALLS")
+    functions = _nodes(nodes, "Function")
+    for name in ("in_initializer", "in_else", "in_other_arm", "in_guard_initializer"):
+        caller = functions[name]
+        caller_id = caller.key["id"].replace(_ROOT_CRATE, "~")
+        assert (caller_id, "api.fn.actual()") in calls
+        assert caller.properties["unresolved_calls"] == 1
 
 
 def test_module_tier_materialized():
