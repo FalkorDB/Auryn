@@ -373,9 +373,10 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
     def _unwrap_arg(node):
         """Peel TS transparent wrappers off a positional arg so the object gate and the descriptor see
         through them: `({m: fn})` -> the object; `pkg.Foo.service as any` -> the member expression. The
-        value is the first named child, except `<T>x` (type_assertion) where it is the last."""
+        value is the first named child (skipping any leading comment), except `<T>x` (type_assertion)
+        where it is the last."""
         while node is not None and node.type in _TRANSPARENT_CALLEES:
-            kids = node.named_children
+            kids = [c for c in node.named_children if c.type != "comment"]
             if not kids:
                 return None
             node = kids[-1] if node.type == "type_assertion" else kids[0]
@@ -394,22 +395,36 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         pos = [u for a in args.children if a.type not in (",", "(", ")") and (u := _unwrap_arg(a)) is not None]
         if not any(a.type == "object" for a in pos):
             return [], None
-        bindings: dict[str, str] = {}   # key -> handler name; a duplicate key keeps the LAST (JS semantics)
+        bindings: dict[str, str] = {}
         order: list[str] = []
         target = None
         for a in pos:
             if a.type == "object":
+                # Resolve each key to its LAST value within this object (JS semantics). The last value is
+                # tracked even when it has no callable name (an anonymous `() => {}` or a factory call), so a
+                # duplicate that shadows a named handler with a non-nameable one correctly links NOTHING.
+                last: dict[str, str | None] = {}
+                seq: list[str] = []
                 for prop in a.children:
-                    key = hname = None
+                    key = val = None
                     if prop.type == "pair":
                         key = txt(field(prop, "key")).strip("\"'`")
-                        hname = _callable_ref_name(field(prop, "value"))
+                        val = _callable_ref_name(field(prop, "value"))  # None if anonymous / not a reference
                     elif prop.type in ("shorthand_property_identifier", "shorthand_property_identifier_pattern"):
-                        key = hname = txt(prop) or None
-                    if key and hname:
+                        key = txt(prop) or None
+                        val = key
+                    if key:
+                        if key not in last:
+                            seq.append(key)
+                        last[key] = val  # last occurrence wins, even when it is None
+                for key in seq:
+                    if last[key]:
                         if key not in bindings:
                             order.append(key)
-                        bindings[key] = hname  # last duplicate wins
+                        bindings[key] = last[key]
+                    elif key in bindings:  # a later object re-declared the key with a non-nameable value
+                        del bindings[key]
+                        order.remove(key)
             elif target is None and a.type not in ("arrow_function", "function_expression"):
                 target = txt(a)  # skip a leading inline callable; the descriptor is the first non-callable arg
         return [(k, bindings[k]) for k in order], (target or None)

@@ -439,6 +439,21 @@ def test_stitch_node_handlers_through_ts_wrappers(graph, tmp_path):
     assert linked == ["Charge"]
 
 
+def test_stitch_duplicate_key_shadowed_by_anonymous_not_linked(graph, tmp_path):
+    """A duplicate object key keeps the LAST value (JS semantics). If a named handler is shadowed by an
+    anonymous one -- `{ charge: realHandler, charge: () => {} }` -- JavaScript uses the anonymous, so
+    `realHandler` must NOT be linked to the rpc."""
+    (tmp_path / "shop.proto").write_text(_NODE_PROTO)
+    (tmp_path / "server.ts").write_text(
+        "function realHandler(call: any, cb: any) {}\n"
+        "const server = new Server();\n"
+        "server.addService(pkg.PaymentService.service, { charge: realHandler, charge: () => {} });\n"
+    )
+    ingest.ingest_directory(GraphWriter(graph), str(tmp_path), project_name="shop")
+
+    assert graph.query("MATCH ()-[r:IMPLEMENTS_RPC]->() RETURN count(r)").result_set == [[0]]
+
+
 def test_stitch_ambiguous_handler_name_not_linked(graph, tmp_path):
     """A handler reference whose simple name matches BOTH a function and an unrelated method is ambiguous
     under the fast name-based pass -- we never guess, so NO link is emitted (a deep pass would resolve it
