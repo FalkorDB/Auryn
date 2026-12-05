@@ -264,6 +264,38 @@ def test_stitch_end_to_end_real_python_server(graph, tmp_path):
     assert linked == ["GetUser", "ListUsers"]
 
 
+_EMAIL_PROTO = """
+syntax = "proto3";
+package notify;
+service EmailService {
+  rpc SendEmail(EmailRequest) returns (Empty);
+}
+"""
+
+
+def test_stitch_server_through_intermediate_base(graph, tmp_path):
+    """A handler that reaches the generated `*Servicer` THROUGH a project base class
+    (`Impl(ProjectBase)` where `ProjectBase(EmailServiceServicer)`) still links -- base detection walks
+    the inheritance chain TRANSITIVELY, not just the immediate parent. Single-rpc on purpose: the
+    method-set fallback is >=2-rpc, so ONLY the transitive walk can resolve this. (Online Boutique's
+    email service: `DummyEmailService -> BaseEmailService -> EmailServiceServicer`.)"""
+    (tmp_path / "email.proto").write_text(_EMAIL_PROTO)
+    (tmp_path / "server.py").write_text(
+        "import email_pb2_grpc\n\n"
+        "class BaseEmailService(email_pb2_grpc.EmailServiceServicer):\n"
+        "    pass\n\n"
+        "class EmailServiceImpl(BaseEmailService):\n"
+        "    def SendEmail(self, request, context):\n        return None\n"
+    )
+    ingest.ingest_directory(GraphWriter(graph), str(tmp_path), project_name="notify")
+
+    linked = sorted(r[0] for r in graph.query(
+        "MATCH (:Class {name:'EmailServiceImpl'})-[:HAS_METHOD]->(:Method)-[:IMPLEMENTS_RPC]->(m:RpcMethod) "
+        "RETURN m.name"
+    ).result_set)
+    assert linked == ["SendEmail"]
+
+
 _GO_PROTO = """
 syntax = "proto3";
 package routeguide;
@@ -292,6 +324,72 @@ def test_stitch_end_to_end_go_server_method_set(graph, tmp_path):
         "RETURN m.name"
     ).result_set)
     assert linked == ["GetFeature", "ListFeatures"]
+
+
+_JAVA_PROTO = """
+syntax = "proto3";
+package ads;
+service AdService {
+  rpc GetAds(AdRequest) returns (AdResponse);
+}
+"""
+
+
+def test_stitch_java_server_external_implbase(graph, tmp_path):
+    """A Java handler `extends AdServiceGrpc.AdServiceImplBase` whose generated base is NOT in the repo
+    (gRPC Java stubs are generated at build time) must still link. Resolution can't make an EXTENDS edge
+    to an absent type, so the Java ingestor preserves the supertype NAME as a property and the stitch
+    matches `AdServiceImplBase -> AdService` by name. Single-rpc + external base: neither the method-set
+    fallback nor an inheritance edge can rescue it. (Online Boutique's ad service.)"""
+    (tmp_path / "ad.proto").write_text(_JAVA_PROTO)
+    (tmp_path / "AdService.java").write_text(
+        "package hipstershop;\n\n"
+        "public final class AdService {\n"
+        "  private static class AdServiceImpl extends hipstershop.AdServiceGrpc.AdServiceImplBase {\n"
+        "    public void getAds(AdRequest req, StreamObserver<AdResponse> obs) {}\n"
+        "  }\n"
+        "}\n"
+    )
+    ingest.ingest_directory(GraphWriter(graph), str(tmp_path), project_name="ads")
+
+    linked = sorted(r[0] for r in graph.query(
+        "MATCH (:Class {name:'AdServiceImpl'})-[:HAS_METHOD]->(:Method)-[:IMPLEMENTS_RPC]->(m:RpcMethod) "
+        "RETURN m.name"
+    ).result_set)
+    assert linked == ["GetAds"]
+
+
+_NODE_PROTO = """
+syntax = "proto3";
+package shop;
+service PaymentService {
+  rpc Charge(ChargeRequest) returns (ChargeResponse);
+}
+"""
+
+
+def test_stitch_node_object_literal_handlers(graph, tmp_path):
+    """Node registers gRPC handlers as an OBJECT LITERAL -- `server.addService(pkg.PaymentService.service,
+    {charge: Handler.bind(this)})` -- a bare function in a map, not a class, so neither inheritance nor
+    method-set can see it. The TS ingestor stamps `registered_as`/`register_target` on the handler node;
+    the stitch reads the service out of the descriptor and links the handler. (Online Boutique's payment.)"""
+    (tmp_path / "shop.proto").write_text(_NODE_PROTO)
+    (tmp_path / "server.js").write_text(
+        "class ShopServer {\n"
+        "  listen() {\n"
+        "    this.server.addService(pkg.PaymentService.service, {\n"
+        "      charge: ShopServer.ChargeHandler.bind(this),\n"
+        "    });\n"
+        "  }\n"
+        "  ChargeHandler(call, callback) {}\n"
+        "}\n"
+    )
+    ingest.ingest_directory(GraphWriter(graph), str(tmp_path), project_name="shop")
+
+    linked = sorted(r[0] for r in graph.query(
+        "MATCH (:Method {name:'ChargeHandler'})-[:IMPLEMENTS_RPC]->(m:RpcMethod) RETURN m.name"
+    ).result_set)
+    assert linked == ["Charge"]
 
 
 def test_grpc_links_track_incremental_resync(graph, tmp_path):

@@ -52,6 +52,8 @@ class _Scope:
     # "one function + one class" (ambiguous -> no edge) from "one function, no class")
     callables: list = field(default_factory=list)  # _Callable, filled during emission
     emitted_externs: set = field(default_factory=set)  # placeholder ids emitted this pass (ADR 0004)
+    registrations: dict = field(default_factory=dict)  # handler node id -> (binding, register_target), for a
+    # handler wired by a registration call (`addService(desc, {m: fn})`); stamped on the node at creation
 
 
 @dataclass
@@ -137,6 +139,8 @@ def _build_scope(files, module_ids, proj_id, seed: GraphIndex | None = None) -> 
     for rf in files:
         _index_file(rf, module_ids[rf.path], type_index, func_index, method_index, class_by_name, methods_of_class)
     module_by_key.update({_np(rf.path): module_ids[rf.path] for rf in files})
+    registrations = _resolve_registrations(
+        [reg for rf in files for reg in _collect_raw_registrations(rf)], method_index, func_index)
 
     return _Scope(
         proj_id=proj_id,
@@ -149,6 +153,7 @@ def _build_scope(files, module_ids, proj_id, seed: GraphIndex | None = None) -> 
         class_by_name={n: v[0] for n, v in class_by_name.items() if len(v) == 1},
         methods_of_class=methods_of_class,
         class_counts={n: len(v) for n, v in class_by_name.items()},
+        registrations=registrations,
     )
 
 
@@ -206,12 +211,14 @@ def build_plan(file_refs, load_fn, proj_id: str) -> StreamPlan:
     class_by_name: dict[str, list[str]] = defaultdict(list)
     methods_of_class: dict[str, dict[str, str]] = {}
     broken: list[str] = []
+    raw_regs: list[tuple[str, str, str]] = []
     for path, sha in file_refs:
         rf = load_fn(sha)
         rf.path = path
         if rf.has_error:
             broken.append(path)
         _index_file(rf, module_ids[path], type_index, func_index, method_index, class_by_name, methods_of_class)
+        raw_regs.extend(_collect_raw_registrations(rf))
         del rf
     scope = _Scope(
         proj_id=proj_id,
@@ -223,6 +230,7 @@ def build_plan(file_refs, load_fn, proj_id: str) -> StreamPlan:
         class_by_name={n: v[0] for n, v in class_by_name.items() if len(v) == 1},
         methods_of_class=methods_of_class,
         class_counts={n: len(v) for n, v in class_by_name.items()},
+        registrations=_resolve_registrations(raw_regs, method_index, func_index),
     )
     return StreamPlan(scope=scope, file_refs=file_refs, broken=sorted(broken))
 
@@ -376,13 +384,15 @@ def _emit_functions(files, scope: _Scope, items: list) -> None:
         mid = scope.module_ids[rf.path]
         for fn in rf.functions:
             fid = ids.function_id(mid, fn.name, _param_names(fn))
-            items.append(GraphNode("Function", {"id": fid}, {
+            props = {
                 "name": fn.name, "qualified_name": f"{_norm(rf.path)}:{fn.name}",
                 "linkage_key": ids.extern_symbol_key(_norm(rf.path), fn.name),  # ADR 0004
                 "kind": fn.kind, "is_async": fn.is_async, "is_exported": fn.is_exported,
                 "return_type": fn.return_type, "signature": _signature(fn.name, fn),
                 "source": fn.source, "doc": fn.doc, **_loc(rf.path, fn.line_start, fn.line_end),
-            }))
+            }
+            _stamp_registration(props, fid, scope)
+            items.append(GraphNode("Function", {"id": fid}, props))
             items.append(GraphEdge("HAS_FUNCTION", "Module", {"id": mid}, "Function", {"id": fid}))
             _emit_parameters(fn, fid, "Function", items)
             _emit_type_edges(fn, fid, "Function", scope, items)
@@ -461,6 +471,51 @@ def _emit_http_call(call_owner, call, http_seen: set, items: list) -> None:
                            "APIEndpoint", {"id": endpoint_id}, {"resolution": "name", "provenance": "http-derived"}))
 
 
+def _collect_raw_registrations(rf) -> "list[tuple[str, str, str]]":
+    """Per-file (handler_name, binding, register_target) for handlers wired by a registration call
+    (`server.addService(desc, {method: fn})`, or any object-literal of callables) -- NAMES only, resolved
+    to ids once the whole-project index is built. Surfaced as node PROPERTIES on the handler (not a new
+    edge type): the gRPC/HTTP/event seams read them, and no gRPC knowledge lives in the ingestor."""
+    out: list[tuple[str, str, str]] = []
+    calls = list(rf.module_calls)
+    for fn in rf.functions:
+        calls += fn.calls
+    for cl in rf.classes:
+        for m in cl.methods:
+            calls += m.calls
+    for call in calls:
+        for binding, handler_name in call.handler_args:
+            if binding and handler_name:
+                out.append((handler_name, binding, call.register_target or ""))
+    return out
+
+
+def _resolve_registrations(raw, method_index, func_index) -> "dict[str, tuple[str, str]]":
+    """{handler node id -> (binding, register_target)} -- resolve each handler REFERENCE to a UNIQUE
+    Method (preferred) or Function node, so _emit_functions/_emit_method can stamp `registered_as` /
+    `register_target` on the node AT CREATION (single node -> one correct fingerprint). Unambiguous-only:
+    a registration is a weak signal, never guess a wrong handler. Last write wins if a handler is
+    registered more than once (rare)."""
+    out: dict[str, tuple[str, str]] = {}
+    for handler_name, binding, target in raw:
+        mids = method_index.get(handler_name)
+        hid = mids[0] if (mids and len(mids) == 1) else None
+        if hid is None:
+            fids = func_index.get(handler_name)
+            hid = fids[0] if (fids and len(fids) == 1) else None
+        if hid is not None:
+            out[hid] = (binding, target)
+    return out
+
+
+def _stamp_registration(props: dict, node_id: str, scope: _Scope) -> None:
+    """Add `registered_as` / `register_target` to a callable node that is a handler wired by a
+    registration call -- so the gRPC/HTTP/event seams link it with NO new edge type or label."""
+    reg = scope.registrations.get(node_id)
+    if reg:
+        props["registered_as"], props["register_target"] = reg
+
+
 def _emit_calls(scope: _Scope, items: list) -> None:
     http_seen: set = set()
     for call_owner in scope.callables:
@@ -516,14 +571,16 @@ def _emit_properties(properties, owner_id: str, owner_label: str, rf, scope: _Sc
 def _emit_method(m: RawMethod, owner_id: str, owner_name: str, rf, scope: _Scope, items: list,
                  owner_is_interface: bool = False) -> None:
     meth_id = ids.method_id(owner_id, m.name, _param_names(m))
-    items.append(GraphNode("Method", {"id": meth_id}, {
+    props = {
         "name": m.name, "qualified_name": f"{owner_name}.{m.name}",
         "linkage_key": ids.extern_symbol_key(_norm(rf.path), f"{owner_name}.{m.name}"),  # ADR 0004
         "kind": m.kind,
         "accessibility": m.accessibility, "is_static": m.is_static, "is_abstract": m.is_abstract,
         "is_async": m.is_async, "return_type": m.return_type, "signature": _signature(m.name, m),
         "source": m.source, "doc": m.doc, **_loc(rf.path, m.line_start, m.line_end),
-    }))
+    }
+    _stamp_registration(props, meth_id, scope)
+    items.append(GraphNode("Method", {"id": meth_id}, props))
     items.append(GraphEdge("HAS_METHOD", "Class" if not owner_is_interface else "Interface",
                            {"id": owner_id}, "Method", {"id": meth_id}))
     _emit_parameters(m, meth_id, "Method", items)

@@ -316,6 +316,13 @@ def _type_properties(rt: RawType) -> dict:
         "line_start": rt.line_start,
         "line_end": rt.line_end,
     }
+    # Preserve supertype NAMES even when the base/interface is external (e.g. a build-generated gRPC
+    # `*ImplBase` not in the repo): resolution only emits EXTENDS/IMPLEMENTS edges for IN-PROJECT targets,
+    # so without this the inheritance signal is lost for generated-at-build bases. Mirrors Python `bases`.
+    if rt.superclass:
+        props["superclass"] = rt.superclass
+    if rt.interfaces:
+        props["interfaces"] = list(rt.interfaces)
     if rt.kind == "Class":
         props.update(is_abstract="abstract" in rt.modifiers, is_final="final" in rt.modifiers,
                      is_static="static" in rt.modifiers)

@@ -53,6 +53,16 @@ class RawCall:
     object was too complex to name, leaving `receiver` None. Module-scope resolution refuses to treat
     such a call as a bare function reference: Modules are not deep-pass callers, so a guessed edge
     there is never retired (PR #854 review)."""
+    handler_args: list = field(default_factory=list)
+    """Handlers REGISTERED by this call: `[(binding_name | None, handler_callable_simple_name)]` -- the
+    callable values of an object-literal argument (`addService(svc, {charge: ChargeHandler})` ->
+    `[("charge", "ChargeHandler")]`; shorthand `{convert}` -> `[("convert", "convert")]`). A generic
+    registration signal the gRPC / HTTP / event seams consume: resolution stamps `registered_as` /
+    `register_target` PROPERTIES on each resolved handler node (no new edge type). Anonymous
+    (arrow/function-expression) values are skipped -- no name to resolve."""
+    register_target: str | None = None
+    """Text of the registration call's first NON-callable argument -- the gRPC service descriptor
+    (`pkg.PaymentService.service`), an HTTP route, an event name. The seam reads the service/route out."""
 
 
 @dataclass

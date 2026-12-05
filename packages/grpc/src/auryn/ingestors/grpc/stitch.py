@@ -67,7 +67,9 @@ def stitch(writer: GraphWriter, source, target_sha: str) -> dict | None:
         if not present:
             return None  # no contract anywhere in the graph
 
-    link_edges = _stitch_servers(writer, rpc_by_key, rpcsets, present) + _stitch_clients(writer, rpc_by_key, present)
+    link_edges = (_stitch_servers(writer, rpc_by_key, rpcsets, present)
+                  + _stitch_clients(writer, rpc_by_key, present)
+                  + _stitch_registrations(writer, rpc_by_key, present))
     if link_edges:
         writer.merge_edges(link_edges)
 
@@ -145,6 +147,12 @@ def _service_candidates(base_name: str) -> list[str]:
     return [c for c in out if c]
 
 
+def _simple_name(name: str) -> str:
+    """Last identifier of a (possibly qualified) type name -- `a.b.Foo` / `A::Foo` -> `Foo` -- matching
+    how `_service_candidates` reads a base name, so the inheritance walk can index types by it."""
+    return str(name).replace("::", ".").strip(".").split(".")[-1]
+
+
 def _is_generated_grpc_type(name: str) -> bool:
     """True for an UNAMBIGUOUSLY generated gRPC type name -- a client stub (`*Stub`/`*Client`) or a
     generated server base that is NEVER a user class: `*Servicer` (Python), `*ImplBase` (Java),
@@ -198,22 +206,47 @@ def _stitch_servers(writer, rpc_by_key, rpcsets, present) -> list[GraphEdge]:
 
     impl: dict[str, set[str]] = {}  # type id -> {service_lower it implements}
 
-    def consider_base(tid: str, base_name) -> None:
-        if not base_name:
-            return
-        for cand in _service_candidates(str(base_name)):
-            if cand.lower() in present:
-                impl.setdefault(tid, set()).add(cand.lower())
-
+    # Base detection is TRANSITIVE over the inheritance graph: a handler that reaches its generated
+    # server base THROUGH an intermediate project base -- Python `class Impl(ProjectBase)` where
+    # `ProjectBase(FooServicer)`, or any `Concrete -> Abstract -> <Service>ImplBase` chain -- still
+    # resolves. Immediate parents are the first hop, so this strictly widens the previous check.
+    supers_of: dict[str, set[str]] = {}    # type id -> immediate base NAMES (inheritance edges + name props)
+    ids_of_name: dict[str, set[str]] = {}  # simple type name -> id(s), to continue the walk up the chain
+    # Index EVERY type, not just handler candidates: an intermediate base in the chain -- e.g. an abstract
+    # `class BaseEmailService(FooServicer)` with no rpc methods of its own -- must still be walkable.
+    for cid, cname in writer.ro_query(
+        f"MATCH (c) WHERE {_TYPE_LABELS} AND c.name IS NOT NULL RETURN c.id, c.name"
+    ).result_set:
+        ids_of_name.setdefault(_simple_name(str(cname)), set()).add(str(cid))
     for cid, bname in writer.ro_query(
         f"MATCH (c)-[:EXTENDS|IMPLEMENTS|EMBEDS]->(b) WHERE {_TYPE_LABELS} AND b.name IS NOT NULL RETURN c.id, b.name"
     ).result_set:
-        consider_base(str(cid), bname)
+        supers_of.setdefault(str(cid), set()).add(str(bname))
     for cid, bases in writer.ro_query("MATCH (c) WHERE c.bases IS NOT NULL RETURN c.id, c.bases").result_set:
-        for b in (bases or []):
-            consider_base(str(cid), b)
+        supers_of.setdefault(str(cid), set()).update(str(b) for b in (bases or []) if b)
     for cid, sup in writer.ro_query("MATCH (c) WHERE c.superclass IS NOT NULL RETURN c.id, c.superclass").result_set:
-        consider_base(str(cid), sup)
+        if sup:
+            supers_of.setdefault(str(cid), set()).add(str(sup))
+    for cid, ifaces in writer.ro_query("MATCH (c) WHERE c.interfaces IS NOT NULL RETURN c.id, c.interfaces").result_set:
+        supers_of.setdefault(str(cid), set()).update(str(i) for i in (ifaces or []) if i)
+
+    def ancestor_base_names(start: str) -> set[str]:
+        """Every base NAME reachable from `start` up the inheritance chain (transitively)."""
+        seen, names, stack = {start}, set(), [start]
+        while stack:
+            for bname in supers_of.get(stack.pop(), ()):
+                names.add(bname)
+                for bid in ids_of_name.get(_simple_name(bname), ()):
+                    if bid not in seen:
+                        seen.add(bid)
+                        stack.append(bid)
+        return names
+
+    for cid in type_methods:  # candidate handler types only
+        for bname in ancestor_base_names(cid):
+            for cand in _service_candidates(bname):
+                if cand.lower() in present:
+                    impl.setdefault(cid, set()).add(cand.lower())
 
     # method-set fallback (skip generated stub/base types, and types a base signal already matched).
     for cid, methods in type_methods.items():
@@ -263,6 +296,41 @@ def _stitch_clients(writer, rpc_by_key, present) -> list[GraphEdge]:
                 edges.append(GraphEdge("CALLS_RPC", str(clabel), {"id": str(caller)},
                                        "RpcMethod", {"id": rpc}, {"provenance": "grpc-stitch"}))
     return edges
+
+
+def _stitch_registrations(writer, rpc_by_key, present) -> list[GraphEdge]:
+    """Link handlers wired by a REGISTRATION CALL rather than a class -- the Node/JS gRPC idiom
+    `server.addService(pkg.FooService.service, {bar: handler})`, where the handler is a bare function in
+    an object literal: no base to inherit, no class whose method-set matches. The TS/JS ingestor stamps
+    each such handler node with generic `registered_as` (the rpc method name) and `register_target` (the
+    descriptor text) PROPERTIES -- no new edge type; we read the service out of the descriptor and link the
+    handler -> RpcMethod. Seam-agnostic input: any language that stamps these properties participates."""
+    edges: list[GraphEdge] = []
+    seen: set[tuple[str, str]] = set()
+    for hid, hlabel, binding, target in writer.ro_query(
+        f"MATCH (h) WHERE h.register_target IS NOT NULL AND h.registered_as IS NOT NULL "
+        f"RETURN h.id, {semantic_label('h')}, h.registered_as, h.register_target"
+    ).result_set:
+        svc = _service_in_descriptor(str(target), present)
+        if svc is None:
+            continue
+        for rpc in rpc_by_key.get((svc, _norm_method(str(binding))), ()):
+            key = (str(hid), rpc)
+            if key not in seen:
+                seen.add(key)
+                edges.append(GraphEdge("IMPLEMENTS_RPC", str(hlabel), {"id": str(hid)},
+                                       "RpcMethod", {"id": rpc}, {"provenance": "grpc-stitch"}))
+    return edges
+
+
+def _service_in_descriptor(target: str, present: set[str]) -> str | None:
+    """The service a registration descriptor names: `pkg.PaymentService.service` -> 'paymentservice' when
+    PaymentService is a known service. Scans the dotted segments for one matching a present service --
+    robust to the `.service` / `.getServiceDescriptor()` descriptor shapes across gRPC libraries."""
+    for seg in target.replace("::", ".").split("."):
+        if seg.lower() in present:
+            return seg.lower()
+    return None
 
 
 def _service_from_stub(name: str) -> str | None:
