@@ -51,6 +51,12 @@ All notable changes to Auryn are documented here. The format is based on
   http2.Framer.ReadFrame` now resolves end-to-end.
 
 ### Fixed
+- **Embedded mode now works on Ubuntu 22.04, Debian 12, RHEL 9 and Amazon Linux 2023.** The
+  `embedded` extra now requires `falkordblite>=0.13.1`. It ships `manylinux_2_34` wheels and
+  bundles FalkorDB's RHEL 9 module, which needs glibc 2.34 instead of 2.39. Before that release,
+  pip fell back to building from source on these distros, and the embedded server then failed to
+  load (`GLIBCXX_3.4.31 not found`). An older falkordblite that is already installed is upgraded on
+  first use (same opt-out as auto-install, `AURYN_AUTO_INSTALL=0`), or kept with a warning naming the upgrade.
 - **Go functions are reachable by id again.** A Go function's id ends in `()` (`…/go.func.Handler()`),
   and symbol lookup dropped a trailing `()` before matching ids, so `related`, `path_between` and
   `ask` answered "no symbol" for the exact id `locate` had just returned. The id is now matched as
