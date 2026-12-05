@@ -1,6 +1,6 @@
 name: bench
 
-# Performance regression gate. Measures the PR and its base commit side by side, on the same runner
+# Performance regression gate. Measures the PR and its base commit side by side, on the same image
 # and the same pinned corpus, and fails if a work count got >10% worse (see benchmarks/ci/README.md).
 # Its own workflow (not a job in tests.yml) so it runs in parallel with the test suite, and so adding
 # or removing the `perf-regression-accepted` label re-runs only this.
@@ -21,79 +21,116 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  bench:
+  # The PR and its base are measured on two runners at once: each side is ~7 single-threaded
+  # cachegrind processes, and on one 4-core runner the two sides queue behind each other. Instruction
+  # counts don't depend on which runner of the same image produced them.
+  measure:
     # Pinned image: valgrind's version is part of the measurement, and ubuntu-24.04's archive carries
-    # 3.22 (a point update could still move it -- the base and the PR always share one, so only the
-    # history charts would see a step).
+    # 3.22 (a point update could still move it -- both sides always share one, so only the history
+    # charts would see a step).
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    strategy:
+      fail-fast: false   # a base that breaks must not cancel the PR's measurement: it means "no baseline"
+      matrix:
+        side: [head, base]
     steps:
+      - name: Skip the base outside pull requests
+        id: active
+        run: echo "run=${{ matrix.side == 'head' || github.event_name == 'pull_request' }}" >> "$GITHUB_OUTPUT"
+
       - uses: actions/checkout@v4
+        if: steps.active.outputs.run == 'true'
         with:
           path: head
-          fetch-depth: 2   # HEAD^1 is the base: main's tip for a PR's merge commit, the previous commit on push
+          fetch-depth: 2   # HEAD^1 is the base: main's tip for a PR's merge commit
 
       - name: Install valgrind
+        if: steps.active.outputs.run == 'true'
         # The image's package lists are usually fresh enough; refresh them only if the install fails.
         run: |
           sudo apt-get install -y -qq valgrind >/dev/null \
             || { sudo apt-get update -qq && sudo apt-get install -y -qq valgrind >/dev/null; }
 
       - name: Install uv (with cache)
+        if: steps.active.outputs.run == 'true'
         uses: astral-sh/setup-uv@v6
         with:
           enable-cache: true
           cache-dependency-glob: head/uv.lock
 
-      - name: Check out and install the base commit
-        if: github.event_name == 'pull_request'
-        run: |
-          git -C head worktree add --detach ../base HEAD^1
-          echo "Base: $(git -C base log -1 --format='%h %s')"
-          (cd base && uv sync --frozen -q --compile-bytecode && .venv/bin/python -m compileall -q -j 0 packages) \
-            || echo "::warning::base commit failed to install -- no baseline"
-
-      - name: Install the PR
+      - name: Install the Auryn to measure
+        id: install
+        if: steps.active.outputs.run == 'true'
         # Bytecode up front, like an installed Auryn: otherwise every measured process would also be
         # compiling source on import (2-3x the startup instructions). --compile-bytecode covers the
         # dependencies; the workspace's own packages are editable installs, so compileall covers them.
-        run: cd head && uv sync --frozen -q --compile-bytecode && .venv/bin/python -m compileall -q -j 0 packages
+        # The base is measured by the PR's harness (head/benchmarks/ci) against the base's Auryn; if
+        # the base can't install or be measured, there's simply no baseline this run.
+        run: |
+          dir=head
+          if [ "${{ matrix.side }}" = base ]; then
+            git -C head worktree add --detach ../base HEAD^1
+            echo "Base: $(git -C base log -1 --format='%h %s')"
+            dir=base
+          fi
+          if (cd "$dir" && uv sync --frozen -q --compile-bytecode && .venv/bin/python -m compileall -q -j 0 packages); then
+            echo "python=$dir/.venv/bin/python" >> "$GITHUB_OUTPUT"
+          elif [ "${{ matrix.side }}" = base ]; then
+            echo "::warning::base commit failed to install -- no baseline"
+          else
+            exit 1
+          fi
 
       - name: Restore the corpus
+        if: steps.install.outputs.python
         uses: actions/cache@v4
         with:
           path: ~/bench-corpus
           key: bench-corpus-${{ hashFiles('head/benchmarks/ci/corpus.py') }}
 
       - name: Fetch the corpus (pinned commits; cached after the first run)
+        if: steps.install.outputs.python
         run: python3 head/benchmarks/ci/corpus.py ~/bench-corpus
 
-      - name: Measure (PR and base at once -- instruction counts don't care about CPU contention)
+      - name: Measure
+        if: steps.install.outputs.python
         run: |
-          python3 head/benchmarks/ci/run.py --python head/.venv/bin/python --corpus ~/bench-corpus \
-            --out head.json --scratch "$RUNNER_TEMP/head" > /dev/null &
-          head_pid=$!
-          base_pid=""
-          if [ -x base/.venv/bin/python ]; then
-            # The base runs head's harness against the base's installed Auryn. If that can't work (an
-            # entry point the harness uses changed), there is simply no baseline this run.
-            python3 head/benchmarks/ci/run.py --python base/.venv/bin/python --corpus ~/bench-corpus \
-              --out base.json --scratch "$RUNNER_TEMP/base" > /dev/null &
-            base_pid=$!
-          fi
-          wait "$head_pid"
-          if [ -n "$base_pid" ] && ! wait "$base_pid"; then
-            rm -f base.json
-            echo "::warning::base measurement failed -- no baseline this run"
-          fi
+          python3 head/benchmarks/ci/run.py --python "${{ steps.install.outputs.python }}" \
+            --corpus ~/bench-corpus --out ${{ matrix.side }}.json --scratch "$RUNNER_TEMP/m" > /dev/null \
+            || { [ "${{ matrix.side }}" = base ] && rm -f base.json \
+                 && echo "::warning::base measurement failed -- no baseline this run"; }
+
+      - uses: actions/upload-artifact@v4
+        if: steps.install.outputs.python
+        with:
+          name: bench-${{ matrix.side }}
+          path: ${{ matrix.side }}.json
+          if-no-files-found: ignore
+
+  # The gate (the required check): compare the two sides.
+  bench:
+    needs: measure
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: benchmarks/ci
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bench-*
+          merge-multiple: true
 
       - name: Compare
         env:
           ACCEPT: ${{ contains(github.event.pull_request.labels.*.name, 'perf-regression-accepted') && '--accept' || '' }}
         run: |
+          [ -f head.json ] || { echo "::error::the PR couldn't be measured (see the measure (head) job)"; exit 1; }
           base_arg=""
           [ -f base.json ] && base_arg="--base base.json"
-          python3 head/benchmarks/ci/compare.py $base_arg --head head.json \
+          python3 benchmarks/ci/compare.py $base_arg --head head.json \
             --summary "$GITHUB_STEP_SUMMARY" --history history.json $ACCEPT
 
       - name: Keep the raw results
@@ -126,7 +163,7 @@ jobs:
             git switch --orphan gh-pages
             git commit --allow-empty -m "Benchmark history"
             git push origin gh-pages
-            git switch -
+            git checkout -q --detach "$GITHUB_SHA"   # back to the commit (a detached checkout has no `-`)
           fi
 
       - uses: actions/download-artifact@v4

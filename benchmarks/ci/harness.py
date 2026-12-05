@@ -39,7 +39,9 @@ import threading
 import time
 import tracemalloc
 
-STAGES = ("ingest_cold", "resync_noop", "resync_edit", "queries")
+STAGES = ("ingest_cold", "resync_noop", "resync_edit", "deep_prep", "deep", "embed", "queries")
+# Setup steps: run (and snapshotted) like a stage, but not measured or reported.
+UNMEASURED = ("deep_prep",)
 
 # The edit made between `resync_noop` and `resync_edit`: one body change and one new function in a
 # Python file, plus a body change in a Go file -- the shape of an ordinary commit.
@@ -47,6 +49,25 @@ _EDITS = (
     ("pycore/ingest.py", "\n\ndef _bench_added(x):\n    return run_post_hooks(x)\n"),
     ("go/mux.go", "\n\nfunc benchAdded() int { return 1 }\n"),
 )
+
+
+class _StubEmbedder:
+    """A deterministic stand-in for the embedding model: the embed stage measures Auryn's pipeline
+    (documents, batching, vector writes, the vector and full-text indexes) and the search that uses
+    it, not ONNX inference -- third-party, a ~300 MB download, and far too slow under valgrind. Small
+    vectors from a hash of the text: cheap, so the stage's count is Auryn's work, and stable."""
+
+    model_id = "bench-stub"
+    dim = 16
+
+    def embed(self, texts: list[str]) -> list[list[float]]:
+        return [self.embed_query(t) for t in texts]
+
+    def embed_query(self, text: str) -> list[float]:
+        import hashlib
+
+        digest = hashlib.sha256(text.encode()).digest()
+        return [b / 255.0 - 0.5 for b in digest[: self.dim]]
 
 
 class _Marks:
@@ -77,8 +98,15 @@ class _DbMeter:
         meter = self
 
         def ro_query(g, q, params=None, *a, **kw):
-            res = meter._ro(g, q, params, *a, **kw)
-            if "db.indexes()" in q and "status" in q:
+            poll = "db.indexes()" in q and "status" in q
+            try:
+                res = meter._ro(g, q, params, *a, **kw)
+            except Exception:
+                if not poll:
+                    with meter._lock:  # a query the server rejects is still a round trip it handled
+                        meter.read_queries += 1
+                raise
+            if poll:
                 # A readiness poll (GraphWriter.await_indexes waits for a background index build until
                 # its `status` is OPERATIONAL): how many polls it takes depends on server timing, not on
                 # the work, so it isn't counted -- on a loaded runner it was one more or one fewer
@@ -93,7 +121,14 @@ class _DbMeter:
             return res
 
         def query(g, q, params=None, *a, **kw):
-            res = meter._q(g, q, params, *a, **kw)
+            try:
+                res = meter._q(g, q, params, *a, **kw)
+            except Exception:
+                # Counted too: e.g. an index create answered "already exists" -- a redundant round
+                # trip a code change can add or remove, invisible if only successes counted.
+                with meter._lock:
+                    meter.write_queries += 1
+                raise
             items = sum(int(getattr(res, stat, 0) or 0) for stat in (
                 "nodes_created", "relationships_created", "properties_set", "nodes_deleted",
                 "relationships_deleted"))
@@ -137,16 +172,20 @@ class _DbMeter:
 _VOLATILE = re.compile(r"(_at|_time|timestamp|_ts|mtime)$")
 
 
-def _graph_hash(graph, root: pathlib.Path) -> str:
+def _graph_hash(graph, roots: tuple[str, ...]) -> str:
     """A digest of the graph: labels, ids, edges and every property. Lets the report say "the output
     changed" next to a performance change, so a big drop in work isn't mistaken for a pure speedup.
-    The run's own working path is replaced by a placeholder, so the base's and the PR's graphs (built
-    in different directories) hash alike when they hold the same thing."""
+    The working paths are replaced by a placeholder, so graphs built in different directories (the
+    base's and the PR's; a stage restored from a snapshot made elsewhere) hash alike when they hold
+    the same thing."""
     import hashlib
 
     def norm(props: dict) -> str:
         kept = {k: v for k, v in sorted(props.items()) if not (_VOLATILE.search(k) or k.startswith("_") or k == "embedding")}
-        return repr(kept).replace(str(root), "<root>")
+        text = repr(kept)
+        for root in sorted(roots, key=len, reverse=True):  # a longer path first: one may prefix another
+            text = text.replace(root, "<root>")
+        return text
 
     nodes = graph.ro_query("MATCH (n) RETURN labels(n), properties(n)").result_set
     edges = graph.ro_query("MATCH (a)-[r]->(b) RETURN a.id, type(r), b.id, properties(r)").result_set
@@ -171,10 +210,15 @@ def _queries(server_factory, client, graph_name: str, ids: list[str]) -> int:
         return func(*args)
 
     anyio.to_thread.run_sync = _inline
+    from auryn.mcp import server as mcp_server
+
+    mcp_server.get_embedder = lambda *_a, **_kw: _StubEmbedder()  # semantic search_code, deterministic
 
     server = server_factory(client, graph_name, tools="all")
     calls = [("locate", {"name": n}) for n in ("ingest_directory", "GraphWriter", "Handler", "resolve")]
     calls += [("search_code", {"query": q, "mode": "lexical"}) for q in ("graph writer", "parse file")]
+    calls += [("search_code", {"query": q, "mode": m}) for q in ("route matching", "parse a version")
+              for m in ("semantic", "hybrid")]
     calls += [("ask", {"query": q}) for q in ("who calls ingest_directory", "what does run_post_hooks call")]
     calls += [("related", {"node_id": i, "direction": "both"}) for i in ids[:12]]
     calls += [("related", {"node_id": i, "direction": "in", "edge_types": ["CALLS"], "max_depth": 3}) for i in ids[:1]]
@@ -192,6 +236,12 @@ def _queries(server_factory, client, graph_name: str, ids: list[str]) -> int:
                 res = await c.call_tool(name, args)
                 if getattr(res, "is_error", False):
                     raise RuntimeError(f"{name}({args}) failed: {res.content}")
+                if name == "search_code" and args["mode"] != "lexical":
+                    # search_code degrades to an empty answer instead of erroring (an index still
+                    # building, a failed vector query): on this corpus that's a broken search, not less work
+                    payload = json.loads("".join(getattr(p, "text", "") or "" for p in res.content))
+                    if not payload.get("results"):
+                        raise RuntimeError(f"search_code({args}) found nothing: {payload.get('hint', '')}")
                 total += sum(len((getattr(p, "text", "") or "").encode()) for p in res.content)
         return total
 
@@ -221,6 +271,7 @@ def main() -> None:
     if work.exists():
         shutil.rmtree(work)
     corpus = work / "corpus"
+    deep_corpus = work / "deep"
     # Snapshots (see run.py): the native pass saves the state after every stage into BENCH_SNAPSHOTS;
     # a cachegrind process restores the previous stage's (BENCH_RESTORE) and runs only its own stage,
     # instead of replaying every earlier one under valgrind. Like a real `auryn sync`, it starts cold.
@@ -232,21 +283,34 @@ def main() -> None:
         shutil.copytree(pathlib.Path(restore) / "home", home)
     else:
         work.mkdir(parents=True)
-        shutil.copytree(corpus_src, corpus)
-        git = ["git", "-c", "user.name=bench", "-c", "user.email=bench@example.com", "-C", str(corpus)]
+        (work / ".origin").write_text(str(work))  # travels with snapshots: see _graph_hash
         # Fixed dates: the commit's sha lands in the graph (`base_commit`), so it must repeat.
         genv = dict(os.environ, GIT_AUTHOR_DATE="2026-01-01T00:00:00Z", GIT_COMMITTER_DATE="2026-01-01T00:00:00Z")
-        subprocess.run([*git, "init", "-q"], check=True)
-        subprocess.run([*git, "add", "-A"], check=True)
-        subprocess.run([*git, "commit", "-qm", "corpus"], check=True, env=genv)
+        for src, dst in ((pathlib.Path(corpus_src) / "main", corpus), (pathlib.Path(corpus_src) / "deep", deep_corpus)):
+            shutil.copytree(src, dst)
+            git = ["git", "-c", "user.name=bench", "-c", "user.email=bench@example.com", "-C", str(dst)]
+            subprocess.run([*git, "init", "-q"], check=True)
+            subprocess.run([*git, "add", "-A"], check=True)
+            subprocess.run([*git, "commit", "-qm", "corpus"], check=True, env=genv)
+    # The deep stage's SCIP indexers are replayed from pinned indexes (scip_tool.py), overriding any
+    # indexer a developer has configured -- except in scip_tool.py's record mode, which set its own.
+    import scip_tool
+
+    for var, path in scip_tool.wrappers(work / "bin").items():
+        if not os.environ.get("BENCH_SCIP_RECORD"):
+            os.environ[var] = path
 
     client = _connect_embedded(str(work / "db.rdb"))
     graph = client.select_graph("bench")
     writer = GraphWriter(graph)
+    # The deep project gets its own graph: it slices the same repos as main/, and in one graph their
+    # duplicate definitions would turn the deep stage into a cross-repo linking exercise.
+    deep_graph = client.select_graph("bench_deep")
+    deep_writer = GraphWriter(deep_graph)
     meter = _DbMeter(graph) if kind == "native" else None
 
-    def ingest() -> None:
-        report = ingest_directory(writer, str(corpus), project_name="bench", deep="off", embed="off",
+    def ingest(path: pathlib.Path = corpus, project: str = "bench", deep: str = "off", into=writer) -> None:
+        report = ingest_directory(into, str(path), project_name=project, deep=deep, embed="off",
                                   auto_install=False, cache_root=work / "cache")
         # A failed language or post-ingest hook is reported, not raised -- and would read as less work.
         # (No getattr defaults: if the report's shape changes, this should break loudly, not go quiet.)
@@ -254,6 +318,31 @@ def main() -> None:
         failed += [(name, r["error"]) for name, r in report.enrichments.items() if isinstance(r, dict) and r.get("error")]
         if failed:
             raise RuntimeError(f"ingest failed for {failed}")
+
+    def run(stage: str):
+        if stage == "queries":
+            return _queries(create_server, client, "bench", ids)
+        if stage == "deep_prep":  # the deep project's fast pass, so `deep` measures only the deep pass
+            return ingest(deep_corpus, "bench-deep", into=deep_writer)
+        if stage == "deep":
+            ingest(deep_corpus, "bench-deep", deep="inline", into=deep_writer)
+            if os.environ.get("BENCH_REQUIRE_DEEP"):
+                # A deep pass that silently fell back to fast would read as a big "improvement": on
+                # the real corpus (whose indexes are pinned) every project must have gone deep.
+                depths = dict(deep_graph.ro_query("MATCH (p:Project) RETURN p.id, p.depth").result_set)
+                expected = {f"{lang}://bench-deep" for lang in ("go", "rust", "ts")}
+                if set(depths) != expected or any(d != "deep" for d in depths.values()):
+                    raise RuntimeError(f"the deep pass didn't take: expected {sorted(expected)} all deep, got {depths}")
+            return None
+        if stage == "embed":
+            from auryn.core.embeddings.worker import embed_graph
+
+            stats = embed_graph(writer, _StubEmbedder())
+            # A pass that embedded nothing, or whose index never came up, would read as less work.
+            if not stats.embedded or not stats.index_ready:
+                raise RuntimeError(f"the embed pass didn't take: {stats.to_dict()}")
+            return stats
+        return ingest()
 
     def edit() -> None:
         for rel, text in _EDITS:
@@ -282,7 +371,7 @@ def main() -> None:
         gc.disable()
         started = time.perf_counter()
         marks.start(stage)
-        answer = _queries(create_server, client, "bench", ids) if stage == "queries" else ingest()
+        answer = run(stage)
         gc.collect()
         marks.stop(stage)
         gc.enable()
@@ -291,11 +380,15 @@ def main() -> None:
         if meter:
             _cur, peak = tracemalloc.get_traced_memory()
             tracemalloc.stop()
-            results[stage] = {**meter.snapshot(), "py_peak_bytes": peak, "wall_s": round(wall, 4)}
+            counts = meter.snapshot()  # raises on an unprofiled read, in a setup step too
+        if meter and stage not in UNMEASURED:
+            results[stage] = {**counts, "py_peak_bytes": peak, "wall_s": round(wall, 4)}
             if stage == "queries":
                 results[stage]["answer_bytes"] = answer
-            if stage in ("ingest_cold", "resync_edit"):
-                results[stage]["graph_hash"] = _graph_hash(graph, work)
+            if stage in ("ingest_cold", "resync_edit", "deep", "embed"):
+                origin = (work / ".origin").read_text()
+                results[stage]["graph_hash"] = _graph_hash(deep_graph if stage == "deep" else graph,
+                                                           tuple(dict.fromkeys((origin, str(work)))))
         if snapshots:
             client.connection.save()
             shutil.copytree(work, pathlib.Path(snapshots) / stage / "work")

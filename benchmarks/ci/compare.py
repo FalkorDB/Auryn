@@ -44,7 +44,7 @@ METRICS: dict[str, Metric] = {
 }
 STAGE_TITLES = {
     "ingest_cold": "Cold ingest", "resync_noop": "No-op resync", "resync_edit": "One-commit resync",
-    "queries": "Agent queries (MCP)", "startup": "Hook startup",
+    "deep": "Deep pass (SCIP)", "embed": "Embeddings", "queries": "Agent queries (MCP)", "startup": "Hook startup",
 }
 
 
@@ -189,6 +189,12 @@ def main(argv: list[str] | None = None) -> int:
         base = json.loads(args.base.read_text()) if args.base else None
     except (OSError, ValueError):
         base = None
+    vg = (base or {}).get("env", {}).get("valgrind"), head.get("env", {}).get("valgrind")
+    if base and vg[0] and vg[1] and vg[0] != vg[1]:
+        # Measured on two runners: instruction counts are only comparable under one valgrind.
+        print(f"valgrind differs ({vg[0]} vs {vg[1]}): instruction counts not compared this run")
+        for metrics in base.get("stages", {}).values():
+            metrics.pop("instructions", None)
     rows = compare(base, head)
     text = render(rows, base_ok=base is not None, accepted=args.accept, changed=output_changed(base, head),
                   head_env=head.get("env", {}))
