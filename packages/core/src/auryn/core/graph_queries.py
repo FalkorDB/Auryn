@@ -1636,13 +1636,17 @@ def find_symbol(graph: Graph, ref: str, limit: int = 50) -> list[Node]:
     (so "GraphRAG.completion" finds `graphrag_sdk.api.main.GraphRAG.completion`), else a
     case-insensitive name. Returns the first non-empty tier (callers rank within it)."""
     ref = (ref or "").strip().strip("`")
-    if ref.endswith("()"):
-        ref = ref[:-2]
     if not ref:
         return []
+    # The exact id first, as given: some ids end in "()" themselves (a Go function's is
+    # `go://<project>/<pkg>/go.func.Handler()`), so the trailing "()" is only dropped after it.
     by_id = _symbol_rows(graph, "n.id = $ref", {"ref": ref}, 1)
     if by_id:
         return by_id
+    if ref.endswith("()"):
+        ref = ref[:-2]
+        if not ref:
+            return []
     tiers = [
         ("n.qualified_name = $ref", {"ref": ref}),
         ("n.name = $ref", {"ref": ref}),
