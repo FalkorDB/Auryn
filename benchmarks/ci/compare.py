@@ -44,7 +44,7 @@ METRICS: dict[str, Metric] = {
 }
 STAGE_TITLES = {
     "ingest_cold": "Cold ingest", "resync_noop": "No-op resync", "resync_edit": "One-commit resync",
-    "queries": "Agent queries (MCP)", "startup": "Hook startup",
+    "deep": "Deep pass (SCIP)", "embed": "Embeddings", "queries": "Agent queries (MCP)", "startup": "Hook startup",
 }
 
 

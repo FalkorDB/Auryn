@@ -22,26 +22,50 @@ import urllib.request
 from pathlib import Path
 
 # (corpus dir, repo, pinned commit, path inside the repo, include globs, exclude globs). Globs match
-# the path RELATIVE to that directory, so "*/*" excludes every subdirectory. Sized for the CI budget:
+# the path RELATIVE to that directory, so "*/*" excludes every subdirectory. `main/` is what every
+# stage but `deep` ingests; `deep/` is a separate project for the deep (SCIP) pass: the languages
+# whose deep analysis is a SCIP indexer, laid out as real packages (manifests included) so the
+# indexers that recorded `scip/*.scip` could build them. Sized for the CI budget:
 # cold ingest under cachegrind is one single-threaded process and the critical path (~5 B instructions
 # for these ~60 files on the GitHub runner).
+_MUX, _MUX_SHA = "gorilla/mux", "db9d1d0073d27a0a2d9a8c1bc52aa0af4374d265"
+_KY, _KY_SHA = "sindresorhus/ky", "3541888878c4d303a8bc2ad61815f4e048f55a5d"
+_SEMVER, _SEMVER_SHA = "dtolnay/semver", "280ebcb6edac3aa4cdc545dbff8a26c5ac4861fe"
 _PY_FILES = tuple(f"{m}.py" for m in (
     "ingest", "graph_client", "graph_queries", "compact", "ask", "linkage", "local_source",
     "source_filter", "registry", "hooks"))
 SPEC: tuple[tuple[str, str, str, str, tuple[str, ...], tuple[str, ...]], ...] = (
-    ("pycore", "FalkorDB/Auryn", "1a95a0abece8ecf9670a2cb8c61bd6912bcaf693",  # v0.8.16
+    ("main/pycore", "FalkorDB/Auryn", "1a95a0abece8ecf9670a2cb8c61bd6912bcaf693",  # v0.8.16
      "packages/core/src/auryn/core", _PY_FILES, ("*/*",)),
-    ("go", "gorilla/mux", "db9d1d0073d27a0a2d9a8c1bc52aa0af4374d265", "", ("*.go",), ("*_test.go", "*/*")),
-    ("ts", "sindresorhus/ky", "3541888878c4d303a8bc2ad61815f4e048f55a5d", "source",
-     ("index.ts", "core/*.ts", "utils/*.ts"), ()),
-    ("rust", "dtolnay/semver", "280ebcb6edac3aa4cdc545dbff8a26c5ac4861fe", "src", ("*.rs",), ()),
-    ("java", "google/gson", "33f760fa9e8de65ea0baebd017bb16074025f9b5",
+    ("main/go", _MUX, _MUX_SHA, "", ("*.go",), ("*_test.go", "*/*")),
+    ("main/ts", _KY, _KY_SHA, "source", ("index.ts", "core/*.ts", "utils/*.ts"), ()),
+    ("main/rust", _SEMVER, _SEMVER_SHA, "src", ("*.rs",), ()),
+    ("main/java", "google/gson", "33f760fa9e8de65ea0baebd017bb16074025f9b5",
      "gson/src/main/java/com/google/gson", ("Gson*.java", "Json*.java"), ("*/*",)),
-    ("c", "DaveGamble/cJSON", "6d9f2443ab071f86e5d9b43025a40929ec41c46c", "", ("cJSON*.c", "cJSON*.h"), ("*/*",)),
+    ("main/c", "DaveGamble/cJSON", "6d9f2443ab071f86e5d9b43025a40929ec41c46c", "", ("cJSON*.c", "cJSON*.h"), ("*/*",)),
+    ("deep/go", _MUX, _MUX_SHA, "", ("*.go", "go.mod"), ("*_test.go", "*/*")),
+    ("deep/rust", _SEMVER, _SEMVER_SHA, "", ("src/*.rs",), ()),
+    ("deep/ts", _KY, _KY_SHA, "", ("source/index.ts", "source/core/*.ts", "source/utils/*.ts"), ()),
 )
+# Written as-is (minimal manifests: semver's own Cargo.toml declares benches and a registry
+# dependency that a sliced checkout can't satisfy).
+EXTRA_FILES = {
+    "deep/rust/Cargo.toml": '[package]\nname = "semver"\nversion = "1.0.28"\nedition = "2021"\n\n[features]\n'
+                            'default = ["std"]\nstd = []\nserde = []\n\n[lib]\npath = "src/lib.rs"\n',
+}
+
+
+_TARBALLS: dict[tuple[str, str], bytes] = {}
 
 
 def _download(repo: str, sha: str) -> bytes:
+    if (repo, sha) in _TARBALLS:  # main/ and deep/ slice the same repos
+        return _TARBALLS[(repo, sha)]
+    _TARBALLS[(repo, sha)] = _fetch(repo, sha)
+    return _TARBALLS[(repo, sha)]
+
+
+def _fetch(repo: str, sha: str) -> bytes:
     url = f"https://codeload.github.com/{repo}/tar.gz/{sha}"
     for attempt in range(4):
         try:
@@ -58,7 +82,7 @@ _MARKER_TAG = "auryn-bench-corpus"
 
 
 def _fingerprint() -> str:
-    return f"{_MARKER_TAG} {hashlib.sha256(repr(SPEC).encode()).hexdigest()[:16]}"
+    return f"{_MARKER_TAG} {hashlib.sha256(repr((SPEC, EXTRA_FILES)).encode()).hexdigest()[:16]}"
 
 
 def materialize(dest: Path) -> Path:
@@ -115,6 +139,9 @@ def _fill(build: Path) -> None:
                 count += 1
         if not count:  # a wrong path or glob must not shrink the corpus silently
             raise SystemExit(f"{repo}@{sha[:8]}: no file matched {sub or '.'}/{globs}")
+    for rel, text in EXTRA_FILES.items():
+        (build / rel).parent.mkdir(parents=True, exist_ok=True)
+        (build / rel).write_text(text)
     (build / ".complete").write_text(_fingerprint() + "\n")
 
 

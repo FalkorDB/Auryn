@@ -7,6 +7,7 @@ metrics end to end; the instruction counts need valgrind and are exercised by th
 from __future__ import annotations
 
 import importlib.util
+import itertools
 import json
 import os
 import subprocess
@@ -32,8 +33,10 @@ def _load_compare():
 
 compare = _load_compare()
 
-# The harness's edit stage appends to these two paths, so the tiny corpus provides both.
-_CORPUS = {
+# The harness's edit stage appends to main/pycore/ingest.py and main/go/mux.go, so the tiny corpus
+# provides both. deep/ is the deep stage's project; the pinned SCIP indexes don't describe it, so the
+# deep pass resolves nothing here -- the stage still runs end to end, which is what this test needs.
+_MAIN = {
     "pycore/ingest.py": (
         "def run_post_hooks(x):\n    return helper(x)\n\n\n"
         "def helper(x):\n    return x + 1\n\n\n"
@@ -49,6 +52,11 @@ _CORPUS = {
     **{f"pycore/chain{m}.py": "".join(
         f"def f{m}_{i}(x):\n    return f{m}_{i + 1}(x)\n\n\n" for i in range(20)) + f"def f{m}_20(x):\n    return x\n"
        for m in range(3)},
+}
+_CORPUS = {
+    **{f"main/{rel}": text for rel, text in _MAIN.items()},
+    "deep/go/go.mod": "module example.com/mux\n\ngo 1.20\n",
+    "deep/go/mux.go": "package mux\n\nfunc Handler() int { return resolve() }\n\nfunc resolve() int { return 1 }\n",
 }
 
 # A known regression, injected through BENCH_PRELUDE: every `related` call also scans the whole graph
@@ -102,7 +110,10 @@ def test_metrics_repeat_and_an_injected_regression_fails_the_gate(corpus, tmp_pa
 
     # A stage restored from a snapshot into another directory (how run.py's cachegrind processes
     # start) reads and answers exactly what the stage did in place.
-    for stage, previous in (("resync_noop", "ingest_cold"), ("resync_edit", "resync_noop"), ("queries", "resync_edit")):
+    chain = ("ingest_cold", "resync_noop", "resync_edit", "deep_prep", "deep", "embed", "queries")
+    for previous, stage in itertools.pairwise(chain):
+        if stage == "deep_prep":
+            continue  # a setup step, not measured
         moved = _run(corpus, tmp_path, f"moved-{stage}", mode=f"native:{stage}",
                      BENCH_RESTORE=str(tmp_path / "snaps" / previous))["stages"][stage]
         for name in ("db_read_queries", "db_read_records", "db_write_queries", "answer_bytes", "graph_hash"):
