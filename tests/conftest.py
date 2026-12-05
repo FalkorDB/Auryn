@@ -207,12 +207,18 @@ def falkordb_connection(tmp_path_factory):
         try:
             from redislite.falkordb_client import FalkorDB as EmbeddedFalkorDB
         except ImportError as e:  # embedded is an optional extra
-            if os.name == "nt":
-                # The embedded backend (redislite/falkordblite) is POSIX-only and there's no native
-                # Windows redis/valkey server, so DB-backed tests can't run on Windows -- skip them
-                # rather than error, so the Windows CI job (and local Windows dev) can still run the
-                # backend-free suite. Point at a server (AURYN_TEST_BACKEND=server) to run them.
-                pytest.skip("embedded FalkorDB is POSIX-only; DB-backed tests are skipped on Windows")
+            from auryn.core.platform_support import local_backend_supported
+
+            if not local_backend_supported():
+                # The embedded backend (redislite/falkordblite) doesn't exist here: it is POSIX-only
+                # (no native Windows redis/valkey server) and ships no Intel-macOS build. Skip the
+                # DB-backed tests rather than error, so the Windows CI job (and local dev on those
+                # platforms) can still run the backend-free suite. Point at a server
+                # (AURYN_TEST_BACKEND=server) to run them.
+                pytest.skip(
+                    "no embedded FalkorDB on this platform (native Windows / Intel macOS); "
+                    "DB-backed tests are skipped -- set AURYN_TEST_BACKEND=server to run them"
+                )
             raise RuntimeError(
                 "Embedded test backend needs the 'embedded' extra. Install it "
                 "(`pip install 'auryn-core[embedded]'`, already in the dev group) or run "
