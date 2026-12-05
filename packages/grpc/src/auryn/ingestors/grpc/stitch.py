@@ -215,13 +215,10 @@ def _stitch_servers(writer, rpc_by_key, rpcsets, present) -> list[GraphEdge]:
     # name and continues the walk only when that name resolves to a UNIQUE in-project type (else it is a
     # leaf: still matched against the service, never traversed).
     name_of: dict[str, str] = {}            # every type id -> its simple name (a traversed base's own name)
-    ids_of_name: dict[str, set[str]] = {}   # simple name -> id(s), to resolve a unique external base name
     for cid, cname in writer.ro_query(
         f"MATCH (c) WHERE {_TYPE_LABELS} AND c.name IS NOT NULL RETURN c.id, c.name"
     ).result_set:
-        sn = _simple_name(str(cname))
-        name_of[str(cid)] = sn
-        ids_of_name.setdefault(sn, set()).add(str(cid))
+        name_of[str(cid)] = _simple_name(str(cname))
     super_ids: dict[str, set[str]] = {}     # type id -> IN-PROJECT base type ids (exact edge targets)
     for cid, bid in writer.ro_query(
         f"MATCH (c)-[:EXTENDS|IMPLEMENTS|EMBEDS]->(b) WHERE {_TYPE_LABELS} RETURN c.id, b.id"
@@ -247,14 +244,13 @@ def _stitch_servers(writer, rpc_by_key, rpcsets, present) -> list[GraphEdge]:
                 if bid not in seen:
                     seen.add(bid)
                     stack.append(bid)
-            for bname in ext_supers.get(cur, ()):       # external: property-carried name
+            for bname in ext_supers.get(cur, ()):       # external: property-carried name -> LEAF only
                 names.add(bname)
-                resolved = ids_of_name.get(_simple_name(bname), ())
-                if len(resolved) == 1:                  # a UNIQUE in-project type -> keep walking through it
-                    bid = next(iter(resolved))
-                    if bid not in seen:
-                        seen.add(bid)
-                        stack.append(bid)
+                # Deliberately do NOT resolve an external name into a same-named in-project type and walk
+                # on: a truly in-project base is already reached via its exact EXTENDS/IMPLEMENTS/EMBEDS edge
+                # (above), so a name here means the declaration is OUTSIDE the repo (a build-generated
+                # `<Svc>ImplBase`/`<Svc>Servicer`). Jumping into a coincidental lookalike in another package
+                # could inherit that package's unrelated gRPC ancestors -- a false IMPLEMENTS_RPC link.
         return names
 
     for cid in type_methods:  # candidate handler types only
@@ -344,20 +340,20 @@ def _stitch_registrations(writer, rpc_by_key, present) -> list[GraphEdge]:
 
 
 def _service_in_descriptor(target: str, present: set[str]) -> str | None:
-    """The service a registration descriptor names: `pkg.PaymentService.service` -> 'paymentservice' when
-    PaymentService is a known service. PREFER the segment immediately before a descriptor marker
-    (`.service` / `.getServiceDescriptor()`) -- that is the service type itself, so a PACKAGE that happens
-    to share a name with another service can't win. Fall back to any segment matching a present service
-    (qualified-name shapes with no marker)."""
+    """The service a gRPC registration descriptor names: the segment immediately before a descriptor
+    MARKER (`.service` / `.getServiceDescriptor()`), e.g. `pkg.PaymentService.service` -> 'paymentservice'.
+    Node gRPC always names the service that way, so the marker is REQUIRED and AUTHORITATIVE:
+
+    - no marker -> None. The registration signal (an object-literal of callables) is generic, so a call
+      that isn't a gRPC registration -- `configure({charge: fn}, "PaymentService")` -- carries a bare
+      string, not an `X.service` descriptor, and must not be mistaken for one.
+    - marker present but its service isn't a known contract -> None, NOT a loose fallback to some other
+      segment (a package sharing a service's name must not win)."""
     segs = target.replace("::", ".").split(".")
     for i, seg in enumerate(segs):
         if i > 0 and seg.lower().rstrip("()") in ("service", "getservicedescriptor"):
             cand = segs[i - 1].lower()
-            if cand in present:
-                return cand
-    for seg in segs:
-        if seg.lower() in present:
-            return seg.lower()
+            return cand if cand in present else None
     return None
 
 

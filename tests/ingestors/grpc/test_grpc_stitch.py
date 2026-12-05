@@ -477,14 +477,19 @@ def test_stitch_cross_package_base_no_false_link(graph, tmp_path):
     assert linked == ["AImpl"]  # BImpl's lookalike base must not resolve
 
 
-def test_service_in_descriptor_prefers_marker_segment():
-    """The descriptor's service is the segment before `.service`/`.getServiceDescriptor()`, not just any
-    segment that happens to match a present service -- so a PACKAGE sharing a service's name can't win."""
+def test_service_in_descriptor_requires_authoritative_marker():
+    """The descriptor's service is the segment before `.service`/`.getServiceDescriptor()`. The marker is
+    REQUIRED and AUTHORITATIVE: a package sharing a service's name can't win, a marker whose service isn't
+    a known contract yields None (no loose fallback), and a bare string from a non-gRPC call is not a
+    descriptor at all -- so a generic `configure({charge: fn}, "PaymentService")` can't false-link."""
     present = {"payment", "paymentservice"}
     assert _service_in_descriptor("payment.PaymentService.service", present) == "paymentservice"
     assert _service_in_descriptor("pkg.PaymentService.getServiceDescriptor()", present) == "paymentservice"
-    # no marker -> fall back to any segment matching a present service
-    assert _service_in_descriptor("pkg.PaymentService", {"paymentservice"}) == "paymentservice"
+    # marker present but its service isn't a known contract -> None (not a fallback to the package)
+    assert _service_in_descriptor("payment.UnknownService.service", {"payment"}) is None
+    # no marker -> not a gRPC descriptor
+    assert _service_in_descriptor("PaymentService", {"paymentservice"}) is None
+    assert _service_in_descriptor("pkg.PaymentService", {"paymentservice"}) is None
     assert _service_in_descriptor("nothing.matches.here", {"paymentservice"}) is None
 
 
