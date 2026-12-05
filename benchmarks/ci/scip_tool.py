@@ -99,6 +99,8 @@ def _record(corpus: Path, work: Path = RECORD_WORK) -> None:
         found = os.environ.get(var) or os.environ.get(override) or shutil.which(tool)
         if not found:
             raise SystemExit(f"{tool} not found: put it on PATH or set {override}")
+        if os.sep not in found:  # a bare name: search PATH, as Auryn's own lookup does
+            found = shutil.which(found) or found
         os.environ[var] = str(Path(found).resolve())  # the wrapper runs from the indexed directory
     os.environ.update(wrappers(work / "bin"))
     staged = Path(tempfile.mkdtemp(prefix="scip-", dir=PINNED.parent))  # the pins change only on success
