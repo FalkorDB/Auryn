@@ -161,6 +161,10 @@ def test_side_panel_interactions(browser_name, playwright, viewer_url):
         page.set_viewport_size({"width": 500, "height": 900})
         page.wait_for_function("document.querySelector('#side-resizer').getAttribute('aria-valuenow') === '420'")
         assert page.evaluate("localStorage.getItem('auryn.sidePanelWidth')") == "544"
+        handle.focus()
+        page.keyboard.press("ArrowRight")  # blocked by the viewport clamp: must not overwrite the saved width
+        assert handle.get_attribute("aria-valuenow") == "420"
+        assert page.evaluate("localStorage.getItem('auryn.sidePanelWidth')") == "544"
         page.set_viewport_size({"width": 1400, "height": 900})
         page.wait_for_function("document.querySelector('#side-resizer').getAttribute('aria-valuenow') === '544'", timeout=5_000)
 

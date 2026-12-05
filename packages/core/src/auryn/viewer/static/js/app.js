@@ -114,6 +114,8 @@ function initSidePanel() {
     else if (event.key === "End") width = maxSidePanelWidth();
     else return;
     event.preventDefault();
+    // A step the viewport clamp blocks changes nothing on screen: don't let it overwrite the saved width.
+    if (clampSideWidth(width) === Math.round(sidePanelWidth())) return;
     setSidePanelWidth(width);
   });
   window.addEventListener("resize", () => {
