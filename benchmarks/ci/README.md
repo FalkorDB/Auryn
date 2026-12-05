@@ -40,8 +40,9 @@ The job summary lists what moved. If the regression is an intended trade-off, ad
 **`perf-regression-accepted`** label: the check re-runs and passes, still showing the regressions.
 When the PR merges, its numbers become the new baseline.
 
-The summary also notes when the resulting graph differs from the base's. A big drop in work next to
-an output change is usually an output change, not a speedup.
+The summary also notes when the resulting graph differs from the base's: any label, id, edge or
+property, ignoring timestamps and Auryn's internal `_`-prefixed bookkeeping. A big drop in work next
+to an output change is usually an output change, not a speedup.
 
 A measurement that breaks also fails the check: a tool call that errors, a query the profiler
 can't take, or a metric the base had and the PR lost. A broken benchmark can't pass as a fast one.
@@ -62,9 +63,12 @@ Database counts, answer size and memory need only the embedded FalkorDB, so they
 does: macOS and recent Linux, not native Windows or Linux older than glibc 2.39 (Ubuntu 22.04):
 
 ```bash
-python benchmarks/ci/corpus.py /tmp/bench-corpus
+python benchmarks/ci/corpus.py /tmp/bench-corpus     # rebuilds itself if corpus.py's spec changed
 python benchmarks/ci/run.py --python .venv/bin/python --corpus /tmp/bench-corpus --out head.json --no-valgrind
-python benchmarks/ci/compare.py --base base.json --head head.json   # base.json: same, on another checkout
+# The baseline: THIS checkout's run.py, with the other checkout's interpreter (as CI does -- an older
+# checkout may not have benchmarks/ci at all).
+python benchmarks/ci/run.py --python ../base/.venv/bin/python --corpus /tmp/bench-corpus --out base.json --no-valgrind
+python benchmarks/ci/compare.py --base base.json --head head.json
 ```
 
 Instruction counts need Linux, valgrind ≥ 3.22 and a C compiler (drop `--no-valgrind`). On macOS,
@@ -72,7 +76,8 @@ run inside `ubuntu:24.04` with `apt install valgrind gcc`.
 
 ## Changing it
 
-- **Add a stage:** add it to `harness.STAGES` and `run.STAGES`, and give it a title in
+- **Add a stage:** add it to `harness.STAGES`, `run.STAGES` and `run._LONGEST_FIRST` (the
+  cachegrind start order; a stage missing there raises), and give it a title in
   `compare.STAGE_TITLES`.
 - **Change the corpus or the query list:** the PR gate is unaffected (it measures both sides on the
   PR's corpus and queries), but the history charts step, so do it in its own PR.
