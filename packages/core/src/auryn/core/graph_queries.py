@@ -266,17 +266,31 @@ def _file_paths(graph: Graph, node_ids: list[str]) -> dict[str, str]:
     rows = graph.ro_query(
         "MATCH (n:Entity) WHERE n.id IN $ids "
         "OPTIONAL MATCH (f:File)-[:DEFINES]->(n) "
-        "WITH n, head(collect(f.path)) AS defined_in "
-        f"OPTIONAL MATCH (n)<-[:{_CONTAINS}*1..{_CONTAINS_DEPTH}]-(m) WHERE m.file_path IS NOT NULL "
-        "RETURN n.id, coalesce(n.file_path, n.file), defined_in, head(collect(m.file_path))",
+        # min(), not head(collect()): deterministic when several Files DEFINE the same node.
+        "RETURN n.id, coalesce(n.file_path, n.file), min(f.path)",
         {"ids": list(node_ids)},
         timeout=DEFAULT_QUERY_TIMEOUT_MS,
     ).result_set
     out = {}
-    for nid, own, defined_in, inherited in rows:
-        path = own or defined_in or inherited
+    for nid, own, defined_in in rows:
+        path = own or defined_in
         if path:
             out[str(nid)] = str(path)
+    rest = [str(r[0]) for r in rows if str(r[0]) not in out]
+    if rest:
+        # The containment fallback is a separate, NON-optional MATCH on purpose: under OPTIONAL MATCH
+        # (or a pattern comprehension) FalkorDB plans the variable-length traversal from an All Node
+        # Scan of `m` instead of from the bound `n` -- seconds per call on a 100k-node graph
+        # (4.2 s for 242 ids on FalkorDB's own repo, vs 2 ms for this form).
+        for nid, inherited in graph.ro_query(
+            "MATCH (n:Entity) WHERE n.id IN $ids "
+            f"MATCH (n)<-[:{_CONTAINS}*1..{_CONTAINS_DEPTH}]-(m) WHERE m.file_path IS NOT NULL "
+            "RETURN n.id, head(collect(m.file_path))",
+            {"ids": rest},
+            timeout=DEFAULT_QUERY_TIMEOUT_MS,
+        ).result_set:
+            if inherited:
+                out[str(nid)] = str(inherited)
     return out
 
 
@@ -638,7 +652,7 @@ def node_summary(graph: Graph, node_id: str) -> dict | None:
     ).result_set
     if not rows:
         return None
-    return serialize_node_lean(rows[0][0])
+    return _attach_file_paths(graph, [serialize_node_lean(rows[0][0])])[0]
 
 
 def git_tracked_projects(graph: Graph) -> list[dict]:
@@ -871,7 +885,7 @@ def related(
             if prev is not rec and prev["direction"] != dir_label:
                 prev["direction"] = "both"  # a node reached both inward and outward
 
-    related_nodes = sorted(seen.values(), key=lambda r: (r.get("name") or ""))
+    related_nodes = _attach_file_paths(graph, sorted(seen.values(), key=lambda r: (r.get("name") or "")))
     return {
         "center": center,
         "direction": direction,
@@ -917,6 +931,10 @@ def get_entities(graph: Graph, ids: Sequence[str], fields: Sequence[str] | None 
                 "properties": {k: v for k, v in props.items() if k in want},
             }
         by_id[full["id"]] = full
+    if want is None or "file_path" in want:
+        # Most ingestors (Rust, Go, Java, C++, C#) store no `file_path` on a symbol: the File that
+        # DEFINES it is where it lives. Fill it in the way locate/get_context already do.
+        _attach_file_paths(graph, list(by_id.values()))
     entities = [by_id[i] for i in ids if i in by_id]
     missing = [i for i in ids if i not in by_id]
     return {"entities": entities, "missing": missing, "truncated": truncated}
@@ -1238,7 +1256,7 @@ def _call_neighbors(graph: Graph, node_id: str, direction: str, max_depth: int, 
         "center": center,
         "direction": direction,
         "max_depth": max_depth,
-        "nodes": [serialize_node_min(row[0]) for row in rows[:limit]],
+        "nodes": _attach_file_paths(graph, [serialize_node_min(row[0]) for row in rows[:limit]]),
         "edges": edges,
         "edges_truncated": len(edge_rows) > edge_limit,
         "truncated": truncated,
@@ -1337,7 +1355,7 @@ def shortest_path(
     # NB: serialize_node_LEAN (not _min) here -- shortest_path also backs the viewer's /path endpoint,
     # whose nodes replace cached data the inspector reads from node.properties; min would strip the
     # id/qualified_name/signature the viewer shows. Paths are short, so the token cost is negligible.
-    path_nodes = [serialize_node_lean(n) for n in path.nodes()]
+    path_nodes = _attach_file_paths(graph, [serialize_node_lean(n) for n in path.nodes()])
     # A relationship carries only its endpoints' *internal* ids; map them back to
     # the real string ids via the path's own nodes so each edge renders with its
     # true direction (which, for an undirected match, may run opposite to the way
