@@ -1039,8 +1039,8 @@ class _HookStamp:
 
     - the target tree sha -- for a working tree, a hash of every git-visible file's content, so an
       uncommitted edit (or a `.proto` no language owns) changes it;
-    - the source filter and the dependency policy (include/exclude dirs and suffixes, whether vendored
-      deps are kept: what the hooks' file listings see);
+    - the source filter, the dependency policy and the generated-file policy (what the hooks' file
+      listings see);
     - the hook set and toggles, each hook plugin's version and a hash of each pure hook's module (an
       upgrade or an edited local hook re-runs);
     - the graph's node and edge totals (O(1) in FalkorDB) -- catching another repo's ingest or an
@@ -1073,6 +1073,7 @@ class _HookStamp:
         import json
 
         from auryn.core.dep_policy import ingest_deps_enabled
+        from auryn.core.generated import detection_enabled
         from auryn.core.graph_client import _CATALOG_UNREADABLE
         from auryn.core.registry import discover_graph_enrichments, enrichment_plugin_versions
 
@@ -1088,7 +1089,7 @@ class _HookStamp:
             return None
         catalog = sorted(json.dumps(row, sort_keys=True, default=str) for row in catalog or ())
         hooks = sorted((name, h.phase, _module_digest(h.run)) for name, h in hooks_now.items() if h.pure)
-        return json.dumps([*self._inputs, ingest_deps_enabled(), hooks, enrichment_plugin_versions(),
+        return json.dumps([*self._inputs, ingest_deps_enabled(), detection_enabled(), hooks, enrichment_plugin_versions(),
                            totals, catalog])
 
     def clear(self) -> None:
@@ -1115,6 +1116,19 @@ class _HookStamp:
             tmp.replace(self._path)
         except OSError:
             logger.debug("Couldn't record the post-hook stamp (the next no-op re-runs hooks)", exc_info=True)
+            return
+        self._prune()
+
+    def _prune(self, max_age_days: int = 30) -> None:
+        """Drop stamps not refreshed in a month (a local daemon restart, which changes its port, or a
+        deleted repo leaves its stamp behind). A pruned stamp only costs one hook re-run."""
+        cutoff = time.time() - max_age_days * 86400
+        try:
+            for f in self._path.parent.iterdir():
+                if f != self._path and f.stat().st_mtime < cutoff:
+                    f.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _backend_id(writer) -> str:

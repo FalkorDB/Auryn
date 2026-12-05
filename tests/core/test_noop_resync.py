@@ -283,3 +283,19 @@ def test_a_callable_objects_digest_follows_its_class_module():
             pass
 
     assert _module_digest(Hook()) == _module_digest(test_a_callable_objects_digest_follows_its_class_module) != ""
+
+
+def test_stale_stamps_are_pruned(graph, tmp_path, probes):
+    import os
+    import time
+
+    from auryn.core.home import run_dir
+
+    stamps = run_dir() / "hook-stamps"
+    stamps.mkdir(parents=True, exist_ok=True)
+    old, fresh = stamps / "old", stamps / "fresh"
+    old.write_text("x"); fresh.write_text("x")
+    month_ago = time.time() - 31 * 86400
+    os.utime(old, (month_ago, month_ago))
+    _ingest(GraphWriter(graph), _repo(tmp_path))
+    assert not old.exists() and fresh.exists()
