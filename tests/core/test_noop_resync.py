@@ -190,9 +190,14 @@ def test_force_hooks_flag_is_process_local(graph, tmp_path, probes, monkeypatch)
 
     from auryn.core import ingest
 
+    from auryn import cli
+
     writer, repo = GraphWriter(graph), _repo(tmp_path)
     _ingest(writer, repo)
-    monkeypatch.setattr(ingest, "FORCE_HOOKS", True)
+    monkeypatch.setattr(ingest, "FORCE_HOOKS", False)  # restored after the test
+    monkeypatch.delenv("AURYN_FORCE_HOOKS", raising=False)
+    cli._set_force_hooks(None, None, True)  # what --force-hooks does
+    assert ingest.FORCE_HOOKS
     _ingest(writer, repo)
     assert probes["pure"] == 2
     assert "AURYN_FORCE_HOOKS" not in os.environ  # nothing a spawned daemon would inherit
@@ -208,3 +213,22 @@ def test_pending_or_failed_deep_work_is_never_a_noop(graph, tmp_path, probes, mo
     _ingest(writer, repo)
     _ingest(writer, repo)
     assert probes["pure"] == 3  # nor stamped: still re-run on the next sync
+
+
+@pytest.mark.parametrize("module", ["auryn.ingestors.orm.stitch", "auryn.ingestors.docker.stitch"])
+def test_a_hook_reports_a_db_failure_instead_of_an_empty_result(module):
+    # An empty result would be stamped as a success and never retried by a no-op.
+    import importlib
+
+    stitch = importlib.import_module(module).stitch
+
+    class Failing:
+        def __init__(self, msg):
+            self.msg = msg
+
+        def ro_query(self, *a, **kw):
+            raise RuntimeError(self.msg)
+
+    assert stitch(Failing("ERR operation on empty key")) is None
+    with pytest.raises(RuntimeError, match="connection reset"):
+        stitch(Failing("connection reset"))
