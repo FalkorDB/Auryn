@@ -262,8 +262,23 @@ def test_ensure_importable_leaves_a_satisfying_version_alone(monkeypatch):
     _fake_installed(monkeypatch, {"json-dist": "0.13.1"})
     monkeypatch.setattr(plugins, "install_plugin", lambda *a, **k: pytest.fail("must not reinstall"))
     plugins.ensure_importable("json", "json-dist>=0.13.1", auto_install=True)
-    _fake_installed(monkeypatch, {"json-dist": "1.0rc1"})  # pre-release tags compare by release
+    _fake_installed(monkeypatch, {"json-dist": "1.0rc1"})  # a pre-release of a LATER release is fine
     plugins.ensure_importable("json", "json-dist>=0.13.1", auto_install=True)
+
+
+def test_version_satisfies_follows_pep440_for_the_floor_release():
+    floor = (0, 13, 1)
+    assert plugins._satisfies("0.13.1", floor)
+    assert plugins._satisfies("0.13.1.post1", floor)
+    assert plugins._satisfies("0.13.1+local", floor)
+    assert plugins._satisfies("0.13.10", floor)
+    assert plugins._satisfies("1.0rc1", floor)
+    assert plugins._satisfies("0.13.1.0", floor)  # trailing zeros pad
+    assert not plugins._satisfies("0.13.1rc1", floor)
+    assert not plugins._satisfies("0.13.1.dev2", floor)
+    assert not plugins._satisfies("0.13.1b1", floor)
+    assert not plugins._satisfies("0.13.0", floor)
+    assert not plugins._satisfies("0.10.0", floor)
 
 
 def test_ensure_importable_keeps_an_old_version_with_a_warning_when_install_is_off(monkeypatch, caplog):

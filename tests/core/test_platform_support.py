@@ -26,10 +26,25 @@ def native_windows(monkeypatch):
 
 
 def test_supported_off_native_windows():
-    # Mirrors the real host: local is supported everywhere EXCEPT native Windows. On the POSIX
-    # runners (Linux/macOS/WSL2) that's True; on the native-Windows CI runner it's False -- either
-    # way local_backend_supported() must agree with platform_support.IS_NATIVE_WINDOWS.
-    assert local_backend_supported() is (not platform_support.IS_NATIVE_WINDOWS)
+    # Mirrors the real host: local is supported everywhere EXCEPT native Windows and Intel macOS.
+    # On the Linux / Apple-silicon runners that's True; on the native-Windows CI runner it's False.
+    expected = not (platform_support.IS_NATIVE_WINDOWS or platform_support.IS_INTEL_MAC)
+    assert local_backend_supported() is expected
+
+
+def test_intel_mac_is_gated_like_windows(monkeypatch, tmp_path):
+    # falkordblite has no Intel-macOS build: the local path must stop with a clear message
+    # (pointing at a remote FalkorDB) instead of attempting an install that can't succeed.
+    monkeypatch.setattr(platform_support, "IS_NATIVE_WINDOWS", False)
+    monkeypatch.setattr(platform_support, "IS_INTEL_MAC", True)
+    assert not local_backend_supported()
+    assert "Intel macOS" in platform_support._INTEL_MAC_MESSAGE
+    assert "--backend remote" in platform_support._INTEL_MAC_MESSAGE
+    monkeypatch.setenv("AURYN_HOME", str(tmp_path / "cg"))
+    with pytest.raises(RuntimeError):
+        sm.ensure_server(Backend(mode="local"))
+    cfg = sm.ensure_server(Backend(mode="remote", host="db.example", port=6400))
+    assert (cfg.host, cfg.port) == ("db.example", 6400)
 
 
 def test_ensure_server_local_raises_on_native_windows(native_windows, tmp_path, monkeypatch):

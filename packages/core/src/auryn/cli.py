@@ -1611,10 +1611,14 @@ def quickstart(path: str | None, db_path: str | None, graph_name: str, project_n
     from auryn.core.platform_support import local_backend_supported
     from auryn.viewer.app import create_app
 
-    if not local_backend_supported():  # embedded falkordb-lite is POSIX-only; no remote fallback here
+    if not local_backend_supported():  # no embedded falkordb-lite here (Windows, Intel Mac); no remote fallback
+        from auryn.core.platform_support import IS_INTEL_MAC
+
+        where = "Intel macOS" if IS_INTEL_MAC else "native Windows"
+        alternative = "Use" if IS_INTEL_MAC else "Run it inside WSL2, or use"
         raise click.ClickException(
-            "quickstart needs the embedded falkordb-lite, which isn't supported on native Windows. "
-            "Run it inside WSL2, or use a remote FalkorDB with the split workflow:\n"
+            f"quickstart needs the embedded falkordb-lite, which isn't supported on {where}. "
+            f"{alternative} a remote FalkorDB with the split workflow:\n"
             "  auryn install --backend remote --host HOST --port PORT\n"
             "  auryn ingest PATH  &&  auryn view"
         )

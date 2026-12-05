@@ -193,10 +193,20 @@ def _version_floor(spec: str) -> tuple[str, tuple[int, ...]] | None:
     return match.group(1), tuple(int(part) for part in match.group(2).split("."))
 
 
-def _release(version: str) -> tuple[int, ...]:
-    """The leading numeric release of a version string: '0.13.1rc1' -> (0, 13, 1)."""
+def _satisfies(version: str, minimum: tuple[int, ...]) -> bool:
+    """Whether `version` meets the `>=` floor `minimum`, by its numeric release. As in PEP 440, a
+    pre-release or dev build of the floor release itself ('0.13.1rc1', '0.13.1.dev2' for >=0.13.1)
+    is below it; a post-release ('0.13.1.post1') or local build ('0.13.1+abc') is not."""
     match = re.match(r"\d+(?:\.\d+)*", version)
-    return tuple(int(part) for part in match.group(0).split(".")) if match else ()
+    if not match:
+        return False
+    release = tuple(int(part) for part in match.group(0).split("."))
+    width = max(len(release), len(minimum))
+    release, floor = release + (0,) * (width - len(release)), minimum + (0,) * (width - len(minimum))
+    if release != floor:
+        return release > floor
+    suffix = version[match.end():].lower().lstrip(".-_")
+    return not re.match(r"(a|alpha|b|beta|c|rc|pre|preview|dev)\d*", suffix)
 
 
 def _ensure_version_floor(spec: str, auto_install: bool | None) -> None:
@@ -211,7 +221,7 @@ def _ensure_version_floor(spec: str, auto_install: bool | None) -> None:
         installed = importlib.metadata.version(name)
     except importlib.metadata.PackageNotFoundError:
         return  # not installed: the import fails and the regular install path handles it
-    if _release(installed) >= minimum:
+    if _satisfies(installed, minimum):
         return
     if auto_install_enabled(auto_install) and install_plugin(spec, label="dependency"):
         logger.info("Upgraded %s %s -> %r", name, installed, spec)
