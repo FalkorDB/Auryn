@@ -175,9 +175,10 @@ def test_growth_from_zero_renders_as_from_zero():
     assert "| from 0 |" in text and "🔴" in text
 
 
-def test_a_deep_pass_that_does_not_take_fails_the_run(corpus, tmp_path):
-    # The pinned indexes don't describe this tiny corpus, so its deep project can't go deep: with the
-    # guard on (as run.py sets it for the real corpus) that must fail, not read as less work.
+def test_a_missing_or_shallow_deep_project_fails_the_run(corpus, tmp_path):
+    # This tiny corpus has only a Go deep project, so the guard (run.py sets it for the real corpus)
+    # fails on the missing Rust/TypeScript projects: a skipped language must fail, not read as less
+    # work. (The shallow-project half is exercised on CI: drop a pinned index and the run fails.)
     env = dict(os.environ, PYTHONHASHSEED="0", AURYN_PARSE_WORKERS="1", AURYN_AUTO_INSTALL="0", AURYN_EMBED="0",
                AURYN_HOME=str(tmp_path / "home"), BENCH_WORKDIR=str(tmp_path / "w"), BENCH_REQUIRE_DEEP="1")
     res = subprocess.run([sys.executable, str(HARNESS), "native:deep", str(corpus), str(tmp_path / "o.json")],

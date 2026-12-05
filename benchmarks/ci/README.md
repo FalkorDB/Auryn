@@ -112,5 +112,5 @@ run inside `ubuntu:24.04` with `apt install valgrind gcc`.
 - The corpus is small, so it doesn't exercise scale. A quadratic slowdown that only appears on large
   repos can pass. Scaling checks (1× vs 2× corpus) are a possible next step.
 - Not measured: the viewer; embedding-model inference and Python's deep pass (jedi), for the reasons
-  under "Stand-ins" above; and the C#, Java and C++ deep passes, which run the project's own build
-  (opt-in in Auryn too) -- not something to execute on every PR.
+  under "Stand-ins" above; and the C#, Java and C++ deep passes, which build the project (Roslyn needs the .NET SDK; Java and
+  C++ run the project's own build, opt-in in Auryn too) -- not something to execute on every PR.
