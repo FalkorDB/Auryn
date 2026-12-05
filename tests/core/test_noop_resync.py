@@ -1,0 +1,129 @@
+"""A no-op resync does (almost) no database work (#928): pure post hooks and the lexical backfill are
+skipped when nothing changed, the stale-language probe is an index seek scoped to this project, the
+schema setup creates only what's missing, and the git-info purge doesn't write when there's nothing
+to purge."""
+
+from __future__ import annotations
+
+import pytest
+from auryn.core import registry
+from auryn.core.graph_client import GraphWriter
+from auryn.core.ingest import ingest_directory
+from auryn.core.registry import GraphEnrichment
+
+
+@pytest.fixture
+def probes():
+    """A pure and a non-pure hook that count their runs."""
+    runs = {"pure": 0, "impure": 0}
+
+    def make(kind):
+        def run(writer, repo, target_sha):
+            runs[kind] += 1
+            return {"ran": runs[kind]}
+        return run
+
+    registry.register_graph_enrichment(GraphEnrichment("zz-pure-probe", make("pure"), order=998, pure=True))
+    registry.register_graph_enrichment(GraphEnrichment("zz-impure-probe", make("impure"), order=999))
+    try:
+        yield runs
+    finally:
+        registry._ENRICHMENT_REGISTRY.pop("zz-pure-probe", None)
+        registry._ENRICHMENT_REGISTRY.pop("zz-impure-probe", None)
+
+
+def _repo(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "m.py").write_text("def foo():\n    return bar()\n\n\ndef bar():\n    return 1\n")
+    return repo
+
+
+def _ingest(writer, repo, **kw):
+    return ingest_directory(writer, str(repo), project_name="p", deep="off", auto_install=False, **kw)
+
+
+def test_a_noop_resync_skips_pure_hooks_until_something_changes(graph, tmp_path, probes, monkeypatch):
+    writer, repo = GraphWriter(graph), _repo(tmp_path)
+
+    _ingest(writer, repo)
+    assert probes == {"pure": 1, "impure": 1}
+
+    # Nothing changed: the pure hook is skipped, a hook that didn't declare itself pure still runs.
+    rep = _ingest(writer, repo)
+    assert probes == {"pure": 1, "impure": 2}
+    assert "zz-pure-probe" not in rep.enrichments
+
+    # A source change (even uncommitted -- this isn't a git repo at all) re-runs everything.
+    (repo / "m.py").write_text("def foo():\n    return 2\n")
+    _ingest(writer, repo)
+    assert probes == {"pure": 2, "impure": 3}
+    _ingest(writer, repo)
+    assert probes["pure"] == 2  # ...and the next no-op skips again
+
+    # Another writer changing the graph (another repo's ingest, an importer) re-runs it: a pure hook
+    # may read across repos.
+    graph.query("CREATE (:Function {id: 'other://x', name: 'x'})")
+    _ingest(writer, repo)
+    assert probes["pure"] == 3
+
+    # Explicitly asking for hooks always runs them.
+    _ingest(writer, repo, enrichment_only=("zz-pure-probe",))
+    assert probes["pure"] == 4
+    monkeypatch.setenv("AURYN_FORCE_HOOKS", "1")
+    _ingest(writer, repo)
+    assert probes["pure"] == 5
+
+
+def test_a_failed_hook_is_retried_by_the_next_noop(graph, tmp_path, probes):
+    writer, repo = GraphWriter(graph), _repo(tmp_path)
+    fail = {"on": True}
+
+    def flaky(writer, repo, target_sha):
+        if fail["on"]:
+            raise RuntimeError("boom")
+        return {"ok": True}
+
+    registry.register_graph_enrichment(GraphEnrichment("zz-flaky", flaky, order=997, pure=True))
+    try:
+        rep = _ingest(writer, repo)
+        assert "error" in rep.enrichments["zz-flaky"]
+        fail["on"] = False
+        rep = _ingest(writer, repo)  # nothing changed, but the last pass didn't complete: no skip
+        assert rep.enrichments["zz-flaky"] == {"ok": True}
+        assert probes["pure"] == 2
+    finally:
+        registry._ENRICHMENT_REGISTRY.pop("zz-flaky", None)
+
+
+def test_another_projects_nodes_dont_trigger_this_projects_cleanup(graph, tmp_path):
+    # Another repo's C++ subgraph in the same graph used to make every Python-only sync of this one
+    # import and run the C++ engine "to clean up" (and the probe scanned every node to find it).
+    graph.query("CREATE (:Project {id: 'cpp://other', name: 'other'})")
+    rep = _ingest(GraphWriter(graph), _repo(tmp_path))
+    assert "cpp" not in {r.language for r in rep.languages}
+
+
+def test_setup_schema_creates_only_what_is_missing(graph):
+    from auryn.ingestors.python.schema import NODE_SCHEMAS
+
+    writer = GraphWriter(graph)
+    graph.query("CREATE (:Bootstrap {id: 'b'})")  # a graph key, so the catalog can be read
+    writer.setup_schema(NODE_SCHEMAS)
+    calls = []
+    writer._create_range_index = lambda *a: calls.append(("range", a))
+    writer._create_unique_constraint = lambda *a: calls.append(("unique", a))
+    writer.setup_schema(NODE_SCHEMAS)
+    assert calls == []  # everything exists: no rejected "already exists" round trips
+
+
+def test_git_info_purge_does_not_write_when_there_is_nothing_to_purge(graph):
+    from auryn.core.git_info import purge_git_info
+
+    writer = GraphWriter(graph)
+    graph.query("CREATE (:Bootstrap {id: 'b'})")
+    writes = []
+    real = writer.query
+    writer.query = lambda *a, **kw: (writes.append(a[0]), real(*a, **kw))[1]
+    assert purge_git_info(writer) == 0
+    assert writes == []

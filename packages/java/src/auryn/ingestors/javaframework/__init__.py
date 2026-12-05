@@ -7,6 +7,6 @@ synthesize.py (the Java analogue of pyframework)."""
 from auryn.core.registry import GraphEnrichment, register_graph_enrichment
 from auryn.ingestors.javaframework.synthesize import run as _run
 
-register_graph_enrichment(GraphEnrichment(name="java-routes", run=_run))
+register_graph_enrichment(GraphEnrichment(name="java-routes", run=_run, pure=True))
 
 __all__ = ["_run"]

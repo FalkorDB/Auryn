@@ -51,6 +51,16 @@ All notable changes to Auryn are documented here. The format is based on
   http2.Framer.ReadFrame` now resolves end-to-end.
 
 ### Fixed
+- **A no-op resync is nearly free (#928).** Re-syncing an unchanged tree read about as many
+  records as a cold ingest and issued ~200 queries that changed nothing. Now it writes nothing and
+  reads a few dozen records (on the benchmark corpus: 51 → 0 writes, ~23,000 → 47 records read), and
+  a one-commit resync reads ~37% fewer records. Built-in post hooks declare themselves `pure` and are
+  skipped when neither the tree, the hook set and versions, nor the graph changed since they last
+  succeeded. Local and third-party hooks still run every time unless they declare `pure=True`, and
+  `--force-hooks` (or `AURYN_FORCE_HOOKS=1`) runs everything. The stale-language check is an index
+  seek on this project's own Project node: it no longer scans every node, and another repo's C/C++
+  nodes no longer trigger this repo's cleanup. Schema setup creates only missing indexes, and the
+  git-info purge skips its deletes when there's nothing to purge. No graph schema change.
 - **Embedded mode now works on Ubuntu 22.04, Debian 12, RHEL 9 and Amazon Linux 2023.** The
   `embedded` extra now requires `falkordblite>=0.13.1`. It ships `manylinux_2_34` wheels and
   bundles FalkorDB's RHEL 9 module, which needs glibc 2.34 instead of 2.39. Before that release,

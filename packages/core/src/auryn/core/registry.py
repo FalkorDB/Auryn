@@ -226,13 +226,19 @@ class GraphEnrichment:
     `phase` is reserved: only "post" hooks are executed today ("pre" may be discovered but is
     never run). `order` sorts hooks ascending within a phase. `source` records where the hook
     came from -- "plugin" (an ``auryn.enrichments`` entry point) or "local" (a file dropped
-    in ``~/.auryn/hooks/``); it's display-only (``auryn hooks list``)."""
+    in ``~/.auryn/hooks/``); it's display-only (``auryn hooks list``).
+
+    `pure` declares the hook a function of the graph and of the source tree at `target_sha` only:
+    no other input, no effect outside the graph. A pure hook is skipped by a no-op resync -- nothing
+    it reads changed since it last ran (see ingest._hook_stamp). Leave it False for a hook that
+    reads anything else (the network, the clock, other files) or acts outside the graph."""
 
     name: str
     run: Callable[..., Any]
     phase: str = "post"       # reserved; only "post" is executed today
     order: int = 100          # ascending run order within a phase
     source: str = "plugin"    # "plugin" (entry point) | "local" (~/.auryn/hooks)
+    pure: bool = False        # skippable by a no-op resync (see above)
 
 
 def register_graph_enrichment(enrichment: GraphEnrichment) -> None:
@@ -321,6 +327,15 @@ def discover_graph_enrichments() -> dict[str, GraphEnrichment]:
     _load_group(_ENRICHMENT_GROUP)
     _load_local_hooks()
     return dict(_ENRICHMENT_REGISTRY)
+
+
+def enrichment_plugin_versions() -> list[tuple[str, str, str]]:
+    """(entry point, distribution, version) for every installed hook plugin: what a no-op resync's
+    stamp records, so upgrading a plugin re-runs its hooks even though the repo didn't change."""
+    from importlib.metadata import entry_points
+
+    return sorted((ep.name, getattr(ep.dist, "name", "") or "", getattr(ep.dist, "version", "") or "")
+                  for ep in entry_points(group=_ENRICHMENT_GROUP))
 
 
 def local_hook_errors() -> dict[str, str]:

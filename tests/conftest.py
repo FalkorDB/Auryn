@@ -78,12 +78,14 @@ def _isolate_cache_home(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _isolate_auryn_home(tmp_path, monkeypatch):
+def _isolate_auryn_home(tmp_path_factory, monkeypatch):
     """Point `~/.auryn` (config + runtime state) at a per-test directory, so a test never reads the
     developer's real install config or writes into their real `run/`. `home_dir()` reads `$AURYN_HOME`
     at call time, so this holds regardless of import order; a test that needs its own home still
-    overrides it with its own `setenv`."""
-    monkeypatch.setenv("AURYN_HOME", str(tmp_path / "auryn_home"))
+    overrides it with its own `setenv`. A fresh directory OUTSIDE the test's `tmp_path`, as a real
+    `~/.auryn` is outside the repo: many tests ingest `tmp_path` itself, and runtime state written
+    between two ingests (e.g. the post-hook stamp) would otherwise show up as a change to the tree."""
+    monkeypatch.setenv("AURYN_HOME", str(tmp_path_factory.mktemp("auryn_home")))
 
 
 @pytest.fixture(autouse=True)

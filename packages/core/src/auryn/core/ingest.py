@@ -369,14 +369,19 @@ def run_post_hooks(
     disabled: Iterable[str] = (),
     only: Iterable[str] = (),
     skip: Iterable[str] = (),
+    skip_pure: bool = False,
 ) -> dict[str, object]:
     """Run the enabled post hooks (graph enrichments) over the finished graph, returning
     {name: report}. Shared by the full-ingest tail and the incremental resync join so
     enable/disable + ordering behave identically on both. `run(writer, repo, target_sha)` is
     called per hook, each isolated in try/except -- one failing never aborts the rest.
-    `disabled` (config) and `skip` (per-run) both suppress; `only` (per-run) overrides both."""
+    `disabled` (config) and `skip` (per-run) both suppress; `only` (per-run) overrides both.
+    `skip_pure` (a verified no-op resync) leaves out the hooks declared `pure`: nothing they read
+    changed since they last ran."""
     reports: dict[str, object] = {}
     for enrichment in select_enrichments(discover_graph_enrichments(), disabled=disabled, only=only, skip=skip):
+        if skip_pure and enrichment.pure:
+            continue
         try:
             report = enrichment.run(writer, source, target_sha)
         except Exception as e:  # one hook failing must not abort ingestion/resync
@@ -444,6 +449,7 @@ def _ingest_from_source(
 
     # Detect present languages once (a cheap suffix scan; engines are still unimported).
     present: list[tuple[GitLanguage, int]] = []
+    cleaned: set[str] = set()  # languages synced only to clean up a now-fileless subgraph
     claimed_suffixes: set[str] = set()
     for lang in languages.values():
         claimed_suffixes.update(s.lower() for s in lang.file_suffixes)
@@ -455,16 +461,20 @@ def _ingest_from_source(
         if files_detected <= 0:
             # A header that flips C<->C++ can drop its old language to zero files; removing the last
             # `Chart.yaml`/`values.yaml` drops helm to zero. Skipping would strand that language's prior
-            # nodes (incremental != full). So if it has NO files now but DOES have nodes already in the
-            # graph, still run its sync -- it recomputes to empty and deletes the stale subgraph. A fresh
-            # or genuinely-absent language has no such nodes, so it still skips (no wasted engine import).
+            # nodes (incremental != full). So if it has NO files now but THIS project already has that
+            # language's subgraph, still run its sync -- it recomputes to empty and deletes the stale
+            # subgraph. A fresh or genuinely-absent language has none, so it still skips (no wasted
+            # engine import). Checked by this project's Project node (an index seek), not by scanning
+            # the graph for the scheme: that read every node -- other repos' too -- on every sync, and
+            # let another repo's nodes trigger this one's cleanup (#928).
             scheme = {"c": "c://", "cpp": "cpp://", "helm": "helm://",
                       "kustomize": "kustomize://", "ci": "ci://"}.get(lang.language)
-            has_stale = bool(scheme) and _graph_has_prefix(writer, scheme)
+            has_stale = bool(scheme) and _project_exists(writer, f"{scheme}{project_name}")
             if not has_stale:
                 logger.info("No %s files in this source -- skipping", lang.language)
                 continue
             logger.info("No %s files in this source -- running cleanup (header(s) changed language)", lang.language)
+            cleaned.add(lang.language)
         else:
             logger.info("Detected %d %s file(s) -- ingesting", files_detected, lang.language)
         present.append((lang, files_detected))
@@ -492,6 +502,8 @@ def _ingest_from_source(
         # Scope to THIS project's own c:// / cpp:// ids (id == scheme+project_name), not every C/C++
         # Project in the graph -- an unrelated repo's project must not be swept while syncing this one.
         for scheme in ("c://", "cpp://"):
+            if scheme[:-3] not in cleaned:
+                continue  # that language synced real files (or was absent): nothing became fileless
             pid = f"{scheme}{project_name}"
             try:
                 exists = writer.ro_query("MATCH (p:Project {id: $id}) RETURN 1", {"id": pid}).result_set
@@ -532,11 +544,25 @@ def _ingest_from_source(
     # pass runs on the incremental resync join (run_post_hooks), so enable/disable + ordering
     # behave identically on both paths. Install-wide + per-repo disables come from config;
     # enrichment_only/_skip are per-run overrides passed by the CLI/MCP caller.
+    #
+    # A no-op resync (nothing parsed, nothing changed, no cleanup) whose hook inputs also match the
+    # last successful run's stamp skips the PURE hooks and the lexical backfill: each recomputes its
+    # layer over the whole graph, so a no-op used to cost about as much database work as a cold
+    # ingest (#928). Non-pure hooks (local drop-ins, plugins that don't declare `pure`) always run.
+    disabled = effective_disabled_hooks(_source_local_dir(source, source_uri))
+    code_unchanged = not cleaned and all(
+        err is None and res is not None and _no_delta(res) for res, err in fast.values()
+    ) and all(r is None or _no_delta(r) for r in deep_results.values())
+    stamp = _HookStamp(writer, target_sha, project_name, disabled, enrichment_only, enrichment_skip)
+    noop = (code_unchanged and not enrichment_only and not _force_hooks() and stamp.matches())
+    if noop:
+        logger.info("No-op resync: code and hook inputs unchanged -- skipping pure post hooks")
     enrichments = run_post_hooks(
         writer, source, target_sha,
-        disabled=effective_disabled_hooks(_source_local_dir(source, source_uri)),
+        disabled=disabled,
         only=enrichment_only,
         skip=enrichment_skip,
+        skip_pure=noop,
     )
 
     # Provenance is opt-in and kept in its own labels/IDs so the code delta engine never
@@ -573,7 +599,9 @@ def _ingest_from_source(
     # embeddings.embedder.embeddings_enabled). By default the heavy compute is handed to the
     # detached embed daemon ("background"), so this returns -- and the graph is queryable -- the
     # moment it's built, rather than blocking on every vector.
-    _maybe_embed(writer, deep, embed)
+    lexical_ok = _maybe_embed(writer, deep, embed, lexical=not noop)
+    if not noop and lexical_ok and not any(isinstance(r, dict) and "error" in r for r in enrichments.values()):
+        stamp.record()  # only a fully successful pass may let the next no-op skip it
 
     elapsed = time.monotonic() - started
     ingested = sum(1 for r in reports if r.result is not None)
@@ -592,18 +620,21 @@ def _ingest_from_source(
     )
 
 
-def _build_lexical_index_safely(writer: GraphWriter) -> None:
+def _build_lexical_index_safely(writer: GraphWriter) -> bool:
     """Build the model-free lexical (full-text) search index, contained like the vector pass: any
-    failure is logged and never fails the ingest (which has already succeeded). See #862."""
+    failure is logged and never fails the ingest (which has already succeeded). See #862. Returns
+    whether it was built."""
     try:
         from auryn.core.embeddings.worker import build_lexical_index
 
         build_lexical_index(writer)
+        return True
     except Exception:
         logger.debug("Lexical index build skipped (non-fatal)", exc_info=True)
+        return False
 
 
-def _maybe_embed(writer: GraphWriter, deep: str, embed: str | None = None) -> None:
+def _maybe_embed(writer: GraphWriter, deep: str, embed: str | None = None, *, lexical: bool = True) -> bool:
     """Build/refresh embeddings after ingest when opted in (AURYN_EMBED=1), the way `embed`/config
     says to (see embeddings.embedder.embed_mode):
 
@@ -615,7 +646,8 @@ def _maybe_embed(writer: GraphWriter, deep: str, embed: str | None = None) -> No
     - **off**: skip.
 
     Contained: any failure (e.g. the model can't be fetched offline) is logged and never fails the
-    ingest, which has already succeeded."""
+    ingest, which has already succeeded. `lexical=False` (a verified no-op resync) skips the lexical
+    backfill: no node changed since it last ran. Returns whether the lexical index is in place."""
     from auryn.core.embeddings import embeddings_enabled
     from auryn.core.embeddings.embedder import embed_mode
 
@@ -627,10 +659,10 @@ def _maybe_embed(writer: GraphWriter, deep: str, embed: str | None = None) -> No
     # must run BEFORE embed_graph, because if inline model init or an embedding batch raises, the
     # contained failure below would otherwise leave the graph with no full-text index at all (#878
     # review). When inline embedding then succeeds, embed_graph re-creates the same index (a no-op).
-    _build_lexical_index_safely(writer)
+    lexical_ok = _build_lexical_index_safely(writer) if lexical else True
 
     if not enabled or mode == "off":
-        return
+        return lexical_ok
 
     graph_name = getattr(getattr(writer, "_graph", None), "_name", None)
     from auryn.core.embeddings import configured_model, get_embedder
@@ -642,13 +674,13 @@ def _maybe_embed(writer: GraphWriter, deep: str, embed: str | None = None) -> No
     # forever and semantic search would never come up (cubic review).
     if mode == "background" and graph_name and daemon_supported():
         _embed_in_background(graph_name, deep, configured_model())
-        return
+        return lexical_ok
 
     # Inline. A background deep pass is still mutating nodes, so embedding now would race it (and
     # leave stale vectors the worker won't re-scan); defer to a manual `auryn embed` in that case.
     if deep == "background":
         logger.info("Embedding deferred: deep pass still running (run `auryn embed` once it settles)")
-        return
+        return lexical_ok
     try:
         from auryn.core.embeddings.worker import embed_graph
 
@@ -656,6 +688,7 @@ def _maybe_embed(writer: GraphWriter, deep: str, embed: str | None = None) -> No
         logger.info("Embeddings: %d embedded, %d scanned (%s)", stats.embedded, stats.scanned, stats.model_id)
     except Exception:
         logger.exception("Embedding pass failed (ingest itself succeeded; run `auryn embed` to retry)")
+    return lexical_ok
 
 
 def _embed_in_background(graph_name: str, deep: str, model: str | None = None) -> None:
@@ -948,16 +981,88 @@ def deep_failure_scope():
         holder["failed"] = set(deep_failures(collected))
 
 
-def _graph_has_prefix(writer: GraphWriter, id_prefix: str) -> bool:
-    """Whether the graph holds any node whose id starts with `id_prefix`. Used to decide if a now-fileless
-    C/C++ language still has stale nodes to clean up after a header flipped language. Returns False on a
-    graph nothing has been written to yet (FalkorDB RO_QUERY raises against an empty key) -- a fresh
-    ingest has nothing stale."""
+def _project_exists(writer: GraphWriter, project_id: str) -> bool:
+    """Whether this project already has a subgraph for a language (its Project node, by id: an index
+    seek). Used to decide if a now-fileless language still has stale nodes to clean up. Returns False
+    on a graph nothing has been written to yet (FalkorDB RO_QUERY raises against an empty key) -- a
+    fresh ingest has nothing stale."""
     try:
         return bool(writer.ro_query(
-            "MATCH (n) WHERE n.id STARTS WITH $p RETURN 1 LIMIT 1", {"p": id_prefix}).result_set)
+            "MATCH (p:Project {id: $id}) RETURN 1 LIMIT 1", {"id": project_id}).result_set)
     except Exception:
         return False
+
+
+def _no_delta(result: LanguageIngestResult) -> bool:
+    """A language pass that parsed nothing and changed nothing."""
+    return not (result.files_parsed or result.nodes_added or result.nodes_updated or result.nodes_removed
+                or result.edges_added or result.edges_updated or result.edges_removed)
+
+
+def _force_hooks() -> bool:
+    """`--force-hooks` (or AURYN_FORCE_HOOKS=1): run every post hook even on a no-op resync."""
+    return os.environ.get("AURYN_FORCE_HOOKS", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+class _HookStamp:
+    """What the pure post hooks and the lexical backfill last ran against, for one graph + project --
+    so a no-op resync can tell whether they'd compute anything new. (Not keyed by the checkout's path:
+    the same tree synced from another clone is the same input.) A file under AURYN_HOME
+    (not a graph property: no schema change). It records:
+
+    - the target tree sha -- for a working tree, a hash of every git-visible file's content, so an
+      uncommitted edit (or a `.proto` no language owns) changes it;
+    - the hook set and toggles, and each hook plugin's version (an upgrade re-runs its hooks);
+    - the graph's node and edge totals (O(1) in FalkorDB) -- catching another repo's ingest or an
+      importer writing to the same graph, which a cross-repo hook (the gRPC contract, HTTP seam) reads.
+      A property-only change by another writer isn't caught; `--force-hooks` covers that.
+
+    Written only after every hook succeeded and the lexical index was built, so a failure or a crash
+    between the language sync and the hooks is retried by the next sync."""
+
+    def __init__(self, writer, target_sha, project_name, disabled, only, skip) -> None:
+        import hashlib
+        import json
+
+        from auryn.core.home import run_dir
+
+        self._writer = writer
+        self._inputs = [target_sha, sorted(disabled), sorted(only), sorted(skip)]
+        graph_name = getattr(getattr(writer, "_graph", None), "_name", "") or ""
+        key = hashlib.sha256(json.dumps([graph_name, project_name]).encode()).hexdigest()[:24]
+        self._path = run_dir() / "hook-stamps" / key
+
+    def _value(self) -> str | None:
+        import json
+
+        from auryn.core.registry import discover_graph_enrichments, enrichment_plugin_versions
+
+        try:
+            totals = [self._writer.ro_query("MATCH (n) RETURN count(n)").result_set[0][0],
+                      self._writer.ro_query("MATCH ()-[r]->() RETURN count(r)").result_set[0][0]]
+        except Exception:
+            return None  # an unreadable graph never matches
+        hooks = sorted(name for name, h in discover_graph_enrichments().items() if h.pure)
+        return json.dumps([*self._inputs, hooks, enrichment_plugin_versions(), totals])
+
+    def matches(self) -> bool:
+        try:
+            stored = self._path.read_text()
+        except OSError:
+            return False
+        return stored == self._value()
+
+    def record(self) -> None:
+        value = self._value()
+        if value is None:
+            return
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._path.with_suffix(".tmp")
+            tmp.write_text(value)
+            tmp.replace(self._path)
+        except OSError:
+            logger.debug("Couldn't record the post-hook stamp (the next no-op re-runs hooks)", exc_info=True)
 
 
 def _detect(source: Source, target_sha: str, lang: GitLanguage) -> int:
