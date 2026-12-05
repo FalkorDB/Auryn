@@ -71,6 +71,15 @@ All notable changes to Auryn are documented here. The format is based on
   Fingerprints are still computed from the raw properties, so a resync stays a no-op. Limits: a
   node or edge whose key (id) holds a NUL is skipped with a warning rather than written, since the
   replaced id could match a different node; and read-only queries (`ro_query`) are unchanged.
+- **Rust: an untyped receiver no longer sends std method calls to a same-named project method (#919).**
+  The fast pass took the only project method with a call's name and arity as its target when the
+  receiver's type was unknown (a `let` binding, or a chain like `xs.iter().map(f)`), so on a real
+  repo every `.map(` became a caller of the one project `map`, every `set.insert(x)` a caller of
+  the one project `insert`, and so on. A std method with the same name and arity (`Option::map`,
+  `Iterator::sum`, `HashSet::insert`, `Mutex::lock`, `RefCell::borrow`, ...) is now a second
+  candidate, so such a call is ambiguous: no edge, counted in `unresolved_calls`, left to the deep
+  pass. A project method whose arity no std method of that name takes (`t.iter(a, b, c)`) still
+  resolves. On FalkorDB this drops 1,066 of 14,960 `CALLS` edges; 39 of 40 sampled were wrong.
 - **Rust: methods in `impl LocalTrait for other_crate::Type` blocks get nodes** (#861). They
   used to vanish — unsearchable bodies, diffs inside them mapping to no function, and (after
   #859) the deep pass retiring their call edges with nothing to re-point at. They now land on a

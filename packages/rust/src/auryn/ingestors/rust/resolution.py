@@ -15,7 +15,9 @@ Name-based only -- this is the fast tree-sitter engine, so every CALLS edge is s
 a stronger provenance (the two-phase model). Ambiguous or unresolved references produce no edge
 rather than a wrong guess -- the same trade-off as the Java/C#/PL-SQL ingestors. An unknown-receiver
 method call narrows same-named candidates by ARITY first (Rust has no overloading, so a method with
-a different parameter count can never be the target, #872); what stays ambiguous is dropped."""
+a different parameter count can never be the target, #872), and a std method of the same name
+and arity (`Option::map`, `HashSet::insert`) counts as one more candidate, since an untyped
+receiver may well be a std type; what stays ambiguous is dropped."""
 
 from __future__ import annotations
 
@@ -46,6 +48,73 @@ _NON_TYPE_TOKENS = frozenset(
         "dyn", "impl", "mut", "ref", "as", "where", "Self", "self",
     }
 )
+# Methods of the std types and traits an untyped receiver most often is, with the argument counts
+# (receiver excluded) their method-call form takes: Option/Result, iterators, slices and
+# collections, strings, numbers, the common derive and conversion traits, cells, locks, atomics,
+# channels, io and paths. The fast pass types only fields and params, so a let-binding or a chained
+# receiver (`xs.iter().map(f)`) is untyped. When a project method shares a name AND an arity with
+# one of these, the std method is a second candidate the project index can't list; taking the
+# project method as the "unique" match sent every `.map(` in a repo to its one project `map`. Such a
+# call is ambiguous -> no edge (the deep pass resolves it). The arity keeps names std can't take
+# resolvable: a 3-arg `t.iter(a, b, c)` is never `<[T]>::iter()`. Typed receivers, `self.m()` and
+# path calls never read this table. Format: `name:arity[,arity...]`, whitespace-separated.
+_STD_METHOD_SPEC = """
+    and:1 and_then:1 as_deref:0 as_deref_mut:0 as_mut:0 as_ref:0 copied:0 cloned:0 err:0 expect:1
+    expect_err:1 filter:1 flatten:0 get_or_insert:1 get_or_insert_with:1 insert:1,2 inspect:1
+    is_err:0 is_none:0 is_ok:0 is_some:0 is_some_and:1 is_none_or:1 is_ok_and:1 map:1 map_err:1
+    map_or:2 map_or_else:2 ok:0 ok_or:1 ok_or_else:1 or:1 or_else:1 replace:1,2 take:0,1
+    transpose:0 unwrap:0 unwrap_err:0 unwrap_or:1 unwrap_or_default:0 unwrap_or_else:1
+    unwrap_unchecked:0 xor:1 zip:1
+
+    all:1 any:1 by_ref:0 chain:1 collect:0 count:0 cycle:0 enumerate:0 filter_map:1 find:1
+    find_map:1 flat_map:1 fold:2 for_each:1 fuse:0 into_iter:0 last:0 len:0 map_while:1 max:0,1
+    max_by:1 max_by_key:1 min:0,1 min_by:1 min_by_key:1 next:0 next_back:0 next_if:1 nth:1
+    nth_back:1 partition:1 peek:0 peekable:0 position:1 product:0 reduce:1 rev:0 rfind:1 rfold:2
+    rposition:1 scan:2 size_hint:0 skip:1 skip_while:1 step_by:1 sum:0 take_while:1 try_fold:2
+    try_for_each:1 unzip:0 is_sorted:0 is_sorted_by:1 is_sorted_by_key:1
+
+    append:1 as_mut_ptr:0 as_mut_slice:0 as_ptr:0 as_slice:0 back:0 back_mut:0 binary_search:1
+    binary_search_by:1 binary_search_by_key:2 capacity:0 chunks:1 chunks_exact:1 clear:0 concat:0
+    contains:1 copy_from_slice:1 dedup:0 dedup_by:1 dedup_by_key:1 drain:1 ends_with:1 extend:1
+    extend_from_slice:1 fill:1 first:0 first_mut:0 front:0 front_mut:0 get:0,1 get_mut:0,1
+    get_unchecked:1 get_unchecked_mut:1 is_empty:0 iter:0 iter_mut:0 join:0,1 last_mut:0 pop:0
+    pop_back:0 pop_front:0 push:1 push_back:1 push_front:1 remove:1 reserve:1 reserve_exact:1
+    resize:2 resize_with:2 retain:1 retain_mut:1 reverse:0 rotate_left:1 rotate_right:1
+    shrink_to_fit:0 sort:0 sort_by:1 sort_by_key:1 sort_unstable:0 sort_unstable_by:1
+    sort_unstable_by_key:1 split_at:1 split_at_mut:1 split_first:0 split_last:0 split_off:1
+    starts_with:1 swap:1,2 swap_remove:1 to_vec:0 truncate:1 windows:1
+
+    contains_key:1 difference:1 entry:1 first_key_value:0 get_key_value:1 intersection:1
+    into_keys:0 into_sorted_vec:0 into_values:0 is_disjoint:1 is_subset:1 is_superset:1 keys:0
+    last_key_value:0 or_default:0 or_insert:1 or_insert_with:1 pop_first:0 pop_last:0 range:1
+    symmetric_difference:1 union:1 values:0 values_mut:0
+
+    as_bytes:0 as_str:0 bytes:0 char_indices:0 chars:0 eq_ignore_ascii_case:1 into_boxed_str:0
+    into_bytes:0 is_alphabetic:0 is_alphanumeric:0 is_ascii:0 is_ascii_digit:0
+    is_char_boundary:1 is_digit:1 is_numeric:0 is_whitespace:0 lines:0 parse:0 push_str:1
+    repeat:1 replacen:3 rsplit:1 split:1 split_once:1 split_whitespace:0 splitn:2
+    strip_prefix:1 strip_suffix:1 to_ascii_lowercase:0 to_ascii_uppercase:0 to_digit:1
+    to_lowercase:0 to_uppercase:0 trim:0 trim_end:0 trim_matches:1 trim_start:0
+
+    abs:0 ceil:0 checked_add:1 checked_div:1 checked_mul:1 checked_sub:1 clamp:2 count_ones:0
+    floor:0 is_nan:0 leading_zeros:0 pow:1 round:0 saturating_add:1 saturating_sub:1 signum:0
+    sqrt:0 to_be_bytes:0 to_le_bytes:0 trailing_zeros:0 wrapping_add:1 wrapping_mul:1
+    wrapping_sub:1
+
+    borrow:0 borrow_mut:0 clone:0 clone_from:1 cmp:1 deref:0 deref_mut:0 eq:1 fmt:1 ge:1 gt:1
+    hash:1 into:0 le:1 lt:1 ne:1 partial_cmp:1 to_owned:0 to_string:0 try_into:0
+
+    compare_exchange:4 fetch_add:2 fetch_and:2 fetch_or:2 fetch_sub:2 into_inner:0
+    is_finished:0 load:1 lock:0 read:0,1 recv:0 send:1 set:1 store:2 try_lock:0 try_read:0
+    try_recv:0 try_send:1 try_write:0 upgrade:0 write:0,1
+
+    display:0 exists:0 extension:0 file_name:0 flush:0 parent:0 read_exact:1 read_line:1
+    read_to_end:1 read_to_string:1 to_path_buf:0 to_str:0 write_all:1 write_fmt:1
+"""
+_STD_METHOD_ARITIES: dict[str, frozenset[int]] = {
+    name: frozenset(int(a) for a in arities.split(","))
+    for name, arities in (entry.split(":") for entry in _STD_METHOD_SPEC.split())
+}
 
 
 @dataclass
@@ -866,6 +935,11 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
         picked = [cand for cand in picked if cand[3] == call.arg_count]
     if not picked:
         return None  # every same-named project method has the wrong shape -> drop, don't guess
+    std_arities = _STD_METHOD_ARITIES.get(call.name)
+    if std_arities is not None and (call.arg_count is None or call.arg_count in std_arities):
+        # The untyped receiver may be a std type (`opt.map(f)`, `xs.iter().map(f)`) whose same-named,
+        # same-arity method the project index can't list: a second candidate -> ambiguous.
+        return None
     if len(picked) > 1:
         # Several same-named, same-arity project methods and no receiver type: a pick would be a
         # coin flip that poisons `who_calls` in both directions. No edge, per the module contract
