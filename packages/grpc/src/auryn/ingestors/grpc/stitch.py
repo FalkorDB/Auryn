@@ -80,12 +80,10 @@ def stitch(writer: GraphWriter, source, target_sha: str) -> dict | None:
 
 def _read_protos(source, target_sha: str):
     """[(path, ProtoFile)] parsed from every `.proto` the ingest source lists. Duck-typed on
-    list_files/read_blob (GitRepoCache or LocalDirectorySource), tolerant of read/parse failure."""
+    list_files/read_blob (GitRepoCache or LocalDirectorySource), tolerant of one file's read/parse failure."""
     out = []
-    try:
-        entries = list(source.list_files(target_sha, ".proto", set(_EXCLUDED_DIR_NAMES)))
-    except Exception:
-        return out
+    # A listing failure propagates: an empty contract layer would be recorded as a success.
+    entries = list(source.list_files(target_sha, ".proto", set(_EXCLUDED_DIR_NAMES)))
     for path, blob_sha in entries:
         try:
             text = source.read_blob(blob_sha).decode("utf-8", "replace")

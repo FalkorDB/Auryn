@@ -57,8 +57,10 @@ def purge_git_info(writer: GraphWriter) -> int:
     for label in GIT_INFO_LABELS:
         try:
             rows = writer.ro_query(f"MATCH (n:{label}) RETURN count(n)").result_set
-            removed += int(rows[0][0]) if rows else 0
-            writer.query(f"MATCH (n:{label}) DETACH DELETE n")
+            n = int(rows[0][0]) if rows else 0
+            removed += n
+            if n:  # nothing to delete is the common case (git-info off): no write at all
+                writer.query(f"MATCH (n:{label}) DETACH DELETE n")
         except Exception:
             logger.exception("Failed removing :%s Git information nodes", label)
             raise

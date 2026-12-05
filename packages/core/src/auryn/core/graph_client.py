@@ -134,6 +134,8 @@ _INDEX_POLL_MAX_INTERVAL_S = 1.0
 and doubles the pause up to a second, so a long build costs a few hundred `db.indexes()` calls
 rather than thousands."""
 
+_CATALOG_UNREADABLE = object()  # GraphWriter._read_catalog: the server couldn't list its indexes
+
 _WRITE_BATCH_SIZE = 2000
 """One UNWIND-based write per this many entities rather than one query per entity --
 confirmed empirically to be ~150x faster once the standard unique-constraint index
@@ -455,15 +457,54 @@ class GraphWriter:
         read_fingerprints() to read back a large label/edge-group in one
         unpaginated query (see _RESULTSET_SIZE). Safe to call repeatedly --
         creation calls that fail because the index/constraint already exists are
-        treated as success, and GRAPH.CONFIG SET is idempotent by nature."""
+        treated as success, and GRAPH.CONFIG SET is idempotent by nature.
+
+        What already exists is read first (one catalog read, which also serves the :Entity check
+        below) and only the missing pieces are created: every ingest calls this once per language,
+        and re-issuing every create was ~25 rejected "already exists" commands per language per
+        sync (#928)."""
         self._graph.execute_command("GRAPH.CONFIG", "SET", "RESULTSET_SIZE", _RESULTSET_SIZE)
+        catalog = self._read_catalog()
+        rows = catalog if isinstance(catalog, list) else []
+        ranges = {(label, prop) for kind, label, detail in rows if kind == "index"
+                  for prop, kinds in (detail or {}).items() if "RANGE" in (kinds or ())}
+        uniques = {(label, detail[0]) for kind, label, detail in rows
+                   if kind == "unique" and detail and len(detail) == 1}
         for schema in node_schemas:
             for prop in schema.indexed_properties:
-                self._create_range_index(schema.label, prop)
-            self._create_unique_constraint(schema.label, schema.key_property)
-        self._ensure_shared_node_index()
+                if (schema.label, prop) not in ranges:
+                    self._create_range_index(schema.label, prop)
+            if (schema.label, schema.key_property) not in uniques:
+                self._create_unique_constraint(schema.label, schema.key_property)
+        if catalog is _CATALOG_UNREADABLE:
+            self._ensure_shared_node_index()  # reads the index list itself, as it always has
+        else:
+            # The catalog as it was BEFORE this call's creates -- all the :Entity check needs (it
+            # only asks whether the :Entity index existed), and a None (no graph key yet) keeps
+            # its "nothing to relabel" meaning.
+            self._ensure_shared_node_index(
+                None if catalog is None else [(label, "NODE") for kind, label, _ in rows if kind == "index"])
 
-    def _ensure_shared_node_index(self) -> None:
+    def _read_catalog(self):
+        """The node range indexes and unique constraints that exist, as (kind, label, detail) rows
+        -- one query for both. None when the graph key doesn't exist yet (nothing does);
+        _CATALOG_UNREADABLE when the server can't answer (e.g. an older FalkorDB's catalog
+        procedures): the caller then issues every create, as before -- they're idempotent."""
+        try:
+            return self._graph.ro_query(
+                "CALL db.indexes() YIELD label, types, entitytype WHERE entitytype = 'NODE' "
+                "RETURN 'index' AS kind, label, types AS detail "
+                "UNION ALL "
+                "CALL db.constraints() YIELD type, label, properties, entitytype, status "
+                "WHERE type = 'UNIQUE' AND entitytype = 'NODE' AND status <> 'FAILED' "
+                "RETURN 'unique' AS kind, label, properties AS detail").result_set
+        except ResponseError as e:
+            if "empty" in str(e).lower():
+                return None
+            logger.debug("Can't read the schema catalog (%s); issuing every create", e)
+            return _CATALOG_UNREADABLE
+
+    def _ensure_shared_node_index(self, index_rows=_CATALOG_UNREADABLE) -> None:
         """Create the range index on the system-wide :Entity(id) that makes a label-less by-id
         lookup an index seek (see SHARED_NODE_LABEL). New graphs get the label at write time; a
         graph written before this existed is back-filled ONCE -- the one-time full-node relabel runs
@@ -474,15 +515,21 @@ class GraphWriter:
         A timed-out/failed relabel therefore leaves no index, and the next ingest retries it -- never
         the "index exists but relabel never ran" trap, which matters because every read filters on the
         label (`MATCH (n:Entity {id: ...})` in graph_queries), so an un-relabelled node would be
-        INVISIBLE, not merely slow (#857 review)."""
-        try:
-            rows = self._graph.ro_query(
-                "CALL db.indexes() YIELD label, entitytype RETURN label, entitytype"
-            ).result_set
-        except ResponseError as e:
-            if "empty" not in str(e).lower():
-                raise  # a real/transient error -> propagate; never mark done without relabeling
-            rows = None  # genuinely empty graph key -> no pre-existing nodes to relabel
+        INVISIBLE, not merely slow (#857 review).
+
+        `index_rows` -- (label, entitytype) pairs, or None for a graph key that doesn't exist yet --
+        is the index list when the caller has just read it (setup_schema); otherwise it's read here."""
+        if index_rows is not _CATALOG_UNREADABLE:
+            rows = index_rows
+        else:
+            try:
+                rows = self._graph.ro_query(
+                    "CALL db.indexes() YIELD label, entitytype RETURN label, entitytype"
+                ).result_set
+            except ResponseError as e:
+                if "empty" not in str(e).lower():
+                    raise  # a real/transient error -> propagate; never mark done without relabeling
+                rows = None  # genuinely empty graph key -> no pre-existing nodes to relabel
         if rows is not None and any(r[0] == SHARED_NODE_LABEL and r[1] == "NODE" for r in rows):
             return  # the index is present -> a prior run's back-fill already succeeded
         if rows is not None:

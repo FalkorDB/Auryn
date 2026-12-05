@@ -1406,7 +1406,17 @@ def _hook_options(fn):
                       help="Run only these post hook(s) after ingest, repeatable (overrides disables).")(fn)
     fn = click.option("--skip-hook", "skip_hooks", multiple=True,
                       help="Skip these post hook(s) after ingest, repeatable.")(fn)
+    fn = click.option("--force-hooks", is_flag=True, default=False, expose_value=False, callback=_set_force_hooks,
+                      help="Run the selected post hooks even when nothing changed (a no-op resync "
+                           "skips the built-in ones).")(fn)
     return fn
+
+
+def _set_force_hooks(_ctx, _param, value: bool) -> None:
+    if value:
+        from auryn.core import ingest
+
+        ingest.FORCE_HOOKS = True  # this process only (see ingest.FORCE_HOOKS)
 
 
 def _validate_hook_names(names) -> None:
