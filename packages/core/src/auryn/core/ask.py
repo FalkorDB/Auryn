@@ -124,35 +124,98 @@ def _candidates(query: str) -> list[str]:
     return list(dict.fromkeys(out + strong + weak + last))
 
 
-# A question that negates or offers alternatives ("excluding nova", "in oslo.utils or nova") names
+# A question that excludes a place or names several ("excluding nova", "oslo.utils or nova") names
 # no single place, so its other words must not narrow an ambiguous subject to one symbol.
-_NO_NARROWING = re.compile(r"\b(?:not|no|excluding|exclude|except|outside|besides|without|other than|or)\b", re.I)
+_NO_NARROWING = re.compile(r"\b(?:not|no|excluding|exclude|except|outside|besides|without|ignoring|ignore|skip"
+                           r"|skipping|apart from|other than|instead of|rather than|and|or|vs|versus|nor)\b", re.I)
+# A plain word qualifies only where the question says it is a place: "in images", "(fileutils)".
+_PLACE_CUE = r"\b(?:in|from|under|inside|within)\s+"
 # Containers: named in passing they say where a symbol lives, they are not its subject.
 _CONTAINER_LABELS = frozenset({"Project", "Module", "Package", "File"})
+
+
+def _is_strong(c: str, query: str) -> bool:
+    """A candidate that is unmistakably a code name: an id, `backticked`, dotted, snake_case, CamelCase."""
+    return ("://" in c or f"`{c}`" in query or bool(re.search(r"[_.:]|[a-z][A-Z]", c))
+            or (c[:1].isupper() and c.lower() not in _GRAMMAR and c.lower() not in _DOMAIN))
+
+
+def _qualifiers(c: str, cands: list[str], query: str) -> list[str]:
+    """The other candidates that can say where `c` lives: code-like names, or plain words placed by
+    "in/from/under ..." or inside parentheses. Domain words (`method`, `request`) never qualify."""
+    if _NO_NARROWING.search(query):
+        return []
+    parens = " ".join(re.findall(r"\(([^)]*)\)", query))
+    out = []
+    for q in cands:
+        if q == c or q.lower() in _DOMAIN:
+            continue
+        if (_is_strong(q, query) or re.search(_PLACE_CUE + re.escape(q) + r"\b", query, re.I)
+                or re.search(r"(?<![\w.])" + re.escape(q) + r"(?![\w.])", parens)):
+            out.append(q)
+    return out
+
+
+def _places(q: str, h: cx.Hit) -> bool:
+    """True when `q` names whole segments of the hit's qualified name or file path: `oslo.utils` and
+    `fileutils` match `oslo_utils.fileutils.delete_if_exists`, but `file` does not. Ids are not
+    searched: they hold parameter names and kind words, not locations."""
+    q = q.lower().strip("()")
+    hay = " ".join(filter(None, (str(h.props.get("qualified_name") or ""), h.path or ""))).lower()
+    return any(re.search(r"(?:^|[\s./])" + re.escape(f) + r"(?:$|[\s./])", hay)
+               for f in {q, q.replace(".", "_"), q.replace(".", "/"), q.replace("-", "_")})
+
+
+def _narrow_by_qualifiers(pool: list[cx.Hit], quals: list[str]) -> list[cx.Hit] | None:
+    """The one hit (as a list) the qualifiers point at, or None. Qualifiers that point at different
+    hits (no hit matches both) cancel out: the question doesn't settle which one it means."""
+    narrowed = pool
+    for q in quals:
+        keep = [h for h in pool if _places(q, h)]
+        if not keep:
+            continue
+        if not any(h in narrowed for h in keep):
+            return None
+        narrowed = [h for h in narrowed if h in keep]
+    return narrowed if len(narrowed) == 1 and narrowed is not pool else None
 
 
 def _resolve_first(graph, cands: list[str], n: int = 1, *, prefer_callable: bool = True, query: str = ""):
     """The first `n` candidates that resolve to exactly one symbol, as (hit, the text that named
     it), plus the first ambiguity seen. Other names in the question may narrow an ambiguous
-    candidate, and a container never wins while the question also names a callable, wherever
-    each sits in the question."""
-    narrow = not _NO_NARROWING.search(query)
-    resolved = []
-    for c in cands:
-        try:
-            pool, total = cx.resolve_hits(graph, c, prefer_callable=prefer_callable)
-        except cx.SymbolNotFound:
-            continue
-        if len(pool) > 1 and narrow:  # "in oslo.utils", "(oslo.utils fileutils)" may pick one
-            pool = _narrow_by_qualifiers(pool, [o for o in cands if o != c]) or pool
-        resolved.append((c, pool, total))
-    names_callable = any(h.label in gq.CALLABLE_LABELS for _, pool, _ in resolved for h in pool)
+    candidate. A container (Project/Module/...) that resolves uniquely is passed over when it is
+    really a hint about a callable the question names -- it places one of that name's symbols, or
+    the callable is written as code -- wherever each sits in the question."""
+    cache: dict[str, tuple[list[cx.Hit], int] | None] = {}
+
+    def lookup(c: str):
+        if c not in cache:
+            try:
+                cache[c] = cx.resolve_hits(graph, c, prefer_callable=prefer_callable)
+            except cx.SymbolNotFound:
+                cache[c] = None
+        return cache[c]
+
+    def is_hint(container: str) -> bool:
+        for o in cands:
+            if o == container or (r := lookup(o)) is None:
+                continue
+            callables = [h for h in r[0] if h.label in gq.CALLABLE_LABELS]
+            if callables and (_is_strong(o, query) or any(_places(container, h) for h in callables)):
+                return True
+        return False
 
     found: list[tuple[cx.Hit, str]] = []
     ambiguous = None
-    for c, pool, total in resolved:
+    for c in cands:
+        r = lookup(c)
+        if r is None:
+            continue
+        pool, total = r
+        if len(pool) > 1:  # "in oslo.utils", "(oslo.utils fileutils)" may pick one
+            pool = _narrow_by_qualifiers(pool, _qualifiers(c, cands, query)) or pool
         hit = pool[0] if len(pool) == 1 else None
-        if hit is not None and names_callable and hit.label in _CONTAINER_LABELS:
+        if hit is not None and hit.label in _CONTAINER_LABELS and is_hint(c):
             continue
         if hit is not None:
             if all(h.id != hit.id for h, _ in found):
@@ -162,29 +225,6 @@ def _resolve_first(graph, cands: list[str], n: int = 1, *, prefer_callable: bool
         elif ambiguous is None:
             ambiguous = cx.ambiguous_text(c, pool, total=total)
     return found, ambiguous
-
-
-def _narrow_by_qualifiers(pool: list[cx.Hit], others: list[str]) -> list[cx.Hit] | None:
-    """The one hit (as a list) whose qualified name or file every matching qualifier points at, or
-    None. `oslo.utils` matches `oslo_utils.fileutils...` and `oslo_utils/fileutils.py`. Ids are not
-    searched: they hold parameter names and kind words (`request`, `.method.`), not locations."""
-    def forms(q: str) -> set[str]:
-        q = q.lower().strip("()")
-        return {q, q.replace(".", "_"), q.replace(".", "/"), q.replace("-", "_")}
-
-    def haystack(h: cx.Hit) -> str:
-        return " ".join(filter(None, (str(h.props.get("qualified_name") or ""), h.path or ""))).lower()
-
-    narrowed = pool
-    for q in others:
-        if q.lower() in _DOMAIN:
-            continue
-        keep = [h for h in narrowed if any(f in haystack(h) for f in forms(q))]
-        if keep:
-            narrowed = keep
-        if len(narrowed) == 1:
-            return narrowed
-    return None
 
 
 def ask(graph, query: str, budget: int | None = None) -> str:

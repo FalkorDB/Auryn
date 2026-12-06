@@ -484,7 +484,13 @@ def test_ask_picks_the_function_wherever_the_project_hint_sits(graph, question):
 @pytest.mark.parametrize("question", [
     "who calls delete_if_exists, excluding nova",
     "who calls delete_if_exists outside nova",
+    "who calls delete_if_exists, apart from nova",
+    "who calls delete_if_exists, ignoring nova",
     "who calls delete_if_exists in oslo.utils or nova",
+    "who calls delete_if_exists in oslo.utils and nova",
+    "who calls delete_if_exists on a file",  # `file` is part of `fileutils`, not a place
+    "who calls delete_if_exists in file",  # placed, but still only part of a segment
+    "who calls delete_if_exists the way nova does",  # a plain word that isn't placed
 ])
 def test_ask_does_not_narrow_on_a_negated_or_alternative_qualifier(graph, question):
     _seed_two_delete_if_exists(graph)
@@ -508,6 +514,21 @@ def test_ask_does_not_narrow_on_parameter_names_or_kind_words(graph):
                            qualified_name:'bus.events.dispatch', signature:'dispatch(event)', line_start:8})
         """
     )
-    for question in ("who calls dispatch when handling a request", "who calls the dispatch method"):
+    for question in ("who calls dispatch when handling a request", "who calls the dispatch method",
+                     "who calls dispatch in func"):  # `.func.` is only in one id
         text = ask_mod.ask(graph, question)
         assert "matches 2 symbols" in text, (question, text)
+
+
+def test_ask_answers_for_a_module_even_when_another_word_names_a_function(graph):
+    # `usage` and `compute` happen to be function names; the module is still the subject.
+    graph.query(
+        """
+        CREATE (:Module {id:'m', name:'oslo_utils.fileutils', file_path:'oslo_utils/fileutils.py'}),
+               (:Function {id:'u', name:'usage', qualified_name:'nova.cmd.usage', signature:'usage()', line_start:3}),
+               (:Function {id:'c', name:'compute', qualified_name:'nova.compute', signature:'compute()', line_start:9})
+        """
+    )
+    for question in ("show usage of oslo_utils.fileutils", "what breaks if oslo_utils.fileutils changes for compute"):
+        first = ask_mod.ask(graph, question).splitlines()[0]
+        assert "oslo_utils.fileutils" in first and "nova." not in first, (question, first)
