@@ -55,6 +55,8 @@ def test_an_app_whose_name_contains_mock_still_registers_routes():
     # only a test-double receiver is skipped, not any name that happens to contain "mock"
     assert parse_routes("mock_app.get('/users')") == [RouteInfo("GET", "/users", "fastapi")]
     assert parse_routes("hammock.post('/x')") == [RouteInfo("POST", "/x", "fastapi")]
+    # a router that happens to be called *_mock is still a router
+    assert parse_routes("api_mock.get('/x')") == [RouteInfo("GET", "/x", "fastapi")]
 
 
 def test_only_the_immediate_receiver_marks_a_test_double():

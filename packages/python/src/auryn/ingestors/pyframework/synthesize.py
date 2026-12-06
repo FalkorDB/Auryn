@@ -69,14 +69,15 @@ def parse_routes(decorator: str) -> list[RouteInfo]:
 
 
 _DOTTED_NAME = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+")
-_MOCK_NAMES = frozenset({"mock", "mocker", "respx"})
+# Known test-double names, matched whole: a router that merely ends in `_mock` stays a router.
+_MOCK_NAMES = frozenset({"mock", "mocker", "respx", "respx_mock", "requests_mock", "httpx_mock"})
 
 
 def _is_mock_receiver(node: ast.expr) -> bool:
     """True when the object the verb is called on is a test double: `mock`, `unittest.mock`,
     `mocker`, `requests_mock`, `self.requests_mock`, ... Only that immediate receiver counts,
     and only as a bare name, `unittest.mock`, or a `self.`/`cls.` attribute, so `mock.router`
-    and `api.mock` are still routers. Whole names only, so `mock_app` keeps its routes."""
+    and `api.mock` are still routers. Whole names only, so `mock_app` and `api_mock` keep their routes."""
     if isinstance(node, ast.Name):
         return _is_mock_name(node.id)
     if not isinstance(node, ast.Attribute) or not _is_mock_name(node.attr):
@@ -88,8 +89,7 @@ def _is_mock_receiver(node: ast.expr) -> bool:
 
 
 def _is_mock_name(name: str) -> bool:
-    name = name.lower()
-    return name in _MOCK_NAMES or name.endswith("_mock")
+    return name.lower() in _MOCK_NAMES
 
 
 def _first_str_arg(call: ast.Call) -> str | None:
