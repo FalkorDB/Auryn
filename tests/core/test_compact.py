@@ -616,13 +616,14 @@ def test_ask_answers_for_a_namespace_asked_about_while_a_function_is_excluded(gr
                 "(:Function {id:'a1', name:'area', qualified_name:'geo::detail::area', signature:'area()', line_start:1}), "
                 "(:Function {id:'a2', name:'area', qualified_name:'geo::util::area', signature:'area()', line_start:2})")
     text = ask_mod.ask(graph, "what does `geo` call, not `area`?")
-    assert "matches 2 symbols" not in text and "geo" in text.splitlines()[0], text
+    assert text.splitlines()[0].startswith("callees of geo  Namespace"), text
 
 
-def test_ask_does_not_narrow_on_where_the_callers_are(graph):
+@pytest.mark.parametrize("place", ["nova.utils", "`nova.utils`", "(nova.utils)", "'nova.utils'"])
+def test_ask_does_not_narrow_on_where_the_callers_are(graph, place):
     # "from nova.utils" says where the callers sit, not which delete_if_exists is meant
     _seed_two_delete_if_exists(graph)
-    text = ask_mod.ask(graph, "who calls delete_if_exists from nova.utils")
+    text = ask_mod.ask(graph, f"who calls delete_if_exists from {place}")
     assert "matches 2 symbols" in text, text
 
 

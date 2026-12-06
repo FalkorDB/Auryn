@@ -155,10 +155,10 @@ def _negated(q: str, query: str) -> bool:
 
 
 def _caller_place(q: str, query: str) -> bool:
-    """True when every mention of `q` follows "from": "who calls f from nova.utils" says where the
-    callers sit, not which `f` is meant."""
+    """True when every mention of `q` follows "from" (bare, quoted, backticked or in brackets):
+    "who calls f from nova.utils" says where the callers sit, not which `f` is meant."""
     hits = list(re.finditer(r"(?<![\w.])" + re.escape(q) + _WORD_END, query))
-    return bool(hits) and all(re.search(r"\bfrom\s+$", query[: m.start()], re.I) for m in hits)
+    return bool(hits) and all(re.search(r"\bfrom\s+[`'\"(\[]*$", query[: m.start()], re.I) for m in hits)
 
 
 def _qualifiers(c: str, cands: list[str], query: str) -> list[str]:
