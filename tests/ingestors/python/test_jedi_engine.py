@@ -573,3 +573,13 @@ def test_an_alias_of_a_property_that_rebinds_a_def_gives_no_answer(tmp_path):
     })
     oracle = JediOracle(str(tmp_path), modules)
     assert oracle.resolve_call(str(tmp_path / "pkg/use.py"), 5, 4) is None
+
+
+def test_an_alias_chain_past_the_hop_limit_gives_no_answer(tmp_path):
+    """Five aliases, the last rebinding a def of its own name: when the hops run out, Jedi must
+    not answer with the alias statement, whose name is the def it replaced."""
+    files = dict(_CHAIN_OF_FOUR)
+    files["pkg/a5.py"] = "from pkg import a4\n\n\ndef f5():\n    pass\n\n\nf5 = a4.f4\n"
+    files["pkg/m.py"] = "from pkg import a5\n\n\ndef go():\n    a5.f5()\n"
+    oracle = JediOracle(str(tmp_path), _materialize(tmp_path, files))
+    assert oracle.resolve_call(str(tmp_path / "pkg/m.py"), 5, 7) is None
