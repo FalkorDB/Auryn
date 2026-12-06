@@ -68,3 +68,27 @@ def test_rust_working_tree_recovers_caller_after_removing_dirty_specialization(t
         assert_graphs_equal(clean_graph, dump(graph), "remove previously ingested, untracked specialization")
     finally:
         drop(graph)
+
+
+def test_rust_reordered_cfg_alternatives_can_change_specialized_candidates(tmp_path, falkordb_connection):
+    repo = GitRepo.init(tmp_path / "repo")
+    path = "src/byte.rs"
+    active = "pub fn project_metric(&self) -> u8 { 2 }"
+    inactive = "#[cfg(any())] pub fn project_metric() -> u8 { 8 }"
+    first = repo.write({
+        "src/lib.rs": "pub struct Slot<T>(pub T); mod byte; mod boolean; mod caller;",
+        "src/boolean.rs": "use crate::Slot; impl Slot<bool> { pub fn project_metric(&self) -> u8 { 3 } }",
+        "src/caller.rs": (
+            "use crate::Slot; pub fn call(slot: Slot<bool>) -> u8 { let actual = slot; actual.project_metric() }"
+        ),
+        path: f"use crate::Slot; impl Slot<u8> {{ {inactive} {active} }}",
+    }).commit("inactive associated function first")
+    second = repo.write({
+        path: f"use crate::Slot; impl Slot<u8> {{ {active} {inactive} }}",
+    }).commit("active receiver method first")
+
+    reports = walk_and_assert(
+        falkordb_connection, repo, tmp_path / "cache", [first, second, first],
+        project="rust-reordered-specialization", label="same-ID specialized cfg alternatives",
+    )
+    assert [lang_report(report, "rust").result.files_parsed for report in reports] == [4, 4, 4]

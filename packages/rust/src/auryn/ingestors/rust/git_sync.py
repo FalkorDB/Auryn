@@ -16,6 +16,7 @@ from __future__ import annotations
 import itertools
 import logging
 import time
+from collections import defaultdict
 from dataclasses import dataclass, replace
 from functools import partial
 
@@ -284,26 +285,29 @@ class _BindingDeclaration:
 
 def _rust_declarations(source, sha, paths):
     """Only the inputs to method candidate selection and type-name binding, excluding bodies."""
-    methods: set[_MethodDeclaration] = set()
-    bindings: set[_BindingDeclaration] = set()
+    methods: dict[tuple[str, str], list[_MethodDeclaration]] = defaultdict(list)
+    bindings: dict[tuple[str, str], list[_BindingDeclaration]] = defaultdict(list)
 
     def collect(scope, location: tuple[str, ...]) -> None:
+        path = location[0]
         for rt in scope.types:
-            bindings.add(_BindingDeclaration(location, rt.kind, rt.name, tuple(rt.type_parameters),
-                                             rt.aliased, rt.alias_specialization))
+            bindings[path, rt.name].append(_BindingDeclaration(
+                location, rt.kind, rt.name, tuple(rt.type_parameters), rt.aliased, rt.alias_specialization,
+            ))
             for method in rt.trait_methods:
-                methods.add(_MethodDeclaration(location, rt.name, method.name,
-                                               tuple(p.type for p in method.parameters), method.is_associated))
+                methods[path, method.name].append(_MethodDeclaration(
+                    location, rt.name, method.name, tuple(p.type for p in method.parameters), method.is_associated,
+                ))
         for impl in scope.impls:
-            path = impl.type_path or resolution._use_path_for(impl.type_name, scope.uses)
+            receiver_path = impl.type_path or resolution._use_path_for(impl.type_name, scope.uses)
             specialization = (impl.self_specialization, impl.trait_specialization)
             for method in impl.methods:
-                methods.add(_MethodDeclaration(
+                methods[path, method.name].append(_MethodDeclaration(
                     location, impl.type_name, method.name, tuple(p.type for p in method.parameters),
-                    method.is_associated, path, impl.trait_name, tuple(impl.type_parameters), specialization,
+                    method.is_associated, receiver_path, impl.trait_name, tuple(impl.type_parameters), specialization,
                 ))
         for module in scope.modules:
-            bindings.add(_BindingDeclaration(location, "Module", module.name))
+            bindings[path, module.name].append(_BindingDeclaration(location, "Module", module.name))
             collect(module, (*location, module.name))
 
     if paths:
@@ -315,6 +319,16 @@ def _rust_declarations(source, sha, paths):
                 if any(keyword in data for keyword in (b"impl", b"type", b"struct", b"enum", b"trait", b"mod")):
                     collect(parse_source(data, path), (path,))
     return methods, bindings
+
+
+def _changed_declarations(before, after):
+    # The fast graph retains the first of several definitions with the same ID, for example
+    # cfg alternatives. Compare their order within each file and name while ignoring body edits.
+    return [
+        declaration for key in before.keys() | after.keys()
+        if before.get(key) != after.get(key)
+        for declaration in (*before.get(key, ()), *after.get(key, ()))
+    ]
 
 
 def _specialization_change_forces_full(writer, proj_id, current_sha, changes, source, target_sha) -> bool:
@@ -329,7 +343,8 @@ def _specialization_change_forces_full(writer, proj_id, current_sha, changes, so
     if not present and not previous:
         return False
 
-    methods, bindings = _rust_declarations(source, target_sha, present)
+    new_methods, new_bindings = _rust_declarations(source, target_sha, present)
+    old_methods, old_types = {}, {}
     old_names = set()
     old_bindings = False
     if isinstance(source, WorkingTreeSource):
@@ -350,9 +365,9 @@ def _specialization_change_forces_full(writer, proj_id, current_sha, changes, so
                 old_bindings = True
     else:
         old_methods, old_types = _rust_declarations(source, current_sha, previous)
-        methods ^= old_methods
-        bindings ^= old_types
 
+    methods = _changed_declarations(old_methods, new_methods)
+    bindings = _changed_declarations(old_types, new_bindings)
     if any(any(m.specialization) for m in methods) or any(binding.specialization for binding in bindings):
         return True
     binding_changed = bool(bindings) or old_bindings
