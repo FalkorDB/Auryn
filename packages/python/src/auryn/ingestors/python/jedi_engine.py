@@ -314,14 +314,25 @@ def _forkserver_in_use_elsewhere(manager, procs) -> bool:
 
 
 def _kill_forkserver() -> None:
+    """SIGKILL this process's forkserver without risking a recycled pid. The forkserver is our own
+    child, so its pid stays taken until it is reaped, and multiprocessing reaps it only inside
+    ensure_running(), under the lock held here while the pid is read and signalled (it clears the
+    pid in the same step). If that lock can't be had, nothing is killed."""
     try:
         from multiprocessing import forkserver
 
-        pid = getattr(forkserver._forkserver, "_forkserver_pid", None)
-        if pid:
-            logger.warning("killing the wedged multiprocessing forkserver (pid %d)", pid)
-            os.kill(pid, signal.SIGKILL)
-    except Exception as e:  # best effort: an exotic platform or Python without the attribute
+        server = forkserver._forkserver
+        if not server._lock.acquire(timeout=_ABANDON_GRACE_SECONDS):
+            logger.warning("the multiprocessing forkserver is busy; not killing it")
+            return
+        try:
+            pid = getattr(server, "_forkserver_pid", None)
+            if pid:
+                logger.warning("killing the wedged multiprocessing forkserver (pid %d)", pid)
+                os.kill(pid, signal.SIGKILL)
+        finally:
+            server._lock.release()
+    except Exception as e:  # best effort: an exotic platform or Python without the attributes
         logger.debug("could not kill the forkserver (%s)", e)
 
 

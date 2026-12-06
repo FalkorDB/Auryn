@@ -661,3 +661,33 @@ def test_a_real_pool_gives_the_same_answers_as_inline(tmp_path):
     pooled = build_precomputed_oracle(str(tmp_path), modules, workers=2)
     assert len(inline._calls) == 20
     assert (pooled._calls, pooled._types) == (inline._calls, inline._types)
+
+
+def test_the_forkserver_is_killed_only_while_its_reaping_lock_is_held(monkeypatch):
+    """multiprocessing reaps the forkserver (freeing its pid for reuse) only in ensure_running(),
+    under its lock: holding that lock across reading the pid and killing it means the pid can't
+    belong to another process. If the lock can't be had, nothing is killed."""
+    import threading
+    from multiprocessing import forkserver
+
+    from auryn.ingestors.python import jedi_engine
+
+    class _FakeServer:
+        _forkserver_pid = 4242
+
+        def __init__(self):
+            self._lock = threading.Lock()
+
+    fake = _FakeServer()
+    monkeypatch.setattr(forkserver, "_forkserver", fake)
+    monkeypatch.setattr(jedi_engine, "_ABANDON_GRACE_SECONDS", 0.05)
+    sent = []
+    monkeypatch.setattr(jedi_engine.os, "kill", lambda pid, sig: sent.append((pid, sig, fake._lock.locked())))
+
+    jedi_engine._kill_forkserver()
+    assert sent == [(4242, signal.SIGKILL, True)]
+
+    sent.clear()
+    with fake._lock:  # another thread is inside ensure_running()
+        jedi_engine._kill_forkserver()
+    assert sent == []
