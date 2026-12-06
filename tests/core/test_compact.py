@@ -639,3 +639,15 @@ def test_a_path_question_does_not_take_a_file_name_as_a_place_for_its_stem(graph
     _seed_two_delete_if_exists(graph)
     text = ask_mod.ask(graph, "path from fetch_image in images.py to images")
     assert "path" in text.splitlines()[0] and not text.startswith("no path"), text
+
+
+def test_ask_answers_for_a_module_whose_function_shares_the_question_s_verb(graph):
+    # `usage` is the question's verb and also a function inside the module: the module, named
+    # without a place cue, is still the subject; "in <module>" still makes it a place.
+    graph.query("CREATE (m:Module {id:'m', name:'oslo_utils.fileutils', file_path:'oslo_utils/fileutils.py'}), "
+                "(u:Function {id:'u', name:'usage', qualified_name:'oslo_utils.fileutils.usage', "
+                "signature:'usage()', line_start:3}), (m)-[:HAS_FUNCTION]->(u)")
+    first = ask_mod.ask(graph, "show usage of oslo_utils.fileutils").splitlines()[0]
+    assert "oslo_utils.fileutils" in first and "usage()" not in first, first
+    text = ask_mod.ask(graph, "who calls usage in oslo_utils.fileutils")
+    assert text.startswith("callers of oslo_utils.fileutils.usage"), text

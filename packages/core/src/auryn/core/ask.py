@@ -209,8 +209,9 @@ def _resolve_first(graph, cands: list[str], n: int = 1, *, prefer_callable: bool
     it), plus the first ambiguity seen. Other names in the question may narrow an ambiguous
     candidate. A container (Project/Module/Namespace/Crate/...) that resolves uniquely is passed over
     when it is really a hint about a callable the question names (and doesn't exclude): in a
-    one-subject question when it places one of that name's symbols or the question writes it as a
-    place ("in X", "(X)"); in a path question only when both hold, since it may be an end."""
+    one-subject question when the question writes it as a place ("in X", "(X)") or it places a
+    callable written as code; in a path question only when it is written as a place and places
+    the callable, since it may be an end."""
     cache: dict[str, tuple[list[cx.Hit], int] | None] = {}
 
     def lookup(c: str):
@@ -228,9 +229,12 @@ def _resolve_first(graph, cands: list[str], n: int = 1, *, prefer_callable: bool
             callables = [h for h in r[0] if h.label in gq.CALLABLE_LABELS]
             if not callables:
                 continue
-            # One subject: X is a hint when it places the callable, or when the question writes it
-            # as a place ("who calls f in images", even if images holds neither f).
-            if n == 1 and (placed_by_cue(container) or any(_places(container, h) for h in callables)):
+            # One subject: X is a hint when the question writes it as a place ("who calls f in
+            # images", even if images holds neither f), or when it places a callable named as code.
+            # A plain word placed by X ("show usage of oslo_utils.fileutils", where fileutils has a
+            # usage()) may just be the question's verb, so X stays the subject.
+            if n == 1 and (placed_by_cue(container)
+                           or (_is_strong(o, query) and any(_places(container, h) for h in callables))):
                 return True
             # A path question names two ends, and the other end may well hold the callable
             # ("path from fetch_image to images"): only "in X" / "(X)" makes X a hint there.
