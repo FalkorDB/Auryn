@@ -3,8 +3,8 @@ scip-typescript, and future scip-java/scip-go/...). The fast tree-sitter passes 
 name*, so a method on an untyped/`dyn`/generic receiver, or a cross-module/crate callee, is dropped or
 guessed. A SCIP indexer resolves them precisely; this module turns a SCIP index + the fast pass's
 callable locations into resolved CALLS edges by **occurrence containment**: a *reference* occurrence of
-a callable symbol that falls inside a callable's line span is a call from that callable to the referenced
-one. Node ids come from the fast pass (`CallableLocation`) -- ids embed only syntactic signatures, so a
+a callable symbol inside an enclosing callable's source span is attributed to that caller.
+Node ids come from the fast pass (`CallableLocation`) -- ids embed only syntactic signatures, so a
 deep edge lands on the exact Function/Method node the fast pass authored, with no type inference here.
 
 Language-agnostic by construction: it reads only the standardized SCIP symbol grammar (scip-code.org) --
@@ -12,8 +12,11 @@ the 5-part `<scheme> <manager> <package> <version> <descriptor>` string, callabl
 `().` -- which every SCIP indexer emits. The per-language runner (producing the `index.scip` bytes) and
 the `CallableLocation` bridge live in each language's ingestor; everything here is shared.
 
-The containment join is (file, line)-granular -- the first range element is a plain line number, encoding-
-independent. A language that records each call site's name+line (`CallableLocation.called_sites`) tells a
+Containment matches the file and line span. A language that supplies `CallableLocation.source_range`
+also bounds definition and caller attribution by a half-open span with 0-based rows and columns.
+Columns must use the indexer's encoding (UTF-8 byte offsets for rust-analyzer).
+
+A language that records each call site's name+line (`CallableLocation.called_sites`) tells a
 real call from a value reference via `resolve_calls(require_call_site=True)` -- a reference to a callable on
 a line with no syntactic call of that name (`return helper`) is a value use, not a call. A line alone cannot
 recognize an ALIASED call (`import {helper as h}; h()` -- SCIP names the occurrence `helper`, the fast parse
@@ -43,10 +46,9 @@ _RANGE_START = itemgetter(0)
 @dataclass(frozen=True)
 class CallableLocation:
     """Where a project callable lives, keyed by its graph node id -- the join the deep (SCIP) pass needs:
-    SCIP reports a resolved call by (file, line); this maps that back to the fast pass's Function/Method
-    node, and its [line_start, line_end] span attributes a call site to the enclosing callable by
-    containment. A language may subclass this to carry extra per-callable signal it needs when recomputing
-    its own honesty metrics (e.g. Rust's macro call count) -- `resolve_calls` reads only the fields here."""
+    The inclusive line span and optional source range map SCIP occurrences to the fast pass's
+    Function/Method node in the same file. A language may also carry per-callable data for its own
+    metrics (e.g. Rust's macro call count). `resolve_calls` uses the fields documented here."""
 
     id: str
     label: str  # "Function" | "Method" -- the node label the deep CALLS edge must point at
@@ -91,8 +93,8 @@ class CallableLocation:
     caller, even if it overlaps that caller's line span. Rows and columns are 0-based, in the indexer's
     position encoding (e.g. UTF-8 byte columns for rust-analyzer). Applies only to this file."""
     source_range: ScipRange | None = None
-    """Optional half-open declaration span in 0-based SCIP rows and columns. When supplied, the
-    occurrence must be inside it to identify the definition or use this callable as its caller."""
+    """Optional half-open declaration span with 0-based rows and columns in the indexer's encoding.
+    When supplied, a definition or call reference must lie inside the span to match this callable."""
 
 
 @dataclass
@@ -239,9 +241,8 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
     whose fast parse actually called that name, so same-line siblings disambiguate) and resolved to the
     in-source callable the symbol defines (`resolution:"resolved"`). A reference whose symbol isn't
     defined in this project (stdlib / other package) is counted but gets no edge -- the fast pass's
-    extern:// placeholder covers it. A symbol whose definition the line-only join can't disambiguate (2+
-    same-named callables on one line) is left UNRESOLVED -- no edge, not counted as identified, and the
-    caller's fast edge to it is kept. `covered_ids` are the callables SCIP analyzed, so the overlay
+    extern:// placeholder covers it. A symbol with ambiguous definitions leaves the caller's fast
+    edge in place and counts as unresolved. `covered_ids` are the callables SCIP analyzed, so the overlay
     touches only those; `seen_by_caller` drives both the unresolved recompute and which fast name-edges
     the overlay drops.
 
@@ -353,13 +354,10 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
                 # A plausible in-source definition still hasn't been identified. Keep its fast
                 # edge rather than discarding it as external or guessing which location owns it.
                 ambiguous_defs.add(occ.symbol)
-    # Veto conflicting fits for a symbol on one source line. Reuse across Cargo documents
-    # is handled by the existing symbol mapping, outside this source-position join.
-    for (symbol, path, line), candidates in same_line_defs.items():
-        loc = symbol_to_loc.get(symbol)
-        if (len(candidates) > 1 and loc is not None and loc.id in candidates
-                and _norm_path(loc.rel_path) == path and loc.line_start <= line + 1 <= loc.line_end):
-            del symbol_to_loc[symbol]
+    # A conflicting fit on one source line invalidates the symbol regardless of document order.
+    for (symbol, _, _), candidates in same_line_defs.items():
+        if len(candidates) > 1:
+            symbol_to_loc.pop(symbol, None)
             ambiguous_defs.add(symbol)
     covered_ids = {loc.id for loc in symbol_to_loc.values()}
 

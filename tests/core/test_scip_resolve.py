@@ -101,14 +101,19 @@ def test_conflicting_definition_of_a_positioned_symbol_remains_ambiguous():
     target = replace(_loc("target", "target", 1, 1), source_range=((0, 0), (0, 20)))
     same_line_sibling = replace(_loc("sibling", "target", 1, 1), source_range=((0, 30), (0, 50)))
     caller = replace(_loc("caller", "caller", 2, 2), source_range=((1, 0), (1, 30)))
-    locations = [target, same_line_sibling, caller]
+    other = replace(target, id="other", rel_path="src/other.rs")
+    other_doc = _index(other.rel_path, [_occ(_sym("target"), 0, is_def=True, col=3)])
+    locations = [target, same_line_sibling, caller, other]
     for duplicates in ((3, 25), (25, 3), (3, 33)):
         occurrences = [_occ(_sym("target"), 0, is_def=True, col=col) for col in duplicates]
         occurrences += [_occ(_sym("caller"), 1, is_def=True, col=3), _occ(_sym("target"), 1, col=20)]
-        result = resolve_calls(_index(_FILE, occurrences), locations)
-        assert not result.edges
-        assert result.covered_ids == {"caller"}
-        assert result.metrics["ambiguous"] == 1
+        conflicting_doc = _index(_FILE, occurrences)
+        for index in (conflicting_doc, other_doc + conflicting_doc, conflicting_doc + other_doc):
+            result = resolve_calls(index, locations)
+            assert not result.edges
+            assert result.covered_ids == {"caller"}
+            assert result.metrics["ambiguous"] == 1
+            assert result.seen_by_caller == {}
 
 
 def test_positioned_definitions_keep_existing_cross_document_routing():
@@ -123,7 +128,9 @@ def test_positioned_definitions_keep_existing_cross_document_routing():
         replace(other, source_range=((0, 0), (0, 20))),
         replace(caller, source_range=((1, 0), (1, 30))),
     ]
-    assert resolve_calls(index, positions).edges == resolve_calls(index, [old, other, caller]).edges
+    baseline = resolve_calls(index, [old, other, caller]).edges
+    assert [(edge.from_key["id"], edge.to_key["id"]) for edge in baseline] == [("caller", "other")]
+    assert resolve_calls(index, positions).edges == baseline
 
 
 def test_require_call_site_keeps_real_calls_and_filters_value_references():
