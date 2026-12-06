@@ -51,6 +51,7 @@ All notable changes to Auryn are documented here. The format is based on
   http2.Framer.ReadFrame` now resolves end-to-end.
 
 ### Fixed
+- **Rust: the SCIP deep pass no longer attributes a nested `fn`'s calls to the enclosing function (#935).** The fast parse skips block-local named functions and the Rust deep pass is un-gated, so a rust-analyzer reference inside a nested `fn` resolved against the enclosing (or a same-line) indexed function, adding a false `CALLS` edge. The parser now records each nested function's byte span and the shared resolver drops references contained in one before caller attribution; outer macro and generic calls stay eligible. Completes #924 for SCIP-derived edges.
 - **A no-op resync is nearly free (#928).** Re-syncing an unchanged tree read about as many
   records as a cold ingest and issued ~200 queries that changed nothing. With the built-in hooks it
   now writes nothing and reads a few dozen records (on the benchmark corpus: 215 → 0 write queries,
