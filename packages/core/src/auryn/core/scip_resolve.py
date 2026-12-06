@@ -347,7 +347,14 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
             position = (occ.start_line, occ.start_char)
             exact = [loc for loc in hits if _in_source_range(loc, position)]
             if len(hits) > 1 and any(getattr(loc, "source_range", None) for loc in hits):
-                same_line_defs[occ.symbol, path, occ.start_line].add(exact[0].id if len(exact) == 1 else None)
+                candidates = same_line_defs[occ.symbol, path, occ.start_line]
+                positioned = {loc.id for loc in exact if getattr(loc, "source_range", None) is not None}
+                # Two distinct spans containing the point are a conflict on their own.
+                # An unanchored definition contributes no candidate unless another definition fits.
+                if len(positioned) > 1:
+                    candidates.update(positioned)
+                else:
+                    candidates.add(exact[0].id if len(exact) == 1 else None)
             if len(exact) == 1:
                 symbol_to_loc[occ.symbol] = exact[0]
             else:

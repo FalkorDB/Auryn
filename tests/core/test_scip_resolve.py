@@ -133,6 +133,25 @@ def test_positioned_definitions_keep_existing_cross_document_routing():
     assert resolve_calls(index, positions).edges == baseline
 
 
+def test_overlapping_positioned_definitions_veto_cross_document_match():
+    target = replace(_loc("target", "target", 1, 1), source_range=((0, 0), (0, 20)))
+    sibling = replace(target, id="sibling", source_range=((0, 10), (0, 25)))
+    other = replace(target, id="other", rel_path="src/other.rs")
+    caller = replace(_loc("caller", "caller", 2, 2), source_range=((1, 0), (1, 30)))
+    other_doc = _index(other.rel_path, [_occ(_sym("target"), 0, is_def=True, col=3)])
+    locations = [target, sibling, other, caller]
+    # Column 15 matches both declarations. Column 30 has no declaration anchor.
+    for column, expected in ((15, []), (30, [("caller", "other")])):
+        doc = _index(_FILE, [
+            _occ(_sym("target"), 0, is_def=True, col=column),
+            _occ(_sym("caller"), 1, is_def=True, col=3),
+            _occ(_sym("target"), 1, col=20),
+        ])
+        for index in (doc + other_doc, other_doc + doc):
+            result = resolve_calls(index, locations)
+            assert [(edge.from_key["id"], edge.to_key["id"]) for edge in result.edges] == expected
+
+
 def test_require_call_site_keeps_real_calls_and_filters_value_references():
     # `caller` calls `target()` on line 3 and references `other` as a value on line 10 (never called).
     caller = _loc("caller", "caller", 1, 12, {("target", 3)})
