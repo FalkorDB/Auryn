@@ -143,17 +143,21 @@ def sync_at(
         return SyncStats(commit_sha=target_sha, elapsed_seconds=time.monotonic() - started)
 
     if engine == "roslyn":
+        is_upgrade = current_sha == target_sha and current_depth == "fast"
         try:
             # A genuine same-commit fast->deep UPGRADE (tree-sitter just ran at this commit) must PRESERVE
             # the fast pass's extern:// call placeholders: Roslyn can occasionally fail to bind a call the
             # syntactic fast pass represented as a placeholder, and deleting it would stop a later producer
             # ingest from healing the cross-repo reference (PR #17 review). A standalone Roslyn resync is
             # authoritative instead, so it still diffs stale extern edges away.
-            is_upgrade = current_sha == target_sha and current_depth == "fast"
             return _roslyn_sync_at(writer, config, repo, target_sha, ref, proj_id, started,
                                    diff_extern_edges=not is_upgrade)
         except roslyn.RoslynUnavailable as e:
             logger.warning("Roslyn engine unavailable (%s); falling back to tree-sitter", e)
+            if is_upgrade:
+                # The graph IS the tree-sitter pass at this commit -- exactly what the fallback would
+                # recompute -- so leave it rather than redo the whole pass on every resync.
+                return SyncStats(commit_sha=target_sha, elapsed_seconds=time.monotonic() - started)
     return _treesitter_sync_at(writer, config, repo, target_sha, ref, cache_root, proj_id, started)
 
 

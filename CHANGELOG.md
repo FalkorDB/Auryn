@@ -51,6 +51,14 @@ All notable changes to Auryn are documented here. The format is based on
   http2.Framer.ReadFrame` now resolves end-to-end.
 
 ### Fixed
+- **Rust and C#: a resync without rust-analyzer / Roslyn no longer rebuilds the fast graph.** When
+  the deep tool couldn't run, the deep phase fell back to a full tree-sitter recompute even when the
+  graph already was that fast pass at the same commit -- on every resync of a machine without the
+  tool. It re-parsed the project, rewrote every `extern://` placeholder (outside the project's id
+  prefix, so always counted new) and deleted and re-created the cargo `DEPENDS_ON` edges. It now
+  leaves the graph alone, as Go, Java, C++ and TypeScript already did. On FalkorDB an unchanged-tree
+  Rust deep phase drops from 39 write and 43 read queries to 0 writes and 4 reads (1.6 s → 0.6 s),
+  and the ingest log stops reporting `+892 nodes, +393/-4 edges` for a tree that didn't change.
 - **A no-op resync is nearly free (#928).** Re-syncing an unchanged tree read about as many
   records as a cold ingest and issued ~200 queries that changed nothing. With the built-in hooks it
   now writes nothing and reads a few dozen records (on the benchmark corpus: 215 → 0 write queries,
