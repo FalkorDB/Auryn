@@ -639,7 +639,8 @@ def test_type_alias_is_a_node_and_calls_resolve_through_it():
             " /// The u64-keyed tree.\n"
             " pub type CowBTree<const N: usize = 8> = PageTree<[u64; N]>;"
             " pub type Short = CowBTree;"  # an alias of an alias
-            " pub fn by_path() { CowBTree::new(); CowBTree::<4>::new(); }"
+            " pub fn by_path() { CowBTree::new(); }"
+            " pub fn by_turbofish() { CowBTree::<4>::new(); }"
             " pub fn by_receiver(t: Short) -> usize { t.len() }"
         ),
     })
@@ -653,11 +654,15 @@ def test_type_alias_is_a_node_and_calls_resolve_through_it():
     assert ("~.type.cowbtree", "~.struct.pagetree`1") in depends  # what the alias names
     assert ("~.type.short", "~.type.cowbtree") in depends
     calls = _edges(edges, "CALLS")
-    assert ("~.fn.by_path()", "~.struct.pagetree`1.method.new()") in calls  # incl. the turbofish spelling
+    assert ("~.fn.by_path()", "~.struct.pagetree`1.method.new()") in calls
+    assert ("~.fn.by_turbofish()", "~.struct.pagetree`1.method.new()") in calls  # the turbofish spelling
+    turbofish = next(n for n in nodes if n.key["id"].endswith(".fn.by_turbofish()"))
+    assert turbofish.properties["unresolved_calls"] == 0
     assert ("~.fn.by_receiver(short)", "~.struct.pagetree`1.method.len()") in calls  # through two aliases
     # the caller depends on the alias it went through (its reverse-dependency closure on a resync)
     assert ("~.fn.by_path()", "~.type.cowbtree") in depends
     assert ("~.fn.by_receiver(short)", "~.type.short") in depends
+    assert ("~.fn.by_receiver(short)", "~.type.cowbtree") in depends  # every link of the chain
     assert not any(n.key["id"].startswith("extern://rust/CowBTree") for n in nodes)  # not a fake external
     # one DEPENDS_ON per (caller, alias) even when the alias is also in the signature
     assert [(e.from_key["id"], e.to_key["id"]) for e in edges if e.rel_type == "DEPENDS_ON"].count(
@@ -1314,3 +1319,20 @@ def test_a_receiver_bound_to_a_local_impl_on_a_foreign_alias_depends_on_the_alia
     })
     assert any(s == "~.struct.h.method.n()" and t.endswith("method.tally()#tally") for s, t in _edges(edges, "CALLS"))
     assert ("~.struct.h.method.n()", "~.type.map") in _edges(edges, "DEPENDS_ON")
+
+
+def test_a_call_dropped_through_an_alias_still_depends_on_it():
+    # `type P = (u8, u8)` names no type, so `P::default()` is dropped -- but retargeting P to a real type
+    # must re-resolve the caller, so the caller depends on P all the same
+    nodes, edges = _resolve({
+        "lib.rs": (
+            "pub type P = (u8, u8); pub type Items = [u8; 2];"
+            " pub struct H { x: Items }"
+            " impl H { pub fn n(&self) -> usize { self.x.len() } }"
+            " pub fn go() { P::default(); }"
+        ),
+    })
+    assert not any(s == "~.fn.go()" for s, _ in _edges(edges, "CALLS"))
+    depends = _edges(edges, "DEPENDS_ON")
+    assert ("~.fn.go()", "~.type.p") in depends
+    assert ("~.struct.h.method.n()", "~.type.items") in depends

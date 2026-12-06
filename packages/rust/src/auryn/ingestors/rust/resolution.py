@@ -787,11 +787,24 @@ def _bind_type(e: _TypeEntry | None, type_index, project_modules=frozenset()) ->
     return walk.owner, walk
 
 
-def _via(walk: _AliasWalk) -> dict:
-    """Marks a call resolved THROUGH aliases (`_via_alias`: every traversed alias id). `_resolve_calls`
-    turns it into the caller's DEPENDS_ON -> TypeAlias edges, which put the caller in each alias's
-    reverse-dependency closure, so retargeting any link re-resolves this call (incremental == full)."""
-    return {"_via_alias": walk.via} if walk.via else {}
+def _call_alias_deps(call, member_types: dict[str, str], type_index, project_modules) -> tuple[str, ...]:
+    """Every alias a call site names through its path qualifier (`P::make()`) or its receiver's declared
+    type (`x: Items`, `m: Vec<P>`), chains followed. The caller DEPENDS_ON each one WHATEVER the call
+    resolves to -- a target, a placeholder, or nothing (`type P = (u8, u8); P::default()` is dropped) --
+    so retargeting any link puts the caller in that alias's reverse-dependency closure and an
+    incremental resync re-resolves the call exactly as a full recompute would."""
+    if call.kind == "path":
+        names = [call.qualifier] if call.qualifier not in (None, "Self", "self") else []
+    elif call.kind == "method" and call.receiver not in (None, "self"):
+        names = _referenced_names(member_types.get(call.receiver))
+    else:
+        return ()
+    out: list[str] = []
+    for name in names:
+        tgt = _resolve_target(name, type_index)
+        if tgt is not None and tgt.kind == "TypeAlias":
+            out.extend(_walk_alias(tgt, type_index, project_modules).via)
+    return tuple(dict.fromkeys(out))
 
 
 def _without_aliases(type_index: dict[str, list[_TypeEntry]]) -> dict[str, list[_TypeEntry]]:
@@ -979,7 +992,7 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
             if owner is not None:
                 mid = _method_on_type(owner.type_id, call.name, method_index)
                 if mid:
-                    return mid, "Method", {"receiver_type": owner.name, **_via(walk)}
+                    return mid, "Method", {"receiver_type": owner.name}
             else:
                 # `DynNode::assoc()` / `foo::Thing::assoc()` where the type is a foreign one a local
                 # impl extends (#861). A fully-qualified path keys the exact per-crate stub first, so
@@ -991,18 +1004,16 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
                     mid = _foreign_method(call.name, method_index,
                                           owner_type_id=ids.foreign_type_id(caller_crate_id, qpath))
                     if mid:
-                        return mid, "Method", {"receiver_type": q, **_via(walk)}
+                        return mid, "Method", {"receiver_type": q}
                 mid = _foreign_method(call.name, method_index, owner_name=q)
                 if mid:
-                    return mid, "Method", {"receiver_type": q, **_via(walk)}
+                    return mid, "Method", {"receiver_type": q}
                 if walk.foreign:
                     # `Map::new()` with `type Map = std::collections::HashMap<..>`: the callee is the ALIASED
                     # type's, named as a direct `std::collections::HashMap::new()` call would name it --
                     # never dropped as intra-project dangling just because `Map` is a project name.
                     hit = _external_path(RawCall(name=call.name, kind="path", path="::".join(walk.foreign)),
                                          type_index, project_modules)
-                    if hit is not None:
-                        hit.extra.update(_via(walk))
                     return hit
         cands = function_index.get(call.name)  # a `module::func()` free-function call
         if cands:
@@ -1027,7 +1038,7 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
                 if owner is not None:
                     mid = _method_on_type(owner.type_id, call.name, method_index)
                     if mid:
-                        return mid, "Method", {"receiver_type": owner.name, **_via(walks[tn])}
+                        return mid, "Method", {"receiver_type": owner.name}
             # A foreign receiver type whose method a local `impl Trait for <foreign>` block defined
             # (#861) -- resolve to the real method instead of an extern placeholder. A fully-qualified
             # receiver (`x: foo::Thing`) keys the exact per-crate stub, so two same-leaf foreign types
@@ -1045,12 +1056,11 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
                                       arg_count=call.arg_count, require_self=True)
                 if mid:
                     # a local impl on a foreign alias (`impl Tally for Map`): still bound through `Map`
-                    return mid, "Method", {"receiver_type": tn, **_via(walks.get(tn, _AliasWalk()))}
+                    return mid, "Method", {"receiver_type": tn}
             # Receiver's type is known but no project type owns the method. If its head (outermost)
             # type is a project type, this is an intra-project dangling call -> drop; otherwise the
             # receiver is an external type (`String`, `Vec`, another crate's) -> a nameable method.
             head = names[0] if names else None
-            via: dict = {}
             if head is not None and head in type_index:
                 # `m: Map` with `type Map = HashMap<..>`: name the method by the aliased type
                 # (`HashMap::len`). A non-path alias -- a tuple `(K, u64)`, a raw pointer `*mut T` --
@@ -1059,12 +1069,11 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
                 if not walk.foreign or walk.foreign[-1] in type_index:
                     return None
                 head = walk.foreign[-1]
-                via = _via(walk)
             if head is None:
                 return None
             qualified = f"{head}::{call.name}"
             return _External(ids.extern_function_key(qualified), "Method", call.name, qualified,
-                             "external", {"receiver_type": head, **via})
+                             "external", {"receiver_type": head})
     # Unknown receiver -> name-based, arity-disambiguated. Foreign-type stub methods (#861) stay
     # OUT of this: the trait's own declaration is the conservative pre-stub target and must keep
     # winning (counting the stub's method too would make every such call ambiguous -> dropped,
@@ -1159,6 +1168,10 @@ def _resolve_calls(cal: _Callable, type_fields, type_index, function_index, meth
     for call in cal.raw.calls:
         hit = _resolve_call(call, cal, member_types, type_index, function_index, method_index,
                             project_modules, caller_crate_id)
+        for alias_id in _call_alias_deps(call, member_types, type_index, project_modules):
+            if alias_id not in emitted:
+                emitted.add(alias_id)
+                items.append(GraphEdge("DEPENDS_ON", cal.label, {"id": cal.id}, "TypeAlias", {"id": alias_id}))
         if hit is None:
             unresolved += 1  # a nameable-but-unresolved call site -> no edge, flag incompleteness
             continue
@@ -1171,10 +1184,6 @@ def _resolve_calls(cal: _Callable, type_fields, type_index, function_index, meth
             # Unresolved but nameable (stdlib / other-crate / external type): a placeholder node
             # keyed by its cross-repo linkage, reached by an ordinary CALLS edge (ADR 0004). A
             # later ingest of the defining repo heals the edge onto the real node (core reconcile).
-            for ext_alias in hit.extra.pop("_via_alias", ()):
-                if ext_alias not in emitted:
-                    emitted.add(ext_alias)
-                    items.append(GraphEdge("DEPENDS_ON", cal.label, {"id": cal.id}, "TypeAlias", {"id": ext_alias}))
             if hit.eid in emitted:
                 continue
             emitted.add(hit.eid)
@@ -1188,10 +1197,6 @@ def _resolve_calls(cal: _Callable, type_fields, type_index, function_index, meth
                                    {"resolution": "external", **hit.extra}))
             continue
         target_id, target_label, extra = hit
-        for alias_id in extra.pop("_via_alias", ()):
-            if alias_id not in emitted:
-                emitted.add(alias_id)
-                items.append(GraphEdge("DEPENDS_ON", cal.label, {"id": cal.id}, "TypeAlias", {"id": alias_id}))
         if target_id == cal.id or target_id in emitted:
             continue
         emitted.add(target_id)

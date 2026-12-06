@@ -788,6 +788,15 @@ def _build_rust(repo: GitRepo) -> list[str]:
     repo.write({"impl_move.rs": "pub trait Marker2 {}\nimpl Marker2 for Other {}\n"})
     shas.append(repo.commit("c42 the impl file moves the impl to Other (no alias) -> Pool's edge goes"))
 
+    repo.write({
+        "alias_tuple.rs": "pub type T2 = (u8, u8);\n",
+        "alias_tuple_caller.rs": "pub fn tup() -> i32 {\n    T2::extra()\n}\n",
+    })
+    shas.append(repo.commit("c43 add a tuple alias T2 + a caller of T2::extra() (dropped: T2 names no type)"))
+
+    repo.write({"alias_tuple.rs": "pub type T2 = Other;\n"})
+    shas.append(repo.commit("c44 retarget T2 = Other -> the once-dropped call now reaches Other::extra"))
+
     return shas
 
 
