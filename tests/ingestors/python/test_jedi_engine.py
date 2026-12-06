@@ -472,3 +472,47 @@ def test_an_alias_reaches_the_function_a_direct_call_would(tmp_path, oracle_kind
             "python://demo/module/pkg.lib.func.cm()", "python://demo/module/pkg.lib.func.work()",
             "extern://python/threading::Lock", "extern://python/tarfile::open"} <= targets, targets
     assert not any("_stub" in t or "_thread" in t for t in targets), targets
+
+
+@pytest.mark.parametrize("oracle_kind", ["inline", "precomputed"])
+def test_an_alias_is_followed_under_a_symlinked_root(tmp_path, oracle_kind):
+    """A git ingest on macOS works in a temp dir under /var -> /private/var. Following an alias
+    must stay inside the project as Jedi sees it, not jump to the resolved path."""
+    real = tmp_path / "real"
+    real.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(real, target_is_directory=True)
+    files = {
+        "pkg/__init__.py": "",
+        "pkg/linux/__init__.py": "",
+        "pkg/linux/utils.py": "def execute(cmd):\n    return cmd\n",
+        "pkg/common/__init__.py": "",
+        "pkg/common/utils.py": "from pkg.linux import utils\n\n\ndef _local():\n    pass\n\n\n"
+                               "execute = utils.execute\nlocal = _local\n",
+        "pkg/agent.py": "from pkg.common import utils\n\n\ndef run():\n    utils.execute('ls')\n    utils.local()\n",
+    }
+    _materialize(real, files)
+    modules = [parse_module((link / rel).read_bytes(), rel) for rel in sorted(files)]
+    if oracle_kind == "inline":
+        oracle = JediOracle(str(link), modules)
+    else:
+        oracle = build_precomputed_oracle(str(link), modules, workers=1)
+    items = list(resolution.resolve(modules, _PROJ, oracle=oracle))
+    targets = {str(e.to_key["id"]) for e in _edges_of(items, "CALLS")
+               if e.from_key["id"] == "python://demo/module/pkg.agent.func.run()"}
+    assert targets == {"python://demo/module/pkg.linux.utils.func.execute(cmd)",
+                       "python://demo/module/pkg.common.utils.func._local()"}, targets
+
+
+@pytest.mark.parametrize("oracle_kind", ["inline", "precomputed"])
+def test_an_alias_of_a_property_is_not_followed(tmp_path, oracle_kind):
+    """`_ = _translators.primary` (oslo_i18n's idiom): the call runs what the getter returned at
+    import time, not the getter, so no edge to the property."""
+    targets = _call_targets(tmp_path, {
+        "pkg/__init__.py": "",
+        "pkg/fac.py": "def _impl(msg):\n    return msg\n\n\nclass Factory:\n    @property\n    def primary(self):\n"
+                      "        return _impl\n\n\n_translators = Factory()\n",
+        "pkg/i18n.py": "from pkg.fac import _translators\n\n_ = _translators.primary\n",
+        "pkg/use.py": "from pkg.i18n import _\n\n\ndef go():\n    _('hi')\n",
+    }, "python://demo/module/pkg.use.func.go()", oracle_kind)
+    assert not any("primary" in t for t in targets), targets

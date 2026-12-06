@@ -15,7 +15,7 @@ from __future__ import annotations
 import logging
 import os
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import jedi
@@ -87,7 +87,7 @@ class JediOracle:
         if not line:
             return None
         try:
-            hit = _goto_callee(self._script(module_path), line, col, self._project)
+            hit = _goto_callee(self._script(module_path), line, col, self._project, self._script)
             if hit:
                 return _callee_name(hit[0], hit[1], hit[2], self._dotted_by_file)
         except Exception as e:
@@ -156,47 +156,54 @@ def _collect_queries(module: RawModule) -> tuple[list[tuple[int, int]], list[tup
     return type_positions, call_positions
 
 
-def _goto_callee(script: "jedi.Script", line: int, col: int, project: "jedi.Project") -> tuple[str, str, str] | None:
+def _goto_callee(script: "jedi.Script", line: int, col: int, project: "jedi.Project",
+                 script_for: Callable[[str], "jedi.Script"]) -> tuple[str, str, str] | None:
     """(full_name, module_name, module_path) of the callable a call at (line, col) binds to.
     goto stops at a module-level alias (`execute = utils.execute`), which is no callable node,
-    so for such an alias we bind where calling its right-hand side directly would."""
+    so for such an alias we bind where calling its right-hand side directly would. `script_for`
+    gives the (cached) Script of the alias's file."""
+    first = None
     for _ in range(_ALIAS_HOPS):
-        target = None
-        for d in script.goto(line, col, follow_imports=True):
-            if d.full_name:
-                target = d
-                break
+        target = next((d for d in script.goto(line, col, follow_imports=True) if d.full_name), None)
         if target is None:
-            return None
+            break
+        if first is None:
+            first = target
+        elif target.type == "property":
+            # `_ = factory.primary`: the call runs what the getter returned, not the getter
+            break
         rhs = _project_module_alias_rhs(target, script, line, col, project)
         if rhs is None:
             return (target.full_name, target.module_name, str(target.module_path))
-        script, line, col = rhs
-    return None
+        path, line, col = rhs
+        script = script_for(path)
+    return (first.full_name, first.module_name, str(first.module_path)) if first is not None else None
 
 
 _ALIAS_HOPS = 4  # `a = b.f` re-exported again as `c = a.f`: follow a short chain, never a cycle
 _PLAIN_ALIAS = re.compile(r"\s*[A-Za-z_]\w*\s*=\s*(?P<rhs>[A-Za-z_][\w.]*)\s*(#.*)?")
 
 
-def _project_module_alias_rhs(d, script, line: int, col: int, project) -> tuple["jedi.Script", int, int] | None:
-    """(script, line, col) of the last name on the right of `name = some.dotted.name` when `d` is
+def _project_module_alias_rhs(d, script, line: int, col: int, project) -> tuple[str, int, int] | None:
+    """(path, line, col) of the last name on the right of `name = some.dotted.name` when `d` is
     such a statement at module scope in a project file and has one value; else None. A local, a
     `self.x` callback, a branch-dependent alias or the stdlib's own aliases (`Lock = _allocate_lock`)
-    have no single certain target, so they keep goto's answer."""
+    have no single certain target, so they keep goto's answer. The path is Jedi's own (unresolved):
+    under a symlinked root (macOS temp dirs) a resolved path would fall outside the project."""
     if d.type != "statement" or d.parent().type != "module" or not d.module_path:
         return None
-    path = Path(d.module_path).resolve()
-    if not path.is_relative_to(Path(project.path).resolve()) or "site-packages" in path.parts:
+    if not Path(d.module_path).resolve().is_relative_to(Path(project.path).resolve()):
+        return None
+    if "site-packages" in Path(d.module_path).parts:
         return None
     m = _PLAIN_ALIAS.fullmatch(d.get_line_code().rstrip("\n"))
     if not m or len(script.infer(line, col)) != 1:
         return None
-    rhs_col = m.start("rhs") + m.group("rhs").rfind(".") + 1
-    return jedi.Script(path=str(path), project=project), d.line, rhs_col
+    return str(d.module_path), d.line, m.start("rhs") + m.group("rhs").rfind(".") + 1
 
 
-def _infer_one(script: "jedi.Script", type_positions, call_positions, project: "jedi.Project"):
+def _infer_one(script: "jedi.Script", type_positions, call_positions, project: "jedi.Project",
+                script_for: Callable[[str], "jedi.Script"]):
     types: dict[tuple[int, int], str] = {}
     for line, col in type_positions:
         if not line:
@@ -213,7 +220,7 @@ def _infer_one(script: "jedi.Script", type_positions, call_positions, project: "
         if not line:
             continue
         try:
-            hit = _goto_callee(script, line, col, project)
+            hit = _goto_callee(script, line, col, project, script_for)
             if hit:
                 calls[(line, col)] = hit
         except Exception:
@@ -227,10 +234,17 @@ def _infer_worker(payload):
     batch are same-package neighbours). Takes/returns only picklable primitives."""
     source_dir, batch = payload
     project = jedi.Project(path=source_dir)
+    scripts: dict[str, jedi.Script] = {}  # alias files, shared across the batch
+
+    def script_for(path: str) -> jedi.Script:
+        if path not in scripts:
+            scripts[path] = jedi.Script(path=path, project=project)
+        return scripts[path]
+
     out = []
     for module_path, type_positions, call_positions in batch:
         script = jedi.Script(path=str(Path(source_dir) / module_path), project=project)
-        types, calls = _infer_one(script, type_positions, call_positions, project)
+        types, calls = _infer_one(script, type_positions, call_positions, project, script_for)
         out.append((module_path, types, calls))
     return out
 
