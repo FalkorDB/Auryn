@@ -46,6 +46,13 @@ def test_mock_patch_decorators_are_not_routes():
     assert parse_routes("mock.patch('os.path.isdir', return_value=True)") == []
     assert parse_routes("unittest.mock.patch('nova.utils.execute')") == []
     assert parse_routes("mocker.patch('/etc/hosts')") == []
+    assert parse_routes("requests_mock.get('/v2/servers')") == []
+
+
+def test_an_app_whose_name_contains_mock_still_registers_routes():
+    # only a test-double receiver is skipped, not any name that happens to contain "mock"
+    assert parse_routes("mock_app.get('/users')") == [RouteInfo("GET", "/users", "fastapi")]
+    assert parse_routes("hammock.post('/x')") == [RouteInfo("POST", "/x", "fastapi")]
 
 
 def test_verb_decorator_path_must_look_like_a_url():

@@ -66,16 +66,20 @@ def parse_routes(decorator: str) -> list[RouteInfo]:
     return []
 
 
+_MOCK_NAMES = frozenset({"mock", "mocker", "respx"})
+
+
 def _is_mock_receiver(node: ast.expr) -> bool:
     """True for `mock`, `unittest.mock`, `mocker`, `requests_mock`, ... -- test doubles whose
-    `.patch(...)`/`.get(...)` are not route registrations."""
+    `.patch(...)`/`.get(...)` are not route registrations. Whole names only, so an app object
+    like `mock_app` still registers its routes."""
     names = []
     while isinstance(node, ast.Attribute):
         names.append(node.attr)
         node = node.value
     if isinstance(node, ast.Name):
         names.append(node.id)
-    return any("mock" in n.lower() for n in names)
+    return any(n.lower() in _MOCK_NAMES or n.lower().endswith("_mock") for n in names)
 
 
 def _first_str_arg(call: ast.Call) -> str | None:
