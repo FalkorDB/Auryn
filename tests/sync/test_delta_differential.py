@@ -818,6 +818,18 @@ def _build_rust(repo: GitRepo) -> list[str]:
     repo.write({"ph2.rs": "pub struct PH2;\nimpl PH2 {\n    pub fn build() -> i32 {\n        3\n    }\n}\n"})
     shas.append(repo.commit("c50 add a real struct PH2 -> the untouched caller reaches PH2::build"))
 
+    # PATH-CALL QUALIFIER: `qf::write()` binds a project free fn `write` only once `qf` is a project
+    # module. A same-named fn in an unrelated module never captures it; adding module `qf` must
+    # re-resolve the untouched caller off its extern placeholder.
+    repo.write({
+        "qf_caller.rs": "pub fn qfc() -> i32 {\n    qf::write()\n}\n",
+        "qf_other.rs": "pub mod qo {\n    pub fn write() -> i32 {\n        5\n    }\n}\n",
+    })
+    shas.append(repo.commit("c51 a caller of qf::write() + an unrelated qo::write() -> an extern qf::write"))
+
+    repo.write({"qf.rs": "pub mod qf {\n    pub fn write() -> i32 {\n        6\n    }\n}\n"})
+    shas.append(repo.commit("c52 add inline mod qf with write() -> the untouched caller reaches qf::write"))
+
     return shas
 
 
