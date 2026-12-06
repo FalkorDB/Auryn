@@ -281,6 +281,69 @@ def test_method_call_on_external_type_is_method_placeholder():
     assert edge["resolution"] == "external" and edge["receiver_type"] == "String"
 
 
+def test_turbofish_path_call_is_not_read_as_self():
+    # `Vec::<u8>::new()` names Vec's `new`, not the caller's own: with the turbofish its owner parsed
+    # to no qualifier, which resolution reads as `Self::new`, binding it to `Pool::new`.
+    nodes, edges = _resolve({
+        "lib.rs": (
+            "pub struct Pool;"
+            " impl Pool {"
+            "   pub fn new() -> Self { Pool }"
+            "   pub fn with_capacity(n: usize) -> Self { Pool }"
+            "   pub fn build(&self) -> Vec<u8> { let w = Vec::<u8>::with_capacity(3); Vec::<u8>::new() }"
+            "   pub fn again(&self) -> Self { Pool::<>::new() }"
+            " }"
+        ),
+    })
+    calls = _edges(edges, "CALLS")
+    build = "~.struct.pool.method.build()"
+    assert (build, "~.struct.pool.method.new()") not in calls
+    assert (build, "~.struct.pool.method.with_capacity(usize)") not in calls
+    # the type arguments are not part of the placeholder id: one `Vec::new` however it is spelled
+    assert (build, "extern://rust/Vec::new") in calls
+    assert (build, "extern://rust/Vec::with_capacity") in calls
+    assert not any("::<" in n.key["id"] for n in nodes)
+    # a turbofish on a PROJECT type still resolves to that type's method
+    assert ("~.struct.pool.method.again()", "~.struct.pool.method.new()") in calls
+def test_extern_placeholder_has_one_label_however_it_is_called():
+    # One placeholder id, one label: `Arc::clone(&a)` (a path call) and `self.a.clone()` (a method
+    # call on an `Arc` receiver) both name `extern://rust/Arc::clone`. The node is written once, so
+    # an edge whose to-label differs from the node's misses it in the writer's MATCH and is dropped.
+    nodes, edges = _resolve({
+        "lib.rs": (
+            "use std::sync::Arc;"
+            " pub struct Holder { a: Arc<u8> }"
+            " impl Holder {"
+            "   pub fn by_method(&self) -> Arc<u8> { self.a.clone() }"
+            "   pub fn by_path(&self) -> Arc<u8> { Arc::clone(&self.a) }"
+            " }"
+            " pub fn len_method(s: String) -> usize { s.len() }"
+            " pub fn len_path(s: String) -> usize { String::len(&s) }"
+            " pub fn biggest(x: u64, y: u64) -> u64 { u64::max(x, y) }"
+        ),
+    })
+    placeholders = {n.key["id"]: n.label for n in nodes if n.key["id"].startswith("extern://")}
+    assert placeholders["extern://rust/Arc::clone"] == "Method"
+    assert placeholders["extern://rust/String::len"] == "Method"
+    assert placeholders["extern://rust/u64::max"] == "Method"  # a primitive owner is a type too
+    calls = [e for e in edges if e.rel_type == "CALLS" and e.to_key["id"].startswith("extern://")]
+    by_target: dict[str, set[str]] = {}
+    for e in calls:
+        by_target.setdefault(e.to_key["id"], set()).add(e.from_key["id"].rsplit(".method.", 1)[-1].rsplit(".fn.", 1)[-1])
+        assert e.to_label == placeholders[e.to_key["id"]], (e.to_key["id"], e.to_label)
+    assert len(by_target["extern://rust/Arc::clone"]) == 2  # both call sites reach it
+    assert len(by_target["extern://rust/String::len"]) == 2
+
+
+def test_extern_path_call_into_a_module_stays_a_function():
+    nodes, _ = _resolve({"lib.rs": "pub fn f() { std::mem::drop(1); core::hint::spin_loop(); }"})
+    placeholders = {n.key["id"]: n.label for n in nodes if n.key["id"].startswith("extern://")}
+    assert placeholders == {
+        "extern://rust/std::mem::drop": "Function",
+        "extern://rust/core::hint::spin_loop": "Function",
+    }
+
+
 def test_intra_project_dangling_calls_are_dropped_not_placeheld():
     # A miss inside a project module/type/`crate::` path is intra-project dangling, not external:
     # left dropped (no placeholder) so a resync doesn't leave a stale node.
