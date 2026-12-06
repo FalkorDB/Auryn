@@ -281,6 +281,32 @@ def test_method_call_on_external_type_is_method_placeholder():
     assert edge["resolution"] == "external" and edge["receiver_type"] == "String"
 
 
+def test_turbofish_path_call_is_not_read_as_self():
+    # `Vec::<u8>::new()` names Vec's `new`, not the caller's own: with the turbofish its owner parsed
+    # to no qualifier, which resolution reads as `Self::new`, binding it to `Pool::new`.
+    nodes, edges = _resolve({
+        "lib.rs": (
+            "pub struct Pool;"
+            " impl Pool {"
+            "   pub fn new() -> Self { Pool }"
+            "   pub fn with_capacity(n: usize) -> Self { Pool }"
+            "   pub fn build(&self) -> Vec<u8> { let w = Vec::<u8>::with_capacity(3); Vec::<u8>::new() }"
+            "   pub fn again(&self) -> Self { Pool::<>::new() }"
+            " }"
+        ),
+    })
+    calls = _edges(edges, "CALLS")
+    build = "~.struct.pool.method.build()"
+    assert (build, "~.struct.pool.method.new()") not in calls
+    assert (build, "~.struct.pool.method.with_capacity(usize)") not in calls
+    # the type arguments are not part of the placeholder id: one `Vec::new` however it is spelled
+    assert (build, "extern://rust/Vec::new") in calls
+    assert (build, "extern://rust/Vec::with_capacity") in calls
+    assert not any("::<" in n.key["id"] for n in nodes)
+    # a turbofish on a PROJECT type still resolves to that type's method
+    assert ("~.struct.pool.method.again()", "~.struct.pool.method.new()") in calls
+
+
 def test_intra_project_dangling_calls_are_dropped_not_placeheld():
     # A miss inside a project module/type/`crate::` path is intra-project dangling, not external:
     # left dropped (no placeholder) so a resync doesn't leave a stale node.

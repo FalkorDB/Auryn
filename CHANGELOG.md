@@ -51,6 +51,13 @@ All notable changes to Auryn are documented here. The format is based on
   http2.Framer.ReadFrame` now resolves end-to-end.
 
 ### Fixed
+- **Rust: a turbofish path call no longer binds to the caller's own method.** `Vec::<u8>::new()`
+  parsed its owner (`Vec::<u8>`, a generic type) to no qualifier, which resolution reads as
+  `Self::`, so inside `impl Pool` it became a call of `Pool::new`. The owner's type arguments are
+  now dropped: the call resolves against `Vec` (a project type's method, or a `Vec::new`
+  placeholder with no `::<u8>` in its id). On FalkorDB this removes 24 wrong `CALLS` edges (e.g.
+  `Graph::get_label_id_mut -> Graph::new` for `VersionedMatrix::<bool>::new`), resolves ones such as
+  `Matrix::<bool>::new` to `Matrix::new`, and folds 15 turbofish placeholder ids into their plain form.
 - **A no-op resync is nearly free (#928).** Re-syncing an unchanged tree read about as many
   records as a cold ingest and issued ~200 queries that changed nothing. With the built-in hooks it
   now writes nothing and reads a few dozen records (on the benchmark corpus: 215 → 0 write queries,
