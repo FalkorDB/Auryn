@@ -245,7 +245,7 @@ exits non-zero to gate a merge in CI. `--graph-name` + connection options.
 ```bash
 auryn install -y                       # local backend, register the MCP server
 auryn ingest dir .                     # ingest the current repo (all languages)
-auryn ingest dir . --graph-name system # …into a SHARED graph (cross-repo edges; see demo/multi-repo)
+auryn ingest --graph-name system dir . # …into a SHARED graph (cross-repo edges; see demo/multi-repo)
 auryn list                             # what's ingested
 auryn sync .                           # incremental resync after edits
 auryn stats --since 24h                # how the agent used the graph today
