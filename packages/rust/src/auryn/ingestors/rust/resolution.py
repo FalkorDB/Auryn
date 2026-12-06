@@ -38,6 +38,11 @@ _IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 # external -- left dropped (no placeholder).
 _STDLIB_ROOTS = frozenset({"std", "core", "alloc"})
 _PROJECT_PATH_ROOTS = frozenset({"crate", "self", "super", "Self"})
+# The primitive types, which a path call can name as an owner (`u64::max(a, b)`, `str::len(s)`).
+_PRIMITIVE_TYPES = frozenset(
+    {"i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize",
+     "f32", "f64", "bool", "char", "str"}
+)
 # Tokens that appear in type text but never name a project type (primitives + type keywords). A
 # name that isn't a project type simply won't be in the type_index, so this is only a fast skip.
 _NON_TYPE_TOKENS = frozenset(
@@ -148,7 +153,7 @@ class _External:
     linkage. `eid` is `extern://rust/<qualified>` (the placeholder node id AND its linkage_key),
     so a later ingest of the defining repo heals the call onto the real definition."""
     eid: str
-    label: str  # "Function" (path call `a::b::f()`) | "Method" (`recv.m()` on an external type)
+    label: str  # "Function" (`a::b::f()` into a module) | "Method" (`recv.m()` / `Type::m()`)
     name: str  # the short callee name
     qualified: str  # the `::`-joined path a consumer wrote
     origin: str  # "stdlib" | "external"
@@ -820,7 +825,17 @@ def _external_path(call, type_index, project_modules) -> "_External | None":
         return None
     qualified = "::".join([*segs, call.name])
     origin = "stdlib" if first in _STDLIB_ROOTS else "external"
-    return _External(ids.extern_function_key(qualified), "Function", call.name, qualified, origin)
+    return _External(ids.extern_function_key(qualified), _extern_path_label(segs), call.name, qualified, origin)
+
+
+def _extern_path_label(segs: list[str]) -> str:
+    """The label of a path call's placeholder, from the path alone. `Type::f()` names the same
+    placeholder id as a method call `recv.f()` on a `Type` receiver (both `extern://rust/Type::f`),
+    which is a Method; the node is written once, so an edge that disagreed on the label would miss
+    it in the writer's endpoint MATCH and be dropped. A type segment is capitalized (`Arc`, `String`,
+    `HashMap`) or a primitive (`u64`); a lowercase segment is a module (`std::mem::swap`)."""
+    owner = segs[-1]
+    return "Method" if owner[:1].isupper() or owner in _PRIMITIVE_TYPES else "Function"
 
 
 def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index, function_index,
