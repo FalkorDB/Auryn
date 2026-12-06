@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796583917214,
+  "lastUpdate": 1796589230740,
   "repoUrl": "https://github.com/FalkorDB/Auryn",
   "entries": {
     "Auryn benchmarks": [
@@ -4590,6 +4590,255 @@ window.BENCHMARK_DATA = {
           {
             "name": "Hook startup — Wall time (not gated)",
             "value": 0.246,
+            "unit": "s"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "avi.avni@gmail.com",
+            "name": "Avi Avni",
+            "username": "AviAvni"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "95b221c6be6ee3ef9769aec2eff6512b25efa4c6",
+          "message": "fix: auryn_status says why a project is stuck at fast depth (#941)\n\n* fix: auryn_status says why a project is stuck at fast depth\n\nWhen a deep tool can't run, the project stays at depth=\"fast\", but the reason\nonly reached the ingest log (or ~/.auryn/run/deepen/daemon.log for the default\nasync pass) while the status note told agents a deep pass was usually still\nlanding and to poll. Rust, Go, Java, C++, TypeScript and C# now record the\ntool's message on the Project (`deep_unavailable`); while the project is\n\"fast\" the note lists it and, when every shallow project has one, says \"fast\"\nis final until it is fixed instead of asking to poll.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix: the deep-unavailable reason is scoped to the commit it was recorded at\n\nReview fixes:\n\n- GraphWriter.record_deep_unavailable(project_id, reason, commit_sha) writes\n  `deep_unavailable` with `deep_unavailable_sha`; all six ingestors use it.\n- auryn_status honors a reason only while the Project is still at that\n  commit. A reason from an earlier commit no longer makes the note say\n  \"fast is final\" while a re-index's async deep pass is still running,\n  and a concurrent ingest that moved the Project past a failing attempt\n  never inherits that attempt's reason.\n- C#: a standalone Roslyn sync on a fresh graph records the reason again\n  after the tree-sitter fallback creates the Project.\n- Go: when scip-go is installed but no module indexes, the per-module\n  errors are recorded as the reason.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix: a plugin on an older auryn-core still falls back when its deep tool is missing\n\nThe six two-phase ingestors called GraphWriter.record_deep_unavailable, which an\nauryn-core from before this change doesn't have. A plugin-only upgrade then raised\nAttributeError on exactly the missing-deep-tool path; for a standalone C# sync it\npre-empted the tree-sitter fallback. Each plugin now goes through a local guard that\nskips the record when the method is absent; the Cypher stays in core's helper.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(status): a same-commit deep retry, or a partial Go pass, no longer misreports depth\n\n- A deep attempt now clears the deep_unavailable reason recorded at its own\n  commit before it starts (GraphWriter.clear_deep_unavailable, called once\n  in ingest._run_deep_phase, the seam inline, background and the deepen\n  daemon's replay all pass through). Re-indexing the same commit after\n  installing the tool used to keep the old reason while the retried pass\n  ran, so status said \"fast is final, don't poll\" as it landed. It reads\n  before writing, so the usual no-reason case issues no write query.\n- Go records the failing modules' errors when only some modules index.\n  That partial result stays at depth \"fast\" and nothing re-runs it, so\n  without a reason agents were told to poll indefinitely.\n- The six plugin wrappers log a failed reason write instead of raising,\n  as their docstring promised: the hint must never cost the fallback.\n- record_deep_unavailable writes through _write (write timeout, NUL-safe).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(status): clear a deep-unavailable reason only for the languages being deepened\n\n- clear_deep_unavailable now takes Project ids and rechecks the commit in\n  its write, so a reason a concurrent ingest recorded for a newer commit\n  is never erased.\n- _run_deep_phase clears only the Projects of the languages in to_deepen\n  (ids from a core-side scheme map, like the existing cleanup map), not\n  every Project sharing the name: a language whose fast pass failed this\n  run keeps a reason that still holds.\n- A standalone C# sync() clears the reason before its Roslyn attempt,\n  through the same older-core-tolerant guard, so a same-commit retry\n  outside core's deep phase doesn't show the last attempt's reason while\n  Roslyn runs.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\nCo-authored-by: Roi Lipman <roilipman@gmail.com>",
+          "timestamp": "2026-12-06T22:31:34+02:00",
+          "tree_id": "df8e69d0cea76d6505aea9600275ea8b94b74a84",
+          "url": "https://github.com/FalkorDB/Auryn/commit/95b221c6be6ee3ef9769aec2eff6512b25efa4c6"
+        },
+        "date": 1796589230243,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Deep pass (SCIP) — DB read queries",
+            "value": 164,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB records read",
+            "value": 16250,
+            "unit": "records"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB items written",
+            "value": 679,
+            "unit": "items"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB write queries",
+            "value": 68,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — CPU instructions",
+            "value": 2191787477,
+            "unit": "instr"
+          },
+          {
+            "name": "Deep pass (SCIP) — Python peak memory",
+            "value": 3691611,
+            "unit": "bytes"
+          },
+          {
+            "name": "Deep pass (SCIP) — Wall time (not gated)",
+            "value": 1.6086,
+            "unit": "s"
+          },
+          {
+            "name": "Embeddings — DB read queries",
+            "value": 29,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — DB records read",
+            "value": 7317,
+            "unit": "records"
+          },
+          {
+            "name": "Embeddings — DB items written",
+            "value": 1069,
+            "unit": "items"
+          },
+          {
+            "name": "Embeddings — DB write queries",
+            "value": 109,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — CPU instructions",
+            "value": 329724760,
+            "unit": "instr"
+          },
+          {
+            "name": "Embeddings — Python peak memory",
+            "value": 2999861,
+            "unit": "bytes"
+          },
+          {
+            "name": "Embeddings — Wall time (not gated)",
+            "value": 0.3768,
+            "unit": "s"
+          },
+          {
+            "name": "Cold ingest — DB read queries",
+            "value": 284,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — DB records read",
+            "value": 23588,
+            "unit": "records"
+          },
+          {
+            "name": "Cold ingest — DB items written",
+            "value": 49029,
+            "unit": "items"
+          },
+          {
+            "name": "Cold ingest — DB write queries",
+            "value": 305,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — CPU instructions",
+            "value": 6409713965,
+            "unit": "instr"
+          },
+          {
+            "name": "Cold ingest — Python peak memory",
+            "value": 23058036,
+            "unit": "bytes"
+          },
+          {
+            "name": "Cold ingest — Wall time (not gated)",
+            "value": 4.801,
+            "unit": "s"
+          },
+          {
+            "name": "Agent queries (MCP) — Answer size",
+            "value": 117244,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — DB read queries",
+            "value": 166,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — DB records read",
+            "value": 47528,
+            "unit": "records"
+          },
+          {
+            "name": "Agent queries (MCP) — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "Agent queries (MCP) — DB write queries",
+            "value": 0,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — CPU instructions",
+            "value": 497065249,
+            "unit": "instr"
+          },
+          {
+            "name": "Agent queries (MCP) — Python peak memory",
+            "value": 4160491,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — Wall time (not gated)",
+            "value": 0.5827,
+            "unit": "s"
+          },
+          {
+            "name": "One-commit resync — DB read queries",
+            "value": 187,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — DB records read",
+            "value": 27769,
+            "unit": "records"
+          },
+          {
+            "name": "One-commit resync — DB items written",
+            "value": 72,
+            "unit": "items"
+          },
+          {
+            "name": "One-commit resync — DB write queries",
+            "value": 78,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — CPU instructions",
+            "value": 1677060716,
+            "unit": "instr"
+          },
+          {
+            "name": "One-commit resync — Python peak memory",
+            "value": 3364828,
+            "unit": "bytes"
+          },
+          {
+            "name": "One-commit resync — Wall time (not gated)",
+            "value": 1.201,
+            "unit": "s"
+          },
+          {
+            "name": "No-op resync — DB read queries",
+            "value": 29,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — DB records read",
+            "value": 47,
+            "unit": "records"
+          },
+          {
+            "name": "No-op resync — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "No-op resync — DB write queries",
+            "value": 0,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — CPU instructions",
+            "value": 702512672,
+            "unit": "instr"
+          },
+          {
+            "name": "No-op resync — Python peak memory",
+            "value": 218340,
+            "unit": "bytes"
+          },
+          {
+            "name": "No-op resync — Wall time (not gated)",
+            "value": 0.1426,
+            "unit": "s"
+          },
+          {
+            "name": "Hook startup — CPU instructions",
+            "value": 960839168,
+            "unit": "instr"
+          },
+          {
+            "name": "Hook startup — Wall time (not gated)",
+            "value": 0.2571,
             "unit": "s"
           }
         ]
