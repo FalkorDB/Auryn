@@ -93,6 +93,7 @@ AGENT_TOOLS = frozenset({
 })
 EXTRA_TOOLS = frozenset({
     "list_graphs", "use_graph", "ingest_repository", "impact_of_diff", "ask",
+    "reachable_cves",
 })
 TOOL_PROFILES = {"agent": AGENT_TOOLS, "all": AGENT_TOOLS | EXTRA_TOOLS}
 TOOLS_ENV = "AURYN_MCP_TOOLS"
@@ -497,6 +498,37 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
                     "hint": "empty diff -- nothing changed in the given range."}
         report = impact_mod.impact_of_diff(g, changed, max_depth=max_depth)
         return {"graph": gname, "base": base, "head": head, **report}
+
+    @tool(read_only, "read", title="Which dependency CVEs can my code reach?")
+    def reachable_cves(path: str = ".", graph: str | None = None) -> dict[str, Any]:
+        """Dependency CVEs your code can actually REACH -- the ones worth acting on. Reads the tree's
+        dependency manifests (`path`, default '.'), looks each up in the public OSV database, and keeps
+        only the CVEs whose package is reachable from an entrypoint (HTTP/gRPC handler or `main`) in the
+        graph -- cutting the lockfile noise a plain scanner floods you with. Network + disk read; nothing
+        is written to the graph."""
+        from auryn.core.osv import query_vulns
+        from auryn.core.reachable_cves import reachable_cves as _reachable
+        from auryn.core.sbom import read_sbom
+
+        g, gname = _read_graph(graph)
+        root = str(resolve_project_root(path))
+        deps = read_sbom(root)
+        if not deps:
+            return {"graph": gname, "root": root, "dependencies": 0, "reachable": [],
+                    "hint": f"no dependency manifests under {root}"}
+        rows = _reachable(GraphWriter(g), query_vulns(deps))
+        reachable = [r for r in rows if r.reachable]
+        return {
+            "graph": gname, "root": root, "dependencies": len(deps),
+            "known_cves": len(rows), "reachable_count": len(reachable),
+            "filtered_unreachable": len(rows) - len(reachable),
+            "reachable": [{
+                "package": r.vuln.dep.name, "version": r.vuln.dep.version, "ecosystem": r.vuln.dep.ecosystem,
+                "cve": r.vuln.id, "severity": r.vuln.severity, "summary": r.vuln.summary, "via": r.via,
+            } for r in reachable],
+            "note": "reachable = a function reachable from an entrypoint calls into the package; with "
+                    "--include-deps the match is symbol-precise, otherwise package-boundary.",
+        }
 
     # -- escape hatch --------------------------------------------------------------
 
