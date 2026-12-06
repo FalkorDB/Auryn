@@ -671,3 +671,17 @@ def test_a_path_question_keeps_an_end_also_named_as_a_place(graph):
     _seed_two_delete_if_exists(graph)
     text = ask_mod.ask(graph, "path from fetch_image in images to images")
     assert "path" in text.splitlines()[0] and not text.startswith("no path"), text
+
+
+def test_ask_ignores_an_exclusion_word_inside_a_node_id(graph):
+    _seed_two_delete_if_exists(graph)
+    text = ask_mod.ask(graph, "who calls delete_if_exists in oslo.utils; see python://not/oslo.utils/module/other()")
+    assert text.startswith("callers of oslo_utils.fileutils.delete_if_exists"), text
+
+
+def test_a_path_question_narrows_one_end_by_its_place(graph):
+    # the other end (fetch_image) is code-like but no location: it must not block "in oslo.utils"
+    _seed_two_delete_if_exists(graph)
+    text = ask_mod.ask(graph, "path from fetch_image to delete_if_exists in oslo.utils")
+    assert "path" in text.splitlines()[0] and not text.startswith("no path"), text
+    assert "oslo_utils/fileutils.py" in text, text

@@ -169,6 +169,7 @@ def _is_strong(c: str, query: str) -> bool:
 
 def _negated(q: str, query: str) -> bool:
     """True when `q` comes right after an excluding or alternative word (within three words)."""
+    query = _without_ids(query)
     for m in re.finditer(r"(?<![\w.])" + re.escape(q) + r"(?![\w.])", query):
         before = " ".join(re.findall(r"[\w']+", query[: m.start()])[-3:])
         if _NO_NARROWING.search(before):
@@ -213,12 +214,15 @@ def _narrow(pool: list[cx.Hit], c: str, cands: list[str], query: str) -> list[cx
     """The one hit (as a list) the question's places point at, or None. It doesn't narrow when a
     place is excluded or one of several ("excluding nova", "oslo.utils or nova"), when a place
     matches none of the hits ("(oslo utils)": `oslo` alone names nothing), or when two places
-    point at different hits."""
+    point at different hits. A code-like name the question doesn't write as a place and that
+    places none of the hits is no location at all (the other end of a path), so it is skipped."""
     if any(_negated(o, query) for o in cands if o != c and any(_places(o, h) for h in pool)):
         return None
     narrowed = pool
     for q in _qualifiers(c, cands, query):
         keep = [h for h in pool if _places(q, h)]
+        if not keep and not _cued(q, query):
+            continue
         if not keep or not any(h in narrowed for h in keep):
             return None
         narrowed = [h for h in narrowed if h in keep]
