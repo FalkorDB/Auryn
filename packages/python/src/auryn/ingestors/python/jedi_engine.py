@@ -163,7 +163,7 @@ def _goto_callee(script: "jedi.Script", line: int, col: int, project: "jedi.Proj
     so for such an alias we bind where calling its right-hand side directly would. `script_for`
     gives the (cached) Script of the alias's file."""
     first = None
-    for _ in range(_ALIAS_HOPS):
+    for _ in range(_ALIAS_HOPS + 1):  # the call site's own goto, then one per alias followed
         target = next((d for d in script.goto(line, col, follow_imports=True) if d.full_name), None)
         if target is None:
             break
@@ -192,11 +192,13 @@ def _project_module_alias_rhs(d, script, line: int, col: int, project) -> tuple[
     under a symlinked root (macOS temp dirs) a resolved path would fall outside the project."""
     if d.type != "statement" or d.parent().type != "module" or not d.module_path:
         return None
-    if not Path(d.module_path).resolve().is_relative_to(Path(project.path).resolve()):
-        return None
-    if "site-packages" in Path(d.module_path).parts:
+    path, root = Path(d.module_path).resolve(), Path(project.path).resolve()
+    if not path.is_relative_to(root) or "site-packages" in path.relative_to(root).parts:
         return None
     m = _PLAIN_ALIAS.fullmatch(d.get_line_code().rstrip("\n"))
+    # (line, col) in `script` is the reference whose goto gave `d`, so this infers every value
+    # the alias's name can hold. Inferring at d's own right-hand side would see one value per
+    # branch and follow `if win: f = a.x else: f = a.y` as if it were certain.
     if not m or len(script.infer(line, col)) != 1:
         return None
     return str(d.module_path), d.line, m.start("rhs") + m.group("rhs").rfind(".") + 1

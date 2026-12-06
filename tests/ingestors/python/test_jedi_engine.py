@@ -447,6 +447,8 @@ def test_an_alias_of_a_classmethod_gets_no_descriptor_edge(tmp_path, oracle_kind
         "pkg/b.py": "class Box:\n    @classmethod\n    def make(cls):\n        return cls()\n\n\nmake = Box.make\n",
         "pkg/u.py": "from pkg import b\n\n\ndef go():\n    b.make()\n",
     }, "python://demo/module/pkg.u.func.go()", oracle_kind)
+    assert {t for t in targets if t.startswith("python://demo/")} == {
+        "python://demo/module/pkg.b.class.box.method.make(cls)"}, targets
     assert not any("builtins.classmethod" in t for t in targets), targets
 
 
@@ -515,4 +517,37 @@ def test_an_alias_of_a_property_is_not_followed(tmp_path, oracle_kind):
         "pkg/i18n.py": "from pkg.fac import _translators\n\n_ = _translators.primary\n",
         "pkg/use.py": "from pkg.i18n import _\n\n\ndef go():\n    _('hi')\n",
     }, "python://demo/module/pkg.use.func.go()", oracle_kind)
-    assert not any("primary" in t for t in targets), targets
+    assert not {t for t in targets if t.startswith("python://demo/")}, targets
+
+
+_CHAIN_OF_FOUR = {
+    "pkg/__init__.py": "",
+    "pkg/a0.py": "def real():\n    pass\n",
+    "pkg/a1.py": "from pkg import a0\n\nf1 = a0.real\n",
+    "pkg/a2.py": "from pkg import a1\n\nf2 = a1.f1\n",
+    "pkg/a3.py": "from pkg import a2\n\nf3 = a2.f2\n",
+    "pkg/a4.py": "from pkg import a3\n\nf4 = a3.f3\n",
+    "pkg/m.py": "from pkg import a4\n\n\ndef go():\n    a4.f4()\n",
+}
+
+
+@pytest.mark.parametrize("oracle_kind", ["inline", "precomputed"])
+def test_a_chain_of_four_aliases_reaches_the_function(tmp_path, oracle_kind):
+    targets = _call_targets(tmp_path, _CHAIN_OF_FOUR, "python://demo/module/pkg.m.func.go()", oracle_kind)
+    assert {t for t in targets if t.startswith("python://demo/")} == {
+        "python://demo/module/pkg.a0.func.real()"}, targets
+
+
+@pytest.mark.parametrize("oracle_kind", ["inline", "precomputed"])
+def test_an_alias_is_followed_in_a_checkout_under_a_site_packages_folder(tmp_path, oracle_kind):
+    """Only a site-packages folder inside the project marks dependency code, not one above it."""
+    root = tmp_path / "site-packages" / "repo"
+    root.mkdir(parents=True)
+    targets = _call_targets(root, {
+        "pkg/__init__.py": "",
+        "pkg/a.py": "def real():\n    pass\n",
+        "pkg/b.py": "from pkg import a\n\nf = a.real\n",
+        "pkg/m.py": "from pkg import b\n\n\ndef go():\n    b.f()\n",
+    }, "python://demo/module/pkg.m.func.go()", oracle_kind)
+    assert {t for t in targets if t.startswith("python://demo/")} == {
+        "python://demo/module/pkg.a.func.real()"}, targets
