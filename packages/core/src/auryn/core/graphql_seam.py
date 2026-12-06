@@ -355,6 +355,9 @@ _GQL_CALL_QUOTED = re.compile(r"""\bgql\s*\(\s*[rRbBuU]?(['"])((?:\\.|(?!\1)[^\\
 
 
 _REGEX_PRECEDERS = set("(,=:[!&|?{};+-*%<>~^")
+# keywords after which a `/` starts a regex, not a division (`throw /x/`, `return /x/.test(s)`).
+_REGEX_KEYWORDS = frozenset({"return", "throw", "typeof", "case", "in", "of", "yield", "await", "else",
+                             "do", "void", "delete", "instanceof", "new"})
 
 
 def _regex_end(source: str, i: int) -> int | None:
@@ -363,8 +366,12 @@ def _regex_end(source: str, i: int) -> int | None:
     k = i - 1
     while k >= 0 and source[k] in " \t":
         k -= 1
-    if k >= 0 and source[k] not in _REGEX_PRECEDERS and not source[max(0, k - 5): k + 1].endswith("return"):
-        return None
+    if k >= 0 and source[k] not in _REGEX_PRECEDERS:
+        w = k
+        while w >= 0 and (source[w].isalnum() or source[w] in "_$"):
+            w -= 1
+        if source[w + 1: k + 1] not in _REGEX_KEYWORDS:
+            return None
     j, in_class, n = i + 1, False, len(source)
     while j < n and source[j] != "\n":
         ch = source[j]

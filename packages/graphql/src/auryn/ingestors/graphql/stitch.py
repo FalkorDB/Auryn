@@ -638,7 +638,8 @@ def _module_resolver_map_edges(writer: GraphWriter, all_facts, index: _Index) ->
             f"RETURN c.id, {semantic_label('c')}, c.name", {"names": sorted({n for _m, n in wanted})}
         ).result_set:
             mid = _module_of(str(cid), module_ids)
-            if mid and (mid, str(name)) in wanted:
+            # an unqualified map entry names a module-scope binding, never a class member
+            if mid and (mid, str(name)) in wanted and ".class." not in str(cid)[len(mid):]:
                 named.setdefault((mid, str(name)), (str(cid), str(lbl)))
     edges: list[GraphEdge] = []
     for mid, (mlbl, facts) in all_facts.items():

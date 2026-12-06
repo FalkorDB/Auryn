@@ -194,3 +194,7 @@ def test_regex_literal_is_not_a_block_comment():
     src = 'const strip = s => s.replace(/\\/*$/, "");\nexport const resolvers = { Query: { user: resolveUser } };\n'
     assert "Query: { user: resolveUser }" in mask_host(src)
     assert gql_literals('const r = /a\\/*b/; const Q = gql`query { live }`') == ["query { live }"]
+
+
+def test_regex_literal_after_keyword():
+    assert gql_literals("function f(s) { throw /`/.test(s) } const Q = gql`query { live }`") == ["query { live }"]

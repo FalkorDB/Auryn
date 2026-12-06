@@ -639,3 +639,14 @@ def test_unreadable_schema_on_a_graphql_free_graph_still_fails_the_hook(graph):
 
     with pytest.raises(OSError):
         stitch(w, _Broken("/a", {"schema.graphql": _SDL}), "HEAD")
+
+
+def test_module_level_map_entry_never_binds_a_class_member(graph):
+    w = GraphWriter(graph)
+    _seed_module(w, "ts://s/module/r.ts", "r.ts")
+    w.merge_node(GraphNode("Method", {"id": "ts://s/module/r.ts.class.Other.resolveUser()"},
+                           {"name": "resolveUser", "source": "x"}))
+    r_ts = ("import { gql } from 'graphql-tag';\n"
+            "export const resolvers = { Query: { user: resolveUser } };\n")
+    stitch(w, _Repo("/s", {"schema.graphql": _SDL, "r.ts": r_ts}), "HEAD")
+    assert _links(graph, "RESOLVES") == [("r.ts", "Query.user")]  # falls back to the module
