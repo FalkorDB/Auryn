@@ -645,3 +645,19 @@ def test_the_forkserver_is_left_alone_while_another_child_process_lives(monkeypa
         assert killed == [True]
     finally:
         stuck.set()
+
+
+def test_a_real_pool_gives_the_same_answers_as_inline(tmp_path):
+    """The normal path through a real ProcessPoolExecutor: every batch's results are collected (in
+    order) and the pool shuts down, matching the inline run exactly."""
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg/__init__.py").write_text("")
+    modules = []
+    for i in range(20):  # > 2 batches of _BATCH_SIZE, so several futures complete
+        text = f"from pkg import m{(i + 1) % 20}\n\n\ndef f{i}():\n    return m{(i + 1) % 20}.f{(i + 1) % 20}()\n"
+        (tmp_path / f"pkg/m{i}.py").write_text(text)
+        modules.append(parse_module(text.encode(), f"pkg/m{i}.py"))
+    inline = build_precomputed_oracle(str(tmp_path), modules, workers=1)
+    pooled = build_precomputed_oracle(str(tmp_path), modules, workers=2)
+    assert len(inline._calls) == 20
+    assert (pooled._calls, pooled._types) == (inline._calls, inline._types)
