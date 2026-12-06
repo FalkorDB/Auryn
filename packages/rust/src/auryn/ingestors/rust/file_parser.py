@@ -599,6 +599,22 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             line_end=le,
         )
 
+    def build_alias(node) -> RawType:
+        """`type Name<P> = Target<..>;` -- a module-level type alias (trait associated types are
+        `associated_type` nodes inside a trait body, never collected here)."""
+        ls, le = lines(node)
+        return RawType(
+            kind="TypeAlias",
+            name=txt(fieldn(node, "name")),
+            visibility=visibility(node),
+            type_parameters=type_parameters(node),
+            aliased=type_text(fieldn(node, "type")),
+            source=txt(node),
+            doc=doc_of(node),
+            line_start=ls,
+            line_end=le,
+        )
+
     def build_enum(node) -> RawType:
         ls, le = lines(node)
         rt = RawType(
@@ -721,6 +737,8 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                     target.types.append(build_enum(child))
                 else:
                     target.types.append(build_trait(child))
+            elif t == "type_item":
+                target.types.append(build_alias(child))
             elif t == "function_item":
                 target.functions.append(build_function(child, "FUNCTION", has_body=True))
             elif t == "impl_item":

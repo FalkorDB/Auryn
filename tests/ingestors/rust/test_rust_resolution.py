@@ -631,6 +631,106 @@ def test_extern_path_call_into_a_module_stays_a_function():
     }
 
 
+def test_type_alias_is_a_node_and_calls_resolve_through_it():
+    nodes, edges = _resolve({
+        "lib.rs": (
+            "pub struct PageTree<P> { root: P }"
+            " impl<P> PageTree<P> { pub fn new() -> Self { todo!() } pub fn len(&self) -> usize { 0 } }"
+            " /// The u64-keyed tree.\n"
+            " pub type CowBTree<const N: usize = 8> = PageTree<[u64; N]>;"
+            " pub type Short = CowBTree;"  # an alias of an alias
+            " pub fn by_path() { CowBTree::new(); }"
+            " pub fn by_turbofish() { CowBTree::<4>::new(); }"
+            " pub fn by_receiver(t: Short) -> usize { t.len() }"
+        ),
+    })
+    alias = _nodes(nodes, "TypeAlias")["CowBTree"]
+    assert alias.key["id"] == "~.type.cowbtree".replace("~", _ROOT_CRATE)
+    assert alias.properties["aliased"] == "PageTree<[u64; N]>"
+    assert alias.properties["doc"] == "The u64-keyed tree."
+    has_type = _edges(edges, "HAS_TYPE")
+    assert ("~", "~.type.cowbtree") in has_type and ("~", "~.type.short") in has_type
+    depends = _edges(edges, "DEPENDS_ON")
+    assert ("~.type.cowbtree", "~.struct.pagetree`1") in depends  # what the alias names
+    assert ("~.type.short", "~.type.cowbtree") in depends
+    calls = _edges(edges, "CALLS")
+    assert ("~.fn.by_path()", "~.struct.pagetree`1.method.new()") in calls
+    assert ("~.fn.by_turbofish()", "~.struct.pagetree`1.method.new()") in calls  # the turbofish spelling
+    turbofish = next(n for n in nodes if n.key["id"].endswith(".fn.by_turbofish()"))
+    assert turbofish.properties["unresolved_calls"] == 0
+    assert ("~.fn.by_receiver(short)", "~.struct.pagetree`1.method.len()") in calls  # through two aliases
+    # the caller depends on the alias it went through (its reverse-dependency closure on a resync)
+    assert ("~.fn.by_path()", "~.type.cowbtree") in depends
+    assert ("~.fn.by_receiver(short)", "~.type.short") in depends
+    assert ("~.fn.by_receiver(short)", "~.type.cowbtree") in depends  # every link of the chain
+    assert not any(n.key["id"].startswith("extern://rust/CowBTree") for n in nodes)  # not a fake external
+    # one DEPENDS_ON per (caller, alias) even when the alias is also in the signature
+    assert [(e.from_key["id"], e.to_key["id"]) for e in edges if e.rel_type == "DEPENDS_ON"].count(
+        (_ROOT_CRATE + ".fn.by_receiver(short)", _ROOT_CRATE + ".type.short")) == 1
+
+
+def test_impl_on_a_type_alias_binds_to_the_aliased_type():
+    nodes, edges = _resolve({
+        "lib.rs": (
+            "pub struct PageTree;"
+            " pub type CowBTree = PageTree;"
+            " impl Default for CowBTree { fn default() -> Self { PageTree } }"
+            " pub type Map = std::collections::HashMap<u8, u8>;"
+            " pub trait Tally { fn tally(&self) -> usize; }"
+            " impl Tally for Map { fn tally(&self) -> usize { 0 } }"
+            " pub fn make_map() { Map::new(); }"
+        ),
+    })
+    has_method = _edges(edges, "HAS_METHOD")
+    assert ("~.struct.pagetree", "~.struct.pagetree.method.default()#default") in has_method
+    assert not any(n.key["id"].endswith(".externtype.cowbtree") for n in nodes)
+    # the method depends on the alias it was bound through: retargeting CowBTree re-resolves the impl
+    assert ("~.struct.pagetree.method.default()#default", "~.type.cowbtree") in _edges(edges, "DEPENDS_ON")
+    # an alias of a FOREIGN type keeps landing its impl methods on a foreign-type stub, as before
+    assert any(".externtype." in t and t.endswith("method.tally()#tally") for _, t in has_method)
+    # ... and a path call through it names the ALIASED type, not a fake `Map::new` external
+    assert not any(n.key["id"] == "extern://rust/Map::new" for n in nodes)
+    calls = _edges(edges, "CALLS")
+    assert ("~.fn.make_map()", "extern://rust/std::collections::HashMap::new") in calls
+    assert ("~.fn.make_map()", "~.type.map") in _edges(edges, "DEPENDS_ON")
+
+
+def test_a_call_through_an_alias_of_a_foreign_type_names_the_aliased_type():
+    nodes, edges = _resolve({
+        "lib.rs": (
+            "use std::collections::HashMap;"
+            " pub type Map = HashMap<u8, u8>;"
+            " pub type Pair = (u8, u8);"
+            " pub struct Holder { m: Map, p: Pair }"
+            " impl Holder { pub fn size(&self) -> usize { self.m.len() }"
+            " pub fn none(&self) -> bool { self.p.is_empty() } }"
+            " pub fn build() { Map::with_capacity(4); Pair::default(); }"
+        ),
+    })
+    calls = _edges(edges, "CALLS")
+    # path and method calls are named as a direct `HashMap::..` call / `HashMap` receiver would be
+    assert ("~.fn.build()", "extern://rust/HashMap::with_capacity") in calls
+    assert ("~.struct.holder.method.size()", "extern://rust/HashMap::len") in calls
+    # a non-path alias (a tuple) names no type: the call is dropped, never a fake `Pair::default`
+    assert not any(t.startswith("extern://rust/Pair") for _, t in calls)
+    assert not any(s.endswith("method.none()") for s, _ in calls)  # not `u8::is_empty`
+    depends = _edges(edges, "DEPENDS_ON")
+    assert ("~.fn.build()", "~.type.map") in depends
+    assert ("~.struct.holder.method.size()", "~.type.map") in depends
+
+
+def test_a_real_type_beats_a_same_named_alias_elsewhere():
+    # resolution is name-global: an alias in another module must not capture a real type's impl
+    nodes, edges = _resolve({
+        "lib.rs": (
+            "pub type Model = std::collections::BTreeMap<u8, u8>;"  # `~.type.model` sorts first by id
+            " pub mod b { pub struct Model; impl Model { pub fn bound(&self) -> u8 { 0 } } }"
+        ),
+    })
+    assert any(t.endswith(".struct.model.method.bound()") for _, t in _edges(edges, "HAS_METHOD"))
+    assert not any(".externtype.model" in n.key["id"] for n in nodes)
+
+
 def test_intra_project_dangling_calls_are_dropped_not_placeheld():
     # A miss inside a project module/type/`crate::` path is intra-project dangling, not external:
     # left dropped (no placeholder) so a resync doesn't leave a stale node.
@@ -1151,3 +1251,120 @@ def test_unknown_receiver_std_name_with_other_arity_still_resolves():
     )})
     assert ("~.fn.f()", "~.struct.tensor.method.iter(u64,u64,bool)") in _edges(edges, "CALLS")
     assert _nodes(nodes, "Function")["f"].properties["unresolved_calls"] == 0
+
+
+def test_a_composite_alias_never_binds_to_an_element_type():
+    # `(Pool, u8)`, `[Item; 2]` and `*mut Wrapper` are not Pool/Item/Wrapper: no edge to the inner type
+    nodes, edges = _resolve({
+        "lib.rs": (
+            "pub struct Pool; impl Pool { pub fn make() -> u8 { 0 } }"
+            " pub struct Item; impl Item { pub fn len(&self) -> usize { 0 } }"
+            " pub struct Wrapper; impl Wrapper { pub fn get() -> u8 { 0 } }"
+            " pub trait Tr { fn t(&self); }"
+            " pub type Pair = (Pool, u8);"
+            " impl Tr for Pair { fn t(&self) {} }"
+            " pub type Items = [Item; 2];"
+            " pub type P = *mut Wrapper;"
+            " pub struct H { x: Items }"
+            " impl H { pub fn n(&self) -> usize { self.x.len() } }"
+            " pub fn go() { Pair::make(); P::get(); }"
+        ),
+    })
+    calls = _edges(edges, "CALLS")
+    assert not any(t.endswith("struct.pool.method.make()") for _, t in calls)
+    assert not any(t.endswith("struct.wrapper.method.get()") for _, t in calls)
+    assert not any(t.endswith("struct.item.method.len()") for _, t in calls)
+    assert not any(s == "~.struct.pool" for s, _ in _edges(edges, "IMPLEMENTS"))
+    assert not any(s == "~.struct.pool" and "method.t()" in t for s, t in _edges(edges, "HAS_METHOD"))
+
+
+def test_a_qualified_alias_target_resolves_by_its_last_segment():
+    nodes, edges = _resolve({
+        "lib.rs": (
+            "pub mod pool { pub struct Pool; impl Pool { pub fn make() -> u8 { 0 } } }"
+            " pub type P = crate::pool::Pool;"
+            " pub type Map = ::std::collections::HashMap<u8, u8>;"
+            " pub fn go() { P::make(); Map::new(); }"
+        ),
+    })
+    calls = _edges(edges, "CALLS")
+    assert any(s == "~.fn.go()" and t.endswith("struct.pool.method.make()") for s, t in calls)
+    assert ("~.fn.go()", "extern://rust/std::collections::HashMap::new") in calls
+
+
+def test_every_alias_in_a_chain_is_a_dependency():
+    nodes, edges = _resolve({
+        "lib.rs": (
+            "pub struct Pool; impl Pool { pub fn make() -> u8 { 0 } }"
+            " pub type B = Pool; pub type A = B;"
+            " impl A { pub fn more() -> u8 { 1 } }"
+            " pub fn go() { A::make(); }"
+        ),
+    })
+    depends = _edges(edges, "DEPENDS_ON")
+    for edge in [("~.fn.go()", "~.type.a"), ("~.fn.go()", "~.type.b"),
+                 ("~.struct.pool.method.more()", "~.type.a"), ("~.struct.pool.method.more()", "~.type.b")]:
+        assert edge in depends
+
+
+def test_a_receiver_bound_to_a_local_impl_on_a_foreign_alias_depends_on_the_alias():
+    nodes, edges = _resolve({
+        "lib.rs": (
+            "pub trait Tally { fn tally(&self) -> usize; }"
+            " pub type Map = std::collections::HashMap<u8, u8>;"
+            " impl Tally for Map { fn tally(&self) -> usize { 0 } }"
+            " pub struct H { m: Map }"
+            " impl H { pub fn n(&self) -> usize { self.m.tally() } }"
+        ),
+    })
+    assert any(s == "~.struct.h.method.n()" and t.endswith("method.tally()#tally") for s, t in _edges(edges, "CALLS"))
+    assert ("~.struct.h.method.n()", "~.type.map") in _edges(edges, "DEPENDS_ON")
+
+
+def test_a_call_dropped_through_an_alias_still_depends_on_it():
+    # `type P = (u8, u8)` names no type, so `P::default()` is dropped -- but retargeting P to a real type
+    # must re-resolve the caller, so the caller depends on P all the same
+    nodes, edges = _resolve({
+        "lib.rs": (
+            "pub type P = (u8, u8); pub type Items = [u8; 2];"
+            " pub struct H { x: Items }"
+            " impl H { pub fn n(&self) -> usize { self.x.len() } }"
+            " pub fn go() { P::default(); }"
+        ),
+    })
+    assert not any(s == "~.fn.go()" for s, _ in _edges(edges, "CALLS"))
+    depends = _edges(edges, "DEPENDS_ON")
+    assert ("~.fn.go()", "~.type.p") in depends
+    assert ("~.struct.h.method.n()", "~.type.items") in depends
+
+
+def test_an_alias_of_a_projection_or_its_own_parameter_binds_nothing():
+    # `Foo<T>::Assoc<U>` is Foo's associated type, not Foo; `type Identity<T> = T` names its parameter
+    nodes, edges = _resolve({
+        "lib.rs": (
+            "pub struct Foo<T> { t: T } impl<T> Foo<T> { pub fn make() -> u8 { 0 } }"
+            " pub struct T; impl T { pub fn make() -> u8 { 1 } }"
+            " pub type Proj<U> = Foo<U>::Assoc<U>;"
+            " pub type Identity<T> = T;"
+            " pub fn go() { Proj::make(); Identity::make(); }"
+        ),
+    })
+    calls = _edges(edges, "CALLS")
+    assert not any(s == "~.fn.go()" and ".method.make()" in t for s, t in calls)
+
+
+def test_a_chain_into_a_foreign_alias_reaches_its_local_impl():
+    nodes, edges = _resolve({
+        "lib.rs": (
+            "pub trait Tally { fn tally(&self) -> usize; }"
+            " pub type Map = std::collections::HashMap<u8, u8>;"
+            " pub type Alias = Map;"
+            " impl Tally for Map { fn tally(&self) -> usize { 0 } }"
+            " pub struct H { a: Alias }"
+            " impl H { pub fn n(&self) -> usize { self.a.tally() } }"
+            " pub fn go() { Alias::tally(); }"
+        ),
+    })
+    calls = _edges(edges, "CALLS")
+    assert any(s == "~.fn.go()" and t.endswith("method.tally()#tally") for s, t in calls)
+    assert any(s == "~.struct.h.method.n()" and t.endswith("method.tally()#tally") for s, t in calls)

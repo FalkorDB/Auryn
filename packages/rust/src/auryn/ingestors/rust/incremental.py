@@ -33,7 +33,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 
-from auryn.core.graph_client import GraphWriter, semantic_label
+from auryn.core.graph_client import SHARED_NODE_LABEL, GraphWriter, semantic_label
 from auryn.core.graph_model import GraphNode
 from auryn.core.incremental_scoped import ChangeSet, ScopedSpec, incremental_sync_authored
 from auryn.ingestors.rust import cargo, ids, resolution
@@ -61,7 +61,7 @@ _CONTAINMENT_RELS = ("HAS_PACKAGE", "HAS_TARGET", "HAS_MODULE", "HAS_SUBMODULE",
                      "HAS_TYPE", "HAS_FUNCTION", "HAS_METHOD", "HAS_FIELD", "HAS_ENUM_MEMBER",
                      "HAS_PARAMETER", "HAS_CONST")
 _SYMBOL_REF_RELS = ("CALLS", "DEPENDS_ON", "IMPLEMENTS", "EXTENDS")
-_TARGETABLE = ("Struct", "Enum", "Interface", "Function", "Method")
+_TARGETABLE = ("Struct", "Enum", "Interface", "TypeAlias", "Function", "Method")
 
 
 def _scope_key(path: str) -> str:
@@ -115,6 +115,93 @@ def _rust_satisfied_linkage_keys(raws) -> set[str]:  # unused (spec sets satisfi
     return set()
 
 
+def _rust_type_defs(raw, proj_id: str) -> list[tuple[str, str, str]]:
+    """(type_id, kind, name) of every type (aliases included) the file defines, nested modules too --
+    the SAME ids the emitter computes (the file's scope root is its crate, keyed from the path alone)."""
+    out: list[tuple[str, str, str]] = []
+
+    def walk(scope, scope_id: str, root_id: str, dotted: str) -> None:
+        for rt in getattr(scope, "types", []):
+            out.append((ids.type_id(scope_id, rt.kind, rt.name, rt.type_parameters), rt.kind, rt.name))
+        for m in getattr(scope, "modules", []):
+            child = f"{dotted}.{m.name}" if dotted else m.name
+            walk(m, ids.module_id(root_id, child), root_id, child)
+
+    ct = cargo.crate_target_for_path(raw.path)
+    cid = ids.crate_id(proj_id, ct.package_dir, ct.kind, ct.name)
+    walk(raw, cid, cid, "")
+    return out
+
+
+def _rust_alias_displaced_files(writer: GraphWriter, proj_id: str, emit_raws) -> set[str]:
+    """Files whose alias-bound edges an edit can change WITHOUT removing any symbol id -- the two cases
+    the reverse-dependency closure can't see:
+
+    - a methodless `impl Marker for R {}` with `type R = Pool`: retargeting `R` moves the IMPLEMENTS
+      edge, but no node in the impl's file depends on `R` (there is no method to carry the edge). Pull
+      the IMPLEMENTS-authoring files of the type each emitted alias chain bound to BEFORE the edit.
+    - a newly ADDED concrete type that takes an alias's name (`struct D` beside `type D = Pool`): a
+      real type wins the name tie, so every caller and impl bound through alias `D` re-binds. Pull the
+      alias's referencers' files, and its impl files as above.
+    - a newly ADDED type of any kind (`type PH = Pool` or `struct PH`) that an untouched caller already
+      names through an `extern://rust/PH::..` placeholder (`PH::make()` written before PH existed):
+      pull the placeholder's callers so they re-resolve to the real type.
+
+    The aliases considered are those the emit files define after the edit AND those they defined before
+    it (a renamed or removed alias's methodless impl must lose its edge too).
+    No-op unless the emit set defines or defined an alias, or adds a type."""
+    lo, hi = proj_id + "/", proj_id + "/" + chr(0xFFFF)
+    defs = [d for raw in emit_raws for d in _rust_type_defs(raw, proj_id)]
+    alias_ids = {tid for tid, kind, _ in defs if kind == "TypeAlias"}
+    emit_file_ids = [ids.file_id(proj_id, raw.path) for raw in emit_raws]
+    alias_ids |= {str(aid) for (aid,) in writer.ro_query(
+        "MATCH (f:File)-[:DEFINES]->(a:TypeAlias) WHERE f.id IN $fids RETURN a.id",
+        {"fids": emit_file_ids}).result_set}
+    out: set[str] = set()
+    if defs:
+        existing = {str(tid) for (tid,) in writer.ro_query(
+            f"MATCH (t:{SHARED_NODE_LABEL}) WHERE t.id IN $ids RETURN t.id",
+            {"ids": [tid for tid, _, _ in defs]}).result_set}
+        added_any = sorted({name for tid, _, name in defs if tid not in existing})
+        added_names = sorted({name for tid, kind, name in defs if tid not in existing and kind != "TypeAlias"})
+        for name in added_any:  # placeholder callers of a newly real type name (`extern://rust/PH::make`)
+            prefix = f"extern://rust/{name}::"
+            out |= {str(f) for (f,) in writer.ro_query(
+                f"MATCH (p:{SHARED_NODE_LABEL}) WHERE p.id >= $lo AND p.id < $hi AND p.resolved = false "
+                "MATCH (x)-[:CALLS]->(p) MATCH (f:File)-[:DEFINES]->(x) RETURN DISTINCT f.id",
+                {"lo": prefix, "hi": prefix + chr(0xFFFF)}).result_set}
+        if added_names:
+            displaced = [str(aid) for (aid,) in writer.ro_query(
+                "MATCH (a:TypeAlias) WHERE a.name IN $names AND a.id >= $lo AND a.id < $hi RETURN a.id",
+                {"names": added_names, "lo": lo, "hi": hi}).result_set]
+            if displaced:
+                alias_ids.update(displaced)
+                out |= {str(f) for (f,) in writer.ro_query(
+                    "MATCH (x)-[:DEPENDS_ON]->(a:TypeAlias) WHERE a.id IN $ids "
+                    "MATCH (f:File)-[:DEFINES]->(x) RETURN DISTINCT f.id", {"ids": displaced}).result_set}
+    if not alias_ids:
+        return out
+    # Follow each alias's (old) chain to the concrete types it named; collect their impl files.
+    frontier, seen, targets = set(alias_ids), set(alias_ids), set()
+    while frontier:  # `seen` stops a cycle
+        rows = writer.ro_query(
+            "MATCH (a:TypeAlias)-[:DEPENDS_ON]->(t) WHERE a.id IN $ids RETURN t.id, t:TypeAlias",
+            {"ids": sorted(frontier)}).result_set
+        frontier = set()
+        for tid, is_alias in rows:
+            tid = str(tid)
+            if is_alias and tid not in seen:
+                seen.add(tid)
+                frontier.add(tid)
+            elif not is_alias:
+                targets.add(tid)
+    if targets:
+        out |= {str(f) for (f,) in writer.ro_query(
+            f"MATCH (t:{SHARED_NODE_LABEL})-[r:IMPLEMENTS]->() WHERE t.id IN $ids AND r._src_file IS NOT NULL "
+            "RETURN DISTINCT r._src_file", {"ids": sorted(targets)}).result_set}
+    return out
+
+
 def _rust_defined_symbol_ids(raw, proj_id: str) -> list[tuple[str, str]]:
     """(node_id, label) of the program-global symbols this file defines, via the SAME id functions
     the emitter uses -- drives v2 reverse-dep narrowing (only added/removed ids re-resolve callers).
@@ -122,11 +209,15 @@ def _rust_defined_symbol_ids(raw, proj_id: str) -> list[tuple[str, str]]:
     both file-independent). METHODS are omitted: a method's id depends on its receiver type's id,
     whose scope/arity may live in another (non-emit) file (an `impl` split from its `struct`);
     omitting them just makes methods conservatively 'always changed' (their callers are pulled) --
-    correct, only un-narrowed. A mismatch would at worst over-collect (safe), never miss a removal."""
+    correct, only un-narrowed. A mismatch would at worst over-collect (safe), never miss a removal.
+    TYPE ALIASES are omitted for the same reason: `type P = Pool;` -> `type P = Other;` keeps the
+    alias id but retargets every call/impl bound through it, so its referencers must re-resolve."""
     out: list[tuple[str, str]] = []
 
     def walk(scope, scope_id: str, root_id: str, dotted: str) -> None:
         for rt in getattr(scope, "types", []):
+            if rt.kind == "TypeAlias":
+                continue
             out.append((ids.type_id(scope_id, rt.kind, rt.name, rt.type_parameters), rt.kind))
         for fn in getattr(scope, "functions", []):
             out.append((ids.function_id(scope_id, fn.name, [p.type for p in fn.parameters]), "Function"))
@@ -169,9 +260,10 @@ def read_rust_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], n
         "AND t.id >= $lo AND t.id < $hi RETURN t.id, fld.name, fld.type", {"lo": lo, "hi": hi},
     ).result_set:
         fields_by_tid[str(tid)].append(RawField(name=str(fname), type=str(ftype) if ftype is not None else ""))
-    for tid, label, tname, tparams in writer.ro_query(
-        f"MATCH (file:File)-[:DEFINES]->(t) WHERE file.id IN $fids AND (t:Struct OR t:Enum OR t:Interface) "
-        f"RETURN DISTINCT t.id, {semantic_label('t')}, t.name, t.type_parameters", {"fids": seed_file_ids},
+    for tid, label, tname, tparams, aliased in writer.ro_query(
+        f"MATCH (file:File)-[:DEFINES]->(t) WHERE file.id IN $fids "
+        f"AND (t:Struct OR t:Enum OR t:Interface OR t:TypeAlias) "
+        f"RETURN DISTINCT t.id, {semantic_label('t')}, t.name, t.type_parameters, t.aliased", {"fids": seed_file_ids},
     ).result_set:
         if ".externtype." in str(tid):
             # A foreign-type stub (#861) is never in the full pass's type_index -- seeding it would
@@ -184,6 +276,7 @@ def read_rust_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], n
         idx.types.append(resolution.make_type_stub(
             str(tid), str(label), str(tname), fields_by_tid.get(str(tid), []),
             [str(p) for p in tparams] if tparams else (),
+            str(aliased) if aliased is not None else "",  # a TypeAlias's target, so calls through it resolve
         ))
 
     # Free functions defined by the surviving files -> name -> [(func_id, scope_id)] (scope = the
@@ -273,6 +366,9 @@ RUST_SPEC = ScopedSpec(
     # EXTENDS is authored at the subtrait's own declaration (always re-authored with the source), so it
     # isn't listed here.
     type_impl_rels=("IMPLEMENTS",),
+    # Alias retargets and alias-name displacement move edges without removing a symbol id (see
+    # _rust_alias_displaced_files); pull those files so they re-resolve exactly as a full recompute.
+    displaced_caller_files=_rust_alias_displaced_files,
 )
 
 
