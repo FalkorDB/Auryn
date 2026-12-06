@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796589230740,
+  "lastUpdate": 1796595758988,
   "repoUrl": "https://github.com/FalkorDB/Auryn",
   "entries": {
     "Auryn benchmarks": [
@@ -4839,6 +4839,255 @@ window.BENCHMARK_DATA = {
           {
             "name": "Hook startup — Wall time (not gated)",
             "value": 0.2571,
+            "unit": "s"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "avi.avni@gmail.com",
+            "name": "Avi Avni",
+            "username": "AviAvni"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "acdfc871d8f64035ad8c0cf3adea3d885fd8ed74",
+          "message": "fix(rust): a path call binds a project free function only through a project qualifier (#947)\n\n* fix(rust): a path call binds a project free function only through a project qualifier\n\n`fs::write()`, `env::var()` or `PH::make()` fell back to any project function\nwith the same name (`tests::write`, `widgets::make`), whatever the qualifier\nsaid. The name-only fallback now applies only when the qualifier is\n`crate`/`self`/`super`, a project module, or the candidate's own crate; any\nother qualifier goes to the external-path placeholder.\n\nAn incremental resync now also pulls the callers of an\n`extern://rust/<mod>::..` placeholder when a module of that name is added, the\nsame displacement it already did for added types. The differential oracle's\nnew c51/c52 steps fail without it.\n\nOn FalkorDB: 89 wrong internal CALLS edges gone; internal precision against\nrust-analyzer 0.941 -> 0.949, recall unchanged.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(rust): decide a path call by its leading segment; a module qualifier stays in its module\n\nReview follow-up. `_qualified_function_candidates` keyed on the immediate qualifier while\n`_external_path` keys on the leading segment, so `othercrate::util::write()` bound a project\n`write` whenever the project had a `util` module. It now decides by the leading segment, and a\nproject-module qualifier only keeps functions in a module named like the immediate qualifier or\nat a crate root. That also closes the module-removal full != incremental gap: the edge can only\npoint into the removed module, so its id disappears and the reverse-dep closure re-resolves the\ncaller (differential step c53; c51's unrelated module renamed to `qa` so it sorts first).\n\n`_external_path` no longer names a placeholder after a fully qualified `<T as Trait>` segment.\n\nFalkorDB: internal precision vs rust-analyzer 0.941 -> 0.950 (was 0.949), recall flat.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(rust): re-resolve a path call when its module goes; keep crate paths in the caller's crate\n\n- Removing the last module named `qf` left an untouched `qf::write()` stale: the call was dropped\n  (qf had no `write`) or bound to a crate-root `write` that survives, so no closure reached the\n  caller while a full ingest names `extern://rust/qf::write`. Each callable now records the\n  project-module names its path calls lead with (`_module_refs`, internal), and the displaced-caller\n  hook pulls those callers when a name vanishes. The engine passes the removed files' ids to the hook,\n  since a deleted file's modules are only visible in the pre-edit graph. Corpus c54-c57.\n- `crate::`/`self::`/`super::` and project-module paths prefer the caller's own crate over another\n  workspace crate's same-named function (kept only as a fallback: path-derived crates put the files\n  `src/main.rs` loads in the library). `crate::a::f()` gets the same module filter as `a::f()`.\n- A leading `use` alias of project code is spelled out (`use crate::util as u; u::helper()`).\n- Scope ids are parsed anchored on the target kind, so a package directory named `module` is not\n  read as a module scope.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(rust): one invalidation key for path calls a resync must re-decide\n\nA free-function path call can be dropped or bound to a fallback, leaving no removed id or placeholder\nfor a resync to follow, so per-case hooks (module added / module removed) kept leaking cases.\nReplace `_module_refs` with `_path_refs`: the names the call was decided by -- the project module it\nleads with, the head of a `use` it spells out (even before that module exists), and the called name\nwhenever project functions were in play. The displacement hook pulls those callers when this project\ngains or loses a module of that name, or gains a free function of that name; a function added to a\nworkspace crate also re-resolves that crate's matching placeholders. Refs of a callable id several\nfiles define are merged; the vanished-module survivor query is scoped to the project.\n\nAlso: candidates match the whole written module path (`util::sub::helper()` is not\n`other::sub::helper`); `use crate as c; c::f()` reads as `crate::f()`; the scope-id parser no longer\nreads a module named like a target kind (`lib.dep/module/lib.util`) as a crate.\n\nCorpus c58-c68 + cross-repo a8/a9, each mutation-checked.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(rust): workspace-crate paths fit their module path; types and crates invalidate path calls\n\n- The workspace-crate branch now applies the module-path fit to the rest of the path\n  (`native_deps::util::helper()` no longer binds `native_deps::other::helper`).\n- Scope ids split the `/module/` suffix off first, so `.../crate/lib.p/module/lib.bar` is module\n  `lib.bar` of crate `p` (and a package dir named `module` is still a directory).\n- `use dep::util as u` / `use dep as d` for a workspace crate `dep` are spelled out (regressions vs\n  main); foreign aliases keep their written placeholder names. The seed carries the crate names.\n- `_path_refs` records the leading name whenever it decided the call (module, crate it bound in, a\n  project type suppressing the placeholder); the hook also fires on a type name's last definition\n  going away and on a crate gaining its first / losing its last file.\n\nCorpus c69-c74, each mutation-checked.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(rust): crate-rooted paths compare from the root; root aliases and dropped type definitions invalidate\n\n- `crate::util::f()` / `dep::util::f()` start at the crate root: a function in `outer::util` no\n  longer fits (only a file module's missing outer segments are allowed); relative module paths keep\n  the suffix match.\n- A touched type definition that disappears invalidates its name even when a same-named one survives\n  (removing `struct PT` hands the name to `type PT = ..`).\n- A root alias records its head (`use wd as d` -> `wd`) before crate `wd` exists; the placeholder\n  keeps its written name until then.\n- `use ::dep::util as u` / `use ::dep as d` drop the leading `::`.\n\nCorpus c75-c78, each mutation-checked.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\nCo-authored-by: Roi Lipman <roilipman@gmail.com>",
+          "timestamp": "2026-12-07T00:20:21+02:00",
+          "tree_id": "57842af6da2577edaa566ee6d61695e16a6ca3fb",
+          "url": "https://github.com/FalkorDB/Auryn/commit/acdfc871d8f64035ad8c0cf3adea3d885fd8ed74"
+        },
+        "date": 1796595757918,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Deep pass (SCIP) — DB read queries",
+            "value": 164,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB records read",
+            "value": 16229,
+            "unit": "records"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB items written",
+            "value": 679,
+            "unit": "items"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB write queries",
+            "value": 68,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — CPU instructions",
+            "value": 2200624384,
+            "unit": "instr"
+          },
+          {
+            "name": "Deep pass (SCIP) — Python peak memory",
+            "value": 3679272,
+            "unit": "bytes"
+          },
+          {
+            "name": "Deep pass (SCIP) — Wall time (not gated)",
+            "value": 1.5332,
+            "unit": "s"
+          },
+          {
+            "name": "Embeddings — DB read queries",
+            "value": 29,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — DB records read",
+            "value": 7316,
+            "unit": "records"
+          },
+          {
+            "name": "Embeddings — DB items written",
+            "value": 1069,
+            "unit": "items"
+          },
+          {
+            "name": "Embeddings — DB write queries",
+            "value": 109,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — CPU instructions",
+            "value": 329683546,
+            "unit": "instr"
+          },
+          {
+            "name": "Embeddings — Python peak memory",
+            "value": 2999861,
+            "unit": "bytes"
+          },
+          {
+            "name": "Embeddings — Wall time (not gated)",
+            "value": 0.3523,
+            "unit": "s"
+          },
+          {
+            "name": "Cold ingest — DB read queries",
+            "value": 284,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — DB records read",
+            "value": 23578,
+            "unit": "records"
+          },
+          {
+            "name": "Cold ingest — DB items written",
+            "value": 49037,
+            "unit": "items"
+          },
+          {
+            "name": "Cold ingest — DB write queries",
+            "value": 305,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — CPU instructions",
+            "value": 6414970723,
+            "unit": "instr"
+          },
+          {
+            "name": "Cold ingest — Python peak memory",
+            "value": 23083974,
+            "unit": "bytes"
+          },
+          {
+            "name": "Cold ingest — Wall time (not gated)",
+            "value": 4.6576,
+            "unit": "s"
+          },
+          {
+            "name": "Agent queries (MCP) — Answer size",
+            "value": 117244,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — DB read queries",
+            "value": 166,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — DB records read",
+            "value": 47514,
+            "unit": "records"
+          },
+          {
+            "name": "Agent queries (MCP) — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "Agent queries (MCP) — DB write queries",
+            "value": 0,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — CPU instructions",
+            "value": 497048021,
+            "unit": "instr"
+          },
+          {
+            "name": "Agent queries (MCP) — Python peak memory",
+            "value": 4161707,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — Wall time (not gated)",
+            "value": 0.5579,
+            "unit": "s"
+          },
+          {
+            "name": "One-commit resync — DB read queries",
+            "value": 193,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — DB records read",
+            "value": 27942,
+            "unit": "records"
+          },
+          {
+            "name": "One-commit resync — DB items written",
+            "value": 72,
+            "unit": "items"
+          },
+          {
+            "name": "One-commit resync — DB write queries",
+            "value": 78,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — CPU instructions",
+            "value": 1681637018,
+            "unit": "instr"
+          },
+          {
+            "name": "One-commit resync — Python peak memory",
+            "value": 3381849,
+            "unit": "bytes"
+          },
+          {
+            "name": "One-commit resync — Wall time (not gated)",
+            "value": 1.1282,
+            "unit": "s"
+          },
+          {
+            "name": "No-op resync — DB read queries",
+            "value": 29,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — DB records read",
+            "value": 47,
+            "unit": "records"
+          },
+          {
+            "name": "No-op resync — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "No-op resync — DB write queries",
+            "value": 0,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — CPU instructions",
+            "value": 704500522,
+            "unit": "instr"
+          },
+          {
+            "name": "No-op resync — Python peak memory",
+            "value": 217868,
+            "unit": "bytes"
+          },
+          {
+            "name": "No-op resync — Wall time (not gated)",
+            "value": 0.1322,
+            "unit": "s"
+          },
+          {
+            "name": "Hook startup — CPU instructions",
+            "value": 960839157,
+            "unit": "instr"
+          },
+          {
+            "name": "Hook startup — Wall time (not gated)",
+            "value": 0.238,
             "unit": "s"
           }
         ]
