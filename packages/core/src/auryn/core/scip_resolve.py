@@ -28,11 +28,16 @@ is a direct integer compare against `Occurrence.start_char`, no conversion here 
 from __future__ import annotations
 
 import re
+from bisect import bisect_right
 from collections import defaultdict
 from dataclasses import dataclass, field
+from operator import itemgetter
 
 from auryn.core import scip
 from auryn.core.graph_model import GraphEdge
+
+ScipRange = tuple[tuple[int, int], tuple[int, int]]
+_RANGE_START = itemgetter(0)
 
 
 @dataclass(frozen=True)
@@ -80,8 +85,11 @@ class CallableLocation:
     (`Type#Method.`, not `Method().`), so the normal callable gate rejects them; when a location sets this,
     `resolve_calls` additionally maps that term form to this node -- so a call through an interface-typed
     receiver (gRPC `stub.Method()`, any `iface.Method()`) resolves to the interface method. Scoped: only
-    flagged locations accept the term form, so languages that don't set it are unchanged. Kept LAST so
-    positional constructors (e.g. test helpers, duck-typed locations) are unaffected by its addition."""
+    flagged locations accept the term form, so languages that don't set it are unchanged."""
+    excluded_reference_ranges: tuple[ScipRange, ...] = ()
+    """Half-open spans of unindexed nested callables: a reference in one cannot belong to an indexed
+    caller, even if it overlaps that caller's line span. Rows and columns are 0-based, in the indexer's
+    position encoding (e.g. UTF-8 byte columns for rust-analyzer). Applies only to this file."""
 
 
 @dataclass
@@ -201,6 +209,18 @@ def _span(loc: CallableLocation) -> int:
     return loc.line_end - loc.line_start
 
 
+def _merge_ranges(ranges: list[ScipRange]) -> list[ScipRange]:
+    """Return sorted, disjoint half-open ranges for predecessor lookup."""
+    merged: list[ScipRange] = []
+    for start, end in sorted(ranges):
+        if merged and start <= merged[-1][1]:
+            previous_start, previous_end = merged[-1]
+            merged[-1] = (previous_start, max(previous_end, end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
 def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
                   *, require_syntactic_call: bool = False, require_call_site: bool = False,
                   emit_self_calls: bool = False, path_prefix: str = "",
@@ -262,8 +282,13 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
         return _norm_path(f"{_prefix}/{rel}") if _prefix else _norm_path(rel)
 
     by_path: dict[str, list[CallableLocation]] = defaultdict(list)
+    excluded_by_path: dict[str, list[ScipRange]] = defaultdict(list)
     for loc in locations:
-        by_path[_norm_path(loc.rel_path)].append(loc)
+        path = _norm_path(loc.rel_path)
+        by_path[path].append(loc)
+        if ranges := getattr(loc, "excluded_reference_ranges", ()):
+            excluded_by_path[path].extend(ranges)
+    merged_exclusions = {path: _merge_ranges(ranges) for path, ranges in excluded_by_path.items()}
 
     # (caller id, call-site line, call-site column) -> the FAST callee name recorded there. Built from every
     # location's `call_cols`; drives the column-precise gate (position membership) and supplies the fast name
@@ -319,7 +344,9 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
     seen_by_caller: dict[str, set[str]] = defaultdict(set)
     metrics = {"resolved": 0, "external": 0, "ambiguous": 0, "unattributed": 0}
     for doc in documents:
-        locs = by_path.get(_doc_path(doc.relative_path), [])
+        path = _doc_path(doc.relative_path)
+        locs = by_path.get(path, [])
+        excluded = merged_exclusions.get(path, ())
         for occ in doc.occurrences:
             if occ.is_definition:
                 continue
@@ -336,6 +363,11 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
                              and (occ.symbol in symbol_to_loc or occ.symbol in ambiguous_defs))
             if not (is_callable or is_iface_term):
                 continue
+            if excluded:
+                position = (occ.start_line, occ.start_char)
+                index = bisect_right(excluded, position, key=_RANGE_START) - 1
+                if index >= 0 and position < excluded[index][1]:
+                    continue
             callee_name = _simple_name(occ.symbol)
             if is_iface_term and callee_name.endswith("."):
                 callee_name = callee_name[:-1]
