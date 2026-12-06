@@ -38,6 +38,37 @@ methods class classes symbol symbols code reference references referenced reques
 
 _ROUTE = re.compile(r"\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(/[^\s,;?]*)", re.I)
 _TICK = re.compile(r"`([^`]+)`")
+_SCHEME = re.compile(r"(?<![\w/])[a-z][a-z0-9+-]*://")
+_OPEN, _CLOSE = "([<", ")]>"
+
+
+def _node_ids(text: str) -> list[tuple[int, int]]:
+    """Spans of node ids written out in a question (`rust://p/..method.fetch(nodeid,&dyn sink)`):
+    from the scheme to the first whitespace outside brackets, so a parameter list -- which can hold
+    spaces -- stays part of the id. `->` inside a fn-pointer type is not a closing bracket. These are
+    the ids `locate`/`ask` themselves print, and they must resolve as a whole: split on `(`, the
+    tokenizer would hand `ask` a word from the parameter list (`nodeid` -> struct `NodeId`). A quote
+    or backtick just before the scheme also trims a matching one from the end of the id."""
+    spans = []
+    for m in _SCHEME.finditer(text):
+        if spans and m.start() < spans[-1][1]:
+            continue  # a scheme inside the previous id
+        depth, i = 0, m.end()
+        while i < len(text):
+            ch = text[i]
+            if ch in _OPEN:
+                depth += 1
+            elif ch in _CLOSE and not (ch == ">" and text[i - 1] == "-"):
+                depth = max(depth - 1, 0)
+            elif depth == 0 and ch.isspace():
+                break
+            i += 1
+        end = i
+        quote = text[m.start() - 1] if m.start() and text[m.start() - 1] in "`'\"" else ""
+        while end > m.end() and depth == 0 and text[end - 1] in ".,;:?!" + quote:
+            end -= 1  # sentence punctuation, or the quote the id was wrapped in
+        spans.append((m.start(), end))
+    return spans
 _TOKEN = re.compile(r"[A-Za-z_][\w.:/]*\w|[A-Za-z_]")
 
 _PATH = re.compile(r"\bpath\b|\bchain\b|->|\bbetween\b|\bfrom\b.+\bto\b|\bhow (does|do|can)\b.+\b(reach|get to|call)\b"
@@ -60,8 +91,15 @@ def _candidates(query: str) -> list[str]:
     """Symbol-like strings in the question, most likely first: `backticked`, then identifiers
     that look like code (snake_case, dotted, CamelCase), then other words, then words that
     usually describe the question but may also be a name (`route`, `trace`)."""
-    out: list[str] = [m.group(1).strip() for m in _TICK.finditer(query)]
-    text = _TICK.sub(" ", query)
+    # Node ids first: a generic type's id holds a backtick (`pagetree`1`), which the backtick
+    # pass below would otherwise split on.
+    text = query
+    spans = _node_ids(text)
+    ids = [text[a:b] for a, b in spans]
+    for a, b in reversed(spans):
+        text = text[:a] + " " + text[b:]
+    out: list[str] = ids + [m.group(1).strip() for m in _TICK.finditer(text)]
+    text = _TICK.sub(" ", text)
     strong, weak, last = [], [], []
     for m in _TOKEN.finditer(text):
         tok = m.group(0).rstrip(".:/")
