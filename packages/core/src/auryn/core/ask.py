@@ -124,12 +124,13 @@ def _candidates(query: str) -> list[str]:
     return list(dict.fromkeys(out + strong + weak + last))
 
 
-# A question that excludes a place or names several ("excluding nova", "oslo.utils or nova") names
-# no single place, so its other words must not narrow an ambiguous subject to one symbol.
+# Words that exclude a place or offer several ("excluding nova", "oslo.utils or nova"): a place
+# named right after one of them must not narrow an ambiguous subject to one symbol.
 _NO_NARROWING = re.compile(r"\b(?:not|no|excluding|exclude|except|outside|besides|without|ignoring|ignore|skip"
-                           r"|skipping|apart from|other than|instead of|rather than|and|or|vs|versus|nor)\b", re.I)
+                           r"|skipping|apart from|other than|instead of|rather than|and|or|vs|versus|nor)\W*$", re.I)
 # A plain word qualifies only where the question says it is a place: "in images", "(fileutils)".
-_PLACE_CUE = r"\b(?:in|from|under|inside|within)\s+"
+# ("from" is left out: "who calls X from nova" asks for callers *in* nova.)
+_PLACE_CUE = r"\b(?:in|under|inside|within)\s+"
 # Containers: named in passing they say where a symbol lives, they are not its subject.
 _CONTAINER_LABELS = frozenset({"Project", "Module", "Package", "File"})
 
@@ -140,11 +141,18 @@ def _is_strong(c: str, query: str) -> bool:
             or (c[:1].isupper() and c.lower() not in _GRAMMAR and c.lower() not in _DOMAIN))
 
 
+def _negated(q: str, query: str) -> bool:
+    """True when `q` comes right after an excluding or alternative word (within three words)."""
+    for m in re.finditer(r"(?<![\w.])" + re.escape(q) + r"(?![\w.])", query):
+        before = " ".join(re.findall(r"[\w']+", query[: m.start()])[-3:])
+        if _NO_NARROWING.search(before):
+            return True
+    return False
+
+
 def _qualifiers(c: str, cands: list[str], query: str) -> list[str]:
     """The other candidates that can say where `c` lives: code-like names, or plain words placed by
-    "in/from/under ..." or inside parentheses. Domain words (`method`, `request`) never qualify."""
-    if _NO_NARROWING.search(query):
-        return []
+    "in/under ..." or inside parentheses. Domain words (`method`, `request`) never qualify."""
     parens = " ".join(re.findall(r"\(([^)]*)\)", query))
     out = []
     for q in cands:
@@ -166,18 +174,20 @@ def _places(q: str, h: cx.Hit) -> bool:
                for f in {q, q.replace(".", "_"), q.replace(".", "/"), q.replace("-", "_")})
 
 
-def _narrow_by_qualifiers(pool: list[cx.Hit], quals: list[str]) -> list[cx.Hit] | None:
-    """The one hit (as a list) the qualifiers point at, or None. Qualifiers that point at different
-    hits (no hit matches both) cancel out: the question doesn't settle which one it means."""
+def _narrow(pool: list[cx.Hit], c: str, cands: list[str], query: str) -> list[cx.Hit] | None:
+    """The one hit (as a list) the question's places point at, or None. It doesn't narrow when a
+    place is excluded or one of several ("excluding nova", "oslo.utils or nova"), when a place
+    matches none of the hits ("(oslo utils)": `oslo` alone names nothing), or when two places
+    point at different hits."""
+    if any(_negated(o, query) for o in cands if o != c and any(_places(o, h) for h in pool)):
+        return None
     narrowed = pool
-    for q in quals:
+    for q in _qualifiers(c, cands, query):
         keep = [h for h in pool if _places(q, h)]
-        if not keep:
-            continue
-        if not any(h in narrowed for h in keep):
+        if not keep or not any(h in narrowed for h in keep):
             return None
         narrowed = [h for h in narrowed if h in keep]
-    return narrowed if len(narrowed) == 1 and narrowed is not pool else None
+    return narrowed if len(narrowed) == 1 else None
 
 
 def _resolve_first(graph, cands: list[str], n: int = 1, *, prefer_callable: bool = True, query: str = ""):
@@ -185,7 +195,7 @@ def _resolve_first(graph, cands: list[str], n: int = 1, *, prefer_callable: bool
     it), plus the first ambiguity seen. Other names in the question may narrow an ambiguous
     candidate. A container (Project/Module/...) that resolves uniquely is passed over when it is
     really a hint about a callable the question names -- it places one of that name's symbols, or
-    the callable is written as code -- wherever each sits in the question."""
+    (one-subject questions only) the callable is written as code -- wherever each sits."""
     cache: dict[str, tuple[list[cx.Hit], int] | None] = {}
 
     def lookup(c: str):
@@ -201,7 +211,9 @@ def _resolve_first(graph, cands: list[str], n: int = 1, *, prefer_callable: bool
             if o == container or (r := lookup(o)) is None:
                 continue
             callables = [h for h in r[0] if h.label in gq.CALLABLE_LABELS]
-            if callables and (_is_strong(o, query) or any(_places(container, h) for h in callables)):
+            # A code-like callable makes a container a hint only in a one-subject question; in a
+            # path question the container may be an endpoint, so it must place the callable.
+            if callables and ((n == 1 and _is_strong(o, query)) or any(_places(container, h) for h in callables)):
                 return True
         return False
 
@@ -213,7 +225,7 @@ def _resolve_first(graph, cands: list[str], n: int = 1, *, prefer_callable: bool
             continue
         pool, total = r
         if len(pool) > 1:  # "in oslo.utils", "(oslo.utils fileutils)" may pick one
-            pool = _narrow_by_qualifiers(pool, _qualifiers(c, cands, query)) or pool
+            pool = _narrow(pool, c, cands, query) or pool
         hit = pool[0] if len(pool) == 1 else None
         if hit is not None and hit.label in _CONTAINER_LABELS and is_hint(c):
             continue

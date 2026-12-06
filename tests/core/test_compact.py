@@ -491,6 +491,9 @@ def test_ask_picks_the_function_wherever_the_project_hint_sits(graph, question):
     "who calls delete_if_exists on a file",  # `file` is part of `fileutils`, not a place
     "who calls delete_if_exists in file",  # placed, but still only part of a segment
     "who calls delete_if_exists the way nova does",  # a plain word that isn't placed
+    "who calls delete_if_exists (oslo utils)",  # `oslo` places nothing, so `utils` alone can't decide
+    "who calls delete_if_exists (oslo-utils)",
+    "who calls delete_if_exists from nova",  # callers *in* nova, not the nova function
 ])
 def test_ask_does_not_narrow_on_a_negated_or_alternative_qualifier(graph, question):
     _seed_two_delete_if_exists(graph)
@@ -532,3 +535,33 @@ def test_ask_answers_for_a_module_even_when_another_word_names_a_function(graph)
     for question in ("show usage of oslo_utils.fileutils", "what breaks if oslo_utils.fileutils changes for compute"):
         first = ask_mod.ask(graph, question).splitlines()[0]
         assert "oslo_utils.fileutils" in first and "nova." not in first, (question, first)
+
+
+def test_ask_narrows_when_a_negation_is_about_something_else(graph):
+    _seed_two_delete_if_exists(graph)
+    text = ask_mod.ask(graph, "who calls delete_if_exists in oslo.utils, not counting tests")
+    assert text.startswith("callers of oslo_utils.fileutils.delete_if_exists"), text
+
+
+def test_ask_uses_a_module_hint_for_a_plain_word_function(graph):
+    # `save` is a plain word, so only the module saying where it lives makes it the subject.
+    graph.query(
+        """
+        CREATE (:Module {id:'mi', name:'nova.objects.instance', file_path:'nova/objects/instance.py'}),
+               (:Method {id:'s1', name:'save', qualified_name:'nova.objects.instance.Instance.save',
+                         signature:'save(self)', line_start:10}),
+               (:Method {id:'s2', name:'save', qualified_name:'nova.objects.flavor.Flavor.save',
+                         signature:'save(self)', line_start:20})
+        """
+    )
+    text = ask_mod.ask(graph, "who calls save in nova.objects.instance")
+    assert text.startswith("callers of nova.objects.instance.Instance.save"), text
+
+
+def test_a_path_question_keeps_a_module_endpoint(graph):
+    # fetch_image is code-like and callable, but here the module is the other end, not a hint.
+    _seed_two_delete_if_exists(graph)
+    graph.query("MATCH (d:Function {id:'d1'}) CREATE (m:Module {id:'ofu', name:'oslo_utils.fileutils', "
+                "file_path:'oslo_utils/fileutils.py'})-[:HAS_FUNCTION]->(d)")
+    text = ask_mod.ask(graph, "path from fetch_image to oslo_utils.fileutils")
+    assert "path" in text.splitlines()[0], text
