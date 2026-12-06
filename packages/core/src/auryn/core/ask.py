@@ -59,7 +59,10 @@ def _node_ids(text: str) -> list[tuple[int, int]]:
             if ch in _OPEN:
                 depth += 1
             elif ch in _CLOSE and not (ch == ">" and text[i - 1] == "-"):
-                depth = max(depth - 1, 0)
+                if depth == 0:
+                    break  # an unmatched closer ends the id -- a valid id's brackets balance, so this
+                    # is a wrapper like `(rust://...method.use_a())` and the `)` isn't part of it
+                depth -= 1
             elif depth == 0 and ch.isspace():
                 break
             i += 1

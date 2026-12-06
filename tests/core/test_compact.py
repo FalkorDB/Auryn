@@ -264,16 +264,22 @@ def _seed_ids(graph) -> None:
     )
 
 
-@pytest.mark.parametrize("template", ["who calls {}", "callers of {}?", "{}", "what does {} call", "who calls `{}`"])
+@pytest.mark.parametrize(
+    "template",
+    ["who calls {}", "callers of {}?", "{}", "what does {} call", "who calls `{}`", "who calls ({})?"],
+)
 @pytest.mark.parametrize(("node_id", "caller"), [(_GET_A, "use_a"), (_GET_B, "use_b")])
 def test_ask_accepts_the_node_id_its_ambiguity_reply_lists(graph, template, node_id, caller):
     # The ambiguity reply says "call again with one qualified name (or id)". Passing an id back must
     # answer for THAT node, not for a word cut out of its parameter list (`nodeid` -> struct NodeId).
+    # The "(... )" wrapper form must work too: a valid id's brackets balance, so a trailing wrapper `)`
+    # isn't part of it.
     _seed_ids(graph)
     listing = ask_mod.ask(graph, "who calls fetch")
     assert f"id={node_id}" in listing
     text = ask_mod.ask(graph, template.format(node_id))
     assert "NodeId" not in text.splitlines()[0]
+    assert not text.lstrip().startswith("'")  # resolved to the one node, not re-listed as ambiguous
     if template.startswith(("who", "callers")):
         assert caller in text
 
