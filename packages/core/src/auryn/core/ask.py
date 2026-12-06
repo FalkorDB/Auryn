@@ -134,7 +134,7 @@ _NO_NARROWING = re.compile(r"\b(?:not|no|excluding|exclude|except|outside|beside
 # ("from" is left out: "who calls X from nova" asks for callers *in* nova.)
 _PLACE_CUE = r"\b(?:in|under|inside|within)\s+"
 # Containers: named in passing they say where a symbol lives, they are not its subject.
-_CONTAINER_LABELS = frozenset({"Project", "Module", "Package", "File", "Namespace"})
+_CONTAINER_LABELS = frozenset({"Project", "Module", "Package", "File", "Namespace", "Crate"})
 
 
 def _is_strong(c: str, query: str) -> bool:
@@ -196,7 +196,7 @@ def _narrow(pool: list[cx.Hit], c: str, cands: list[str], query: str) -> list[cx
 def _resolve_first(graph, cands: list[str], n: int = 1, *, prefer_callable: bool = True, query: str = ""):
     """The first `n` candidates that resolve to exactly one symbol, as (hit, the text that named
     it), plus the first ambiguity seen. Other names in the question may narrow an ambiguous
-    candidate. A container (Project/Module/Namespace/...) that resolves uniquely is passed over
+    candidate. A container (Project/Module/Namespace/Crate/...) that resolves uniquely is passed over
     when it is really a hint about a callable the question names: in a one-subject question when
     it places one of that name's symbols or the callable is written as code; in a path question
     only when the question also marks it as a place ("in X", "(X)"), since it may be an end."""

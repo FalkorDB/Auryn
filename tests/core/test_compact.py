@@ -571,14 +571,15 @@ def test_a_path_question_keeps_a_module_endpoint(graph):
 def test_ask_does_not_narrow_on_a_place_excluded_a_few_words_back(graph, phrase):
     _seed_two_delete_if_exists(graph)
     text = ask_mod.ask(graph, f"who calls delete_if_exists {phrase}")
-    assert not text.startswith("callers of nova.utils.delete_if_exists"), text
+    assert "matches 2 symbols" in text, text
 
 
 def test_a_path_question_keeps_the_module_the_other_end_lives_in(graph):
     # fetch_image lives in images, yet "images" is the path's other end, not a hint about it
     _seed_two_delete_if_exists(graph)
     text = ask_mod.ask(graph, "path from fetch_image to images")
-    assert "path" in text.splitlines()[0], text
+    assert "path" in text.splitlines()[0] and not text.startswith("no path"), text
+    assert "fetch_image" in text and "images" in text, text
 
 
 @pytest.mark.parametrize("q1, q2, place", [
@@ -594,8 +595,9 @@ def test_ask_narrows_on_a_place_in_any_language_s_qualified_names(graph, q1, q2,
     assert text.startswith(f"callers of {q1}"), text
 
 
-def test_ask_never_answers_for_a_namespace_named_in_passing(graph):
-    graph.query("CREATE (:Namespace {id:'ns', name:'geo', qualified_name:'geo'}), "
+@pytest.mark.parametrize("label", ["Namespace", "Crate"])
+def test_ask_never_answers_for_a_namespace_or_crate_named_in_passing(graph, label):
+    graph.query(f"CREATE (:{label} {{id:'ns', name:'geo', qualified_name:'geo'}}), "
                 "(:Function {id:'a1', name:'area', qualified_name:'geo::detail::area', signature:'area()', line_start:1}), "
                 "(:Function {id:'a2', name:'area', qualified_name:'geo::util::area', signature:'area()', line_start:2})")
     text = ask_mod.ask(graph, "who calls area in geo")
