@@ -154,6 +154,8 @@ def _deep_sync_at(writer, source, target_sha: str, files, proj_id: str, project_
             scip_bytes = rust_analyzer.run_scip(str(workdir))
     except rust_analyzer.RustAnalyzerUnavailable as exc:
         logger.warning("rust deep pass unavailable (%s); falling back to tree-sitter", exc)
+        # Why this project stays at depth "fast", for auryn_status (it shows the reason while depth is "fast").
+        writer.query("MATCH (p:Project {id: $id}) SET p.deep_unavailable = $why", {"id": proj_id, "why": str(exc)})
         # No-op on a same-commit upgrade -- the fast graph the fallback would rebuild is already here --
         # and never roll a newer concurrent revision back; else None builds the fast graph (as Go/Java).
         live = moved()

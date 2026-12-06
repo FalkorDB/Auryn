@@ -194,6 +194,8 @@ def _deep_sync_at(writer, source, target_sha: str, file_refs, load_fn, plan, pro
             scip_bytes = scip_typescript.run_scip(str(workdir))
     except scip_typescript.ScipTypescriptUnavailable as exc:
         logger.warning("typescript deep pass unavailable (%s); falling back to tree-sitter", exc)
+        # Why this project stays at depth "fast", for auryn_status (it shows the reason while depth is "fast").
+        writer.query("MATCH (p:Project {id: $id}) SET p.deep_unavailable = $why", {"id": proj_id, "why": str(exc)})
         return _fall_back()
 
     locations = resolution.callable_locations(

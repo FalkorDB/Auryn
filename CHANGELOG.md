@@ -96,6 +96,15 @@ All notable changes to Auryn are documented here. The format is based on
   before the name is a type (capitalized, or a primitive such as `u64`) and a `Function` only when
   it is a module (`std::mem::swap`). On FalkorDB this restores 26 `CALLS` edges and clears every
   missing-endpoint warning of the Rust pass.
+- **`auryn_status` says why a project is stuck at `fast` depth.** When a deep tool can't run
+  (rust-analyzer not installed as a rustup component, scip-go not on PATH, scip-clang not opted
+  in, no .NET SDK for Roslyn, ...) the project stays at `depth="fast"`, but the reason only went to
+  the ingest log -- or, for the default async deep pass, to `~/.auryn/run/deepen/daemon.log` -- and
+  the status note told agents a deep pass was "usually still landing -- poll auryn_status". Rust,
+  Go, Java, C++, TypeScript and C# now record the tool's message on the Project
+  (`deep_unavailable`), and while that project is `fast` the note lists it under
+  `deep_unavailable` and, when every shallow project has one, says `fast` is final until it is fixed
+  instead of asking to poll.
 - **A no-op resync is nearly free (#928).** Re-syncing an unchanged tree read about as many
   records as a cold ingest and issued ~200 queries that changed nothing. With the built-in hooks it
   now writes nothing and reads a few dozen records (on the benchmark corpus: 215 → 0 write queries,

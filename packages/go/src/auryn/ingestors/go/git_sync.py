@@ -330,6 +330,8 @@ def _deep_sync_at(writer, source, target_sha: str, files, module_map, modules, p
             deep = _deep_resolve_modules(str(workdir), modules, locations)
     except scip_go.ScipGoUnavailable as exc:
         logger.warning("go deep pass unavailable (%s); falling back to tree-sitter", exc)
+        # Why this project stays at depth "fast", for auryn_status (it shows the reason while depth is "fast").
+        writer.query("MATCH (p:Project {id: $id}) SET p.deep_unavailable = $why", {"id": proj_id, "why": str(exc)})
         return _fall_back()
 
     if deep is None or (locations and not deep.covered_ids):

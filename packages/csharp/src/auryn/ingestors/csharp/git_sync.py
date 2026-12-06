@@ -154,6 +154,8 @@ def sync_at(
                                    diff_extern_edges=not is_upgrade)
         except roslyn.RoslynUnavailable as e:
             logger.warning("Roslyn engine unavailable (%s); falling back to tree-sitter", e)
+            # Why this project stays at depth "fast", for auryn_status (shown while depth is "fast").
+            writer.query("MATCH (p:Project {id: $id}) SET p.deep_unavailable = $why", {"id": proj_id, "why": str(e)})
             if is_upgrade:
                 # The graph IS the tree-sitter pass at this commit -- exactly what the fallback would
                 # recompute -- so leave it rather than redo the whole pass on every resync.

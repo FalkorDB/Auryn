@@ -544,6 +544,31 @@ def test_deepening_note_while_a_project_is_shallow(falkordb_connection, graph):
     assert "deepening" not in _call_tool(server, "auryn_status", {}).structured_content
 
 
+def test_deepening_note_says_why_a_deep_pass_cannot_run(falkordb_connection, graph):
+    # A deep pass whose tool is missing leaves the project at "fast" for good: the note must say why
+    # (so the agent can tell the user what to install) and must not send it polling for "deep".
+    graph.query(
+        "CREATE (:Project {id:'rust://demo', name:'demo', depth:'fast', "
+        "deep_unavailable:'rust-analyzer not found on PATH'}), "
+        "(a:Function {id:'a', name:'caller'}), (b:Function {id:'b', name:'helper'}) "
+        "CREATE (a)-[:CALLS]->(b)"
+    )
+    server = create_server(falkordb_connection, graph.name)
+
+    note = _call_tool(server, "auryn_status", {}).structured_content["deepening"]
+    assert note["deep_unavailable"] == {"rust://demo": "rust-analyzer not found on PATH"}
+    assert "poll auryn_status" not in note["note"] and "final depth" in note["note"]
+
+    # A second shallow project with no recorded reason may still have a pass landing: poll again.
+    graph.query("CREATE (:Project {id:'py://demo', name:'demo', depth:'fast'})")
+    note = _call_tool(server, "auryn_status", {}).structured_content["deepening"]
+    assert "poll auryn_status" in note["note"] and note["deep_unavailable"] == {"rust://demo": "rust-analyzer not found on PATH"}
+
+    # Once deep lands the stale reason is ignored with the rest of the note.
+    graph.query("MATCH (p:Project) SET p.depth = 'deep'")
+    assert "deepening" not in _call_tool(server, "auryn_status", {}).structured_content
+
+
 # -- agent-evidence design §2/§4: tool profile, definition size, compact get_context ---------------
 
 _AGENT_TOOLS = {
