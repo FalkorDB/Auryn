@@ -13,9 +13,9 @@ All notable changes to Auryn are documented here. The format is based on
   an entrypoint (HTTP/gRPC handler or `main`) in the ingested graph — filtering the lockfile noise an
   ordinary scanner floods you with. Reachability is symbol-precise when the dependency source is in
   the graph (`--include-deps`) and the advisory names affected symbols, package-boundary otherwise.
-  Report-time only: nothing CVE-specific is written to the graph. On crAPI: 1483 deps → 325 known
-  CVEs → **7 reachable** (318 filtered). The MCP tool ships under `AURYN_MCP_TOOLS=all` (off the
-  minimal default surface).
+  Report-time only: nothing CVE-specific is written to the graph. On crAPI: 1661 deps → 540 known
+  CVEs → **7 reachable** (533 filtered, ~99% noise cut). The MCP tool ships under
+  `AURYN_MCP_TOOLS=all` (off the minimal default surface).
 - **Compact, budgeted agent answers + a one-call `ask` tool (#845).** `locate` and the
   natural-language `ask` tool return compact text by default — one `L<line>  name(signature)` line
   per node under its file, with the call-site lines and code that make each answer citable, tests
