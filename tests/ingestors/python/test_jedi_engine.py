@@ -613,12 +613,10 @@ def test_the_forkserver_is_left_alone_while_another_child_process_lives(monkeypa
         def wakeup(self):
             pass
 
-    from multiprocessing import popen_fork
+    def _popen(module):  # stands in for the Popen a Process of that start method carries
+        return type("Popen", (), {"__module__": module})()
 
-    class _ForkserverPopen:  # what a forkserver-context Process carries
-        pass
-
-    _ForkserverPopen.__module__ = "multiprocessing.popen_forkserver"
+    _ForkserverPopen = lambda: _popen("multiprocessing.popen_forkserver")  # noqa: E731
 
     class _Proc:
         def __init__(self, pid, popen=None):
@@ -658,7 +656,7 @@ def test_the_forkserver_is_left_alone_while_another_child_process_lives(monkeypa
         # only our own (killed, not yet reaped) worker left: the forkserver is ours to stop
         assert run([worker])
         # a fork-context child doesn't use the forkserver, so it doesn't hold the kill back
-        assert run([worker, _Proc(3003, popen_fork.Popen.__new__(popen_fork.Popen))])
+        assert run([worker, _Proc(3003, _popen("multiprocessing.popen_fork"))])
     finally:
         stuck.set()
 
