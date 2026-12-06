@@ -1402,3 +1402,76 @@ def test_a_path_call_binds_a_free_function_only_through_a_project_module():
     assert not any(s == "~.fn.sibling()" for s, _ in calls)  # `util` has no `write`: an intra-project dangling ref
     # `<R as Enc>::helper()` is neither the free `util::helper` nor a placeholder named `<R as Enc>::helper`
     assert not any(s == "~.fn.qualified()" and ("fn.helper()" in t or t.startswith("extern://")) for s, t in calls)
+
+
+def _calls_by_id(edges) -> set[tuple[str, str]]:
+    return {(e.from_key["id"], e.to_key["id"]) for e in edges if e.rel_type == "CALLS"}
+
+
+def test_a_crate_relative_path_call_prefers_the_callers_own_crate():
+    # Both crates define `util::parse` and `helper`; `api` sorts first, so a workspace-wide pick binds
+    # `core`'s calls to `api`. A `mod` in `src/main.rs` loads a file the path layout puts in the LIBRARY
+    # crate, so with no candidate in the caller's own crate another crate's is still taken.
+    _nodes_, edges = _resolve({
+        "crates/api/src/lib.rs": "pub mod util { pub fn parse() {} } pub fn helper() {}",
+        "crates/core/src/lib.rs": (
+            "pub mod util { pub fn parse() {} } pub fn helper() {}"
+            " pub fn a() { crate::util::parse(); } pub fn b() { util::parse(); } pub fn c() { crate::helper(); }"
+        ),
+        "crates/core/src/main.rs": "mod cli; fn main() { cli::run(); }",
+        "crates/core/src/cli.rs": "pub fn run() {}",
+    })
+    core = "rust://demo/crate/crates/core/lib.core"
+    calls = _calls_by_id(edges)
+    assert (f"{core}.fn.a()", f"{core}/module/util.fn.parse()") in calls
+    assert (f"{core}.fn.b()", f"{core}/module/util.fn.parse()") in calls
+    assert (f"{core}.fn.c()", f"{core}.fn.helper()") in calls
+    assert ("rust://demo/crate/crates/core/bin.core.fn.main()", f"{core}.fn.run()") in calls
+
+
+def test_a_use_alias_of_a_project_module_reaches_its_functions():
+    # `use crate::util as u; u::helper()` is `crate::util::helper()`, not an external `u::helper`;
+    # a `use` of a foreign path (`use std::fs`) keeps the written name for the placeholder.
+    _nodes_, edges = _resolve({
+        "lib.rs": (
+            "use crate::util as u; use std::fs;"
+            " pub mod tests { pub fn helper() {} }"
+            " pub mod util { pub fn helper() {} }"
+            " pub fn aliased() { u::helper(); } pub fn missing() { u::nothing(); }"
+            " pub fn save() { fs::write(); }"
+        ),
+    })
+    calls = _edges(edges, "CALLS")
+    assert ("~.fn.aliased()", "util.fn.helper()") in calls
+    assert not any(s == "~.fn.missing()" for s, _ in calls)  # project code: a dangling ref, no placeholder
+    assert ("~.fn.save()", "extern://rust/fs::write") in calls
+
+
+def test_a_crate_rooted_call_binds_a_crate_root_function_only():
+    _nodes_, edges = _resolve({
+        "lib.rs": "pub mod tests { pub fn write() {} } pub fn go() { crate::write(); crate::tests::write(); }",
+    })
+    calls = _edges(edges, "CALLS")
+    assert ("~.fn.go()", "tests.fn.write()") in calls
+    assert len([1 for s, _ in calls if s == "~.fn.go()"]) == 1  # `crate::write()` names no inline-module fn
+
+
+def test_a_callable_records_the_project_modules_its_path_calls_lead_with():
+    # The incremental handle for a `mod` going away: `qf::write()` is dropped here (qf has no `write`),
+    # leaving no edge to follow, so the caller node itself names `qf`.
+    nodes, _edges_ = _resolve({
+        "lib.rs": (
+            "pub mod qf {} pub mod util { pub fn f() {} }"
+            " pub fn a() { qf::write(); util::f(); std::mem::drop(1); } pub fn b() { crate::util::f(); }"
+        ),
+    })
+    fns = _nodes(nodes, "Function")
+    assert fns["a"].properties["_module_refs"] == ["qf", "util"]
+    assert fns["b"].properties["_module_refs"] is None
+
+
+def test_a_package_directory_named_module_is_not_read_as_a_module_scope():
+    assert resolution._scope_parts("rust://p/crate/crates/module/lib.module") == (
+        "rust://p/crate/crates/module/lib.module", "module", None)
+    assert resolution._scope_parts("rust://p/crate/crates/module/lib.module/module/a.b") == (
+        "rust://p/crate/crates/module/lib.module", "module", "b")

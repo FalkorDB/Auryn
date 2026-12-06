@@ -160,9 +160,10 @@ class ScopedSpec:
     # module) -- but neither standard closure revisits Client (it's no one's reverse-dep). Given the
     # parsed emit raws, this returns the File ids whose references the emit set's added symbols may
     # displace; the engine pulls them into the emit set so they re-resolve exactly as a full recompute
-    # would. None (the default) disables it -- a language whose resolution has no cross-scope name
+    # would. Its last argument is the REMOVED files' ids (the graph still holds their definitions when the
+    # hook runs), for a displacement a definition's REMOVAL causes. None (the default) disables it -- a language whose resolution has no cross-scope name
     # bias (every other ingestor) is fully covered by the standard closures and sets nothing.
-    displaced_caller_files: Callable[[GraphWriter, str, list], set[str]] | None = None
+    displaced_caller_files: Callable[[GraphWriter, str, list, list[str]], set[str]] | None = None
     # Optional: containment rels by which a TYPE owns MEMBER NODES that may be authored in a DIFFERENT
     # file than the type's declaration -- Rust `impl` blocks / Go methods on a type, which live in
     # sibling files. The co-member closure (incremental_sync_authored) pulls those member-definer files
@@ -573,7 +574,7 @@ def incremental_sync_authored(
     #     newly-preferred target (== full recompute). No-op unless an added symbol actually shadows.
     if spec.displaced_caller_files is not None:
         seen = {scope_key_for(p) for p in all_emit_paths}
-        disp_files = spec.displaced_caller_files(writer, proj_id, [r for _, r in parsed])
+        disp_files = spec.displaced_caller_files(writer, proj_id, [r for _, r in parsed], removed_file_ids)
         extra = [
             key_to_path[scope_id_to_key[f]] for f in disp_files
             if f in scope_id_to_key and scope_id_to_key[f] in key_to_path
@@ -604,7 +605,8 @@ def incremental_sync_authored(
             if spec.displaced_caller_files is not None:
                 # the hook does C++'s co-declarer pull (forward-declarer headers of types the emit defines),
                 # which only reaches a type once its definer .h is in the emit set -- hence inside the fixpoint.
-                new |= {str(f) for f in spec.displaced_caller_files(writer, proj_id, [r for _, r in parsed])} \
+                new |= {str(f) for f in spec.displaced_caller_files(writer, proj_id, [r for _, r in parsed],
+                                                                    removed_file_ids)} \
                     - cur_emit_ids - _rm_set
             new_paths = [
                 key_to_path[scope_id_to_key[f]] for f in new

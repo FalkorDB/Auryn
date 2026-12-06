@@ -836,6 +836,23 @@ def _build_rust(repo: GitRepo) -> list[str]:
     repo.write({"qf.rs": "pub fn unrelated() -> i32 {\n    7\n}\n"})
     shas.append(repo.commit("c53 remove mod qf -> the untouched caller is back on extern qf::write"))
 
+    # A module `qf` WITHOUT `write` drops `qf::write()` (an intra-project dangling ref: no edge, no
+    # placeholder), so its later removal leaves nothing a closure follows -- only the caller's
+    # `_module_refs` lead back to it.
+    repo.write({"qf.rs": "pub mod qf {\n    pub fn other() -> i32 {\n        8\n    }\n}\n"})
+    shas.append(repo.commit("c54 add mod qf without write() -> the untouched caller's call is dropped"))
+
+    repo.write({"qf.rs": "pub fn unrelated() -> i32 {\n    7\n}\n"})
+    shas.append(repo.commit("c55 remove that mod qf -> the dropped call is back on extern qf::write"))
+
+    # `mod qf;` loads a file module, whose functions sit at the crate root, so `qf::write()` binds the
+    # crate-root `write`. Deleting the declaration's file keeps that target, yet `qf` is no module now.
+    repo.write({"qf_decl.rs": "pub mod qf;\n", "qf_root.rs": "pub fn write() -> i32 {\n    9\n}\n"})
+    shas.append(repo.commit("c56 declare mod qf + a crate-root write() -> the caller binds it"))
+
+    repo.rm("qf_decl.rs")
+    shas.append(repo.commit("c57 delete the mod qf declaration -> the caller is back on extern qf::write"))
+
     return shas
 
 
