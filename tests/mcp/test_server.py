@@ -18,6 +18,7 @@ import git
 import pytest
 from mcp.client import Client
 
+from auryn.core.graph_client import GraphWriter
 from auryn.mcp.server import create_server
 
 
@@ -548,8 +549,8 @@ def test_deepening_note_says_why_a_deep_pass_cannot_run(falkordb_connection, gra
     # A deep pass whose tool is missing leaves the project at "fast" for good: the note must say why
     # (so the agent can tell the user what to install) and must not send it polling for "deep".
     graph.query(
-        "CREATE (:Project {id:'rust://demo', name:'demo', depth:'fast', "
-        "deep_unavailable:'rust-analyzer not found on PATH'}), "
+        "CREATE (:Project {id:'rust://demo', name:'demo', depth:'fast', commit_sha:'a1', "
+        "deep_unavailable:'rust-analyzer not found on PATH', deep_unavailable_sha:'a1'}), "
         "(a:Function {id:'a', name:'caller'}), (b:Function {id:'b', name:'helper'}) "
         "CREATE (a)-[:CALLS]->(b)"
     )
@@ -567,6 +568,28 @@ def test_deepening_note_says_why_a_deep_pass_cannot_run(falkordb_connection, gra
     # Once deep lands the stale reason is ignored with the rest of the note.
     graph.query("MATCH (p:Project) SET p.depth = 'deep'")
     assert "deepening" not in _call_tool(server, "auryn_status", {}).structured_content
+
+
+def test_a_reason_from_an_earlier_commit_keeps_the_poll_wording(falkordb_connection, graph):
+    # The deep pass failed at commit A; the tool was then installed and the project re-indexed at B,
+    # whose fast pass landed while its deep pass runs async. A's reason says nothing about B's pass, so
+    # the note must keep asking to poll rather than declare 'fast' final.
+    graph.query(
+        "CREATE (:Project {id:'rust://demo', name:'demo', depth:'fast', commit_sha:'b2', "
+        "deep_unavailable:'rust-analyzer not found on PATH', deep_unavailable_sha:'a1'}), "
+        "(a:Function {id:'a', name:'caller'}), (b:Function {id:'b', name:'helper'}) "
+        "CREATE (a)-[:CALLS]->(b)"
+    )
+    server = create_server(falkordb_connection, graph.name)
+    note = _call_tool(server, "auryn_status", {}).structured_content["deepening"]
+    assert "poll auryn_status" in note["note"] and "final depth until" not in note["note"]
+    assert "deep_unavailable" not in note
+
+    # B's own deep pass fails too: now it's final, with B's reason.
+    GraphWriter(graph).record_deep_unavailable("rust://demo", "rust-analyzer component missing", "b2")
+    note = _call_tool(server, "auryn_status", {}).structured_content["deepening"]
+    assert note["deep_unavailable"] == {"rust://demo": "rust-analyzer component missing"}
+    assert "poll auryn_status" not in note["note"]
 
 
 # -- agent-evidence design §2/§4: tool profile, definition size, compact get_context ---------------

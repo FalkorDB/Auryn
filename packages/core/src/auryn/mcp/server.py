@@ -173,7 +173,8 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         incomplete."""
         try:
             rows = g.ro_query(
-                "MATCH (p:Project) WHERE p.depth = 'fast' RETURN p.id, p.name, p.deep_unavailable").result_set
+                "MATCH (p:Project) WHERE p.depth = 'fast' "
+                "RETURN p.id, p.name, p.deep_unavailable, p.deep_unavailable_sha = p.commit_sha").result_set
         except Exception:
             return None  # a malformed/empty graph must never break a read
         rows = [r for r in rows if r and r[1] is not None]
@@ -182,9 +183,11 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
             return None
         edges = ("these projects are at 'fast' depth: call resolution is name-based, so deep-only edges "
                  "(trait/generic dispatch, untyped-receiver and cross-module/crate calls) may be missing. ")
-        # A deep pass whose tool couldn't run records why on its Project (`deep_unavailable`); while
-        # the project is still "fast" that pass isn't coming, so say so instead of asking to poll.
-        unavailable = {str(r[0]): str(r[2]) for r in rows if r[2]}
+        # A deep pass whose tool couldn't run records why on its Project (`deep_unavailable`), stamped
+        # with the commit it was tried at. Only a reason for the project's CURRENT commit means its pass
+        # isn't coming: one left from an earlier commit says nothing about the pass a re-index may have
+        # started since (it could be landing now), so it's ignored and the agent keeps polling.
+        unavailable = {str(r[0]): str(r[2]) for r in rows if r[2] and r[3] is True}
         note = {"depth": "fast", "projects": pending}
         if unavailable:
             note["deep_unavailable"] = unavailable

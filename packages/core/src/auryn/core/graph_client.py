@@ -884,6 +884,17 @@ class GraphWriter:
             return None
         return result.result_set[0][0]
 
+    def record_deep_unavailable(self, project_id: str, reason: str, commit_sha: str) -> None:
+        """Record on a Project why its deep pass couldn't run AT `commit_sha` (`deep_unavailable` +
+        `deep_unavailable_sha`), for `auryn_status`. The reason is commit-scoped rather than cleared:
+        status honors it only while the Project is still at that commit, so a later fast re-index (whose
+        own deep pass may yet land) or a concurrent ingest that moved the Project past this attempt never
+        inherits a stale "fast is final". A no-op when the Project doesn't exist yet -- a caller whose
+        fallback creates it records again afterwards."""
+        self._graph.query(
+            "MATCH (p:Project {id: $id}) SET p.deep_unavailable = $why, p.deep_unavailable_sha = $sha",
+            {"id": project_id, "why": reason, "sha": commit_sha})
+
     def delete_node(self, label: str, key: dict) -> None:
         if not _skip_nul_keys([key], lambda k: (k,), "node delete"):
             return

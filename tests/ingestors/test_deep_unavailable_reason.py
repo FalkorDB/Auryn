@@ -48,5 +48,52 @@ def test_unavailable_deep_tool_records_why_on_the_project(language, graph, monke
     ingest.ingest_directory(GraphWriter(graph), str(src), project_name="why", deep="inline")
 
     rows = graph.ro_query(
-        "MATCH (p:Project {name:'why'}) WHERE p.depth = 'fast' RETURN p.deep_unavailable").result_set
+        "MATCH (p:Project {name:'why'}) WHERE p.depth = 'fast' "
+        "RETURN p.deep_unavailable, p.deep_unavailable_sha, p.commit_sha").result_set
     assert rows and rows[0][0] == why
+    assert rows[0][1] and rows[0][1] == rows[0][2]  # stamped with the commit the deep pass was tried at
+
+
+def test_a_standalone_roslyn_sync_on_a_fresh_graph_records_why(graph, monkeypatch, tmp_path):
+    # No Project exists when Roslyn fails on a first sync; the tree-sitter fallback creates it, and the
+    # reason must still land on it.
+    import git
+    from auryn.ingestors.csharp import roslyn
+    from auryn.ingestors.csharp.git_sync import GitCSharpProjectConfig, sync
+
+    origin = tmp_path / "cs"
+    origin.mkdir()
+    (origin / "Greeter.cs").write_text(_CSHARP_SRC)
+    repo = git.Repo.init(str(origin), initial_branch="main")
+    with repo.config_writer() as cw:
+        cw.set_value("user", "email", "t@e.com")
+        cw.set_value("user", "name", "T")
+    repo.index.add(["Greeter.cs"])
+    commit = repo.index.commit("init").hexsha
+
+    def _unavailable(*_args, **_kwargs):
+        raise roslyn.RoslynUnavailable("forced: no .NET SDK")
+
+    monkeypatch.setattr(roslyn, "extract", _unavailable)
+    sync(GraphWriter(graph), GitCSharpProjectConfig(repo_uri=str(origin), project_name="fresh"),
+         ref=commit, cache_root=tmp_path / "cache", engine="roslyn")
+    rows = graph.ro_query("MATCH (p:Project {name:'fresh'}) "
+                          "RETURN p.depth, p.deep_unavailable, p.deep_unavailable_sha").result_set
+    assert rows == [["fast", "forced: no .NET SDK", commit]]
+
+
+def test_go_records_why_when_every_module_fails_to_index(graph, monkeypatch):
+    # scip-go is installed but no module indexes (each failure is only logged per module): the project
+    # stays fast for good, so the per-module errors are the reason.
+    from auryn.ingestors.go import scip_go
+
+    monkeypatch.setattr(scip_go, "ensure_tool", lambda *a, **k: None)
+
+    def _module_fails(*_args, **_kwargs):
+        raise scip_go.ScipGoUnavailable("go build failed: missing go.sum entry")
+
+    monkeypatch.setattr(scip_go, "run_scip", _module_fails)
+    ingest.ingest_directory(GraphWriter(graph), str(_CASES["go"][3]), project_name="gomods", deep="inline")
+    rows = graph.ro_query("MATCH (p:Project {name:'gomods'}) WHERE p.depth = 'fast' "
+                          "RETURN p.deep_unavailable, p.deep_unavailable_sha = p.commit_sha").result_set
+    assert rows and "missing go.sum entry" in rows[0][0] and rows[0][1] is True

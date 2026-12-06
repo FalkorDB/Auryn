@@ -176,7 +176,7 @@ def _deep_sync_at(writer, source, target_sha: str, files, proj_id: str, project_
     except scip_clang.ScipClangUnavailable as exc:
         logger.warning("cpp deep pass not opted in (%s); falling back to tree-sitter", exc)
         # Why this project stays at depth "fast", for auryn_status (it shows the reason while depth is "fast").
-        writer.query("MATCH (p:Project {id: $id}) SET p.deep_unavailable = $why", {"id": proj_id, "why": str(exc)})
+        writer.record_deep_unavailable(proj_id, str(exc), target_sha)
         return _fall_back()
 
     try:
@@ -188,7 +188,7 @@ def _deep_sync_at(writer, source, target_sha: str, files, proj_id: str, project_
     except scip_clang.ScipClangUnavailable as exc:
         logger.warning("cpp deep pass unavailable (%s); falling back to tree-sitter", exc)
         # Why this project stays at depth "fast", for auryn_status (it shows the reason while depth is "fast").
-        writer.query("MATCH (p:Project {id: $id}) SET p.deep_unavailable = $why", {"id": proj_id, "why": str(exc)})
+        writer.record_deep_unavailable(proj_id, str(exc), target_sha)
         return _fall_back()
 
     locations = resolution.callable_locations(files, proj_id)

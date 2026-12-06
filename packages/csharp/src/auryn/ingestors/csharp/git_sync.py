@@ -142,6 +142,7 @@ def sync_at(
     if current_sha == target_sha and _DEPTH_RANK.get(current_depth, 0) >= _DEPTH_RANK[requested_depth]:
         return SyncStats(commit_sha=target_sha, elapsed_seconds=time.monotonic() - started)
 
+    unavailable: str | None = None
     if engine == "roslyn":
         is_upgrade = current_sha == target_sha and current_depth == "fast"
         try:
@@ -155,12 +156,17 @@ def sync_at(
         except roslyn.RoslynUnavailable as e:
             logger.warning("Roslyn engine unavailable (%s); falling back to tree-sitter", e)
             # Why this project stays at depth "fast", for auryn_status (shown while depth is "fast").
-            writer.query("MATCH (p:Project {id: $id}) SET p.deep_unavailable = $why", {"id": proj_id, "why": str(e)})
+            unavailable = str(e)
+            writer.record_deep_unavailable(proj_id, unavailable, target_sha)
             if is_upgrade:
                 # The graph IS the tree-sitter pass at this commit -- exactly what the fallback would
                 # recompute -- so leave it rather than redo the whole pass on every resync.
                 return SyncStats(commit_sha=target_sha, elapsed_seconds=time.monotonic() - started)
-    return _treesitter_sync_at(writer, config, repo, target_sha, ref, cache_root, proj_id, started)
+    stats = _treesitter_sync_at(writer, config, repo, target_sha, ref, cache_root, proj_id, started)
+    if unavailable is not None:
+        # A first sync has no Project until the fallback writes it, so the record above found nothing.
+        writer.record_deep_unavailable(proj_id, unavailable, target_sha)
+    return stats
 
 
 def _project_items(
