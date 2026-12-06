@@ -265,10 +265,12 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
                     return result
                 except Exception as e:
                     status, error = "error", f"{type(e).__name__}: {e}"
-                    if op == "read" and "empty key" in str(e):
+                    if op == "read" and "operation on empty key" in str(e):
                         # A never-written graph key (a fresh install, or a FLUSHALL that wiped it):
-                        # FalkorDB rejects every read of it. Answer with the hint auryn_status gives,
-                        # which names the recovery step, not the raw Redis error.
+                        # FalkorDB rejects every read of it with "Invalid graph operation on empty key".
+                        # Match that full phrase, not a bare "empty key" -- a user-supplied symbol named
+                        # "empty key" must still surface its real "no symbol" error, not this hint.
+                        # Answer with the hint auryn_status gives, which names the recovery step.
                         gname = kwargs.get("graph") or state["name"]
                         raise ValueError(f"{empty_hint} (graph {gname!r} holds no data)") from None
                     raise
