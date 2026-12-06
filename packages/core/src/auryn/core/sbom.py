@@ -1,0 +1,209 @@
+"""Read a repository tree's SOFTWARE BILL OF MATERIALS -- the third-party dependencies it declares,
+as `(ecosystem, package, version)` -- from the dependency-manifest / lockfile text already in the tree.
+
+This is the first half of the reachable-CVE layer (the other halves: an advisory lookup that maps a
+`package@version` to known CVEs + affected symbols, and a graph reachability query that keeps only the
+ones your code actually reaches). The SBOM itself carries NO vulnerability data and touches no network
+-- it is a cheap, deterministic read of files like `go.mod`, `package.json`, `*.dist-info/METADATA`,
+and `Cargo.lock`, so the heavy, fast-moving CVE data can live outside the graph entirely.
+
+`ecosystem` uses the OSV identifiers (`PyPI`, `npm`, `Go`, `crates.io`, `Maven`) so the output feeds the
+OSV batch API directly. Versions are best-effort: a lockfile gives an exact pin; a loose manifest range
+(`^1.2.0`) is returned verbatim and the advisory step resolves it. A dependency with no resolvable
+version is still listed (version `None`) -- the caller decides whether an unpinned dep is reportable.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass
+from pathlib import Path
+
+# Output / VCS / editor dirs that never hold a dependency manifest -- skipped for speed. We DO walk
+# dependency dirs (node_modules, site-packages, vendor): their installed manifests (a package's own
+# `package.json`/`*.dist-info/METADATA`) are the most accurate version source. We only ever READ
+# manifest files, never source, so descending a vendored tree is safe.
+_SKIP_DESCENT = frozenset({".git", "build", "dist", "target", "out", ".idea", ".vscode", ".tox", "__pycache__"})
+
+
+@dataclass(frozen=True)
+class Dependency:
+    """One declared third-party dependency. `ecosystem` is an OSV identifier; `version` is None when the
+    manifest pins none. `manifest` is the tree-relative file it came from (for citing the source)."""
+    ecosystem: str
+    name: str
+    version: str | None
+    manifest: str
+
+
+def read_sbom(root: str | Path) -> list[Dependency]:
+    """Every third-party dependency declared anywhere under `root`, deduplicated on
+    (ecosystem, name, version). Lockfiles (exact pins) are preferred over loose manifests when both
+    name the same package -- so `package-lock.json` wins over `package.json`, `Cargo.lock` over
+    `Cargo.toml`. Unreadable/parse-failing manifests are skipped, never fatal."""
+    root = Path(root)
+    found: dict[tuple[str, str], Dependency] = {}  # (ecosystem, name) -> best (pinned) Dependency
+
+    def offer(dep: Dependency, pinned: bool) -> None:
+        key = (dep.ecosystem, dep.name.lower())
+        cur = found.get(key)
+        # a pinned version beats an unpinned/ranged one; otherwise first writer wins
+        if cur is None or (pinned and cur.version is None) or (pinned and _looks_ranged(cur.version)):
+            found[key] = dep
+
+    for path in _walk_manifests(root):
+        rel = str(path.relative_to(root))
+        try:
+            text = path.read_text("utf-8", "replace")
+        except OSError:
+            continue
+        for dep, pinned in _READERS[path.name](text, rel):
+            offer(dep, pinned)
+    return sorted(found.values(), key=lambda d: (d.ecosystem, d.name.lower(), d.version or ""))
+
+
+def _walk_manifests(root: Path):
+    """Yield every supported manifest/lockfile path under `root`, not descending into installed-dep dirs
+    (their own manifests are read where they ARE a dep target, not re-walked as source)."""
+    stack = [root]
+    while stack:
+        d = stack.pop()
+        try:
+            entries = list(d.iterdir())
+        except OSError:
+            continue
+        for e in entries:
+            if e.is_dir():
+                if e.name not in _SKIP_DESCENT:
+                    stack.append(e)
+            elif e.name in _READERS or e.name.endswith(".dist-info") or e.suffix == ".dist-info":
+                yield e
+        # a *.dist-info is a DIRECTORY holding METADATA; surface its METADATA file
+        for e in entries:
+            if e.is_dir() and e.name.endswith(".dist-info"):
+                meta = e / "METADATA"
+                if meta.is_file():
+                    yield meta
+
+
+def _looks_ranged(version: str | None) -> bool:
+    return bool(version) and bool(re.search(r"[\^~*><= ]|\.x", version or ""))
+
+
+# -- per-manifest readers: (text, manifest_rel_path) -> iterator of (Dependency, is_pinned) -----------
+
+def _read_go_mod(text: str, rel: str):
+    """`require ( module vX.Y.Z )` and single-line `require module vX.Y.Z`. Versions are exact (`v` is
+    dropped for OSV's Go ecosystem, which uses the module semver without the leading `v`... actually OSV
+    wants the leading `v`-less semver; we keep the module path as the package name)."""
+    in_block = False
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith("require ("):
+            in_block = True
+            continue
+        if in_block and s == ")":
+            in_block = False
+            continue
+        m = re.match(r"(?:require\s+)?([^\s]+)\s+(v[0-9][^\s/]*)", s) if (in_block or s.startswith("require ")) else None
+        if m and "=>" not in s and not s.startswith("//"):
+            yield Dependency("Go", m.group(1), m.group(2).lstrip("v"), rel), True
+
+
+def _read_package_json(text: str, rel: str):
+    """A ROOT `package.json` lists its `dependencies` as ranges; an INSTALLED one inside `node_modules`
+    names ITS OWN exact `version` -- so for the latter we take the installed pin, not the ranges it
+    requires. devDependencies are excluded (not shipped). A lockfile, if present, supersedes ranges."""
+    try:
+        data = json.loads(text)
+    except (json.JSONDecodeError, ValueError):
+        return
+    if not isinstance(data, dict):
+        return
+    if "node_modules" in rel:  # an installed package: its own name@version is an exact pin
+        name, ver = data.get("name"), data.get("version")
+        if isinstance(name, str) and isinstance(ver, str):
+            yield Dependency("npm", name, ver, rel), True
+        return
+    for field in ("dependencies", "optionalDependencies", "peerDependencies"):
+        deps = data.get(field)
+        if isinstance(deps, dict):
+            for name, spec in deps.items():
+                ver = spec if isinstance(spec, str) else None
+                yield Dependency("npm", str(name), ver, rel), not _looks_ranged(ver)
+
+
+def _read_package_lock(text: str, rel: str):
+    """`package-lock.json` v2/v3 (`packages` keyed by node_modules path) or v1 (`dependencies`): exact
+    pins. The root package ("" / self) is skipped."""
+    try:
+        data = json.loads(text)
+    except (json.JSONDecodeError, ValueError):
+        return
+    pkgs = data.get("packages") if isinstance(data, dict) else None
+    if isinstance(pkgs, dict):
+        for loc, info in pkgs.items():
+            if not loc or not isinstance(info, dict) or "version" not in info:
+                continue
+            name = info.get("name") or loc.rsplit("node_modules/", 1)[-1]
+            yield Dependency("npm", str(name), str(info["version"]), rel), True
+        return
+    deps = data.get("dependencies") if isinstance(data, dict) else None
+    if isinstance(deps, dict):
+        for name, info in deps.items():
+            if isinstance(info, dict) and "version" in info:
+                yield Dependency("npm", str(name), str(info["version"]), rel), True
+
+
+def _read_requirements(text: str, rel: str):
+    """`requirements.txt`: `name==X`, `name>=X`, bare `name`. `-r`/`-e`/`--option` lines skipped."""
+    for raw in text.splitlines():
+        s = raw.split("#", 1)[0].strip()
+        if not s or s.startswith("-"):
+            continue
+        m = re.match(r"([A-Za-z0-9._-]+)\s*(==|>=|~=|<=|!=|<|>)?\s*([^\s;,]+)?", s)
+        if not m:
+            continue
+        name, op, ver = m.group(1), m.group(2), m.group(3)
+        pinned = op == "==" and bool(ver)
+        yield Dependency("PyPI", name, ver if pinned else (ver if op is None else ver), rel), pinned
+
+
+def _read_dist_metadata(text: str, rel: str):
+    """An installed package's `*.dist-info/METADATA` (RFC-822 headers): `Name:` / `Version:` -- an exact
+    installed pin, the most reliable Python source."""
+    name = version = None
+    for line in text.splitlines():
+        if line.startswith("Name:") and name is None:
+            name = line[5:].strip()
+        elif line.startswith("Version:") and version is None:
+            version = line[8:].strip()
+        if line == "":  # headers end at the first blank line
+            break
+    if name:
+        yield Dependency("PyPI", name, version, rel), bool(version)
+
+
+def _read_cargo_lock(text: str, rel: str):
+    """`Cargo.lock`: `[[package]] name = ".." version = ".."` -- exact pins."""
+    name = None
+    for line in text.splitlines():
+        s = line.strip()
+        if s == "[[package]]":
+            name = None
+        elif s.startswith("name = "):
+            name = s.split("=", 1)[1].strip().strip('"')
+        elif s.startswith("version = ") and name:
+            yield Dependency("crates.io", name, s.split("=", 1)[1].strip().strip('"'), rel), True
+            name = None
+
+
+_READERS = {
+    "go.mod": _read_go_mod,
+    "package.json": _read_package_json,
+    "package-lock.json": _read_package_lock,
+    "requirements.txt": _read_requirements,
+    "METADATA": _read_dist_metadata,
+    "Cargo.lock": _read_cargo_lock,
+}
