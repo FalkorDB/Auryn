@@ -93,6 +93,7 @@ AGENT_TOOLS = frozenset({
 })
 EXTRA_TOOLS = frozenset({
     "list_graphs", "use_graph", "ingest_repository", "impact_of_diff", "ask",
+    "reachable_cves",
 })
 TOOL_PROFILES = {"agent": AGENT_TOOLS, "all": AGENT_TOOLS | EXTRA_TOOLS}
 TOOLS_ENV = "AURYN_MCP_TOOLS"
@@ -497,6 +498,55 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
                     "hint": "empty diff -- nothing changed in the given range."}
         report = impact_mod.impact_of_diff(g, changed, max_depth=max_depth)
         return {"graph": gname, "base": base, "head": head, **report}
+
+    @tool(read_only, "read", title="Which dependency CVEs can my code reach?")
+    def reachable_cves(path: str = ".", graph: str | None = None) -> dict[str, Any]:
+        """Dependency CVEs your code can actually REACH -- the ones worth acting on. Reads the tree's
+        dependency manifests (`path`, default '.'), looks each up in the public OSV database, and keeps
+        only the CVEs whose package is reachable from an entrypoint (HTTP/gRPC handler or `main`) in the
+        graph -- cutting the lockfile noise a plain scanner floods you with. The SBOM and the graph must
+        describe the SAME tree: when `graph` is omitted it is resolved from `path` (not the session
+        default), so scanning another repo's `path` can't silently match it against this repo's graph.
+        Network + disk read; nothing is written to the graph."""
+        from auryn.core.app_config import get_repo
+        from auryn.core.osv import query_vulns
+        from auryn.core.project import default_graph_name
+        from auryn.core.reachable_cves import reachable_cves as _reachable
+        from auryn.core.sbom import read_sbom
+
+        root = str(resolve_project_root(path))
+        if graph is None:  # derive the graph from the SBOM's tree, as the CLI does -- never the session default
+            reg = get_repo(root)
+            graph = reg.graph_name if reg and reg.graph_name else default_graph_name(root)
+        g, gname = _read_graph(graph)
+        errors: list[str] = []  # anything that makes the scan INCOMPLETE: bad manifests, OSV failures
+        deps = read_sbom(root, errors=errors)
+        if not deps:
+            return {"graph": gname, "root": root, "dependencies": 0, "reachable": [],
+                    "hint": f"no dependency manifests under {root}"}
+        deepening = _deepening(g)  # a fast-depth graph may under-report reachability (name-based resolution)
+        rows = _reachable(GraphWriter(g), query_vulns(deps, errors=errors))
+        reachable = [r for r in rows if r.reachable]
+        out = {
+            "graph": gname, "root": root, "dependencies": len(deps),
+            "known_cves": len(rows), "reachable_count": len(reachable),
+            "filtered_unreachable": len(rows) - len(reachable),
+            "reachable": [{
+                "package": r.vuln.dep.name, "version": r.vuln.dep.version, "ecosystem": r.vuln.dep.ecosystem,
+                "cve": r.vuln.id, "severity": r.vuln.severity, "summary": r.vuln.summary, "via": r.via,
+                "symbol_confirmed": r.symbol_confirmed,
+            } for r in reachable],
+            "note": "reachable = a function reachable from an entrypoint calls into the package (judged at "
+                    "the extern:// package boundary); symbol_confirmed = the exact vulnerable symbol was on "
+                    "a reached call (higher confidence, Go advisories).",
+        }
+        if errors:  # a dropped manifest/OSV lookup -> partial; never present a partial scan as clean
+            out["incomplete"] = True
+            out["warning"] = (f"{len(errors)} manifest/OSV lookup(s) failed — some dependencies were not "
+                              "checked, so this is NOT a clean bill of health. First: " + errors[0])
+        if deepening is not None:  # reachability was computed over a not-yet-deep graph
+            out["deepening"] = deepening
+        return out
 
     # -- escape hatch --------------------------------------------------------------
 
