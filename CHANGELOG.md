@@ -51,6 +51,13 @@ All notable changes to Auryn are documented here. The format is based on
   http2.Framer.ReadFrame` now resolves end-to-end.
 
 ### Fixed
+- **Rust: a turbofish path call no longer binds to the caller's own method.** `Vec::<u8>::new()`
+  parsed its owner (`Vec::<u8>`, a generic type) to no qualifier, which resolution reads as
+  `Self::`, so inside `impl Pool` it became a call of `Pool::new`. The owner's type arguments are
+  now dropped: the call resolves against `Vec` (a project type's method, or a `Vec::new`
+  placeholder with no `::<u8>` in its id). On FalkorDB this removes 24 wrong `CALLS` edges (e.g.
+  `Graph::get_label_id_mut -> Graph::new` for `VersionedMatrix::<bool>::new`), resolves ones such as
+  `Matrix::<bool>::new` to `Matrix::new`, and folds 15 turbofish placeholder ids into their plain form.
 - **Rust: the SCIP deep pass no longer attributes a nested `fn`'s calls to the enclosing function (#935).** The fast parse skips block-local named functions and the Rust deep pass is un-gated, so a rust-analyzer reference inside a nested `fn` resolved against the enclosing (or a same-line) indexed function, adding a false `CALLS` edge. The parser now records each nested function's byte span and the shared resolver drops references contained in one before caller attribution; outer macro and generic calls stay eligible. Completes #924 for SCIP-derived edges.
 - **Rust: a call to an external type's method no longer loses its edge when the type is named two
   ways.** `Arc::clone(&a)` made its `extern://rust/Arc::clone` placeholder a `Function` and

@@ -282,12 +282,17 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             if name_node is None:
                 return None
             path = fieldn(fn, "path")
+            if path is not None and path.type == "generic_type":
+                # A turbofish owner (`Vec::<u8>::new()`, `a::B::<T>::f()`): the type's path without its
+                # type arguments. Left as is it had no qualifier, which resolution reads as `Self::`, so
+                # the call bound to the CALLER's own same-named method (`Pool::new` for `Vec::<u8>::new`).
+                path = fieldn(path, "type")
             qualifier = None
             full_path = txt(path) if path is not None else None  # "std::mem" for std::mem::swap
             if path is not None:
-                if path.type in ("identifier", "crate", "self", "super", "metavariable"):
+                if path.type in ("identifier", "type_identifier", "crate", "self", "super", "metavariable"):
                     qualifier = txt(path)
-                elif path.type == "scoped_identifier":
+                elif path.type in ("scoped_identifier", "scoped_type_identifier"):
                     qualifier = txt(fieldn(path, "name"))
             return RawCall(name=txt(name_node), kind="path", qualifier=qualifier, path=full_path)
         if t == "generic_function":  # `foo::<T>()` / `Type::method::<T>()`
