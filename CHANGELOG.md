@@ -7,6 +7,19 @@ All notable changes to Auryn are documented here. The format is based on
 ## [Unreleased]
 
 ### Added
+- **GraphQL seam — new `auryn-graphql` plugin (#951).** A client's GraphQL operation now links to
+  the resolver that serves it, across languages and repos. Each schema root field
+  (`Query`/`Mutation`/`Subscription`) is an `APIEndpoint` keyed by its coordinate (`route`
+  `Query.user`, `http_method` `QUERY`/`MUTATION`/`SUBSCRIPTION`, `protocol` `graphql`), so the seam
+  reuses the HTTP vocabulary with no new labels or edge types: `client -CALLS_API-> APIEndpoint
+  <-EXPOSES_ENDPOINT- resolver`, plus `INVOKES {via: graphql}`. Graph traversals (`related`, `path_between`,
+  `auryn impact`) cross the GraphQL boundary as they do HTTP. Reads the schema from `.graphql`/`.gql`/
+  `.graphqls` files and `gql` literals; clients from `gql` documents inline or as a module-level
+  constant (`useQuery(GET_USER)`); resolvers from methods on root types (Strawberry, graphql-ruby,
+  Graphene, gqlgen), Ariadne `@query.field` and graphql-js/Apollo resolver maps. Safe across repos
+  sharing one graph: ingesting one repo never drops another's links or schema. Root fields only in
+  this version. Install with `auryn-core[graphql]` (included in `falkordb-auryn`); toggle with
+  `auryn hooks disable graphql-schema`.
 - **Reachable-CVE analysis — `auryn reachable-cves` + MCP tool (#946).** Reads a repo's dependency
   manifests (an SBOM across Go/PyPI/npm/crates.io), looks each package up in the public
   [OSV](https://osv.dev) database, and keeps only the CVEs whose package is actually *reachable* from
