@@ -338,6 +338,25 @@ def test_auryn_status_on_empty_graph_hints_to_switch(falkordb_connection, graph)
     assert "list_graphs" in content["hint"]
 
 
+@pytest.mark.parametrize(("tool", "arguments"), [
+    ("locate", {"name": "Transfer"}),  # the default compact-text form
+    ("related", {"node_id": "Transfer"}),
+    ("get_entities", {"ids": ["Transfer"]}),
+    ("run_cypher", {"query": "MATCH (n) RETURN n"}),
+])
+def test_a_read_of_a_never_written_default_graph_says_how_to_build_it(falkordb_connection, graph, tool, arguments):
+    # A fresh install (or a FLUSHALL) leaves the session's graph key unwritten; FalkorDB then rejects a
+    # read with "Invalid graph operation on empty key". The agent must get the empty-graph hint that
+    # names the recovery step, not a raw Redis error it can't act on.
+    server = create_server(falkordb_connection, graph.name)  # graph seeded with nothing
+    result = _call_tool(server, tool, arguments)
+    text = result.content[0].text
+    assert result.is_error is True
+    assert "empty key" not in text
+    assert _call_tool(server, "auryn_status", {}).structured_content["hint"] in text
+    assert "index_repository" in text  # the default profile hides list_graphs: build it instead
+
+
 def test_index_into_a_new_graph_name_creates_it(falkordb_connection, graph, tmp_path):
     # A write to an unknown graph name creates it -- an agent can isolate a repo without a new server.
     root = tmp_path / "IsolatedRepo"

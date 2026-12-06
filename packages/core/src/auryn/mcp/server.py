@@ -265,6 +265,12 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
                     return result
                 except Exception as e:
                     status, error = "error", f"{type(e).__name__}: {e}"
+                    if op == "read" and "empty key" in str(e):
+                        # A never-written graph key (a fresh install, or a FLUSHALL that wiped it):
+                        # FalkorDB rejects every read of it. Answer with the hint auryn_status gives,
+                        # which names the recovery step, not the raw Redis error.
+                        gname = kwargs.get("graph") or state["name"]
+                        raise ValueError(f"{empty_hint} (graph {gname!r} holds no data)") from None
                     raise
                 finally:
                     payload = result.structured_content if isinstance(result, CallToolResult) else result
