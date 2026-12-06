@@ -133,7 +133,30 @@ def _rust_type_defs(raw, proj_id: str) -> list[tuple[str, str, str]]:
     return out
 
 
-def _rust_alias_displaced_files(writer: GraphWriter, proj_id: str, emit_raws) -> set[str]:
+def _rust_module_names(raw) -> set[str]:
+    """The segment name of every module the file declares or defines (`mod x;`, `mod x { .. }`, nested)."""
+    out: set[str] = set()
+    stack = list(getattr(raw, "modules", []))
+    while stack:
+        m = stack.pop()
+        out.add(m.name)
+        stack.extend(getattr(m, "modules", []))
+    return out
+
+
+def _placeholder_caller_files(writer: GraphWriter, names) -> set[str]:
+    """Files defining a caller of an `extern://rust/<name>::..` placeholder, for each name."""
+    out: set[str] = set()
+    for name in sorted(names):
+        prefix = f"extern://rust/{name}::"
+        out |= {str(f) for (f,) in writer.ro_query(
+            f"MATCH (p:{SHARED_NODE_LABEL}) WHERE p.id >= $lo AND p.id < $hi AND p.resolved = false "
+            "MATCH (x)-[:CALLS]->(p) MATCH (f:File)-[:DEFINES]->(x) RETURN DISTINCT f.id",
+            {"lo": prefix, "hi": prefix + chr(0xFFFF)}).result_set}
+    return out
+
+
+def _rust_displaced_caller_files(writer: GraphWriter, proj_id: str, emit_raws) -> set[str]:
     """Files whose alias-bound edges an edit can change WITHOUT removing any symbol id -- the two cases
     the reverse-dependency closure can't see:
 
@@ -146,10 +169,16 @@ def _rust_alias_displaced_files(writer: GraphWriter, proj_id: str, emit_raws) ->
     - a newly ADDED type of any kind (`type PH = Pool` or `struct PH`) that an untouched caller already
       names through an `extern://rust/PH::..` placeholder (`PH::make()` written before PH existed):
       pull the placeholder's callers so they re-resolve to the real type.
+    - a newly ADDED module name (`mod qf`) that an untouched caller already names through an
+      `extern://rust/qf::..` placeholder: `qf::write()` now binds a project `write` (or, with no such
+      function, is dropped as an intra-project dangling ref), so pull the placeholder's callers too.
+      REMOVING a module needs no pull: `qf::write()` only binds a function inside a module named `qf`
+      or at a crate root (resolution._qualified_function_candidates), so the inline module's removal
+      removes the target id and the reverse-dep closure re-resolves the caller (corpus c53).
 
     The aliases considered are those the emit files define after the edit AND those they defined before
     it (a renamed or removed alias's methodless impl must lose its edge too).
-    No-op unless the emit set defines or defined an alias, or adds a type."""
+    No-op unless the emit set defines or defined an alias, or adds a type or a module name."""
     lo, hi = proj_id + "/", proj_id + "/" + chr(0xFFFF)
     defs = [d for raw in emit_raws for d in _rust_type_defs(raw, proj_id)]
     alias_ids = {tid for tid, kind, _ in defs if kind == "TypeAlias"}
@@ -164,12 +193,7 @@ def _rust_alias_displaced_files(writer: GraphWriter, proj_id: str, emit_raws) ->
             {"ids": [tid for tid, _, _ in defs]}).result_set}
         added_any = sorted({name for tid, _, name in defs if tid not in existing})
         added_names = sorted({name for tid, kind, name in defs if tid not in existing and kind != "TypeAlias"})
-        for name in added_any:  # placeholder callers of a newly real type name (`extern://rust/PH::make`)
-            prefix = f"extern://rust/{name}::"
-            out |= {str(f) for (f,) in writer.ro_query(
-                f"MATCH (p:{SHARED_NODE_LABEL}) WHERE p.id >= $lo AND p.id < $hi AND p.resolved = false "
-                "MATCH (x)-[:CALLS]->(p) MATCH (f:File)-[:DEFINES]->(x) RETURN DISTINCT f.id",
-                {"lo": prefix, "hi": prefix + chr(0xFFFF)}).result_set}
+        out |= _placeholder_caller_files(writer, added_any)  # `extern://rust/PH::make` -> real type PH
         if added_names:
             displaced = [str(aid) for (aid,) in writer.ro_query(
                 "MATCH (a:TypeAlias) WHERE a.name IN $names AND a.id >= $lo AND a.id < $hi RETURN a.id",
@@ -179,6 +203,12 @@ def _rust_alias_displaced_files(writer: GraphWriter, proj_id: str, emit_raws) ->
                 out |= {str(f) for (f,) in writer.ro_query(
                     "MATCH (x)-[:DEPENDS_ON]->(a:TypeAlias) WHERE a.id IN $ids "
                     "MATCH (f:File)-[:DEFINES]->(x) RETURN DISTINCT f.id", {"ids": displaced}).result_set}
+    module_names = set().union(*(_rust_module_names(raw) for raw in emit_raws)) if emit_raws else set()
+    if module_names:  # module names no file declared before the edit: `extern://rust/qf::write` -> mod qf
+        known = {str(n) for (n,) in writer.ro_query(
+            "MATCH (m:Module) WHERE m.name IN $names AND m.id >= $lo AND m.id < $hi RETURN DISTINCT m.name",
+            {"names": sorted(module_names), "lo": lo, "hi": hi}).result_set}
+        out |= _placeholder_caller_files(writer, module_names - known)
     if not alias_ids:
         return out
     # Follow each alias's (old) chain to the concrete types it named; collect their impl files.
@@ -367,8 +397,8 @@ RUST_SPEC = ScopedSpec(
     # isn't listed here.
     type_impl_rels=("IMPLEMENTS",),
     # Alias retargets and alias-name displacement move edges without removing a symbol id (see
-    # _rust_alias_displaced_files); pull those files so they re-resolve exactly as a full recompute.
-    displaced_caller_files=_rust_alias_displaced_files,
+    # _rust_displaced_caller_files); pull those files so they re-resolve exactly as a full recompute.
+    displaced_caller_files=_rust_displaced_caller_files,
 )
 
 

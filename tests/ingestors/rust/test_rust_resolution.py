@@ -1368,3 +1368,37 @@ def test_a_chain_into_a_foreign_alias_reaches_its_local_impl():
     calls = _edges(edges, "CALLS")
     assert any(s == "~.fn.go()" and t.endswith("method.tally()#tally") for s, t in calls)
     assert any(s == "~.struct.h.method.n()" and t.endswith("method.tally()#tally") for s, t in calls)
+
+
+def test_a_path_call_binds_a_free_function_only_through_a_project_module():
+    # `fs::write()` (std, via `use std::fs`) and `PH::make()` (no such module) must not bind to an unrelated
+    # project free function that merely shares the name; `util::helper()` names a real project module.
+    # The decision is the LEADING segment's: `othercrate::util::helper()` is external though `util` is
+    # ours. And a project-module qualifier never reaches into a differently named inline module:
+    # `util::write()` must not bind `tests::write`.
+    nodes, edges = _resolve({
+        "lib.rs": (
+            "use std::fs;"
+            " pub mod tests { pub fn write() {} pub fn make() {} }"
+            " pub mod util { pub fn helper() {} }"
+            " pub fn save() { fs::write(\"a\", \"b\"); }"
+            " pub fn other() { PH::make(); }"
+            " pub fn uses() { util::helper(); }"
+            " pub fn uses_rooted() { crate::util::helper(); }"
+            " pub fn foreign() { othercrate::util::helper(); }"
+            " pub fn sibling() { util::write(); }"
+            " pub struct R; pub trait Enc { fn helper(); } impl Enc for R { fn helper() {} }"
+            " pub fn qualified() { <R as Enc>::helper(); }"
+        ),
+    })
+    calls = _edges(edges, "CALLS")
+    assert not any(t.endswith("tests.fn.write()") for _, t in calls)
+    assert not any(t.endswith("tests.fn.make()") for _, t in calls)
+    assert ("~.fn.save()", "extern://rust/fs::write") in calls
+    assert ("~.fn.other()", "extern://rust/PH::make") in calls
+    assert ("~.fn.uses()", "util.fn.helper()") in calls
+    assert ("~.fn.uses_rooted()", "util.fn.helper()") in calls
+    assert ("~.fn.foreign()", "extern://rust/othercrate::util::helper") in calls
+    assert not any(s == "~.fn.sibling()" for s, _ in calls)  # `util` has no `write`: an intra-project dangling ref
+    # `<R as Enc>::helper()` is neither the free `util::helper` nor a placeholder named `<R as Enc>::helper`
+    assert not any(s == "~.fn.qualified()" and ("fn.helper()" in t or t.startswith("extern://")) for s, t in calls)

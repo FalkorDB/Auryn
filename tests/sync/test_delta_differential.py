@@ -818,6 +818,24 @@ def _build_rust(repo: GitRepo) -> list[str]:
     repo.write({"ph2.rs": "pub struct PH2;\nimpl PH2 {\n    pub fn build() -> i32 {\n        3\n    }\n}\n"})
     shas.append(repo.commit("c50 add a real struct PH2 -> the untouched caller reaches PH2::build"))
 
+    # PATH-CALL QUALIFIER: `qf::write()` binds a project free fn `write` only once `qf` is a project
+    # module. A same-named fn in an unrelated module never captures it; adding module `qf` must
+    # re-resolve the untouched caller off its extern placeholder.
+    repo.write({
+        "qf_caller.rs": "pub fn qfc() -> i32 {\n    qf::write()\n}\n",
+        "qf_other.rs": "pub mod qa {\n    pub fn write() -> i32 {\n        5\n    }\n}\n",
+    })
+    shas.append(repo.commit("c51 a caller of qf::write() + an unrelated qa::write() -> an extern qf::write"))
+
+    repo.write({"qf.rs": "pub mod qf {\n    pub fn write() -> i32 {\n        6\n    }\n}\n"})
+    shas.append(repo.commit("c52 add inline mod qf with write() -> the untouched caller reaches qf::write"))
+
+    # Removing module `qf` (the caller and `qa::write` untouched) must put the caller back on the extern
+    # placeholder. `qa::write` sorts first, so a qualifier-blind pick would have bound the caller to it in
+    # c52 -- an edge no removed id leads back to.
+    repo.write({"qf.rs": "pub fn unrelated() -> i32 {\n    7\n}\n"})
+    shas.append(repo.commit("c53 remove mod qf -> the untouched caller is back on extern qf::write"))
+
     return shas
 
 
