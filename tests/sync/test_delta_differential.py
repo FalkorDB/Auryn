@@ -707,6 +707,117 @@ def _build_rust(repo: GitRepo) -> list[str]:
     repo.write({"foreign_caller.rs": "pub fn consume() -> i32 {\n    2\n}\n"})
     shas.append(repo.commit("c25 delete the foreign impl -> stub + its methods refcount-GC'd"))
 
+    # -- type alias lifecycle -----------------------------------------------------------------
+    # `P::make()` resolves THROUGH `type P = Pool` to `Pool::make`. The alias lives in its OWN file, so
+    # changing it touches neither the types nor the caller. Editing only the caller keeps the alias in
+    # the SEED (its target must come back from the graph); retargeting only the alias must re-resolve
+    # the untouched caller (its DEPENDS_ON -> TypeAlias puts it in the alias's reverse-dependency
+    # closure, and an alias always counts as changed: its id survives a retarget); deleting the alias leaves no stale TypeAlias, DEPENDS_ON or CALLS.
+    repo.write({
+        "alias_types.rs": (
+            "pub struct Pool;\nimpl Pool {\n    pub fn make() -> i32 {\n        1\n    }\n}\n\n"
+            "pub struct Other;\nimpl Other {\n    pub fn make() -> i32 {\n        2\n    }\n}\n"
+        ),
+        "alias_def.rs": "pub type P = Pool;\n",
+        "alias_caller.rs": "pub fn go() -> i32 {\n    P::make()\n}\n",
+    })
+    shas.append(repo.commit("c26 add type P = Pool (own file) + a caller of P::make() (resolves to Pool::make)"))
+
+    repo.write({"alias_caller.rs": "pub fn go() -> i32 {\n    P::make() + 1\n}\n"})
+    shas.append(repo.commit("c27 edit alias_caller.rs ONLY -> P resolves via the seeded alias"))
+
+    repo.write({"alias_def.rs": "pub type P = Other;\n"})
+    shas.append(repo.commit("c28 retarget type P = Other (alias file ONLY) -> the untouched caller re-resolves"))
+
+    repo.rm("alias_def.rs")
+    shas.append(repo.commit("c29 delete the alias file -> no stale TypeAlias, DEPENDS_ON or CALLS"))
+
+    repo.write({
+        "alias_q.rs": "pub type Q = Pool;\n",
+        "alias_impl.rs": "impl Q {\n    pub fn extra() -> i32 {\n        3\n    }\n}\n",
+    })
+    shas.append(repo.commit("c30 add type Q = Pool + `impl Q` in a third file (extra() lands on Pool)"))
+
+    repo.write({"alias_q.rs": "pub type Q = Other;\n"})
+    shas.append(repo.commit("c31 retarget type Q = Other (alias file ONLY) -> extra() moves to Other"))
+
+    repo.write({
+        "alias_m.rs": "pub type M = std::collections::HashMap<u8, u8>;\n",
+        "alias_m_caller.rs": "pub fn fill() {\n    M::new();\n}\n",
+    })
+    shas.append(repo.commit("c32 add type M = HashMap (foreign) + caller M::new() -> extern HashMap::new"))
+
+    repo.write({"alias_m.rs": "pub type M = std::collections::BTreeMap<u8, u8>;\n"})
+    shas.append(repo.commit("c33 retarget M = BTreeMap (alias file ONLY) -> the caller's extern follows"))
+
+    repo.write({
+        "alias_chain_b.rs": "pub type B2 = Pool;\n",
+        "alias_chain_a.rs": "pub type A2 = B2;\n",
+        "alias_chain_caller.rs": "pub fn chain() -> i32 {\n    A2::make()\n}\n",
+    })
+    shas.append(repo.commit("c34 add a chain A2 = B2 = Pool (one file each) + a caller of A2::make()"))
+
+    repo.write({"alias_chain_b.rs": "pub type B2 = Other;\n"})
+    shas.append(repo.commit("c35 retarget the INNER link B2 = Other -> the caller through A2 re-resolves"))
+
+    repo.write({
+        "alias_marker.rs": "pub trait Marker {}\n",
+        "alias_r.rs": "pub type R = Pool;\n",
+        "alias_r_impl.rs": "impl Marker for R {}\n",
+    })
+    shas.append(repo.commit("c36 add a METHODLESS impl Marker for R (R = Pool): Pool IMPLEMENTS Marker"))
+
+    repo.write({"alias_r.rs": "pub type R = Other;\n"})
+    shas.append(repo.commit("c37 retarget R = Other (alias file ONLY) -> Other IMPLEMENTS Marker, not Pool"))
+
+    repo.write({
+        "alias_d.rs": "pub type D = Pool;\n",
+        "alias_d_caller.rs": "pub fn disp() -> i32 {\n    D::make()\n}\n",
+    })
+    shas.append(repo.commit("c38 add type D = Pool + a caller of D::make()"))
+
+    repo.write({"alias_d_struct.rs": "pub mod dmod {\n    pub struct D;\n    impl D {\n        pub fn make() -> i32 {\n            9\n        }\n    }\n}\n"})
+    shas.append(repo.commit("c39 add a real struct D (new file) -> it wins the name; the caller re-binds to it"))
+
+    repo.rm("alias_d_struct.rs")
+    shas.append(repo.commit("c40 delete the real D -> the caller falls back to the alias"))
+
+    repo.write({"impl_move.rs": "pub trait Marker2 {}\nimpl Marker2 for Pool {}\n"})
+    shas.append(repo.commit("c41 add a methodless impl Marker2 for Pool in its own file"))
+
+    repo.write({"impl_move.rs": "pub trait Marker2 {}\nimpl Marker2 for Other {}\n"})
+    shas.append(repo.commit("c42 the impl file moves the impl to Other (no alias) -> Pool's edge goes"))
+
+    repo.write({
+        "alias_tuple.rs": "pub type T2 = (u8, u8);\n",
+        "alias_tuple_caller.rs": "pub fn tup() -> i32 {\n    T2::extra()\n}\n",
+    })
+    shas.append(repo.commit("c43 add a tuple alias T2 + a caller of T2::extra() (dropped: T2 names no type)"))
+
+    repo.write({"alias_tuple.rs": "pub type T2 = Other;\n"})
+    shas.append(repo.commit("c44 retarget T2 = Other -> the once-dropped call now reaches Other::extra"))
+
+    repo.write({
+        "alias_ren.rs": "pub type RR = Pool;\n",
+        "alias_ren_impl.rs": "pub trait Marker3 {}\nimpl Marker3 for RR {}\n",
+    })
+    shas.append(repo.commit("c45 add type RR = Pool + a methodless impl Marker3 for RR (its own file)"))
+
+    repo.write({"alias_ren.rs": "pub type RS = Pool;\n"})
+    shas.append(repo.commit("c46 rename RR -> RS in place -> impl Marker3 for RR names nothing; Pool's edge goes"))
+
+    repo.write({"ph_caller.rs": "pub fn ph() -> i32 {\n    PH::extra()\n}\n"})
+    shas.append(repo.commit("c47 a caller of PH::extra() with no PH yet -> an extern PH::extra placeholder"))
+
+    repo.write({"ph_alias.rs": "pub type PH = Other;\n"})
+    shas.append(repo.commit("c48 add type PH = Other -> the untouched caller leaves the placeholder for Other::extra"))
+
+    repo.write({"ph2_caller.rs": "pub fn ph2() -> i32 {\n    PH2::build()\n}\n"})
+    shas.append(repo.commit("c49 a caller of PH2::build() with no PH2 yet -> an extern placeholder"))
+
+    repo.write({"ph2.rs": "pub struct PH2;\nimpl PH2 {\n    pub fn build() -> i32 {\n        3\n    }\n}\n"})
+    shas.append(repo.commit("c50 add a real struct PH2 -> the untouched caller reaches PH2::build"))
+
     return shas
 
 

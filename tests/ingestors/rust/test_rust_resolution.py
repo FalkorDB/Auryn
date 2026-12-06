@@ -12,6 +12,8 @@ multi-crate collision/target coverage."""
 
 from __future__ import annotations
 
+import pytest
+
 from auryn.ingestors.rust.file_parser import parse_source
 from auryn.ingestors.rust import resolution
 from auryn.ingestors.rust.ids import crate_id, project_id
@@ -136,6 +138,291 @@ def test_nested_function_calls_are_not_attributed_to_enclosing_function():
     outer_id = outer.key["id"].replace(_ROOT_CRATE, "~")
     assert {target for source, target in calls if source == outer_id} == {"~.fn.helper()"}
     assert outer.properties["unresolved_calls"] == 2  # handler() and assert!(helper())
+
+
+def test_let_callback_binding_starts_after_its_initializer():
+    nodes, edges = _resolve({
+        "lib.rs": """
+            pub fn callback() -> usize { 1 }
+            pub fn dispatch() -> usize {
+                let callback = {
+                    let before = callback();
+                    move || before + 1
+                };
+                callback()
+            }
+        """,
+    })
+    assert ("~.fn.dispatch()", "~.fn.callback()") in _edges(edges, "CALLS")
+    assert _nodes(nodes, "Function")["dispatch"].properties["unresolved_calls"] == 1
+
+
+def test_let_callback_binding_ends_at_the_block_boundary():
+    nodes, edges = _resolve({
+        "lib.rs": """
+            pub fn callback() -> usize { 1 }
+            pub fn dispatch() -> usize {
+                {
+                    let callback = || 2;
+                    callback();
+                }
+                callback()
+            }
+        """,
+    })
+    assert ("~.fn.dispatch()", "~.fn.callback()") in _edges(edges, "CALLS")
+    assert _nodes(nodes, "Function")["dispatch"].properties["unresolved_calls"] == 1
+
+
+def test_let_destructured_raw_binding_is_visible_in_a_capturing_closure():
+    nodes, edges = _resolve({
+        "lib.rs": """
+            pub fn callback() -> usize { 1 }
+            pub fn dispatch() -> usize {
+                let (r#callback,) = (|| 2,);
+                let capture = || callback();
+                capture()
+            }
+        """,
+    })
+    assert ("~.fn.dispatch()", "~.fn.callback()") not in _edges(edges, "CALLS")
+    assert _nodes(nodes, "Function")["dispatch"].properties["unresolved_calls"] == 2
+
+
+def test_let_else_callback_binding_is_invisible_in_the_else_block():
+    nodes, edges = _resolve({
+        "lib.rs": """
+            pub fn callback() -> usize { 1 }
+            pub fn dispatch(value: Option<fn() -> usize>) -> usize {
+                let Some(callback) = value else { return callback(); };
+                callback()
+            }
+        """,
+    })
+    calls = _edges(edges, "CALLS")
+    dispatch = _nodes(nodes, "Function")["dispatch"]
+    dispatch_id = dispatch.key["id"].replace(_ROOT_CRATE, "~")
+    assert (dispatch_id, "~.fn.callback()") in calls
+    assert dispatch.properties["unresolved_calls"] == 1
+
+
+def test_explicit_block_import_can_shadow_inherited_let_callback():
+    nodes, edges = _resolve({
+        "lib.rs": """
+            pub fn callback() -> usize { 1 }
+            mod api { pub fn actual() -> usize { 3 } }
+            pub fn from_import() -> (usize, usize, usize) {
+                let callback = || 2;
+                let (before, after) = {
+                    let before = callback();
+                    use crate::callback;
+                    let callback = || 4;
+                    (before, callback())
+                };
+                (before, after, callback())
+            }
+            pub fn from_alias() -> usize {
+                let callback = || 2;
+                {
+                    use crate::api::{actual as callback};
+                    callback()
+                }
+            }
+        """,
+    })
+    calls = _edges(edges, "CALLS")
+    assert ("~.fn.from_import()", "~.fn.callback()") in calls
+    assert _nodes(nodes, "Function")["from_import"].properties["unresolved_calls"] == 1
+    assert ("~.fn.from_alias()", "api.fn.actual()") in calls
+    assert ("~.fn.from_alias()", "~.fn.callback()") not in calls
+
+
+def test_block_imports_without_a_proven_function_do_not_guess_global_callback():
+    nodes, edges = _resolve({
+        "lib.rs": """
+            pub fn callback() -> usize { 1 }
+            mod types { pub struct Payload { pub count: usize } }
+            pub fn from_type_import() -> usize {
+                let callback = || 2;
+                {
+                    use crate::types::Payload as callback;
+                    callback()
+                }
+            }
+            pub fn from_conditional_import() -> usize {
+                let callback = || 2;
+                {
+                    #[cfg(any())]
+                    use crate::callback;
+                    callback()
+                }
+            }
+            pub fn from_external_import() {
+                let callback = |_: usize| ();
+                {
+                    use std::mem::drop as callback;
+                    callback(2);
+                }
+            }
+            pub fn from_nested_function() -> usize {
+                let callback = || 2;
+                {
+                    use crate::callback;
+                    {
+                        fn callback() -> usize { 3 }
+                        callback()
+                    }
+                }
+            }
+        """,
+    })
+    calls = _edges(edges, "CALLS")
+    functions = _nodes(nodes, "Function")
+    for name in ("from_type_import", "from_conditional_import", "from_external_import", "from_nested_function"):
+        assert (f"~.fn.{name}()", "~.fn.callback()") not in calls
+        assert functions[name].properties["unresolved_calls"] == 1
+
+
+def test_block_import_does_not_treat_reexports_as_local_function_definitions():
+    nodes, edges = _resolve({
+        "src/lib.rs": """
+            pub mod api { pub fn actual() -> usize { 3 } }
+            mod wrong;
+            pub use api::actual as callback;
+            pub use api::actual as conditional;
+            #[cfg(any())]
+            pub fn conditional() -> usize { 4 }
+            pub fn from_reexport() -> usize {
+                let callback = || 2;
+                { use crate::callback; callback() }
+            }
+            pub fn from_conditional_definition() -> usize {
+                let conditional = || 2;
+                { use crate::conditional; conditional() }
+            }
+        """,
+        # Without file-module identities, this appears as a crate-root function in the graph.
+        "src/wrong.rs": "pub fn callback() -> usize { 1 }",
+    })
+    calls = _edges(edges, "CALLS")
+    functions = _nodes(nodes, "Function")
+    assert ("~.fn.from_reexport()", "~.fn.callback()") not in calls
+    assert ("~.fn.from_conditional_definition()", "~.fn.conditional()") not in calls
+    assert functions["from_reexport"].properties["unresolved_calls"] == 1
+    assert functions["from_conditional_definition"].properties["unresolved_calls"] == 1
+
+
+def test_malformed_use_does_not_override_the_let_binding():
+    nodes, edges = _resolve({
+        "lib.rs": """
+            pub fn callback() -> usize { 1 }
+            pub fn dispatch() -> usize {
+                let callback = || 2;
+                { use crate::callback as ; callback() }
+            }
+        """,
+    })
+    assert ("~.fn.dispatch()", "~.fn.callback()") not in _edges(edges, "CALLS")
+    assert _nodes(nodes, "Function")["dispatch"].properties["unresolved_calls"] == 1
+
+
+def test_block_local_function_shadows_same_named_global_for_the_entire_block():
+    nodes, edges = _resolve({
+        "lib.rs": """
+            pub fn callback() -> usize { 1 }
+            pub fn from_local() -> usize {
+                let result = callback();
+                fn callback() -> usize { 2 }
+                result
+            }
+            pub fn after_block() -> usize {
+                { fn callback() -> usize { 2 } callback(); }
+                callback()
+            }
+            pub fn type_only() -> usize {
+                struct callback { value: usize }
+                callback()
+            }
+        """,
+    })
+    calls = _edges(edges, "CALLS")
+    functions = _nodes(nodes, "Function")
+    assert ("~.fn.from_local()", "~.fn.callback()") not in calls
+    assert ("~.fn.after_block()", "~.fn.callback()") in calls
+    assert ("~.fn.type_only()", "~.fn.callback()") in calls
+    assert functions["from_local"].properties["unresolved_calls"] == 1
+    assert functions["after_block"].properties["unresolved_calls"] == 1
+
+
+@pytest.mark.parametrize("expression", [
+    "if let Some(callback) = value { callback(); }",
+    "while let Some(callback) = value { callback(); break; }",
+    "for callback in [|| 2] { callback(); }",
+    "match value { Some(callback) if callback() == 2 => { callback(); }, _ => {} }",
+    "if let Some(callback) = value && callback() == 2 { callback(); }",
+    "match [value] { [bound] if let Some(callback) = bound && callback() == 2"
+    " => { callback(); }, _ => {} }",
+], ids=["if-let", "while-let", "for", "match-guard", "let-chain", "guard-let-chain"])
+def test_control_flow_patterns_shadow_competing_block_imports(expression):
+    nodes, edges = _resolve({
+        "lib.rs": f"""
+            mod api {{ pub fn actual() -> usize {{ 1 }} }}
+            pub fn dispatch(value: Option<fn() -> usize>) {{
+                let callback = || 0;
+                {{ use crate::api::actual as callback; {expression} }}
+            }}
+        """,
+    })
+    dispatch = _nodes(nodes, "Function")["dispatch"]
+    caller_id = dispatch.key["id"].replace(_ROOT_CRATE, "~")
+    assert (caller_id, "api.fn.actual()") not in _edges(edges, "CALLS")
+    assert dispatch.properties["unresolved_calls"] == 1
+
+
+def test_condition_bindings_preserve_initializer_else_and_other_match_arms():
+    nodes, edges = _resolve({
+        "lib.rs": """
+            mod api { pub fn actual() -> Option<fn()> { None } }
+            pub fn in_initializer() {
+                let callback = || ();
+                {
+                    use crate::api::actual as callback;
+                    if let Some(callback) = callback() { callback(); }
+                }
+            }
+            pub fn in_else(value: Option<fn()>) {
+                let callback = || ();
+                {
+                    use crate::api::actual as callback;
+                    if let Some(callback) = value { callback(); } else { callback(); }
+                }
+            }
+            pub fn in_other_arm(value: Option<fn()>) {
+                let callback = || ();
+                {
+                    use crate::api::actual as callback;
+                    match value { Some(callback) => callback(), None => { callback(); } }
+                }
+            }
+            pub fn in_guard_initializer(value: Option<fn()>) {
+                let callback = || ();
+                {
+                    use crate::api::actual as callback;
+                    match value {
+                        Some(_) if let Some(callback) = callback() => callback(),
+                        _ => (),
+                    }
+                }
+            }
+        """,
+    })
+    calls = _edges(edges, "CALLS")
+    functions = _nodes(nodes, "Function")
+    for name in ("in_initializer", "in_else", "in_other_arm", "in_guard_initializer"):
+        caller = functions[name]
+        caller_id = caller.key["id"].replace(_ROOT_CRATE, "~")
+        assert (caller_id, "api.fn.actual()") in calls
+        assert caller.properties["unresolved_calls"] == 1
 
 
 def test_module_tier_materialized():
@@ -281,6 +568,30 @@ def test_method_call_on_external_type_is_method_placeholder():
     assert edge["resolution"] == "external" and edge["receiver_type"] == "String"
 
 
+def test_turbofish_path_call_is_not_read_as_self():
+    # `Vec::<u8>::new()` names Vec's `new`, not the caller's own: with the turbofish its owner parsed
+    # to no qualifier, which resolution reads as `Self::new`, binding it to `Pool::new`.
+    nodes, edges = _resolve({
+        "lib.rs": (
+            "pub struct Pool;"
+            " impl Pool {"
+            "   pub fn new() -> Self { Pool }"
+            "   pub fn with_capacity(n: usize) -> Self { Pool }"
+            "   pub fn build(&self) -> Vec<u8> { let w = Vec::<u8>::with_capacity(3); Vec::<u8>::new() }"
+            "   pub fn again(&self) -> Self { Pool::<>::new() }"
+            " }"
+        ),
+    })
+    calls = _edges(edges, "CALLS")
+    build = "~.struct.pool.method.build()"
+    assert (build, "~.struct.pool.method.new()") not in calls
+    assert (build, "~.struct.pool.method.with_capacity(usize)") not in calls
+    # the type arguments are not part of the placeholder id: one `Vec::new` however it is spelled
+    assert (build, "extern://rust/Vec::new") in calls
+    assert (build, "extern://rust/Vec::with_capacity") in calls
+    assert not any("::<" in n.key["id"] for n in nodes)
+    # a turbofish on a PROJECT type still resolves to that type's method
+    assert ("~.struct.pool.method.again()", "~.struct.pool.method.new()") in calls
 def test_extern_placeholder_has_one_label_however_it_is_called():
     # One placeholder id, one label: `Arc::clone(&a)` (a path call) and `self.a.clone()` (a method
     # call on an `Arc` receiver) both name `extern://rust/Arc::clone`. The node is written once, so
@@ -318,6 +629,106 @@ def test_extern_path_call_into_a_module_stays_a_function():
         "extern://rust/std::mem::drop": "Function",
         "extern://rust/core::hint::spin_loop": "Function",
     }
+
+
+def test_type_alias_is_a_node_and_calls_resolve_through_it():
+    nodes, edges = _resolve({
+        "lib.rs": (
+            "pub struct PageTree<P> { root: P }"
+            " impl<P> PageTree<P> { pub fn new() -> Self { todo!() } pub fn len(&self) -> usize { 0 } }"
+            " /// The u64-keyed tree.\n"
+            " pub type CowBTree<const N: usize = 8> = PageTree<[u64; N]>;"
+            " pub type Short = CowBTree;"  # an alias of an alias
+            " pub fn by_path() { CowBTree::new(); }"
+            " pub fn by_turbofish() { CowBTree::<4>::new(); }"
+            " pub fn by_receiver(t: Short) -> usize { t.len() }"
+        ),
+    })
+    alias = _nodes(nodes, "TypeAlias")["CowBTree"]
+    assert alias.key["id"] == "~.type.cowbtree".replace("~", _ROOT_CRATE)
+    assert alias.properties["aliased"] == "PageTree<[u64; N]>"
+    assert alias.properties["doc"] == "The u64-keyed tree."
+    has_type = _edges(edges, "HAS_TYPE")
+    assert ("~", "~.type.cowbtree") in has_type and ("~", "~.type.short") in has_type
+    depends = _edges(edges, "DEPENDS_ON")
+    assert ("~.type.cowbtree", "~.struct.pagetree`1") in depends  # what the alias names
+    assert ("~.type.short", "~.type.cowbtree") in depends
+    calls = _edges(edges, "CALLS")
+    assert ("~.fn.by_path()", "~.struct.pagetree`1.method.new()") in calls
+    assert ("~.fn.by_turbofish()", "~.struct.pagetree`1.method.new()") in calls  # the turbofish spelling
+    turbofish = next(n for n in nodes if n.key["id"].endswith(".fn.by_turbofish()"))
+    assert turbofish.properties["unresolved_calls"] == 0
+    assert ("~.fn.by_receiver(short)", "~.struct.pagetree`1.method.len()") in calls  # through two aliases
+    # the caller depends on the alias it went through (its reverse-dependency closure on a resync)
+    assert ("~.fn.by_path()", "~.type.cowbtree") in depends
+    assert ("~.fn.by_receiver(short)", "~.type.short") in depends
+    assert ("~.fn.by_receiver(short)", "~.type.cowbtree") in depends  # every link of the chain
+    assert not any(n.key["id"].startswith("extern://rust/CowBTree") for n in nodes)  # not a fake external
+    # one DEPENDS_ON per (caller, alias) even when the alias is also in the signature
+    assert [(e.from_key["id"], e.to_key["id"]) for e in edges if e.rel_type == "DEPENDS_ON"].count(
+        (_ROOT_CRATE + ".fn.by_receiver(short)", _ROOT_CRATE + ".type.short")) == 1
+
+
+def test_impl_on_a_type_alias_binds_to_the_aliased_type():
+    nodes, edges = _resolve({
+        "lib.rs": (
+            "pub struct PageTree;"
+            " pub type CowBTree = PageTree;"
+            " impl Default for CowBTree { fn default() -> Self { PageTree } }"
+            " pub type Map = std::collections::HashMap<u8, u8>;"
+            " pub trait Tally { fn tally(&self) -> usize; }"
+            " impl Tally for Map { fn tally(&self) -> usize { 0 } }"
+            " pub fn make_map() { Map::new(); }"
+        ),
+    })
+    has_method = _edges(edges, "HAS_METHOD")
+    assert ("~.struct.pagetree", "~.struct.pagetree.method.default()#default") in has_method
+    assert not any(n.key["id"].endswith(".externtype.cowbtree") for n in nodes)
+    # the method depends on the alias it was bound through: retargeting CowBTree re-resolves the impl
+    assert ("~.struct.pagetree.method.default()#default", "~.type.cowbtree") in _edges(edges, "DEPENDS_ON")
+    # an alias of a FOREIGN type keeps landing its impl methods on a foreign-type stub, as before
+    assert any(".externtype." in t and t.endswith("method.tally()#tally") for _, t in has_method)
+    # ... and a path call through it names the ALIASED type, not a fake `Map::new` external
+    assert not any(n.key["id"] == "extern://rust/Map::new" for n in nodes)
+    calls = _edges(edges, "CALLS")
+    assert ("~.fn.make_map()", "extern://rust/std::collections::HashMap::new") in calls
+    assert ("~.fn.make_map()", "~.type.map") in _edges(edges, "DEPENDS_ON")
+
+
+def test_a_call_through_an_alias_of_a_foreign_type_names_the_aliased_type():
+    nodes, edges = _resolve({
+        "lib.rs": (
+            "use std::collections::HashMap;"
+            " pub type Map = HashMap<u8, u8>;"
+            " pub type Pair = (u8, u8);"
+            " pub struct Holder { m: Map, p: Pair }"
+            " impl Holder { pub fn size(&self) -> usize { self.m.len() }"
+            " pub fn none(&self) -> bool { self.p.is_empty() } }"
+            " pub fn build() { Map::with_capacity(4); Pair::default(); }"
+        ),
+    })
+    calls = _edges(edges, "CALLS")
+    # path and method calls are named as a direct `HashMap::..` call / `HashMap` receiver would be
+    assert ("~.fn.build()", "extern://rust/HashMap::with_capacity") in calls
+    assert ("~.struct.holder.method.size()", "extern://rust/HashMap::len") in calls
+    # a non-path alias (a tuple) names no type: the call is dropped, never a fake `Pair::default`
+    assert not any(t.startswith("extern://rust/Pair") for _, t in calls)
+    assert not any(s.endswith("method.none()") for s, _ in calls)  # not `u8::is_empty`
+    depends = _edges(edges, "DEPENDS_ON")
+    assert ("~.fn.build()", "~.type.map") in depends
+    assert ("~.struct.holder.method.size()", "~.type.map") in depends
+
+
+def test_a_real_type_beats_a_same_named_alias_elsewhere():
+    # resolution is name-global: an alias in another module must not capture a real type's impl
+    nodes, edges = _resolve({
+        "lib.rs": (
+            "pub type Model = std::collections::BTreeMap<u8, u8>;"  # `~.type.model` sorts first by id
+            " pub mod b { pub struct Model; impl Model { pub fn bound(&self) -> u8 { 0 } } }"
+        ),
+    })
+    assert any(t.endswith(".struct.model.method.bound()") for _, t in _edges(edges, "HAS_METHOD"))
+    assert not any(".externtype.model" in n.key["id"] for n in nodes)
 
 
 def test_intra_project_dangling_calls_are_dropped_not_placeheld():
@@ -629,6 +1040,23 @@ def test_foreign_impl_qualified_by_use_alias():
     assert any(n.key["id"].endswith(".externtype.orx_tree.real") for n in nodes if n.label == "Struct")
 
 
+def test_nested_use_alias_keeps_foreign_impl_off_same_named_project_type():
+    _, edges = _resolve({
+        "lib.rs": """
+            use std::{collections::{BTreeMap as Map}};
+            pub mod unrelated { pub struct Map; }
+            pub trait Inspect { fn inspect(&self) -> usize; }
+            impl Inspect for Map<String, String> {
+                fn inspect(&self) -> usize { self.len() }
+            }
+        """,
+    })
+    owner = "~.externtype.std.collections.btreemap"
+    assert set(_edges(edges, "IMPLEMENTS")) == {(owner, "~.trait.inspect")}
+    method_owners = {src for src, dst in _edges(edges, "HAS_METHOD") if dst.endswith(".method.inspect()#inspect")}
+    assert method_owners == {owner}
+
+
 def test_foreign_impl_bare_name_and_stdlib_origin():
     nodes, _ = _resolve({"a.rs": (
         "pub trait Tr { fn go(&self); }\n"
@@ -823,3 +1251,120 @@ def test_unknown_receiver_std_name_with_other_arity_still_resolves():
     )})
     assert ("~.fn.f()", "~.struct.tensor.method.iter(u64,u64,bool)") in _edges(edges, "CALLS")
     assert _nodes(nodes, "Function")["f"].properties["unresolved_calls"] == 0
+
+
+def test_a_composite_alias_never_binds_to_an_element_type():
+    # `(Pool, u8)`, `[Item; 2]` and `*mut Wrapper` are not Pool/Item/Wrapper: no edge to the inner type
+    nodes, edges = _resolve({
+        "lib.rs": (
+            "pub struct Pool; impl Pool { pub fn make() -> u8 { 0 } }"
+            " pub struct Item; impl Item { pub fn len(&self) -> usize { 0 } }"
+            " pub struct Wrapper; impl Wrapper { pub fn get() -> u8 { 0 } }"
+            " pub trait Tr { fn t(&self); }"
+            " pub type Pair = (Pool, u8);"
+            " impl Tr for Pair { fn t(&self) {} }"
+            " pub type Items = [Item; 2];"
+            " pub type P = *mut Wrapper;"
+            " pub struct H { x: Items }"
+            " impl H { pub fn n(&self) -> usize { self.x.len() } }"
+            " pub fn go() { Pair::make(); P::get(); }"
+        ),
+    })
+    calls = _edges(edges, "CALLS")
+    assert not any(t.endswith("struct.pool.method.make()") for _, t in calls)
+    assert not any(t.endswith("struct.wrapper.method.get()") for _, t in calls)
+    assert not any(t.endswith("struct.item.method.len()") for _, t in calls)
+    assert not any(s == "~.struct.pool" for s, _ in _edges(edges, "IMPLEMENTS"))
+    assert not any(s == "~.struct.pool" and "method.t()" in t for s, t in _edges(edges, "HAS_METHOD"))
+
+
+def test_a_qualified_alias_target_resolves_by_its_last_segment():
+    nodes, edges = _resolve({
+        "lib.rs": (
+            "pub mod pool { pub struct Pool; impl Pool { pub fn make() -> u8 { 0 } } }"
+            " pub type P = crate::pool::Pool;"
+            " pub type Map = ::std::collections::HashMap<u8, u8>;"
+            " pub fn go() { P::make(); Map::new(); }"
+        ),
+    })
+    calls = _edges(edges, "CALLS")
+    assert any(s == "~.fn.go()" and t.endswith("struct.pool.method.make()") for s, t in calls)
+    assert ("~.fn.go()", "extern://rust/std::collections::HashMap::new") in calls
+
+
+def test_every_alias_in_a_chain_is_a_dependency():
+    nodes, edges = _resolve({
+        "lib.rs": (
+            "pub struct Pool; impl Pool { pub fn make() -> u8 { 0 } }"
+            " pub type B = Pool; pub type A = B;"
+            " impl A { pub fn more() -> u8 { 1 } }"
+            " pub fn go() { A::make(); }"
+        ),
+    })
+    depends = _edges(edges, "DEPENDS_ON")
+    for edge in [("~.fn.go()", "~.type.a"), ("~.fn.go()", "~.type.b"),
+                 ("~.struct.pool.method.more()", "~.type.a"), ("~.struct.pool.method.more()", "~.type.b")]:
+        assert edge in depends
+
+
+def test_a_receiver_bound_to_a_local_impl_on_a_foreign_alias_depends_on_the_alias():
+    nodes, edges = _resolve({
+        "lib.rs": (
+            "pub trait Tally { fn tally(&self) -> usize; }"
+            " pub type Map = std::collections::HashMap<u8, u8>;"
+            " impl Tally for Map { fn tally(&self) -> usize { 0 } }"
+            " pub struct H { m: Map }"
+            " impl H { pub fn n(&self) -> usize { self.m.tally() } }"
+        ),
+    })
+    assert any(s == "~.struct.h.method.n()" and t.endswith("method.tally()#tally") for s, t in _edges(edges, "CALLS"))
+    assert ("~.struct.h.method.n()", "~.type.map") in _edges(edges, "DEPENDS_ON")
+
+
+def test_a_call_dropped_through_an_alias_still_depends_on_it():
+    # `type P = (u8, u8)` names no type, so `P::default()` is dropped -- but retargeting P to a real type
+    # must re-resolve the caller, so the caller depends on P all the same
+    nodes, edges = _resolve({
+        "lib.rs": (
+            "pub type P = (u8, u8); pub type Items = [u8; 2];"
+            " pub struct H { x: Items }"
+            " impl H { pub fn n(&self) -> usize { self.x.len() } }"
+            " pub fn go() { P::default(); }"
+        ),
+    })
+    assert not any(s == "~.fn.go()" for s, _ in _edges(edges, "CALLS"))
+    depends = _edges(edges, "DEPENDS_ON")
+    assert ("~.fn.go()", "~.type.p") in depends
+    assert ("~.struct.h.method.n()", "~.type.items") in depends
+
+
+def test_an_alias_of_a_projection_or_its_own_parameter_binds_nothing():
+    # `Foo<T>::Assoc<U>` is Foo's associated type, not Foo; `type Identity<T> = T` names its parameter
+    nodes, edges = _resolve({
+        "lib.rs": (
+            "pub struct Foo<T> { t: T } impl<T> Foo<T> { pub fn make() -> u8 { 0 } }"
+            " pub struct T; impl T { pub fn make() -> u8 { 1 } }"
+            " pub type Proj<U> = Foo<U>::Assoc<U>;"
+            " pub type Identity<T> = T;"
+            " pub fn go() { Proj::make(); Identity::make(); }"
+        ),
+    })
+    calls = _edges(edges, "CALLS")
+    assert not any(s == "~.fn.go()" and ".method.make()" in t for s, t in calls)
+
+
+def test_a_chain_into_a_foreign_alias_reaches_its_local_impl():
+    nodes, edges = _resolve({
+        "lib.rs": (
+            "pub trait Tally { fn tally(&self) -> usize; }"
+            " pub type Map = std::collections::HashMap<u8, u8>;"
+            " pub type Alias = Map;"
+            " impl Tally for Map { fn tally(&self) -> usize { 0 } }"
+            " pub struct H { a: Alias }"
+            " impl H { pub fn n(&self) -> usize { self.a.tally() } }"
+            " pub fn go() { Alias::tally(); }"
+        ),
+    })
+    calls = _edges(edges, "CALLS")
+    assert any(s == "~.fn.go()" and t.endswith("method.tally()#tally") for s, t in calls)
+    assert any(s == "~.struct.h.method.n()" and t.endswith("method.tally()#tally") for s, t in calls)

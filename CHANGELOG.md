@@ -8,14 +8,31 @@ All notable changes to Auryn are documented here. The format is based on
 
 ### Added
 - **Reachable-CVE analysis — `auryn reachable-cves` + MCP tool (#946).** Reads a repo's dependency
-  manifests (an SBOM across Go/PyPI/npm/crates.io/Maven), looks each package up in the public
+  manifests (an SBOM across Go/PyPI/npm/crates.io), looks each package up in the public
   [OSV](https://osv.dev) database, and keeps only the CVEs whose package is actually *reachable* from
   an entrypoint (HTTP/gRPC handler or `main`) in the ingested graph — filtering the lockfile noise an
-  ordinary scanner floods you with. Reachability is symbol-precise when the dependency source is in
-  the graph (`--include-deps`) and the advisory names affected symbols, package-boundary otherwise.
-  Report-time only: nothing CVE-specific is written to the graph. On crAPI: 1661 deps → 540 known
-  CVEs → **7 reachable** (533 filtered, ~99% noise cut). The MCP tool ships under
-  `AURYN_MCP_TOOLS=all` (off the minimal default surface).
+  ordinary scanner floods you with. Reachability is judged at the `extern://` package boundary (ADR
+  0004); when a Go advisory names the vulnerable symbols and the exact function is on a reached call,
+  the finding is additionally *symbol-confirmed* (higher confidence). Report-time only: nothing
+  CVE-specific is written to the graph. On crAPI: 1661 deps → 540 known CVEs → **7 reachable** (533
+  filtered, ~99% noise cut). The MCP tool ships under `AURYN_MCP_TOOLS=all` (off the minimal default
+  surface).
+- **Rust: type aliases are nodes, and calls and impls resolve through them.** `type CowBTree<..> =
+  PageTree<..>;` becomes a `TypeAlias` node (with the right-hand side as `aliased`) and a `DEPENDS_ON`
+  to the type it names. `CowBTree::from_sorted()`, a `t: Tree` receiver, and `impl Default for
+  CowBTree` now reach `PageTree`'s methods instead of a fake `extern://rust/CowBTree::..`
+  placeholder or a foreign-type stub. A qualified target (`crate::pool::Pool`) resolves by its last
+  segment. A call through an alias of an external type is named by that type (`Map::new()` with
+  `type Map = HashMap<..>` -> `HashMap::new`). An alias that is not a type path (`(Pool, u8)`,
+  `[Item; 2]`, `*mut Wrapper`) names no type, so nothing binds through it, never to its element type.
+  A real type wins a name tie over a same-named alias. Callers and impl methods bound through an
+  alias depend on every alias in the chain, so an incremental resync re-resolves them when any link
+  is retargeted, and also when a new real type takes the alias's name. On FalkorDB: 143 aliases.
+  Of the 221 CALLS that went to an alias-named placeholder, 139 now name the aliased external type,
+  20 reach the project method, and 62 are dropped (turbofish calls, raw-pointer aliases, enum-variant
+  constructors), so 96 placeholder nodes are gone. 43 calls newly reach a project method. An existing graph picks up aliases as their files
+  change; to index them all at once, `auryn forget` the repo (this drops its graph, embeddings
+  included) and ingest it again.
 - **Compact, budgeted agent answers + a one-call `ask` tool (#845).** `locate` and the
   natural-language `ask` tool return compact text by default — one `L<line>  name(signature)` line
   per node under its file, with the call-site lines and code that make each answer citable, tests
@@ -60,6 +77,27 @@ All notable changes to Auryn are documented here. The format is based on
   http2.Framer.ReadFrame` now resolves end-to-end.
 
 ### Fixed
+- **Rust: a bare call routed through a local `let` binding no longer edges to a same-named project function (#934).** A `let callback = …; callback();` (and `if/while let`, `for`, `match` arms, let-chains, closures, block-local items) shadows a project function of the same name; the call now counts as unresolved instead of a false `CALLS` edge. A block-level `use crate::f` that provably names an authored crate-entry function restores a static edge. Extends #924 to local scopes.
+- **Rust: a foreign impl no longer attaches to a same-named project type through a nested `use` group (#936).** `use std::{collections::{BTreeMap as Map}}` was only partially expanded, so the alias failed to bind and `impl Trait for Map` picked up `IMPLEMENTS`/`HAS_METHOD` edges on an unrelated project struct named `Map`. The whole `use` tree is now flattened to qualified paths (aliases, absolute `::` prefixes, grouped `self`, globs), with malformed entries dropped so valid siblings still resolve.
+- **Rust and C#: a resync without rust-analyzer / Roslyn no longer rebuilds the fast graph.** When
+  the deep tool couldn't run, the deep phase fell back to a full tree-sitter recompute even when the
+  graph already was that fast pass at the same commit -- on every resync of a machine without the
+  tool. It re-parsed the project, rewrote every `extern://` placeholder (outside the project's id
+  prefix, so always counted new) and deleted and re-created the cargo `DEPENDS_ON` edges. It now
+  leaves the graph alone, as Go, Java, C++ and TypeScript already did. On FalkorDB an unchanged-tree
+  Rust deep phase drops from 39 write and 43 read queries to 0 writes and 4 reads (1.6 s → 0.6 s),
+  and the ingest log stops reporting `+892 nodes, +393/-4 edges` for a tree that didn't change.
+- **Rust: a turbofish path call no longer binds to the caller's own method.** `Vec::<u8>::new()`
+  parsed its owner (`Vec::<u8>`, a generic type) to no qualifier, which resolution reads as
+  `Self::`, so inside `impl Pool` it became a call of `Pool::new`. The owner's type arguments are
+  now dropped: the call resolves against `Vec` (a project type's method, or a `Vec::new`
+  placeholder with no `::<u8>` in its id). On FalkorDB this removes 24 wrong `CALLS` edges (e.g.
+  `Graph::get_label_id_mut -> Graph::new` for `VersionedMatrix::<bool>::new`), resolves ones such as
+  `Matrix::<bool>::new` to `Matrix::new`, and folds 15 turbofish placeholder ids into their plain form.
+- **Rust: the SCIP deep pass no longer attributes a nested `fn`'s calls to the enclosing function (#935).** The fast parse skips block-local named functions and the Rust deep pass is un-gated, so a rust-analyzer reference inside a nested `fn` resolved against the enclosing (or a same-line) indexed function, adding a false `CALLS` edge. The parser now records each nested function's byte span and the shared resolver drops references contained in one before caller attribution; outer macro and generic calls stay eligible. Completes #924 for SCIP-derived edges.
+- **Rust incremental: moving a methodless impl no longer leaves a stale `IMPLEMENTS` edge.** Editing
+  `impl Marker for Pool {}` into `impl Marker for Other {}` kept `Pool IMPLEMENTS Marker` when `Pool`'s
+  own file was not re-synced. The read-back now claims every impl edge the edited file authored.
 - **Rust: a call to an external type's method no longer loses its edge when the type is named two
   ways.** `Arc::clone(&a)` made its `extern://rust/Arc::clone` placeholder a `Function` and
   `self.a.clone()` made the same id a `Method`; the node is written once, so the call site whose
