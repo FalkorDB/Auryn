@@ -9,6 +9,7 @@ out-of-process type checker.
 
 from __future__ import annotations
 
+import signal
 from pathlib import Path
 
 import pytest
@@ -484,3 +485,77 @@ def test_a_stall_timeout_can_be_set(monkeypatch):
 
     monkeypatch.setenv("AURYN_POOL_STALL_SECONDS", "42")
     assert jedi_engine._stall_seconds() == 42.0
+
+
+_WEDGED_FORKSERVER_SCRIPT = '''
+import os, pathlib, signal, sys, threading, time
+from multiprocessing import forkserver
+
+from auryn.ingestors.python import jedi_engine
+from auryn.ingestors.python.file_parser import parse_module
+
+if __name__ == "__main__":
+    src = pathlib.Path(sys.argv[1])
+    (src / "pkg").mkdir()
+    (src / "pkg/__init__.py").write_text("")
+    mods = []
+    for i in range(24):
+        text = f"def f{i}():\\n    return {i}\\n\\n\\ndef g{i}():\\n    return f{i}()\\n"
+        (src / f"pkg/m{i}.py").write_text(text)
+        mods.append(parse_module(text.encode(), f"pkg/m{i}.py"))
+    real, holder = jedi_engine.make_process_pool, {}
+
+    def capture(*a, **k):
+        holder["pool"] = real(*a, **k)
+        return holder["pool"]
+
+    def wedge():
+        # Freeze each worker as it starts so no batch finishes; once all three exist, freeze the
+        # forkserver and kill the workers: the pool never hears they died.
+        stopped = set()
+        while len(stopped) < 3:
+            pool = holder.get("pool")
+            for pid in list((getattr(pool, "_processes", None) or {})):
+                if pid not in stopped:
+                    os.kill(pid, signal.SIGSTOP)
+                    stopped.add(pid)
+            time.sleep(0.005)
+        fs_pid = forkserver._forkserver._forkserver_pid
+        print("wedged", fs_pid, flush=True)
+        os.kill(fs_pid, signal.SIGSTOP)
+        for pid in stopped:
+            os.kill(pid, signal.SIGKILL)
+
+    jedi_engine.make_process_pool = capture
+    threading.Thread(target=wedge, daemon=True).start()
+    oracle = jedi_engine.build_precomputed_oracle(str(src), mods, workers=3)
+    print("calls", len(oracle._calls), flush=True)
+'''
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGSTOP"), reason="POSIX only")
+def test_a_pool_whose_forkserver_is_wedged_still_lets_the_process_exit(tmp_path):
+    """The field state: no live workers, the pool still waiting. The pass must finish inline and
+    the interpreter must exit, not join the pool's manager thread forever."""
+    import contextlib
+    import os
+    import subprocess
+    import sys
+
+    script = tmp_path / "wedge.py"
+    script.write_text(_WEDGED_FORKSERVER_SCRIPT)
+    (tmp_path / "src").mkdir()
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(sys.path), "AURYN_POOL_STALL_SECONDS": "1"}
+    proc = subprocess.Popen([sys.executable, str(script), str(tmp_path / "src")], env=env, text=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+    try:
+        out, err = proc.communicate(timeout=60)
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+        out, err = proc.communicate()
+        for word in out.split("wedged ", 1)[1:]:  # the frozen forkserver runs in its own group
+            with contextlib.suppress(ProcessLookupError, ValueError):
+                os.kill(int(word.split()[0]), signal.SIGKILL)
+        pytest.fail(f"the process did not exit: {out!r} {err[-2000:]!r}")
+    assert proc.returncode == 0, err[-2000:]
+    assert "wedged" in out and "calls 24" in out, out

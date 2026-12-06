@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+import signal
 from collections.abc import Sequence
 from concurrent.futures import FIRST_COMPLETED, wait
 from pathlib import Path
@@ -253,17 +254,47 @@ def _run_pool(source_dir: str, payloads: list, workers: int) -> list:
             pool.shutdown(wait=True, cancel_futures=True)
 
 
+_ABANDON_GRACE_SECONDS = 5.0
+
+
 def _abandon(pool) -> None:
-    """Stop a wedged pool without waiting on it: cancel queued work and kill its workers. The
-    workers are read first -- shutdown() drops the pool's process table -- since a live wedged
-    worker would also keep the interpreter from exiting."""
+    """Stop a wedged pool without waiting on it, so neither the pass nor interpreter exit blocks.
+
+    Cancel queued work and kill the workers (read first: shutdown() drops the pool's process
+    table). A worker's death normally reaches the pool through the forkserver, and its manager
+    thread then marks the pool broken and exits. If the forkserver itself is wedged -- the state
+    seen in the field: no workers, pool still waiting -- the manager thread never hears of it and
+    interpreter exit would join it forever, so the forkserver is killed as a last resort; the
+    pool then sees every worker gone and tears down, and multiprocessing restarts the forkserver
+    on its next use."""
     procs = list((getattr(pool, "_processes", None) or {}).values())
+    manager = getattr(pool, "_executor_manager_thread", None)
     pool.shutdown(wait=False, cancel_futures=True)
     for proc in procs:
         try:
             proc.kill()
         except Exception:
             pass
+    if manager is None:
+        return
+    manager.join(_ABANDON_GRACE_SECONDS)
+    if manager.is_alive():
+        _kill_forkserver()
+        manager.join(_ABANDON_GRACE_SECONDS)
+        if manager.is_alive():
+            logger.warning("Jedi worker pool did not shut down; the process may not exit on its own")
+
+
+def _kill_forkserver() -> None:
+    try:
+        from multiprocessing import forkserver
+
+        pid = getattr(forkserver._forkserver, "_forkserver_pid", None)
+        if pid:
+            logger.warning("killing the wedged multiprocessing forkserver (pid %d)", pid)
+            os.kill(pid, signal.SIGKILL)
+    except Exception as e:  # best effort: an exotic platform or Python without the attribute
+        logger.debug("could not kill the forkserver (%s)", e)
 
 
 def build_precomputed_oracle(source_dir: str, modules: list[RawModule], workers: int | None = None) -> PrecomputedOracle:
