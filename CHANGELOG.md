@@ -7,18 +7,6 @@ All notable changes to Auryn are documented here. The format is based on
 ## [Unreleased]
 
 ### Added
-- **GraphQL seam — new `auryn-graphql` plugin (#951).** A client's GraphQL operation now links to
-  the resolver that serves it, across languages and repos. Each schema root field
-  (`Query`/`Mutation`/`Subscription`) is an `APIEndpoint` keyed by its coordinate (`route`
-  `Query.user`, `http_method` `QUERY`/`MUTATION`/`SUBSCRIPTION`, `protocol` `graphql`), so the seam
-  reuses the HTTP vocabulary with no new labels or edge types: `client -CALLS_API-> APIEndpoint
-  <-EXPOSES_ENDPOINT- resolver`, plus `INVOKES {via: graphql}`. `trace_entrypoint`, `who_calls` and
-  `impact_of` cross the GraphQL boundary as they do HTTP. Reads the schema from `.graphql`/`.gql`/
-  `.graphqls` files and `gql` literals; clients from `gql` documents inline or as a module-level
-  constant (`useQuery(GET_USER)`); resolvers from methods on root types (Strawberry, graphql-ruby,
-  Graphene, gqlgen), Ariadne `@query.field` and graphql-js/Apollo resolver maps. Root fields only in
-  this version. Install with `auryn-core[graphql]` (included in `falkordb-auryn`); toggle with
-  `auryn hooks disable graphql-schema`.
 - **Rust: type aliases are nodes, and calls and impls resolve through them.** `type CowBTree<..> =
   PageTree<..>;` becomes a `TypeAlias` node (with the right-hand side as `aliased`) and a `DEPENDS_ON`
   to the type it names. `CowBTree::from_sorted()`, a `t: Tree` receiver, and `impl Default for
