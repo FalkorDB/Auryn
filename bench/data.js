@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796563312344,
+  "lastUpdate": 1796583408233,
   "repoUrl": "https://github.com/FalkorDB/Auryn",
   "entries": {
     "Auryn benchmarks": [
@@ -4092,6 +4092,255 @@ window.BENCHMARK_DATA = {
           {
             "name": "Hook startup — Wall time (not gated)",
             "value": 0.1838,
+            "unit": "s"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "swilly22@users.noreply.github.com",
+            "name": "Roi Lipman",
+            "username": "swilly22"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "d2c60cf2da8603f4909b3055f057a79ce467f3d1",
+          "message": "feat(graphql): GraphQL seam linking client operations to resolvers across languages (#952)\n\n* feat(graphql): GraphQL seam linking client operations to resolvers across languages\n\nNew `auryn-graphql` plugin (hook `graphql-schema`) that maps each GraphQL schema\nroot field onto the HTTP seam's vocabulary -- no new labels or relationship types:\n\n  client -CALLS_API-> APIEndpoint {route: Query.user, protocol: graphql} <-EXPOSES_ENDPOINT- resolver\n  client -INVOKES {via: graphql}-> resolver\n\n- core/graphql_seam.py: dependency-free SDL / operation / embedded-`gql` parsing.\n- Schema from .graphql/.gql/.graphqls files and `gql` literals; clients from inline\n  or module-level `gql` documents (constant credited to the functions that use it);\n  resolvers from methods on root types (Strawberry, graphql-ruby, Graphene,\n  gqlgen), Ariadne decorators and graphql-js/Apollo resolver maps.\n- Module-level text is read only when a repo-level gate sees GraphQL (SDL file,\n  gql in a body, GraphQL import, or GraphQL in a manifest) -- non-GraphQL repos\n  pay no file reads.\n- http stitch: skip protocol-tagged endpoints so the two seams own their layers.\n\nCloses #951\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(graphql): multi-repo ownership, parser correctness, resolver conventions (review)\n\nAddresses the AI review on #952:\n- Links are rebuilt graph-wide from facts stored in the graph; module-level\n  facts (document constants, resolver maps) are persisted on the Module node\n  (`graphql_facts`), so stitching one repo never drops another repo's links,\n  and a client ingested before its schema links once the schema arrives.\n- The contract is reconciled per owner (`declared_by`): endpoints are MERGEd\n  in place, deleted only once no owner declares them; a partial SDL read keeps\n  the previous contract. Everything is computed before anything is written.\n- Parser: directive/argument contents are not fields; SDL detection uses\n  top-level definitions only; operation type from the leading keyword;\n  variable-default braces skipped; root-level fragments expanded (cycle-safe);\n  escaped quotes and commented-out documents handled; assignments split across\n  lines recognized.\n- Matching is exact (case-sensitive) for documents; resolver conventions add\n  snake_case->camelCase, `QueryType`/`Types::QueryType`, and fold case only\n  when unambiguous. Resolver-map entries naming a function (incl. shorthand)\n  link that function. Document constants resolve per module; an ambiguous\n  name links nothing. Module lookup is scoped to this source's project.\n- Hook order 300 (after HTTP) so a pair linked via both protocols keeps a\n  GraphQL-owned INVOKES; coexistence test asserts both after every stitch.\n- CHANGELOG entry.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* perf(graphql): no GraphQL work for repos that don't use GraphQL\n\nThe hook runs after every ingest of every repo; the bench gate caught it\nreading ~10k records per ingest on a GraphQL-free corpus (a graph-wide\nIMPORTS scan + an all-node callable scan). Gate first on signals that cost\nno graph reads -- a schema file in the listing, or a GraphQL library named\nin a dependency manifest -- and otherwise only clean up what this source\ncontributed before. Callables are fetched with per-label scans. Bench corpus:\nstitch reads 9,999 -> 70 records.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(graphql): review round 2 -- fresh graphs, read failures, cleanup, atomic ownership\n\n- Schema setup runs before the first read, so a schema-only repo on a fresh\n  graph mints its contract.\n- SDL: the type body brace is found past balanced directive arguments\n  (`@auth(config: {..})`).\n- Host text: a small lexer masks comments and ordinary strings (trailing `//`,\n  `\"src/*\"`, a tag inside a string), keeping `${...}` interpolations live.\n- Fragment expansion is memoized (linear for shared fragments).\n- An unreadable host file or manifest never shrinks a source's contribution:\n  ownership/facts are left as is.\n- Stale module facts are excluded from the link build in the same run; a repo\n  that drops GraphQL is cleaned up via a prior-contribution probe (owner,\n  facts, or links from its nodes), still with no scans for GraphQL-free graphs.\n- `declared_by` is updated in one Cypher statement relative to stored state,\n  so concurrent stitches can't overwrite each other's owners.\n- Project ties are treated as unknown (no fact writes); \"inside a callable\" is\n  decided by position; named resolver targets are looked up by name; Unicode\n  identifiers in object keys.\n- Docs reference the current MCP tools.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(graphql): review round 3 -- atomic endpoint writes, host-aware brace scan, retries\n\n- Endpoints are created and their owners updated in ONE statement; owner-less\n  endpoints are deleted only among the rows that statement touched (no global\n  sweep), so a concurrent stitch's fresh endpoint can't be deleted under it.\n- Unreadable manifest or files: the hook now fails (after doing only the safe\n  part), so it isn't stamped and the next sync retries.\n- Resolver maps are matched over host text with comments/strings blanked (a\n  `}` in a string or a map in a comment no longer cuts/fakes a block);\n  quoted keys are read; a bare reference never resolves to a class member.\n- Lexer tracks nested braces inside `${...}`; SDL headers skip interface names\n  after `implements`/`&`.\n- Tests: concurrent owner injected between read and write; a real memo DAG.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(graphql): review round 4 -- comment-aware map entries, regex literals, fail on unreadable files\n\n- Resolver-map entries are parsed with comments blanked (quoted keys kept).\n- The host lexer recognizes JS regex literals, so /\\/*$/ isn't a comment.\n- An unreadable file fails the hook on every path, including the early exit.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(graphql): module-level map entries never bind class members; regex after keywords\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(graphql): only drop fn: owners seen stale; bare map entries bind module functions only\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(graphql): drop callable-schema owners per endpoint (a callable that stops declaring a field)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-06T20:54:34+02:00",
+          "tree_id": "b37d509fa22ad6836a7220bb1548133937132d47",
+          "url": "https://github.com/FalkorDB/Auryn/commit/d2c60cf2da8603f4909b3055f057a79ce467f3d1"
+        },
+        "date": 1796583407547,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Deep pass (SCIP) — DB read queries",
+            "value": 163,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB records read",
+            "value": 16244,
+            "unit": "records"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB items written",
+            "value": 679,
+            "unit": "items"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB write queries",
+            "value": 68,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — CPU instructions",
+            "value": 2194022928,
+            "unit": "instr"
+          },
+          {
+            "name": "Deep pass (SCIP) — Python peak memory",
+            "value": 3702217,
+            "unit": "bytes"
+          },
+          {
+            "name": "Deep pass (SCIP) — Wall time (not gated)",
+            "value": 1.5351,
+            "unit": "s"
+          },
+          {
+            "name": "Embeddings — DB read queries",
+            "value": 29,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — DB records read",
+            "value": 7317,
+            "unit": "records"
+          },
+          {
+            "name": "Embeddings — DB items written",
+            "value": 1069,
+            "unit": "items"
+          },
+          {
+            "name": "Embeddings — DB write queries",
+            "value": 109,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — CPU instructions",
+            "value": 329585848,
+            "unit": "instr"
+          },
+          {
+            "name": "Embeddings — Python peak memory",
+            "value": 2999861,
+            "unit": "bytes"
+          },
+          {
+            "name": "Embeddings — Wall time (not gated)",
+            "value": 0.3639,
+            "unit": "s"
+          },
+          {
+            "name": "Cold ingest — DB read queries",
+            "value": 284,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — DB records read",
+            "value": 23588,
+            "unit": "records"
+          },
+          {
+            "name": "Cold ingest — DB items written",
+            "value": 49029,
+            "unit": "items"
+          },
+          {
+            "name": "Cold ingest — DB write queries",
+            "value": 305,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — CPU instructions",
+            "value": 6405160732,
+            "unit": "instr"
+          },
+          {
+            "name": "Cold ingest — Python peak memory",
+            "value": 23011991,
+            "unit": "bytes"
+          },
+          {
+            "name": "Cold ingest — Wall time (not gated)",
+            "value": 4.5673,
+            "unit": "s"
+          },
+          {
+            "name": "Agent queries (MCP) — Answer size",
+            "value": 117244,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — DB read queries",
+            "value": 166,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — DB records read",
+            "value": 47551,
+            "unit": "records"
+          },
+          {
+            "name": "Agent queries (MCP) — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "Agent queries (MCP) — DB write queries",
+            "value": 0,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — CPU instructions",
+            "value": 495131795,
+            "unit": "instr"
+          },
+          {
+            "name": "Agent queries (MCP) — Python peak memory",
+            "value": 4161270,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — Wall time (not gated)",
+            "value": 0.5479,
+            "unit": "s"
+          },
+          {
+            "name": "One-commit resync — DB read queries",
+            "value": 187,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — DB records read",
+            "value": 27769,
+            "unit": "records"
+          },
+          {
+            "name": "One-commit resync — DB items written",
+            "value": 72,
+            "unit": "items"
+          },
+          {
+            "name": "One-commit resync — DB write queries",
+            "value": 78,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — CPU instructions",
+            "value": 1677570276,
+            "unit": "instr"
+          },
+          {
+            "name": "One-commit resync — Python peak memory",
+            "value": 3383769,
+            "unit": "bytes"
+          },
+          {
+            "name": "One-commit resync — Wall time (not gated)",
+            "value": 1.1385,
+            "unit": "s"
+          },
+          {
+            "name": "No-op resync — DB read queries",
+            "value": 29,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — DB records read",
+            "value": 47,
+            "unit": "records"
+          },
+          {
+            "name": "No-op resync — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "No-op resync — DB write queries",
+            "value": 0,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — CPU instructions",
+            "value": 702408695,
+            "unit": "instr"
+          },
+          {
+            "name": "No-op resync — Python peak memory",
+            "value": 218163,
+            "unit": "bytes"
+          },
+          {
+            "name": "No-op resync — Wall time (not gated)",
+            "value": 0.1319,
+            "unit": "s"
+          },
+          {
+            "name": "Hook startup — CPU instructions",
+            "value": 960808254,
+            "unit": "instr"
+          },
+          {
+            "name": "Hook startup — Wall time (not gated)",
+            "value": 0.2443,
             "unit": "s"
           }
         ]
