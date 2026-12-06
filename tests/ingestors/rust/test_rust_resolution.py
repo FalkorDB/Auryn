@@ -1546,3 +1546,26 @@ def test_a_workspace_crate_path_and_its_aliases_reach_that_crates_functions():
     assert (f"{app}.fn.c()", f"{dep}/module/util.fn.helper()") in calls
     assert (f"{app}.fn.e()", f"{dep}.fn.top()") in calls
     assert (f"{app}.fn.g()", "extern://rust/sd::thing") in calls
+
+
+def test_a_path_from_a_crate_root_does_not_reach_into_another_parent_module():
+    # `crate::util::helper()` / `dep::util::helper()` start at the crate root: `outer::util::helper` is
+    # not them, though a relative `util::helper()` from inside `outer` would be. An absolute
+    # `use ::dep::util as u` / `use ::dep as d` names the workspace crate `dep`.
+    _nodes_, edges = _resolve({
+        "crates/dep/src/lib.rs": "pub mod outer { pub mod util { pub fn helper() {} } } pub fn top() {}",
+        "crates/app/src/lib.rs": (
+            "use ::dep::util as u; use ::dep as d; pub mod outer { pub mod util { pub fn own() {} } }"
+            " pub fn a() { crate::util::own(); } pub fn b() { dep::util::helper(); }"
+            " pub fn c() { outer::util::own(); } pub fn e() { d::top(); } pub fn g() { dep::outer::util::helper(); }"
+            " pub fn h() { u::helper(); }"
+        ),
+    })
+    app, dep = "rust://demo/crate/crates/app/lib.app", "rust://demo/crate/crates/dep/lib.dep"
+    calls = _calls_by_id(edges)
+    assert not any(s == f"{app}.fn.a()" for s, _ in calls)
+    assert (f"{app}.fn.b()", "extern://rust/dep::util::helper") in calls
+    assert (f"{app}.fn.c()", f"{app}/module/outer.util.fn.own()") in calls
+    assert (f"{app}.fn.e()", f"{dep}.fn.top()") in calls
+    assert (f"{app}.fn.g()", f"{dep}/module/outer.util.fn.helper()") in calls
+    assert (f"{app}.fn.h()", "extern://rust/dep::util::helper") in calls  # read as `dep::util`, not `u`

@@ -184,8 +184,8 @@ def _path_ref_caller_files(writer: GraphWriter, proj_id: str, emit_raws, touched
     - a module name new to the project (`added_modules`), or one whose last declaration goes: a touched
       (emit or removed) file declared it before the edit, the emit files don't (`declared`), and no
       other file of this project does;
-    - a type name whose last definition goes the same way (`PH::make()` is dropped while `PH` is a
-      project type, a placeholder once it isn't);
+    - a type name one of whose definitions a touched file drops (`PH::make()` is dropped while `PH` is
+      a project type, a placeholder once it isn't);
     - a crate that gains its first file or loses its last (`use dep::util as u` reads as project code
       only while `dep` is a workspace crate);
     - the name of a newly added free function: a dropped `qf::write()` now binds it, and a fallback
@@ -205,16 +205,13 @@ def _path_ref_caller_files(writer: GraphWriter, proj_id: str, emit_raws, touched
             "MATCH (f:File)-[:DEFINES]->(m:Module) WHERE m.name IN $names AND f.id >= $lo AND f.id < $hi "
             "AND NOT f.id IN $fids RETURN DISTINCT m.name",
             {"names": sorted(before), "lo": lo, "hi": hi, "fids": touched}).result_set}
-    types_before = {str(n) for (n,) in writer.ro_query(
+    # Every type a touched file defined that the emit files no longer do: even with a same-named
+    # definition surviving, the one a name resolves to can change (a struct gone, an alias left).
+    type_ids_after = {tid for raw in emit_raws for tid, _, _ in _rust_type_defs(raw, proj_id)}
+    types_before = {str(n) for tid, n in writer.ro_query(
         "MATCH (f:File)-[:DEFINES]->(t) WHERE f.id IN $fids AND (t:Struct OR t:Enum OR t:Interface OR t:TypeAlias) "
-        "AND NOT t.id CONTAINS '.externtype.' RETURN DISTINCT t.name", {"fids": touched}).result_set}
-    types_before -= {name for raw in emit_raws for _, _, name in _rust_type_defs(raw, proj_id)}
-    if types_before:
-        types_before -= {str(n) for (n,) in writer.ro_query(
-            "MATCH (f:File)-[:DEFINES]->(t) WHERE (t:Struct OR t:Enum OR t:Interface OR t:TypeAlias) "
-            "AND t.name IN $names AND NOT t.id CONTAINS '.externtype.' AND f.id >= $lo AND f.id < $hi "
-            "AND NOT f.id IN $fids RETURN DISTINCT t.name",
-            {"names": sorted(types_before), "lo": lo, "hi": hi, "fids": touched}).result_set}
+        "AND NOT t.id CONTAINS '.externtype.' RETURN DISTINCT t.id, t.name", {"fids": touched}).result_set
+        if str(tid) not in type_ids_after}
     all_fids = [str(fid) for (fid,) in writer.ro_query(
         "MATCH (f:File) WHERE f.id >= $lo AND f.id < $hi RETURN f.id", {"lo": lo, "hi": hi}).result_set]
     path_of = {fid: fid[len(proj_id) + len("/file/"):] for fid in all_fids}

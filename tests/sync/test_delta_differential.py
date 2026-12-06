@@ -933,6 +933,25 @@ def _build_rust(repo: GitRepo) -> list[str]:
     repo.write({"crates/wc/src/lib.rs": "pub mod util {\n    pub fn parse() -> i32 {\n        13\n    }\n}\n"})
     shas.append(repo.commit("c74 add workspace crate wc with util::parse -> the aliased caller binds it"))
 
+    # A root alias `use wd as d` names no project code until a crate `wd` exists: `d::top()` stays the
+    # extern `d::top`, and only the recorded head `wd` leads the resync back once it does.
+    repo.write({"qe_caller.rs": "use wd as d;\n\npub fn qec() -> i32 {\n    d::top()\n}\n"})
+    shas.append(repo.commit("c75 a caller of d::top() through use wd as d, no crate wd -> extern d::top"))
+
+    repo.write({"crates/wd/src/lib.rs": "pub fn top() -> i32 {\n    14\n}\n"})
+    shas.append(repo.commit("c76 add workspace crate wd with top() -> the root-aliased caller binds it"))
+
+    # `struct PT` wins the name over `type PT = HashMap<..>`, so `PT::make()` is dropped (a project type
+    # without `make`). Deleting the struct leaves the alias: the call now names `HashMap::make`, though
+    # a definition named `PT` survives.
+    repo.write({"pt.rs": "pub struct PT;\n",
+                "pt_alias.rs": "pub type PT = std::collections::HashMap<i32, i32>;\n",
+                "pt_caller.rs": "pub fn ptc() -> i32 {\n    PT::make()\n}\n"})
+    shas.append(repo.commit("c77 struct PT + alias PT; PT::make() is dropped"))
+
+    repo.rm("pt.rs")
+    shas.append(repo.commit("c78 delete struct PT -> the alias wins; PT::make() names HashMap::make"))
+
     return shas
 
 

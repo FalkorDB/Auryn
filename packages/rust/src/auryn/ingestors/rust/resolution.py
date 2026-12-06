@@ -869,7 +869,7 @@ def _use_path_for(name: str, uses) -> str | None:
     hits = []
     for u in uses:
         path, _, alias = u.partition(" as ")
-        path = path.strip()
+        path = path.strip().removeprefix("::")  # `use ::dep::util` names the crate `dep`
         bound = alias.strip() if alias else path.rsplit("::", 1)[-1]
         if bound == name and "::" in path:
             hits.append(path)
@@ -1029,14 +1029,18 @@ def _scope_parts(scope_id: str) -> tuple[str, str, tuple[str, ...]]:
     return scope_id, m.group("name") if m else "", ()
 
 
-def _module_path_fits(cand: tuple[str, ...], written: list[str]) -> bool:
-    """Can a function in module `cand` be what a path through modules `written` names? Their innermost
-    segments must agree as far as both go: the caller may sit in a module the path is relative to
-    (`x.util.sub` for `util::sub`), and a file module has no scope of its own, so its segment is missing
-    from the id (`sub` for `util::sub` when `util` is `util.rs`; a crate root for `util::f()`). No
-    written module (`crate::f()`) means a crate-root function."""
+def _module_path_fits(cand: tuple[str, ...], written: list[str], rooted: bool = False) -> bool:
+    """Can a function in module `cand` be what a path through modules `written` names? A file module has
+    no scope of its own, so its segment is missing from the id (`sub` for `util::sub` when `util` is
+    `util.rs`; a crate root for `util::f()`): `cand` may drop the path's OUTER segments. A path relative
+    to the caller's module (`util::sub`) may also be longer in the id (`x.util.sub`), so the innermost
+    segments only have to agree as far as both go. A path from a crate root (`crate::util`,
+    `dep::util`) may not: `outer.util` is not `crate::util`. No written module (`crate::f()`) means a
+    crate-root function."""
     if not written:
         return not cand
+    if rooted and len(cand) > len(written):
+        return False
     n = min(len(cand), len(written))
     return cand[len(cand) - n:] == tuple(written[len(written) - n:])
 
@@ -1050,7 +1054,7 @@ def _call_path_segments(call, uses, project_modules, workspace_crates=frozenset(
     segs = _path_segments(call)
     if not segs or segs[0] in _PROJECT_PATH_ROOTS:
         return segs, None
-    bound = _use_path_for(segs[0], uses) or _root_import_for(segs[0], uses, workspace_crates)
+    bound = _use_path_for(segs[0], uses) or _root_import_for(segs[0], uses)
     if bound is None:
         return segs, None
     head = bound.split("::")
@@ -1059,11 +1063,11 @@ def _call_path_segments(call, uses, project_modules, workspace_crates=frozenset(
     return segs, head[0]
 
 
-def _root_import_for(name: str, uses, workspace_crates=frozenset()) -> str | None:
-    """The project root or workspace crate a `use crate as c` / `use dep as d` binds `name` to
-    (`_use_path_for` wants a `::` path)."""
-    hits = [p.strip() for p, _, alias in (u.partition(" as ") for u in uses)
-            if alias.strip() == name and (p.strip() in _PROJECT_PATH_ROOTS or p.strip().lower() in workspace_crates)]
+def _root_import_for(name: str, uses) -> str | None:
+    """The single segment a `use crate as c` / `use dep as d` binds `name` to (`_use_path_for` wants a
+    `::` path). Returned whether or not `dep` is a workspace crate yet: the caller records it either way."""
+    hits = [path for p, _, alias in (u.partition(" as ") for u in uses)
+            if alias.strip() == name and (path := p.strip().removeprefix("::")) and "::" not in path]
     return min(hits) if hits else None
 
 
@@ -1097,12 +1101,12 @@ def _qualified_function_candidates(segs, cands, project_modules, caller_crate_id
             kept = list(cands)
         else:
             written = [s.lower() for s in segs if s not in _PROJECT_PATH_ROOTS]
-            kept = [c for c in cands if _module_path_fits(_scope_parts(c[1])[2], written)]
+            kept = [c for c in cands if _module_path_fits(_scope_parts(c[1])[2], written, lead == "crate")]
         own = [c for c in kept if _scope_parts(c[1])[0] == caller_crate_id]
         return own or kept
     written = [s.lower() for s in segs[1:]]
     return [c for c in cands
-            if _scope_parts(c[1])[1] == lead.lower() and _module_path_fits(_scope_parts(c[1])[2], written)]
+            if _scope_parts(c[1])[1] == lead.lower() and _module_path_fits(_scope_parts(c[1])[2], written, True)]
 
 
 def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index, function_index,
