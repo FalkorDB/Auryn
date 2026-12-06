@@ -1456,22 +1456,67 @@ def test_a_crate_rooted_call_binds_a_crate_root_function_only():
     assert len([1 for s, _ in calls if s == "~.fn.go()"]) == 1  # `crate::write()` names no inline-module fn
 
 
-def test_a_callable_records_the_project_modules_its_path_calls_lead_with():
-    # The incremental handle for a `mod` going away: `qf::write()` is dropped here (qf has no `write`),
-    # leaving no edge to follow, so the caller node itself names `qf`.
+def test_a_callable_records_the_names_its_path_calls_were_decided_by():
+    # The incremental handle for a call a later edit re-decides with no edge or placeholder to follow:
+    # `qf::write()` is dropped (qf has no `write`), `crate::util::f()` and `u::g()` bind, and
+    # `c::h()` (`use qv::util as c`, no `qv` yet) is an extern placeholder that `mod qv` would re-read.
+    # `std::mem::drop()` involves no project name.
     nodes, _edges_ = _resolve({
         "lib.rs": (
-            "pub mod qf {} pub mod util { pub fn f() {} }"
+            "use qv::util as c; use crate::util as u;"
+            " pub mod qf {} pub mod util { pub fn f() {} pub fn g() {} }"
             " pub fn a() { qf::write(); util::f(); std::mem::drop(1); } pub fn b() { crate::util::f(); }"
+            " pub fn d() { u::g(); c::h(); } pub fn e() { std::mem::drop(1); }"
         ),
     })
     fns = _nodes(nodes, "Function")
-    assert fns["a"].properties["_module_refs"] == ["qf", "util"]
-    assert fns["b"].properties["_module_refs"] is None
+    assert fns["a"].properties["_path_refs"] == ["f", "qf", "util", "write"]
+    assert fns["b"].properties["_path_refs"] == ["f"]
+    assert fns["d"].properties["_path_refs"] == ["g", "qv"]
+    assert fns["e"].properties["_path_refs"] is None
+
+
+def test_a_definer_shared_callable_records_every_definers_path_refs():
+    # Two root files define the same `fn dup()`: one node (first definer's props), but a later
+    # definer's `qf::write()` must still be on its `_path_refs`.
+    nodes, _edges_ = _resolve({
+        "a.rs": "pub fn dup() {}",
+        "b.rs": "pub mod qf {} pub fn dup() { qf::write(); }",
+    })
+    (dup,) = [n for n in nodes if n.label == "Function" and n.properties["name"] == "dup"]
+    assert dup.properties["_path_refs"] == ["qf", "write"]
+
+
+def test_a_path_call_matches_the_whole_module_path_it_writes():
+    # `util::sub::helper()` is not `other::sub::helper`; with `fm` a file module (no scope of its own)
+    # its `sub` is the innermost module in the id, which still fits.
+    _nodes_, edges = _resolve({
+        "lib.rs": (
+            "pub mod util { pub mod sub { pub fn helper() {} } }"
+            " pub mod other { pub mod sub { pub fn helper() {} pub fn only() {} } }"
+            " pub fn go() { util::sub::helper(); } pub fn miss() { util::sub::only(); }"
+        ),
+        "fm.rs": "pub mod sub { pub fn lone() {} }",
+        "use_fm.rs": "mod fm; pub fn via() { fm::sub::lone(); }",
+    })
+    calls = _edges(edges, "CALLS")
+    assert ("~.fn.go()", "util.sub.fn.helper()") in calls
+    assert not any(s == "~.fn.miss()" for s, _ in calls)
+    assert ("~.fn.via()", "sub.fn.lone()") in calls
+
+
+def test_a_root_imported_alone_reads_as_that_root():
+    _nodes_, edges = _resolve({"lib.rs": "use crate as c; pub fn f() {} pub fn go() { c::f(); }"})
+    assert ("~.fn.go()", "~.fn.f()") in _edges(edges, "CALLS")
 
 
 def test_a_package_directory_named_module_is_not_read_as_a_module_scope():
     assert resolution._scope_parts("rust://p/crate/crates/module/lib.module") == (
-        "rust://p/crate/crates/module/lib.module", "module", None)
+        "rust://p/crate/crates/module/lib.module", "module", ())
     assert resolution._scope_parts("rust://p/crate/crates/module/lib.module/module/a.b") == (
-        "rust://p/crate/crates/module/lib.module", "module", "b")
+        "rust://p/crate/crates/module/lib.module", "module", ("a", "b"))
+
+
+def test_a_module_named_like_a_target_kind_stays_a_module():
+    assert resolution._scope_parts("rust://demo/crate/crates/dep/lib.dep/module/lib.util") == (
+        "rust://demo/crate/crates/dep/lib.dep", "dep", ("lib", "util"))
