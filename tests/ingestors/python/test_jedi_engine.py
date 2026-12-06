@@ -392,3 +392,95 @@ def test_a_stalled_pool_falls_back_to_inline_instead_of_hanging(tmp_path, monkey
     got = build_precomputed_oracle(str(tmp_path), modules, workers=3)
 
     assert got._calls == expected._calls and got._calls
+
+
+class _Proc:
+    def __init__(self):
+        self.killed = False
+
+    def kill(self):
+        self.killed = True
+
+
+def test_abandoning_a_stalled_pool_kills_its_workers(tmp_path, monkeypatch):
+    """CPython's shutdown() drops the pool's process table, so the workers must be read before it,
+    or a wedged worker outlives the pass and keeps the interpreter from exiting."""
+    from concurrent.futures import Future
+
+    from auryn.ingestors.python import jedi_engine
+
+    procs = [_Proc(), _Proc()]
+
+    class _StuckPoolWithWorkers:
+        def __init__(self, *a, **k):
+            self._processes = {i: p for i, p in enumerate(procs)}
+
+        def submit(self, fn, *args):
+            return Future()
+
+        def shutdown(self, wait=True, cancel_futures=False):
+            self._processes = None  # what ProcessPoolExecutor.shutdown does
+
+    files = {f"pkg/m{i}.py": f"def f{i}():\n    return {i}\n" for i in range(12)}
+    files["pkg/__init__.py"] = ""
+    modules = _materialize(tmp_path, files)
+    monkeypatch.setattr(jedi_engine, "make_process_pool", _StuckPoolWithWorkers)
+    monkeypatch.setenv("AURYN_POOL_STALL_SECONDS", "0.2")
+    build_precomputed_oracle(str(tmp_path), modules, workers=2)
+
+    assert all(p.killed for p in procs)
+
+
+def test_a_stall_after_partial_progress_runs_only_the_unfinished_batches_inline(tmp_path, monkeypatch):
+    from concurrent.futures import Future
+
+    from auryn.ingestors.python import jedi_engine
+
+    class _HalfStuckPool:
+        def __init__(self, *a, **k):
+            self.n = 0
+
+        def submit(self, fn, *args):
+            f = Future()
+            self.n += 1
+            if self.n == 1:  # the first batch finishes, the rest never do
+                f.set_result(fn(*args))
+            return f
+
+        def shutdown(self, wait=True, cancel_futures=False):
+            pass
+
+    files = {f"pkg/m{i}.py": f"def f{i}():\n    return {i}\n\n\ndef g{i}():\n    return f{i}()\n" for i in range(20)}
+    files["pkg/__init__.py"] = ""
+    modules = _materialize(tmp_path, files)
+    expected = build_precomputed_oracle(str(tmp_path), modules, workers=1)
+
+    seen: list[str] = []
+    real = jedi_engine._infer_worker
+
+    def counting(payload):
+        seen.extend(path for path, *_ in payload[1])
+        return real(payload)
+
+    monkeypatch.setattr(jedi_engine, "_infer_worker", counting)
+    monkeypatch.setattr(jedi_engine, "make_process_pool", _HalfStuckPool)
+    monkeypatch.setenv("AURYN_POOL_STALL_SECONDS", "0.2")
+    got = build_precomputed_oracle(str(tmp_path), modules, workers=3)
+
+    assert got._calls == expected._calls and got._calls
+    assert sorted(seen) == sorted(m.path for m in modules)  # each file inferred exactly once
+
+
+@pytest.mark.parametrize("value", ["inf", "nan", "-1", "0", "abc", ""])
+def test_a_stall_timeout_that_is_not_a_positive_finite_number_uses_the_default(monkeypatch, value):
+    from auryn.ingestors.python import jedi_engine
+
+    monkeypatch.setenv("AURYN_POOL_STALL_SECONDS", value)
+    assert jedi_engine._stall_seconds() == jedi_engine._STALL_SECONDS
+
+
+def test_a_stall_timeout_can_be_set(monkeypatch):
+    from auryn.ingestors.python import jedi_engine
+
+    monkeypatch.setenv("AURYN_POOL_STALL_SECONDS", "42")
+    assert jedi_engine._stall_seconds() == 42.0
