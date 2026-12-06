@@ -490,6 +490,8 @@ def _resolve_scope_calls(
     external_nodes: list[GraphNode] = []
     unresolved_calls: list[str] = []
     for call in calls:
+        if call.http_url:
+            continue  # an HTTP call -> a CALLS_API edge below, not a plain CALLS to requests/httpx (mirror C#)
         res = _resolve_call(call, ctx, scope_locals)
         if res is None:
             if ctx.oracle is not None and call.is_simple_name:
