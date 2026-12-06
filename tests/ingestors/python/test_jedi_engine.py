@@ -472,7 +472,7 @@ def test_a_stall_after_partial_progress_runs_only_the_unfinished_batches_inline(
     assert sorted(seen) == sorted(m.path for m in modules)  # each file inferred exactly once
 
 
-@pytest.mark.parametrize("value", ["inf", "nan", "-1", "0", "abc", ""])
+@pytest.mark.parametrize("value", ["inf", "nan", "-1", "0", "abc", "", "1e100"])
 def test_a_stall_timeout_that_is_not_a_positive_finite_number_uses_the_default(monkeypatch, value):
     from auryn.ingestors.python import jedi_engine
 

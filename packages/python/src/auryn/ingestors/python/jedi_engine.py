@@ -13,9 +13,9 @@ _jedi_sync_at) and hands this oracle that directory; module paths are repo-relat
 from __future__ import annotations
 
 import logging
-import math
 import os
 import signal
+import threading
 from collections.abc import Sequence
 from concurrent.futures import FIRST_COMPLETED, wait
 from pathlib import Path
@@ -213,13 +213,14 @@ _STALL_SECONDS = 900.0  # no batch finished for this long -> the pool is wedged,
 
 
 def _stall_seconds() -> float:
-    """AURYN_POOL_STALL_SECONDS when it is a positive finite number, else the default (`inf` would
-    overflow wait(), and 0/negative/nan would abandon every pool at once)."""
+    """AURYN_POOL_STALL_SECONDS when it is a positive number wait() can take, else the default
+    (`inf` or anything past threading.TIMEOUT_MAX overflows wait(), and 0/negative/nan would
+    abandon every pool at once)."""
     try:
         value = float(os.environ.get("AURYN_POOL_STALL_SECONDS", ""))
     except ValueError:
         return _STALL_SECONDS
-    return value if math.isfinite(value) and value > 0 else _STALL_SECONDS
+    return value if 0 < value <= threading.TIMEOUT_MAX else _STALL_SECONDS
 
 
 def _run_pool(source_dir: str, payloads: list, workers: int) -> list:
@@ -239,7 +240,7 @@ def _run_pool(source_dir: str, payloads: list, workers: int) -> list:
             done, pending = wait(pending, timeout=stall, return_when=FIRST_COMPLETED)
             if not done:
                 finished = [f.done() for f in futures]
-                logger.warning("Jedi worker pool (%d workers) made no progress for %.0fs; running its %d "
+                logger.warning("Jedi worker pool (%d workers) made no progress for %.3gs; running its %d "
                                "unfinished batch(es) inline on one worker instead",
                                workers, stall, finished.count(False))
                 abandoned = True
@@ -273,8 +274,8 @@ def _abandon(pool) -> None:
     for proc in procs:
         try:
             proc.kill()
-        except Exception:
-            pass
+        except Exception as exc:  # already gone, or not ours to signal: nothing left to stop
+            logger.debug("could not kill Jedi worker %s: %s", getattr(proc, "pid", "?"), exc)
     if manager is None:
         return
     manager.join(_ABANDON_GRACE_SECONDS)
