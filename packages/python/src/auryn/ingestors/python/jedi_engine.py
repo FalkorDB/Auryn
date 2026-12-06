@@ -295,8 +295,10 @@ def _abandon(pool) -> None:
 
 def _forkserver_in_use_elsewhere(manager, procs) -> bool:
     """True when anything else in this process may be using the forkserver: another
-    ProcessPoolExecutor with a live manager thread, or a live child process that is not one of this
-    pool's workers (a multiprocessing.Pool's workers, a Process from a forkserver context).
+    ProcessPoolExecutor with a live manager thread, or a live forkserver-started child process that
+    is not one of this pool's workers (a multiprocessing.Pool's workers, a Process from a forkserver
+    context). Workers are matched by object, not pid, since a killed worker's pid can be reused; a
+    child whose start method can't be told is counted, to stay on the safe side.
 
     This is a snapshot taken right before the kill. A pool that starts in the moment between the
     two can't be ruled out without a lock every forkserver user in the process would have to take,
@@ -307,10 +309,16 @@ def _forkserver_in_use_elsewhere(manager, procs) -> bool:
 
         if any(t is not manager and t.is_alive() for t in list(process._threads_wakeups)):
             return True
-        ours = {p.pid for p in procs}
-        return any(c.pid not in ours for c in multiprocessing.active_children())
+        ours = {id(p) for p in procs}
+        return any(id(c) not in ours and _started_by_forkserver(c) for c in multiprocessing.active_children())
     except Exception:
         return True  # can't tell: don't risk breaking another user
+
+
+def _started_by_forkserver(child) -> bool:
+    """True unless the child is known to have been started without the forkserver (fork, spawn)."""
+    popen = getattr(child, "_popen", None)
+    return popen is None or type(popen).__module__ == "multiprocessing.popen_forkserver"
 
 
 def _kill_forkserver() -> None:
@@ -319,9 +327,9 @@ def _kill_forkserver() -> None:
     ensure_running(), under the lock held here while the pid is read and signalled (it clears the
     pid in the same step). If that lock can't be had, nothing is killed."""
     try:
-        from multiprocessing import forkserver
+        import multiprocessing.forkserver
 
-        server = forkserver._forkserver
+        server = multiprocessing.forkserver._forkserver
         if not server._lock.acquire(timeout=_ABANDON_GRACE_SECONDS):
             logger.warning("the multiprocessing forkserver is busy; not killing it")
             return

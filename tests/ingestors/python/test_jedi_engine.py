@@ -613,9 +613,17 @@ def test_the_forkserver_is_left_alone_while_another_child_process_lives(monkeypa
         def wakeup(self):
             pass
 
+    from multiprocessing import popen_fork
+
+    class _ForkserverPopen:  # what a forkserver-context Process carries
+        pass
+
+    _ForkserverPopen.__module__ = "multiprocessing.popen_forkserver"
+
     class _Proc:
-        def __init__(self, pid):
+        def __init__(self, pid, popen=None):
             self.pid = pid
+            self._popen = popen if popen is not None else _ForkserverPopen()
 
         def kill(self):
             pass
@@ -628,21 +636,29 @@ def test_the_forkserver_is_left_alone_while_another_child_process_lives(monkeypa
     killed = []
     monkeypatch.setattr(jedi_engine, "_kill_forkserver", lambda: killed.append(True))
 
+    worker = _Proc(1001)
+
     class _Pool:
-        _processes = {1: _Proc(1001)}
+        _processes = {1: worker}
         _executor_manager_thread = ours
 
         def shutdown(self, wait=True, cancel_futures=False):
             pass
 
+    def run(children):
+        killed.clear()
+        monkeypatch.setattr(jedi_engine.multiprocessing, "active_children", lambda: children)
+        jedi_engine._abandon(_Pool())
+        return killed == [True]
+
     try:
-        monkeypatch.setattr(jedi_engine.multiprocessing, "active_children", lambda: [_Proc(1001), _Proc(2002)])
-        jedi_engine._abandon(_Pool())
-        assert killed == []
+        assert not run([worker, _Proc(2002)])  # another forkserver child: leave the server alone
+        # a different child that reuses our killed worker's pid is still someone else's
+        assert not run([_Proc(1001)])
         # only our own (killed, not yet reaped) worker left: the forkserver is ours to stop
-        monkeypatch.setattr(jedi_engine.multiprocessing, "active_children", lambda: [_Proc(1001)])
-        jedi_engine._abandon(_Pool())
-        assert killed == [True]
+        assert run([worker])
+        # a fork-context child doesn't use the forkserver, so it doesn't hold the kill back
+        assert run([worker, _Proc(3003, popen_fork.Popen.__new__(popen_fork.Popen))])
     finally:
         stuck.set()
 
@@ -663,6 +679,7 @@ def test_a_real_pool_gives_the_same_answers_as_inline(tmp_path):
     assert (pooled._calls, pooled._types) == (inline._calls, inline._types)
 
 
+@pytest.mark.skipif(not hasattr(signal, "SIGKILL"), reason="POSIX only (no forkserver or SIGKILL on Windows)")
 def test_the_forkserver_is_killed_only_while_its_reaping_lock_is_held(monkeypatch):
     """multiprocessing reaps the forkserver (freeing its pid for reuse) only in ensure_running(),
     under its lock: holding that lock across reading the pid and killing it means the pid can't
