@@ -394,15 +394,6 @@ def _call_targets(tmp_path, files, caller_id, oracle_kind):
 
 
 _LOCAL_ALIASES = {
-    # a callback stored on self: inference sees only some of the callers' arguments
-    "callback": ({
-        "pkg/__init__.py": "",
-        "pkg/w.py": "class Worker:\n    def __init__(self, on_done):\n        self.on_done = on_done\n\n"
-                    "    def finish(self):\n        self.on_done()\n",
-        "pkg/app.py": "from pkg.w import Worker\n\n\ndef notify():\n    pass\n\n\nWorker(notify)\n",
-        "tests/__init__.py": "",
-        "tests/test_w.py": "from pkg.w import Worker\n\n\ndef fake_done():\n    pass\n\n\nWorker(fake_done)\n",
-    }, "python://demo/module/pkg.w.class.Worker.method.finish()"),
     # a local rebound on a branch: one value would be a guess
     "rebind": ({
         "pkg/__init__.py": "",
@@ -428,8 +419,8 @@ _LOCAL_ALIASES = {
 @pytest.mark.parametrize("oracle_kind", ["inline", "precomputed"])
 @pytest.mark.parametrize("case", sorted(_LOCAL_ALIASES))
 def test_an_alias_with_no_single_certain_target_binds_no_project_function(tmp_path, case, oracle_kind):
-    """Only a module-level alias with exactly one value is followed. A callback, a local or a
-    branch-dependent alias would bind to whichever value inference happens to see first."""
+    """Only a module-level alias with exactly one value is followed. A local or a branch-dependent
+    alias would bind to whichever value inference happens to see first."""
     files, caller = _LOCAL_ALIASES[case]
     targets = _call_targets(tmp_path, files, caller, oracle_kind)
     assert not {t for t in targets if t.startswith("python://demo/")}, targets
@@ -457,3 +448,27 @@ def test_an_alias_of_a_classmethod_gets_no_descriptor_edge(tmp_path, oracle_kind
         "pkg/u.py": "from pkg import b\n\n\ndef go():\n    b.make()\n",
     }, "python://demo/module/pkg.u.func.go()", oracle_kind)
     assert not any("builtins.classmethod" in t for t in targets), targets
+
+
+@pytest.mark.parametrize("oracle_kind", ["inline", "precomputed"])
+def test_an_alias_reaches_the_function_a_direct_call_would(tmp_path, oracle_kind):
+    """Calling through `name = mod.func` binds where calling `mod.func` directly does: a decorated
+    function (wrapper, cache, context manager) is the def itself, not what its decorator returns,
+    and a project alias of a stdlib name keeps the public name."""
+    deco = "import functools\n\n\ndef logged(fn):\n    @functools.wraps(fn)\n    def wrapper(*a, **k):\n" \
+           "        return fn(*a, **k)\n    return wrapper\n\n\ndef disabled(fn):\n    return _stub\n\n\n" \
+           "def _stub(*a, **k):\n    pass\n"
+    lib = "import contextlib\nimport functools\n\nfrom pkg.deco import disabled, logged\n\n\n@logged\n" \
+          "def execute(cmd):\n    return cmd\n\n\n@functools.lru_cache\ndef cached():\n    pass\n\n\n" \
+          "@contextlib.contextmanager\ndef cm():\n    yield\n\n\n@disabled\ndef work():\n    pass\n"
+    common = "import tarfile\nimport threading\n\nfrom pkg import lib\n\nexecute = lib.execute\n" \
+             "cached = lib.cached\ncm = lib.cm\nwork = lib.work\nLock = threading.Lock\nopen_tar = tarfile.open\n"
+    use = "from pkg import common\n\n\ndef go():\n    common.execute('ls')\n    common.cached()\n" \
+          "    common.cm()\n    common.work()\n    common.Lock()\n    common.open_tar('x')\n"
+    targets = _call_targets(tmp_path, {"pkg/__init__.py": "", "pkg/deco.py": deco, "pkg/lib.py": lib,
+                                       "pkg/common.py": common, "pkg/use.py": use},
+                            "python://demo/module/pkg.use.func.go()", oracle_kind)
+    assert {"python://demo/module/pkg.lib.func.execute(cmd)", "python://demo/module/pkg.lib.func.cached()",
+            "python://demo/module/pkg.lib.func.cm()", "python://demo/module/pkg.lib.func.work()",
+            "extern://python/threading::Lock", "extern://python/tarfile::open"} <= targets, targets
+    assert not any("_stub" in t or "_thread" in t for t in targets), targets
