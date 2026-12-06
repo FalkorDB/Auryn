@@ -118,18 +118,22 @@ def stitch(writer: GraphWriter, source, target_sha: str) -> dict | None:
         _declare(desired, [f for t in sdl_texts for f in gs.parse_sdl(t)], owner)
     for cid, _lbl, lits in callable_lits:
         _declare(desired, [f for lit in lits if gs.is_sdl(lit) for f in gs.parse_sdl(lit)], f"fn:{cid}")
-    drop_owner = owner if complete else None
-    # callable-embedded schema owners: drop only those this run SAW at read time and no longer finds --
-    # an `fn:` owner a concurrent stitch added after our read is not ours to remove.
-    fn_now = {o for _f, owners in desired.values() for o in owners if o.startswith("fn:")}
-    stale_fn = {o for _r, owners in existing.values() for o in owners if o.startswith("fn:")} - fn_now
-
-    def recomputed(o: str) -> bool:
-        return o in stale_fn or o in fn_now or o == drop_owner
+    # Per endpoint, the owners this run drops: the `fn:` owners it SAW on that endpoint at read time that
+    # no longer declare it (a callable that stopped declaring the field, or is gone), and this source's
+    # owner when its read was complete. An owner a concurrent stitch added after our read isn't in what we
+    # saw, so it's never ours to remove.
+    drops: dict[str, list[str]] = {}
+    for eid in set(existing) | set(desired):
+        now = desired[eid][1] if eid in desired else set()
+        seen = existing[eid][1] if eid in existing else []
+        d = {o for o in seen if o.startswith("fn:") and o not in now}
+        if complete:
+            d.add(owner)
+        drops[eid] = sorted(d - now)
 
     final: dict[str, set[str]] = {}  # the predicted contract, for this run's in-memory link build
     for eid, (_route, owners) in existing.items():
-        kept = {o for o in owners if not recomputed(o)}
+        kept = {o for o in owners if o not in drops[eid]}
         if kept:
             final[eid] = kept
     for eid, (_f, owners) in desired.items():
@@ -155,7 +159,7 @@ def stitch(writer: GraphWriter, source, target_sha: str) -> dict | None:
 
     # ---- write: contract, facts, links (everything above was read-only) ----
     writer.setup_schema(_SCHEMA)
-    _write_contract(writer, desired, existing, drop_owner, stale_fn)
+    _write_contract(writer, desired, existing, drops)
     _persist_module_facts(writer, project, module_facts, clear_stale=complete)
     _clear_links(writer)
     if links:
@@ -209,29 +213,28 @@ def _prior_contribution(writer: GraphWriter, owner: str, files) -> tuple[bool, s
     return False, None
 
 
-def _write_contract(writer: GraphWriter, desired, existing, drop_owner: str | None, stale_fn: set[str]) -> None:
+def _write_contract(writer: GraphWriter, desired, existing, drops: dict[str, list[str]]) -> None:
     """Apply the contract. Each endpoint is created AND its `declared_by` updated in the same statement,
-    relative to what's stored at write time (drop the `fn:` owners this run saw go stale, and this source's
-    owner when its read was complete -- then add the current ones). An endpoint this run touched
-    and left owner-less is deleted in that same statement; nothing else is swept. So a concurrent stitch
-    can neither overwrite another's owners nor have its fresh endpoint deleted under it."""
-    keep = "[o IN coalesce(e.declared_by, []) WHERE NOT (o IN $stale OR o = $drop) AND NOT o IN r.owners]"
+    relative to what's stored at write time: remove this run's per-endpoint `drops`, then add the current
+    owners. An endpoint this run touched and left owner-less is deleted in that same statement; nothing
+    else is swept. So a concurrent stitch can neither lose an owner it added after our read nor have its
+    fresh endpoint deleted under it."""
+    keep = "[o IN coalesce(e.declared_by, []) WHERE NOT o IN r.drop AND NOT o IN r.owners]"
     rows = []
     for eid, (f, owners) in desired.items():
         props = {"name": f.field, "route": gs.human_key(f.type_name, f.field), "http_method": _VERB[f.type_name],
                  "returns": f.field_type, "protocol": _PROTOCOL, "provenance": "graphql-schema"}
-        rows.append({"id": eid, "owners": sorted(owners), "props": {**props, "_fingerprint": fingerprint(props)}})
+        rows.append({"id": eid, "owners": sorted(owners), "drop": drops.get(eid, []),
+                     "props": {**props, "_fingerprint": fingerprint(props)}})
     if rows:
         writer.query(
             f"UNWIND $rows AS r MERGE (e:APIEndpoint {{id: r.id}}) "
-            f"SET e:{SHARED_NODE_LABEL}, e += r.props, e.declared_by = {keep} + r.owners",
-            {"rows": rows, "drop": drop_owner or "", "stale": sorted(stale_fn)})
-    gone = [{"id": eid, "owners": []} for eid in existing if eid not in desired]
+            f"SET e:{SHARED_NODE_LABEL}, e += r.props, e.declared_by = {keep} + r.owners", {"rows": rows})
+    gone = [{"id": eid, "owners": [], "drop": drops.get(eid, [])} for eid in existing if eid not in desired]
     if gone:
         writer.query(
             f"UNWIND $rows AS r MATCH (e:APIEndpoint {{id: r.id}}) SET e.declared_by = {keep} "
-            f"WITH e WHERE size(e.declared_by) = 0 DETACH DELETE e",
-            {"rows": gone, "drop": drop_owner or "", "stale": sorted(stale_fn)})
+            f"WITH e WHERE size(e.declared_by) = 0 DETACH DELETE e", {"rows": gone})
 
 
 # ---- the contract ----------------------------------------------------------------------------------

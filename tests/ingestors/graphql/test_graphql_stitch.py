@@ -679,3 +679,17 @@ def test_map_entry_never_binds_an_interface_member(graph):
     r_ts = "import { gql } from 'graphql-tag';\nexport const resolvers = { Query: { user: resolveUser } };\n"
     stitch(w, _Repo("/s", {"schema.graphql": _SDL, "r.ts": r_ts}), "HEAD")
     assert _links(graph, "RESOLVES") == [("r.ts", "Query.user")]
+
+
+def test_callable_schema_owner_follows_the_fields_it_declares(graph):
+    """A callable whose embedded schema switches from `user` to `orders` stops owning `Query.user`."""
+    w = GraphWriter(graph)
+    fid = "py://s/module/schema.func.type_defs()"
+    w.merge_node(GraphNode("Function", {"id": fid}, {"name": "type_defs",
+                           "source": 'def type_defs(): return gql("""type Query { user: User }""")'}))
+    stitch(w, _Repo("/s", {"requirements.txt": "ariadne\n"}), "HEAD")
+    w.query("MATCH (f:Function {id: $id}) SET f.source = $s",
+            {"id": fid, "s": 'def type_defs(): return gql("""type Query { orders: [Order] }""")'})
+    stitch(w, _Repo("/s", {"requirements.txt": "ariadne\n"}), "HEAD")
+    routes = sorted(r[0] for r in graph.query("MATCH (e:APIEndpoint {protocol:'graphql'}) RETURN e.route").result_set)
+    assert routes == ["Query.orders"]
