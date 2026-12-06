@@ -25,6 +25,7 @@ import re
 from collections import defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from hashlib import sha256
 
 from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.ingestors.rust import cargo, ids
@@ -334,7 +335,10 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
     for rf in raw_files:
         fid = ids.file_id(project_id, rf.path)
         file_ids[rf.path] = fid
-        yield GraphNode("File", {"id": fid}, {"name": _basename(rf.path), "path": _norm(rf.path)})
+        yield GraphNode("File", {"id": fid}, {
+            "name": _basename(rf.path), "path": _norm(rf.path),
+            "rust_declaration_digests_v1": declaration_digests(*rust_declarations(rf)),
+        })
         yield GraphEdge("HAS_FILE", "Project", {"id": project_id}, "File", {"id": fid})
 
         ct = cargo.crate_target_for_path(rf.path)
@@ -856,6 +860,65 @@ def _use_path_for(name: str, uses) -> str | None:
         if bound == name and "::" in path:
             hits.append(path)
     return min(hits) if hits else None
+
+
+@dataclass(frozen=True)
+class _MethodDeclaration:
+    scope: tuple[str, ...]
+    receiver: str
+    name: str
+    params: tuple[str, ...]
+    associated: bool
+    receiver_path: str | None = None
+    trait: str | None = None
+    generics: tuple[str, ...] = ()
+    specialization: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class _BindingDeclaration:
+    scope: tuple[str, ...]
+    kind: str
+    name: str
+    generics: tuple[str, ...] = ()
+    aliased: str = ""
+    specialization: str = ""
+
+
+def rust_declarations(raw):
+    """Only the inputs to method candidate selection and type-name binding, excluding bodies."""
+    methods: dict[str, list[_MethodDeclaration]] = defaultdict(list)
+    bindings: dict[str, list[_BindingDeclaration]] = defaultdict(list)
+
+    def collect(scope, location: tuple[str, ...]) -> None:
+        for rt in scope.types:
+            bindings[rt.name].append(_BindingDeclaration(
+                location, rt.kind, rt.name, tuple(rt.type_parameters), rt.aliased, rt.alias_specialization,
+            ))
+            for method in rt.trait_methods:
+                methods[method.name].append(_MethodDeclaration(
+                    location, rt.name, method.name, tuple(p.type for p in method.parameters), method.is_associated,
+                ))
+        for impl in scope.impls:
+            receiver_path = impl.type_path or _use_path_for(impl.type_name, scope.uses)
+            specialization = (impl.self_specialization, impl.trait_specialization)
+            for method in impl.methods:
+                methods[method.name].append(_MethodDeclaration(
+                    location, impl.type_name, method.name, tuple(p.type for p in method.parameters),
+                    method.is_associated, receiver_path, impl.trait_name, tuple(impl.type_parameters), specialization,
+                ))
+        for module in scope.modules:
+            bindings[module.name].append(_BindingDeclaration(location, "Module", module.name))
+            collect(module, (*location, module.name))
+
+    collect(raw, ())
+    return methods, bindings
+
+
+def declaration_digests(methods, bindings) -> list[str]:
+    # Sort groups by name and preserve declaration order inside each group. A cfg
+    # alternative can share an ID with a later declaration and mask its shape.
+    return [sha256(repr(sorted(groups.items())).encode()).hexdigest() for groups in (methods, bindings)]
 
 
 def _foreign_type_qualified(impl, uses, type_index, project_modules) -> tuple[str | None, bool]:

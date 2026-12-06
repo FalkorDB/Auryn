@@ -16,7 +16,6 @@ from __future__ import annotations
 import itertools
 import logging
 import time
-from collections import defaultdict
 from dataclasses import dataclass, replace
 from functools import partial
 
@@ -260,56 +259,8 @@ def _set_unresolved(node: GraphNode, count: int) -> GraphNode:
     return GraphNode(node.label, node.key, {**node.properties, "unresolved_calls": count})
 
 
-@dataclass(frozen=True)
-class _MethodDeclaration:
-    scope: tuple[str, ...]
-    receiver: str
-    name: str
-    params: tuple[str, ...]
-    associated: bool
-    receiver_path: str | None = None
-    trait: str | None = None
-    generics: tuple[str, ...] = ()
-    specialization: tuple[str, ...] = ()
-
-
-@dataclass(frozen=True)
-class _BindingDeclaration:
-    scope: tuple[str, ...]
-    kind: str
-    name: str
-    generics: tuple[str, ...] = ()
-    aliased: str = ""
-    specialization: str = ""
-
-
 def _rust_declarations(source, sha, paths):
-    """Only the inputs to method candidate selection and type-name binding, excluding bodies."""
-    methods: dict[tuple[str, str], list[_MethodDeclaration]] = defaultdict(list)
-    bindings: dict[tuple[str, str], list[_BindingDeclaration]] = defaultdict(list)
-
-    def collect(scope, location: tuple[str, ...]) -> None:
-        path = location[0]
-        for rt in scope.types:
-            bindings[path, rt.name].append(_BindingDeclaration(
-                location, rt.kind, rt.name, tuple(rt.type_parameters), rt.aliased, rt.alias_specialization,
-            ))
-            for method in rt.trait_methods:
-                methods[path, method.name].append(_MethodDeclaration(
-                    location, rt.name, method.name, tuple(p.type for p in method.parameters), method.is_associated,
-                ))
-        for impl in scope.impls:
-            receiver_path = impl.type_path or resolution._use_path_for(impl.type_name, scope.uses)
-            specialization = (impl.self_specialization, impl.trait_specialization)
-            for method in impl.methods:
-                methods[path, method.name].append(_MethodDeclaration(
-                    location, impl.type_name, method.name, tuple(p.type for p in method.parameters),
-                    method.is_associated, receiver_path, impl.trait_name, tuple(impl.type_parameters), specialization,
-                ))
-        for module in scope.modules:
-            bindings[path, module.name].append(_BindingDeclaration(location, "Module", module.name))
-            collect(module, (*location, module.name))
-
+    declarations = {}
     if paths:
         for suffix in _FILE_SUFFIXES:
             for path, blob in source.list_files(sha, suffix, set(_EXCLUDED_DIR_NAMES)):
@@ -317,8 +268,8 @@ def _rust_declarations(source, sha, paths):
                     continue
                 data = source.read_blob(blob)
                 if any(keyword in data for keyword in (b"impl", b"type", b"struct", b"enum", b"trait", b"mod")):
-                    collect(parse_source(data, path), (path,))
-    return methods, bindings
+                    declarations[path] = resolution.rust_declarations(parse_source(data, path))
+    return declarations
 
 
 def _changed_declarations(before, after):
@@ -343,31 +294,53 @@ def _specialization_change_forces_full(writer, proj_id, current_sha, changes, so
     if not present and not previous:
         return False
 
-    new_methods, new_bindings = _rust_declarations(source, target_sha, present)
-    old_methods, old_types = {}, {}
+    new_declarations = _rust_declarations(source, target_sha, present)
+    methods, bindings = [], []
     old_names = set()
     old_bindings = False
     if isinstance(source, WorkingTreeSource):
-        # The previous graph may include dirty files whose original bytes no longer exist.
-        # Use their old authored declarations as a conservative substitute for the Git pre-image.
-        for name, is_method, is_specialized in writer.ro_query(
-            "MATCH (f:File)-[:DEFINES]->(n) WHERE f.id IN $files "
-            "AND (n:Method OR n:TypeAlias OR n:Interface OR n:Struct OR n:Enum OR n:Module) "
-            "RETURN n.name, n:Method, n.id CONTAINS $marker OR n.alias_specialization <> ''",
-            {"files": [file_id(proj_id, path) for path in present | previous],
-             "marker": IMPL_SPECIALIZATION_MARKER},
-        ).result_set:
-            if is_specialized:
-                return True
-            if is_method:
-                old_names.add(name)
-            else:
-                old_bindings = True
+        # Git's base cannot describe files that were already dirty on the previous save.
+        # Compare against the fingerprints of the parsed files that authored the graph.
+        file_ids = {path: file_id(proj_id, path) for path in present | previous}
+        prior = dict(writer.ro_query(
+            "MATCH (f:File) WHERE f.id IN $files RETURN f.id, f.rust_declaration_digests_v1",
+            {"files": list(file_ids.values())},
+        ).result_set)
+        empty = resolution.declaration_digests({}, {})
+        method_files, binding_files = [], []
+        for path, fid in file_ids.items():
+            current_methods, current_bindings = new_declarations.get(path, ({}, {}))
+            method_digest, binding_digest = resolution.declaration_digests(current_methods, current_bindings)
+            # An earlier graph may not have fingerprints. Consult its authored declarations
+            # conservatively. An absent File node, in contrast, has no old declarations.
+            old_method, old_binding = prior.get(fid, empty) or (None, None)
+            if method_digest != old_method:
+                method_files.append(fid)
+                methods.extend(m for group in current_methods.values() for m in group)
+            if binding_digest != old_binding:
+                binding_files.append(fid)
+                bindings.extend(binding for group in current_bindings.values() for binding in group)
+        if method_files or binding_files:
+            for name, is_method, is_specialized in writer.ro_query(
+                "MATCH (f:File)-[:DEFINES]->(n) WHERE (f.id IN $method_files AND n:Method) "
+                "OR (f.id IN $binding_files AND (n:TypeAlias OR n:Interface OR n:Struct OR n:Enum OR n:Module)) "
+                "RETURN n.name, n:Method, n.id CONTAINS $marker OR n.alias_specialization <> ''",
+                {"method_files": method_files, "binding_files": binding_files, "marker": IMPL_SPECIALIZATION_MARKER},
+            ).result_set:
+                if is_specialized:
+                    return True
+                if is_method:
+                    old_names.add(name)
+                else:
+                    old_bindings = True
     else:
-        old_methods, old_types = _rust_declarations(source, current_sha, previous)
+        old_declarations = _rust_declarations(source, current_sha, previous)
+        for path in old_declarations.keys() | new_declarations.keys():
+            old_methods, old_types = old_declarations.get(path, ({}, {}))
+            new_methods, new_types = new_declarations.get(path, ({}, {}))
+            methods.extend(_changed_declarations(old_methods, new_methods))
+            bindings.extend(_changed_declarations(old_types, new_types))
 
-    methods = _changed_declarations(old_methods, new_methods)
-    bindings = _changed_declarations(old_types, new_bindings)
     if any(any(m.specialization) for m in methods) or any(binding.specialization for binding in bindings):
         return True
     binding_changed = bool(bindings) or old_bindings

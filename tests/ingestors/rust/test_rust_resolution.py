@@ -1446,6 +1446,37 @@ def test_fast_abstains_when_specialized_methods_are_ambiguous():
     assert not [edge for edge in edges if edge.rel_type == "CALLS" and edge.from_key["id"] in callers]
 
 
+def test_fast_does_not_pick_a_specialization_by_arity_before_deref():
+    nodes, edges = _resolve({"lib.rs": """
+        use std::ops::Deref;
+
+        struct Slot<T>(T);
+        impl Slot<u8> { fn read(&self, value: u8) -> u8 { value } }
+        impl Slot<u16> { fn read(&self) -> u8 { 2 } }
+
+        struct Inner;
+        impl Inner { fn read(&self) -> u8 { 9 } }
+        impl Deref for Slot<Inner> {
+            type Target = Inner;
+            fn deref(&self) -> &Inner { &self.0 }
+        }
+
+        fn caller(slot: &Slot<Inner>) -> u8 { slot.read() }
+    """})
+    caller = _nodes(nodes, "Function")["caller"].key["id"]
+    slot_methods = {
+        node.key["id"] for node in nodes
+        if node.label == "Method" and ".struct.slot`1.method.read(" in node.key["id"]
+    }
+    assert len(slot_methods) == 2
+    # Rust dereferences Slot<Inner> to call Inner::read; neither Slot specialization applies.
+    assert not [
+        edge for edge in edges
+        if edge.rel_type == "CALLS" and edge.from_key["id"] == caller
+        and edge.to_key["id"] in slot_methods
+    ]
+
+
 def test_fast_does_not_fall_back_to_a_function_when_foreign_impls_are_ambiguous():
     _, edges = _resolve({"lib.rs": """
         trait Build { fn build() -> Self; }

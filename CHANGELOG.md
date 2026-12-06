@@ -106,8 +106,12 @@ All notable changes to Auryn are documented here. The format is based on
 - **Rust method IDs distinguish specialized impls.** Written receiver reference qualifiers and
   generic arguments distinguish impl methods with the same name and signature. Ambiguous
   specialized calls stay unresolved in fast mode. Rust-analyzer can recover their edges during a
-  deep ingest. To refresh existing IDs, run `auryn forget .` (drops the graph and its embeddings)
-  and then `auryn ingest dir .` from the repository root.
+  deep ingest. To refresh existing IDs, forget the project (removing its indexed data and
+  embeddings), then repeat its original ingest command with the same backend, source, and options.
+  For a local directory ingested with defaults, run `auryn forget .` followed by `auryn ingest dir .`
+  from its root. With custom graph and project names, run `auryn forget --graph GRAPH --project PROJECT`
+  and `auryn ingest --graph-name GRAPH dir . --project-name PROJECT`, keeping any original depth,
+  filters, and resync trigger.
 - **Rust: a call to an external type's method no longer loses its edge when the type is named two
   ways.** `Arc::clone(&a)` made its `extern://rust/Arc::clone` placeholder a `Function` and
   `self.a.clone()` made the same id a `Method`; the node is written once, so the call site whose

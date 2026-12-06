@@ -47,6 +47,67 @@ def test_rust_ordinary_sibling_can_change_specialized_call_candidates(tmp_path, 
     assert [lang_report(report, "rust").result.files_parsed for report in reports] == [4, 4, 4]
 
 
+def test_rust_working_tree_distinguishes_body_saves_from_binding_changes(tmp_path, falkordb_connection):
+    repo = GitRepo.init(tmp_path / "repo")
+    path = "src/edited.rs"
+    ordinary = "pub struct Ordinary;"
+    alias = "pub type Ordinary = crate::Slot<String>;"
+
+    def edited_source(binding, value):
+        return f"{binding}\npub mod nested {{ pub fn unrelated() -> u8 {{ {value} }} }}\n"
+
+    repo.write({
+        "src/lib.rs": (
+            "pub struct Slot<T>(pub T); pub struct Other<T>(pub T); "
+            "pub trait Measure { fn project_metric(&self) -> u8; } "
+            "mod edited; mod specialized; mod generic; mod caller;"
+        ),
+        path: edited_source(ordinary, 1),
+        "src/specialized.rs": (
+            "impl crate::Measure for crate::edited::Ordinary { fn project_metric(&self) -> u8 { 2 } } "
+            "impl crate::Other<String> { pub fn known_specialization(&self) {} }"
+        ),
+        "src/generic.rs": "impl<T> crate::Slot<T> { pub fn project_metric(&self) -> u8 { 1 } }",
+        "src/caller.rs": "pub fn call(slot: &crate::Slot<u8>) -> u8 { slot.project_metric() }",
+    }).commit("known specialization and unrelated module")
+
+    project = "rust-worktree-binding-change"
+    graph = fresh_graph(falkordb_connection, "rust_worktree_binding_change")
+    try:
+        ingest_dir(GraphWriter(graph), repo.root, project=project)
+        parsed_counts = []
+        for value, binding in enumerate((ordinary, ordinary, alias, ordinary), start=2):
+            repo.write({path: edited_source(binding, value)})
+            report = ingest_dir(GraphWriter(graph), repo.root, project=project)
+            parsed_counts.append(lang_report(report, "rust").result.files_parsed)
+
+            full = fresh_graph(falkordb_connection, "rust_worktree_binding_full")
+            try:
+                ingest_dir(GraphWriter(full), repo.root, project=project)
+                assert_graphs_equal(dump(full), dump(graph), f"working-tree save {value}")
+            finally:
+                drop(full)
+
+            targets = graph.ro_query(
+                "MATCH (:Function {name:'call'})-[:CALLS]->(m:Method {name:'project_metric'}) "
+                "MATCH (f:File)-[:DEFINES]->(m) RETURN f.path"
+            ).result_set
+            unresolved = graph.ro_query(
+                "MATCH (c:Function {name:'call'}) RETURN c.unresolved_calls"
+            ).result_set
+            if binding == alias:
+                assert targets == []
+                assert unresolved == [[1]]
+            else:
+                assert targets == [["src/generic.rs"]]
+                assert unresolved == [[0]]
+
+        # Ordinary's impl in specialized.rs is in the incremental blast radius of edited.rs.
+        assert parsed_counts == [2, 2, 5, 5]
+    finally:
+        drop(graph)
+
+
 def test_rust_working_tree_recovers_caller_after_removing_dirty_specialization(tmp_path, falkordb_connection):
     repo = GitRepo.init(tmp_path / "repo")
     repo.write({
