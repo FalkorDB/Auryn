@@ -12,7 +12,7 @@ The commands fall into six groups:
 | **Hooks** | `hooks list`, `hooks new`, `hooks enable`, `hooks disable` |
 | **Keep fresh** | `sync`, `watch` |
 | **Manage what's ingested** | `list`, `forget`, `stats` |
-| **Use the graph** | `mcp`, `view` |
+| **Use the graph** | `mcp`, `view`, `embed`, `impact`, `reachable-cves` |
 
 **Shared FalkorDB connection options** (on the connecting commands): `--host`, `--port`,
 `--username`, `--password`, `--ssl`, and (where a single graph is targeted) `--graph-name` (the
@@ -237,6 +237,14 @@ range via `--base/--head`, or `--staged`), maps changed lines to graph symbols, 
 reverse-dependency closure: direct + transitive callers, API endpoints reached, tests covering it,
 and cross-service consumers. `--json` for a PR bot; `--fail-on none|any|cross-service|endpoint`
 exits non-zero to gate a merge in CI. `--graph-name` + connection options.
+
+### `reachable-cves`
+"Which dependency CVEs can my code actually reach?" — reads the tree's dependency manifests (an SBOM
+across Go/PyPI/npm/crates.io), looks each package up in the public [OSV](https://osv.dev) database,
+and keeps only the CVEs whose package is reachable from an entrypoint (HTTP/gRPC handler or `main`)
+in the ingested graph — filtering the lockfile noise an ordinary scanner floods you with. Report-time
+only; nothing is written to the graph. `--all` also lists the filtered-unreachable CVEs; `--json` for
+a bot; `--graph-name` + connection options.
 
 ---
 
