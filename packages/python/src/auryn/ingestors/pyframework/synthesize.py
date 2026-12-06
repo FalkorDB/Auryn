@@ -55,9 +55,10 @@ def parse_routes(decorator: str) -> list[RouteInfo]:
     path = _first_str_arg(expr)
     if path is None or _is_mock_receiver(expr.func.value):
         return []
-    # The dotted target of a `@x.patch("pkg.mod.func")` test decorator is not an HTTP route. A
-    # path without a leading slash ("{item_id}", "items") is kept: a router prefix supplies it.
-    if _DOTTED_NAME.fullmatch(path):
+    # The dotted target of a `@patcher.patch("pkg.mod.func")` test decorator is not an HTTP route.
+    # Only for `patch`: a path without a leading slash ("{item_id}", "items.json") is kept on the
+    # other verbs, since a router prefix completes it.
+    if attr == "patch" and _DOTTED_NAME.fullmatch(path):
         return []
     if attr in _METHOD_VERBS:
         return [RouteInfo(attr.upper(), path, "fastapi")]

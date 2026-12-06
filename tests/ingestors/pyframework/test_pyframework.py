@@ -63,10 +63,15 @@ def test_only_the_immediate_receiver_marks_a_test_double():
     assert parse_routes("api.mock.get('/x')") == [RouteInfo("GET", "/x", "fastapi")]
 
 
-def test_a_dotted_python_name_is_not_a_route_path():
-    assert parse_routes("client.get('some.dotted.name')") == []
+def test_a_dotted_python_name_is_not_a_patch_route():
     assert parse_routes("patcher.patch('nova.utils.execute')") == []
     assert parse_routes("router.get('')") == [RouteInfo("GET", "", "fastapi")]
+
+
+def test_a_dotted_path_under_a_router_prefix_is_kept():
+    # Blueprint(url_prefix="/assets") + @bp.route("items.json") serves /assets/items.json
+    assert parse_routes("bp.route('items.json')") == [RouteInfo("GET", "items.json", "flask")]
+    assert parse_routes("router.get('v1.users')") == [RouteInfo("GET", "v1.users", "fastapi")]
 
 
 def test_a_path_without_a_leading_slash_is_kept_for_a_router_prefix():
