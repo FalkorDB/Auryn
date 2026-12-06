@@ -594,6 +594,53 @@ def test_the_forkserver_is_left_alone_while_another_pool_uses_it(monkeypatch):
         jedi_engine._abandon(_Pool())
         assert killed == []
         monkeypatch.setattr(cfp, "_threads_wakeups", {ours: _Wakeup()})
+        monkeypatch.setattr(jedi_engine.multiprocessing, "active_children", lambda: [])
+        jedi_engine._abandon(_Pool())
+        assert killed == [True]
+    finally:
+        stuck.set()
+
+
+def test_the_forkserver_is_left_alone_while_another_child_process_lives(monkeypatch):
+    """A multiprocessing.Pool or a forkserver-context Process elsewhere in the process may share the
+    forkserver without any executor thread: a live child that isn't one of our workers keeps it."""
+    import concurrent.futures.process as cfp
+    import threading
+
+    from auryn.ingestors.python import jedi_engine
+
+    class _Wakeup:
+        def wakeup(self):
+            pass
+
+    class _Proc:
+        def __init__(self, pid):
+            self.pid = pid
+
+        def kill(self):
+            pass
+
+    stuck = threading.Event()
+    ours = threading.Thread(target=stuck.wait, daemon=True)
+    ours.start()
+    monkeypatch.setattr(cfp, "_threads_wakeups", {ours: _Wakeup()})
+    monkeypatch.setattr(jedi_engine, "_ABANDON_GRACE_SECONDS", 0.05)
+    killed = []
+    monkeypatch.setattr(jedi_engine, "_kill_forkserver", lambda: killed.append(True))
+
+    class _Pool:
+        _processes = {1: _Proc(1001)}
+        _executor_manager_thread = ours
+
+        def shutdown(self, wait=True, cancel_futures=False):
+            pass
+
+    try:
+        monkeypatch.setattr(jedi_engine.multiprocessing, "active_children", lambda: [_Proc(1001), _Proc(2002)])
+        jedi_engine._abandon(_Pool())
+        assert killed == []
+        # only our own (killed, not yet reaped) worker left: the forkserver is ours to stop
+        monkeypatch.setattr(jedi_engine.multiprocessing, "active_children", lambda: [_Proc(1001)])
         jedi_engine._abandon(_Pool())
         assert killed == [True]
     finally:

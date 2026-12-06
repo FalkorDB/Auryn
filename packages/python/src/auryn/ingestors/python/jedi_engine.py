@@ -13,6 +13,7 @@ _jedi_sync_at) and hands this oracle that directory; module paths are repo-relat
 from __future__ import annotations
 
 import logging
+import multiprocessing
 import os
 import signal
 import threading
@@ -280,9 +281,10 @@ def _abandon(pool) -> None:
         return
     manager.join(_ABANDON_GRACE_SECONDS)
     if manager.is_alive():
-        if _other_pools_alive(manager):
-            # the forkserver is shared: killing it would break every other pool in the process
-            logger.warning("Jedi worker pool did not shut down and other process pools are running; "
+        if _forkserver_in_use_elsewhere(manager, procs):
+            # the forkserver is shared: killing it would break every other user in the process
+            logger.warning("Jedi worker pool did not shut down and other process pools or child "
+                           "processes are running; "
                            "leaving the forkserver alone, so the process may not exit on its own")
             return
         _kill_forkserver()
@@ -291,14 +293,24 @@ def _abandon(pool) -> None:
             logger.warning("Jedi worker pool did not shut down; the process may not exit on its own")
 
 
-def _other_pools_alive(manager) -> bool:
-    """True when another ProcessPoolExecutor in this process still has a live manager thread."""
+def _forkserver_in_use_elsewhere(manager, procs) -> bool:
+    """True when anything else in this process may be using the forkserver: another
+    ProcessPoolExecutor with a live manager thread, or a live child process that is not one of this
+    pool's workers (a multiprocessing.Pool's workers, a Process from a forkserver context).
+
+    This is a snapshot taken right before the kill. A pool that starts in the moment between the
+    two can't be ruled out without a lock every forkserver user in the process would have to take,
+    which code outside Auryn never would; the kill runs only after a full stall timeout plus the
+    grace period, when the alternative is a process that never exits."""
     try:
         from concurrent.futures import process
 
-        return any(t is not manager and t.is_alive() for t in list(process._threads_wakeups))
+        if any(t is not manager and t.is_alive() for t in list(process._threads_wakeups)):
+            return True
+        ours = {p.pid for p in procs}
+        return any(c.pid not in ours for c in multiprocessing.active_children())
     except Exception:
-        return True  # can't tell: don't risk breaking another pool
+        return True  # can't tell: don't risk breaking another user
 
 
 def _kill_forkserver() -> None:
