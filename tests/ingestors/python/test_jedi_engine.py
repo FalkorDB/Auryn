@@ -421,6 +421,17 @@ _LOCAL_ALIASES = {
         "pkg/c.py": "import sys\n\nfrom pkg import lib\n\nif sys.platform == 'win32':\n    f = lib.x\nelse:\n    f = lib.y\n",
         "pkg/m.py": "from pkg import c\n\n\ndef go():\n    c.f()\n",
     }, "python://demo/module/pkg.m.func.go()"),
+    # one alias, but its right-hand side's module is imported two ways (and the targets share a
+    # decorator's wrapper, so they infer to one value)
+    "rhs_imported_two_ways": ({
+        "pkg/__init__.py": "",
+        "pkg/lib.py": "def deco(fn):\n    def wrapper(*a):\n        return fn(*a)\n    return wrapper\n",
+        "pkg/a.py": "from pkg.lib import deco\n\n\n@deco\ndef execute():\n    pass\n",
+        "pkg/b.py": "from pkg.lib import deco\n\n\n@deco\ndef execute():\n    pass\n",
+        "pkg/u.py": "try:\n    from pkg import a as impl\nexcept ImportError:\n    from pkg import b as impl\n\n"
+                    "execute = impl.execute\n",
+        "pkg/m.py": "from pkg import u\n\n\ndef go():\n    u.execute()\n",
+    }, "python://demo/module/pkg.m.func.go()"),
 }
 
 

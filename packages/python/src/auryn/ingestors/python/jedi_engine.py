@@ -174,10 +174,15 @@ def _goto_callee(script: "jedi.Script", line: int, col: int, project: "jedi.Proj
             # `_ = factory.primary`: the call runs what the getter returned, not the getter. Bind
             # nothing: the alias's own name may also be a project def it rebinds (`f = x.prop`).
             return None
+        several = len({(str(d.module_path), d.line) for d in named}) > 1
+        if several and target is not first:
+            # an alias's right-hand side names several definitions (its module imported two ways
+            # in try/except): picking one would be a guess, even when they infer to one value
+            return None
         rhs = _project_module_alias_rhs(target, script, line, col, project)
         if rhs is None:
             return (target.full_name, target.module_name, str(target.module_path))
-        if len({(str(d.module_path), d.line) for d in named}) > 1:
+        if several:
             # assigned on several branches (`if win: f = a.x else: f = a.y`): even when both
             # infer to one shared value (a decorator's wrapper), following one would be a guess
             return None
