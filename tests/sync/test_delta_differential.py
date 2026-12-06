@@ -750,6 +750,44 @@ def _build_rust(repo: GitRepo) -> list[str]:
     repo.write({"alias_m.rs": "pub type M = std::collections::BTreeMap<u8, u8>;\n"})
     shas.append(repo.commit("c33 retarget M = BTreeMap (alias file ONLY) -> the caller's extern follows"))
 
+    repo.write({
+        "alias_chain_b.rs": "pub type B2 = Pool;\n",
+        "alias_chain_a.rs": "pub type A2 = B2;\n",
+        "alias_chain_caller.rs": "pub fn chain() -> i32 {\n    A2::make()\n}\n",
+    })
+    shas.append(repo.commit("c34 add a chain A2 = B2 = Pool (one file each) + a caller of A2::make()"))
+
+    repo.write({"alias_chain_b.rs": "pub type B2 = Other;\n"})
+    shas.append(repo.commit("c35 retarget the INNER link B2 = Other -> the caller through A2 re-resolves"))
+
+    repo.write({
+        "alias_marker.rs": "pub trait Marker {}\n",
+        "alias_r.rs": "pub type R = Pool;\n",
+        "alias_r_impl.rs": "impl Marker for R {}\n",
+    })
+    shas.append(repo.commit("c36 add a METHODLESS impl Marker for R (R = Pool): Pool IMPLEMENTS Marker"))
+
+    repo.write({"alias_r.rs": "pub type R = Other;\n"})
+    shas.append(repo.commit("c37 retarget R = Other (alias file ONLY) -> Other IMPLEMENTS Marker, not Pool"))
+
+    repo.write({
+        "alias_d.rs": "pub type D = Pool;\n",
+        "alias_d_caller.rs": "pub fn disp() -> i32 {\n    D::make()\n}\n",
+    })
+    shas.append(repo.commit("c38 add type D = Pool + a caller of D::make()"))
+
+    repo.write({"alias_d_struct.rs": "pub mod dmod {\n    pub struct D;\n    impl D {\n        pub fn make() -> i32 {\n            9\n        }\n    }\n}\n"})
+    shas.append(repo.commit("c39 add a real struct D (new file) -> it wins the name; the caller re-binds to it"))
+
+    repo.rm("alias_d_struct.rs")
+    shas.append(repo.commit("c40 delete the real D -> the caller falls back to the alias"))
+
+    repo.write({"impl_move.rs": "pub trait Marker2 {}\nimpl Marker2 for Pool {}\n"})
+    shas.append(repo.commit("c41 add a methodless impl Marker2 for Pool in its own file"))
+
+    repo.write({"impl_move.rs": "pub trait Marker2 {}\nimpl Marker2 for Other {}\n"})
+    shas.append(repo.commit("c42 the impl file moves the impl to Other (no alias) -> Pool's edge goes"))
+
     return shas
 
 

@@ -11,11 +11,18 @@ All notable changes to Auryn are documented here. The format is based on
   PageTree<..>;` becomes a `TypeAlias` node (with the right-hand side as `aliased`) and a `DEPENDS_ON`
   to the type it names. `CowBTree::from_sorted()`, a `t: Tree` receiver, and `impl Default for
   CowBTree` now reach `PageTree`'s methods instead of a fake `extern://rust/CowBTree::..`
-  placeholder or a foreign-type stub. A call through an alias of an external type is named by
-  that type (`Map::new()` with `type Map = HashMap<..>` -> `HashMap::new`). Callers and impl
-  methods bound through an alias carry a `DEPENDS_ON` to it, so retargeting the alias re-resolves
-  them on an incremental resync. A real type wins a name tie over a same-named alias. On FalkorDB:
-  143 aliases, 96 fake placeholders gone, 43 calls newly reach a project method.
+  placeholder or a foreign-type stub. A qualified target (`crate::pool::Pool`) resolves by its last
+  segment. A call through an alias of an external type is named by that type (`Map::new()` with
+  `type Map = HashMap<..>` -> `HashMap::new`). An alias that is not a type path (`(Pool, u8)`,
+  `[Item; 2]`, `*mut Wrapper`) names no type, so nothing binds through it, never to its element type.
+  A real type wins a name tie over a same-named alias. Callers and impl methods bound through an
+  alias depend on every alias in the chain, so an incremental resync re-resolves them when any link
+  is retargeted, and also when a new real type takes the alias's name. On FalkorDB: 143 aliases.
+  Of the 221 CALLS that went to an alias-named placeholder, 139 now name the aliased external type,
+  20 reach the project method, and 62 are dropped (turbofish calls, raw-pointer aliases, enum-variant
+  constructors), so 96 placeholder nodes are gone. 43 calls newly reach a project method. An existing graph picks up aliases as their files
+  change; to index them all at once, `auryn forget` the repo (this drops its graph, embeddings
+  included) and ingest it again.
 - **Compact, budgeted agent answers + a one-call `ask` tool (#845).** `locate` and the
   natural-language `ask` tool return compact text by default — one `L<line>  name(signature)` line
   per node under its file, with the call-site lines and code that make each answer citable, tests
@@ -78,6 +85,9 @@ All notable changes to Auryn are documented here. The format is based on
   `Graph::get_label_id_mut -> Graph::new` for `VersionedMatrix::<bool>::new`), resolves ones such as
   `Matrix::<bool>::new` to `Matrix::new`, and folds 15 turbofish placeholder ids into their plain form.
 - **Rust: the SCIP deep pass no longer attributes a nested `fn`'s calls to the enclosing function (#935).** The fast parse skips block-local named functions and the Rust deep pass is un-gated, so a rust-analyzer reference inside a nested `fn` resolved against the enclosing (or a same-line) indexed function, adding a false `CALLS` edge. The parser now records each nested function's byte span and the shared resolver drops references contained in one before caller attribution; outer macro and generic calls stay eligible. Completes #924 for SCIP-derived edges.
+- **Rust incremental: moving a methodless impl no longer leaves a stale `IMPLEMENTS` edge.** Editing
+  `impl Marker for Pool {}` into `impl Marker for Other {}` kept `Pool IMPLEMENTS Marker` when `Pool`'s
+  own file was not re-synced. The read-back now claims every impl edge the edited file authored.
 - **Rust: a call to an external type's method no longer loses its edge when the type is named two
   ways.** `Arc::clone(&a)` made its `extern://rust/Arc::clone` placeholder a `Function` and
   `self.a.clone()` made the same id a `Method`; the node is written once, so the call site whose

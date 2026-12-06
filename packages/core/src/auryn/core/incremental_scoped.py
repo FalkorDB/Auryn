@@ -1016,6 +1016,18 @@ def read_authored_fingerprints(writer: GraphWriter, spec: ScopedSpec, emit_file_
             if rel in impl_rels and src not in emit_set:
                 continue
             edge_fps[edge_key(GraphEdge(rel, fl, {"id": fid}, tl, {"id": tid}, {}))] = fp
+    # ... and the converse: a `type_impl_rels` edge an EMIT file authored is that file's to re-author,
+    # even when its source type is owned by a file outside the emit set. Editing `impl Marker for Pool {}`
+    # into `impl Marker for Other {}` (or retargeting the alias an impl names) moves the edge off `Pool`,
+    # whose file isn't re-emitted -- without this read the stale `Pool IMPLEMENTS Marker` is never
+    # diffed away (incremental != full). One scan of the impl rel types, matched by provenance stamp.
+    if spec.type_impl_rels and emit_file_ids:
+        for rel, fl, fid, tl, tid, fp in writer.ro_query(
+            f"MATCH (a)-[r:{'|'.join(spec.type_impl_rels)}]->(b) WHERE r._src_file IN $fids "
+            f"RETURN type(r), {semantic_label('a')}, a.id, {semantic_label('b')}, b.id, r._fingerprint",
+            {"fids": list(emit_file_ids)},
+        ).result_set:
+            edge_fps[edge_key(GraphEdge(rel, fl, {"id": fid}, tl, {"id": tid}, {}))] = fp
     # provenance edges (source = a File in the emit set): DEFINES/DECLARES.
     if prov and emit_file_ids:
         for rel, fid, tl, tid, fp in writer.ro_query(

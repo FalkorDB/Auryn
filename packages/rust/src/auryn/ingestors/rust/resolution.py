@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 
 from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.ingestors.rust import cargo, ids
-from auryn.ingestors.rust.raw_model import RawCall, RawConst, RawField, RawFunction, RawType, SourceRange
+from auryn.ingestors.rust.raw_model import RawCall, RawConst, RawFunction, RawType, SourceRange
 
 _IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 # ADR 0004 -- classifying an unresolved (nameable) call. A path whose leading segment is one of
@@ -145,8 +145,8 @@ class _Callable:
     file_id: str = ""  # the File that DEFINES this callable (per-file provenance for delta-sync, ADR 0005)
     impl_generics: tuple[str, ...] = ()  # generics from the enclosing impl block (`impl<T> Foo<T>`),
     # merged with the method's own + owning-type generics when flagging dynamic dispatch (#792)
-    impl_alias_id: str | None = None  # the alias an `impl P` bound through (P = Pool): a DEPENDS_ON edge,
-    # so retargeting P re-resolves this method's file (the alias is its reverse-dependency handle)
+    impl_alias_ids: tuple[str, ...] = ()  # the aliases an `impl P` bound through (P = Pool): DEPENDS_ON
+    # edges, so retargeting P re-resolves this method's file (each alias is a reverse-dependency handle)
 
 
 @dataclass
@@ -286,7 +286,8 @@ def callable_locations(raw_files, project_id: str) -> list[CallableLocation]:
     no_alias_index = _without_aliases(type_index)
     for impl_file_id, impl, impl_uses in c.impls:
         qualified, explicit = _foreign_type_qualified(impl, impl_uses, no_alias_index, project_modules)
-        owner = None if explicit else _alias_target(_resolve_target(impl.type_name, type_index), type_index)
+        owner, _ = (None, None) if explicit else _bind_type(_resolve_target(impl.type_name, type_index),
+                                                             type_index, project_modules)
         if owner is None:
             # Foreign-type impl (#861): key the methods under the SAME per-crate stub id the full
             # pass authors, so deep-pass CALLS edges land on the real nodes (byte-identical ids).
@@ -453,9 +454,8 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
         # A project type wins ONLY for a non-explicit (bare, non-use-bound) name -- an ordinary
         # inherent/trait impl on a local type. An explicitly qualified/`use`-bound foreign target
         # skips the project lookup so a same-named project type can't capture its methods (#886).
-        named = None if explicit else _resolve_target(impl.type_name, type_index)
-        owner = _alias_target(named, type_index)
-        impl_alias_id = named.type_id if named is not None and named.kind == "TypeAlias" else None
+        owner, walk = (None, _AliasWalk()) if explicit else _bind_type(
+            _resolve_target(impl.type_name, type_index), type_index, project_modules)
         if owner is None:
             if qualified is None or not impl.methods:
                 continue  # blanket/primitive/project-dangling impl, or nothing to land -- as before
@@ -476,7 +476,7 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
             mid = ids.method_id(owner.type_id, m.name, [p.type for p in m.parameters], trait_name=impl.trait_name)
             callables.append(_Callable(mid, "Method", owner.scope_id, owner.type_id, owner.kind, owner.type_id, m,
                                        file_id=impl_file_id, impl_generics=tuple(impl.type_parameters),
-                                       impl_alias_id=impl_alias_id))
+                                       impl_alias_ids=walk.via))
             method_index[m.name].append((owner.type_id, mid, owner.name, len(m.parameters), not m.is_associated))
 
     # free functions.
@@ -574,9 +574,10 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
         type_texts = [cal.raw.return_type] + [p.type for p in cal.raw.parameters]
         via_alias = {str(it.to_key["id"]) for it in call_items
                      if isinstance(it, GraphEdge) and it.rel_type == "DEPENDS_ON"}
-        if cal.impl_alias_id is not None and cal.impl_alias_id not in via_alias:
-            via_alias.add(cal.impl_alias_id)
-            yield GraphEdge("DEPENDS_ON", cal.label, {"id": cal.id}, "TypeAlias", {"id": cal.impl_alias_id})
+        for alias_id in cal.impl_alias_ids:
+            if alias_id not in via_alias:
+                via_alias.add(alias_id)
+                yield GraphEdge("DEPENDS_ON", cal.label, {"id": cal.id}, "TypeAlias", {"id": alias_id})
         yield from _depends_on(cal.label, cal.id, type_texts, type_index, cal.self_type_id, via_alias)
 
 
@@ -720,39 +721,77 @@ def _resolve_target(name: str | None, type_index: dict[str, list[_TypeEntry]]) -
     return min(matches, key=lambda m: (m.kind == "TypeAlias", m.type_id))
 
 
-def _alias_target(e: _TypeEntry | None, type_index: dict[str, list[_TypeEntry]]) -> _TypeEntry | None:
-    """`e` itself, or -- for a TypeAlias -- the project type its right-hand side names (the head of
-    `PageTree<Leaf<N>, B>`), followed through alias chains. None when an alias names no project type
-    (`type Map = HashMap<K, V>`): its methods are another crate's; a cycle or a non-type alias
-    (`type Pair = (u8, u8)`) gives no owner either."""
+@dataclass(frozen=True)
+class _AliasWalk:
+    """Where a TypeAlias chain leads. `via`: every alias traversed (outermost first) -- each one is a
+    DEPENDS_ON of whatever binds through the chain, so retargeting ANY link re-resolves it on an
+    incremental resync. `owner`: the project type the chain ends at. `foreign`: the path segments of
+    the non-project type it ends at (`("std", "collections", "HashMap")`). Both empty for a cycle, a
+    dangling project path, or a right-hand side that is not a type path (`(Pool, u8)`, `[Item; 2]`,
+    `*mut Wrapper`, `&'a T`, `dyn Tr`, `fn()`): those name no type, so nothing binds through them --
+    never their element/pointee type."""
+    via: tuple[str, ...] = ()
+    owner: _TypeEntry | None = None
+    foreign: tuple[str, ...] = ()
+
+
+# A type path, optionally absolute (`::std::collections::HashMap`).
+_PLAIN_PATH_RE = re.compile(r"(?:::)?[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*")
+
+
+def _type_path_head(text: str | None) -> list[str] | None:
+    """The segments of a type path with optional generic arguments (`crate::a::Pool<K, V>` ->
+    `["crate", "a", "Pool"]`), or None for any other type shape -- a tuple, array, slice, pointer,
+    reference, trait object, fn pointer, or an associated-type projection (`Foo<T>::Out`)."""
+    text = (text or "").strip()
+    head, lt, _ = text.partition("<")
+    head = head.strip()
+    if lt and not text.endswith(">"):
+        return None  # `Foo<T>::Assoc`: the generic args are not the end of the path
+    if not _PLAIN_PATH_RE.fullmatch(head):
+        return None
+    return [seg for seg in head.split("::") if seg]
+
+
+def _walk_alias(e: _TypeEntry | None, type_index: dict[str, list[_TypeEntry]],
+                project_modules=frozenset()) -> _AliasWalk:
+    """Follow `e` (a TypeAlias) to what its right-hand side names. A bare name (`Pool`) or a
+    project-rooted path (`crate::pool::Pool`, `pool::Pool`) resolves by its last segment; any other
+    path (`std::collections::HashMap`, `serde_json::Value`) is foreign, even when a project type shares
+    its last segment. A bare name with no project type (`HashMap`, brought in by a `use`) is foreign."""
+    via: list[str] = []
     seen: set[str] = set()
     while e is not None and e.kind == "TypeAlias":
         if e.type_id in seen:
-            return None
+            return _AliasWalk(tuple(via))  # a cycle names nothing
         seen.add(e.type_id)
-        names = _referenced_names(e.raw.aliased)
-        e = _resolve_target(names[0], type_index) if names else None
-    return e
-
-
-def _foreign_alias_text(e: _TypeEntry | None, type_index: dict[str, list[_TypeEntry]]) -> str | None:
-    """The right-hand side of the alias chain ending at a NON-project type (`std::collections::HashMap<K, V>`
-    for `type Map = std::collections::HashMap<K, V>`), or None when `e` is not an alias or the chain
-    reaches a project type (then `_alias_target` owns it) or cycles."""
-    if e is None or e.kind != "TypeAlias" or _alias_target(e, type_index) is not None:
-        return None
-    seen: set[str] = set()
-    while e.kind == "TypeAlias" and e.type_id not in seen:
-        seen.add(e.type_id)
-        names = _referenced_names(e.raw.aliased)
-        nxt = _resolve_target(names[0], type_index) if names else None
+        via.append(e.type_id)
+        segs = _type_path_head(e.raw.aliased)
+        if not segs:
+            return _AliasWalk(tuple(via))
+        project_rooted = len(segs) > 1 and (segs[0] in _PROJECT_PATH_ROOTS or segs[0] in project_modules)
+        nxt = _resolve_target(segs[-1], type_index) if len(segs) == 1 or project_rooted else None
         if nxt is None:
-            return e.raw.aliased or None
+            # a project-rooted miss is intra-project dangling: no owner, and nothing foreign to name
+            return _AliasWalk(tuple(via), foreign=() if project_rooted else tuple(segs))
         e = nxt
-    return None
+    return _AliasWalk(tuple(via), owner=e)
 
 
-_PLAIN_PATH_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*")
+def _bind_type(e: _TypeEntry | None, type_index, project_modules=frozenset()) -> tuple[_TypeEntry | None, _AliasWalk]:
+    """(the project type `e` stands for, its alias walk): `e` itself for a concrete type, the chain's
+    owner for an alias (None when the alias names no project type)."""
+    if e is None or e.kind != "TypeAlias":
+        return e, _AliasWalk()
+    walk = _walk_alias(e, type_index, project_modules)
+    return walk.owner, walk
+
+
+def _via(walk: _AliasWalk) -> dict:
+    """Marks a call resolved THROUGH aliases (`_via_alias`: every traversed alias id). `_resolve_calls`
+    turns it into the caller's DEPENDS_ON -> TypeAlias edges, which put the caller in each alias's
+    reverse-dependency closure, so retargeting any link re-resolves this call (incremental == full)."""
+    return {"_via_alias": walk.via} if walk.via else {}
 
 
 def _without_aliases(type_index: dict[str, list[_TypeEntry]]) -> dict[str, list[_TypeEntry]]:
@@ -904,13 +943,6 @@ def _extern_path_label(segs: list[str]) -> str:
     return "Method" if owner[:1].isupper() or owner in _PRIMITIVE_TYPES else "Function"
 
 
-def _via(tgt: _TypeEntry | None) -> dict:
-    """Marks a call resolved THROUGH an alias (`_via_alias`: the alias's id). `_resolve_calls` turns it into
-    the caller's DEPENDS_ON -> TypeAlias, which puts the caller in the alias's reverse-dependency closure,
-    so retargeting the alias re-resolves this call on an incremental resync (incremental == full)."""
-    return {"_via_alias": tgt.type_id} if tgt is not None and tgt.kind == "TypeAlias" else {}
-
-
 def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index, function_index,
                   method_index, project_modules, caller_crate_id: str = ""):
     """A resolved local target `(target_id, target_label, extra_props)`, an `_External` placeholder
@@ -943,12 +975,11 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
                 return mid, "Method", {}
         elif q:
             tgt = _resolve_target(q, type_index)
-            foreign_alias = _foreign_alias_text(tgt, type_index)
-            if tgt is not None and foreign_alias is None:
-                owner = _alias_target(tgt, type_index)
-                mid = _method_on_type(owner.type_id, call.name, method_index) if owner is not None else None
+            owner, walk = _bind_type(tgt, type_index, project_modules)
+            if owner is not None:
+                mid = _method_on_type(owner.type_id, call.name, method_index)
                 if mid:
-                    return mid, "Method", {"receiver_type": owner.name, **_via(tgt)}
+                    return mid, "Method", {"receiver_type": owner.name, **_via(walk)}
             else:
                 # `DynNode::assoc()` / `foo::Thing::assoc()` where the type is a foreign one a local
                 # impl extends (#861). A fully-qualified path keys the exact per-crate stub first, so
@@ -960,21 +991,19 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
                     mid = _foreign_method(call.name, method_index,
                                           owner_type_id=ids.foreign_type_id(caller_crate_id, qpath))
                     if mid:
-                        return mid, "Method", {"receiver_type": q}
+                        return mid, "Method", {"receiver_type": q, **_via(walk)}
                 mid = _foreign_method(call.name, method_index, owner_name=q)
                 if mid:
-                    return mid, "Method", {"receiver_type": q, **_via(tgt)}
-            if foreign_alias is not None:
-                # `Map::new()` with `type Map = std::collections::HashMap<..>`: the callee is the ALIASED
-                # type's, named as a direct `std::collections::HashMap::new()` call would name it -- never
-                # dropped as intra-project dangling just because `Map` is a project name.
-                head = foreign_alias.split("<", 1)[0].strip()
-                if not _PLAIN_PATH_RE.fullmatch(head):
-                    return None  # `type Pair = (u8, u8)`, `type F = fn()`, `&'a T`: nothing to name
-                hit = _external_path(RawCall(name=call.name, kind="path", path=head), type_index, project_modules)
-                if hit is not None:
-                    hit.extra.update(_via(tgt))
-                return hit
+                    return mid, "Method", {"receiver_type": q, **_via(walk)}
+                if walk.foreign:
+                    # `Map::new()` with `type Map = std::collections::HashMap<..>`: the callee is the ALIASED
+                    # type's, named as a direct `std::collections::HashMap::new()` call would name it --
+                    # never dropped as intra-project dangling just because `Map` is a project name.
+                    hit = _external_path(RawCall(name=call.name, kind="path", path="::".join(walk.foreign)),
+                                         type_index, project_modules)
+                    if hit is not None:
+                        hit.extra.update(_via(walk))
+                    return hit
         cands = function_index.get(call.name)  # a `module::func()` free-function call
         if cands:
             return sorted(cands)[0][0], "Function", {}
@@ -992,13 +1021,13 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
         rtype = member_types.get(recv)
         if rtype is not None:
             names = _referenced_names(rtype)
+            walks: dict[str, _AliasWalk] = {}  # receiver type name -> its alias walk (empty for a concrete type)
             for tn in names:
-                tgt = _resolve_target(tn, type_index)
-                owner = _alias_target(tgt, type_index)
+                owner, walks[tn] = _bind_type(_resolve_target(tn, type_index), type_index, project_modules)
                 if owner is not None:
                     mid = _method_on_type(owner.type_id, call.name, method_index)
                     if mid:
-                        return mid, "Method", {"receiver_type": owner.name, **_via(tgt)}
+                        return mid, "Method", {"receiver_type": owner.name, **_via(walks[tn])}
             # A foreign receiver type whose method a local `impl Trait for <foreign>` block defined
             # (#861) -- resolve to the real method instead of an extern placeholder. A fully-qualified
             # receiver (`x: foo::Thing`) keys the exact per-crate stub, so two same-leaf foreign types
@@ -1015,7 +1044,8 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
                 mid = _foreign_method(call.name, method_index, owner_name=tn,
                                       arg_count=call.arg_count, require_self=True)
                 if mid:
-                    return mid, "Method", {"receiver_type": tn}
+                    # a local impl on a foreign alias (`impl Tally for Map`): still bound through `Map`
+                    return mid, "Method", {"receiver_type": tn, **_via(walks.get(tn, _AliasWalk()))}
             # Receiver's type is known but no project type owns the method. If its head (outermost)
             # type is a project type, this is an intra-project dangling call -> drop; otherwise the
             # receiver is an external type (`String`, `Vec`, another crate's) -> a nameable method.
@@ -1025,14 +1055,11 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
                 # `m: Map` with `type Map = HashMap<..>`: name the method by the aliased type
                 # (`HashMap::len`). A non-path alias -- a tuple `(K, u64)`, a raw pointer `*mut T` --
                 # names no type, so the call is dropped rather than pinned on an element type.
-                alias = _resolve_target(head, type_index)
-                aliased = (_foreign_alias_text(alias, type_index) or "").split("<", 1)[0].strip()
-                if not _PLAIN_PATH_RE.fullmatch(aliased):
+                walk = walks.get(head) or _AliasWalk()
+                if not walk.foreign or walk.foreign[-1] in type_index:
                     return None
-                head = aliased.rsplit("::", 1)[-1]
-                if head in type_index:
-                    return None
-                via = _via(alias)
+                head = walk.foreign[-1]
+                via = _via(walk)
             if head is None:
                 return None
             qualified = f"{head}::{call.name}"
@@ -1144,10 +1171,10 @@ def _resolve_calls(cal: _Callable, type_fields, type_index, function_index, meth
             # Unresolved but nameable (stdlib / other-crate / external type): a placeholder node
             # keyed by its cross-repo linkage, reached by an ordinary CALLS edge (ADR 0004). A
             # later ingest of the defining repo heals the edge onto the real node (core reconcile).
-            ext_alias = hit.extra.pop("_via_alias", None)
-            if ext_alias is not None and ext_alias not in emitted:
-                emitted.add(ext_alias)
-                items.append(GraphEdge("DEPENDS_ON", cal.label, {"id": cal.id}, "TypeAlias", {"id": ext_alias}))
+            for ext_alias in hit.extra.pop("_via_alias", ()):
+                if ext_alias not in emitted:
+                    emitted.add(ext_alias)
+                    items.append(GraphEdge("DEPENDS_ON", cal.label, {"id": cal.id}, "TypeAlias", {"id": ext_alias}))
             if hit.eid in emitted:
                 continue
             emitted.add(hit.eid)
@@ -1161,10 +1188,10 @@ def _resolve_calls(cal: _Callable, type_fields, type_index, function_index, meth
                                    {"resolution": "external", **hit.extra}))
             continue
         target_id, target_label, extra = hit
-        alias_id = extra.pop("_via_alias", None)
-        if alias_id is not None and alias_id not in emitted:
-            emitted.add(alias_id)
-            items.append(GraphEdge("DEPENDS_ON", cal.label, {"id": cal.id}, "TypeAlias", {"id": alias_id}))
+        for alias_id in extra.pop("_via_alias", ()):
+            if alias_id not in emitted:
+                emitted.add(alias_id)
+                items.append(GraphEdge("DEPENDS_ON", cal.label, {"id": cal.id}, "TypeAlias", {"id": alias_id}))
         if target_id == cal.id or target_id in emitted:
             continue
         emitted.add(target_id)

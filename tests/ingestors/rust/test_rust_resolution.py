@@ -1246,3 +1246,71 @@ def test_unknown_receiver_std_name_with_other_arity_still_resolves():
     )})
     assert ("~.fn.f()", "~.struct.tensor.method.iter(u64,u64,bool)") in _edges(edges, "CALLS")
     assert _nodes(nodes, "Function")["f"].properties["unresolved_calls"] == 0
+
+
+def test_a_composite_alias_never_binds_to_an_element_type():
+    # `(Pool, u8)`, `[Item; 2]` and `*mut Wrapper` are not Pool/Item/Wrapper: no edge to the inner type
+    nodes, edges = _resolve({
+        "lib.rs": (
+            "pub struct Pool; impl Pool { pub fn make() -> u8 { 0 } }"
+            " pub struct Item; impl Item { pub fn len(&self) -> usize { 0 } }"
+            " pub struct Wrapper; impl Wrapper { pub fn get() -> u8 { 0 } }"
+            " pub trait Tr { fn t(&self); }"
+            " pub type Pair = (Pool, u8);"
+            " impl Tr for Pair { fn t(&self) {} }"
+            " pub type Items = [Item; 2];"
+            " pub type P = *mut Wrapper;"
+            " pub struct H { x: Items }"
+            " impl H { pub fn n(&self) -> usize { self.x.len() } }"
+            " pub fn go() { Pair::make(); P::get(); }"
+        ),
+    })
+    calls = _edges(edges, "CALLS")
+    assert not any(t.endswith("struct.pool.method.make()") for _, t in calls)
+    assert not any(t.endswith("struct.wrapper.method.get()") for _, t in calls)
+    assert not any(t.endswith("struct.item.method.len()") for _, t in calls)
+    assert not any(s == "~.struct.pool" for s, _ in _edges(edges, "IMPLEMENTS"))
+    assert not any(s == "~.struct.pool" and "method.t()" in t for s, t in _edges(edges, "HAS_METHOD"))
+
+
+def test_a_qualified_alias_target_resolves_by_its_last_segment():
+    nodes, edges = _resolve({
+        "lib.rs": (
+            "pub mod pool { pub struct Pool; impl Pool { pub fn make() -> u8 { 0 } } }"
+            " pub type P = crate::pool::Pool;"
+            " pub type Map = ::std::collections::HashMap<u8, u8>;"
+            " pub fn go() { P::make(); Map::new(); }"
+        ),
+    })
+    calls = _edges(edges, "CALLS")
+    assert any(s == "~.fn.go()" and t.endswith("struct.pool.method.make()") for s, t in calls)
+    assert ("~.fn.go()", "extern://rust/std::collections::HashMap::new") in calls
+
+
+def test_every_alias_in_a_chain_is_a_dependency():
+    nodes, edges = _resolve({
+        "lib.rs": (
+            "pub struct Pool; impl Pool { pub fn make() -> u8 { 0 } }"
+            " pub type B = Pool; pub type A = B;"
+            " impl A { pub fn more() -> u8 { 1 } }"
+            " pub fn go() { A::make(); }"
+        ),
+    })
+    depends = _edges(edges, "DEPENDS_ON")
+    for edge in [("~.fn.go()", "~.type.a"), ("~.fn.go()", "~.type.b"),
+                 ("~.struct.pool.method.more()", "~.type.a"), ("~.struct.pool.method.more()", "~.type.b")]:
+        assert edge in depends
+
+
+def test_a_receiver_bound_to_a_local_impl_on_a_foreign_alias_depends_on_the_alias():
+    nodes, edges = _resolve({
+        "lib.rs": (
+            "pub trait Tally { fn tally(&self) -> usize; }"
+            " pub type Map = std::collections::HashMap<u8, u8>;"
+            " impl Tally for Map { fn tally(&self) -> usize { 0 } }"
+            " pub struct H { m: Map }"
+            " impl H { pub fn n(&self) -> usize { self.m.tally() } }"
+        ),
+    })
+    assert any(s == "~.struct.h.method.n()" and t.endswith("method.tally()#tally") for s, t in _edges(edges, "CALLS"))
+    assert ("~.struct.h.method.n()", "~.type.map") in _edges(edges, "DEPENDS_ON")
