@@ -523,9 +523,10 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         if not deps:
             return {"graph": gname, "root": root, "dependencies": 0, "reachable": [],
                     "hint": f"no dependency manifests under {root}"}
-        rows = _reachable(GraphWriter(g), query_vulns(deps))
+        osv_errors: list[str] = []
+        rows = _reachable(GraphWriter(g), query_vulns(deps, errors=osv_errors))
         reachable = [r for r in rows if r.reachable]
-        return {
+        out = {
             "graph": gname, "root": root, "dependencies": len(deps),
             "known_cves": len(rows), "reachable_count": len(reachable),
             "filtered_unreachable": len(rows) - len(reachable),
@@ -538,6 +539,11 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
                     "the extern:// package boundary); symbol_confirmed = the exact vulnerable symbol was on "
                     "a reached call (higher confidence, Go advisories).",
         }
+        if osv_errors:  # a dropped OSV lookup -> the scan is partial; never present it as a clean result
+            out["incomplete"] = True
+            out["warning"] = (f"{len(osv_errors)} OSV lookup(s) failed — some dependencies were not "
+                              "checked, so this is NOT a clean bill of health. Retry when OSV is reachable.")
+        return out
 
     # -- escape hatch --------------------------------------------------------------
 

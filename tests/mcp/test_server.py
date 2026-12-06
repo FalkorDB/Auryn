@@ -74,6 +74,7 @@ def test_server_advertises_its_tools(falkordb_connection, graph):
         "impact_of_diff",
         "run_cypher",
         "ask",
+        "reachable_cves",
     }
 
 
@@ -579,7 +580,8 @@ def test_env_all_exposes_every_tool(falkordb_connection, graph, monkeypatch):
     monkeypatch.setenv("AURYN_MCP_TOOLS", "all")
     _seed(graph)
     names = _list_tool_names(create_server(falkordb_connection, graph.name))
-    assert names == _AGENT_TOOLS | {"list_graphs", "use_graph", "ingest_repository", "impact_of_diff", "ask"}
+    assert names == _AGENT_TOOLS | {
+        "list_graphs", "use_graph", "ingest_repository", "impact_of_diff", "ask", "reachable_cves"}
 
 
 def test_unknown_profile_is_rejected(falkordb_connection, graph, monkeypatch):

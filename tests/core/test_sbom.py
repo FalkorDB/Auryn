@@ -27,7 +27,13 @@ def test_reads_each_ecosystem(tmp_path):
         ),
         "services/worker/requirements.txt": "Django==4.1.13\nrequests>=2.30.0\n# a comment\n-r other.txt\nPyYAML==6.0\n",
         "web/package.json": '{"dependencies": {"jsonwebtoken": "9.0.2", "lodash": "^4.17.0"}, "devDependencies": {"jest": "29.0.0"}}',
-        "rust/Cargo.lock": '[[package]]\nname = "serde"\nversion = "1.0.190"\n\n[[package]]\nname = "tokio"\nversion = "1.33.0"\n',
+        "rust/Cargo.lock": (
+            '[[package]]\nname = "myapp"\nversion = "0.1.0"\n\n'  # first-party (no source) -> skipped
+            '[[package]]\nname = "serde"\nversion = "1.0.190"\n'
+            'source = "registry+https://github.com/rust-lang/crates.io-index"\n\n'
+            '[[package]]\nname = "tokio"\nversion = "1.33.0"\n'
+            'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+        ),
     })
     got = _as_set(read_sbom(tmp_path))
 
@@ -43,9 +49,10 @@ def test_reads_each_ecosystem(tmp_path):
     assert ("npm", "jsonwebtoken", "9.0.2") in got
     assert ("npm", "lodash", "^4.17.0") in got
     assert not any(n == "jest" for _, n, _ in got)
-    # crates.io
+    # crates.io: registry deps only; the first-party crate (no `source`) is excluded
     assert ("crates.io", "serde", "1.0.190") in got
     assert ("crates.io", "tokio", "1.33.0") in got
+    assert not any(n == "myapp" for _, n, _ in got)
 
 
 def test_lockfile_pin_beats_loose_manifest(tmp_path):
@@ -87,9 +94,9 @@ def test_ranged_requirement_keeps_its_operator(tmp_path):
     assert deps["bare-pkg"] is None         # no version at all
 
 
-def test_does_not_descend_into_nested_dep_trees_as_source(tmp_path):
-    # a dep's own node_modules manifest is still read (via the lockfile/metadata), but we don't blow up
-    # treating vendored trees as first-party; a malformed manifest is skipped, never fatal.
+def test_reads_installed_manifests_without_choking_on_vendored_trees(tmp_path):
+    # a dep's own node_modules manifest IS read (its installed name@version is the best version source),
+    # but a malformed manifest is skipped, never fatal.
     _write(tmp_path, {
         "package.json": '{"dependencies": {"a": "1.0.0"}}',
         "node_modules/a/package.json": '{"name": "a", "version": "1.0.0", "dependencies": {"b": "2.0.0"}}',
@@ -98,3 +105,38 @@ def test_does_not_descend_into_nested_dep_trees_as_source(tmp_path):
     deps = read_sbom(tmp_path)
     assert isinstance(deps, list) and all(isinstance(d, Dependency) for d in deps)
     assert ("npm", "a", "1.0.0") in _as_set(deps)
+
+
+def test_package_lock_excludes_dev_workspace_and_root(tmp_path):
+    # v2/v3 lock: only installed third-party packages under node_modules/ — not the root, a workspace
+    # member, a `link` symlink, or a `dev` dependency.
+    _write(tmp_path, {
+        "package-lock.json": (
+            '{"packages": {'
+            '"": {"name": "root", "version": "9.9.9"},'
+            '"packages/web": {"name": "web", "version": "1.0.0"},'
+            '"node_modules/lodash": {"version": "4.17.21"},'
+            '"node_modules/jest": {"version": "29.0.0", "dev": true},'
+            '"node_modules/web": {"link": true, "resolved": "packages/web"}'
+            '}}'
+        ),
+    })
+    got = {(d.name, d.version) for d in read_sbom(tmp_path) if d.ecosystem == "npm"}
+    assert got == {("lodash", "4.17.21")}  # root, workspace member, dev dep, and symlink all excluded
+
+
+def test_package_lock_v1_captures_nested_dependencies(tmp_path):
+    # the legacy v1 `dependencies` tree nests transitive installs; they must not be missed.
+    _write(tmp_path, {
+        "package-lock.json": (
+            '{"lockfileVersion": 1, "dependencies": {'
+            '"express": {"version": "4.18.2", "dependencies": {'
+            '"cookie": {"version": "0.5.0"}}},'
+            '"jest": {"version": "29.0.0", "dev": true}'
+            '}}'
+        ),
+    })
+    got = {(d.name, d.version) for d in read_sbom(tmp_path) if d.ecosystem == "npm"}
+    assert ("express", "4.18.2") in got
+    assert ("cookie", "0.5.0") in got   # nested transitive, captured
+    assert not any(n == "jest" for n, _ in got)  # dev dep excluded

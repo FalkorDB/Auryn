@@ -69,6 +69,16 @@ def test_network_failure_degrades_to_empty():
     assert query_vulns(deps, opener=boom) == []  # advisory report is best-effort, never load-bearing
 
 
+def test_network_failure_is_reported_via_errors_not_silently_clean():
+    # a dropped OSV lookup means the scan is INCOMPLETE; the caller must be able to tell that apart from
+    # a genuine "no vulnerabilities" so a security report never shows a partial result as clean.
+    def boom(url, data):
+        raise urllib.error.URLError("offline")
+    errors: list[str] = []
+    assert query_vulns([Dependency("npm", "left-pad", "1.0.0", "p.json")], opener=boom, errors=errors) == []
+    assert errors and "OSV lookup failed" in errors[0]
+
+
 def test_ranged_version_is_omitted_from_the_osv_query():
     # OSV's `version` is an exact-version query; a range string matches nothing. An exact pin is sent with
     # a version; a ranged/unpinned dep is sent WITHOUT one (OSV returns all advisories for the package).

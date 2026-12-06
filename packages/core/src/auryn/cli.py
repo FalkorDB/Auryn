@@ -511,16 +511,23 @@ def reachable_cves_cmd(path, graph_name, show_all, as_json, host, port, username
     target = resolve_project_root(path)
     deps = read_sbom(str(target))
     if not deps:
-        click.echo(f"No dependency manifests found under {target}.")
+        click.echo("[]" if as_json else f"No dependency manifests found under {target}.")
         return
     client = connect_client(_resolve_connection(host, port, username, password, ssl))
     gname = graph_name or _graph_of(target)
     if gname not in client.list_graphs():
         raise click.ClickException(
             f"{target} isn't indexed (no graph {gname!r}). Index it first: auryn ingest dir {target}")
-    vulns = query_vulns(deps)
+    osv_errors: list[str] = []
+    vulns = query_vulns(deps, errors=osv_errors)
     rows = _reachable(GraphWriter(client.select_graph(gname)), vulns)
     reachable = [r for r in rows if r.reachable]
+    # A dropped OSV lookup means the scan is INCOMPLETE -- say so (to stderr, so --json stdout stays
+    # pure); a security report must never present a partial result as a clean one.
+    if osv_errors:
+        click.echo(click.style(
+            f"warning: {len(osv_errors)} OSV lookup(s) failed — results are INCOMPLETE, not a clean bill "
+            "of health. Re-run when OSV is reachable.", fg="yellow"), err=True)
 
     if as_json:
         shown = rows if show_all else reachable
@@ -535,7 +542,8 @@ def reachable_cves_cmd(path, graph_name, show_all, as_json, host, port, username
                f"{click.style(str(len(reachable)), bold=True)} reachable from an entrypoint "
                f"({len(rows) - len(reachable)} filtered as unreachable)")
     if not reachable:
-        click.echo("None of the known CVEs are reachable from an entrypoint.")
+        msg = "None of the known CVEs are reachable from an entrypoint."
+        click.echo(msg if not osv_errors else msg + " (but some OSV lookups failed — see warning above)")
     for r in reachable:
         sev = (r.vuln.severity or "").upper()
         tag = click.style(f"[{sev or '—'}]", fg={"CRITICAL": "red", "HIGH": "red", "MODERATE": "yellow"}.get(sev))

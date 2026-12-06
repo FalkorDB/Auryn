@@ -141,24 +141,39 @@ def _read_package_json(text: str, rel: str):
 
 def _read_package_lock(text: str, rel: str):
     """`package-lock.json` v2/v3 (`packages` keyed by node_modules path) or v1 (`dependencies`): exact
-    pins. The root package ("" / self) is skipped."""
+    pins. Installed third-party packages only -- the root/self, workspace members (not under a
+    `node_modules/`), `link` symlinks to workspace packages, and `dev` dependencies are all excluded."""
     try:
         data = json.loads(text)
     except (json.JSONDecodeError, ValueError):
         return
-    pkgs = data.get("packages") if isinstance(data, dict) else None
+    if not isinstance(data, dict):
+        return
+    pkgs = data.get("packages")
     if isinstance(pkgs, dict):
         for loc, info in pkgs.items():
-            if not loc or not isinstance(info, dict) or "version" not in info:
+            if not isinstance(info, dict) or "version" not in info:
+                continue
+            if "node_modules/" not in loc:   # root ("") and workspace members (e.g. "packages/app")
+                continue
+            if info.get("dev") or info.get("link"):  # not shipped / a symlink to a workspace package
                 continue
             name = info.get("name") or loc.rsplit("node_modules/", 1)[-1]
             yield Dependency("npm", str(name), str(info["version"]), rel), True
         return
-    deps = data.get("dependencies") if isinstance(data, dict) else None
-    if isinstance(deps, dict):
-        for name, info in deps.items():
-            if isinstance(info, dict) and "version" in info:
-                yield Dependency("npm", str(name), str(info["version"]), rel), True
+    # v1: a recursively-nested `dependencies` tree -- walk it so transitive installs aren't missed.
+    yield from _walk_lock_v1(data.get("dependencies"), rel)
+
+
+def _walk_lock_v1(deps, rel: str):
+    if not isinstance(deps, dict):
+        return
+    for name, info in deps.items():
+        if not isinstance(info, dict):
+            continue
+        if "version" in info and not info.get("dev"):
+            yield Dependency("npm", str(name), str(info["version"]), rel), True
+        yield from _walk_lock_v1(info.get("dependencies"), rel)  # nested installs
 
 
 def _read_requirements(text: str, rel: str):
@@ -195,17 +210,32 @@ def _read_dist_metadata(text: str, rel: str):
 
 
 def _read_cargo_lock(text: str, rel: str):
-    """`Cargo.lock`: `[[package]] name = ".." version = ".."` -- exact pins."""
-    name = None
+    """`Cargo.lock`: `[[package]] name/version/source` -- exact pins. Only packages with a `source`
+    (a registry or git URL) are third-party; a workspace/path crate has no `source`, so it is skipped
+    (it would otherwise read as a phantom crates.io dependency of itself)."""
+    name = version = source = None
+
+    def flush():
+        if name and version and source:  # source present -> fetched from a registry/git -> third-party
+            return Dependency("crates.io", name, version, rel)
+        return None
+
     for line in text.splitlines():
         s = line.strip()
         if s == "[[package]]":
-            name = None
+            dep = flush()
+            if dep:
+                yield dep, True
+            name = version = source = None
         elif s.startswith("name = "):
             name = s.split("=", 1)[1].strip().strip('"')
-        elif s.startswith("version = ") and name:
-            yield Dependency("crates.io", name, s.split("=", 1)[1].strip().strip('"'), rel), True
-            name = None
+        elif s.startswith("version = "):
+            version = s.split("=", 1)[1].strip().strip('"')
+        elif s.startswith("source = "):
+            source = s.split("=", 1)[1].strip().strip('"')
+    dep = flush()
+    if dep:
+        yield dep, True
 
 
 _READERS = {
