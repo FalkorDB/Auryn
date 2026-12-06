@@ -23,9 +23,26 @@ def test_rust_specialization_add_remove_and_docs_match_full(tmp_path, falkordb_c
     docs = repo.write({"README.md": "# Docs only"}).commit("no Rust source changes")
     third = repo.write({"src/right.rs": "// The specialization was removed."}).commit("one method again")
 
+    def check_read_targets(graph, ref):
+        methods = graph.ro_query(
+            "MATCH (f:File)-[:DEFINES]->(m:Method {name:'read'}) "
+            "WHERE f.path IN ['src/left.rs', 'src/right.rs'] RETURN f.path, m.id"
+        ).result_set
+        calls = graph.ro_query(
+            "MATCH (:Function {name:'call'})-[:CALLS]->(m:Method {name:'read'}) "
+            "MATCH (f:File)-[:DEFINES]->(m) RETURN f.path, m.id"
+        ).result_set
+        if ref in (second, docs):
+            assert sorted(path for path, _ in methods) == ["src/left.rs", "src/right.rs"]
+            assert len({method_id for _, method_id in methods}) == 2
+            assert calls == []  # fast resolution abstains while both candidates exist
+        else:
+            assert [path for path, _ in methods] == ["src/left.rs"]
+            assert calls == methods
+
     reports = walk_and_assert(
         falkordb_connection, repo, tmp_path / "cache", [first, second, docs, third],
-        project="rust-specialization", label="rust specialization",
+        project="rust-specialization", label="rust specialization", check_hop=check_read_targets,
     )
     files_parsed = [lang_report(report, "rust").result.files_parsed for report in reports]
     assert files_parsed == [4, 4, 0, 4]

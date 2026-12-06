@@ -4,10 +4,10 @@ interchangeable node ids. A future deep (rust-analyzer / rustc HIR) engine would
 these same functions, so its output stays a pure delta over the fast pass -- the id-parity the
 Java/C#/Python/C ingestors rely on.
 
-Ids embed names/positions and, for disambiguation, parameter *type* text and (for trait-impl
-methods) the implemented trait's written name -- never resolved/inferred types (the id-stability
-rule). Rust has no overloading, but a type may carry both an inherent `fn area` and a trait
-impl's `fn area`; the trait suffix keeps those two Method ids from colliding."""
+Ids use source names, positions, and written types. For impl methods, the trait name distinguishes
+trait methods from inherent methods, and `#impl=` records written reference qualifiers and
+specialization arguments. The fast ingestor and SCIP join share this encoding, independent of
+inferred types."""
 
 from __future__ import annotations
 
@@ -68,6 +68,11 @@ def function_id(scope_id: str, name: str, param_types: list[str]) -> str:
 
 def method_id(owner_type_id: str, name: str, param_types: list[str], trait_name: str | None = None,
               *, specialization: tuple[str, ...] = ()) -> str:
+    """Append `#impl=` with colon-separated, percent-encoded specialization components.
+
+    Empty components preserve the position of the Self, trait, and alias arguments. Methods with
+    no specialization retain the base ID and optional trait suffix.
+    """
     signature = ",".join((t or "").lower() for t in param_types)
     base = f"{owner_type_id}.method.{name.lower()}({signature})"
     # A trait-impl method is discriminated by the trait so it can't collide with an inherent one.

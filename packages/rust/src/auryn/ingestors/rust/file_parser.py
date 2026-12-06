@@ -199,18 +199,16 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         return out
 
     def specialized_arguments(node, declaration) -> str:
-        """Canonical written arguments when a type or trait applies a generic constraint."""
+        """Canonical written reference qualifiers and specialized generic arguments."""
         reference = []
         while node is not None and node.type == "reference_type":
             target = fieldn(node, "type")
             reference.extend(txt(child) for child in node.children if child != target and "comment" not in child.type)
             node = target
         args = fieldn(node, "type_arguments")
-        if args is None:
-            return ""
-        arguments = [arg for arg in args.named_children if "comment" not in arg.type]
+        arguments = [arg for arg in args.named_children if "comment" not in arg.type] if args is not None else []
         if not arguments:
-            return ""
+            return " ".join(reference)
         params = fieldn(declaration, "type_parameters")
         bound = [txt(fieldn(p, "name")) for p in params.named_children if fieldn(p, "name")] if params else []
         names = [txt(arg) for arg in arguments]

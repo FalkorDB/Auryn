@@ -103,9 +103,11 @@ All notable changes to Auryn are documented here. The format is based on
 - **Rust incremental: moving a methodless impl no longer leaves a stale `IMPLEMENTS` edge.** Editing
   `impl Marker for Pool {}` into `impl Marker for Other {}` kept `Pool IMPLEMENTS Marker` when `Pool`'s
   own file was not re-synced. The read-back now claims every impl edge the edited file authored.
-- **Rust method IDs distinguish written generic impl arguments.** Explicit receiver and trait
-  arguments distinguish methods with the same name and signature. The fast pass leaves ambiguous
-  calls for SCIP. Rebuild existing Rust graphs to replace the affected IDs.
+- **Rust method IDs distinguish specialized impls.** Written receiver reference qualifiers and
+  generic arguments distinguish impl methods with the same name and signature. Ambiguous
+  specialized calls stay unresolved in fast mode. Rust-analyzer can recover their edges during a
+  deep ingest. To refresh existing IDs, run `auryn forget .` (drops the graph and its embeddings)
+  and then `auryn ingest dir .` from the repository root.
 - **Rust: a call to an external type's method no longer loses its edge when the type is named two
   ways.** `Arc::clone(&a)` made its `extern://rust/Arc::clone` placeholder a `Function` and
   `self.a.clone()` made the same id a `Method`; the node is written once, so the call site whose

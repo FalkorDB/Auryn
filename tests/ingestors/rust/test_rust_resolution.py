@@ -1405,6 +1405,18 @@ def test_a_chain_into_a_foreign_alias_reaches_its_local_impl():
         impl Read for Slot<u8> { fn read(&self) { } }
         impl Read for &Slot<u8> { fn read(&self) { } }
     """, "read"),
+    ("""
+        trait Read { fn read(&self); }
+        struct Slot;
+        impl Read for Slot { fn read(&self) { } }
+        impl Read for &Slot { fn read(&self) { } }
+    """, "read"),
+    ("""
+        trait Read { fn read(&self); }
+        struct Slot;
+        impl Read for &Slot { fn read(&self) { } }
+        impl Read for &mut Slot { fn read(&self) { } }
+    """, "read"),
 ])
 def test_specialized_impl_methods_have_separate_ids(source, method):
     raw = parse_source(source.encode(), "lib.rs")
