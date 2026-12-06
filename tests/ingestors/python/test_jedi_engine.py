@@ -381,3 +381,79 @@ def test_call_through_a_module_level_alias_reaches_the_aliased_function(tmp_path
     targets = {str(e.to_key["id"]) for e in _edges_of(items, "CALLS")
                if e.from_key["id"] == "python://demo/module/pkg.agent.func.run()"}
     assert targets == {"python://demo/module/pkg.linux.utils.func.execute(cmd)"}
+
+
+def _call_targets(tmp_path, files, caller_id, oracle_kind):
+    modules = _materialize(tmp_path, files)
+    if oracle_kind == "inline":
+        oracle = JediOracle(str(tmp_path), modules)
+    else:
+        oracle = build_precomputed_oracle(str(tmp_path), modules, workers=1)
+    items = list(resolution.resolve(modules, _PROJ, oracle=oracle))
+    return {str(e.to_key["id"]) for e in _edges_of(items, "CALLS") if e.from_key["id"] == caller_id}
+
+
+_LOCAL_ALIASES = {
+    # a callback stored on self: inference sees only some of the callers' arguments
+    "callback": ({
+        "pkg/__init__.py": "",
+        "pkg/w.py": "class Worker:\n    def __init__(self, on_done):\n        self.on_done = on_done\n\n"
+                    "    def finish(self):\n        self.on_done()\n",
+        "pkg/app.py": "from pkg.w import Worker\n\n\ndef notify():\n    pass\n\n\nWorker(notify)\n",
+        "tests/__init__.py": "",
+        "tests/test_w.py": "from pkg.w import Worker\n\n\ndef fake_done():\n    pass\n\n\nWorker(fake_done)\n",
+    }, "python://demo/module/pkg.w.class.Worker.method.finish()"),
+    # a local rebound on a branch: one value would be a guess
+    "rebind": ({
+        "pkg/__init__.py": "",
+        "pkg/d.py": "def a():\n    pass\n\n\ndef b():\n    pass\n\n\n"
+                    "def go(flag):\n    h = a\n    if flag:\n        h = b\n    h()\n",
+    }, "python://demo/module/pkg.d.func.go(flag)"),
+    # a local copied from a parameter
+    "parameter": ({
+        "pkg/__init__.py": "",
+        "pkg/p.py": "def one():\n    pass\n\n\ndef two():\n    pass\n\n\n"
+                    "def apply(fn):\n    f = fn\n    f()\n\n\napply(one)\napply(two)\n",
+    }, "python://demo/module/pkg.p.func.apply(fn)"),
+    # a module-level alias with two values, one per branch
+    "conditional": ({
+        "pkg/__init__.py": "",
+        "pkg/a.py": "def x():\n    pass\n\n\ndef y():\n    pass\n",
+        "pkg/c.py": "import sys\n\nfrom pkg import a\n\nif sys.platform == 'win32':\n    f = a.x\nelse:\n    f = a.y\n",
+        "pkg/m.py": "from pkg import c\n\n\ndef go():\n    c.f()\n",
+    }, "python://demo/module/pkg.m.func.go()"),
+}
+
+
+@pytest.mark.parametrize("oracle_kind", ["inline", "precomputed"])
+@pytest.mark.parametrize("case", sorted(_LOCAL_ALIASES))
+def test_an_alias_with_no_single_certain_target_binds_no_project_function(tmp_path, case, oracle_kind):
+    """Only a module-level alias with exactly one value is followed. A callback, a local or a
+    branch-dependent alias would bind to whichever value inference happens to see first."""
+    files, caller = _LOCAL_ALIASES[case]
+    targets = _call_targets(tmp_path, files, caller, oracle_kind)
+    assert not {t for t in targets if t.startswith("python://demo/")}, targets
+
+
+@pytest.mark.parametrize("oracle_kind", ["inline", "precomputed"])
+def test_stdlib_calls_keep_their_public_names(tmp_path, oracle_kind):
+    """Aliases inside the stdlib (`Lock = _allocate_lock`, `open = TarFile.open`) are not
+    followed: the extern keeps the name the caller used, not `_thread::*` or a descriptor."""
+    targets = _call_targets(tmp_path, {
+        "pkg/__init__.py": "",
+        "pkg/s.py": "import tarfile\nimport threading\n\n\ndef go():\n    tarfile.open('x')\n"
+                    "    threading.Lock()\n    threading.get_ident()\n",
+    }, "python://demo/module/pkg.s.func.go()", oracle_kind)
+    assert {"extern://python/tarfile::open", "extern://python/threading::Lock",
+            "extern://python/threading::get_ident"} <= targets, targets
+    assert not any("_thread" in t or "__get__" in t for t in targets), targets
+
+
+@pytest.mark.parametrize("oracle_kind", ["inline", "precomputed"])
+def test_an_alias_of_a_classmethod_gets_no_descriptor_edge(tmp_path, oracle_kind):
+    targets = _call_targets(tmp_path, {
+        "pkg/__init__.py": "",
+        "pkg/b.py": "class Box:\n    @classmethod\n    def make(cls):\n        return cls()\n\n\nmake = Box.make\n",
+        "pkg/u.py": "from pkg import b\n\n\ndef go():\n    b.make()\n",
+    }, "python://demo/module/pkg.u.func.go()", oracle_kind)
+    assert not any("builtins.classmethod" in t for t in targets), targets

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -86,7 +87,7 @@ class JediOracle:
         if not line:
             return None
         try:
-            hit = _goto_callee(self._script(module_path), line, col)
+            hit = _goto_callee(self._script(module_path), line, col, self._root)
             if hit:
                 return _callee_name(hit[0], hit[1], hit[2], self._dotted_by_file)
         except Exception as e:
@@ -155,22 +156,39 @@ def _collect_queries(module: RawModule) -> tuple[list[tuple[int, int]], list[tup
     return type_positions, call_positions
 
 
-def _goto_callee(script: "jedi.Script", line: int, col: int) -> tuple[str, str, str] | None:
+def _goto_callee(script: "jedi.Script", line: int, col: int, root: Path) -> tuple[str, str, str] | None:
     """(full_name, module_name, module_path) of the callable a call at (line, col) binds to.
     goto stops at a module-level alias (`execute = utils.execute`), which is no callable node,
-    so for an assignment we follow the value with infer to the function/class it names."""
+    so for such an alias we follow the value with infer to the function/class it names."""
     for d in script.goto(line, col, follow_imports=True):
         if not d.full_name:
             continue
-        if d.type == "statement":
-            for v in script.infer(line, col):
-                if v.type in ("function", "class") and v.full_name:
+        if d.type == "statement" and _is_project_module_alias(d, root):
+            values = script.infer(line, col)
+            if len(values) == 1:
+                v = values[0]
+                if v.type in ("function", "class") and v.full_name and not v.full_name.startswith("builtins."):
                     return (v.full_name, v.module_name, str(v.module_path))
         return (d.full_name, d.module_name, str(d.module_path))
     return None
 
 
-def _infer_one(script: "jedi.Script", type_positions, call_positions):
+_PLAIN_ALIAS = re.compile(r"\s*[A-Za-z_]\w*\s*=\s*[A-Za-z_][\w.]*\s*(#.*)?")
+
+
+def _is_project_module_alias(d, root: Path) -> bool:
+    """`name = some.dotted.name` at module scope, in a file of this project. A local, a
+    `self.x` callback or a computed value has no single certain target, and the stdlib's own
+    aliases (`Lock = _allocate_lock`) would rename the extern the caller named."""
+    if d.parent().type != "module" or not d.module_path:
+        return False
+    path = Path(d.module_path).resolve()
+    if not path.is_relative_to(root.resolve()) or "site-packages" in path.parts:
+        return False
+    return bool(_PLAIN_ALIAS.fullmatch(d.get_line_code().rstrip("\n")))
+
+
+def _infer_one(script: "jedi.Script", type_positions, call_positions, root: Path):
     types: dict[tuple[int, int], str] = {}
     for line, col in type_positions:
         if not line:
@@ -187,7 +205,7 @@ def _infer_one(script: "jedi.Script", type_positions, call_positions):
         if not line:
             continue
         try:
-            hit = _goto_callee(script, line, col)
+            hit = _goto_callee(script, line, col, root)
             if hit:
                 calls[(line, col)] = hit
         except Exception:
@@ -204,7 +222,7 @@ def _infer_worker(payload):
     out = []
     for module_path, type_positions, call_positions in batch:
         script = jedi.Script(path=str(Path(source_dir) / module_path), project=project)
-        types, calls = _infer_one(script, type_positions, call_positions)
+        types, calls = _infer_one(script, type_positions, call_positions, Path(source_dir))
         out.append((module_path, types, calls))
     return out
 
