@@ -19,6 +19,7 @@ members = [
     "auryn-docker",
     "auryn-events",
     "auryn-go",
+    "auryn-graphql",
     "auryn-grpc",
     "auryn-helm",
     "auryn-http",
@@ -187,6 +188,7 @@ all = [
     { name = "auryn-docker" },
     { name = "auryn-events" },
     { name = "auryn-go" },
+    { name = "auryn-graphql" },
     { name = "auryn-grpc" },
     { name = "auryn-helm" },
     { name = "auryn-http" },
@@ -238,6 +240,9 @@ events = [
 ]
 go = [
     { name = "auryn-go" },
+]
+graphql = [
+    { name = "auryn-graphql" },
 ]
 grpc = [
     { name = "auryn-grpc" },
@@ -326,6 +331,8 @@ requires-dist = [
     { name = "auryn-events", marker = "extra == 'events'", editable = "packages/events" },
     { name = "auryn-go", marker = "extra == 'all'", editable = "packages/go" },
     { name = "auryn-go", marker = "extra == 'go'", editable = "packages/go" },
+    { name = "auryn-graphql", marker = "extra == 'all'", editable = "packages/graphql" },
+    { name = "auryn-graphql", marker = "extra == 'graphql'", editable = "packages/graphql" },
     { name = "auryn-grpc", marker = "extra == 'all'", editable = "packages/grpc" },
     { name = "auryn-grpc", marker = "extra == 'grpc'", editable = "packages/grpc" },
     { name = "auryn-helm", marker = "extra == 'all'", editable = "packages/helm" },
@@ -372,7 +379,7 @@ requires-dist = [
     { name = "mcp", specifier = ">=1.2,<2.1" },
     { name = "tomli-w", specifier = ">=1.0" },
 ]
-provides-extras = ["llm", "embedded", "python", "typescript", "java", "go", "rust", "c", "cpp", "cuda", "csharp", "php", "ruby", "kotlin", "swift", "julia", "bash", "sql", "sql-all", "oracle", "oracle-live", "http", "orm", "grpc", "events", "docker", "compose", "k8s", "terraform", "helm", "kustomize", "ci", "all"]
+provides-extras = ["llm", "embedded", "python", "typescript", "java", "go", "rust", "c", "cpp", "cuda", "csharp", "php", "ruby", "kotlin", "swift", "julia", "bash", "sql", "sql-all", "oracle", "oracle-live", "http", "orm", "grpc", "graphql", "events", "docker", "compose", "k8s", "terraform", "helm", "kustomize", "ci", "all"]
 
 [[package]]
 name = "auryn-cpp"
@@ -467,6 +474,17 @@ requires-dist = [
     { name = "tree-sitter", specifier = ">=0.26.0" },
     { name = "tree-sitter-go", specifier = ">=0.25.0" },
 ]
+
+[[package]]
+name = "auryn-graphql"
+version = "0.1.0"
+source = { editable = "packages/graphql" }
+dependencies = [
+    { name = "auryn-core" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "auryn-core", editable = "packages/core" }]
 
 [[package]]
 name = "auryn-grpc"
@@ -1247,6 +1265,7 @@ dependencies = [
     { name = "auryn-docker" },
     { name = "auryn-events" },
     { name = "auryn-go" },
+    { name = "auryn-graphql" },
     { name = "auryn-grpc" },
     { name = "auryn-helm" },
     { name = "auryn-http" },
@@ -1295,6 +1314,7 @@ dev = [
     { name = "auryn-docker" },
     { name = "auryn-events" },
     { name = "auryn-go" },
+    { name = "auryn-graphql" },
     { name = "auryn-grpc" },
     { name = "auryn-helm" },
     { name = "auryn-http" },
@@ -1335,6 +1355,7 @@ requires-dist = [
     { name = "auryn-docker", editable = "packages/docker" },
     { name = "auryn-events", editable = "packages/events" },
     { name = "auryn-go", editable = "packages/go" },
+    { name = "auryn-graphql", editable = "packages/graphql" },
     { name = "auryn-grpc", editable = "packages/grpc" },
     { name = "auryn-helm", editable = "packages/helm" },
     { name = "auryn-http", editable = "packages/http" },
@@ -1373,6 +1394,7 @@ dev = [
     { name = "auryn-docker", editable = "packages/docker" },
     { name = "auryn-events", editable = "packages/events" },
     { name = "auryn-go", editable = "packages/go" },
+    { name = "auryn-graphql", editable = "packages/graphql" },
     { name = "auryn-grpc", editable = "packages/grpc" },
     { name = "auryn-helm", editable = "packages/helm" },
     { name = "auryn-http", editable = "packages/http" },
