@@ -653,6 +653,23 @@ def test_foreign_impl_qualified_by_use_alias():
     assert any(n.key["id"].endswith(".externtype.orx_tree.real") for n in nodes if n.label == "Struct")
 
 
+def test_nested_use_alias_keeps_foreign_impl_off_same_named_project_type():
+    _, edges = _resolve({
+        "lib.rs": """
+            use std::{collections::{BTreeMap as Map}};
+            pub mod unrelated { pub struct Map; }
+            pub trait Inspect { fn inspect(&self) -> usize; }
+            impl Inspect for Map<String, String> {
+                fn inspect(&self) -> usize { self.len() }
+            }
+        """,
+    })
+    owner = "~.externtype.std.collections.btreemap"
+    assert set(_edges(edges, "IMPLEMENTS")) == {(owner, "~.trait.inspect")}
+    method_owners = {src for src, dst in _edges(edges, "HAS_METHOD") if dst.endswith(".method.inspect()#inspect")}
+    assert method_owners == {owner}
+
+
 def test_foreign_impl_bare_name_and_stdlib_origin():
     nodes, _ = _resolve({"a.rs": (
         "pub trait Tr { fn go(&self); }\n"

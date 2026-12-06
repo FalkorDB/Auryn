@@ -574,13 +574,44 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 target.uses.extend(_expand_use(fieldn(child, "argument")))
 
     def _expand_use(argument) -> list[str]:
-        if argument is None:
-            return []
-        if argument.type == "scoped_use_list":  # `use a::b::{c, d};`
-            prefix = txt(fieldn(argument, "path"))
-            lst = fieldn(argument, "list")
-            return [f"{prefix}::{txt(c)}" for c in lst.named_children] if lst is not None else []
-        return [txt(argument)]
+        """Flatten use trees to qualified paths, keeping aliases and glob markers."""
+        paths: list[str] = []
+        pending = [(argument, "")]
+        while pending:
+            node, prefix = pending.pop()
+            if node is None or node.type.endswith("_comment"):
+                continue
+            if node.type == "scoped_use_list":
+                # A scoped list without a path starts with `::{...}`.
+                path = fieldn(node, "path")
+                if path is None or not path.has_error:
+                    pending.append((fieldn(node, "list"), prefix + txt(path) + "::"))
+                continue
+            if node.type == "use_list":
+                entries = []
+                entry = []
+                for child in node.children:
+                    if child.type in (",", "}"):
+                        # A broken alias can produce two nodes within one entry.
+                        if len(entry) == 1:
+                            entries.extend(entry)
+                        entry.clear()
+                    elif child.is_named and not child.type.endswith("_comment"):
+                        entry.append(child)
+                pending.extend((child, prefix) for child in reversed(entries))
+                continue
+            if node.has_error:
+                continue
+            if node.type == "use_as_clause":
+                path = prefix + txt(fieldn(node, "path"))
+                alias = txt(fieldn(node, "alias"))
+            else:
+                path = prefix + txt(node)
+                alias = ""
+            # `a::{self}` and `a::self` both bind the parent path.
+            path = path.removesuffix("::self") or path
+            paths.append(f"{path} as {alias}" if alias else path)
+        return paths
 
     rf = RawFile(path=path_label)
     collect_scope(tree.root_node, rf)
