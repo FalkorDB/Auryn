@@ -886,14 +886,32 @@ class GraphWriter:
 
     def record_deep_unavailable(self, project_id: str, reason: str, commit_sha: str) -> None:
         """Record on a Project why its deep pass couldn't run AT `commit_sha` (`deep_unavailable` +
-        `deep_unavailable_sha`), for `auryn_status`. The reason is commit-scoped rather than cleared:
-        status honors it only while the Project is still at that commit, so a later fast re-index (whose
-        own deep pass may yet land) or a concurrent ingest that moved the Project past this attempt never
-        inherits a stale "fast is final". A no-op when the Project doesn't exist yet -- a caller whose
-        fallback creates it records again afterwards."""
-        self._graph.query(
+        `deep_unavailable_sha`), for `auryn_status`. The reason is commit-scoped: status honors it only
+        while the Project is still at that commit, so a later fast re-index at a NEW commit (whose own
+        deep pass may yet land) or a concurrent ingest that moved the Project past this attempt never
+        inherits a stale "fast is final". A retry at the SAME commit is covered by
+        `clear_deep_unavailable`, which the deep phase calls before each attempt. A no-op when the
+        Project doesn't exist yet -- a caller whose fallback creates it records again afterwards."""
+        self._write(
             "MATCH (p:Project {id: $id}) SET p.deep_unavailable = $why, p.deep_unavailable_sha = $sha",
             {"id": project_id, "why": reason, "sha": commit_sha})
+
+    def clear_deep_unavailable(self, project_name: str, commit_sha: str) -> int:
+        """Drop the deep-unavailable reasons recorded at `commit_sha` on this project's Projects, because
+        a new deep attempt at that commit is starting. Without this, re-indexing the same commit after
+        installing the missing tool (exactly what the status note asks for) would keep the old reason
+        while the new pass runs, and status would say "fast is final, don't poll" as it landed. Keyed by
+        name, not id, because ids are each language's own scheme (`ts://`, `csharp://<solution>/...`),
+        which core doesn't know; a pass that fails again records afresh. Reads first so the common case
+        (no reason anywhere) issues no write. Returns how many Projects were cleared."""
+        rows = self._graph.ro_query(
+            "MATCH (p:Project {name: $name}) WHERE p.deep_unavailable_sha = $sha RETURN p.id",
+            {"name": project_name, "sha": commit_sha}).result_set
+        ids = [r[0] for r in rows if r and r[0] is not None]
+        if ids:
+            self._write("UNWIND $ids AS id MATCH (p:Project {id: id}) "
+                        "SET p.deep_unavailable = NULL, p.deep_unavailable_sha = NULL", {"ids": ids})
+        return len(ids)
 
     def delete_node(self, label: str, key: dict) -> None:
         if not _skip_nul_keys([key], lambda k: (k,), "node delete"):

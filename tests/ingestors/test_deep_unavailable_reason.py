@@ -99,6 +99,71 @@ def test_go_records_why_when_every_module_fails_to_index(graph, monkeypatch):
     assert rows and "missing go.sum entry" in rows[0][0] and rows[0][1] is True
 
 
+def test_go_records_why_when_only_some_modules_index(graph, monkeypatch):
+    # One module indexes, another doesn't: the deep result is partial, so depth stays "fast" -- and
+    # nothing re-runs the pass by itself, so the failing module's error must be the recorded reason.
+    from auryn.core.scip_resolve import DeepCalls
+    from auryn.ingestors.go import git_sync as go_sync, scip_go
+
+    def _partial(_workdir, _modules, _locations, module_errors=None):
+        module_errors.append("module svcb: go build failed: missing go.sum entry")
+        return DeepCalls([], {}, {"covered"}, {"skipped_modules": 1, "resolved": 0, "external": 0})
+
+    monkeypatch.setattr(scip_go, "ensure_tool", lambda *a, **k: None)
+    monkeypatch.setattr(go_sync, "_deep_resolve_modules", _partial)
+    ingest.ingest_directory(GraphWriter(graph), str(_CASES["go"][3]), project_name="gopart", deep="inline")
+    rows = graph.ro_query("MATCH (p:Project {name:'gopart'}) "
+                          "RETURN p.depth, p.deep_unavailable, p.deep_unavailable_sha = p.commit_sha").result_set
+    assert rows and rows[0][0] == "fast" and rows[0][2] is True
+    assert "partial" in rows[0][1] and "module svcb: go build failed" in rows[0][1]
+
+
+def test_a_same_commit_retry_clears_the_old_reason_while_it_runs(graph, monkeypatch):
+    # The note says: fix the tool, then re-index. Re-indexing the SAME commit short-circuits the fast
+    # pass, so the Project keeps its commit -- and the old reason, stamped with that commit, would make
+    # status say "fast is final, don't poll" while the retried deep pass is still running.
+    from auryn.ingestors.rust import rust_analyzer
+
+    src, writer = str(_CASES["rust"][3]), GraphWriter(graph)
+    seen_while_running: list = []
+
+    def _unavailable(why):
+        def _run(*_args, **_kwargs):
+            seen_while_running.append(graph.ro_query(
+                "MATCH (p:Project {name:'retry'}) RETURN p.deep_unavailable").result_set[0][0])
+            raise rust_analyzer.RustAnalyzerUnavailable(why)
+        return _run
+
+    monkeypatch.setattr(rust_analyzer, "run_scip", _unavailable("first: rust-analyzer missing"))
+    ingest.ingest_directory(writer, src, project_name="retry", deep="inline")
+    monkeypatch.setattr(rust_analyzer, "run_scip", _unavailable("second: still missing"))
+    ingest.ingest_directory(writer, src, project_name="retry", deep="inline")
+
+    assert seen_while_running == [None, None]  # no reason visible while either attempt runs
+    rows = graph.ro_query("MATCH (p:Project {name:'retry'}) "
+                          "RETURN p.deep_unavailable, p.deep_unavailable_sha = p.commit_sha").result_set
+    assert rows == [["second: still missing", True]]  # the retry's own failure is what stays
+
+
+def test_a_reason_write_failure_never_costs_the_fallback(graph, monkeypatch, caplog):
+    # The reason is only a status hint: a write that raises is logged, and the fast graph still lands.
+    from auryn.ingestors.rust import rust_analyzer
+
+    def _boom(*_args, **_kwargs):
+        raise RuntimeError("write failed")
+
+    def _unavailable(*_args, **_kwargs):
+        raise rust_analyzer.RustAnalyzerUnavailable("forced")
+
+    monkeypatch.setattr(GraphWriter, "record_deep_unavailable", _boom)
+    monkeypatch.setattr(rust_analyzer, "run_scip", _unavailable)
+    ingest.ingest_directory(GraphWriter(graph), str(_CASES["rust"][3]), project_name="boom", deep="inline")
+    rows = graph.ro_query("MATCH (p:Project {name:'boom'}) RETURN p.depth").result_set
+    assert rows == [["fast"]]
+    assert not [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+    assert any("Could not record why the deep pass" in r.getMessage() for r in caplog.records)
+
+
 @pytest.mark.parametrize("language", sorted(_CASES))
 def test_an_older_core_without_the_recorder_still_falls_back(language, graph, monkeypatch, tmp_path, caplog):
     # A plugin-only upgrade can leave an auryn-core whose GraphWriter has no record_deep_unavailable.

@@ -826,6 +826,15 @@ def _run_deep_phase(
         logger.info("Deep phase skipped (deep=off); graph stays shallow for: %s", names)
         return deep_results, {lang.language: "skipped" for lang in to_deepen}
 
+    # A deep attempt at target_sha starts now (here, in a thread, or in the deepen daemon), so a reason
+    # an earlier attempt at this commit recorded is no longer the answer: clear it, or status would say
+    # "fast is final" while this pass lands. The one seam every deep mode goes through; the daemon's
+    # replay passes here again on its way to inline. Only a status hint, so it never blocks the pass.
+    try:
+        writer.clear_deep_unavailable(project_name, target_sha)
+    except Exception:
+        logger.warning("Could not clear stale deep-unavailable reasons for %r", project_name, exc_info=True)
+
     if deep == "background":
         # Upgrade in a daemon thread on a sibling writer (own Graph object, shared pooled
         # client) so the caller gets the fast graph back now. See ingest.DEEP_MODES.

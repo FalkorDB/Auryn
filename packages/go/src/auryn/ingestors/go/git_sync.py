@@ -37,10 +37,15 @@ logger = logging.getLogger(__name__)
 
 def _record_deep_unavailable(writer, proj_id: str, reason: str, sha: str) -> None:
     """`GraphWriter.record_deep_unavailable`, skipped on an older auryn-core that lacks it (a plugin-only
-    upgrade): the reason is only an auryn_status hint and must never cost the tree-sitter fallback."""
+    upgrade), and a failed write is only logged: the reason is an auryn_status hint and must never cost
+    the tree-sitter fallback."""
     record = getattr(writer, "record_deep_unavailable", None)
-    if record is not None:
+    if record is None:
+        return
+    try:
         record(proj_id, reason, sha)
+    except Exception:
+        logger.warning("Could not record why the deep pass is unavailable for %s", proj_id, exc_info=True)
 
 
 @dataclass
@@ -148,6 +153,12 @@ def _scip_concurrency() -> int:
     if raw.isdigit() and int(raw) > 0:
         return int(raw)
     return os.cpu_count() or 1
+
+
+def _summarize(module_errors: list[str], limit: int = 3) -> str:
+    """The first few per-module scip-go errors, for a `deep_unavailable` reason that stays readable."""
+    shown = sorted(module_errors)[:limit]
+    return "; ".join(shown) + ("; ..." if len(module_errors) > limit else "")
 
 
 def _deep_resolve_modules(workdir: str, modules, locations, module_errors: list[str] | None = None):
@@ -351,7 +362,7 @@ def _deep_sync_at(writer, source, target_sha: str, files, module_map, modules, p
         logger.warning("go deep pass: scip-go covered no callables; falling back to tree-sitter")
         why = "scip-go analyzed none of this project's callables"
         if module_errors:  # every module failed to index: those are the reasons, not a missing tool
-            why += ": " + "; ".join(sorted(module_errors)[:3]) + ("; ..." if len(module_errors) > 3 else "")
+            why += ": " + _summarize(module_errors)
         _record_deep_unavailable(writer, proj_id, why, target_sha)
         return _fall_back()
 
@@ -390,6 +401,10 @@ def _deep_sync_at(writer, source, target_sha: str, files, module_map, modules, p
     else:
         logger.warning("go deep: %d module(s) failed to index -- leaving depth=fast (partial deep); a later "
                        "deep run will complete it", skipped)
+        # Nothing re-runs it on its own, so without a reason status would have agents poll for a "deep"
+        # that waits on these modules being fixed and the project re-indexed.
+        _record_deep_unavailable(writer, proj_id, f"{skipped} Go module(s) failed to index, so deep analysis "
+                                 f"is partial: {_summarize(module_errors)}", target_sha)
     logger.info("go deep: %d resolved / %d external CALLS over %d/%d callables covered",
                 deep.metrics["resolved"], deep.metrics["external"], len(deep.covered_ids), len(locations))
     _reconcile_gomod(writer, proj_id, modules)

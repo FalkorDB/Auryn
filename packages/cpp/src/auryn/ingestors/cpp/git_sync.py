@@ -36,10 +36,15 @@ logger = logging.getLogger(__name__)
 
 def _record_deep_unavailable(writer, proj_id: str, reason: str, sha: str) -> None:
     """`GraphWriter.record_deep_unavailable`, skipped on an older auryn-core that lacks it (a plugin-only
-    upgrade): the reason is only an auryn_status hint and must never cost the tree-sitter fallback."""
+    upgrade), and a failed write is only logged: the reason is an auryn_status hint and must never cost
+    the tree-sitter fallback."""
     record = getattr(writer, "record_deep_unavailable", None)
-    if record is not None:
+    if record is None:
+        return
+    try:
         record(proj_id, reason, sha)
+    except Exception:
+        logger.warning("Could not record why the deep pass is unavailable for %s", proj_id, exc_info=True)
 
 # Provenance-format marker stamped on the Project node once a graph has been built with the
 # File-[:DEFINES|DECLARES]->entity provenance the authored incremental engine reads (ADR 0005). A C++
