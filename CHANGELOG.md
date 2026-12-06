@@ -7,7 +7,7 @@ All notable changes to Auryn are documented here. The format is based on
 ## [Unreleased]
 
 ### Added
-- **Reachable-CVE analysis — `auryn reachable-cves` + MCP tool.** Reads a repo's dependency
+- **Reachable-CVE analysis — `auryn reachable-cves` + MCP tool (#946).** Reads a repo's dependency
   manifests (an SBOM across Go/PyPI/npm/crates.io/Maven), looks each package up in the public
   [OSV](https://osv.dev) database, and keeps only the CVEs whose package is actually *reachable* from
   an entrypoint (HTTP/gRPC handler or `main`) in the ingested graph — filtering the lockfile noise an
