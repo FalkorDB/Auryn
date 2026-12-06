@@ -32,6 +32,7 @@ _WRITER = _FakeWriter(
     calls=[
         ("app/handler", "app/service"),
         ("app/service", "extern://go/go.mongodb.org/mongo-driver/mongo.Client.Database"),
+        ("app/service", "extern://go/go.mongodb.org/mongo-driver/bson.Marshal"),  # same dep, other subpkg
         ("app/service", "extern://python/requests::get"),
         ("app/service", "extern://typescript/lodash:merge"),        # npm call -> exercises npm->typescript
         ("app/handler", "extern://python/jinja2::Template.render"),
@@ -95,6 +96,18 @@ def test_symbol_match_is_the_full_dotted_component_not_the_last_segment():
     v = reachable_cves(_WRITER, [_vuln("Go", "go.mongodb.org/mongo-driver",
                                        symbols=[("go.mongodb.org/mongo-driver/mongo", "Other.Database")])])[0]
     assert v.reachable and not v.symbol_confirmed  # package reached, but not that exact symbol
+
+
+def test_symbol_confirmation_respects_the_advisory_import_path():
+    # `bson.Marshal` is reached, but an advisory for the SAME symbol name in the `mongo` subpackage must
+    # not symbol-confirm against it -- the package is still reachable, just not symbol-confirmed.
+    v = reachable_cves(_WRITER, [_vuln("Go", "go.mongodb.org/mongo-driver",
+                                       symbols=[("go.mongodb.org/mongo-driver/mongo", "Marshal")])])[0]
+    assert v.reachable and not v.symbol_confirmed
+    # the advisory for the symbol in its OWN subpackage IS confirmed
+    hit = reachable_cves(_WRITER, [_vuln("Go", "go.mongodb.org/mongo-driver",
+                                         symbols=[("go.mongodb.org/mongo-driver/bson", "Marshal")])])[0]
+    assert hit.reachable and hit.symbol_confirmed
 
 
 def test_unsupported_ecosystem_is_unreachable():

@@ -88,8 +88,8 @@ def _match(vuln: Vuln, reached: set[str]) -> tuple[bool, str | None, bool]:
     if not under:
         return False, None, False
     for e in under:  # does a reached call land on the exact vulnerable symbol? -> symbol-confirmed
-        for _, sym in vuln.symbols:
-            if _symbol_hit(e, sym):
+        for path, sym in vuln.symbols:
+            if _symbol_hit(e, path, sym):
                 return True, e, True
     return True, under[0], False  # package-boundary: the vulnerable package is reached
 
@@ -101,11 +101,15 @@ def _under(extern_id: str, prefix: str) -> bool:
     return extern_id == prefix or (extern_id.startswith(prefix) and extern_id[len(prefix):len(prefix) + 1] in _BOUNDARY)
 
 
-def _symbol_hit(extern_id: str, symbol: str) -> bool:
-    """Does `extern_id` end in the FULL advisory symbol as a complete trailing component? Matches the
-    whole dotted path (`Client.Database`), not just the last segment, so an advisory for `Parser.Parse`
-    is not satisfied by a reached `Other.Parse`."""
-    return any(extern_id.endswith(sep + symbol) for sep in _BOUNDARY)
+def _symbol_hit(extern_id: str, path: str, symbol: str) -> bool:
+    """Does `extern_id` land on the exact vulnerable symbol? The FULL advisory symbol must be a complete
+    trailing component (`Client.Database`, not just `Database`, so `Parser.Parse` ≠ `Other.Parse`), AND
+    when the advisory names an import path that path must appear in the id -- so a same-named symbol in a
+    DIFFERENT subpackage of the dependency (`.../bson.Parse` vs the advisory's `.../mongo.Parse`) isn't
+    falsely symbol-confirmed."""
+    if not any(extern_id.endswith(sep + symbol) for sep in _BOUNDARY):
+        return False
+    return (not path) or (path in extern_id)
 
 
 def _extern_prefix(dep: Dependency) -> str | None:

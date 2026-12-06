@@ -38,12 +38,16 @@ class Dependency:
     manifest: str
 
 
-def read_sbom(root: str | Path) -> list[Dependency]:
+def read_sbom(root: str | Path, *, errors: list[str] | None = None) -> list[Dependency]:
     """Every third-party dependency declared anywhere under `root`. DISTINCT exact-pinned versions of a
     package are all kept (a monorepo can install two versions of one dependency -- each may have its own
     CVEs); a ranged/unpinned record is kept only as a FALLBACK, when no exact pin for that package is seen
     anywhere. So `package-lock.json`/`Cargo.lock` pins supersede the ranges in `package.json`/`Cargo.toml`,
-    but two different pins don't collapse into one. Unreadable/parse-failing manifests are skipped."""
+    but two different pins don't collapse into one.
+
+    A manifest that can't be read or parsed is SKIPPED but RECORDED: pass an `errors` list and it collects
+    one message per skipped file. A non-empty `errors` means the SBOM is incomplete, which the caller must
+    not present as a clean result (same contract as osv.query_vulns)."""
     root = Path(root)
     pinned: dict[tuple[str, str, str], Dependency] = {}   # (eco, name, exact version) -> dep (all kept)
     ranged: dict[tuple[str, str], Dependency] = {}        # (eco, name) -> a ranged/unpinned fallback
@@ -58,10 +62,16 @@ def read_sbom(root: str | Path) -> list[Dependency]:
         rel = str(path.relative_to(root))
         try:
             text = path.read_text("utf-8", "replace")
-        except OSError:
+        except OSError as e:
+            if errors is not None:
+                errors.append(f"unreadable manifest {rel}: {type(e).__name__}")
             continue
-        for dep, is_pinned in _READERS[path.name](text, rel):
-            offer(dep, is_pinned)
+        try:  # a malformed manifest must not silently vanish -- record it, then carry on
+            for dep, is_pinned in _READERS[path.name](text, rel):
+                offer(dep, is_pinned)
+        except Exception as e:
+            if errors is not None:
+                errors.append(f"unparsable manifest {rel}: {type(e).__name__}")
 
     have_pin = {(eco, name) for (eco, name, _) in pinned}
     deps = list(pinned.values()) + [d for (eco, name), d in ranged.items() if (eco, name) not in have_pin]
@@ -119,14 +129,12 @@ def _read_go_mod(text: str, rel: str):
 def _read_package_json(text: str, rel: str):
     """A ROOT `package.json` lists its `dependencies` as ranges; an INSTALLED one inside `node_modules`
     names ITS OWN exact `version` -- so for the latter we take the installed pin, not the ranges it
-    requires. devDependencies are excluded (not shipped). A lockfile, if present, supersedes ranges."""
-    try:
-        data = json.loads(text)
-    except (json.JSONDecodeError, ValueError):
-        return
+    requires. devDependencies are excluded (not shipped). A lockfile, if present, supersedes ranges.
+    Malformed JSON raises to read_sbom, which records the skipped file."""
+    data = json.loads(text)
     if not isinstance(data, dict):
         return
-    if "node_modules" in rel:  # an installed package: its own name@version is an exact pin
+    if "/node_modules/" in rel or rel.startswith("node_modules/"):  # an installed package: own name@version
         name, ver = data.get("name"), data.get("version")
         if isinstance(name, str) and isinstance(ver, str):
             yield Dependency("npm", name, ver, rel), True
@@ -142,11 +150,9 @@ def _read_package_json(text: str, rel: str):
 def _read_package_lock(text: str, rel: str):
     """`package-lock.json` v2/v3 (`packages` keyed by node_modules path) or v1 (`dependencies`): exact
     pins. Installed third-party packages only -- the root/self, workspace members (not under a
-    `node_modules/`), `link` symlinks to workspace packages, and `dev` dependencies are all excluded."""
-    try:
-        data = json.loads(text)
-    except (json.JSONDecodeError, ValueError):
-        return
+    `node_modules/`), `link` symlinks to workspace packages, and `dev` dependencies are all excluded.
+    Malformed JSON raises to read_sbom, which records the skipped file."""
+    data = json.loads(text)
     if not isinstance(data, dict):
         return
     pkgs = data.get("packages")

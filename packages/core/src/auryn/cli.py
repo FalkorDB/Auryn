@@ -484,6 +484,16 @@ def impact(base, head, staged, path, graph_name, max_depth, as_json, fail_on,
         raise SystemExit(2)
 
 
+def _fast_depth_projects(graph) -> list[str]:
+    """Projects still at depth='fast' (deep pass pending/unavailable): their call resolution is name-based,
+    so reachability can under-report. Empty on any error (never break the report over a diagnostic)."""
+    try:
+        rows = graph.ro_query("MATCH (p:Project) WHERE p.depth = 'fast' RETURN DISTINCT p.name").result_set
+    except Exception:
+        return []
+    return sorted({str(r[0]) for r in rows if r and r[0] is not None})
+
+
 @cli.command("reachable-cves")
 @click.argument("path", default=".")
 @click.option("--graph-name", default=None, help="Graph to resolve against. Default: the graph of that repository.")
@@ -509,7 +519,8 @@ def reachable_cves_cmd(path, graph_name, show_all, as_json, host, port, username
     from auryn.core.sbom import read_sbom
 
     target = resolve_project_root(path)
-    deps = read_sbom(str(target))
+    errors: list[str] = []  # anything that makes the scan INCOMPLETE: unreadable manifests, OSV failures
+    deps = read_sbom(str(target), errors=errors)
     if not deps:
         click.echo("[]" if as_json else f"No dependency manifests found under {target}.")
         return
@@ -518,16 +529,22 @@ def reachable_cves_cmd(path, graph_name, show_all, as_json, host, port, username
     if gname not in client.list_graphs():
         raise click.ClickException(
             f"{target} isn't indexed (no graph {gname!r}). Index it first: auryn ingest dir {target}")
-    osv_errors: list[str] = []
-    vulns = query_vulns(deps, errors=osv_errors)
-    rows = _reachable(GraphWriter(client.select_graph(gname)), vulns)
+    g = client.select_graph(gname)
+    vulns = query_vulns(deps, errors=errors)
+    rows = _reachable(GraphWriter(g), vulns)
     reachable = [r for r in rows if r.reachable]
-    # A dropped OSV lookup means the scan is INCOMPLETE -- say so (to stderr, so --json stdout stays
-    # pure); a security report must never present a partial result as a clean one.
-    if osv_errors:
+    fast = _fast_depth_projects(g)  # name-based call resolution may miss edges -> under-report reachability
+    # An incomplete scan (unreadable manifest, OSV failure, or a not-yet-deep graph) must never read as a
+    # clean result -- warn on stderr so --json stdout stays pure.
+    if errors:
         click.echo(click.style(
-            f"warning: {len(osv_errors)} OSV lookup(s) failed — results are INCOMPLETE, not a clean bill "
-            "of health. Re-run when OSV is reachable.", fg="yellow"), err=True)
+            f"warning: {len(errors)} lookup(s)/manifest(s) failed — results are INCOMPLETE, not a clean "
+            "bill of health. First: " + errors[0], fg="yellow"), err=True)
+    if fast:
+        click.echo(click.style(
+            f"warning: {', '.join(fast)} still at 'fast' depth — some calls (dynamic/cross-module dispatch) "
+            "may be unresolved, so reachability can under-report. Re-run after the deep pass.", fg="yellow"),
+            err=True)
 
     if as_json:
         shown = rows if show_all else reachable

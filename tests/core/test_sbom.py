@@ -107,6 +107,19 @@ def test_reads_installed_manifests_without_choking_on_vendored_trees(tmp_path):
     assert ("npm", "a", "1.0.0") in _as_set(deps)
 
 
+def test_malformed_manifest_is_recorded_in_errors_not_silently_dropped(tmp_path):
+    # a malformed manifest means the SBOM is incomplete; the caller must be able to tell, so the scan
+    # isn't presented as clean. Valid manifests alongside it are still read.
+    _write(tmp_path, {
+        "good/package.json": '{"dependencies": {"lodash": "4.17.21"}}',
+        "bad/package.json": '{"dependencies": {"lodash": ',  # truncated JSON
+    })
+    errors: list[str] = []
+    deps = read_sbom(tmp_path, errors=errors)
+    assert ("npm", "lodash", "4.17.21") in _as_set(deps)   # the valid one survives
+    assert errors and "bad/package.json" in errors[0]       # the broken one is reported
+
+
 def test_package_lock_excludes_dev_workspace_and_root(tmp_path):
     # v2/v3 lock: only installed third-party packages under node_modules/ — not the root, a workspace
     # member, a `link` symlink, or a `dev` dependency.

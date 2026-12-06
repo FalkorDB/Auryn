@@ -519,12 +519,13 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
             reg = get_repo(root)
             graph = reg.graph_name if reg and reg.graph_name else default_graph_name(root)
         g, gname = _read_graph(graph)
-        deps = read_sbom(root)
+        errors: list[str] = []  # anything that makes the scan INCOMPLETE: bad manifests, OSV failures
+        deps = read_sbom(root, errors=errors)
         if not deps:
             return {"graph": gname, "root": root, "dependencies": 0, "reachable": [],
                     "hint": f"no dependency manifests under {root}"}
-        osv_errors: list[str] = []
-        rows = _reachable(GraphWriter(g), query_vulns(deps, errors=osv_errors))
+        deepening = _deepening(g)  # a fast-depth graph may under-report reachability (name-based resolution)
+        rows = _reachable(GraphWriter(g), query_vulns(deps, errors=errors))
         reachable = [r for r in rows if r.reachable]
         out = {
             "graph": gname, "root": root, "dependencies": len(deps),
@@ -539,10 +540,12 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
                     "the extern:// package boundary); symbol_confirmed = the exact vulnerable symbol was on "
                     "a reached call (higher confidence, Go advisories).",
         }
-        if osv_errors:  # a dropped OSV lookup -> the scan is partial; never present it as a clean result
+        if errors:  # a dropped manifest/OSV lookup -> partial; never present a partial scan as clean
             out["incomplete"] = True
-            out["warning"] = (f"{len(osv_errors)} OSV lookup(s) failed — some dependencies were not "
-                              "checked, so this is NOT a clean bill of health. Retry when OSV is reachable.")
+            out["warning"] = (f"{len(errors)} manifest/OSV lookup(s) failed — some dependencies were not "
+                              "checked, so this is NOT a clean bill of health. First: " + errors[0])
+        if deepening is not None:  # reachability was computed over a not-yet-deep graph
+            out["deepening"] = deepening
         return out
 
     # -- escape hatch --------------------------------------------------------------
