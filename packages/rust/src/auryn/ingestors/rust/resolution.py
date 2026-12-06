@@ -952,6 +952,8 @@ def _external_path(call, type_index, project_modules) -> "_External | None":
     first = segs[0]
     if first in _PROJECT_PATH_ROOTS or first in type_index or first in project_modules:
         return None
+    if first.startswith("<"):  # `<Record as Encode>::encode()`: a qualified path names no linkable item
+        return None
     qualified = "::".join([*segs, call.name])
     origin = "stdlib" if first in _STDLIB_ROOTS else "external"
     return _External(ids.extern_function_key(qualified), _extern_path_label(segs), call.name, qualified, origin)
@@ -973,19 +975,39 @@ def _crate_name_of_scope(scope_id: str) -> str:
     return crate.split(".", 1)[1] if "." in crate else crate
 
 
-def _qualified_function_candidates(qualifier: str | None, cands, project_modules) -> list:
-    """The free functions a `qualifier::name()` path call can mean. Only a qualifier that names project
-    code can reach a project function: a project module (`util::helper()`; file modules sit at the crate
-    root, so any same-named function stays a candidate), a crate-relative root (`crate::`/`self::`/
-    `super::`), or a workspace crate (`native_deps::build()` -> that crate's functions only). Anything else
-    -- `fs::write()` with `use std::fs`, `env::var()`, an unknown `PH::make()` -- is not this project's
-    function, whatever shares its name, and is left to the external-path placeholder."""
+def _scope_module_leaf(scope_id: str) -> str | None:
+    """The innermost module segment of a scope id (`../module/a.b` -> `b`), None for a crate root."""
+    if "/module/" not in scope_id:
+        return None
+    return scope_id.rsplit("/module/", 1)[1].rsplit(".", 1)[-1]
+
+
+def _qualified_function_candidates(call, cands, project_modules) -> list:
+    """The free functions a path call (`lead::..::qual::name()`) can mean, decided by the LEADING segment
+    -- as `_external_path` decides project vs external -- so `othercrate::util::write()` stays external
+    even when the project has a `util` module:
+
+    - a crate-relative root (`crate::`/`self::`/`super::`/`Self::`), or no path at all: any candidate.
+    - a project module (`util::helper()`): a function in a module named like the immediate qualifier, or
+      at a crate root (file modules have no scope of their own: their functions sit at the crate root),
+      never one inside a differently named inline module (`tests::write` for `qf::write()`). This also keeps
+      the edge on a function the qualifier's module defines, so removing that module removes the target id
+      and incremental sync re-resolves the caller; only removing a `mod qf;` declaration while leaving the
+      crate-root function it named (or a `use crate::util as u` alias, read as an unknown `u`) is not covered.
+    - a workspace crate (`native_deps::build()`): that crate's functions only. Crate ids are lowercased,
+      so the name compares lowercased.
+    - anything else (`fs::write()` with `use std::fs`, `env::var()`, an unknown `PH::make()`): none --
+      whatever shares the name is not it, and the external-path placeholder names the call instead."""
     if not cands:
         return []
-    if qualifier is None or qualifier in _PROJECT_PATH_ROOTS or qualifier in project_modules:
+    segs = _path_segments(call)
+    if not segs or segs[0] in _PROJECT_PATH_ROOTS:
         return list(cands)
-    q = qualifier.lower()
-    return [c for c in cands if _crate_name_of_scope(c[1]) == q]
+    lead = segs[0]
+    if lead in project_modules:
+        qual = segs[-1].lower()
+        return [c for c in cands if _scope_module_leaf(c[1]) in (None, qual)]
+    return [c for c in cands if _crate_name_of_scope(c[1]) == lead.lower()]
 
 
 def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index, function_index,
@@ -1048,7 +1070,7 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
                     hit = _external_path(RawCall(name=call.name, kind="path", path="::".join(walk.foreign)),
                                          type_index, project_modules)
                     return hit
-        cands = _qualified_function_candidates(q, function_index.get(call.name, ()), project_modules)
+        cands = _qualified_function_candidates(call, function_index.get(call.name, ()), project_modules)
         if cands:  # a `module::func()` free-function call
             return sorted(cands)[0][0], "Function", {}
         return _external_path(call, type_index, project_modules)  # `std::mem::swap`, `Type::new`, ...

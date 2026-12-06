@@ -172,6 +172,9 @@ def _rust_displaced_caller_files(writer: GraphWriter, proj_id: str, emit_raws) -
     - a newly ADDED module name (`mod qf`) that an untouched caller already names through an
       `extern://rust/qf::..` placeholder: `qf::write()` now binds a project `write` (or, with no such
       function, is dropped as an intra-project dangling ref), so pull the placeholder's callers too.
+      REMOVING a module needs no pull: `qf::write()` only binds a function inside a module named `qf`
+      or at a crate root (resolution._qualified_function_candidates), so the inline module's removal
+      removes the target id and the reverse-dep closure re-resolves the caller (corpus c53).
 
     The aliases considered are those the emit files define after the edit AND those they defined before
     it (a renamed or removed alias's methodless impl must lose its edge too).
