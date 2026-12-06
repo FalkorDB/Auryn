@@ -130,7 +130,8 @@ def test_no_schema_source_keeps_contract_and_stitches_cross_repo(graph):
     _seed_graphene(w)
     stitch(w, _Repo("/server", {"schema.graphql": _SDL}), "HEAD")  # the server repo declares the schema
     _seed_client(w)
-    report = stitch(w, _Repo("/client", {}), "HEAD")               # then a client-only repo
+    client = _Repo("/client", {"package.json": '{"dependencies": {"@apollo/client": "^3"}}'})
+    report = stitch(w, client, "HEAD")                                # then a client-only repo
     assert report is not None and report["calls_api"] == 2
     assert _ops(graph) == 3
 
@@ -163,6 +164,7 @@ def test_gqlgen_query_resolver_struct(graph):
 def test_e2e_ts_client_to_python_ariadne_resolver(graph, tmp_path):
     """Cross-language: a TypeScript `gql` client and a Python Ariadne `@query.field` resolver meet on the
     schema coordinate, with the SDL embedded as a Python `gql(...)` literal (no .graphql file)."""
+    (tmp_path / "requirements.txt").write_text("ariadne==0.23\n")
     (tmp_path / "server.py").write_text(
         "from ariadne import QueryType, MutationType, gql\n\n"
         'type_defs = gql("""\n' + _SDL + '""")\n\n'
@@ -275,9 +277,10 @@ def test_e2e_commonjs_server_without_graphql_imports_in_graph(graph, tmp_path):
     assert _links(graph, "CALLS_GQL") == [("load", "Query.user")]  # the function only, not client.js
 
 
-def test_repo_without_graphql_reads_no_host_files(graph, tmp_path):
-    """The gate: a repo with no GraphQL signal never reads its host-language files."""
-    from auryn.ingestors.graphql.stitch import _read_modules
+def test_repo_without_graphql_does_no_graphql_work(graph):
+    """The gate: a repo with no schema file and no GraphQL library in a manifest reads only its
+    manifest -- no host files, no graph-wide scans -- and writes nothing."""
+    from auryn.core.graph_client import GraphWriter as _GW
 
     class _Counting(_FakeSource):
         reads = 0
@@ -286,12 +289,16 @@ def test_repo_without_graphql_reads_no_host_files(graph, tmp_path):
             type(self).reads += 1
             return super().read_blob(blob_sha)
 
-    src = _Counting({"app.py": "def f():\n    return {'Query': 1}\n", "package.json": '{"dependencies": {"left-pad": "1"}}'})
-    w = GraphWriter(graph)
-    w.merge_node(GraphNode("Module", {"id": "python://a/module/app"}, {"name": "app", "file_path": "app.py"}))
-    files = dict(src.list_files("HEAD", "", set()))
-    assert _read_modules(w, src, files, [])[0] == []
+    w = _GW(graph)
+    w.merge_node(GraphNode("Function", {"id": "py://a/f"}, {"name": "f", "source": "def f(): return {'Query': 1}"}))
+    queries: list[str] = []
+    orig = w.ro_query
+    w.ro_query = lambda q, p=None: (queries.append(q), orig(q, p))[1]
+    src = _Counting({"app.py": "def f():\n    return {'Query': 1}\n",
+                     "package.json": '{"dependencies": {"left-pad": "1"}}'})
+    assert stitch(w, src, "HEAD") is None
     assert _Counting.reads == 1  # the manifest only
+    assert not any("Function" in q or "IMPORTS" in q for q in queries)  # no graph-wide scans
 
 
 def test_http_and_graphql_stitches_own_their_layers(graph):

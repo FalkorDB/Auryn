@@ -61,7 +61,8 @@ _ARIADNE_FIELD = re.compile(r"""(\w+)\.field\(\s*['"]([^'"]+)['"]""")
 # GraphQL client/server libraries, matched as a case-insensitive substring of an imported module's name or
 # of a dependency manifest (`@apollo/client`, `apollo-server`, `graphql-tag`, `urql`, `ariadne`,
 # `strawberry-graphql`, `graphene`, `graphql-ruby`, `gqlgen`...).
-_GQL_LIBS = ("graphql", "gql", "apollo", "urql", "relay", "ariadne", "strawberry", "graphene")
+_GQL_LIBS = ("graphql", "gql", "apollo", "urql", "relay-runtime", "react-relay", "ariadne",
+             "strawberry-graphql", "graphene")
 _MANIFESTS = ("package.json", "requirements.txt", "pyproject.toml", "Pipfile", "Gemfile", "go.mod")
 # host-language files that can embed GraphQL documents / resolver maps at module level.
 _HOST_SUFFIXES = (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".py", ".rb")
@@ -75,24 +76,34 @@ def run(writer: GraphWriter, source, target_sha: str) -> dict | None:
 
 
 def stitch(writer: GraphWriter, source, target_sha: str) -> dict | None:
+    # ---- the gate: does THIS source speak GraphQL? (no graph reads) ----
+    # This hook runs after every ingest of every repo; a repo without GraphQL must cost ~nothing. The
+    # signals are free or nearly so: a schema file in the listing, or a GraphQL library in a dependency
+    # manifest. A source that fails both only gets a cleanup pass, and only if it contributed before.
+    files = dict(source.list_files(target_sha, "", set(_EXCLUDED_DIR_NAMES)))  # path -> blob, no reads
+    owner = f"src:{_source_key(source)}"
     try:
-        callables = _graphql_callables(writer)
+        existing = _existing_contract(writer)  # id -> (route, declared_by); a tiny label scan
     except Exception as e:  # a never-written graph key has nothing to stitch
         if "empty key" in str(e):
             return None
         raise
+    speaks = _speaks_graphql(source, files)
+    if not speaks and not any(owner in owners for _r, owners in existing.values()) \
+            and not _project_has_facts(writer, files):
+        return None
+
+    callables = _graphql_callables(writer) if speaks or existing else []
     callable_lits = [(cid, lbl, gs.gql_literals(src)) for cid, lbl, _n, src in callables]
     callable_lits = [row for row in callable_lits if row[2]]
 
-    # ---- this source's file-level view (gated) ----
-    files = dict(source.list_files(target_sha, "", set(_EXCLUDED_DIR_NAMES)))  # path -> blob, no reads
+    # ---- this source's file-level view ----
     sdl_texts, sdl_complete = _read_sdl_files(source, files)
-    modules, project = _read_modules(writer, source, files, callable_lits)
+    modules, project = _read_modules(writer, source, files, speaks)
     module_facts = {mid: _module_facts(text, mid, callables) for mid, _lbl, text in modules if mid}
     sdl_texts += [lit for _mid, _lbl, text in modules for lit in gs.gql_literals(text) if gs.is_sdl(lit)]
 
     # ---- the contract, reconciled per owner (in memory) ----
-    owner = f"src:{_source_key(source)}"
     desired: dict[str, tuple[gs.SchemaField, set[str]]] = {}
     if sdl_complete:
         _declare(desired, [f for t in sdl_texts for f in gs.parse_sdl(t)], owner)
@@ -102,7 +113,6 @@ def stitch(writer: GraphWriter, source, target_sha: str) -> dict | None:
     def recomputed(o: str) -> bool:
         return o.startswith("fn:") or (sdl_complete and o == owner)
 
-    existing = _existing_contract(writer)  # id -> (route, declared_by)
     final: dict[str, set[str]] = {}
     for eid, (_route, owners) in existing.items():
         kept = {o for o in owners if not recomputed(o)}
@@ -229,19 +239,11 @@ class _Index:
 
 # ---- module-level facts (file text -> persisted on the Module node) --------------------------------
 
-def _uses_graphql(writer: GraphWriter, source, files, callable_lits) -> bool:
-    """Repo-level gate for the file pass: does ANYTHING say this repo speaks GraphQL? Module nodes carry
-    no `source`, and module-level GraphQL can leave no trace in the graph at all (a CommonJS
-    `require('apollo-server')` + `const typeDefs = gql...`), so the only complete view is the file text --
-    but reading every host file on every resync is a repo-sized cost. Gate it on cheap signals so a repo
-    without GraphQL (the common case) pays a listing + a few small manifest reads, never a full scan."""
-    if callable_lits or any(p.endswith(_SDL_SUFFIXES) for p in files):
-        return True
-    if writer.ro_query(
-        "MATCH (:Module)-[:IMPORTS]->(x) WHERE x.name IS NOT NULL "
-        "AND any(lib IN $libs WHERE toLower(x.name) CONTAINS lib) RETURN 1 LIMIT 1",
-        {"libs": list(_GQL_LIBS)},
-    ).result_set:
+def _speaks_graphql(source, files) -> bool:
+    """Does this source use GraphQL? A schema file in the listing, or a GraphQL library named in a
+    dependency manifest (package.json / requirements / pyproject / Pipfile / Gemfile / go.mod). Reads a
+    handful of small manifest files and nothing from the graph."""
+    if any(p.endswith(_SDL_SUFFIXES) for p in files):
         return True
     for path, blob in files.items():
         base = path.rsplit("/", 1)[-1]
@@ -250,6 +252,17 @@ def _uses_graphql(writer: GraphWriter, source, files, callable_lits) -> bool:
             if text and any(lib in text.lower() for lib in _GQL_LIBS):
                 return True
     return False
+
+
+def _project_has_facts(writer: GraphWriter, files) -> bool:
+    """Did this source's project store module facts before (so a source that dropped GraphQL still gets
+    them cleared)? One cheap Module-label probe first; the project lookup only if any facts exist."""
+    if not writer.ro_query("MATCH (m:Module) WHERE m.graphql_facts IS NOT NULL RETURN 1 LIMIT 1").result_set:
+        return False
+    project = _this_project(writer, files)
+    return project is not None and bool(writer.ro_query(
+        "MATCH (m:Module) WHERE m.graphql_facts IS NOT NULL AND m.id CONTAINS $seg RETURN m.id",
+        {"seg": f"://{project}/"}).result_set)
 
 
 def _project_of(module_id: str) -> str:
@@ -275,18 +288,15 @@ def _this_project(writer: GraphWriter, files) -> str | None:
     return votes.most_common(1)[0][0] if votes else None
 
 
-def _read_modules(writer: GraphWriter, source, files, callable_lits):
+def _read_modules(writer: GraphWriter, source, files, speaks: bool):
     """([(module id | None, label | None, file text)], this source's project) for every host-language
-    file that may hold module-level GraphQL. Empty unless the repo-level gate fires; then a byte
-    pre-filter keeps only files mentioning GraphQL-ish tokens. A file with no Module node of this
-    project still contributes its schema literals."""
-    if not _uses_graphql(writer, source, files, callable_lits):
-        # No GraphQL here now -- but if facts were stored for this project before, find it so they can be
-        # cleared; otherwise skip even the project lookup (the common, GraphQL-free case).
-        has_facts = writer.ro_query(
-            "MATCH (m:Module) WHERE m.graphql_facts IS NOT NULL RETURN 1 LIMIT 1").result_set
-        return [], (_this_project(writer, files) if has_facts else None)
+    file that may hold module-level GraphQL. Empty when the source doesn't speak GraphQL (the project is
+    still resolved so its stale facts can be cleared); otherwise a byte pre-filter keeps only files
+    mentioning GraphQL-ish tokens. A file with no Module node of this project still contributes its
+    schema literals."""
     project = _this_project(writer, files)
+    if not speaks:
+        return [], project
     texts: dict[str, str] = {}
     for path, blob in files.items():
         if path.endswith(_HOST_SUFFIXES):
@@ -357,13 +367,16 @@ def _all_module_facts(writer: GraphWriter, fresh: dict[str, list[str]]):
 
 def _graphql_callables(writer: GraphWriter):
     """(id, label, name, source) for Function/Method nodes whose body may hold a GraphQL document or a
-    resolver map -- the cheap CONTAINS pre-filter avoids reading every body in the graph."""
-    return [(str(cid), str(lbl), str(name), str(src)) for cid, lbl, name, src in writer.ro_query(
-        f"MATCH (c) WHERE (c:Function OR c:Method) AND c.source IS NOT NULL "
-        f"AND (c.source CONTAINS 'gql' OR c.source CONTAINS 'graphql' OR c.source CONTAINS 'Query' "
-        f"OR c.source CONTAINS 'Mutation' OR c.source CONTAINS 'Subscription') "
-        f"RETURN c.id, {semantic_label('c')}, c.name, c.source"
-    ).result_set]
+    resolver map. One LABEL scan per kind (not an all-node scan) + a CONTAINS pre-filter."""
+    out = []
+    for label in ("Function", "Method"):
+        out += [(str(cid), label, str(name), str(src)) for cid, name, src in writer.ro_query(
+            f"MATCH (c:{label}) WHERE c.source IS NOT NULL "
+            f"AND (c.source CONTAINS 'gql' OR c.source CONTAINS 'graphql' OR c.source CONTAINS 'Query' "
+            f"OR c.source CONTAINS 'Mutation' OR c.source CONTAINS 'Subscription') "
+            f"RETURN c.id, c.name, c.source"
+        ).result_set]
+    return out
 
 
 def _calls(lbl: str, cid: str, eid: str, **extra) -> GraphEdge:

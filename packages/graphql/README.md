@@ -23,6 +23,10 @@ GraphQL as-is.
 - **Resolvers** — methods on a root type (Strawberry, graphql-ruby, Graphene `resolve_<field>`, Go gqlgen
   `queryResolver`), Ariadne `@query.field(...)`, graphql-js/Apollo resolver maps (in a function or at module level).
 
+Cheap when unused: the hook runs after every ingest, so a repo with no schema file and no GraphQL library
+in a dependency manifest (`package.json`, `requirements*.txt`, `pyproject.toml`, `Pipfile`, `Gemfile`,
+`go.mod`) does no GraphQL work at all.
+
 Multi-repo safe: links are rebuilt graph-wide from facts every repo leaves in the graph (module-level
 documents and resolver maps are stored on the module), and each endpoint records which schema sources
 declare it, so ingesting one repo never drops another repo's links or contract. A client repo ingested
