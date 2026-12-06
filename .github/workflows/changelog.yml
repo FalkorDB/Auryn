@@ -1,0 +1,42 @@
+name: changelog
+
+# Every PR that changes package SOURCE should document it in CHANGELOG.md -- the house rule that four
+# external contributions in a row quietly missed. Fails such a PR until an entry is added (or the
+# `skip-changelog` label is applied, for the rare change that genuinely doesn't warrant one). Only
+# `packages/*/src/**` triggers it; test-only, docs, and tooling changes don't.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+
+jobs:
+  require-entry:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Require a CHANGELOG entry for package-source changes
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+        run: |
+          if echo ",$LABELS," | grep -q ',skip-changelog,'; then
+            echo "The 'skip-changelog' label is present -- skipping the check."
+            exit 0
+          fi
+          files=$(git diff --name-only "$BASE" "$HEAD")
+          src=$(echo "$files" | grep -E '^packages/[^/]+/src/' || true)
+          if [ -z "$src" ]; then
+            echo "No package source changed -- a CHANGELOG entry is not required."
+            exit 0
+          fi
+          if echo "$files" | grep -qx 'CHANGELOG.md'; then
+            echo "CHANGELOG.md is updated -- OK."
+            exit 0
+          fi
+          echo "::error::This PR changes package source but adds no CHANGELOG.md entry."
+          echo "Add a line under '## [Unreleased]' describing the change, or apply the 'skip-changelog' label if one truly isn't warranted."
+          echo "Changed source files:"
+          echo "$src" | sed 's/^/  - /'
+          exit 1
