@@ -164,17 +164,23 @@ def _goto_callee(script: "jedi.Script", line: int, col: int, project: "jedi.Proj
     gives the (cached) Script of the alias's file."""
     first = None
     for _ in range(_ALIAS_HOPS + 1):  # the call site's own goto, then one per alias followed
-        target = next((d for d in script.goto(line, col, follow_imports=True) if d.full_name), None)
-        if target is None:
+        named = [d for d in script.goto(line, col, follow_imports=True) if d.full_name]
+        if not named:
             break
+        target = named[0]
         if first is None:
             first = target
         elif target.type == "property":
-            # `_ = factory.primary`: the call runs what the getter returned, not the getter
-            break
+            # `_ = factory.primary`: the call runs what the getter returned, not the getter. Bind
+            # nothing: the alias's own name may also be a project def it rebinds (`f = x.prop`).
+            return None
         rhs = _project_module_alias_rhs(target, script, line, col, project)
         if rhs is None:
             return (target.full_name, target.module_name, str(target.module_path))
+        if len({(str(d.module_path), d.line) for d in named}) > 1:
+            # assigned on several branches (`if win: f = a.x else: f = a.y`): even when both
+            # infer to one shared value (a decorator's wrapper), following one would be a guess
+            return None
         path, line, col = rhs
         script = script_for(path)
     return (first.full_name, first.module_name, str(first.module_path)) if first is not None else None

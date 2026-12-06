@@ -413,6 +413,14 @@ _LOCAL_ALIASES = {
         "pkg/c.py": "import sys\n\nfrom pkg import a\n\nif sys.platform == 'win32':\n    f = a.x\nelse:\n    f = a.y\n",
         "pkg/m.py": "from pkg import c\n\n\ndef go():\n    c.f()\n",
     }, "python://demo/module/pkg.m.func.go()"),
+    # the same, but both branches infer to one shared value (the decorator's wrapper)
+    "conditional_shared_value": ({
+        "pkg/__init__.py": "",
+        "pkg/lib.py": "def deco(fn):\n    def wrapper(*a):\n        return fn(*a)\n    return wrapper\n\n\n"
+                      "@deco\ndef x():\n    pass\n\n\n@deco\ndef y():\n    pass\n",
+        "pkg/c.py": "import sys\n\nfrom pkg import lib\n\nif sys.platform == 'win32':\n    f = lib.x\nelse:\n    f = lib.y\n",
+        "pkg/m.py": "from pkg import c\n\n\ndef go():\n    c.f()\n",
+    }, "python://demo/module/pkg.m.func.go()"),
 }
 
 
@@ -551,3 +559,17 @@ def test_an_alias_is_followed_in_a_checkout_under_a_site_packages_folder(tmp_pat
     }, "python://demo/module/pkg.m.func.go()", oracle_kind)
     assert {t for t in targets if t.startswith("python://demo/")} == {
         "python://demo/module/pkg.a.func.real()"}, targets
+
+
+def test_an_alias_of_a_property_that_rebinds_a_def_gives_no_answer(tmp_path):
+    """`def f(): ...` then `f = factory.primary`: Jedi must not answer with the stale `pkg.i18n.f`,
+    which names the def the alias replaced."""
+    modules = _materialize(tmp_path, {
+        "pkg/__init__.py": "",
+        "pkg/fac.py": "def _impl(msg):\n    return msg\n\n\nclass Factory:\n    @property\n    def primary(self):\n"
+                      "        return _impl\n\n\n_translators = Factory()\n",
+        "pkg/i18n.py": "from pkg.fac import _translators\n\n\ndef f(msg):\n    return msg\n\n\nf = _translators.primary\n",
+        "pkg/use.py": "from pkg.i18n import f\n\n\ndef go():\n    f('hi')\n",
+    })
+    oracle = JediOracle(str(tmp_path), modules)
+    assert oracle.resolve_call(str(tmp_path / "pkg/use.py"), 5, 4) is None
