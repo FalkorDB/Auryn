@@ -685,3 +685,15 @@ def test_a_path_question_narrows_one_end_by_its_place(graph):
     text = ask_mod.ask(graph, "path from fetch_image to delete_if_exists in oslo.utils")
     assert "path" in text.splitlines()[0] and not text.startswith("no path"), text
     assert "oslo_utils/fileutils.py" in text, text
+
+
+@pytest.mark.parametrize("tail", ["in oslo.utils or fetch_image", "in oslo.utils or other.module",
+                                  "in oslo.utils, excluding other.module"])
+def test_ask_does_not_narrow_past_an_alternative_or_excluded_name_that_matches_nothing(graph, tail):
+    _seed_two_delete_if_exists(graph)
+    text = ask_mod.ask(graph, f"who calls delete_if_exists {tail}")
+    # "or fetch_image" may make fetch_image (a real, unique symbol) the subject; what must not
+    # happen is narrowing delete_if_exists to the oslo.utils one.
+    assert not text.startswith("callers of oslo_utils.fileutils.delete_if_exists"), text
+    if "fetch_image" not in tail:
+        assert "matches 2 symbols" in text, text

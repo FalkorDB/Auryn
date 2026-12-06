@@ -215,14 +215,15 @@ def _narrow(pool: list[cx.Hit], c: str, cands: list[str], query: str) -> list[cx
     place is excluded or one of several ("excluding nova", "oslo.utils or nova"), when a place
     matches none of the hits ("(oslo utils)": `oslo` alone names nothing), or when two places
     point at different hits. A code-like name the question doesn't write as a place and that
-    places none of the hits is no location at all (the other end of a path), so it is skipped."""
+    places none of the hits is no location at all (the other end of a path), so it is skipped --
+    unless it is excluded or offered as an alternative ("in oslo.utils or other.module")."""
     if any(_negated(o, query) for o in cands if o != c and any(_places(o, h) for h in pool)):
         return None
     narrowed = pool
     for q in _qualifiers(c, cands, query):
         keep = [h for h in pool if _places(q, h)]
-        if not keep and not _cued(q, query):
-            continue
+        if not keep and not _cued(q, query) and not _negated(q, query):
+            continue  # a code name that is no location here (another path end), not an alternative
         if not keep or not any(h in narrowed for h in keep):
             return None
         narrowed = [h for h in narrowed if h in keep]
