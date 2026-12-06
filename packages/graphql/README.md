@@ -13,7 +13,7 @@ client op  -CALLS_API->  APIEndpoint {Query.user}  <-EXPOSES_ENDPOINT-  resolver
 client op  -INVOKES {via: graphql}->  resolver      (when both sides are functions/methods)
 ```
 
-So the endpoint-aware tooling (`trace_entrypoint` from an endpoint, cross-seam reachability) works for
+So the endpoint-aware tooling (traversals through an endpoint, cross-seam reachability) works for
 GraphQL as-is.
 
 **Detects (v1, root coordinates `Query`/`Mutation`/`Subscription.field`):**
@@ -23,9 +23,10 @@ GraphQL as-is.
 - **Resolvers** — methods on a root type (Strawberry, graphql-ruby, Graphene `resolve_<field>`, Go gqlgen
   `queryResolver`), Ariadne `@query.field(...)`, graphql-js/Apollo resolver maps (in a function or at module level).
 
-Cheap when unused: the hook runs after every ingest, so a repo with no schema file and no GraphQL library
-in a dependency manifest (`package.json`, `requirements*.txt`, `pyproject.toml`, `Pipfile`, `Gemfile`,
-`go.mod`) does no GraphQL work at all.
+Cheap when unused: the hook runs after every ingest. A repo is treated as using GraphQL when it has a
+schema file or names a GraphQL library in a dependency manifest (`package.json`, `requirements*.txt`,
+`pyproject.toml`, `Pipfile`, `Gemfile`, `go.mod`); a repo that doesn't is not parsed for GraphQL, and only
+gets a short cleanup pass if it contributed GraphQL before.
 
 Multi-repo safe: links are rebuilt graph-wide from facts every repo leaves in the graph (module-level
 documents and resolver maps are stored on the module), and each endpoint records which schema sources

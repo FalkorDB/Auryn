@@ -471,3 +471,105 @@ def test_named_and_shorthand_resolver_map_entries_link_the_callable(graph):
                                          ("resolveUser", "Query.user")]
     inv = graph.query("MATCH (c)-[:INVOKES]->(r) RETURN c.name, r.name").result_set
     assert inv == [["loadUser", "resolveUser"]]  # `buy` -> module r.ts gets no callable shortcut
+
+
+# ---- review round 2 ----------------------------------------------------------------------------------
+
+def test_schema_only_repo_on_a_fresh_graph(graph):
+    """A repo with only `.graphql` files, stitched into a never-written graph, still mints its contract."""
+    report = stitch(GraphWriter(graph), _Repo("/schema", {"schema.graphql": _SDL}), "HEAD")
+    assert report is not None and _ops(graph) == 3
+
+
+def test_unreadable_host_file_or_manifest_changes_nothing(graph):
+    w = GraphWriter(graph)
+    _seed_module(w, "ts://s/module/schema.ts", "schema.ts")
+    files = {"package.json": _APOLLO_PKG, "schema.ts": "export const typeDefs = gql`" + _SDL + "`;\n"}
+    stitch(w, _Repo("/s", files), "HEAD")
+    assert _ops(graph) == 3
+
+    class _Broken(_Repo):
+        def read_blob(self, blob_sha):
+            if blob_sha.endswith(".ts"):
+                raise OSError("transient")
+            return super().read_blob(blob_sha)
+
+    stitch(w, _Broken("/s", files), "HEAD")  # the only schema source is unreadable: keep the contract
+    assert _ops(graph) == 3
+
+    class _NoManifest(_Repo):
+        def read_blob(self, blob_sha):
+            raise OSError("transient")
+
+    assert stitch(w, _NoManifest("/s", files), "HEAD") is None  # can't tell: leave everything as is
+    assert _ops(graph) == 3
+
+
+def test_removed_module_document_drops_its_link_in_the_same_run(graph):
+    w = GraphWriter(graph)
+    _seed_card(w)
+    stitch(w, _Repo("/srv", {"schema.graphql": _SDL}), "HEAD")
+    client = {"queries.ts": _CLIENT_TS, "package.json": _APOLLO_PKG}
+    stitch(w, _Repo("/web", client), "HEAD")
+    assert _links(graph, "CALLS_GQL") == [("Card", "Query.user")]
+    client["queries.ts"] = "import { gql } from '@apollo/client';\nexport function Card() { return null }\n"
+    stitch(w, _Repo("/web", client), "HEAD")
+    assert _links(graph, "CALLS_GQL") == []
+
+
+def test_repo_that_drops_graphql_has_its_links_cleaned(graph):
+    """A client whose only contribution was an INLINE operation removes GraphQL (dependency and code):
+    its stale link is removed by its own next ingest, even though it owns no endpoint and no facts."""
+    w = GraphWriter(graph)
+    stitch(w, _Repo("/srv", {"schema.graphql": _SDL}), "HEAD")
+    _seed_module(w, "ts://web/module/app.ts", "app.ts")
+    fn = "ts://web/module/app.ts.func.load()"
+    w.merge_node(GraphNode("Function", {"id": fn}, {"name": "load", "source": "function load() { return gql`{ user }` }"}))
+    files = {"app.ts": "export function load() { return gql`{ user }` }\n", "package.json": _APOLLO_PKG}
+    stitch(w, _Repo("/web", files), "HEAD")
+    assert _links(graph, "CALLS_GQL") == [("load", "Query.user")]
+    # the language pass rewrote the function without GraphQL; the dependency is gone too
+    w.query("MATCH (f:Function {id: $id}) SET f.source = 'function load() { return null }'", {"id": fn})
+    files = {"app.ts": "export function load() { return null }\n", "package.json": '{"dependencies": {}}'}
+    stitch(w, _Repo("/web", files), "HEAD")
+    assert _links(graph, "CALLS_GQL") == []
+
+
+def test_owner_written_concurrently_is_preserved(graph):
+    """Ownership is updated relative to what's stored at write time: an owner another stitch added since
+    this one read the contract survives."""
+    w = GraphWriter(graph)
+    stitch(w, _Repo("/a", {"schema.graphql": "type Query { user: User }"}), "HEAD")
+    w.query("MATCH (e:APIEndpoint {route: 'Query.user'}) SET e.declared_by = e.declared_by + ['src:/z']")
+    stitch(w, _Repo("/a", {"schema.graphql": "type Query { user: User }"}), "HEAD")
+    owners = graph.query("MATCH (e:APIEndpoint {route: 'Query.user'}) RETURN e.declared_by").result_set[0][0]
+    assert sorted(owners) == ["src:/a", "src:/z"]
+
+
+def test_module_constant_also_inlined_in_a_function_is_still_a_constant(graph):
+    w = GraphWriter(graph)
+    _seed_module(w, "ts://web/module/q.ts", "q.ts")
+    doc = "query { user { id } }"
+    w.merge_node(GraphNode("Function", {"id": "ts://web/module/q.ts.func.inline()"},
+                           {"name": "inline", "source": "function inline() { return gql`" + doc + "` }"}))
+    w.merge_node(GraphNode("Function", {"id": "ts://web/module/q.ts.func.load()"},
+                           {"name": "load", "source": "function load() { return useQuery(GET_USER) }"}))
+    text = ("export const GET_USER = gql`" + doc + "`;\n"
+            "function inline() { return gql`" + doc + "` }\n"
+            "function load() { return useQuery(GET_USER) }\n")
+    stitch(w, _Repo("/web", {"schema.graphql": _SDL, "q.ts": text, "package.json": _APOLLO_PKG}), "HEAD")
+    assert _links(graph, "CALLS_GQL") == [("inline", "Query.user"), ("load", "Query.user")]
+
+
+def test_resolver_map_in_a_callable_links_a_named_target_without_graphql_in_its_body(graph):
+    w = GraphWriter(graph)
+    w.merge_node(GraphNode("Function", {"id": "ts://s/module/r.ts.func.makeResolvers()"}, {
+        "name": "makeResolvers", "source": "function makeResolvers() { return { Query: { user: resolveUser } } }"}))
+    w.merge_node(GraphNode("Function", {"id": "ts://s/module/r.ts.func.resolveUser()"},
+                           {"name": "resolveUser", "source": "function resolveUser() { return db.get() }"}))
+    stitch(w, _Repo("/s", {"schema.graphql": _SDL}), "HEAD")
+    assert _links(graph, "RESOLVES") == [("resolveUser", "Query.user")]
+
+
+def test_non_ascii_object_key_does_not_abort():
+    assert _object_entries(" équipe: x, user: resolveUser ") == [("équipe", "x"), ("user", "resolveUser")]

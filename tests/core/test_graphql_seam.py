@@ -149,3 +149,26 @@ def test_assigned_name_across_lines():
     spans = gql_literal_spans(src)
     assert [assigned_name(src, s) for s, _ in spans] == ["GET_USER", None]
     assert assigned_name("if (a == gql`{ x }`) {}", 9) is None
+
+
+def test_parse_sdl_type_header_directive_with_object_argument():
+    sdl = 'type Query @auth(config: {role: ADMIN}) { user: User }\nextend type Foo @key(fields: "id")\ntype Bar { x: Int }'
+    assert _fields(sdl) == {("Query", "user"), ("Bar", "x")}  # `Foo` has no body; `role` is not a field
+
+
+def test_gql_literals_host_comment_and_string_masking():
+    ts = ('const x = 1; // gql`query { trailing }`\n'
+          'const glob = "src/*";\n'
+          'const Q = gql`query { live }`;\n'
+          'const s = "gql`query { inString }`";\n'
+          'const t = `pre ${gql`query { nested }`} post`;\n')
+    assert gql_literals(ts) == ["query { live }", "query { nested }"]
+    py = 'x = 1  # gql("query { c }")\ny = gql("""query { py }""")'
+    assert gql_literals(py, hash_comments=True) == ["query { py }"]
+
+
+def test_fragment_expansion_is_linear():
+    doc = "query { ...F0 } " + " ".join(
+        f"fragment F{i} on Query {{ f{i} ...F{i + 1} ...F{i + 1} }}" for i in range(40)) + " fragment F40 on Query { end }"
+    got = operation_root_fields(doc)  # 2^40 expansions without memoization
+    assert len(got) == 41 and ("Query", "end") in got

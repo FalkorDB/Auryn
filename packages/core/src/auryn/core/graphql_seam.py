@@ -116,7 +116,31 @@ class SchemaField:
 
 
 # object-like definitions whose fields are resolvable (NOT input/enum/scalar/union)
-_TYPE_DEF = re.compile(r"\b(?:extend\s+)?(?:type|interface)\s+([A-Za-z_]\w*)[^{]*\{")
+_TYPE_HEAD = re.compile(r"\b(?:extend\s+)?(?:type|interface)\s+([A-Za-z_]\w*)")
+# a word that starts the NEXT definition -- a header that reaches one first has no body of its own.
+_DEF_WORD = re.compile(r"(?:type|interface|input|enum|scalar|union|schema|directive|extend|fragment|"
+                       r"query|mutation|subscription)\b")
+
+
+def _body_brace(text: str, i: int) -> int | None:
+    """Index of the `{` opening the body of a type whose header ends at `i`, skipping balanced
+    `(...)` groups (directive arguments may hold `{...}` object values). None when the header has no
+    body (the next definition starts first)."""
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "{":
+            return i
+        if ch == "(":
+            i = matching_brace(text, i, "(", ")") + 1
+            continue
+        if (ch.isalpha() or ch == "_") and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] in "_@")):
+            if _DEF_WORD.match(text, i):
+                return None
+            i = _read_name(text, i)
+            continue
+        i += 1
+    return None
 # a field inside a type body once argument lists and directives are removed: `name: Type`.
 _FIELD = re.compile(r"([A-Za-z_]\w*)\s*:\s*([\[\]!\w]+)")
 
@@ -128,9 +152,12 @@ def parse_sdl(text: str) -> list[SchemaField]:
     removed before fields are read, so `user(id: ID!): User @auth(role: ADMIN)` yields only `user`."""
     text = _strip(text)
     out: list[SchemaField] = []
-    for m in _TYPE_DEF.finditer(text):
+    for m in _TYPE_HEAD.finditer(text):
         tname = m.group(1)
-        body = text[m.end(): matching_brace(text, m.end() - 1)]
+        brace = _body_brace(text, m.end())
+        if brace is None:
+            continue
+        body = text[brace + 1: matching_brace(text, brace)]
         body = _drop_groups(_drop_directives(body), "(", ")")
         for fm in _FIELD.finditer(body):
             out.append(SchemaField(tname, fm.group(1), fm.group(2)))
@@ -210,24 +237,31 @@ def operation_root_fields(text: str) -> list[tuple[str, str]]:
             operations.append((kind, body))
     out: list[tuple[str, str]] = []
     seen: set[tuple[str, str]] = set()
+    memo: dict[tuple[str, str], list[str]] = {}
     for root, body in operations:
-        for field in _expand_root(body, root, fragments, set()):
+        for field in _expand_root(body, root, fragments, set(), memo):
             if (root, field) not in seen:
                 seen.add((root, field))
                 out.append((root, field))
     return out
 
 
-def _expand_root(body: str, root: str, fragments, visiting: set[str]) -> list[str]:
+def _expand_root(body: str, root: str, fragments, visiting: set[str], memo) -> list[str]:
+    """Root-depth field names of `body`, expanding root-type fragments. Each named fragment is expanded
+    once per root (memoized) and each spread name once per body, so shared fragments stay linear."""
     fields, spreads, inlines = _root_selection(body)
-    for name in spreads:
+    for name in dict.fromkeys(spreads):
         frag = fragments.get(name)
-        if frag and frag[0] == root and name not in visiting:
-            fields += _expand_root(frag[1], root, fragments, visiting | {name})
+        if not frag or frag[0] != root or name in visiting:
+            continue
+        key = (root, name)
+        if key not in memo:
+            memo[key] = _expand_root(frag[1], root, fragments, visiting | {name}, memo)
+        fields += memo[key]
     for type_cond, inner in inlines:
         if type_cond in (None, root):
-            fields += _expand_root(inner, root, fragments, visiting)
-    return fields
+            fields += _expand_root(inner, root, fragments, visiting, memo)
+    return list(dict.fromkeys(fields))
 
 
 def _skip_ws(body: str, i: int) -> int:
@@ -310,15 +344,74 @@ _GQL_CALL_TRIPLE = re.compile(r"\bgql\s*\(\s*[rRbBuU]?('''|\"\"\")((?:.|\n)*?)\1
 _GQL_CALL_QUOTED = re.compile(r"""\bgql\s*\(\s*[rRbBuU]?(['"])((?:\\.|(?!\1)[^\\\n])*)\1\s*\)""")
 
 
-def _in_host_comment(source: str, start: int) -> bool:
-    """Is `start` inside a `//` / `#` line comment or an unclosed `/* */` block comment? (A
-    commented-out document is stale, not a call.) Line check: the line's text before `start` begins
-    with a comment marker."""
-    line = source[source.rfind("\n", 0, start) + 1: start].lstrip()
-    if line.startswith(("//", "#", "*", "/*")):
-        return True
-    open_block = source.rfind("/*", 0, start)
-    return open_block != -1 and source.rfind("*/", open_block, start) == -1
+def _host_masked(source: str, hash_comments: bool) -> list[tuple[int, int]]:
+    """[start, end) ranges of host-language COMMENTS and ordinary STRINGS in `source` -- a `gql` tag
+    starting inside one is not live code. A small lexer: `//` and `/* */` comments (and `#` when
+    `hash_comments`, i.e. Python/Ruby), '...' / "..." strings (Python triple quotes too), and JS template
+    literals, whose `${...}` interpolations are code again (a nested gql template there is live)."""
+    masked: list[tuple[int, int]] = []
+    n, i = len(source), 0
+    stack: list[str] = []  # "tpl" while inside a template literal, "${" for an interpolation inside one
+    tpl_start = 0
+    while i < n:
+        ch = source[i]
+        if stack and stack[-1] == "tpl":  # inside a template literal's text
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == "`":
+                stack.pop()
+                masked.append((tpl_start, i + 1))
+                i += 1
+                continue
+            if source.startswith("${", i):
+                masked.append((tpl_start, i))
+                stack.append("${")
+                i += 2
+                continue
+            i += 1
+            continue
+        if stack and stack[-1] == "${" and ch == "}":
+            stack.pop()
+            tpl_start = i + 1
+            i += 1
+            continue
+        if source.startswith("//", i) or (hash_comments and ch == "#"):
+            end = source.find("\n", i)
+            end = n if end == -1 else end
+            masked.append((i, end))
+            i = end
+            continue
+        if source.startswith("/*", i):
+            end = source.find("*/", i + 2)
+            end = n if end == -1 else end + 2
+            masked.append((i, end))
+            i = end
+            continue
+        if ch in "'\"":
+            q = source[i:i + 3] if source[i:i + 3] in ("'''", '"""') else ch
+            j = i + len(q)
+            while j < n and not source.startswith(q, j):
+                if source[j] == "\\":
+                    j += 1
+                elif len(q) == 1 and source[j] == "\n":
+                    break
+                j += 1
+            end = min(n, j + len(q))
+            masked.append((i, end))
+            i = end
+            continue
+        if ch == "`":
+            stack.append("tpl")
+            tpl_start = i
+            i += 1
+            continue
+        i += 1
+    return masked
+
+
+def _in_masked(ranges: list[tuple[int, int]], pos: int) -> bool:
+    return any(a <= pos < b for a, b in ranges)
 
 
 _ESCAPE = re.compile(r"\\(.)")
@@ -330,22 +423,25 @@ def _unescape(text: str) -> str:
     return _ESCAPE.sub(lambda m: _ESCAPES.get(m.group(1), m.group(1)), text) if "\\" in text else text
 
 
-def gql_literal_spans(source: str) -> list[tuple[int, str]]:
+def gql_literal_spans(source: str, hash_comments: bool = False) -> list[tuple[int, str]]:
     """Every GraphQL document embedded in a host-language source string, with the offset where its
-    `gql`/`graphql` tag starts: `gql`/`graphql` tagged templates and `gql(...)` calls, skipping
-    commented-out ones. Each text is raw GraphQL (SDL or an operation) -- route it with `is_sdl`.
-    Sorted by offset."""
+    `gql`/`graphql` tag starts: `gql`/`graphql` tagged templates and `gql(...)` calls. A tag inside a host
+    comment or an ordinary string is skipped (`hash_comments`: `#` starts a comment -- Python/Ruby).
+    Each text is raw GraphQL (SDL or an operation) -- route it with `is_sdl`. Sorted by offset."""
     out = [(m.start(), m.group(1)) for m in _TAGGED_TEMPLATE.finditer(source)]
     out += [(m.start(), m.group(2)) for m in _GQL_CALL_TRIPLE.finditer(source)]
     triple_starts = {s for s, _ in out}
     out += [(m.start(), _unescape(m.group(2)))
             for m in _GQL_CALL_QUOTED.finditer(source) if m.start() not in triple_starts]
-    return sorted((s, t) for s, t in out if not _in_host_comment(source, s))
+    if not out:
+        return []
+    masked = _host_masked(source, hash_comments)
+    return sorted((s, t) for s, t in out if not _in_masked(masked, s))
 
 
-def gql_literals(source: str) -> list[str]:
+def gql_literals(source: str, hash_comments: bool = False) -> list[str]:
     """`gql_literal_spans` without the offsets."""
-    return [text for _start, text in gql_literal_spans(source)]
+    return [text for _start, text in gql_literal_spans(source, hash_comments)]
 
 
 # `NAME = ` / `const NAME: DocumentNode = ` / `export const NAME =` (possibly with the value on the
