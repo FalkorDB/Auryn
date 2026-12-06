@@ -135,6 +135,28 @@ _NO_NARROWING = re.compile(r"\b(?:not|no|excluding|exclude|except|outside|beside
 _PLACE_CUE = r"\b(?:in|under|inside|within)\s+"
 # The end of a whole name: `images` in "in images." but not in "in images.py".
 _WORD_END = r"(?!\w|\.\w)"
+_OPEN_QUOTE = r"[`'\"(\[]?"  # "in `oslo_utils.fileutils`", "in (nova)"
+
+
+def _without_ids(query: str) -> str:
+    """The question with written-out node ids blanked (same length): an id's words are not places."""
+    for start, end in reversed(_node_ids(query)):
+        query = query[:start] + " " * (end - start) + query[end:]
+    return query
+
+
+def _cued(word: str, query: str, *, every: bool = False) -> bool:
+    """True when the question writes `word` as a place: after "in/under/inside/within" (quoted or
+    not) or inside parentheses -- at any mention, or with `every`, at all of them."""
+    query = _without_ids(query)
+    spans = [(m.start(), m.end()) for m in re.finditer(r"\([^)]*\)", query)]
+    hits = list(re.finditer(r"(?<![\w.])" + re.escape(word) + _WORD_END, query))
+
+    def placed(m) -> bool:
+        return bool(re.search(_PLACE_CUE + _OPEN_QUOTE + r"$", query[: m.start()], re.I)
+                    or any(a < m.start() < b for a, b in spans))
+
+    return bool(hits) and (all if every else any)(placed(m) for m in hits)
 # Containers: named in passing they say where a symbol lives, they are not its subject.
 _CONTAINER_LABELS = frozenset({"Project", "Module", "Package", "File", "Namespace", "Crate"})
 
@@ -157,6 +179,7 @@ def _negated(q: str, query: str) -> bool:
 def _caller_place(q: str, query: str) -> bool:
     """True when every mention of `q` follows "from" (bare, quoted, backticked or in brackets):
     "who calls f from nova.utils" says where the callers sit, not which `f` is meant."""
+    query = _without_ids(query)
     hits = list(re.finditer(r"(?<![\w.])" + re.escape(q) + _WORD_END, query))
     return bool(hits) and all(re.search(r"\bfrom\s+[`'\"(\[]*$", query[: m.start()], re.I) for m in hits)
 
@@ -164,15 +187,13 @@ def _caller_place(q: str, query: str) -> bool:
 def _qualifiers(c: str, cands: list[str], query: str) -> list[str]:
     """The other candidates that can say where `c` lives: code-like names, or plain words placed by
     "in/under ..." or inside parentheses. Domain words (`method`, `request`) never qualify."""
-    parens = " ".join(re.findall(r"\(([^)]*)\)", query))
     out = []
     for q in cands:
         if q == c or q.lower() in _DOMAIN or "://" in q:  # an id names a node, not a place
             continue
         if _caller_place(q, query):
             continue
-        if (_is_strong(q, query) or re.search(_PLACE_CUE + re.escape(q) + _WORD_END, query, re.I)
-                or re.search(r"(?<![\w.])" + re.escape(q) + r"(?![\w.])", parens)):
+        if _is_strong(q, query) or _cued(q, query):
             out.append(q)
     return out
 
@@ -233,19 +254,15 @@ def _resolve_first(graph, cands: list[str], n: int = 1, *, prefer_callable: bool
             # images", even if images holds neither f), or when it places a callable named as code.
             # A plain word placed by X ("show usage of oslo_utils.fileutils", where fileutils has a
             # usage()) may just be the question's verb, so X stays the subject.
-            if n == 1 and (placed_by_cue(container)
+            if n == 1 and (_cued(container, query)
                            or (_is_strong(o, query) and any(_places(container, h) for h in callables))):
                 return True
             # A path question names two ends, and the other end may well hold the callable
-            # ("path from fetch_image to images"): only "in X" / "(X)" makes X a hint there.
-            if n > 1 and placed_by_cue(container) and any(_places(container, h) for h in callables):
+            # ("path from fetch_image to images"): X is a hint there only when every mention of it
+            # is a place ("in X" / "(X)"), so "from f in images to images" keeps images as an end.
+            if n > 1 and _cued(container, query, every=True) and any(_places(container, h) for h in callables):
                 return True
         return False
-
-    def placed_by_cue(word: str) -> bool:
-        parens = " ".join(re.findall(r"\(([^)]*)\)", query))
-        return bool(re.search(_PLACE_CUE + re.escape(word) + _WORD_END, query, re.I)
-                    or re.search(r"(?<![\w.])" + re.escape(word) + r"(?![\w.])", parens))
 
     found: list[tuple[cx.Hit, str]] = []
     ambiguous = None

@@ -651,3 +651,23 @@ def test_ask_answers_for_a_module_whose_function_shares_the_question_s_verb(grap
     assert "oslo_utils.fileutils" in first and "usage()" not in first, first
     text = ask_mod.ask(graph, "who calls usage in oslo_utils.fileutils")
     assert text.startswith("callers of oslo_utils.fileutils.usage"), text
+
+
+def test_ask_ignores_place_words_inside_a_node_id(graph):
+    _seed_two_delete_if_exists(graph)
+    text = ask_mod.ask(graph, "who calls delete_if_exists from nova.utils, see python://nova.utils/module/utils.func.other()")
+    assert "matches 2 symbols" in text, text
+
+
+def test_ask_takes_a_backticked_module_after_in_as_a_place(graph):
+    graph.query("CREATE (m:Module {id:'m', name:'oslo_utils.fileutils', file_path:'oslo_utils/fileutils.py'}), "
+                "(u:Function {id:'u', name:'usage', qualified_name:'oslo_utils.fileutils.usage', "
+                "signature:'usage()', line_start:3}), (m)-[:HAS_FUNCTION]->(u)")
+    text = ask_mod.ask(graph, "who calls usage in `oslo_utils.fileutils`")
+    assert text.startswith("callers of oslo_utils.fileutils.usage"), text
+
+
+def test_a_path_question_keeps_an_end_also_named_as_a_place(graph):
+    _seed_two_delete_if_exists(graph)
+    text = ask_mod.ask(graph, "path from fetch_image in images to images")
+    assert "path" in text.splitlines()[0] and not text.startswith("no path"), text
