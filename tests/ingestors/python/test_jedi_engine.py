@@ -553,9 +553,48 @@ def test_a_pool_whose_forkserver_is_wedged_still_lets_the_process_exit(tmp_path)
     except subprocess.TimeoutExpired:
         os.killpg(proc.pid, signal.SIGKILL)
         out, err = proc.communicate()
-        for word in out.split("wedged ", 1)[1:]:  # the frozen forkserver runs in its own group
+        for word in out.split("wedged ", 1)[1:]:  # a frozen forkserver can survive the group kill
             with contextlib.suppress(ProcessLookupError, ValueError):
                 os.kill(int(word.split()[0]), signal.SIGKILL)
         pytest.fail(f"the process did not exit: {out!r} {err[-2000:]!r}")
     assert proc.returncode == 0, err[-2000:]
     assert "wedged" in out and "calls 24" in out, out
+
+
+def test_the_forkserver_is_left_alone_while_another_pool_uses_it(monkeypatch):
+    """Killing the shared forkserver would break every other pool in the process (a server running
+    another ingest), so the last resort is skipped while another executor is alive."""
+    import concurrent.futures.process as cfp
+    import threading
+
+    from auryn.ingestors.python import jedi_engine
+
+    class _Wakeup:
+        def wakeup(self):
+            pass
+
+    stuck = threading.Event()
+    ours = threading.Thread(target=stuck.wait, daemon=True)
+    other = threading.Thread(target=stuck.wait, daemon=True)
+    ours.start()
+    other.start()
+    monkeypatch.setattr(cfp, "_threads_wakeups", {ours: _Wakeup(), other: _Wakeup()})
+    monkeypatch.setattr(jedi_engine, "_ABANDON_GRACE_SECONDS", 0.05)
+    killed = []
+    monkeypatch.setattr(jedi_engine, "_kill_forkserver", lambda: killed.append(True))
+
+    class _Pool:
+        _processes = {}
+        _executor_manager_thread = ours
+
+        def shutdown(self, wait=True, cancel_futures=False):
+            pass
+
+    try:
+        jedi_engine._abandon(_Pool())
+        assert killed == []
+        monkeypatch.setattr(cfp, "_threads_wakeups", {ours: _Wakeup()})
+        jedi_engine._abandon(_Pool())
+        assert killed == [True]
+    finally:
+        stuck.set()

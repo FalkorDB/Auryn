@@ -264,9 +264,9 @@ def _abandon(pool) -> None:
     table). A worker's death normally reaches the pool through the forkserver, and its manager
     thread then marks the pool broken and exits. If the forkserver itself is wedged -- the state
     seen in the field: no workers, pool still waiting -- the manager thread never hears of it and
-    interpreter exit would join it forever, so the forkserver is killed as a last resort; the
-    pool then sees every worker gone and tears down, and multiprocessing restarts the forkserver
-    on its next use."""
+    interpreter exit would join it forever, so the forkserver is killed as a last resort, unless
+    another pool still uses it; the pool then sees every worker gone and tears down, and
+    multiprocessing restarts the forkserver on its next use."""
     procs = list((getattr(pool, "_processes", None) or {}).values())
     manager = getattr(pool, "_executor_manager_thread", None)
     pool.shutdown(wait=False, cancel_futures=True)
@@ -279,10 +279,25 @@ def _abandon(pool) -> None:
         return
     manager.join(_ABANDON_GRACE_SECONDS)
     if manager.is_alive():
+        if _other_pools_alive(manager):
+            # the forkserver is shared: killing it would break every other pool in the process
+            logger.warning("Jedi worker pool did not shut down and other process pools are running; "
+                           "leaving the forkserver alone, so the process may not exit on its own")
+            return
         _kill_forkserver()
         manager.join(_ABANDON_GRACE_SECONDS)
         if manager.is_alive():
             logger.warning("Jedi worker pool did not shut down; the process may not exit on its own")
+
+
+def _other_pools_alive(manager) -> bool:
+    """True when another ProcessPoolExecutor in this process still has a live manager thread."""
+    try:
+        from concurrent.futures import process
+
+        return any(t is not manager and t.is_alive() for t in list(process._threads_wakeups))
+    except Exception:
+        return True  # can't tell: don't risk breaking another pool
 
 
 def _kill_forkserver() -> None:
