@@ -609,3 +609,32 @@ def test_ask_narrows_when_the_question_also_holds_a_node_id(graph):
     _seed_two_delete_if_exists(graph)
     text = ask_mod.ask(graph, "who calls delete_if_exists in oslo.utils, was python://stale/node")
     assert text.startswith("callers of oslo_utils.fileutils.delete_if_exists"), text
+
+
+def test_ask_answers_for_a_namespace_asked_about_while_a_function_is_excluded(graph):
+    graph.query("CREATE (:Namespace {id:'ns', name:'geo', qualified_name:'geo'}), "
+                "(:Function {id:'a1', name:'area', qualified_name:'geo::detail::area', signature:'area()', line_start:1}), "
+                "(:Function {id:'a2', name:'area', qualified_name:'geo::util::area', signature:'area()', line_start:2})")
+    text = ask_mod.ask(graph, "what does `geo` call, not `area`?")
+    assert "matches 2 symbols" not in text and "geo" in text.splitlines()[0], text
+
+
+def test_ask_does_not_narrow_on_where_the_callers_are(graph):
+    # "from nova.utils" says where the callers sit, not which delete_if_exists is meant
+    _seed_two_delete_if_exists(graph)
+    text = ask_mod.ask(graph, "who calls delete_if_exists from nova.utils")
+    assert "matches 2 symbols" in text, text
+
+
+def test_ask_answers_for_a_module_named_as_code_next_to_an_unrelated_function(graph):
+    # fetch_image lives in nova.images, so the module is the subject, not a hint about it
+    _seed_two_delete_if_exists(graph)
+    graph.query("CREATE (:Module {id:'ofu', name:'oslo_utils.fileutils', file_path:'oslo_utils/fileutils.py'})")
+    first = ask_mod.ask(graph, "show usage of `oslo_utils.fileutils` for fetch_image").splitlines()[0]
+    assert "oslo_utils.fileutils" in first and "fetch_image" not in first, first
+
+
+def test_a_path_question_does_not_take_a_file_name_as_a_place_for_its_stem(graph):
+    _seed_two_delete_if_exists(graph)
+    text = ask_mod.ask(graph, "path from fetch_image in images.py to images")
+    assert "path" in text.splitlines()[0] and not text.startswith("no path"), text

@@ -133,6 +133,8 @@ _NO_NARROWING = re.compile(r"\b(?:not|no|excluding|exclude|except|outside|beside
 # A plain word qualifies only where the question says it is a place: "in images", "(fileutils)".
 # ("from" is left out: "who calls X from nova" asks for callers *in* nova.)
 _PLACE_CUE = r"\b(?:in|under|inside|within)\s+"
+# The end of a whole name: `images` in "in images." but not in "in images.py".
+_WORD_END = r"(?!\w|\.\w)"
 # Containers: named in passing they say where a symbol lives, they are not its subject.
 _CONTAINER_LABELS = frozenset({"Project", "Module", "Package", "File", "Namespace", "Crate"})
 
@@ -152,6 +154,13 @@ def _negated(q: str, query: str) -> bool:
     return False
 
 
+def _caller_place(q: str, query: str) -> bool:
+    """True when every mention of `q` follows "from": "who calls f from nova.utils" says where the
+    callers sit, not which `f` is meant."""
+    hits = list(re.finditer(r"(?<![\w.])" + re.escape(q) + _WORD_END, query))
+    return bool(hits) and all(re.search(r"\bfrom\s+$", query[: m.start()], re.I) for m in hits)
+
+
 def _qualifiers(c: str, cands: list[str], query: str) -> list[str]:
     """The other candidates that can say where `c` lives: code-like names, or plain words placed by
     "in/under ..." or inside parentheses. Domain words (`method`, `request`) never qualify."""
@@ -160,7 +169,9 @@ def _qualifiers(c: str, cands: list[str], query: str) -> list[str]:
     for q in cands:
         if q == c or q.lower() in _DOMAIN or "://" in q:  # an id names a node, not a place
             continue
-        if (_is_strong(q, query) or re.search(_PLACE_CUE + re.escape(q) + r"\b", query, re.I)
+        if _caller_place(q, query):
+            continue
+        if (_is_strong(q, query) or re.search(_PLACE_CUE + re.escape(q) + _WORD_END, query, re.I)
                 or re.search(r"(?<![\w.])" + re.escape(q) + r"(?![\w.])", parens)):
             out.append(q)
     return out
@@ -197,9 +208,9 @@ def _resolve_first(graph, cands: list[str], n: int = 1, *, prefer_callable: bool
     """The first `n` candidates that resolve to exactly one symbol, as (hit, the text that named
     it), plus the first ambiguity seen. Other names in the question may narrow an ambiguous
     candidate. A container (Project/Module/Namespace/Crate/...) that resolves uniquely is passed over
-    when it is really a hint about a callable the question names: in a one-subject question when
-    it places one of that name's symbols or the callable is written as code; in a path question
-    only when the question also marks it as a place ("in X", "(X)"), since it may be an end."""
+    when it is really a hint about a callable the question names (and doesn't exclude): in a
+    one-subject question when it places one of that name's symbols or the question writes it as a
+    place ("in X", "(X)"); in a path question only when both hold, since it may be an end."""
     cache: dict[str, tuple[list[cx.Hit], int] | None] = {}
 
     def lookup(c: str):
@@ -212,12 +223,14 @@ def _resolve_first(graph, cands: list[str], n: int = 1, *, prefer_callable: bool
 
     def is_hint(container: str) -> bool:
         for o in cands:
-            if o == container or (r := lookup(o)) is None:
+            if o == container or _negated(o, query) or (r := lookup(o)) is None:
                 continue
             callables = [h for h in r[0] if h.label in gq.CALLABLE_LABELS]
             if not callables:
                 continue
-            if n == 1 and (_is_strong(o, query) or any(_places(container, h) for h in callables)):
+            # One subject: X is a hint when it places the callable, or when the question writes it
+            # as a place ("who calls f in images", even if images holds neither f).
+            if n == 1 and (placed_by_cue(container) or any(_places(container, h) for h in callables)):
                 return True
             # A path question names two ends, and the other end may well hold the callable
             # ("path from fetch_image to images"): only "in X" / "(X)" makes X a hint there.
@@ -227,7 +240,7 @@ def _resolve_first(graph, cands: list[str], n: int = 1, *, prefer_callable: bool
 
     def placed_by_cue(word: str) -> bool:
         parens = " ".join(re.findall(r"\(([^)]*)\)", query))
-        return bool(re.search(_PLACE_CUE + re.escape(word) + r"\b", query, re.I)
+        return bool(re.search(_PLACE_CUE + re.escape(word) + _WORD_END, query, re.I)
                     or re.search(r"(?<![\w.])" + re.escape(word) + r"(?![\w.])", parens))
 
     found: list[tuple[cx.Hit, str]] = []
