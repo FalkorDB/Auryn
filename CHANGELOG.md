@@ -51,6 +51,7 @@ All notable changes to Auryn are documented here. The format is based on
   http2.Framer.ReadFrame` now resolves end-to-end.
 
 ### Fixed
+- **Rust: a foreign impl no longer attaches to a same-named project type through a nested `use` group (#936).** `use std::{collections::{BTreeMap as Map}}` was only partially expanded, so the alias failed to bind and `impl Trait for Map` picked up `IMPLEMENTS`/`HAS_METHOD` edges on an unrelated project struct named `Map`. The whole `use` tree is now flattened to qualified paths (aliases, absolute `::` prefixes, grouped `self`, globs), with malformed entries dropped so valid siblings still resolve.
 - **Rust and C#: a resync without rust-analyzer / Roslyn no longer rebuilds the fast graph.** When
   the deep tool couldn't run, the deep phase fell back to a full tree-sitter recompute even when the
   graph already was that fast pass at the same commit -- on every resync of a machine without the
