@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796550947809,
+  "lastUpdate": 1796551057665,
   "repoUrl": "https://github.com/FalkorDB/Auryn",
   "entries": {
     "Auryn benchmarks": [
@@ -2847,6 +2847,255 @@ window.BENCHMARK_DATA = {
           {
             "name": "Hook startup — Wall time (not gated)",
             "value": 0.2398,
+            "unit": "s"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "swilly22@users.noreply.github.com",
+            "name": "Roi Lipman",
+            "username": "swilly22"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "563db3baf8c5620b662910c4c3efb4d3ac936b9b",
+          "message": "ci: require a CHANGELOG entry for package-source PRs (skip-changelog label to opt out) (#944)\n\nFour external contributions in a row quietly shipped a package-source fix with no CHANGELOG entry\n(#934/#935/#936/#940). This fails a PR that touches packages/*/src/** without updating CHANGELOG.md,\nwith a 'skip-changelog' label escape hatch for the rare change that doesn't warrant one. Test-only,\ndocs, and tooling PRs don't trigger it.\n\nCo-authored-by: Claude Opus 4.8 <noreply@anthropic.com>",
+          "timestamp": "2026-12-06T11:55:16+02:00",
+          "tree_id": "124b2cd0cd56b8ed2f772b762bbd50cf381b423a",
+          "url": "https://github.com/FalkorDB/Auryn/commit/563db3baf8c5620b662910c4c3efb4d3ac936b9b"
+        },
+        "date": 1796551056827,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Deep pass (SCIP) — DB read queries",
+            "value": 159,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB records read",
+            "value": 16179,
+            "unit": "records"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB items written",
+            "value": 679,
+            "unit": "items"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB write queries",
+            "value": 68,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — CPU instructions",
+            "value": 2158662749,
+            "unit": "instr"
+          },
+          {
+            "name": "Deep pass (SCIP) — Python peak memory",
+            "value": 3685729,
+            "unit": "bytes"
+          },
+          {
+            "name": "Deep pass (SCIP) — Wall time (not gated)",
+            "value": 1.1606,
+            "unit": "s"
+          },
+          {
+            "name": "Embeddings — DB read queries",
+            "value": 29,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — DB records read",
+            "value": 7317,
+            "unit": "records"
+          },
+          {
+            "name": "Embeddings — DB items written",
+            "value": 1069,
+            "unit": "items"
+          },
+          {
+            "name": "Embeddings — DB write queries",
+            "value": 109,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — CPU instructions",
+            "value": 329629702,
+            "unit": "instr"
+          },
+          {
+            "name": "Embeddings — Python peak memory",
+            "value": 2999861,
+            "unit": "bytes"
+          },
+          {
+            "name": "Embeddings — Wall time (not gated)",
+            "value": 0.3014,
+            "unit": "s"
+          },
+          {
+            "name": "Cold ingest — DB read queries",
+            "value": 280,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — DB records read",
+            "value": 23496,
+            "unit": "records"
+          },
+          {
+            "name": "Cold ingest — DB items written",
+            "value": 49029,
+            "unit": "items"
+          },
+          {
+            "name": "Cold ingest — DB write queries",
+            "value": 305,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — CPU instructions",
+            "value": 6370941431,
+            "unit": "instr"
+          },
+          {
+            "name": "Cold ingest — Python peak memory",
+            "value": 23015054,
+            "unit": "bytes"
+          },
+          {
+            "name": "Cold ingest — Wall time (not gated)",
+            "value": 3.4635,
+            "unit": "s"
+          },
+          {
+            "name": "Agent queries (MCP) — Answer size",
+            "value": 117244,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — DB read queries",
+            "value": 166,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — DB records read",
+            "value": 47551,
+            "unit": "records"
+          },
+          {
+            "name": "Agent queries (MCP) — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "Agent queries (MCP) — DB write queries",
+            "value": 0,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — CPU instructions",
+            "value": 487892786,
+            "unit": "instr"
+          },
+          {
+            "name": "Agent queries (MCP) — Python peak memory",
+            "value": 4079993,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — Wall time (not gated)",
+            "value": 0.4114,
+            "unit": "s"
+          },
+          {
+            "name": "One-commit resync — DB read queries",
+            "value": 183,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — DB records read",
+            "value": 27633,
+            "unit": "records"
+          },
+          {
+            "name": "One-commit resync — DB items written",
+            "value": 72,
+            "unit": "items"
+          },
+          {
+            "name": "One-commit resync — DB write queries",
+            "value": 78,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — CPU instructions",
+            "value": 1649286210,
+            "unit": "instr"
+          },
+          {
+            "name": "One-commit resync — Python peak memory",
+            "value": 3355229,
+            "unit": "bytes"
+          },
+          {
+            "name": "One-commit resync — Wall time (not gated)",
+            "value": 0.8586,
+            "unit": "s"
+          },
+          {
+            "name": "No-op resync — DB read queries",
+            "value": 29,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — DB records read",
+            "value": 47,
+            "unit": "records"
+          },
+          {
+            "name": "No-op resync — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "No-op resync — DB write queries",
+            "value": 0,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — CPU instructions",
+            "value": 677538046,
+            "unit": "instr"
+          },
+          {
+            "name": "No-op resync — Python peak memory",
+            "value": 216626,
+            "unit": "bytes"
+          },
+          {
+            "name": "No-op resync — Wall time (not gated)",
+            "value": 0.0944,
+            "unit": "s"
+          },
+          {
+            "name": "Hook startup — CPU instructions",
+            "value": 958756890,
+            "unit": "instr"
+          },
+          {
+            "name": "Hook startup — Wall time (not gated)",
+            "value": 0.189,
             "unit": "s"
           }
         ]
