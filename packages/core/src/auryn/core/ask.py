@@ -124,15 +124,17 @@ def _candidates(query: str) -> list[str]:
     return list(dict.fromkeys(out + strong + weak + last))
 
 
-# Words that exclude a place or offer several ("excluding nova", "oslo.utils or nova"): a place
-# named right after one of them must not narrow an ambiguous subject to one symbol.
+# Words that exclude a place or offer several ("excluding nova", "not in nova", "oslo.utils or
+# nova"): a place named right after one of them, past only place/article words, must not narrow
+# an ambiguous subject to one symbol.
 _NO_NARROWING = re.compile(r"\b(?:not|no|excluding|exclude|except|outside|besides|without|ignoring|ignore|skip"
-                           r"|skipping|apart from|other than|instead of|rather than|and|or|vs|versus|nor)\W*$", re.I)
+                           r"|skipping|apart from|other than|instead of|rather than|and|or|vs|versus|nor)"
+                           r"(?:\W+(?:in|under|inside|within|from|of|the|a|an|any|anything))*\W*$", re.I)
 # A plain word qualifies only where the question says it is a place: "in images", "(fileutils)".
 # ("from" is left out: "who calls X from nova" asks for callers *in* nova.)
 _PLACE_CUE = r"\b(?:in|under|inside|within)\s+"
 # Containers: named in passing they say where a symbol lives, they are not its subject.
-_CONTAINER_LABELS = frozenset({"Project", "Module", "Package", "File"})
+_CONTAINER_LABELS = frozenset({"Project", "Module", "Package", "File", "Namespace"})
 
 
 def _is_strong(c: str, query: str) -> bool:
@@ -156,7 +158,7 @@ def _qualifiers(c: str, cands: list[str], query: str) -> list[str]:
     parens = " ".join(re.findall(r"\(([^)]*)\)", query))
     out = []
     for q in cands:
-        if q == c or q.lower() in _DOMAIN:
+        if q == c or q.lower() in _DOMAIN or "://" in q:  # an id names a node, not a place
             continue
         if (_is_strong(q, query) or re.search(_PLACE_CUE + re.escape(q) + r"\b", query, re.I)
                 or re.search(r"(?<![\w.])" + re.escape(q) + r"(?![\w.])", parens)):
@@ -170,7 +172,8 @@ def _places(q: str, h: cx.Hit) -> bool:
     searched: they hold parameter names and kind words, not locations."""
     q = q.lower().strip("()")
     hay = " ".join(filter(None, (str(h.props.get("qualified_name") or ""), h.path or ""))).lower()
-    return any(re.search(r"(?:^|[\s./])" + re.escape(f) + r"(?:$|[\s./])", hay)
+    # segment separators: . / (Python, paths), :: : (C++, Rust, file-local C), # (Java), \ (PHP)
+    return any(re.search(r"(?:^|[\s./:#\\])" + re.escape(f) + r"(?:$|[\s./:#\\])", hay)
                for f in {q, q.replace(".", "_"), q.replace(".", "/"), q.replace("-", "_")})
 
 
@@ -193,9 +196,10 @@ def _narrow(pool: list[cx.Hit], c: str, cands: list[str], query: str) -> list[cx
 def _resolve_first(graph, cands: list[str], n: int = 1, *, prefer_callable: bool = True, query: str = ""):
     """The first `n` candidates that resolve to exactly one symbol, as (hit, the text that named
     it), plus the first ambiguity seen. Other names in the question may narrow an ambiguous
-    candidate. A container (Project/Module/...) that resolves uniquely is passed over when it is
-    really a hint about a callable the question names -- it places one of that name's symbols, or
-    (one-subject questions only) the callable is written as code -- wherever each sits."""
+    candidate. A container (Project/Module/Namespace/...) that resolves uniquely is passed over
+    when it is really a hint about a callable the question names: in a one-subject question when
+    it places one of that name's symbols or the callable is written as code; in a path question
+    only when the question also marks it as a place ("in X", "(X)"), since it may be an end."""
     cache: dict[str, tuple[list[cx.Hit], int] | None] = {}
 
     def lookup(c: str):
@@ -211,11 +215,20 @@ def _resolve_first(graph, cands: list[str], n: int = 1, *, prefer_callable: bool
             if o == container or (r := lookup(o)) is None:
                 continue
             callables = [h for h in r[0] if h.label in gq.CALLABLE_LABELS]
-            # A code-like callable makes a container a hint only in a one-subject question; in a
-            # path question the container may be an endpoint, so it must place the callable.
-            if callables and ((n == 1 and _is_strong(o, query)) or any(_places(container, h) for h in callables)):
+            if not callables:
+                continue
+            if n == 1 and (_is_strong(o, query) or any(_places(container, h) for h in callables)):
+                return True
+            # A path question names two ends, and the other end may well hold the callable
+            # ("path from fetch_image to images"): only "in X" / "(X)" makes X a hint there.
+            if n > 1 and placed_by_cue(container) and any(_places(container, h) for h in callables):
                 return True
         return False
+
+    def placed_by_cue(word: str) -> bool:
+        parens = " ".join(re.findall(r"\(([^)]*)\)", query))
+        return bool(re.search(_PLACE_CUE + re.escape(word) + r"\b", query, re.I)
+                    or re.search(r"(?<![\w.])" + re.escape(word) + r"(?![\w.])", parens))
 
     found: list[tuple[cx.Hit, str]] = []
     ambiguous = None

@@ -565,3 +565,45 @@ def test_a_path_question_keeps_a_module_endpoint(graph):
                 "file_path:'oslo_utils/fileutils.py'})-[:HAS_FUNCTION]->(d)")
     text = ask_mod.ask(graph, "path from fetch_image to oslo_utils.fileutils")
     assert "path" in text.splitlines()[0], text
+
+
+@pytest.mark.parametrize("phrase", ["not in nova", "except in nova", "excluding anything in nova"])
+def test_ask_does_not_narrow_on_a_place_excluded_a_few_words_back(graph, phrase):
+    _seed_two_delete_if_exists(graph)
+    text = ask_mod.ask(graph, f"who calls delete_if_exists {phrase}")
+    assert not text.startswith("callers of nova.utils.delete_if_exists"), text
+
+
+def test_a_path_question_keeps_the_module_the_other_end_lives_in(graph):
+    # fetch_image lives in images, yet "images" is the path's other end, not a hint about it
+    _seed_two_delete_if_exists(graph)
+    text = ask_mod.ask(graph, "path from fetch_image to images")
+    assert "path" in text.splitlines()[0], text
+
+
+@pytest.mark.parametrize("q1, q2, place", [
+    ("geo::detail::area", "geo::util::area", "detail"),
+    ("com.geo.Detail#area", "com.geo.Util#area", "com.geo.Detail"),
+    ("Geo\\Detail\\area", "Geo\\Util\\area", "Detail"),
+])
+def test_ask_narrows_on_a_place_in_any_language_s_qualified_names(graph, q1, q2, place):
+    graph.query("CREATE (:Function {id:'a1', name:'area', qualified_name:$q1, signature:'area()', line_start:1}), "
+                "(:Function {id:'a2', name:'area', qualified_name:$q2, signature:'area()', line_start:2})",
+                {"q1": q1, "q2": q2})
+    text = ask_mod.ask(graph, f"who calls area in {place}")
+    assert text.startswith(f"callers of {q1}"), text
+
+
+def test_ask_never_answers_for_a_namespace_named_in_passing(graph):
+    graph.query("CREATE (:Namespace {id:'ns', name:'geo', qualified_name:'geo'}), "
+                "(:Function {id:'a1', name:'area', qualified_name:'geo::detail::area', signature:'area()', line_start:1}), "
+                "(:Function {id:'a2', name:'area', qualified_name:'geo::util::area', signature:'area()', line_start:2})")
+    text = ask_mod.ask(graph, "who calls area in geo")
+    assert "geo::detail::area" in text and "geo::util::area" in text, text
+
+
+def test_ask_narrows_when_the_question_also_holds_a_node_id(graph):
+    # an id names a node, not a place: it must not block narrowing on "in oslo.utils"
+    _seed_two_delete_if_exists(graph)
+    text = ask_mod.ask(graph, "who calls delete_if_exists in oslo.utils, was python://stale/node")
+    assert text.startswith("callers of oslo_utils.fileutils.delete_if_exists"), text
