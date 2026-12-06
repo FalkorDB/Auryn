@@ -97,3 +97,53 @@ def test_go_records_why_when_every_module_fails_to_index(graph, monkeypatch):
     rows = graph.ro_query("MATCH (p:Project {name:'gomods'}) WHERE p.depth = 'fast' "
                           "RETURN p.deep_unavailable, p.deep_unavailable_sha = p.commit_sha").result_set
     assert rows and "missing go.sum entry" in rows[0][0] and rows[0][1] is True
+
+
+@pytest.mark.parametrize("language", sorted(_CASES))
+def test_an_older_core_without_the_recorder_still_falls_back(language, graph, monkeypatch, tmp_path, caplog):
+    # A plugin-only upgrade can leave an auryn-core whose GraphWriter has no record_deep_unavailable.
+    # The reason is only a status hint, so its absence must never cost the tree-sitter fallback.
+    monkeypatch.delattr(GraphWriter, "record_deep_unavailable")
+    tool_module, attr, exc_name, src = _CASES[language]
+    if src is None:
+        src = tmp_path / "cs"
+        src.mkdir()
+        (src / "Greeter.cs").write_text(_CSHARP_SRC)
+    tool = importlib.import_module(tool_module)
+
+    def _unavailable(*_args, **_kwargs):
+        raise getattr(tool, exc_name)("forced: no deep tool")
+
+    monkeypatch.setattr(tool, attr, _unavailable)
+    ingest.ingest_directory(GraphWriter(graph), str(src), project_name="old", deep="inline")
+    rows = graph.ro_query("MATCH (p:Project {name:'old'}) RETURN p.depth, p.deep_unavailable").result_set
+    assert rows == [["fast", None]]
+    # ingest logs and swallows a deep-phase exception, so the graph alone can't show the crash.
+    assert not [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+
+
+def test_a_standalone_roslyn_sync_with_an_older_core_still_falls_back(graph, monkeypatch, tmp_path):
+    # The csharp standalone sync records before its fallback, so an AttributeError there would skip it.
+    import git
+    from auryn.ingestors.csharp import roslyn
+    from auryn.ingestors.csharp.git_sync import GitCSharpProjectConfig, sync
+
+    monkeypatch.delattr(GraphWriter, "record_deep_unavailable")
+    origin = tmp_path / "cs"
+    origin.mkdir()
+    (origin / "Greeter.cs").write_text(_CSHARP_SRC)
+    repo = git.Repo.init(str(origin), initial_branch="main")
+    with repo.config_writer() as cw:
+        cw.set_value("user", "email", "t@e.com")
+        cw.set_value("user", "name", "T")
+    repo.index.add(["Greeter.cs"])
+    commit = repo.index.commit("init").hexsha
+
+    def _unavailable(*_args, **_kwargs):
+        raise roslyn.RoslynUnavailable("forced: no .NET SDK")
+
+    monkeypatch.setattr(roslyn, "extract", _unavailable)
+    sync(GraphWriter(graph), GitCSharpProjectConfig(repo_uri=str(origin), project_name="oldcs"),
+         ref=commit, cache_root=tmp_path / "cache", engine="roslyn")
+    rows = graph.ro_query("MATCH (p:Project {name:'oldcs'}) RETURN p.depth, p.commit_sha").result_set
+    assert rows == [["fast", commit]]

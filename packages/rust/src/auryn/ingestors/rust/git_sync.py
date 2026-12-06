@@ -32,6 +32,14 @@ from auryn.ingestors.rust.schema import NODE_SCHEMAS
 logger = logging.getLogger(__name__)
 
 
+def _record_deep_unavailable(writer, proj_id: str, reason: str, sha: str) -> None:
+    """`GraphWriter.record_deep_unavailable`, skipped on an older auryn-core that lacks it (a plugin-only
+    upgrade): the reason is only an auryn_status hint and must never cost the tree-sitter fallback."""
+    record = getattr(writer, "record_deep_unavailable", None)
+    if record is not None:
+        record(proj_id, reason, sha)
+
+
 @dataclass
 class SyncStats:
     nodes_added: int = 0
@@ -155,7 +163,7 @@ def _deep_sync_at(writer, source, target_sha: str, files, proj_id: str, project_
     except rust_analyzer.RustAnalyzerUnavailable as exc:
         logger.warning("rust deep pass unavailable (%s); falling back to tree-sitter", exc)
         # Why this project stays at depth "fast", for auryn_status (it shows the reason while depth is "fast").
-        writer.record_deep_unavailable(proj_id, str(exc), target_sha)
+        _record_deep_unavailable(writer, proj_id, str(exc), target_sha)
         # No-op on a same-commit upgrade -- the fast graph the fallback would rebuild is already here --
         # and never roll a newer concurrent revision back; else None builds the fast graph (as Go/Java).
         live = moved()
