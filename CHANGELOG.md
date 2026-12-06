@@ -123,8 +123,9 @@ All notable changes to Auryn are documented here. The format is based on
   its fallback creates. While the project is `fast` and still at that commit, the note lists it under
   `deep_unavailable`. When every shallow project has one, it says `fast` is final until the tool is
   fixed, instead of asking to poll. A reason from an earlier commit is ignored, and each new deep
-  attempt clears the one recorded at its own commit, so a re-index whose deep pass is still running
-  -- at a new commit or the same one -- keeps the poll wording.
+  attempt (through `ingest`, or a standalone Roslyn `sync`) clears the reason its own language
+  recorded at that commit, so a re-index whose deep pass is still running -- at a new commit or the
+  same one -- keeps the poll wording. Other languages of the project keep theirs.
 - **A no-op resync is nearly free (#928).** Re-syncing an unchanged tree read about as many
   records as a cold ingest and issued ~200 queries that changed nothing. With the built-in hooks it
   now writes nothing and reads a few dozen records (on the benchmark corpus: 215 → 0 write queries,

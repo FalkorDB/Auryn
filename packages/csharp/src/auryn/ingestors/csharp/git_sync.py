@@ -50,6 +50,20 @@ def _record_deep_unavailable(writer, proj_id: str, reason: str, sha: str) -> Non
     except Exception:
         logger.warning("Could not record why the deep pass is unavailable for %s", proj_id, exc_info=True)
 
+
+def _clear_deep_unavailable(writer, proj_id: str, sha: str) -> None:
+    """`GraphWriter.clear_deep_unavailable` before a Roslyn attempt, with the same older-core and
+    failed-write tolerance as _record_deep_unavailable. Core's deep phase already clears before it calls
+    us; this covers the standalone `sync()`, where a same-commit retry would otherwise show the last
+    attempt's reason (and "fast is final") for as long as Roslyn runs."""
+    clear = getattr(writer, "clear_deep_unavailable", None)
+    if clear is None:
+        return
+    try:
+        clear([proj_id], sha)
+    except Exception:
+        logger.warning("Could not clear the stale deep-unavailable reason for %s", proj_id, exc_info=True)
+
 DEFAULT_ENGINE = "roslyn"
 """The C# extraction engine used by git-sync and the ingestion endpoint by default.
 `roslyn` gives semantic analysis + DI resolution (see roslyn.py); it falls back to
@@ -158,6 +172,7 @@ def sync_at(
     unavailable: str | None = None
     if engine == "roslyn":
         is_upgrade = current_sha == target_sha and current_depth == "fast"
+        _clear_deep_unavailable(writer, proj_id, target_sha)
         try:
             # A genuine same-commit fast->deep UPGRADE (tree-sitter just ran at this commit) must PRESERVE
             # the fast pass's extern:// call placeholders: Roslyn can occasionally fail to bind a call the

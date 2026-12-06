@@ -212,3 +212,60 @@ def test_a_standalone_roslyn_sync_with_an_older_core_still_falls_back(graph, mon
          ref=commit, cache_root=tmp_path / "cache", engine="roslyn")
     rows = graph.ro_query("MATCH (p:Project {name:'oldcs'}) RETURN p.depth, p.commit_sha").result_set
     assert rows == [["fast", commit]]
+
+
+def test_a_deep_attempt_clears_only_the_projects_it_deepens(graph):
+    # Rust and Go share the project name, but only Rust is deepened this run (say Go's fast pass failed):
+    # Go's reason at this commit still holds and must survive; so must a reason at another commit.
+    from auryn.core.registry import GitLanguage, LanguageIngestResult
+
+    graph.query(
+        "CREATE (:Project {id:'rust://dual', name:'dual', depth:'fast', commit_sha:'a1', "
+        "deep_unavailable:'rust-analyzer missing', deep_unavailable_sha:'a1'}), "
+        "(:Project {id:'go://dual', name:'dual', depth:'fast', commit_sha:'a1', "
+        "deep_unavailable:'scip-go missing', deep_unavailable_sha:'a1'}), "
+        "(:Project {id:'java://dual', name:'dual', depth:'fast', commit_sha:'b2', "
+        "deep_unavailable:'scip-java missing', deep_unavailable_sha:'b2'})")
+    rust = GitLanguage("rust", (".rs",), frozenset(), sync=lambda *a, **k: LanguageIngestResult(),
+                       deep_sync=lambda *a, **k: LanguageIngestResult())
+    java = GitLanguage("java", (".java",), frozenset(), sync=lambda *a, **k: LanguageIngestResult(),
+                       deep_sync=lambda *a, **k: LanguageIngestResult())
+    ingest._run_deep_phase(GraphWriter(graph), None, "a1", [rust, java], "inline", "uri", "dual", None, None, None)
+    rows = graph.ro_query("MATCH (p:Project) RETURN p.id, p.deep_unavailable ORDER BY p.id").result_set
+    assert rows == [["go://dual", "scip-go missing"], ["java://dual", "scip-java missing"], ["rust://dual", None]]
+
+
+def test_a_standalone_roslyn_retry_at_the_same_commit_clears_the_old_reason(graph, monkeypatch, tmp_path):
+    # A standalone C# sync doesn't go through core's deep phase, so it clears for itself: while the
+    # retried Roslyn pass runs, the last attempt's reason must not be on the Project.
+    import git
+    from auryn.ingestors.csharp import roslyn
+    from auryn.ingestors.csharp.git_sync import GitCSharpProjectConfig, sync
+
+    origin = tmp_path / "cs"
+    origin.mkdir()
+    (origin / "Greeter.cs").write_text(_CSHARP_SRC)
+    repo = git.Repo.init(str(origin), initial_branch="main")
+    with repo.config_writer() as cw:
+        cw.set_value("user", "email", "t@e.com")
+        cw.set_value("user", "name", "T")
+    repo.index.add(["Greeter.cs"])
+    commit = repo.index.commit("init").hexsha
+    seen_while_running: list = []
+
+    def _unavailable(why):
+        def _extract(*_args, **_kwargs):
+            rows = graph.ro_query("MATCH (p:Project {name:'csretry'}) RETURN p.deep_unavailable").result_set
+            seen_while_running.append(rows[0][0] if rows else None)
+            raise roslyn.RoslynUnavailable(why)
+        return _extract
+
+    config = GitCSharpProjectConfig(repo_uri=str(origin), project_name="csretry")
+    for why in ("first: no .NET SDK", "second: still no .NET SDK"):
+        monkeypatch.setattr(roslyn, "extract", _unavailable(why))
+        sync(GraphWriter(graph), config, ref=commit, cache_root=tmp_path / "cache", engine="roslyn")
+
+    assert seen_while_running == [None, None]
+    rows = graph.ro_query("MATCH (p:Project {name:'csretry'}) "
+                          "RETURN p.depth, p.deep_unavailable, p.deep_unavailable_sha").result_set
+    assert rows == [["fast", "second: still no .NET SDK", commit]]
