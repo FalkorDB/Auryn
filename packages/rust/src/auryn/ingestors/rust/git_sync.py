@@ -153,11 +153,12 @@ def _deep_sync_at(writer, source, target_sha: str, files, proj_id: str, project_
         with source.working_tree(target_sha) as workdir:
             scip_bytes = rust_analyzer.run_scip(str(workdir))
     except rust_analyzer.RustAnalyzerUnavailable as exc:
-        # Don't roll a newer concurrent revision back to this one via the fast fallback: no-op if moved.
-        live = moved()
-        if live is not None:
-            return SyncStats(commit_sha=live, elapsed_seconds=time.monotonic() - started)
         logger.warning("rust deep pass unavailable (%s); falling back to tree-sitter", exc)
+        # No-op on a same-commit upgrade -- the fast graph the fallback would rebuild is already here --
+        # and never roll a newer concurrent revision back; else None builds the fast graph (as Go/Java).
+        live = moved()
+        if live is not None or is_upgrade:
+            return SyncStats(commit_sha=live or target_sha, elapsed_seconds=time.monotonic() - started)
         return None
 
     locations = resolution.callable_locations(files, proj_id)

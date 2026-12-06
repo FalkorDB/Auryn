@@ -51,6 +51,14 @@ All notable changes to Auryn are documented here. The format is based on
   http2.Framer.ReadFrame` now resolves end-to-end.
 
 ### Fixed
+- **Rust and C#: a resync without rust-analyzer / Roslyn no longer rebuilds the fast graph.** When
+  the deep tool couldn't run, the deep phase fell back to a full tree-sitter recompute even when the
+  graph already was that fast pass at the same commit -- on every resync of a machine without the
+  tool. It re-parsed the project, rewrote every `extern://` placeholder (outside the project's id
+  prefix, so always counted new) and deleted and re-created the cargo `DEPENDS_ON` edges. It now
+  leaves the graph alone, as Go, Java, C++ and TypeScript already did. On FalkorDB an unchanged-tree
+  Rust deep phase drops from 39 write and 43 read queries to 0 writes and 4 reads (1.6 s → 0.6 s),
+  and the ingest log stops reporting `+892 nodes, +393/-4 edges` for a tree that didn't change.
 - **Rust: a turbofish path call no longer binds to the caller's own method.** `Vec::<u8>::new()`
   parsed its owner (`Vec::<u8>`, a generic type) to no qualifier, which resolution reads as
   `Self::`, so inside `impl Pool` it became a call of `Pool::new`. The owner's type arguments are
