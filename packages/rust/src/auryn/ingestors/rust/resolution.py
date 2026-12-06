@@ -203,6 +203,9 @@ class RustGraphIndex:
     # non-emit file (e.g. clap's `mod str`), wrongly materializing `str::from_utf8` as an extern the full
     # path drops (incremental != full).
     project_module_names: set = field(default_factory=set)
+    # Crate names of the surviving files' crates (path-derived, like `_crate_names`): a `use dep::util as u`
+    # is spelled out only for a workspace crate `dep`, so this set too must span the whole project.
+    crate_names: set = field(default_factory=set)
 
 
 def make_type_stub(type_id: str, kind: str, name: str, fields: list, type_parameters=(), aliased: str = "") -> _TypeEntry:
@@ -397,6 +400,7 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
     # incremental materializes a `str::from_utf8` placeholder the full path drops (incremental != full).
     if seed is not None:
         project_modules |= seed.project_module_names
+    workspace_crates = _crate_names(rf.path for rf in raw_files) | (seed.crate_names if seed is not None else set())
     emitted_externs: set[str] = set()  # placeholder ids already emitted this pass (dedup)
 
     type_index: dict[str, list[_TypeEntry]] = defaultdict(list)
@@ -571,7 +575,7 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
         if definers[cal.id] > 1:
             shared_refs[cal.id].update(_resolve_calls(
                 cal, type_fields, type_index, function_index, method_index, project_modules, set(emitted_externs),
-                type_by_id, crate_id_of_fid.get(cal.file_id, ""))[2])
+                type_by_id, crate_id_of_fid.get(cal.file_id, ""), workspace_crates)[2])
 
     for cal in callables:
         cal_crate = crate_name_of_fid.get(cal.file_id) or project_id.split("://", 1)[-1]
@@ -581,7 +585,7 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
         caller_crate_id = crate_id_of_fid.get(cal.file_id, "")
         call_items, unresolved_calls, path_refs = _resolve_calls(
             cal, type_fields, type_index, function_index, method_index, project_modules, emitted_externs,
-            type_by_id, caller_crate_id)
+            type_by_id, caller_crate_id, workspace_crates)
         if cal.id in shared_refs:
             path_refs = sorted(shared_refs[cal.id])
         for it in _emit_callable_node(cal, _real_linkage(cal, cal_crate, dotted_by_id, type_by_id),
@@ -998,26 +1002,31 @@ def _extern_path_label(segs: list[str]) -> str:
     return "Method" if owner[:1].isupper() or owner in _PRIMITIVE_TYPES else "Function"
 
 
-# A function's scope id is a crate id (`{proj}/crate/[<pkg dir>/]<kind>.<name>`) or a module under one
-# (`{crate id}/module/<dotted>`). Anchoring on the target kind keeps a package DIRECTORY that happens to be
-# named `module` (`crates/module/lib.module`) from reading as a module scope; the directory part is LAZY so
-# a module named like a target kind (`lib.dep/module/lib.util`) stays a module, not a crate `util`.
-_SCOPE_ID_RE = re.compile(
-    r"^(?P<crate>.*?/crate/(?:.*?/)?(?:%s)\.(?P<name>[^/]+?))(?:/module/(?P<module>[^/]+))?$"
+# A crate id: `{proj}/crate/[<pkg dir>/]<kind>.<name>`, anchored on the target kind.
+_CRATE_ID_RE = re.compile(
+    r"^.*?/crate/(?:.*/)?(?:%s)\.(?P<name>[^/]+)$"
     % "|".join(re.escape(k) for k in (cargo.KIND_LIB, cargo.KIND_BIN, cargo.KIND_TEST, cargo.KIND_EXAMPLE,
                                        cargo.KIND_BENCH, cargo.KIND_BUILD)))
 
 
+def _crate_names(paths) -> set[str]:
+    """The crate names (as `_scope_parts` reads them from ids) the files at `paths` compile into."""
+    return {cargo.crate_target_for_path(p).name.lower() for p in paths}
+
+
 @lru_cache(maxsize=8192)  # a handful of scopes, asked once per candidate of every path call
 def _scope_parts(scope_id: str) -> tuple[str, str, tuple[str, ...]]:
-    """`(crate id, crate name, module path)` of a function's scope id; the module path is empty for a
-    crate root. The crate name is the path-derived one the id embeds (Cargo's hyphen->underscore form,
-    lowercased), so a `[lib] name` override in Cargo.toml is not seen."""
-    m = _SCOPE_ID_RE.match(scope_id)
-    if m is None:
-        return scope_id, "", ()
-    module = m.group("module")
-    return m.group("crate"), m.group("name"), tuple(module.split(".")) if module else ()
+    """`(crate id, crate name, module path)` of a function's scope id (a crate id, or `{crate id}/module/
+    <dotted>`); the module path is empty for a crate root. The `/module/` suffix is split off first, and
+    only when what precedes it is itself a crate id: a module named like a target (`lib.bar`) stays a
+    module, and a package directory named `module` (`crates/module/lib.module`) stays a directory. The
+    crate name is the path-derived one the id embeds (Cargo's hyphen->underscore form, lowercased), so a
+    `[lib] name` override in Cargo.toml is not seen."""
+    crate, sep, module = scope_id.rpartition("/module/")
+    if sep and "/" not in module and (m := _CRATE_ID_RE.match(crate)):
+        return crate, m.group("name"), tuple(module.split("."))
+    m = _CRATE_ID_RE.match(scope_id)
+    return scope_id, m.group("name") if m else "", ()
 
 
 def _module_path_fits(cand: tuple[str, ...], written: list[str]) -> bool:
@@ -1032,28 +1041,29 @@ def _module_path_fits(cand: tuple[str, ...], written: list[str]) -> bool:
     return cand[len(cand) - n:] == tuple(written[len(written) - n:])
 
 
-def _call_path_segments(call, uses, project_modules) -> tuple[list[str], str | None]:
+def _call_path_segments(call, uses, project_modules, workspace_crates=frozenset()) -> tuple[list[str], str | None]:
     """A path call's qualifier segments, with a leading `use`-bound name spelled out when the `use` names
-    project code: `use crate::util as u; u::helper()` -> `crate::util`, `use crate as c; c::f()` ->
-    `crate`. A `use` of anything else (`use std::fs; fs::write()`) keeps the written path, which is what
+    project code -- a root, a project module or a workspace crate: `use crate::util as u; u::helper()` ->
+    `crate::util`, `use crate as c; c::f()` -> `crate`, `use dep as d; d::f()` -> `dep`. A `use` of anything else (`use std::fs; fs::write()`) keeps the written path, which is what
     the extern placeholder is named by. Also returns the `use` path's head (`std`), whether or not it
     was spelled out: the call reads differently once a project module takes that name."""
     segs = _path_segments(call)
     if not segs or segs[0] in _PROJECT_PATH_ROOTS:
         return segs, None
-    bound = _use_path_for(segs[0], uses) or _root_import_for(segs[0], uses)
+    bound = _use_path_for(segs[0], uses) or _root_import_for(segs[0], uses, workspace_crates)
     if bound is None:
         return segs, None
     head = bound.split("::")
-    if head[0] in _PROJECT_PATH_ROOTS or head[0] in project_modules:
+    if head[0] in _PROJECT_PATH_ROOTS or head[0] in project_modules or head[0].lower() in workspace_crates:
         return [*head, *segs[1:]], head[0]
     return segs, head[0]
 
 
-def _root_import_for(name: str, uses) -> str | None:
-    """The project root a `use crate as c` binds `name` to (`_use_path_for` wants a `::` path)."""
+def _root_import_for(name: str, uses, workspace_crates=frozenset()) -> str | None:
+    """The project root or workspace crate a `use crate as c` / `use dep as d` binds `name` to
+    (`_use_path_for` wants a `::` path)."""
     hits = [p.strip() for p, _, alias in (u.partition(" as ") for u in uses)
-            if alias.strip() == name and p.strip() in _PROJECT_PATH_ROOTS]
+            if alias.strip() == name and (p.strip() in _PROJECT_PATH_ROOTS or p.strip().lower() in workspace_crates)]
     return min(hits) if hits else None
 
 
@@ -1071,7 +1081,8 @@ def _qualified_function_candidates(segs, cands, project_modules, caller_crate_id
       to the caller's crate, so its own candidates win; another crate's are kept only when it has none,
       since a file's crate is inferred from its path alone (`src/main.rs` is the binary, the files its
       `mod` items load land in the library).
-    - a workspace crate (`native_deps::build()`): that crate's functions only.
+    - a workspace crate (`native_deps::util::build()`): that crate's functions whose module path fits
+      the rest of the path (`native_deps::build()` means a crate-root one).
     - anything else (`fs::write()` with `use std::fs`, `env::var()`, an unknown `PH::make()`): none --
       whatever shares the name is not it, and the external-path placeholder names the call instead.
 
@@ -1089,18 +1100,22 @@ def _qualified_function_candidates(segs, cands, project_modules, caller_crate_id
             kept = [c for c in cands if _module_path_fits(_scope_parts(c[1])[2], written)]
         own = [c for c in kept if _scope_parts(c[1])[0] == caller_crate_id]
         return own or kept
-    return [c for c in cands if _scope_parts(c[1])[1] == lead.lower()]
+    written = [s.lower() for s in segs[1:]]
+    return [c for c in cands
+            if _scope_parts(c[1])[1] == lead.lower() and _module_path_fits(_scope_parts(c[1])[2], written)]
 
 
 def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index, function_index,
-                  method_index, project_modules, caller_crate_id: str = "", path_refs: set[str] | None = None):
+                  method_index, project_modules, caller_crate_id: str = "", path_refs: set[str] | None = None,
+                  workspace_crates=frozenset()):
     """A resolved local target `(target_id, target_label, extra_props)`, an `_External` placeholder
     for a nameable out-of-project callee (ADR 0004), or None to drop (unnameable, or an
     intra-project dangling reference a resync should clean up rather than materialize).
 
     A free-function path call also adds to `path_refs` the names its outcome rests on (see
-    `_emit_callable_node`): a project module it leads with, the head of a `use` it spells out, and --
-    when project functions were in play -- the called name."""
+    `_emit_callable_node`): the name it leads with when that name decided it (a project module, a
+    workspace crate it bound in, a project type that suppresses its placeholder), the head of a `use` it
+    spells out, and -- when project functions were in play -- the called name."""
     if call.kind == "indirect":
         return None  # a call through a binding doesn't identify a static target by name
     if call.kind == "block_import":
@@ -1156,19 +1171,20 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
                     hit = _external_path(RawCall(name=call.name, kind="path", path="::".join(walk.foreign)),
                                          type_index, project_modules)
                     return hit
-        segs, use_head = _call_path_segments(call, cal.uses, project_modules)
+        segs, use_head = _call_path_segments(call, cal.uses, project_modules, workspace_crates)
         cands = _qualified_function_candidates(segs, function_index.get(call.name, ()), project_modules,
                                                caller_crate_id)
         project = bool(segs) and (segs[0] in _PROJECT_PATH_ROOTS or segs[0] in project_modules)
         if path_refs is not None:
-            path_refs.update(n for n in (use_head, segs[0] if project else None)
+            decided = bool(segs) and (project or cands or segs[0] in type_index)
+            path_refs.update(n for n in (use_head, segs[0] if decided else None)
                              if n and n not in _PROJECT_PATH_ROOTS)
             if project or cands:  # bound, dropped or a fallback: another `name` can change the pick
                 path_refs.add(call.name)
         if cands:  # a `module::func()` free-function call
             return sorted(cands)[0][0], "Function", {}
-        if segs != _path_segments(call):
-            return None  # `u::helper()` with `use crate::util as u`: project code, an intra-project dangling ref
+        if segs != _path_segments(call):  # `u::f()` read through its `use`: named as spelled out
+            call = RawCall(name=call.name, kind="path", path="::".join(segs), qualifier=segs[-1])
         return _external_path(call, type_index, project_modules)  # `std::mem::swap`, `Type::new`, ...
 
     # method call: receiver.name()
@@ -1289,7 +1305,8 @@ def _is_incomplete_dispatch(call, member_types: dict[str, str], generics: set[st
 
 def _resolve_calls(cal: _Callable, type_fields, type_index, function_index, method_index,
                    project_modules, emitted_externs: set[str], type_by_id,
-                   caller_crate_id: str = "") -> tuple[list[GraphNode | GraphEdge], int, list[str]]:
+                   caller_crate_id: str = "", workspace_crates=frozenset()
+                   ) -> tuple[list[GraphNode | GraphEdge], int, list[str]]:
     """Resolve a callable's call sites ONCE -> (CALLS edges + extern placeholder nodes, unresolved
     count, path refs -- see `_emit_callable_node`). A call site is counted as unresolved -- meaning this callable's callees (and the callers of
     its unknown targets) may be incomplete -- when:
@@ -1319,7 +1336,7 @@ def _resolve_calls(cal: _Callable, type_fields, type_index, function_index, meth
     path_refs: set[str] = set()
     for call in cal.raw.calls:
         hit = _resolve_call(call, cal, member_types, type_index, function_index, method_index,
-                            project_modules, caller_crate_id, path_refs)
+                            project_modules, caller_crate_id, path_refs, workspace_crates)
         for alias_id in _call_alias_deps(call, member_types, type_index, project_modules):
             if alias_id not in emitted:
                 emitted.add(alias_id)

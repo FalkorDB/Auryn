@@ -908,6 +908,31 @@ def _build_rust(repo: GitRepo) -> list[str]:
     repo.rm("mq.rs")
     shas.append(repo.commit("c68 remove mod mq -> the shared mdup() is on extern mq::write"))
 
+    # `PZ::make()` is dropped while `PZ` is a project type (no placeholder for a project name); deleting
+    # the type makes it a placeholder, with no edge or placeholder to lead the resync back.
+    repo.write({"pz.rs": "pub struct PZ;\n", "pz_caller.rs": "pub fn pzc() -> i32 {\n    PZ::make()\n}\n"})
+    shas.append(repo.commit("c69 a caller of PZ::make() while PZ is a project type -> dropped"))
+
+    repo.rm("pz.rs")
+    shas.append(repo.commit("c70 delete type PZ -> the untouched caller is on extern PZ::make"))
+
+    # `wa::late()` from crate wb binds crate wa's root `late`; once a project MODULE `wa` exists, the path
+    # is module-led and wb's own root `late` wins -- only the recorded leading name `wa` finds the caller.
+    repo.write({"crates/wb/src/lib.rs": "pub mod util {\n    pub fn other() -> i32 {\n        2\n    }\n\n"
+                                        "    pub fn parse() -> i32 {\n        3\n    }\n}\n\n"
+                                        "pub fn late() -> i32 {\n    5\n}\n"})
+    shas.append(repo.commit("c71 wb adds its own root late(); wa::late() still names crate wa"))
+
+    repo.write({"wa_mod.rs": "pub mod wa {}\n"})
+    shas.append(repo.commit("c72 add a project mod wa -> wa::late() is module-led, wb's own late wins"))
+
+    # `use wc::util as w; w::parse()` is an extern `w::parse` until a workspace crate `wc` exists.
+    repo.write({"qd_caller.rs": "use wc::util as w;\n\npub fn qdc() -> i32 {\n    w::parse()\n}\n"})
+    shas.append(repo.commit("c73 a caller of w::parse() through use wc::util as w, no crate wc -> extern"))
+
+    repo.write({"crates/wc/src/lib.rs": "pub mod util {\n    pub fn parse() -> i32 {\n        13\n    }\n}\n"})
+    shas.append(repo.commit("c74 add workspace crate wc with util::parse -> the aliased caller binds it"))
+
     return shas
 
 

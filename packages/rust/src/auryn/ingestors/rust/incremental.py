@@ -184,6 +184,10 @@ def _path_ref_caller_files(writer: GraphWriter, proj_id: str, emit_raws, touched
     - a module name new to the project (`added_modules`), or one whose last declaration goes: a touched
       (emit or removed) file declared it before the edit, the emit files don't (`declared`), and no
       other file of this project does;
+    - a type name whose last definition goes the same way (`PH::make()` is dropped while `PH` is a
+      project type, a placeholder once it isn't);
+    - a crate that gains its first file or loses its last (`use dep::util as u` reads as project code
+      only while `dep` is a workspace crate);
     - the name of a newly added free function: a dropped `qf::write()` now binds it, and a fallback
       (a crate-root `write`, another crate's) loses to it.
 
@@ -201,12 +205,29 @@ def _path_ref_caller_files(writer: GraphWriter, proj_id: str, emit_raws, touched
             "MATCH (f:File)-[:DEFINES]->(m:Module) WHERE m.name IN $names AND f.id >= $lo AND f.id < $hi "
             "AND NOT f.id IN $fids RETURN DISTINCT m.name",
             {"names": sorted(before), "lo": lo, "hi": hi, "fids": touched}).result_set}
+    types_before = {str(n) for (n,) in writer.ro_query(
+        "MATCH (f:File)-[:DEFINES]->(t) WHERE f.id IN $fids AND (t:Struct OR t:Enum OR t:Interface OR t:TypeAlias) "
+        "AND NOT t.id CONTAINS '.externtype.' RETURN DISTINCT t.name", {"fids": touched}).result_set}
+    types_before -= {name for raw in emit_raws for _, _, name in _rust_type_defs(raw, proj_id)}
+    if types_before:
+        types_before -= {str(n) for (n,) in writer.ro_query(
+            "MATCH (f:File)-[:DEFINES]->(t) WHERE (t:Struct OR t:Enum OR t:Interface OR t:TypeAlias) "
+            "AND t.name IN $names AND NOT t.id CONTAINS '.externtype.' AND f.id >= $lo AND f.id < $hi "
+            "AND NOT f.id IN $fids RETURN DISTINCT t.name",
+            {"names": sorted(types_before), "lo": lo, "hi": hi, "fids": touched}).result_set}
+    all_fids = [str(fid) for (fid,) in writer.ro_query(
+        "MATCH (f:File) WHERE f.id >= $lo AND f.id < $hi RETURN f.id", {"lo": lo, "hi": hi}).result_set]
+    path_of = {fid: fid[len(proj_id) + len("/file/"):] for fid in all_fids}
+    gone_fids = set(touched) - {ids.file_id(proj_id, raw.path) for raw in emit_raws}
+    crates = resolution._crate_names(path_of.values()) ^ (
+        resolution._crate_names(p for fid, p in path_of.items() if fid not in gone_fids)
+        | resolution._crate_names(raw.path for raw in emit_raws))
     fn_defs = [d for raw in emit_raws for d in _rust_function_defs(raw, proj_id)]
     existing = {str(fid) for (fid,) in writer.ro_query(
         "MATCH (f:Function) WHERE f.id IN $ids RETURN f.id", {"ids": [fid for fid, _, _ in fn_defs]}
     ).result_set} if fn_defs else set()
     added_fns = {(name, crate) for fid, name, crate in fn_defs if fid not in existing}
-    names = sorted(before | added_modules | {name for name, _ in added_fns})
+    names = sorted(before | added_modules | types_before | crates | {name for name, _ in added_fns})
     if not names:
         return set()
     out = {str(f) for (f,) in writer.ro_query(
@@ -418,6 +439,7 @@ def read_rust_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], n
     ).result_set:
         if mname is not None:
             idx.project_module_names.add(str(mname))
+    idx.crate_names = resolution._crate_names(fid[len(proj_id) + len("/file/"):] for fid in seed_file_ids)
     return idx
 
 

@@ -1520,3 +1520,29 @@ def test_a_package_directory_named_module_is_not_read_as_a_module_scope():
 def test_a_module_named_like_a_target_kind_stays_a_module():
     assert resolution._scope_parts("rust://demo/crate/crates/dep/lib.dep/module/lib.util") == (
         "rust://demo/crate/crates/dep/lib.dep", "dep", ("lib", "util"))
+    assert resolution._scope_parts("rust://demo/crate/lib.p/module/lib.bar") == (
+        "rust://demo/crate/lib.p", "p", ("lib", "bar"))
+
+
+def test_a_workspace_crate_path_and_its_aliases_reach_that_crates_functions():
+    # `dep::util::helper()` fits `dep`'s `util` module, not its `other::helper`; `use dep::util as u` and
+    # `use dep as d` are project code (a workspace crate), not externs named `u::..` / `d::..`. A foreign
+    # alias keeps its written placeholder name.
+    _nodes_, edges = _resolve({
+        "crates/dep/src/lib.rs": (
+            "pub mod util { pub fn helper() {} } pub mod other { pub fn helper() {} pub fn stray() {} }"
+            " pub fn top() {}"
+        ),
+        "crates/app/src/lib.rs": (
+            "use dep::util as u; use dep as d; use serde::de as sd;"
+            " pub fn a() { dep::util::helper(); } pub fn b() { dep::util::stray(); }"
+            " pub fn c() { u::helper(); } pub fn e() { d::top(); } pub fn g() { sd::thing(); }"
+        ),
+    })
+    app, dep = "rust://demo/crate/crates/app/lib.app", "rust://demo/crate/crates/dep/lib.dep"
+    calls = _calls_by_id(edges)
+    assert (f"{app}.fn.a()", f"{dep}/module/util.fn.helper()") in calls
+    assert (f"{app}.fn.b()", "extern://rust/dep::util::stray") in calls
+    assert (f"{app}.fn.c()", f"{dep}/module/util.fn.helper()") in calls
+    assert (f"{app}.fn.e()", f"{dep}.fn.top()") in calls
+    assert (f"{app}.fn.g()", "extern://rust/sd::thing") in calls
