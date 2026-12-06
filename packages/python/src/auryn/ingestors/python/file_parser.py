@@ -12,6 +12,7 @@ import ast
 import contextlib
 import logging
 import os
+import re
 import signal
 import threading
 
@@ -420,19 +421,149 @@ def _is_generator(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
     return False
 
 
-def _raw_call(func: ast.expr) -> RawCall | None:
-    """Build a RawCall from a call's `func` expression -- a bare `name()` or a `receiver.name()`
-    attribute access; anything else (a call on a subscript/call result) yields None. Shared by
-    the function-body and module-scope collectors so both name a call site identically."""
+# -- HTTP-client calls (CALLS_API seam, ADR 0006) -----------------------------------------------
+# Verb -> method for `requests.post(url)` / `httpx.get(url)` / `session.put(url)`. Precise on purpose:
+# only fire when the RECEIVER is a known HTTP client (the `requests`/`httpx` module, or a var bound to
+# `requests.Session()` / `httpx.Client()`), so `dict.get`, `QuerySet.get`, `os.environ.get`, `cache.get`
+# never masquerade as HTTP calls.
+_HTTP_VERBS = {"get": "GET", "post": "POST", "put": "PUT", "delete": "DELETE",
+               "patch": "PATCH", "head": "HEAD", "options": "OPTIONS"}
+_HTTP_CLIENT_MODULES = frozenset({"requests", "httpx"})
+_HTTP_CLIENT_CTORS = frozenset({"Session", "Client", "AsyncClient"})  # requests.Session, httpx.(Async)Client
+_PLACEHOLDER_RE = re.compile(r"\{[^{}]*\}")  # a `str.format` field (`{}`, `{0}`, `{name}`) -> one param
+
+
+def _walk_scope(body: list[ast.stmt]):
+    """Every node in `body` and its control-flow nesting, in source order, NOT descending into a
+    nested def/class/lambda (its own scope). For intra-function url-constant / client-var collection."""
+    def walk(node):
+        yield node
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            return
+        for child in ast.iter_child_nodes(node):
+            yield from walk(child)
+    for stmt in body:
+        yield from walk(stmt)
+
+
+def _route_from_expr(expr: ast.expr, consts: dict[str, str]) -> str | None:
+    """A URL string from a (possibly composed) expression, with every runtime piece rendered as
+    `{param}`: a str literal verbatim; an f-string's interpolations -> `{param}`; `"...{}...".format(..)`
+    -> the template with each field a `{param}`; `A + B` string concatenation (an opaque value operand
+    becomes `{param}` -- a base-URL prefix); a local Name resolved via `consts`. None if not string-like."""
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        return expr.value
+    if isinstance(expr, ast.JoinedStr):
+        return "".join(v.value if isinstance(v, ast.Constant) and isinstance(v.value, str) else "{param}"
+                       for v in expr.values)
+    if (isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute) and expr.func.attr == "format"
+            and isinstance(expr.func.value, ast.Constant) and isinstance(expr.func.value.value, str)):
+        return _PLACEHOLDER_RE.sub("{param}", expr.func.value.value)
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+        left, right = _route_or_param(expr.left, consts), _route_or_param(expr.right, consts)
+        return None if left is None or right is None else left + right
+    if isinstance(expr, ast.Name):
+        return consts.get(expr.id)
+    return None
+
+
+def _route_or_param(expr: ast.expr, consts: dict[str, str]) -> str | None:
+    """Like _route_from_expr but an unresolvable VALUE operand (a name/attr/call/subscript -- e.g. a
+    base-URL variable) becomes `{param}`, so `BASE + "/api/x"` yields `{param}/api/x`. Only used inside
+    a concatenation, never at top level (a bare unresolved url must stay None, not a bogus `{param}`)."""
+    route = _route_from_expr(expr, consts)
+    if route is not None:
+        return route
+    if isinstance(expr, (ast.Name, ast.Attribute, ast.Call, ast.Subscript)):
+        return "{param}"
+    return None
+
+
+def _url_to_route(url: str) -> str | None:
+    """Reduce a URL to the route the HTTP seam keys on: for an absolute URL keep only the PATH (drop
+    `scheme://authority`, which is just an opaque host); otherwise keep it (a `{param}/...` base-URL
+    prefix is tolerated by the stitch matcher). None for a host-only absolute URL (no route to match)."""
+    if "://" in url:
+        after = url.split("://", 1)[1]
+        slash = after.find("/")
+        return after[slash:] if slash >= 0 else None
+    return url or None
+
+
+def _url_arg(call: ast.Call) -> ast.expr | None:
+    """The request URL: first positional arg, else a `url=` keyword."""
+    if call.args:
+        return call.args[0]
+    return next((kw.value for kw in call.keywords if kw.arg == "url"), None)
+
+
+def _collect_url_consts(body: list[ast.stmt]) -> dict[str, str]:
+    """Intra-scope `name = <url-string-expr>` assignments, so `u = f"{base}/api/x"; requests.get(u)`
+    resolves. Built in source order so a later assignment can reference an earlier one."""
+    consts: dict[str, str] = {}
+    for node in _walk_scope(body):
+        if isinstance(node, ast.Assign):
+            route = _route_from_expr(node.value, consts)
+            if route is not None:
+                for t in node.targets:
+                    if isinstance(t, ast.Name):
+                        consts[t.id] = route
+    return consts
+
+
+def _is_http_client_ctor(call: ast.expr) -> bool:
+    """`requests.Session()` / `httpx.Client()` / `httpx.AsyncClient()`."""
+    return (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+            and call.func.attr in _HTTP_CLIENT_CTORS
+            and isinstance(call.func.value, ast.Name) and call.func.value.id in _HTTP_CLIENT_MODULES)
+
+
+def _http_client_vars(body: list[ast.stmt]) -> frozenset[str]:
+    """Vars bound to a requests/httpx client in this scope -- `s = requests.Session()` OR
+    `(async) with httpx.AsyncClient() as c` -- so `s.get(url)` / `await c.post(url)` counts as an HTTP
+    call. Mirrors the Go net/http memoization / TS axios.create tracking."""
+    out: set[str] = set()
+    for node in _walk_scope(body):
+        if isinstance(node, ast.Assign) and _is_http_client_ctor(node.value):
+            out.update(t.id for t in node.targets if isinstance(t, ast.Name))
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                if _is_http_client_ctor(item.context_expr) and isinstance(item.optional_vars, ast.Name):
+                    out.add(item.optional_vars.id)
+    return frozenset(out)
+
+
+def _stamp_http(rc: RawCall, call: ast.Call, verb: str, url_consts: dict[str, str]) -> None:
+    url_expr = _url_arg(call)
+    if url_expr is None:
+        return
+    raw = _route_from_expr(url_expr, url_consts)
+    if not raw:
+        return
+    route = _url_to_route(raw)
+    if route:
+        rc.http_url, rc.http_method = route, verb
+
+
+def _raw_call(call: ast.Call, url_consts: dict[str, str], client_vars: frozenset[str]) -> RawCall | None:
+    """Build a RawCall from a call -- a bare `name()` or a `receiver.name()` attribute access; anything
+    else (a call on a subscript/call result) yields None. Shared by the function-body and module-scope
+    collectors so both name a call site identically. A `requests`/`httpx`/session-var HTTP call also gets
+    its route + verb stamped (CALLS_API seam)."""
+    func = call.func
     if isinstance(func, ast.Name):
         return RawCall(name=func.id, receiver=None, is_simple_name=True, line=func.lineno, col=func.col_offset)
     if isinstance(func, ast.Attribute):
         receiver = func.value.id if isinstance(func.value, ast.Name) else None
         end_col = func.end_col_offset or 0
-        return RawCall(
+        rc = RawCall(
             name=func.attr, receiver=receiver, is_simple_name=False,
             line=func.end_lineno or func.lineno, col=max(end_col - len(func.attr), 0),
         )
+        verb = _HTTP_VERBS.get(func.attr)
+        if verb and receiver and (receiver in _HTTP_CLIENT_MODULES or receiver in client_vars):
+            _stamp_http(rc, call, verb, url_consts)
+        return rc
     return None
 
 
@@ -454,6 +585,8 @@ def _calls_in_body(body: list[ast.stmt]) -> list[RawCall]:
     A nested `def`/`class` IS skipped here -- it gets its own node and its calls are collected there
     (see `_function`'s nested recursion)."""
     out: list[RawCall] = []
+    url_consts = _collect_url_consts(body)      # intra-scope `u = f"{base}/api/x"` for HTTP-call urls
+    client_vars = _http_client_vars(body)       # `s = requests.Session()` -> `s.get(url)` is an HTTP call
 
     def visit(node: ast.AST, bound: frozenset[str]) -> None:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -466,7 +599,7 @@ def _calls_in_body(body: list[ast.stmt]) -> list[RawCall]:
             visit(node.body, bound | _lambda_param_names(node.args))
             return
         if isinstance(node, ast.Call):
-            rc = _raw_call(node.func)
+            rc = _raw_call(node, url_consts, client_vars)
             # Drop a call bound to a lambda parameter: a simple-name call to it (`lambda f: f()`), OR a
             # `receiver.attr()` whose RECEIVER is the param (`lambda client: client.send()` -- the arg,
             # not a same-named import). An unbound receiver still resolves normally.
