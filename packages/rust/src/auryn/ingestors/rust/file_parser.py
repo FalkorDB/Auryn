@@ -234,28 +234,28 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 pos += 1
         return out, self_kind
 
-    def parameter_bindings(params) -> frozenset[str]:
-        """Identifiers bound by function or closure parameter patterns, excluding field labels."""
-        def bindings(node):
-            if node is None:
-                return
-            if node.type in ("identifier", "shorthand_field_identifier"):
-                yield txt(node).removeprefix("r#")
-            elif node.type == "parameter":
-                yield from bindings(fieldn(node, "pattern"))
-            elif node.type == "field_pattern":
-                yield from bindings(fieldn(node, "pattern") or fieldn(node, "name"))
-            elif node.type in ("tuple_pattern", "tuple_struct_pattern", "struct_pattern",
-                               "slice_pattern", "reference_pattern", "ref_pattern",
-                               "mut_pattern", "captured_pattern", "or_pattern"):
-                constructor = fieldn(node, "type")
-                for child in node.named_children:
-                    if child != constructor:
-                        yield from bindings(child)
+    def pattern_bindings(node):
+        """Identifiers bound by a pattern, excluding field labels and constructor paths."""
+        if node is None:
+            return
+        if node.type in ("identifier", "shorthand_field_identifier"):
+            yield txt(node).removeprefix("r#")
+        elif node.type == "parameter":
+            yield from pattern_bindings(fieldn(node, "pattern"))
+        elif node.type == "field_pattern":
+            yield from pattern_bindings(fieldn(node, "pattern") or fieldn(node, "name"))
+        elif node.type in ("tuple_pattern", "tuple_struct_pattern", "struct_pattern",
+                           "slice_pattern", "reference_pattern", "ref_pattern",
+                           "mut_pattern", "captured_pattern", "or_pattern"):
+            constructor = fieldn(node, "type")
+            for child in node.named_children:
+                if child != constructor:
+                    yield from pattern_bindings(child)
 
+    def parameter_bindings(params) -> frozenset[str]:
         if params is None:
             return frozenset()
-        return frozenset(name for param in params.named_children for name in bindings(param))
+        return frozenset(name for param in params.named_children for name in pattern_bindings(param))
 
     def _extract_callee(fn) -> RawCall | None:
         if fn is None:
@@ -308,29 +308,187 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         return sum(1 for a in args_node.named_children
                    if not a.type.endswith("_comment") and a.type != "attribute_item")
 
+    def cfg_attribute(node):
+        return any(attr.type == "attribute" and any(
+            part.type == "identifier" and txt(part) in ("cfg", "cfg_attr")
+            for part in attr.named_children
+        ) for attr in node.named_children)
+
+    def conditionally_present(node):
+        prev = node.prev_named_sibling
+        while prev is not None:
+            if prev.type == "attribute_item":
+                if cfg_attribute(prev):
+                    return True
+            elif not prev.type.endswith("_comment"):
+                break
+            prev = prev.prev_named_sibling
+        return False
+
+    def crate_functions(scope, prefix="crate::"):
+        if scope is None or any(child.type == "inner_attribute_item" and cfg_attribute(child)
+                                for child in scope.named_children):
+            return
+        for item in scope.named_children:
+            if (item.type in ("function_item", "mod_item") and not item.has_error
+                    and not conditionally_present(item)):
+                path = prefix + txt(fieldn(item, "name"))
+                if item.type == "function_item":
+                    yield path
+                else:
+                    yield from crate_functions(fieldn(item, "body"), path + "::")
+
+    path_parts = Path(path_label.replace("\\", "/")).parts
+    crate_entry_file = path_parts in (("lib.rs",), ("main.rs",)) or (
+        path_parts[-2:] in (("src", "lib.rs"), ("src", "main.rs")) and "src" not in path_parts[:-2]
+    )
+    authored_functions = None
+
+    def proven_import(path):
+        nonlocal authored_functions
+        # File-module definitions can share a crate-root graph scope. Only recover a call if
+        # its imported path is authored in this conventional crate entry file or its inline modules.
+        if not crate_entry_file:
+            return False
+        if authored_functions is None:
+            authored_functions = set(crate_functions(tree.root_node))
+        return path in authored_functions
+
     def collect_calls(body, bindings: frozenset[str]) -> list[RawCall]:
         if body is None:
             return []
         out: list[RawCall] = []
         seen: set = set()
-        stack = [(body, bindings)]
+        # Empty strings denote locals. An explicit competing import must prove a value target
+        # in resolution; a type-only import does not turn a call through a local into a static call.
+        visible = dict.fromkeys(bindings, "")
+
+        def bind(names):
+            previous = {name: visible.get(name) for name in names}
+            visible.update(dict.fromkeys(previous, ""))
+            return previous
+
+        def restore(previous):
+            for name, target in previous.items():
+                if target is None:
+                    del visible[name]
+                else:
+                    visible[name] = target
+
+        def let_children(children, declaration_type):
+            # Preserve reverse traversal order. Install each local once, then undo it just before
+            # visiting its first declaration (initializer and else see the preceding scope).
+            introduced = set()
+            resets = {}
+            for child in children:
+                if child.type == declaration_type:
+                    names = pattern_bindings(fieldn(child, "pattern"))
+                    previous = bind(name for name in names if name not in introduced)
+                    introduced.update(previous)
+                    resets[child] = previous
+            for child in reversed(children):
+                if child.type == declaration_type:
+                    restore(resets[child])
+                yield child
+
+        def block_children(block):
+            children = block.named_children
+            previous_items = {}
+            for child in children:
+                if child.type == "use_declaration":
+                    uncertain = child.has_error or conditionally_present(child)
+                    for imported in _expand_use(fieldn(child, "argument")):
+                        parts = re.split(r"\s+as\s+", imported, maxsplit=1)
+                        path = "::".join(part.strip() for part in parts[0].split("::"))
+                        name = (parts[1] if len(parts) == 2 else path.rsplit("::", 1)[-1]).removeprefix("r#")
+                        if name in visible:
+                            previous_items.setdefault(name, visible[name])
+                            visible[name] = path if not uncertain and proven_import(path) else ""
+                elif child.type in ("function_item", "const_item", "static_item"):
+                    name = txt(fieldn(child, "name")).removeprefix("r#")
+                    if name:
+                        previous_items.setdefault(name, visible.get(name))
+                        # Block-local items have no graph nodes. A conditional item may be active.
+                        visible[name] = ""
+
+            yield from let_children(children, "let_declaration")
+            restore(previous_items)
+
+        def scoped_body_children(node, body, names):
+            for child in reversed(node.children):
+                if child == body:
+                    previous = bind(names)
+                    yield child
+                    restore(previous)
+                else:
+                    yield child
+
+        def condition_and_body(condition, body):
+            # The ordered operands and the success body share the condition's let bindings.
+            operands = [] if condition is None else (
+                condition.named_children if condition.type == "let_chain" else [condition]
+            )
+            yield from let_children([*operands, body], "let_condition")
+
+        def conditional_children(node, condition, body):
+            for child in reversed(node.children):
+                if child == body:
+                    yield from condition_and_body(condition, body)
+                elif child != condition:
+                    yield child
+
+        def match_arm_children(arm, pattern, value):
+            guard = fieldn(pattern, "condition")
+            patterns = [child for child in pattern.named_children if child != guard]
+            for child in reversed(arm.children):
+                if child == value:
+                    # An arm's own pattern bindings are in scope in its guard and its value.
+                    previous = bind(name for part in patterns for name in pattern_bindings(part))
+                    yield from condition_and_body(guard, value)
+                    restore(previous)
+                elif child == pattern:
+                    yield from reversed(patterns)
+                else:
+                    yield child
+
+        stack = [iter((body,))]
         while stack:
-            n, visible = stack.pop()
+            n = next(stack[-1], None)
+            if n is None:
+                stack.pop()
+                continue
             if n.type == "function_item":
                 # A nested named function has its own scope and no node in the fast graph.
                 continue
-            if n.type == "closure_expression":
-                closure_bindings = visible | parameter_bindings(fieldn(n, "parameters"))
-                closure_body = fieldn(n, "body")
-                stack.extend((child, closure_bindings if child == closure_body else visible)
-                             for child in n.children)
+            if n.type == "block":
+                stack.append(block_children(n))
                 continue
+            if n.type == "closure_expression":
+                stack.append(scoped_body_children(n, fieldn(n, "body"),
+                                                  parameter_bindings(fieldn(n, "parameters"))))
+                continue
+            if n.type == "for_expression":
+                stack.append(scoped_body_children(n, fieldn(n, "body"), pattern_bindings(fieldn(n, "pattern"))))
+                continue
+            if n.type in ("if_expression", "while_expression"):
+                condition = fieldn(n, "condition")
+                body = fieldn(n, "consequence" if n.type == "if_expression" else "body")
+                if condition is not None and body is not None and condition.type in ("let_condition", "let_chain"):
+                    stack.append(conditional_children(n, condition, body))
+                    continue
+            if n.type == "match_arm":
+                pattern, value = fieldn(n, "pattern"), fieldn(n, "value")
+                if pattern is not None and value is not None:
+                    stack.append(match_arm_children(n, pattern, value))
+                    continue
             if n.type == "call_expression":
                 call = _extract_callee(fieldn(n, "function"))
                 if call is not None and call.name:
-                    if call.kind == "free" and call.name.removeprefix("r#") in visible:
-                        # Keep indirect and static calls separate when deduplicating by call shape.
-                        call.kind = "indirect"
+                    if call.kind == "free":
+                        target = visible.get(call.name.removeprefix("r#"))
+                        if target is not None:
+                            call.kind = "block_import" if target else "indirect"
+                            call.path = target or None
                     call.arg_count = _arg_count(fieldn(n, "arguments"))
                     # arg_count is in the key: two unnameable-receiver calls of the same method name
                     # but different arity (`foo().check()` vs `bar().check("x")`) are distinct call
@@ -339,7 +497,8 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                     if key not in seen:
                         seen.add(key)
                         out.append(call)
-            stack.extend((child, visible) for child in n.children)
+            if n.child_count:
+                stack.append(iter(reversed(n.children)))
         return out
 
     def count_macro_calls(body) -> tuple[int, tuple[SourceRange, ...]]:
