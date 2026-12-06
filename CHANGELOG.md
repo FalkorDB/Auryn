@@ -51,6 +51,7 @@ All notable changes to Auryn are documented here. The format is based on
   http2.Framer.ReadFrame` now resolves end-to-end.
 
 ### Fixed
+- **Rust: the SCIP deep pass no longer attributes a nested `fn`'s calls to the enclosing function (#935).** The fast parse skips block-local named functions and the Rust deep pass is un-gated, so a rust-analyzer reference inside a nested `fn` resolved against the enclosing (or a same-line) indexed function, adding a false `CALLS` edge. The parser now records each nested function's byte span and the shared resolver drops references contained in one before caller attribution; outer macro and generic calls stay eligible. Completes #924 for SCIP-derived edges.
 - **Rust: a call to an external type's method no longer loses its edge when the type is named two
   ways.** `Arc::clone(&a)` made its `extern://rust/Arc::clone` placeholder a `Function` and
   `self.a.clone()` made the same id a `Method`; the node is written once, so the call site whose
