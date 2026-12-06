@@ -119,9 +119,13 @@ def stitch(writer: GraphWriter, source, target_sha: str) -> dict | None:
     for cid, _lbl, lits in callable_lits:
         _declare(desired, [f for lit in lits if gs.is_sdl(lit) for f in gs.parse_sdl(lit)], f"fn:{cid}")
     drop_owner = owner if complete else None
+    # callable-embedded schema owners: drop only those this run SAW at read time and no longer finds --
+    # an `fn:` owner a concurrent stitch added after our read is not ours to remove.
+    fn_now = {o for _f, owners in desired.values() for o in owners if o.startswith("fn:")}
+    stale_fn = {o for _r, owners in existing.values() for o in owners if o.startswith("fn:")} - fn_now
 
     def recomputed(o: str) -> bool:
-        return o.startswith("fn:") or o == drop_owner
+        return o in stale_fn or o in fn_now or o == drop_owner
 
     final: dict[str, set[str]] = {}  # the predicted contract, for this run's in-memory link build
     for eid, (_route, owners) in existing.items():
@@ -151,7 +155,7 @@ def stitch(writer: GraphWriter, source, target_sha: str) -> dict | None:
 
     # ---- write: contract, facts, links (everything above was read-only) ----
     writer.setup_schema(_SCHEMA)
-    _write_contract(writer, desired, existing, drop_owner)
+    _write_contract(writer, desired, existing, drop_owner, stale_fn)
     _persist_module_facts(writer, project, module_facts, clear_stale=complete)
     _clear_links(writer)
     if links:
@@ -205,13 +209,13 @@ def _prior_contribution(writer: GraphWriter, owner: str, files) -> tuple[bool, s
     return False, None
 
 
-def _write_contract(writer: GraphWriter, desired, existing, drop_owner: str | None) -> None:
+def _write_contract(writer: GraphWriter, desired, existing, drop_owner: str | None, stale_fn: set[str]) -> None:
     """Apply the contract. Each endpoint is created AND its `declared_by` updated in the same statement,
-    relative to what's stored at write time (drop this run's recomputed owners -- every `fn:` owner, and
-    this source's when its read was complete -- then add the current ones). An endpoint this run touched
+    relative to what's stored at write time (drop the `fn:` owners this run saw go stale, and this source's
+    owner when its read was complete -- then add the current ones). An endpoint this run touched
     and left owner-less is deleted in that same statement; nothing else is swept. So a concurrent stitch
     can neither overwrite another's owners nor have its fresh endpoint deleted under it."""
-    keep = "[o IN coalesce(e.declared_by, []) WHERE NOT (o STARTS WITH 'fn:' OR o = $drop) AND NOT o IN r.owners]"
+    keep = "[o IN coalesce(e.declared_by, []) WHERE NOT (o IN $stale OR o = $drop) AND NOT o IN r.owners]"
     rows = []
     for eid, (f, owners) in desired.items():
         props = {"name": f.field, "route": gs.human_key(f.type_name, f.field), "http_method": _VERB[f.type_name],
@@ -221,13 +225,13 @@ def _write_contract(writer: GraphWriter, desired, existing, drop_owner: str | No
         writer.query(
             f"UNWIND $rows AS r MERGE (e:APIEndpoint {{id: r.id}}) "
             f"SET e:{SHARED_NODE_LABEL}, e += r.props, e.declared_by = {keep} + r.owners",
-            {"rows": rows, "drop": drop_owner or ""})
+            {"rows": rows, "drop": drop_owner or "", "stale": sorted(stale_fn)})
     gone = [{"id": eid, "owners": []} for eid in existing if eid not in desired]
     if gone:
         writer.query(
             f"UNWIND $rows AS r MATCH (e:APIEndpoint {{id: r.id}}) SET e.declared_by = {keep} "
             f"WITH e WHERE size(e.declared_by) = 0 DETACH DELETE e",
-            {"rows": gone, "drop": drop_owner or ""})
+            {"rows": gone, "drop": drop_owner or "", "stale": sorted(stale_fn)})
 
 
 # ---- the contract ----------------------------------------------------------------------------------
@@ -616,8 +620,8 @@ def _resolver_map_edges(writer: GraphWriter, callables, index: _Index) -> list[G
         if value:
             prefix = cid.rsplit(".func.", 1)[0].rsplit(".class.", 1)[0] + "."
             # a bare reference reaches module-scope functions, never a class member of the same name
-            same = [(c, cl) for c, cl in named.get(value, [])
-                    if c.startswith(prefix) and ".class." not in "." + c[len(prefix):]]
+            same = [(c, cl) for c, cl in named.get(value, []) if c.startswith(prefix) and cl == "Function"
+                    and not any(k in "." + c[len(prefix):] for k in (".class.", ".iface."))]
             if len(same) == 1:
                 tid, tlbl = same[0]
         edges.append(_exposes(tlbl, tid, eid, via="resolver-map"))
@@ -634,12 +638,13 @@ def _module_resolver_map_edges(writer: GraphWriter, all_facts, index: _Index) ->
     if wanted:
         module_ids = sorted({m for m, _n in wanted}, key=len, reverse=True)
         for cid, lbl, name in writer.ro_query(
-            f"MATCH (c) WHERE (c:Function OR c:Method) AND c.name IN $names "
-            f"RETURN c.id, {semantic_label('c')}, c.name", {"names": sorted({n for _m, n in wanted})}
+            "MATCH (c:Function) WHERE c.name IN $names RETURN c.id, 'Function', c.name",
+            {"names": sorted({n for _m, n in wanted})}
         ).result_set:
             mid = _module_of(str(cid), module_ids)
-            # an unqualified map entry names a module-scope binding, never a class member
-            if mid and (mid, str(name)) in wanted and ".class." not in str(cid)[len(mid):]:
+            # an unqualified map entry names a module-scope function -- never a class or interface member
+            if mid and (mid, str(name)) in wanted and not any(
+                    k in str(cid)[len(mid):] for k in (".class.", ".iface.")):
                 named.setdefault((mid, str(name)), (str(cid), str(lbl)))
     edges: list[GraphEdge] = []
     for mid, (mlbl, facts) in all_facts.items():

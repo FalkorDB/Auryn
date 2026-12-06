@@ -650,3 +650,32 @@ def test_module_level_map_entry_never_binds_a_class_member(graph):
             "export const resolvers = { Query: { user: resolveUser } };\n")
     stitch(w, _Repo("/s", {"schema.graphql": _SDL, "r.ts": r_ts}), "HEAD")
     assert _links(graph, "RESOLVES") == [("r.ts", "Query.user")]  # falls back to the module
+
+
+def test_concurrently_added_function_schema_owner_survives(graph, monkeypatch):
+    from auryn.ingestors.graphql import stitch as st
+
+    w = GraphWriter(graph)
+    stitch(w, _Repo("/a", {"schema.graphql": "type Query { user: User }"}), "HEAD")
+    real_read = st._existing_contract
+
+    def read_then_race(writer):
+        snapshot = real_read(writer)
+        writer.query("MATCH (e:APIEndpoint {route: 'Query.user'}) "
+                     "SET e.declared_by = e.declared_by + ['fn:py://other/f']")
+        return snapshot
+
+    monkeypatch.setattr(st, "_existing_contract", read_then_race)
+    stitch(w, _Repo("/a", {"schema.graphql": "type Query { user: User }"}), "HEAD")
+    owners = graph.query("MATCH (e:APIEndpoint {route: 'Query.user'}) RETURN e.declared_by").result_set[0][0]
+    assert "fn:py://other/f" in owners
+
+
+def test_map_entry_never_binds_an_interface_member(graph):
+    w = GraphWriter(graph)
+    _seed_module(w, "ts://s/module/r.ts", "r.ts")
+    w.merge_node(GraphNode("Method", {"id": "ts://s/module/r.ts.iface.Api.resolveUser()"},
+                           {"name": "resolveUser", "source": "resolveUser(): User"}))
+    r_ts = "import { gql } from 'graphql-tag';\nexport const resolvers = { Query: { user: resolveUser } };\n"
+    stitch(w, _Repo("/s", {"schema.graphql": _SDL, "r.ts": r_ts}), "HEAD")
+    assert _links(graph, "RESOLVES") == [("r.ts", "Query.user")]
