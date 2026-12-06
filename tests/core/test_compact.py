@@ -466,3 +466,48 @@ def test_ask_never_answers_for_a_project_when_the_named_function_is_ambiguous(gr
     text = ask_mod.ask(graph, "who calls delete_if_exists in oslo.utils or nova")
     assert "callers of oslo.utils" not in text
     assert "delete_if_exists" in text
+
+
+@pytest.mark.parametrize("question", [
+    "in oslo.utils, who calls delete_if_exists",
+    "oslo.utils: who calls delete_if_exists",
+    "who calls delete_if_exists in `oslo.utils`",
+])
+def test_ask_picks_the_function_wherever_the_project_hint_sits(graph, question):
+    # The hint narrows the function whether it comes before, after or in backticks; the Project
+    # itself is never the subject while the question names a function.
+    _seed_two_delete_if_exists(graph)
+    text = ask_mod.ask(graph, question)
+    assert text.startswith("callers of oslo_utils.fileutils.delete_if_exists"), text
+
+
+@pytest.mark.parametrize("question", [
+    "who calls delete_if_exists, excluding nova",
+    "who calls delete_if_exists outside nova",
+    "who calls delete_if_exists in oslo.utils or nova",
+])
+def test_ask_does_not_narrow_on_a_negated_or_alternative_qualifier(graph, question):
+    _seed_two_delete_if_exists(graph)
+    text = ask_mod.ask(graph, question)
+    assert "matches 2 symbols" in text, text
+
+
+def test_ask_asks_which_function_when_the_hint_is_a_module_that_matches_neither(graph):
+    # `images` resolves to one Module but narrows neither function: ask, don't answer for the Module.
+    _seed_two_delete_if_exists(graph)
+    text = ask_mod.ask(graph, "who calls delete_if_exists in images")
+    assert "matches 2 symbols" in text, text
+
+
+def test_ask_does_not_narrow_on_parameter_names_or_kind_words(graph):
+    graph.query(
+        """
+        CREATE (:Method {id:'python://p/module/web.views.class.View.method.dispatch(self,request)', name:'dispatch',
+                         qualified_name:'web.views.View.dispatch', signature:'dispatch(self, request)', line_start:3}),
+               (:Function {id:'python://p/module/bus.events.func.dispatch(event)', name:'dispatch',
+                           qualified_name:'bus.events.dispatch', signature:'dispatch(event)', line_start:8})
+        """
+    )
+    for question in ("who calls dispatch when handling a request", "who calls the dispatch method"):
+        text = ask_mod.ask(graph, question)
+        assert "matches 2 symbols" in text, (question, text)

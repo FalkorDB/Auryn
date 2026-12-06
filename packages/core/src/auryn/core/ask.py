@@ -124,23 +124,35 @@ def _candidates(query: str) -> list[str]:
     return list(dict.fromkeys(out + strong + weak + last))
 
 
-def _resolve_first(graph, cands: list[str], n: int = 1, *, prefer_callable: bool = True):
+# A question that negates or offers alternatives ("excluding nova", "in oslo.utils or nova") names
+# no single place, so its other words must not narrow an ambiguous subject to one symbol.
+_NO_NARROWING = re.compile(r"\b(?:not|no|excluding|exclude|except|outside|besides|without|other than|or)\b", re.I)
+# Containers: named in passing they say where a symbol lives, they are not its subject.
+_CONTAINER_LABELS = frozenset({"Project", "Module", "Package", "File"})
+
+
+def _resolve_first(graph, cands: list[str], n: int = 1, *, prefer_callable: bool = True, query: str = ""):
     """The first `n` candidates that resolve to exactly one symbol, as (hit, the text that named
-    it), plus the first ambiguity seen."""
-    found: list[tuple[cx.Hit, str]] = []
-    ambiguous = None
+    it), plus the first ambiguity seen. Other names in the question may narrow an ambiguous
+    candidate, and a container never wins while the question also names a callable, wherever
+    each sits in the question."""
+    narrow = not _NO_NARROWING.search(query)
+    resolved = []
     for c in cands:
         try:
             pool, total = cx.resolve_hits(graph, c, prefer_callable=prefer_callable)
         except cx.SymbolNotFound:
             continue
-        if len(pool) > 1:  # other names in the question ("in oslo.utils", "fileutils") may pick one
+        if len(pool) > 1 and narrow:  # "in oslo.utils", "(oslo.utils fileutils)" may pick one
             pool = _narrow_by_qualifiers(pool, [o for o in cands if o != c]) or pool
+        resolved.append((c, pool, total))
+    names_callable = any(h.label in gq.CALLABLE_LABELS for _, pool, _ in resolved for h in pool)
+
+    found: list[tuple[cx.Hit, str]] = []
+    ambiguous = None
+    for c, pool, total in resolved:
         hit = pool[0] if len(pool) == 1 else None
-        amb = None if hit else cx.ambiguous_text(c, pool, total=total)
-        if hit is not None and ambiguous is not None and hit.label not in gq.CALLABLE_LABELS:
-            # A container named in passing (a Project/Module hint) is never the subject when a
-            # callable the question named first is still ambiguous: ask to disambiguate instead.
+        if hit is not None and names_callable and hit.label in _CONTAINER_LABELS:
             continue
         if hit is not None:
             if all(h.id != hit.id for h, _ in found):
@@ -148,22 +160,25 @@ def _resolve_first(graph, cands: list[str], n: int = 1, *, prefer_callable: bool
             if len(found) >= n:
                 break
         elif ambiguous is None:
-            ambiguous = amb
+            ambiguous = cx.ambiguous_text(c, pool, total=total)
     return found, ambiguous
 
 
 def _narrow_by_qualifiers(pool: list[cx.Hit], others: list[str]) -> list[cx.Hit] | None:
     """The one hit (as a list) whose qualified name or file every matching qualifier points at, or
-    None. `oslo.utils` matches `oslo_utils.fileutils...` and `oslo_utils/fileutils.py`."""
+    None. `oslo.utils` matches `oslo_utils.fileutils...` and `oslo_utils/fileutils.py`. Ids are not
+    searched: they hold parameter names and kind words (`request`, `.method.`), not locations."""
     def forms(q: str) -> set[str]:
         q = q.lower().strip("()")
         return {q, q.replace(".", "_"), q.replace(".", "/"), q.replace("-", "_")}
 
     def haystack(h: cx.Hit) -> str:
-        return " ".join(filter(None, (str(h.props.get("qualified_name") or ""), h.path or "", h.id))).lower()
+        return " ".join(filter(None, (str(h.props.get("qualified_name") or ""), h.path or ""))).lower()
 
     narrowed = pool
     for q in others:
+        if q.lower() in _DOMAIN:
+            continue
         keep = [h for h in narrowed if any(f in haystack(h) for f in forms(q))]
         if keep:
             narrowed = keep
@@ -186,12 +201,12 @@ def ask(graph, query: str, budget: int | None = None) -> str:
 
     cands = _candidates(q)
     if _PATH.search(low):
-        found, _ = _resolve_first(graph, cands, 2)
+        found, _ = _resolve_first(graph, cands, 2, query=q)
         if len(found) == 2:  # "from A to B": order by where each name appears in the question
             found.sort(key=lambda pair: low.find(pair[1].lower()))
             return path_answer(graph, found[0][0], found[1][0], budget)
 
-    found, ambiguous = _resolve_first(graph, cands, 1)
+    found, ambiguous = _resolve_first(graph, cands, 1, query=q)
     if not found:
         if ambiguous:
             return ambiguous
