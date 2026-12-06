@@ -10,7 +10,7 @@ sides link to it by that coordinate (never by symbol):
 
 ```
 client op  -CALLS_API->  APIEndpoint {Query.user}  <-EXPOSES_ENDPOINT-  resolver
-client op  -INVOKES {via: graphql}->  resolver
+client op  -INVOKES {via: graphql}->  resolver      (when both sides are functions/methods)
 ```
 
 So the endpoint-aware tooling (`trace_entrypoint` from an endpoint, cross-seam reachability) works for
@@ -23,7 +23,10 @@ GraphQL as-is.
 - **Resolvers** — methods on a root type (Strawberry, graphql-ruby, Graphene `resolve_<field>`, Go gqlgen
   `queryResolver`), Ariadne `@query.field(...)`, graphql-js/Apollo resolver maps (in a function or at module level).
 
-Idempotent and order-independent; a client-only repo stitches against a schema another repo declared.
+Multi-repo safe: links are rebuilt graph-wide from facts every repo leaves in the graph (module-level
+documents and resolver maps are stored on the module), and each endpoint records which schema sources
+declare it, so ingesting one repo never drops another repo's links or contract. A client repo ingested
+before the schema repo links once the schema arrives.
 
 ## Install
 

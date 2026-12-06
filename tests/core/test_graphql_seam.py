@@ -4,11 +4,12 @@ extracting GraphQL text embedded in host-language source. Pure, no graph."""
 from __future__ import annotations
 
 from auryn.core.graphql_seam import (
+    assigned_name,
     field_id,
+    gql_literal_spans,
     gql_literals,
     human_key,
     is_sdl,
-    norm_key,
     operation_root_fields,
     parse_sdl,
 )
@@ -21,7 +22,6 @@ def _fields(sdl):
 def test_keys():
     assert field_id("Query", "user") == "graphql://Query/user"
     assert human_key("Mutation", "createOrder") == "Mutation.createOrder"
-    assert norm_key("Query", "User") == ("query", "user")
 
 
 def test_parse_sdl_types_fields_and_return_types():
@@ -81,20 +81,27 @@ def test_operation_root_fields_alias_and_args_and_vars():
     assert got == [("Query", "user")]
 
 
-def test_operation_root_fields_skips_fragments_and_nested():
+def test_operation_root_fields_nested_and_fragments():
     doc = """
     query {
-      user(id: 1) { name posts { title } }
+      user(id: 1) { name posts { title } ...PostFields }
       ...HeaderFields
+      ... on Query { me }
       ... on Admin { level }
     }
-    fragment HeaderFields on Query { session }
+    fragment HeaderFields on Query { session ...HeaderFields }
+    fragment PostFields on User { secret }
     """
-    got = operation_root_fields(doc)
-    # root `user` only; `posts`/`title`/`name` are nested; fragment spreads skipped; the top-level
-    # `fragment` definition is not an operation.
-    assert ("Query", "user") in got
-    assert not any(f in ("posts", "title", "name", "session", "level") for _, f in got)
+    # root `user`; root-level fragments on the ROOT type expand (`session`, `me`, cycle-guarded);
+    # nested selections, a nested spread, and a fragment on another type do not.
+    assert operation_root_fields(doc) == [("Query", "user"), ("Query", "session"), ("Query", "me")]
+
+
+def test_operation_header_and_variable_defaults():
+    # a variable named `$mutation` never re-types a query; an input-object default isn't the selection.
+    assert operation_root_fields("query Q($mutation: Boolean) { user }") == [("Query", "user")]
+    assert operation_root_fields("mutation Save($i: In = {x: 1}) { save(input: $i) { id } }") == \
+        [("Mutation", "save")]
 
 
 def test_operation_root_fields_multiple_operations():
@@ -116,3 +123,29 @@ def test_is_sdl_routes_schema_vs_operation():
     assert is_sdl("extend type User { posts: [Post] }")
     assert not is_sdl("query { user { name } }")
     assert not is_sdl("{ viewer }")
+
+
+def test_parse_sdl_ignores_directive_and_argument_contents():
+    sdl = "type Query { user(id: ID! = 1, f: In = {a: 1}): User @auth(role: ADMIN) @cost(weight: 2) me: User }"
+    assert _fields(sdl) == {("Query", "user"), ("Query", "me")}
+
+
+def test_is_sdl_only_counts_top_level_definitions():
+    assert not is_sdl("{ type schema }")      # fields named like SDL keywords
+    assert not is_sdl("query { type }")
+    assert is_sdl("schema { query: RootQuery }")
+    assert is_sdl("directive @auth on FIELD_DEFINITION")
+
+
+def test_gql_literals_escapes_and_comments():
+    py = 'q = gql("query { a(s: \\"x\\") b }")'
+    assert operation_root_fields(gql_literals(py)[0]) == [("Query", "a"), ("Query", "b")]
+    ts = "// const OLD = gql`query { old }`\n/* gql`query { older }` */\nconst Q = gql`query { live }`"
+    assert gql_literals(ts) == ["query { live }"]
+
+
+def test_assigned_name_across_lines():
+    src = "export const GET_USER: DocumentNode =\n  gql`query { user }`;\nfoo(gql`{ me }`)"
+    spans = gql_literal_spans(src)
+    assert [assigned_name(src, s) for s, _ in spans] == ["GET_USER", None]
+    assert assigned_name("if (a == gql`{ x }`) {}", 9) is None

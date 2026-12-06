@@ -6,6 +6,9 @@ server's resolver to the shared schema coordinate across languages. See stitch.p
 from auryn.core.registry import GraphEnrichment, register_graph_enrichment
 from auryn.ingestors.graphql.stitch import run as _run
 
-register_graph_enrichment(GraphEnrichment(name="graphql-schema", run=_run, pure=True))
+# order=300: after the HTTP stitch (200). The two seams share INVOKES; if one caller/resolver pair is
+# linked through BOTH protocols, merge_edges keeps a single edge whose provenance is the last writer's --
+# running last makes that GraphQL's, and the HTTP stitch never deletes a GraphQL-owned edge.
+register_graph_enrichment(GraphEnrichment(name="graphql-schema", run=_run, order=300, pure=True))
 
 __all__ = ["_run"]

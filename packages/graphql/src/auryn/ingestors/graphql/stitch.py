@@ -11,14 +11,22 @@ Each ROOT field (`Query.user`, `Mutation.createOrder`) is an operation the serve
 operation and the server's resolver are linked to it by that coordinate -- never by symbol:
 
     client -CALLS_API-> APIEndpoint {Query.user} <-EXPOSES_ENDPOINT- resolver
-    client -INVOKES {via:"graphql"}-> resolver          (the collapsed V the traversal tools follow)
+    client -INVOKES {via:"graphql"}-> resolver     (callable-to-callable: the collapsed V the
+                                                    traversal tools follow)
 
 so everything built for HTTP endpoints (trace_entrypoint entering via an endpoint, the cross-seam
-closure, endpoint rendering) works for GraphQL unchanged. Mirrors the gRPC/HTTP stitches: idempotent +
-order-independent -- it owns its `protocol:'graphql'` endpoints and its `graphql-stitch`-provenance
-edges, rebuilt from the current source each run; the HTTP stitch leaves `protocol:'graphql'` endpoints
-alone. A no-schema source stitches its resolvers/clients against a schema another repo defined
-(cross-repo), and never wipes that contract.
+closure, endpoint rendering) works for GraphQL unchanged.
+
+Multi-repo correctness (one shared graph, each repo stitched in its own ingest):
+  - Every LINK is rebuilt graph-wide from facts stored in the graph, so stitching repo B can always
+    rebuild repo A's links. Facts only visible in a file's MODULE-level text (a `const GET_USER = gql...`
+    document, a module-level resolver map) are persisted on that file's Module node
+    (`graphql_facts`) when its own repo is stitched -- callable-level facts come from `source`.
+  - The CONTRACT is reconciled per owner: each endpoint carries `declared_by` (the schema sources that
+    declare it). A run replaces only the owners it can see (this source's schema files/module literals,
+    and every callable-embedded schema in the graph); an endpoint is deleted only once no owner declares
+    it, and is otherwise MERGEd in place, keeping every edge on it.
+  - Everything is computed before anything is written, so a failure mid-way leaves the previous layer.
 
 v1 keys on ROOT coordinates, which both sides recover locally; nested fields (`User.posts`) would need
 a schema-join on the client side and are out of scope."""
@@ -27,6 +35,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections import Counter
 
 from auryn.core import graphql_seam as gs
 from auryn.core.graph_client import GraphWriter, semantic_label
@@ -42,138 +51,602 @@ _SDL_SUFFIXES = (".graphql", ".gql", ".graphqls")
 _SCHEMA = [NodeSchema(label="APIEndpoint", indexed_properties=("route",))]
 _PROTOCOL = "graphql"
 _PROV = "graphql-stitch"
+_VERB = {"Query": "QUERY", "Mutation": "MUTATION", "Subscription": "SUBSCRIPTION"}
 
-_ROOT_TYPES = {"query": "Query", "mutation": "Mutation", "subscription": "Subscription"}
 # a resolver-map object literal `{ Query: { user ... }, Mutation: {...} }` in graphql-js / Apollo source.
 _MAP_TYPE_BLOCK = re.compile(r"\b(Query|Mutation|Subscription)\s*:\s*\{")
 # an Ariadne resolver decorator: `@query.field("user")` / `@mutation.field('createOrder')`.
 _ARIADNE_FIELD = re.compile(r"""(\w+)\.field\(\s*['"]([^'"]+)['"]""")
 
+# GraphQL client/server libraries, matched as a case-insensitive substring of an imported module's name or
+# of a dependency manifest (`@apollo/client`, `apollo-server`, `graphql-tag`, `urql`, `ariadne`,
+# `strawberry-graphql`, `graphene`, `graphql-ruby`, `gqlgen`...).
+_GQL_LIBS = ("graphql", "gql", "apollo", "urql", "relay", "ariadne", "strawberry", "graphene")
+_MANIFESTS = ("package.json", "requirements.txt", "pyproject.toml", "Pipfile", "Gemfile", "go.mod")
+# host-language files that can embed GraphQL documents / resolver maps at module level.
+_HOST_SUFFIXES = (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".py", ".rb")
+_HOST_HINTS = (b"gql", b"graphql", b"Query", b"Mutation", b"Subscription")
+
 
 def run(writer: GraphWriter, source, target_sha: str) -> dict | None:
     """GraphEnrichment entrypoint. Reads the GraphQL schema (SDL files + `gql` schema literals), mints
-    the contract, and links clients + resolvers to it. None when there is no schema to tie against."""
+    the contract, and links clients + resolvers to it. None when there is no contract to tie against."""
     return stitch(writer, source, target_sha)
 
 
 def stitch(writer: GraphWriter, source, target_sha: str) -> dict | None:
-    file_texts = _read_sdl_files(source, target_sha)
-    node_gql = _scan_source_nodes(writer)  # [(id, label, [gql literal strings])] -- callable bodies
-    modules = _read_gql_modules(writer, source, target_sha, node_gql)  # [(module id|None, label, text)]
-
-    sdl_texts = [t for t in file_texts if gs.is_sdl(t)]
-    sdl_texts += [lit for _id, _lbl, lits in node_gql for lit in lits if gs.is_sdl(lit)]
-    sdl_texts += [lit for _id, _lbl, text in modules for lit in gs.gql_literals(text) if gs.is_sdl(lit)]
-    fields = [f for t in sdl_texts for f in gs.parse_sdl(t)]
-
-    writer.setup_schema(_SCHEMA)
-    _clear_links(writer)  # always rebuild the link edges from scratch (idempotent)
-    if fields:
-        _clear_contract(writer)  # this source owns the schema -> rebuild the contract from it
-        nodes, index = _build_contract(fields)
-        writer.merge_nodes(nodes)
-    else:
-        index = _read_contract_from_graph(writer)  # stitch against a schema another repo defined
-        if not index:
+    try:
+        callables = _graphql_callables(writer)
+    except Exception as e:  # a never-written graph key has nothing to stitch
+        if "empty key" in str(e):
             return None
+        raise
+    callable_lits = [(cid, lbl, gs.gql_literals(src)) for cid, lbl, _n, src in callables]
+    callable_lits = [row for row in callable_lits if row[2]]
 
-    map_edges = _resolver_map_edges(writer, index)
-    link_edges = (_client_edges(node_gql, index)
-                  + _module_client_edges(writer, modules, index, node_gql)
-                  + _resolver_method_edges(writer, index)
-                  + _resolver_decorator_edges(writer, index)
-                  + map_edges
-                  + _module_resolver_map_edges(modules, index, {e.to_key["id"] for e in map_edges}))
-    # one (resolver, field) pair can surface from two detectors (a method that also sits in a resolver
-    # map). merge_edges would collapse them, but dedup so the report counts DISTINCT links.
-    seen: set[tuple] = set()
-    deduped: list[GraphEdge] = []
-    for e in link_edges:
-        key = (e.rel_type, e.from_key.get("id"), e.to_key.get("id"))
-        if key not in seen:
-            seen.add(key)
-            deduped.append(e)
-    if deduped:
-        writer.merge_edges(deduped)
+    # ---- this source's file-level view (gated) ----
+    files = dict(source.list_files(target_sha, "", set(_EXCLUDED_DIR_NAMES)))  # path -> blob, no reads
+    sdl_texts, sdl_complete = _read_sdl_files(source, files)
+    modules, project = _read_modules(writer, source, files, callable_lits)
+    module_facts = {mid: _module_facts(text, mid, callables) for mid, _lbl, text in modules if mid}
+    sdl_texts += [lit for _mid, _lbl, text in modules for lit in gs.gql_literals(text) if gs.is_sdl(lit)]
+
+    # ---- the contract, reconciled per owner (in memory) ----
+    owner = f"src:{_source_key(source)}"
+    desired: dict[str, tuple[gs.SchemaField, set[str]]] = {}
+    if sdl_complete:
+        _declare(desired, [f for t in sdl_texts for f in gs.parse_sdl(t)], owner)
+    for cid, _lbl, lits in callable_lits:
+        _declare(desired, [f for lit in lits if gs.is_sdl(lit) for f in gs.parse_sdl(lit)], f"fn:{cid}")
+
+    def recomputed(o: str) -> bool:
+        return o.startswith("fn:") or (sdl_complete and o == owner)
+
+    existing = _existing_contract(writer)  # id -> (route, declared_by)
+    final: dict[str, set[str]] = {}
+    for eid, (_route, owners) in existing.items():
+        kept = {o for o in owners if not recomputed(o)}
+        if kept:
+            final[eid] = kept
+    for eid, (_f, owners) in desired.items():
+        final.setdefault(eid, set()).update(owners)
+    if not final and not existing:
+        _persist_module_facts(writer, project, module_facts)  # keep facts for a schema that comes later
+        return None
+    routes = {eid: existing[eid][0] for eid in final if eid in existing}
+    routes.update({eid: gs.human_key(f.type_name, f.field) for eid, (f, _o) in desired.items()})
+    index = _Index({eid: routes[eid] for eid in final})
+
+    # ---- the links, rebuilt graph-wide (in memory) ----
+    all_facts = _all_module_facts(writer, module_facts)
+    links = _dedup(
+        _client_edges(callable_lits, index)
+        + _module_client_edges(writer, all_facts, index)
+        + _resolver_method_edges(writer, index)
+        + _resolver_decorator_edges(writer, index)
+        + _resolver_map_edges(callables, index)
+        + _module_resolver_map_edges(writer, all_facts, index))
+
+    # ---- write: contract, facts, links (everything above was read-only) ----
+    writer.setup_schema(_SCHEMA)
+    gone = [eid for eid in existing if eid not in final]
+    if gone:
+        writer.query("MATCH (e:APIEndpoint) WHERE e.id IN $ids DETACH DELETE e", {"ids": gone})
+    nodes = []
+    for eid, owners in final.items():
+        props = {"declared_by": sorted(owners), "protocol": _PROTOCOL}
+        if eid in desired:
+            f = desired[eid][0]
+            props.update({"name": f.field, "route": gs.human_key(f.type_name, f.field),
+                          "http_method": _VERB[f.type_name], "returns": f.field_type,
+                          "provenance": "graphql-schema"})
+        nodes.append(GraphNode("APIEndpoint", {"id": eid}, props))
+    writer.merge_nodes(nodes)
+    _persist_module_facts(writer, project, module_facts)
+    _clear_links(writer)
+    if links:
+        writer.merge_edges(links)
     invokes = _build_invokes_edges(writer)
     if invokes:
         writer.merge_edges(invokes)
     _recompute_resolved(writer)
 
-    n_calls = sum(1 for e in deduped if e.rel_type == "CALLS_API")
-    report = {"operations": len(set(index.values())), "calls_api": n_calls,
-              "exposes": len(deduped) - n_calls, "invokes": len(invokes)}
+    n_calls = sum(1 for e in links if e.rel_type == "CALLS_API")
+    report = {"operations": len(final), "calls_api": n_calls, "exposes": len(links) - n_calls,
+              "invokes": len(invokes)}
     logger.info("GraphQL stitch: %s", report)
     return report
 
 
-# ---- idempotency: own and rebuild the whole derived layer each run ---------------------------------
+# ---- the contract ----------------------------------------------------------------------------------
 
-def _clear_links(writer: GraphWriter) -> None:
-    """Drop this hook's link edges (by provenance -- the HTTP seam's edges are untouched) so a re-run
-    rebuilds them from the current graph (idempotent)."""
-    for rel in ("CALLS_API", "EXPOSES_ENDPOINT", "INVOKES"):
-        writer.query(f"MATCH ()-[r:{rel}]->() WHERE r.provenance = $p DELETE r", {"p": _PROV})
-
-
-def _clear_contract(writer: GraphWriter) -> None:
-    """Drop the minted schema layer -- only when THIS source re-declares the schema, so a resolver-only
-    or client-only repo never wipes a contract another repo owns (the gRPC cross-repo guard)."""
-    writer.query("MATCH (e:APIEndpoint) WHERE e.protocol = $p DETACH DELETE e", {"p": _PROTOCOL})
+def _declare(desired, fields, owner: str) -> None:
+    """Record `owner` as declaring every ROOT field in `fields` (nested object fields aren't
+    operations and aren't linked in v1, so they aren't minted)."""
+    for f in fields:
+        if f.type_name in _VERB:
+            eid = gs.field_id(f.type_name, f.field)
+            desired.setdefault(eid, (f, set()))[1].add(owner)
 
 
-# ---- schema contract -------------------------------------------------------------------------------
+def _existing_contract(writer: GraphWriter) -> dict[str, tuple[str, list[str]]]:
+    return {str(eid): (str(route), [str(o) for o in (owners or [])]) for eid, route, owners in writer.ro_query(
+        "MATCH (e:APIEndpoint) WHERE e.protocol = $p RETURN e.id, e.route, e.declared_by", {"p": _PROTOCOL}
+    ).result_set}
 
-def _read_sdl_files(source, target_sha: str) -> list[str]:
-    """The text of every `.graphql`/`.gql`/`.graphqls` file the ingest source lists."""
-    out: list[str] = []
-    for suffix in _SDL_SUFFIXES:
-        for _path, blob_sha in source.list_files(target_sha, suffix, set(_EXCLUDED_DIR_NAMES)):
-            try:
-                out.append(source.read_blob(blob_sha).decode("utf-8", "replace"))
-            except Exception as e:  # noqa: BLE001 -- one unreadable file must never fail the whole stitch
-                logger.debug("GraphQL stitch: skipping unreadable %s: %s", _path, e)
+
+def _source_key(source) -> str:
+    """A stable identity for the ingest source (its directory or repo URI) -- the schema OWNER key."""
+    for attr in ("_root", "_repo_uri", "root", "repo_uri"):
+        val = getattr(source, attr, None)
+        if val:
+            return str(val)
+    return type(source).__name__
+
+
+def _read(source, path: str, blob) -> str | None:
+    try:
+        return source.read_blob(blob).decode("utf-8", "replace")
+    except Exception as e:  # noqa: BLE001 -- one unreadable file must never fail the whole stitch
+        logger.warning("GraphQL stitch: could not read %s: %s", path, e)
+        return None
+
+
+def _read_sdl_files(source, files: dict[str, str]) -> tuple[list[str], bool]:
+    """(texts of every `.graphql`/`.gql`/`.graphqls` file, all read OK?). A partial read must not
+    replace the source's previous contract with a partial one, so the caller skips reconciling it."""
+    texts, complete = [], True
+    for path, blob in files.items():
+        if path.endswith(_SDL_SUFFIXES):
+            text = _read(source, path, blob)
+            if text is None:
+                complete = False
+            elif gs.is_sdl(text):
+                texts.append(text)
+    return texts, complete
+
+
+class _Index:
+    """Schema coordinate -> endpoint id. EXACT match for documents and explicit names (GraphQL is
+    case-sensitive); a case-folded lookup only for resolver naming conventions, and only when the folded
+    key is unambiguous."""
+
+    def __init__(self, routes: dict[str, str]):
+        self.exact: dict[tuple[str, str], str] = {}
+        folded: dict[tuple[str, str], list[str]] = {}
+        for eid, route in routes.items():
+            key = gs.split_key(route)
+            self.exact[key] = eid
+            folded.setdefault((key[0].lower(), key[1].lower()), []).append(eid)
+        self.folded = {k: v[0] for k, v in folded.items() if len(v) == 1}
+
+    def get(self, type_name: str, field: str) -> str | None:
+        return self.exact.get((type_name, field))
+
+    def get_convention(self, type_name: str, field: str) -> str | None:
+        return self.exact.get((type_name, field)) or self.folded.get((type_name.lower(), field.lower()))
+
+
+# ---- module-level facts (file text -> persisted on the Module node) --------------------------------
+
+def _uses_graphql(writer: GraphWriter, source, files, callable_lits) -> bool:
+    """Repo-level gate for the file pass: does ANYTHING say this repo speaks GraphQL? Module nodes carry
+    no `source`, and module-level GraphQL can leave no trace in the graph at all (a CommonJS
+    `require('apollo-server')` + `const typeDefs = gql...`), so the only complete view is the file text --
+    but reading every host file on every resync is a repo-sized cost. Gate it on cheap signals so a repo
+    without GraphQL (the common case) pays a listing + a few small manifest reads, never a full scan."""
+    if callable_lits or any(p.endswith(_SDL_SUFFIXES) for p in files):
+        return True
+    if writer.ro_query(
+        "MATCH (:Module)-[:IMPORTS]->(x) WHERE x.name IS NOT NULL "
+        "AND any(lib IN $libs WHERE toLower(x.name) CONTAINS lib) RETURN 1 LIMIT 1",
+        {"libs": list(_GQL_LIBS)},
+    ).result_set:
+        return True
+    for path, blob in files.items():
+        base = path.rsplit("/", 1)[-1]
+        if base in _MANIFESTS or base.startswith("requirements"):
+            text = _read(source, path, blob)
+            if text and any(lib in text.lower() for lib in _GQL_LIBS):
+                return True
+    return False
+
+
+def _project_of(module_id: str) -> str:
+    """`ts://shop/module/a.ts` -> `shop` (the project segment every language's ids share)."""
+    return module_id.split("://", 1)[-1].split("/", 1)[0]
+
+
+def _module_rows(writer: GraphWriter, paths: list[str]):
+    return writer.ro_query(
+        f"MATCH (m:Module) WHERE coalesce(m.file_path, m.path) IN $paths "
+        f"RETURN m.id, {semantic_label('m')}, coalesce(m.file_path, m.path)", {"paths": paths}
+    ).result_set
+
+
+def _this_project(writer: GraphWriter, files) -> str | None:
+    """Which project in the shared graph is THIS source? Module paths are repo-relative, so the same
+    `src/server.ts` can exist in two projects; the project whose modules cover the most of this
+    source's host files is it."""
+    sample = [p for p in files if p.endswith(_HOST_SUFFIXES)][:500]
+    if not sample:
+        return None
+    votes = Counter(_project_of(str(mid)) for mid, _l, _p in _module_rows(writer, sample))
+    return votes.most_common(1)[0][0] if votes else None
+
+
+def _read_modules(writer: GraphWriter, source, files, callable_lits):
+    """([(module id | None, label | None, file text)], this source's project) for every host-language
+    file that may hold module-level GraphQL. Empty unless the repo-level gate fires; then a byte
+    pre-filter keeps only files mentioning GraphQL-ish tokens. A file with no Module node of this
+    project still contributes its schema literals."""
+    if not _uses_graphql(writer, source, files, callable_lits):
+        # No GraphQL here now -- but if facts were stored for this project before, find it so they can be
+        # cleared; otherwise skip even the project lookup (the common, GraphQL-free case).
+        has_facts = writer.ro_query(
+            "MATCH (m:Module) WHERE m.graphql_facts IS NOT NULL RETURN 1 LIMIT 1").result_set
+        return [], (_this_project(writer, files) if has_facts else None)
+    project = _this_project(writer, files)
+    texts: dict[str, str] = {}
+    for path, blob in files.items():
+        if path.endswith(_HOST_SUFFIXES):
+            text = _read(source, path, blob)
+            if text and any(h in text.encode("utf-8", "ignore") for h in _HOST_HINTS):
+                texts[path] = text
+    if not texts:
+        return [], project
+    mod_by_path = {str(p): (str(mid), str(lbl)) for mid, lbl, p in _module_rows(writer, list(texts))
+                   if project is None or _project_of(str(mid)) == project}
+    return [(*mod_by_path.get(p, (None, None)), t) for p, t in texts.items()], project
+
+
+def _module_facts(text: str, module_id: str, callables) -> list[str]:
+    """The GraphQL facts in a module's TOP-LEVEL text, as compact strings (stored on the Module node):
+      `op<TAB>NAME<TAB>Type.field`    a document (NAME = the constant it's assigned to, '' if inline)
+      `map<TAB>Type.field<TAB>value`  a resolver-map entry (value = a bare identifier it names, or '')
+    Text inside one of the module's own callables is skipped -- the callable-level scan owns it (so a
+    local `const Q = gql...` in a function never becomes a module-wide constant)."""
+    inner = [src for cid, _l, _n, src in callables if cid.startswith(module_id + ".")]
+
+    def inside_callable(snippet: str) -> bool:
+        return any(snippet in src for src in inner)
+
+    facts: list[str] = []
+    for start, lit in gs.gql_literal_spans(text):
+        if gs.is_sdl(lit) or inside_callable(lit):
+            continue
+        name = gs.assigned_name(text, start) or ""
+        facts += [f"op\t{name}\t{gs.human_key(t, f)}" for t, f in gs.operation_root_fields(lit)]
+    for root, field, value, block in _resolver_map_entries(text):
+        if not inside_callable(block):
+            facts.append(f"map\t{gs.human_key(root, field)}\t{value or ''}")
+    return sorted(set(facts))
+
+
+def _persist_module_facts(writer: GraphWriter, project: str | None, module_facts: dict[str, list[str]]):
+    """Store each of this source's modules' facts, and clear facts this project's modules no longer
+    have (a file that dropped its GraphQL). Other projects' facts are never touched."""
+    if project is not None:
+        stale = [str(r[0]) for r in writer.ro_query(
+            "MATCH (m:Module) WHERE m.graphql_facts IS NOT NULL RETURN m.id").result_set
+            if _project_of(str(r[0])) == project and module_facts.get(str(r[0])) is None]
+        if stale:
+            writer.query("MATCH (m:Module) WHERE m.id IN $ids REMOVE m.graphql_facts", {"ids": stale})
+    for mid, facts in module_facts.items():
+        if facts:
+            writer.query("MATCH (m:Module {id: $id}) SET m.graphql_facts = $f", {"id": mid, "f": facts})
+        else:
+            writer.query("MATCH (m:Module {id: $id}) REMOVE m.graphql_facts", {"id": mid})
+
+
+def _all_module_facts(writer: GraphWriter, fresh: dict[str, list[str]]):
+    """{module id: (label, [fact])} for every module in the graph -- this run's fresh facts override
+    what's stored (they're written after the in-memory link build)."""
+    out = {str(mid): (str(lbl), [str(f) for f in (facts or [])]) for mid, lbl, facts in writer.ro_query(
+        f"MATCH (m:Module) WHERE m.graphql_facts IS NOT NULL RETURN m.id, {semantic_label('m')}, m.graphql_facts"
+    ).result_set}
+    for mid, facts in fresh.items():
+        if facts:
+            out[mid] = (out.get(mid, ("Module", []))[0], facts)
+        else:
+            out.pop(mid, None)
     return out
 
 
-_VERB = {"Query": "QUERY", "Mutation": "MUTATION", "Subscription": "SUBSCRIPTION"}
+# ---- the client side -------------------------------------------------------------------------------
+
+def _graphql_callables(writer: GraphWriter):
+    """(id, label, name, source) for Function/Method nodes whose body may hold a GraphQL document or a
+    resolver map -- the cheap CONTAINS pre-filter avoids reading every body in the graph."""
+    return [(str(cid), str(lbl), str(name), str(src)) for cid, lbl, name, src in writer.ro_query(
+        f"MATCH (c) WHERE (c:Function OR c:Method) AND c.source IS NOT NULL "
+        f"AND (c.source CONTAINS 'gql' OR c.source CONTAINS 'graphql' OR c.source CONTAINS 'Query' "
+        f"OR c.source CONTAINS 'Mutation' OR c.source CONTAINS 'Subscription') "
+        f"RETURN c.id, {semantic_label('c')}, c.name, c.source"
+    ).result_set]
 
 
-def _build_contract(fields):
-    """One `APIEndpoint` per ROOT field (`Query`/`Mutation`/`Subscription`) -- the operations a client can
-    send. Nested object fields are not endpoints and aren't linked in v1, so they aren't minted.
-    Returns (nodes, index) where index maps norm_key(Type, field) -> endpoint id."""
-    nodes: list[GraphNode] = []
-    index: dict[tuple[str, str], str] = {}
-    for f in fields:
-        verb = _VERB.get(f.type_name)
-        if verb is None:
-            continue
-        eid = gs.field_id(f.type_name, f.field)
-        if eid not in index.values():
-            nodes.append(GraphNode("APIEndpoint", {"id": eid}, {
-                "name": f.field, "route": gs.human_key(f.type_name, f.field), "http_method": verb,
-                "protocol": _PROTOCOL, "returns": f.field_type, "provenance": "graphql-schema"}))
-        index[gs.norm_key(f.type_name, f.field)] = eid
-    return nodes, index
+def _calls(lbl: str, cid: str, eid: str, **extra) -> GraphEdge:
+    return GraphEdge("CALLS_API", lbl, {"id": cid}, "APIEndpoint", {"id": eid},
+                     {"resolution": "name", "provenance": _PROV, **extra})
 
 
-def _read_contract_from_graph(writer: GraphWriter) -> dict[tuple[str, str], str]:
-    """The schema contract already in the graph (another repo declared it): norm_key -> endpoint id."""
-    index: dict[tuple[str, str], str] = {}
-    for route, eid in writer.ro_query(
-        "MATCH (e:APIEndpoint) WHERE e.protocol = $p RETURN e.route, e.id", {"p": _PROTOCOL}
+def _exposes(lbl: str, cid: str, eid: str, **extra) -> GraphEdge:
+    return GraphEdge("EXPOSES_ENDPOINT", lbl, {"id": cid}, "APIEndpoint", {"id": eid},
+                     {"provenance": _PROV, **extra})
+
+
+def _client_edges(callable_lits, index: _Index) -> list[GraphEdge]:
+    """A callable holding a `gql` OPERATION calls each root operation it selects (exact names)."""
+    edges: list[GraphEdge] = []
+    for cid, lbl, lits in callable_lits:
+        for lit in lits:
+            if gs.is_sdl(lit):
+                continue
+            for type_name, field in gs.operation_root_fields(lit):
+                eid = index.get(type_name, field)
+                if eid:
+                    edges.append(_calls(lbl, cid, eid))
+    return edges
+
+
+def _module_client_edges(writer: GraphWriter, all_facts, index: _Index) -> list[GraphEdge]:
+    """Module-level documents. The dominant Apollo/urql shape defines a document once at the top of a
+    file (`const GET_USER = gql...`) and USES it in a function (`useQuery(GET_USER)`). The caller is a
+    callable whose body names the constant -- in the SAME module, or anywhere if exactly one module in
+    the graph defines that name (an imported constant); an ambiguous name links nothing. An unassigned
+    module-level document is attributed to the module itself."""
+    by_module: dict[str, dict[str, set[str]]] = {}
+    definers: dict[str, set[str]] = {}
+    edges: list[GraphEdge] = []
+    for mid, (mlbl, facts) in all_facts.items():
+        for fact in facts:
+            kind, name, key = (fact.split("\t") + ["", ""])[:3]
+            eid = index.get(*gs.split_key(key)) if kind == "op" else None
+            if not eid:
+                continue
+            if name:
+                by_module.setdefault(mid, {}).setdefault(name, set()).add(eid)
+                definers.setdefault(name, set()).add(mid)
+            else:
+                edges.append(_calls(mlbl, mid, eid))
+    if not definers:
+        return edges
+    names = sorted(definers)
+    word = re.compile(r"(?<![\w$])(" + "|".join(re.escape(n) for n in names) + r")(?![\w$])")
+    for cid, lbl, src in writer.ro_query(
+        f"MATCH (c) WHERE (c:Function OR c:Method) AND c.source IS NOT NULL "
+        f"AND any(n IN $names WHERE c.source CONTAINS n) RETURN c.id, {semantic_label('c')}, c.source",
+        {"names": names},
     ).result_set:
-        type_name, _, field = str(route).partition(".")
-        index[gs.norm_key(type_name, field)] = str(eid)
-    return index
+        cid = str(cid)
+        own = next((mid for mid in by_module if cid.startswith(mid + ".")), None)
+        for used in set(word.findall(str(src))):
+            if own is not None and used in by_module[own]:
+                eids = by_module[own][used]
+            elif len(definers[used]) == 1:
+                eids = by_module[next(iter(definers[used]))][used]
+            else:
+                continue  # ambiguous: several modules define this name and none is the caller's
+            edges += [_calls(str(lbl), cid, eid, via="document-constant") for eid in eids]
+    return edges
+
+
+# ---- the resolver side -----------------------------------------------------------------------------
+
+def _resolver_method_edges(writer: GraphWriter, index: _Index) -> list[GraphEdge]:
+    """A METHOD whose (owner type, method) matches a schema coordinate resolves it. Framework-agnostic
+    via naming conventions, always checked against the declared schema (so only real fields link):
+      - direct:         class `Query` method `user`             -> Query.user        (HotChocolate, ruby)
+      - snake_case:     class `Query` method `create_order`     -> Query.createOrder (Strawberry)
+      - `resolve_`:     class `Query` method `resolve_user`     -> Query.user        (Graphene)
+      - `*Type`:        class `QueryType` / `Types::QueryType`  -> Query.*           (graphql-ruby)
+      - `<kw>Resolver`: struct `queryResolver` method `User`    -> Query.user        (Go gqlgen)."""
+    edges: list[GraphEdge] = []
+    for owner, mid, mname, mlabel in writer.ro_query(
+        f"MATCH (o)-[:HAS_METHOD]->(m) WHERE o.name IS NOT NULL AND m.name IS NOT NULL "
+        f"RETURN o.name, m.id, m.name, {semantic_label('m')}"
+    ).result_set:
+        for type_name, field in _coordinate_candidates(str(owner), str(mname)):
+            eid = index.get_convention(type_name, field)
+            if eid:
+                edges.append(_exposes(str(mlabel), str(mid), eid))
+                break  # one match is enough; don't double-link the same method
+    return edges
+
+
+def _camel(snake: str) -> str:
+    head, *rest = snake.split("_")
+    return head + "".join(p[:1].upper() + p[1:] for p in rest)
+
+
+def _owner_types(owner: str):
+    """The GraphQL type names a class/struct named `owner` could implement."""
+    base = re.split(r"::|\.", owner)[-1]
+    yield base
+    if base.endswith("Type") and len(base) > 4:
+        yield base[:-4]                                       # graphql-ruby `QueryType`
+    low = base.lower()
+    for kw, root in gs.ROOT_FOR_KEYWORD.items():
+        if low == f"{kw}resolver":
+            yield root                                        # Go gqlgen `queryResolver`
+    if low.endswith("resolver") and len(base) > 8:
+        yield base[:-8]                                       # a generic `<Type>Resolver`
+
+
+def _coordinate_candidates(owner: str, method: str):
+    """The (type, field) coordinates a method named `method` on a type named `owner` could resolve."""
+    names = [method]
+    if method.startswith("resolve_") and len(method) > 8:
+        names.append(method[8:])                              # Graphene `resolve_<field>`
+    names += [_camel(n) for n in list(names) if "_" in n.strip("_")]  # snake_case -> camelCase field
+    for type_name in _owner_types(owner):
+        for name in names:
+            yield type_name, name
+
+
+def _resolver_decorator_edges(writer: GraphWriter, index: _Index) -> list[GraphEdge]:
+    """Ariadne-style `@query.field("user")` decorators: the binder name picks the root type (the common
+    `query`/`mutation`/`subscription` convention) and the string literal IS the field (exact)."""
+    edges: list[GraphEdge] = []
+    for cid, clabel, decorators in writer.ro_query(
+        f"MATCH (c) WHERE (c:Function OR c:Method) AND c.decorators IS NOT NULL "
+        f"RETURN c.id, {semantic_label('c')}, c.decorators"
+    ).result_set:
+        for dec in (decorators or []):
+            dm = _ARIADNE_FIELD.search(str(dec))
+            root = gs.ROOT_FOR_KEYWORD.get(dm.group(1).lower()) if dm else None
+            eid = index.get(root, dm.group(2)) if root else None
+            if eid:
+                edges.append(_exposes(str(clabel), str(cid), eid))
+    return edges
+
+
+def _module_of(callable_id: str, module_ids: list[str]) -> str | None:
+    return next((m for m in module_ids if callable_id.startswith(m + ".")), None)
+
+
+def _resolver_map_edges(callables, index: _Index) -> list[GraphEdge]:
+    """graphql-js / Apollo resolver map built INSIDE a callable (`function makeResolvers() { return {
+    Query: {...} } }`). An entry naming another callable (`user: resolveUser`) links that callable when
+    exactly one callable of that name shares the builder's id prefix; otherwise the builder is linked."""
+    edges: list[GraphEdge] = []
+    for cid, lbl, _name, src in callables:
+        for root, field, value, _block in _resolver_map_entries(src):
+            eid = index.get(root, field)
+            if not eid:
+                continue
+            tid, tlbl = cid, lbl
+            if value:
+                prefix = cid.rsplit(".func.", 1)[0].rsplit(".class.", 1)[0] + "."
+                same = [(c, cl) for c, cl, n, _s in callables if n == value and c.startswith(prefix)]
+                if len(same) == 1:
+                    tid, tlbl = same[0]
+            edges.append(_exposes(tlbl, tid, eid, via="resolver-map"))
+    return edges
+
+
+def _module_resolver_map_edges(writer: GraphWriter, all_facts, index: _Index) -> list[GraphEdge]:
+    """A resolver map at MODULE level (`const resolvers = { Query: {...} }`, the common Apollo layout).
+    An entry naming a callable of that module (`user: resolveUser`, shorthand `{ user }`) links that
+    callable -- so INVOKES reaches real code; an inline entry links the module itself."""
+    wanted = {(mid, f.split("\t")[2]) for mid, (_l, facts) in all_facts.items() for f in facts
+              if f.startswith("map\t") and len(f.split("\t")) > 2 and f.split("\t")[2]}
+    named: dict[tuple[str, str], tuple[str, str]] = {}
+    if wanted:
+        module_ids = sorted({m for m, _n in wanted}, key=len, reverse=True)
+        for cid, lbl, name in writer.ro_query(
+            f"MATCH (c) WHERE (c:Function OR c:Method) AND c.name IN $names "
+            f"RETURN c.id, {semantic_label('c')}, c.name", {"names": sorted({n for _m, n in wanted})}
+        ).result_set:
+            mid = _module_of(str(cid), module_ids)
+            if mid and (mid, str(name)) in wanted:
+                named.setdefault((mid, str(name)), (str(cid), str(lbl)))
+    edges: list[GraphEdge] = []
+    for mid, (mlbl, facts) in all_facts.items():
+        for fact in facts:
+            kind, key, value = (fact.split("\t") + ["", ""])[:3]
+            eid = index.get(*gs.split_key(key)) if kind == "map" else None
+            if eid:
+                tid, tlbl = named.get((mid, value), (mid, mlbl))
+                edges.append(_exposes(tlbl, tid, eid, via="resolver-map"))
+    return edges
+
+
+def _resolver_map_entries(src: str):
+    """(root, field, value identifier | None, block text) for every `Query: { ... }` block of a
+    resolver-map object literal."""
+    for m in _MAP_TYPE_BLOCK.finditer(src):
+        open_idx = m.end() - 1
+        close = gs.matching_brace(src, open_idx)
+        block = src[m.start(): close + 1]
+        for key, value in _object_entries(src[open_idx + 1: close]):
+            yield m.group(1), key, value, block
+
+
+_IDENT = re.compile(r"[A-Za-z_$][\w$]*")
+_METHOD_MODIFIERS = frozenset({"async", "get", "set", "static"})
+
+
+def _object_entries(body: str) -> list[tuple[str, str | None]]:
+    """Top-level entries of a JS object-literal body as (key, value identifier | None). Handles
+    `key: value`, shorthand `key`, and methods `key() {}` / `async key() {}`; nested `{}`/`[]`/`()` and
+    strings are stepped over. `{ user: resolveUser, me, posts: () => [], async feed() {} }` ->
+    [('user', 'resolveUser'), ('me', 'me'), ('posts', None), ('feed', None)]."""
+    entries: list[tuple[str, str | None]] = []
+    i, n, depth = 0, len(body), 0
+    at_entry_start = True
+    while i < n:
+        ch = body[i]
+        if ch in "{[(":
+            depth += 1
+        elif ch in "}])":
+            depth -= 1
+        elif ch in "'\"`":  # skip a string literal
+            q = ch
+            i += 1
+            while i < n and body[i] != q:
+                i += 2 if body[i] == "\\" else 1
+        elif depth == 0 and ch == ",":
+            at_entry_start = True
+        elif depth == 0 and at_entry_start and (ch.isalpha() or ch in "_$"):
+            word = _IDENT.match(body, i).group(0)
+            j = i + len(word)
+            k = j
+            while k < n and body[k] in " \t\r\n":
+                k += 1
+            nxt = body[k] if k < n else ","
+            if word in _METHOD_MODIFIERS and nxt not in ":,(":
+                i = k  # a method modifier -- the key follows
+                continue
+            if nxt == ":":
+                v = k + 1
+                while v < n and body[v] in " \t\r\n":
+                    v += 1
+                vm = _IDENT.match(body, v)
+                value = None
+                if vm:
+                    after = body[vm.end():].lstrip()
+                    value = vm.group(0) if (not after or after[0] == ",") else None
+                entries.append((word, value))
+            elif nxt == "(":
+                entries.append((word, None))
+            elif nxt == ",":
+                entries.append((word, word))  # shorthand `{ user }`
+            at_entry_start = False
+            i = j
+            continue
+        i += 1
+    return entries
+
+
+# ---- the derived layer -----------------------------------------------------------------------------
+
+def _dedup(edges: list[GraphEdge]) -> list[GraphEdge]:
+    """One (kind, source, endpoint) pair can surface from two detectors; keep it once so the report
+    counts DISTINCT links."""
+    seen: set[tuple] = set()
+    out: list[GraphEdge] = []
+    for e in edges:
+        key = (e.rel_type, e.from_key.get("id"), e.to_key.get("id"))
+        if key not in seen:
+            seen.add(key)
+            out.append(e)
+    return out
+
+
+def _clear_links(writer: GraphWriter) -> None:
+    """Drop this hook's link edges (by provenance -- the HTTP seam's edges are untouched); they are
+    rebuilt graph-wide right after, from facts every repo left in the graph."""
+    for rel in ("CALLS_API", "EXPOSES_ENDPOINT", "INVOKES"):
+        writer.query(f"MATCH ()-[r:{rel}]->() WHERE r.provenance = $p DELETE r", {"p": _PROV})
 
 
 def _build_invokes_edges(writer: GraphWriter) -> list[GraphEdge]:
     """The HTTP seam's derived `caller -INVOKES-> handler` shortcut, for GraphQL: the endpoint is a "V"
     (both sides point INTO it), which a one-direction reachability walk (who_calls, impact_of) can't
-    turn; INVOKES collapses it into one call-like edge. Callable-to-callable only, like HTTP (a
-    module-level resolver map keeps its EXPOSES_ENDPOINT but gets no INVOKES)."""
+    turn; INVOKES collapses it into one call-like edge. Callable-to-callable only, like HTTP (a resolver
+    map entry with no callable of its own keeps its module EXPOSES_ENDPOINT but gets no INVOKES)."""
     rows = writer.ro_query(
         "MATCH (caller)-[:CALLS_API]->(e:APIEndpoint)<-[:EXPOSES_ENDPOINT]-(handler) "
         "WHERE e.protocol = $p AND (caller:Function OR caller:Method) "
@@ -190,273 +663,3 @@ def _recompute_resolved(writer: GraphWriter) -> None:
     writer.query(
         "MATCH (e:APIEndpoint) WHERE e.protocol = $p OPTIONAL MATCH ()-[x:EXPOSES_ENDPOINT]->(e) "
         "WITH e, count(x) AS n SET e.resolved = n > 0", {"p": _PROTOCOL})
-
-
-# ---- the code sides --------------------------------------------------------------------------------
-
-def _scan_source_nodes(writer: GraphWriter):
-    """(id, label, [gql literal strings]) for Function/Method/Module nodes whose source embeds a
-    `gql`/`graphql` document -- the cheap CONTAINS pre-filter avoids reading every body in the graph."""
-    out = []
-    for cid, lbl, src in writer.ro_query(
-        f"MATCH (c) WHERE (c:Function OR c:Method OR c:Module) AND c.source IS NOT NULL "
-        f"AND (c.source CONTAINS 'gql' OR c.source CONTAINS 'graphql') "
-        f"RETURN c.id, {semantic_label('c')}, c.source"
-    ).result_set:
-        lits = gs.gql_literals(str(src))
-        if lits:
-            out.append((str(cid), str(lbl), lits))
-    return out
-
-
-# GraphQL client/server libraries, matched as a case-insensitive substring of an imported module's name or
-# of a dependency manifest (`@apollo/client`, `apollo-server`, `graphql-tag`, `urql`, `ariadne`,
-# `strawberry-graphql`, `graphene`, `graphql-ruby`, `gqlgen`...).
-_GQL_LIBS = ("graphql", "gql", "apollo", "urql", "relay", "ariadne", "strawberry", "graphene")
-_MANIFESTS = ("package.json", "requirements.txt", "pyproject.toml", "Pipfile", "Gemfile", "go.mod")
-# host-language files that can embed GraphQL documents / resolver maps at module level.
-_HOST_SUFFIXES = (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".py", ".rb")
-_HOST_HINTS = (b"gql", b"graphql", b"Query", b"Mutation", b"Subscription")
-
-
-def _uses_graphql(writer: GraphWriter, source, target_sha: str, files, node_gql) -> bool:
-    """Repo-level gate for the file pass: does ANYTHING say this repo speaks GraphQL? Module nodes carry
-    no `source`, and module-level GraphQL can leave no trace in the graph at all (a CommonJS
-    `require('apollo-server')` + `const typeDefs = gql...`), so the only complete view is the file text --
-    but reading every host file on every resync is a repo-sized cost. Gate it on cheap signals so a repo
-    without GraphQL (the common case) pays a listing + a few small manifest reads, never a full scan."""
-    if node_gql or any(p.endswith(_SDL_SUFFIXES) for p in files):
-        return True
-    if writer.ro_query(
-        "MATCH (:Module)-[:IMPORTS]->(x) WHERE x.name IS NOT NULL "
-        "AND any(lib IN $libs WHERE toLower(x.name) CONTAINS lib) RETURN 1 LIMIT 1",
-        {"libs": list(_GQL_LIBS)},
-    ).result_set:
-        return True
-    for path, blob in files.items():
-        if path.rsplit("/", 1)[-1] in _MANIFESTS or path.rsplit("/", 1)[-1].startswith("requirements"):
-            text = _read(source, path, blob)
-            if text and any(lib in text.lower() for lib in _GQL_LIBS):
-                return True
-    return False
-
-
-def _read(source, path: str, blob) -> str | None:
-    try:
-        return source.read_blob(blob).decode("utf-8", "replace")
-    except Exception as e:  # noqa: BLE001 -- one unreadable file must never fail the whole stitch
-        logger.debug("GraphQL stitch: skipping unreadable %s: %s", path, e)
-        return None
-
-
-def _read_gql_modules(writer: GraphWriter, source, target_sha: str, node_gql):
-    """(module id | None, label | None, file text) for every host-language file that may hold
-    module-level GraphQL -- schema literals, `const GET_USER = gql...` documents, resolver maps -- which
-    the per-callable scan can't see. Empty unless the repo-level gate fires; then a byte pre-filter keeps
-    only files mentioning GraphQL-ish tokens. A file with no Module node still contributes its schema."""
-    files = dict(source.list_files(target_sha, "", set(_EXCLUDED_DIR_NAMES)))  # path -> blob (no reads)
-    if not _uses_graphql(writer, source, target_sha, files, node_gql):
-        return []
-    texts: dict[str, str] = {}
-    for path, blob in files.items():
-        if path.endswith(_HOST_SUFFIXES):
-            text = _read(source, path, blob)
-            if text and any(h in text.encode("utf-8", "ignore") for h in _HOST_HINTS):
-                texts[path] = text
-    if not texts:
-        return []
-    # Python modules key their file as `file_path`, the JS/TS family as `path`.
-    mod_by_path = {str(p): (str(mid), str(lbl)) for mid, lbl, p in writer.ro_query(
-        f"MATCH (m:Module) WHERE coalesce(m.file_path, m.path) IN $paths "
-        f"RETURN m.id, {semantic_label('m')}, coalesce(m.file_path, m.path)",
-        {"paths": list(texts)},
-    ).result_set}
-    return [(*mod_by_path.get(p, (None, None)), t) for p, t in texts.items()]
-
-
-def _module_client_edges(writer: GraphWriter, modules, index, node_gql) -> list[GraphEdge]:
-    """Module-level operations. The dominant Apollo/urql shape defines the document once at the top of a
-    file (`const GET_USER = gql...`) and USES it in a component/function (`useQuery(GET_USER)`), so the
-    caller is every callable whose body names the constant; an unassigned module-level operation is
-    attributed to the module itself -- unless that same literal sits inside a callable's body (the
-    per-callable scan already credited the callable; the module text just contains it too)."""
-    in_callables = {lit for _id, _lbl, lits in node_gql for lit in lits}
-    by_name: dict[str, set[str]] = {}
-    edges: list[GraphEdge] = []
-    for mid, mlbl, text in modules:
-        for start, lit in gs.gql_literal_spans(text):
-            if gs.is_sdl(lit):
-                continue
-            fids = {index[k] for k in (gs.norm_key(t, f) for t, f in gs.operation_root_fields(lit)) if k in index}
-            if not fids:
-                continue
-            name = gs.assigned_name(text, start)
-            if name:
-                by_name.setdefault(name, set()).update(fids)
-            elif mid is not None and lit not in in_callables:
-                edges += [GraphEdge("CALLS_API", mlbl, {"id": mid}, "APIEndpoint", {"id": fid},
-                                    {"resolution": "name", "provenance": _PROV}) for fid in fids]
-    if not by_name:
-        return edges
-    names = sorted(by_name)
-    word = re.compile(r"(?<![\w$])(" + "|".join(re.escape(n) for n in names) + r")(?![\w$])")
-    for cid, lbl, src in writer.ro_query(
-        f"MATCH (c) WHERE (c:Function OR c:Method) AND c.source IS NOT NULL "
-        f"AND any(n IN $names WHERE c.source CONTAINS n) RETURN c.id, {semantic_label('c')}, c.source",
-        {"names": names},
-    ).result_set:
-        for used in set(word.findall(str(src))):
-            for fid in by_name[used]:
-                edges.append(GraphEdge("CALLS_API", str(lbl), {"id": str(cid)}, "APIEndpoint", {"id": fid},
-                                       {"resolution": "name", "provenance": _PROV,
-                                        "via": "document-constant"}))
-    return edges
-
-
-def _module_resolver_map_edges(modules, index, covered: set[str]) -> list[GraphEdge]:
-    """A resolver map declared at MODULE level (`const resolvers = { Query: {...} }`, the common Apollo
-    layout) resolves its fields from the module. Fields already linked from a callable's own map are
-    skipped, so a map inside a function isn't double-attributed to its module."""
-    edges: list[GraphEdge] = []
-    for mid, mlbl, text in modules:
-        if mid is None:
-            continue
-        for root, field in _resolver_map_fields(text):
-            fid = index.get(gs.norm_key(root, field))
-            if fid and fid not in covered:
-                covered.add(fid)
-                edges.append(GraphEdge("EXPOSES_ENDPOINT", mlbl, {"id": mid}, "APIEndpoint", {"id": fid},
-                                       {"provenance": _PROV, "via": "resolver-map"}))
-    return edges
-
-
-def _client_edges(node_gql, index) -> list[GraphEdge]:
-    """A node holding a `gql` OPERATION calls each root operation it selects: CALLS_API -> APIEndpoint."""
-    edges: list[GraphEdge] = []
-    for cid, lbl, lits in node_gql:
-        for lit in lits:
-            if gs.is_sdl(lit):
-                continue
-            for type_name, field in gs.operation_root_fields(lit):
-                fid = index.get(gs.norm_key(type_name, field))
-                if fid:
-                    edges.append(GraphEdge("CALLS_API", lbl, {"id": cid}, "APIEndpoint", {"id": fid},
-                                           {"resolution": "name", "provenance": _PROV}))
-    return edges
-
-
-def _resolver_method_edges(writer: GraphWriter, index) -> list[GraphEdge]:
-    """A METHOD whose (owner type, method) matches a schema coordinate resolves it. Framework-agnostic
-    via three normalizations against the declared schema (so only real fields link, keeping it precise):
-      - direct:        class `Query` method `user`         -> Query.user   (Strawberry, graphql-ruby, HotChocolate)
-      - `resolve_`:    class `Query` method `resolve_user` -> Query.user   (Graphene)
-      - `<T>Resolver`: struct `queryResolver` method `User`-> Query.user   (Go gqlgen)."""
-    edges: list[GraphEdge] = []
-    for owner, mid, mname, mlabel in writer.ro_query(
-        f"MATCH (o)-[:HAS_METHOD]->(m) WHERE o.name IS NOT NULL AND m.name IS NOT NULL "
-        f"RETURN o.name, m.id, m.name, {semantic_label('m')}"
-    ).result_set:
-        owner, mname = str(owner), str(mname)
-        for type_name, field in _coordinate_candidates(owner, mname):
-            fid = index.get(gs.norm_key(type_name, field))
-            if fid:
-                edges.append(GraphEdge("EXPOSES_ENDPOINT", str(mlabel), {"id": str(mid)}, "APIEndpoint",
-                                       {"id": fid}, {"provenance": _PROV}))
-                break  # one match is enough; don't double-link the same method
-    return edges
-
-
-def _coordinate_candidates(owner: str, method: str):
-    """The (type, field) coordinates a method named `method` on a type named `owner` could resolve."""
-    yield owner, method                                   # direct (Strawberry / ruby / HotChocolate)
-    if method.startswith("resolve_") and len(method) > 8:
-        yield owner, method[8:]                           # Graphene `resolve_<field>`
-    low = owner.lower()
-    for kw, root in _ROOT_TYPES.items():                 # Go gqlgen `<kw>Resolver`
-        if low == f"{kw}resolver":
-            yield root, method
-    if low.endswith("resolver") and len(owner) > 8:      # a generic `<Type>Resolver`
-        yield owner[:-8], method
-
-
-def _resolver_decorator_edges(writer: GraphWriter, index) -> list[GraphEdge]:
-    """Ariadne-style `@query.field("user")` decorators: the binder name picks the root type (the common
-    `query`/`mutation`/`subscription` convention) and the string literal IS the field."""
-    edges: list[GraphEdge] = []
-    for cid, clabel, decorators in writer.ro_query(
-        f"MATCH (c) WHERE (c:Function OR c:Method) AND c.decorators IS NOT NULL "
-        f"RETURN c.id, {semantic_label('c')}, c.decorators"
-    ).result_set:
-        for dec in (decorators or []):
-            dm = _ARIADNE_FIELD.search(str(dec))
-            if not dm:
-                continue
-            root = _ROOT_TYPES.get(dm.group(1).lower())
-            if not root:
-                continue  # a non-root binder (ObjectType("User")) -> nested, out of v1 scope
-            fid = index.get(gs.norm_key(root, dm.group(2)))
-            if fid:
-                edges.append(GraphEdge("EXPOSES_ENDPOINT", str(clabel), {"id": str(cid)}, "APIEndpoint",
-                                       {"id": fid}, {"provenance": _PROV}))
-    return edges
-
-
-def _resolver_map_edges(writer: GraphWriter, index) -> list[GraphEdge]:
-    """graphql-js / Apollo resolver map `{ Query: { user ... }, Mutation: {...} }`. There's no separate
-    node per inline resolver fn, so link the MODULE/function DEFINING the map to each field it serves
-    (best-effort, module-level). Schema-constrained (only declared fields link) to stay precise."""
-    edges: list[GraphEdge] = []
-    seen: set[tuple[str, str]] = set()
-    for cid, lbl, src in writer.ro_query(
-        f"MATCH (c) WHERE (c:Function OR c:Method OR c:Module) AND c.source IS NOT NULL "
-        f"AND (c.source CONTAINS 'Query:' OR c.source CONTAINS 'Mutation:' OR c.source CONTAINS 'Subscription:') "
-        f"RETURN c.id, {semantic_label('c')}, c.source"
-    ).result_set:
-        for root, field in _resolver_map_fields(str(src)):
-            fid = index.get(gs.norm_key(root, field))
-            if fid and (str(cid), fid) not in seen:
-                seen.add((str(cid), fid))
-                edges.append(GraphEdge("EXPOSES_ENDPOINT", str(lbl), {"id": str(cid)}, "APIEndpoint",
-                                       {"id": fid}, {"provenance": _PROV, "via": "resolver-map"}))
-    return edges
-
-
-def _resolver_map_fields(src: str) -> list[tuple[str, str]]:
-    """(root type, field) for every `Query: { field ... }` block of a resolver-map object literal."""
-    out: list[tuple[str, str]] = []
-    for m in _MAP_TYPE_BLOCK.finditer(src):
-        open_idx = m.end() - 1
-        body = src[open_idx + 1: gs._matching_brace(src, open_idx)]
-        out += [(m.group(1), field) for field in _object_keys(body)]
-    return out
-
-
-def _object_keys(body: str) -> list[str]:
-    """Top-level `key:` identifiers of a JS object-literal body (depth 0 only -- nested `{}`/`[]`/`()`
-    and strings stepped over). `{ user: fn, me: viewer, nested: { x } }` -> ['user', 'me', 'nested']."""
-    keys: list[str] = []
-    i, n, depth = 0, len(body), 0
-    while i < n:
-        ch = body[i]
-        if ch in "{[(":
-            depth += 1
-        elif ch in "}])":
-            depth -= 1
-        elif ch in "'\"`":  # skip a string literal
-            q = ch
-            i += 1
-            while i < n and body[i] != q:
-                i += 2 if body[i] == "\\" else 1
-        elif depth == 0 and (ch.isalpha() or ch == "_"):
-            j = i
-            while j < n and (body[j].isalnum() or body[j] == "_"):
-                j += 1
-            k = j
-            while k < n and body[k] in " \t\r\n":
-                k += 1
-            if k < n and body[k] == ":":
-                keys.append(body[i:j])
-            i = j
-            continue
-        i += 1
-    return keys

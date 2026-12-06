@@ -8,7 +8,7 @@ from __future__ import annotations
 from auryn.core import ingest
 from auryn.core.graph_client import GraphWriter
 from auryn.core.graph_model import GraphEdge, GraphNode
-from auryn.ingestors.graphql.stitch import _object_keys, stitch
+from auryn.ingestors.graphql.stitch import _object_entries, stitch
 
 _SDL = """
 type Query {
@@ -36,6 +36,12 @@ class _FakeSource:
 _REL = {"CALLS_GQL": "CALLS_API", "RESOLVES": "EXPOSES_ENDPOINT"}
 
 
+class _Repo(_FakeSource):
+    def __init__(self, root, files):
+        super().__init__(files)
+        self._root = root
+
+
 def _links(graph, rel):
     """(source name, operation coordinate) pairs: 'CALLS_GQL' = client side, 'RESOLVES' = resolver side."""
     return sorted((r[0], r[1]) for r in graph.query(
@@ -48,9 +54,10 @@ def _ops(graph):
 
 # ---- pure helpers ----------------------------------------------------------------------------------
 
-def test_object_keys_depth_zero_only():
-    assert _object_keys(" user: (p, a) => db.get(a.id), me: viewer, nested: { x: 1 }, s: 'a:b' ") == \
-        ["user", "me", "nested", "s"]
+def test_object_entries_keys_values_shorthand_methods():
+    body = " user: resolveUser, me, posts: (p, a) => db.get(a.id), async feed() { return 1 }, s: 'a:b', n: { x: 1 } "
+    assert _object_entries(body) == [("user", "resolveUser"), ("me", "me"), ("posts", None),
+                                     ("feed", None), ("s", None), ("n", None)]
 
 
 # ---- seeded graphs (no language ingestor) ----------------------------------------------------------
@@ -121,9 +128,9 @@ def test_no_schema_source_keeps_contract_and_stitches_cross_repo(graph):
     wipes it."""
     w = GraphWriter(graph)
     _seed_graphene(w)
-    stitch(w, _FakeSource({"schema.graphql": _SDL}), "HEAD")  # the server repo declares the schema
+    stitch(w, _Repo("/server", {"schema.graphql": _SDL}), "HEAD")  # the server repo declares the schema
     _seed_client(w)
-    report = stitch(w, _FakeSource({}), "HEAD")                # then a client-only repo
+    report = stitch(w, _Repo("/client", {}), "HEAD")               # then a client-only repo
     assert report is not None and report["calls_api"] == 2
     assert _ops(graph) == 3
 
@@ -270,7 +277,7 @@ def test_e2e_commonjs_server_without_graphql_imports_in_graph(graph, tmp_path):
 
 def test_repo_without_graphql_reads_no_host_files(graph, tmp_path):
     """The gate: a repo with no GraphQL signal never reads its host-language files."""
-    from auryn.ingestors.graphql.stitch import _read_gql_modules
+    from auryn.ingestors.graphql.stitch import _read_modules
 
     class _Counting(_FakeSource):
         reads = 0
@@ -282,22 +289,178 @@ def test_repo_without_graphql_reads_no_host_files(graph, tmp_path):
     src = _Counting({"app.py": "def f():\n    return {'Query': 1}\n", "package.json": '{"dependencies": {"left-pad": "1"}}'})
     w = GraphWriter(graph)
     w.merge_node(GraphNode("Module", {"id": "python://a/module/app"}, {"name": "app", "file_path": "app.py"}))
-    assert _read_gql_modules(w, src, "HEAD", []) == []
+    files = dict(src.list_files("HEAD", "", set()))
+    assert _read_modules(w, src, files, [])[0] == []
     assert _Counting.reads == 1  # the manifest only
 
 
-def test_http_stitch_leaves_graphql_endpoints_alone(graph):
-    """The two seams share APIEndpoint/CALLS_API/EXPOSES_ENDPOINT/INVOKES but each owns its own layer:
-    running the HTTP stitch after the GraphQL one neither duplicates nor relabels GraphQL's INVOKES, and
-    re-running GraphQL doesn't touch HTTP's."""
+def test_http_and_graphql_stitches_own_their_layers(graph):
+    """The two seams share APIEndpoint/CALLS_API/EXPOSES_ENDPOINT/INVOKES but each owns its own layer.
+    A real HTTP caller->endpoint<-handler pair and a GraphQL pair coexist; after EACH stitch both
+    shortcuts exist with their own provenance."""
     from auryn.ingestors.http.stitch import stitch as http_stitch
 
     w = GraphWriter(graph)
     _seed_graphene(w)
     _seed_client(w)
-    stitch(w, _FakeSource({"schema.graphql": _SDL}), "HEAD")
+    w.merge_node(GraphNode("Function", {"id": "ts://web/fetchOrders"}, {"name": "fetchOrders"}))
+    w.merge_node(GraphNode("Method", {"id": "cs://api/OrdersController.List"}, {"name": "List"}))
+    w.merge_node(GraphNode("APIEndpoint", {"id": "extern://http/GET/api/orders"},
+                           {"route": "api/orders", "http_method": "GET", "provenance": "http-derived"}))
+    w.merge_edge(GraphEdge("CALLS_API", "Function", {"id": "ts://web/fetchOrders"},
+                           "APIEndpoint", {"id": "extern://http/GET/api/orders"}))
+    w.merge_edge(GraphEdge("EXPOSES_ENDPOINT", "Method", {"id": "cs://api/OrdersController.List"},
+                           "APIEndpoint", {"id": "extern://http/GET/api/orders"}))
+    expected = [["fetchOrders", "List", "http-stitch", "http"],
+                ["loadUser", "resolve_user", "graphql-stitch", "graphql"]]
+
+    def shortcuts():
+        return sorted(graph.query("MATCH (c)-[i:INVOKES]->(r) RETURN c.name, r.name, i.provenance, i.via"
+                                  ).result_set)
+
+    src = _FakeSource({"schema.graphql": _SDL})
+    stitch(w, src, "HEAD")
     http_stitch(w)
-    stitch(w, _FakeSource({"schema.graphql": _SDL}), "HEAD")
-    inv = graph.query("MATCH ()-[i:INVOKES]->() RETURN i.provenance, i.via").result_set
-    assert inv == [["graphql-stitch", "graphql"]]
+    assert shortcuts() == expected
+    stitch(w, src, "HEAD")
+    assert shortcuts() == expected
+    http_stitch(w)
+    assert shortcuts() == expected
     assert _ops(graph) == 3  # the HTTP orphan GC never reclaims GraphQL operations
+
+
+# ---- multi-repo ownership (one shared graph, each repo stitched in its own ingest) ------------------
+
+def _seed_module(w, mid, path):
+    w.merge_node(GraphNode("Module", {"id": mid}, {"name": path.rsplit("/", 1)[-1], "path": path}))
+
+
+_SERVER_TS = ("import { gql } from 'graphql-tag';\n"
+              "export const resolvers = { Query: { user: () => null } };\n")
+_APOLLO_PKG = '{"dependencies": {"@apollo/client": "^3"}}'
+_CLIENT_TS = ("import { gql } from '@apollo/client';\n"
+              "export const GET_USER = gql`query { user { id } }`;\n"
+              "export function Card() { return useQuery(GET_USER) }\n")
+
+
+def _seed_card(w):
+    _seed_module(w, "ts://web/module/queries.ts", "queries.ts")
+    w.merge_node(GraphNode("Function", {"id": "ts://web/module/queries.ts.func.Card()"},
+                           {"name": "Card", "source": "function Card() { return useQuery(GET_USER) }"}))
+
+
+def test_client_only_repo_keeps_server_links_and_vice_versa(graph):
+    """Server repo (schema + module-level resolver map), then a client repo whose `GET_USER` constant is
+    module-level: each later stitch rebuilds the OTHER repo's links from facts in the graph."""
+    w = GraphWriter(graph)
+    _seed_module(w, "ts://server/module/resolvers.ts", "resolvers.ts")
+    server = _Repo("/srv", {"schema.graphql": _SDL, "resolvers.ts": _SERVER_TS})
+    stitch(w, server, "HEAD")
+    _seed_card(w)
+    client = _Repo("/web", {"queries.ts": _CLIENT_TS, "package.json": _APOLLO_PKG})
+    stitch(w, client, "HEAD")
+    want_calls, want_res = [("Card", "Query.user")], [("resolvers.ts", "Query.user")]
+    assert _links(graph, "CALLS_GQL") == want_calls and _links(graph, "RESOLVES") == want_res
+
+    stitch(w, server, "HEAD")  # the server repo resyncs: the client's module-level link survives
+    assert _links(graph, "CALLS_GQL") == want_calls and _links(graph, "RESOLVES") == want_res
+    stitch(w, client, "HEAD")  # and the other way around
+    assert _links(graph, "CALLS_GQL") == want_calls and _links(graph, "RESOLVES") == want_res
+
+
+def test_client_before_schema_links_once_schema_arrives(graph):
+    w = GraphWriter(graph)
+    _seed_card(w)
+    client = _Repo("/web", {"queries.ts": _CLIENT_TS, "package.json": _APOLLO_PKG})
+    assert stitch(w, client, "HEAD") is None  # no contract yet
+    stitch(w, _Repo("/srv", {"schema.graphql": _SDL}), "HEAD")
+    assert _links(graph, "CALLS_GQL") == [("Card", "Query.user")]
+
+
+def test_contract_is_reconciled_per_owner(graph):
+    """Two repos declare overlapping schemas. Re-stitching one keeps edges on shared endpoints; a repo
+    that drops its schema removes only what nobody else declares."""
+    w = GraphWriter(graph)
+    _seed_client(w)
+    stitch(w, _Repo("/a", {"schema.graphql": "type Query { user: User }"}), "HEAD")
+    stitch(w, _Repo("/b", {"schema.graphql": "type Query { user: User orders: [Order] }"}), "HEAD")
+    owners = dict(graph.query(
+        "MATCH (e:APIEndpoint {protocol:'graphql'}) RETURN e.route, e.declared_by").result_set)
+    assert owners == {"Query.user": ["src:/a", "src:/b"], "Query.orders": ["src:/b"]}
+    assert _links(graph, "CALLS_GQL") == [("loadUser", "Query.user")]
+
+    stitch(w, _Repo("/b", {}), "HEAD")  # repo b deletes its schema file
+    routes = sorted(r[0] for r in graph.query(
+        "MATCH (e:APIEndpoint {protocol:'graphql'}) RETURN e.route").result_set)
+    assert routes == ["Query.user"]  # b's own field is gone; the shared one stays (a still declares it)
+    assert _links(graph, "CALLS_GQL") == [("loadUser", "Query.user")]
+
+
+def test_unreadable_schema_file_keeps_previous_contract(graph):
+    w = GraphWriter(graph)
+    _seed_client(w)
+    stitch(w, _Repo("/a", {"schema.graphql": _SDL}), "HEAD")
+
+    class _Broken(_Repo):
+        def read_blob(self, blob_sha):
+            raise OSError("disk hiccup")
+
+    stitch(w, _Broken("/a", {"schema.graphql": _SDL}), "HEAD")
+    assert _ops(graph) == 3
+
+
+def test_names_are_case_sensitive_for_documents(graph):
+    w = GraphWriter(graph)
+    w.merge_node(GraphNode("Function", {"id": "ts://web/a"}, {"name": "a", "source": "gql`query { User }`"}))
+    stitch(w, _FakeSource({"schema.graphql": "type Query { user: User User: User }"}), "HEAD")
+    assert _links(graph, "CALLS_GQL") == [("a", "Query.User")]
+
+
+def test_resolver_naming_conventions(graph):
+    """Strawberry snake_case, Graphene `resolve_<snake>`, graphql-ruby `Types::QueryType`."""
+    w = GraphWriter(graph)
+    for owner, method in [("Mutation", "create_order"), ("Query", "resolve_order_count"),
+                          ("Types::QueryType", "user")]:
+        oid, mid = f"py://{owner}", f"py://{owner}.{method}"
+        w.merge_node(GraphNode("Class", {"id": oid}, {"name": owner}))
+        w.merge_node(GraphNode("Method", {"id": mid}, {"name": method}))
+        w.merge_edge(GraphEdge("HAS_METHOD", "Class", {"id": oid}, "Method", {"id": mid}))
+    stitch(w, _FakeSource({"schema.graphql": _SDL + "extend type Query { orderCount: Int }"}), "HEAD")
+    assert _links(graph, "RESOLVES") == [("create_order", "Mutation.createOrder"),
+                                         ("resolve_order_count", "Query.orderCount"),
+                                         ("user", "Query.user")]
+
+
+def test_ambiguous_document_constant_links_nothing_across_modules(graph):
+    """Two modules each define GET_USER for different operations: a caller in a THIRD module can't be
+    attributed; a caller inside one of them uses its own module's constant."""
+    w = GraphWriter(graph)
+    files = {"schema.graphql": _SDL}
+    for mod, op in [("a.ts", "user"), ("b.ts", "orders")]:
+        _seed_module(w, f"ts://p/module/{mod}", mod)
+        files[mod] = "import { gql } from 'graphql-tag';\nexport const GET_USER = gql`query { " + op + " }`;\n"
+    w.merge_node(GraphNode("Function", {"id": "ts://p/module/a.ts.func.inA()"},
+                           {"name": "inA", "source": "function inA() { return run(GET_USER) }"}))
+    w.merge_node(GraphNode("Function", {"id": "ts://p/module/c.ts.func.inC()"},
+                           {"name": "inC", "source": "function inC() { return run(GET_USER) }"}))
+    stitch(w, _Repo("/p", files), "HEAD")
+    assert _links(graph, "CALLS_GQL") == [("inA", "Query.user")]
+
+
+def test_named_and_shorthand_resolver_map_entries_link_the_callable(graph):
+    """`user: resolveUser` and shorthand `{ orders }` link those functions (so INVOKES reaches real code);
+    an inline arrow falls back to the module. `Query : {` with a space is still a map."""
+    w = GraphWriter(graph)
+    _seed_module(w, "ts://s/module/r.ts", "r.ts")
+    for fn in ("resolveUser", "orders"):
+        w.merge_node(GraphNode("Function", {"id": f"ts://s/module/r.ts.func.{fn}()"},
+                               {"name": fn, "source": "x"}))
+    _seed_client(w)
+    r_ts = ("import { gql } from 'graphql-tag';\n"
+            "export const resolvers = {\n  Query : { user: resolveUser, orders },\n"
+            "  Mutation: { createOrder: () => null },\n};\n")
+    stitch(w, _Repo("/s", {"schema.graphql": _SDL, "r.ts": r_ts}), "HEAD")
+    assert _links(graph, "RESOLVES") == [("orders", "Query.orders"), ("r.ts", "Mutation.createOrder"),
+                                         ("resolveUser", "Query.user")]
+    inv = graph.query("MATCH (c)-[:INVOKES]->(r) RETURN c.name, r.name").result_set
+    assert inv == [["loadUser", "resolveUser"]]  # `buy` -> module r.ts gets no callable shortcut
