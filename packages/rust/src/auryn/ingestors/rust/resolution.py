@@ -243,6 +243,7 @@ class CallableLocation:
     called_names: frozenset[str]
     macro_calls: int = 0
     excluded_reference_ranges: tuple[SourceRange, ...] = ()
+    source_range: SourceRange | None = None
 
 
 def callable_locations(raw_files, project_id: str) -> list[CallableLocation]:
@@ -273,7 +274,7 @@ def callable_locations(raw_files, project_id: str) -> list[CallableLocation]:
         out.append(CallableLocation(node_id, label, fid_to_path.get(file_id, ""),
                                     raw.line_start, raw.line_end, raw.name,
                                     frozenset(c.name for c in raw.calls), raw.unresolved_macro_calls,
-                                    raw.nested_function_ranges))
+                                    raw.nested_function_ranges, raw.source_range))
 
     for e in c.types:  # trait-declared methods bind to the Interface itself (mirror of _resolve)
         if e.kind != "Interface":

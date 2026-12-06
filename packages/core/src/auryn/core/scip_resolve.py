@@ -90,6 +90,9 @@ class CallableLocation:
     """Half-open spans of unindexed nested callables: a reference in one cannot belong to an indexed
     caller, even if it overlaps that caller's line span. Rows and columns are 0-based, in the indexer's
     position encoding (e.g. UTF-8 byte columns for rust-analyzer). Applies only to this file."""
+    source_range: ScipRange | None = None
+    """Optional half-open declaration span in 0-based SCIP rows and columns. When supplied, the
+    occurrence must be inside it to identify the definition or use this callable as its caller."""
 
 
 @dataclass
@@ -209,6 +212,11 @@ def _span(loc: CallableLocation) -> int:
     return loc.line_end - loc.line_start
 
 
+def _in_source_range(loc: CallableLocation, position: tuple[int, int]) -> bool:
+    span = getattr(loc, "source_range", None)
+    return span is None or span[0] <= position < span[1]
+
+
 def _merge_ranges(ranges: list[ScipRange]) -> list[ScipRange]:
     """Return sorted, disjoint half-open ranges for predecessor lookup."""
     merged: list[ScipRange] = []
@@ -300,7 +308,9 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
             call_name_at[(loc.id, site_line, site_col)] = site_name
 
     def attribute(locs, line_1based, col, callee_name):  # a reference -> its enclosing CALLER
-        hits = [loc for loc in locs if loc.line_start <= line_1based <= loc.line_end]
+        position = (line_1based - 1, col)
+        hits = [loc for loc in locs if loc.line_start <= line_1based <= loc.line_end
+                and _in_source_range(loc, position)]
         # prefer a containing callable with a recorded call SITE at this exact position (column-precise and
         # name-agnostic, so an aliased call still attributes), else one the fast parse saw call this name,
         # else innermost -- so a call the fast parse missed still attributes to the tightest enclosing scope.
@@ -310,8 +320,10 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
 
     symbol_to_loc: dict[str, CallableLocation] = {}
     ambiguous_defs: set[str] = set()  # same-line same-name defs we couldn't pin -> leave to the fast pass
+    same_line_defs: dict[tuple[str, str, int], set[str | None]] = defaultdict(set)
     for doc in documents:
-        locs = by_path.get(_doc_path(doc.relative_path), [])
+        path = _doc_path(doc.relative_path)
+        locs = by_path.get(path, [])
         for occ in doc.occurrences:
             if not occ.is_definition:
                 continue
@@ -326,18 +338,29 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
             nm = _simple_name(occ.symbol)
             if is_iface_term:
                 nm = nm[:-1] if nm.endswith(".") else nm
-            hits = sorted((loc for loc in locs if loc.line_start <= occ.start_line + 1 <= loc.line_end
-                           and loc.name == nm
-                           and bool(getattr(loc, "is_interface_method", False)) == is_iface_term), key=_span)
+            hits = [loc for loc in locs if loc.line_start <= occ.start_line + 1 <= loc.line_end
+                    and loc.name == nm
+                    and bool(getattr(loc, "is_interface_method", False)) == is_iface_term]
             if not hits:
                 continue
-            if len(hits) >= 2:
-                # 2+ same-named callables span this definition line -- the line-only join can't tell which
-                # symbol defines which (whatever their body lengths), so leave them to the fast pass rather
-                # than risk mapping both symbols to the shortest-span location.
-                ambiguous_defs.add(occ.symbol)
+            position = (occ.start_line, occ.start_char)
+            exact = [loc for loc in hits if _in_source_range(loc, position)]
+            if len(hits) > 1 and any(getattr(loc, "source_range", None) for loc in hits):
+                same_line_defs[occ.symbol, path, occ.start_line].add(exact[0].id if len(exact) == 1 else None)
+            if len(exact) == 1:
+                symbol_to_loc[occ.symbol] = exact[0]
             else:
-                symbol_to_loc[occ.symbol] = hits[0]
+                # A plausible in-source definition still hasn't been identified. Keep its fast
+                # edge rather than discarding it as external or guessing which location owns it.
+                ambiguous_defs.add(occ.symbol)
+    # Veto conflicting fits for a symbol on one source line. Reuse across Cargo documents
+    # is handled by the existing symbol mapping, outside this source-position join.
+    for (symbol, path, line), candidates in same_line_defs.items():
+        loc = symbol_to_loc.get(symbol)
+        if (len(candidates) > 1 and loc is not None and loc.id in candidates
+                and _norm_path(loc.rel_path) == path and loc.line_start <= line + 1 <= loc.line_end):
+            del symbol_to_loc[symbol]
+            ambiguous_defs.add(symbol)
     covered_ids = {loc.id for loc in symbol_to_loc.values()}
 
     edges: dict[tuple[str, str], GraphEdge] = {}

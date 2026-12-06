@@ -7,6 +7,8 @@ against a real captured index."""
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from auryn.core.scip_resolve import CallableLocation, _simple_name, resolve_calls
 
 # -- a minimal SCIP protobuf encoder (inverse of core.scip's reader) -----------------------------
@@ -79,6 +81,49 @@ def _loc(node_id: str, name: str, line_start: int, line_end: int,
 def _edges(locations: list[CallableLocation], occs: list[bytes], **kw) -> set[tuple[str, str]]:
     return {(e.from_key["id"], e.to_key["id"])
             for e in resolve_calls(_index(_FILE, occs), locations, **kw).edges}
+
+
+def test_declaration_ranges_distinguish_same_line_definitions_and_callers():
+    left = replace(_loc("left", "same", 1, 1), source_range=((0, 0), (0, 20)))
+    right = replace(_loc("right", "same", 1, 1), source_range=((0, 30), (0, 50)))
+    caller = replace(_loc("caller", "caller", 2, 2), source_range=((1, 0), (1, 30)))
+    occurrences = [
+        _occ(_sym("same", "left/"), 0, is_def=True, col=3),
+        _occ(_sym("same", "right/"), 0, is_def=True, col=33),
+        _occ(_sym("caller"), 1, is_def=True, col=3),
+        _occ(_sym("same", "right/"), 1, col=20),
+        _occ(_sym("same", "left/"), 1, col=30),  # declaration end, outside the caller
+    ]
+    assert _edges([left, right, caller], occurrences) == {("caller", "right")}
+
+
+def test_conflicting_definition_of_a_positioned_symbol_remains_ambiguous():
+    target = replace(_loc("target", "target", 1, 1), source_range=((0, 0), (0, 20)))
+    same_line_sibling = replace(_loc("sibling", "target", 1, 1), source_range=((0, 30), (0, 50)))
+    caller = replace(_loc("caller", "caller", 2, 2), source_range=((1, 0), (1, 30)))
+    locations = [target, same_line_sibling, caller]
+    for duplicates in ((3, 25), (25, 3), (3, 33)):
+        occurrences = [_occ(_sym("target"), 0, is_def=True, col=col) for col in duplicates]
+        occurrences += [_occ(_sym("caller"), 1, is_def=True, col=3), _occ(_sym("target"), 1, col=20)]
+        result = resolve_calls(_index(_FILE, occurrences), locations)
+        assert not result.edges
+        assert result.covered_ids == {"caller"}
+        assert result.metrics["ambiguous"] == 1
+
+
+def test_positioned_definitions_keep_existing_cross_document_routing():
+    old = _loc("old", "target", 1, 1)
+    other = replace(old, id="other", rel_path="src/other.rs")
+    caller = _loc("caller", "caller", 2, 2)
+    definition = _occ(_sym("target"), 0, is_def=True, col=3)
+    index = _index(_FILE, [definition, _occ(_sym("target"), 1, col=20)])
+    index += _index(other.rel_path, [definition])
+    positions = [
+        replace(old, source_range=((0, 0), (0, 20))),
+        replace(other, source_range=((0, 0), (0, 20))),
+        replace(caller, source_range=((1, 0), (1, 30))),
+    ]
+    assert resolve_calls(index, positions).edges == resolve_calls(index, [old, other, caller]).edges
 
 
 def test_require_call_site_keeps_real_calls_and_filters_value_references():
