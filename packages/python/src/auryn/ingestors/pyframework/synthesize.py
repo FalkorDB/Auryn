@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import ast
 import logging
+import re
 from dataclasses import dataclass
 
 from auryn.core.git_source import GitRepoCache
@@ -54,9 +55,9 @@ def parse_routes(decorator: str) -> list[RouteInfo]:
     path = _first_str_arg(expr)
     if path is None or _is_mock_receiver(expr.func.value):
         return []
-    # A route path is "/..." (or "" under a router prefix). Anything else -- e.g. the dotted
-    # target of a `@x.patch("pkg.mod.func")` test decorator -- is not an HTTP route.
-    if path and not path.startswith("/"):
+    # The dotted target of a `@x.patch("pkg.mod.func")` test decorator is not an HTTP route. A
+    # path without a leading slash ("{item_id}", "items") is kept: a router prefix supplies it.
+    if _DOTTED_NAME.fullmatch(path):
         return []
     if attr in _METHOD_VERBS:
         return [RouteInfo(attr.upper(), path, "fastapi")]
@@ -66,20 +67,28 @@ def parse_routes(decorator: str) -> list[RouteInfo]:
     return []
 
 
+_DOTTED_NAME = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+")
 _MOCK_NAMES = frozenset({"mock", "mocker", "respx"})
 
 
 def _is_mock_receiver(node: ast.expr) -> bool:
-    """True for `mock`, `unittest.mock`, `mocker`, `requests_mock`, ... -- test doubles whose
-    `.patch(...)`/`.get(...)` are not route registrations. Whole names only, so an app object
-    like `mock_app` still registers its routes."""
-    names = []
-    while isinstance(node, ast.Attribute):
-        names.append(node.attr)
-        node = node.value
+    """True when the object the verb is called on is a test double: `mock`, `unittest.mock`,
+    `mocker`, `requests_mock`, `self.requests_mock`, ... Only that immediate receiver counts,
+    and only as a bare name, `unittest.mock`, or a `self.`/`cls.` attribute, so `mock.router`
+    and `api.mock` are still routers. Whole names only, so `mock_app` keeps its routes."""
     if isinstance(node, ast.Name):
-        names.append(node.id)
-    return any(n.lower() in _MOCK_NAMES or n.lower().endswith("_mock") for n in names)
+        return _is_mock_name(node.id)
+    if not isinstance(node, ast.Attribute) or not _is_mock_name(node.attr):
+        return False
+    owner = node.value
+    if isinstance(owner, ast.Name):
+        return owner.id in ("self", "cls") or (owner.id == "unittest" and node.attr == "mock")
+    return False
+
+
+def _is_mock_name(name: str) -> bool:
+    name = name.lower()
+    return name in _MOCK_NAMES or name.endswith("_mock")
 
 
 def _first_str_arg(call: ast.Call) -> str | None:

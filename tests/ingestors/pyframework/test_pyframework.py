@@ -47,6 +47,8 @@ def test_mock_patch_decorators_are_not_routes():
     assert parse_routes("unittest.mock.patch('nova.utils.execute')") == []
     assert parse_routes("mocker.patch('/etc/hosts')") == []
     assert parse_routes("requests_mock.get('/v2/servers')") == []
+    assert parse_routes("self.requests_mock.get('/v2/servers')") == []
+    assert parse_routes("self.mocker.patch('nova.utils.execute')") == []
 
 
 def test_an_app_whose_name_contains_mock_still_registers_routes():
@@ -55,10 +57,23 @@ def test_an_app_whose_name_contains_mock_still_registers_routes():
     assert parse_routes("hammock.post('/x')") == [RouteInfo("POST", "/x", "fastapi")]
 
 
-def test_verb_decorator_path_must_look_like_a_url():
-    # a route path is "/..." (or "" under a router prefix); a dotted target is not a route
+def test_only_the_immediate_receiver_marks_a_test_double():
+    # a router hung off an object named mock, or a sub-router named mock, is still a router
+    assert parse_routes("mock.router.get('/users')") == [RouteInfo("GET", "/users", "fastapi")]
+    assert parse_routes("api.mock.get('/x')") == [RouteInfo("GET", "/x", "fastapi")]
+
+
+def test_a_dotted_python_name_is_not_a_route_path():
     assert parse_routes("client.get('some.dotted.name')") == []
+    assert parse_routes("patcher.patch('nova.utils.execute')") == []
     assert parse_routes("router.get('')") == [RouteInfo("GET", "", "fastapi")]
+
+
+def test_a_path_without_a_leading_slash_is_kept_for_a_router_prefix():
+    # APIRouter(prefix="/item") + @router.get("{item_id}") serves /item{item_id}; a Flask
+    # blueprint joins url_prefix and "items" with a slash
+    assert parse_routes("router.get('{item_id}')") == [RouteInfo("GET", "{item_id}", "fastapi")]
+    assert parse_routes("bp.route('items')") == [RouteInfo("GET", "items", "flask")]
 
 
 # -- enrichment against a live graph -----------------------------------------------
