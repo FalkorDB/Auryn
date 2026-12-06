@@ -733,6 +733,7 @@ class _AliasWalk:
     via: tuple[str, ...] = ()
     owner: _TypeEntry | None = None
     foreign: tuple[str, ...] = ()
+    names: tuple[str, ...] = ()  # the traversed aliases' names (a local `impl Tr for Map` stub is keyed by one)
 
 
 # A type path, optionally absolute (`::std::collections::HashMap`).
@@ -746,8 +747,16 @@ def _type_path_head(text: str | None) -> list[str] | None:
     text = (text or "").strip()
     head, lt, _ = text.partition("<")
     head = head.strip()
-    if lt and not text.endswith(">"):
-        return None  # `Foo<T>::Assoc`: the generic args are not the end of the path
+    if lt:
+        # the first `<`'s generic argument list must close at the very end: `Foo<T>::Assoc` and
+        # `Foo<T>::Assoc<U>` are associated-type projections, not Foo
+        depth = 0
+        for i, ch in enumerate(text[len(head):].lstrip(), 1):
+            depth += (ch == "<") - (ch == ">")
+            if depth == 0:
+                if i != len(text[len(head):].lstrip()):
+                    return None
+                break
     if not _PLAIN_PATH_RE.fullmatch(head):
         return None
     return [seg for seg in head.split("::") if seg]
@@ -760,22 +769,24 @@ def _walk_alias(e: _TypeEntry | None, type_index: dict[str, list[_TypeEntry]],
     path (`std::collections::HashMap`, `serde_json::Value`) is foreign, even when a project type shares
     its last segment. A bare name with no project type (`HashMap`, brought in by a `use`) is foreign."""
     via: list[str] = []
+    names: list[str] = []
     seen: set[str] = set()
     while e is not None and e.kind == "TypeAlias":
         if e.type_id in seen:
-            return _AliasWalk(tuple(via))  # a cycle names nothing
+            return _AliasWalk(tuple(via), names=tuple(names))  # a cycle names nothing
         seen.add(e.type_id)
         via.append(e.type_id)
+        names.append(e.name)
         segs = _type_path_head(e.raw.aliased)
-        if not segs:
-            return _AliasWalk(tuple(via))
+        if not segs or (len(segs) == 1 and segs[0] in e.raw.type_parameters):
+            return _AliasWalk(tuple(via), names=tuple(names))  # not a type path / its own parameter (`= T`)
         project_rooted = len(segs) > 1 and (segs[0] in _PROJECT_PATH_ROOTS or segs[0] in project_modules)
         nxt = _resolve_target(segs[-1], type_index) if len(segs) == 1 or project_rooted else None
         if nxt is None:
             # a project-rooted miss is intra-project dangling: no owner, and nothing foreign to name
-            return _AliasWalk(tuple(via), foreign=() if project_rooted else tuple(segs))
+            return _AliasWalk(tuple(via), foreign=() if project_rooted else tuple(segs), names=tuple(names))
         e = nxt
-    return _AliasWalk(tuple(via), owner=e)
+    return _AliasWalk(tuple(via), owner=e, names=tuple(names))
 
 
 def _bind_type(e: _TypeEntry | None, type_index, project_modules=frozenset()) -> tuple[_TypeEntry | None, _AliasWalk]:
@@ -1005,9 +1016,10 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
                                           owner_type_id=ids.foreign_type_id(caller_crate_id, qpath))
                     if mid:
                         return mid, "Method", {"receiver_type": q}
-                mid = _foreign_method(call.name, method_index, owner_name=q)
-                if mid:
-                    return mid, "Method", {"receiver_type": q}
+                for owner_name in dict.fromkeys((q, *walk.names)):  # `Alias = Map` + `impl Tr for Map`
+                    mid = _foreign_method(call.name, method_index, owner_name=owner_name)
+                    if mid:
+                        return mid, "Method", {"receiver_type": owner_name}
                 if walk.foreign:
                     # `Map::new()` with `type Map = std::collections::HashMap<..>`: the callee is the ALIASED
                     # type's, named as a direct `std::collections::HashMap::new()` call would name it --
@@ -1052,11 +1064,11 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
                 if mid:
                     return mid, "Method", {"receiver_type": qpath.rsplit("::", 1)[-1]}
             for tn in names:
-                mid = _foreign_method(call.name, method_index, owner_name=tn,
-                                      arg_count=call.arg_count, require_self=True)
-                if mid:
-                    # a local impl on a foreign alias (`impl Tally for Map`): still bound through `Map`
-                    return mid, "Method", {"receiver_type": tn}
+                for owner_name in dict.fromkeys((tn, *walks[tn].names)):  # `Alias = Map` + `impl Tr for Map`
+                    mid = _foreign_method(call.name, method_index, owner_name=owner_name,
+                                          arg_count=call.arg_count, require_self=True)
+                    if mid:
+                        return mid, "Method", {"receiver_type": owner_name}
             # Receiver's type is known but no project type owns the method. If its head (outermost)
             # type is a project type, this is an intra-project dangling call -> drop; otherwise the
             # receiver is an external type (`String`, `Vec`, another crate's) -> a nameable method.

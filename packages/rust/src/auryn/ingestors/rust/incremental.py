@@ -143,18 +143,33 @@ def _rust_alias_displaced_files(writer: GraphWriter, proj_id: str, emit_raws) ->
     - a newly ADDED concrete type that takes an alias's name (`struct D` beside `type D = Pool`): a
       real type wins the name tie, so every caller and impl bound through alias `D` re-binds. Pull the
       alias's referencers' files, and its impl files as above.
+    - a newly ADDED type of any kind (`type PH = Pool` or `struct PH`) that an untouched caller already
+      names through an `extern://rust/PH::..` placeholder (`PH::make()` written before PH existed):
+      pull the placeholder's callers so they re-resolve to the real type.
 
-    No-op unless the emit set defines an alias or adds a type whose name an alias already holds."""
+    The aliases considered are those the emit files define after the edit AND those they defined before
+    it (a renamed or removed alias's methodless impl must lose its edge too).
+    No-op unless the emit set defines or defined an alias, or adds a type."""
     lo, hi = proj_id + "/", proj_id + "/" + chr(0xFFFF)
     defs = [d for raw in emit_raws for d in _rust_type_defs(raw, proj_id)]
     alias_ids = {tid for tid, kind, _ in defs if kind == "TypeAlias"}
-    concrete = [(tid, name) for tid, kind, name in defs if kind != "TypeAlias"]
+    emit_file_ids = [ids.file_id(proj_id, raw.path) for raw in emit_raws]
+    alias_ids |= {str(aid) for (aid,) in writer.ro_query(
+        "MATCH (f:File)-[:DEFINES]->(a:TypeAlias) WHERE f.id IN $fids RETURN a.id",
+        {"fids": emit_file_ids}).result_set}
     out: set[str] = set()
-    if concrete:
+    if defs:
         existing = {str(tid) for (tid,) in writer.ro_query(
             f"MATCH (t:{SHARED_NODE_LABEL}) WHERE t.id IN $ids RETURN t.id",
-            {"ids": [tid for tid, _ in concrete]}).result_set}
-        added_names = sorted({name for tid, name in concrete if tid not in existing})
+            {"ids": [tid for tid, _, _ in defs]}).result_set}
+        added_any = sorted({name for tid, _, name in defs if tid not in existing})
+        added_names = sorted({name for tid, kind, name in defs if tid not in existing and kind != "TypeAlias"})
+        for name in added_any:  # placeholder callers of a newly real type name (`extern://rust/PH::make`)
+            prefix = f"extern://rust/{name}::"
+            out |= {str(f) for (f,) in writer.ro_query(
+                f"MATCH (p:{SHARED_NODE_LABEL}) WHERE p.id >= $lo AND p.id < $hi AND p.resolved = false "
+                "MATCH (x)-[:CALLS]->(p) MATCH (f:File)-[:DEFINES]->(x) RETURN DISTINCT f.id",
+                {"lo": prefix, "hi": prefix + chr(0xFFFF)}).result_set}
         if added_names:
             displaced = [str(aid) for (aid,) in writer.ro_query(
                 "MATCH (a:TypeAlias) WHERE a.name IN $names AND a.id >= $lo AND a.id < $hi RETURN a.id",
@@ -168,9 +183,7 @@ def _rust_alias_displaced_files(writer: GraphWriter, proj_id: str, emit_raws) ->
         return out
     # Follow each alias's (old) chain to the concrete types it named; collect their impl files.
     frontier, seen, targets = set(alias_ids), set(alias_ids), set()
-    for _ in range(16):  # alias chains are short; the bound only guards a pathological cycle
-        if not frontier:
-            break
+    while frontier:  # `seen` stops a cycle
         rows = writer.ro_query(
             "MATCH (a:TypeAlias)-[:DEPENDS_ON]->(t) WHERE a.id IN $ids RETURN t.id, t:TypeAlias",
             {"ids": sorted(frontier)}).result_set

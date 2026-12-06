@@ -797,6 +797,27 @@ def _build_rust(repo: GitRepo) -> list[str]:
     repo.write({"alias_tuple.rs": "pub type T2 = Other;\n"})
     shas.append(repo.commit("c44 retarget T2 = Other -> the once-dropped call now reaches Other::extra"))
 
+    repo.write({
+        "alias_ren.rs": "pub type RR = Pool;\n",
+        "alias_ren_impl.rs": "pub trait Marker3 {}\nimpl Marker3 for RR {}\n",
+    })
+    shas.append(repo.commit("c45 add type RR = Pool + a methodless impl Marker3 for RR (its own file)"))
+
+    repo.write({"alias_ren.rs": "pub type RS = Pool;\n"})
+    shas.append(repo.commit("c46 rename RR -> RS in place -> impl Marker3 for RR names nothing; Pool's edge goes"))
+
+    repo.write({"ph_caller.rs": "pub fn ph() -> i32 {\n    PH::extra()\n}\n"})
+    shas.append(repo.commit("c47 a caller of PH::extra() with no PH yet -> an extern PH::extra placeholder"))
+
+    repo.write({"ph_alias.rs": "pub type PH = Other;\n"})
+    shas.append(repo.commit("c48 add type PH = Other -> the untouched caller leaves the placeholder for Other::extra"))
+
+    repo.write({"ph2_caller.rs": "pub fn ph2() -> i32 {\n    PH2::build()\n}\n"})
+    shas.append(repo.commit("c49 a caller of PH2::build() with no PH2 yet -> an extern placeholder"))
+
+    repo.write({"ph2.rs": "pub struct PH2;\nimpl PH2 {\n    pub fn build() -> i32 {\n        3\n    }\n}\n"})
+    shas.append(repo.commit("c50 add a real struct PH2 -> the untouched caller reaches PH2::build"))
+
     return shas
 
 

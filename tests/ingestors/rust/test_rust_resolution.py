@@ -1336,3 +1336,35 @@ def test_a_call_dropped_through_an_alias_still_depends_on_it():
     depends = _edges(edges, "DEPENDS_ON")
     assert ("~.fn.go()", "~.type.p") in depends
     assert ("~.struct.h.method.n()", "~.type.items") in depends
+
+
+def test_an_alias_of_a_projection_or_its_own_parameter_binds_nothing():
+    # `Foo<T>::Assoc<U>` is Foo's associated type, not Foo; `type Identity<T> = T` names its parameter
+    nodes, edges = _resolve({
+        "lib.rs": (
+            "pub struct Foo<T> { t: T } impl<T> Foo<T> { pub fn make() -> u8 { 0 } }"
+            " pub struct T; impl T { pub fn make() -> u8 { 1 } }"
+            " pub type Proj<U> = Foo<U>::Assoc<U>;"
+            " pub type Identity<T> = T;"
+            " pub fn go() { Proj::make(); Identity::make(); }"
+        ),
+    })
+    calls = _edges(edges, "CALLS")
+    assert not any(s == "~.fn.go()" and ".method.make()" in t for s, t in calls)
+
+
+def test_a_chain_into_a_foreign_alias_reaches_its_local_impl():
+    nodes, edges = _resolve({
+        "lib.rs": (
+            "pub trait Tally { fn tally(&self) -> usize; }"
+            " pub type Map = std::collections::HashMap<u8, u8>;"
+            " pub type Alias = Map;"
+            " impl Tally for Map { fn tally(&self) -> usize { 0 } }"
+            " pub struct H { a: Alias }"
+            " impl H { pub fn n(&self) -> usize { self.a.tally() } }"
+            " pub fn go() { Alias::tally(); }"
+        ),
+    })
+    calls = _edges(edges, "CALLS")
+    assert any(s == "~.fn.go()" and t.endswith("method.tally()#tally") for s, t in calls)
+    assert any(s == "~.struct.h.method.n()" and t.endswith("method.tally()#tally") for s, t in calls)
