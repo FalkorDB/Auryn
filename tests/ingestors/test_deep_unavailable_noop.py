@@ -79,5 +79,6 @@ def test_unavailable_deep_tool_does_not_recompute_the_fast_graph(language, graph
 
     result = next(r for r in report.languages if r.language == language)
     assert result.error is None
+    assert result.deep_status == "inline"  # the deep phase ran (just no-op'd) -- guards against a language silently ceasing to be two-phase
     assert applied == []  # the deep phase never re-diffed the project
     assert _depth(graph, name) == "fast"

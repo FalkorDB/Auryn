@@ -33,6 +33,10 @@ NODE_SCHEMAS = [
     NodeSchema(label="Method", indexed_properties=("name", "linkage_key")),
     NodeSchema(label="Field", indexed_properties=("name",)),
     NodeSchema(label="Parameter", indexed_properties=("name",)),
+    # HTTP call target (ADR 0006): a route-keyed endpoint a caller reaches over HTTP. Emitted as a
+    # resolved:false placeholder (shared extern://http/ id) the http-endpoints stitch hook resolves to
+    # the handler across repos/languages. Indexed on route so the hook's match is a seek.
+    NodeSchema(label="APIEndpoint", indexed_properties=("route",)),
     # Deferred (see GRAPH_MODEL.md): a `DTO` classification for @dataclass /
     # pydantic BaseModel / TypedDict / NamedTuple, mirroring C#'s DTO label. Not emitted
     # by the first cut -- until then the `is_dataclass` flag on Class carries the signal.
@@ -59,6 +63,7 @@ EDGE_SCHEMAS = [
     # that can originate a CALLS edge (Python-specific; `main()` under `if __name__ ...` et al.).
     # {resolution, receiver_type, argument_types, type_arguments}
     EdgeSchema(rel_type="CALLS"),
+    EdgeSchema(rel_type="CALLS_API"),  # Function|Method|Module -> APIEndpoint (ADR 0006); {resolution, provenance}
     EdgeSchema(rel_type="RETURNS"),  # Function|Method -> Class (only when the return type resolves to a local class); {resolution}
     # Module|Package -> Module|Package, one per source module aggregating its imports of a
     # given project module; {names, resolution}. This is the module-level dependency

@@ -171,6 +171,28 @@ def test_resolve_calls_is_empty_without_matching_locations():
     assert resolve_calls(_index(_FILE, [_occ(_sym("x"), 0)]), []).edges == []
 
 
+def test_excluded_reference_ranges_preserve_union_and_half_open_boundaries():
+    caller = CallableLocation("caller", "Function", _FILE, 1, 6, "caller", frozenset(),
+                              excluded_reference_ranges=(
+                                  ((2, 7), (2, 10)),  # overlaps the next range
+                                  ((2, 3), (2, 8)),
+                                  ((2, 4), (2, 5)),   # contained in the previous range
+                                  ((2, 3), (2, 8)),   # duplicate
+                                  ((2, 10), (3, 2)),  # adjacent, extending to the next line
+                                  ((3, 4), (3, 8)),   # disjoint, with a same-line end
+                              ))
+    positions = {
+        "before": (2, 2), "start": (2, 3), "contained_tail": (2, 6), "overlap": (2, 9),
+        "adjacent": (2, 10), "next_line": (3, 1), "gap": (3, 2), "second_start": (3, 4),
+        "after": (3, 8),
+    }
+    occs = [_occ(_sym("caller"), 0, is_def=True)]
+    occs.extend(_occ(_sym(name), line, col=col) for name, (line, col) in positions.items())
+    deep = resolve_calls(_index(_FILE, occs), [caller])
+    assert deep.seen_by_caller == {"caller": {"before", "gap", "after"}}
+    assert deep.metrics["external"] == 3
+
+
 # -- column-precise gate (call_cols): aliased calls + same-line disambiguation (#802 v2) ----------
 
 def test_column_precise_resolves_an_aliased_call_that_line_precise_cannot():
