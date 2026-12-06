@@ -117,7 +117,8 @@ def test_malformed_manifest_is_recorded_in_errors_not_silently_dropped(tmp_path)
     errors: list[str] = []
     deps = read_sbom(tmp_path, errors=errors)
     assert ("npm", "lodash", "4.17.21") in _as_set(deps)   # the valid one survives
-    assert errors and "bad/package.json" in errors[0]       # the broken one is reported
+    # the broken one is reported (path separator is OS-specific, so match the parts, not the slash)
+    assert errors and "bad" in errors[0] and "package.json" in errors[0]
 
 
 def test_package_lock_excludes_dev_workspace_and_root(tmp_path):
