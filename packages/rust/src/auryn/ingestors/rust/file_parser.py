@@ -70,6 +70,7 @@ from auryn.ingestors.rust.raw_model import (
     RawParameter,
     RawType,
     RawVariant,
+    SourceRange,
 )
 
 _TYPE_ITEMS = {"struct_item": "Struct", "enum_item": "Enum", "trait_item": "Interface"}
@@ -281,12 +282,17 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             if name_node is None:
                 return None
             path = fieldn(fn, "path")
+            if path is not None and path.type == "generic_type":
+                # A turbofish owner (`Vec::<u8>::new()`, `a::B::<T>::f()`): the type's path without its
+                # type arguments. Left as is it had no qualifier, which resolution reads as `Self::`, so
+                # the call bound to the CALLER's own same-named method (`Pool::new` for `Vec::<u8>::new`).
+                path = fieldn(path, "type")
             qualifier = None
             full_path = txt(path) if path is not None else None  # "std::mem" for std::mem::swap
             if path is not None:
-                if path.type in ("identifier", "crate", "self", "super", "metavariable"):
+                if path.type in ("identifier", "type_identifier", "crate", "self", "super", "metavariable"):
                     qualifier = txt(path)
-                elif path.type == "scoped_identifier":
+                elif path.type in ("scoped_identifier", "scoped_type_identifier"):
                     qualifier = txt(fieldn(path, "name"))
             return RawCall(name=txt(name_node), kind="path", qualifier=qualifier, path=full_path)
         if t == "generic_function":  # `foo::<T>()` / `Type::method::<T>()`
@@ -495,28 +501,33 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 stack.append(iter(reversed(n.children)))
         return out
 
-    def count_macro_calls(body) -> int:
-        """Number of call-like sites inside macro invocations in the body. A macro expands to a token
-        tree the fast engine doesn't parse as expressions, so a call written inside it (`format!("{}",
+    def count_macro_calls(body) -> tuple[int, tuple[SourceRange, ...]]:
+        """Count macro-internal call sites and record the ranges of unindexed nested functions.
+
+        Macro arguments are token trees, so a call written inside one (`format!("{}",
         f())`, `assert!(x.is_empty())`) produces no CALLS edge -- counted so the function can flag that
         its callees may be incomplete. A nested macro is counted once (via the outer's text)."""
         if body is None:
-            return 0
+            return 0, ()
         total, stack = 0, [body]
+        nested_ranges: list[SourceRange] = []
         while stack:
             n = stack.pop()
             if n.type == "function_item":
+                nested_ranges.append((tuple(n.start_point), tuple(n.end_point)))
                 continue  # match collect_calls: these sites belong to the nested function
             if n.type == "macro_invocation":
                 body_txt = _MACRO_NOISE_RE.sub(" ", txt(n))  # blank strings/comments so their `(` don't count
                 total += len(_MACRO_CALL_RE.findall(body_txt))  # the macro name is `name!(` -> not matched
                 continue  # its contents are tokens, not real call_expressions -- don't descend
             stack.extend(n.children)
-        return total
+        return total, tuple(nested_ranges)
 
     def build_function(node, kind: str, has_body: bool) -> RawFunction:
         param_list = fieldn(node, "parameters")
         params, self_kind = parameters(param_list)
+        body = fieldn(node, "body")
+        macro_count, nested_ranges = count_macro_calls(body)
         ls, le = lines(node)
         return RawFunction(
             name=txt(fieldn(node, "name")),
@@ -525,8 +536,8 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             modifiers=modifiers(node),
             return_type=type_text(fieldn(node, "return_type")) or None,
             parameters=params,
-            calls=collect_calls(fieldn(node, "body"), parameter_bindings(param_list)),
-            unresolved_macro_calls=count_macro_calls(fieldn(node, "body")),
+            calls=collect_calls(body, parameter_bindings(param_list)),
+            unresolved_macro_calls=macro_count,
             type_parameters=type_parameters(node),
             is_associated=(kind == "METHOD" and self_kind is None),
             self_kind=self_kind,
@@ -535,6 +546,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             doc=doc_of(node),
             line_start=ls,
             line_end=le,
+            nested_function_ranges=nested_ranges,
         )
 
     def struct_fields(body) -> list[RawField]:
@@ -721,13 +733,44 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 target.uses.extend(_expand_use(fieldn(child, "argument")))
 
     def _expand_use(argument) -> list[str]:
-        if argument is None:
-            return []
-        if argument.type == "scoped_use_list":  # `use a::b::{c, d};`
-            prefix = txt(fieldn(argument, "path"))
-            lst = fieldn(argument, "list")
-            return [f"{prefix}::{txt(c)}" for c in lst.named_children] if lst is not None else []
-        return [txt(argument)]
+        """Flatten use trees to qualified paths, keeping aliases and glob markers."""
+        paths: list[str] = []
+        pending = [(argument, "")]
+        while pending:
+            node, prefix = pending.pop()
+            if node is None or node.type.endswith("_comment"):
+                continue
+            if node.type == "scoped_use_list":
+                # A scoped list without a path starts with `::{...}`.
+                path = fieldn(node, "path")
+                if path is None or not path.has_error:
+                    pending.append((fieldn(node, "list"), prefix + txt(path) + "::"))
+                continue
+            if node.type == "use_list":
+                entries = []
+                entry = []
+                for child in node.children:
+                    if child.type in (",", "}"):
+                        # A broken alias can produce two nodes within one entry.
+                        if len(entry) == 1:
+                            entries.extend(entry)
+                        entry.clear()
+                    elif child.is_named and not child.type.endswith("_comment"):
+                        entry.append(child)
+                pending.extend((child, prefix) for child in reversed(entries))
+                continue
+            if node.has_error:
+                continue
+            if node.type == "use_as_clause":
+                path = prefix + txt(fieldn(node, "path"))
+                alias = txt(fieldn(node, "alias"))
+            else:
+                path = prefix + txt(node)
+                alias = ""
+            # `a::{self}` and `a::self` both bind the parent path.
+            path = path.removesuffix("::self") or path
+            paths.append(f"{path} as {alias}" if alias else path)
+        return paths
 
     rf = RawFile(path=path_label)
     collect_scope(tree.root_node, rf)
