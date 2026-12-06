@@ -22,10 +22,11 @@ from functools import partial
 from auryn.core.parallel import parse_blobs_ordered
 from auryn.core.graph_model import GraphNode
 from auryn.core.graph_sync import stream_apply
+from auryn.core.local_source import WorkingTreeSource
 from auryn.core.registry import LanguageIngestResult
 from auryn.ingestors.rust import cargo, resolution
 from auryn.ingestors.rust.file_parser import parse_source
-from auryn.ingestors.rust.ids import IMPL_SPECIALIZATION_MARKER, package_id, project_id
+from auryn.ingestors.rust.ids import IMPL_SPECIALIZATION_MARKER, file_id, package_id, project_id
 from auryn.ingestors.rust.plugin import EXCLUDED_DIR_NAMES as _EXCLUDED_DIR_NAMES
 from auryn.ingestors.rust.plugin import FILE_SUFFIXES as _FILE_SUFFIXES
 from auryn.ingestors.rust.schema import NODE_SCHEMAS
@@ -258,55 +259,133 @@ def _set_unresolved(node: GraphNode, count: int) -> GraphNode:
     return GraphNode(node.label, node.key, {**node.properties, "unresolved_calls": count})
 
 
-def _specialization_change_forces_full(writer, proj_id, changes, source, target_sha) -> bool:
-    """Rebuild when a changed file can add or remove specialized method candidates.
+@dataclass(frozen=True)
+class _MethodDeclaration:
+    scope: tuple[str, ...]
+    receiver: str
+    name: str
+    params: tuple[str, ...]
+    associated: bool
+    receiver_path: str | None = None
+    trait: str | None = None
+    generics: tuple[str, ...] = ()
+    specialization: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class _BindingDeclaration:
+    scope: tuple[str, ...]
+    kind: str
+    name: str
+    generics: tuple[str, ...] = ()
+    aliased: str = ""
+    specialization: str = ""
+
+
+def _rust_declarations(source, sha, paths):
+    """Only the inputs to method candidate selection and type-name binding, excluding bodies."""
+    methods: set[_MethodDeclaration] = set()
+    bindings: set[_BindingDeclaration] = set()
+
+    def collect(scope, location: tuple[str, ...]) -> None:
+        for rt in scope.types:
+            bindings.add(_BindingDeclaration(location, rt.kind, rt.name, tuple(rt.type_parameters),
+                                             rt.aliased, rt.alias_specialization))
+            for method in rt.trait_methods:
+                methods.add(_MethodDeclaration(location, rt.name, method.name,
+                                               tuple(p.type for p in method.parameters), method.is_associated))
+        for impl in scope.impls:
+            path = impl.type_path or resolution._use_path_for(impl.type_name, scope.uses)
+            specialization = (impl.self_specialization, impl.trait_specialization)
+            for method in impl.methods:
+                methods.add(_MethodDeclaration(
+                    location, impl.type_name, method.name, tuple(p.type for p in method.parameters),
+                    method.is_associated, path, impl.trait_name, tuple(impl.type_parameters), specialization,
+                ))
+        for module in scope.modules:
+            bindings.add(_BindingDeclaration(location, "Module", module.name))
+            collect(module, (*location, module.name))
+
+    if paths:
+        for suffix in _FILE_SUFFIXES:
+            for path, blob in source.list_files(sha, suffix, set(_EXCLUDED_DIR_NAMES)):
+                if path not in paths:
+                    continue
+                data = source.read_blob(blob)
+                if any(keyword in data for keyword in (b"impl", b"type", b"struct", b"enum", b"trait", b"mod")):
+                    collect(parse_source(data, path), (path,))
+    return methods, bindings
+
+
+def _specialization_change_forces_full(writer, proj_id, current_sha, changes, source, target_sha) -> bool:
+    """Rebuild when edited declarations can change candidates for even an edgeless caller.
 
     Adding a specialization can invalidate a call to an untouched sibling method. Removing
     one can recover a call that had no edge at all. The incremental reverse-edge closure
     cannot find both kinds of callers.
     """
     present = set(changes.present_paths())
-    if not present and not changes.removed_paths():
+    previous = set(changes.modified) | set(changes.removed_paths())
+    if not present and not previous:
         return False
+
+    methods, bindings = _rust_declarations(source, target_sha, present)
+    old_names = set()
+    old_bindings = False
+    if isinstance(source, WorkingTreeSource):
+        # The previous graph may include dirty files whose original bytes no longer exist.
+        # Use their old authored declarations as a conservative substitute for the Git pre-image.
+        for name, is_method, is_specialized in writer.ro_query(
+            "MATCH (f:File)-[:DEFINES]->(n) WHERE f.id IN $files "
+            "AND (n:Method OR n:TypeAlias OR n:Interface OR n:Struct OR n:Enum OR n:Module) "
+            "RETURN n.name, n:Method, n.id CONTAINS $marker OR n.alias_specialization <> ''",
+            {"files": [file_id(proj_id, path) for path in present | previous],
+             "marker": IMPL_SPECIALIZATION_MARKER},
+        ).result_set:
+            if is_specialized:
+                return True
+            if is_method:
+                old_names.add(name)
+            else:
+                old_bindings = True
+    else:
+        old_methods, old_types = _rust_declarations(source, current_sha, previous)
+        methods ^= old_methods
+        bindings ^= old_types
+
+    if any(any(m.specialization) for m in methods) or any(binding.specialization for binding in bindings):
+        return True
+    binding_changed = bool(bindings) or old_bindings
+    changed_names = old_names | {m.name for m in methods}
+    if not binding_changed and not changed_names:
+        return False  # body-only edits do not change the set of candidates
 
     prefix = proj_id + "/"
     bounds = {"lo": prefix, "hi": prefix + chr(0xFFFF)}
     if writer.ro_query(
         "MATCH (m:Method) WHERE m.id >= $lo AND m.id < $hi AND m.id CONTAINS $marker "
+        "AND ($binding_changed OR m.name IN $names) "
         "RETURN m.id LIMIT 1",
-        {**bounds, "marker": IMPL_SPECIALIZATION_MARKER},
+        {**bounds, "marker": IMPL_SPECIALIZATION_MARKER,
+         "binding_changed": binding_changed, "names": sorted(changed_names)},
     ).result_set:
         return True
-    if not present:
-        return False
 
-    changed_impls = False
-    for suffix in _FILE_SUFFIXES:
-        for path, blob in source.list_files(target_sha, suffix, set(_EXCLUDED_DIR_NAMES)):
-            if path not in present:
-                continue
-            data = source.read_blob(blob)
-            if b"impl" not in data and b"type" not in data:
-                continue
-            scopes = [parse_source(data, path)]
-            while scopes:
-                scope = scopes.pop()
-                for impl in scope.impls:
-                    if not impl.methods:
-                        continue
-                    if impl.self_specialization or impl.trait_specialization:
-                        return True
-                    changed_impls = True
-                if any(t.alias_specialization for t in scope.types):
-                    return True
-                scopes.extend(scope.modules)
-
-    # An otherwise bare impl can pick up arguments from an alias in an unchanged file.
-    return changed_impls and bool(writer.ro_query(
-        "MATCH (a:TypeAlias) WHERE a.id >= $lo AND a.id < $hi "
-        "AND a.alias_specialization <> '' RETURN a.id LIMIT 1",
-        bounds,
-    ).result_set)
+    # A newly applied impl can inherit arguments through an unchanged alias chain. Type and module
+    # declaration changes can change how an unchanged alias or impl receiver binds to its owner.
+    aliases = writer.ro_query(
+        "MATCH (a:TypeAlias) WHERE a.id >= $lo AND a.id < $hi RETURN a.name, a.aliased, a.alias_specialization",
+        bounds).result_set
+    specialized = {name for name, _, args in aliases if args}
+    if not specialized or binding_changed:
+        return bool(specialized)
+    while True:
+        inherited = {name for name, target, _ in aliases
+                     if (segments := resolution._type_path_head(target)) and segments[-1] in specialized}
+        if inherited <= specialized:
+            break
+        specialized.update(inherited)
+    return any(m.receiver in specialized for m in methods)
 
 
 def _route(writer, source, target_sha, ref, current_sha, *, project_name, repo_uri) -> "SyncStats | None":
@@ -318,7 +397,7 @@ def _route(writer, source, target_sha, ref, current_sha, *, project_name, repo_u
 
     spec = replace(
         RUST_SPEC,
-        force_full_on_changes=partial(_specialization_change_forces_full, writer, project_id(project_name)),
+        force_full_on_changes=partial(_specialization_change_forces_full, writer, project_id(project_name), current_sha),
     )
     s = route_incremental(
         writer, spec, source, target_sha, ref, current_sha,
