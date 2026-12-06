@@ -494,7 +494,7 @@ def _fast_depth_projects(graph) -> list[str]:
     return sorted({str(r[0]) for r in rows if r and r[0] is not None})
 
 
-@cli.command("reachable-cves")
+@cli.command("reachable-cves", hidden=True)  # works, but not advertised yet
 @click.argument("path", default=".")
 @click.option("--graph-name", default=None, help="Graph to resolve against. Default: the graph of that repository.")
 @click.option("--all", "show_all", is_flag=True, default=False, help="Also list the CVEs that are NOT reachable.")
