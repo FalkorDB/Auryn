@@ -504,14 +504,21 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         """Dependency CVEs your code can actually REACH -- the ones worth acting on. Reads the tree's
         dependency manifests (`path`, default '.'), looks each up in the public OSV database, and keeps
         only the CVEs whose package is reachable from an entrypoint (HTTP/gRPC handler or `main`) in the
-        graph -- cutting the lockfile noise a plain scanner floods you with. Network + disk read; nothing
-        is written to the graph."""
+        graph -- cutting the lockfile noise a plain scanner floods you with. The SBOM and the graph must
+        describe the SAME tree: when `graph` is omitted it is resolved from `path` (not the session
+        default), so scanning another repo's `path` can't silently match it against this repo's graph.
+        Network + disk read; nothing is written to the graph."""
+        from auryn.core.app_config import get_repo
         from auryn.core.osv import query_vulns
+        from auryn.core.project import default_graph_name
         from auryn.core.reachable_cves import reachable_cves as _reachable
         from auryn.core.sbom import read_sbom
 
-        g, gname = _read_graph(graph)
         root = str(resolve_project_root(path))
+        if graph is None:  # derive the graph from the SBOM's tree, as the CLI does -- never the session default
+            reg = get_repo(root)
+            graph = reg.graph_name if reg and reg.graph_name else default_graph_name(root)
+        g, gname = _read_graph(graph)
         deps = read_sbom(root)
         if not deps:
             return {"graph": gname, "root": root, "dependencies": 0, "reachable": [],
@@ -525,9 +532,11 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
             "reachable": [{
                 "package": r.vuln.dep.name, "version": r.vuln.dep.version, "ecosystem": r.vuln.dep.ecosystem,
                 "cve": r.vuln.id, "severity": r.vuln.severity, "summary": r.vuln.summary, "via": r.via,
+                "symbol_confirmed": r.symbol_confirmed,
             } for r in reachable],
-            "note": "reachable = a function reachable from an entrypoint calls into the package; with "
-                    "--include-deps the match is symbol-precise, otherwise package-boundary.",
+            "note": "reachable = a function reachable from an entrypoint calls into the package (judged at "
+                    "the extern:// package boundary); symbol_confirmed = the exact vulnerable symbol was on "
+                    "a reached call (higher confidence, Go advisories).",
         }
 
     # -- escape hatch --------------------------------------------------------------

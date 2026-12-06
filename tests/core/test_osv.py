@@ -67,3 +67,28 @@ def test_network_failure_degrades_to_empty():
         raise urllib.error.URLError("offline")
     deps = [Dependency("npm", "left-pad", "1.0.0", "package.json")]
     assert query_vulns(deps, opener=boom) == []  # advisory report is best-effort, never load-bearing
+
+
+def test_ranged_version_is_omitted_from_the_osv_query():
+    # OSV's `version` is an exact-version query; a range string matches nothing. An exact pin is sent with
+    # a version; a ranged/unpinned dep is sent WITHOUT one (OSV returns all advisories for the package).
+    sent = {}
+
+    def opener(url, data):
+        if data is not None:
+            for q in json.loads(data)["queries"]:
+                sent[q["package"]["name"]] = q
+            return json.dumps({"results": [{} for _ in sent]}).encode()
+        return json.dumps(_DETAILS[url.rsplit("/", 1)[-1]]).encode()
+
+    deps = [
+        Dependency("PyPI", "flask", "2.0.1", "requirements.txt"),       # exact pin
+        Dependency("PyPI", "requests", ">=2.30.0", "requirements.txt"),  # range
+        Dependency("npm", "lodash", "^4.17.0", "package.json"),          # range
+        Dependency("PyPI", "bare", None, "requirements.txt"),            # no version
+    ]
+    query_vulns(deps, opener=opener)
+    assert sent["flask"].get("version") == "2.0.1"      # exact pin -> sent
+    assert "version" not in sent["requests"]            # range -> omitted
+    assert "version" not in sent["lodash"]              # range -> omitted
+    assert "version" not in sent["bare"]                # unpinned -> omitted

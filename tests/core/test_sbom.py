@@ -66,6 +66,27 @@ def test_installed_dist_info_metadata(tmp_path):
     assert ("PyPI", "requests", "2.30.0") in _as_set(read_sbom(tmp_path))
 
 
+def test_monorepo_keeps_distinct_pinned_versions_of_one_package(tmp_path):
+    # two sub-projects install different exact versions of lodash -> BOTH are kept (each may have its own
+    # CVEs); they must not collapse to whichever was read first.
+    _write(tmp_path, {
+        "a/package-lock.json": '{"packages": {"node_modules/lodash": {"version": "4.17.20"}}}',
+        "b/package-lock.json": '{"packages": {"node_modules/lodash": {"version": "4.17.21"}}}',
+    })
+    versions = {d.version for d in read_sbom(tmp_path) if d.name == "lodash"}
+    assert versions == {"4.17.20", "4.17.21"}
+
+
+def test_ranged_requirement_keeps_its_operator(tmp_path):
+    # a non-`==` requirement must read as a RANGE (operator retained), so the advisory step can tell it
+    # apart from an exact pin and query OSV without a bogus exact version.
+    _write(tmp_path, {"requirements.txt": "requests>=2.30.0\nflask==2.0.1\nbare-pkg\n"})
+    deps = {d.name: d.version for d in read_sbom(tmp_path) if d.ecosystem == "PyPI"}
+    assert deps["requests"] == ">=2.30.0"   # range, not stripped to 2.30.0
+    assert deps["flask"] == "2.0.1"         # exact pin kept bare
+    assert deps["bare-pkg"] is None         # no version at all
+
+
 def test_does_not_descend_into_nested_dep_trees_as_source(tmp_path):
     # a dep's own node_modules manifest is still read (via the lockfile/metadata), but we don't blow up
     # treating vendored trees as first-party; a malformed manifest is skipped, never fatal.

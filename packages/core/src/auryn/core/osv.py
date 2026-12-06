@@ -7,8 +7,9 @@ returned vuln already applies to that exact version.
 
 `query_vulns(deps)` returns one `Vuln` per (dependency, advisory) pair, carrying the CVE id, a short
 summary, a CVSS score when published, and -- where the advisory provides them -- the AFFECTED SYMBOLS
-(Go advisories list `imports[].symbols`; most ecosystems give package-level only). Those symbols drive
-the symbol-precise reachability tier; the rest fall back to package-boundary reachability.
+(Go advisories list `imports[].symbols`; most ecosystems give package-level only). Those symbols let the
+reachability stage RAISE confidence to symbol level when the exact function is reached; reachability
+itself is judged at the package boundary.
 """
 
 from __future__ import annotations
@@ -18,7 +19,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 
-from auryn.core.sbom import Dependency
+from auryn.core.sbom import Dependency, _looks_ranged
 
 _BATCH_URL = "https://api.osv.dev/v1/querybatch"
 _VULN_URL = "https://api.osv.dev/v1/vulns/"
@@ -53,7 +54,12 @@ def query_vulns(deps: list[Dependency], *, opener=None) -> list[Vuln]:
     seen: set[tuple] = set()  # (ecosystem, name, version, cve-or-osv-id) -- the same advisory can surface
     # under both its GHSA and CVE ids; collapse to one row per (dependency, advisory).
     for chunk in _chunks(deps, _BATCH_MAX):
-        queries = [{"package": {"name": d.name, "ecosystem": d.ecosystem}, **({"version": d.version} if d.version else {})}
+        # OSV's `version` is an EXACT-version query it range-matches server-side; sending a range string
+        # (`^4.17.0`, `>=2.30`) matches nothing and silently drops the dep. So pass version only for an
+        # exact pin; for a range/unpinned dep omit it -> OSV returns every advisory for the package (the
+        # reachability stage still filters, and over-reporting beats missing).
+        queries = [{"package": {"name": d.name, "ecosystem": d.ecosystem},
+                    **({"version": d.version} if _exact(d.version) else {})}
                    for d in chunk]
         try:
             resp = json.loads(fetch(_BATCH_URL, json.dumps({"queries": queries}).encode()))
@@ -70,6 +76,11 @@ def query_vulns(deps: list[Dependency], *, opener=None) -> list[Vuln]:
                     seen.add(key)
                     out.append(vuln)
     return out
+
+
+def _exact(version: str | None) -> bool:
+    """An OSV version query is only valid for a concrete pin -- a version that exists and is not a range."""
+    return bool(version) and not _looks_ranged(version)
 
 
 def _vuln_detail(osv_id: str, fetch) -> dict | None:

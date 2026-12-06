@@ -527,7 +527,7 @@ def reachable_cves_cmd(path, graph_name, show_all, as_json, host, port, username
         click.echo(_json.dumps([{
             "package": r.vuln.dep.name, "version": r.vuln.dep.version, "ecosystem": r.vuln.dep.ecosystem,
             "cve": r.vuln.id, "severity": r.vuln.severity, "reachable": r.reachable, "via": r.via,
-            "summary": r.vuln.summary, "manifest": r.vuln.dep.manifest,
+            "symbol_confirmed": r.symbol_confirmed, "summary": r.vuln.summary, "manifest": r.vuln.dep.manifest,
         } for r in shown], indent=2))
         return
 
@@ -539,7 +539,8 @@ def reachable_cves_cmd(path, graph_name, show_all, as_json, host, port, username
     for r in reachable:
         sev = (r.vuln.severity or "").upper()
         tag = click.style(f"[{sev or '—'}]", fg={"CRITICAL": "red", "HIGH": "red", "MODERATE": "yellow"}.get(sev))
-        click.echo(f"  {tag} {r.vuln.dep.name}=={r.vuln.dep.version or '?'}  {r.vuln.id}")
+        conf = click.style(" ✓symbol", fg="green") if r.symbol_confirmed else ""
+        click.echo(f"  {tag} {r.vuln.dep.name}=={r.vuln.dep.version or '?'}  {r.vuln.id}{conf}")
         if r.vuln.summary:
             click.echo(f"      {r.vuln.summary}")
         click.echo(f"      reached via {r.via}")

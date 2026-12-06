@@ -7,10 +7,11 @@ ones your code actually reaches). The SBOM itself carries NO vulnerability data 
 -- it is a cheap, deterministic read of files like `go.mod`, `package.json`, `*.dist-info/METADATA`,
 and `Cargo.lock`, so the heavy, fast-moving CVE data can live outside the graph entirely.
 
-`ecosystem` uses the OSV identifiers (`PyPI`, `npm`, `Go`, `crates.io`, `Maven`) so the output feeds the
-OSV batch API directly. Versions are best-effort: a lockfile gives an exact pin; a loose manifest range
-(`^1.2.0`) is returned verbatim and the advisory step resolves it. A dependency with no resolvable
-version is still listed (version `None`) -- the caller decides whether an unpinned dep is reportable.
+`ecosystem` uses the OSV identifiers (`PyPI`, `npm`, `Go`, `crates.io`) so the output feeds the OSV batch
+API directly. (Maven is a valid OSV ecosystem but has no reader here yet.) Versions are best-effort: a
+lockfile gives an exact pin; a loose manifest range (`^1.2.0`) is returned verbatim (operator kept, so it
+reads as a range, not a pin) and the advisory step queries the package without a version. A dependency
+with no resolvable version is still listed (version `None`) -- the caller decides whether to report it.
 """
 
 from __future__ import annotations
@@ -38,19 +39,20 @@ class Dependency:
 
 
 def read_sbom(root: str | Path) -> list[Dependency]:
-    """Every third-party dependency declared anywhere under `root`, deduplicated on
-    (ecosystem, name, version). Lockfiles (exact pins) are preferred over loose manifests when both
-    name the same package -- so `package-lock.json` wins over `package.json`, `Cargo.lock` over
-    `Cargo.toml`. Unreadable/parse-failing manifests are skipped, never fatal."""
+    """Every third-party dependency declared anywhere under `root`. DISTINCT exact-pinned versions of a
+    package are all kept (a monorepo can install two versions of one dependency -- each may have its own
+    CVEs); a ranged/unpinned record is kept only as a FALLBACK, when no exact pin for that package is seen
+    anywhere. So `package-lock.json`/`Cargo.lock` pins supersede the ranges in `package.json`/`Cargo.toml`,
+    but two different pins don't collapse into one. Unreadable/parse-failing manifests are skipped."""
     root = Path(root)
-    found: dict[tuple[str, str], Dependency] = {}  # (ecosystem, name) -> best (pinned) Dependency
+    pinned: dict[tuple[str, str, str], Dependency] = {}   # (eco, name, exact version) -> dep (all kept)
+    ranged: dict[tuple[str, str], Dependency] = {}        # (eco, name) -> a ranged/unpinned fallback
 
-    def offer(dep: Dependency, pinned: bool) -> None:
-        key = (dep.ecosystem, dep.name.lower())
-        cur = found.get(key)
-        # a pinned version beats an unpinned/ranged one; otherwise first writer wins
-        if cur is None or (pinned and cur.version is None) or (pinned and _looks_ranged(cur.version)):
-            found[key] = dep
+    def offer(dep: Dependency, is_pinned: bool) -> None:
+        if is_pinned and dep.version:
+            pinned.setdefault((dep.ecosystem, dep.name.lower(), dep.version), dep)
+        else:
+            ranged.setdefault((dep.ecosystem, dep.name.lower()), dep)
 
     for path in _walk_manifests(root):
         rel = str(path.relative_to(root))
@@ -58,9 +60,12 @@ def read_sbom(root: str | Path) -> list[Dependency]:
             text = path.read_text("utf-8", "replace")
         except OSError:
             continue
-        for dep, pinned in _READERS[path.name](text, rel):
-            offer(dep, pinned)
-    return sorted(found.values(), key=lambda d: (d.ecosystem, d.name.lower(), d.version or ""))
+        for dep, is_pinned in _READERS[path.name](text, rel):
+            offer(dep, is_pinned)
+
+    have_pin = {(eco, name) for (eco, name, _) in pinned}
+    deps = list(pinned.values()) + [d for (eco, name), d in ranged.items() if (eco, name) not in have_pin]
+    return sorted(deps, key=lambda d: (d.ecosystem, d.name.lower(), d.version or ""))
 
 
 def _walk_manifests(root: Path):
@@ -166,8 +171,12 @@ def _read_requirements(text: str, rel: str):
         if not m:
             continue
         name, op, ver = m.group(1), m.group(2), m.group(3)
-        pinned = op == "==" and bool(ver)
-        yield Dependency("PyPI", name, ver if pinned else (ver if op is None else ver), rel), pinned
+        if op == "==" and ver:            # exact pin
+            yield Dependency("PyPI", name, ver, rel), True
+        elif ver:                         # ranged: keep the operator so it reads as a range, not a pin
+            yield Dependency("PyPI", name, f"{op}{ver}", rel), False
+        else:                             # bare name, no version
+            yield Dependency("PyPI", name, None, rel), False
 
 
 def _read_dist_metadata(text: str, rel: str):
