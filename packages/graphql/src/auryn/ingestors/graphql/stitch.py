@@ -132,6 +132,8 @@ def stitch(writer: GraphWriter, source, target_sha: str) -> dict | None:
         final.setdefault(eid, set()).update(owners)
     if not final and not existing:
         _persist_module_facts(writer, project, module_facts, clear_stale=complete)  # for a later schema
+        if not complete:
+            raise OSError("GraphQL stitch: some files were unreadable; will retry on the next sync")
         return None
     routes = {eid: existing[eid][0] for eid in final if eid in existing}
     routes.update({eid: gs.human_key(f.type_name, f.field) for eid, (f, _o) in desired.items()})
@@ -654,10 +656,11 @@ def _resolver_map_entries(src: str, hash_comments: bool = False):
     resolver-map object literal. Matched over the host text with comments and string contents blanked,
     so a `}` inside a string or a map inside a comment can't cut or fake a block."""
     masked = gs.mask_host(src, hash_comments)
+    no_comments = gs.mask_host(src, hash_comments, strings=False)  # quoted keys stay readable
     for m in _MAP_TYPE_BLOCK.finditer(masked):
         open_idx = m.end() - 1
         close = gs.matching_brace(masked, open_idx)
-        for key, value in _object_entries(src[open_idx + 1: close]):
+        for key, value in _object_entries(no_comments[open_idx + 1: close]):
             yield m.group(1), key, value, m.start()
 
 

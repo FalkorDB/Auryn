@@ -187,3 +187,10 @@ def test_template_interpolation_with_nested_braces_stays_live():
 def test_parse_sdl_interface_named_like_a_keyword():
     assert _fields("interface query { user: User }\ntype Query implements query & Node { user: User }") == \
         {("query", "user"), ("Query", "user")}
+
+
+def test_regex_literal_is_not_a_block_comment():
+    from auryn.core.graphql_seam import mask_host
+    src = 'const strip = s => s.replace(/\\/*$/, "");\nexport const resolvers = { Query: { user: resolveUser } };\n'
+    assert "Query: { user: resolveUser }" in mask_host(src)
+    assert gql_literals('const r = /a\\/*b/; const Q = gql`query { live }`') == ["query { live }"]

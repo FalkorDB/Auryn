@@ -354,6 +354,33 @@ _GQL_CALL_TRIPLE = re.compile(r"\bgql\s*\(\s*[rRbBuU]?('''|\"\"\")((?:.|\n)*?)\1
 _GQL_CALL_QUOTED = re.compile(r"""\bgql\s*\(\s*[rRbBuU]?(['"])((?:\\.|(?!\1)[^\\\n])*)\1\s*\)""")
 
 
+_REGEX_PRECEDERS = set("(,=:[!&|?{};+-*%<>~^")
+
+
+def _regex_end(source: str, i: int) -> int | None:
+    """If a `/` at `i` starts a JS regex literal (judged by the previous non-space character), the index
+    just past its closing `/`; else None. Character classes and escapes are honored."""
+    k = i - 1
+    while k >= 0 and source[k] in " \t":
+        k -= 1
+    if k >= 0 and source[k] not in _REGEX_PRECEDERS and not source[max(0, k - 5): k + 1].endswith("return"):
+        return None
+    j, in_class, n = i + 1, False, len(source)
+    while j < n and source[j] != "\n":
+        ch = source[j]
+        if ch == "\\":
+            j += 2
+            continue
+        if ch == "[":
+            in_class = True
+        elif ch == "]":
+            in_class = False
+        elif ch == "/" and not in_class:
+            return j + 1
+        j += 1
+    return None
+
+
 def _host_masked(source: str, hash_comments: bool) -> list[tuple[int, int]]:
     """[start, end) ranges of host-language COMMENTS and ordinary STRINGS in `source` -- a `gql` tag
     starting inside one is not live code. A small lexer: `//` and `/* */` comments (and `#` when
@@ -397,6 +424,12 @@ def _host_masked(source: str, hash_comments: bool) -> list[tuple[int, int]]:
             masked.append((i, end))
             i = end
             continue
+        if ch == "/" and not hash_comments and not source.startswith(("//", "/*"), i):
+            end = _regex_end(source, i)
+            if end is not None:  # a regex literal: its `/*`-looking contents aren't a comment
+                masked.append((i, end))
+                i = end
+                continue
         if source.startswith("/*", i):
             end = source.find("*/", i + 2)
             end = n if end == -1 else end + 2
@@ -425,11 +458,14 @@ def _host_masked(source: str, hash_comments: bool) -> list[tuple[int, int]]:
     return masked
 
 
-def mask_host(source: str, hash_comments: bool = False) -> str:
-    """`source` with host comments and string/template contents blanked to spaces (offsets preserved),
-    so brace matching over host code isn't fooled by a `}` inside a string or comment."""
+def mask_host(source: str, hash_comments: bool = False, strings: bool = True) -> str:
+    """`source` with host comments (and, with `strings`, string/template/regex contents) blanked to
+    spaces, offsets preserved -- so brace matching over host code isn't fooled by a `}` inside a string
+    or comment. `strings=False` blanks comments only (keeps quoted keys readable)."""
     chars = list(source)
     for a, b in _host_masked(source, hash_comments):
+        if not strings and source[a] in "'\"`/" and not source.startswith(("//", "/*"), a):
+            continue
         for k in range(a, b):
             if chars[k] != "\n":
                 chars[k] = " "

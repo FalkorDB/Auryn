@@ -617,3 +617,25 @@ def test_bare_reference_does_not_resolve_to_a_class_member(graph):
     stitch(w, _Repo("/s", {"schema.graphql": _SDL}), "HEAD")
     assert graph.query("MATCH (c)-[:EXPOSES_ENDPOINT]->(:APIEndpoint {route:'Query.user'}) RETURN c.id"
                        ).result_set == [["ts://s/module/r.ts.func.resolveUser()"]]
+
+
+def test_comments_inside_a_resolver_map_are_not_entries(graph):
+    w = GraphWriter(graph)
+    _seed_module(w, "ts://s/module/r.ts", "r.ts")
+    r_ts = ("import { gql } from 'graphql-tag';\n"
+            "export const resolvers = {\n  Query: {\n    // createOrder: legacy, see below\n"
+            "    /* old: x, */ user: () => null,\n    \"orders\": () => [],\n  },\n};\n")
+    stitch(w, _Repo("/s", {"schema.graphql": _SDL + "extend type Query { createOrder: Int old: Int }", "r.ts": r_ts}), "HEAD")
+    assert {k for _n, k in _links(graph, "RESOLVES")} == {"Query.user", "Query.orders"}
+
+
+def test_unreadable_schema_on_a_graphql_free_graph_still_fails_the_hook(graph):
+    w = GraphWriter(graph)
+    w.merge_node(GraphNode("Function", {"id": "py://a/f"}, {"name": "f", "source": "x"}))
+
+    class _Broken(_Repo):
+        def read_blob(self, blob_sha):
+            raise OSError("transient")
+
+    with pytest.raises(OSError):
+        stitch(w, _Broken("/a", {"schema.graphql": _SDL}), "HEAD")
