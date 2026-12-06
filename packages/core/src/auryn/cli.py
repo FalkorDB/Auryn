@@ -484,6 +484,97 @@ def impact(base, head, staged, path, graph_name, max_depth, as_json, fail_on,
         raise SystemExit(2)
 
 
+def _fast_depth_projects(graph) -> list[str]:
+    """Projects still at depth='fast' (deep pass pending/unavailable): their call resolution is name-based,
+    so reachability can under-report. Empty on any error (never break the report over a diagnostic)."""
+    try:
+        rows = graph.ro_query("MATCH (p:Project) WHERE p.depth = 'fast' RETURN DISTINCT p.name").result_set
+    except Exception:
+        return []
+    return sorted({str(r[0]) for r in rows if r and r[0] is not None})
+
+
+@cli.command("reachable-cves", hidden=True)  # works, but not advertised yet
+@click.argument("path", default=".")
+@click.option("--graph-name", default=None, help="Graph to resolve against. Default: the graph of that repository.")
+@click.option("--all", "show_all", is_flag=True, default=False, help="Also list the CVEs that are NOT reachable.")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Emit the raw JSON report (for a PR bot).")
+@click.option("--host", default=None, help="FalkorDB host. Default: the configured backend (local starts on demand).")
+@click.option("--port", default=None, type=int, help="FalkorDB port (only with --host).")
+@click.option("--username", default=None, help="FalkorDB username, if auth is enabled.")
+@click.option("--password", default=None, help="FalkorDB password, if auth is enabled.")
+@click.option("--ssl", is_flag=True, default=False, help="Connect to FalkorDB over TLS.")
+def reachable_cves_cmd(path, graph_name, show_all, as_json, host, port, username, password, ssl) -> None:
+    """"Which dependency CVEs can my code actually REACH?" -- the vulnerabilities worth acting on.
+
+    Reads the dependency manifests in the tree (an SBOM), looks each up in the public OSV database,
+    and keeps only the CVEs whose package is reachable from an entrypoint (HTTP/gRPC handler or main)
+    in the ingested graph -- filtering the lockfile noise an ordinary scanner floods you with. Report
+    time only; nothing is written to the graph. See auryn/core/reachable_cves.py."""
+    import json as _json
+
+    from auryn.core.osv import query_vulns
+    from auryn.core.project import resolve_project_root
+    from auryn.core.reachable_cves import reachable_cves as _reachable
+    from auryn.core.sbom import read_sbom
+
+    target = resolve_project_root(path)
+    errors: list[str] = []  # anything that makes the scan INCOMPLETE: unreadable manifests, OSV failures
+    deps = read_sbom(str(target), errors=errors)
+    if not deps:
+        click.echo("[]" if as_json else f"No dependency manifests found under {target}.")
+        return
+    client = connect_client(_resolve_connection(host, port, username, password, ssl))
+    gname = graph_name or _graph_of(target)
+    if gname not in client.list_graphs():
+        raise click.ClickException(
+            f"{target} isn't indexed (no graph {gname!r}). Index it first: auryn ingest dir {target}")
+    g = client.select_graph(gname)
+    vulns = query_vulns(deps, errors=errors)
+    rows = _reachable(GraphWriter(g), vulns)
+    reachable = [r for r in rows if r.reachable]
+    fast = _fast_depth_projects(g)  # name-based call resolution may miss edges -> under-report reachability
+    # An incomplete scan (unreadable manifest, OSV failure, or a not-yet-deep graph) must never read as a
+    # clean result -- warn on stderr so --json stdout stays pure.
+    if errors:
+        click.echo(click.style(
+            f"warning: {len(errors)} lookup(s)/manifest(s) failed — results are INCOMPLETE, not a clean "
+            "bill of health. First: " + errors[0], fg="yellow"), err=True)
+    if fast:
+        click.echo(click.style(
+            f"warning: {', '.join(fast)} still at 'fast' depth — some calls (dynamic/cross-module dispatch) "
+            "may be unresolved, so reachability can under-report. Re-run after the deep pass.", fg="yellow"),
+            err=True)
+
+    if as_json:
+        shown = rows if show_all else reachable
+        click.echo(_json.dumps([{
+            "package": r.vuln.dep.name, "version": r.vuln.dep.version, "ecosystem": r.vuln.dep.ecosystem,
+            "cve": r.vuln.id, "severity": r.vuln.severity, "reachable": r.reachable, "via": r.via,
+            "symbol_confirmed": r.symbol_confirmed, "summary": r.vuln.summary, "manifest": r.vuln.dep.manifest,
+        } for r in shown], indent=2))
+        return
+
+    click.echo(f"{len(deps)} dependencies · {len(rows)} known CVEs · "
+               f"{click.style(str(len(reachable)), bold=True)} reachable from an entrypoint "
+               f"({len(rows) - len(reachable)} filtered as unreachable)")
+    if not reachable:
+        msg = "None of the known CVEs are reachable from an entrypoint."
+        click.echo(msg if not osv_errors else msg + " (but some OSV lookups failed — see warning above)")
+    for r in reachable:
+        sev = (r.vuln.severity or "").upper()
+        tag = click.style(f"[{sev or '—'}]", fg={"CRITICAL": "red", "HIGH": "red", "MODERATE": "yellow"}.get(sev))
+        conf = click.style(" ✓symbol", fg="green") if r.symbol_confirmed else ""
+        click.echo(f"  {tag} {r.vuln.dep.name}=={r.vuln.dep.version or '?'}  {r.vuln.id}{conf}")
+        if r.vuln.summary:
+            click.echo(f"      {r.vuln.summary}")
+        click.echo(f"      reached via {r.via}")
+    if show_all:
+        for r in rows:
+            if not r.reachable:
+                click.echo(f"  [not reachable] {r.vuln.dep.name} {r.vuln.id} [{r.vuln.severity or '—'}]")
+
+
 @cli.command("serve")
 @click.option("--port", type=int, default=None, help="Port to bind. Default: a random free loopback port.")
 @click.option("--db-path", default=None, help="RDB store path. Default: ~/.auryn/store.db.")

@@ -74,6 +74,7 @@ dependencies = [
     "auryn-http==0.1.0",
     "auryn-orm==0.1.0",
     "auryn-grpc==0.1.0",
+    "auryn-graphql==0.1.0",
     "auryn-events==0.1.0",
     # deployment
     "auryn-docker==0.1.0",
@@ -131,6 +132,7 @@ auryn-sql = { workspace = true }
 auryn-http = { workspace = true }
 auryn-orm = { workspace = true }
 auryn-grpc = { workspace = true }
+auryn-graphql = { workspace = true }
 auryn-events = { workspace = true }
 auryn-docker = { workspace = true }
 auryn-compose = { workspace = true }
@@ -164,6 +166,7 @@ dev = [
     "auryn-http",
     "auryn-orm",
     "auryn-grpc",
+    "auryn-graphql",
     "auryn-events",
     "auryn-docker",
     "auryn-compose",

@@ -7,6 +7,19 @@ All notable changes to Auryn are documented here. The format is based on
 ## [Unreleased]
 
 ### Added
+- **GraphQL seam — new `auryn-graphql` plugin (#951).** A client's GraphQL operation now links to
+  the resolver that serves it, across languages and repos. Each schema root field
+  (`Query`/`Mutation`/`Subscription`) is an `APIEndpoint` keyed by its coordinate (`route`
+  `Query.user`, `http_method` `QUERY`/`MUTATION`/`SUBSCRIPTION`, `protocol` `graphql`), so the seam
+  reuses the HTTP vocabulary with no new labels or edge types: `client -CALLS_API-> APIEndpoint
+  <-EXPOSES_ENDPOINT- resolver`, plus `INVOKES {via: graphql}`. Graph traversals (`related`, `path_between`,
+  `auryn impact`) cross the GraphQL boundary as they do HTTP. Reads the schema from `.graphql`/`.gql`/
+  `.graphqls` files and `gql` literals; clients from `gql` documents inline or as a module-level
+  constant (`useQuery(GET_USER)`); resolvers from methods on root types (Strawberry, graphql-ruby,
+  Graphene, gqlgen), Ariadne `@query.field` and graphql-js/Apollo resolver maps. Safe across repos
+  sharing one graph: ingesting one repo never drops another's links or schema. Root fields only in
+  this version. Install with `auryn-core[graphql]` (included in `falkordb-auryn`); toggle with
+  `auryn hooks disable graphql-schema`.
 - **Rust: type aliases are nodes, and calls and impls resolve through them.** `type CowBTree<..> =
   PageTree<..>;` becomes a `TypeAlias` node (with the right-hand side as `aliased`) and a `DEPENDS_ON`
   to the type it names. `CowBTree::from_sorted()`, a `t: Tree` receiver, and `impl Default for
@@ -67,6 +80,8 @@ All notable changes to Auryn are documented here. The format is based on
   http2.Framer.ReadFrame` now resolves end-to-end.
 
 ### Fixed
+- **`ask` resolves a node id passed back to it.** When a name is ambiguous, `ask` lists candidates with `id=<id>` and says to "call again with one qualified name (or id)". Passing one of those ids back split it at the first `(`, so `ask` answered for a word from the parameter list instead: `who calls rust://..pending.method.get_node_attribute(nodeid,u16)` returned the callers of struct `NodeId`, and a Python `..func.dataset_dir(cache,sf)` answered for `cache`. `ask` now takes a written-out id whole, including parameter lists with spaces (`&dyn sink`), generic arity markers (``pagetree`1``), and an id wrapped in backticks or `(...)`. On the FalkorDB graph, 400 of 400 sampled callable ids now answer for the right node. Before the fix, the same sweep aborted on a query timeout.
+- **MCP: reading a graph that was never built returns the empty-graph hint, not a Redis error.** On a fresh install, or after a `FLUSHALL` wiped the graph (a dev server shared with test runs), the session's graph key does not exist. `locate` (its default text form), `related`, `get_entities`, `run_cypher` and the other read tools then failed with FalkorDB's `Invalid graph operation on empty key`, which gives an agent nothing to act on. They now answer with the hint `auryn_status` gives, which names the recovery step (`index_repository(path='.')`, or `list_graphs` when it is exposed). Only the JSON form of `locate` handled this before.
 - **Rust: a bare call routed through a local `let` binding no longer edges to a same-named project function (#934).** A `let callback = …; callback();` (and `if/while let`, `for`, `match` arms, let-chains, closures, block-local items) shadows a project function of the same name; the call now counts as unresolved instead of a false `CALLS` edge. A block-level `use crate::f` that provably names an authored crate-entry function restores a static edge. Extends #924 to local scopes.
 - **Rust: a foreign impl no longer attaches to a same-named project type through a nested `use` group (#936).** `use std::{collections::{BTreeMap as Map}}` was only partially expanded, so the alias failed to bind and `impl Trait for Map` picked up `IMPLEMENTS`/`HAS_METHOD` edges on an unrelated project struct named `Map`. The whole `use` tree is now flattened to qualified paths (aliases, absolute `::` prefixes, grouped `self`, globs), with malformed entries dropped so valid siblings still resolve.
 - **Rust and C#: a resync without rust-analyzer / Roslyn no longer rebuilds the fast graph.** When

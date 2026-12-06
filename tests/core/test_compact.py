@@ -241,6 +241,49 @@ def test_ask_unknown_symbol_says_so(graph):
     assert ask_mod.ask(graph, "who calls frobnicate").startswith("no symbol in")
 
 
+_GET_A = "rust://p/crate/lib.c.struct.graph.method.fetch(nodeid,&dyn sink,vec<u8>)"
+_GET_B = "rust://p/crate/lib.c.struct.pending`1.method.fetch(nodeid,u16)"  # a generic type: `1
+
+
+def _seed_ids(graph) -> None:
+    # Two same-named methods (so `ask` answers with an id list) whose ids carry parameter types:
+    # `nodeid` also names a type, and one id has a space inside its parentheses.
+    graph.query(
+        """
+        CREATE (f:File {id:'f', path:'src/lib.rs'}),
+               (n:Struct {id:'rust://p/crate/lib.c.struct.nodeid', name:'NodeId', line_start:3}),
+               (a:Method {id:$a, name:'fetch', line_start:10}),
+               (b:Method {id:$b, name:'fetch', line_start:20}),
+               (c:Function {id:'rust://p/crate/lib.c.fn.use_a()', name:'use_a', line_start:30}),
+               (d:Function {id:'rust://p/crate/lib.c.fn.use_b()', name:'use_b', line_start:40})
+        CREATE (f)-[:DEFINES]->(n), (f)-[:DEFINES]->(a), (f)-[:DEFINES]->(b), (f)-[:DEFINES]->(c),
+               (f)-[:DEFINES]->(d), (c)-[:CALLS {resolution:'resolved'}]->(a),
+               (d)-[:CALLS {resolution:'resolved'}]->(b)
+        """,
+        {"a": _GET_A, "b": _GET_B},
+    )
+
+
+@pytest.mark.parametrize(
+    "template",
+    ["who calls {}", "callers of {}?", "{}", "what does {} call", "who calls `{}`", "who calls ({})?"],
+)
+@pytest.mark.parametrize(("node_id", "caller"), [(_GET_A, "use_a"), (_GET_B, "use_b")])
+def test_ask_accepts_the_node_id_its_ambiguity_reply_lists(graph, template, node_id, caller):
+    # The ambiguity reply says "call again with one qualified name (or id)". Passing an id back must
+    # answer for THAT node, not for a word cut out of its parameter list (`nodeid` -> struct NodeId).
+    # The "(... )" wrapper form must work too: a valid id's brackets balance, so a trailing wrapper `)`
+    # isn't part of it.
+    _seed_ids(graph)
+    listing = ask_mod.ask(graph, "who calls fetch")
+    assert f"id={node_id}" in listing
+    text = ask_mod.ask(graph, template.format(node_id))
+    assert "NodeId" not in text.splitlines()[0]
+    assert not text.lstrip().startswith("'")  # resolved to the one node, not re-listed as ambiguous
+    if template.startswith(("who", "callers")):
+        assert caller in text
+
+
 # -- call-site evidence on the compact line (#791's CALLS `lines`) --------------------------------
 
 
