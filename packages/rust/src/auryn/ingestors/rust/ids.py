@@ -11,7 +11,10 @@ impl's `fn area`; the trait suffix keeps those two Method ids from colliding."""
 
 from __future__ import annotations
 
+from urllib.parse import quote
+
 _KIND_SLUG = {"Struct": "struct", "Enum": "enum", "Interface": "trait", "TypeAlias": "type"}
+IMPL_SPECIALIZATION_MARKER = "#impl="
 
 
 def project_id(project_name: str) -> str:
@@ -63,11 +66,17 @@ def function_id(scope_id: str, name: str, param_types: list[str]) -> str:
     return f"{scope_id}.fn.{name.lower()}({signature})"
 
 
-def method_id(owner_type_id: str, name: str, param_types: list[str], trait_name: str | None = None) -> str:
+def method_id(owner_type_id: str, name: str, param_types: list[str], trait_name: str | None = None,
+              *, specialization: tuple[str, ...] = ()) -> str:
     signature = ",".join((t or "").lower() for t in param_types)
     base = f"{owner_type_id}.method.{name.lower()}({signature})"
     # A trait-impl method is discriminated by the trait so it can't collide with an inherent one.
-    return f"{base}#{trait_name.lower()}" if trait_name else base
+    if trait_name:
+        base = f"{base}#{trait_name.lower()}"
+    if any(specialization):
+        encoded = ":".join(quote(args, safe="") for args in specialization)
+        base = f"{base}{IMPL_SPECIALIZATION_MARKER}{encoded}"
+    return base
 
 
 def field_id(owner_type_id: str, name: str) -> str:

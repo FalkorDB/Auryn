@@ -108,6 +108,7 @@ class RawType:
     variants: list[RawVariant] = field(default_factory=list)  # Enum only
     trait_methods: list[RawFunction] = field(default_factory=list)  # Interface only (sig + default)
     aliased: str = ""  # TypeAlias only: the right-hand type as written (`PageTree<Leaf<N>, B>`)
+    alias_specialization: str = ""  # specialized generic arguments of the alias target
     source: str = ""
     doc: str = ""  # shared `doc` property: the leading `///`/`//`/`/** */` comment, cleaned
     line_start: int = 0
@@ -121,6 +122,8 @@ class RawImpl:
     type_path: str | None = None  # the `Self` type's written path when QUALIFIED, generics stripped
     # (`orx_tree::DynNode` for `impl Tr for orx_tree::DynNode<'_, T>`); None for a bare `impl Tr for X`.
     # Lets resolution key an impl-for-foreign-type's method stub by the real crate path (#861).
+    self_specialization: str = ""
+    trait_specialization: str = ""
     type_parameters: list[str] = field(default_factory=list)  # the impl block's own generics (`impl<T>
     # Foo<T>` -> [T]); a method dispatching on one can't be statically resolved to a concrete method (#792)
     methods: list[RawFunction] = field(default_factory=list)

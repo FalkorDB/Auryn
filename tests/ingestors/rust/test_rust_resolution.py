@@ -16,7 +16,7 @@ import pytest
 
 from auryn.ingestors.rust.file_parser import parse_source
 from auryn.ingestors.rust import resolution
-from auryn.ingestors.rust.ids import crate_id, project_id
+from auryn.ingestors.rust.ids import IMPL_SPECIALIZATION_MARKER, crate_id, project_id
 
 _PROJ = project_id("demo")
 # The implicit repo-root crate every root-level `.rs` fixture maps to (cargo.KIND_LIB, name "crate").
@@ -1053,7 +1053,10 @@ def test_nested_use_alias_keeps_foreign_impl_off_same_named_project_type():
     })
     owner = "~.externtype.std.collections.btreemap"
     assert set(_edges(edges, "IMPLEMENTS")) == {(owner, "~.trait.inspect")}
-    method_owners = {src for src, dst in _edges(edges, "HAS_METHOD") if dst.endswith(".method.inspect()#inspect")}
+    method_owners = {
+        src for src, dst in _edges(edges, "HAS_METHOD")
+        if dst.partition(IMPL_SPECIALIZATION_MARKER)[0].endswith(".method.inspect()#inspect")
+    }
     assert method_owners == {owner}
 
 
@@ -1368,3 +1371,86 @@ def test_a_chain_into_a_foreign_alias_reaches_its_local_impl():
     calls = _edges(edges, "CALLS")
     assert any(s == "~.fn.go()" and t.endswith("method.tally()#tally") for s, t in calls)
     assert any(s == "~.struct.h.method.n()" and t.endswith("method.tally()#tally") for s, t in calls)
+
+
+@pytest.mark.parametrize("source, method", [
+    ("""
+        struct Slot<T>(T);
+        impl Slot<u8> { fn read(&self) { } }
+        impl Slot<String> { fn read(&self) { } }
+    """, "read"),
+    ("""
+        trait Value<const N: u8> { fn value(&self); }
+        struct Switch;
+        impl Value<1> for Switch { fn value(&self) { } }
+        impl Value<2> for Switch { fn value(&self) { } }
+    """, "value"),
+    ("""
+        struct Slot<T>(T);
+        type ByteSlot = Slot<u8>;
+        type TextSlot = Slot<String>;
+        impl ByteSlot { fn read(&self) { } }
+        impl TextSlot { fn read(&self) { } }
+    """, "read"),
+    ("""
+        struct Pair<A, B>(A, B);
+        type Forward<A, B> = Pair<A, B>;
+        type Reverse<A, B> = Pair<B, A>;
+        impl Forward<u8, u16> { fn read(&self) { } }
+        impl Reverse<u8, u16> { fn read(&self) { } }
+    """, "read"),
+    ("""
+        trait Read { fn read(&self); }
+        struct Slot<T>(T);
+        impl Read for Slot<u8> { fn read(&self) { } }
+        impl Read for &Slot<u8> { fn read(&self) { } }
+    """, "read"),
+])
+def test_specialized_impl_methods_have_separate_ids(source, method):
+    raw = parse_source(source.encode(), "lib.rs")
+    nodes, _ = _resolve({"lib.rs": source})
+    authored = {
+        node.key["id"] for node in nodes if node.label == "Method"
+        and node.properties["name"] == method and ".struct." in node.key["id"]
+    }
+    locations = {
+        loc.id for loc in resolution.callable_locations([raw], _PROJ)
+        if loc.name == method and ".struct." in loc.id
+    }
+    assert len(authored) == 2
+    assert locations == authored
+
+
+def test_fast_abstains_when_specialized_methods_are_ambiguous():
+    nodes, edges = _resolve({"lib.rs": """
+        struct Slot<T>(T);
+        impl Slot<u8> { fn read(&self) {} }
+        impl Slot<String> { fn read(&self) {} }
+        fn read() {}
+        fn dot(s: &Slot<String>) { s.read(); }
+        fn path(s: &Slot<String>) { Slot::<String>::read(s); }
+    """})
+    callers = {node.key["id"] for node in nodes if node.properties.get("name") in {"dot", "path"}}
+    assert not [edge for edge in edges if edge.rel_type == "CALLS" and edge.from_key["id"] in callers]
+
+
+def test_fast_does_not_fall_back_to_a_function_when_foreign_impls_are_ambiguous():
+    _, edges = _resolve({"lib.rs": """
+        trait Build { fn build() -> Self; }
+        impl Build for std::vec::Vec<u8> { fn build() -> Self { Vec::new() } }
+        impl Build for std::vec::Vec<u16> { fn build() -> Self { Vec::new() } }
+        fn build() {}
+        fn caller() -> Vec<u16> { std::vec::Vec::<u16>::build() }
+    """})
+    assert not [source for source, _ in _edges(edges, "CALLS") if source == "~.fn.caller()"]
+
+
+def test_blanket_impl_does_not_change_method_id():
+    nodes, _ = _resolve({"lib.rs": """
+        struct Blanket<'a, T, const N: usize>(&'a [T; N]);
+        impl<'a, T, const N: usize> Blanket<'a, T, N> {
+            fn preserved(&self) {}
+        }
+    """})
+    method = _nodes(nodes, "Method")["preserved"]
+    assert method.key["id"].endswith(".struct.blanket`1.method.preserved()")

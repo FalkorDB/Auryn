@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 
 from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.ingestors.rust import cargo, ids
-from auryn.ingestors.rust.raw_model import RawCall, RawConst, RawFunction, RawType, SourceRange
+from auryn.ingestors.rust.raw_model import RawCall, RawConst, RawFunction, RawImpl, RawType, SourceRange
 
 _IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 # ADR 0004 -- classifying an unresolved (nameable) call. A path whose leading segment is one of
@@ -202,14 +202,23 @@ class RustGraphIndex:
     project_module_names: set = field(default_factory=set)
 
 
-def make_type_stub(type_id: str, kind: str, name: str, fields: list, type_parameters=(), aliased: str = "") -> _TypeEntry:
+def make_type_stub(type_id: str, kind: str, name: str, fields: list, type_parameters=(),
+                   aliased: str = "", alias_specialization: str = "") -> _TypeEntry:
     """A lightweight `_TypeEntry` for a NON-emit type the seed provides: id/kind/name (to point an
     edge at it) + `fields` (name/type) so an emit method whose receiver is this type can still resolve
     field-typed calls + `type_parameters` so an emit method on this (generic) receiver still flags
     dynamic dispatch exactly as a full ingest would (incremental == full, #792). Never emitted."""
     return _TypeEntry(type_id=type_id, kind=kind, name=name, scope_id="", scope_label="",
                       file_id="", raw=RawType(kind=kind, name=name, fields=fields,
-                                              type_parameters=list(type_parameters), aliased=aliased))
+                                              type_parameters=list(type_parameters), aliased=aliased,
+                                              alias_specialization=alias_specialization))
+
+
+def _impl_method_id(owner_id: str, impl: RawImpl, method: RawFunction, walk: _AliasWalk) -> str:
+    return ids.method_id(
+        owner_id, method.name, [p.type for p in method.parameters], trait_name=impl.trait_name,
+        specialization=(impl.self_specialization, impl.trait_specialization, *walk.specializations),
+    )
 
 
 def resolve(raw_files, project_id: str) -> Iterator[GraphNode | GraphEdge]:
@@ -286,8 +295,8 @@ def callable_locations(raw_files, project_id: str) -> list[CallableLocation]:
     no_alias_index = _without_aliases(type_index)
     for impl_file_id, impl, impl_uses in c.impls:
         qualified, explicit = _foreign_type_qualified(impl, impl_uses, no_alias_index, project_modules)
-        owner, _ = (None, None) if explicit else _bind_type(_resolve_target(impl.type_name, type_index),
-                                                             type_index, project_modules)
+        owner, walk = (None, _AliasWalk()) if explicit else _bind_type(
+            _resolve_target(impl.type_name, type_index), type_index, project_modules)
         if owner is None:
             # Foreign-type impl (#861): key the methods under the SAME per-crate stub id the full
             # pass authors, so deep-pass CALLS edges land on the real nodes (byte-identical ids).
@@ -295,12 +304,10 @@ def callable_locations(raw_files, project_id: str) -> list[CallableLocation]:
                 continue
             stub_tid = ids.foreign_type_id(cid_of_fid.get(impl_file_id, ""), qualified)
             for m in impl.methods:
-                add(ids.method_id(stub_tid, m.name, [p.type for p in m.parameters], trait_name=impl.trait_name),
-                    "Method", impl_file_id, m)
+                add(_impl_method_id(stub_tid, impl, m, walk), "Method", impl_file_id, m)
             continue
         for m in impl.methods:
-            add(ids.method_id(owner.type_id, m.name, [p.type for p in m.parameters], trait_name=impl.trait_name),
-                "Method", impl_file_id, m)
+            add(_impl_method_id(owner.type_id, impl, m, walk), "Method", impl_file_id, m)
     for scope_id, _scope_label, fid, fn in c.funcs:
         add(ids.function_id(scope_id, fn.name, [p.type for p in fn.parameters]), "Function", fid, fn)
     return out
@@ -473,7 +480,7 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
             foreign_defs.add((impl_file_id, stub_id))
         impl_methods.append((owner, impl, impl_file_id))
         for m in impl.methods:
-            mid = ids.method_id(owner.type_id, m.name, [p.type for p in m.parameters], trait_name=impl.trait_name)
+            mid = _impl_method_id(owner.type_id, impl, m, walk)
             callables.append(_Callable(mid, "Method", owner.scope_id, owner.type_id, owner.kind, owner.type_id, m,
                                        file_id=impl_file_id, impl_generics=tuple(impl.type_parameters),
                                        impl_alias_ids=walk.via))
@@ -631,6 +638,7 @@ def _emit_type(e: _TypeEntry) -> Iterator[GraphNode | GraphEdge]:
         props["supertraits"] = list(rt.supertraits)
     elif e.kind == "TypeAlias":
         props["aliased"] = rt.aliased
+        props["alias_specialization"] = rt.alias_specialization
     yield GraphNode(e.kind, {"id": e.type_id}, props)
     yield GraphEdge("HAS_TYPE", e.scope_label, {"id": e.scope_id}, e.kind, {"id": e.type_id})
     yield GraphEdge("DEFINED_IN", e.kind, {"id": e.type_id}, "File", {"id": e.file_id})
@@ -734,6 +742,7 @@ class _AliasWalk:
     owner: _TypeEntry | None = None
     foreign: tuple[str, ...] = ()
     names: tuple[str, ...] = ()  # the traversed aliases' names (a local `impl Tr for Map` stub is keyed by one)
+    specializations: tuple[str, ...] = ()  # concrete generic arguments contributed by aliases
 
 
 # A type path, optionally absolute (`::std::collections::HashMap`).
@@ -770,6 +779,7 @@ def _walk_alias(e: _TypeEntry | None, type_index: dict[str, list[_TypeEntry]],
     its last segment. A bare name with no project type (`HashMap`, brought in by a `use`) is foreign."""
     via: list[str] = []
     names: list[str] = []
+    specializations: list[str] = []
     seen: set[str] = set()
     while e is not None and e.kind == "TypeAlias":
         if e.type_id in seen:
@@ -785,8 +795,10 @@ def _walk_alias(e: _TypeEntry | None, type_index: dict[str, list[_TypeEntry]],
         if nxt is None:
             # a project-rooted miss is intra-project dangling: no owner, and nothing foreign to name
             return _AliasWalk(tuple(via), foreign=() if project_rooted else tuple(segs), names=tuple(names))
+        if e.raw.alias_specialization:
+            specializations.append(e.raw.alias_specialization)
         e = nxt
-    return _AliasWalk(tuple(via), owner=e, names=tuple(names))
+    return _AliasWalk(tuple(via), owner=e, names=tuple(names), specializations=tuple(specializations))
 
 
 def _bind_type(e: _TypeEntry | None, type_index, project_modules=frozenset()) -> tuple[_TypeEntry | None, _AliasWalk]:
@@ -824,9 +836,12 @@ def _without_aliases(type_index: dict[str, list[_TypeEntry]]) -> dict[str, list[
     return {name: entries for name, entries in out.items() if entries}
 
 
-def _method_on_type(type_id: str, name: str, method_index) -> str | None:
-    matches = [c for c in method_index.get(name, []) if c[0] == type_id]
-    return sorted(matches, key=lambda c: c[1])[0][1] if matches else None
+def _method_on_type(type_id: str, name: str, method_index) -> tuple[str | None, bool]:
+    """Return the fast target and whether specialization makes the call ambiguous."""
+    matches = {candidate[1] for candidate in method_index.get(name, ()) if candidate[0] == type_id}
+    if len(matches) > 1 and any(ids.IMPL_SPECIALIZATION_MARKER in mid for mid in matches):
+        return None, True  # let the deep pass resolve the receiver and trait arguments
+    return min(matches, default=None), False
 
 
 def _use_path_for(name: str, uses) -> str | None:
@@ -888,7 +903,7 @@ def _qualified_receiver_path(type_text: str | None) -> str | None:
 
 def _foreign_method(name: str, method_index, *, owner_type_id: str | None = None,
                     owner_name: str | None = None, arg_count: int | None = None,
-                    require_self: bool = False) -> str | None:
+                    require_self: bool = False) -> tuple[str | None, bool]:
     """A method some local `impl ... for <foreign type>` block defined (#861), on a foreign-type
     stub (ids carry the `.externtype.` marker). `owner_type_id` matches the EXACT per-crate stub
     (a fully-qualified receiver/path -- disambiguates two same-leaf foreign types, #886);
@@ -905,10 +920,10 @@ def _foreign_method(name: str, method_index, *, owner_type_id: str | None = None
         cands = [c for c in cands if c[4]]
     if arg_count is not None:
         cands = [c for c in cands if c[3] == arg_count]
-    by_id: dict[str, tuple] = {}
-    for c in cands:
-        by_id.setdefault(c[1], c)
-    return next(iter(by_id)) if len(by_id) == 1 else None
+    matches = {candidate[1] for candidate in cands}
+    if len(matches) > 1 and any(ids.IMPL_SPECIALIZATION_MARKER in mid for mid in matches):
+        return None, True
+    return (next(iter(matches)) if len(matches) == 1 else None), False
 
 
 def _referenced_names(type_text: str | None) -> list[str]:
@@ -994,14 +1009,18 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
     if call.kind == "path":
         q = call.qualifier
         if q in ("Self", "self", None) and cal.self_type_id:
-            mid = _method_on_type(cal.self_type_id, call.name, method_index)
+            mid, ambiguous = _method_on_type(cal.self_type_id, call.name, method_index)
+            if ambiguous:
+                return None
             if mid:
                 return mid, "Method", {}
         elif q:
             tgt = _resolve_target(q, type_index)
             owner, walk = _bind_type(tgt, type_index, project_modules)
             if owner is not None:
-                mid = _method_on_type(owner.type_id, call.name, method_index)
+                mid, ambiguous = _method_on_type(owner.type_id, call.name, method_index)
+                if ambiguous:
+                    return None
                 if mid:
                     return mid, "Method", {"receiver_type": owner.name}
             else:
@@ -1012,12 +1031,16 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
                 # may pass the receiver as the first argument, so arg_count isn't comparable).
                 qpath = _qualified_receiver_path(call.path)
                 if qpath is not None:
-                    mid = _foreign_method(call.name, method_index,
-                                          owner_type_id=ids.foreign_type_id(caller_crate_id, qpath))
+                    mid, ambiguous = _foreign_method(
+                        call.name, method_index, owner_type_id=ids.foreign_type_id(caller_crate_id, qpath))
+                    if ambiguous:
+                        return None
                     if mid:
                         return mid, "Method", {"receiver_type": q}
                 for owner_name in dict.fromkeys((q, *walk.names)):  # `Alias = Map` + `impl Tr for Map`
-                    mid = _foreign_method(call.name, method_index, owner_name=owner_name)
+                    mid, ambiguous = _foreign_method(call.name, method_index, owner_name=owner_name)
+                    if ambiguous:
+                        return None
                     if mid:
                         return mid, "Method", {"receiver_type": owner_name}
                 if walk.foreign:
@@ -1036,7 +1059,7 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
     recv = call.receiver
     if recv == "self":
         if cal.self_type_id:
-            mid = _method_on_type(cal.self_type_id, call.name, method_index)
+            mid, _ = _method_on_type(cal.self_type_id, call.name, method_index)
             if mid:
                 return mid, "Method", {}
         return None  # a missing method on our own type -> intra-project dangling -> drop
@@ -1048,7 +1071,9 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
             for tn in names:
                 owner, walks[tn] = _bind_type(_resolve_target(tn, type_index), type_index, project_modules)
                 if owner is not None:
-                    mid = _method_on_type(owner.type_id, call.name, method_index)
+                    mid, ambiguous = _method_on_type(owner.type_id, call.name, method_index)
+                    if ambiguous:
+                        return None
                     if mid:
                         return mid, "Method", {"receiver_type": owner.name}
             # A foreign receiver type whose method a local `impl Trait for <foreign>` block defined
@@ -1058,15 +1083,19 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
             # skip associated fns, arity-disambiguate (#872); a tie falls through to the placeholder.
             qpath = _qualified_receiver_path(rtype)
             if qpath is not None:
-                mid = _foreign_method(call.name, method_index,
-                                      owner_type_id=ids.foreign_type_id(caller_crate_id, qpath),
-                                      arg_count=call.arg_count, require_self=True)
+                mid, ambiguous = _foreign_method(
+                    call.name, method_index, owner_type_id=ids.foreign_type_id(caller_crate_id, qpath),
+                    arg_count=call.arg_count, require_self=True)
+                if ambiguous:
+                    return None
                 if mid:
                     return mid, "Method", {"receiver_type": qpath.rsplit("::", 1)[-1]}
             for tn in names:
                 for owner_name in dict.fromkeys((tn, *walks[tn].names)):  # `Alias = Map` + `impl Tr for Map`
-                    mid = _foreign_method(call.name, method_index, owner_name=owner_name,
-                                          arg_count=call.arg_count, require_self=True)
+                    mid, ambiguous = _foreign_method(call.name, method_index, owner_name=owner_name,
+                                                     arg_count=call.arg_count, require_self=True)
+                    if ambiguous:
+                        return None
                     if mid:
                         return mid, "Method", {"receiver_type": owner_name}
             # Receiver's type is known but no project type owns the method. If its head (outermost)

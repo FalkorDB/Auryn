@@ -198,6 +198,41 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                     out.append(txt(ident))
         return out
 
+    def specialized_arguments(node, declaration) -> str:
+        """Canonical written arguments when a type or trait applies a generic constraint."""
+        reference = []
+        while node is not None and node.type == "reference_type":
+            target = fieldn(node, "type")
+            reference.extend(txt(child) for child in node.children if child != target and "comment" not in child.type)
+            node = target
+        args = fieldn(node, "type_arguments")
+        if args is None:
+            return ""
+        arguments = [arg for arg in args.named_children if "comment" not in arg.type]
+        if not arguments:
+            return ""
+        params = fieldn(declaration, "type_parameters")
+        bound = [txt(fieldn(p, "name")) for p in params.named_children if fieldn(p, "name")] if params else []
+        names = [txt(arg) for arg in arguments]
+        named_args = [name for name in names if name != "'_"]
+        forwards_in_order = declaration.type != "type_item" or names == bound
+        if not reference and forwards_in_order and len(set(named_args)) == len(named_args) and all(
+            name in bound for name in named_args
+        ):
+            return ""  # `impl<'a, T, const N: usize> Item<'a, T, N>` is unspecialized
+
+        def tokens(part):
+            if "comment" in part.type:
+                return
+            if not part.children or part.type.endswith("_literal"):
+                yield txt(part)
+            else:
+                for child in part.children:
+                    yield from tokens(child)
+
+        encoded = ", ".join(" ".join(tokens(arg)) for arg in arguments)
+        return " ".join([*reference, f"<{encoded}>"])
+
     def parameters(params_node) -> tuple[list[RawParameter], str | None]:
         """(non-self parameters, self_kind) where self_kind is value/ref/mut_ref or None."""
         if params_node is None:
@@ -609,6 +644,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             visibility=visibility(node),
             type_parameters=type_parameters(node),
             aliased=type_text(fieldn(node, "type")),
+            alias_specialization=specialized_arguments(fieldn(node, "type"), node),
             source=txt(node),
             doc=doc_of(node),
             line_start=ls,
@@ -684,6 +720,8 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             type_name=simple_type_name(fieldn(node, "type")) or "",
             trait_name=simple_type_name(fieldn(node, "trait")),
             type_path=scoped_type_path(fieldn(node, "type")),
+            self_specialization=specialized_arguments(fieldn(node, "type"), node),
+            trait_specialization=specialized_arguments(fieldn(node, "trait"), node),
             type_parameters=type_parameters(node),  # `impl<T> Foo<T>` -> [T]; drives dynamic-dispatch flagging
             line_start=ls,
             line_end=le,

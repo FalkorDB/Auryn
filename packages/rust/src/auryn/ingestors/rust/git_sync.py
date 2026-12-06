@@ -16,7 +16,8 @@ from __future__ import annotations
 import itertools
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import partial
 
 from auryn.core.parallel import parse_blobs_ordered
 from auryn.core.graph_model import GraphNode
@@ -24,7 +25,7 @@ from auryn.core.graph_sync import stream_apply
 from auryn.core.registry import LanguageIngestResult
 from auryn.ingestors.rust import cargo, resolution
 from auryn.ingestors.rust.file_parser import parse_source
-from auryn.ingestors.rust.ids import package_id, project_id
+from auryn.ingestors.rust.ids import IMPL_SPECIALIZATION_MARKER, package_id, project_id
 from auryn.ingestors.rust.plugin import EXCLUDED_DIR_NAMES as _EXCLUDED_DIR_NAMES
 from auryn.ingestors.rust.plugin import FILE_SUFFIXES as _FILE_SUFFIXES
 from auryn.ingestors.rust.schema import NODE_SCHEMAS
@@ -257,6 +258,57 @@ def _set_unresolved(node: GraphNode, count: int) -> GraphNode:
     return GraphNode(node.label, node.key, {**node.properties, "unresolved_calls": count})
 
 
+def _specialization_change_forces_full(writer, proj_id, changes, source, target_sha) -> bool:
+    """Rebuild when a changed file can add or remove specialized method candidates.
+
+    Adding a specialization can invalidate a call to an untouched sibling method. Removing
+    one can recover a call that had no edge at all. The incremental reverse-edge closure
+    cannot find both kinds of callers.
+    """
+    present = set(changes.present_paths())
+    if not present and not changes.removed_paths():
+        return False
+
+    prefix = proj_id + "/"
+    bounds = {"lo": prefix, "hi": prefix + chr(0xFFFF)}
+    if writer.ro_query(
+        "MATCH (m:Method) WHERE m.id >= $lo AND m.id < $hi AND m.id CONTAINS $marker "
+        "RETURN m.id LIMIT 1",
+        {**bounds, "marker": IMPL_SPECIALIZATION_MARKER},
+    ).result_set:
+        return True
+    if not present:
+        return False
+
+    changed_impls = False
+    for suffix in _FILE_SUFFIXES:
+        for path, blob in source.list_files(target_sha, suffix, set(_EXCLUDED_DIR_NAMES)):
+            if path not in present:
+                continue
+            data = source.read_blob(blob)
+            if b"impl" not in data and b"type" not in data:
+                continue
+            scopes = [parse_source(data, path)]
+            while scopes:
+                scope = scopes.pop()
+                for impl in scope.impls:
+                    if not impl.methods:
+                        continue
+                    if impl.self_specialization or impl.trait_specialization:
+                        return True
+                    changed_impls = True
+                if any(t.alias_specialization for t in scope.types):
+                    return True
+                scopes.extend(scope.modules)
+
+    # An otherwise bare impl can pick up arguments from an alias in an unchanged file.
+    return changed_impls and bool(writer.ro_query(
+        "MATCH (a:TypeAlias) WHERE a.id >= $lo AND a.id < $hi "
+        "AND a.alias_specialization <> '' RETURN a.id LIMIT 1",
+        bounds,
+    ).result_set)
+
+
 def _route(writer, source, target_sha, ref, current_sha, *, project_name, repo_uri) -> "SyncStats | None":
     """Attempt an incremental resync via the shared engine's git routing; return SyncStats or None
     to fall back to the full recompute. RUST_SPEC sets `provenance_rels`, so route_incremental
@@ -264,8 +316,12 @@ def _route(writer, source, target_sha, ref, current_sha, *, project_name, repo_u
     from auryn.core.incremental_scoped import route_incremental
     from auryn.ingestors.rust.incremental import RUST_SPEC
 
+    spec = replace(
+        RUST_SPEC,
+        force_full_on_changes=partial(_specialization_change_forces_full, writer, project_id(project_name)),
+    )
     s = route_incremental(
-        writer, RUST_SPEC, source, target_sha, ref, current_sha,
+        writer, spec, source, target_sha, ref, current_sha,
         project_name=project_name, repo_uri=repo_uri, logger=logger,
     )
     if s is None:

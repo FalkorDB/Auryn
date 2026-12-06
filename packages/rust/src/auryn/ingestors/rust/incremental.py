@@ -260,10 +260,11 @@ def read_rust_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], n
         "AND t.id >= $lo AND t.id < $hi RETURN t.id, fld.name, fld.type", {"lo": lo, "hi": hi},
     ).result_set:
         fields_by_tid[str(tid)].append(RawField(name=str(fname), type=str(ftype) if ftype is not None else ""))
-    for tid, label, tname, tparams, aliased in writer.ro_query(
+    for tid, label, tname, tparams, aliased, alias_specialization in writer.ro_query(
         f"MATCH (file:File)-[:DEFINES]->(t) WHERE file.id IN $fids "
         f"AND (t:Struct OR t:Enum OR t:Interface OR t:TypeAlias) "
-        f"RETURN DISTINCT t.id, {semantic_label('t')}, t.name, t.type_parameters, t.aliased", {"fids": seed_file_ids},
+        f"RETURN DISTINCT t.id, {semantic_label('t')}, t.name, t.type_parameters, t.aliased, t.alias_specialization",
+        {"fids": seed_file_ids},
     ).result_set:
         if ".externtype." in str(tid):
             # A foreign-type stub (#861) is never in the full pass's type_index -- seeding it would
@@ -277,6 +278,7 @@ def read_rust_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], n
             str(tid), str(label), str(tname), fields_by_tid.get(str(tid), []),
             [str(p) for p in tparams] if tparams else (),
             str(aliased) if aliased is not None else "",  # a TypeAlias's target, so calls through it resolve
+            str(alias_specialization) if alias_specialization is not None else "",
         ))
 
     # Free functions defined by the surviving files -> name -> [(func_id, scope_id)] (scope = the
