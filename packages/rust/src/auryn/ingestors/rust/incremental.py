@@ -61,7 +61,7 @@ _CONTAINMENT_RELS = ("HAS_PACKAGE", "HAS_TARGET", "HAS_MODULE", "HAS_SUBMODULE",
                      "HAS_TYPE", "HAS_FUNCTION", "HAS_METHOD", "HAS_FIELD", "HAS_ENUM_MEMBER",
                      "HAS_PARAMETER", "HAS_CONST")
 _SYMBOL_REF_RELS = ("CALLS", "DEPENDS_ON", "IMPLEMENTS", "EXTENDS")
-_TARGETABLE = ("Struct", "Enum", "Interface", "Function", "Method")
+_TARGETABLE = ("Struct", "Enum", "Interface", "TypeAlias", "Function", "Method")
 
 
 def _scope_key(path: str) -> str:
@@ -122,11 +122,15 @@ def _rust_defined_symbol_ids(raw, proj_id: str) -> list[tuple[str, str]]:
     both file-independent). METHODS are omitted: a method's id depends on its receiver type's id,
     whose scope/arity may live in another (non-emit) file (an `impl` split from its `struct`);
     omitting them just makes methods conservatively 'always changed' (their callers are pulled) --
-    correct, only un-narrowed. A mismatch would at worst over-collect (safe), never miss a removal."""
+    correct, only un-narrowed. A mismatch would at worst over-collect (safe), never miss a removal.
+    TYPE ALIASES are omitted for the same reason: `type P = Pool;` -> `type P = Other;` keeps the
+    alias id but retargets every call/impl bound through it, so its referencers must re-resolve."""
     out: list[tuple[str, str]] = []
 
     def walk(scope, scope_id: str, root_id: str, dotted: str) -> None:
         for rt in getattr(scope, "types", []):
+            if rt.kind == "TypeAlias":
+                continue
             out.append((ids.type_id(scope_id, rt.kind, rt.name, rt.type_parameters), rt.kind))
         for fn in getattr(scope, "functions", []):
             out.append((ids.function_id(scope_id, fn.name, [p.type for p in fn.parameters]), "Function"))
@@ -169,9 +173,10 @@ def read_rust_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], n
         "AND t.id >= $lo AND t.id < $hi RETURN t.id, fld.name, fld.type", {"lo": lo, "hi": hi},
     ).result_set:
         fields_by_tid[str(tid)].append(RawField(name=str(fname), type=str(ftype) if ftype is not None else ""))
-    for tid, label, tname, tparams in writer.ro_query(
-        f"MATCH (file:File)-[:DEFINES]->(t) WHERE file.id IN $fids AND (t:Struct OR t:Enum OR t:Interface) "
-        f"RETURN DISTINCT t.id, {semantic_label('t')}, t.name, t.type_parameters", {"fids": seed_file_ids},
+    for tid, label, tname, tparams, aliased in writer.ro_query(
+        f"MATCH (file:File)-[:DEFINES]->(t) WHERE file.id IN $fids "
+        f"AND (t:Struct OR t:Enum OR t:Interface OR t:TypeAlias) "
+        f"RETURN DISTINCT t.id, {semantic_label('t')}, t.name, t.type_parameters, t.aliased", {"fids": seed_file_ids},
     ).result_set:
         if ".externtype." in str(tid):
             # A foreign-type stub (#861) is never in the full pass's type_index -- seeding it would
@@ -184,6 +189,7 @@ def read_rust_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], n
         idx.types.append(resolution.make_type_stub(
             str(tid), str(label), str(tname), fields_by_tid.get(str(tid), []),
             [str(p) for p in tparams] if tparams else (),
+            str(aliased) if aliased is not None else "",  # a TypeAlias's target, so calls through it resolve
         ))
 
     # Free functions defined by the surviving files -> name -> [(func_id, scope_id)] (scope = the

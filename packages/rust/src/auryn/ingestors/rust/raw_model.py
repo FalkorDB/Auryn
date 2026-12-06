@@ -99,7 +99,7 @@ class RawVariant:
 
 @dataclass
 class RawType:
-    kind: str  # "Struct" | "Enum" | "Interface"
+    kind: str  # "Struct" | "Enum" | "Interface" | "TypeAlias"
     name: str
     visibility: str = "private"
     type_parameters: list[str] = field(default_factory=list)
@@ -107,6 +107,7 @@ class RawType:
     fields: list[RawField] = field(default_factory=list)  # Struct only
     variants: list[RawVariant] = field(default_factory=list)  # Enum only
     trait_methods: list[RawFunction] = field(default_factory=list)  # Interface only (sig + default)
+    aliased: str = ""  # TypeAlias only: the right-hand type as written (`PageTree<Leaf<N>, B>`)
     source: str = ""
     doc: str = ""  # shared `doc` property: the leading `///`/`//`/`/** */` comment, cleaned
     line_start: int = 0

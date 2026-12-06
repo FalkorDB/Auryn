@@ -7,6 +7,15 @@ All notable changes to Auryn are documented here. The format is based on
 ## [Unreleased]
 
 ### Added
+- **Rust: type aliases are nodes, and calls and impls resolve through them.** `type CowBTree<..> =
+  PageTree<..>;` becomes a `TypeAlias` node (with the right-hand side as `aliased`) and a `DEPENDS_ON`
+  to the type it names. `CowBTree::from_sorted()`, a `t: Tree` receiver, and `impl Default for
+  CowBTree` now reach `PageTree`'s methods instead of a fake `extern://rust/CowBTree::..`
+  placeholder or a foreign-type stub. A call through an alias of an external type is named by
+  that type (`Map::new()` with `type Map = HashMap<..>` -> `HashMap::new`). Callers and impl
+  methods bound through an alias carry a `DEPENDS_ON` to it, so retargeting the alias re-resolves
+  them on an incremental resync. A real type wins a name tie over a same-named alias. On FalkorDB:
+  143 aliases, 96 fake placeholders gone, 43 calls newly reach a project method.
 - **Compact, budgeted agent answers + a one-call `ask` tool (#845).** `locate` and the
   natural-language `ask` tool return compact text by default — one `L<line>  name(signature)` line
   per node under its file, with the call-site lines and code that make each answer citable, tests

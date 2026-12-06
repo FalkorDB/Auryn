@@ -707,6 +707,49 @@ def _build_rust(repo: GitRepo) -> list[str]:
     repo.write({"foreign_caller.rs": "pub fn consume() -> i32 {\n    2\n}\n"})
     shas.append(repo.commit("c25 delete the foreign impl -> stub + its methods refcount-GC'd"))
 
+    # -- type alias lifecycle -----------------------------------------------------------------
+    # `P::make()` resolves THROUGH `type P = Pool` to `Pool::make`. The alias lives in its OWN file, so
+    # changing it touches neither the types nor the caller. Editing only the caller keeps the alias in
+    # the SEED (its target must come back from the graph); retargeting only the alias must re-resolve
+    # the untouched caller (its DEPENDS_ON -> TypeAlias puts it in the alias's reverse-dependency
+    # closure, and an alias always counts as changed: its id survives a retarget); deleting the alias leaves no stale TypeAlias, DEPENDS_ON or CALLS.
+    repo.write({
+        "alias_types.rs": (
+            "pub struct Pool;\nimpl Pool {\n    pub fn make() -> i32 {\n        1\n    }\n}\n\n"
+            "pub struct Other;\nimpl Other {\n    pub fn make() -> i32 {\n        2\n    }\n}\n"
+        ),
+        "alias_def.rs": "pub type P = Pool;\n",
+        "alias_caller.rs": "pub fn go() -> i32 {\n    P::make()\n}\n",
+    })
+    shas.append(repo.commit("c26 add type P = Pool (own file) + a caller of P::make() (resolves to Pool::make)"))
+
+    repo.write({"alias_caller.rs": "pub fn go() -> i32 {\n    P::make() + 1\n}\n"})
+    shas.append(repo.commit("c27 edit alias_caller.rs ONLY -> P resolves via the seeded alias"))
+
+    repo.write({"alias_def.rs": "pub type P = Other;\n"})
+    shas.append(repo.commit("c28 retarget type P = Other (alias file ONLY) -> the untouched caller re-resolves"))
+
+    repo.rm("alias_def.rs")
+    shas.append(repo.commit("c29 delete the alias file -> no stale TypeAlias, DEPENDS_ON or CALLS"))
+
+    repo.write({
+        "alias_q.rs": "pub type Q = Pool;\n",
+        "alias_impl.rs": "impl Q {\n    pub fn extra() -> i32 {\n        3\n    }\n}\n",
+    })
+    shas.append(repo.commit("c30 add type Q = Pool + `impl Q` in a third file (extra() lands on Pool)"))
+
+    repo.write({"alias_q.rs": "pub type Q = Other;\n"})
+    shas.append(repo.commit("c31 retarget type Q = Other (alias file ONLY) -> extra() moves to Other"))
+
+    repo.write({
+        "alias_m.rs": "pub type M = std::collections::HashMap<u8, u8>;\n",
+        "alias_m_caller.rs": "pub fn fill() {\n    M::new();\n}\n",
+    })
+    shas.append(repo.commit("c32 add type M = HashMap (foreign) + caller M::new() -> extern HashMap::new"))
+
+    repo.write({"alias_m.rs": "pub type M = std::collections::BTreeMap<u8, u8>;\n"})
+    shas.append(repo.commit("c33 retarget M = BTreeMap (alias file ONLY) -> the caller's extern follows"))
+
     return shas
 
 
