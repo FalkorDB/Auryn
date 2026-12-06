@@ -127,6 +127,7 @@ def _body_brace(text: str, i: int) -> int | None:
     `(...)` groups (directive arguments may hold `{...}` object values). None when the header has no
     body (the next definition starts first)."""
     n = len(text)
+    after_implements = False  # names following `implements` (or `&`) are interfaces, whatever they're called
     while i < n:
         ch = text[i]
         if ch == "{":
@@ -134,10 +135,19 @@ def _body_brace(text: str, i: int) -> int | None:
         if ch == "(":
             i = matching_brace(text, i, "(", ")") + 1
             continue
-        if (ch.isalpha() or ch == "_") and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] in "_@")):
-            if _DEF_WORD.match(text, i):
+        if ch == "&":
+            after_implements = True
+        elif (ch.isalpha() or ch == "_") and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] in "_@")):
+            j = _read_name(text, i)
+            word = text[i:j]
+            directive = i > 0 and text[i - 1] == "@"
+            if word == "implements":
+                after_implements = True
+            elif after_implements and not directive:
+                after_implements = text[_skip_ws(text, j): _skip_ws(text, j) + 1] == "&"
+            elif _DEF_WORD.match(text, i):
                 return None
-            i = _read_name(text, i)
+            i = j
             continue
         i += 1
     return None
@@ -371,11 +381,16 @@ def _host_masked(source: str, hash_comments: bool) -> list[tuple[int, int]]:
                 continue
             i += 1
             continue
-        if stack and stack[-1] == "${" and ch == "}":
-            stack.pop()
-            tpl_start = i + 1
-            i += 1
-            continue
+        if stack and stack[-1] in ("${", "{"):  # code inside an interpolation: track its own braces
+            if ch == "{":
+                stack.append("{")
+                i += 1
+                continue
+            if ch == "}":
+                if stack.pop() == "${":
+                    tpl_start = i + 1  # back in the template's text
+                i += 1
+                continue
         if source.startswith("//", i) or (hash_comments and ch == "#"):
             end = source.find("\n", i)
             end = n if end == -1 else end
@@ -408,6 +423,17 @@ def _host_masked(source: str, hash_comments: bool) -> list[tuple[int, int]]:
             continue
         i += 1
     return masked
+
+
+def mask_host(source: str, hash_comments: bool = False) -> str:
+    """`source` with host comments and string/template contents blanked to spaces (offsets preserved),
+    so brace matching over host code isn't fooled by a `}` inside a string or comment."""
+    chars = list(source)
+    for a, b in _host_masked(source, hash_comments):
+        for k in range(a, b):
+            if chars[k] != "\n":
+                chars[k] = " "
+    return "".join(chars)
 
 
 def _in_masked(ranges: list[tuple[int, int]], pos: int) -> bool:

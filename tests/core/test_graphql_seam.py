@@ -168,7 +168,22 @@ def test_gql_literals_host_comment_and_string_masking():
 
 
 def test_fragment_expansion_is_linear():
-    doc = "query { ...F0 } " + " ".join(
-        f"fragment F{i} on Query {{ f{i} ...F{i + 1} ...F{i + 1} }}" for i in range(40)) + " fragment F40 on Query { end }"
-    got = operation_root_fields(doc)  # 2^40 expansions without memoization
-    assert len(got) == 41 and ("Query", "end") in got
+    # a DAG where two DISTINCT fragments per level share the next level: 2^30 paths without memoization
+    levels = 30
+    frags = []
+    for i in range(levels):
+        nxt = f"...A{i + 1} ...B{i + 1}" if i + 1 < levels else ""
+        frags.append(f"fragment A{i} on Query {{ a{i} {nxt} }}")
+        frags.append(f"fragment B{i} on Query {{ b{i} {nxt} }}")
+    got = operation_root_fields("query { ...A0 ...B0 } " + " ".join(frags))
+    assert set(got) == {("Query", f"{p}{i}") for i in range(levels) for p in "ab"}
+
+
+def test_template_interpolation_with_nested_braces_stays_live():
+    ts = "const t = `x ${ fn({ a: { b: 1 } }) + gql`query { nested }`.length } y`; const Q = gql`query { after }`"
+    assert gql_literals(ts) == ["query { nested }", "query { after }"]
+
+
+def test_parse_sdl_interface_named_like_a_keyword():
+    assert _fields("interface query { user: User }\ntype Query implements query & Node { user: User }") == \
+        {("query", "user"), ("Query", "user")}

@@ -38,8 +38,9 @@ import re
 from collections import Counter
 
 from auryn.core import graphql_seam as gs
-from auryn.core.graph_client import GraphWriter, semantic_label
-from auryn.core.graph_model import GraphEdge, GraphNode, NodeSchema
+from auryn.core.graph_client import SHARED_NODE_LABEL, GraphWriter, semantic_label
+from auryn.core.graph_model import GraphEdge, NodeSchema
+from auryn.core.graph_sync import fingerprint
 
 logger = logging.getLogger("auryn.graphql")
 
@@ -83,9 +84,8 @@ def stitch(writer: GraphWriter, source, target_sha: str) -> dict | None:
     files = dict(source.list_files(target_sha, "", set(_EXCLUDED_DIR_NAMES)))  # path -> blob, no reads
     owner = f"src:{_source_key(source)}"
     speaks = _speaks_graphql(source, files)
-    if speaks is None:
-        logger.warning("GraphQL stitch: a dependency manifest is unreadable; leaving the GraphQL layer as is")
-        return None
+    if speaks is None:  # raise (not return): a failed hook isn't stamped, so the next sync retries it
+        raise OSError("GraphQL stitch: a dependency manifest is unreadable; the GraphQL layer was left as is")
     if speaks:
         writer.setup_schema(_SCHEMA)  # before any read: also brings a fresh graph's key into existence
         project = _this_project(writer, files)
@@ -159,6 +159,9 @@ def stitch(writer: GraphWriter, source, target_sha: str) -> dict | None:
         writer.merge_edges(invokes)
     _recompute_resolved(writer)
 
+    if not complete:  # the safe part is done; fail the hook so it isn't stamped and the next sync retries
+        raise OSError("GraphQL stitch: some files were unreadable; this source's schema and module facts "
+                      "were left as is")
     n_calls = sum(1 for e in links if e.rel_type == "CALLS_API")
     report = {"operations": len(final), "calls_api": n_calls, "exposes": len(links) - n_calls,
               "invokes": len(invokes)}
@@ -201,28 +204,28 @@ def _prior_contribution(writer: GraphWriter, owner: str, files) -> tuple[bool, s
 
 
 def _write_contract(writer: GraphWriter, desired, existing, drop_owner: str | None) -> None:
-    """Apply the contract. Each endpoint's `declared_by` is updated IN ONE QUERY per batch, relative to
-    what's stored at write time (drop this run's recomputed owners -- every `fn:` owner, and this
-    source's when its read was complete -- then add the current ones), so two repos stitching
-    concurrently can't overwrite each other's ownership. An endpoint left with no owner is deleted."""
-    nodes = []
-    for eid, (f, _owners) in desired.items():
-        nodes.append(GraphNode("APIEndpoint", {"id": eid}, {
-            "name": f.field, "route": gs.human_key(f.type_name, f.field), "http_method": _VERB[f.type_name],
-            "returns": f.field_type, "protocol": _PROTOCOL, "provenance": "graphql-schema"}))
-    if nodes:
-        writer.merge_nodes(nodes)
-    rows = [{"id": eid, "owners": sorted(owners)} for eid, (_f, owners) in desired.items()]
-    rows += [{"id": eid, "owners": []} for eid in existing if eid not in desired]
+    """Apply the contract. Each endpoint is created AND its `declared_by` updated in the same statement,
+    relative to what's stored at write time (drop this run's recomputed owners -- every `fn:` owner, and
+    this source's when its read was complete -- then add the current ones). An endpoint this run touched
+    and left owner-less is deleted in that same statement; nothing else is swept. So a concurrent stitch
+    can neither overwrite another's owners nor have its fresh endpoint deleted under it."""
+    keep = "[o IN coalesce(e.declared_by, []) WHERE NOT (o STARTS WITH 'fn:' OR o = $drop) AND NOT o IN r.owners]"
+    rows = []
+    for eid, (f, owners) in desired.items():
+        props = {"name": f.field, "route": gs.human_key(f.type_name, f.field), "http_method": _VERB[f.type_name],
+                 "returns": f.field_type, "protocol": _PROTOCOL, "provenance": "graphql-schema"}
+        rows.append({"id": eid, "owners": sorted(owners), "props": {**props, "_fingerprint": fingerprint(props)}})
     if rows:
         writer.query(
-            "UNWIND $rows AS r MATCH (e:APIEndpoint {id: r.id}) "
-            "SET e.declared_by = [o IN coalesce(e.declared_by, []) "
-            "WHERE NOT (o STARTS WITH 'fn:' OR o = $drop) AND NOT o IN r.owners] + r.owners",
+            f"UNWIND $rows AS r MERGE (e:APIEndpoint {{id: r.id}}) "
+            f"SET e:{SHARED_NODE_LABEL}, e += r.props, e.declared_by = {keep} + r.owners",
             {"rows": rows, "drop": drop_owner or ""})
+    gone = [{"id": eid, "owners": []} for eid in existing if eid not in desired]
+    if gone:
         writer.query(
-            "MATCH (e:APIEndpoint) WHERE e.protocol = $p AND size(coalesce(e.declared_by, [])) = 0 "
-            "DETACH DELETE e", {"p": _PROTOCOL})
+            f"UNWIND $rows AS r MATCH (e:APIEndpoint {{id: r.id}}) SET e.declared_by = {keep} "
+            f"WITH e WHERE size(e.declared_by) = 0 DETACH DELETE e",
+            {"rows": gone, "drop": drop_owner or ""})
 
 
 # ---- the contract ----------------------------------------------------------------------------------
@@ -385,7 +388,7 @@ def _module_facts(text: str, path: str, module_id: str, callables) -> list[str]:
             continue
         name = gs.assigned_name(text, start) or ""
         facts += [f"op\t{name}\t{gs.human_key(t, f)}" for t, f in gs.operation_root_fields(lit)]
-    for root, field, value, pos in _resolver_map_entries(text):
+    for root, field, value, pos in _resolver_map_entries(text, _hash_comments(path)):
         if not inside_callable(pos):
             facts.append(f"map\t{gs.human_key(root, field)}\t{value or ''}")
     return sorted(set(facts))
@@ -600,7 +603,7 @@ def _resolver_map_edges(writer: GraphWriter, callables, index: _Index) -> list[G
     Query: {...} } }`). An entry naming another callable (`user: resolveUser`) links that callable when
     exactly one callable of that name shares the builder's module; otherwise the builder is linked."""
     entries = [(cid, lbl, root, field, value) for cid, lbl, _n, src in callables
-               for root, field, value, _pos in _resolver_map_entries(src)]
+               for root, field, value, _pos in _resolver_map_entries(src, _hash_comments(cid))]
     named = _callables_named(writer, {v for *_x, v in entries if v})
     edges: list[GraphEdge] = []
     for cid, lbl, root, field, value in entries:
@@ -610,7 +613,9 @@ def _resolver_map_edges(writer: GraphWriter, callables, index: _Index) -> list[G
         tid, tlbl = cid, lbl
         if value:
             prefix = cid.rsplit(".func.", 1)[0].rsplit(".class.", 1)[0] + "."
-            same = [(c, cl) for c, cl in named.get(value, []) if c.startswith(prefix)]
+            # a bare reference reaches module-scope functions, never a class member of the same name
+            same = [(c, cl) for c, cl in named.get(value, [])
+                    if c.startswith(prefix) and ".class." not in "." + c[len(prefix):]]
             if len(same) == 1:
                 tid, tlbl = same[0]
         edges.append(_exposes(tlbl, tid, eid, via="resolver-map"))
@@ -644,12 +649,14 @@ def _module_resolver_map_edges(writer: GraphWriter, all_facts, index: _Index) ->
     return edges
 
 
-def _resolver_map_entries(src: str):
+def _resolver_map_entries(src: str, hash_comments: bool = False):
     """(root, field, value identifier | None, block offset) for every `Query: { ... }` block of a
-    resolver-map object literal."""
-    for m in _MAP_TYPE_BLOCK.finditer(src):
+    resolver-map object literal. Matched over the host text with comments and string contents blanked,
+    so a `}` inside a string or a map inside a comment can't cut or fake a block."""
+    masked = gs.mask_host(src, hash_comments)
+    for m in _MAP_TYPE_BLOCK.finditer(masked):
         open_idx = m.end() - 1
-        close = gs.matching_brace(src, open_idx)
+        close = gs.matching_brace(masked, open_idx)
         for key, value in _object_entries(src[open_idx + 1: close]):
             yield m.group(1), key, value, m.start()
 
@@ -672,11 +679,27 @@ def _object_entries(body: str) -> list[tuple[str, str | None]]:
             depth += 1
         elif ch in "}])":
             depth -= 1
-        elif ch in "'\"`":  # skip a string literal
-            q = ch
+        elif ch in "'\"`":  # a string literal: a quoted KEY at an entry start, else skip it
+            q, start = ch, i + 1
             i += 1
             while i < n and body[i] != q:
                 i += 2 if body[i] == "\\" else 1
+            if depth == 0 and at_entry_start and q != "`":
+                k = i + 1
+                while k < n and body[k] in " \t\r\n":
+                    k += 1
+                if k < n and body[k] in ":(":
+                    key = body[start:i]
+                    value = None
+                    if body[k] == ":":
+                        v = k + 1
+                        while v < n and body[v] in " \t\r\n":
+                            v += 1
+                        vm = _IDENT.match(body, v)
+                        if vm and (not body[vm.end():].lstrip() or body[vm.end():].lstrip()[0] == ","):
+                            value = vm.group(0)
+                    entries.append((key, value))
+                    at_entry_start = False
         elif depth == 0 and ch == ",":
             at_entry_start = True
         elif depth == 0 and at_entry_start and (ch.isalpha() or ch in "_$"):

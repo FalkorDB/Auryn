@@ -5,6 +5,7 @@ label or relationship type. Needs FalkorDB."""
 
 from __future__ import annotations
 
+import pytest
 from auryn.core import ingest
 from auryn.core.graph_client import GraphWriter
 from auryn.core.graph_model import GraphEdge, GraphNode
@@ -412,7 +413,8 @@ def test_unreadable_schema_file_keeps_previous_contract(graph):
         def read_blob(self, blob_sha):
             raise OSError("disk hiccup")
 
-    stitch(w, _Broken("/a", {"schema.graphql": _SDL}), "HEAD")
+    with pytest.raises(OSError):  # failed -> not stamped -> the next sync retries
+        stitch(w, _Broken("/a", {"schema.graphql": _SDL}), "HEAD")
     assert _ops(graph) == 3
 
 
@@ -494,14 +496,16 @@ def test_unreadable_host_file_or_manifest_changes_nothing(graph):
                 raise OSError("transient")
             return super().read_blob(blob_sha)
 
-    stitch(w, _Broken("/s", files), "HEAD")  # the only schema source is unreadable: keep the contract
+    with pytest.raises(OSError):  # the only schema source is unreadable: keep the contract, fail the hook
+        stitch(w, _Broken("/s", files), "HEAD")
     assert _ops(graph) == 3
 
     class _NoManifest(_Repo):
         def read_blob(self, blob_sha):
             raise OSError("transient")
 
-    assert stitch(w, _NoManifest("/s", files), "HEAD") is None  # can't tell: leave everything as is
+    with pytest.raises(OSError):  # can't tell: leave everything as is, fail the hook so it's retried
+        stitch(w, _NoManifest("/s", files), "HEAD")
     assert _ops(graph) == 3
 
 
@@ -535,12 +539,21 @@ def test_repo_that_drops_graphql_has_its_links_cleaned(graph):
     assert _links(graph, "CALLS_GQL") == []
 
 
-def test_owner_written_concurrently_is_preserved(graph):
-    """Ownership is updated relative to what's stored at write time: an owner another stitch added since
-    this one read the contract survives."""
+def test_owner_written_concurrently_is_preserved(graph, monkeypatch):
+    """Ownership is updated relative to what's stored at WRITE time: an owner another stitch adds after
+    this one READ the contract survives."""
+    from auryn.ingestors.graphql import stitch as st
+
     w = GraphWriter(graph)
     stitch(w, _Repo("/a", {"schema.graphql": "type Query { user: User }"}), "HEAD")
-    w.query("MATCH (e:APIEndpoint {route: 'Query.user'}) SET e.declared_by = e.declared_by + ['src:/z']")
+    real_read = st._existing_contract
+
+    def read_then_race(writer):
+        snapshot = real_read(writer)  # this stitch's view...
+        writer.query("MATCH (e:APIEndpoint {route: 'Query.user'}) SET e.declared_by = e.declared_by + ['src:/z']")
+        return snapshot  # ...doesn't include the concurrent owner
+
+    monkeypatch.setattr(st, "_existing_contract", read_then_race)
     stitch(w, _Repo("/a", {"schema.graphql": "type Query { user: User }"}), "HEAD")
     owners = graph.query("MATCH (e:APIEndpoint {route: 'Query.user'}) RETURN e.declared_by").result_set[0][0]
     assert sorted(owners) == ["src:/a", "src:/z"]
@@ -573,3 +586,34 @@ def test_resolver_map_in_a_callable_links_a_named_target_without_graphql_in_its_
 
 def test_non_ascii_object_key_does_not_abort():
     assert _object_entries(" équipe: x, user: resolveUser ") == [("équipe", "x"), ("user", "resolveUser")]
+
+
+# ---- review round 3 ----------------------------------------------------------------------------------
+
+def test_resolver_map_brace_inside_string_or_comment(graph):
+    w = GraphWriter(graph)
+    _seed_module(w, "ts://s/module/r.ts", "r.ts")
+    r_ts = ("import { gql } from 'graphql-tag';\n"
+            "// const old = { Query: { createOrder: x } }\n"
+            "export const resolvers = {\n"
+            "  Query: { user: () => ({ message: \"}\" }), orders: () => [] },\n};\n")
+    stitch(w, _Repo("/s", {"schema.graphql": _SDL, "r.ts": r_ts}), "HEAD")
+    assert {k for _n, k in _links(graph, "RESOLVES")} == {"Query.user", "Query.orders"}
+
+
+def test_object_entries_quoted_keys():
+    assert _object_entries(' "user": resolveUser, \'orders\': () => [] ') == [("user", "resolveUser"), ("orders", None)]
+
+
+def test_bare_reference_does_not_resolve_to_a_class_member(graph):
+    w = GraphWriter(graph)
+    _seed_module(w, "ts://s/module/r.ts", "r.ts")
+    w.merge_node(GraphNode("Function", {"id": "ts://s/module/r.ts.func.resolveUser()"},
+                           {"name": "resolveUser", "source": "x"}))
+    w.merge_node(GraphNode("Method", {"id": "ts://s/module/r.ts.class.Other.resolveUser()"},
+                           {"name": "resolveUser", "source": "x"}))
+    w.merge_node(GraphNode("Function", {"id": "ts://s/module/r.ts.func.make()"},
+                           {"name": "make", "source": "function make() { return { Query: { user: resolveUser } } }"}))
+    stitch(w, _Repo("/s", {"schema.graphql": _SDL}), "HEAD")
+    assert graph.query("MATCH (c)-[:EXPOSES_ENDPOINT]->(:APIEndpoint {route:'Query.user'}) RETURN c.id"
+                       ).result_set == [["ts://s/module/r.ts.func.resolveUser()"]]
