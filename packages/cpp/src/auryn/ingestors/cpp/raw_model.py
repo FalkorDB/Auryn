@@ -43,12 +43,16 @@ class RawCall:
     the declared type (`const Foo &`, `std::unique_ptr<Foo>`, or synthesized for `auto`: `Foo *` for
     `auto p = new Foo`, `std::unique_ptr<Foo>` for `std::make_unique<Foo>`); for a constructor call the
     constructed type (`lib::Foo`). "" = a member call whose receiver's type is unknowable from syntax (an
-    `auto x = make()` local, or a receiver expression like `a.b.m()` / `get().m()`): resolution then
+    `auto x = obj.get()` local, or a receiver expression like `a.b.m()` / `get().m()`): resolution then
     makes no guess. None = not a local: resolution looks the receiver up among the class's fields."""
     type_guess: bool = False
     """`receiver_type` came from `auto x = Foo(..)`, which is a constructor only if `Foo` is a type (it
     may be a function). Resolution trusts it only when it names a project type."""
     arrow: bool = False  # the member call was made through `->` (pointer / smart-pointer receiver)
+    usings: RawUsings | None = None
+    """The lookup context `receiver_type` was written in, when a `using` / namespace alias in the
+    callable's BODY is in effect there: the local's declaration point for a local, the call itself for a
+    cast or a constructor. None = the callable's own context (`RawMethod.usings`) applies."""
 
 
 @dataclass
@@ -79,11 +83,14 @@ class RawMethod:
 
 @dataclass(frozen=True)
 class RawUsings:
-    """What `using` says about names at a definition: `using namespace X;` directives, `using X::Y;`
-    declarations and `namespace A = X::Y;` aliases in effect at file/namespace scope plus those in the
-    callable's own body. Only used to NAME a type that is not in the project (an `extern://` key): an
-    unqualified `string` under `using namespace std;` is `std::string`. One instance is shared by every
-    definition in the same scope."""
+    """What `using` says about names at a point in the source: the `using X::Y;` declarations and
+    `namespace A = X::Y;` aliases in effect there, in source order. They canonicalize a written type
+    name (`fs::path` -> `std::filesystem::path`, `Widget` -> `lib::Widget`) before both the project-type
+    lookup and the `extern://` key. `using namespace X;` directives are recorded but never applied: a
+    directive can't say which namespace a name came from, so `string` under `using namespace std;`
+    stays `string`. A definition carries the context of its file/namespace scope; a `using` inside a
+    callable's body is block-scoped and rides on the calls it affects (`RawCall.usings`). One instance is
+    shared by every definition in the same scope."""
 
     directives: tuple[str, ...] = ()  # "std"
     declarations: tuple[str, ...] = ()  # "std::string"
@@ -122,6 +129,7 @@ class RawType:
     doc: str = ""  # shared `doc` property: the leading comment above the declaration, cleaned
     line_start: int = 0
     line_end: int = 0
+    usings: RawUsings | None = None  # the context the class body (so its fields' types) was written in
 
 
 @dataclass

@@ -79,6 +79,11 @@ _SMART_FACTORIES = {"make_unique": "std::unique_ptr", "make_shared": "std::share
 _NO_USINGS = RawUsings()
 
 
+def _last_wins(items: list) -> tuple:
+    """`items` deduplicated in source order, a repeat moving to its latest position (lookup scans from the end)."""
+    return tuple(reversed(dict.fromkeys(reversed(items))))
+
+
 def parse_file(path: str) -> RawFile:
     return parse_source(Path(path).read_bytes(), path)
 
@@ -289,43 +294,46 @@ def parse_source(source: bytes, path_label: str, parser=None) -> RawFile:
                 flat.append(ch)
         return "".join(flat).rsplit("::", 1)[-1].strip()
 
-    def auto_type(value, scopes) -> tuple[str, bool]:
-        """(type text, is_guess) that `auto x = <value>` deduces, from syntax alone; ("", False) when the
-        initializer doesn't name its type (a function call's return, an expression)."""
+    def auto_type(value, scopes, cur_usings) -> tuple[str, bool, RawUsings | None]:
+        """(type text, is_guess, its lookup context) that `auto x = <value>` deduces, from syntax alone;
+        ("", False, None) when the initializer doesn't name its type (a function call's return, an expression)."""
         if value is None:
-            return "", False
+            return "", False, None
         if value.type == "new_expression":
             t = class_type_text(value.child_by_field_name("type"))
-            return (f"{t} *", False) if t else ("", False)
+            return (f"{t} *", False, cur_usings) if t else ("", False, None)
         if value.type == "compound_literal_expression":  # `Foo{..}` -- unambiguously a type
             t = class_type_text(value.child_by_field_name("type"))
-            return (t, False) if t else ("", False)
+            return (t, False, cur_usings) if t else ("", False, None)
         if value.type == "call_expression":
             fn = value.child_by_field_name("function")
-            inner = fn
-            while inner is not None and inner.type == "qualified_identifier":
-                inner = inner.child_by_field_name("name")
+            inner, qualifier = fn, []
+            if inner is not None and inner.type == "qualified_identifier":
+                qualifier, _final = split_qualified(inner)
+                while inner is not None and inner.type == "qualified_identifier":
+                    inner = inner.child_by_field_name("name")
             if inner is not None and inner.type == "template_function":
                 fname = txt(inner.child_by_field_name("name"))
                 args = inner.child_by_field_name("arguments")
                 first = next((a for a in args.named_children), None) if args is not None else None
-                if fname in _SMART_FACTORIES and first is not None:
-                    return f"{_SMART_FACTORIES[fname]}<{type_text(first)}>", False
-                return "", False
+                # `std::make_unique<T>` / an unqualified (imported) one; `mine::make_unique<T>` may return anything
+                if fname in _SMART_FACTORIES and first is not None and qualifier in ([], ["std"]):
+                    return f"{_SMART_FACTORIES[fname]}<{type_text(first)}>", False, cur_usings
+                return "", False, None
             if fn is not None and fn.type in ("identifier", "qualified_identifier"):
-                return txt(fn), True  # `Foo(..)`: a constructor iff Foo is a type -- resolution decides
-            return "", False
+                return txt(fn), True, cur_usings  # `Foo(..)`: a constructor iff Foo is a type -- resolution decides
+            return "", False, None
         if value.type == "identifier":  # `auto& y = x` -> x's type
             for scope in reversed(scopes):
                 if txt(value) in scope:
                     return scope[txt(value)]
-        return "", False
+        return "", False, None
 
-    def param_bindings(owner) -> dict[str, tuple[str, bool]]:
-        """{name: (declared type, False)} for the parameters of a function/lambda declarator or a catch
-        clause. Found through `declarator_shape`, which also reaches the name under a `&`/`&&` (the
+    def param_bindings(owner) -> dict[str, tuple[str, bool, None]]:
+        """{name: (declared type, False, None)} for the parameters of a function/lambda declarator or a
+        catch clause. Found through `declarator_shape`, which also reaches the name under a `&`/`&&` (the
         RawParameter names miss it there), with the name and any default value cut from the type."""
-        out: dict[str, tuple[str, bool]] = {}
+        out: dict[str, tuple[str, bool, None]] = {}
         plist = owner.child_by_field_name("parameters") if owner is not None else None
         for p in plist.children if plist is not None else ():
             if p.type not in ("parameter_declaration", "optional_parameter_declaration"):
@@ -335,8 +343,21 @@ def parse_source(source: bytes, path_label: str, parser=None) -> RawFile:
             if nnode is None or nnode.type != "identifier":
                 continue
             eq = next((c for c in p.children if not c.is_named and txt(c) == "="), None)
-            out[txt(nnode)] = (written_type(p, nnode, upto=eq.start_byte if eq is not None else None), False)
+            out[txt(nnode)] = (written_type(p, nnode, upto=eq.start_byte if eq is not None else None), False, None)
         return out
+
+    def constructs(plist) -> bool:
+        """Whether a declaration's `(..)` that tree-sitter read as a parameter list (the most vexing parse)
+        is really an initializer. tree-sitter can't tell a type from a value, so a "parameter" that also
+        reads as an argument -- a bare name (`Slice k(buf);`) or a call (`Random rnd(test::Seed());`) --
+        is taken as one. Anything only a declaration can hold makes it a function declaration that
+        constructs nothing: `Foo s();` (no arguments), `Foo f(int);`, `Foo g(Bar b);`, `Foo h(const Bar&);`."""
+        params = plist.named_children if plist is not None else []
+        return bool(params) and all(
+            p.type == "parameter_declaration" and len(p.named_children) <= 2
+            and p.named_children[0].type in _CLASS_TYPE_NODES
+            and all(c.type == "abstract_function_declarator" for c in p.named_children[1:])
+            for p in params)
 
     def cast_type(node) -> str | None:
         """The target type of a C++ cast expression (`static_cast<Foo *>(p)` -> `Foo *`), else None."""
@@ -350,22 +371,25 @@ def parse_source(source: bytes, path_label: str, parser=None) -> RawFile:
         first = next(iter(args.named_children), None) if args is not None else None
         return type_text(first) if first is not None else None
 
-    def collect_calls(body, fdecl=None, usings: RawUsings = _NO_USINGS) -> tuple[list[RawCall], RawUsings]:
+    def collect_calls(body, fdecl=None, usings: RawUsings = _NO_USINGS) -> list[RawCall]:
         """Every call in `body`, with the static type of each member call's receiver when a declaration in
         scope gives it -- locals, the parameters of `fdecl`, lambda/catch parameters, range-for variables,
-        scoped to their block so an inner declaration shadows an outer one -- plus the constructor calls a
-        declaration makes (`Foo x(..)` / `Foo x{..}`). Also returns `usings` extended by any `using` in
-        the body."""
+        scoped to their block so an inner declaration shadows an outer one, each bound at its point of
+        declaration -- plus the constructor calls a declaration makes (`Foo x(..)` / `Foo x{..}`). A `using`
+        in the body holds from where it appears to the end of its block; a call it affects carries it
+        (`RawCall.usings`), a local keeps the one in effect where it was declared."""
         if body is None:
-            return [], usings
+            return []
         out: list[RawCall] = []
         seen: set = set()
-        body_usings: list = []
-        # name -> (declared type text, is_guess); innermost scope last.
-        scopes: list[dict[str, tuple[str, bool]]] = [param_bindings(fdecl)]
+        # name -> (declared type text, is_guess, lookup context or None); innermost scope last.
+        scopes: list[dict[str, tuple[str, bool, RawUsings | None]]] = [param_bindings(fdecl)]
+        # The body-`using` context per scope (None = only the callable's own); innermost last.
+        body_usings: list[RawUsings | None] = [None]
 
         def add(call: RawCall) -> None:
-            key = (call.name, call.receiver, call.scope, call.is_new, call.receiver_type, call.type_guess, call.arrow)
+            key = (call.name, call.receiver, call.scope, call.is_new, call.receiver_type, call.type_guess,
+                   call.arrow, call.usings)
             if call.name and key not in seen:
                 seen.add(key)
                 out.append(call)
@@ -375,37 +399,44 @@ def parse_source(source: bytes, path_label: str, parser=None) -> RawFile:
             if nnode is None or nnode.type != "identifier":
                 return
             if is_auto:
-                entry = auto_type(value, scopes)
+                entry = auto_type(value, scopes, body_usings[-1])
             else:
-                entry = (decl_type + " *" * depth + (" &" if ref else ""), False)
+                entry = (decl_type + " *" * depth + (" &" if ref else ""), False, body_usings[-1])
             scopes[-1][txt(nnode)] = entry
 
-        def on_declaration(n) -> None:
+        def on_declarator(n, d) -> None:
+            """Bind one declarator of declaration `n` once its own initializer was walked (`Foo a{}, b{a.m()}`
+            sees `a` in `b`'s initializer), and record the constructor call it makes."""
             tnode = n.child_by_field_name("type")
             is_auto = tnode is not None and tnode.type == "placeholder_type_specifier"
-            decl_type = type_text(tnode)
             ctor_type = class_type_text(tnode)
-            for d in n.children_by_field_name("declarator"):
-                value = d.child_by_field_name("value") if d.type == "init_declarator" else None
-                if d.type == "function_declarator":  # `Slice k(buf);` -- the most vexing parse: a local
-                    value = d.child_by_field_name("parameters")  # object constructed from `buf`
-                declare(decl_type, is_auto, d, value)
-                _n, depth, ref = declarator_shape(d)
-                if ctor_type and not depth and not ref and value is not None and \
-                        value.type in ("argument_list", "initializer_list", "parameter_list"):
-                    add(RawCall(name=simple_type_name(ctor_type), is_new=True, receiver_type=ctor_type))
-            if is_auto:
-                for d in n.children_by_field_name("declarator"):  # `auto w = Widget{..}` constructs too
-                    value = d.child_by_field_name("value") if d.type == "init_declarator" else None
-                    if value is not None and value.type == "compound_literal_expression":
-                        t = class_type_text(value.child_by_field_name("type"))
-                        if t:
-                            add(RawCall(name=simple_type_name(t), is_new=True, receiver_type=t))
+            value = d.child_by_field_name("value") if d.type == "init_declarator" else None
+            if d.type == "function_declarator":  # `Slice k(buf);` -- the most vexing parse
+                value = d.child_by_field_name("parameters")
+                if not constructs(value):
+                    return  # `Foo s();` declares a function: no local, no construction
+            declare(type_text(tnode), is_auto, d, value)
+            _n, depth, ref = declarator_shape(d)
+            if ctor_type and not depth and not ref and value is not None and \
+                    value.type in ("argument_list", "initializer_list", "parameter_list"):
+                add(RawCall(name=simple_type_name(ctor_type), is_new=True, receiver_type=ctor_type,
+                            usings=body_usings[-1]))
+            if is_auto and value is not None and value.type == "compound_literal_expression":
+                t = class_type_text(value.child_by_field_name("type"))  # `auto w = Widget{..}` constructs too
+                if t:
+                    add(RawCall(name=simple_type_name(t), is_new=True, receiver_type=t, usings=body_usings[-1]))
+
+        def on_range_variable(n) -> None:
+            """Bind a range-for variable once the range expression was walked (it sees the OUTER names)."""
+            tnode = n.child_by_field_name("type")
+            d = n.child_by_field_name("declarator")
+            if d is not None:
+                declare(type_text(tnode), tnode is not None and tnode.type == "placeholder_type_specifier", d, None)
 
         def on_call(n) -> None:
             fn = n.child_by_field_name("function")
             if fn is not None and fn.type == "identifier":
-                add(RawCall(name=txt(fn)))
+                add(RawCall(name=txt(fn), usings=body_usings[-1]))  # `Foo(..)` may construct a Foo
             elif fn is not None and fn.type == "field_expression":
                 arg = fn.child_by_field_name("argument")
                 fld = fn.child_by_field_name("field")
@@ -422,19 +453,19 @@ def parse_source(source: bytes, path_label: str, parser=None) -> RawFile:
                         add(RawCall(name=txt(fld), receiver=recv, arrow=arrow))
                     else:
                         add(RawCall(name=txt(fld), receiver=recv, receiver_type=local[0],
-                                    type_guess=local[1], arrow=arrow))
+                                    type_guess=local[1], arrow=arrow, usings=local[2] if local[0] else None))
                 elif arg is not None and arg.type == "field_expression" and \
                         (inner := arg.child_by_field_name("argument")) is not None and inner.type == "this" and \
                         (member := arg.child_by_field_name("field")) is not None:
                     add(RawCall(name=txt(fld), receiver=txt(member), arrow=arrow))  # `this->f_.m()`: a field
                 elif (cast := cast_type(arg)) is not None:  # `static_cast<Foo*>(p)->m()`
-                    add(RawCall(name=txt(fld), receiver_type=cast, arrow=arrow))
+                    add(RawCall(name=txt(fld), receiver_type=cast, arrow=arrow, usings=body_usings[-1]))
                 else:  # `a.b.m()`, `get().m()`, `(*p).m()`: the receiver's type is unknown
                     add(RawCall(name=txt(fld), receiver_type="", arrow=arrow))
             elif fn is not None and fn.type == "qualified_identifier":
                 segs, final = split_qualified(fn)
                 if final:
-                    add(RawCall(name=final, scope=segs[-1] if segs else None))
+                    add(RawCall(name=final, scope=segs[-1] if segs else None, usings=body_usings[-1]))
 
         _POP = object()
         stack: list = list(reversed(body.children))
@@ -442,13 +473,16 @@ def parse_source(source: bytes, path_label: str, parser=None) -> RawFile:
             n = stack.pop()
             if n is _POP:
                 scopes.pop()
+                body_usings.pop()
                 continue
-            if isinstance(n, tuple):  # deferred: register a declaration once its initializers were walked
-                n[0](n[1])
+            if isinstance(n, tuple):  # deferred: bind a declaration once its initializer was walked
+                n[0](*n[1])
                 continue
             t = n.type
+            children = list(n.children)
             if t in _BLOCK_SCOPES:
                 scopes.append({})
+                body_usings.append(body_usings[-1])
                 stack.append(_POP)
                 if t == "lambda_expression":
                     ld = n.child_by_field_name("declarator")
@@ -457,24 +491,28 @@ def parse_source(source: bytes, path_label: str, parser=None) -> RawFile:
                 elif t == "catch_clause":
                     scopes[-1].update(param_bindings(n))
                 elif t == "for_range_loop":
-                    tnode = n.child_by_field_name("type")
-                    d = n.child_by_field_name("declarator")
-                    if d is not None:
-                        is_auto = tnode is not None and tnode.type == "placeholder_type_specifier"
-                        declare(type_text(tnode), is_auto, d, None)
+                    right = n.child_by_field_name("right")
+                    at = next((i + 1 for i, c in enumerate(children) if right is not None and c.id == right.id),
+                              len(children))
+                    children.insert(at, (on_range_variable, (n,)))
             elif t == "declaration":
-                stack.append((on_declaration, n))
+                children = []
+                for i, c in enumerate(n.children):
+                    children.append(c)
+                    if n.field_name_for_child(i) == "declarator":
+                        children.append((on_declarator, (n, c)))
             elif t == "call_expression":
                 on_call(n)
             elif t == "new_expression":
                 tnode = n.child_by_field_name("type")
                 nm = first_type_name(tnode)
                 if nm:
-                    add(RawCall(name=nm, is_new=True, receiver_type=class_type_text(tnode) or nm))
+                    add(RawCall(name=nm, is_new=True, receiver_type=class_type_text(tnode) or nm,
+                                usings=body_usings[-1]))
             elif t == "using_declaration" or t == "namespace_alias_definition":
-                body_usings.append(n)
-            stack.extend(reversed(n.children))
-        return out, (with_usings(usings, body_usings) if body_usings else usings)
+                body_usings[-1] = with_usings(body_usings[-1] or usings, [n])
+            stack.extend(reversed(children))
+        return out
 
     def with_usings(base: RawUsings, nodes) -> RawUsings:
         """`base` extended by `using namespace X;` / `using X::Y;` / `namespace A = X::Y;` nodes."""
@@ -495,7 +533,7 @@ def parse_source(source: bytes, path_label: str, parser=None) -> RawFile:
                 directives.append(text)
             elif "::" in text:
                 decls.append(text)
-        return RawUsings(tuple(dict.fromkeys(directives)), tuple(dict.fromkeys(decls)), tuple(dict.fromkeys(aliases)))
+        return RawUsings(_last_wins(directives), _last_wins(decls), _last_wins(aliases))
 
     # -- members -------------------------------------------------------------------------
 
@@ -515,7 +553,7 @@ def parse_source(source: bytes, path_label: str, parser=None) -> RawFile:
         body = node.child_by_field_name("body")
         ls, le = lines(node)
         params = parameters(fdecl)
-        calls, usings = collect_calls(body, fdecl, usings)
+        calls = collect_calls(body, fdecl, usings)
         return RawMethod(
             name=name, kind=kind, return_type=ret, params=params,
             is_static=is_static(node), is_virtual=is_virtual(node), is_const=is_const_method(fdecl),
@@ -577,7 +615,7 @@ def parse_source(source: bytes, path_label: str, parser=None) -> RawFile:
         ls, le = lines(spec)
         rt = RawType(kind=kind, name=txt(name_node), namespace=namespace,
                      is_definition=body is not None, source=txt(spec), doc=doc_of(spec, outer),
-                     line_start=ls, line_end=le)
+                     line_start=ls, line_end=le, usings=usings)
         rt.bases = base_classes(spec, default_access="public" if kind in ("Struct", "Union") else "private")
         if body is not None:
             build_members(body, rt, usings)
@@ -638,27 +676,27 @@ def parse_source(source: bytes, path_label: str, parser=None) -> RawFile:
                 kind = "ORDINARY"
             ret = None if kind in ("CONSTRUCTOR", "DESTRUCTOR") else type_text(node.child_by_field_name("type"))
             params = parameters(fdecl)
-            calls, body_usings = collect_calls(body, fdecl, usings)
+            calls = collect_calls(body, fdecl, usings)
             rf.member_defs.append(RawMethod(
                 name=final, kind=kind, return_type=ret, params=params,
                 is_static=is_static(node), is_const=is_const_method(fdecl),
                 is_definition=body is not None, calls=calls,
                 owner_name=owner, owner_scope=segs, namespace=namespace,
                 source=txt(node), doc=doc_of(node, outer), line_start=ls, line_end=le,
-                type_parameters=list(tparams), usings=body_usings,
+                type_parameters=list(tparams), usings=usings,
             ))
         else:  # plain identifier -> a free function
             name = txt(leaf)
             if not name:
                 return
             params = parameters(fdecl)
-            calls, body_usings = collect_calls(body, fdecl, usings)
+            calls = collect_calls(body, fdecl, usings)
             rf.functions.append(RawFunction(
                 name=name, namespace=namespace,
                 return_type=type_text(node.child_by_field_name("type")),
                 params=params, is_definition=is_def, calls=calls,
                 signature=signature_of(node, decl), source=txt(node), doc=doc_of(node, outer),
-                line_start=ls, line_end=le, type_parameters=list(tparams), usings=body_usings,
+                line_start=ls, line_end=le, type_parameters=list(tparams), usings=usings,
             ))
 
     # -- template unwrapping -------------------------------------------------------------
@@ -670,7 +708,9 @@ def parse_source(source: bytes, path_label: str, parser=None) -> RawFile:
         tpl = node.child_by_field_name("parameters")
         if tpl is not None:
             for c in tpl.named_children:
-                if c.type in ("type_parameter_declaration", "template_template_parameter_declaration"):
+                if c.type in ("type_parameter_declaration", "optional_type_parameter_declaration",
+                              "variadic_type_parameter_declaration", "template_template_parameter_declaration"):
+                    # the name, never an `= Default` type (it comes after the name)
                     ident = next((g for g in c.children if g.type == "type_identifier"), None)
                     if ident is not None:
                         tparams.append(txt(ident))
