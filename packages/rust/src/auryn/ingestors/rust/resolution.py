@@ -709,7 +709,9 @@ def _emit_callable_node(cal: _Callable, linkage_key: str | None, unresolved_call
         # that name is added or removed elsewhere -- yet a full resolve would decide it anew. This is
         # the handle an incremental resync pulls the caller by (incremental._rust_displaced_caller_files).
         # Also `Owner::name` for a method call left unresolved because specialized impls tie
-        # (`_specialized_tie`): a candidate added or removed on that owner re-decides it.
+        # (`_specialized_tie`): a candidate added or removed on that owner re-decides it. And
+        # `*::name` for a method call on a receiver of unknown type, decided by every project
+        # method of that name.
         # Internal (`_`-prefixed: hidden from query output); None, not absent, when empty, so a resync
         # clears a stale list.
         "_path_refs": list(path_refs) or None,
@@ -1151,7 +1153,8 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
     `_emit_callable_node`): the name it leads with when that name decided it (a project module, a
     workspace crate it bound in, a project type that suppresses its placeholder), the head of a `use` it
     spells out, and -- when project functions were in play -- the called name. A method call that
-    specialized impls leave tied adds `Owner::name` (`_specialized_tie`)."""
+    specialized impls leave tied adds `Owner::name` (`_specialized_tie`); one on a receiver of
+    unknown type that project methods of its name decide adds `*::name`."""
     if call.kind == "indirect":
         return None  # a call through a binding doesn't identify a static target by name
     if call.kind == "block_import":
@@ -1313,6 +1316,11 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
         # be this call's target -- the zero-arg `a.check()` must not edge to `B::check(&self, name)`
         # (#872). `param_count` excludes `self`, matching `arg_count`'s receiver exclusion.
         picked = [cand for cand in picked if cand[3] == call.arg_count]
+    if path_refs is not None:
+        # The outcome rests on every project method named `name` (their ids and shapes), wherever it
+        # is defined: adding, removing or reshaping one can bind, unbind or retarget this call with no
+        # edge of it removed. incremental._unknown_receiver_caller_files pulls callers by this ref.
+        path_refs.add(f"*::{call.name}")
     if not picked:
         return None  # every same-named project method has the wrong shape -> drop, don't guess
     std_arities = _STD_METHOD_ARITIES.get(call.name)
@@ -1325,8 +1333,6 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
         # coin flip that poisons `who_calls` in both directions. No edge, per the module contract
         # ("ambiguous ... produce no edge rather than a wrong guess"); the site still counts as
         # unresolved via the None return, and the deep rust-analyzer pass resolves it properly.
-        # A tie with a specialized impl is recorded so a resync can re-decide it.
-        _specialized_tie(picked, call.name, path_refs)
         return None
     return picked[0][1], "Method", {}
 

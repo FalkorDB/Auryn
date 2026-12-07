@@ -31,7 +31,7 @@ full recompute would see it), so the differential oracle stays exact.
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 
 from auryn.core.graph_client import SHARED_NODE_LABEL, GraphWriter, semantic_label
 from auryn.core.graph_model import GraphNode
@@ -252,6 +252,11 @@ def _scopes(raw):
         stack.extend(getattr(scope, "modules", []))
 
 
+def _crate_id_of(raw, proj_id: str) -> str:
+    ct = cargo.crate_target_for_path(raw.path)
+    return ids.crate_id(proj_id, ct.package_dir, ct.kind, ct.name)
+
+
 def _specialized_caller_files(writer: GraphWriter, proj_id: str, emit_raws, touched_fids) -> set[str]:
     """Files defining a caller whose method call an edit re-decides through a SIBLING candidate. A
     method call on an owner with several same-named candidates, one of them a specialized impl
@@ -260,15 +265,17 @@ def _specialized_caller_files(writer: GraphWriter, proj_id: str, emit_raws, touc
     id they point at: a caller bound to a surviving sibling (found by its CALLS edge), or one that
     abstained (no edge; it recorded `Owner::name` in `_path_refs`).
 
-    A group is an owner name and a method name; it counts when the edit touches one of its methods
-    and a specialized candidate is or was in it. Touched groups come from the methods the touched
-    (emit or removed) files defined before the edit, and the impls the emit files define after it.
-    An impl names its owner as written, so its receiver also stands for every type an alias chain
-    from it reaches; an impl through an alias counts as specialized, since the alias can carry the
-    arguments. The graph is still the pre-edit one here."""
+    A group is an owner and a method name; it counts when the edit touches one of its methods and a
+    specialized candidate is or was in it. Touched groups come from the methods the touched (emit or
+    removed) files defined before the edit, and the impls the emit files define after it. An impl
+    names its owner as written, so it stands for every type an alias chain from that name reaches,
+    and for the foreign-type stub its path keys (a stub is named after its FIRST impl's spelling,
+    `use std::vec::Vec as Bytes` -> `Bytes`, so another spelling finds it only by id). An impl through
+    an alias counts as specialized, since the alias can carry the arguments. The recorded ties of
+    every touched group are re-decided, specialized or not. The graph is still the pre-edit one here."""
     lo, hi = proj_id + "/", proj_id + "/" + chr(0xFFFF)
     marker = ids.IMPL_SPECIALIZATION_MARKER
-    groups: set[tuple[str, str]] = set()
+    groups: set[tuple[str, str]] = set()  # (owner name or stub id, method name)
     specialized: set[tuple[str, str]] = set()
     for owner, name, is_specialized in writer.ro_query(
         "MATCH (f:File)-[:DEFINES]->(m:Method)<-[:HAS_METHOD]-(o) WHERE f.id IN $fids "
@@ -277,7 +284,8 @@ def _specialized_caller_files(writer: GraphWriter, proj_id: str, emit_raws, touc
         groups.add((str(owner), str(name)))
         if is_specialized:
             specialized.add((str(owner), str(name)))
-    impls = [impl for raw in emit_raws for scope in _scopes(raw) for impl in scope.impls if impl.methods]
+    impls = [(raw, scope, impl) for raw in emit_raws for scope in _scopes(raw) for impl in scope.impls
+             if impl.methods]
     if impls:
         targets: dict[str, set[str]] = defaultdict(set)  # alias name -> the names it is written as
         for name, aliased in writer.ro_query(
@@ -289,7 +297,7 @@ def _specialized_caller_files(writer: GraphWriter, proj_id: str, emit_raws, touc
                 for rt in scope.types:
                     if rt.kind == "TypeAlias":
                         targets[rt.name].add(rt.aliased)
-        for impl in impls:
+        for raw, scope, impl in impls:
             owners, frontier = {impl.type_name}, [impl.type_name]
             while frontier:  # `owners` stops a cycle
                 for aliased in targets.get(frontier.pop(), ()):
@@ -297,6 +305,8 @@ def _specialized_caller_files(writer: GraphWriter, proj_id: str, emit_raws, touc
                     if segs and segs[-1] not in owners:
                         owners.add(segs[-1])
                         frontier.append(segs[-1])
+            qualified = impl.type_path or resolution._use_path_for(impl.type_name, scope.uses) or impl.type_name
+            owners.add(ids.foreign_type_id(_crate_id_of(raw, proj_id), qualified))
             maybe = bool(impl.self_specialization or impl.trait_specialization or impl.type_name in targets)
             for owner in owners:
                 for m in impl.methods:
@@ -305,26 +315,89 @@ def _specialized_caller_files(writer: GraphWriter, proj_id: str, emit_raws, touc
                         specialized.add((owner, m.name))
     if not groups:
         return set()
-    params = {"lo": lo, "hi": hi, "owners": sorted({o for o, _ in groups}),
-              "names": sorted({n for _, n in groups}), "marker": marker}
-    specialized |= {(str(o), str(n)) for o, n, spec in writer.ro_query(
+    # Canonicalize every group to its owner's NAME (what a tie records and what callers match on).
+    owners = sorted({o for o, _ in groups})
+    named: set[tuple[str, str]] = {g for g in groups if ".externtype." not in g[0]}
+    for oname, oid, n, spec in writer.ro_query(
         "MATCH (o)-[:HAS_METHOD]->(m:Method) WHERE m.id >= $lo AND m.id < $hi AND m.name IN $names "
-        "AND o.name IN $owners RETURN DISTINCT o.name, m.name, m.id CONTAINS $marker", params).result_set
-        if spec} & groups
-    if not specialized:
+        "AND (o.name IN $owners OR o.id IN $owners) RETURN DISTINCT o.name, o.id, m.name, m.id CONTAINS $marker",
+        {"lo": lo, "hi": hi, "owners": owners, "names": sorted({n for _, n in groups}), "marker": marker},
+    ).result_set:
+        keys = [k for k in ((str(oname), str(n)), (str(oid), str(n))) if k in groups]
+        if not keys:
+            continue
+        named.add((str(oname), str(n)))
+        if spec or any(k in specialized for k in keys):
+            specialized.add((str(oname), str(n)))
+    specialized &= named
+    out: set[str] = set()
+    if specialized:
+        out |= {str(f) for o, n, f in writer.ro_query(
+            "MATCH (o)-[:HAS_METHOD]->(m:Method)<-[:CALLS]-(x) WHERE m.id >= $lo AND m.id < $hi "
+            "AND m.name IN $names AND o.name IN $owners "
+            "MATCH (f:File)-[:DEFINES]->(x) RETURN DISTINCT o.name, m.name, f.id",
+            {"lo": lo, "hi": hi, "owners": sorted({o for o, _ in specialized}),
+             "names": sorted({n for _, n in specialized})}).result_set
+            if (str(o), str(n)) in specialized}
+    out |= _path_ref_holders(writer, lo, hi, {f"{o}::{n}" for o, n in named})
+    # A new impl of an existing foreign-type stub co-authors it, and the stub takes the name of the
+    # spelling a full pass meets first: re-author it with every file that defines it.
+    stub_ids = sorted({o for o, _ in groups if ".externtype." in o})
+    if stub_ids:
+        out |= {str(f) for (f,) in writer.ro_query(
+            "MATCH (f:File)-[:DEFINES]->(o) WHERE o.id IN $ids RETURN DISTINCT f.id", {"ids": stub_ids}).result_set}
+    return out
+
+
+def _path_ref_holders(writer: GraphWriter, lo: str, hi: str, refs) -> set[str]:
+    """Files defining a callable whose `_path_refs` hold any of `refs`."""
+    if not refs:
         return set()
-    params.update(owners=sorted({o for o, _ in specialized}), names=sorted({n for _, n in specialized}),
-                  refs=sorted(f"{o}::{n}" for o, n in specialized))
-    out = {str(f) for o, n, f in writer.ro_query(
-        "MATCH (o)-[:HAS_METHOD]->(m:Method)<-[:CALLS]-(x) WHERE m.id >= $lo AND m.id < $hi "
-        "AND m.name IN $names AND o.name IN $owners "
-        "MATCH (f:File)-[:DEFINES]->(x) RETURN DISTINCT o.name, m.name, f.id", params).result_set
-        if (str(o), str(n)) in specialized}
-    out |= {str(f) for (f,) in writer.ro_query(
+    return {str(f) for (f,) in writer.ro_query(
         "MATCH (x) WHERE (x:Function OR x:Method) AND x.id >= $lo AND x.id < $hi "
         "AND any(r IN x._path_refs WHERE r IN $refs) "
-        "MATCH (f:File)-[:DEFINES]->(x) RETURN DISTINCT f.id", params).result_set}
-    return out
+        "MATCH (f:File)-[:DEFINES]->(x) RETURN DISTINCT f.id",
+        {"lo": lo, "hi": hi, "refs": sorted(refs)}).result_set}
+
+
+def _unknown_receiver_caller_files(writer: GraphWriter, proj_id: str, emit_raws, touched_fids) -> set[str]:
+    """Files defining a caller whose method call on a receiver of unknown type an edit re-decides. Such
+    a call is decided by every project method of its name -- their distinct ids, whether each takes
+    `self`, and its arity (resolution._resolve_call) -- across owners, and it recorded `*::name` in
+    `_path_refs`. Pull those callers for each name whose methods a touched file adds, removes or
+    reshapes: compare, per touched file, each name's (takes_self, arity) multiset over distinct
+    methods before the edit (the graph's nodes) and after it (the emit raws, one entry per id the
+    file writes -- a cfg alternative sharing an id keeps its FIRST definition, as the node does). A
+    body edit changes nothing here."""
+    lo, hi = proj_id + "/", proj_id + "/" + chr(0xFFFF)
+    before: dict[str, Counter] = defaultdict(Counter)
+    for fid, name, assoc, pcount in writer.ro_query(
+        "MATCH (f:File)-[:DEFINES]->(m:Method) WHERE f.id IN $fids "
+        "OPTIONAL MATCH (m)-[:HAS_PARAMETER]->(p:Parameter) "
+        "RETURN f.id, m.name, m.is_associated, count(DISTINCT p.position)",
+        {"fids": list(touched_fids)}).result_set:
+        before[str(fid)][(str(name), not bool(assoc), int(pcount))] += 1
+    after: dict[str, Counter] = defaultdict(Counter)
+    for raw in emit_raws:
+        fid = ids.file_id(proj_id, raw.path)
+        seen: set[tuple] = set()
+
+        def add(key, m) -> None:
+            if key not in seen:
+                seen.add(key)
+                after[fid][(m.name, not m.is_associated, len(m.parameters))] += 1
+
+        for scope in _scopes(raw):
+            for rt in scope.types:
+                for m in rt.trait_methods:
+                    add((id(scope), rt.name, None, m.name, tuple((p.type or "").lower() for p in m.parameters)), m)
+            for impl in scope.impls:
+                for m in impl.methods:
+                    add((id(scope), impl.type_name, impl.trait_name, impl.self_specialization,
+                         impl.trait_specialization, m.name, tuple((p.type or "").lower() for p in m.parameters)), m)
+    names = {key[0] for fid in before.keys() | after.keys() for key in before[fid] | after[fid]
+             if before[fid][key] != after[fid][key]}
+    return _path_ref_holders(writer, lo, hi, {f"*::{n}" for n in names})
 
 
 def _rust_displaced_caller_files(writer: GraphWriter, proj_id: str, emit_raws, removed_file_ids=()) -> set[str]:
@@ -349,6 +422,8 @@ def _rust_displaced_caller_files(writer: GraphWriter, proj_id: str, emit_raws, r
     - a method call decided by a specialized sibling (`_specialized_caller_files`): adding
       `impl Slot<String> { fn read }` beside `impl<T> Slot<T> { fn read }` unbinds an untouched
       `slot.read()`; removing it binds the call again.
+    - a method call on a receiver of unknown type, decided by every project method of its name
+      (`_unknown_receiver_caller_files`): adding, removing or reshaping one re-decides it.
 
     The aliases considered are those the emit files define after the edit AND those they defined before
     it (a renamed or removed alias's methodless impl must lose its edge too).
@@ -389,6 +464,7 @@ def _rust_displaced_caller_files(writer: GraphWriter, proj_id: str, emit_raws, r
     out |= _path_ref_caller_files(writer, proj_id, emit_raws, [*emit_file_ids, *removed_file_ids],
                                   module_names, added_modules)
     out |= _specialized_caller_files(writer, proj_id, emit_raws, [*emit_file_ids, *removed_file_ids])
+    out |= _unknown_receiver_caller_files(writer, proj_id, emit_raws, [*emit_file_ids, *removed_file_ids])
     if not alias_ids:
         return out
     # Follow each alias's (old) chain to the concrete types it named; collect their impl files.

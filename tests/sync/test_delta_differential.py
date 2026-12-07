@@ -966,6 +966,41 @@ def _build_rust(repo: GitRepo) -> list[str]:
     repo.rm("sp_text.rs")
     shas.append(repo.commit("c81 remove it -> the untouched caller binds the generic sread again"))
 
+    # A receiver of unknown type (`let u = ..; u.ur()`) is decided by every project method of its name,
+    # across owners: the caller records `*::ur`. Adding a second owner's method unbinds it (plain, then
+    # specialized), removing a non-specialized one binds it again.
+    repo.write({"ur_b.rs": "pub struct UrB;\n\nimpl UrB {\n    pub fn ur(&self) -> i32 {\n        1\n    }\n}\n",
+                "ur_a.rs": "pub struct UrA<T>(pub T);\n\nimpl UrA<u8> {\n    pub fn ur() -> i32 {\n        2\n    }\n}\n",
+                "ur_caller.rs": "pub fn urc(b: UrB) -> i32 {\n    let u = b;\n    u.ur()\n}\n"})
+    shas.append(repo.commit("c82 UrB::ur(&self) + associated UrA<u8>::ur; the unknown receiver binds UrB::ur"))
+
+    repo.write({"ur_a_bool.rs": "impl UrA<bool> {\n    pub fn ur(&self) -> i32 {\n        3\n    }\n}\n"})
+    shas.append(repo.commit("c83 add UrA<bool>::ur(&self) on another owner -> the caller ties, no edge"))
+
+    repo.rm("ur_a_bool.rs")
+    shas.append(repo.commit("c84 remove it -> the caller binds UrB::ur again"))
+
+    repo.write({"ur_c.rs": "pub struct UrC;\n\nimpl UrC {\n    pub fn ur(&self) -> i32 {\n        4\n    }\n}\n"})
+    shas.append(repo.commit("c85 add plain UrC::ur(&self) -> the caller ties"))
+
+    repo.rm("ur_c.rs")
+    shas.append(repo.commit("c86 remove the non-specialized UrC::ur -> the caller binds UrB::ur again"))
+
+    # A foreign-type stub is named after its first impl's spelling (`Bytes`); an impl written as
+    # `std::vec::Vec<u16>` reaches the same stub only by its id.
+    repo.write({"lr_trait.rs": "pub trait LocalRead {\n    fn lread(&self) -> i32;\n}\n",
+                "lr_left.rs": "use std::vec::Vec as Bytes;\n\nimpl LocalRead for Bytes<u8> {\n"
+                              "    fn lread(&self) -> i32 {\n        1\n    }\n}\n",
+                "lr_caller.rs": "pub fn lrc(v: &std::vec::Vec<u8>) -> i32 {\n    v.lread()\n}\n"})
+    shas.append(repo.commit("c87 impl LocalRead for Bytes<u8> (use Vec as Bytes); the caller binds it"))
+
+    repo.write({"lr_right.rs": "impl LocalRead for std::vec::Vec<u16> {\n    fn lread(&self) -> i32 {\n"
+                               "        2\n    }\n}\n"})
+    shas.append(repo.commit("c88 add impl LocalRead for std::vec::Vec<u16> -> the same stub ties"))
+
+    repo.rm("lr_right.rs")
+    shas.append(repo.commit("c89 remove it -> the caller binds Bytes<u8>::lread again"))
+
     return shas
 
 
