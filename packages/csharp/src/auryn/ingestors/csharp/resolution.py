@@ -190,11 +190,18 @@ def resolve(raw_files: list[RawFile], project_id: str, dto_name_suffixes: tuple[
     # dedups ADR 0004 placeholder Method nodes across the whole project (many callers can share
     # one external/BCL callee -- they MERGE onto a single placeholder node).
     emitted_externs: set[str] = set()
+    # Method ids defined in more than one file (a partial method's two halves, a type declared in several
+    # files under one name): their CALLS edges merge, so they carry no call-site `lines` (#950).
+    definers: dict[str, set[str]] = defaultdict(set)
+    for entry in entries:
+        for method in entry.raw_type.methods:
+            definers[_method_id(entry.type_id, method)].add(entry.file_id)
+    conflated = frozenset(i for i, files in definers.items() if len(files) > 1)
     for entry in entries:
         yield from _emit_extends_implements(entry, type_index, final_label_by_type_id)
         yield from _emit_type_references(entry, type_index, final_label_by_type_id)
         yield from _emit_calls(
-            entry, method_index, type_index, emitted_externs, entries_by_id, method_shapes, extensions
+            entry, method_index, type_index, emitted_externs, entries_by_id, method_shapes, extensions, conflated
         )
         yield from _emit_endpoints(entry, controller_like, type_index, final_label_by_type_id)
 
@@ -1242,6 +1249,11 @@ def _external_method_node(eid: str, short_name: str, qualified_name: str, origin
     })
 
 
+# Cap on call-site lines stored per CALLS edge (as the Python ingestor caps them): enough to cite every site of
+# a normal call relationship, bounded so a generated/huge function can't bloat one edge.
+_MAX_CALL_LINES = 20
+
+
 def _emit_calls(
     entry: _TypeEntry,
     method_index: dict[str, list[tuple[str, str, str]]],
@@ -1250,6 +1262,7 @@ def _emit_calls(
     entries_by_id: dict[str, _TypeEntry],
     method_shapes: dict[str, _MethodShape],
     extensions: dict[str, list[tuple[str, _MethodShape]]] | None = None,
+    conflated: frozenset[str] = frozenset(),
 ) -> Iterator[GraphNode | GraphEdge]:
     scope = entry.scope
     member_types = _member_types(entry, type_index)
@@ -1258,6 +1271,13 @@ def _emit_calls(
     for method in entry.raw_type.methods:
         method_id = _method_id(entry.type_id, method)
         type_params = type_type_params | frozenset(method.type_parameters)
+        # One CALLS edge per (caller, target), carrying the line of every call site that reached it (`lines`,
+        # sorted, capped; #950). Buffered so each edge is complete when yielded. A caller id defined in several
+        # files (a partial method's declaration and implementation, a type split across `#if` variants)
+        # merges their edges, and a line means nothing without its file -- those carry no `lines`.
+        edge_lines: dict[str, set[int]] = {}
+        emitted_targets: set[str] = set()
+        out: list[GraphNode | GraphEdge] = []
         for call in method.calls:
             target = _resolve_call(
                 call, entry.type_id, entry.namespace, method_index, type_index, member_types, type_params, method_shapes,
@@ -1293,14 +1313,19 @@ def _emit_calls(
                 ):
                     continue  # an unresolved call on a project type / type variable: not HttpClient
                 if target is None:
-                    yield from _emit_http_call(method_id, call, emitted_externs)
+                    out.extend(_emit_http_call(method_id, call, emitted_externs))
                     continue
             if target is not None:
                 _, target_method_id = target
                 # `resolution` is the shared provenance key on CALLS across ingestors (Python/C use
                 # it too). The tree-sitter engine is name-based, so "name" -- the Roslyn deep pass
                 # re-emits the same edge with a stronger value (e.g. "di-resolved").
-                yield GraphEdge("CALLS", "Method", {"id": method_id}, "Method", {"id": target_method_id}, {"resolution": "name"})
+                edge_lines.setdefault(target_method_id, set()).add(call.line)
+                if target_method_id in emitted_targets:
+                    continue
+                emitted_targets.add(target_method_id)
+                out.append(GraphEdge("CALLS", "Method", {"id": method_id}, "Method", {"id": target_method_id},
+                                     {"resolution": "name"}))
                 continue
             # Unresolved (ADR 0004): if we can name the callee's receiver type and it's NOT a
             # project type (a BCL call like Console.WriteLine, or a method from a repo not in this
@@ -1315,8 +1340,19 @@ def _emit_calls(
             eid = ids.extern_method_key(qualified)
             if eid not in emitted_externs:
                 emitted_externs.add(eid)
-                yield _external_method_node(eid, short_name, qualified, origin)
-            yield GraphEdge("CALLS", "Method", {"id": method_id}, "Method", {"id": eid}, {"resolution": "external"})
+                out.append(_external_method_node(eid, short_name, qualified, origin))
+            edge_lines.setdefault(eid, set()).add(call.line)
+            if eid in emitted_targets:
+                continue
+            emitted_targets.add(eid)
+            out.append(GraphEdge("CALLS", "Method", {"id": method_id}, "Method", {"id": eid}, {"resolution": "external"}))
+        for item in out:
+            if isinstance(item, GraphEdge) and item.rel_type == "CALLS":
+                # An explicit None (not an omitted key) so a resync clears a `lines` an earlier build wrote:
+                # edges are merged with `SET r += props`, which never removes an absent key.
+                lines = None if method_id in conflated else edge_lines[item.to_key["id"]] - {0}
+                item.properties["lines"] = sorted(lines)[:_MAX_CALL_LINES] if lines else None
+        yield from out
 
 
 def _emit_http_call(method_id: str, call: RawCall, emitted_externs: set[str]) -> Iterator[GraphNode | GraphEdge]:

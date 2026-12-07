@@ -38,6 +38,9 @@ class RawCall:
     or the last segment of a chain ("store" for `self.store.m()`). None for a bare call `foo()` /
     a construction `Foo(...)` (resolved by name against functions then types), or a receiver too
     complex to name (a call chain, a subscript, ...)."""
+    lines: list[int] = field(default_factory=list)
+    """1-based line of the callee identifier at every call site with this (name, receiver) -- one RawCall
+    stands for all of them -- in source order: the CALLS edge's `lines` call-site evidence."""
 
 
 @dataclass

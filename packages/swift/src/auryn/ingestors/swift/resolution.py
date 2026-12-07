@@ -221,6 +221,8 @@ def resolve(raw_files, project_id: str) -> Iterator[GraphNode | GraphEdge]:
         yield from _depends_on("Property", pid, [p.type], type_index, owner_id, module)
 
     emitted_externs: set[str] = set()
+    # No conflation guard for `lines`: a callable id shared by two files is emitted once (first wins, see
+    # `seen_callables`), so its edges come from one definition and its lines from that file.
     for cal in callables:
         yield from _emit_calls(cal, type_members, type_index, function_index, method_index, emitted_externs)
         type_texts = [cal.raw.return_type] + [p.type for p in cal.raw.parameters]
@@ -475,6 +477,10 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
     return None
 
 
+# Cap on call-site lines stored per CALLS edge (as the Python ingestor caps them).
+_MAX_CALL_LINES = 20
+
+
 def _emit_calls(cal: _Callable, type_members, type_index, function_index, method_index,
                 emitted_externs: set[str]) -> Iterator[GraphNode | GraphEdge]:
     member_types: dict[str, str] = {}
@@ -482,30 +488,39 @@ def _emit_calls(cal: _Callable, type_members, type_index, function_index, method
         member_types.update(type_members.get(cal.owner_id, {}))
     member_types.update({p.name: p.type for p in cal.raw.parameters if p.type})
 
-    emitted: set[str] = set()
+    # One CALLS edge per (caller, target), carrying the line of every call site that reached it.
+    edges: dict[str, GraphEdge] = {}
+    sites: dict[str, set[int]] = {}
     for call in cal.raw.calls:
         hit = _resolve_call(call, cal, member_types, type_index, function_index, method_index)
         if hit is None:
             continue
         if isinstance(hit, _External):
-            if hit.eid in emitted:
+            if hit.eid in edges:
+                sites[hit.eid].update(call.lines)
                 continue
-            emitted.add(hit.eid)
+            sites[hit.eid] = set(call.lines)
             if hit.eid not in emitted_externs:
                 emitted_externs.add(hit.eid)
                 yield GraphNode(hit.label, {"id": hit.eid}, {
                     "name": hit.name, "qualified_name": hit.qualified, "resolved": False,
                     "origin": hit.origin, "linkage_key": hit.eid,
                 })
-            yield GraphEdge("CALLS", cal.label, {"id": cal.id}, hit.label, {"id": hit.eid},
-                            {"resolution": "external", **hit.extra})
+            edges[hit.eid] = GraphEdge("CALLS", cal.label, {"id": cal.id}, hit.label, {"id": hit.eid},
+                                       {"resolution": "external", **hit.extra})
             continue
         target_id, target_label, extra = hit
-        if target_id == cal.id or target_id in emitted:
+        if target_id == cal.id:
             continue
-        emitted.add(target_id)
-        yield GraphEdge("CALLS", cal.label, {"id": cal.id}, target_label, {"id": target_id},
-                        {"resolution": "name", **extra})
+        if target_id in edges:
+            sites[target_id].update(call.lines)
+            continue
+        sites[target_id] = set(call.lines)
+        edges[target_id] = GraphEdge("CALLS", cal.label, {"id": cal.id}, target_label, {"id": target_id},
+                                     {"resolution": "name", **extra})
+    for key, edge in edges.items():
+        edge.properties["lines"] = sorted(sites[key])[:_MAX_CALL_LINES]
+        yield edge
 
 
 def _depends_on(source_label: str, source_id: str, type_texts, type_index, skip_type_id: str | None,

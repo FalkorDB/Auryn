@@ -316,3 +316,39 @@ def test_roslyn_captures_interpolated_url(roslyn_tool_env, graph, tmp_path):
     assert graph.query(
         "MATCH (e:APIEndpoint {provenance:'http-derived'}) RETURN e.route"
     ).result_set == [["/api/widgets/{param}"]]
+
+
+_CALL_LINES_CS = """namespace Acme {
+public class Svc {
+    public int Run(int x) { return x; }
+}
+public class Caller {
+    public int Go(Svc s) {
+        var a = s
+            .Run(1);
+        var b = s.Run(2);
+        System.Console.WriteLine(a);
+        return a + b;
+    }
+}
+}
+"""
+
+
+def test_roslyn_calls_carry_their_call_site_lines(roslyn_tool_env, graph, tmp_path):
+    """#950: a deep CALLS edge cites its call sites like the fast pass -- the 1-based line of each call's
+    callee name (`Run` on its continuation line, not the receiver's), unioned per target."""
+    origin = tmp_path / "LinesRepo"
+    origin.mkdir()
+    (origin / "Caller.cs").write_text(_CALL_LINES_CS)
+    repo = git.Repo.init(str(origin), initial_branch="main")
+    with repo.config_writer() as cw:
+        cw.set_value("user", "email", "t@e.com")
+        cw.set_value("user", "name", "T")
+    repo.index.add(["Caller.cs"])
+    commit = repo.index.commit("init").hexsha
+    sync(GraphWriter(graph), GitCSharpProjectConfig(repo_uri=str(origin), project_name="Lines"),
+         ref=commit, cache_root=tmp_path / "cache", engine="roslyn")
+    rows = graph.query("MATCH (:Method {name:'Go'})-[c:CALLS]->(m:Method) RETURN m.name, c.lines "
+                       "ORDER BY m.name").result_set
+    assert rows == [["Run", [8, 9]], ["WriteLine", [10]]]

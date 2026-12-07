@@ -280,16 +280,19 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
 
     def collect_calls(body_nodes) -> list[RawCall]:
         out: list[RawCall] = []
-        seen: set = set()
+        seen: dict = {}  # (name, receiver) -> its RawCall, which collects every site's line
         stack = list(body_nodes)
         while stack:
             n = stack.pop()
             if n.type == "call_expression":
                 nm, recv = callee_name_receiver(n)
                 key = (nm, recv)
-                if nm and nm != "new" and key not in seen:
-                    seen.add(key)
-                    out.append(RawCall(name=nm, receiver=recv))
+                if nm and nm != "new":
+                    if key not in seen:
+                        seen[key] = RawCall(name=nm, receiver=recv)
+                        out.append(seen[key])
+                    callee = n.named_children[0]
+                    seen[key].lines.append(callee.end_point[0] + 1)
             stack.extend(n.children)
         return out
 

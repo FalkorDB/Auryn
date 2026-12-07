@@ -16,7 +16,7 @@ rather than a wrong guess -- the same trade-off as the C#/PL/SQL ingestors."""
 from __future__ import annotations
 
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 
@@ -187,6 +187,9 @@ def _resolve(raw_files: list[RawFile], project_id: str, seed: "JavaGraphIndex | 
     # Keep-first dedup by type_id (deterministic winner if an id ever repeats) -- the emitter must
     # emit each node id at most once (the engine's read-back/diff assumes it).
     seen_tids: set[str] = set()
+    # A type id several files define (Java forbids it, but source trees can repeat one) emits only the first's
+    # calls; a line means nothing without its file, so such a type's CALLS carry no call-site lines.
+    dup_tids = {t for t, n in Counter(e.type_id for e in emit_entries).items() if n > 1}
     emit_entries = [e for e in emit_entries if not (e.type_id in seen_tids or seen_tids.add(e.type_id))]
 
     # Resolution indices span emit entries + the graph-seeded non-emit symbols, so an emit file's
@@ -225,7 +228,7 @@ def _resolve(raw_files: list[RawFile], project_id: str, seed: "JavaGraphIndex | 
     for e in emit_entries:
         yield from _emit_hierarchy(e, type_index)
         yield from _emit_type_references(e, type_index)
-        yield from _emit_calls(e, calls[e.type_id], emitted_externs)
+        yield from _emit_calls(e, calls[e.type_id], emitted_externs, e.type_id not in dup_tids)
 
 
 # -- modules & packages --------------------------------------------------------------------
@@ -867,48 +870,70 @@ def _extern_result(type_simple: str, member: str, imports: dict[str, str], recei
 
 
 def _resolve_calls(e: _Entry, type_index: dict[str, list[_Entry]], method_index: dict[str, list[tuple[str, str, str, str, bool]]],
-                   imports: dict[str, str], by_id: dict[str, _Entry]) -> dict[str, tuple[list, set[str]]]:
+                   imports: dict[str, str], by_id: dict[str, _Entry]) -> dict[str, tuple[list, set[str], list[int]]]:
     """method id -> (each call's resolution, in source order; the `Type#member` keys its typed receivers
-    were decided by)."""
+    were decided by; each call's line, parallel to the resolutions)."""
     member_types = {f.name: f.type for f in e.raw_type.fields if f.type}
-    out: dict[str, tuple[list, set[str]]] = {}
+    out: dict[str, tuple[list, set[str], list[int]]] = {}
     for m in e.raw_type.methods:
         refs: set[str] = set()
         hits = [_resolve_call(call, e, member_types, imports, type_index, method_index, refs, by_id)
                 for call in m.calls]
+        lines = [call.line for call in m.calls]
         mid = _method_id(e.type_id, m)
         if mid in out:  # `run()` and `Run()` share a (lowercased) id: one node carries both bodies' calls
             out[mid][0].extend(hits)
             out[mid][1].update(refs)
+            out[mid][2].extend(lines)
         else:
-            out[mid] = (hits, refs)
+            out[mid] = (hits, refs, lines)
     return out
 
 
-def _emit_calls(e: _Entry, calls: dict[str, tuple[list, set[str]]], emitted_externs: set[str]) -> Iterator[GraphNode | GraphEdge]:
+# Cap on call-site lines stored per CALLS edge (as the Python ingestor caps them).
+_MAX_CALL_LINES = 20
+
+
+def _emit_calls(e: _Entry, calls: dict[str, tuple[list, set[str], list[int]]], emitted_externs: set[str],
+                with_lines: bool = True) -> Iterator[GraphNode | GraphEdge]:
+    """One CALLS edge per (caller method, target), carrying the line of every call site that reached it
+    (`lines`, sorted, capped) -- the call-site evidence ask/locate/get_context cite (#950). `with_lines` False
+    (a type id several files define) writes `lines: None` instead: the writer's `SET r += props` never removes
+    an omitted key, so a stale `lines` would survive a resync."""
     for mid in calls:  # once per method id: colliding declarations' calls are already merged
         emitted: set[str] = set()  # dedup CALLS targets from this method (project id or placeholder id)
-        for hit in calls[mid][0]:
+        sites: dict[str, set[int]] = defaultdict(set)  # target id -> the lines of every call site that reached it
+        out: list[GraphNode | GraphEdge] = []
+        for hit, line in zip(calls[mid][0], calls[mid][2]):
             if hit is None:
                 continue
             if hit[0] == "local":
                 _, target_id, extra = hit
+                if line > 0:
+                    sites[target_id].add(line)
                 if target_id in emitted:
                     continue
                 emitted.add(target_id)
-                yield GraphEdge("CALLS", "Method", {"id": mid}, "Method", {"id": target_id}, {"resolution": "name", **extra})
+                out.append(GraphEdge("CALLS", "Method", {"id": mid}, "Method", {"id": target_id},
+                                     {"resolution": "name", **extra}))
             else:  # ("extern", _Extern): a placeholder Method reached by an ordinary CALLS edge (ADR 0004)
                 ext = hit[1]
+                if line > 0:
+                    sites[ext.linkage].add(line)
                 if ext.linkage in emitted:
                     continue
                 emitted.add(ext.linkage)
                 if ext.linkage not in emitted_externs:
                     emitted_externs.add(ext.linkage)
-                    yield _external_method_node(ext)
+                    out.append(_external_method_node(ext))
                 props = {"resolution": "external"}
                 if ext.receiver_type is not None:
                     props["receiver_type"] = ext.receiver_type
-                yield GraphEdge("CALLS", "Method", {"id": mid}, "Method", {"id": ext.linkage}, props)
+                out.append(GraphEdge("CALLS", "Method", {"id": mid}, "Method", {"id": ext.linkage}, props))
+        for it in out:
+            if isinstance(it, GraphEdge):
+                it.properties["lines"] = sorted(sites[it.to_key["id"]])[:_MAX_CALL_LINES] if with_lines else None
+        yield from out
 
 
 # -- helpers -------------------------------------------------------------------------------

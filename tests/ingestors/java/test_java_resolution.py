@@ -229,11 +229,13 @@ def test_doc_property_reaches_nodes():
 # -- local-variable / parameter receivers ---------------------------------------------------
 
 def _calls_from(edges, method_tail):
-    """{to_id_tail: props} of the CALLS edges leaving the method whose id ends with `method_tail`."""
+    """{to_id_tail: props} of the CALLS edges leaving the method whose id ends with `method_tail`, without the
+    call-site `lines`, which the call-line tests pin (#950)."""
     out = {}
     for e in edges:
         if e.rel_type == "CALLS" and e.from_key["id"].endswith(method_tail):
-            out[e.to_key["id"].replace(_PROJ + "/package/", "")] = e.properties or {}
+            out[e.to_key["id"].replace(_PROJ + "/package/", "")] = {
+                k: v for k, v in (e.properties or {}).items() if k != "lines"}
     return out
 
 
@@ -700,3 +702,21 @@ def test_methods_sharing_a_lowercased_id_emit_one_node():
     assert len(methods) == 1
     assert methods[0].properties["name"] == "run"
     assert methods[0].properties["linkage_key"] == "extern://java/p.T#run"
+
+def test_a_calls_edge_carries_every_call_site_line_of_its_target():
+    # #950: one edge per (caller, target) with the line of each site's callee identifier -- a method name on
+    # a continuation line, and a bare call plus two receivers' calls (distinct call shapes) unioned.
+    _, edges = _resolve({
+        "G.java": (
+            "public class G {\n"                             # 1
+            "  int run() { return 1; }\n"                    # 2
+            "  int caller(G a) {\n"                          # 3
+            "    int x = a\n"                                # 4
+            "        .run();\n"                              # 5
+            "    return x + run() + this.run() + a.run();\n" # 6
+            "  }\n"
+            "}\n"
+        ),
+    })
+    calls = _edges(edges, "CALLS")
+    assert calls[("~.class.g.method.caller(g)", "~.class.g.method.run()")]["lines"] == [5, 6]

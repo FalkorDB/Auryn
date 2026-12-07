@@ -426,7 +426,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         ambiguous_vars: set = set()  # names declared with conflicting types across sibling blocks
         if body is None:
             return calls, construct_refs, call_sites, routes, local_vars, [], []
-        seen: set = set()
+        seen: dict = {}  # call shape -> its RawCall, which collects every site's line
 
         def record_forwards(cname, crecv, call_node):
             """Record each bare-identifier positional arg of a call as a candidate router forward; the
@@ -443,6 +443,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 site = callee_site(fn)  # deep gate: unwraps parens, covers new()/chained/complex receivers
                 if site is not None:
                     call_sites.append(site)
+                call_line = site[1] if site is not None else n.start_point[0] + 1
                 if fn is not None and fn.type == "identifier":
                     name = txt(fn)
                     if name == "new":
@@ -454,8 +455,9 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                         record_forwards(name, None, n)  # `registerX(apiv2)` -> propagate a mount prefix
                         key = (name, None)
                         if key not in seen:
-                            seen.add(key)
-                            calls.append(RawCall(name=name, receiver=None))
+                            seen[key] = RawCall(name=name, receiver=None)
+                            calls.append(seen[key])
+                        seen[key].lines.append(call_line)
                 elif fn is not None and fn.type == "selector_expression":
                     operand = fieldn(fn, "operand")
                     name = txt(fieldn(fn, "field"))
@@ -476,9 +478,10 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                         # (name, recv) key would keep only the first and drop the other CALLS_API (#898).
                         key = (name, recv, http_url, http_method) if http_url else (name, recv)
                         if key not in seen:
-                            seen.add(key)
-                            calls.append(RawCall(name=name, receiver=recv,
-                                                 http_url=http_url, http_method=http_method))
+                            seen[key] = RawCall(name=name, receiver=recv,
+                                                http_url=http_url, http_method=http_method)
+                            calls.append(seen[key])
+                        seen[key].lines.append(call_line)
             elif n.type == "type_conversion_expression":
                 # `F[T](x)` / `x.M[T](y)` parse as a conversion over a generic_type, NOT a call_expression;
                 # record the generic callee's site so require_call_site accepts scip-go's resolution (SCIP

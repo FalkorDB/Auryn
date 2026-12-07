@@ -454,10 +454,15 @@ internal sealed class Extractor
     {
         public readonly SortedSet<string> ArgumentTypes = new(StringComparer.Ordinal);
         public readonly SortedSet<string> TypeArguments = new(StringComparer.Ordinal);
+        // 1-based line of each call site's callee name: the call-site evidence `lines` (#950).
+        public readonly SortedSet<int> Lines = new();
 
-        public Dictionary<string, object?> ToProperties()
+        public Dictionary<string, object?> ToProperties(bool withLines = true)
         {
             var props = new Dictionary<string, object?>();
+            // null, not an omitted key, when the edge can't cite its sites: the graph writer merges props, so
+            // only an explicit null clears lines an edge kept from an earlier sync.
+            props["lines"] = withLines && Lines.Count > 0 ? Lines.Take(MaxCallLines).ToList() : null;
             if (ArgumentTypes.Count > 0)
                 props["argument_types"] = ArgumentTypes.ToList();
             if (TypeArguments.Count > 0)
@@ -466,11 +471,17 @@ internal sealed class Extractor
         }
     }
 
+    // Cap on the call-site lines one CALLS edge carries, as every ingestor caps them.
+    private const int MaxCallLines = 20;
+
     private void EmitCalls(TypeRec rec)
     {
         foreach (var method in Methods(rec.Symbol))
         {
             var callerId = Ids.MethodId(rec.TypeId, method);
+            // A partial method declared in one file and implemented in another: a line means nothing without
+            // its file, so its edges carry no lines (the fast pass does the same for a multi-file caller id).
+            var withLines = method.DeclaringSyntaxReferences.Select(r => r.SyntaxTree.FilePath).Distinct().Count() <= 1;
             var direct = new Dictionary<string, CallAgg>();    // in-source targets -> CALLS
             var diResolved = new Dictionary<string, CallAgg>();  // interface->impl -> CALLS (di-resolved)
             var external = new Dictionary<string, CallAgg>();  // BCL / out-of-project -> CALLS (external)
@@ -493,10 +504,10 @@ internal sealed class Extractor
             }
 
             foreach (var (toId, agg) in direct)
-                _output.Edges.Add(new Edge("CALLS", "Method", callerId, "Method", toId, agg.ToProperties()));
+                _output.Edges.Add(new Edge("CALLS", "Method", callerId, "Method", toId, agg.ToProperties(withLines)));
             foreach (var (toId, agg) in diResolved)
             {
-                var props = agg.ToProperties();
+                var props = agg.ToProperties(withLines);
                 props["provenance"] = "di-resolved";
                 _output.Edges.Add(new Edge("CALLS", "Method", callerId, "Method", toId, props));
             }
@@ -506,7 +517,7 @@ internal sealed class Extractor
             // repo heals it onto the real definition (core/linkage.py).
             foreach (var (toId, agg) in external)
             {
-                var props = agg.ToProperties();
+                var props = agg.ToProperties(withLines);
                 props["provenance"] = "external";
                 _output.Edges.Add(new Edge("CALLS", "Method", callerId, "Method", toId, props));
             }
@@ -611,6 +622,7 @@ internal sealed class Extractor
             .Select(t => Ids.TypeDisplay(t!))
             .ToList();
         var typeArguments = target.TypeArguments.Select(Ids.TypeDisplay).ToList();
+        var line = CalleeLine(invocation);
 
         // Normalize to the method as declared: a reduced extension method
         // (services.AddScoped<..>()) drops its `this` parameter, and a constructed
@@ -623,14 +635,14 @@ internal sealed class Extractor
 
         if (_types.TryGetValue(targetType, out var targetRec))
         {
-            Accumulate(direct, Ids.MethodId(targetRec.TypeId, canonical), argumentTypes, typeArguments);
+            Accumulate(direct, Ids.MethodId(targetRec.TypeId, canonical), argumentTypes, typeArguments, line);
         }
         else
         {
             // Target type isn't in this ingest (BCL / another repo) -> a placeholder callee keyed
             // by its cross-repo linkage. The semantic model gives a precise fully-qualified name.
             var key = Ids.ExternMethodKey(Ids.MethodQualifiedName(canonical));
-            Accumulate(external, key, argumentTypes, typeArguments);
+            Accumulate(external, key, argumentTypes, typeArguments, line);
             RecordExternalPlaceholder(key, canonical);
         }
 
@@ -643,7 +655,7 @@ internal sealed class Extractor
                 if (impl.FindImplementationForInterfaceMember(canonical) is IMethodSymbol implMethod
                     && _types.TryGetValue(implMethod.ContainingType, out var implRec))
                 {
-                    Accumulate(diResolved, Ids.MethodId(implRec.TypeId, implMethod.OriginalDefinition), argumentTypes, typeArguments);
+                    Accumulate(diResolved, Ids.MethodId(implRec.TypeId, implMethod.OriginalDefinition), argumentTypes, typeArguments, line);
                     _output.Metrics.DiResolvedCalls++;
                 }
             }
@@ -651,12 +663,26 @@ internal sealed class Extractor
     }
 
     private static void Accumulate(
-        Dictionary<string, CallAgg> map, string toId, List<string> argumentTypes, List<string> typeArguments)
+        Dictionary<string, CallAgg> map, string toId, List<string> argumentTypes, List<string> typeArguments, int line)
     {
         if (!map.TryGetValue(toId, out var agg))
             map[toId] = agg = new CallAgg();
         agg.ArgumentTypes.UnionWith(argumentTypes);
         agg.TypeArguments.UnionWith(typeArguments);
+        agg.Lines.Add(line);
+    }
+
+    // The 1-based line of a call's callee NAME (`b` in `a\n    .b()`, `F` in `F<T>()`) -- the line the fast
+    // pass records for the same call, so a deep edge cites the same site.
+    private static int CalleeLine(InvocationExpressionSyntax invocation)
+    {
+        SyntaxNode name = invocation.Expression switch
+        {
+            MemberAccessExpressionSyntax m => m.Name,
+            MemberBindingExpressionSyntax b => b.Name,
+            _ => invocation.Expression,
+        };
+        return name.GetLocation().GetLineSpan().StartLinePosition.Line + 1;
     }
 
     // ADR 0004: a shallow placeholder Method for an unresolved call, keyed by its cross-repo

@@ -40,6 +40,8 @@ from auryn.core import scip
 from auryn.core.graph_model import GraphEdge
 
 ScipRange = tuple[tuple[int, int], tuple[int, int]]
+# Cap on the call-site lines a deep CALLS edge carries (`lines`), the same cap the fast passes use (#950).
+MAX_CALL_LINES = 20
 _RANGE_START = itemgetter(0)
 
 
@@ -452,9 +454,10 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
             if key not in edges:
                 edges[key] = GraphEdge(
                     "CALLS", caller.label, {"id": caller.id}, target.label, {"id": target.id},
-                    {"resolution": "resolved"},
+                    {"resolution": "resolved", "lines": []},
                 )
                 metrics["resolved"] += 1
+            edges[key].properties["lines"].append(ref_line)  # call-site evidence, as the fast passes record it
 
     impl_edges: list[GraphEdge] = []
     if emit_implements:
@@ -479,4 +482,13 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
                     {"resolution": "resolved"},
                 ))
 
+    # A caller id several files define (two `fn main`, a Go `init` per file) is one node, and a line means
+    # nothing without its file: such edges carry `lines: None`, as the fast passes give them -- an explicit
+    # null, so this deep write clears rather than keeps a value on the merged edge.
+    caller_files: dict[str, set[str]] = defaultdict(set)
+    for loc in locations:
+        caller_files[loc.id].add(_norm_path(loc.rel_path))
+    for (caller_id, _), edge in edges.items():
+        lines = sorted(set(edge.properties["lines"]))[:MAX_CALL_LINES]
+        edge.properties["lines"] = lines if len(caller_files[caller_id]) == 1 else None
     return DeepCalls(list(edges.values()), dict(seen_by_caller), covered_ids, metrics, impl_edges)

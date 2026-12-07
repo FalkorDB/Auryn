@@ -238,32 +238,40 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         if node is None:
             return []
         out: list[RawCall] = []
-        seen: set = set()
+        seen: dict = {}  # call shape -> its RawCall, which collects every site's line
         stack = [node]
         while stack:
             n = stack.pop()
             if n.type == "call_expression":
                 callee = n.child(0)
                 name = recv = None
+                ident = None  # the callee identifier token: the line SCIP anchors the reference to
                 if callee is not None:
                     if callee.type == "identifier":
                         name = txt(callee)
+                        ident = callee
                     elif callee.type == "navigation_expression":
-                        name = _nav_member(callee)
+                        ident = _nav_member_node(callee)
+                        name = txt(ident) if ident is not None else None
                         recv = _nav_receiver(callee)
                 if name:
                     key = (name, recv)
                     if key not in seen:
-                        seen.add(key)
-                        out.append(RawCall(name=name, receiver=recv))
+                        seen[key] = RawCall(name=name, receiver=recv)
+                        out.append(seen[key])
+                    seen[key].lines.append(ident.start_point[0] + 1)
             stack.extend(n.children)
         return out
 
-    def _nav_member(nav) -> str | None:
+    def _nav_member_node(nav):
         ident = None
         for c in nav.children:
             if c.type == "identifier":
                 ident = c  # the last identifier is the member being accessed
+        return ident
+
+    def _nav_member(nav) -> str | None:
+        ident = _nav_member_node(nav)
         return txt(ident) if ident is not None else None
 
     def _nav_receiver(nav) -> str | None:

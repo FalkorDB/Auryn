@@ -86,6 +86,7 @@ class _MethodRec:
     line_end: int
     type_parameters: list = field(default_factory=list)  # the definition's template params
     usings: RawUsings | None = None  # the definition's `using` context (types its calls name)
+    bodies: int = 0  # how many definitions (bodies) were merged into this node; >1 = no single body
 
 
 @dataclass
@@ -95,6 +96,7 @@ class _FuncRec:
     scope_label: str
     namespace: str
     raw: RawFunction
+    bodies: int = 0  # how many definitions share this id (set by the dedup); >1 = no single body
 
 
 @dataclass
@@ -234,8 +236,10 @@ def resolve(raw_files: list[RawFile], project_id: str) -> Iterator[GraphNode | G
     fr_by_id: dict[str, _FuncRec] = {}
     for fr in func_recs:
         prev = fr_by_id.get(fr.function_id)
+        bodies = (prev.bodies if prev is not None else 0) + int(fr.raw.is_definition)
         if prev is None or (fr.raw.is_definition and not prev.raw.is_definition):
             fr_by_id[fr.function_id] = fr
+        fr_by_id[fr.function_id].bodies = bodies
     func_recs = list(fr_by_id.values())
     for fr in func_recs:
         function_index[fr.raw.name].append(fr)
@@ -440,14 +444,16 @@ def resolve_incremental(emit_raws: list[RawFile], project_id: str, index: CppGra
     fr_by_id: dict[str, _FuncRec] = {}
     for fr in func_recs:
         prev = fr_by_id.get(fr.function_id)
+        bodies = (prev.bodies if prev is not None else 0) + int(fr.raw.is_definition)
         if prev is None or (fr.raw.is_definition and not prev.raw.is_definition):
             fr_by_id[fr.function_id] = fr
+        fr_by_id[fr.function_id].bodies = bodies
     func_recs = list(fr_by_id.values())
     for fr in func_recs:
         function_index[fr.raw.name].append(fr)
 
     type_calls, fn_calls, refs = _resolve_calls_up_front(entries, methods_by_type, func_recs, type_index,
-                                                         method_index, function_index)
+                                                         method_index, function_index, index.defined_function_ids)
     for fid, keys in owner_keys.items():
         refs.setdefault(fid, set()).update(keys)
 
@@ -542,10 +548,11 @@ def _merge_methods(e: _Entry, out_of_line: list[RawMethod]) -> list[_MethodRec]:
                 params=list(m.params), is_static=m.is_static, is_virtual=m.is_virtual,
                 is_const=m.is_const, defined=m.is_definition, calls=list(m.calls),
                 source=m.source, doc=m.doc, line_start=m.line_start, line_end=m.line_end,
-                type_parameters=list(m.type_parameters), usings=m.usings,
+                type_parameters=list(m.type_parameters), usings=m.usings, bodies=int(m.is_definition),
             )
             order.append(mid)
             return
+        cur.bodies += int(m.is_definition)
         # Merge: the definition wins for body-derived fields; keep declaration flags where richer.
         if m.is_definition and not cur.defined:
             cur.defined = True
@@ -1201,56 +1208,84 @@ def _emit_calls_for_type(e: _Entry, methods: list[_MethodRec], type_index, metho
         ctx = _CallCtx(e.namespace, e.type_id, field_types, type_generics | frozenset(r.type_parameters), r.usings,
                        e.raw_type.usings, type_generics, _type_path(e) + [e.name.lower()])
         yield from _emit_calls("Method", r.method_id, r.calls, ctx, type_index, method_index, function_index, externs,
-                               refs)
+                               refs, r.bodies == 1)
 
 
 def _emit_function_calls(fr: _FuncRec, type_index, method_index, function_index,
-                         externs: set[str], refs: dict) -> Iterator[GraphNode | GraphEdge]:
+                         externs: set[str], refs: dict,
+                         defined_elsewhere: frozenset = frozenset()) -> Iterator[GraphNode | GraphEdge]:
     ctx = _CallCtx(fr.namespace, None, {}, frozenset(fr.raw.type_parameters), fr.raw.usings)
     yield from _emit_calls("Function", fr.function_id, fr.raw.calls, ctx, type_index, method_index,
-                           function_index, externs, refs)
+                           function_index, externs, refs,
+                           fr.bodies == 1 and fr.function_id not in defined_elsewhere)
+
+
+# Cap on call-site lines stored per CALLS edge (as the Python ingestor caps them).
+_MAX_CALL_LINES = 20
 
 
 def _emit_calls(from_label: str, from_id: str, calls, ctx: _CallCtx, type_index, method_index, function_index,
-                externs: set[str], refs: dict) -> Iterator[GraphNode | GraphEdge]:
-    """The callable's CALLS edges (+ `extern://` placeholders). Every project type a call was resolved through
-    (a local's / field's class, a constructed class; not the callable's own) goes into `refs[from_id]`: the
-    caller's binding depends on that class's members, so a resync must revisit the caller when the class
-    gains, loses or leaves them. It lands on the callable as its hidden resolution refs
-    (core RESOLUTION_REFS; see incremental._rebinding_caller_files) -- bookkeeping, not an edge."""
+                externs: set[str], refs: dict, single_body: bool = True) -> Iterator[GraphNode | GraphEdge]:
+    """The callable's CALLS edges (+ `extern://` placeholders), one per (caller, target). Every project type a
+    call was resolved through (a local's / field's class, a constructed class; not the callable's own) goes into
+    `refs[from_id]`: the caller's binding depends on that class's members, so a resync must revisit the caller
+    when the class gains, loses or leaves them. It lands on the callable as its hidden resolution refs
+    (core RESOLUTION_REFS; see incremental._rebinding_caller_files) -- bookkeeping, not an edge.
+
+    An edge's `lines` is the union of every call site that reached its target, but only when the caller has
+    exactly one body (`single_body`): a line means nothing without its file, so a caller authored by several
+    bodies carries none (full == incremental, #950)."""
     emitted: set[str] = set()
     deps: dict[str, str] = {}
+    edge_lines: dict[str, set[int]] = defaultdict(set)
+    out: list[GraphNode | GraphEdge] = []
     for call in calls:
         hit = _resolve_call(call, ctx, type_index, method_index, function_index, deps)
         if hit is None:
             qualified = _external_free_call(call, call.usings or ctx.usings)
             if qualified is not None:
-                yield from _emit_external_call(from_label, from_id, qualified, {}, emitted, externs)
+                edge_lines[ids.extern_function_key(qualified)].update(call.lines)
+                out.extend(_emit_external_call(from_label, from_id, qualified, {}, emitted, externs))
             continue
         target_label, target, extra = hit
         if target_label == "none":
             continue
         if target_label == "extern":
-            yield from _emit_external_call(from_label, from_id, target, extra, emitted, externs)
+            edge_lines[ids.extern_function_key(target)].update(call.lines)
+            out.extend(_emit_external_call(from_label, from_id, target, extra, emitted, externs))
             continue
+        edge_lines[target].update(call.lines)
         if target in emitted:
             continue
         emitted.add(target)
-        yield GraphEdge("CALLS", from_label, {"id": from_id}, target_label, {"id": target},
-                        {"resolution": "name", **extra})
+        out.append(GraphEdge("CALLS", from_label, {"id": from_id}, target_label, {"id": target},
+                             {"resolution": "name", **extra}))
     refs.setdefault(from_id, set()).update(t for t in deps if t != ctx.current_type_id)
+    for item in out:
+        if isinstance(item, GraphEdge) and item.to_key["id"] in edge_lines:
+            lines = edge_lines[item.to_key["id"]]
+            if not single_body:
+                # Explicit None, not an omitted key: the writer merges with `SET r += props`, which never
+                # removes an absent key, so a caller going from one body to two would keep stale lines.
+                item.properties["lines"] = None
+            elif lines:
+                item.properties["lines"] = sorted(lines)[:_MAX_CALL_LINES]
+    yield from out
 
 
-def _resolve_calls_up_front(entries, methods_by_type, func_recs, type_index, method_index, function_index):
+def _resolve_calls_up_front(entries, methods_by_type, func_recs, type_index, method_index, function_index,
+                             defined_elsewhere: frozenset = frozenset()):
     """Resolve every callable's calls BEFORE its node is emitted, so the node can carry its resolution refs (the types
     its calls were resolved through). Returns (per-entry CALLS items, per-function CALLS items, refs); the
-    items are yielded at their usual pass-2 position, in the same order, so placeholder dedup is unchanged."""
+    items are yielded at their usual pass-2 position, in the same order, so placeholder dedup is unchanged.
+    `defined_elsewhere` (incremental): function ids a surviving file defines -- a second body, so no call lines."""
     externs: set[str] = set()
     refs: dict[str, set[str]] = {}
     entries_by_id = {e.type_id: e for e in entries}  # a nested type's parents are in its own file
     type_calls = [list(_emit_calls_for_type(e, methods_by_type[e.type_id], type_index, method_index, function_index,
                                             externs, _type_generics(e, entries_by_id), refs)) for e in entries]
-    fn_calls = [list(_emit_function_calls(fr, type_index, method_index, function_index, externs, refs))
+    fn_calls = [list(_emit_function_calls(fr, type_index, method_index, function_index, externs, refs,
+                                          defined_elsewhere))
                 for fr in func_recs]
     return type_calls, fn_calls, refs
 

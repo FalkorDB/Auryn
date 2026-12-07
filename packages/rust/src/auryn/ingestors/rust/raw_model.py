@@ -52,6 +52,9 @@ class RawCall:
     parameters exclude `self`). Rust has no overloading, so when the receiver's type is unknown this
     disambiguates same-named methods on different types by arity (#872). None only for a RawCall
     built without a parsed call site."""
+    lines: list[int] = field(default_factory=list)
+    """1-based line of the callee identifier at every call site with this call's shape (one RawCall stands for
+    all of them, see collect_calls), in source order -- the CALLS edge's `lines` call-site evidence."""
 
 
 @dataclass

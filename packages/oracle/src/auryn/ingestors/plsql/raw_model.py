@@ -31,6 +31,10 @@ class RawRoutine:
     source: str | None = None
     doc: str = ""  # leading `--`/`/* */` documentation comment (see source_analysis._attach_docs)
     calls: list[str] = field(default_factory=list)
+    call_sites: list[tuple[int, str]] = field(default_factory=list, compare=False)
+    """`(1-based file line of the callee, stripped code of that line)` per entry of `calls`, same order
+    (the CALLS edge's `lines`/`site_code`). Empty from the C++ accelerator, which returns no positions --
+    hence compare=False, so the accelerator-parity contract (equal RawPlsqlFile) still holds."""
     table_refs: list[tuple[str, str]] = field(default_factory=list)  # (table_name, operation)
 
 
@@ -50,6 +54,10 @@ class RawTrigger:
     source: str | None = None
     doc: str = ""  # leading `--`/`/* */` documentation comment (see source_analysis._attach_docs)
     calls: list[str] = field(default_factory=list)
+    call_sites: list[tuple[int, str]] = field(default_factory=list, compare=False)
+    """`(1-based file line of the callee, stripped code of that line)` per entry of `calls`, same order
+    (the CALLS edge's `lines`/`site_code`). Empty from the C++ accelerator, which returns no positions --
+    hence compare=False, so the accelerator-parity contract (equal RawPlsqlFile) still holds."""
     table_refs: list[tuple[str, str]] = field(default_factory=list)
 
 

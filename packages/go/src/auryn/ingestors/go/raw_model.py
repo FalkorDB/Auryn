@@ -45,6 +45,9 @@ class RawCall:
     http_url: str | None = None  # request URL/route when this is an HTTP-client call (ADR 0006:
     # `http.Get/Post(url)`, `http.NewRequest(method, url, ...)`) -> a route-keyed APIEndpoint placeholder
     http_method: str | None = None  # GET/POST/... when derivable; None -> ANY at stitch
+    lines: list[int] = field(default_factory=list)
+    """1-based line of the callee identifier at every call site with this call's shape (one RawCall stands for
+    all of them, see collect_calls) -- the CALLS edge's `lines` call-site evidence."""
 
 
 @dataclass

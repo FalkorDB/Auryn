@@ -491,3 +491,31 @@ def test_term_without_a_flagged_location_is_a_complete_no_op():
     assert deep.edges == []
     assert deep.seen_by_caller.get("caller", set()) == set()  # the fast edge is KEPT, not dropped
     assert deep.metrics["external"] == 0 and deep.metrics["ambiguous"] == 0
+
+
+def test_a_deep_calls_edge_carries_its_reference_lines():
+    # #950: a resolved deep edge keeps call-site evidence like the fast passes -- the 1-based line of every
+    # gated reference to its target, sorted and de-duplicated; a filtered value reference adds none.
+    caller = _loc("caller", "caller", 1, 12, {("target", 3), ("target", 7)})
+    target = _loc("target", "target", 20, 21)
+    occs = [
+        _occ(_sym("caller"), 0, is_def=True),
+        _occ(_sym("target"), 6),            # line 7
+        _occ(_sym("target"), 2),            # line 3
+        _occ(_sym("target"), 2, col=9),     # line 3 again (a second call on the line)
+        _occ(_sym("target"), 9),            # line 10 -- a value reference, gated out
+        _occ(_sym("target"), 19, is_def=True),
+    ]
+    edges = resolve_calls(_index(_FILE, occs), [caller, target], require_call_site=True).edges
+    assert [(e.from_key["id"], e.to_key["id"], e.properties["lines"]) for e in edges] == [("caller", "target", [3, 7])]
+
+
+def test_a_deep_edge_from_a_caller_defined_in_two_files_carries_no_lines():
+    # One caller id in two files (two `fn main`): the fast passes give its edges `lines: None`, and the deep
+    # edge must agree rather than cite one file's line on the shared node.
+    caller_a = _loc("main", "main", 1, 5, {("target", 3)})
+    caller_b = replace(caller_a, rel_path="src/other.ts")
+    target = _loc("target", "target", 20, 21)
+    occs = [_occ(_sym("main"), 0, is_def=True), _occ(_sym("target"), 2), _occ(_sym("target"), 19, is_def=True)]
+    edges = resolve_calls(_index(_FILE, occs), [caller_a, caller_b, target], require_call_site=True).edges
+    assert [(e.from_key["id"], e.to_key["id"], e.properties["lines"]) for e in edges] == [("main", "target", None)]

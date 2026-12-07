@@ -53,6 +53,24 @@ All notable changes to Auryn are documented here. The format is based on
   members through a typedef, default construction (`Foo x;`), or the right overload (the first by id
   wins). C++ methods carry no `linkage_key`, so a member placeholder does not heal across
   repositories.
+- **Call-site evidence for every language (#950).** A CALLS edge now carries `lines`, the sorted
+  1-based lines of the call sites that produced it (capped at 20), in Rust, Go, Java, Kotlin,
+  TypeScript, C#, PHP, C, C++, CUDA, Bash, Julia, Ruby, Swift and PL/SQL -- before, only Python
+  wrote them, so `ask`, compact `locate` and `get_context` could cite a call site
+  (`call L733: ...`) only for Python callers. The line is the callee identifier's (the method name
+  on a continuation line, the last segment of `a::b::f()`), and calls of one target merge into one
+  edge. The deep passes keep it too: the shared SCIP resolver (Rust, Go, Java, TypeScript, C++)
+  records each resolved reference's line, and the Roslyn extractor each invocation's. A caller id
+  defined in more than one file (Rust's collapsed `mod tests` functions, Go `init`, C# partial
+  methods, a C function defined twice) gets `lines: null` instead: a line means nothing without its
+  file. PL/SQL also stores `site_code`, as Python does for module-level callers, since its routines
+  have no `line_start`. On FalkorDB every C, Bash and Python edge and all but 109 of 13,771 Rust
+  fast edges carry lines; every sampled Rust and C line contains the callee's name, and 99.6% of
+  rust-analyzer deep-edge lines do (the rest are real `Index`/`Deref` operator calls and
+  `use ... as` aliases). Not covered: the optional PL/SQL C++ accelerator (`plsql_accel`) reports
+  no call positions, so with it installed PL/SQL edges carry none.
+- **Swift: a call on the right of a binary operator is no longer dropped.** tree-sitter-swift parses
+  `return a + helper()` as a call whose callee is `a + helper`, so `helper` got no CALLS edge.
 - **GraphQL seam — new `auryn-graphql` plugin (#951).** A client's GraphQL operation now links to
   the resolver that serves it, across languages and repos. Each schema root field
   (`Query`/`Mutation`/`Subscription`) is an `APIEndpoint` keyed by its coordinate (`route`
@@ -160,6 +178,12 @@ All notable changes to Auryn are documented here. The format is based on
   These callers are found through the resolution refs every callable now records (shared with Rust).
   An existing graph picks up the new call resolution as its files change; to refresh it all at once,
   `auryn forget` the repo (this drops its graph, embeddings included) and ingest it again.
+- **Incremental resync: a file that newly defines an existing symbol id re-reduces it as a full
+  build does.** The co-definer closure followed only DEFINES edges already in the graph, so a file
+  added (or edited) to define a second `fn main`, a same-id Rust function or a C function another
+  file already defines never pulled the existing definer in: the shared node took the new file's
+  props, where a full recompute keeps the first definer's. The closure now also seeks the existing
+  definers of every symbol id the changed files parse to. Found by a new Rust differential step.
 - **C#: a call on a local variable resolves through the variable's type, never its name.** The
   tree-sitter pass made `var client = new HttpClient(); client.GetAsync(url)` a call of
   `extern://csharp/client.GetAsync` (the variable name as the type), and bound an untyped
