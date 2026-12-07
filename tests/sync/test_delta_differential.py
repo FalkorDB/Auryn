@@ -1036,7 +1036,7 @@ def _build_rust(repo: GitRepo) -> list[str]:
 
 
 def _build_cpp(repo: GitRepo) -> list[str]:
-    """8 valid commits exercising C++'s authored-shared model -- the structural union of C and Java PLUS
+    """18 valid commits exercising C++'s authored-shared model -- the structural union of C and Java PLUS
     the feature no other authored language has: OUT-OF-LINE method definitions (a method declared in a
     class body in a .hpp, defined `Class::method(){..}` in a separate .cc, so one method node is
     co-authored by two files). Headers use `.hpp` so the C++ ingestor OWNS them (plain `.h` is the C
@@ -1046,7 +1046,18 @@ def _build_cpp(repo: GitRepo) -> list[str]:
     ADD A NEW .cc defining a method the .hpp only DECLARED, header untouched (the new-file member-owner
     pull -- graph provenance alone can't find the owner, so a parse-driven pull brings in the owner type's
     whole contributor set); RENAME the .cc (out-of-line DEFINES moves file); plus namespace tier, inline
-    method, free-function proto/def split, cross-file EXTENDS, add/delete file, and a docs-only no-op."""
+    method, free-function proto/def split, cross-file EXTENDS, add/delete file, and a docs-only no-op.
+    c9-c12: member/constructor calls into a class outside the project (extern placeholders) whose class
+    then ENTERS the project in a new header the untouched caller already #includes, loses a member, and
+    leaves again. c13-c17: re-bindings no removed id and no direct #include leads to -- a class reached only
+    through a TRANSITIVE include gains a member and then leaves the project, a same-named class and free
+    function in the caller's own namespace displace the global ones, and a class named through a namespace
+    alias enters the project; c18 a free function takes over a `Widget2(1)` constructor call, c19 the same
+    through a qualified definition; c20 a class displaces a `Q::f()` namespace-function binding; c21 a
+    vexing-parse argument becomes a type; c22 an out-of-line definition alone adds a member; c23 a class
+    goes and its out-of-line member becomes a free function; c24-c25 the namespace a qualified definition
+    names goes and comes back.
+    `test_cpp_member_call_corpus_binds_as_claimed` pins what each hop binds."""
     shas = []
 
     repo.write({
@@ -1187,6 +1198,158 @@ def _build_cpp(repo: GitRepo) -> list[str]:
     repo.write({"README.md": "# demo\n"})
     shas.append(repo.commit("c8 docs-only (no C++ change)"))
 
+    # Receiver-typed member calls + constructor calls on a class that is NOT in the project yet: each one
+    # is an `extern://cpp/<Type>::<member>` placeholder, named as written (qualified, via a using-declaration,
+    # and bare inside the namespace).
+    repo.write({
+        "use.cc": (
+            '#include "thing.hpp"\n'
+            "using ext::Thing;\n"
+            "int use(ext::Thing& r) {\n"
+            "  ext::Thing t(1);\n"                    # ctor -> extern ext::Thing::Thing
+            "  Thing* p = new Thing(2);\n"
+            "  return t.go() + p->go() + r.gone();\n"  # gone() is never defined
+            "}\n"
+            "namespace ext { int near(Thing& t) { return t.go(); } }\n"
+        ),
+        # only a `T(..)`-initialized auto local: a call typed by a GUESS, bound once T is a project class
+        "guess.cc": '#include "thing.hpp"\nint guess() { auto g = ext::Thing(3); return g.go(); }\n',
+    })
+    shas.append(repo.commit("c9 calls into a class that isn't in the project -> extern placeholders"))
+
+    # ADD the class in a NEW header -- use.cc is untouched and its #include was dangling, so neither the
+    # import closure nor a linkage key finds it: the type-placeholder pull must, so go()/the ctor bind to
+    # the real members and gone() (a member Thing lacks) is dropped, exactly as a full recompute does.
+    repo.write({
+        "thing.hpp": (
+            "#pragma once\n"
+            "namespace ext {\n"
+            "class Thing {\n"
+            "public:\n"
+            "  Thing(int n);\n"
+            "  int go();\n"
+            "};\n"
+            "}\n"
+        ),
+    })
+    shas.append(repo.commit("c10 add thing.hpp: the placeholders' class enters the project"))
+
+    # remove go() from the class -> its callers re-resolve (reverse-dep) to nothing (a member Thing lacks).
+    repo.write({
+        "thing.hpp": (
+            "#pragma once\n"
+            "namespace ext {\n"
+            "class Thing {\n"
+            "public:\n"
+            "  Thing(int n);\n"
+            "};\n"
+            "}\n"
+        ),
+    })
+    shas.append(repo.commit("c11 drop Thing::go"))
+
+    # delete the header -> back to placeholders for every call into Thing.
+    repo.rm("thing.hpp")
+    shas.append(repo.commit("c12 delete thing.hpp: Thing leaves the project again"))
+
+    # Callers that reach their classes only through a TRANSITIVE #include (so editing the class's header
+    # pulls no caller by INCLUDES), plus global names an `app` namespace will shadow and a namespace alias.
+    repo.write({
+        "ext/widget.hpp": "#pragma once\nnamespace ext {\nclass Widget {\npublic:\n  int spin();\n};\n}\n",
+        "ext/all.hpp": '#pragma once\n#include "widget.hpp"\n',
+        "wuse.cc": '#include "ext/all.hpp"\nint wuse() { ext::Widget w; return w.spin() + w.later(); }\n',
+        "wmiss.cc": '#include "ext/all.hpp"\nint wmiss() { ext::Widget w; return w.never(); }\n',
+        "common.hpp": ("#pragma once\nclass Gadget {\npublic:\n  void m();\n};\nvoid helper();\n"
+                       "class Widget2 {\npublic:\n  Widget2(int n);\n};\n"
+                       "class Widget3 {\npublic:\n  Widget3(int n);\n};\n"),
+        # `Widget2(1)` binds the constructor only for want of a function named Widget2 (see c18)
+        "app4.cc": '#include "common.hpp"\nnamespace app {\nvoid run4() { Widget2(1); }\n}\n',
+        "app.cc": '#include "common.hpp"\nnamespace app {\nvoid run() { Gadget g; g.m(); helper(); }\n}\n',
+        # only a local of the global class: no DEPENDS_ON / EXTENDS ties it to ::Gadget -- only its resolution refs
+        "app2.cc": '#include "common.hpp"\nnamespace app {\nvoid run2() { Gadget g; g.m(); }\n}\n',
+        # a call no project function answers yet: the bare placeholder extern://cpp/helper2
+        "app3.cc": "namespace app {\nint run3() { return helper2(); }\n}\n",
+        "alias.cc": "namespace al = ext2;\nint al_use() { auto g = al::Gizmo(3); return g.go(); }\n",
+        # c19-c21 setups: a constructor call a qualified DEFINITION will take over, a `Q::f()` bound to namespace
+        # Q's function, and a vexing-parse construction whose argument isn't a type yet
+        "app5.cc": '#include "common.hpp"\nnamespace app {\nvoid run5() { Widget3(1); }\n}\n',
+        "qf.hpp": "#pragma once\nnamespace Q {\nvoid f();\n}\n",
+        "app6.cc": '#include "qf.hpp"\nnamespace app {\nvoid run6() { Q::f(); }\n}\n',
+        "app7.cc": '#include "common.hpp"\nnamespace app {\nvoid run7() { Widget2 w(Arg7); }\n}\n',
+        # c22-c23 setups: a class whose new member only an out-of-line definition will add, and a class whose
+        # out-of-line member becomes a free function when the class goes
+        "gear.hpp": "#pragma once\nclass Gear {\npublic:\n  int spin();\n};\n",
+        "guse.cc": '#include "gear.hpp"\nint guse() { Gear g; return g.extra(); }\n',
+        "foo8.hpp": "#pragma once\nclass Foo8 {\npublic:\n  void bar8();\n};\n",
+        "foo8.cc": '#include "foo8.hpp"\nvoid Foo8::bar8() {}\n',
+        "app8.cc": "int run8() { bar8(); return 0; }\n",
+        # c24-c25 setup: a namespace-qualified definition whose namespace only another header declares
+        "nsz.hpp": "#pragma once\nnamespace zed {\nclass Z1 {};\n}\n",
+        "zdef.cc": "void zed::z2() {}\n",
+        "zcall.cc": "int zc() { z2(); return 0; }\n",
+    })
+    shas.append(repo.commit("c13 callers behind a transitive include, global names, an aliased class"))
+
+    # Widget GAINS later(): wuse.cc had no edge for it and isn't a direct includer -- only its DEPENDS_ON on
+    # Widget (recorded for the body's receiver type) finds it.
+    repo.write({"ext/widget.hpp": (
+        "#pragma once\nnamespace ext {\nclass Widget {\npublic:\n  int spin();\n  int later();\n};\n}\n")})
+    shas.append(repo.commit("c14 Widget gains a member an untouched caller already calls"))
+
+    # Widget LEAVES: wmiss.cc never bound a Widget member (never() doesn't exist) and doesn't include
+    # widget.hpp; its DEPENDS_ON is its only link, and a full ingest now names extern ext::Widget::never.
+    repo.rm("ext/widget.hpp")
+    shas.append(repo.commit("c15 delete widget.hpp: a class with a member-less caller leaves"))
+
+    # app::Gadget / app::helper appear in a header nobody includes: run() (in namespace app) now prefers
+    # them over the global ones it is bound to, though nothing it points at was removed.
+    repo.write({"app_gadget.hpp": (
+        "#pragma once\nnamespace app {\nclass Gadget {\npublic:\n  void m();\n};\nvoid helper();\nint helper2();\n}\n")})
+    shas.append(repo.commit("c16 same-named class + free function in the caller's namespace"))
+
+    # ext2::Gizmo enters the project: `al::Gizmo(3)` was the placeholder extern://cpp/ext2::Gizmo (the alias
+    # expanded), which is how the untouched alias.cc is found.
+    repo.write({"gizmo.hpp": (
+        "#pragma once\nnamespace ext2 {\nclass Gizmo {\npublic:\n  Gizmo(int n);\n  int go();\n};\n}\n")})
+    shas.append(repo.commit("c17 a class named through a namespace alias enters the project"))
+
+    # A free function `app::Widget2(int)` appears in a header nobody includes: a full resolve now prefers it
+    # over Widget2's constructor for the untouched run4(), though the class didn't change -- only the
+    # caller's recorded constructor-call name finds it.
+    repo.write({"app_fn.hpp": "#pragma once\nnamespace app {\nvoid Widget2(int n);\n}\n"})
+    shas.append(repo.commit("c18 a free function takes over a constructor-bound call"))
+
+    # The same through a QUALIFIED definition `void app::Widget3(int)` (a member def whose owner is no class):
+    # the added-function scan must classify it as resolution does to find run5()'s constructor-call name.
+    repo.write({"app_fn2.cc": "void app::Widget3(int n) {}\n"})
+    shas.append(repo.commit("c19 a qualified free-function definition takes over a constructor-bound call"))
+
+    # A class app::Q appears in a header nobody includes: run6()'s `Q::f()` now names app::Q::f, not the
+    # namespace function ::Q::f it is bound to -- only the caller's recorded type name finds it.
+    repo.write({"app_q.hpp": "#pragma once\nnamespace app {\nclass Q {\npublic:\n  static void f();\n};\n}\n"})
+    shas.append(repo.commit("c20 a class displaces a qualified free-function binding"))
+
+    # Arg7 becomes a type: `Widget2 w(Arg7);` now declares a function, so run7() constructs nothing.
+    repo.write({"arg7.hpp": "#pragma once\nclass Arg7 {};\n"})
+    shas.append(repo.commit("c21 a vexing-parse argument becomes a type"))
+
+    # Gear GROWS through an out-of-line definition alone (gear.hpp untouched): guse()'s `g.extra()` now binds.
+    repo.write({"gear_extra.cc": '#include "gear.hpp"\nint Gear::extra() { return 1; }\n'})
+    shas.append(repo.commit("c22 an out-of-line definition adds a member an untouched caller calls"))
+
+    # Foo8 leaves: `void Foo8::bar8() {}` is now namespace Foo8's free function, and run8()'s bare `bar8()`
+    # binds it -- the owner check must not see the class the removed header held.
+    repo.rm("foo8.hpp")
+    shas.append(repo.commit("c23 a class goes; its out-of-line member becomes a free function"))
+
+    # namespace zed goes: the untouched `void zed::z2() {}` now lives where it is written (the global namespace)
+    repo.rm("nsz.hpp")
+    shas.append(repo.commit("c24 the namespace a qualified definition names goes"))
+
+    # ...and comes back: z2 is zed's again
+    repo.write({"nsz.hpp": "#pragma once\nnamespace zed {\nclass Z1 {};\n}\n"})
+    shas.append(repo.commit("c25 the namespace a qualified definition names appears"))
+
     return shas
 
 
@@ -1245,6 +1408,70 @@ def test_backward_and_leap_walk_matches_full(corpus, falkordb_connection):
     idx = [0, 2, 0, 5, 1, 5, 3, 4, 1, 5, 0]  # c1,c3,c1,c6,c2,c6,c4,c5,c2,c6,c1
     refs = [shas[i] for i in idx]
     walk_and_assert(falkordb_connection, repo, cache, refs, project=project, label=f"{lang} adversarial")
+
+
+def test_cpp_member_call_corpus_binds_as_claimed(tmp_path, falkordb_connection):
+    """The c9-c25 hops are only a meaningful incremental==full check if a full ingest binds what each hop
+    claims; an implementation that drops every receiver-typed edge would otherwise pass vacuously."""
+    from auryn.core.graph_client import GraphWriter
+
+    from ._helpers import drop, fresh_graph, ingest_repo
+
+    repo = GitRepo.init(tmp_path / "repo")
+    shas = _build_cpp(repo)
+    expected = {  # commit index -> (caller id fragment, callee id) pairs that must / must not be CALLS edges
+        8: ({("func.use(", "extern://cpp/ext::Thing::go"), ("func.use(", "extern://cpp/ext::Thing::Thing"),
+             ("func.use(", "extern://cpp/ext::Thing::gone"), ("func.near(", "extern://cpp/ext::Thing::go")}, set()),
+        9: ({("func.use(", "ext.class.thing.method.go()"), ("func.use(", "ext.class.thing.method.thing(int)"),
+             ("func.guess(", "ext.class.thing.method.go()")}, {("func.use(", "extern://cpp/ext::Thing::gone")}),
+        10: (set(), {("func.use(", "ext.class.thing.method.go()"), ("func.guess(", "ext.class.thing.method.go()")}),
+        11: ({("func.use(", "extern://cpp/ext::Thing::go"), ("func.use(", "extern://cpp/ext::Thing::Thing")}, set()),
+        12: ({("func.wuse(", "ext.class.widget.method.spin()"), ("app.func.run(", "diff_cpp.class.gadget.method.m()"),
+              ("app.func.run(", "diff_cpp.func.helper()"), ("func.al_use(", "extern://cpp/ext2::Gizmo"),
+              ("app.func.run2(", "diff_cpp.class.gadget.method.m()"), ("app.func.run3(", "extern://cpp/helper2")},
+             {("func.wuse(", "ext.class.widget.method.later()")}),
+        13: ({("func.wuse(", "ext.class.widget.method.later()")}, set()),
+        14: ({("func.wmiss(", "extern://cpp/ext::Widget::never")}, set()),
+        15: ({("app.func.run(", "namespace/app.class.gadget.method.m()"),
+              ("app.func.run(", "namespace/app.func.helper()"),
+              ("app.func.run2(", "namespace/app.class.gadget.method.m()"),
+              ("app.func.run3(", "namespace/app.func.helper2()")},
+             {("app.func.run(", "diff_cpp.class.gadget.method.m()"),
+              ("app.func.run2(", "diff_cpp.class.gadget.method.m()")}),
+        16: ({("func.al_use(", "ext2.class.gizmo.method.gizmo(int)"), ("func.al_use(", "ext2.class.gizmo.method.go()"),
+              ("app.func.run4(", "diff_cpp.class.widget2.method.widget2(int)")},
+             set()),
+        17: ({("app.func.run4(", "namespace/app.func.widget2(int)"),
+              ("app.func.run5(", "diff_cpp.class.widget3.method.widget3(int)"),
+              ("app.func.run6(", "namespace/q.func.f()"),
+              ("app.func.run7(", "diff_cpp.class.widget2.method.widget2(int)")},
+             {("app.func.run4(", "diff_cpp.class.widget2.method.widget2(int)")}),
+        18: ({("app.func.run5(", "diff_cpp/namespace/app.func.widget3(int)")},
+             {("app.func.run5(", "diff_cpp.class.widget3.method.widget3(int)")}),
+        19: ({("app.func.run6(", "namespace/app.class.q.method.f()")}, {("app.func.run6(", "namespace/q.func.f()")}),
+        20: (set(),
+             {("app.func.run7(", "diff_cpp.class.widget2.method.widget2(int)"), ("func.guse(", "class.gear.method.extra()")}),
+        21: ({("func.guse(", "diff_cpp.class.gear.method.extra()")}, set()),
+        22: ({("func.run8(", "diff_cpp.func.bar8()"), ("func.zc(", "diff_cpp/namespace/zed.func.z2()")},
+             {("func.run8(", "extern://cpp/bar8")}),
+        23: ({("func.zc(", "diff_cpp.func.z2()")}, set()),
+        24: ({("func.zc(", "diff_cpp/namespace/zed.func.z2()")}, set()),
+    }
+    for i, (present, absent) in expected.items():
+        g = fresh_graph(falkordb_connection, "cpp_claims")
+        try:
+            ingest_repo(GraphWriter(g), repo, shas[i], tmp_path / "cache", "diff_cpp")
+            calls = {(str(a), str(b)) for a, b in g.ro_query(
+                "MATCH (a)-[:CALLS]->(b) RETURN a.id, b.id").result_set}
+        finally:
+            drop(g)
+
+        def has(frag: str, callee: str) -> bool:
+            return any(frag in a and b.endswith(callee) for a, b in calls)
+
+        missing = [pair for pair in present if not has(*pair)]
+        unexpected = [pair for pair in absent if has(*pair)]
+        assert not missing and not unexpected, f"c{i + 1}: missing {missing}, unexpected {unexpected}\n{sorted(calls)}"
 
 
 def test_delta_languages_are_gated():
