@@ -269,6 +269,16 @@ def _rebinding_caller_files(writer: GraphWriter, proj_id: str, raws, removed_fil
             if str(tid) not in type_names:
                 owner_index.setdefault(str(tname), []).append(
                     resolution._TypeStub(str(tid), str(label), str(tname), _namespace_of(qn, str(tname))))
+    # ...and a namespace-qualified one lives in its namespace only while the project declares it: the namespaces
+    # the surviving files declare, plus the emit set's own.
+    emit_ns = resolution.namespace_ids(raws, proj_id)
+    graph_ns: dict[str, bool] = {}  # namespace id -> declared by a file outside the set
+    for nid, outside in writer.ro_query(
+            "MATCH (f:File)-[:DEFINES]->(n:Namespace) WHERE f.id >= $flo AND f.id < $fhi "
+            "RETURN n.id, max(CASE WHEN f.id IN $fids THEN 0 ELSE 1 END)",
+            {"fids": set_fids, "flo": proj_id + "/file/", "fhi": proj_id + "/file/" + chr(0xFFFF)}).result_set:
+        graph_ns[str(nid)] = bool(outside)
+    known_ns = emit_ns | {n for n, outside in graph_ns.items() if outside}
     for raw in raws:
         for md in raw.member_defs:
             owner = resolution.owner_type(md, owner_index)
@@ -276,7 +286,7 @@ def _rebinding_caller_files(writer: GraphWriter, proj_id: str, raws, removed_fil
                 methods_by_type.setdefault(owner.type_id, set()).add(
                     ids.method_id(owner.type_id, md.name, [p.type for p in md.params]))
             else:
-                fn = resolution.owner_function(md, owner_index)
+                fn = resolution.owner_function(md, owner_index, proj_id, known_ns)[0]
                 function_names[resolution._make_func_rec(fn, proj_id).function_id] = fn.name
     wanted = sorted(set(type_names) | set(methods_by_type) | set(function_names)
                     | {m for ms in methods_by_type.values() for m in ms})
@@ -302,6 +312,10 @@ def _rebinding_caller_files(writer: GraphWriter, proj_id: str, raws, removed_fil
         gone -= kept
 
     out = resolution_ref_caller_files(writer, proj_id, keys=grown | gone)
+    # A namespace the set declares (or declared) may appear or go: an untouched `void ns::f() {}` that named it
+    # moves into or out of it (resolution.owner_function).
+    out |= resolution_ref_caller_files(writer, proj_id, keys={
+        resolution.owner_namespace_key(n) for n in emit_ns | {n for n, outside in graph_ns.items() if not outside}})
 
     new_types = sorted(t for t in type_names if t not in existing)
     if new_types:
@@ -465,6 +479,9 @@ def read_cpp_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], na
 
     # ids DEFINED (not merely declared) by a surviving file: a forward-decl / prototype in the emit set
     # for one of these emits only its DECLARES provenance, never a sparse node (ADR 0005 ownership).
+    idx.namespace_ids = frozenset(str(n) for (n,) in writer.ro_query(
+        "MATCH (f:File)-[:DEFINES]->(n:Namespace) WHERE f.id IN $fids RETURN DISTINCT n.id", {"fids": seed_file_ids},
+    ).result_set)
     idx.defined_type_ids = frozenset(
         str(tid) for (tid,) in writer.ro_query(
             f"MATCH (file:File)-[:DEFINES]->(t) WHERE file.id IN $fids AND {_TYPE_LABEL_PRED} "

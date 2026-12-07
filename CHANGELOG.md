@@ -43,13 +43,13 @@ All notable changes to Auryn are documented here. The format is based on
   the caller when a placeholder's class enters the project. On leveldb (a full fast-pass ingest,
   counting `CALLS` edges out of C++ callables in the graph, main -> this change): `CALLS` 3,200 ->
   3,750; calls reaching a project method 666 -> 939; calls to `extern://cpp/` placeholders 1,844 ->
-  2,164, of them to `std::` 167 -> 607; placeholder nodes 304 -> 376. An out-of-line definition now
+  2,187, of them to `std::` 167 -> 607; placeholder nodes 304 -> 380. An out-of-line definition now
   belongs to the class its whole owner scope names (template arguments dropped), else to the namespace
-  it names (`void app::f() {}` is `app::f`), never to a same-named class elsewhere; a `::f()` call
-  binds only a global `f`. Until export-macro classes (`class LEVELDB_EXPORT DB`) are parsed, which is
-  a known gap, such a class's out-of-line members are free functions of a namespace of its name
-  (`DB::Open(..)` reaches `leveldb::DB::Open` as a function), and calls through it (`it->Next()` on a
-  `leveldb::Iterator`) reach nothing. Other known gaps: calls do not reach inherited methods,
+  it names when the project declares one (`void app::f() {}` is `app::f`), else it stays in the
+  namespace it is written in; never to a same-named class elsewhere. A `::f()` call binds only a
+  global `f`. Until export-macro classes (`class LEVELDB_EXPORT DB`) are parsed, which is a known gap,
+  `DB::Open(..)` calls name the placeholder `extern://cpp/DB::Open`, and calls through such a class
+  (`it->Next()` on a `leveldb::Iterator`) reach nothing. Other known gaps: calls do not reach inherited methods,
   members through a typedef, default construction (`Foo x;`), or the right overload (the first by id
   wins). C++ methods carry no `linkage_key`, so a member placeholder does not heal across
   repositories.

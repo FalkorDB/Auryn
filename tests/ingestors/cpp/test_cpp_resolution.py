@@ -741,3 +741,15 @@ def test_template_owner_attaches_and_unmodelled_nested_owner_stays_in_its_namesp
     assert any(i.startswith("leveldb.class.box") and i.endswith(".method.put()") for i in ids_)
     assert "leveldb.func.next()" in ids_  # Box<K>::Iter isn't modelled: no `Box<K>::Iter` namespace
     assert not any("box" in i and ".func." in i for i in ids_)
+    assert "leveldb.func.put()" not in ids_  # no duplicate free-function fallback for Box<K>::put
+
+
+def test_definition_through_an_unknown_class_stays_in_its_namespace():
+    nodes, _ = _resolve({"c.cpp": (
+        "namespace app { void other(); }"
+        "namespace app { void ExternalOuter::Inner::run() {} }"  # not a project class, not a namespace
+        "void app::helper() {}"                                   # a project namespace
+    )})
+    ids_ = {_tail(n.key) for n in nodes}
+    assert "app.func.run()" in ids_ and not any("externalouter" in i for i in ids_)
+    assert "app.func.helper()" in ids_

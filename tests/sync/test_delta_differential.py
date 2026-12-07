@@ -1055,7 +1055,8 @@ def _build_cpp(repo: GitRepo) -> list[str]:
     alias enters the project; c18 a free function takes over a `Widget2(1)` constructor call, c19 the same
     through a qualified definition; c20 a class displaces a `Q::f()` namespace-function binding; c21 a
     vexing-parse argument becomes a type; c22 an out-of-line definition alone adds a member; c23 a class
-    goes and its out-of-line member becomes a free function.
+    goes and its out-of-line member becomes a free function; c24-c25 the namespace a qualified definition
+    names goes and comes back.
     `test_cpp_member_call_corpus_binds_as_claimed` pins what each hop binds."""
     shas = []
 
@@ -1282,6 +1283,10 @@ def _build_cpp(repo: GitRepo) -> list[str]:
         "foo8.hpp": "#pragma once\nclass Foo8 {\npublic:\n  void bar8();\n};\n",
         "foo8.cc": '#include "foo8.hpp"\nvoid Foo8::bar8() {}\n',
         "app8.cc": "int run8() { bar8(); return 0; }\n",
+        # c24-c25 setup: a namespace-qualified definition whose namespace only another header declares
+        "nsz.hpp": "#pragma once\nnamespace zed {\nclass Z1 {};\n}\n",
+        "zdef.cc": "void zed::z2() {}\n",
+        "zcall.cc": "int zc() { z2(); return 0; }\n",
     })
     shas.append(repo.commit("c13 callers behind a transitive include, global names, an aliased class"))
 
@@ -1336,6 +1341,14 @@ def _build_cpp(repo: GitRepo) -> list[str]:
     # binds it -- the owner check must not see the class the removed header held.
     repo.rm("foo8.hpp")
     shas.append(repo.commit("c23 a class goes; its out-of-line member becomes a free function"))
+
+    # namespace zed goes: the untouched `void zed::z2() {}` now lives where it is written (the global namespace)
+    repo.rm("nsz.hpp")
+    shas.append(repo.commit("c24 the namespace a qualified definition names goes"))
+
+    # ...and comes back: z2 is zed's again
+    repo.write({"nsz.hpp": "#pragma once\nnamespace zed {\nclass Z1 {};\n}\n"})
+    shas.append(repo.commit("c25 the namespace a qualified definition names appears"))
 
     return shas
 
@@ -1398,7 +1411,7 @@ def test_backward_and_leap_walk_matches_full(corpus, falkordb_connection):
 
 
 def test_cpp_member_call_corpus_binds_as_claimed(tmp_path, falkordb_connection):
-    """The c9-c23 hops are only a meaningful incremental==full check if a full ingest binds what each hop
+    """The c9-c25 hops are only a meaningful incremental==full check if a full ingest binds what each hop
     claims; an implementation that drops every receiver-typed edge would otherwise pass vacuously."""
     from auryn.core.graph_client import GraphWriter
 
@@ -1439,7 +1452,10 @@ def test_cpp_member_call_corpus_binds_as_claimed(tmp_path, falkordb_connection):
         20: (set(),
              {("app.func.run7(", "diff_cpp.class.widget2.method.widget2(int)"), ("func.guse(", "class.gear.method.extra()")}),
         21: ({("func.guse(", "diff_cpp.class.gear.method.extra()")}, set()),
-        22: ({("func.run8(", "diff_cpp/namespace/foo8.func.bar8()")}, {("func.run8(", "extern://cpp/bar8")}),
+        22: ({("func.run8(", "diff_cpp.func.bar8()"), ("func.zc(", "diff_cpp/namespace/zed.func.z2()")},
+             {("func.run8(", "extern://cpp/bar8")}),
+        23: ({("func.zc(", "diff_cpp.func.z2()")}, set()),
+        24: ({("func.zc(", "diff_cpp/namespace/zed.func.z2()")}, set()),
     }
     for i, (present, absent) in expected.items():
         g = fresh_graph(falkordb_connection, "cpp_claims")

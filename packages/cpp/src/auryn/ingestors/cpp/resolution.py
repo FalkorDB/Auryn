@@ -137,6 +137,7 @@ class CppGraphIndex:
     # ids DEFINED by a surviving (non-emit) file: a forward decl / prototype in the emit set for one of
     # these emits only its DECLARES provenance, never a sparse node that would clobber the real definition.
     defined_type_ids: frozenset = frozenset()
+    namespace_ids: frozenset = frozenset()  # namespaces a surviving file declares a type / function in
     defined_function_ids: frozenset = frozenset()
 
 
@@ -191,6 +192,8 @@ def resolve(raw_files: list[RawFile], project_id: str) -> Iterator[GraphNode | G
             _note(method_prov, mid, "Method", e.file_id, m.is_definition)
 
     # Wire out-of-line member definitions back to their owning class (or degrade to free fns).
+    known_ns = set(ns_prov)  # namespaces the project's types and functions declare (`owner_function`)
+    owner_keys: dict[str, set[str]] = {}
     defs_by_type: dict[str, list[tuple[str, RawMethod]]] = defaultdict(list)
     extra_functions: list[tuple[str, RawFunction]] = []  # (rel_path, converted free function)
     for rf in raw_files:
@@ -201,9 +204,8 @@ def resolve(raw_files: list[RawFile], project_id: str) -> Iterator[GraphNode | G
                 mid = ids.method_id(owner.type_id, md.name, [p.type for p in md.params])
                 _note(method_prov, mid, "Method", file_ids[rf.path], md.is_definition)
             else:  # e.g. `int myns::helper()` -- a namespace-qualified free function definition
-                fn = owner_function(md, type_index)
-                if fn.namespace:
-                    note_ns(fn.namespace, file_ids[rf.path])
+                fn, key = owner_function(md, type_index, project_id, known_ns)
+                owner_keys.setdefault(_make_func_rec(fn, project_id).function_id, set()).add(key)
                 extra_functions.append((rf.path, fn))
     yield from _emit_namespaces(namespaces_seen, project_id)
 
@@ -240,6 +242,8 @@ def resolve(raw_files: list[RawFile], project_id: str) -> Iterator[GraphNode | G
 
     type_calls, fn_calls, refs = _resolve_calls_up_front(entries, methods_by_type, func_recs, type_index,
                                                          method_index, function_index)
+    for fid, keys in owner_keys.items():
+        refs.setdefault(fid, set()).update(keys)
 
     # Pass 1: nodes + structural edges (so pass 2's cross-refs always have a landing node).
     for e in entries:
@@ -298,6 +302,7 @@ def callable_locations(raw_files: list[RawFile], project_id: str):
 
     defs_by_type: dict[str, list[RawMethod]] = defaultdict(list)
     extra_functions: list[tuple[str, RawFunction]] = []
+    known_ns = namespace_ids(raw_files, project_id)
     for rf in raw_files:  # out-of-line member definitions
         for md in rf.member_defs:
             owner = owner_type(md, type_index)
@@ -307,7 +312,7 @@ def callable_locations(raw_files: list[RawFile], project_id: str):
                 if md.is_definition:  # the out-of-line body wins
                     def_file[mid] = file_ids[rf.path]
             else:
-                extra_functions.append((rf.path, owner_function(md, type_index)))
+                extra_functions.append((rf.path, owner_function(md, type_index, project_id, known_ns)[0]))
 
     out = []
     for e in entries:  # methods: merged decl+def (def-preferred line span), keyed to the def file
@@ -390,6 +395,8 @@ def resolve_incremental(emit_raws: list[RawFile], project_id: str, index: CppGra
 
     # Wire out-of-line member defs to their owning type via the MERGED index (so an emit .cc's method
     # def binds to a type whether the class body is in the emit set or seeded).
+    known_ns = set(ns_prov) | set(index.namespace_ids)
+    owner_keys: dict[str, set[str]] = {}
     defs_by_type: dict[str, list[tuple[str, RawMethod]]] = defaultdict(list)
     extra_functions: list[tuple[str, RawFunction]] = []
     for rf in emit_raws:
@@ -400,9 +407,8 @@ def resolve_incremental(emit_raws: list[RawFile], project_id: str, index: CppGra
                 mid = ids.method_id(owner.type_id, md.name, [p.type for p in md.params])
                 _note(method_prov, mid, "Method", file_ids[rf.path], md.is_definition)
             else:
-                fn = owner_function(md, type_index)
-                if fn.namespace:
-                    note_ns(fn.namespace, file_ids[rf.path])
+                fn, key = owner_function(md, type_index, project_id, known_ns)
+                owner_keys.setdefault(_make_func_rec(fn, project_id).function_id, set()).add(key)
                 extra_functions.append((rf.path, fn))
     yield from _emit_namespaces(namespaces_seen, project_id)
 
@@ -442,6 +448,8 @@ def resolve_incremental(emit_raws: list[RawFile], project_id: str, index: CppGra
 
     type_calls, fn_calls, refs = _resolve_calls_up_front(entries, methods_by_type, func_recs, type_index,
                                                          method_index, function_index)
+    for fid, keys in owner_keys.items():
+        refs.setdefault(fid, set()).update(keys)
 
     # Pass 1: nodes + structural edges. A forward-decl of a type DEFINED in a surviving file emits no
     # node (DECLARES provenance only, below) -- a sparse re-emit would clobber the real definition.
@@ -1369,14 +1377,36 @@ def owner_type(md: RawMethod, type_index):
     return _project_type("::".join(segs), md.namespace, type_index)
 
 
-def owner_function(md: RawMethod, type_index) -> RawFunction:
-    """An out-of-line definition no class owns, as a free function. Its owner scope is a namespace (`void
-    app::f() {}` -> `app::f`) unless it runs through a class -- a template (`SkipList<K, C>::Iterator`) or a
-    project class whose nested class isn't modelled -- in which case it stays in the namespace it is written in."""
+def owner_namespace_key(namespace_id: str) -> str:
+    """The resolution key an out-of-line definition no class owns records for the namespace its owner scope
+    names: whether that namespace exists decides where the function lives (`owner_function`), so its
+    appearing or going revisits the definition (incremental._rebinding_caller_files)."""
+    return f"owner-ns:{namespace_id}"
+
+
+def namespace_ids(raw_files, project_id: str) -> set[str]:
+    """The ids of every namespace (and enclosing namespace) the files' types and functions are declared in."""
+    out: set[str] = set()
+    for rf in raw_files:
+        for ns in [t.namespace for t in rf.types] + [f.namespace for f in rf.functions]:
+            parts = [p for p in (ns or "").split("::") if p]
+            out.update(ids.namespace_id(project_id, "::".join(parts[:k])) for k in range(1, len(parts) + 1))
+    return out
+
+
+def owner_function(md: RawMethod, type_index, project_id: str, known_ns: set[str]) -> tuple[RawFunction, str]:
+    """(the free function an out-of-line definition no class owns is, its `owner_namespace_key`). Its owner scope
+    is a namespace when the project declares one by that path (`void app::f() {}` -> `app::f`). Otherwise --
+    a template (`SkipList<K, C>::Iterator`), a project class whose nested class isn't modelled, a class the
+    parser can't read (`class EXPORT_MACRO Outer`) or one outside the project -- the function stays in the
+    namespace it is written in."""
     segs = _owner_segments(md)
+    scope = _join_ns([md.namespace, *segs])
+    nsid = ids.namespace_id(project_id, scope) if scope else project_id
     through_class = any("<" in seg for seg in md.owner_scope) or any(
         _project_type("::".join(segs[:k]), md.namespace, type_index) is not None for k in range(1, len(segs)))
-    return _method_to_function(md, md.namespace if through_class else _join_ns([md.namespace, *segs]))
+    in_namespace = not through_class and nsid in known_ns
+    return _method_to_function(md, scope if in_namespace else md.namespace), owner_namespace_key(nsid)
 
 
 def _method_to_function(md: RawMethod, namespace: str) -> RawFunction:
