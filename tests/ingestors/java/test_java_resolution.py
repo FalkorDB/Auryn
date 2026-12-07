@@ -203,8 +203,8 @@ def test_real_methods_carry_linkage_key():
     by_name = {n.properties["name"]: n for n in nodes if n.label == "Method"}
     assert by_name["charge"].properties["linkage_key"] == "extern://java/com.acme.Billing#charge"
     assert by_name["total"].properties["linkage_key"] == "extern://java/com.acme.Billing#total"
-    assert by_name["pkg"].properties.get("linkage_key") is None  # None (not absent): a resync clears it
-    assert by_name["secret"].properties.get("linkage_key") is None
+    assert by_name["pkg"].properties["linkage_key"] is None  # None (not absent): a resync clears it
+    assert by_name["secret"].properties["linkage_key"] is None
 
 
 def test_doc_property_reaches_nodes():
