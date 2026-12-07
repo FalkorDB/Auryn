@@ -1018,7 +1018,10 @@ def _neutralize_param_defaults(source: str) -> str:
             expr = source[start:i]
             # length- AND newline-preserving literal: `0`, then spaces, but every newline of a
             # multi-line default stays put so later lines (diagnostics, call_sites) don't shift up
-            out.append(("0" + _NON_NEWLINE.sub(" ", expr[1:])) if expr else "")
+            # (the `0` goes on the first non-newline char: a default may start with a newline after `:=`)
+            blanked = _NON_NEWLINE.sub(" ", expr)
+            k = blanked.find(" ")
+            out.append(blanked[:k] + "0" + blanked[k + 1:] if k != -1 else ("0" + blanked if expr else ""))
             continue
         out.append(c); i += 1
     return "".join(out)

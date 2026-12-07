@@ -102,3 +102,19 @@ def test_multiline_param_default_keeps_later_call_lines():
     raw = parse_declarations(src, "run.sql")
     (run,) = [r for r in raw.routines if r.name.lower() == "run"]
     assert run.call_sites == [(7, "helper;")]
+
+
+def test_param_default_starting_on_the_next_line_keeps_later_call_lines():
+    # `:=` then a newline: the neutralizing `0` must not overwrite that newline.
+    src = (
+        "CREATE OR REPLACE PROCEDURE helper IS BEGIN NULL; END;\n"  # 1
+        "/\n"  # 2
+        "CREATE OR REPLACE PROCEDURE run(p NUMBER :=\n"  # 3
+        "0) IS\n"  # 4
+        "BEGIN\n"  # 5
+        "  helper;\n"  # 6
+        "END;\n"
+    )
+    raw = parse_declarations(src, "run.sql")
+    (run,) = [r for r in raw.routines if r.name.lower() == "run"]
+    assert run.call_sites == [(6, "helper;")]
