@@ -1,7 +1,8 @@
 """Guards the optional C++ accelerator (tools/plsql-accel -> `plsql_accel`) against drift from the
 pure-Python extraction. Skipped entirely when the accelerator wheel isn't installed. When it is, the
-whole point is that parse_declarations must return a *byte-identical* RawPlsqlFile whether it went
-through C++ or Python -- so this parses a spread of constructs both ways and asserts equality.
+whole point is that parse_declarations must return an identical RawPlsqlFile whether it went through
+C++ or Python -- so this parses a spread of constructs both ways and asserts equality, EXCEPT the
+call-position fields (`call_sites`), which only the Python path records.
 
 If this fails, the C++ extractor (src/plsql_accel.cpp) and the Python visitors
 (source_analysis._DeclarationVisitor / _CallsAndTableRefsVisitor) have diverged -- fix whichever

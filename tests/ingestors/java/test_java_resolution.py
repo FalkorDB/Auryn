@@ -737,4 +737,5 @@ def test_a_type_two_files_define_is_defined_by_both_and_its_calls_carry_no_lines
         ("~/file/p/A.java", "p.class.dup"), ("~/file/p/B.java", "p.class.dup")}
     assert _edges(edges, "CALLS")[("p.class.dup.method.f()", "p.class.dup.method.g()")]["lines"] is None
     raw = [parse_source(src.encode(), path) for path, src in files.items()]
-    assert all(loc.multi_file for loc in resolution.callable_locations(raw, _PROJ))
+    locs = resolution.callable_locations(raw, _PROJ)
+    assert locs and all(loc.multi_file for loc in locs)

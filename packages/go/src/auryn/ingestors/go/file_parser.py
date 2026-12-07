@@ -569,7 +569,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             return 0
         args = fieldn(node, "type_arguments") or next(
             (c for c in node.named_children if c.type == "type_arguments"), None)
-        return len(args.named_children) if args is not None else 0
+        return sum(c.type != "comment" for c in args.named_children) if args is not None else 0
 
     def build_function(node, receiver) -> RawFunction:
         params = parameters(fieldn(node, "parameters"))
