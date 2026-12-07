@@ -3,9 +3,9 @@
 
 from __future__ import annotations
 
-from auryn.core.osv import Vuln
+import auryn.core.osv as osv_mod
+import auryn.core.sbom as sbom_mod
 from auryn.core.reachable_cves import reachable_cves, reachable_externs
-from auryn.core.sbom import Dependency
 
 
 class _Rows:
@@ -42,7 +42,7 @@ _WRITER = _FakeWriter(
 
 
 def _vuln(eco, name, sev="HIGH", symbols=()):
-    return Vuln(Dependency(eco, name, "1.0", "m"), f"OSV-{name}", f"CVE-{name}", "", sev, None, list(symbols))
+    return osv_mod.Vuln(sbom_mod.Dependency(eco, name, "1.0", "m"), f"OSV-{name}", f"CVE-{name}", "", sev, None, list(symbols))
 
 
 def test_reachable_externs_bfs():
@@ -110,6 +110,133 @@ def test_symbol_confirmation_respects_the_advisory_import_path():
     assert hit.reachable and hit.symbol_confirmed
 
 
-def test_unsupported_ecosystem_is_unreachable():
-    # Maven has no extern-scheme mapping (no reader yet) -> never matched.
-    assert not reachable_cves(_WRITER, [_vuln("Maven", "org.apache:commons-lang3")])[0].reachable
+def test_unsupported_ecosystem_is_unknown_not_unreachable():
+    # Maven has no extern-scheme mapping yet. We did not look, so we must not claim "not reachable":
+    # a team could file that as "not affected".
+    r = reachable_cves(_WRITER, [_vuln("Maven", "org.apache:commons-lang3")])[0]
+    assert not r.reachable
+    assert r.status == "unknown"
+    assert "Maven" in r.unknown_reason
+
+
+def test_a_graph_with_no_entrypoint_makes_every_verdict_unknown():
+    # A library (or a framework whose handlers we don't detect) has no entrypoint, so there is nothing to
+    # trace from. Even a package the code calls must not read as "unreachable".
+    no_entries = _FakeWriter(entries=[], calls=[("lib/f", "extern://python/requests::get")])
+    rv = reachable_cves(no_entries, [_vuln("PyPI", "requests"), _vuln("PyPI", "leftpad")])
+    assert {r.status for r in rv} == {"unknown"}
+    assert all("entrypoint" in r.unknown_reason for r in rv)
+
+
+def test_status_splits_reachable_unknown_and_unreachable_and_sorts_unknown_above_noise():
+    rv = reachable_cves(_WRITER, [
+        _vuln("PyPI", "leftpad", sev="CRITICAL"),   # genuinely unreachable
+        _vuln("NuGet", "Newtonsoft.Json", sev="LOW"),  # unknown: no mapping
+        _vuln("PyPI", "requests", sev="LOW"),       # reachable
+    ])
+    assert [r.status for r in rv] == ["reachable", "unknown", "unreachable"]
+    assert rv[2].unknown_reason is None
+
+
+def test_csharp_Main_is_an_entrypoint(graph):
+    # Real-graph check of the entrypoint query (the fake writer doesn't evaluate Cypher): C#'s `Main`
+    # must count as an entrypoint just like `main`.
+    from auryn.core.graph_client import GraphWriter
+    from auryn.core.reachable_cves import reachable_externs
+
+    graph.query(
+        "CREATE (m:Method {id:'csharp://App.Program.Main', name:'Main'}), "
+        "(h:Method {id:'csharp://App.Svc.Run', name:'Run'}), "
+        "(x:Method {id:'extern://csharp/Newtonsoft.Json.JsonConvert.DeserializeObject', name:'DeserializeObject'}), "
+        "(m)-[:CALLS]->(h), (h)-[:CALLS]->(x)")
+    assert reachable_externs(GraphWriter(graph)) == {"extern://csharp/Newtonsoft.Json.JsonConvert.DeserializeObject"}
+
+
+def test_cli_text_report_with_nothing_reachable_does_not_crash(monkeypatch, tmp_path):
+    # Regression: the "nothing reachable" branch referenced an undefined name and crashed with a
+    # NameError. Also checks that unknown verdicts are surfaced, not counted as filtered noise.
+    from click.testing import CliRunner
+
+    import auryn.cli as cli_mod
+
+    deps = [sbom_mod.Dependency("PyPI", "leftpad", "1.0", "m"), sbom_mod.Dependency("Maven", "org.x:y", "1.0", "m")]
+    vulns = [_vuln("PyPI", "leftpad"), _vuln("Maven", "org.x:y")]
+
+    class _Client:
+        def list_graphs(self):
+            return ["g"]
+
+        def select_graph(self, name):
+            return _WRITER  # GraphWriter(g).ro_query delegates to g; the fake already speaks ro_query
+
+    monkeypatch.setattr(sbom_mod, "read_sbom", lambda root, errors=None: deps)
+    monkeypatch.setattr(osv_mod, "query_vulns", lambda d, errors=None: vulns)
+    monkeypatch.setattr(cli_mod, "connect_client", lambda *a, **k: _Client())
+    monkeypatch.setattr(cli_mod, "_resolve_connection", lambda *a, **k: None)
+    monkeypatch.setattr(cli_mod, "GraphWriter", lambda g: g)
+    monkeypatch.setattr(cli_mod, "_fast_depth_projects", lambda g: [])
+
+    res = CliRunner().invoke(cli_mod.cli, ["reachable-cves", str(tmp_path), "--graph-name", "g", "--all"])
+    assert res.exit_code == 0, res.output
+    assert "0 reachable" in res.output and "1 unknown" in res.output and "1 filtered as unreachable" in res.output
+    assert "[unknown] org.x:y" in res.output and "[not reachable] leftpad" in res.output
+
+
+def test_only_a_project_callable_named_main_is_an_entrypoint(graph):
+    # A class named `Main` and an extern placeholder for a library's `Main` are not where this program
+    # starts: counting them would trace from nowhere and report "unreachable" instead of "unknown".
+    from auryn.core.graph_client import GraphWriter
+    from auryn.core.reachable_cves import _entrypoints
+
+    graph.query(
+        "CREATE (:Class {id:'python://lib.Main', name:'Main'}), "
+        "(:Method {id:'extern://csharp/Vendor.Program.Main', name:'Main'}), "
+        "(:Function {id:'go://app.main', name:'main'}), "
+        "(:Module {id:'python://app/main', name:'main'}), "          # main.py: top-level calls live here
+        "(:Module {id:'rust://app/crate/main', name:'main'}), "      # a Rust module named main is not an entry
+        "(:Function {id:'python://lib.Main', name:'Main'}), "        # only C# spells the entry `Main`
+        "(:Method {id:'csharp://App/App.Program.Main', name:'Main'})")
+    assert _entrypoints(GraphWriter(graph)) == {"go://app.main", "python://app/main", "csharp://App/App.Program.Main"}
+
+
+def _run_cli(monkeypatch, tmp_path, deps, vulns, *args):
+    from click.testing import CliRunner
+
+    import auryn.cli as cli_mod
+
+    class _Client:
+        def list_graphs(self):
+            return ["g"]
+
+        def select_graph(self, name):
+            return _WRITER
+
+    monkeypatch.setattr(sbom_mod, "read_sbom", lambda root, errors=None: deps)
+    monkeypatch.setattr(osv_mod, "query_vulns", lambda d, errors=None: vulns)
+    monkeypatch.setattr(cli_mod, "connect_client", lambda *a, **k: _Client())
+    monkeypatch.setattr(cli_mod, "_resolve_connection", lambda *a, **k: None)
+    monkeypatch.setattr(cli_mod, "GraphWriter", lambda g: g)
+    monkeypatch.setattr(cli_mod, "_fast_depth_projects", lambda g: [])
+    return CliRunner().invoke(cli_mod.cli, ["reachable-cves", str(tmp_path), "--graph-name", "g", *args])
+
+
+def test_cli_json_keeps_unknown_rows_and_warns_on_stderr(monkeypatch, tmp_path):
+    # A scan whose only CVE is undecided must not print a clean `[]`: the unknown row is in the default
+    # JSON (possibly affected), and the warning still goes to stderr so stdout stays parseable.
+    import json
+
+    deps = [sbom_mod.Dependency("PyPI", "leftpad", "1.0", "m"), sbom_mod.Dependency("Maven", "org.x:y", "1.0", "m")]
+    res = _run_cli(monkeypatch, tmp_path, deps, [_vuln("PyPI", "leftpad"), _vuln("Maven", "org.x:y")], "--json")
+    assert res.exit_code == 0, res.output
+    rows = json.loads(res.stdout)
+    assert [(r["package"], r["status"]) for r in rows] == [("org.x:y", "unknown")]
+    assert "not analysed" in res.stderr and "possibly affected" in res.stderr
+
+
+def test_cli_text_lists_unknown_without_all_and_does_not_claim_nothing_reachable(monkeypatch, tmp_path):
+    deps = [sbom_mod.Dependency("Maven", "org.x:y", "1.0", "m")]
+    res = _run_cli(monkeypatch, tmp_path, deps, [_vuln("Maven", "org.x:y")])
+    assert res.exit_code == 0, res.output
+    assert "[unknown] org.x:y" in res.stdout
+    assert "No CVEs were confirmed reachable; 1 could not be analysed" in res.stdout
+    assert "None of the known CVEs" not in res.stdout
