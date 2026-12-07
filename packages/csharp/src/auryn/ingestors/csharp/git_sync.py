@@ -37,6 +37,33 @@ from auryn.ingestors.csharp.schema import NODE_SCHEMAS
 
 logger = logging.getLogger(__name__)
 
+
+def _record_deep_unavailable(writer, proj_id: str, reason: str, sha: str) -> None:
+    """`GraphWriter.record_deep_unavailable`, skipped on an older auryn-core that lacks it (a plugin-only
+    upgrade), and a failed write is only logged: the reason is an auryn_status hint and must never cost
+    the tree-sitter fallback."""
+    record = getattr(writer, "record_deep_unavailable", None)
+    if record is None:
+        return
+    try:
+        record(proj_id, reason, sha)
+    except Exception:
+        logger.warning("Could not record why the deep pass is unavailable for %s", proj_id, exc_info=True)
+
+
+def _clear_deep_unavailable(writer, proj_id: str, sha: str) -> None:
+    """`GraphWriter.clear_deep_unavailable` before a Roslyn attempt, with the same older-core and
+    failed-write tolerance as _record_deep_unavailable. Core's deep phase already clears before it calls
+    us; this covers the standalone `sync()`, where a same-commit retry would otherwise show the last
+    attempt's reason (and "fast is final") for as long as Roslyn runs."""
+    clear = getattr(writer, "clear_deep_unavailable", None)
+    if clear is None:
+        return
+    try:
+        clear([proj_id], sha)
+    except Exception:
+        logger.warning("Could not clear the stale deep-unavailable reason for %s", proj_id, exc_info=True)
+
 DEFAULT_ENGINE = "roslyn"
 """The C# extraction engine used by git-sync and the ingestion endpoint by default.
 `roslyn` gives semantic analysis + DI resolution (see roslyn.py); it falls back to
@@ -142,8 +169,10 @@ def sync_at(
     if current_sha == target_sha and _DEPTH_RANK.get(current_depth, 0) >= _DEPTH_RANK[requested_depth]:
         return SyncStats(commit_sha=target_sha, elapsed_seconds=time.monotonic() - started)
 
+    unavailable: str | None = None
     if engine == "roslyn":
         is_upgrade = current_sha == target_sha and current_depth == "fast"
+        _clear_deep_unavailable(writer, proj_id, target_sha)
         try:
             # A genuine same-commit fast->deep UPGRADE (tree-sitter just ran at this commit) must PRESERVE
             # the fast pass's extern:// call placeholders: Roslyn can occasionally fail to bind a call the
@@ -154,11 +183,18 @@ def sync_at(
                                    diff_extern_edges=not is_upgrade)
         except roslyn.RoslynUnavailable as e:
             logger.warning("Roslyn engine unavailable (%s); falling back to tree-sitter", e)
+            # Why this project stays at depth "fast", for auryn_status (shown while depth is "fast").
+            unavailable = str(e)
+            _record_deep_unavailable(writer, proj_id, unavailable, target_sha)
             if is_upgrade:
                 # The graph IS the tree-sitter pass at this commit -- exactly what the fallback would
                 # recompute -- so leave it rather than redo the whole pass on every resync.
                 return SyncStats(commit_sha=target_sha, elapsed_seconds=time.monotonic() - started)
-    return _treesitter_sync_at(writer, config, repo, target_sha, ref, cache_root, proj_id, started)
+    stats = _treesitter_sync_at(writer, config, repo, target_sha, ref, cache_root, proj_id, started)
+    if unavailable is not None:
+        # A first sync has no Project until the fallback writes it, so the record above found nothing.
+        _record_deep_unavailable(writer, proj_id, unavailable, target_sha)
+    return stats
 
 
 def _project_items(

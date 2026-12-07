@@ -173,18 +173,36 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         depth, so they never trip this). This is what tells an agent a who_calls/impact result might be
         incomplete."""
         try:
-            rows = g.ro_query("MATCH (p:Project) WHERE p.depth = 'fast' RETURN DISTINCT p.name").result_set
+            rows = g.ro_query(
+                "MATCH (p:Project) WHERE p.depth = 'fast' "
+                "RETURN p.id, p.name, p.deep_unavailable, p.deep_unavailable_sha = p.commit_sha").result_set
         except Exception:
             return None  # a malformed/empty graph must never break a read
-        pending = sorted({str(r[0]) for r in rows if r and r[0] is not None})
+        rows = [r for r in rows if r and r[1] is not None]
+        pending = sorted({str(r[1]) for r in rows})
         if not pending:
             return None
-        return {"depth": "fast", "projects": pending,
-                "note": "these projects are at 'fast' depth: call resolution is name-based, so deep-only "
-                        "edges (trait/generic dispatch, untyped-receiver and cross-module/crate calls) may "
-                        "be missing. With deep analysis async by default this usually means a deep pass is "
-                        "still landing -- poll auryn_status until depth is 'deep'. If deep is disabled or "
-                        "unavailable here, 'fast' is the final depth."}
+        edges = ("these projects are at 'fast' depth: call resolution is name-based, so deep-only edges "
+                 "(trait/generic dispatch, untyped-receiver and cross-module/crate calls) may be missing. ")
+        # A deep pass whose tool couldn't run records why on its Project (`deep_unavailable`), stamped
+        # with the commit it was tried at. Only a reason for the project's CURRENT commit means its pass
+        # isn't coming: one left from an earlier commit says nothing about the pass a re-index may have
+        # started since (it could be landing now), so it's ignored and the agent keeps polling.
+        unavailable = {str(r[0]): str(r[2]) for r in rows if r[2] and r[3] is True}
+        note = {"depth": "fast", "projects": pending}
+        if unavailable:
+            note["deep_unavailable"] = unavailable
+        if unavailable and len(unavailable) == len(rows):
+            note["note"] = (edges + "Deep analysis could not run for them (see deep_unavailable for why), so "
+                            "'fast' is their final depth until that is fixed and they are re-indexed -- "
+                            "don't poll for 'deep'.")
+        else:
+            note["note"] = (edges + "With deep analysis async by default this usually means a deep pass is "
+                            "still landing -- poll auryn_status until depth is 'deep'. If deep is disabled "
+                            "or unavailable here, 'fast' is the final depth"
+                            + (" (deep_unavailable lists the projects whose deep tool couldn't run)."
+                               if unavailable else "."))
+        return note
 
     def _attach_deepening(g, out: dict, note_before: dict | None) -> dict:
         """Attach the deepening note to a call-resolution-dependent result, closing the TOCTOU in BOTH
@@ -512,7 +530,10 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         """Dependency CVEs your code can actually REACH -- the ones worth acting on. Reads the tree's
         dependency manifests (`path`, default '.'), looks each up in the public OSV database, and keeps
         only the CVEs whose package is reachable from an entrypoint (HTTP/gRPC handler or `main`) in the
-        graph -- cutting the lockfile noise a plain scanner floods you with. The SBOM and the graph must
+        graph -- cutting the lockfile noise a plain scanner floods you with. CVEs the analysis can't decide
+        (an ecosystem without call mapping, or no entrypoint in the graph) come back in `unknown` with a
+        reason: treat them as POSSIBLY AFFECTED, not clean. Only `filtered_unreachable` is noise, and it
+        means no path was found from a detected entrypoint, not proven safe. The SBOM and the graph must
         describe the SAME tree: when `graph` is omitted it is resolved from `path` (not the session
         default), so scanning another repo's `path` can't silently match it against this repo's graph.
         Network + disk read; nothing is written to the graph."""
@@ -530,23 +551,36 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         errors: list[str] = []  # anything that makes the scan INCOMPLETE: bad manifests, OSV failures
         deps = read_sbom(root, errors=errors)
         if not deps:
-            return {"graph": gname, "root": root, "dependencies": 0, "reachable": [],
-                    "hint": f"no dependency manifests under {root}"}
+            empty = {"graph": gname, "root": root, "dependencies": 0, "known_cves": 0, "reachable_count": 0,
+                     "unknown_count": 0, "filtered_unreachable": 0, "reachable": [], "unknown": [],
+                     "hint": f"no dependencies found in readable manifests under {root}"}
+            if errors:  # every manifest failed to parse -> incomplete, never a clean empty result
+                empty["incomplete"] = True
+                empty["warning"] = (f"{len(errors)} manifest(s) could not be read, so nothing was checked. "
+                                    "First: " + errors[0])
+            return empty
         deepening = _deepening(g)  # a fast-depth graph may under-report reachability (name-based resolution)
         rows = _reachable(GraphWriter(g), query_vulns(deps, errors=errors))
-        reachable = [r for r in rows if r.reachable]
+        reachable = [r for r in rows if r.status == "reachable"]
+        unknown = [r for r in rows if r.status == "unknown"]
         out = {
             "graph": gname, "root": root, "dependencies": len(deps),
             "known_cves": len(rows), "reachable_count": len(reachable),
-            "filtered_unreachable": len(rows) - len(reachable),
+            "unknown_count": len(unknown),
+            "filtered_unreachable": len(rows) - len(reachable) - len(unknown),
             "reachable": [{
                 "package": r.vuln.dep.name, "version": r.vuln.dep.version, "ecosystem": r.vuln.dep.ecosystem,
                 "cve": r.vuln.id, "severity": r.vuln.severity, "summary": r.vuln.summary, "via": r.via,
                 "symbol_confirmed": r.symbol_confirmed,
             } for r in reachable],
+            "unknown": [{
+                "package": r.vuln.dep.name, "version": r.vuln.dep.version, "ecosystem": r.vuln.dep.ecosystem,
+                "cve": r.vuln.id, "severity": r.vuln.severity, "reason": r.unknown_reason,
+            } for r in unknown],
             "note": "reachable = a function reachable from an entrypoint calls into the package (judged at "
                     "the extern:// package boundary); symbol_confirmed = the exact vulnerable symbol was on "
-                    "a reached call (higher confidence, Go advisories).",
+                    "a reached call (higher confidence, Go advisories). unknown = the analysis could not "
+                    "decide (see each reason) -- treat as possibly affected, never as 'not affected'.",
         }
         if errors:  # a dropped manifest/OSV lookup -> partial; never present a partial scan as clean
             out["incomplete"] = True
