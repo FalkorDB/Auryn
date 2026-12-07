@@ -152,6 +152,27 @@ def test_overlapping_positioned_definitions_veto_cross_document_match():
             assert [(edge.from_key["id"], edge.to_key["id"]) for edge in result.edges] == expected
 
 
+def test_positioned_pins_that_disagree_across_documents_remain_ambiguous():
+    # Each document holds two same-line `target` declarations, and the one SCIP symbol's column pins a
+    # DIFFERENT one in each. Neither per-line set conflicts, so without a cross-document check the last
+    # document would win and reversing the order would flip the call target.
+    a_left = replace(_loc("a_left", "target", 1, 1), source_range=((0, 0), (0, 20)))
+    a_right = replace(_loc("a_right", "target", 1, 1), source_range=((0, 30), (0, 50)))
+    b_left = replace(a_left, id="b_left", rel_path="src/other.rs")
+    b_right = replace(a_right, id="b_right", rel_path="src/other.rs")
+    caller = replace(_loc("caller", "caller", 2, 2), source_range=((1, 0), (1, 30)))
+    doc_a = _index(_FILE, [
+        _occ(_sym("target"), 0, is_def=True, col=3),  # pins a_left
+        _occ(_sym("caller"), 1, is_def=True, col=3),
+        _occ(_sym("target"), 1, col=20),
+    ])
+    doc_b = _index(b_left.rel_path, [_occ(_sym("target"), 0, is_def=True, col=33)])  # pins b_right
+    for index in (doc_a + doc_b, doc_b + doc_a):
+        result = resolve_calls(index, [a_left, a_right, b_left, b_right, caller])
+        assert not result.edges
+        assert result.metrics["ambiguous"] == 1
+
+
 def test_require_call_site_keeps_real_calls_and_filters_value_references():
     # `caller` calls `target()` on line 3 and references `other` as a value on line 10 (never called).
     caller = _loc("caller", "caller", 1, 12, {("target", 3)})

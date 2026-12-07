@@ -322,6 +322,9 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
     symbol_to_loc: dict[str, CallableLocation] = {}
     ambiguous_defs: set[str] = set()  # same-line same-name defs we couldn't pin -> leave to the fast pass
     same_line_defs: dict[tuple[str, str, int], set[str | None]] = defaultdict(set)
+    # Ids a symbol was pinned to by a column among same-line same-name candidates, across ALL documents:
+    # two documents pinning different ids is a conflict too, which the per-line sets above can't see.
+    positioned_pins: dict[str, set[str]] = defaultdict(set)
     for doc in documents:
         path = _doc_path(doc.relative_path)
         locs = by_path.get(path, [])
@@ -356,6 +359,8 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
                     candidates.update(positioned)
                 else:
                     candidates.add(exact[0].id if len(exact) == 1 else None)
+                if len(exact) == 1:
+                    positioned_pins[occ.symbol].add(exact[0].id)
             if len(exact) == 1:
                 symbol_to_loc[occ.symbol] = exact[0]
             else:
@@ -363,10 +368,11 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
                 # edge rather than discarding it as external or guessing which location owns it.
                 ambiguous_defs.add(occ.symbol)
     # A conflicting fit on one source line invalidates the symbol regardless of document order.
-    for (symbol, _, _), candidates in same_line_defs.items():
-        if len(candidates) > 1:
-            symbol_to_loc.pop(symbol, None)
-            ambiguous_defs.add(symbol)
+    conflicting = {symbol for (symbol, _, _), candidates in same_line_defs.items() if len(candidates) > 1}
+    conflicting |= {symbol for symbol, pins in positioned_pins.items() if len(pins) > 1}
+    for symbol in conflicting:
+        symbol_to_loc.pop(symbol, None)
+        ambiguous_defs.add(symbol)
     covered_ids = {loc.id for loc in symbol_to_loc.values()}
 
     edges: dict[tuple[str, str], GraphEdge] = {}
