@@ -87,10 +87,12 @@ All notable changes to Auryn are documented here. The format is based on
   try-with-resources, typed lambda parameters, `instanceof` / `case` patterns where the pattern
   matched; inner blocks shadow outer names and fields), then a field declared on the calling class,
   then a type name for a static `Type.m()`. The call binds to that type's method, or to the nearest
-  project supertype's (superclasses first, then interfaces), or to an `extern://java/<fqcn>#<m>`
+  project supertype's (superclasses first, then interfaces; a supertype name shared by two project
+  types ends the search, since only imports could tell them apart), or to an `extern://java/<fqcn>#<m>`
   placeholder when the type isn't in the project (`Map<..> m; m.put(..)` -> `java.util.Map#put`). A
   type pinned by an import or written qualified (`import a.Store`, `java.util.List<..>`) binds only
-  the project type of that fqcn, never a same-named one in another package. A receiver whose type
+  the project type of that fqcn, never a same-named one in another package; a nested `Outer.Inner`
+  binds only the `Inner` nested in that `Outer`. A receiver whose type
   can't be read from its declaration (`var x = foo()`, an untyped lambda parameter, a type variable
   `T`, the enclosing class's too) gets no edge instead of a guess. A field inherited from a superclass
   is not typed yet and keeps the old name match, as does a `CONSTANT_CASE` receiver (`LOG.info()`). A
@@ -101,7 +103,9 @@ All notable changes to Auryn are documented here. The format is based on
   receiver's type, or a supertype it was looked up on, is added, removed or re-parented, or gains or
   loses the called method; it also re-resolves a caller left on a placeholder (`extern://java/Store#put`
   or `extern://java/com.lib.Client#send`) when that type is added to the project, which fixes the same
-  staleness for `new Store()` and `Store.m()`.
+  staleness for `new Store()` and `Store.m()`. A new overload of the called method counts as a change.
+  These callers are found through the resolution refs every callable now records (shared with Rust), so
+  the graph schema version goes to 2: on upgrade, local graphs are rebuilt once.
 - **Rust deep call attribution uses source columns.** Calls reported by rust-analyzer, including
   calls inside macros, attach to the function that contains them when several functions share a
   line. Declaration ranges distinguish same-named definitions with distinct SCIP symbols.

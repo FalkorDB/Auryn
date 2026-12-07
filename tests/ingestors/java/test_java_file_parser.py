@@ -303,3 +303,34 @@ def test_blank_line_between_comment_and_decl_is_not_doc():
     )
     (loose,) = rf.types
     assert loose.doc == ""
+
+
+def test_colon_case_pattern_and_loop_break_scoping():
+    """A colon-style case's pattern variable ends with its own group (its ordinary locals still reach
+    the rest of the switch); a `break` that only leaves a nested loop/switch doesn't stop a `while`'s
+    negated pattern from binding after it."""
+    rf = _parse(
+        """
+        class A {
+          Store s; Store x;
+          void f(Object o, int k) {
+            switch (o) { case Cache s: s.a1(); Bag n = null; break; case Integer i: s.a2(); n.a3(); break; default: s.a4(); }
+            while (!(o instanceof Cache x)) { for (;;) { break; } switch (k) { case 1: break; } o = next(); }
+            x.b1();
+          }
+          void g(Object o) {
+            while (!(o instanceof Cache x)) { if (done()) break; o = next(); }
+            x.b2();
+          }
+        }
+        """
+    )
+    f, g = rf.types[0].methods
+    got = [(c.receiver, c.name, c.receiver_local, c.receiver_type) for c in f.calls + g.calls if c.receiver]
+    assert got == [
+        ("s", "a1", True, "Cache"), ("s", "a2", False, None),  # the next group: the field again
+        ("n", "a3", True, "Bag"),                              # an ordinary case local spans the switch
+        ("s", "a4", False, None),
+        ("x", "b1", True, "Cache"),   # the breaks only leave the nested for / switch
+        ("x", "b2", False, None),     # a break that leaves the while: x may be unmatched after it
+    ]

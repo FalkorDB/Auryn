@@ -55,18 +55,28 @@ _SCOPE_KINDS = frozenset({
 })
 
 
+# Statements an unlabeled `break` exits: a `break` inside one of these doesn't leave an enclosing loop.
+_BREAKABLE = frozenset({"while_statement", "do_statement", "for_statement", "enhanced_for_statement",
+                        "switch_expression", "switch_statement"})
+
+
 class _Scope:
     """One lexical scope of a method body: name -> declared type text (None = a local whose type isn't
-    knowable from its declaration). `lookup` walks outward, so an inner declaration shadows an outer one."""
+    knowable from its declaration). `lookup` walks outward, so an inner declaration shadows an outer one.
+    A `forward` scope holds only names bound on entry (a colon-style `case` group's pattern variables) and
+    passes later declarations to its parent (that group's ordinary locals belong to the whole switch)."""
 
-    __slots__ = ("names", "parent")
+    __slots__ = ("names", "parent", "forward")
 
-    def __init__(self, parent: "_Scope | None"):
+    def __init__(self, parent: "_Scope | None", forward: bool = False):
         self.names: dict[str, str | None] = {}
         self.parent = parent
+        self.forward = forward
 
     def declare(self, name: str, type_text: str | None) -> None:
-        if name:
+        if self.forward and self.parent is not None:
+            self.parent.declare(name, type_text)
+        elif name:
             self.names[name] = type_text
 
     def lookup(self, name: str) -> tuple[bool, str | None]:
@@ -249,12 +259,20 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         return True
 
     def contains_break(node) -> bool:
-        todo = [node] if node is not None else []
+        """Whether a `break` in loop body `node` can exit that loop: an unlabeled one not inside a nested
+        loop/switch, or any labeled one (it may target this loop or an outer statement). One inside a
+        nested lambda or class body never does."""
+        todo = [(node, False)] if node is not None else []  # (node, inside a nested loop/switch)
         while todo:
-            n = todo.pop()
+            n, nested = todo.pop()
             if n.type == "break_statement":
-                return True
-            todo.extend(n.children)
+                if not nested or any(c.type == "identifier" for c in n.children):
+                    return True
+                continue
+            if n.type in ("lambda_expression", "class_body"):
+                continue
+            inner = nested or (n is not node and n.type in _BREAKABLE)
+            todo.extend((c, inner) for c in n.children)
         return False
 
     def collect_calls(body, params: list[RawParameter], generics: frozenset) -> list[RawCall]:
@@ -431,9 +449,20 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 right = when_true if txt(field(n, "operator")) == "&&" else when_false
                 push_children(n, scope, {"right": bound(scope, right)})
                 continue
-            elif t == "pattern" and n.parent is not None and n.parent.type == "switch_label":
-                for k, v in pattern_vars(n).items():  # `case Foo f ->`: bound in the case's own scope
-                    scope.declare(k, v)
+            elif t in ("switch_rule", "switch_block_statement_group"):
+                # A case's pattern variables (`case Foo f`) are in scope in its guard and its own body
+                # only: an arrow rule's scope, or -- for a colon-style group, whose ordinary locals belong
+                # to the whole switch block -- a forwarding scope that holds just the pattern variables.
+                names: dict = {}
+                for label in n.children:
+                    if label.type == "switch_label":
+                        for c in label.children:
+                            if c.type == "pattern":
+                                names.update(pattern_vars(c))
+                if names:
+                    if t == "switch_block_statement_group":
+                        scope = _Scope(scope, forward=True)
+                    scope.names.update(names)
             elif t == "spread_parameter":
                 declarator = next((c for c in n.children if c.type == "variable_declarator"), None)
                 if declarator is not None:

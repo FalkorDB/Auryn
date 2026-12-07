@@ -204,7 +204,8 @@ def _resolve(raw_files: list[RawFile], project_id: str, seed: "JavaGraphIndex | 
             method_index[name].extend(tuples)
 
     # Calls resolve first: each Method node records the receiver types its calls were decided by.
-    calls = {e.type_id: _resolve_calls(e, type_index, method_index, imports_by_file.get(e.file_id, {}))
+    by_id = {t.type_id: t for entries in type_index.values() for t in entries}
+    calls = {e.type_id: _resolve_calls(e, type_index, method_index, imports_by_file.get(e.file_id, {}), by_id)
              for e in emit_entries}
     # Pass 1: nodes + structural edges (so pass 2's cross-refs always have a landing node). EMIT ONLY
     # the emit entries; seed entries exist purely as resolution targets.
@@ -520,7 +521,7 @@ def _pick_method(candidates: list[tuple[str, str, str, str]], e: _Entry) -> str:
 
 def _resolve_call(call: RawCall, e: _Entry, member_types: dict[str, str], imports: dict[str, str],
                   type_index: dict[str, list[_Entry]], method_index: dict[str, list[tuple[str, str, str, str]]],
-                  refs: set[str] | None = None):
+                  refs: set[str] | None = None, by_id: dict[str, _Entry] | None = None):
     """Resolve one call to one of:
       * ``("local", target_method_id, extra_props)`` -- binds to a project Method (as before);
       * ``("extern", _Extern)`` -- a callee we can NAME but that isn't defined here (a JDK/stdlib
@@ -537,6 +538,7 @@ def _resolve_call(call: RawCall, e: _Entry, member_types: dict[str, str], import
     an identifier receiver none of the above can type (an inherited field) keeps that best-effort name
     match. `refs` collects the `Type#member` keys a typed receiver was decided by (see _emit_method)."""
     refs = refs if refs is not None else set()
+    by_id = by_id if by_id is not None else {t.type_id: t for entries in type_index.values() for t in entries}
     if call.is_new:
         target = _resolve_target(call.name, type_index, e.package, e.module)
         if target is not None:
@@ -558,18 +560,21 @@ def _resolve_call(call: RawCall, e: _Entry, member_types: dict[str, str], import
         if call.receiver_local:  # a local/parameter shadows any same-named field
             if call.receiver_type is None:
                 return None  # `var x = foo()` / untyped lambda param: unknown type -> never guess
-            return _resolve_on_type(call.receiver_type, call.name, e, candidates, imports, type_index, refs)
+            return _resolve_on_type(call.receiver_type, call.name, e, candidates, imports, type_index, refs, by_id)
         rtype = member_types.get(recv)
         if rtype is not None:
-            return _resolve_on_type(rtype, call.name, e, candidates, imports, type_index, refs)
+            return _resolve_on_type(rtype, call.name, e, candidates, imports, type_index, refs, by_id)
         # A bare identifier receiver that isn't a local or a field: a static `Type.method` call when
         # it names a type -- a project type (resolve on it), or an import-bound / known java.lang /
         # capitalized-per-convention external type (a placeholder, never a same-named project method).
         # A CONSTANT_CASE name is a constant by convention (an inherited `LOG` / `STORE` field), not a type.
         if _resolve_target(recv, type_index, e.package, e.module) is not None or recv in imports \
                 or recv in _JAVA_LANG or (recv[:1].isupper() and not _is_constant_case(recv)):
-            return _resolve_on_type(recv, call.name, e, candidates, imports, type_index, refs)
-        # Untypeable (e.g. a field inherited from a superclass): best-effort name match, as before.
+            return _resolve_on_type(recv, call.name, e, candidates, imports, type_index, refs, by_id)
+        # Untypeable (e.g. a field inherited from a superclass): best-effort name match, as before. The
+        # name decided that, so a project type of that name added later (`URLS.open()` once `URLS`
+        # exists) must re-resolve the call: record it like a typed receiver.
+        refs.add(f"{recv}#{call.name}")
         return ("local", _pick_method(candidates, e), {}) if candidates else None
 
     if not candidates:
@@ -632,31 +637,44 @@ def _pinned_fqcn(simple: str, written: str | None, imports: dict[str, str]) -> s
     return f"{outer_fqcn}.{rest}" if outer_fqcn else None
 
 
-def _resolve_fqcn(fqcn: str, simple: str, type_index: dict[str, list[_Entry]], e: _Entry) -> _Entry | None:
-    """The project type named `fqcn` (`p.Foo`, or a nested `p.Outer.Inner`), else None -- never a
-    same-named type of another package. A nested type shares its package (its `qualified_name` is
-    `p.Inner`), so its enclosing segments must name project types of that package."""
-    def matches(t: _Entry) -> bool:
-        if t.package and not fqcn.startswith(t.package + "."):
-            return False
-        segments = (fqcn[len(t.package) + 1:] if t.package else fqcn).split(".")
-        return segments[-1] == t.name and all(
-            any(o.package == t.package for o in type_index.get(n, ())) for n in segments[:-1])
-    pool = [t for t in type_index.get(simple, ()) if matches(t)]
+def _nested_path(t: _Entry, by_id: dict[str, _Entry]) -> str:
+    """`t`'s name qualified by its enclosing types, outermost first: `Outer.Inner` (`Inner` for a
+    top-level type). Read from the type ids -- a nested type's id is its parent's id plus
+    `.<kind>.<name>` -- so a graph-seeded stub (which carries no parent) nests exactly like a parsed type."""
+    names = [t.name]
+    parent = by_id.get(t.type_id.rsplit(".", 2)[0])
+    while parent is not None and len(names) < 64:
+        names.append(parent.name)
+        parent = by_id.get(parent.type_id.rsplit(".", 2)[0])
+    return ".".join(reversed(names))
+
+
+def _resolve_fqcn(fqcn: str, simple: str, type_index: dict[str, list[_Entry]], by_id: dict[str, _Entry],
+                  e: _Entry) -> _Entry | None:
+    """The project type named `fqcn` (`p.Foo`, or a nested `p.Outer.Inner` -- its whole enclosing chain
+    must match), else None -- never a same-named type of another package or another enclosing type."""
+    pool = [t for t in type_index.get(simple, ())
+            if (f"{t.package}.{_nested_path(t, by_id)}" if t.package else _nested_path(t, by_id)) == fqcn]
     return _resolve_target(simple, {simple: pool}, e.package, e.module) if pool else None
 
 
 def _supertypes(t: _Entry, type_index: dict[str, list[_Entry]], consulted: set[str]) -> Iterator[_Entry]:
     """`t`, then its project superclass chain, then the project interfaces those implement or extend,
     breadth-first -- the order Java finds an inherited method in (a class's method wins over an
-    interface's). Each supertype name resolves as EXTENDS/IMPLEMENTS does; a cycle stops. `consulted`
-    collects every supertype name looked up, project type or not."""
+    interface's). A supertype is followed only when its (simple, as recorded) name names exactly ONE
+    project type: telling `p.Base` from `q.Base` would need the declaring file's imports, which a
+    graph-seeded type doesn't carry, so an ambiguous name ends that branch (no edge rather than a guess).
+    A cycle stops. `consulted` collects every supertype name looked up, project type or not."""
+    def unique(name: str) -> _Entry | None:
+        found = type_index.get(name) or []
+        return found[0] if len(found) == 1 else None
+
     seen = {t.type_id}
     chain = [t]
     cur = t
     while cur.raw_type.superclass:
         consulted.add(cur.raw_type.superclass)
-        sup = _resolve_target(cur.raw_type.superclass, type_index, cur.package, cur.module)
+        sup = unique(cur.raw_type.superclass)
         if sup is None or sup.type_id in seen:
             break
         seen.add(sup.type_id)
@@ -670,7 +688,7 @@ def _supertypes(t: _Entry, type_index: dict[str, list[_Entry]], consulted: set[s
         i += 1
         for name in cur.raw_type.interfaces:
             consulted.add(name)
-            sup = _resolve_target(name, type_index, cur.package, cur.module)
+            sup = unique(name)
             if sup is not None and sup.type_id not in seen:
                 seen.add(sup.type_id)
                 queue.append(sup)
@@ -678,23 +696,34 @@ def _supertypes(t: _Entry, type_index: dict[str, list[_Entry]], consulted: set[s
 
 
 def _resolve_on_type(type_text: str, member: str, e: _Entry, candidates: list[tuple[str, str, str, str]],
-                     imports: dict[str, str], type_index: dict[str, list[_Entry]], refs: set[str]):
+                     imports: dict[str, str], type_index: dict[str, list[_Entry]], refs: set[str],
+                     by_id: dict[str, _Entry]):
     """Resolve `member` called on a receiver of static type `type_text` (a local's, a parameter's or a
     field's declared type, or a static call's type name): a PROJECT type -> its own method of that name,
     else the nearest project supertype's (``None`` if none declares it: intra-project dangling, GUARD per
     ADR 0004); a non-project type -> a placeholder keyed by the type's fqcn (ADR 0004); a type variable
     (the caller's or an enclosing type's) / primitive / array -> ``None``. A type the source pins to an
-    fqcn (written qualified, or imported) only matches the project type of that fqcn."""
+    fqcn (written qualified, or imported) only matches the project type of that fqcn; an unpinned nested
+    `Outer.Inner` only a project type whose enclosing chain ends that way (none: no edge if `Outer` is a
+    project type, else a placeholder)."""
     head = _receiver_head(type_text)
     if head is None or head[0] in e.raw_type.type_parameters or head[0] in e.outer_type_parameters:
         return None
     simple, written = head
     pinned = _pinned_fqcn(simple, written, imports)
+    consulted = {simple}
     if pinned is not None:
-        target_type = _resolve_fqcn(pinned, simple, type_index, e)
+        target_type = _resolve_fqcn(pinned, simple, type_index, by_id, e)
+    elif written is not None and written[:1].isupper():
+        pool = [t for t in type_index.get(simple, ()) if f".{_nested_path(t, by_id)}".endswith(f".{written}")]
+        target_type = _resolve_target(simple, {simple: pool}, e.package, e.module) if pool else None
+        outer = written.split(".", 1)[0]
+        consulted.add(outer)
+        if target_type is None and _resolve_target(outer, type_index, e.package, e.module) is not None:
+            refs.update(f"{n}#{member}" for n in consulted)
+            return None  # the written enclosing type is a project type without that nested type
     else:
         target_type = _resolve_target(simple, type_index, e.package, e.module)
-    consulted = {simple}
     if target_type is not None:
         hit = None
         for owner in _supertypes(target_type, type_index, consulted):
@@ -730,14 +759,15 @@ def _extern_result(type_simple: str, member: str, imports: dict[str, str], recei
 
 
 def _resolve_calls(e: _Entry, type_index: dict[str, list[_Entry]], method_index: dict[str, list[tuple[str, str, str, str]]],
-                   imports: dict[str, str]) -> dict[str, tuple[list, set[str]]]:
+                   imports: dict[str, str], by_id: dict[str, _Entry]) -> dict[str, tuple[list, set[str]]]:
     """method id -> (each call's resolution, in source order; the `Type#member` keys its typed receivers
     were decided by)."""
     member_types = {f.name: f.type for f in e.raw_type.fields if f.type}
     out: dict[str, tuple[list, set[str]]] = {}
     for m in e.raw_type.methods:
         refs: set[str] = set()
-        hits = [_resolve_call(call, e, member_types, imports, type_index, method_index, refs) for call in m.calls]
+        hits = [_resolve_call(call, e, member_types, imports, type_index, method_index, refs, by_id)
+                for call in m.calls]
         out[_method_id(e.type_id, m)] = (hits, refs)
     return out
 

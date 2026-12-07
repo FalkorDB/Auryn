@@ -491,3 +491,40 @@ def test_method_records_the_receiver_types_its_calls_were_decided_by():
     # Child then Base for save (found there; the interface wasn't needed), Box for the missing fill, and
     # `new Box()` with no constructor
     assert run.properties[RESOLUTION_REFS] == ["Base#save", "Box#Box", "Box#fill", "Child#save"]
+
+
+def test_nested_receiver_type_matches_its_whole_enclosing_chain():
+    """`Outer1.Inner` / `p.Outer1.Inner` bind only the Inner nested in Outer1 -- not Outer2's, not a
+    top-level `p.Inner`; a project `Outer3` without an `Inner` gives no edge rather than a guess."""
+    _, edges = _resolve({
+        "p/Outer1.java": "package p; public class Outer1 { public static class Inner { public void put() {} } }",
+        "p/Outer2.java": "package p; public class Outer2 { public static class Inner { public void put() {} } }",
+        "p/Inner.java": "package p; public class Inner { public void put() {} }",
+        "p/Outer3.java": "package p; public class Outer3 {}",
+        "q/Use.java": (
+            "package q; import p.Outer2;"
+            "public class Use {"
+            " void written(p.Outer1.Inner a) { a.put(); }"
+            " void imported(Outer2.Inner b) { b.put(); }"
+            " void missing(p.Outer3.Inner c, Outer3.Inner d) { c.put(); d.put(); }"
+            "}"
+        ),
+        "p/Same.java": "package p; public class Same { void local(Outer1.Inner x) { x.put(); } }",
+    })
+    assert set(_calls_from(edges, "use.method.written(p.outer1.inner)")) == {"p.class.outer1.class.inner.method.put()"}
+    assert set(_calls_from(edges, "use.method.imported(outer2.inner)")) == {"p.class.outer2.class.inner.method.put()"}
+    assert _calls_from(edges, "use.method.missing(p.outer3.inner,outer3.inner)") == {"extern://java/p.Outer3.Inner#put": {
+        "resolution": "external", "receiver_type": "Inner"}}  # q has no Outer3: only the qualified one is pinned
+    assert set(_calls_from(edges, "same.method.local(outer1.inner)")) == {"p.class.outer1.class.inner.method.put()"}
+
+
+def test_ambiguous_supertype_name_ends_the_inherited_walk():
+    """`q.Child extends Base` with both `p.Base` and `q.Base` in the project: which one Java means
+    depends on imports, so the inherited lookup stops there -- no edge, not the wrong base's method."""
+    _, edges = _resolve({
+        "p/Base.java": "package p; public class Base { public void save() {} }",
+        "q/Base.java": "package q; public class Base { public void load() {} }",
+        "q/Child.java": "package q; import p.Base; public class Child extends Base {}",
+        "q/Use.java": "package q; public class Use { void run(Child c) { c.save(); c.load(); } }",
+    })
+    assert _calls_from(edges, "use.method.run(child)") == {}
