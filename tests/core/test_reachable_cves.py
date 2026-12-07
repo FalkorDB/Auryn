@@ -191,8 +191,11 @@ def test_only_a_project_callable_named_main_is_an_entrypoint(graph):
     graph.query(
         "CREATE (:Class {id:'python://lib.Main', name:'Main'}), "
         "(:Method {id:'extern://csharp/Vendor.Program.Main', name:'Main'}), "
-        "(:Function {id:'go://app.main', name:'main'})")
-    assert _entrypoints(GraphWriter(graph)) == {"go://app.main"}
+        "(:Function {id:'go://app.main', name:'main'}), "
+        "(:Module {id:'python://app/main', name:'main'}), "          # main.py: top-level calls live here
+        "(:Function {id:'python://lib.Main', name:'Main'}), "        # only C# spells the entry `Main`
+        "(:Method {id:'csharp://App/App.Program.Main', name:'Main'})")
+    assert _entrypoints(GraphWriter(graph)) == {"go://app.main", "python://app/main", "csharp://App/App.Program.Main"}
 
 
 def _run_cli(monkeypatch, tmp_path, deps, vulns, *args):

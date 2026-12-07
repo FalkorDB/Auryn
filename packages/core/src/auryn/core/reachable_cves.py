@@ -85,13 +85,17 @@ def reachable_cves(writer: GraphWriter, vulns: list[Vuln]) -> list[ReachableVuln
 
 
 def _entrypoints(writer: GraphWriter) -> set[str]:
-    """HTTP/gRPC handlers (anything with an outgoing EXPOSES_ENDPOINT / IMPLEMENTS_RPC) and program entry
-    functions. The name match is case-insensitive (C#'s entry point is `Main`, Java/Go/C/Rust use `main`)
-    but only counts a project callable: a class named `Main` or an `extern://` placeholder for some
-    library's `Main` is not somewhere this program starts, and would turn "unknown" into "unreachable"."""
+    """HTTP/gRPC handlers (anything with an outgoing EXPOSES_ENDPOINT / IMPLEMENTS_RPC) and program
+    entries: a project function/method named `main` (Go/Rust/C/C++/Java/Python), C#'s `Main` (only
+    C# spells it that way, so `Main` elsewhere is just a name), and an executable Python script module
+    `main` (`main.py`, whose top-level calls hang off the Module). A class named `main`/`Main` or an
+    `extern://` placeholder for a library's entry is not where this program starts -- counting it would
+    turn "unknown" into "unreachable"."""
     return {str(r[0]) for r in writer.ro_query(
         "MATCH (e) WHERE (e)-[:EXPOSES_ENDPOINT]->() OR (e)-[:IMPLEMENTS_RPC]->() "
-        "OR ((e:Function OR e:Method) AND toLower(e.name) = 'main' AND NOT e.id STARTS WITH 'extern://') "
+        "OR (NOT e.id STARTS WITH 'extern://' AND ("
+        "((e:Function OR e:Method OR e:Module) AND e.name = 'main') "
+        "OR (e:Method AND e.name = 'Main' AND e.id STARTS WITH 'csharp://'))) "
         "RETURN DISTINCT e.id"
     ).result_set}
 
