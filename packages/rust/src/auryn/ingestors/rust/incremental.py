@@ -31,7 +31,7 @@ full recompute would see it), so the differential oracle stays exact.
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 
 from auryn.core.graph_client import SHARED_NODE_LABEL, GraphWriter, semantic_label
 from auryn.core.graph_model import GraphNode
@@ -246,6 +246,223 @@ def _path_ref_caller_files(writer: GraphWriter, proj_id: str, emit_raws, touched
     return out
 
 
+def _scopes(raw):
+    """The file and every module nested in it (each carries its own `types`/`impls`)."""
+    stack = [raw]
+    while stack:
+        scope = stack.pop()
+        yield scope
+        stack.extend(getattr(scope, "modules", []))
+
+
+def _crate_id_of(raw, proj_id: str) -> str:
+    ct = cargo.crate_target_for_path(raw.path)
+    return ids.crate_id(proj_id, ct.package_dir, ct.kind, ct.name)
+
+
+def _specialized_caller_files(writer: GraphWriter, proj_id: str, emit_raws, touched_fids) -> set[str]:
+    """Files defining a caller whose method call an edit re-decides through a SIBLING candidate. A
+    method call on an owner with several same-named candidates, one of them a specialized impl
+    (`impl Slot<u8>` + `impl Slot<String>`), stays unresolved (resolution._specialized_tie); with one
+    candidate it binds. So adding or removing a candidate flips untouched callers without removing the
+    id they point at: a caller bound to a surviving sibling (found by its CALLS edge), or one that
+    abstained (no edge; it recorded `Owner::name` in its resolution refs, core RESOLUTION_REFS).
+
+    A group is an owner and a method name; it counts when the edit touches one of its methods and a
+    specialized candidate is or was in it. Touched groups come from the methods the touched (emit or
+    removed) files defined before the edit, and the impls the emit files define after it. An impl
+    names its owner as written, so it stands for every type an alias chain from that name reaches,
+    and for the foreign-type stub its path keys (a stub is named after its FIRST impl's spelling,
+    `use std::vec::Vec as Bytes` -> `Bytes`, so another spelling finds it only by id). An impl through
+    an alias counts as specialized, since the alias can carry the arguments. The recorded ties of
+    every touched group are re-decided, specialized or not. The graph is still the pre-edit one here."""
+    lo, hi = proj_id + "/", proj_id + "/" + chr(0xFFFF)
+    marker = ids.IMPL_SPECIALIZATION_MARKER
+    groups: set[tuple[str, str]] = set()  # (owner name or stub id, method name)
+    specialized: set[tuple[str, str]] = set()
+    for owner, name, is_specialized in writer.ro_query(
+        "MATCH (f:File)-[:DEFINES]->(m:Method)<-[:HAS_METHOD]-(o) WHERE f.id IN $fids "
+        "RETURN DISTINCT o.name, m.name, m.id CONTAINS $marker",
+        {"fids": list(touched_fids), "marker": marker}).result_set:
+        groups.add((str(owner), str(name)))
+        if is_specialized:
+            specialized.add((str(owner), str(name)))
+    impls = [(raw, scope, impl) for raw in emit_raws for scope in _scopes(raw) for impl in scope.impls
+             if impl.methods]
+    if impls:
+        targets = _alias_table(writer, proj_id, emit_raws)
+        for raw, scope, impl in impls:
+            owners, frontier = {impl.type_name}, [impl.type_name]
+            while frontier:  # `owners` stops a cycle
+                for aliased, _ in targets.get(frontier.pop(), ()):
+                    segs = resolution._type_path_head(aliased)
+                    if segs and segs[-1] not in owners:
+                        owners.add(segs[-1])
+                        frontier.append(segs[-1])
+            qualified = impl.type_path or resolution._use_path_for(impl.type_name, scope.uses) or impl.type_name
+            owners.add(ids.foreign_type_id(_crate_id_of(raw, proj_id), qualified))
+            maybe = bool(impl.self_specialization or impl.trait_specialization or impl.type_name in targets)
+            for owner in owners:
+                for m in impl.methods:
+                    groups.add((owner, m.name))
+                    if maybe:
+                        specialized.add((owner, m.name))
+    if not groups:
+        return set()
+    # Canonicalize every group to its owner's NAME (what a tie records and what callers match on).
+    owners = sorted({o for o, _ in groups})
+    named: set[tuple[str, str]] = {g for g in groups if ".externtype." not in g[0]}
+    for oname, oid, n, spec in writer.ro_query(
+        "MATCH (o)-[:HAS_METHOD]->(m:Method) WHERE m.id >= $lo AND m.id < $hi AND m.name IN $names "
+        "AND (o.name IN $owners OR o.id IN $owners) RETURN DISTINCT o.name, o.id, m.name, m.id CONTAINS $marker",
+        {"lo": lo, "hi": hi, "owners": owners, "names": sorted({n for _, n in groups}), "marker": marker},
+    ).result_set:
+        keys = [k for k in ((str(oname), str(n)), (str(oid), str(n))) if k in groups]
+        if not keys:
+            continue
+        named.add((str(oname), str(n)))
+        if spec or any(k in specialized for k in keys):
+            specialized.add((str(oname), str(n)))
+    specialized &= named
+    out: set[str] = set()
+    if specialized:
+        out |= {str(f) for o, n, f in writer.ro_query(
+            "MATCH (o)-[:HAS_METHOD]->(m:Method)<-[:CALLS]-(x) WHERE m.id >= $lo AND m.id < $hi "
+            "AND m.name IN $names AND o.name IN $owners "
+            "MATCH (f:File)-[:DEFINES]->(x) RETURN DISTINCT o.name, m.name, f.id",
+            {"lo": lo, "hi": hi, "owners": sorted({o for o, _ in specialized}),
+             "names": sorted({n for _, n in specialized})}).result_set
+            if (str(o), str(n)) in specialized}
+    out |= resolution_ref_caller_files(writer, proj_id, {f"{o}::{n}" for o, n in named})
+    # A new impl of an existing foreign-type stub co-authors it, and the stub takes the name of the
+    # spelling a full pass meets first: re-author it with every file that defines it.
+    stub_ids = sorted({o for o, _ in groups if ".externtype." in o})
+    if stub_ids:
+        out |= {str(f) for (f,) in writer.ro_query(
+            "MATCH (f:File)-[:DEFINES]->(o) WHERE o.id IN $ids RETURN DISTINCT f.id", {"ids": stub_ids}).result_set}
+    return out
+
+
+def _alias_table(writer: GraphWriter, proj_id: str, emit_raws) -> dict[str, set[tuple[str, str]]]:
+    """Alias name -> {(aliased text, alias_specialization)}: the project's aliases before the edit (the
+    graph) and after it (the emit raws). A union, so a binding either side makes is followed."""
+    lo, hi = proj_id + "/", proj_id + "/" + chr(0xFFFF)
+    table: dict[str, set[tuple[str, str]]] = defaultdict(set)
+    for name, aliased, spec in writer.ro_query(
+        "MATCH (a:TypeAlias) WHERE a.id >= $lo AND a.id < $hi RETURN a.name, a.aliased, a.alias_specialization",
+        {"lo": lo, "hi": hi}).result_set:
+        table[str(name)].add((str(aliased or ""), str(spec or "")))
+    for raw in emit_raws:
+        for scope in _scopes(raw):
+            for rt in scope.types:
+                if rt.kind == "TypeAlias":
+                    table[rt.name].add((rt.aliased, rt.alias_specialization))
+    return table
+
+
+def _unknown_receiver_caller_files(writer: GraphWriter, proj_id: str, emit_raws, touched_fids) -> set[str]:
+    """Files defining a caller whose method call on a receiver of unknown type an edit re-decides. Such
+    a call is decided by every project method of its name -- their distinct ids, whether each takes
+    `self`, and its arity (resolution._resolve_call) -- across owners, and it recorded `*::name` in its
+    resolution refs (core RESOLUTION_REFS). Pull those callers for each name whose methods a touched
+    file adds, removes, re-identifies or reshapes. Per touched file, compare the multiset of
+    (owner name, id below the owner, takes_self, arity) over its distinct methods before the edit (the
+    graph's nodes) and after it (the emit raws, the id computed as the emitter does: an impl's owner
+    is its written type followed through aliases, which add their specialization arguments; a cfg
+    alternative sharing an id keeps its FIRST definition, as the node does). Two cfg alternatives
+    that come to share an id (`Slot<u16>::m` -> `Slot<u8>::m`) thus count as a change, and a body
+    edit does not. Where the written owner differs from the node's (a foreign stub named after another
+    spelling) the edit over-pulls, never under-pulls. Also pulls the other definers of an id a
+    touched file newly takes (see below)."""
+    before: dict[str, Counter] = defaultdict(Counter)
+    for fid, oid, oname, mid, name, assoc, pcount in writer.ro_query(
+        "MATCH (f:File)-[:DEFINES]->(m:Method)<-[:HAS_METHOD]-(o) WHERE f.id IN $fids "
+        "OPTIONAL MATCH (m)-[:HAS_PARAMETER]->(p:Parameter) "
+        "RETURN f.id, o.id, o.name, m.id, m.name, m.is_associated, count(DISTINCT p.position)",
+        {"fids": list(touched_fids)}).result_set:
+        oid, mid = str(oid), str(mid)
+        below = mid[len(oid):] if mid.startswith(oid) else mid
+        before[str(fid)][(str(name), str(oname), below, not bool(assoc), int(pcount))] += 1
+    impls = [impl for raw in emit_raws for scope in _scopes(raw) for impl in scope.impls if impl.methods]
+    # The POST-edit alias and type tables: the graph's minus what the touched files defined (stale),
+    # plus what the emit files define now. A union would let a retargeted alias resolve to its old
+    # target and hide the change.
+    lo, hi = proj_id + "/", proj_id + "/" + chr(0xFFFF)
+    touched = set(touched_fids)
+    aliases: dict[str, set[tuple[str, str]]] = defaultdict(set)
+    real: set[str] = set()  # a real type wins a name tie over a same-named alias (resolution._resolve_target)
+    if impls:
+        for fid, name, aliased, spec in writer.ro_query(
+            "MATCH (f:File)-[:DEFINES]->(a:TypeAlias) WHERE a.id >= $lo AND a.id < $hi "
+            "RETURN f.id, a.name, a.aliased, a.alias_specialization", {"lo": lo, "hi": hi}).result_set:
+            if str(fid) not in touched:
+                aliases[str(name)].add((str(aliased or ""), str(spec or "")))
+        for raw in emit_raws:
+            for scope in _scopes(raw):
+                for rt in scope.types:
+                    if rt.kind == "TypeAlias":
+                        aliases[rt.name].add((rt.aliased, rt.alias_specialization))
+    if aliases:
+        real = {str(n) for fid, n in writer.ro_query(
+            "MATCH (f:File)-[:DEFINES]->(t) WHERE (t:Struct OR t:Enum OR t:Interface) AND t.id >= $lo "
+            "AND t.id < $hi AND t.name IN $names RETURN DISTINCT f.id, t.name",
+            {"lo": lo, "hi": hi, "names": sorted(aliases)}).result_set if str(fid) not in touched}
+        real |= {rt.name for raw in emit_raws for scope in _scopes(raw) for rt in scope.types
+                 if rt.kind != "TypeAlias" and rt.name in aliases}
+
+    def owner_of(written: str) -> tuple[str, tuple[str, ...]]:
+        name, specs, seen = written, [], set()
+        while name in aliases and name not in real and name not in seen:
+            seen.add(name)
+            aliased, spec = min(aliases[name])
+            segs = resolution._type_path_head(aliased)
+            if not segs:
+                break
+            if spec:
+                specs.append(spec)
+            name = segs[-1]
+        return name, tuple(specs)
+
+    after: dict[str, Counter] = defaultdict(Counter)
+    for raw in emit_raws:
+        fid = ids.file_id(proj_id, raw.path)
+        seen: set[tuple[str, str]] = set()
+
+        def add(owner: str, below: str, m) -> None:
+            if (owner, below) not in seen:
+                seen.add((owner, below))
+                after[fid][(m.name, owner, below, not m.is_associated, len(m.parameters))] += 1
+
+        for scope in _scopes(raw):
+            for rt in scope.types:
+                for m in rt.trait_methods:
+                    add(rt.name, ids.method_id("", m.name, [p.type for p in m.parameters]), m)
+            for impl in scope.impls:
+                owner, specs = owner_of(impl.type_name)
+                for m in impl.methods:
+                    add(owner, ids.method_id(
+                        "", m.name, [p.type for p in m.parameters], trait_name=impl.trait_name,
+                        specialization=(impl.self_specialization, impl.trait_specialization, *specs)), m)
+    names = {key[0] for fid in before.keys() | after.keys() for key in before[fid] | after[fid]
+             if before[fid][key] != after[fid][key]}
+    out = resolution_ref_caller_files(writer, proj_id, {f"*::{n}" for n in names})
+    # A method a file newly takes an existing id for (`impl Cs<u16>` respelled `Cs<u8>` beside an
+    # untouched `impl Cs<u8>`, cfg alternatives) is one node with several definers, written by the
+    # first in path order. The engine's co-definer closure only sees ids a file defined BEFORE the edit,
+    # and methods are not in defined_symbol_ids, so pull the other definers of each newly taken id.
+    taken = {(owner, below) for fid in after for (_, owner, below, _, _) in after[fid]
+             if not any(k[1] == owner and k[2] == below for k in before.get(fid, ()))}
+    if taken:
+        lo, hi = proj_id + "/", proj_id + "/" + chr(0xFFFF)
+        out |= {str(f) for f, oid, oname, mid in writer.ro_query(
+            "MATCH (f:File)-[:DEFINES]->(m:Method)<-[:HAS_METHOD]-(o) WHERE m.id >= $lo AND m.id < $hi "
+            "AND o.name IN $owners AND m.name IN $names RETURN DISTINCT f.id, o.id, o.name, m.id",
+            {"lo": lo, "hi": hi, "owners": sorted({o for o, _ in taken}),
+             "names": sorted({k[0] for fid in after for k in after[fid]})}).result_set
+            if (str(oname), str(mid)[len(str(oid)):]) in taken}
+    return out
+
+
 def _rust_displaced_caller_files(writer: GraphWriter, proj_id: str, emit_raws, removed_file_ids=()) -> set[str]:
     """Files whose alias-bound edges an edit can change WITHOUT removing any symbol id -- the two cases
     the reverse-dependency closure can't see:
@@ -265,11 +482,16 @@ def _rust_displaced_caller_files(writer: GraphWriter, proj_id: str, emit_raws, r
     - a free-function path call decided by a module or function name the edit adds or drops in this
       project (`_path_ref_caller_files`): `qf::write()` dropped, or bound to a fallback, re-decides when
       `mod qf` or a `write` comes or goes, with no removed id or placeholder to follow.
+    - a method call decided by a specialized sibling (`_specialized_caller_files`): adding
+      `impl Slot<String> { fn read }` beside `impl<T> Slot<T> { fn read }` unbinds an untouched
+      `slot.read()`; removing it binds the call again.
+    - a method call on a receiver of unknown type, decided by every project method of its name
+      (`_unknown_receiver_caller_files`): adding, removing or reshaping one re-decides it.
 
     The aliases considered are those the emit files define after the edit AND those they defined before
     it (a renamed or removed alias's methodless impl must lose its edge too).
-    No-op unless the emit set defines or defined an alias, adds a type or a free function, or adds or
-    drops a module name."""
+    No-op unless the emit set defines or defined an alias, adds a type or a free function, adds or
+    drops a module name, or touches a method of a group with a specialized candidate."""
     lo, hi = proj_id + "/", proj_id + "/" + chr(0xFFFF)
     defs = [d for raw in emit_raws for d in _rust_type_defs(raw, proj_id)]
     alias_ids = {tid for tid, kind, _ in defs if kind == "TypeAlias"}
@@ -304,6 +526,8 @@ def _rust_displaced_caller_files(writer: GraphWriter, proj_id: str, emit_raws, r
         out |= _placeholder_caller_files(writer, added_modules)
     out |= _path_ref_caller_files(writer, proj_id, emit_raws, [*emit_file_ids, *removed_file_ids],
                                   module_names, added_modules)
+    out |= _specialized_caller_files(writer, proj_id, emit_raws, [*emit_file_ids, *removed_file_ids])
+    out |= _unknown_receiver_caller_files(writer, proj_id, emit_raws, [*emit_file_ids, *removed_file_ids])
     if not alias_ids:
         return out
     # Follow each alias's (old) chain to the concrete types it named; collect their impl files.
@@ -385,10 +609,11 @@ def read_rust_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], n
         "AND t.id >= $lo AND t.id < $hi RETURN t.id, fld.name, fld.type", {"lo": lo, "hi": hi},
     ).result_set:
         fields_by_tid[str(tid)].append(RawField(name=str(fname), type=str(ftype) if ftype is not None else ""))
-    for tid, label, tname, tparams, aliased in writer.ro_query(
+    for tid, label, tname, tparams, aliased, alias_specialization in writer.ro_query(
         f"MATCH (file:File)-[:DEFINES]->(t) WHERE file.id IN $fids "
         f"AND (t:Struct OR t:Enum OR t:Interface OR t:TypeAlias) "
-        f"RETURN DISTINCT t.id, {semantic_label('t')}, t.name, t.type_parameters, t.aliased", {"fids": seed_file_ids},
+        f"RETURN DISTINCT t.id, {semantic_label('t')}, t.name, t.type_parameters, t.aliased, t.alias_specialization",
+        {"fids": seed_file_ids},
     ).result_set:
         if ".externtype." in str(tid):
             # A foreign-type stub (#861) is never in the full pass's type_index -- seeding it would
@@ -402,6 +627,7 @@ def read_rust_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], n
             str(tid), str(label), str(tname), fields_by_tid.get(str(tid), []),
             [str(p) for p in tparams] if tparams else (),
             str(aliased) if aliased is not None else "",  # a TypeAlias's target, so calls through it resolve
+            str(alias_specialization) if alias_specialization is not None else "",
         ))
 
     # Free functions defined by the surviving files -> name -> [(func_id, scope_id)] (scope = the
