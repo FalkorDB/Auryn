@@ -594,3 +594,18 @@ def test_an_alias_chain_past_the_hop_limit_gives_no_answer(tmp_path):
     files["pkg/m.py"] = "from pkg import a5\n\n\ndef go():\n    a5.f5()\n"
     oracle = JediOracle(str(tmp_path), _materialize(tmp_path, files))
     assert oracle.resolve_call(str(tmp_path / "pkg/m.py"), 5, 7) is None
+
+
+@pytest.mark.parametrize("oracle_kind", ["inline", "precomputed"])
+def test_an_undotted_alias_reaches_the_function_it_names(tmp_path, oracle_kind):
+    """`run = _run` (or an imported name, `run = real`) is the same re-export as `run = mod.real`:
+    one certain value at module scope, so the call reaches the function, not the assignment."""
+    modules = {
+        "pkg/__init__.py": "",
+        "pkg/a.py": "def real():\n    return 1\n",
+        "pkg/b.py": "from pkg.a import real\n\n\ndef _impl():\n    return 2\n\n\nrun = real\nstart = _impl\n",
+        "pkg/m.py": "from pkg import b\n\n\ndef go():\n    b.run()\n    b.start()\n",
+    }
+    targets = _call_targets(tmp_path, modules, "python://demo/module/pkg.m.func.go()", oracle_kind)
+    assert {t for t in targets if t.startswith("python://demo/")} == {
+        "python://demo/module/pkg.a.func.real()", "python://demo/module/pkg.b.func._impl()"}, targets
