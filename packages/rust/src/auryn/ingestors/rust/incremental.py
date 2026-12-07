@@ -35,7 +35,12 @@ from collections import defaultdict
 
 from auryn.core.graph_client import SHARED_NODE_LABEL, GraphWriter, semantic_label
 from auryn.core.graph_model import GraphNode
-from auryn.core.incremental_scoped import ChangeSet, ScopedSpec, incremental_sync_authored
+from auryn.core.incremental_scoped import (
+    ChangeSet,
+    ScopedSpec,
+    incremental_sync_authored,
+    resolution_ref_caller_files,
+)
 from auryn.ingestors.rust import cargo, ids, resolution
 from auryn.ingestors.rust.file_parser import parse_source
 from auryn.ingestors.rust.plugin import EXCLUDED_DIR_NAMES as _EXCLUDED_DIR_NAMES
@@ -178,7 +183,8 @@ def _rust_function_defs(raw, proj_id: str) -> list[tuple[str, str, str]]:
 def _path_ref_caller_files(writer: GraphWriter, proj_id: str, emit_raws, touched_fids,
                            declared: set[str], added_modules: set[str]) -> set[str]:
     """Files defining a caller whose free-function path calls an edit can re-decide without removing the
-    id they point at (or with no edge at all): those whose `_path_refs` (resolution._emit_callable_node)
+    id they point at (or with no edge at all): those whose resolution refs (core RESOLUTION_REFS, written by
+    resolution._emit_callable_node)
     hold a name the edit adds or drops within this project --
 
     - a module name new to the project (`added_modules`), or one whose last declaration goes: a touched
@@ -227,10 +233,7 @@ def _path_ref_caller_files(writer: GraphWriter, proj_id: str, emit_raws, touched
     names = sorted(before | added_modules | types_before | crates | {name for name, _ in added_fns})
     if not names:
         return set()
-    out = {str(f) for (f,) in writer.ro_query(
-        "MATCH (x) WHERE (x:Function OR x:Method) AND x.id >= $lo AND x.id < $hi "
-        "AND any(n IN x._path_refs WHERE n IN $names) "
-        "MATCH (f:File)-[:DEFINES]->(x) RETURN DISTINCT f.id", {"lo": lo, "hi": hi, "names": names}).result_set}
+    out = resolution_ref_caller_files(writer, proj_id, names)
     by_crate: dict[str, set[str]] = defaultdict(set)
     for name, crate in added_fns:
         by_crate[crate].add(name)
