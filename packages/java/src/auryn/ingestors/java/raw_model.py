@@ -51,7 +51,8 @@ class RawCall:
     receiver_type: str | None = None
     """For a `receiver_local` receiver, its declared type as written ("Store", "List<String>"; a
     `var x = new T(...)` / `var x = (T) y` gives "T"). None when the type isn't knowable from the
-    declaration (`var x = foo()`, an untyped lambda parameter, a multi-catch, a type variable)."""
+    declaration (`var x = foo()`, an untyped lambda parameter, a multi-catch, a type variable). For a
+    `new` call, the created type as written when it is qualified (`Outer.Inner`, `p.Foo`), else None."""
 
 
 @dataclass

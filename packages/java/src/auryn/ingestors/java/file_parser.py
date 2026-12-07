@@ -393,10 +393,14 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 name_node = first_type_name_node(field(n, "type"))  # the FINAL type identifier, not the
                 nm = txt(name_node) if name_node is not None else None  # scoped type's start -- SCIP anchors
                 line = (name_node.start_point[0] + 1) if name_node is not None else 0  # <init> here
-                key = (nm, None, True, line)
+                # a qualified `new Outer.Inner()` / `new p.Foo()` keeps the type as written, so resolution
+                # can tell the nested / packaged type from a same-named other one
+                written = _type_text(field(n, "type"))
+                written = written if "." in written else None
+                key = (nm, written, True, line)
                 if nm and key not in seen:
                     seen.add(key)
-                    out.append(RawCall(name=nm, receiver=None, is_new=True, line=line))
+                    out.append(RawCall(name=nm, receiver=None, is_new=True, line=line, receiver_type=written))
             # -- declarations: bind into the CURRENT scope, visible to the later siblings / subtree --
             elif t == "class_body":  # an anonymous/local class: its fields are visible in all its methods
                 for member in n.children:

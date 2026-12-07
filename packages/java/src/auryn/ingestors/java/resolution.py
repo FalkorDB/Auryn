@@ -194,10 +194,11 @@ def _resolve(raw_files: list[RawFile], project_id: str, seed: "JavaGraphIndex | 
     type_index: dict[str, list[_Entry]] = defaultdict(list)
     for e in emit_entries:
         type_index[e.name].append(e)
-    method_index: dict[str, list[tuple[str, str, str, str]]] = defaultdict(list)
+    method_index: dict[str, list[tuple[str, str, str, str, bool]]] = defaultdict(list)
     for e in emit_entries:
         for m in e.raw_type.methods:
-            method_index[m.name].append((e.type_id, _method_id(e.type_id, m), e.package, e.module))
+            method_index[m.name].append((e.type_id, _method_id(e.type_id, m), e.package, e.module,
+                                         m.accessibility == "private"))
     if seed is not None:
         for name, stubs in seed.type_index.items():
             type_index[name].extend(stubs)
@@ -359,8 +360,12 @@ def _emit_type_and_members(e: _Entry, calls: dict | None = None) -> Iterator[Gra
     yield GraphEdge("DEFINES", "File", {"id": e.file_id}, e.kind, {"id": e.type_id})
 
     owner_fqcn = _type_fqcn(e)
+    emitted_mids: set[str] = set()
     for m in e.raw_type.methods:
         mid = _method_id(e.type_id, m)
+        if mid in emitted_mids:  # `Run()` beside `run()`: one node (the first declaration's), calls merged
+            continue
+        emitted_mids.add(mid)
         refs = calls[mid][1] if calls and mid in calls else ()
         yield from _emit_method(e.type_id, e.kind, m, owner_fqcn, e.file_id, refs)
     for f in e.raw_type.fields:
@@ -508,11 +513,11 @@ def _depends_on(from_label: str, from_id: str, names: set[str], e: _Entry, type_
         yield GraphEdge("DEPENDS_ON", from_label, {"id": from_id}, target.kind, {"id": target.type_id})
 
 
-def _pick(candidates: list[tuple[str, str, str, str]]) -> str:
+def _pick(candidates: list[tuple[str, str, str, str, bool]]) -> str:
     return sorted(candidates, key=lambda c: c[1])[0][1]
 
 
-def _pick_method(candidates: list[tuple[str, str, str, str]], e: _Entry) -> str:
+def _pick_method(candidates: list[tuple[str, str, str, str, bool]], e: _Entry) -> str:
     """Method analog of _resolve_target's module/package bias: a `(owner_id, method_id, package,
     module)` candidate from the referrer's own module+package wins, then same-package, then
     same-module, then anywhere -- keeps two modules' same-named, same-package methods from cross-binding."""
@@ -523,7 +528,7 @@ def _pick_method(candidates: list[tuple[str, str, str, str]], e: _Entry) -> str:
 
 
 def _resolve_call(call: RawCall, e: _Entry, member_types: dict[str, str], imports: dict[str, str],
-                  type_index: dict[str, list[_Entry]], method_index: dict[str, list[tuple[str, str, str, str]]],
+                  type_index: dict[str, list[_Entry]], method_index: dict[str, list[tuple[str, str, str, str, bool]]],
                   refs: set[str] | None = None, by_id: dict[str, _Entry] | None = None):
     """Resolve one call to one of:
       * ``("local", target_method_id, extra_props)`` -- binds to a project Method (as before);
@@ -543,7 +548,18 @@ def _resolve_call(call: RawCall, e: _Entry, member_types: dict[str, str], import
     refs = refs if refs is not None else set()
     by_id = by_id if by_id is not None else {t.type_id: t for entries in type_index.values() for t in entries}
     if call.is_new:
-        target = _resolve_target(call.name, type_index, e.package, e.module)
+        head = _receiver_head(call.receiver_type) if call.receiver_type else None
+        if head is not None and head[1] is not None:  # `new Outer.Inner()` / `new p.Foo()`: as written
+            consulted = {call.name}
+            kind, found = _written_type(call.name, head[1], imports, e, type_index, by_id, consulted)
+            if kind == "extern":
+                return _extern_result(call.name, call.name, imports, receiver_type=None, fqcn=found)
+            target = found
+            if target is None:
+                refs.update(f"{n}#{call.name}" for n in consulted)
+                return None
+        else:
+            target = _resolve_target(call.name, type_index, e.package, e.module)
         if target is not None:
             ctor = next((m for m in target.raw_type.methods if m.kind == "CONSTRUCTOR"), None)
             if ctor is not None:
@@ -729,7 +745,35 @@ def _member_type(simple: str, e: _Entry, type_index: dict[str, list[_Entry]], by
     return None
 
 
-def _resolve_on_type(type_text: str, member: str, e: _Entry, candidates: list[tuple[str, str, str, str]],
+def _written_type(simple: str, written: str | None, imports: dict[str, str], e: _Entry,
+                  type_index: dict[str, list[_Entry]], by_id: dict[str, _Entry], consulted: set[str]):
+    """What a type as written at a use in `e` denotes: ``("project", entry)``; ``("none", None)`` -- a
+    nested name under a project type that lacks it (no edge, no guess); or ``("extern", fqcn or None)``
+    -- not a project type (fqcn None: name it from the imports / java.lang). A simple name means a
+    member type in scope first, then an import, then the package-wide lookup; a pinned fqcn (written
+    qualified, or imported) only the project type of that fqcn; an unpinned nested `Outer.Inner` only a
+    type whose enclosing chain ends that way. `consulted` gets the names that decided it."""
+    member = _member_type(simple, e, type_index, by_id) if written is None else None
+    if member is not None:
+        return "project", member
+    pinned = _pinned_fqcn(simple, written, imports)
+    if pinned is not None:
+        target = _resolve_fqcn(pinned, simple, type_index, by_id, e)
+        return ("project", target) if target is not None else ("extern", pinned)
+    if written is not None:  # an unpinned `Outer.Inner` (a lowercase head is always pinned)
+        pool = [t for t in type_index.get(simple, ()) if f".{_nested_path(t, by_id)}".endswith(f".{written}")]
+        if pool:
+            return "project", _resolve_target(simple, {simple: pool}, e.package, e.module)
+        outer, rest = written.split(".", 1)
+        consulted.add(outer)
+        if _resolve_target(outer, type_index, e.package, e.module) is not None:
+            return "none", None  # the written enclosing type is a project type without that nested type
+        return "extern", f"{_fqcn(outer, imports)}.{rest}"
+    target = _resolve_target(simple, type_index, e.package, e.module)
+    return ("project", target) if target is not None else ("extern", None)
+
+
+def _resolve_on_type(type_text: str, member: str, e: _Entry, candidates: list[tuple[str, str, str, str, bool]],
                      imports: dict[str, str], type_index: dict[str, list[_Entry]], refs: set[str],
                      by_id: dict[str, _Entry]):
     """Resolve `member` called on a receiver of static type `type_text` (a local's, a parameter's or a
@@ -746,20 +790,12 @@ def _resolve_on_type(type_text: str, member: str, e: _Entry, candidates: list[tu
     simple, written = head
     if written is None and (simple in e.raw_type.type_parameters or simple in e.outer_type_parameters):
         return None  # a type variable (never qualified: `p.Store` is a type even beside a `<Store>`)
-    pinned = _pinned_fqcn(simple, written, imports)
     consulted = {simple}
-    if pinned is not None:
-        target_type = _resolve_fqcn(pinned, simple, type_index, by_id, e)
-    elif written is not None and written[:1].isupper():
-        pool = [t for t in type_index.get(simple, ()) if f".{_nested_path(t, by_id)}".endswith(f".{written}")]
-        target_type = _resolve_target(simple, {simple: pool}, e.package, e.module) if pool else None
-        outer = written.split(".", 1)[0]
-        consulted.add(outer)
-        if target_type is None and _resolve_target(outer, type_index, e.package, e.module) is not None:
-            refs.update(f"{n}#{member}" for n in consulted)
-            return None  # the written enclosing type is a project type without that nested type
-    else:
-        target_type = _member_type(simple, e, type_index, by_id) or _resolve_target(simple, type_index, e.package, e.module)
+    kind, found = _written_type(simple, written, imports, e, type_index, by_id, consulted)
+    if kind == "none":
+        refs.update(f"{n}#{member}" for n in consulted)
+        return None
+    target_type = found if kind == "project" else None
     if target_type is not None:
         hit = None
         iface_hits: list[tuple[_Entry, list]] = []
@@ -767,7 +803,10 @@ def _resolve_on_type(type_text: str, member: str, e: _Entry, candidates: list[tu
             consulted.add(owner.name)
             matches = [c for c in candidates if c[0] == owner.type_id]
             if matches and on_class_chain:
-                hit = "local", _pick(matches), {"receiver_type": target_type.name}
+                # a private method of a SUPERclass isn't inherited: Java would look further (an interface
+                # default); rather than model that, no edge
+                if owner is target_type or not all(c[4] for c in matches):
+                    hit = "local", _pick(matches), {"receiver_type": target_type.name}
                 break
             if matches:
                 iface_hits.append((owner, matches))
@@ -781,11 +820,7 @@ def _resolve_on_type(type_text: str, member: str, e: _Entry, candidates: list[tu
         refs.update(f"{n}#{member}" for n in consulted)
         return hit
     refs.update(f"{n}#{member}" for n in consulted)
-    fqcn = pinned
-    if fqcn is None and written is not None:  # `a.b.Foo` is already an fqcn; `Map.Entry` qualifies its outer type
-        outer, rest = written.split(".", 1)
-        fqcn = f"{_fqcn(outer, imports)}.{rest}" if outer[:1].isupper() else written
-    return _extern_result(simple, member, imports, receiver_type=simple, fqcn=fqcn)
+    return _extern_result(simple, member, imports, receiver_type=simple, fqcn=found)
 
 
 def _extern_result(type_simple: str, member: str, imports: dict[str, str], receiver_type: str | None,
@@ -804,7 +839,7 @@ def _extern_result(type_simple: str, member: str, imports: dict[str, str], recei
     )
 
 
-def _resolve_calls(e: _Entry, type_index: dict[str, list[_Entry]], method_index: dict[str, list[tuple[str, str, str, str]]],
+def _resolve_calls(e: _Entry, type_index: dict[str, list[_Entry]], method_index: dict[str, list[tuple[str, str, str, str, bool]]],
                    imports: dict[str, str], by_id: dict[str, _Entry]) -> dict[str, tuple[list, set[str]]]:
     """method id -> (each call's resolution, in source order; the `Type#member` keys its typed receivers
     were decided by)."""

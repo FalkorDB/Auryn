@@ -179,9 +179,8 @@ def _java_displaced_caller_files(writer: GraphWriter, proj_id: str, emit_raws, r
         entries: list = []
         for rt in raw.types:
             resolution._flatten(rt, "", scope_root, None, raw.package, entries, module)
-        for e in entries:
-            outer = dotted.get(e.parent_type_id) if e.parent_type_id else (e.package or None)
-            dotted[e.type_id] = f"{outer}.{e.name}" if outer else e.name
+        for e in entries:  # keep-first: the path-order winner's spelling, as _resolve keeps
+            dotted.setdefault(e.type_id, resolution._type_fqcn(e))
         after.extend(entries)
     defined = [(e.type_id, e.name) for e in after]
     out = _recv_ref_caller_files(writer, proj_id, emit_raws, after, list(removed_file_ids))
@@ -314,14 +313,15 @@ def read_java_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], n
     # method_index carries the owner type's module (via t.module) so an incremental resolve biases
     # same-module method binding exactly as the full resolve does (keeps two modules' same-package
     # methods from cross-binding).
-    for mname, owner_id, mid, qn, module in writer.ro_query(
+    for mname, owner_id, mid, qn, module, access in writer.ro_query(
         "MATCH (file:File)-[:DEFINES]->(m:Method), (t)-[:HAS_METHOD]->(m) "
-        "WHERE file.id IN $fids RETURN m.name, t.id, m.id, t.qualified_name, t.module", {"fids": seed_file_ids},
+        "WHERE file.id IN $fids RETURN m.name, t.id, m.id, t.qualified_name, t.module, m.accessibility",
+        {"fids": seed_file_ids},
     ).result_set:
         qn = str(qn) if qn is not None else ""
         pkg = qn.rsplit(".", 1)[0] if "." in qn else ""
         idx.method_index.setdefault(str(mname), []).append(
-            (str(owner_id), str(mid), pkg, str(module) if module is not None else ""))
+            (str(owner_id), str(mid), pkg, str(module) if module is not None else "", access == "private"))
     return idx
 
 

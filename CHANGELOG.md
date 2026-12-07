@@ -88,13 +88,14 @@ All notable changes to Auryn are documented here. The format is based on
   matched; inner blocks shadow outer names and fields), then a field declared on the calling class,
   then a type name for a static `Type.m()`. The call binds to that type's method, or to the nearest
   project supertype's (superclasses first, then interfaces; a supertype name shared by two project
-  types ends the search, since only imports could tell them apart; among interfaces, one another declaring
-  interface overrides is skipped, and unrelated ones give no edge), or to an `extern://java/<fqcn>#<m>`
+  types ends the search, since only imports could tell them apart; among interfaces, an interface overridden by another declaring
+  interface is skipped, and unrelated ones give no edge; a superclass's private method is not inherited,
+  so it gives no edge), or to an `extern://java/<fqcn>#<m>`
   placeholder when the type isn't in the project (`Map<..> m; m.put(..)` -> `java.util.Map#put`). A
   type pinned by an import or written qualified (`import a.Store`, `java.util.List<..>`) binds only
   the project type of that fqcn, never a same-named one in another package; a nested `Outer.Inner`
   binds only the `Inner` nested in that `Outer`; an unqualified name prefers a member type of the calling
-  class or its enclosing classes; and a nested type's public method carries the
+  class or its enclosing classes, even over an import; `new Outer.Inner()` creates that nested type; and a nested type's public method carries the
   `linkage_key` a consumer's placeholder uses (`p.Outer.Inner#m`, was `p.Inner#m`). A receiver whose type
   can't be read from its declaration (`var x = foo()`, an untyped lambda parameter, a type variable
   `T`, the enclosing class's too) gets no edge instead of a guess. A field inherited from a superclass

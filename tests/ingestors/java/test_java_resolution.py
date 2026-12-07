@@ -557,9 +557,10 @@ def test_overriding_interface_method_wins_over_the_one_it_overrides():
             "p/Other.java": "package p; public interface Other { default void save() {} }",
             "p/Child.java": f"package p; public abstract class Child implements {order} {{}}",
             "p/Both.java": "package p; public abstract class Both implements ZBase, Other {}",
-            "p/Use.java": "package p; public class Use { void run(Child c, Both b) { c.save(); b.save(); } }",
+            "p/Use.java": "package p; public class Use { void run(Child c) { c.save(); } void both(Both b) { b.save(); } }",
         })
-        assert set(_calls_from(edges, "use.method.run(child,both)")) == {"p.interface.aoverride.method.save()"}, order
+        assert set(_calls_from(edges, "use.method.run(child)")) == {"p.interface.aoverride.method.save()"}, order
+        assert _calls_from(edges, "use.method.both(both)") == {}, order  # ZBase vs Other: ambiguous
 
 
 def test_member_type_in_scope_wins_over_a_same_named_type_elsewhere():
@@ -603,3 +604,46 @@ def test_methods_sharing_a_lowercased_id_keep_both_bodies():
         if n.label == "Method" and n.properties["name"] in ("run", "Run"):
             refs |= set(n.properties[RESOLUTION_REFS] or ())
     assert {"A#a", "B#b"} <= refs
+
+
+def test_new_of_a_qualified_type_keeps_the_written_type():
+    """`new Outer.Inner()` creates the nested type: never a same-named top-level `Inner`, and when `Outer`
+    isn't in the project the placeholder is `Outer.Inner#Inner`, not `Inner#Inner`."""
+    nodes, edges = _resolve({
+        "p/Inner.java": "package p; public class Inner { public Inner() {} }",
+        "p/Box.java": "package p; public class Box { public static class Inner { public Inner() {} } }",
+        "p/Use.java": "package p; public class Use { void a() { new Outer.Inner(); } void b() { new Box.Inner(); } }",
+    })
+    assert set(_calls_from(edges, "use.method.a()")) == {"extern://java/Outer.Inner#Inner"}
+    assert set(_calls_from(edges, "use.method.b()")) == {"p.class.box.class.inner.method.inner()"}
+
+
+def test_member_type_in_scope_wins_over_an_import():
+    _, edges = _resolve({
+        "q/Inner.java": "package q; public class Inner { public void other() {} }",
+        "p/Use.java": "package p; import q.Inner; public class Use {"
+                      " static class Inner { void put() {} } void run(Inner x) { x.put(); } }",
+    })
+    assert set(_calls_from(edges, "use.method.run(inner)")) == {"p.class.use.class.inner.method.put()"}
+
+
+def test_private_superclass_method_is_not_inherited():
+    """`Child extends Base` with a private `Base.save()` doesn't inherit it (Java would pick an interface
+    default instead): no edge rather than the private method. A class's own private method still binds."""
+    _, edges = _resolve({
+        "p/Base.java": "package p; public class Base { private void save() {} }",
+        "p/Saver.java": "package p; public interface Saver { default void save() {} }",
+        "p/Child.java": "package p; public class Child extends Base implements Saver {}",
+        "p/Use.java": "package p; public class Use { void run(Child c) { c.save(); } void own(Base b) { b.save(); } }",
+    })
+    assert _calls_from(edges, "use.method.run(child)") == {}
+    assert set(_calls_from(edges, "use.method.own(base)")) == {"p.class.base.method.save()"}
+
+
+def test_methods_sharing_a_lowercased_id_emit_one_node():
+    """`run()` and `Run()` are one Method id: one node, from the first declaration (deterministic)."""
+    nodes, _ = _resolve({"p/T.java": "package p; public class T { public void run() {} public void Run() {} }"})
+    methods = [n for n in nodes if n.label == "Method" and n.properties["name"].lower() == "run"]
+    assert len(methods) == 1
+    assert methods[0].properties["name"] == "run"
+    assert methods[0].properties["linkage_key"] == "extern://java/p.T#run"
