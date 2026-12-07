@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796633919819,
+  "lastUpdate": 1796636208965,
   "repoUrl": "https://github.com/FalkorDB/Auryn",
   "entries": {
     "Auryn benchmarks": [
@@ -6333,6 +6333,255 @@ window.BENCHMARK_DATA = {
           {
             "name": "Hook startup — Wall time (not gated)",
             "value": 0.2486,
+            "unit": "s"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "swilly22@users.noreply.github.com",
+            "name": "Roi Lipman",
+            "username": "swilly22"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ea26fa4804e20b5ceee21b645d90cbda630eadd7",
+          "message": "fix(java): resolve calls on local variables and parameters by their declared type (#962)\n\n* fix(java): resolve calls on local variables and parameters by their declared type\n\nInfers the static type of locals and parameters (typed declarations, var\nwith new/cast, for-each, catch, try-with-resources, typed lambdas,\ninstanceof/case patterns) with block scoping and shadowing, and resolves\nx.m() on that type: the project method, else an extern placeholder\nqualified via imports. Unknown types get no edge instead of a guess at a\nsame-named project method. Static Type.m() resolves on the type.\n\nIncremental: a caller on a bare-named placeholder is re-resolved when that\ntype is added to the project (pre-existing gap, reproduced on main).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(java): bind each local receiver only where Java puts it in scope\n\nThe receiver-typing walk bound some names too widely, so a call on a\nsame-named field could be typed from a local that was no longer in scope:\n\n- a pattern variable (`o instanceof Cache s`, `case Foo f`, record pattern\n  components) is now flow-scoped: the true branch, the right side of `&&`,\n  the ternary's true arm, and after an `if` whose other branch exits;\n- an old-style `case` local ends with its switch block;\n- a try resource is not in scope in `catch` / `finally`;\n- a for-each variable is not in scope in its own iterable;\n- a local is bound at its own declarator, after the earlier declarators'\n  initializers;\n- an anonymous or local class's fields are visible in all its methods;\n- two calls on one line with different receiver bindings are both kept.\n\nRawCall's new fields now follow `line`, so the positional order is unchanged.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(java): a typed receiver honours its import, finds inherited methods\n\n- A receiver type pinned by a single-type import or written qualified\n  (`import a.Store`, `java.util.List<..>`, `Map.Entry` with `Map` imported)\n  binds only the project type of that fqcn, never a same-named type the\n  simple-name bias prefers; otherwise it becomes the fqcn's placeholder.\n- A typed local, parameter, field or static receiver whose own type lacks\n  the method now finds it on the nearest project supertype (the superclass\n  chain first, then interfaces, cycle-safe), restoring edges the old name\n  match found for inherited methods.\n- A CONSTANT_CASE receiver (an inherited `LOG` / `STORE` field) is no longer\n  taken for a type, so it keeps the old name match instead of an\n  `extern://java/STORE#m` placeholder.\n- `Outer<String>.Inner` resolves on `Inner`; `$` and Unicode type names are\n  accepted; an enclosing class's type variable names no type for a field.\n- Each Method records the `Type#member` keys its typed receivers were\n  decided by in an internal `_recv_refs` property, for incremental resync.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(java): incremental resync re-resolves typed receivers with no edge to follow\n\nA typed-receiver call can change without any edge the reverse-dependency\nclosure would follow: `s.put()` on a `Store` that lacks `put` has no edge,\nand `c.save()` bound through `Child extends Base` has none to `Child`. The\ndisplacement hook now pulls callers whose `_recv_refs` name a type the edit\nadds, removes or re-parents, or a method name a surviving type gains or\nloses. Seeded type stubs carry their supertype names so the incremental\nsupertype walk matches the full one. Callers on an fqcn placeholder\n(`extern://java/com.lib.Client#Client`) are re-resolved when that type is\nadded, like the bare-named ones, and a `new X()` dropped for a missing\nconstructor is re-resolved when X is removed.\n\nThe delta test now covers field, static, inherited, imported and\ndisplaced receivers, a type gaining the member, and asserts every hop took\nthe delta path. The CHANGELOG entry is corrected (inherited fields are not\ntyped; imports are honoured) and extended.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* refactor(core): one shared resolution-refs resync handle for every ingestor\n\nLift Rust's `_path_refs` into core/incremental_scoped as a neutral,\nlanguage-agnostic mechanism: `RESOLUTION_REFS = \"_resolution_refs\"`,\n`resolution_refs_value(keys)` for the writer side, and\n`resolution_ref_caller_files(writer, proj_id, keys, prefixes, labels)` for\nthe resync side. Keys stay opaque and language-defined. Rust now writes\nthe shared property and calls the core query; behaviour is unchanged.\n`_path_refs` was never released, so it is renamed without a compat read.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* perf(core): resolution-ref lookups seek the Entity.id range index; empty labels query nothing\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* refactor(java): record typed-receiver refs on the shared core resolution refs\n\nJava's typed-receiver resync handle now uses the shared core mechanism\n(#965) instead of its own: Methods store their `Type#member` keys on\nRESOLUTION_REFS via resolution_refs_value, and the incremental pull goes\nthrough resolution_ref_caller_files(labels=(\"Method\",)) with `Name#` as the\nprefix for added, removed or re-parented types. The Java-specific\n`_recv_refs` property and query are gone.\n\n- core: resolution_ref_caller_files anchors on the defining File's id range.\n  A callable id need not sit under `proj_id + \"/\"` (a Java default-package\n  type at a project root is `java://<proj>.class...`), so the callable-id\n  range skipped root-level callers.\n- java: a surviving type's method diff is by method id, so a new overload\n  of an existing name (which a full resolve may now pick) pulls its callers.\n- core: GRAPH_SCHEMA_VERSION 2. Graphs ingested before resolution refs\n  existed (Java) or under the old name (Rust `_path_refs`) are rebuilt once\n  on upgrade, so no delta runs against a graph without the refs it needs.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(java): narrow typed-receiver lookups Java semantics would decide differently\n\n- A colon-style `case Foo f:` binds `f` in its own statement group only (a\n  forwarding scope); the group's ordinary locals still span the switch.\n- A `break` inside a nested loop/switch/lambda/class no longer stops a\n  `while`'s negated pattern variable from binding after the loop.\n- A nested receiver type (`Outer1.Inner`, `p.Outer1.Inner`) matches only a\n  type whose whole enclosing chain matches, read from the type ids so\n  seeded stubs nest like parsed types. A project `Outer` without that\n  nested type gives no edge.\n- The inherited-method walk follows a supertype only when its name names\n  exactly one project type; telling `p.Base` from `q.Base` needs imports\n  the seed doesn't carry, so an ambiguous name ends the walk (no edge).\n- The untyped name-match fallback records `Name#member`, so adding a\n  project type of that name (`URLS.open()`) re-resolves the caller.\n\nThe delta test gains independent claims: a full ingest at each of 12\ncommits must produce exactly the CALLS targets a hand-written table lists\nfor the caller. New hops (a root default-package caller, an overload whose\nid sorts first, a CONSTANT_CASE type added, a nested type added) each fail\nwithout their fix.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(core): anchor resolution-ref lookups on the defining file's id range\n\nA callable's id need not sit under proj_id + '/' (Java default-package types, C++ global-namespace\nsymbols use '<proj>.'), but every File id does. Still an Entity.id range-index scan.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* revert(core): keep GRAPH_SCHEMA_VERSION 1; re-ingest refreshes an older graph\n\nThe schema version is for label / relationship-type renames: bumping it\ndeletes and rebuilds every local graph in every language. A graph built\nbefore this resolver change is like one built before any resolver\nimprovement: it picks up the new resolution as its files change, and\n`auryn forget` + ingest refreshes it all at once, as the CHANGELOG now says\n(the form the Rust type-alias entry uses). Rust's `_path_refs` was never\nreleased, so its rename needs no migration.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(java): a nested type's method linkage key names its enclosing types\n\nA consumer names a nested type by its canonical name (`import p.Outer.Inner`,\nor written `p.Outer.Inner`), so its placeholder is\n`extern://java/p.Outer.Inner#m`; the real method's linkage_key was\n`p.Inner#m`, so ingesting the defining repo never healed it. `_flatten` now\nrecords each type's canonical name and both the emitted linkage_key and the\nincremental satisfied-key set use it.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(java): type variables, overriding interfaces, member types, shared method ids\n\n- Type variables follow their declaration: a local class's or generic\n  method's own `T` is unknown in its subtree (no `extern://java/T#run`), and\n  a qualified `p.Store` is the type even beside a `<Store>` type parameter.\n- When no class declares the method, an interface method another declaring\n  interface overrides is skipped; unrelated declaring interfaces -> no edge\n  (was: whichever the `implements` order reached first).\n- An unqualified receiver type prefers a member type of the calling class\n  or its enclosing classes before the package-wide lookup.\n- `run()` and `Run()` share a lowercased Method id: their calls and\n  resolution refs are merged on that id instead of the later body\n  replacing the earlier.\n- The inherited-lookup test asserts the interface-typed call on its own.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(java): resync judges an edit by the definition full resolve keeps\n\n- Where two files define one type id, the ref diff now takes the first\n  by path, the definition _resolve keeps, instead of change-set order.\n- A case-only type rename (`Foo` -> `FOO`, same lowercased id) re-resolves\n  callers under both names.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(java): no wrong edge from a qualified `new`, a private super method or a shadowed import\n\n- `new Outer.Inner()` / `new p.Foo()` keep the written type: the nested or\n  packaged type is created, never a same-named other one, and an external\n  one gets its qualified placeholder (gson: `new java.sql.Date(..)` now goes\n  to `java.sql.Date#Date`, not the imported `java.util.Date`).\n- A simple type name means a member type in scope before an import.\n- A superclass's private method is not inherited: the class-chain lookup\n  gives no edge rather than binding it (method index entries, parsed and\n  seeded, carry the private flag).\n- `run()` / `Run()` share an id: one Method node, the first declaration's,\n  is emitted (calls and refs were already merged).\n- The incremental placeholder seek uses the path-order winner's spelling\n  for a type id two files define.\n- Tests: the unrelated-interfaces caller is asserted on its own.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* test(java): delta tests assert what binds, take the delta path, cover cached nested types\n\n- Full-ingest oracles beside equality: `Make.make`'s constructor\n  placeholder and its drop, the c2 targets of the duplicate-winner and\n  case-rename tests, and (c13) new callers of a cached nested type.\n- Every sequence keeps its reports and asserts the delta path\n  (an untouched bystander file makes a cached file observable).\n- New: a private superclass method in the corpus (seeded must match\n  parsed), and an import-qualified placeholder whose type arrives as two\n  case-different duplicates.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(java): resolve Outer before Outer.Inner, re-resolve on visibility edits, one spelling per method id\n\n- An unpinned `Outer.Inner` resolves `Outer` in scope first (member type, else top-level), then\n  matches `Inner` under it only; no suffix match across packages / enclosing types.\n- A superclass's private overloads are not candidates; a visible sibling overload still binds.\n- `new p.@A Foo()` is `p.Foo`: type-use annotations are dropped before reading the type.\n- An external nested `new Outer.Inner()` records `Outer#Inner`, so adding `Outer` re-resolves it.\n- The incremental method change key carries accessibility; a method turned private clears its\n  stale `linkage_key` (None, not absent).\n- `run()` / `Run()`: the method index keeps the first spelling only, as the node and the seeded\n  index do, so incremental == full.\n- Test: the own-private case is called from inside `Base`.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* test(java): a non-public method's linkage_key is present and None, not absent\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-07T11:34:54+02:00",
+          "tree_id": "e52fdb8a7429dd269a6ee63831972ff99684396d",
+          "url": "https://github.com/FalkorDB/Auryn/commit/ea26fa4804e20b5ceee21b645d90cbda630eadd7"
+        },
+        "date": 1796636207843,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Deep pass (SCIP) — DB read queries",
+            "value": 164,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB records read",
+            "value": 16229,
+            "unit": "records"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB items written",
+            "value": 679,
+            "unit": "items"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB write queries",
+            "value": 68,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — CPU instructions",
+            "value": 2209191888,
+            "unit": "instr"
+          },
+          {
+            "name": "Deep pass (SCIP) — Python peak memory",
+            "value": 3699353,
+            "unit": "bytes"
+          },
+          {
+            "name": "Deep pass (SCIP) — Wall time (not gated)",
+            "value": 1.2043,
+            "unit": "s"
+          },
+          {
+            "name": "Embeddings — DB read queries",
+            "value": 29,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — DB records read",
+            "value": 7367,
+            "unit": "records"
+          },
+          {
+            "name": "Embeddings — DB items written",
+            "value": 1069,
+            "unit": "items"
+          },
+          {
+            "name": "Embeddings — DB write queries",
+            "value": 109,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — CPU instructions",
+            "value": 329595341,
+            "unit": "instr"
+          },
+          {
+            "name": "Embeddings — Python peak memory",
+            "value": 2999884,
+            "unit": "bytes"
+          },
+          {
+            "name": "Embeddings — Wall time (not gated)",
+            "value": 0.2999,
+            "unit": "s"
+          },
+          {
+            "name": "Cold ingest — DB read queries",
+            "value": 284,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — DB records read",
+            "value": 24292,
+            "unit": "records"
+          },
+          {
+            "name": "Cold ingest — DB items written",
+            "value": 49851,
+            "unit": "items"
+          },
+          {
+            "name": "Cold ingest — DB write queries",
+            "value": 305,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — CPU instructions",
+            "value": 6536499301,
+            "unit": "instr"
+          },
+          {
+            "name": "Cold ingest — Python peak memory",
+            "value": 23443923,
+            "unit": "bytes"
+          },
+          {
+            "name": "Cold ingest — Wall time (not gated)",
+            "value": 3.5704,
+            "unit": "s"
+          },
+          {
+            "name": "Agent queries (MCP) — Answer size",
+            "value": 116895,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — DB read queries",
+            "value": 166,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — DB records read",
+            "value": 48232,
+            "unit": "records"
+          },
+          {
+            "name": "Agent queries (MCP) — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "Agent queries (MCP) — DB write queries",
+            "value": 0,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — CPU instructions",
+            "value": 497144133,
+            "unit": "instr"
+          },
+          {
+            "name": "Agent queries (MCP) — Python peak memory",
+            "value": 4156403,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — Wall time (not gated)",
+            "value": 0.4313,
+            "unit": "s"
+          },
+          {
+            "name": "One-commit resync — DB read queries",
+            "value": 197,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — DB records read",
+            "value": 28431,
+            "unit": "records"
+          },
+          {
+            "name": "One-commit resync — DB items written",
+            "value": 72,
+            "unit": "items"
+          },
+          {
+            "name": "One-commit resync — DB write queries",
+            "value": 78,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — CPU instructions",
+            "value": 1688085396,
+            "unit": "instr"
+          },
+          {
+            "name": "One-commit resync — Python peak memory",
+            "value": 3411431,
+            "unit": "bytes"
+          },
+          {
+            "name": "One-commit resync — Wall time (not gated)",
+            "value": 0.8914,
+            "unit": "s"
+          },
+          {
+            "name": "No-op resync — DB read queries",
+            "value": 29,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — DB records read",
+            "value": 47,
+            "unit": "records"
+          },
+          {
+            "name": "No-op resync — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "No-op resync — DB write queries",
+            "value": 0,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — CPU instructions",
+            "value": 730481133,
+            "unit": "instr"
+          },
+          {
+            "name": "No-op resync — Python peak memory",
+            "value": 217927,
+            "unit": "bytes"
+          },
+          {
+            "name": "No-op resync — Wall time (not gated)",
+            "value": 0.0953,
+            "unit": "s"
+          },
+          {
+            "name": "Hook startup — CPU instructions",
+            "value": 978990122,
+            "unit": "instr"
+          },
+          {
+            "name": "Hook startup — Wall time (not gated)",
+            "value": 0.1916,
             "unit": "s"
           }
         ]
