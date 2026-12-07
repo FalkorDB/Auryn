@@ -45,7 +45,7 @@ def test_rust_specialization_add_remove_and_docs_match_full(tmp_path, falkordb_c
         project="rust-specialization", label="rust specialization", check_hop=check_read_targets,
     )
     files_parsed = [lang_report(report, "rust").result.files_parsed for report in reports]
-    assert files_parsed == [4, 4, 0, 4]
+    assert files_parsed == [4, 2, 0, 2]  # right.rs and the caller it re-decides
 
 
 def test_rust_impl_edit_with_unspecialized_alias_stays_incremental(tmp_path, falkordb_connection):

@@ -1444,6 +1444,9 @@ def test_fast_abstains_when_specialized_methods_are_ambiguous():
     """})
     callers = {node.key["id"] for node in nodes if node.properties.get("name") in {"dot", "path"}}
     assert not [edge for edge in edges if edge.rel_type == "CALLS" and edge.from_key["id"] in callers]
+    # With no edge to follow, each caller records the tie for an incremental resync to re-decide.
+    refs = {node.properties["name"]: node.properties["_path_refs"] for node in nodes if node.key["id"] in callers}
+    assert refs == {"dot": ["Slot::read"], "path": ["Slot::read"]}
 
 
 def test_fast_does_not_pick_a_specialization_by_arity_before_deref():
@@ -1497,6 +1500,7 @@ def test_blanket_impl_does_not_change_method_id():
     """})
     method = _nodes(nodes, "Method")["preserved"]
     assert method.key["id"].endswith(".struct.blanket`1.method.preserved()")
+
 
 
 def test_a_path_call_binds_a_free_function_only_through_a_project_module():

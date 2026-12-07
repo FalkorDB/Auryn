@@ -952,6 +952,20 @@ def _build_rust(repo: GitRepo) -> list[str]:
     repo.rm("pt.rs")
     shas.append(repo.commit("c78 delete struct PT -> the alias wins; PT::make() names HashMap::make"))
 
+    # Specialized impls (`impl Sp<String>` beside `impl<T> Sp<T>`) have distinct method ids, and a call
+    # they tie on stays unresolved. Adding one unbinds an untouched caller of its sibling (followed by
+    # the CALLS edge); removing it binds the call again (followed by the caller's recorded `Sp::sread`).
+    repo.write({"sp.rs": "pub struct Sp<T>(pub T);\n\nimpl<T> Sp<T> {\n    pub fn sread(&self) -> i32 {\n"
+                         "        1\n    }\n}\n",
+                "sp_caller.rs": "pub fn spc(s: &Sp<u8>) -> i32 {\n    s.sread()\n}\n"})
+    shas.append(repo.commit("c79 one generic Sp::sread; the caller binds it"))
+
+    repo.write({"sp_text.rs": "impl Sp<String> {\n    pub fn sread(&self) -> i32 {\n        2\n    }\n}\n"})
+    shas.append(repo.commit("c80 add impl Sp<String>::sread -> the untouched caller's call ties, no edge"))
+
+    repo.rm("sp_text.rs")
+    shas.append(repo.commit("c81 remove it -> the untouched caller binds the generic sread again"))
+
     return shas
 
 

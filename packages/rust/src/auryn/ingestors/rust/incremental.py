@@ -243,6 +243,90 @@ def _path_ref_caller_files(writer: GraphWriter, proj_id: str, emit_raws, touched
     return out
 
 
+def _scopes(raw):
+    """The file and every module nested in it (each carries its own `types`/`impls`)."""
+    stack = [raw]
+    while stack:
+        scope = stack.pop()
+        yield scope
+        stack.extend(getattr(scope, "modules", []))
+
+
+def _specialized_caller_files(writer: GraphWriter, proj_id: str, emit_raws, touched_fids) -> set[str]:
+    """Files defining a caller whose method call an edit re-decides through a SIBLING candidate. A
+    method call on an owner with several same-named candidates, one of them a specialized impl
+    (`impl Slot<u8>` + `impl Slot<String>`), stays unresolved (resolution._specialized_tie); with one
+    candidate it binds. So adding or removing a candidate flips untouched callers without removing the
+    id they point at: a caller bound to a surviving sibling (found by its CALLS edge), or one that
+    abstained (no edge; it recorded `Owner::name` in `_path_refs`).
+
+    A group is an owner name and a method name; it counts when the edit touches one of its methods
+    and a specialized candidate is or was in it. Touched groups come from the methods the touched
+    (emit or removed) files defined before the edit, and the impls the emit files define after it.
+    An impl names its owner as written, so its receiver also stands for every type an alias chain
+    from it reaches; an impl through an alias counts as specialized, since the alias can carry the
+    arguments. The graph is still the pre-edit one here."""
+    lo, hi = proj_id + "/", proj_id + "/" + chr(0xFFFF)
+    marker = ids.IMPL_SPECIALIZATION_MARKER
+    groups: set[tuple[str, str]] = set()
+    specialized: set[tuple[str, str]] = set()
+    for owner, name, is_specialized in writer.ro_query(
+        "MATCH (f:File)-[:DEFINES]->(m:Method)<-[:HAS_METHOD]-(o) WHERE f.id IN $fids "
+        "RETURN DISTINCT o.name, m.name, m.id CONTAINS $marker",
+        {"fids": list(touched_fids), "marker": marker}).result_set:
+        groups.add((str(owner), str(name)))
+        if is_specialized:
+            specialized.add((str(owner), str(name)))
+    impls = [impl for raw in emit_raws for scope in _scopes(raw) for impl in scope.impls if impl.methods]
+    if impls:
+        targets: dict[str, set[str]] = defaultdict(set)  # alias name -> the names it is written as
+        for name, aliased in writer.ro_query(
+            "MATCH (a:TypeAlias) WHERE a.id >= $lo AND a.id < $hi RETURN a.name, a.aliased",
+            {"lo": lo, "hi": hi}).result_set:
+            targets[str(name)].add(str(aliased or ""))
+        for raw in emit_raws:
+            for scope in _scopes(raw):
+                for rt in scope.types:
+                    if rt.kind == "TypeAlias":
+                        targets[rt.name].add(rt.aliased)
+        for impl in impls:
+            owners, frontier = {impl.type_name}, [impl.type_name]
+            while frontier:  # `owners` stops a cycle
+                for aliased in targets.get(frontier.pop(), ()):
+                    segs = resolution._type_path_head(aliased)
+                    if segs and segs[-1] not in owners:
+                        owners.add(segs[-1])
+                        frontier.append(segs[-1])
+            maybe = bool(impl.self_specialization or impl.trait_specialization or impl.type_name in targets)
+            for owner in owners:
+                for m in impl.methods:
+                    groups.add((owner, m.name))
+                    if maybe:
+                        specialized.add((owner, m.name))
+    if not groups:
+        return set()
+    params = {"lo": lo, "hi": hi, "owners": sorted({o for o, _ in groups}),
+              "names": sorted({n for _, n in groups}), "marker": marker}
+    specialized |= {(str(o), str(n)) for o, n, spec in writer.ro_query(
+        "MATCH (o)-[:HAS_METHOD]->(m:Method) WHERE m.id >= $lo AND m.id < $hi AND m.name IN $names "
+        "AND o.name IN $owners RETURN DISTINCT o.name, m.name, m.id CONTAINS $marker", params).result_set
+        if spec} & groups
+    if not specialized:
+        return set()
+    params.update(owners=sorted({o for o, _ in specialized}), names=sorted({n for _, n in specialized}),
+                  refs=sorted(f"{o}::{n}" for o, n in specialized))
+    out = {str(f) for o, n, f in writer.ro_query(
+        "MATCH (o)-[:HAS_METHOD]->(m:Method)<-[:CALLS]-(x) WHERE m.id >= $lo AND m.id < $hi "
+        "AND m.name IN $names AND o.name IN $owners "
+        "MATCH (f:File)-[:DEFINES]->(x) RETURN DISTINCT o.name, m.name, f.id", params).result_set
+        if (str(o), str(n)) in specialized}
+    out |= {str(f) for (f,) in writer.ro_query(
+        "MATCH (x) WHERE (x:Function OR x:Method) AND x.id >= $lo AND x.id < $hi "
+        "AND any(r IN x._path_refs WHERE r IN $refs) "
+        "MATCH (f:File)-[:DEFINES]->(x) RETURN DISTINCT f.id", params).result_set}
+    return out
+
+
 def _rust_displaced_caller_files(writer: GraphWriter, proj_id: str, emit_raws, removed_file_ids=()) -> set[str]:
     """Files whose alias-bound edges an edit can change WITHOUT removing any symbol id -- the two cases
     the reverse-dependency closure can't see:
@@ -262,11 +346,14 @@ def _rust_displaced_caller_files(writer: GraphWriter, proj_id: str, emit_raws, r
     - a free-function path call decided by a module or function name the edit adds or drops in this
       project (`_path_ref_caller_files`): `qf::write()` dropped, or bound to a fallback, re-decides when
       `mod qf` or a `write` comes or goes, with no removed id or placeholder to follow.
+    - a method call decided by a specialized sibling (`_specialized_caller_files`): adding
+      `impl Slot<String> { fn read }` beside `impl<T> Slot<T> { fn read }` unbinds an untouched
+      `slot.read()`; removing it binds the call again.
 
     The aliases considered are those the emit files define after the edit AND those they defined before
     it (a renamed or removed alias's methodless impl must lose its edge too).
-    No-op unless the emit set defines or defined an alias, adds a type or a free function, or adds or
-    drops a module name."""
+    No-op unless the emit set defines or defined an alias, adds a type or a free function, adds or
+    drops a module name, or touches a method of a group with a specialized candidate."""
     lo, hi = proj_id + "/", proj_id + "/" + chr(0xFFFF)
     defs = [d for raw in emit_raws for d in _rust_type_defs(raw, proj_id)]
     alias_ids = {tid for tid, kind, _ in defs if kind == "TypeAlias"}
@@ -301,6 +388,7 @@ def _rust_displaced_caller_files(writer: GraphWriter, proj_id: str, emit_raws, r
         out |= _placeholder_caller_files(writer, added_modules)
     out |= _path_ref_caller_files(writer, proj_id, emit_raws, [*emit_file_ids, *removed_file_ids],
                                   module_names, added_modules)
+    out |= _specialized_caller_files(writer, proj_id, emit_raws, [*emit_file_ids, *removed_file_ids])
     if not alias_ids:
         return out
     # Follow each alias's (old) chain to the concrete types it named; collect their impl files.

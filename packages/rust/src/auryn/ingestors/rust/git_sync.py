@@ -16,17 +16,15 @@ from __future__ import annotations
 import itertools
 import logging
 import time
-from dataclasses import dataclass, replace
-from functools import partial
+from dataclasses import dataclass
 
 from auryn.core.parallel import parse_blobs_ordered
 from auryn.core.graph_model import GraphNode
 from auryn.core.graph_sync import stream_apply
-from auryn.core.local_source import WorkingTreeSource
 from auryn.core.registry import LanguageIngestResult
 from auryn.ingestors.rust import cargo, resolution
 from auryn.ingestors.rust.file_parser import parse_source
-from auryn.ingestors.rust.ids import IMPL_SPECIALIZATION_MARKER, file_id, package_id, project_id
+from auryn.ingestors.rust.ids import package_id, project_id
 from auryn.ingestors.rust.plugin import EXCLUDED_DIR_NAMES as _EXCLUDED_DIR_NAMES
 from auryn.ingestors.rust.plugin import FILE_SUFFIXES as _FILE_SUFFIXES
 from auryn.ingestors.rust.schema import NODE_SCHEMAS
@@ -259,123 +257,6 @@ def _set_unresolved(node: GraphNode, count: int) -> GraphNode:
     return GraphNode(node.label, node.key, {**node.properties, "unresolved_calls": count})
 
 
-def _rust_declarations(source, sha, paths):
-    declarations = {}
-    if paths:
-        for suffix in _FILE_SUFFIXES:
-            for path, blob in source.list_files(sha, suffix, set(_EXCLUDED_DIR_NAMES)):
-                if path not in paths:
-                    continue
-                data = source.read_blob(blob)
-                if any(keyword in data for keyword in (b"impl", b"type", b"struct", b"enum", b"trait", b"mod")):
-                    declarations[path] = resolution.rust_declarations(parse_source(data, path))
-    return declarations
-
-
-def _changed_declarations(before, after):
-    # The fast graph retains the first of several definitions with the same ID, for example
-    # cfg alternatives. Compare their order within each file and name while ignoring body edits.
-    return [
-        declaration for key in before.keys() | after.keys()
-        if before.get(key) != after.get(key)
-        for declaration in (*before.get(key, ()), *after.get(key, ()))
-    ]
-
-
-def _specialization_change_forces_full(writer, proj_id, current_sha, changes, source, target_sha) -> bool:
-    """Rebuild when edited declarations can change candidates for even an edgeless caller.
-
-    Adding a specialization can invalidate a call to an untouched sibling method. Removing
-    one can recover a call that had no edge at all. The incremental reverse-edge closure
-    cannot find both kinds of callers.
-    """
-    present = set(changes.present_paths())
-    previous = set(changes.modified) | set(changes.removed_paths())
-    if not present and not previous:
-        return False
-
-    new_declarations = _rust_declarations(source, target_sha, present)
-    methods, bindings = [], []
-    old_names = set()
-    old_bindings = False
-    if isinstance(source, WorkingTreeSource):
-        # Git's base cannot describe files that were already dirty on the previous save.
-        # Compare against the fingerprints of the parsed files that authored the graph.
-        file_ids = {path: file_id(proj_id, path) for path in present | previous}
-        prior = dict(writer.ro_query(
-            "MATCH (f:File) WHERE f.id IN $files RETURN f.id, f.rust_declaration_digests_v1",
-            {"files": list(file_ids.values())},
-        ).result_set)
-        empty = resolution.declaration_digests({}, {})
-        method_files, binding_files = [], []
-        for path, fid in file_ids.items():
-            current_methods, current_bindings = new_declarations.get(path, ({}, {}))
-            method_digest, binding_digest = resolution.declaration_digests(current_methods, current_bindings)
-            # An earlier graph may not have fingerprints. Consult its authored declarations
-            # conservatively. An absent File node, in contrast, has no old declarations.
-            old_method, old_binding = prior.get(fid, empty) or (None, None)
-            if method_digest != old_method:
-                method_files.append(fid)
-                methods.extend(m for group in current_methods.values() for m in group)
-            if binding_digest != old_binding:
-                binding_files.append(fid)
-                bindings.extend(binding for group in current_bindings.values() for binding in group)
-        if method_files or binding_files:
-            for name, is_method, is_specialized in writer.ro_query(
-                "MATCH (f:File)-[:DEFINES]->(n) WHERE (f.id IN $method_files AND n:Method) "
-                "OR (f.id IN $binding_files AND (n:TypeAlias OR n:Interface OR n:Struct OR n:Enum OR n:Module)) "
-                "RETURN n.name, n:Method, n.id CONTAINS $marker OR n.alias_specialization <> ''",
-                {"method_files": method_files, "binding_files": binding_files, "marker": IMPL_SPECIALIZATION_MARKER},
-            ).result_set:
-                if is_specialized:
-                    return True
-                if is_method:
-                    old_names.add(name)
-                else:
-                    old_bindings = True
-    else:
-        old_declarations = _rust_declarations(source, current_sha, previous)
-        for path in old_declarations.keys() | new_declarations.keys():
-            old_methods, old_types = old_declarations.get(path, ({}, {}))
-            new_methods, new_types = new_declarations.get(path, ({}, {}))
-            methods.extend(_changed_declarations(old_methods, new_methods))
-            bindings.extend(_changed_declarations(old_types, new_types))
-
-    if any(any(m.specialization) for m in methods) or any(binding.specialization for binding in bindings):
-        return True
-    binding_changed = bool(bindings) or old_bindings
-    changed_names = old_names | {m.name for m in methods}
-    if not binding_changed and not changed_names:
-        return False  # body-only edits do not change the set of candidates
-
-    prefix = proj_id + "/"
-    bounds = {"lo": prefix, "hi": prefix + chr(0xFFFF)}
-    if writer.ro_query(
-        "MATCH (m:Method) WHERE m.id >= $lo AND m.id < $hi AND m.id CONTAINS $marker "
-        "AND ($binding_changed OR m.name IN $names) "
-        "RETURN m.id LIMIT 1",
-        {**bounds, "marker": IMPL_SPECIALIZATION_MARKER,
-         "binding_changed": binding_changed, "names": sorted(changed_names)},
-    ).result_set:
-        return True
-
-    # A newly applied impl can inherit arguments through an unchanged alias chain. Type and module
-    # declaration changes can change how an unchanged alias or impl receiver binds to its owner.
-    aliases = writer.ro_query(
-        "MATCH (a:TypeAlias) WHERE a.id >= $lo AND a.id < $hi RETURN a.name, a.aliased, a.alias_specialization",
-        bounds).result_set
-    specialized = {name for name, _, args in aliases if args}
-    if not specialized or binding_changed:
-        return bool(specialized)
-    while True:
-        inherited = {name for name, target, _ in aliases
-                     if (segments := resolution._type_path_head(target)) and segments[-1] in specialized}
-        if inherited <= specialized:
-            break
-        specialized.update(inherited)
-    return any(m.receiver in specialized for m in methods)
-
-
 def _route(writer, source, target_sha, ref, current_sha, *, project_name, repo_uri) -> "SyncStats | None":
     """Attempt an incremental resync via the shared engine's git routing; return SyncStats or None
     to fall back to the full recompute. RUST_SPEC sets `provenance_rels`, so route_incremental
@@ -383,12 +264,8 @@ def _route(writer, source, target_sha, ref, current_sha, *, project_name, repo_u
     from auryn.core.incremental_scoped import route_incremental
     from auryn.ingestors.rust.incremental import RUST_SPEC
 
-    spec = replace(
-        RUST_SPEC,
-        force_full_on_changes=partial(_specialization_change_forces_full, writer, project_id(project_name), current_sha),
-    )
     s = route_incremental(
-        writer, spec, source, target_sha, ref, current_sha,
+        writer, RUST_SPEC, source, target_sha, ref, current_sha,
         project_name=project_name, repo_uri=repo_uri, logger=logger,
     )
     if s is None:

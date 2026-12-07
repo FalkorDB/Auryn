@@ -26,7 +26,6 @@ from collections import Counter, defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from functools import lru_cache
-from hashlib import sha256
 
 from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.ingestors.rust import cargo, ids
@@ -341,10 +340,7 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
     for rf in raw_files:
         fid = ids.file_id(project_id, rf.path)
         file_ids[rf.path] = fid
-        yield GraphNode("File", {"id": fid}, {
-            "name": _basename(rf.path), "path": _norm(rf.path),
-            "rust_declaration_digests_v1": declaration_digests(*rust_declarations(rf)),
-        })
+        yield GraphNode("File", {"id": fid}, {"name": _basename(rf.path), "path": _norm(rf.path)})
         yield GraphEdge("HAS_FILE", "Project", {"id": project_id}, "File", {"id": fid})
 
         ct = cargo.crate_target_for_path(rf.path)
@@ -712,6 +708,8 @@ def _emit_callable_node(cal: _Callable, linkage_key: str | None, unresolved_call
         # another crate's), leaving no edge or placeholder that changes when a module or function of
         # that name is added or removed elsewhere -- yet a full resolve would decide it anew. This is
         # the handle an incremental resync pulls the caller by (incremental._rust_displaced_caller_files).
+        # Also `Owner::name` for a method call left unresolved because specialized impls tie
+        # (`_specialized_tie`): a candidate added or removed on that owner re-decides it.
         # Internal (`_`-prefixed: hidden from query output); None, not absent, when empty, so a resync
         # clears a stale list.
         "_path_refs": list(path_refs) or None,
@@ -873,12 +871,26 @@ def _without_aliases(type_index: dict[str, list[_TypeEntry]]) -> dict[str, list[
     return {name: entries for name, entries in out.items() if entries}
 
 
-def _method_on_type(type_id: str, name: str, method_index) -> tuple[str | None, bool]:
-    """Return the fast target and whether specialization makes the call ambiguous."""
-    matches = {candidate[1] for candidate in method_index.get(name, ()) if candidate[0] == type_id}
-    if len(matches) > 1 and any(ids.IMPL_SPECIALIZATION_MARKER in mid for mid in matches):
-        return None, True  # let the deep pass resolve the receiver and trait arguments
-    return min(matches, default=None), False
+def _specialized_tie(cands, name: str, refs: set[str] | None) -> bool:
+    """Whether `cands` (method_index entries for one owner) tie between specialized impls
+    (`impl Slot<u8>` + `impl Slot<String>`): the fast pass can't pick one, so the call stays
+    unresolved for the deep pass. An abstaining caller has no edge a resync could follow, so it
+    records `Owner::name` in `refs` (`_path_refs`); incremental._specialized_caller_files pulls it
+    when that owner gains or loses a `name` candidate."""
+    matches = {c[1] for c in cands}
+    if len(matches) < 2 or not any(ids.IMPL_SPECIALIZATION_MARKER in mid for mid in matches):
+        return False
+    if refs is not None:
+        refs.update(f"{c[2]}::{name}" for c in cands)
+    return True
+
+
+def _method_on_type(type_id: str, name: str, method_index, refs: set[str] | None = None) -> tuple[str | None, bool]:
+    """The fast target, and whether specialized impls tie for it (`_specialized_tie`)."""
+    cands = [c for c in method_index.get(name, ()) if c[0] == type_id]
+    if _specialized_tie(cands, name, refs):
+        return None, True
+    return min((c[1] for c in cands), default=None), False
 
 
 def _use_path_for(name: str, uses) -> str | None:
@@ -893,65 +905,6 @@ def _use_path_for(name: str, uses) -> str | None:
         if bound == name and "::" in path:
             hits.append(path)
     return min(hits) if hits else None
-
-
-@dataclass(frozen=True)
-class _MethodDeclaration:
-    scope: tuple[str, ...]
-    receiver: str
-    name: str
-    params: tuple[str, ...]
-    associated: bool
-    receiver_path: str | None = None
-    trait: str | None = None
-    generics: tuple[str, ...] = ()
-    specialization: tuple[str, ...] = ()
-
-
-@dataclass(frozen=True)
-class _BindingDeclaration:
-    scope: tuple[str, ...]
-    kind: str
-    name: str
-    generics: tuple[str, ...] = ()
-    aliased: str = ""
-    specialization: str = ""
-
-
-def rust_declarations(raw):
-    """Only the inputs to method candidate selection and type-name binding, excluding bodies."""
-    methods: dict[str, list[_MethodDeclaration]] = defaultdict(list)
-    bindings: dict[str, list[_BindingDeclaration]] = defaultdict(list)
-
-    def collect(scope, location: tuple[str, ...]) -> None:
-        for rt in scope.types:
-            bindings[rt.name].append(_BindingDeclaration(
-                location, rt.kind, rt.name, tuple(rt.type_parameters), rt.aliased, rt.alias_specialization,
-            ))
-            for method in rt.trait_methods:
-                methods[method.name].append(_MethodDeclaration(
-                    location, rt.name, method.name, tuple(p.type for p in method.parameters), method.is_associated,
-                ))
-        for impl in scope.impls:
-            receiver_path = impl.type_path or _use_path_for(impl.type_name, scope.uses)
-            specialization = (impl.self_specialization, impl.trait_specialization)
-            for method in impl.methods:
-                methods[method.name].append(_MethodDeclaration(
-                    location, impl.type_name, method.name, tuple(p.type for p in method.parameters),
-                    method.is_associated, receiver_path, impl.trait_name, tuple(impl.type_parameters), specialization,
-                ))
-        for module in scope.modules:
-            bindings[module.name].append(_BindingDeclaration(location, "Module", module.name))
-            collect(module, (*location, module.name))
-
-    collect(raw, ())
-    return methods, bindings
-
-
-def declaration_digests(methods, bindings) -> list[str]:
-    # Sort groups by name and preserve declaration order inside each group. A cfg
-    # alternative can share an ID with a later declaration and mask its shape.
-    return [sha256(repr(sorted(groups.items())).encode()).hexdigest() for groups in (methods, bindings)]
 
 
 def _foreign_type_qualified(impl, uses, type_index, project_modules) -> tuple[str | None, bool]:
@@ -999,7 +952,7 @@ def _qualified_receiver_path(type_text: str | None) -> str | None:
 
 def _foreign_method(name: str, method_index, *, owner_type_id: str | None = None,
                     owner_name: str | None = None, arg_count: int | None = None,
-                    require_self: bool = False) -> tuple[str | None, bool]:
+                    require_self: bool = False, refs: set[str] | None = None) -> tuple[str | None, bool]:
     """A method some local `impl ... for <foreign type>` block defined (#861), on a foreign-type
     stub (ids carry the `.externtype.` marker). `owner_type_id` matches the EXACT per-crate stub
     (a fully-qualified receiver/path -- disambiguates two same-leaf foreign types, #886);
@@ -1016,9 +969,9 @@ def _foreign_method(name: str, method_index, *, owner_type_id: str | None = None
         cands = [c for c in cands if c[4]]
     if arg_count is not None:
         cands = [c for c in cands if c[3] == arg_count]
-    matches = {candidate[1] for candidate in cands}
-    if len(matches) > 1 and any(ids.IMPL_SPECIALIZATION_MARKER in mid for mid in matches):
+    if _specialized_tie(cands, name, refs):
         return None, True
+    matches = {c[1] for c in cands}
     return (next(iter(matches)) if len(matches) == 1 else None), False
 
 
@@ -1197,7 +1150,8 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
     A free-function path call also adds to `path_refs` the names its outcome rests on (see
     `_emit_callable_node`): the name it leads with when that name decided it (a project module, a
     workspace crate it bound in, a project type that suppresses its placeholder), the head of a `use` it
-    spells out, and -- when project functions were in play -- the called name."""
+    spells out, and -- when project functions were in play -- the called name. A method call that
+    specialized impls leave tied adds `Owner::name` (`_specialized_tie`)."""
     if call.kind == "indirect":
         return None  # a call through a binding doesn't identify a static target by name
     if call.kind == "block_import":
@@ -1220,7 +1174,7 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
     if call.kind == "path":
         q = call.qualifier
         if q in ("Self", "self", None) and cal.self_type_id:
-            mid, ambiguous = _method_on_type(cal.self_type_id, call.name, method_index)
+            mid, ambiguous = _method_on_type(cal.self_type_id, call.name, method_index, path_refs)
             if ambiguous:
                 return None
             if mid:
@@ -1229,7 +1183,7 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
             tgt = _resolve_target(q, type_index)
             owner, walk = _bind_type(tgt, type_index, project_modules)
             if owner is not None:
-                mid, ambiguous = _method_on_type(owner.type_id, call.name, method_index)
+                mid, ambiguous = _method_on_type(owner.type_id, call.name, method_index, path_refs)
                 if ambiguous:
                     return None
                 if mid:
@@ -1242,14 +1196,14 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
                 # may pass the receiver as the first argument, so arg_count isn't comparable).
                 qpath = _qualified_receiver_path(call.path)
                 if qpath is not None:
-                    mid, ambiguous = _foreign_method(
-                        call.name, method_index, owner_type_id=ids.foreign_type_id(caller_crate_id, qpath))
+                    mid, ambiguous = _foreign_method(call.name, method_index, refs=path_refs,
+                                                     owner_type_id=ids.foreign_type_id(caller_crate_id, qpath))
                     if ambiguous:
                         return None
                     if mid:
                         return mid, "Method", {"receiver_type": q}
                 for owner_name in dict.fromkeys((q, *walk.names)):  # `Alias = Map` + `impl Tr for Map`
-                    mid, ambiguous = _foreign_method(call.name, method_index, owner_name=owner_name)
+                    mid, ambiguous = _foreign_method(call.name, method_index, owner_name=owner_name, refs=path_refs)
                     if ambiguous:
                         return None
                     if mid:
@@ -1281,7 +1235,7 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
     recv = call.receiver
     if recv == "self":
         if cal.self_type_id:
-            mid, _ = _method_on_type(cal.self_type_id, call.name, method_index)
+            mid, _ = _method_on_type(cal.self_type_id, call.name, method_index, path_refs)
             if mid:
                 return mid, "Method", {}
         return None  # a missing method on our own type -> intra-project dangling -> drop
@@ -1293,7 +1247,7 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
             for tn in names:
                 owner, walks[tn] = _bind_type(_resolve_target(tn, type_index), type_index, project_modules)
                 if owner is not None:
-                    mid, ambiguous = _method_on_type(owner.type_id, call.name, method_index)
+                    mid, ambiguous = _method_on_type(owner.type_id, call.name, method_index, path_refs)
                     if ambiguous:
                         return None
                     if mid:
@@ -1307,7 +1261,7 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
             if qpath is not None:
                 mid, ambiguous = _foreign_method(
                     call.name, method_index, owner_type_id=ids.foreign_type_id(caller_crate_id, qpath),
-                    arg_count=call.arg_count, require_self=True)
+                    arg_count=call.arg_count, require_self=True, refs=path_refs)
                 if ambiguous:
                     return None
                 if mid:
@@ -1315,7 +1269,7 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
             for tn in names:
                 for owner_name in dict.fromkeys((tn, *walks[tn].names)):  # `Alias = Map` + `impl Tr for Map`
                     mid, ambiguous = _foreign_method(call.name, method_index, owner_name=owner_name,
-                                                     arg_count=call.arg_count, require_self=True)
+                                                     arg_count=call.arg_count, require_self=True, refs=path_refs)
                     if ambiguous:
                         return None
                     if mid:
@@ -1371,6 +1325,8 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
         # coin flip that poisons `who_calls` in both directions. No edge, per the module contract
         # ("ambiguous ... produce no edge rather than a wrong guess"); the site still counts as
         # unresolved via the None return, and the deep rust-analyzer pass resolves it properly.
+        # A tie with a specialized impl is recorded so a resync can re-decide it.
+        _specialized_tie(picked, call.name, path_refs)
         return None
     return picked[0][1], "Method", {}
 

@@ -1,4 +1,4 @@
-"""Route Rust edits by their effect on specialized method candidates."""
+"""Incremental resyncs re-decide calls when an edit changes specialized method candidates."""
 
 from auryn.core.graph_client import GraphWriter
 
@@ -44,7 +44,8 @@ def test_rust_ordinary_sibling_can_change_specialized_call_candidates(tmp_path, 
         falkordb_connection, repo, tmp_path / "cache", [first, second, first],
         project="rust-unspecialized-sibling", label="ordinary sibling of specialized method",
     )
-    assert [lang_report(report, "rust").result.files_parsed for report in reports] == [4, 4, 4]
+    # The edited file and the caller bound to (then tied between) the read methods.
+    assert [lang_report(report, "rust").result.files_parsed for report in reports] == [4, 2, 2]
 
 
 def test_rust_working_tree_distinguishes_body_saves_from_binding_changes(tmp_path, falkordb_connection):
@@ -102,8 +103,9 @@ def test_rust_working_tree_distinguishes_body_saves_from_binding_changes(tmp_pat
                 assert targets == [["src/generic.rs"]]
                 assert unresolved == [[0]]
 
-        # Ordinary's impl in specialized.rs is in the incremental blast radius of edited.rs.
-        assert parsed_counts == [2, 2, 5, 5]
+        # Ordinary's impl in specialized.rs is in the incremental blast radius of edited.rs; a binding
+        # change also pulls the caller whose candidates it changes.
+        assert parsed_counts == [2, 2, 3, 3]
     finally:
         drop(graph)
 
@@ -125,8 +127,8 @@ def test_rust_working_tree_recovers_caller_after_removing_dirty_specialization(t
         assert graph.ro_query("MATCH (m:Method) WHERE m.id CONTAINS '#impl=' RETURN count(m)").result_set == [[1]]
         (repo.root / path).unlink()
         report = ingest_dir(GraphWriter(graph), repo.root, project="rust-dirty-impl")
-        assert lang_report(report, "rust").result.files_parsed == 3
         assert_graphs_equal(clean_graph, dump(graph), "remove previously ingested, untracked specialization")
+        assert lang_report(report, "rust").result.files_parsed == 1  # only the caller that abstained
     finally:
         drop(graph)
 
@@ -152,4 +154,4 @@ def test_rust_reordered_cfg_alternatives_can_change_specialized_candidates(tmp_p
         falkordb_connection, repo, tmp_path / "cache", [first, second, first],
         project="rust-reordered-specialization", label="same-ID specialized cfg alternatives",
     )
-    assert [lang_report(report, "rust").result.files_parsed for report in reports] == [4, 4, 4]
+    assert [lang_report(report, "rust").result.files_parsed for report in reports] == [4, 2, 2]
