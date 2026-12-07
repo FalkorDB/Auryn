@@ -87,11 +87,11 @@ All notable changes to Auryn are documented here. The format is based on
   their declarations, with block scoping and shadowing of same-named fields: `Foo x`, `var x = new
   Foo<T>()`, target-typed `Foo x = new()`, casts and `as`, `foreach (Foo f ...)`, `using var` /
   `using (...)`, `catch (FooException e)`, `out Foo x`, `is Foo f`, typed lambda parameters. A call
-  on one resolves like a call on a typed field: to an instance method of the type (or of its
-  nearest project base) that can take the call's arguments, the type looked up through the
-  caller's namespace and `using`s, by full name when written qualified, and by generic arity. A
-  call on an external type becomes a placeholder; a project type that lacks a fitting method, or a
-  name that could mean two project types, gets no edge. Project extension methods called as
+  on one resolves like a call on a typed field: to the one instance method of the type (or of its
+  nearest project base class) that can take the call's arguments, the type looked up through the
+  caller's namespace (nearest first) and `using`s, by full name when written qualified, and by
+  generic arity. A call on an external type becomes a placeholder; a project type that lacks a
+  fitting method, several fitting overloads, or a name that could mean two types, gets no edge. Project extension methods called as
   `x.Ext()` are left to the Roslyn deep pass (no edge, and no placeholder for that name). Placeholder ids are namespace-qualified where
   the file's `using`s (incl. aliases, `global using` and the SDK's implicit usings; a namespace block's
   `using`s only inside that block) settle it for
@@ -105,9 +105,10 @@ All notable changes to Auryn are documented here. The format is based on
   part of the name, so it never bound), and a receiver typed `List<Repo>` no longer binds to a
   `Repo` method. On eShopOnWeb (254 files) / MediatR (160): variable-name placeholders 153 / 384 → 0;
   fast placeholders whose id matches a Roslyn placeholder 0 of 55 / 0 of 160 → 32 / 82; external
-  CALLS 598 / 1242 → 428 / 695; project CALLS 254 / 675 → 242 / 525. The dropped project edges were
+  CALLS 598 / 1242 → 428 / 695; project CALLS 254 / 675 → 242 / 490. The dropped project edges were
   mostly arbitrary picks among same-named methods (`licenseValidator.Validate` → a test class's
-  `Validate`, `mediator.Send` → a test mediator) and extension-method calls (`services.AddMediatR()`,
+  `Validate`, `mediator.Send` → a test mediator), calls with several overloads of the right
+  arity (`mediator.Send(..)` on `ISender`'s three `Send`s), and extension-method calls (`services.AddMediatR()`,
   `type.IsConcrete()`, `json.FromJson<T>()`), which the deep pass binds by type. Existing graphs pick up the new ids on the next
   resync to a new commit: C# recomputes the whole project, removes the stale `CALLS` and deletes
   placeholders left with no callers. Cross-repo healing (ADR 0004) is unaffected: real methods keep
