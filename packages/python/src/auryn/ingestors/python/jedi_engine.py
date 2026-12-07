@@ -166,7 +166,9 @@ def _goto_callee(script: "jedi.Script", line: int, col: int, project: "jedi.Proj
     for _ in range(_ALIAS_HOPS + 1):  # the call site's own goto, then one per alias followed
         named = [d for d in script.goto(line, col, follow_imports=True) if d.full_name]
         if not named:
-            break
+            # nothing at the call site, or an alias whose right-hand side leads nowhere: never
+            # answer with the alias statement, whose name may be a project def it rebinds
+            return None
         target = named[0]
         if first is None:
             first = target
@@ -179,33 +181,41 @@ def _goto_callee(script: "jedi.Script", line: int, col: int, project: "jedi.Proj
             # an alias's right-hand side names several definitions (its module imported two ways
             # in try/except): picking one would be a guess, even when they infer to one value
             return None
+        if several and any(_project_module_alias_rhs(d, script, line, col, project) is not None
+                           for d in named):
+            # the name is (re)bound by a project alias on some path (`def f` then `f = a.x` on
+            # one branch): goto lists the def and the assignments in no fixed order, and
+            # answering with any one of them would be a guess
+            return None
         rhs = _project_module_alias_rhs(target, script, line, col, project)
+        if rhs is _UNCERTAIN:
+            # an alias with no single value (assigned on several branches, or to something Jedi
+            # can't infer): goto's answer would be the alias's own name, maybe a def it rebinds
+            return None
         if rhs is None:
             return (target.full_name, target.module_name, str(target.module_path))
-        if several:
-            # assigned on several branches (`if win: f = a.x else: f = a.y`): even when both
-            # infer to one shared value (a decorator's wrapper), following one would be a guess
-            return None
         path, line, col = rhs
         script = script_for(path)
     else:
         # out of hops on a longer chain (or a cycle): bind nothing rather than the alias statement,
         # whose name may be a project def it rebinds (`def f5(): ...` then `f5 = a4.f4`)
         return None
-    return (first.full_name, first.module_name, str(first.module_path)) if first is not None else None
 
 
 _ALIAS_HOPS = 4  # `a = b.f` re-exported again as `c = a.f`: follow a short chain, never a cycle
 _PLAIN_ALIAS = re.compile(r"\s*[A-Za-z_]\w*\s*=\s*(?P<rhs>[A-Za-z_][\w.]*)\s*(#.*)?")
 
 
-def _project_module_alias_rhs(d, script, line: int, col: int, project) -> tuple[str, int, int] | None:
+_UNCERTAIN = object()  # an alias statement in a project module with no single value to follow
+
+
+def _project_module_alias_rhs(d, script, line: int, col: int, project) -> tuple[str, int, int] | object | None:
     """(path, line, col) of the last name on the right of `name = some.dotted.name` (or a plain
     `name = other`, the same re-export of a function defined in or imported into that module) when
-    `d` is such a statement at module scope in a project file and has one value; else None. An
-    assignment inside a function, a `self.x` callback or a branch-dependent alias has no single
-    certain target, and the stdlib's own aliases (`Lock = _allocate_lock`) lie outside the project
-    root, so all of them keep goto's answer. The path is Jedi's own (unresolved):
+    `d` is such a statement at module scope in a project file and has one value; _UNCERTAIN when
+    it is such a statement without one value (a branch-dependent alias); else None. An assignment
+    inside a function or a `self.x` callback is no such statement, and the stdlib's own aliases
+    (`Lock = _allocate_lock`) lie outside the project root, so they keep goto's answer. The path is Jedi's own (unresolved):
     under a symlinked root (macOS temp dirs) a resolved path would fall outside the project."""
     if d.type != "statement" or d.parent().type != "module" or not d.module_path:
         return None
@@ -216,8 +226,10 @@ def _project_module_alias_rhs(d, script, line: int, col: int, project) -> tuple[
     # (line, col) in `script` is the reference whose goto gave `d`, so this infers every value
     # the alias's name can hold. Inferring at d's own right-hand side would see one value per
     # branch and follow `if win: f = a.x else: f = a.y` as if it were certain.
-    if not m or len(script.infer(line, col)) != 1:
+    if not m:
         return None
+    if len(script.infer(line, col)) != 1:
+        return _UNCERTAIN
     return str(d.module_path), d.line, m.start("rhs") + m.group("rhs").rfind(".") + 1
 
 

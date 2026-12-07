@@ -609,3 +609,30 @@ def test_an_undotted_alias_reaches_the_function_it_names(tmp_path, oracle_kind):
     targets = _call_targets(tmp_path, modules, "python://demo/module/pkg.m.func.go()", oracle_kind)
     assert {t for t in targets if t.startswith("python://demo/")} == {
         "python://demo/module/pkg.a.func.real()", "python://demo/module/pkg.b.func._impl()"}, targets
+
+
+def test_a_branch_dependent_alias_that_rebinds_a_def_gives_no_answer(tmp_path):
+    """`def f(): ...` then `f = a.x` or `f = a.y` by branch: the alias has no single target, and
+    Jedi must not fall back to the stale `brpkg.mod.f`, which names the def the alias replaced."""
+    modules = _materialize(tmp_path, {
+        "brpkg/__init__.py": "",
+        "brpkg/a.py": "def x():\n    return 1\n\n\ndef y():\n    return 2\n",
+        "brpkg/mod.py": "import os\n\nfrom brpkg import a\n\n\ndef f():\n    return 0\n\n\n"
+                      "if os.environ.get('W'):\n    f = a.x\nelse:\n    f = a.y\n",
+        "brpkg/m.py": "from brpkg import mod\n\n\ndef go():\n    mod.f()\n",
+    })
+    oracle = JediOracle(str(tmp_path), modules)
+    assert oracle.resolve_call(str(tmp_path / "brpkg/m.py"), 5, 8) is None
+
+
+def test_an_alias_whose_right_hand_side_resolves_to_nothing_gives_no_answer(tmp_path):
+    """`def f(): ...` then `f = gone.f` (a module Jedi can't find): once an alias is being
+    followed, a dead end must not fall back to the alias statement, whose name is the stale def."""
+    modules = _materialize(tmp_path, {
+        "pkg/__init__.py": "",
+        "pkg/b.py": "from pkg import mod\n\n\nrun = mod.f\n",
+        "pkg/mod.py": "import gone_module_xyz as gone\n\n\ndef f():\n    return 0\n\n\nf = gone.f\n",
+        "pkg/m.py": "from pkg import b\n\n\ndef go():\n    b.run()\n",
+    })
+    oracle = JediOracle(str(tmp_path), modules)
+    assert oracle.resolve_call(str(tmp_path / "pkg/m.py"), 5, 6) is None
