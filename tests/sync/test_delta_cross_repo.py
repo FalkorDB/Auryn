@@ -210,6 +210,8 @@ def _build_rust_repo_b(repo: GitRepo) -> str:
     repo.write({
         "b.rs": "pub fn b_export(x: i32) -> i32 {\n    x + 1\n}\n\n"
                 "pub fn b_uses_a() -> i32 {\n    rust_repo_a::a_export()\n}\n",
+        # A module name A also declares (a8): A's last `qx` going away must not count B's as a survivor.
+        "qx.rs": "pub mod qx {\n    pub fn other() -> i32 {\n        1\n    }\n}\n",
     })
     return repo.commit("b1: define b_export; b_uses_a calls A's rust_repo_a::a_export")
 
@@ -252,6 +254,14 @@ def _build_rust_repo_a(repo: GitRepo) -> list[str]:
     repo.mv("a.rs", "impl.rs")
     shas.append(repo.commit("a7: rename a.rs->impl.rs (cross-repo definer moves file)"))
 
+    # a8/a9: A's `qx::write()` is dropped while A declares `mod qx` (without `write`); removing that module
+    #     puts the untouched caller on `extern://rust/qx::write`, though repo B still declares a `qx`.
+    repo.write({"qx_caller.rs": "pub fn a_qx() -> i32 {\n    qx::write()\n}\n",
+                "qx.rs": "pub mod qx {\n    pub fn other() -> i32 {\n        2\n    }\n}\n"})
+    shas.append(repo.commit("a8: a_qx calls qx::write() with a mod qx lacking write (dropped)"))
+    repo.rm("qx.rs")
+    shas.append(repo.commit("a9: remove A's mod qx -> a_qx is on extern qx::write (B's qx is not A's)"))
+
     return shas
 
 
@@ -288,7 +298,7 @@ _CROSS_REPO = {
     "c": (_build_c_repo_b, _build_c_repo_a, [0, 1, 2, 3, 4, 5, 6, 2, 6]),
     "go": (_build_go_repo_b, _build_go_repo_a, [0, 1, 2, 3, 4, 5, 6, 2, 6]),
     "java": (_build_java_repo_b, _build_java_repo_a, [0, 1, 2, 3, 4, 5, 6, 2, 6]),
-    "rust": (_build_rust_repo_b, _build_rust_repo_a, [0, 1, 2, 3, 4, 5, 6, 2, 6]),
+    "rust": (_build_rust_repo_b, _build_rust_repo_a, [0, 1, 2, 3, 4, 5, 6, 7, 8, 2, 6]),
 }
 
 
