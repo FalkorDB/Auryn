@@ -398,6 +398,67 @@ class TestShortestPath:
         assert len(expansions) >= 5  # the 6-wide frontier of s's neighbours went out in 3 batches
         assert expansions[0][1] == 6  # s: 126 incident edges, but one row per distinct neighbour
 
+    def test_undirected_expansion_reply_is_paged_below_the_result_set_cap(self, graph, monkeypatch):
+        # FalkorDB truncates a reply at RESULTSET_SIZE without an error, so a hub with more distinct
+        # neighbours than one page must be read page by page -- here the route's middle node sorts last.
+        graph.query(
+            """
+            CREATE (s:Class {id: 's', name: 'S'}), (t:Class {id: 't', name: 'T'}),
+                   (m:Class {id: 'z_mid', name: 'M'})
+            CREATE (s)-[:CALLS]->(m), (m)-[:CALLS]->(t)
+            WITH s
+            UNWIND range(1, 7) AS k
+            CREATE (s)-[:CALLS]->(:Class {id: 'leaf' + toString(k), name: 'L'})
+            """
+        )
+        monkeypatch.setattr(gq, "_PATH_EXPAND_PAGE", 3)
+        real_ro_query = graph.ro_query
+        replies = []
+
+        def spy(q, params=None, *args, **kwargs):
+            result = real_ro_query(q, params, *args, **kwargs)
+            if q.startswith("UNWIND $ids"):
+                replies.append(len(result.result_set))
+            return result
+
+        graph.ro_query = spy
+        result = gq.shortest_path(graph, "s", "t", max_depth=2, directed=False)
+        assert [n["id"] for n in result["nodes"]] == ["s", "z_mid", "t"]
+        assert max(replies) <= 3
+
+    def test_undirected_self_loop_is_a_one_hop_path(self, graph):
+        graph.query("CREATE (a:Method {id: 'a', name: 'recurse'}) CREATE (a)-[:CALLS]->(a)")
+        result = gq.shortest_path(graph, "a", "a", max_depth=1, directed=False, edge_types=["CALLS"])
+        assert result["found"] is True and result["hops"] == 1
+        assert [(e["from"], e["type"], e["to"]) for e in result["edges"]] == [("a", "CALLS", "a")]
+        assert gq.shortest_path(graph, "a", "a", directed=False, edge_types=["REFERENCES"])["found"] is False
+
+    def test_undirected_search_retries_when_a_sync_removes_the_route(self, graph):
+        # Two equal routes s-a-t and s-b-t. Between the search and the final fetch a concurrent
+        # sync deletes the route the search chose; the other route is still there, so the answer
+        # must still be found.
+        graph.query(
+            """
+            CREATE (s:Class {id: 's', name: 'S'}), (a:Class {id: 'a', name: 'A'}),
+                   (b:Class {id: 'b', name: 'B'}), (t:Class {id: 't', name: 'T'})
+            CREATE (s)-[:CALLS]->(a), (a)-[:CALLS]->(t), (s)-[:CALLS]->(b), (b)-[:CALLS]->(t)
+            """
+        )
+        real_ro_query = graph.ro_query
+        removed = []
+
+        def spy(q, params=None, *args, **kwargs):
+            if q.startswith("UNWIND range(") and not removed:
+                mid = params["ids"][1]
+                graph.query("MATCH (n {id: $id})-[r]-() DELETE r", {"id": mid})
+                removed.append(mid)
+            return real_ro_query(q, params, *args, **kwargs)
+
+        graph.ro_query = spy
+        result = gq.shortest_path(graph, "s", "t", max_depth=4, directed=False)
+        assert removed and result["found"] is True
+        assert [n["id"] for n in result["nodes"]][1] not in removed
+
     def test_undirected_depth_bound_is_inclusive(self, graph):
         self._seed(graph)
         assert gq.shortest_path(graph, "d", "a", max_depth=3, directed=False)["hops"] == 3

@@ -80,6 +80,12 @@ All notable changes to Auryn are documented here. The format is based on
   http2.Framer.ReadFrame` now resolves end-to-end.
 
 ### Fixed
+- **`find_path` with `directed=false` no longer crashes FalkorDB (#891).** The undirected search
+  used a variable-length pattern between two bound endpoints, which segfaults FalkorDB 4.22. It is
+  now a bidirectional breadth-first search of one-hop queries. Each reply has one row per distinct
+  neighbour and is paged below FalkorDB's result-set cap, so a hub can't truncate a level. A
+  node's self-relationship counts as a one-hop path. If a concurrent sync removes the found route
+  before it is fetched, the search runs again.
 - **C#: a call on a local variable resolves through the variable's type, never its name.** The
   tree-sitter pass made `var client = new HttpClient(); client.GetAsync(url)` a call of
   `extern://csharp/client.GetAsync` (the variable name as the type), and bound an untyped

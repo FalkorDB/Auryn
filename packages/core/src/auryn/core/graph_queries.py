@@ -13,7 +13,7 @@ maintained copies of "how to serialize a node" or "what counts as read-only."
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 
 from falkordb import FalkorDB, Graph
 from falkordb.edge import Edge
@@ -1280,6 +1280,8 @@ DEFAULT_PATH_DEPTH = 6
 
 # Frontier ids sent per one-hop expansion query in the undirected path search.
 _PATH_EXPAND_BATCH = 500
+_PATH_EXPAND_PAGE = 5000  # rows per expansion reply: well under FalkorDB's default RESULTSET_SIZE (10,000)
+_PATH_SEARCH_ATTEMPTS = 3  # searches to try when a concurrent sync removes the found route
 
 
 def _undirected_shortest_path(
@@ -1295,13 +1297,59 @@ def _undirected_shortest_path(
     edge-type filter), recording each newly reached node's parent. A full level is expanded
     before checking for a meet, so the first meet is a shortest path.
 
-    Bounded result sets: the frontier is sent in batches of `_PATH_EXPAND_BATCH` ids, and each
-    query aggregates to ONE row per distinct neighbour (`RETURN m.id, min(n.id)`), so a hub's
-    thousands of parallel/incident edges never come back as rows -- a reply is at most one row
-    per node reached, and nothing is truncated, so a level is always expanded completely. Only
-    ids travel during the search; one final query fetches the path's nodes and edges."""
+    Bounded, complete replies: the frontier is sent in batches of `_PATH_EXPAND_BATCH` ids, each
+    query aggregates to ONE row per distinct neighbour (`RETURN m.id, min(n.id)`), and that reply
+    is paged (`_PATH_EXPAND_PAGE` rows, ordered by id) below FalkorDB's result-set cap, which
+    truncates silently -- so every level is expanded completely. Only ids travel during the
+    search; one final query fetches the path's nodes and edges. If a concurrent sync removes an
+    edge of the route between the search and that fetch, the search runs again (on the graph as
+    it now is), so a route that stays in the graph is never reported missing."""
     if from_id == to_id:
+        return _self_loop(graph, from_id, inner)
+    for _ in range(_PATH_SEARCH_ATTEMPTS):
+        ids = _bfs_route(graph, from_id, to_id, max_depth, inner)
+        if ids is None:
+            return None
+        found = _fetch_route(graph, ids, inner)
+        if found is not None:
+            return found
+    return None  # the graph kept changing under every attempt
+
+
+def _self_loop(graph: Graph, node_id: str, inner: str) -> tuple[list[Node], list[dict]] | None:
+    """The one-hop path from a node to itself: a self-relationship that passes the type filter."""
+    rows = graph.ro_query(
+        f"MATCH (a:Entity {{id: $id}})-[r{inner}]->(a) "
+        "RETURN a, startNode(r).id, endNode(r).id, type(r), properties(r) LIMIT 1",
+        {"id": node_id},
+        timeout=DEFAULT_QUERY_TIMEOUT_MS,
+    ).result_set
+    if not rows:
         return None
+    node, src, dst, rel_type, props = rows[0]
+    return [node, node], [{"from": src, "to": dst, "type": rel_type,
+                           "properties": _visible_properties(dict(props or {}))}]
+
+
+def _expand(graph: Graph, ids: list[str], inner: str) -> Iterator[tuple[str, str]]:
+    """(neighbour id, the lowest frontier id it was reached from) for every distinct neighbour of
+    `ids`, paged so no reply reaches FalkorDB's (silently truncating) result-set cap."""
+    skip = 0
+    while True:
+        rows = graph.ro_query(
+            f"UNWIND $ids AS fid MATCH (n:Entity {{id: fid}})-[{inner}]-(m:Entity) "
+            "WITH m.id AS mid, min(n.id) AS nid RETURN mid, nid ORDER BY mid SKIP $skip LIMIT $page",
+            {"ids": ids, "skip": skip, "page": _PATH_EXPAND_PAGE},
+            timeout=DEFAULT_QUERY_TIMEOUT_MS,
+        ).result_set
+        yield from rows
+        if len(rows) < _PATH_EXPAND_PAGE:
+            return
+        skip += _PATH_EXPAND_PAGE
+
+
+def _bfs_route(graph: Graph, from_id: str, to_id: str, max_depth: int, inner: str) -> list[str] | None:
+    """The ids along a shortest undirected route (from_id ... to_id), or None."""
     # node id -> (parent id, depth from that side's root)
     sides: list[dict[str, tuple[str | None, int]]] = [{from_id: (None, 0)}, {to_id: (None, 0)}]
     frontiers = [[from_id], [to_id]]
@@ -1315,13 +1363,7 @@ def _undirected_shortest_path(
         next_frontier: list[str] = []
         best = None
         for i in range(0, len(frontier), _PATH_EXPAND_BATCH):
-            rows = graph.ro_query(
-                f"UNWIND $ids AS fid MATCH (n:Entity {{id: fid}})-[{inner}]-(m:Entity) "
-                "RETURN m.id, min(n.id)",
-                {"ids": frontier[i:i + _PATH_EXPAND_BATCH]},
-                timeout=DEFAULT_QUERY_TIMEOUT_MS,
-            ).result_set
-            for mid, nid in rows:
+            for mid, nid in _expand(graph, frontier[i:i + _PATH_EXPAND_BATCH], inner):
                 if mid is None or mid in seen:
                     continue
                 seen[mid] = (nid, depths[side])
@@ -1343,8 +1385,12 @@ def _undirected_shortest_path(
     while (parent := sides[1][cur][0]) is not None:
         ids.append(parent)
         cur = parent
+    return ids
 
-    # One edge per hop (any of the parallel edges between the pair that passes the type filter).
+
+def _fetch_route(graph: Graph, ids: list[str], inner: str) -> tuple[list[Node], list[dict]] | None:
+    """The nodes and one edge per hop of a found route (any of the parallel edges between the
+    pair that passes the type filter); None if a hop no longer exists."""
     rows = graph.ro_query(
         "UNWIND range(0, size($ids) - 2) AS i "
         f"MATCH (x:Entity {{id: $ids[i]}})-[r{inner}]-(y:Entity {{id: $ids[i + 1]}}) "
