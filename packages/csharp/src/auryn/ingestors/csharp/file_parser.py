@@ -153,6 +153,7 @@ def _build_type(node, namespace: str, source: bytes) -> RawType:
         raw_type.underlying_type = _enum_underlying_type(node)
     else:
         raw_type.base_list = _base_list(node)
+        raw_type.base_refs = _base_list(node, qualified=True)
 
     if kind == "Delegate":
         raw_type.return_type = _type_text(node.child_by_field_name("type"))
@@ -317,7 +318,7 @@ def _build_method(node, kind: str, source: bytes) -> RawMethod:
     params = _parameters(node.child_by_field_name("parameters"))
     body_node = node.child_by_field_name("body")
     type_parameters = _type_parameters(node)
-    calls = _extract_calls(body_node, params, type_parameters) if body_node is not None else []
+    calls = _extract_calls(body_node, params) if body_node is not None else []
 
     return RawMethod(
         name=name,
@@ -474,11 +475,20 @@ def _enum_members(body) -> list[RawEnumMember]:
     return members
 
 
-def _base_list(node) -> list[str]:
+def _base_list(node, qualified: bool = False) -> list[str]:
     base_list_node = next((c for c in node.children if c.type == "base_list"), None)
     if base_list_node is None:
         return []
+    if qualified:  # as written: `Alpha.Base<int>` (a primary-constructor call's arguments dropped)
+        return [_base_entry_ref(c) for c in base_list_node.named_children]
     return [_base_entry_name(c) for c in base_list_node.named_children]
+
+
+def _base_entry_ref(node) -> str:
+    if node.type == "primary_constructor_base_type":  # `record B(int X) : A(X)`
+        type_node = node.named_children[0] if node.named_children else None
+        return _base_entry_ref(type_node) if type_node is not None else ""
+    return node.text.decode().removeprefix("global::")
 
 
 def _base_entry_name(node) -> str:
@@ -563,14 +573,12 @@ def _attribute_argument_text(node) -> str:
     return node.text.decode()
 
 
-def _extract_calls(node, parameters: list[RawParameter] = (), type_vars: list[str] | None = None) -> list[RawCall]:
-    """Every call under `node`. The generic type parameters of local functions declared in it are
-    appended to `type_vars` (when given) -- the enclosing method's resolution must treat a receiver
-    typed with one as a type variable."""
+def _extract_calls(node, parameters: list[RawParameter] = ()) -> list[RawCall]:
+    """Every call under `node`."""
     calls: list[RawCall] = []
     # The enclosing member's parameters form the outermost local scope (a parameter shadows a
     # same-named field exactly like a local does).
-    _walk_calls(node, calls, [{p.name: _param_type(p.type) for p in parameters if p.name}], type_vars)
+    _walk_calls(node, calls, [{p.name: _param_type(p.type) for p in parameters if p.name}])
     return calls
 
 
@@ -606,7 +614,9 @@ _STRING_KINDS = frozenset({
 })
 
 
-def _walk_calls(node, calls: list[RawCall], scopes: list[dict[str, str]], type_vars: list[str] | None = None) -> None:
+def _walk_calls(
+    node, calls: list[RawCall], scopes: list[dict[str, str]], type_vars: frozenset[str] = frozenset()
+) -> None:
     """Collect every invocation under `node`, tracking the local variables in scope so each call's
     receiver can be typed from its declaration (RawCall.receiver_local/receiver_type). `scopes` is
     the innermost-last chain of {name: declared type text, "" when not inferable}; walking in
@@ -616,8 +626,9 @@ def _walk_calls(node, calls: list[RawCall], scopes: list[dict[str, str]], type_v
         scopes = [*scopes, {}]
         if kind in ("lambda_expression", "anonymous_method_expression", "local_function_statement"):
             _declare_parameters(node.child_by_field_name("parameters"), scopes[-1])
-        if kind == "local_function_statement" and type_vars is not None:
-            type_vars.extend(_type_parameters(node))
+        if kind == "local_function_statement":
+            # Its generic type parameters are in scope inside it only (`void L<T>(T x)`).
+            type_vars = type_vars | frozenset(_type_parameters(node))
     if kind == "invocation_expression":
         func = node.child_by_field_name("function")
         if func is not None:
@@ -628,6 +639,7 @@ def _walk_calls(node, calls: list[RawCall], scopes: list[dict[str, str]], type_v
                 local_type = _lookup_local(scopes, call.receiver)
                 if local_type is not None:
                     call.receiver_local, call.receiver_type = True, local_type or None
+                    call.receiver_type_variable = local_type.rstrip("?").strip() in type_vars
             verb = _CS_HTTP_METHODS.get(call.name.lower())
             if verb is not None:  # gate the arg walk on the cheap name check (perf)
                 url = _first_string_arg(node)
@@ -671,7 +683,7 @@ def _walk_calls(node, calls: list[RawCall], scopes: list[dict[str, str]], type_v
 
 
 def _walk_variable_declaration(
-    node, calls: list[RawCall], scopes: list[dict[str, str]], type_vars: list[str] | None = None
+    node, calls: list[RawCall], scopes: list[dict[str, str]], type_vars: frozenset[str] = frozenset()
 ) -> None:
     """`Foo x = ...`, `var x = new Foo()`, `Foo x = new()`, `using var x = ...`, a `using (...)`
     resource, a `for` initializer: walk each initializer, THEN declare its variable (C# forbids a
