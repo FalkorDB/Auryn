@@ -653,12 +653,13 @@ def _cpp_origin(qualified: str) -> str:
     return "external"
 
 
-def _external_free_call(call: RawCall) -> str | None:
+def _external_free_call(call: RawCall, usings: RawUsings | None = None) -> str | None:
     """The qualified free-function name for an unresolved call we can name across repos (ADR 0004),
-    or None for a constructor / member call, which can't be a free function."""
+    or None for a constructor / member call, which can't be a free function. A namespace alias in the
+    qualifier is expanded (`fs::exists` -> `std::filesystem::exists`), so the key names the real scope."""
     if call.is_new or call.receiver_type is not None or (call.receiver is not None and call.receiver != "this"):
         return None
-    return f"{call.scope}::{call.name}" if call.scope else call.name
+    return _canonical_type(f"{call.scope}::{call.name}", usings) if call.scope else call.name
 
 
 def _external_function_node(qualified: str) -> GraphNode:
@@ -761,7 +762,8 @@ def _pick_function(candidates: list[_FuncRec], from_namespace: str) -> str:
 
 def _split_type(text: str) -> tuple[list[str], list[str], int]:
     """`ns::Box<A, B<C>> *` -> (["ns", "Box"], ["A", "B<C>"], 1): the `::` segments outside template
-    brackets, the top-level template arguments of the LAST segment, and the pointer depth."""
+    brackets, the top-level template arguments of the LAST segment, and the pointer depth. A globally
+    qualified `::Foo` starts with an empty segment."""
     segs: list[str] = []
     args: list[str] = []
     cur, arg, depth, ptr = "", "", 0, 0
@@ -799,20 +801,22 @@ def _split_type(text: str) -> tuple[list[str], list[str], int]:
             cur += ch
         i += 1
     segs.append(cur.strip())
-    if segs and segs[0] == "":  # `::Foo` -- the global namespace
-        segs = segs[1:]
-    return segs, args, ptr
+    return segs, args, ptr  # `::Foo` keeps its leading "" segment: the global namespace
 
 
 def _static_type(type_text: str | None, arrow: bool, generics) -> str | None:
     """The class a member call dispatches on, from its receiver's declared type: `ns::Foo` (template
     arguments dropped) for `ns::Foo`/`const ns::Foo &`/`ns::Foo<int>`, and through `->` for `Foo *`,
     `std::unique_ptr<Foo>`/`shared_ptr`/`optional`. None when the declaration doesn't name a class: a
-    primitive, `auto`, a template parameter, decltype, or a `->` on something that isn't a pointer."""
+    primitive, `auto`, a template parameter, decltype, or a `->` on something that isn't a pointer.
+    A globally qualified `::ns::Foo` keeps its leading `::` (see `_project_type`)."""
     if not type_text:
         return None
     text = _TYPE_QUALIFIER_RE.sub(" ", type_text).replace("&", " ")
     segs, args, ptr = _split_type(text)
+    root = "::" if len(segs) > 1 and segs[0] == "" else ""
+    if root:
+        segs = segs[1:]
     if not segs:
         return None
     if arrow:
@@ -826,49 +830,57 @@ def _static_type(type_text: str | None, arrow: bool, generics) -> str | None:
         return None
     if any(not _IDENTIFIER_RE.fullmatch(sg) for sg in segs):
         return None
-    if segs[0] in generics or segs[-1] in _NON_TYPE_TOKENS or segs[-1] in ("decltype", "auto"):
+    if (not root and segs[0] in generics) or segs[-1] in _NON_TYPE_TOKENS or segs[-1] in ("decltype", "auto"):
         return None
-    return "::".join(segs)
+    return root + "::".join(segs)
 
 
-def _canonical_type(written: str, usings: RawUsings | None) -> str:
+def _canonical_type(written: str, usings: RawUsings | None, generics: frozenset = frozenset()) -> str:
     """A written type name made as certain as the source allows: a namespace alias in its head is
     expanded (`fs::path` -> `std::filesystem::path`) and an unqualified name brought in by a using-
-    declaration is qualified (`using lib::Widget;` -> `lib::Widget`). A `using namespace` directive is
-    NOT applied: it can't say which namespace a name came from, and the name keys a shared node."""
+    declaration is qualified (`using lib::Widget;` -> `lib::Widget`), the latest one in scope winning. A
+    `using namespace` directive is NOT applied: it can't say which namespace a name came from, and the
+    name keys a shared node. A template parameter (`generics`) shadows any import of the same name, and a
+    globally qualified `::Foo` is already exact."""
     if usings is None:
         return written
     segs = written.split("::")
-    for alias, target in usings.aliases:
+    if segs[0] in generics or segs[0] == "":
+        return written
+    for alias, target in reversed(usings.aliases):
         if segs[0] == alias and len(segs) > 1:
             return "::".join([target, *segs[1:]])
     if len(segs) == 1:
-        for decl in usings.declarations:
+        for decl in reversed(usings.declarations):
             if decl.rsplit("::", 1)[-1] == written:
                 return decl
     return written
 
 
-def _canonical_type_text(type_text: str | None, usings: RawUsings | None) -> str | None:
+def _canonical_type_text(type_text: str | None, usings: RawUsings | None,
+                         generics: frozenset = frozenset()) -> str | None:
     """`_canonical_type` applied to the class name inside a declared type text (`const fs::path &`)."""
     if not type_text or usings is None or not (usings.aliases or usings.declarations):
         return type_text
     return re.sub(r"(?<![\w:])[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*",
-                  lambda m: _canonical_type(m.group(0), usings), type_text)
+                  lambda m: _canonical_type(m.group(0), usings, generics), type_text)
 
 
 def _project_type(qualified: str, from_namespace: str, type_index):
     """The project type a (possibly qualified) type name denotes, by its simple name -- as
     `_resolve_type` -- but a written qualifier must agree: `a::b::Foo` binds a project `Foo` only when
     `a::b` ends the namespace + enclosing-class path it sits under, so `std::string` never lands on a
-    project `string`. (incremental._type_placeholder_keys enumerates exactly these spellings.)"""
-    segs = qualified.split("::")
+    project `string`. A globally qualified `::a::Foo` must match the whole path, so it never binds an
+    `x::a::Foo` the caller's namespace would otherwise prefer. (incremental._type_placeholder_keys
+    enumerates exactly these spellings.)"""
+    exact = qualified.startswith("::")
+    segs = qualified.lstrip(":").split("::")
     cands = type_index.get(segs[-1])
     if not cands:
         return None
-    if len(segs) > 1:
+    if len(segs) > 1 or exact:
         q = [s.lower() for s in segs[:-1]]
-        cands = [c for c in cands if _type_path(c)[-len(q):] == q]
+        cands = [c for c in cands if (_type_path(c) == q if exact else _type_path(c)[-len(q):] == q)]
         if not cands:
             return None
     same = [c for c in cands if c.namespace == from_namespace]
@@ -898,49 +910,62 @@ class _CallCtx:
     current_type_id: str | None
     field_types: dict  # field name -> declared type text (the enclosing class's fields)
     generics: frozenset  # template parameters in scope (never a class to call into)
-    usings: RawUsings | None
+    usings: RawUsings | None  # the callable's own lookup context (a body `using` rides on its calls)
+    field_usings: RawUsings | None = None  # the context the class body -- so its fields' types -- was written in
 
 
 def _resolve_call(call: RawCall, ctx: _CallCtx, type_index, method_index: dict[str, list[_MethodIndexEntry]],
-                  function_index: dict[str, list[_FuncRec]]):
+                  function_index: dict[str, list[_FuncRec]], deps: dict | None = None):
     """("Method"|"Function", target_id, extra_props) for a project callee, ("extern", qualified, extra_props)
-    for a nameable callee outside the project (ADR 0004), or None. A constructor call -> the type's
-    constructor; a `Class::x()` qualified call -> that class's method (else a namespace free function); a
-    member call -> a method of its receiver's static type (a local's / parameter's declared type, else the
+    for a nameable callee outside the project (ADR 0004), _NO_TARGET for a project class's implicit
+    constructor, or None (unresolved: a free call may still name an `extern://` placeholder).
+    A constructor call -> the type's constructor; a `Class::x()` qualified call -> that class's method
+    (else a namespace free function, else the constructor of a project class `ns::Class(..)`); a member
+    call -> a method of its receiver's static type (a local's / parameter's declared type, else the
     class's field), or nothing when that type is unknown; a bare/`this` call -> the same type's method
-    (implicit this), else a free function."""
+    (implicit this), else a free function, else the constructor of a project class `Foo(..)`. Every
+    project type a call is resolved THROUGH -- whether or not it has the member -- lands in `deps`
+    (type id -> kind): the caller depends on it, so a change to its members must revisit the caller."""
+    usings = call.usings or ctx.usings
     if call.is_new:
-        static = _static_type(_canonical_type_text(call.receiver_type or call.name, ctx.usings), False, ctx.generics)
+        static = _static_type(_canonical_type_text(call.receiver_type or call.name, usings, ctx.generics),
+                              False, ctx.generics)
         if static is None:
             return None
         target = _project_type(static, ctx.namespace, type_index)
         if target is not None:
-            ctors = [c for c in method_index.get(target.name, [])
-                     if c.owner_type_id == target.type_id and c.kind == "CONSTRUCTOR"]
-            return ("Method", _pick_method(ctors), {}) if ctors else None  # implicit ctor: nothing to call
-        return "extern", f"{static}::{static.rsplit('::', 1)[-1]}", {}
+            return _constructor(target, method_index, deps)
+        bare = static.lstrip(":")
+        return "extern", f"{bare}::{bare.rsplit('::', 1)[-1]}", {}
 
     if call.scope:
         target = _resolve_type(call.scope, ctx.namespace, type_index)
         if target is not None:
+            _depend(deps, target)
             matches = [c for c in method_index.get(call.name, []) if c.owner_type_id == target.type_id]
             if matches:
                 return "Method", _pick_method(matches), {"receiver_type": target.name}
         fns = function_index.get(call.name)  # `ns::free_function()`
         if fns:
             return "Function", _pick_function(fns, ctx.namespace), {}
-        return None
+        target = _project_type(_canonical_type(f"{call.scope}::{call.name}", usings, ctx.generics),
+                               ctx.namespace, type_index)
+        return _constructor(target, method_index, deps) if target is not None else None  # `ns::Foo(..)`
 
     if call.receiver_type is not None or (call.receiver is not None and call.receiver != "this"):
-        rtype = call.receiver_type if call.receiver_type is not None else ctx.field_types.get(call.receiver)
-        static = _static_type(_canonical_type_text(rtype, ctx.usings), call.arrow, ctx.generics)
+        if call.receiver_type is not None:
+            rtype = _canonical_type_text(call.receiver_type, usings, ctx.generics)
+        else:  # a field: its type was written in the class body, not where the call is
+            rtype = _canonical_type_text(ctx.field_types.get(call.receiver), ctx.field_usings, ctx.generics)
+        static = _static_type(rtype, call.arrow, ctx.generics)
         if static is None:
-            return None  # an `auto x = make()` local, `a.b.m()`, an untracked name: no guess
+            return None  # an `auto x = obj.get()` local, `a.b.m()`, an untracked name: no guess
         target = _project_type(static, ctx.namespace, type_index)
         if target is None:
             if call.type_guess:
                 return None  # `auto x = Foo(..)` where Foo isn't a project type: maybe a function
-            return "extern", f"{static}::{call.name}", {"receiver_type": static.rsplit("::", 1)[-1]}
+            return "extern", f"{static.lstrip(':')}::{call.name}", {"receiver_type": static.rsplit("::", 1)[-1]}
+        _depend(deps, target)
         matches = [c for c in method_index.get(call.name, []) if c.owner_type_id == target.type_id]
         if matches:
             return "Method", _pick_method(matches), {"receiver_type": target.name}
@@ -954,7 +979,29 @@ def _resolve_call(call: RawCall, ctx: _CallCtx, type_index, method_index: dict[s
     fns = function_index.get(call.name)
     if fns:
         return "Function", _pick_function(fns, ctx.namespace), {}
+    if call.receiver is None:  # `Foo(..)`: a temporary of a project class
+        target = _project_type(_canonical_type(call.name, usings, ctx.generics), ctx.namespace, type_index)
+        if target is not None:
+            return _constructor(target, method_index, deps)
     return None
+
+
+def _depend(deps: dict | None, target) -> None:
+    if deps is not None:
+        deps.setdefault(target.type_id, target.kind)
+
+
+# A call resolved to something with no node to point at (a project class's implicit constructor): no edge,
+# and -- unlike None -- no `extern://` placeholder either.
+_NO_TARGET = ("none", "", {})
+
+
+def _constructor(target, method_index, deps: dict | None):
+    """The CALLS hit for constructing project type `target`: its constructor, or _NO_TARGET for an implicit one."""
+    _depend(deps, target)
+    ctors = [c for c in method_index.get(target.name, [])
+             if c.owner_type_id == target.type_id and c.kind == "CONSTRUCTOR"]
+    return ("Method", _pick_method(ctors), {}) if ctors else _NO_TARGET
 
 
 def _type_generics(e, by_id: dict) -> frozenset:
@@ -971,28 +1018,47 @@ def _emit_calls_for_type(e: _Entry, methods: list[_MethodRec], type_index, metho
                          externs: set[str], type_generics: frozenset = frozenset()) -> Iterator[GraphNode | GraphEdge]:
     field_types = {f.name: f.type for f in e.raw_type.fields if f.type}
     for r in methods:
-        ctx = _CallCtx(e.namespace, e.type_id, field_types, type_generics | frozenset(r.type_parameters), r.usings)
-        yield from _emit_calls("Method", r.method_id, r.calls, ctx, type_index, method_index, function_index, externs)
+        ctx = _CallCtx(e.namespace, e.type_id, field_types, type_generics | frozenset(r.type_parameters), r.usings,
+                       e.raw_type.usings)
+        signature = _signature_deps(r.return_type, r.params, e.namespace, type_index)
+        yield from _emit_calls("Method", r.method_id, r.calls, ctx, type_index, method_index, function_index, externs,
+                               signature)
 
 
 def _emit_function_calls(fr: _FuncRec, type_index, method_index, function_index,
                          externs: set[str]) -> Iterator[GraphNode | GraphEdge]:
     ctx = _CallCtx(fr.namespace, None, {}, frozenset(fr.raw.type_parameters), fr.raw.usings)
+    signature = _signature_deps(fr.raw.return_type, fr.raw.params, fr.namespace, type_index)
     yield from _emit_calls("Function", fr.function_id, fr.raw.calls, ctx, type_index, method_index,
-                           function_index, externs)
+                           function_index, externs, signature)
+
+
+def _signature_deps(return_type, params, namespace: str, type_index) -> set[str]:
+    """The type ids `_depends_on` already links a callable to through its signature."""
+    names = set(_referenced_names(return_type))
+    for p in params:
+        names.update(_referenced_names(p.type))
+    return {t.type_id for n in names if (t := _resolve_type(n, namespace, type_index)) is not None}
 
 
 def _emit_calls(from_label: str, from_id: str, calls, ctx: _CallCtx, type_index, method_index, function_index,
-                externs: set[str]) -> Iterator[GraphNode | GraphEdge]:
+                externs: set[str], signature_deps: set[str] = frozenset()) -> Iterator[GraphNode | GraphEdge]:
+    """The callable's CALLS edges (+ `extern://` placeholders), then a DEPENDS_ON to every project type a call
+    was resolved through (a local's / field's class, a constructed class) that the signature doesn't already
+    name: the caller's binding depends on that class's members, which is how a resync finds the caller when
+    the class gains, loses or leaves them (incremental._cpp_displaced_emit_files)."""
     emitted: set[str] = set()
+    deps: dict[str, str] = {}
     for call in calls:
-        hit = _resolve_call(call, ctx, type_index, method_index, function_index)
+        hit = _resolve_call(call, ctx, type_index, method_index, function_index, deps)
         if hit is None:
-            qualified = _external_free_call(call)
+            qualified = _external_free_call(call, call.usings or ctx.usings)
             if qualified is not None:
                 yield from _emit_external_call(from_label, from_id, qualified, {}, emitted, externs)
             continue
         target_label, target, extra = hit
+        if target_label == "none":
+            continue
         if target_label == "extern":
             yield from _emit_external_call(from_label, from_id, target, extra, emitted, externs)
             continue
@@ -1001,6 +1067,9 @@ def _emit_calls(from_label: str, from_id: str, calls, ctx: _CallCtx, type_index,
         emitted.add(target)
         yield GraphEdge("CALLS", from_label, {"id": from_id}, target_label, {"id": target},
                         {"resolution": "name", **extra})
+    for tid, kind in sorted(deps.items()):
+        if tid != ctx.current_type_id and tid not in signature_deps:
+            yield GraphEdge("DEPENDS_ON", from_label, {"id": from_id}, kind, {"id": tid})
 
 
 def _emit_external_call(from_label: str, from_id: str, qualified: str, extra: dict, emitted: set[str],

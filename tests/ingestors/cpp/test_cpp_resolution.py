@@ -221,18 +221,19 @@ def test_member_call_on_external_type_names_its_class():
 
 def test_pointer_arrow_and_smart_pointers():
     _, edges = _resolve({"h.hpp": _LIB, "c.cpp": (
-        "namespace p { void run() {"
-        " Store* raw = nullptr; raw->put();"
-        " std::unique_ptr<Store> up; up->put(); up.reset();"
-        " lib::Client* c = nullptr; c->send();"
-        " Store notptr; notptr->put();"           # `->` on a non-pointer: unknowable, no guess
-        "} }"
+        "namespace p {"
+        " void raw() { Store* raw = nullptr; raw->put(); }"
+        " void uniq() { std::unique_ptr<Store> up; up->put(); up.reset(); }"
+        " void ext() { lib::Client* c = nullptr; c->send(); }"
+        " void notptr() { Store s; s->put(); }"   # `->` on a non-pointer: unknowable, no guess
+        "}"
     )})
-    calls = _calls_from(edges, "func.run()")
-    assert "p.struct.store.method.put()" in calls
-    assert "extern://cpp/std::unique_ptr::reset" in calls  # `.` on the smart pointer is ITS member
-    assert "extern://cpp/lib::Client::send" in calls
-    assert not any("unique_ptr::put" in t or t.endswith("::put") for t in calls)
+    put = "p.struct.store.method.put()"
+    assert set(_calls_from(edges, "func.raw()")) == {put}
+    # `->` reaches the pointee; `.` on the smart pointer is ITS member
+    assert set(_calls_from(edges, "func.uniq()")) == {put, "extern://cpp/std::unique_ptr::reset"}
+    assert set(_calls_from(edges, "func.ext()")) == {"extern://cpp/lib::Client::send"}
+    assert set(_calls_from(edges, "func.notptr()")) == set()
 
 
 def test_reference_and_pointer_parameters():
@@ -250,35 +251,71 @@ def test_reference_and_pointer_parameters():
 
 def test_auto_from_new_and_smart_pointer_factories():
     _, edges = _resolve({"h.hpp": _LIB, "c.cpp": (
-        "namespace p { void run() {"
-        " auto a = new Store(); a->put();"
-        " auto u = std::make_unique<Store>(); u->put();"
-        " auto s = std::make_shared<lib::Client>(); s->send();"
-        " auto v = Store(); v.put();"            # `auto x = T(..)` -- T is a project type: trusted
-        " auto w = lib::Widget{}; w.draw();"      # `T{..}` is unambiguously a type
-        " const auto& r = v; r.put();"            # copies v's type
-        "} }"
+        "namespace p {"
+        " void a() { auto a = new Store(); a->put(); }"
+        " void u() { auto u = std::make_unique<Store>(); u->put(); }"
+        " void s() { auto s = std::make_shared<lib::Client>(); s->send(); }"
+        " void v() { auto v = Store(); v.put(); }"            # `auto x = T(..)`, T a project type: trusted
+        " void w() { auto w = lib::Widget{}; w.draw(); }"      # `T{..}` is unambiguously a type
+        " void r(Store& v) { const auto& r = v; r.put(); }"   # copies v's type
+        " void mine() { auto m = mine::make_unique<Store>(); m->put(); }"  # not std's: may return anything
+        "}"
     )})
-    calls = _calls_from(edges, "func.run()")
-    assert "p.struct.store.method.put()" in calls
-    assert "extern://cpp/lib::Client::send" in calls
-    assert "extern://cpp/lib::Widget::draw" in calls
-    assert "extern://cpp/lib::Widget::Widget" in calls
+    put, ctor = "p.struct.store.method.put()", "p.struct.store.method.store()"
+    assert set(_calls_from(edges, "func.a()")) == {put, ctor}
+    assert put in _calls_from(edges, "func.u()")
+    assert "extern://cpp/lib::Client::send" in _calls_from(edges, "func.s()")
+    assert set(_calls_from(edges, "func.v()")) == {put, ctor}  # `Store()` constructs, as `new Store()` does
+    assert set(_calls_from(edges, "func.w()")) == {"extern://cpp/lib::Widget::draw", "extern://cpp/lib::Widget::Widget"}
+    assert set(_calls_from(edges, "func.r(")) == {put}
+    assert put not in _calls_from(edges, "func.mine()")
 
 
 def test_constructor_calls_of_external_and_project_types():
     _, edges = _resolve({"h.hpp": _LIB, "c.cpp": (
-        "namespace p { void run() {"
-        " lib::Client a(1); lib::Client b{2}; lib::Pool* q = new lib::Pool(3);"
-        " Store s(); Store t{};"
-        " lib::Quiet quiet;"                      # default construction isn't recorded (no call written)
-        "} }"
+        "namespace p {"
+        " void run() {"
+        "  lib::Client a(1); lib::Client b{2}; lib::Pool* q = new lib::Pool(3);"
+        "  lib::Quiet quiet;"                     # default construction isn't recorded (no call written)
+        " }"
+        " void braces() { Store t{}; }"
+        " void parens(Slice buf) { Store k(buf); }"  # tree-sitter reads `(buf)` as a parameter list
+        " void call() { Store c(lib::seed()); }"      # ... and `(f())` as a function-typed parameter
+        "}"
     )})
     calls = _calls_from(edges, "func.run()")
     assert "extern://cpp/lib::Client::Client" in calls
     assert "extern://cpp/lib::Pool::Pool" in calls
-    assert calls["p.struct.store.method.store()"] == {"resolution": "name"}  # the project ctor, as `new`
     assert not any("Quiet" in t for t in calls)
+    ctor = "p.struct.store.method.store()"
+    assert _calls_from(edges, "func.braces()") == {ctor: {"resolution": "name"}}  # the project ctor, as `new`
+    assert set(_calls_from(edges, "func.parens(")) == {ctor}
+    assert ctor in _calls_from(edges, "func.call()")
+
+
+def test_a_function_declaration_constructs_nothing():
+    # The most vexing parse: each of these DECLARES a function returning Store; none builds one.
+    _, edges = _resolve({"h.hpp": _LIB, "c.cpp": (
+        "namespace p { void run() { Store s(); Store f(int); Store g(Store other); Store h(const Store&); } }"
+    )})
+    assert _calls_from(edges, "func.run()") == {}
+
+
+def test_constructor_temporaries_of_project_types():
+    # `Foo(..)` names a project class: its constructor, not an `extern://cpp/Foo` placeholder.
+    _, edges = _resolve({"h.hpp": _LIB + "namespace p { struct Plain { void go(); }; int helper(); }", "c.cpp": (
+        "namespace p {"
+        " void temp() { use(Store(1)); }"
+        " void qualified() { use(p::Store(1)); }"
+        " void implicit() { Plain(); auto x = Plain(); x.go(); }"  # no declared ctor: nothing to call
+        " void fn() { helper(); }"                                 # a free function stays a function
+        "}"
+    )})
+    ctor = "p.struct.store.method.store()"
+    assert ctor in _calls_from(edges, "func.temp()")
+    assert ctor in _calls_from(edges, "func.qualified()")
+    assert set(_calls_from(edges, "func.implicit()")) == {"p.struct.plain.method.go()"}
+    assert set(_calls_from(edges, "func.fn()")) == {"p.func.helper()"}
 
 
 def test_inner_declaration_shadows_param_and_field():
@@ -362,3 +399,93 @@ def test_cast_and_this_member_receivers():
     )})
     calls = _calls_from(edges, "method.work(")
     assert set(calls) == {"p.struct.store.method.put()", "extern://cpp/lib::Ctx::bind"}
+
+
+def test_declarations_bind_in_source_order():
+    _, edges = _resolve({"h.hpp": (
+        "namespace p {"
+        " struct Item { void go(); };"
+        " struct Bag { Item* items(); };"
+        " struct Widget { int m(); Widget(); Widget(int); };"
+        "}"
+    ), "c.cpp": (
+        "namespace p {"
+        " void loop(Bag& x) { for (Item x : x.items()) { x.go(); } }"  # the range sees the Bag parameter
+        " void pair() { Widget a{}, b{a.m()}; }"                       # `a` is in scope in `b`'s initializer
+        "}"
+    )})
+    assert set(_calls_from(edges, "func.loop(")) == {"p.struct.bag.method.items()", "p.struct.item.method.go()"}
+    assert "p.struct.widget.method.m()" in _calls_from(edges, "func.pair()")
+
+
+def test_body_using_declarations_are_block_scoped():
+    _, edges = _resolve({"c.cpp": (
+        "namespace a { struct Widget { void go(); }; }"
+        "namespace b { struct Widget { void go(); }; }"
+        "struct Client { void send(); };"
+        "namespace lib { struct Client { void send(); }; }"
+        "void two() { { using a::Widget; Widget x; x.go(); } { using b::Widget; Widget y; y.go(); } }"
+        "void later() { Client c; c.send(); { using lib::Client; } Client d; d.send(); }"
+        "void decl() { Client c; using lib::Client; c.send(); }"  # c's type was named before the using
+    )})
+    assert set(_calls_from(edges, "func.two()")) == {"a.struct.widget.method.go()", "b.struct.widget.method.go()"}
+    assert set(_calls_from(edges, "func.later()")) == {"~.struct.client.method.send()"}
+    assert set(_calls_from(edges, "func.decl()")) == {"~.struct.client.method.send()"}
+
+
+def test_field_type_resolves_in_the_class_context_not_the_methods():
+    _, edges = _resolve({"h.hpp": (
+        "struct Client { void send(); };"
+        "namespace lib { struct Client { void send(); }; }"
+        "class Owner { Client field; void work(); };"
+    ), "c.cpp": "using lib::Client;\nvoid Owner::work() { field.send(); Client local; local.send(); }"})
+    assert set(_calls_from(edges, "method.work(")) == {"~.struct.client.method.send()",  # the field: global Client
+                                                        "lib.struct.client.method.send()"}  # the local
+
+
+def test_globally_qualified_type_skips_the_callers_namespace():
+    _, edges = _resolve({"c.cpp": (
+        "struct Client { void send(); };"
+        "namespace app { struct Client { void send(); };"
+        " void g(::Client& c) { c.send(); }"
+        " void l(Client& c) { c.send(); } }"
+        "void x(::lib::Remote& r) { r.ping(); }"
+    )})
+    assert set(_calls_from(edges, "func.g(")) == {"~.struct.client.method.send()"}
+    assert set(_calls_from(edges, "func.l(")) == {"app.struct.client.method.send()"}
+    assert set(_calls_from(edges, "func.x(")) == {"extern://cpp/lib::Remote::ping"}  # `::` isn't part of the key
+
+
+def test_template_parameters_shadow_imports_and_defaults_count():
+    _, edges = _resolve({"c.cpp": (
+        "namespace lib { struct T { void go(); }; }"
+        "using lib::T;\n"
+        "template <class T> void dep(T x) { x.go(); }"
+        "template <class U = int> void dflt(U u) { u.go(); }"
+        "template <typename... Us> void pack(Us... us) { }"
+        "void plain(T t) { t.go(); }"  # not a template: the import applies
+    )})
+    assert _calls_from(edges, "func.dep(") == {}
+    assert _calls_from(edges, "func.dflt(") == {}
+    assert set(_calls_from(edges, "func.plain(")) == {"lib.struct.t.method.go()"}
+
+
+def test_namespace_alias_names_placeholders_by_their_real_scope():
+    _, edges = _resolve({"c.cpp": (
+        "namespace fs = std::filesystem;\n"
+        "void run() { fs::exists(); auto g = fs::path(3); }"
+    )})
+    calls = _calls_from(edges, "func.run()")
+    assert "extern://cpp/std::filesystem::exists" in calls
+    assert "extern://cpp/std::filesystem::path" in calls
+
+
+def test_calls_resolved_through_a_project_type_depend_on_it():
+    # DEPENDS_ON from a body's receiver/constructed types -- even when the class lacks the member -- is what
+    # lets a resync find the caller when that class gains, loses or leaves members.
+    _, edges = _resolve({"h.hpp": _LIB + "namespace p { struct Other { }; }", "c.cpp": (
+        "namespace p { void run(Store s) { Other o; o.missing(); Store t{}; s.put(); } }"
+    )})
+    deps = {t for (f, t) in _edges(edges, "DEPENDS_ON") if "func.run(" in f}
+    assert deps == {"p.struct.store", "p.struct.other"}  # Store via the signature, Other via the body
+    assert not any(t.endswith("missing") or "missing()" in t for t in _calls_from(edges, "func.run("))
