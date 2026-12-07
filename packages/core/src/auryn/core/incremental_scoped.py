@@ -241,10 +241,11 @@ def resolution_ref_caller_files(writer: GraphWriter, proj_id: str, keys: Iterabl
                                 labels: tuple[str, ...] = ("Function", "Method")) -> set[str]:
     """File ids defining a callable (`labels`) of project `proj_id` whose `RESOLUTION_REFS` hold any
     of `keys` exactly or start with any of `prefixes`. Empty `keys` and `prefixes` -> empty set, no
-    query. Anchored on the project's id range (`proj_id + "/"` ..), with `IS NOT NULL` tested before
+    query (likewise for empty `labels`). Anchored on the project's id range (`proj_id + "/"` ..) through
+    the shared `Entity.id` index (a range index scan, not an all-node scan), with `IS NOT NULL` tested before
     `any(..)` so callables without refs are skipped cheaply. Run it against the pre-edit graph."""
     keys, prefixes = sorted(set(keys)), sorted(set(prefixes))
-    if not keys and not prefixes:
+    if not labels or (not keys and not prefixes):
         return set()
     lo, hi = _range(proj_id + "/")
     label_pred = " OR ".join(f"x:{label}" for label in labels)
@@ -253,7 +254,7 @@ def resolution_ref_caller_files(writer: GraphWriter, proj_id: str, keys: Iterabl
     else:
         match = f"any(r IN x.{RESOLUTION_REFS} WHERE r IN $keys)"
     return {str(f) for (f,) in writer.ro_query(
-        f"MATCH (x) WHERE ({label_pred}) AND x.id >= $lo AND x.id < $hi AND x.{RESOLUTION_REFS} IS NOT NULL "
+        f"MATCH (x:{SHARED_NODE_LABEL}) WHERE ({label_pred}) AND x.id >= $lo AND x.id < $hi AND x.{RESOLUTION_REFS} IS NOT NULL "
         f"AND {match} MATCH (f:File)-[:DEFINES]->(x) RETURN DISTINCT f.id",
         {"lo": lo, "hi": hi, "keys": keys, "prefixes": prefixes}).result_set}
 
