@@ -196,9 +196,15 @@ def _resolve(raw_files: list[RawFile], project_id: str, seed: "JavaGraphIndex | 
         type_index[e.name].append(e)
     method_index: dict[str, list[tuple[str, str, str, str, bool]]] = defaultdict(list)
     for e in emit_entries:
+        indexed: set[str] = set()
         for m in e.raw_type.methods:
-            method_index[m.name].append((e.type_id, _method_id(e.type_id, m), e.package, e.module,
-                                         m.accessibility == "private"))
+            mid = _method_id(e.type_id, m)
+            if mid in indexed:
+                # `Run()` beside `run()` shares the lowercased id: the node (and a graph-seeded index) has
+                # the first declaration's name only, so a call spelled `Run` must not find it here either
+                continue
+            indexed.add(mid)
+            method_index[m.name].append((e.type_id, mid, e.package, e.module, m.accessibility == "private"))
     if seed is not None:
         for name, stubs in seed.type_index.items():
             type_index[name].extend(stubs)
@@ -426,8 +432,9 @@ def _emit_method(type_id: str, type_label: str, m: RawMethod, owner_fqcn: str, f
     # placeholder emitted by another repo's call heals onto it (reconcile). Name-based
     # (`owner-fqcn#member`, a constructor's member is the type's simple name); a consumer can't
     # reference a package/private method, so those are left off the cross-repo surface.
-    if m.accessibility in ("public", "protected"):
-        props["linkage_key"] = ids.extern_method_key(f"{owner_fqcn}#{m.name}")
+    # None (not absent) otherwise, so a resync of a method turned private clears its stale key.
+    props["linkage_key"] = (ids.extern_method_key(f"{owner_fqcn}#{m.name}")
+                            if m.accessibility in ("public", "protected") else None)
     yield GraphNode("Method", {"id": mid}, props)
     yield GraphEdge("HAS_METHOD", type_label, {"id": type_id}, "Method", {"id": mid})
     yield GraphEdge("DEFINES", "File", {"id": file_id}, "Method", {"id": mid})  # per-file ownership (ADR 0005)
@@ -552,11 +559,13 @@ def _resolve_call(call: RawCall, e: _Entry, member_types: dict[str, str], import
         if head is not None and head[1] is not None:  # `new Outer.Inner()` / `new p.Foo()`: as written
             consulted = {call.name}
             kind, found = _written_type(call.name, head[1], imports, e, type_index, by_id, consulted)
+            # the names that decided it (`Outer` of an external `Outer.Inner`, too): a type of one of them
+            # added or removed later re-decides the call
+            refs.update(f"{n}#{call.name}" for n in consulted)
             if kind == "extern":
                 return _extern_result(call.name, call.name, imports, receiver_type=None, fqcn=found)
             target = found
             if target is None:
-                refs.update(f"{n}#{call.name}" for n in consulted)
                 return None
         else:
             target = _resolve_target(call.name, type_index, e.package, e.module)
@@ -628,12 +637,16 @@ def _is_java_identifier(segment: str) -> bool:
     return segment.replace("$", "_").isidentifier()
 
 
+# a type-use annotation inside a type as written (`p.@A Foo`, `@B(x = 1) Foo`): not part of the type's name
+_TYPE_ANNOTATION = re.compile(r"@\s*[\w$.]+\s*(?:\((?:[^()]|\([^()]*\))*\))?")
+
+
 def _receiver_head(type_text: str) -> tuple[str, str | None] | None:
     """`(simple name, written qualified name or None)` of the type a receiver's declared type denotes --
     the OUTER type (`List` for `List<Store>`, never a type argument), `("Entry", "Map.Entry")` for a
     qualified one, `("Inner", "Outer.Inner")` for `Outer<String>.Inner`. None when no method can be named
     on it: a primitive, an array, empty or unparseable text."""
-    head = "".join(_strip_type_args(type_text).split())
+    head = "".join(_strip_type_args(_TYPE_ANNOTATION.sub(" ", type_text)).split())
     if not head or "[" in head or head in _NON_TYPE_TOKENS:
         return None
     segments = head.split(".")
@@ -761,14 +774,26 @@ def _written_type(simple: str, written: str | None, imports: dict[str, str], e: 
         target = _resolve_fqcn(pinned, simple, type_index, by_id, e)
         return ("project", target) if target is not None else ("extern", pinned)
     if written is not None:  # an unpinned `Outer.Inner` (a lowercase head is always pinned)
-        pool = [t for t in type_index.get(simple, ()) if f".{_nested_path(t, by_id)}".endswith(f".{written}")]
-        if pool:
-            return "project", _resolve_target(simple, {simple: pool}, e.package, e.module)
+        # `Outer` is a member type in scope, else a top-level type (by package / module bias; a nested
+        # one only when no top-level type has the name); `Inner` is then a member of THAT type only --
+        # never a same-suffixed nested type of another package or another enclosing type
         outer, rest = written.split(".", 1)
-        consulted.add(outer)
-        if _resolve_target(outer, type_index, e.package, e.module) is not None:
-            return "none", None  # the written enclosing type is a project type without that nested type
-        return "extern", f"{_fqcn(outer, imports)}.{rest}"
+        segments = written.split(".")
+        consulted.update(segments)
+        owner = _member_type(outer, e, type_index, by_id)
+        if owner is None:
+            named = type_index.get(outer) or []
+            top = [t for t in named if t.type_id.rsplit(".", 2)[0] not in by_id]
+            owner = _resolve_target(outer, {outer: top or named}, e.package, e.module) if named else None
+        if owner is None:
+            return "extern", f"{_fqcn(outer, imports)}.{rest}"
+        for seg in segments[1:]:
+            members = sorted((t for t in type_index.get(seg, ()) if t.type_id.rsplit(".", 2)[0] == owner.type_id),
+                             key=lambda t: t.type_id)
+            if not members:
+                return "none", None  # the written enclosing type is a project type without that nested type
+            owner = members[0]
+        return "project", owner
     target = _resolve_target(simple, type_index, e.package, e.module)
     return ("project", target) if target is not None else ("extern", None)
 
@@ -803,10 +828,12 @@ def _resolve_on_type(type_text: str, member: str, e: _Entry, candidates: list[tu
             consulted.add(owner.name)
             matches = [c for c in candidates if c[0] == owner.type_id]
             if matches and on_class_chain:
-                # a private method of a SUPERclass isn't inherited: Java would look further (an interface
-                # default); rather than model that, no edge
-                if owner is target_type or not all(c[4] for c in matches):
-                    hit = "local", _pick(matches), {"receiver_type": target_type.name}
+                # a private method of a SUPERclass isn't inherited: only its visible overloads are
+                # candidates; none -> Java would look further (an interface default); rather than model
+                # that, no edge
+                eligible = matches if owner is target_type else [c for c in matches if not c[4]]
+                if eligible:
+                    hit = "local", _pick(eligible), {"receiver_type": target_type.name}
                 break
             if matches:
                 iface_hits.append((owner, matches))

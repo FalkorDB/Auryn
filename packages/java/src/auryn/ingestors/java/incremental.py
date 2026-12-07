@@ -118,24 +118,32 @@ def _recv_ref_caller_files(writer: GraphWriter, proj_id: str, emit_raws, after: 
     - prefix `Name#` for a type of that name the edit adds or removes, or whose superclass / interfaces
       change;
     - `Name#m` for a method `m` a surviving type gains or loses -- by method id, so a new overload of an
-      existing name (which may now be the one a full resolve picks) counts too.
+      existing name (which may now be the one a full resolve picks) counts too -- or whose accessibility
+      changes (a superclass's private method isn't inherited).
 
     `after` = the `_Entry`s the emit files define; the graph is still the pre-edit one here."""
     touched = sorted({ids.file_id(proj_id, raw.path) for raw in emit_raws} | set(removed_file_ids))
-    # type id -> (name, superclass, interfaces, {(method id, method name)})
-    before: dict[str, tuple[str, str | None, tuple, set[tuple[str, str]]]] = {}
+    # type id -> (name, superclass, interfaces, {(method id, method name, accessibility)}) -- accessibility
+    # too: a superclass method turning private / visible changes what a typed receiver inherits
+    before: dict[str, tuple[str, str | None, tuple, set[tuple]]] = {}
     if touched:
         for tid, name, sup, ifaces, methods in writer.ro_query(
             "MATCH (f:File)-[:DEFINES]->(t) WHERE f.id IN $fids AND (t:Class OR t:Interface OR t:Enum OR t:Record) "
             "OPTIONAL MATCH (t)-[:HAS_METHOD]->(m:Method) "
-            "RETURN t.id, t.name, t.superclass, t.interfaces, collect([m.id, m.name])", {"fids": touched},
+            "RETURN t.id, t.name, t.superclass, t.interfaces, collect([m.id, m.name, m.accessibility])",
+            {"fids": touched},
         ).result_set:
             before[str(tid)] = (str(name), sup or None, tuple(ifaces or ()),
-                                {(str(mid), str(mname)) for mid, mname in methods if mid is not None})
-    now: dict[str, tuple[str, str | None, tuple, set[tuple[str, str]]]] = {}
+                                {(str(mid), str(mname), acc) for mid, mname, acc in methods if mid is not None})
+    now: dict[str, tuple[str, str | None, tuple, set[tuple]]] = {}
     for e in after:  # `after` is in path order: keep-first == the definition _resolve keeps for a shared id
-        now.setdefault(e.type_id, (e.name, e.raw_type.superclass or None, tuple(e.raw_type.interfaces),
-                                   {(resolution._method_id(e.type_id, m), m.name) for m in e.raw_type.methods}))
+        if e.type_id in now:
+            continue
+        methods: dict[str, tuple] = {}
+        for m in e.raw_type.methods:  # one per method id, the first declaration's -- the node's
+            mid = resolution._method_id(e.type_id, m)
+            methods.setdefault(mid, (mid, m.name, m.accessibility))
+        now[e.type_id] = (e.name, e.raw_type.superclass or None, tuple(e.raw_type.interfaces), set(methods.values()))
     prefixes: set[str] = set()
     keys: set[str] = set()
     for tid in before.keys() | now.keys():
@@ -145,7 +153,7 @@ def _recv_ref_caller_files(writer: GraphWriter, proj_id: str, emit_raws, after: 
             # id), which re-decides callers under either name
             prefixes.update(f"{x[0]}#" for x in (old, new) if x is not None)
         else:
-            keys.update(f"{new[0]}#{mname}" for _, mname in old[3] ^ new[3])
+            keys.update(f"{new[0]}#{m[1]}" for m in old[3] ^ new[3])
     return resolution_ref_caller_files(writer, proj_id, keys, prefixes, labels=("Method",))
 
 

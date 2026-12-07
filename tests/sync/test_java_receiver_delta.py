@@ -262,3 +262,60 @@ def test_qualified_placeholder_follows_the_duplicate_winner(tmp_path, falkordb_c
     assert _full_targets(falkordb_connection, repo, tmp_path, shas[0], "jdot", run) == {
         "extern://java/app.Outer.Inner#Inner"}
     assert _full_targets(falkordb_connection, repo, tmp_path, shas[1], "jdot", run) == set()
+
+
+def test_visibility_change_re_resolves_inherited_calls(tmp_path, falkordb_connection):
+    """`Base.hide()` private -> public keeps its id and name, yet `child.hide()` now inherits it: the
+    untouched caller must re-resolve (and back)."""
+    repo = GitRepo.init(tmp_path / "repo")
+    use = "package app;\n\npublic class Use {\n    void run(Child c) {\n        c.hide();\n    }\n}\n"
+    base = "package app;\n\npublic class Base {{\n    {acc} void hide() {{}}\n}}\n"
+    repo.write({"src/main/java/app/Use.java": use, "src/main/java/app/Child.java": _cls("app", "Child", extends="Base"),
+                "src/main/java/app/Base.java": base.format(acc="private"), **_IDLE})
+    shas = [repo.commit("c1 private Base.hide: not inherited, no edge")]
+    repo.write({"src/main/java/app/Base.java": base.format(acc="public")})
+    shas.append(repo.commit("c2 Base.hide public: c.hide binds it"))
+    reports = walk_and_assert(falkordb_connection, repo, tmp_path / "cache", shas + [shas[0], shas[1]],
+                              project="jvis", label="java visibility")
+    _assert_incremental(reports, "java visibility")
+    run = "java://jvis/package/app.class.use.method.run(child)"
+    assert _full_targets(falkordb_connection, repo, tmp_path, shas[0], "jvis", run) == set()
+    assert _full_targets(falkordb_connection, repo, tmp_path, shas[1], "jvis", run) == {
+        "java://jvis/package/app.class.base.method.hide()"}
+
+
+def test_external_nested_new_follows_its_enclosing_type(tmp_path, falkordb_connection):
+    """`new Outer.Inner()` is `extern://java/Outer.Inner#Inner` while no `Outer` exists. Adding a project
+    `Outer` WITHOUT `Inner` makes it a missing member of a project type: no edge, and no placeholder left."""
+    repo = GitRepo.init(tmp_path / "repo")
+    use = "package app;\n\npublic class Use {\n    void make() {\n        new Outer.Inner();\n    }\n}\n"
+    repo.write({"src/main/java/app/Use.java": use, **_IDLE})
+    shas = [repo.commit("c1 no Outer: the placeholder")]
+    repo.write({"src/main/java/app/Outer.java": _cls("app", "Outer", "other")})
+    shas.append(repo.commit("c2 add app.Outer without Inner: no edge"))
+    reports = walk_and_assert(falkordb_connection, repo, tmp_path / "cache", shas + [shas[0], shas[1]],
+                              project="jnew", label="java nested new")
+    _assert_incremental(reports, "java nested new")
+    make = "java://jnew/package/app.class.use.method.make()"
+    assert _full_targets(falkordb_connection, repo, tmp_path, shas[0], "jnew", make) == {_X + "Outer.Inner#Inner"}
+    assert _full_targets(falkordb_connection, repo, tmp_path, shas[1], "jnew", make) == set()
+
+
+def test_case_variant_method_call_matches_full_when_its_type_is_cached(tmp_path, falkordb_connection):
+    """`T` declares `run()` then `Run()` (one node, named `run`). A caller of `t.Run()` / `t.run()` added
+    while `T.java` is cached resolves from the graph-seeded index exactly as a full resolve does."""
+    repo = GitRepo.init(tmp_path / "repo")
+    t = "package app;\n\npublic class T {\n    public void run() {}\n    public void Run() {}\n}\n"
+    use = ("package app;\n\npublic class Use {\n    void a(T t) {\n        t.Run();\n    }\n"
+           "    void b(T t) {\n        t.run();\n    }\n}\n")
+    repo.write({"src/main/java/app/T.java": t, **_IDLE})
+    shas = [repo.commit("c1 T only")]
+    repo.write({"src/main/java/app/Use.java": use})
+    shas.append(repo.commit("c2 callers of the cached T"))
+    reports = walk_and_assert(falkordb_connection, repo, tmp_path / "cache", shas + [shas[0], shas[1]],
+                              project="jrun", label="java case-variant method")
+    _assert_incremental(reports, "java case-variant method")
+    p = "java://jrun/package/app.class."
+    assert _full_targets(falkordb_connection, repo, tmp_path, shas[1], "jrun", p + "use.method.a(t)") == set()
+    assert _full_targets(falkordb_connection, repo, tmp_path, shas[1], "jrun", p + "use.method.b(t)") == {
+        p + "t.method.run()"}

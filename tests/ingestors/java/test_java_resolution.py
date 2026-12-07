@@ -203,8 +203,8 @@ def test_real_methods_carry_linkage_key():
     by_name = {n.properties["name"]: n for n in nodes if n.label == "Method"}
     assert by_name["charge"].properties["linkage_key"] == "extern://java/com.acme.Billing#charge"
     assert by_name["total"].properties["linkage_key"] == "extern://java/com.acme.Billing#total"
-    assert "linkage_key" not in by_name["pkg"].properties
-    assert "linkage_key" not in by_name["secret"].properties
+    assert by_name["pkg"].properties.get("linkage_key") is None  # None (not absent): a resync clears it
+    assert by_name["secret"].properties.get("linkage_key") is None
 
 
 def test_doc_property_reaches_nodes():
@@ -631,13 +631,66 @@ def test_private_superclass_method_is_not_inherited():
     """`Child extends Base` with a private `Base.save()` doesn't inherit it (Java would pick an interface
     default instead): no edge rather than the private method. A class's own private method still binds."""
     _, edges = _resolve({
-        "p/Base.java": "package p; public class Base { private void save() {} }",
+        "p/Base.java": "package p; public class Base { private void save() {} void own(Base b) { b.save(); } }",
         "p/Saver.java": "package p; public interface Saver { default void save() {} }",
         "p/Child.java": "package p; public class Child extends Base implements Saver {}",
-        "p/Use.java": "package p; public class Use { void run(Child c) { c.save(); } void own(Base b) { b.save(); } }",
+        "p/Use.java": "package p; public class Use { void run(Child c) { c.save(); } }",
     })
     assert _calls_from(edges, "use.method.run(child)") == {}
-    assert set(_calls_from(edges, "use.method.own(base)")) == {"p.class.base.method.save()"}
+    assert set(_calls_from(edges, "base.method.own(base)")) == {"p.class.base.method.save()"}
+
+
+def test_private_superclass_overload_is_not_a_candidate():
+    """A private `Base.save()` beside a visible `Base.save(int)`: only the visible overload is inherited."""
+    _, edges = _resolve({
+        "p/Base.java": "package p; public class Base { private void save() {} public void save(int n) {} }",
+        "p/Child.java": "package p; public class Child extends Base {}",
+        "p/Use.java": "package p; public class Use { void run(Child c) { c.save(1); } }",
+    })
+    assert set(_calls_from(edges, "use.method.run(child)")) == {"p.class.base.method.save(int)"}
+
+
+def test_qualified_nested_type_resolves_its_enclosing_type_first():
+    """`Outer.Inner` names `Outer` as a simple name would (the same package's `p.Outer`), then ITS `Inner`
+    -- never another package's or another enclosing type's `...Outer.Inner`. Same for `new`."""
+    _, edges = _resolve({
+        "p/Outer.java": "package p; public class Outer { public static class Inner { public Inner() {} public void put() {} } }",
+        "p/A.java": "package p; public class A { public static class Outer {"
+                    " public static class Inner { public Inner() {} } } }",
+        "a/Outer.java": "package a; public class Outer { public static class Inner { public Inner() {} public void put() {} } }",
+        "p/Use.java": "package p; public class Use { void run(Outer.Inner x) { x.put(); } void make() { new Outer.Inner(); } }",
+    })
+    assert set(_calls_from(edges, "use.method.run(outer.inner)")) == {"p.class.outer.class.inner.method.put()"}
+    assert set(_calls_from(edges, "use.method.make()")) == {"p.class.outer.class.inner.method.inner()"}
+
+
+def test_type_use_annotation_in_a_qualified_new_is_not_part_of_the_type():
+    """`new p.@A Foo()` is `p.Foo` (here not a project type): never the same-named `q.Foo`."""
+    _, edges = _resolve({
+        "q/Foo.java": "package q; public class Foo { public Foo() {} }",
+        "q/Use.java": "package q; public class Use { void make() { new p.@A Foo(); } }",
+    })
+    assert set(_calls_from(edges, "use.method.make()")) == {"extern://java/p.Foo#Foo"}
+
+
+def test_external_nested_new_records_its_enclosing_type():
+    """`new Outer.Inner()` with no project `Outer` is a placeholder decided by the name `Outer`: the caller
+    records `Outer#Inner`, so adding a project `Outer` re-resolves it."""
+    nodes, edges = _resolve({"p/Use.java": "package p; public class Use { void make() { new Outer.Inner(); } }"})
+    assert set(_calls_from(edges, "use.method.make()")) == {"extern://java/Outer.Inner#Inner"}
+    make = next(n for n in nodes if n.label == "Method" and n.properties["name"] == "make")
+    assert "Outer#Inner" in make.properties[RESOLUTION_REFS]
+
+
+def test_call_spelled_like_the_second_of_two_case_variant_methods_binds_nothing():
+    """`run()` then `Run()` share one node, named `run`: a `t.Run()` has no node of that name to bind
+    (a graph-seeded resolve couldn't find it either)."""
+    _, edges = _resolve({
+        "p/T.java": "package p; public class T { public void run() {} public void Run() {} }",
+        "p/Use.java": "package p; public class Use { void a(T t) { t.Run(); } void b(T t) { t.run(); } }",
+    })
+    assert _calls_from(edges, "use.method.a(t)") == {}
+    assert set(_calls_from(edges, "use.method.b(t)")) == {"p.class.t.method.run()"}
 
 
 def test_methods_sharing_a_lowercased_id_emit_one_node():
