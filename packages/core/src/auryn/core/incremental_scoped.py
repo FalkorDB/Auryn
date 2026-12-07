@@ -236,6 +236,19 @@ def resolution_refs_value(keys: Iterable[str]) -> list[str] | None:
     return sorted(set(keys)) or None
 
 
+def _resolution_ref_query(labels: tuple[str, ...], with_prefixes: bool) -> str:
+    """The Cypher `resolution_ref_caller_files` issues (params `$lo`/`$hi`/`$keys`/`$prefixes`); a
+    separate builder so a test can plan the exact query and assert the Entity.id range seek."""
+    label_pred = " OR ".join(f"x:{label}" for label in labels)
+    if with_prefixes:
+        match = f"any(r IN x.{RESOLUTION_REFS} WHERE r IN $keys OR any(p IN $prefixes WHERE r STARTS WITH p))"
+    else:
+        match = f"any(r IN x.{RESOLUTION_REFS} WHERE r IN $keys)"
+    return (f"MATCH (f:{SHARED_NODE_LABEL}) WHERE f.id >= $lo AND f.id < $hi AND f:File "
+            f"MATCH (f)-[:DEFINES]->(x) WHERE ({label_pred}) AND x.{RESOLUTION_REFS} IS NOT NULL AND {match} "
+            "RETURN DISTINCT f.id")
+
+
 def resolution_ref_caller_files(writer: GraphWriter, proj_id: str, keys: Iterable[str] = (),
                                 prefixes: Iterable[str] = (),
                                 labels: tuple[str, ...] = ("Function", "Method")) -> set[str]:
@@ -250,15 +263,8 @@ def resolution_ref_caller_files(writer: GraphWriter, proj_id: str, keys: Iterabl
     if not labels or (not keys and not prefixes):
         return set()
     lo, hi = _range(proj_id + "/file/")
-    label_pred = " OR ".join(f"x:{label}" for label in labels)
-    if prefixes:
-        match = f"any(r IN x.{RESOLUTION_REFS} WHERE r IN $keys OR any(p IN $prefixes WHERE r STARTS WITH p))"
-    else:
-        match = f"any(r IN x.{RESOLUTION_REFS} WHERE r IN $keys)"
     return {str(f) for (f,) in writer.ro_query(
-        f"MATCH (f:{SHARED_NODE_LABEL}) WHERE f.id >= $lo AND f.id < $hi AND f:File "
-        f"MATCH (f)-[:DEFINES]->(x) WHERE ({label_pred}) AND x.{RESOLUTION_REFS} IS NOT NULL AND {match} "
-        "RETURN DISTINCT f.id",
+        _resolution_ref_query(labels, bool(prefixes)),
         {"lo": lo, "hi": hi, "keys": keys, "prefixes": prefixes}).result_set}
 
 

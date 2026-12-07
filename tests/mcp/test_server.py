@@ -695,3 +695,46 @@ def test_empty_graph_hint_never_points_at_a_hidden_tool(falkordb_connection, gra
     assert "list_graphs" not in hint and "use_graph" not in hint
 
 
+
+
+def test_reachable_cves_separates_unknown_from_filtered_unreachable(falkordb_connection, graph, monkeypatch, tmp_path):
+    # One CVE with no call mapping (Maven -> unknown) and one whose package nothing calls (PyPI ->
+    # unreachable, since `main` is a real entrypoint): the two counts must not be swapped or merged.
+    import auryn.core.osv as osv_mod
+    import auryn.core.sbom as sbom_mod
+
+    graph.query("CREATE (:Function {id:'python://app.main', name:'main'})")
+    deps = [sbom_mod.Dependency("PyPI", "leftpad", "1.0", "m"), sbom_mod.Dependency("Maven", "org.x:y", "1.0", "m")]
+    vulns = [osv_mod.Vuln(d, f"OSV-{d.name}", f"CVE-{d.name}", "", "HIGH", None, []) for d in deps]
+    monkeypatch.setattr(sbom_mod, "read_sbom", lambda root, errors=None: deps)
+    monkeypatch.setattr(osv_mod, "query_vulns", lambda d, errors=None: vulns)
+    server = create_server(falkordb_connection, graph.name, tools="all")
+
+    out = _call_tool(server, "reachable_cves", {"path": str(tmp_path), "graph": graph.name}).structured_content
+    assert (out["reachable_count"], out["unknown_count"], out["filtered_unreachable"]) == (0, 1, 1)
+    assert [u["package"] for u in out["unknown"]] == ["org.x:y"]
+    assert out["unknown"][0]["reason"].startswith("no call mapping for the Maven ecosystem")
+
+
+def test_reachable_cves_with_no_manifests_keeps_the_response_shape(falkordb_connection, graph, monkeypatch, tmp_path):
+    import auryn.core.sbom as sbom_mod
+
+    graph.query("CREATE (:Function {id:'python://app.main', name:'main'})")
+    monkeypatch.setattr(sbom_mod, "read_sbom", lambda root, errors=None: [])
+    server = create_server(falkordb_connection, graph.name, tools="all")
+    out = _call_tool(server, "reachable_cves", {"path": str(tmp_path), "graph": graph.name}).structured_content
+    assert (out["unknown_count"], out["filtered_unreachable"], out["unknown"]) == (0, 0, [])
+
+
+def test_reachable_cves_with_only_unreadable_manifests_is_incomplete(falkordb_connection, graph, monkeypatch, tmp_path):
+    import auryn.core.sbom as sbom_mod
+
+    def _read(root, errors=None):
+        errors.append("package-lock.json: invalid JSON")
+        return []
+
+    graph.query("CREATE (:Function {id:'python://app.main', name:'main'})")
+    monkeypatch.setattr(sbom_mod, "read_sbom", _read)
+    server = create_server(falkordb_connection, graph.name, tools="all")
+    out = _call_tool(server, "reachable_cves", {"path": str(tmp_path), "graph": graph.name}).structured_content
+    assert out["incomplete"] is True and "invalid JSON" in out["warning"]

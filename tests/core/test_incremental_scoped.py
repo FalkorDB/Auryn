@@ -18,6 +18,11 @@ def test_resolution_ref_caller_files_matches_keys_and_prefixes_through_the_id_in
     assert resolution_ref_caller_files(writer, "p", prefixes=["Bar#"], labels=("Function",)) == set()
     assert resolution_ref_caller_files(writer, "p", keys=["Foo#m"], labels=()) == set()
     assert resolution_ref_caller_files(writer, "p") == set()
-    plan = "\n".join(graph.explain(
-        "MATCH (f:Entity) WHERE f.id >= 'p/file/' AND f.id < 'p/file0' AND f:File RETURN f"))
-    assert "Index Scan" in plan, plan
+    # Plan the EXACT query the helper issues (default labels, exact-key and prefix forms): the project
+    # file range must be an Entity.id range-index seek, never an all-node or label scan.
+    from auryn.core.incremental_scoped import _resolution_ref_query
+    params = {"lo": "p/file/", "hi": "p/file/\uffff", "keys": ["Foo#m"], "prefixes": ["Bar#"]}
+    for with_prefixes in (False, True):
+        plan = "\n".join(graph.explain(_resolution_ref_query(("Function", "Method"), with_prefixes), params))
+        assert "Node By Index Scan" in plan or "Index Scan" in plan, plan
+        assert "All Node Scan" not in plan and "Label Scan" not in plan, plan
