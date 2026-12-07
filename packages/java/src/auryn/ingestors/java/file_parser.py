@@ -60,18 +60,25 @@ _BREAKABLE = frozenset({"while_statement", "do_statement", "for_statement", "enh
                         "switch_expression", "switch_statement"})
 
 
+# Declarations that introduce type variables (`class L<T>`, `<T> void g(T x)`).
+_GENERIC_DECLS = frozenset({"class_declaration", "interface_declaration", "record_declaration",
+                            "method_declaration", "constructor_declaration"})
+
+
 class _Scope:
     """One lexical scope of a method body: name -> declared type text (None = a local whose type isn't
     knowable from its declaration). `lookup` walks outward, so an inner declaration shadows an outer one.
     A `forward` scope holds only names bound on entry (a colon-style `case` group's pattern variables) and
     passes later declarations to its parent (that group's ordinary locals belong to the whole switch)."""
 
-    __slots__ = ("names", "parent", "forward")
+    __slots__ = ("names", "parent", "forward", "generics")
 
-    def __init__(self, parent: "_Scope | None", forward: bool = False):
+    def __init__(self, parent: "_Scope | None", forward: bool = False, generics: frozenset = frozenset()):
         self.names: dict[str, str | None] = {}
         self.parent = parent
         self.forward = forward
+        # the type variables in scope: the enclosing types' and methods', a local class's / generic method's
+        self.generics: frozenset = (parent.generics if parent is not None else frozenset()) | generics
 
     def declare(self, name: str, type_text: str | None) -> None:
         if self.forward and self.parent is not None:
@@ -89,10 +96,11 @@ class _Scope:
         return False, None
 
 
-def _head_name(type_text: str | None) -> str:
-    """The simple name a type-as-written denotes: `Foo` for `Foo`, `List<T>`, `Foo[]`, `a.b.Foo`."""
-    head = (type_text or "").split("<", 1)[0].split("[", 1)[0].strip()
-    return head.rsplit(".", 1)[-1]
+def _type_var_name(type_text: str | None) -> str:
+    """The name a type-as-written uses when it could be a type variable: `T` for `T`, `T[]`; a
+    qualified `p.Store` stays `p.Store` -- a type variable is never qualified, so `p.Store` is the type
+    even where a type parameter is named `Store`."""
+    return (type_text or "").split("<", 1)[0].split("[", 1)[0].strip()
 
 
 def parse_file(path: str) -> RawFile:
@@ -236,7 +244,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             written = value is not None and value.type in ("object_creation_expression", "cast_expression")
             type_node = field(value, "type") if written else None
         text = _type_text(type_node)
-        if not text or text == "var" or _head_name(text) in generics:
+        if not text or text == "var" or _type_var_name(text) in generics:
             return None
         if declarator is not None and any(c.type == "dimensions" for c in declarator.children):
             text += "[]"  # C-style array declarator `Foo x[]`
@@ -287,7 +295,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         if body is None:
             return []
 
-        def pattern_vars(pattern) -> dict[str, str | None]:
+        def pattern_vars(pattern, generics: frozenset) -> dict[str, str | None]:
             """name -> declared type for every variable a pattern binds: `Foo f` (type_pattern) and each
             record-pattern component `Point(Foo f, int y)`, nested record patterns included."""
             found: dict[str, str | None] = {}
@@ -302,7 +310,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 todo.extend(kids)
             return found
 
-        def bindings(cond) -> tuple[dict, dict]:
+        def bindings(cond, generics: frozenset) -> tuple[dict, dict]:
             """(pattern variables `cond` binds when TRUE, when FALSE) -- Java's flow scoping (JLS 6.3.1):
             `o instanceof Foo f` binds f when true; `!` swaps; `a && b` binds both sides' when-true,
             `a || b` both sides' when-false; anything else binds nothing."""
@@ -311,28 +319,28 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             t = cond.type
             if t == "parenthesized_expression":
                 inner = cond.named_children
-                return bindings(inner[0]) if inner else ({}, {})
+                return bindings(inner[0], generics) if inner else ({}, {})
             if t == "instanceof_expression":
                 name_node = field(cond, "name")
                 if name_node is not None:
                     return {txt(name_node): declared_type(field(cond, "right"), None, generics)}, {}
-                return pattern_vars(field(cond, "pattern")), {}
+                return pattern_vars(field(cond, "pattern"), generics), {}
             if t == "unary_expression" and txt(field(cond, "operator")) == "!":
-                when_true, when_false = bindings(field(cond, "operand"))
+                when_true, when_false = bindings(field(cond, "operand"), generics)
                 return when_false, when_true
             if t == "binary_expression":
                 op = txt(field(cond, "operator"))
                 if op == "&&":
-                    return {**bindings(field(cond, "left"))[0], **bindings(field(cond, "right"))[0]}, {}
+                    return {**bindings(field(cond, "left"), generics)[0], **bindings(field(cond, "right"), generics)[0]}, {}
                 if op == "||":
-                    return {}, {**bindings(field(cond, "left"))[1], **bindings(field(cond, "right"))[1]}
+                    return {}, {**bindings(field(cond, "left"), generics)[1], **bindings(field(cond, "right"), generics)[1]}
             return {}, {}
 
         out: list[RawCall] = []
         seen: set = set()
-        root = _Scope(None)
+        root = _Scope(None, generics=generics)
         for p in params:
-            root.declare(p.name, None if p.is_varargs or _head_name(p.type) in generics else (p.type or None))
+            root.declare(p.name, None if p.is_varargs or _type_var_name(p.type) in generics else (p.type or None))
         # (node, scope) to walk, or (None, (scope, names)) = bind `names` into `scope` once reached --
         # pushed beneath a node's children, so it applies after the whole subtree (a pattern variable
         # an `if` introduces for the statements that follow it).
@@ -358,8 +366,9 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                     target.declare(k, v)
                 continue
             t = n.type
-            if t in _SCOPE_KINDS:
-                scope = _Scope(scope)
+            if t in _SCOPE_KINDS or t in _TYPE_DECL_KINDS:
+                # a local class's / generic method's own type variables are in scope in its subtree
+                scope = _Scope(scope, generics=frozenset(type_parameters(n)) if t in _GENERIC_DECLS else frozenset())
             if t == "method_invocation":
                 name_node = field(n, "name")
                 obj = field(n, "object")
@@ -395,23 +404,23 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                         type_node = field(member, "type")
                         for d in member.children:
                             if d.type == "variable_declarator":
-                                scope.declare(txt(field(d, "name")), declared_type(type_node, d, generics))
+                                scope.declare(txt(field(d, "name")), declared_type(type_node, d, scope.generics))
             elif t == "variable_declarator" and n.parent is not None \
                     and n.parent.type in ("local_variable_declaration", "field_declaration"):
                 # bound at its own declarator, before its initializer: `Store a = b.m(), b = ..;` reads the
                 # OUTER `b` in a's initializer (the field), not the local declared after it.
-                scope.declare(txt(field(n, "name")), declared_type(field(n.parent, "type"), n, generics))
+                scope.declare(txt(field(n, "name")), declared_type(field(n.parent, "type"), n, scope.generics))
             elif t in ("formal_parameter", "resource"):
                 name_node = field(n, "name")
                 if name_node is not None:  # a Java 9 `try (existing)` resource has no name
-                    scope.declare(txt(name_node), declared_type(field(n, "type"), n, generics))
+                    scope.declare(txt(name_node), declared_type(field(n, "type"), n, scope.generics))
             elif t == "enhanced_for_statement":
                 # the variable is in scope in the BODY only; the iterable sees the enclosing names.
                 # A for-each's `value` is the ITERABLE, not an initializer: `for (var x : new L())` gives x
                 # the ELEMENT type, which isn't written -> unknown.
                 name_node, type_node = field(n, "name"), field(n, "type")
                 names = {} if name_node is None else {
-                    txt(name_node): None if _type_text(type_node) == "var" else declared_type(type_node, n, generics)}
+                    txt(name_node): None if _type_text(type_node) == "var" else declared_type(type_node, n, scope.generics)}
                 push_children(n, scope, {"body": bound(scope, names)})
                 continue
             elif t == "try_with_resources_statement":
@@ -419,7 +428,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 push_children(n, scope, {"resources": resources, "body": resources})
                 continue
             elif t == "if_statement":
-                when_true, when_false = bindings(field(n, "condition"))
+                when_true, when_false = bindings(field(n, "condition"), scope.generics)
                 then_s, else_s = field(n, "consequence"), field(n, "alternative")
                 after: dict = {}
                 if else_s is None:
@@ -432,20 +441,20 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 push_children(n, scope, {"consequence": bound(scope, when_true), "alternative": bound(scope, when_false)})
                 continue
             elif t == "while_statement":
-                when_true, when_false = bindings(field(n, "condition"))
+                when_true, when_false = bindings(field(n, "condition"), scope.generics)
                 if when_false and not contains_break(field(n, "body")):
                     stack.append((None, (scope, when_false)))
                 push_children(n, scope, {"body": bound(scope, when_true)})
                 continue
             elif t == "for_statement":
-                push_children(n, scope, {"body": bound(scope, bindings(field(n, "condition"))[0])})
+                push_children(n, scope, {"body": bound(scope, bindings(field(n, "condition"), scope.generics)[0])})
                 continue
             elif t == "ternary_expression":
-                when_true, when_false = bindings(field(n, "condition"))
+                when_true, when_false = bindings(field(n, "condition"), scope.generics)
                 push_children(n, scope, {"consequence": bound(scope, when_true), "alternative": bound(scope, when_false)})
                 continue
             elif t == "binary_expression" and txt(field(n, "operator")) in ("&&", "||"):
-                when_true, when_false = bindings(field(n, "left"))
+                when_true, when_false = bindings(field(n, "left"), scope.generics)
                 right = when_true if txt(field(n, "operator")) == "&&" else when_false
                 push_children(n, scope, {"right": bound(scope, right)})
                 continue
@@ -458,7 +467,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                     if label.type == "switch_label":
                         for c in label.children:
                             if c.type == "pattern":
-                                names.update(pattern_vars(c))
+                                names.update(pattern_vars(c, scope.generics))
                 if names:
                     if t == "switch_block_statement_group":
                         scope = _Scope(scope, forward=True)
@@ -471,7 +480,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 catch_type = next((c for c in n.children if c.type == "catch_type"), None)
                 types = [c for c in catch_type.named_children] if catch_type is not None else []
                 # a multi-catch `A | B e` has no single declared type -> unknown
-                scope.declare(txt(field(n, "name")), declared_type(types[0], None, generics) if len(types) == 1 else None)
+                scope.declare(txt(field(n, "name")), declared_type(types[0], None, scope.generics) if len(types) == 1 else None)
             elif t == "lambda_expression":
                 params_node = field(n, "parameters")
                 if params_node is not None and params_node.type == "identifier":

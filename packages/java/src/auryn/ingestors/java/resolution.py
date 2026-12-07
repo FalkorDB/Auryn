@@ -661,29 +661,33 @@ def _resolve_fqcn(fqcn: str, simple: str, type_index: dict[str, list[_Entry]], b
     return _resolve_target(simple, {simple: pool}, e.package, e.module) if pool else None
 
 
-def _supertypes(t: _Entry, type_index: dict[str, list[_Entry]], consulted: set[str]) -> Iterator[_Entry]:
-    """`t`, then its project superclass chain, then the project interfaces those implement or extend,
-    breadth-first -- the order Java finds an inherited method in (a class's method wins over an
-    interface's). A supertype is followed only when its (simple, as recorded) name names exactly ONE
-    project type: telling `p.Base` from `q.Base` would need the declaring file's imports, which a
-    graph-seeded type doesn't carry, so an ambiguous name ends that branch (no edge rather than a guess).
-    A cycle stops. `consulted` collects every supertype name looked up, project type or not."""
-    def unique(name: str) -> _Entry | None:
-        found = type_index.get(name) or []
-        return found[0] if len(found) == 1 else None
+def _unique_type(name: str, type_index: dict[str, list[_Entry]]) -> _Entry | None:
+    """The project type a recorded supertype name denotes, only when exactly one has that name: telling
+    `p.Base` from `q.Base` would need the declaring file's imports, which a graph-seeded type doesn't
+    carry, so an ambiguous name denotes nothing (no edge rather than a guess)."""
+    found = type_index.get(name) or []
+    return found[0] if len(found) == 1 else None
 
+
+def _supertypes(t: _Entry, type_index: dict[str, list[_Entry]], consulted: set[str]) -> Iterator[tuple[_Entry, bool]]:
+    """(type, is it on the class chain): `t`, then its project superclass chain (True), then the project
+    interfaces those implement or extend, breadth-first (False) -- the order Java finds an inherited
+    method in (a class's method wins over an interface's). A supertype is followed only when its name
+    is unique (_unique_type); a cycle stops. `consulted` collects every supertype name looked up,
+    project type or not."""
     seen = {t.type_id}
     chain = [t]
     cur = t
     while cur.raw_type.superclass:
         consulted.add(cur.raw_type.superclass)
-        sup = unique(cur.raw_type.superclass)
+        sup = _unique_type(cur.raw_type.superclass, type_index)
         if sup is None or sup.type_id in seen:
             break
         seen.add(sup.type_id)
         chain.append(sup)
         cur = sup
-    yield from chain
+    for c in chain:
+        yield c, True
     queue = list(chain)
     i = 0
     while i < len(queue):
@@ -691,11 +695,38 @@ def _supertypes(t: _Entry, type_index: dict[str, list[_Entry]], consulted: set[s
         i += 1
         for name in cur.raw_type.interfaces:
             consulted.add(name)
-            sup = unique(name)
+            sup = _unique_type(name, type_index)
             if sup is not None and sup.type_id not in seen:
                 seen.add(sup.type_id)
                 queue.append(sup)
-                yield sup
+                yield sup, False
+
+
+def _interface_ancestors(t: _Entry, type_index: dict[str, list[_Entry]]) -> set[str]:
+    """Type ids of every project interface `t` extends, transitively (unique names only, as _supertypes)."""
+    out: set[str] = set()
+    todo = [t]
+    while todo:
+        for name in todo.pop().raw_type.interfaces:
+            sup = _unique_type(name, type_index)
+            if sup is not None and sup.type_id not in out and sup.type_id != t.type_id:
+                out.add(sup.type_id)
+                todo.append(sup)
+    return out
+
+
+def _member_type(simple: str, e: _Entry, type_index: dict[str, list[_Entry]], by_id: dict[str, _Entry]) -> _Entry | None:
+    """A type named `simple` that is a member of the caller's type or of a type enclosing it -- what an
+    unqualified name means there before any package-wide lookup (`Z.run(Inner x)` -> `Z.Inner`), the
+    innermost first. Inherited member types are not considered."""
+    named = type_index.get(simple) or ()
+    scope: _Entry | None = e
+    while scope is not None and named:
+        members = [t for t in named if t.type_id.rsplit(".", 2)[0] == scope.type_id]
+        if members:
+            return sorted(members, key=lambda t: t.type_id)[0]
+        scope = by_id.get(scope.type_id.rsplit(".", 2)[0])
+    return None
 
 
 def _resolve_on_type(type_text: str, member: str, e: _Entry, candidates: list[tuple[str, str, str, str]],
@@ -710,9 +741,11 @@ def _resolve_on_type(type_text: str, member: str, e: _Entry, candidates: list[tu
     `Outer.Inner` only a project type whose enclosing chain ends that way (none: no edge if `Outer` is a
     project type, else a placeholder)."""
     head = _receiver_head(type_text)
-    if head is None or head[0] in e.raw_type.type_parameters or head[0] in e.outer_type_parameters:
+    if head is None:
         return None
     simple, written = head
+    if written is None and (simple in e.raw_type.type_parameters or simple in e.outer_type_parameters):
+        return None  # a type variable (never qualified: `p.Store` is a type even beside a `<Store>`)
     pinned = _pinned_fqcn(simple, written, imports)
     consulted = {simple}
     if pinned is not None:
@@ -726,15 +759,25 @@ def _resolve_on_type(type_text: str, member: str, e: _Entry, candidates: list[tu
             refs.update(f"{n}#{member}" for n in consulted)
             return None  # the written enclosing type is a project type without that nested type
     else:
-        target_type = _resolve_target(simple, type_index, e.package, e.module)
+        target_type = _member_type(simple, e, type_index, by_id) or _resolve_target(simple, type_index, e.package, e.module)
     if target_type is not None:
         hit = None
-        for owner in _supertypes(target_type, type_index, consulted):
+        iface_hits: list[tuple[_Entry, list]] = []
+        for owner, on_class_chain in _supertypes(target_type, type_index, consulted):
             consulted.add(owner.name)
             matches = [c for c in candidates if c[0] == owner.type_id]
-            if matches:
+            if matches and on_class_chain:
                 hit = "local", _pick(matches), {"receiver_type": target_type.name}
                 break
+            if matches:
+                iface_hits.append((owner, matches))
+        if hit is None and iface_hits:
+            # No class declares it: an interface method another declaring interface overrides isn't the
+            # one Java selects. One left -> it; several unrelated ones -> ambiguous, no edge.
+            overridden = {a for owner, _ in iface_hits for a in _interface_ancestors(owner, type_index)}
+            left = [(owner, m) for owner, m in iface_hits if owner.type_id not in overridden]
+            if len(left) == 1:
+                hit = "local", _pick(left[0][1]), {"receiver_type": target_type.name}
         refs.update(f"{n}#{member}" for n in consulted)
         return hit
     refs.update(f"{n}#{member}" for n in consulted)
@@ -771,13 +814,17 @@ def _resolve_calls(e: _Entry, type_index: dict[str, list[_Entry]], method_index:
         refs: set[str] = set()
         hits = [_resolve_call(call, e, member_types, imports, type_index, method_index, refs, by_id)
                 for call in m.calls]
-        out[_method_id(e.type_id, m)] = (hits, refs)
+        mid = _method_id(e.type_id, m)
+        if mid in out:  # `run()` and `Run()` share a (lowercased) id: one node carries both bodies' calls
+            out[mid][0].extend(hits)
+            out[mid][1].update(refs)
+        else:
+            out[mid] = (hits, refs)
     return out
 
 
 def _emit_calls(e: _Entry, calls: dict[str, tuple[list, set[str]]], emitted_externs: set[str]) -> Iterator[GraphNode | GraphEdge]:
-    for m in e.raw_type.methods:
-        mid = _method_id(e.type_id, m)
+    for mid in calls:  # once per method id: colliding declarations' calls are already merged
         emitted: set[str] = set()  # dedup CALLS targets from this method (project id or placeholder id)
         for hit in calls[mid][0]:
             if hit is None:

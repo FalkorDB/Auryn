@@ -446,13 +446,17 @@ def test_typed_receiver_finds_an_inherited_project_method():
         "p/Closer.java": "package p; public interface Closer { void close(); }",
         "p/Child.java": "package p; public class Child extends Base {}",
         "p/Other.java": "package p; public class Other { public void save() {} public void close() {} }",
-        "p/Use.java": "package p; public class Use { void run(Child c, Saver s) { c.save(); c.close(); s.close(); } }",
+        "p/Use.java": "package p; public class Use { void run(Child c) { c.save(); c.close(); } void iface(Saver s) { s.close(); } }",
     })
-    calls = _calls_from(edges, "use.method.run(child,saver)")
     # the superclass's method wins over the interface's; an interface's super-interface is searched too
-    assert calls == {
+    assert _calls_from(edges, "use.method.run(child)") == {
         "p.class.base.method.save()": {"resolution": "name", "receiver_type": "Child"},
         "p.interface.closer.method.close()": {"resolution": "name", "receiver_type": "Child"},
+    }
+    # an interface-typed receiver walks its own super-interfaces (a separate caller: the edge above
+    # to the same target would otherwise hide a miss here)
+    assert _calls_from(edges, "use.method.iface(saver)") == {
+        "p.interface.closer.method.close()": {"resolution": "name", "receiver_type": "Saver"},
     }
 
 
@@ -541,3 +545,61 @@ def test_nested_method_linkage_key_carries_the_enclosing_chain():
     put = next(n for n in nodes if n.label == "Method" and n.properties["name"] == "put")
     assert put.properties["linkage_key"] == "extern://java/p.Outer.Inner#put"
     assert set(_calls_from(edges, "use.method.run(r.outer.inner)")) == {"extern://java/r.Outer.Inner#put"}
+
+
+def test_overriding_interface_method_wins_over_the_one_it_overrides():
+    """No class declares save(): `AOverride extends ZBase` redeclares it, so Java selects AOverride's,
+    whatever order `implements` lists them in; two unrelated declaring interfaces -> no edge."""
+    for order in ("ZBase, AOverride", "AOverride, ZBase"):
+        _, edges = _resolve({
+            "p/ZBase.java": "package p; public interface ZBase { default void save() {} }",
+            "p/AOverride.java": "package p; public interface AOverride extends ZBase { default void save() {} }",
+            "p/Other.java": "package p; public interface Other { default void save() {} }",
+            "p/Child.java": f"package p; public abstract class Child implements {order} {{}}",
+            "p/Both.java": "package p; public abstract class Both implements ZBase, Other {}",
+            "p/Use.java": "package p; public class Use { void run(Child c, Both b) { c.save(); b.save(); } }",
+        })
+        assert set(_calls_from(edges, "use.method.run(child,both)")) == {"p.interface.aoverride.method.save()"}, order
+
+
+def test_member_type_in_scope_wins_over_a_same_named_type_elsewhere():
+    _, edges = _resolve({
+        "p/A.java": "package p; public class A { public static class Inner { } }",
+        "p/Z.java": "package p; public class Z { public static class Inner { public void put() {} }"
+                    " void run(Inner x) { x.put(); } }",
+    })
+    assert set(_calls_from(edges, "z.method.run(inner)")) == {"p.class.z.class.inner.method.put()"}
+
+
+def test_type_variable_guards_follow_java_scoping():
+    """A qualified `p.Store` is the type even where a type parameter is named `Store`; a local class's
+    generic method's `T` is a type variable (no `extern://java/T#run`)."""
+    nodes, edges = _resolve({
+        "p/Store.java": "package p; public class Store { public void put() {} }",
+        "q/C.java": (
+            "package q; public class C<Store> {"
+            " void f(p.Store x) { x.put(); }"
+            " void g() { class L { <T extends Runnable> void h(T t) { t.run(); } } }"
+            "}"
+        ),
+    })
+    assert set(_calls_from(edges, "c`1.method.f(p.store)")) == {"p.class.store.method.put()"}
+    assert not any(n.key["id"].startswith("extern://java/T#") for n in nodes)
+    assert _calls_from(edges, "c`1.method.g()") == {}
+
+
+def test_methods_sharing_a_lowercased_id_keep_both_bodies():
+    """`run()` and `Run()` are one Method node (ids are lowercased): it carries both bodies' calls and refs."""
+    nodes, edges = _resolve({
+        "p/A.java": "package p; public class A { public void a() {} }",
+        "p/B.java": "package p; public class B { public void b() {} }",
+        "p/T.java": "package p; public class T { void run() { A x = null; x.a(); } void Run() { B y = null; y.b(); } }",
+    })
+    calls = {e.to_key["id"].split("/package/")[-1] for e in edges
+             if e.rel_type == "CALLS" and e.from_key["id"].split("/package/")[-1].startswith("p.class.t.method.run(")}
+    assert calls == {"p.class.a.method.a()", "p.class.b.method.b()"}
+    refs = set()
+    for n in nodes:
+        if n.label == "Method" and n.properties["name"] in ("run", "Run"):
+            refs |= set(n.properties[RESOLUTION_REFS] or ())
+    assert {"A#a", "B#b"} <= refs

@@ -334,3 +334,24 @@ def test_colon_case_pattern_and_loop_break_scoping():
         ("x", "b1", True, "Cache"),   # the breaks only leave the nested for / switch
         ("x", "b2", False, None),     # a break that leaves the while: x may be unmatched after it
     ]
+
+
+def test_type_variables_follow_their_declaration_and_never_shadow_a_qualified_type():
+    """A local class's / generic method's own type variable is unknown in its subtree (no `T` type);
+    a qualified `p.Store` is the type even where a type parameter is named `Store`."""
+    rf = _parse(
+        """
+        class C<Store> {
+          void f(p.Store q, Store s) {
+            q.put(); s.put();
+            class L<K> { <T extends Runnable> void g(T x, K k, p.Store y) { x.run(); k.kk(); y.yy(); } }
+          }
+        }
+        """
+    )
+    (f,) = rf.types[0].methods
+    got = {(c.receiver, c.name): (c.receiver_local, c.receiver_type) for c in f.calls if c.receiver}
+    assert got == {
+        ("q", "put"): (True, "p.Store"), ("s", "put"): (True, None),
+        ("x", "run"): (True, None), ("k", "kk"): (True, None), ("y", "yy"): (True, "p.Store"),
+    }
