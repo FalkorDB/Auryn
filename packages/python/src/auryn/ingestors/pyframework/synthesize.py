@@ -53,7 +53,10 @@ def parse_routes(decorator: str) -> list[RouteInfo]:
         return []
     attr = expr.func.attr.lower()
     path = _first_str_arg(expr)
-    if path is None or _is_mock_receiver(expr.func.value):
+    if path is None:
+        return []
+    # A test double (`requests_mock.get(...)`) mimics the verb methods; Flask's `route` is no verb.
+    if attr in _METHOD_VERBS and _is_mock_receiver(expr.func.value):
         return []
     # The dotted target of a `@patcher.patch("pkg.mod.func")` test decorator is not an HTTP route.
     # Only for `patch`: a path without a leading slash ("{item_id}", "items.json") is kept on the

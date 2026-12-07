@@ -140,3 +140,9 @@ def test_endpoint_is_a_trace_entrypoint_entry_point(seeded):
     # the closure reaches the handler AND what the handler calls
     names = {f["name"] for f in bi["functions"]}
     assert {"create_widget", "get_connection"} <= names
+
+
+def test_a_flask_route_on_an_app_named_like_a_test_double_is_kept():
+    # test doubles have verb methods, not Flask's `route`: only verb calls are filtered by receiver
+    assert parse_routes("mock.route('/x')") == [RouteInfo("GET", "/x", "flask")]
+    assert parse_routes("self.requests_mock.route('/x', methods=['POST'])") == [RouteInfo("POST", "/x", "flask")]
