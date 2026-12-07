@@ -366,8 +366,11 @@ def test_static_call_on_a_type_name_becomes_a_placeholder():
     items = _resolve([RawFile(path="a.cs", types=[greeter])])
 
     placeholders = _placeholders(items)
-    assert [n.key["id"] for n in placeholders] == ["extern://csharp/Console.WriteLine"]
+    # `Console` is qualified from the SDK's implicit `System` using -- the id the Roslyn deep pass
+    # emits for the same call, so fast and deep converge on one placeholder.
+    assert [n.key["id"] for n in placeholders] == ["extern://csharp/System.Console.WriteLine"]
     assert placeholders[0].properties["name"] == "WriteLine"
+    assert placeholders[0].properties["origin"] == "stdlib"
 
 
 def test_missing_member_of_a_project_type_stays_dropped_not_a_placeholder():
