@@ -1333,19 +1333,21 @@ def _self_loop(graph: Graph, node_id: str, inner: str) -> tuple[list[Node], list
 
 def _expand(graph: Graph, ids: list[str], inner: str) -> Iterator[tuple[str, str]]:
     """(neighbour id, the lowest frontier id it was reached from) for every distinct neighbour of
-    `ids`, paged so no reply reaches FalkorDB's (silently truncating) result-set cap."""
-    skip = 0
+    `ids`, paged so no reply reaches FalkorDB's (silently truncating) result-set cap. Keyset paging
+    (`mid > $after`, not SKIP): a neighbour added or removed by a concurrent sync between pages
+    can't shift the offset and make a page skip a neighbour that is still there."""
+    after = ""
     while True:
         rows = graph.ro_query(
-            f"UNWIND $ids AS fid MATCH (n:Entity {{id: fid}})-[{inner}]-(m:Entity) "
-            "WITH m.id AS mid, min(n.id) AS nid RETURN mid, nid ORDER BY mid SKIP $skip LIMIT $page",
-            {"ids": ids, "skip": skip, "page": _PATH_EXPAND_PAGE},
+            f"UNWIND $ids AS fid MATCH (n:Entity {{id: fid}})-[{inner}]-(m:Entity) WHERE m.id > $after "
+            "WITH m.id AS mid, min(n.id) AS nid RETURN mid, nid ORDER BY mid LIMIT $page",
+            {"ids": ids, "after": after, "page": _PATH_EXPAND_PAGE},
             timeout=DEFAULT_QUERY_TIMEOUT_MS,
         ).result_set
         yield from rows
         if len(rows) < _PATH_EXPAND_PAGE:
             return
-        skip += _PATH_EXPAND_PAGE
+        after = rows[-1][0]
 
 
 def _bfs_route(graph: Graph, from_id: str, to_id: str, max_depth: int, inner: str) -> list[str] | None:

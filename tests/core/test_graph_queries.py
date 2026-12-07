@@ -426,6 +426,35 @@ class TestShortestPath:
         assert [n["id"] for n in result["nodes"]] == ["s", "z_mid", "t"]
         assert max(replies) <= 3
 
+    def test_undirected_expansion_pages_by_key_not_offset(self, graph, monkeypatch):
+        # A neighbour removed by a concurrent sync between two pages must not shift the next page
+        # past a neighbour that is still there (it would with SKIP).
+        graph.query(
+            """
+            CREATE (s:Class {id: 's', name: 'S'}), (t:Class {id: 't', name: 'T'}),
+                   (m:Class {id: 'n3', name: 'M'})
+            CREATE (s)-[:CALLS]->(m), (m)-[:CALLS]->(t)
+            WITH s
+            UNWIND [1, 2, 4] AS k
+            CREATE (s)-[:CALLS]->(:Class {id: 'n' + toString(k), name: 'L'})
+            """
+        )
+        monkeypatch.setattr(gq, "_PATH_EXPAND_PAGE", 2)
+        real_ro_query = graph.ro_query
+        pages = []
+
+        def spy(q, params=None, *args, **kwargs):
+            if q.startswith("UNWIND $ids") and params["ids"] == ["s"]:
+                pages.append(1)
+                if len(pages) == 2:  # after the first page (n1, n2): a sync drops n1
+                    graph.query("MATCH (n {id: 'n1'}) DETACH DELETE n")
+            return real_ro_query(q, params, *args, **kwargs)
+
+        graph.ro_query = spy
+        result = gq.shortest_path(graph, "s", "t", max_depth=2, directed=False)
+        assert result["found"] is True
+        assert [n["id"] for n in result["nodes"]] == ["s", "n3", "t"]
+
     def test_undirected_self_loop_is_a_one_hop_path(self, graph):
         graph.query("CREATE (a:Method {id: 'a', name: 'recurse'}) CREATE (a)-[:CALLS]->(a)")
         result = gq.shortest_path(graph, "a", "a", max_depth=1, directed=False, edge_types=["CALLS"])
