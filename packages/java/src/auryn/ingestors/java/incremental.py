@@ -19,7 +19,12 @@ from __future__ import annotations
 
 from auryn.core.graph_client import SHARED_NODE_LABEL, GraphWriter, semantic_label
 from auryn.core.graph_model import GraphNode
-from auryn.core.incremental_scoped import ChangeSet, ScopedSpec, incremental_sync_authored
+from auryn.core.incremental_scoped import (
+    ChangeSet,
+    ScopedSpec,
+    incremental_sync_authored,
+    resolution_ref_caller_files,
+)
 from auryn.ingestors.java import ids, javamod, resolution
 from auryn.ingestors.java.file_parser import parse_source
 from auryn.ingestors.java.plugin import EXCLUDED_DIR_NAMES as _EXCLUDED_DIR_NAMES
@@ -103,26 +108,29 @@ def _java_satisfied_linkage_keys(raws) -> set[str]:
 
 def _recv_ref_caller_files(writer: GraphWriter, proj_id: str, emit_raws, after: list, removed_file_ids: list[str]) -> set[str]:
     """Files defining a method whose typed-receiver calls an edit can re-decide without touching an edge
-    they have (resolution._emit_method's `_recv_refs`): `s.put()` on a `Store` that lacks `put` has no
-    edge; one bound to `Base.put` through `Child extends Base` has none to `Child`. Pull those whose
-    `_recv_refs` hold a key the edit changes:
+    they have (the `Type#member` resolution refs resolution._emit_method records): `s.put()` on a `Store`
+    that lacks `put` has no edge; one bound to `Base.put` through `Child extends Base` has none to
+    `Child`. Pull those whose refs hold a key the edit changes:
 
-    - `Name#*` for a type of that name the edit adds or removes, or whose superclass / interfaces change;
-    - `Name#m` for a method name a surviving type gains or loses.
+    - prefix `Name#` for a type of that name the edit adds or removes, or whose superclass / interfaces
+      change;
+    - `Name#m` for a method `m` a surviving type gains or loses -- by method id, so a new overload of an
+      existing name (which may now be the one a full resolve picks) counts too.
 
     `after` = the `_Entry`s the emit files define; the graph is still the pre-edit one here."""
-    lo, hi = proj_id + "/", proj_id + "/" + chr(0xFFFF)
     touched = sorted({ids.file_id(proj_id, raw.path) for raw in emit_raws} | set(removed_file_ids))
-    before: dict[str, tuple[str, str | None, tuple, set[str]]] = {}  # type id -> (name, superclass, interfaces, methods)
+    # type id -> (name, superclass, interfaces, {(method id, method name)})
+    before: dict[str, tuple[str, str | None, tuple, set[tuple[str, str]]]] = {}
     if touched:
         for tid, name, sup, ifaces, methods in writer.ro_query(
             "MATCH (f:File)-[:DEFINES]->(t) WHERE f.id IN $fids AND (t:Class OR t:Interface OR t:Enum OR t:Record) "
             "OPTIONAL MATCH (t)-[:HAS_METHOD]->(m:Method) "
-            "RETURN t.id, t.name, t.superclass, t.interfaces, collect(m.name)", {"fids": touched},
+            "RETURN t.id, t.name, t.superclass, t.interfaces, collect([m.id, m.name])", {"fids": touched},
         ).result_set:
-            before[str(tid)] = (str(name), sup or None, tuple(ifaces or ()), {str(n) for n in methods})
+            before[str(tid)] = (str(name), sup or None, tuple(ifaces or ()),
+                                {(str(mid), str(mname)) for mid, mname in methods if mid is not None})
     now = {e.type_id: (e.name, e.raw_type.superclass or None, tuple(e.raw_type.interfaces),
-                       {m.name for m in e.raw_type.methods}) for e in after}
+                       {(resolution._method_id(e.type_id, m), m.name) for m in e.raw_type.methods}) for e in after}
     prefixes: set[str] = set()
     keys: set[str] = set()
     for tid in before.keys() | now.keys():
@@ -130,15 +138,8 @@ def _recv_ref_caller_files(writer: GraphWriter, proj_id: str, emit_raws, after: 
         if old is None or new is None or old[1:3] != new[1:3]:
             prefixes.add(f"{(old or new)[0]}#")
         else:
-            keys.update(f"{new[0]}#{m}" for m in old[3] ^ new[3])
-    if not prefixes and not keys:
-        return set()
-    return {str(fid) for (fid,) in writer.ro_query(
-        "MATCH (x:Method) WHERE x.id >= $lo AND x.id < $hi AND x._recv_refs IS NOT NULL "
-        "AND any(r IN x._recv_refs WHERE r IN $keys OR any(p IN $prefixes WHERE r STARTS WITH p)) "
-        "MATCH (f:File)-[:DEFINES]->(x) RETURN DISTINCT f.id",
-        {"lo": lo, "hi": hi, "keys": sorted(keys), "prefixes": sorted(prefixes)},
-    ).result_set}
+            keys.update(f"{new[0]}#{mname}" for _, mname in old[3] ^ new[3])
+    return resolution_ref_caller_files(writer, proj_id, keys, prefixes, labels=("Method",))
 
 
 def _java_displaced_caller_files(writer: GraphWriter, proj_id: str, emit_raws, removed_file_ids=()) -> set[str]:

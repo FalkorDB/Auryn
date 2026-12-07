@@ -11,7 +11,12 @@ from dataclasses import dataclass, field
 # version per machine (app_config.Config.schema_version); on finding an older stamp it migrates
 # incompatible local graphs (delete + re-ingest) rather than silently serving a half-renamed graph
 # (#851). Detection is purely this version comparison -- never a scan of the graph's labels.
-GRAPH_SCHEMA_VERSION = 1
+#
+# v2: callables carry the resolution refs (incremental_scoped.RESOLUTION_REFS) an incremental resync
+# pulls a caller by -- Java's typed receivers record them for the first time and Rust's moved from
+# `_path_refs` -- so a graph ingested before has none and its first deltas would miss callers whose
+# typed-receiver / path calls an edit re-decides.
+GRAPH_SCHEMA_VERSION = 2
 
 
 @dataclass(frozen=True)

@@ -5,6 +5,7 @@ constructor)."""
 
 from __future__ import annotations
 
+from auryn.core.incremental_scoped import RESOLUTION_REFS
 from auryn.ingestors.java.file_parser import parse_source
 from auryn.ingestors.java import resolution
 from auryn.ingestors.java.ids import project_id
@@ -489,4 +490,4 @@ def test_method_records_the_receiver_types_its_calls_were_decided_by():
     run = next(n for n in nodes if n.label == "Method" and n.properties["name"] == "run")
     # Child then Base for save (found there; the interface wasn't needed), Box for the missing fill, and
     # `new Box()` with no constructor
-    assert run.properties["_recv_refs"] == ["Base#save", "Box#Box", "Box#fill", "Child#save"]
+    assert run.properties[RESOLUTION_REFS] == ["Base#save", "Box#Box", "Box#fill", "Child#save"]

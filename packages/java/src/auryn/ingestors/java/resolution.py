@@ -21,6 +21,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 
 from auryn.core.graph_model import GraphEdge, GraphNode
+from auryn.core.incremental_scoped import RESOLUTION_REFS, resolution_refs_value
 from auryn.ingestors.java import ids, javamod
 from auryn.ingestors.java.raw_model import RawCall, RawFile, RawMethod, RawType
 
@@ -407,9 +408,10 @@ def _emit_method(type_id: str, type_label: str, m: RawMethod, owner_fqcn: str, f
         # (the type lacks the member) or bound through a supertype, leaving no edge that changes when a
         # type of that name is added, removed or re-parented, or gains or loses that member -- yet a full
         # resolve would decide it anew. This is the handle an incremental resync pulls the caller by
-        # (incremental._java_displaced_caller_files). Internal (`_`-prefixed: hidden from query output);
-        # None, not absent, when empty, so a resync clears a stale list.
-        "_recv_refs": sorted(recv_refs) or None,
+        # (incremental._recv_ref_caller_files), stored on the shared core resolution-refs property
+        # (core/incremental_scoped.RESOLUTION_REFS): internal, hidden from query output; None, not
+        # absent, when empty, so a resync clears a stale list.
+        RESOLUTION_REFS: resolution_refs_value(recv_refs),
     }
     # ADR 0004: an externally-visible method carries a project-INDEPENDENT cross-repo key, so a
     # placeholder emitted by another repo's call heals onto it (reconcile). Name-based
