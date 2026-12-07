@@ -526,7 +526,7 @@ def reachable_cves_cmd(path, graph_name, show_all, as_json, host, port, username
         if errors:  # manifests exist but none could be read -> say so, never a clean empty result
             click.echo(click.style(f"warning: {len(errors)} manifest(s) could not be read, so nothing was "
                                    "checked. First: " + errors[0], fg="yellow"), err=True)
-        click.echo("[]" if as_json else f"No readable dependency manifests found under {target}.")
+        click.echo("[]" if as_json else f"No dependencies found in readable manifests under {target}.")
         return
     client = connect_client(_resolve_connection(host, port, username, password, ssl))
     gname = graph_name or _graph_of(target)

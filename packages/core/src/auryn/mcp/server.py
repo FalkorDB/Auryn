@@ -553,7 +553,7 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         if not deps:
             empty = {"graph": gname, "root": root, "dependencies": 0, "known_cves": 0, "reachable_count": 0,
                      "unknown_count": 0, "filtered_unreachable": 0, "reachable": [], "unknown": [],
-                     "hint": f"no dependency manifests under {root}"}
+                     "hint": f"no dependencies found in readable manifests under {root}"}
             if errors:  # every manifest failed to parse -> incomplete, never a clean empty result
                 empty["incomplete"] = True
                 empty["warning"] = (f"{len(errors)} manifest(s) could not be read, so nothing was checked. "
