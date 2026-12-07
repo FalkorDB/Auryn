@@ -7,6 +7,52 @@ All notable changes to Auryn are documented here. The format is based on
 ## [Unreleased]
 
 ### Added
+- **C++: member and constructor calls resolve by the receiver's declared type.** The fast pass now
+  reads the static type of a call's receiver from the declarations in scope: locals (`Foo x;`,
+  `Foo x(..)`, `Foo* p = ..`, `auto p = new Foo`, `auto p = std::make_unique<Foo>(..)`,
+  `auto x = Foo{..}`), parameters (incl. `const Foo&`), lambda and `catch` parameters, range-for
+  variables, `static_cast<Foo*>(..)` and `this->field_`, with inner blocks shadowing outer ones.
+  `x.m()` / `p->m()` (through `*`, `unique_ptr`, `shared_ptr`, `optional`) reaches the project
+  class's method; on a class outside the project it is a `CALLS` to an `extern://cpp/<Type>::m`
+  placeholder (`extern://cpp/std::string::size`, `extern://cpp/lib::Client::send`), the same shape a
+  `Client::create()` call already named. `Foo x(..)` / `Foo x{..}` / `new Foo(..)` of an outside class
+  calls `extern://cpp/<Type>::<Type>`. A `Foo(..)` temporary of a project class calls its constructor
+  (or nothing, for an implicit one) instead of an `extern://cpp/Foo` placeholder. `Foo s();` declares
+  a function, so it constructs nothing. A using-declaration or namespace alias qualifies the name
+  (`using lib::Client;`, `fs::path`) from where it appears to the end of its block, survives a
+  reopened namespace, and also qualifies a bare call or the head of a qualified name
+  (`Client::create()` -> `extern://cpp/lib::Client::create`). A qualified call's placeholder keeps the
+  whole written qualifier (`a::b::f`, not `b::f`). A field's type is
+  read in the class's own context. A template parameter shadows an import. A `using namespace`
+  directive is not applied, since it can't say where a name comes from. A written qualifier must
+  match: `std::string` never lands on a project `string`, and `::Client` never lands on `app::Client`.
+  Names are looked up the way C++ does it: relative to the caller's enclosing namespaces and classes,
+  innermost first, then globally. A leading `::` is kept on calls and using-declarations, and a
+  namespace-scope alias or using-declaration resolves from the scope where it was declared. An
+  unqualified type found in no enclosing scope binds only when it is the project's single type of that
+  name. A qualified call never falls back to a same-named function in another namespace; a dependent
+  `T::m()`, a `this->m()` the class doesn't declare, and a `Q::m()` on a project class without `m` bind
+  nothing. `auto x = Widget(1)` types `x` only when the call constructs a `Widget`, not when a function
+  named `Widget` answers it, and `Widget make(Arg);` with a project type `Arg` declares a function.
+  When the type can't be read (`auto x = obj.get()`, `a.b.m()`, `get().m()`, a template parameter)
+  the call binds nothing: it no longer falls back to a same-named method of the calling class or a
+  project free function, or to a bare `extern://cpp/m` placeholder. A callable now records, in a
+  hidden `_resolution_refs` property (not an edge), every project class its calls go through, even when
+  that class lacks the member. Incremental resync uses it to re-resolve an untouched caller when that class gains a member, loses one, leaves
+  the project, or is displaced by a same-named class in the caller's namespace. It also re-resolves
+  the caller when a placeholder's class enters the project. On leveldb (a full fast-pass ingest,
+  counting `CALLS` edges out of C++ callables in the graph, main -> this change): `CALLS` 3,200 ->
+  3,750; calls reaching a project method 666 -> 939; calls to `extern://cpp/` placeholders 1,844 ->
+  2,187, of them to `std::` 167 -> 607; placeholder nodes 304 -> 380. An out-of-line definition now
+  belongs to the class its whole owner scope names (template arguments dropped), else to the namespace
+  it names when the project declares one (`void app::f() {}` is `app::f`), else it stays in the
+  namespace it is written in; never to a same-named class elsewhere. A `::f()` call binds only a
+  global `f`. Until export-macro classes (`class LEVELDB_EXPORT DB`) are parsed, which is a known gap,
+  `DB::Open(..)` calls name the placeholder `extern://cpp/DB::Open`, and calls through such a class
+  (`it->Next()` on a `leveldb::Iterator`) reach nothing. Other known gaps: calls do not reach inherited methods,
+  members through a typedef, default construction (`Foo x;`), or the right overload (the first by id
+  wins). C++ methods carry no `linkage_key`, so a member placeholder does not heal across
+  repositories.
 - **GraphQL seam — new `auryn-graphql` plugin (#951).** A client's GraphQL operation now links to
   the resolver that serves it, across languages and repos. Each schema root field
   (`Query`/`Mutation`/`Subscription`) is an `APIEndpoint` keyed by its coordinate (`route`
@@ -81,6 +127,40 @@ All notable changes to Auryn are documented here. The format is based on
 
 ### Fixed
 - **`ask` no longer answers for a project named in passing.** `who calls delete_if_exists (oslo.utils fileutils)` answered for the `oslo.utils` Project ("no callers") because the function name was ambiguous and the project name was the first unique hit. Names in the question that say where a symbol lives (code-like names, or words after `in`/`under` or in parentheses) now narrow an ambiguous subject, matched as whole segments of its qualified name or file path (split on `.`, `/`, `::`, `#` and `\`, so C++, Rust, Java and PHP names narrow too); a place that matches none of the candidates, or two places that disagree, leave the list of candidates. A uniquely resolved Project/Module/Package/File/Namespace/Crate is passed over when the question writes it as a place (`in X`, `(X)`) or it places a code-like callable the question names (and doesn't exclude), wherever it sits in the question, so `show usage of oslo_utils.fileutils` still answers for the module. A name after `from` says where the callers are, so it does not narrow (`who calls delete_if_exists from nova.utils`), and `in images.py` is not a place cue for `images`. A place named right after an excluding or alternative word (`excluding nova`, `not in nova`, `apart from nova`, `oslo.utils or nova`) is not used to narrow: the question gets the list of candidates. In a path question a module stays an endpoint, even one that holds the other end (`path from fetch_image to images`), unless the question marks it as a place (`in X`, `(X)`).
+- **Java: a call on a local variable or parameter resolves on its declared type.** `Store s = …;
+  s.put(x)` used to edge to whichever project method was named `put`, or to nothing when the project
+  had none. The fast pass now types an identifier receiver the way Java looks it up: a local or
+  parameter in scope (`Foo x`, `final Foo x`, `var x = new Foo()` / `(Foo) y`, for-each, catch,
+  try-with-resources, typed lambda parameters, `instanceof` / `case` patterns where the pattern
+  matched; inner blocks shadow outer names and fields), then a field declared on the calling class,
+  then a type name for a static `Type.m()`. The call binds to that type's method, or to the nearest
+  project supertype's (superclasses first, then interfaces; a supertype name shared by two project
+  types ends the search, since only imports could tell them apart; among interfaces, an interface overridden by another declaring
+  interface is skipped, and unrelated ones give no edge; a superclass's private method is not inherited:
+  only its visible overloads are candidates, and none gives no edge), or to an `extern://java/<fqcn>#<m>`
+  placeholder when the type isn't in the project (`Map<..> m; m.put(..)` -> `java.util.Map#put`). A
+  type pinned by an import or written qualified (`import a.Store`, `java.util.List<..>`) binds only
+  the project type of that fqcn, never a same-named one in another package; a nested `Outer.Inner`
+  binds only the `Inner` nested in the `Outer` that name means there (a member type, else a top-level
+  type), never another package's `Outer.Inner`; an unqualified name prefers a member type of the calling
+  class or its enclosing classes, even over an import; `new Outer.Inner()` creates that nested type (`new p.@A Foo()` is `p.Foo`); and a nested type's public method carries the
+  `linkage_key` a consumer's placeholder uses (`p.Outer.Inner#m`, was `p.Inner#m`). A receiver whose type
+  can't be read from its declaration (`var x = foo()`, an untyped lambda parameter, a type variable
+  `T`, the enclosing class's too) gets no edge instead of a guess. A field inherited from a superclass
+  is not typed yet and keeps the old name match, as does a `CONSTANT_CASE` receiver (`LOG.info()`). A
+  field typed `List<Store>` now resolves on `List`, not on `Store`. On gson's main sources: 544 wrong
+  project `CALLS` removed (e.g. `buffer.toString()` on a `StringBuilder` went to
+  `FieldAttributes.toString`), 307 correct ones added (`in.peek()` -> `JsonReader.peek`), and 434 more
+  calls reach a JDK/external placeholder. An incremental resync re-resolves such a caller when the
+  receiver's type, or a supertype it was looked up on, is added, removed or re-parented, or gains or
+  loses the called method or changes its accessibility; it also re-resolves a caller left on a placeholder (`extern://java/Store#put`
+  or `extern://java/com.lib.Client#send`) when that type is added to the project, which fixes the same
+  staleness for `new Store()` and `Store.m()`. A new overload of the called method counts as a change.
+  Two methods whose names differ only by case share one node, named by the first; a call spelled like
+  the other gets no edge. A method turned private loses its stale `linkage_key` on resync.
+  These callers are found through the resolution refs every callable now records (shared with Rust).
+  An existing graph picks up the new call resolution as its files change; to refresh it all at once,
+  `auryn forget` the repo (this drops its graph, embeddings included) and ingest it again.
 - **C#: a call on a local variable resolves through the variable's type, never its name.** The
   tree-sitter pass made `var client = new HttpClient(); client.GetAsync(url)` a call of
   `extern://csharp/client.GetAsync` (the variable name as the type), and bound an untyped

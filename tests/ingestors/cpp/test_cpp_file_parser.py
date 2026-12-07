@@ -311,3 +311,46 @@ def test_blank_line_between_comment_and_decl_is_not_doc():
         """
     )
     assert next(f for f in rf.functions if f.name == "loose").doc == ""
+
+
+def test_calls_carry_the_receivers_declared_type_by_scope():
+    rf = _parse(
+        """
+        using lib::Client;
+        namespace fs = std::filesystem;
+        template <typename T>
+        int f(const Foo& r, Bar* b) {
+            using namespace std;
+            r.go();
+            { Baz r; r.go(); }
+            auto p = new Foo(1);
+            p->go();
+            auto q = make();
+            q.go();
+            a.b.go();
+            for (const Item& it : items) { it.go(); }
+            [](Qux& z) { z.go(); };
+            other.go();
+            Foo built(1, 2);
+            return 0;
+        }
+        """
+    )
+    fn = rf.functions[0]
+    got = {(c.name, c.receiver, c.receiver_type, c.type_guess, c.arrow, c.is_new) for c in fn.calls}
+    assert ("go", "r", "const Foo&", False, False, False) in got      # the parameter (through `&`)
+    assert ("go", "r", "Baz", False, False, False) in got             # shadowed in the inner block
+    assert ("go", "p", "Foo *", False, True, False) in got            # `auto p = new Foo`
+    assert ("go", "q", "make", True, False, False) in got             # `auto q = make()`: a guess
+    assert ("go", None, "", False, False, False) in got               # receiver expression: unknown
+    assert ("go", "it", "Item &", False, False, False) in got         # range-for variable (cv dropped)
+    assert ("go", "z", "Qux&", False, False, False) in got            # lambda parameter
+    assert ("go", "other", None, False, False, False) in got          # not a local: a field, maybe
+    assert ("Foo", None, "Foo", False, False, True) in got            # `Foo built(1, 2)` constructs
+    assert fn.type_parameters == ["T"]
+    assert fn.usings.declarations == ("::lib::Client",)  # a file-scope import, rooted where it was declared
+    assert fn.usings.aliases == (("fs", "::std::filesystem"),)
+    assert fn.usings.directives == ()               # a body `using` is block-scoped: not the callable's...
+    baz = next(c for c in fn.calls if c.receiver_type == "Baz")
+    assert baz.usings.directives == ("std",)        # ...it rides on the locals declared after it
+    assert next(c for c in fn.calls if c.receiver_type == "const Foo&").usings is None  # a param: the callable's
