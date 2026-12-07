@@ -81,6 +81,41 @@ All notable changes to Auryn are documented here. The format is based on
 
 ### Fixed
 - **`ask` no longer answers for a project named in passing.** `who calls delete_if_exists (oslo.utils fileutils)` answered for the `oslo.utils` Project ("no callers") because the function name was ambiguous and the project name was the first unique hit. Names in the question that say where a symbol lives (code-like names, or words after `in`/`under` or in parentheses) now narrow an ambiguous subject, matched as whole segments of its qualified name or file path (split on `.`, `/`, `::`, `#` and `\`, so C++, Rust, Java and PHP names narrow too); a place that matches none of the candidates, or two places that disagree, leave the list of candidates. A uniquely resolved Project/Module/Package/File/Namespace/Crate is passed over when the question writes it as a place (`in X`, `(X)`) or it places a code-like callable the question names (and doesn't exclude), wherever it sits in the question, so `show usage of oslo_utils.fileutils` still answers for the module. A name after `from` says where the callers are, so it does not narrow (`who calls delete_if_exists from nova.utils`), and `in images.py` is not a place cue for `images`. A place named right after an excluding or alternative word (`excluding nova`, `not in nova`, `apart from nova`, `oslo.utils or nova`) is not used to narrow: the question gets the list of candidates. In a path question a module stays an endpoint, even one that holds the other end (`path from fetch_image to images`), unless the question marks it as a place (`in X`, `(X)`).
+- **C#: a call on a local variable resolves through the variable's type, never its name.** The
+  tree-sitter pass made `var client = new HttpClient(); client.GetAsync(url)` a call of
+  `extern://csharp/client.GetAsync` (the variable name as the type), and bound an untyped
+  `x.Save()` to whichever project `Save` sorted first. Locals and parameters are now typed from
+  their declarations, with block scoping and shadowing of same-named fields: `Foo x`, `var x = new
+  Foo<T>()`, target-typed `Foo x = new()`, casts and `as`, `foreach (Foo f ...)`, `using var` /
+  `using (...)`, `catch (FooException e)`, `out Foo x`, `is Foo f`, typed lambda parameters. A call
+  on one resolves like a call on a typed field: to the one instance method of the type (or of its
+  nearest project base class, or nearest base interface when the receiver is an interface) that
+  can take the call's arguments, the type looked up through the
+  caller's namespace (nearest first) and `using`s, by full name when written qualified, and by
+  generic arity. A call on an external type becomes a placeholder; a project type that lacks a
+  fitting method, several fitting overloads, or a name that could mean two types, gets no edge. Project extension methods called as
+  `x.Ext()` are left to the Roslyn deep pass (no edge, and no placeholder for that name). Placeholder ids are namespace-qualified where
+  the file's `using`s (incl. aliases, `global using` and the SDK's implicit usings; a namespace block's
+  `using`s only inside that block) settle it for
+  well-known types, so they match the Roslyn deep pass: `extern://csharp/System.Net.Http.HttpClient.GetAsync`,
+  `System.Console.WriteLine`, `System.String.Trim`, `int.Parse` → `System.Int32.Parse`. Other external
+  types stay bare (`Widget.Spin`), as before. A receiver whose type isn't known (`var x = Make()`, `x =>`)
+  follows the Rust fast pass's rule (#884/#919): it binds only if the arity-fitting project methods
+  of that name are on one type and the name isn't a common BCL method (`Add`, `ToString`, `Where`,
+  ...); otherwise the call stays unresolved, with no placeholder. An undeclared capitalized receiver
+  (`Console`, an external base's `Response`) never binds a project method by name. Also: `AddScoped<IFoo, Foo>()` is a call of `AddScoped` (type arguments used to be
+  part of the name, so it never bound), and a receiver typed `List<Repo>` no longer binds to a
+  `Repo` method. On eShopOnWeb (254 files) / MediatR (160): variable-name placeholders 153 / 384 → 0;
+  fast placeholders whose id matches a Roslyn placeholder 0 of 55 / 0 of 160 → 32 / 82; external
+  CALLS 598 / 1242 → 428 / 695; project CALLS 254 / 675 → 242 / 490. The dropped project edges were
+  mostly arbitrary picks among same-named methods (`licenseValidator.Validate` → a test class's
+  `Validate`, `mediator.Send` → a test mediator), calls with several overloads of the right
+  arity (`mediator.Send(..)` on `ISender`'s three `Send`s), and extension-method calls (`services.AddMediatR()`,
+  `type.IsConcrete()`, `json.FromJson<T>()`), which the deep pass binds by type. Existing graphs pick up the new ids on the next
+  resync to a new commit: C# recomputes the whole project, removes the stale `CALLS` and deletes
+  placeholders left with no callers. Cross-repo healing (ADR 0004) is unaffected: real methods keep
+  their fully-qualified `linkage_key`, and the only placeholders that changed spelling are the
+  well-known types now qualified the way a real definition is keyed.
 - **Rust deep call attribution uses source columns.** Calls reported by rust-analyzer, including
   calls inside macros, attach to the function that contains them when several functions share a
   line. Declaration ranges distinguish same-named definitions with distinct SCIP symbols.
@@ -109,6 +144,19 @@ All notable changes to Auryn are documented here. The format is based on
 - **Rust incremental: moving a methodless impl no longer leaves a stale `IMPLEMENTS` edge.** Editing
   `impl Marker for Pool {}` into `impl Marker for Other {}` kept `Pool IMPLEMENTS Marker` when `Pool`'s
   own file was not re-synced. The read-back now claims every impl edge the edited file authored.
+- **Rust method IDs distinguish specialized impls.** Written receiver reference qualifiers and
+  generic arguments distinguish impl methods with the same name and signature, so `Slot<u8>::read`
+  and `Slot<String>::read` are two nodes (`..method.read()#impl=%3Cu8%3E`) and each caller reaches
+  only the body for the arguments it spells. The arguments are keyed as written, so two different
+  types brought into scope under the same spelling (`a::Foo` and `b::Foo` in `Slot<Foo>`) still
+  share an id. Ambiguous specialized calls stay unresolved in fast mode. Rust-analyzer can recover
+  their edges during a deep ingest. An incremental resync re-decides an untouched caller when a
+  candidate is added, removed, re-identified or reshaped: a caller bound to a sibling is found by its
+  `CALLS` edge, one left unresolved records the tie (`Slot::read`) in its internal resolution refs
+  (`_resolution_refs`), and a method call on a receiver of unknown type records its name
+  (`*::read`), since every project method of that name decides it. An existing graph picks up the
+  new IDs as their files change; to refresh them all at once, `auryn forget` the repo (this drops its
+  graph, embeddings included) and ingest it again with its original options.
 - **Rust: a call to an external type's method no longer loses its edge when the type is named two
   ways.** `Arc::clone(&a)` made its `extern://rust/Arc::clone` placeholder a `Function` and
   `self.a.clone()` made the same id a `Method`; the node is written once, so the call site whose
