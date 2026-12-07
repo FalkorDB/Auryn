@@ -558,7 +558,18 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             name=txt(name) if name is not None else "",
             type_name=simple_type_name(type_node) or "",
             is_pointer=type_node is not None and type_node.type == "pointer_type",
+            type_arity=receiver_arity(type_node),
         )
+
+    def receiver_arity(node) -> int:
+        """How many generic args the receiver type carries (`*Stack[T, U]` -> 2; 0 when not generic)."""
+        while node is not None and node.type in ("pointer_type", "parenthesized_type"):
+            node = next(iter(node.named_children), None)
+        if node is None or node.type != "generic_type":
+            return 0
+        args = fieldn(node, "type_arguments") or next(
+            (c for c in node.named_children if c.type == "type_arguments"), None)
+        return len(args.named_children) if args is not None else 0
 
     def build_function(node, receiver) -> RawFunction:
         params = parameters(fieldn(node, "parameters"))

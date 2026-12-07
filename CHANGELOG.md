@@ -56,7 +56,7 @@ All notable changes to Auryn are documented here. The format is based on
 - **Call-site evidence for every language (#950).** A CALLS edge now carries `lines`, the sorted
   1-based lines of the call sites that produced it (capped at 20), in Rust, Go, Java, Kotlin,
   TypeScript, C#, PHP, C, C++, CUDA, Bash, Julia, Ruby, Swift and PL/SQL -- before, only Python
-  wrote them, so `ask`, compact `locate` and `get_context` could cite a call site
+  wrote them, so `ask` and compact `locate` could cite a call site
   (`call L733: ...`) only for Python callers. The line is the callee identifier's (the method name
   on a continuation line, the last segment of `a::b::f()`), and calls of one target merge into one
   edge. The deep passes keep it too: the shared SCIP resolver (Rust, Go, Java, TypeScript, C++)
@@ -68,9 +68,10 @@ All notable changes to Auryn are documented here. The format is based on
   fast edges carry lines; every sampled Rust and C line contains the callee's name, and 99.6% of
   rust-analyzer deep-edge lines do (the rest are real `Index`/`Deref` operator calls and
   `use ... as` aliases). Not covered: the optional PL/SQL C++ accelerator (`plsql_accel`) reports
-  no call positions, so with it installed PL/SQL edges carry none.
-- **Swift: a call on the right of a binary operator is no longer dropped.** tree-sitter-swift parses
-  `return a + helper()` as a call whose callee is `a + helper`, so `helper` got no CALLS edge.
+  no call positions, so with it installed PL/SQL edges carry none; and C++ template calls
+  (`f<int>()`) are still not captured at all. An existing graph gains `lines` as its files change;
+  to refresh it all at once, `auryn forget` the repo (this drops its graph, embeddings included)
+  and ingest it again.
 - **GraphQL seam — new `auryn-graphql` plugin (#951).** A client's GraphQL operation now links to
   the resolver that serves it, across languages and repos. Each schema root field
   (`Query`/`Mutation`/`Subscription`) is an `APIEndpoint` keyed by its coordinate (`route`
@@ -144,6 +145,9 @@ All notable changes to Auryn are documented here. The format is based on
   http2.Framer.ReadFrame` now resolves end-to-end.
 
 ### Fixed
+
+- **Swift: a call on the right of a binary operator is no longer dropped.** tree-sitter-swift parses
+  `return a + helper()` as a call whose callee is `a + helper`, so `helper` got no CALLS edge.
 - **Java: a call on a local variable or parameter resolves on its declared type.** `Store s = …;
   s.put(x)` used to edge to whichever project method was named `put`, or to nothing when the project
   had none. The fast pass now types an identifier receiver the way Java looks it up: a local or

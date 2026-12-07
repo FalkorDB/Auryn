@@ -519,3 +519,13 @@ def test_a_deep_edge_from_a_caller_defined_in_two_files_carries_no_lines():
     occs = [_occ(_sym("main"), 0, is_def=True), _occ(_sym("target"), 2), _occ(_sym("target"), 19, is_def=True)]
     edges = resolve_calls(_index(_FILE, occs), [caller_a, caller_b, target], require_call_site=True).edges
     assert [(e.from_key["id"], e.to_key["id"], e.properties["lines"]) for e in edges] == [("main", "target", None)]
+
+
+def test_a_deep_edge_from_a_caller_flagged_multi_file_carries_no_lines():
+    # A producer that keeps ONE location per id (C++ free functions, a repeated Java type) flags an id with
+    # bodies in several files: the deep edge must give `lines: None` like the fast pass, not keep one file's.
+    caller = replace(_loc("run", "run", 1, 5, {("target", 3)}), multi_file=True)
+    target = _loc("target", "target", 20, 21)
+    occs = [_occ(_sym("run"), 0, is_def=True), _occ(_sym("target"), 2), _occ(_sym("target"), 19, is_def=True)]
+    edges = resolve_calls(_index(_FILE, occs), [caller, target], require_call_site=True).edges
+    assert [(e.from_key["id"], e.to_key["id"], e.properties["lines"]) for e in edges] == [("run", "target", None)]

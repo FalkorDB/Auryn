@@ -97,6 +97,10 @@ class CallableLocation:
     source_range: ScipRange | None = None
     """Optional half-open declaration span with 0-based rows and columns in the indexer's encoding.
     When supplied, a definition or call reference must lie inside the span to match this callable."""
+    multi_file: bool = False
+    """True when this id has bodies in more than one file even though the producer reports a single location
+    for it (C++ keeps one location per free-function id; Java one per repeated type). Its deep CALLS then
+    carry `lines: None`, as the fast pass gives them -- the same as when two locations name two files."""
 
 
 @dataclass
@@ -482,13 +486,17 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
                     {"resolution": "resolved"},
                 ))
 
-    # A caller id several files define (two `fn main`, a Go `init` per file) is one node, and a line means
-    # nothing without its file: such edges carry `lines: None`, as the fast passes give them -- an explicit
-    # null, so this deep write clears rather than keeps a value on the merged edge.
+    # A caller id several files define (two `fn main`, a Go `init` per file, or one location flagged
+    # `multi_file`) is one node, and a line means nothing without its file: such edges carry `lines: None`,
+    # as the fast passes give them -- an explicit null, so this deep write clears rather than keeps a value
+    # on the merged edge.
     caller_files: dict[str, set[str]] = defaultdict(set)
+    # getattr: a language may pass its own duck-typed location class (Rust does) without this field.
+    multi_file = {loc.id for loc in locations if getattr(loc, "multi_file", False)}
     for loc in locations:
         caller_files[loc.id].add(_norm_path(loc.rel_path))
     for (caller_id, _), edge in edges.items():
         lines = sorted(set(edge.properties["lines"]))[:MAX_CALL_LINES]
-        edge.properties["lines"] = lines if len(caller_files[caller_id]) == 1 else None
+        single = len(caller_files[caller_id]) == 1 and caller_id not in multi_file
+        edge.properties["lines"] = lines if single else None
     return DeepCalls(list(edges.values()), dict(seen_by_caller), covered_ids, metrics, impl_edges)

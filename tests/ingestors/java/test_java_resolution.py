@@ -713,10 +713,28 @@ def test_a_calls_edge_carries_every_call_site_line_of_its_target():
             "  int caller(G a) {\n"                          # 3
             "    int x = a\n"                                # 4
             "        .run();\n"                              # 5
-            "    return x + run() + this.run() + a.run();\n" # 6
+            "    return x + run()\n"                         # 6: bare call
+            "      + this.run()\n"                           # 7: `this` receiver
+            "      + a.run();\n"                             # 8: typed-parameter receiver
             "  }\n"
             "}\n"
         ),
     })
     calls = _edges(edges, "CALLS")
-    assert calls[("~.class.g.method.caller(g)", "~.class.g.method.run()")]["lines"] == [5, 6]
+    # Each call shape sits on its own line, so dropping any one of them changes `lines`.
+    assert calls[("~.class.g.method.caller(g)", "~.class.g.method.run()")]["lines"] == [5, 6, 7, 8]
+
+
+def test_a_type_two_files_define_is_defined_by_both_and_its_calls_carry_no_lines():
+    """Javac rejects a repeated FQN, source trees still carry one: the first file by path wins the node, the
+    other keeps a File-DEFINES->type edge (what a resync follows to re-reduce it), and with no single body the
+    CALLS carry `lines: None` -- in the deep pass's locations too (multi_file)."""
+    dup = "package p;\nclass Dup {\n%s  int f() { return g(); }\n  int g() { return 1; }\n}\n"
+    files = {"p/A.java": dup % "", "p/B.java": dup % "\n"}
+    nodes, edges = _resolve(files)
+    assert sum(1 for n in nodes if n.key["id"].endswith("p.class.dup")) == 1
+    assert {k for k in _edges(edges, "DEFINES") if k[1] == "p.class.dup"} == {
+        ("~/file/p/A.java", "p.class.dup"), ("~/file/p/B.java", "p.class.dup")}
+    assert _edges(edges, "CALLS")[("p.class.dup.method.f()", "p.class.dup.method.g()")]["lines"] is None
+    raw = [parse_source(src.encode(), path) for path, src in files.items()]
+    assert all(loc.multi_file for loc in resolution.callable_locations(raw, _PROJ))

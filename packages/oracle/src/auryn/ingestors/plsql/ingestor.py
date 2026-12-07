@@ -512,9 +512,9 @@ class PLSQLIngestor(BaseIngestor):
         schema_id = f"{database_id}.{owner.lower()}"
 
         # One CALLS edge per (caller, target) carrying the line of every call site that reached it
-        # (`lines`) and the code of the first few (`site_code`). A catalog routine has no file: its lines
-        # count within its own `source` (the ALL_SOURCE text parsed here, the node's `source` property),
-        # the same text get_context shows for it.
+        # (`lines`) and the code of the first few (`site_code`). A catalog caller has no file: its lines
+        # count within the catalog text parsed here -- the node's `source` property for a Function,
+        # Procedure or Trigger, its `body_source` property (the PACKAGE BODY text) for a Package.
         sites = parsed.call_sites if len(parsed.call_sites) == len(parsed.calls) else []
         call_edges: dict[str, GraphEdge] = {}
         call_codes: dict[str, dict[int, str]] = {}

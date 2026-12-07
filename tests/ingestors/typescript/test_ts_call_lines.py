@@ -24,8 +24,11 @@ function caller(a: Repo, b: Repo, c: Repo) {
 
 def _lines_by_target(src: str) -> dict:
     items = list(resolution.resolve([parse_source(src.encode(), "m.ts")], _PROJ))
-    return {(e.from_key["id"].rsplit("/", 1)[-1], e.to_key["id"].rsplit("/", 1)[-1]): e.properties.get("lines")
-            for e in items if type(e).__name__ == "GraphEdge" and e.rel_type == "CALLS"}
+    pairs = [((e.from_key["id"].rsplit("/", 1)[-1], e.to_key["id"].rsplit("/", 1)[-1]), e.properties.get("lines"))
+             for e in items if type(e).__name__ == "GraphEdge" and e.rel_type == "CALLS"]
+    got = dict(pairs)
+    assert len(got) == len(pairs), "one CALLS edge per (caller, target)"  # a duplicate would overwrite lines
+    return got
 
 
 def test_multiline_call_uses_the_callee_identifier_line_and_shapes_union():

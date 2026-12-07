@@ -803,3 +803,40 @@ def test_method_defined_in_two_cc_files_has_no_lines():
         "b.cc": '#include "w.hpp"\nint W::go() {\n  return helper();\n}\n',
     })
     assert list(_calls(edges, "go").values()) == [None]
+
+
+def test_inline_method_with_a_body_in_two_headers_has_no_lines():
+    """A class repeated in two headers, each with an inline `W::go()` body: two type entries, one body each,
+    but two bodies for the ONE method id -- so no `lines` (counted method-id-wide, not per entry)."""
+    w = "int helper();\nclass W {\npublic:\n%s  int go() { return helper(); }\n};\n"
+    _nodes_, edges = _resolve({"a.hpp": w % "", "b.hpp": w % "\n", "h.cc": "int helper() { return 1; }\n"})
+    assert set(_calls(edges, "go").values()) == {None}
+
+
+def test_method_declared_in_two_headers_with_one_body_keeps_lines():
+    """Declarations do not count: a class declared in two headers with ONE out-of-line body keeps its lines."""
+    w = "int helper();\nclass W {\npublic:\n  int go();\n};\n"
+    _nodes_, edges = _resolve({"a.hpp": w, "b.hpp": w,
+                               "w.cc": '#include "a.hpp"\nint helper() { return 1; }\nint W::go() {\n  return helper();\n}\n'})
+    assert list(_calls(edges, "go").values()) == [[4]]
+
+
+def test_new_expression_line_is_the_type_names_line():
+    """`new ns::\\n Widget()` anchors at `Widget`'s line, not the `ns::` qualifier's."""
+    raw = parse_source(b"void f() {\n  auto* p = new ns::\n    Widget();\n}\n", "a.cc")
+    assert [(c.name, c.lines) for c in raw.functions[0].calls if c.is_new] == [("Widget", [3])]
+
+
+def test_callable_locations_flag_callables_with_bodies_in_several_files():
+    """The deep pass keeps ONE location per free-function id (and keys a repeated method to one file), so it
+    flags ids with several bodies `multi_file`: their deep CALLS then carry no lines, matching the fast pass."""
+    raw = [parse_source(src.encode(), path) for path, src in {
+        "a.cc": "int run() { return 1; }\nint solo() { return run(); }\n",
+        "b.cc": "int run() {\n  return 2;\n}\n",
+        "p.hpp": "int run();\nclass W {\npublic:\n  int go() { return 1; }\n  int one();\n};\n",
+        "q.hpp": "class W {\npublic:\n\n  int go() { return 1; }\n  int one();\n};\n",
+        "w.cc": '#include "p.hpp"\nint W::one() { return 1; }\n',
+    }.items()]
+    flags = {_tail({"id": loc.id}): loc.multi_file for loc in resolution.callable_locations(raw, _PROJ)}
+    assert flags["~.func.run()"] and flags["~.class.w.method.go()"]
+    assert not flags["~.func.solo()"] and not flags["~.class.w.method.one()"]

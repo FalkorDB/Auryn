@@ -353,6 +353,19 @@ def _build_go(repo: GitRepo) -> list[str]:
     })
     shas.append(repo.commit("c15 move type Moved a.go->b.go (a.go kept); DEFINED_IN must retarget, no stale edge"))
 
+    # call-site `lines` (#950) on a METHOD a later file also defines (build-tagged twins): `func (c *Conn) Fd()`
+    # lives in fd_linux.go (its CALLS carry lines), then fd_windows.go -- a NEW file, Conn's own file untouched --
+    # defines the same method id. Full gives the conflated caller `lines: None`; incremental must pull the
+    # untouched fd_linux.go (an existing definer of a METHOD id the new file defines) to clear its lines too.
+    repo.write({
+        "tw/conn.go": "package tw\n\ntype Conn struct {\n\tn int\n}\n\nfunc sys() int {\n\treturn 1\n}\n",
+        "tw/fd_linux.go": "//go:build linux\n\npackage tw\n\nfunc (c *Conn) Fd() int {\n\treturn sys()\n}\n",
+    })
+    shas.append(repo.commit("c16 add package tw: Conn + method Fd (fd_linux.go) calling sys (lined)"))
+
+    repo.write({"tw/fd_windows.go": "//go:build windows\n\npackage tw\n\nfunc (c *Conn) Fd() int {\n\n\treturn sys()\n}\n"})
+    shas.append(repo.commit("c17 build-tag twin fd_windows.go defines Conn.Fd again -> its CALLS lose lines"))
+
     return shas
 
 
@@ -513,6 +526,20 @@ def _build_java(repo: GitRepo) -> list[str]:
         "MvOther.java": "package app;\n\npublic class MvOther {\n    public int o() {\n        return 1;\n    }\n}\n\nclass Moved {\n    int n;\n}\n",
     })
     shas.append(repo.commit("c23 move class Moved MvHolder.java->MvOther.java (both kept); DEFINED_IN retargets"))
+
+    # call-site `lines` (#950) on a type id two files define (javac rejects it; source trees still carry it):
+    # the first file by path wins the node, and with no single body its CALLS carry `lines: None`. Then ONLY the
+    # winner changes: incremental must still see the losing definer (else it re-emits the winner alone, with
+    # numeric lines); then the winner goes, and the loser's copy must take over as in a full build.
+    dup = "package app;\n\nclass Dup {{\n{pad}    int f() {{\n        return Util.helper2(1);\n    }}\n}}\n"
+    repo.write({"DupA.java": dup.format(pad=""), "DupB.java": dup.format(pad="\n")})
+    shas.append(repo.commit("c24 DupA.java + DupB.java both define app.Dup (no single body -> no lines)"))
+
+    repo.write({"DupA.java": dup.format(pad="\n\n")})
+    shas.append(repo.commit("c25 only the winning definer DupA.java changes (loser untouched)"))
+
+    repo.rm("DupA.java")
+    shas.append(repo.commit("c26 the winning definer goes; DupB.java's Dup takes over (with lines)"))
 
     return shas
 
@@ -1409,6 +1436,15 @@ def _build_cpp(repo: GitRepo) -> list[str]:
     # LATER commit than the first definer: the edge must lose its lines (explicit None, see above).
     repo.write({"perim2.cc": '#include "geo.hpp"\nnamespace geo {\ndouble Shape::perimeter() const { return scale(2.0); }\n}\n'})
     shas.append(repo.commit("c27 second .cc defines Shape::perimeter (already-lined caller) -> edges lose lines"))
+
+    # an INLINE method body in two headers (`W::go()` in w_a.hpp, then a second copy in a new w_b.hpp): two type
+    # entries for one W, each merging its own one body -- the method id has two bodies, so no lines.
+    w = '#pragma once\n#include "geo.hpp"\nnamespace geo {\nclass W {\n public:\n{pad}  double go() const { return scale(1.0); }\n};\n}\n'
+    repo.write({"w_a.hpp": w.replace("{pad}", "")})
+    shas.append(repo.commit("c28 w_a.hpp: inline W::go (one body -> lined)"))
+
+    repo.write({"w_b.hpp": w.replace("{pad}", "\n")})
+    shas.append(repo.commit("c29 w_b.hpp: a second inline W::go body -> its CALLS lose lines"))
 
 
     return shas

@@ -260,13 +260,13 @@ def test_two_call_shapes_to_one_target_union_into_one_edge():
     assert calls[0].properties["lines"] == [4, 5, 7, 8]
 
 
-def test_a_method_defined_in_two_files_is_emitted_once_with_its_own_lines():
-    # The same Method id from two files is emitted once (first definition wins), so its CALLS edge
-    # carries that one definition's call-site lines -- never a mix of both files' lines.
+def test_a_method_defined_in_two_files_gets_no_lines():
+    # The same Method id from two files is emitted once, but a line means nothing without its file,
+    # so its CALLS edge carries an explicit `lines: None` (as every other ingestor does).
     _, edges = _resolve({
         "a.swift": "struct S {\n    func helper() {}\n    func run() {\n        helper()\n    }\n}\n",
         "b.swift": "struct S {\n    func helper() {}\n\n\n    func run() {\n        helper()\n    }\n}\n",
     })
     calls = [e for e in edges if e.rel_type == "CALLS"]
     assert len(calls) == 1
-    assert calls[0].properties["lines"] == [4]
+    assert "lines" in calls[0].properties and calls[0].properties["lines"] is None

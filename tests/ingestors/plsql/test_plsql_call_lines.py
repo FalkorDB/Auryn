@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
-from auryn.ingestors.plsql import resolution
+import pytest
+
+from auryn.ingestors.plsql import resolution, source_analysis
 from auryn.ingestors.plsql.ingestor import PLSQLIngestor
 from auryn.ingestors.plsql.raw_model import RawTrigger
 from auryn.ingestors.plsql.source_analysis import parse_declarations, parse_unit
@@ -25,6 +27,13 @@ CREATE OR REPLACE PACKAGE BODY demo AS
   END run;
 END demo;
 """
+
+
+@pytest.fixture(autouse=True)
+def _pure_python_parse(monkeypatch):
+    # parse_declarations auto-selects the optional C++ accelerator, which returns no call positions;
+    # these assertions are about the pure-Python path's positions, so pin it.
+    monkeypatch.setattr(source_analysis, "_accel", None)
 
 
 def _calls(files):
@@ -75,3 +84,21 @@ def test_catalog_parse_unit_edge_carries_lines():
                                        {("S", None, "HELPER"): routine}))
     (calls,) = [e for e in edges if e.rel_type == "CALLS"]
     assert calls.properties["lines"] == [3, 4]
+
+
+def test_multiline_param_default_keeps_later_call_lines():
+    # A multi-line default expression is neutralized to `0` for the grammar; its newlines must survive,
+    # or every call after it reports a line too early.
+    src = (
+        "CREATE OR REPLACE PROCEDURE helper IS BEGIN NULL; END;\n"  # 1
+        "/\n"  # 2
+        "CREATE OR REPLACE PROCEDURE run(p DATE := add_months(\n"  # 3
+        "    sysdate,\n"  # 4
+        "    1)) IS\n"  # 5
+        "BEGIN\n"  # 6
+        "  helper;\n"  # 7
+        "END;\n"
+    )
+    raw = parse_declarations(src, "run.sql")
+    (run,) = [r for r in raw.routines if r.name.lower() == "run"]
+    assert run.call_sites == [(7, "helper;")]

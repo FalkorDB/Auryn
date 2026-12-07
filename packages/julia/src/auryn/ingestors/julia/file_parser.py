@@ -292,6 +292,9 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                         seen[key] = RawCall(name=nm, receiver=recv)
                         out.append(seen[key])
                     callee = n.named_children[0]
+                    # `Foo{Int}(...)`: the name is the type part, not the `{...}` (which may end lines later).
+                    while callee.type == "parametrized_type_expression" and callee.named_children:
+                        callee = callee.named_children[0]
                     seen[key].lines.append(callee.end_point[0] + 1)
             stack.extend(n.children)
         return out

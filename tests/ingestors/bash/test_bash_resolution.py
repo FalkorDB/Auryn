@@ -165,7 +165,7 @@ def test_calls_edge_unions_every_call_site_line_once_sorted():
     _, edges = _resolve({
         "app.sh": (
             "main() {\n"
-            "  git status; helper\n"          # 2: git and helper on the same line
+            "  git status; helper; helper\n"  # 2: git and helper (twice) on the same line
             "  FOO=1 \\\n"
             "    helper | git log\n"          # 4: command word is on the continuation line
             "  helper\n"                      # 5
@@ -178,3 +178,22 @@ def test_calls_edge_unions_every_call_site_line_once_sorted():
     assert len(calls) == 2
     assert by_target["app.sh.func.helper"] == [2, 4, 5]
     assert by_target[ids.extern_function_key("git").replace(_PROJ, "~")] == [2, 4]
+
+
+def test_function_redefined_in_one_file_unions_both_definitions_sites():
+    # Both definitions share one caller id; their sites must land on ONE edge (the graph writer's
+    # `SET r += props` would otherwise keep only the last definition's lines).
+    _, edges = _resolve({
+        "app.sh": (
+            "main() {\n"
+            "  helper\n"     # 2
+            "}\n"
+            "main() {\n"
+            "  helper\n"     # 5
+            "}\n"
+            "helper() { echo done; }\n"
+        )
+    })
+    calls = [e for e in edges if e.rel_type == "CALLS"]
+    assert len(calls) == 1
+    assert calls[0].properties["lines"] == [2, 5]

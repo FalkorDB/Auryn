@@ -34,7 +34,7 @@ class RawRoutine:
     call_sites: list[tuple[int, str]] = field(default_factory=list, compare=False)
     """`(1-based file line of the callee, stripped code of that line)` per entry of `calls`, same order
     (the CALLS edge's `lines`/`site_code`). Empty from the C++ accelerator, which returns no positions --
-    hence compare=False, so the accelerator-parity contract (equal RawPlsqlFile) still holds."""
+    hence compare=False (`==` ignores it) and the accelerator-parity test excludes it explicitly."""
     table_refs: list[tuple[str, str]] = field(default_factory=list)  # (table_name, operation)
 
 
@@ -57,7 +57,7 @@ class RawTrigger:
     call_sites: list[tuple[int, str]] = field(default_factory=list, compare=False)
     """`(1-based file line of the callee, stripped code of that line)` per entry of `calls`, same order
     (the CALLS edge's `lines`/`site_code`). Empty from the C++ accelerator, which returns no positions --
-    hence compare=False, so the accelerator-parity contract (equal RawPlsqlFile) still holds."""
+    hence compare=False (`==` ignores it) and the accelerator-parity test excludes it explicitly."""
     table_refs: list[tuple[str, str]] = field(default_factory=list)
 
 

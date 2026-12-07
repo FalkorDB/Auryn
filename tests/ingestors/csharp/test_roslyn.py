@@ -352,3 +352,57 @@ def test_roslyn_calls_carry_their_call_site_lines(roslyn_tool_env, graph, tmp_pa
     rows = graph.query("MATCH (:Method {name:'Go'})-[c:CALLS]->(m:Method) RETURN m.name, c.lines "
                        "ORDER BY m.name").result_set
     assert rows == [["Run", [8, 9]], ["WriteLine", [10]]]
+
+
+_MERGE_DI_CS = """namespace Microsoft.Extensions.DependencyInjection {
+public interface IServiceCollection { }
+public static class Ext {
+    public static IServiceCollection AddScoped<TS, TI>(this IServiceCollection s) where TI : TS => s;
+}
+}
+namespace Acme {
+using Microsoft.Extensions.DependencyInjection;
+public interface IGreeter { string Greet(); }
+public class Greeter : IGreeter { public string Greet() => ""; }
+public static class Startup {
+    public static void Configure(IServiceCollection s) { s.AddScoped<IGreeter, Greeter>(); }
+}
+public class Caller {
+    public void Go(IGreeter viaInterface, Greeter direct) {
+        direct.Greet();
+        viaInterface.Greet();
+    }
+}
+}
+"""
+_PART_A_CS = "namespace Acme {\npublic partial class P {\n    public void Helper() { }\n    public void Run() {\n        Helper();\n    }\n}\n}\n"
+_PART_B_CS = "namespace Acme {\npublic partial class P {\n    public void run() {\n\n        Helper();\n    }\n}\n}\n"
+
+
+def test_roslyn_one_calls_edge_per_emitted_pair_unions_or_drops_lines(roslyn_tool_env, graph, tmp_path):
+    """#950: a caller calling an implementation both directly and through its DI-registered interface gets
+    ONE edge to it, with both sites (the writer merges a pair's props, so two emissions would lose one's lines);
+    `Run()` and `run()` in two files of a partial class share a caller id, so their edges carry no lines."""
+    origin = tmp_path / "MergeRepo"
+    origin.mkdir()
+    (origin / "Merge.csproj").write_text(_BFF_CSPROJ)
+    files = {"Di.cs": _MERGE_DI_CS, "PartA.cs": _PART_A_CS, "PartB.cs": _PART_B_CS}
+    for name, text in files.items():
+        (origin / name).write_text(text)
+    repo = git.Repo.init(str(origin), initial_branch="main")
+    with repo.config_writer() as cw:
+        cw.set_value("user", "email", "t@e.com")
+        cw.set_value("user", "name", "T")
+    repo.index.add(["Merge.csproj", *files])
+    commit = repo.index.commit("init").hexsha
+    sync(GraphWriter(graph), GitCSharpProjectConfig(repo_uri=str(origin), project_name="Merge"),
+         ref=commit, cache_root=tmp_path / "cache", engine="roslyn")
+
+    assert graph.query(
+        "MATCH (:Method {name:'Go'})-[c:CALLS]->(:Method {name:'Greet'})<-[:HAS_METHOD]-(:Class {name:'Greeter'}) "
+        "RETURN c.lines, c.resolution"
+    ).result_set == [[[16, 17], "di-resolved"]]
+    assert graph.query(
+        "MATCH (:Class {name:'P'})-[:HAS_METHOD]->(:Method)-[c:CALLS]->(:Method {name:'Helper'}) "
+        "RETURN DISTINCT c.lines"
+    ).result_set == [[None]]

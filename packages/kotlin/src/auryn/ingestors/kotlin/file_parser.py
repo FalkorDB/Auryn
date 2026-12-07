@@ -270,10 +270,6 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 ident = c  # the last identifier is the member being accessed
         return ident
 
-    def _nav_member(nav) -> str | None:
-        ident = _nav_member_node(nav)
-        return txt(ident) if ident is not None else None
-
     def _nav_receiver(nav) -> str | None:
         first = nav.child(0)
         if first is None:

@@ -80,6 +80,8 @@ class RawReceiver:
     name: str  # the receiver variable, e.g. "s" (Go's `this`); "" if omitted (`func (Store) F()`)
     type_name: str  # the receiver's owner type name, stripped of `*` and generic args ("Store")
     is_pointer: bool = False  # `func (s *Store)` vs `func (s Store)`
+    type_arity: int = 0  # generic args on the receiver type (`Stack[T, U]` -> 2): with type_name, the owner
+    # type's id up to its kind, so a method's id is derivable from this file alone (incremental.py)
 
 
 @dataclass

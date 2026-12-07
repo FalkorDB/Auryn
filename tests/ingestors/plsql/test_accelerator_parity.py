@@ -59,10 +59,25 @@ _SAMPLES = {
 }
 
 
+# Call positions (`call_sites`, the source of the CALLS edge's `lines`/`site_code`) are produced only by the
+# pure-Python path -- the accelerator returns none, and resolution omits `lines` then. Not part of parity.
+_POSITION_ONLY_FIELDS = frozenset({"call_sites"})
+
+
+def _without_positions(value):
+    if isinstance(value, dict):
+        return {k: _without_positions(v) for k, v in value.items() if k not in _POSITION_ONLY_FIELDS}
+    if isinstance(value, (list, tuple)):
+        return type(value)(_without_positions(v) for v in value)
+    return value
+
+
 @pytest.mark.parametrize("name", list(_SAMPLES))
 def test_accelerator_matches_python_extraction(name, monkeypatch):
     source = _SAMPLES[name]
     accel_result = sa.parse_declarations(source, f"{name}.sql")
     monkeypatch.setattr(sa, "_accel", None)
     python_result = sa.parse_declarations(source, f"{name}.sql")
-    assert dataclasses.asdict(accel_result) == dataclasses.asdict(python_result)
+    assert _without_positions(dataclasses.asdict(accel_result)) == _without_positions(
+        dataclasses.asdict(python_result)
+    )

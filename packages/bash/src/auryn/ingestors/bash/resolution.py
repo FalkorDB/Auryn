@@ -115,10 +115,13 @@ def _resolve(
     emitted_externs: set[str] = set()  # placeholder ids emitted this pass (dedup, ADR 0004)
 
     for rf in raw_files:
+        # One CALLS edge per (caller, target), carrying the line of every call site that reached it.
+        # Keyed by caller id across the file: a function redefined in the same file shares one id, so its
+        # definitions' sites must land on one edge (the writer's `SET r += props` would keep only the last).
+        edges_by_caller: dict[str, dict[str, GraphEdge]] = {}
         for fn in rf.functions:
             from_id = func_id_by[(rf.path, fn.name)]
-            # One CALLS edge per (caller, target), carrying the line of every call site that reached it.
-            edges: dict[str, GraphEdge] = {}
+            edges = edges_by_caller.setdefault(from_id, {})
             for call in fn.calls:
                 targets = sorted(func_ids_by_name.get(call.name, []))
                 if targets:  # resolved to a project function (bare-name, project-wide)
@@ -145,6 +148,7 @@ def _resolve(
                     })
                 edges[eid] = GraphEdge("CALLS", "Function", {"id": from_id}, "Function", {"id": eid},
                                        {"resolution": "external", "lines": list(call.lines)})
+        for edges in edges_by_caller.values():
             for edge in edges.values():
                 edge.properties["lines"] = sorted(set(edge.properties["lines"]))[:_MAX_CALL_LINES]
                 yield edge

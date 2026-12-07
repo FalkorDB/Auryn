@@ -135,6 +135,7 @@ def callable_locations(raw_files: list[RawFile], project_id: str):
         for rt in rf.types:
             _flatten(rt, fid, scope_root, None, rf.package, entries, module)
     seen_tids: set[str] = set()  # keep-first dedup, matching _resolve
+    dup_tids = {t for t, n in Counter(e.type_id for e in entries).items() if n > 1}  # no lines, as _resolve
     entries = [e for e in entries if not (e.type_id in seen_tids or seen_tids.add(e.type_id))]
 
     out = []
@@ -149,7 +150,8 @@ def callable_locations(raw_files: list[RawFile], project_id: str):
             called = frozenset("<init>" if c.is_new else c.name for c in m.calls)
             called_sites = frozenset(("<init>" if c.is_new else c.name, c.line) for c in m.calls)
             out.append(CallableLocation(_method_id(e.type_id, m), "Method", rel,
-                                        m.line_start, m.line_end, name, called, called_sites))
+                                        m.line_start, m.line_end, name, called, called_sites,
+                                        multi_file=e.type_id in dup_tids))
     return out
 
 
@@ -190,7 +192,14 @@ def _resolve(raw_files: list[RawFile], project_id: str, seed: "JavaGraphIndex | 
     # A type id several files define (Java forbids it, but source trees can repeat one) emits only the first's
     # calls; a line means nothing without its file, so such a type's CALLS carry no call-site lines.
     dup_tids = {t for t, n in Counter(e.type_id for e in emit_entries).items() if n > 1}
-    emit_entries = [e for e in emit_entries if not (e.type_id in seen_tids or seen_tids.add(e.type_id))]
+    kept = [e for e in emit_entries if not (e.type_id in seen_tids or seen_tids.add(e.type_id))]
+    # Each losing definer still owns a File-DEFINES->type edge (provenance only: the node, its members and its
+    # edges are the winner's). It is what lets a resync find the loser when only the winner changes or goes, so
+    # the type re-reduces over BOTH definers -- the same winner, and no lines -- as a full build (#950).
+    winner_file = {e.type_id: e.file_id for e in kept}
+    loser_defines = sorted({(e.file_id, e.type_id) for e in emit_entries if e.file_id != winner_file[e.type_id]})
+    kind_of = {e.type_id: e.kind for e in kept}
+    emit_entries = kept
 
     # Resolution indices span emit entries + the graph-seeded non-emit symbols, so an emit file's
     # cross-file/cross-package reference still resolves to an untouched target.
@@ -222,6 +231,8 @@ def _resolve(raw_files: list[RawFile], project_id: str, seed: "JavaGraphIndex | 
     # the emit entries; seed entries exist purely as resolution targets.
     for e in emit_entries:
         yield from _emit_type_and_members(e, calls[e.type_id])
+    for file_id, type_id in loser_defines:
+        yield GraphEdge("DEFINES", "File", {"id": file_id}, kind_of[type_id], {"id": type_id})
     # Pass 2: cross-references. `emitted_externs` dedups placeholder nodes across the whole pass
     # so N callers of one JDK/other-repo method MERGE onto a single node (ADR 0004).
     emitted_externs: set[str] = set()

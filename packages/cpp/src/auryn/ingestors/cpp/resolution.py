@@ -214,10 +214,12 @@ def resolve(raw_files: list[RawFile], project_id: str) -> Iterator[GraphNode | G
     # Merge in-class declarations with out-of-line definitions -> one _MethodRec per method.
     methods_by_type: dict[str, list[_MethodRec]] = {}
     method_index: dict[str, list[_MethodIndexEntry]] = defaultdict(list)
+    method_bodies = _method_bodies(entries, {t: [md for _f, md in defs] for t, defs in defs_by_type.items()})
     for e in entries:
         recs = _merge_methods(e, [md for _f, md in defs_by_type.get(e.type_id, [])])
         methods_by_type[e.type_id] = recs
         for r in recs:
+            r.bodies = method_bodies[r.method_id]
             method_index[r.name].append(_MethodIndexEntry(e.type_id, r.method_id, r.kind, e.namespace))
 
     # Free functions (from files + degraded qualified defs), scoped to a namespace/project.
@@ -319,26 +321,33 @@ def callable_locations(raw_files: list[RawFile], project_id: str):
                 extra_functions.append((rf.path, owner_function(md, type_index, project_id, known_ns)[0]))
 
     out = []
+    method_bodies = _method_bodies(entries, defs_by_type)
     for e in entries:  # methods: merged decl+def (def-preferred line span), keyed to the def file
         for r in _merge_methods(e, defs_by_type.get(e.type_id, [])):
             fid = def_file.get(r.method_id, e.file_id)
             out.append(CallableLocation(r.method_id, "Method", path_by_fid.get(fid, ""),
                                         r.line_start, r.line_end, r.name,
-                                        frozenset(c.name for c in r.calls)))
+                                        frozenset(c.name for c in r.calls),
+                                        multi_file=method_bodies[r.method_id] > 1))
 
     # free functions (incl. degraded namespace-qualified defs): dedup by id, definition wins. Keep the
     # chosen record's file WITH it (the same (file, line span, calls) must stay together) -- separate
     # first-def / last-def bookkeeping would pair one body's span with another TU's file.
+    # The bodies are counted over EVERY definition, as the fast pass does: two .cc files defining `run()` keep
+    # one location here but are no single body, so the deep edges carry no lines either (multi_file).
     chosen: dict[str, tuple] = {}  # function_id -> (_FuncRec, def_file_id)
+    fn_bodies: dict[str, int] = defaultdict(int)
     for path, fn in [(rf.path, fn) for rf in raw_files for fn in rf.functions] + extra_functions:
         fr = _make_func_rec(fn, project_id)
+        fn_bodies[fr.function_id] += int(fn.is_definition)
         prev = chosen.get(fr.function_id)
         if prev is None or (fr.raw.is_definition and not prev[0].raw.is_definition):
             chosen[fr.function_id] = (fr, file_ids[path])
     for fr, fid in chosen.values():
         out.append(CallableLocation(fr.function_id, "Function", path_by_fid.get(fid, ""),
                                     fr.raw.line_start, fr.raw.line_end, fr.raw.name,
-                                    frozenset(c.name for c in fr.raw.calls)))
+                                    frozenset(c.name for c in fr.raw.calls),
+                                    multi_file=fn_bodies[fr.function_id] > 1))
     return out
 
 
@@ -421,10 +430,12 @@ def resolve_incremental(emit_raws: list[RawFile], project_id: str, index: CppGra
     method_index: dict[str, list[_MethodIndexEntry]] = defaultdict(list)
     for name, es in index.method_index.items():
         method_index[name].extend(es)
+    method_bodies = _method_bodies(entries, {t: [md for _f, md in defs] for t, defs in defs_by_type.items()})
     for e in entries:
         recs = _merge_methods(e, [md for _f, md in defs_by_type.get(e.type_id, [])])
         methods_by_type[e.type_id] = recs
         for r in recs:
+            r.bodies = method_bodies[r.method_id]
             method_index[r.name].append(_MethodIndexEntry(e.type_id, r.method_id, r.kind, e.namespace))
 
     # Free functions (emit files + degraded qualified defs); merged function index.
@@ -531,6 +542,22 @@ def _flatten(rt: RawType, file_id: str, project_id: str, parent_type_id: str | N
 
 
 # -- method merging ------------------------------------------------------------------------
+
+def _method_bodies(entries: list[_Entry], out_of_line: dict[str, list[RawMethod]]) -> dict[str, int]:
+    """Definitions (bodies) per method id across the WHOLE id, not one type entry: a class repeated in two
+    headers is two entries, each merging only its own in-class bodies (plus the shared out-of-line ones), so
+    an inline `W::go()` in both would look single-bodied to each. Out-of-line definitions are counted once.
+    Over the emit set this is exact on a resync too: the co-definer closures bring every file defining a
+    method id in together."""
+    bodies: dict[str, int] = defaultdict(int)
+    for e in entries:
+        for m in e.raw_type.methods:
+            bodies[ids.method_id(e.type_id, m.name, [p.type for p in m.params])] += int(m.is_definition)
+    for type_id, defs in out_of_line.items():
+        for md in defs:
+            bodies[ids.method_id(type_id, md.name, [p.type for p in md.params])] += int(md.is_definition)
+    return bodies
+
 
 def _merge_methods(e: _Entry, out_of_line: list[RawMethod]) -> list[_MethodRec]:
     """One _MethodRec per method id: an in-class declaration and its out-of-line definition

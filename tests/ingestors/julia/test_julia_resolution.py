@@ -237,3 +237,11 @@ def test_calls_of_a_method_defined_in_two_files_carry_no_lines():
     })
     calls = [e for e in edges if e.rel_type == "CALLS"]
     assert calls and all(e.properties["lines"] is None for e in calls)  # explicit None, not omitted
+
+
+def test_parametrized_callee_line_is_the_type_names_not_the_closing_brace():
+    # `Foo{\n Int\n}()`: the callee identifier is `Foo` on line 2, not the `}` two lines later.
+    raw = parse_source(
+        b"function run()\n  x = Foo{\n    Int\n  }()\nend\n", "m.jl")
+    calls = [c for fn in raw.functions for c in fn.calls if c.name == "Foo"]
+    assert calls and calls[0].lines == [2]

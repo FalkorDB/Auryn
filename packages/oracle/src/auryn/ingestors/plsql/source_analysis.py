@@ -951,8 +951,8 @@ def _neutralize_param_defaults(source: str) -> str:
     Only `:=` at paren depth >= 1 is touched -- i.e. inside a signature's/record's/cursor's
     `(...)`. Body assignments (`v := expr;`, always at paren depth 0) are left untouched. Strings
     (incl. Oracle `q'[...]'` quoting) and comments are skipped so their contents never affect the
-    paren tracking. Length is preserved (the expression is overwritten with `0` + spaces) so
-    every byte offset, line, and column -- and diagnostics/stored source -- stay exact."""
+    paren tracking. Length is preserved (the expression is overwritten with `0` + spaces, keeping
+    its newlines) so every byte offset, line, and column -- and diagnostics/stored source -- stay exact."""
     out: list[str] = []
     i, n, depth = 0, len(source), 0
     while i < n:
@@ -1016,7 +1016,9 @@ def _neutralize_param_defaults(source: str) -> str:
                     break  # next param (,) -- or a stray ; (bail, don't over-eat)
                 i += 1
             expr = source[start:i]
-            out.append("0".ljust(len(expr)) if expr else "")  # length-preserving literal
+            # length- AND newline-preserving literal: `0`, then spaces, but every newline of a
+            # multi-line default stays put so later lines (diagnostics, call_sites) don't shift up
+            out.append(("0" + _NON_NEWLINE.sub(" ", expr[1:])) if expr else "")
             continue
         out.append(c); i += 1
     return "".join(out)

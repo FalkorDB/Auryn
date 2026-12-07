@@ -52,3 +52,19 @@ def test_a_resync_that_adds_a_second_definer_clears_the_stale_lines(graph, tmp_p
     (tmp_path / "b.cs").write_text(b)
     ingest.ingest_directory(GraphWriter(graph), str(tmp_path), project_name="p", deep="off")
     assert graph.ro_query(query).result_set == [[None]]
+
+
+def test_same_file_methods_sharing_a_lowercased_id_union_their_lines():
+    # `Run()` and `run()` share one (lowercased) caller id: one edge per target, citing both methods' sites --
+    # not the later method's sites replacing the earlier's.
+    src = ("namespace Demo {\npublic class P {\n  void Helper() { }\n  void Run() {\n    Helper();\n  }\n"
+           "  void run() {\n\n    Helper();\n  }\n}\n}\n")
+    (edge,) = _calls({"P.cs": src})
+    assert edge.properties["lines"] == [5, 9]
+
+
+def test_methods_sharing_a_lowercased_id_across_files_carry_no_lines():
+    a = "namespace Demo {\npublic partial class P {\n  void Helper() { }\n  void Run() {\n    Helper();\n  }\n}\n}\n"
+    b = "namespace Demo {\npublic partial class P {\n  void run() {\n\n    Helper();\n  }\n}\n}\n"
+    (edge,) = _calls({"a.cs": a, "b.cs": b})
+    assert edge.properties["lines"] is None
