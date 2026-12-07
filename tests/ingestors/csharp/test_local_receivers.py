@@ -507,7 +507,8 @@ def test_nullable_value_type_receiver_is_system_nullable():
                 public void QualifiedStruct(System.DateTime? d) { d.GetValueOrDefault(); }
                 public void Aliased(Date? d) { d.GetValueOrDefault(); }
                 public void ProjectStruct(Money? m) { m.GetValueOrDefault(); }
-                public void Reference(string? s, System.String? t) { s.Trim(); t.Trim(); }
+                public void Reference(string? s) { s.Trim(); }
+                public void QualifiedReference(System.String? t) { t.Trim(); }
             }
         }""")
     nullable = ["extern://csharp/System.Nullable.GetValueOrDefault"]
@@ -515,6 +516,7 @@ def test_nullable_value_type_receiver_is_system_nullable():
         assert _calls_from(items, method) == nullable, method
     # `string?` is a reference annotation: still System.String.
     assert _calls_from(items, "Reference") == ["extern://csharp/System.String.Trim"]
+    assert _calls_from(items, "QualifiedReference") == ["extern://csharp/System.String.Trim"]
 
 
 def test_http_shaped_call_on_a_project_receiver_is_a_call_not_a_route():
@@ -768,3 +770,185 @@ def test_name_only_bare_match_does_not_hide_an_http_route():
         }""")
     assert _edges_from(items, "CALLS_API", "Load") == ["extern://http/GET:/api/items"]
     assert _edges_from(items, "CALLS", "Load") == []
+
+
+# -- Review follow-ups, round 3 (PR #963) ------------------------------------------------------
+
+
+def test_alias_receiver_naming_an_external_type_keeps_its_placeholder():
+    items = _resolve("""
+        using C = System.Console;
+        namespace Acme {
+            public class Box { }
+            public static class BoxExt { public static void WriteLine(this Box b, string s) { } }
+            public class Svc { public void Run() { C.WriteLine("x"); } }
+        }""")
+    assert _calls_from(items, "Run") == ["extern://csharp/System.Console.WriteLine"]
+
+
+def test_constructed_generic_alias_takes_the_targets_arity():
+    items = _resolve("""
+        namespace Acme {
+            public class Repo { public void Save() { } public static void Create() { } }
+            public class Repo<T> { public void Save() { } public static void Create() { } }
+        }
+        """, """
+        using R = Acme.Repo<int>;
+        namespace App {
+            public class Svc {
+                public void Run(R r) { r.Save(); }
+                public void Make() { R.Create(); }
+            }
+        }""")
+    assert _calls_from(items, "Run") == ["csharp://demo/ns/acme.class.repo`1.method.save()"]
+    assert _calls_from(items, "Make") == ["csharp://demo/ns/acme.class.repo`1.method.create()"]
+
+
+def test_captured_variable_keeps_its_type_inside_a_generic_local_function():
+    items = _resolve("""
+        using System.Text;
+        namespace App {
+            public class Svc {
+                public void Run(StringBuilder b) {
+                    void Local<StringBuilder>(StringBuilder own) { b.Clear(); own.Missing(); }
+                }
+            }
+        }""")
+    # `b` is captured: the local function's `StringBuilder` type parameter doesn't retype it.
+    # `own` IS typed with the type parameter: no placeholder.
+    assert _calls_from(items, "Run") == ["extern://csharp/System.Text.StringBuilder.Clear"]
+
+
+def test_enclosing_namespaces_are_searched_nearest_first():
+    items = _resolve("""
+        namespace A { public class Repo { public void Save() { } } }
+        namespace A.B { public class Repo { public void Save() { } } }
+        namespace A.B.C { public class Svc { public void Run(Repo r) { r.Save(); } } }
+        """)
+    assert _calls_from(items, "Run") == ["csharp://demo/ns/a.b.class.repo.method.save()"]
+
+
+def test_qualified_project_struct_nullable_is_system_nullable():
+    items = _resolve("""
+        namespace Acme { public struct Money { public void GetValueOrDefault() { } } }
+        """, """
+        namespace App { public class Svc { public void Run(Acme.Money? m) { m.GetValueOrDefault(); } } }
+        """)
+    assert _calls_from(items, "Run") == ["extern://csharp/System.Nullable.GetValueOrDefault"]
+
+
+def test_bare_http_call_keeps_its_route_when_the_own_method_cannot_take_it():
+    items = _resolve("""
+        namespace Acme.App {
+            public class ApiClient : System.Net.Http.HttpClient {
+                public object GetAsync(int key, int flags) => null;
+                public void Load() { GetAsync("/api/items"); }
+            }
+        }""")
+    assert _edges_from(items, "CALLS_API", "Load") == ["extern://http/GET:/api/items"]
+    assert _edges_from(items, "CALLS", "Load") == []
+
+
+def test_static_call_on_a_generic_parameter_binds_nothing():
+    items = _resolve("""
+        namespace Acme {
+            public class T { public static void Create() { } }
+            public class U { public static void Create() { } }
+            public class Svc<T> {
+                public void Run() { T.Create(); }
+                public void Local() { void L<U>() { U.Create(); } }
+            }
+        }""")
+    assert _calls_from(items, "Run") == []
+    assert _calls_from(items, "Local") == []
+    assert _placeholder_ids(items) == []
+
+
+def test_imported_project_type_and_imported_external_type_are_ambiguous():
+    items = _resolve("""
+        namespace Vendor.Text { public class StringBuilder { public void Clear() { } } }
+        """, """
+        using System.Text;
+        using Vendor.Text;
+        namespace App { public class Svc { public void Run(StringBuilder b) { b.Clear(); } } }
+        """)
+    assert _calls_from(items, "Run") == []
+    assert _placeholder_ids(items) == []
+
+
+def test_tuple_and_array_type_arguments_count_as_one():
+    items = _resolve("""
+        namespace Acme {
+            public class Repo<T> { public void Save() { } }
+            public class Svc {
+                public void Tuple(Repo<(int, string)> r) { r.Save(); }
+                public void Array(Repo<int[,]> r) { r.Save(); }
+            }
+        }""")
+    save = "csharp://demo/ns/acme.class.repo`1.method.save()"
+    assert _calls_from(items, "Tuple") == [save]
+    assert _calls_from(items, "Array") == [save]
+
+
+def test_overloads_left_after_the_argument_count_bind_nothing():
+    items = _resolve("""
+        namespace Acme {
+            public class Repo { public void M(int a) { } public void M(string a) { } }
+            public class Widget { public void Frob(int a) { } public void Frob(string a) { } }
+            public class Svc {
+                public void Typed(Repo r) { r.M("x"); }
+                public void Untyped() { var w = Make(); w.Frob("x"); }
+                object Make() => null;
+            }
+        }""")
+    assert _calls_from(items, "Typed") == []
+    assert _calls_from(items, "Untyped") == ["csharp://demo/ns/acme.class.svc.method.make()"]
+
+
+def test_class_receiver_does_not_reach_interface_members():
+    items = _resolve("""
+        namespace Acme {
+            public interface IFoo { void Ping() { } }
+            public class Foo : IFoo { }
+            public class Svc {
+                public void ViaClass(Foo f) { f.Ping(); }
+                public void ViaInterface(IFoo f) { f.Ping(); }
+            }
+        }""")
+    assert _calls_from(items, "ViaClass") == []
+    assert _calls_from(items, "ViaInterface") == ["csharp://demo/ns/acme.interface.ifoo.method.ping()"]
+
+
+def test_nullable_dynamic_is_untyped():
+    items = _resolve("""
+        namespace Acme {
+            public class Svc {
+                dynamic? _d;
+                public void Run(dynamic? x) { x.Missing(); _d.Other(); }
+            }
+        }""")
+    assert _placeholder_ids(items) == []
+
+
+def test_only_a_visible_fitting_project_extension_suppresses_a_placeholder():
+    items = _resolve("""
+        namespace Hidden { public static class E1 { public static void SendAsync(this object o, int a) { } } }
+        namespace Acme.Ext { public static class E2 { public static void CancelPendingRequests(this object o, int a, int b) { } } }
+        namespace Acme.Ext2 { public static class E3 { public static void Dispose(this object o) { } } }
+        """, """
+        using System.Net.Http;
+        using Acme.Ext;
+        using Acme.Ext2;
+        namespace App {
+            public class Svc {
+                public void Run(HttpClient c, HttpRequestMessage req) {
+                    c.SendAsync(req);              // E1 is not imported
+                    c.CancelPendingRequests();     // E2 takes two arguments
+                    c.Dispose();                   // E3: visible and fitting -> could be it
+                }
+            }
+        }""")
+    assert _calls_from(items, "Run") == [
+        "extern://csharp/System.Net.Http.HttpClient.CancelPendingRequests",
+        "extern://csharp/System.Net.Http.HttpClient.SendAsync",
+    ]
