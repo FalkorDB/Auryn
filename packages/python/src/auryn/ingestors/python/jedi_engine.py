@@ -274,7 +274,10 @@ def _abandon(pool) -> None:
     pool.shutdown(wait=False, cancel_futures=True)
     for proc in procs:
         try:
-            proc.kill()
+            # is_alive() polls first: a forkserver worker is reaped by the forkserver, so its pid
+            # can be free (and reused) while our Process object still has no exit code
+            if proc.is_alive():
+                proc.kill()
         except Exception as exc:  # already gone, or not ours to signal: nothing left to stop
             logger.debug("could not kill Jedi worker %s: %s", getattr(proc, "pid", "?"), exc)
     if manager is None:

@@ -399,6 +399,9 @@ class _Proc:
     def __init__(self):
         self.killed = False
 
+    def is_alive(self):
+        return True
+
     def kill(self):
         self.killed = True
 
@@ -706,3 +709,32 @@ def test_the_forkserver_is_killed_only_while_its_reaping_lock_is_held(monkeypatc
     with fake._lock:  # another thread is inside ensure_running()
         jedi_engine._kill_forkserver()
     assert sent == []
+
+
+def test_abandoning_a_pool_signals_only_workers_still_alive():
+    """A forkserver worker is the forkserver's child: once it exits, its pid is reaped (and may be
+    reused) before our Process object learns of it. Only a worker is_alive() still reports is
+    signalled, so abandoning a pool can't kill an unrelated process holding a recycled pid."""
+    from auryn.ingestors.python import jedi_engine
+
+    signalled = []
+
+    class _Proc:
+        def __init__(self, pid, alive):
+            self.pid, self._alive = pid, alive
+
+        def is_alive(self):
+            return self._alive
+
+        def kill(self):
+            signalled.append(self.pid)
+
+    class _Pool:
+        _processes = {1: _Proc(1, alive=False), 2: _Proc(2, alive=True)}
+        _executor_manager_thread = None
+
+        def shutdown(self, wait=True, cancel_futures=False):
+            pass
+
+    jedi_engine._abandon(_Pool())
+    assert signalled == [2]
