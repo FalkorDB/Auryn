@@ -884,6 +884,38 @@ class GraphWriter:
             return None
         return result.result_set[0][0]
 
+    def record_deep_unavailable(self, project_id: str, reason: str, commit_sha: str) -> None:
+        """Record on a Project why its deep pass couldn't run AT `commit_sha` (`deep_unavailable` +
+        `deep_unavailable_sha`), for `auryn_status`. The reason is commit-scoped: status honors it only
+        while the Project is still at that commit, so a later fast re-index at a NEW commit (whose own
+        deep pass may yet land) or a concurrent ingest that moved the Project past this attempt never
+        inherits a stale "fast is final". A retry at the SAME commit is covered by
+        `clear_deep_unavailable`, which the deep phase calls before each attempt. A no-op when the
+        Project doesn't exist yet -- a caller whose fallback creates it records again afterwards."""
+        self._write(
+            "MATCH (p:Project {id: $id}) SET p.deep_unavailable = $why, p.deep_unavailable_sha = $sha",
+            {"id": project_id, "why": reason, "sha": commit_sha})
+
+    def clear_deep_unavailable(self, project_ids: list[str], commit_sha: str) -> int:
+        """Drop the deep-unavailable reasons recorded at `commit_sha` on these Projects, because a new deep
+        attempt for each of them at that commit is starting. Without this, re-indexing the same commit
+        after installing the missing tool (exactly what the status note asks for) would keep the old
+        reason while the new pass runs, and status would say "fast is final, don't poll" as it landed. A
+        pass that fails again records afresh. The write rechecks the commit, so a reason a concurrent
+        ingest recorded for a newer commit in between is never erased. Reads first so the common case (no
+        reason) issues no write. Returns how many Projects were cleared."""
+        if not project_ids:
+            return 0
+        rows = self._graph.ro_query(
+            "UNWIND $ids AS id MATCH (p:Project {id: id}) WHERE p.deep_unavailable_sha = $sha RETURN p.id",
+            {"ids": list(project_ids), "sha": commit_sha}).result_set
+        ids = [r[0] for r in rows if r and r[0] is not None]
+        if ids:
+            self._write("UNWIND $ids AS id MATCH (p:Project {id: id}) WHERE p.deep_unavailable_sha = $sha "
+                        "SET p.deep_unavailable = NULL, p.deep_unavailable_sha = NULL",
+                        {"ids": ids, "sha": commit_sha})
+        return len(ids)
+
     def delete_node(self, label: str, key: dict) -> None:
         if not _skip_nul_keys([key], lambda k: (k,), "node delete"):
             return
