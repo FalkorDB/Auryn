@@ -28,6 +28,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 
 from auryn.core.graph_model import GraphEdge, GraphNode
+from auryn.core.incremental_scoped import RESOLUTION_REFS, resolution_refs_value
 from auryn.ingestors.rust import cargo, ids
 from auryn.ingestors.rust.raw_model import RawCall, RawConst, RawFunction, RawType, SourceRange
 
@@ -249,6 +250,7 @@ class CallableLocation:
     called_names: frozenset[str]
     macro_calls: int = 0
     excluded_reference_ranges: tuple[SourceRange, ...] = ()
+    source_range: SourceRange | None = None
 
 
 def callable_locations(raw_files, project_id: str) -> list[CallableLocation]:
@@ -279,7 +281,7 @@ def callable_locations(raw_files, project_id: str) -> list[CallableLocation]:
         out.append(CallableLocation(node_id, label, fid_to_path.get(file_id, ""),
                                     raw.line_start, raw.line_end, raw.name,
                                     frozenset(c.name for c in raw.calls), raw.unresolved_macro_calls,
-                                    raw.nested_function_ranges))
+                                    raw.nested_function_ranges, raw.source_range))
 
     for e in c.types:  # trait-declared methods bind to the Interface itself (mirror of _resolve)
         if e.kind != "Interface":
@@ -567,7 +569,7 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
             yield from _depends_on("Field", fid, [f.type], type_index, e.type_id)
 
     # A callable id several files define (two crate-root `fn main`) is ONE node, written by its first
-    # definer, while every definer's CALLS flow. Its `_path_refs` must name every definer's path calls too,
+    # definer, while every definer's CALLS flow. Its resolution refs must name every definer's path calls too,
     # or a resync can't find the later ones: resolve those (rare) callables once up front for their refs.
     definers = Counter(cal.id for cal in callables)
     shared_refs: dict[str, set[str]] = defaultdict(set)
@@ -700,9 +702,9 @@ def _emit_callable_node(cal: _Callable, linkage_key: str | None, unresolved_call
         # another crate's), leaving no edge or placeholder that changes when a module or function of
         # that name is added or removed elsewhere -- yet a full resolve would decide it anew. This is
         # the handle an incremental resync pulls the caller by (incremental._rust_displaced_caller_files).
-        # Internal (`_`-prefixed: hidden from query output); None, not absent, when empty, so a resync
-        # clears a stale list.
-        "_path_refs": list(path_refs) or None,
+        # Stored on the shared core resolution-refs property (core/incremental_scoped.RESOLUTION_REFS):
+        # internal, hidden from query output; None, not absent, when empty, so a resync clears a stale list.
+        RESOLUTION_REFS: resolution_refs_value(path_refs),
     }
     if linkage_key is not None:  # ADR 0004: a `pub` callable is externally visible -> cross-repo key
         props["linkage_key"] = linkage_key

@@ -854,7 +854,7 @@ def _build_rust(repo: GitRepo) -> list[str]:
     shas.append(repo.commit("c57 delete the mod qf declaration -> the caller is back on extern qf::write"))
 
     # A dropped or fallback-bound path call re-decides when a FUNCTION of its name is added, with no
-    # removed id or placeholder to follow -- only the caller's `_path_refs` lead back to it.
+    # removed id or placeholder to follow -- only the caller's `_resolution_refs` lead back to it.
     repo.rm("qf_root.rs")
     repo.write({"qf.rs": "pub mod qf {\n    pub fn other() -> i32 {\n        8\n    }\n}\n"})
     shas.append(repo.commit("c58 an existing mod qf without write() -> the caller's call is dropped"))

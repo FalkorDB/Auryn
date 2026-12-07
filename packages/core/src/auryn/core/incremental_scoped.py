@@ -212,6 +212,52 @@ def _range(prefix: str) -> tuple[str, str]:
     return prefix, prefix + chr(0xFFFF)
 
 
+# Resolution refs: the shared resync handle for a call whose OUTCOME rests on names the graph has no
+# edge for. Name-based call resolution can drop a call, or bind it to a fallback, because of what the
+# project lacks (no `mod qf` for `qf::write()`, no `put` on `Store` for `s.put()`); adding or removing a
+# symbol elsewhere then re-decides that call, yet no CALLS edge or placeholder points at the changed
+# node, so the reverse-dependency closure can't see the caller. Each callable records, on this property,
+# the keys its resolution depended on; an incremental resync pulls the files of callers whose keys the
+# edit touches (`resolution_ref_caller_files`) and re-resolves them.
+#
+# Contract:
+# - keys are opaque strings, defined by the language (Rust: module/type/crate/function names; a
+#   language may use structured keys such as `Type#member` and match them by prefix `Type#`). Core
+#   never parses them; it only matches exact keys or `STARTS WITH` prefixes.
+# - the value is a sorted list, or None when empty (`resolution_refs_value`) -- None, not absent, so
+#   a resync's property overwrite clears a stale list, and nodes without refs carry nothing.
+# - `_`-prefixed: internal resync bookkeeping, hidden from query output (graph_queries), never an edge.
+RESOLUTION_REFS = "_resolution_refs"
+
+
+def resolution_refs_value(keys: Iterable[str]) -> list[str] | None:
+    """The `RESOLUTION_REFS` property value for a callable whose resolution depended on `keys`:
+    a sorted, de-duplicated list, or None when there are none."""
+    return sorted(set(keys)) or None
+
+
+def resolution_ref_caller_files(writer: GraphWriter, proj_id: str, keys: Iterable[str] = (),
+                                prefixes: Iterable[str] = (),
+                                labels: tuple[str, ...] = ("Function", "Method")) -> set[str]:
+    """File ids defining a callable (`labels`) of project `proj_id` whose `RESOLUTION_REFS` hold any
+    of `keys` exactly or start with any of `prefixes`. Empty `keys` and `prefixes` -> empty set, no
+    query. Anchored on the project's id range (`proj_id + "/"` ..), with `IS NOT NULL` tested before
+    `any(..)` so callables without refs are skipped cheaply. Run it against the pre-edit graph."""
+    keys, prefixes = sorted(set(keys)), sorted(set(prefixes))
+    if not keys and not prefixes:
+        return set()
+    lo, hi = _range(proj_id + "/")
+    label_pred = " OR ".join(f"x:{label}" for label in labels)
+    if prefixes:
+        match = f"any(r IN x.{RESOLUTION_REFS} WHERE r IN $keys OR any(p IN $prefixes WHERE r STARTS WITH p))"
+    else:
+        match = f"any(r IN x.{RESOLUTION_REFS} WHERE r IN $keys)"
+    return {str(f) for (f,) in writer.ro_query(
+        f"MATCH (x) WHERE ({label_pred}) AND x.id >= $lo AND x.id < $hi AND x.{RESOLUTION_REFS} IS NOT NULL "
+        f"AND {match} MATCH (f:File)-[:DEFINES]->(x) RETURN DISTINCT f.id",
+        {"lo": lo, "hi": hi, "keys": keys, "prefixes": prefixes}).result_set}
+
+
 def _claimed_files(source, target_sha: str, spec: "ScopedSpec") -> dict[str, str]:
     """`{path: blob_sha}` for every file matching `spec.file_suffixes` that this language OWNS. When
     `spec.claims_path` is set it disowns a suffix match another language claims by content -- C's `.h`
