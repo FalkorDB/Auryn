@@ -16,17 +16,29 @@ All notable changes to Auryn are documented here. The format is based on
   class's method; on a class outside the project it is a `CALLS` to an `extern://cpp/<Type>::m`
   placeholder (`extern://cpp/std::string::size`, `extern://cpp/lib::Client::send`), the same shape a
   `Client::create()` call already named. `Foo x(..)` / `Foo x{..}` / `new Foo(..)` of an outside class
-  calls `extern://cpp/<Type>::<Type>`. A using-declaration or namespace alias qualifies the name
-  (`using lib::Client;`, `fs::path`); a `using namespace` directive does not, since it can't say
-  where a name comes from. A written qualifier must match: `std::string` never lands on a project
-  `string`. When the type can't be read (`auto x = make()`, `a.b.m()`, `get().m()`, a template
-  parameter) the call binds nothing: it no longer falls back to a same-named method of the calling
-  class or a project free function, or to a bare `extern://cpp/m` placeholder. Incremental resync
-  re-resolves an untouched caller's placeholders when their class enters the project. On leveldb:
-  `CALLS` 3,200 -> 4,040; calls reaching a project method 666 -> 1,057. Gone: 60 edges a receiver
-  expression sent to a same-named method or free function by name alone (30 of them a method
-  "calling itself") and 101 bare-name placeholders (`extern://cpp/Next`). 187 new placeholder nodes,
-  64 of them `std::` (edges to `std::` placeholders 167 -> 598).
+  calls `extern://cpp/<Type>::<Type>`. A `Foo(..)` temporary of a project class calls its constructor
+  (or nothing, for an implicit one) instead of an `extern://cpp/Foo` placeholder. `Foo s();` declares
+  a function, so it constructs nothing. A using-declaration or namespace alias qualifies the name
+  (`using lib::Client;`, `fs::path`) from where it appears to the end of its block. A field's type is
+  read in the class's own context. A template parameter shadows an import. A `using namespace`
+  directive is not applied, since it can't say where a name comes from. A written qualifier must
+  match: `std::string` never lands on a project `string`, and `::Client` never lands on `app::Client`.
+  When the type can't be read (`auto x = obj.get()`, `a.b.m()`, `get().m()`, a template parameter)
+  the call binds nothing: it no longer falls back to a same-named method of the calling class or a
+  project free function, or to a bare `extern://cpp/m` placeholder. A callable now has a `DEPENDS_ON`
+  to every project class its calls go through, even when that class lacks the member. Incremental
+  resync uses it to re-resolve an untouched caller when that class gains a member, loses one, leaves
+  the project, or is displaced by a same-named class in the caller's namespace. It also re-resolves
+  the caller when a placeholder's class enters the project. On leveldb: `CALLS` 3,200 -> 4,040; calls
+  reaching a project method 666 -> 1,057. Gone: 60 edges a receiver expression sent to a same-named
+  method or free function by name alone (30 of them a method "calling itself") and 101 bare-name
+  placeholders (`extern://cpp/Next`). 187 new placeholder nodes, 64 of them `std::` (edges to `std::`
+  placeholders 167 -> 598). Constructor temporaries replace 149 bare placeholder edges
+  (`extern://cpp/Slice`) and add 31 constructor calls. `DEPENDS_ON` grows by about 750. Known gaps:
+  an export macro (`class LEVELDB_EXPORT Status`) is misparsed. Calls do not reach inherited methods,
+  members through a typedef, default construction (`Foo x;`), or the right overload (the first by id
+  wins). C++ methods carry no `linkage_key`, so a member placeholder does not heal across
+  repositories.
 - **GraphQL seam — new `auryn-graphql` plugin (#951).** A client's GraphQL operation now links to
   the resolver that serves it, across languages and repos. Each schema root field
   (`Query`/`Mutation`/`Subscription`) is an `APIEndpoint` keyed by its coordinate (`route`

@@ -956,7 +956,7 @@ def _build_rust(repo: GitRepo) -> list[str]:
 
 
 def _build_cpp(repo: GitRepo) -> list[str]:
-    """12 valid commits exercising C++'s authored-shared model -- the structural union of C and Java PLUS
+    """17 valid commits exercising C++'s authored-shared model -- the structural union of C and Java PLUS
     the feature no other authored language has: OUT-OF-LINE method definitions (a method declared in a
     class body in a .hpp, defined `Class::method(){..}` in a separate .cc, so one method node is
     co-authored by two files). Headers use `.hpp` so the C++ ingestor OWNS them (plain `.h` is the C
@@ -969,7 +969,10 @@ def _build_cpp(repo: GitRepo) -> list[str]:
     method, free-function proto/def split, cross-file EXTENDS, add/delete file, and a docs-only no-op.
     c9-c12: member/constructor calls into a class outside the project (extern placeholders) whose class
     then ENTERS the project in a new header the untouched caller already #includes, loses a member, and
-    leaves again."""
+    leaves again. c13-c17: re-bindings no removed id and no direct #include leads to -- a class reached only
+    through a TRANSITIVE include gains a member and then leaves the project, a same-named class and free
+    function in the caller's own namespace displace the global ones, and a class named through a namespace
+    alias enters the project. `test_cpp_member_call_corpus_binds_as_claimed` pins what each hop binds."""
     shas = []
 
     repo.write({
@@ -1164,6 +1167,42 @@ def _build_cpp(repo: GitRepo) -> list[str]:
     repo.rm("thing.hpp")
     shas.append(repo.commit("c12 delete thing.hpp: Thing leaves the project again"))
 
+    # Callers that reach their classes only through a TRANSITIVE #include (so editing the class's header
+    # pulls no caller by INCLUDES), plus global names an `app` namespace will shadow and a namespace alias.
+    repo.write({
+        "ext/widget.hpp": "#pragma once\nnamespace ext {\nclass Widget {\npublic:\n  int spin();\n};\n}\n",
+        "ext/all.hpp": '#pragma once\n#include "widget.hpp"\n',
+        "wuse.cc": '#include "ext/all.hpp"\nint wuse() { ext::Widget w; return w.spin() + w.later(); }\n',
+        "wmiss.cc": '#include "ext/all.hpp"\nint wmiss() { ext::Widget w; return w.never(); }\n',
+        "common.hpp": "#pragma once\nclass Gadget {\npublic:\n  void m();\n};\nvoid helper();\n",
+        "app.cc": '#include "common.hpp"\nnamespace app {\nvoid run() { Gadget g; g.m(); helper(); }\n}\n',
+        "alias.cc": "namespace al = ext2;\nint al_use() { auto g = al::Gizmo(3); return g.go(); }\n",
+    })
+    shas.append(repo.commit("c13 callers behind a transitive include, global names, an aliased class"))
+
+    # Widget GAINS later(): wuse.cc had no edge for it and isn't a direct includer -- only its DEPENDS_ON on
+    # Widget (recorded for the body's receiver type) finds it.
+    repo.write({"ext/widget.hpp": (
+        "#pragma once\nnamespace ext {\nclass Widget {\npublic:\n  int spin();\n  int later();\n};\n}\n")})
+    shas.append(repo.commit("c14 Widget gains a member an untouched caller already calls"))
+
+    # Widget LEAVES: wmiss.cc never bound a Widget member (never() doesn't exist) and doesn't include
+    # widget.hpp; its DEPENDS_ON is its only link, and a full ingest now names extern ext::Widget::never.
+    repo.rm("ext/widget.hpp")
+    shas.append(repo.commit("c15 delete widget.hpp: a class with a member-less caller leaves"))
+
+    # app::Gadget / app::helper appear in a header nobody includes: run() (in namespace app) now prefers
+    # them over the global ones it is bound to, though nothing it points at was removed.
+    repo.write({"app_gadget.hpp": (
+        "#pragma once\nnamespace app {\nclass Gadget {\npublic:\n  void m();\n};\nvoid helper();\n}\n")})
+    shas.append(repo.commit("c16 same-named class + free function in the caller's namespace"))
+
+    # ext2::Gizmo enters the project: `al::Gizmo(3)` was the placeholder extern://cpp/ext2::Gizmo (the alias
+    # expanded), which is how the untouched alias.cc is found.
+    repo.write({"gizmo.hpp": (
+        "#pragma once\nnamespace ext2 {\nclass Gizmo {\npublic:\n  Gizmo(int n);\n  int go();\n};\n}\n")})
+    shas.append(repo.commit("c17 a class named through a namespace alias enters the project"))
+
     return shas
 
 
@@ -1222,6 +1261,50 @@ def test_backward_and_leap_walk_matches_full(corpus, falkordb_connection):
     idx = [0, 2, 0, 5, 1, 5, 3, 4, 1, 5, 0]  # c1,c3,c1,c6,c2,c6,c4,c5,c2,c6,c1
     refs = [shas[i] for i in idx]
     walk_and_assert(falkordb_connection, repo, cache, refs, project=project, label=f"{lang} adversarial")
+
+
+def test_cpp_member_call_corpus_binds_as_claimed(tmp_path, falkordb_connection):
+    """The c9-c17 hops are only a meaningful incremental==full check if a full ingest binds what each hop
+    claims; an implementation that drops every receiver-typed edge would otherwise pass vacuously."""
+    from auryn.core.graph_client import GraphWriter
+
+    from ._helpers import drop, fresh_graph, ingest_repo
+
+    repo = GitRepo.init(tmp_path / "repo")
+    shas = _build_cpp(repo)
+    expected = {  # commit index -> (caller id fragment, callee id) pairs that must / must not be CALLS edges
+        8: ({("func.use(", "extern://cpp/ext::Thing::go"), ("func.use(", "extern://cpp/ext::Thing::Thing"),
+             ("func.use(", "extern://cpp/ext::Thing::gone"), ("func.near(", "extern://cpp/ext::Thing::go")}, set()),
+        9: ({("func.use(", "ext.class.thing.method.go()"), ("func.use(", "ext.class.thing.method.thing(int)"),
+             ("func.guess(", "ext.class.thing.method.go()")}, {("func.use(", "extern://cpp/ext::Thing::gone")}),
+        10: (set(), {("func.use(", "ext.class.thing.method.go()"), ("func.guess(", "ext.class.thing.method.go()")}),
+        11: ({("func.use(", "extern://cpp/ext::Thing::go"), ("func.use(", "extern://cpp/ext::Thing::Thing")}, set()),
+        12: ({("func.wuse(", "ext.class.widget.method.spin()"), ("app.func.run(", "diff_cpp.class.gadget.method.m()"),
+              ("app.func.run(", "diff_cpp.func.helper()"), ("func.al_use(", "extern://cpp/ext2::Gizmo")},
+             {("func.wuse(", "ext.class.widget.method.later()")}),
+        13: ({("func.wuse(", "ext.class.widget.method.later()")}, set()),
+        14: ({("func.wmiss(", "extern://cpp/ext::Widget::never")}, set()),
+        15: ({("app.func.run(", "namespace/app.class.gadget.method.m()"),
+              ("app.func.run(", "namespace/app.func.helper()")},
+             {("app.func.run(", "diff_cpp.class.gadget.method.m()")}),
+        16: ({("func.al_use(", "ext2.class.gizmo.method.gizmo(int)"), ("func.al_use(", "ext2.class.gizmo.method.go()")},
+             set()),
+    }
+    for i, (present, absent) in expected.items():
+        g = fresh_graph(falkordb_connection, "cpp_claims")
+        try:
+            ingest_repo(GraphWriter(g), repo, shas[i], tmp_path / "cache", "diff_cpp")
+            calls = {(str(a), str(b)) for a, b in g.ro_query(
+                "MATCH (a)-[:CALLS]->(b) RETURN a.id, b.id").result_set}
+        finally:
+            drop(g)
+
+        def has(frag: str, callee: str) -> bool:
+            return any(frag in a and b.endswith(callee) for a, b in calls)
+
+        missing = [pair for pair in present if not has(*pair)]
+        unexpected = [pair for pair in absent if has(*pair)]
+        assert not missing and not unexpected, f"c{i + 1}: missing {missing}, unexpected {unexpected}\n{sorted(calls)}"
 
 
 def test_delta_languages_are_gated():

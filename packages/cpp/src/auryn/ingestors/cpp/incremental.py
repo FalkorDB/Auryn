@@ -165,6 +165,7 @@ def _cpp_displaced_emit_files(writer: GraphWriter, proj_id: str, raws, _removed_
     case where the colliding files already EXIST is handled by the graph co-definer closure + path-sorting."""
     lo, hi = proj_id + "/", proj_id + "/" + chr(0xFFFF)
     out: set[str] = _type_placeholder_caller_files(writer, proj_id, raws)
+    out |= _rebinding_caller_files(writer, proj_id, raws)
     owner_names = sorted({md.owner_name for raw in raws for md in raw.member_defs if md.owner_name})
     if owner_names:
         for (fid,) in writer.ro_query(
@@ -207,6 +208,71 @@ def _cpp_displaced_emit_files(writer: GraphWriter, proj_id: str, raws, _removed_
     return out
 
 
+def _rebinding_caller_files(writer: GraphWriter, proj_id: str, raws) -> set[str]:
+    """Files whose calls may bind differently because the emit set ADDS a symbol, though none of their
+    edges points at anything removed -- the cases the reverse-dep closure (removed ids only) can't see:
+      - an existing class gains a method (or a constructor, or an overload): an untouched `Foo f; f.m()`
+        that bound nothing (Foo lacked m) or bound another overload now binds it. Every caller that
+        resolved a call through Foo carries a DEPENDS_ON to it (resolution._emit_calls), with or without
+        a CALLS edge, so its dependents are pulled. A class's own methods are pulled by the co-member
+        closure.
+      - a NEW class shares its name with an existing one (`app::Thing` next to `::Thing`): a caller in
+        `app` that bound `::Thing` -- its methods, constructor, a parameter or base of that type -- now
+        prefers the new one. Pulled through the existing class's DEPENDS_ON / EXTENDS dependents (a field's
+        through the class that owns it).
+      - a NEW free function shares its name with an existing one (`app::helper` next to `::helper`): the
+        existing one's callers re-pick.
+    Each query is anchored on an id / name index seek and only runs when the emit set adds such a symbol."""
+    # Every id of this project: a global-namespace symbol is `<proj>.class.x`, a namespaced one `<proj>/namespace/..`
+    # ('.' and '/' are adjacent code points, so one range holds both and nothing else).
+    lo, hi = proj_id + ".", proj_id + "/" + chr(0xFFFF)
+    methods_by_type: dict[str, set[str]] = {}
+    type_names: dict[str, str] = {}
+    function_names: dict[str, str] = {}
+    for raw in raws:
+        entries: list = []
+        for rt in raw.types:
+            resolution._flatten(rt, "", proj_id, None, entries)
+        for e in entries:
+            type_names[e.type_id] = e.name
+            methods_by_type.setdefault(e.type_id, set()).update(
+                ids.method_id(e.type_id, m.name, [p.type for p in m.params]) for m in e.raw_type.methods)
+        for fn in raw.functions:
+            function_names[resolution._make_func_rec(fn, proj_id).function_id] = fn.name
+    wanted = sorted(set(type_names) | set(function_names) | {m for ms in methods_by_type.values() for m in ms})
+    existing: set[str] = set()
+    for i in range(0, len(wanted), 1000):
+        existing.update(str(nid) for (nid,) in writer.ro_query(
+            f"MATCH (n:{SHARED_NODE_LABEL}) WHERE n.id IN $ids RETURN n.id", {"ids": wanted[i:i + 1000]}).result_set)
+
+    out: set[str] = set()
+    grown = sorted(t for t, ms in methods_by_type.items() if t in existing and ms - existing)
+    for i in range(0, len(grown), 1000):
+        out.update(str(fid) for (fid,) in writer.ro_query(
+            f"MATCH (t:{SHARED_NODE_LABEL}) WHERE t.id IN $ids MATCH (x)-[:DEPENDS_ON]->(t) "
+            "MATCH (f:File)-[:DEFINES|DECLARES]->(x) RETURN DISTINCT f.id", {"ids": grown[i:i + 1000]}).result_set)
+
+    new_types = sorted(t for t in type_names if t not in existing)
+    if new_types:
+        params = {"names": sorted({type_names[t] for t in new_types}), "new": new_types, "lo": lo, "hi": hi}
+        rivals = (f"MATCH (t) WHERE t.name IN $names AND {_TYPE_LABEL_PRED} AND t.id >= $lo AND t.id < $hi "
+                  "AND NOT t.id IN $new ")
+        for tail in ("MATCH (x)-[:DEPENDS_ON|EXTENDS]->(t) MATCH (f:File)-[:DEFINES|DECLARES]->(x) "
+                     "RETURN DISTINCT f.id",
+                     "MATCH (o)-[:HAS_FIELD]->(x)-[:DEPENDS_ON]->(t) MATCH (f:File)-[:DEFINES|DECLARES]->(o) "
+                     "RETURN DISTINCT f.id"):
+            out.update(str(fid) for (fid,) in writer.ro_query(rivals + tail, params).result_set)
+
+    new_functions = sorted(f for f in function_names if f not in existing)
+    if new_functions:
+        out.update(str(fid) for (fid,) in writer.ro_query(
+            "MATCH (g:Function) WHERE g.name IN $names AND g.id >= $lo AND g.id < $hi AND NOT g.id IN $new "
+            "MATCH (x)-[:CALLS]->(g) MATCH (f:File)-[:DEFINES|DECLARES]->(x) RETURN DISTINCT f.id",
+            {"names": sorted({function_names[f] for f in new_functions}), "new": new_functions, "lo": lo, "hi": hi},
+        ).result_set)
+    return out
+
+
 def _type_placeholder_keys(raw, proj_id: str) -> dict[str, set[str]]:
     """`extern://cpp/<q>` for every way a call could have NAMED a class this file defines while it was
     not a project type: each qualification `resolution._project_type` would bind to it -- the trailing
@@ -237,8 +303,8 @@ def _type_placeholder_caller_files(writer: GraphWriter, proj_id: str, raws) -> s
     it; either way the untouched caller must re-resolve. Keyed by the class's NAME, not one linkage
     key: the call named it as written, which may be any qualification resolution accepts (see
     `_type_placeholder_keys`). Only for a class NEW to the graph: one already in it was a project type
-    when its callers were resolved (a `Foo(..)` temporary of it stays a placeholder for good, so looking
-    again would pull every such caller on every sync). An id-range index seek per spelling.
+    when its callers were resolved (their calls bound it, or depend on it -- `_rebinding_caller_files`),
+    so looking again would pull every such caller on every sync. An id-range index seek per spelling.
     Placeholders are shared across repos, so a caller may be another project's file: the engine keeps
     only this project's (as for `_placeholder_caller_files`)."""
     by_type: dict[str, set[str]] = {}
