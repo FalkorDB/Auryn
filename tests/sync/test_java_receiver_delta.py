@@ -30,6 +30,7 @@ _USE = (
     "        Registry.lookup();\n"           # a static call on a type name
     "        URLS.open();\n"                 # CONSTANT_CASE: no edge until a project type URLS exists
     "        child.save();\n"                # inherited from Child's superclass
+        "        child.hide();\n"  # Base.hide is private: not inherited -> no edge
     "        Box b = null;\n"
     "        b.fill(\"x\");\n"               # Box exists without fill: no edge until it gains one
     "        Gadget g = null;\n"
@@ -58,6 +59,9 @@ _STORE_NO_PUT = "package app;\n\npublic class Store {\n    public Store() {}\n  
 _CACHE = "package app;\n\npublic class Cache {\n    public Cache() {}\n    public void put(int v) {}\n}\n"
 _FILL_STR = "    public void fill(String s) {}\n"
 _FILL_INT = "    public void fill(int n) {}\n"  # its id `fill(int)` sorts before `fill(string)`: full picks it
+_NEST = ("package app;\n\npublic class Nest {\n    void a(Outer.Inner x) {\n        x.deep();\n"
+         "        new Outer.Inner();\n    }\n}\n")
+_IMP = "package q;\n\nimport app.Outer.Inner;\n\npublic class Imp {\n    void b(Inner y) {\n        y.deep();\n    }\n}\n"
 _OUTER = "package app;\n\npublic class Outer {\n    public static class Inner {\n        public void deep() {}\n    }\n}\n"
 
 
@@ -66,7 +70,7 @@ def _build(repo: GitRepo) -> list[str]:
     repo.write({
         "app/Use.java": _USE, "app/Make.java": _MAKE, "Root.java": _ROOT, "app/Cache.java": _CACHE,
         "app/Holder.java": _cls("app", "Holder", "other"), "app/Box.java": _cls("app", "Box", "empty"),
-        "app/Base.java": _cls("app", "Base", "save"), "app/Base2.java": _cls("app", "Base2", "save"),
+        "app/Base.java": _cls("app", "Base", "save", body="    private void hide() {}\n"), "app/Base2.java": _cls("app", "Base2", "save"),
         "app/Child.java": _cls("app", "Child", extends="Base"), "other/Gadget.java": _cls("other", "Gadget", "spin"),
     })
     shas.append(repo.commit("c1 Store/Client/Registry/URLS/Outer missing; Box, Holder lack the member"))
@@ -93,6 +97,8 @@ def _build(repo: GitRepo) -> list[str]:
     shas.append(repo.commit("c11 add other.URLS: the CONSTANT_CASE receiver now names a project type"))
     repo.write({"app/Outer.java": _OUTER})
     shas.append(repo.commit("c12 add app.Outer with nested Inner: oi.deep leaves its placeholder"))
+    repo.write({"app/Nest.java": _NEST, "q/Imp.java": _IMP})
+    shas.append(repo.commit("c13 new callers of the CACHED nested app.Outer.Inner (seeded, not re-parsed)"))
     return shas
 
 
@@ -124,6 +130,7 @@ _STEPS = [
     {"b.fill": _p("app.class.box.method.fill(int)")},
     {"URLS.open": _p("other.class.urls.method.open()")},
     {"oi.deep": _p("app.class.outer.class.inner.method.deep()")},
+    {},
 ]
 
 
@@ -143,22 +150,30 @@ def _assert_incremental(reports, label: str) -> None:
         assert result is not None and result.files_cached > 0, f"{label} hop {i}: no cached file -- not a delta"
 
 
+def _targets(g, method_id: str) -> set[str]:
+    return {str(t) for (t,) in g.ro_query("MATCH (m {id: $id})-[:CALLS]->(t) RETURN t.id", {"id": method_id}).result_set}
+
+
 def test_java_typed_receivers_bind_as_claimed(tmp_path, falkordb_connection):
     repo = GitRepo.init(tmp_path / "repo")
     shas = _build(repo)
-    run_id = _p("app.class.use.method.run(client,child)")
+    nested = _p("app.class.outer.class.inner.method.deep()")
     for i, (sha, claim) in enumerate(zip(shas, _claims())):
         g = fresh_graph(falkordb_connection, "jclaim")
         try:
             ingest_repo(GraphWriter(g), repo, sha, tmp_path / "cache", "jrecv")
-            got = {str(t) for (t,) in g.ro_query(
-                "MATCH (m {id: $id})-[:CALLS]->(t) RETURN t.id", {"id": run_id}).result_set}
-            root = {str(t) for (t,) in g.ro_query(
-                "MATCH (m {id: $id})-[:CALLS]->(t) RETURN t.id", {"id": "java://jrecv.class.root.method.r(box)"}).result_set}
+            got = _targets(g, _p("app.class.use.method.run(client,child)"))
+            root = _targets(g, "java://jrecv.class.root.method.r(box)")
+            make = _targets(g, _p("app.class.make.method.make()"))
+            nest, imp = _targets(g, _p("app.class.nest.method.a(outer.inner)")), _targets(g, _p("q.class.imp.method.b(inner)"))
         finally:
             drop(g)
         assert got == claim, f"c{i + 1}: missing {claim - got}, unexpected {got - claim}"
         assert root == {t for t in claim if "box.method.fill" in t}, f"c{i + 1} Root.r: {root}"  # same as b.fill
+        # `new Client()` of the imported type: its placeholder until Client exists (c4), which has no constructor
+        assert make == ({_X + "com.lib.Client#Client"} if i < 3 else set()), f"c{i + 1} Make.make: {make}"
+        if i == 12:  # the nested type's file is cached when these callers arrive; `new Outer.Inner()` has no ctor
+            assert nest == {nested} and imp == {nested}, (nest, imp)
 
 
 def test_java_typed_receivers_track_incremental(tmp_path, falkordb_connection):
@@ -167,7 +182,7 @@ def test_java_typed_receivers_track_incremental(tmp_path, falkordb_connection):
     reports = walk_and_assert(falkordb_connection, repo, tmp_path / "cache", shas, project="jrecv",
                               label="java recv fwd")
     _assert_incremental(reports, "java recv fwd")
-    idx = [0, 4, 1, 3, 0, 2, 4, 1, 8, 5, 7, 6, 2, 8, 0, 6, 4, 9, 4, 9, 10, 9, 11, 10, 0]
+    idx = [0, 4, 1, 3, 0, 2, 4, 1, 8, 5, 7, 6, 2, 8, 0, 6, 4, 9, 4, 9, 10, 9, 11, 10, 11, 12, 0]
     reports = walk_and_assert(falkordb_connection, repo, tmp_path / "cache", [shas[i] for i in idx],
                               project="jrecv", label="java recv leap")
     _assert_incremental(reports, "java recv leap")
@@ -179,12 +194,17 @@ def test_duplicate_type_winner_matches_full(tmp_path, falkordb_connection):
     repo = GitRepo.init(tmp_path / "repo")
     main, test = "src/main/java/app/Box.java", "src/test/java/app/Box.java"
     use = "package app;\n\npublic class Use {\n    void run() {\n        Box b = null;\n        b.fill();\n    }\n}\n"
-    repo.write({"src/main/java/app/Use.java": use, main: _cls("app", "Box", "empty")})
+    repo.write({"src/main/java/app/Use.java": use, main: _cls("app", "Box", "empty"), **_IDLE})
     shas = [repo.commit("c1 Box without fill")]
     repo.write({main: _cls("app", "Box", "fill"), test: _cls("app", "Box", "other")})
     shas.append(repo.commit("c2 main Box gains fill; a test Box (sorts after) lacks it"))
-    walk_and_assert(falkordb_connection, repo, tmp_path / "cache", shas + [shas[0], shas[1]], project="jdup",
-                    label="java dup winner")
+    reports = walk_and_assert(falkordb_connection, repo, tmp_path / "cache", shas + [shas[0], shas[1]],
+                              project="jdup", label="java dup winner")
+    _assert_incremental(reports, "java dup winner")
+    run = "java://jdup/package/app.class.use.method.run()"
+    assert _full_targets(falkordb_connection, repo, tmp_path, shas[0], "jdup", run) == set()
+    assert _full_targets(falkordb_connection, repo, tmp_path, shas[1], "jdup", run) == {
+        "java://jdup/package/app.class.box.method.fill()"}
 
 
 def test_case_only_type_rename_re_resolves_callers(tmp_path, falkordb_connection):
@@ -198,5 +218,47 @@ def test_case_only_type_rename_re_resolves_callers(tmp_path, falkordb_connection
     shas = [repo.commit("c1 Foo f -> app.Foo.save")]
     repo.write({"app/Foo.java": foo.format(name="FOO")})
     shas.append(repo.commit("c2 app.Foo renamed FOO: Foo f -> other.Foo.save"))
-    walk_and_assert(falkordb_connection, repo, tmp_path / "cache", shas + [shas[0]], project="jcase",
-                    label="java case rename")
+    reports = walk_and_assert(falkordb_connection, repo, tmp_path / "cache", shas + [shas[0]], project="jcase",
+                              label="java case rename")
+    _assert_incremental(reports, "java case rename")
+    run = "java://jcase/package/app.class.use.method.run()"
+    assert _full_targets(falkordb_connection, repo, tmp_path, shas[0], "jcase", run) == {
+        "java://jcase/package/app.class.foo.method.save()"}
+    assert _full_targets(falkordb_connection, repo, tmp_path, shas[1], "jcase", run) == {
+        "java://jcase/package/other.class.foo.method.save()"}
+
+
+# an untouched bystander, so a delta hop shows a cached file (`_assert_incremental`)
+_IDLE = {"src/main/java/z/Idle.java": "package z;\n\npublic class Idle {\n    public void idle() {}\n}\n"}
+
+
+def _full_targets(conn, repo, tmp_path, sha: str, project: str, method_id: str) -> set[str]:
+    """CALLS targets of `method_id` in a fresh FULL ingest at `sha` -- the semantic oracle beside equality."""
+    g = fresh_graph(conn, "jfull")
+    try:
+        ingest_repo(GraphWriter(g), repo, sha, tmp_path / "cache", project)
+        return _targets(g, method_id)
+    finally:
+        drop(g)
+
+
+def test_qualified_placeholder_follows_the_duplicate_winner(tmp_path, falkordb_connection):
+    """`app.Outer.Inner` and `app.OUTER.Inner` (case-different copies in src/main and src/test, one type id)
+    arrive together. `new Inner()` under `import app.Outer.Inner` was on `extern://java/app.Outer.Inner#Inner`;
+    full keeps src/main's spelling and drops the call (no constructor). The delta must seek that spelling."""
+    repo = GitRepo.init(tmp_path / "repo")
+    use = ("package q;\n\nimport app.Outer.Inner;\n\npublic class Use {\n    void run() {\n"
+           "        new Inner();\n    }\n}\n")
+    outer = "package app;\n\npublic class {name} {{\n    public static class Inner {{\n    }}\n}}\n"
+    repo.write({"src/main/java/q/Use.java": use, **_IDLE})
+    shas = [repo.commit("c1 no Outer: the import-qualified placeholder")]
+    repo.write({"src/main/java/app/Outer.java": outer.format(name="Outer"),
+                "src/test/java/app/OUTER.java": outer.format(name="OUTER")})
+    shas.append(repo.commit("c2 add app.Outer (main) and app.OUTER (test): the placeholder is dropped"))
+    reports = walk_and_assert(falkordb_connection, repo, tmp_path / "cache", shas + [shas[0], shas[1]],
+                              project="jdot", label="java dotted winner")
+    _assert_incremental(reports, "java dotted winner")
+    run = "java://jdot/package/q.class.use.method.run()"
+    assert _full_targets(falkordb_connection, repo, tmp_path, shas[0], "jdot", run) == {
+        "extern://java/app.Outer.Inner#Inner"}
+    assert _full_targets(falkordb_connection, repo, tmp_path, shas[1], "jdot", run) == set()
