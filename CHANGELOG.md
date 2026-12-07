@@ -40,13 +40,12 @@ All notable changes to Auryn are documented here. The format is based on
   hidden `_resolution_refs` property (not an edge), every project class its calls go through, even when
   that class lacks the member. Incremental resync uses it to re-resolve an untouched caller when that class gains a member, loses one, leaves
   the project, or is displaced by a same-named class in the caller's namespace. It also re-resolves
-  the caller when a placeholder's class enters the project. On leveldb: `CALLS` 3,200 -> 4,040; calls
-  reaching a project method 666 -> 1,057. Gone: 60 edges a receiver expression sent to a same-named
-  method or free function by name alone (30 of them a method "calling itself") and 101 bare-name
-  placeholders (`extern://cpp/Next`). 187 new placeholder nodes, 64 of them `std::` (edges to `std::`
-  placeholders 167 -> 598). Constructor temporaries replace 149 bare placeholder edges
-  (`extern://cpp/Slice`) and add 31 constructor calls. Known gaps:
-  an export macro (`class LEVELDB_EXPORT Status`) is misparsed. Calls do not reach inherited methods,
+  the caller when a placeholder's class enters the project. On leveldb (a full fast-pass ingest,
+  counting `CALLS` edges out of C++ callables in the graph, main -> this change): `CALLS` 3,200 ->
+  3,905; calls reaching a project method 666 -> 1,088; calls to `extern://cpp/` placeholders 1,844 ->
+  2,183, of them to `std::` 116 -> 386; placeholder nodes 304 -> 380. `DB::Open(..)` calls name the
+  placeholder `extern://cpp/DB::Open` until export-macro classes (`class LEVELDB_EXPORT DB`) are
+  parsed, a known gap. Other known gaps: calls do not reach inherited methods,
   members through a typedef, default construction (`Foo x;`), or the right overload (the first by id
   wins). C++ methods carry no `linkage_key`, so a member placeholder does not heal across
   repositories.
