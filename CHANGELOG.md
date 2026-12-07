@@ -80,6 +80,33 @@ All notable changes to Auryn are documented here. The format is based on
   http2.Framer.ReadFrame` now resolves end-to-end.
 
 ### Fixed
+- **C#: a call on a local variable resolves through the variable's type, never its name.** The
+  tree-sitter pass made `var client = new HttpClient(); client.GetAsync(url)` a call of
+  `extern://csharp/client.GetAsync` (the variable name as the type), and bound an untyped
+  `x.Save()` to whichever project `Save` sorted first. Locals and parameters are now typed from
+  their declarations, with block scoping and shadowing of same-named fields: `Foo x`, `var x = new
+  Foo<T>()`, target-typed `Foo x = new()`, casts and `as`, `foreach (Foo f ...)`, `using var` /
+  `using (...)`, `catch (FooException e)`, `out Foo x`, `is Foo f`, typed lambda parameters. A call
+  on one resolves like a call on a typed field: to the type's method (or its project base's, or a
+  project extension method), else to a placeholder. Placeholder ids are namespace-qualified where
+  the file's `using`s (incl. aliases, `global using` and the SDK's implicit usings) settle it for
+  well-known types, so they match the Roslyn deep pass: `extern://csharp/System.Net.Http.HttpClient.GetAsync`,
+  `System.Console.WriteLine`, `System.String.Trim`, `int.Parse` → `System.Int32.Parse`. Other external
+  types stay bare (`Widget.Spin`), as before. A receiver whose type isn't known (`var x = Make()`, `x =>`)
+  follows the Rust fast pass's rule (#884/#919): it binds only if the arity-fitting project methods
+  of that name are on one type and the name isn't a common BCL method (`Add`, `ToString`, `Where`,
+  ...); otherwise the call stays unresolved, with no placeholder. An undeclared capitalized receiver
+  (`Console`, an external base's `Response`) reaches a project method only through an extension method. Also: `AddScoped<IFoo, Foo>()` is a call of `AddScoped` (type arguments used to be
+  part of the name, so it never bound), and a receiver typed `List<Repo>` no longer binds to a
+  `Repo` method. On eShopOnWeb (254 files) / MediatR (160): variable-name placeholders 153 / 384 → 0;
+  fast placeholders whose id matches a Roslyn placeholder 0 of 55 / 0 of 160 → 29 / 86; external
+  CALLS 598 / 1242 → 400 / 695; project CALLS 254 / 675 → 253 / 607. The dropped project edges were
+  mostly arbitrary picks among same-named methods (`licenseValidator.Validate` → a test class's
+  `Validate`, `mediator.Send` → a test mediator). Existing graphs pick up the new ids on the next
+  resync to a new commit: C# recomputes the whole project, removes the stale `CALLS` and deletes
+  placeholders left with no callers. Cross-repo healing (ADR 0004) is unaffected: real methods keep
+  their fully-qualified `linkage_key`, and the only placeholders that changed spelling are the
+  well-known types now qualified the way a real definition is keyed.
 - **`ask` resolves a node id passed back to it.** When a name is ambiguous, `ask` lists candidates with `id=<id>` and says to "call again with one qualified name (or id)". Passing one of those ids back split it at the first `(`, so `ask` answered for a word from the parameter list instead: `who calls rust://..pending.method.get_node_attribute(nodeid,u16)` returned the callers of struct `NodeId`, and a Python `..func.dataset_dir(cache,sf)` answered for `cache`. `ask` now takes a written-out id whole, including parameter lists with spaces (`&dyn sink`), generic arity markers (``pagetree`1``), and an id wrapped in backticks or `(...)`. On the FalkorDB graph, 400 of 400 sampled callable ids now answer for the right node. Before the fix, the same sweep aborted on a query timeout.
 - **MCP: reading a graph that was never built returns the empty-graph hint, not a Redis error.** On a fresh install, or after a `FLUSHALL` wiped the graph (a dev server shared with test runs), the session's graph key does not exist. `locate` (its default text form), `related`, `get_entities`, `run_cypher` and the other read tools then failed with FalkorDB's `Invalid graph operation on empty key`, which gives an agent nothing to act on. They now answer with the hint `auryn_status` gives, which names the recovery step (`index_repository(path='.')`, or `list_graphs` when it is exposed). Only the JSON form of `locate` handled this before.
 - **Rust: a bare call routed through a local `let` binding no longer edges to a same-named project function (#934).** A `let callback = …; callback();` (and `if/while let`, `for`, `match` arms, let-chains, closures, block-local items) shadows a project function of the same name; the call now counts as unresolved instead of a false `CALLS` edge. A block-level `use crate::f` that provably names an authored crate-entry function restores a static edge. Extends #924 to local scopes.

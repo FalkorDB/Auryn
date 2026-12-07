@@ -39,6 +39,17 @@ class RawCall:
     chained member access). resolution.py uses this to prefer resolving against the
     receiver's declared field/property type over a same-type-name coincidence --
     see its docstring for why that matters."""
+    receiver_local: bool = False
+    """The receiver names a local variable or parameter of the enclosing member (incl. a
+    lambda/local-function parameter, a foreach/catch/pattern/out variable) -- so it shadows any
+    same-named field, and is never itself a type name."""
+    receiver_type: str | None = None
+    """For a local receiver: its static type text as declared (`Foo x`, `foreach (Foo f ...)`,
+    `out Foo x`, `is Foo f`) or as syntactically inferable for `var` (`new Foo<T>()`, a cast,
+    `as Foo`, a string literal). None when it can't be inferred (`var x = Make()`) -- such a call
+    is left unresolved rather than guessed."""
+    arg_count: int = 0
+    """Arguments at the call site -- disambiguates an untyped-receiver call by arity."""
     http_url: str | None = None  # request URL/route when this is an HttpClient call (ADR 0006)
     http_method: str | None = None  # GET/POST/… derived from the HttpClient method name
 
@@ -57,6 +68,12 @@ class RawMethod:
     """Leading documentation comment (incl. `///` XML docs), markers stripped -- the
     natural-language half of the `doc + source` document the embedding layer embeds.
     See core.docstrings and docs/graph-model.md's shared `doc` property."""
+    type_parameters: list[str] = field(default_factory=list)
+    """The method's own generic type parameters (`T` in `void M<T>(T x)`): a receiver typed
+    `T` is a type variable, never an external type to placeholder."""
+    is_extension: bool = False
+    """An extension method (`this` on its first parameter): callable on an instance with one
+    argument fewer than it declares."""
     calls: list[RawCall] = field(default_factory=list)
     """Every call invoked in this method's body -- best-effort structural fact
     gathered while we still have the AST; resolution.py is what turns one into an
@@ -134,4 +151,10 @@ class RawType:
 class RawFile:
     path: str
     using_namespaces: list[str] = field(default_factory=list)
+    """Namespaces imported by ordinary `using` directives (top-level or namespace-scoped; aliases
+    and `using static` excluded)."""
+    using_aliases: dict[str, str] = field(default_factory=dict)
+    """`using Alias = Target;` -> {"Alias": "Target"}."""
+    global_usings: list[str] = field(default_factory=list)
+    """The subset of using_namespaces declared `global using` -- visible in every file of the project."""
     types: list[RawType] = field(default_factory=list)
