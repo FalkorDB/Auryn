@@ -952,6 +952,86 @@ def _build_rust(repo: GitRepo) -> list[str]:
     repo.rm("pt.rs")
     shas.append(repo.commit("c78 delete struct PT -> the alias wins; PT::make() names HashMap::make"))
 
+    # Specialized impls (`impl Sp<String>` beside `impl<T> Sp<T>`) have distinct method ids, and a call
+    # they tie on stays unresolved. Adding one unbinds an untouched caller of its sibling (followed by
+    # the CALLS edge); removing it binds the call again (followed by the caller's recorded `Sp::sread`).
+    repo.write({"sp.rs": "pub struct Sp<T>(pub T);\n\nimpl<T> Sp<T> {\n    pub fn sread(&self) -> i32 {\n"
+                         "        1\n    }\n}\n",
+                "sp_caller.rs": "pub fn spc(s: &Sp<u8>) -> i32 {\n    s.sread()\n}\n"})
+    shas.append(repo.commit("c79 one generic Sp::sread; the caller binds it"))
+
+    repo.write({"sp_text.rs": "impl Sp<String> {\n    pub fn sread(&self) -> i32 {\n        2\n    }\n}\n"})
+    shas.append(repo.commit("c80 add impl Sp<String>::sread -> the untouched caller's call ties, no edge"))
+
+    repo.rm("sp_text.rs")
+    shas.append(repo.commit("c81 remove it -> the untouched caller binds the generic sread again"))
+
+    # A receiver of unknown type (`let u = ..; u.ur()`) is decided by every project method of its name,
+    # across owners: the caller records `*::ur`. Adding a second owner's method unbinds it (plain, then
+    # specialized), removing a non-specialized one binds it again.
+    repo.write({"ur_b.rs": "pub struct UrB;\n\nimpl UrB {\n    pub fn ur(&self) -> i32 {\n        1\n    }\n}\n",
+                "ur_a.rs": "pub struct UrA<T>(pub T);\n\nimpl UrA<u8> {\n    pub fn ur() -> i32 {\n        2\n    }\n}\n",
+                "ur_caller.rs": "pub fn urc(b: UrB) -> i32 {\n    let u = b;\n    u.ur()\n}\n"})
+    shas.append(repo.commit("c82 UrB::ur(&self) + associated UrA<u8>::ur; the unknown receiver binds UrB::ur"))
+
+    repo.write({"ur_a_bool.rs": "impl UrA<bool> {\n    pub fn ur(&self) -> i32 {\n        3\n    }\n}\n"})
+    shas.append(repo.commit("c83 add UrA<bool>::ur(&self) on another owner -> the caller ties, no edge"))
+
+    repo.rm("ur_a_bool.rs")
+    shas.append(repo.commit("c84 remove it -> the caller binds UrB::ur again"))
+
+    repo.write({"ur_c.rs": "pub struct UrC;\n\nimpl UrC {\n    pub fn ur(&self) -> i32 {\n        4\n    }\n}\n"})
+    shas.append(repo.commit("c85 add plain UrC::ur(&self) -> the caller ties"))
+
+    repo.rm("ur_c.rs")
+    shas.append(repo.commit("c86 remove the non-specialized UrC::ur -> the caller binds UrB::ur again"))
+
+    # A foreign-type stub is named after its first impl's spelling (`Bytes`); an impl written as
+    # `std::vec::Vec<u16>` reaches the same stub only by its id.
+    repo.write({"lr_trait.rs": "pub trait LocalRead {\n    fn lread(&self) -> i32;\n}\n",
+                "lr_left.rs": "use std::vec::Vec as Bytes;\n\nimpl LocalRead for Bytes<u8> {\n"
+                              "    fn lread(&self) -> i32 {\n        1\n    }\n}\n",
+                "lr_caller.rs": "pub fn lrc(v: &std::vec::Vec<u8>) -> i32 {\n    v.lread()\n}\n"})
+    shas.append(repo.commit("c87 impl LocalRead for Bytes<u8> (use Vec as Bytes); the caller binds it"))
+
+    repo.write({"lr_right.rs": "impl LocalRead for std::vec::Vec<u16> {\n    fn lread(&self) -> i32 {\n"
+                               "        2\n    }\n}\n"})
+    shas.append(repo.commit("c88 add impl LocalRead for std::vec::Vec<u16> -> the same stub ties"))
+
+    repo.rm("lr_right.rs")
+    shas.append(repo.commit("c89 remove it -> the caller binds Bytes<u8>::lread again"))
+
+    # cfg alternatives: `impl Cs<u8>` and `impl Cs<u16>` are two ids, so an unknown-receiver `v.cm()`
+    # ties. Respelling the second as `Cs<u8>` folds them onto one id (same shape, same file count) and
+    # the call binds; only the ids changed, so the caller's `*::cm` must still be re-decided.
+    repo.write({"cs_a.rs": "pub struct Cs<T>(pub T);\n\n#[cfg(unix)]\nimpl Cs<u8> {\n"
+                           "    pub fn cm(&self) -> i32 {\n        1\n    }\n}\n",
+                "cs_b.rs": "#[cfg(not(unix))]\nimpl Cs<u16> {\n    pub fn cm(&self) -> i32 {\n        2\n    }\n}\n",
+                "cs_caller.rs": "pub fn csc(c: Cs<u8>) -> i32 {\n    let v = c;\n    v.cm()\n}\n"})
+    shas.append(repo.commit("c90 cfg impls Cs<u8>::cm + Cs<u16>::cm; the unknown receiver ties"))
+
+    repo.write({"cs_b.rs": "#[cfg(not(unix))]\nimpl Cs<u8> {\n    pub fn cm(&self) -> i32 {\n        2\n    }\n}\n"})
+    shas.append(repo.commit("c91 respell the second as Cs<u8> -> one id, the caller binds"))
+
+    repo.write({"cs_b.rs": "#[cfg(not(unix))]\nimpl Cs<u16> {\n    pub fn cm(&self) -> i32 {\n        2\n    }\n}\n"})
+    shas.append(repo.commit("c92 back to Cs<u16> -> two ids, the caller ties again"))
+
+    # Retargeting an alias across owners moves the method an `impl RaAlias` block defines: from RaBar
+    # to (lexically later) RaFoo, where a cfg alternative already has `ram` -> one id, the call binds.
+    # The post-edit owner must come from the emitted alias, not the pre-edit one still in the graph.
+    repo.write({"ra_types.rs": "pub struct RaBar;\n\npub struct RaFoo;\n\n#[cfg(unix)]\nimpl RaFoo {\n"
+                               "    pub fn ram(&self) -> i32 {\n        1\n    }\n}\n",
+                "ra_alias.rs": "pub type RaAlias = RaBar;\n",
+                "ra_impl.rs": "#[cfg(not(unix))]\nimpl RaAlias {\n    pub fn ram(&self) -> i32 {\n        2\n    }\n}\n",
+                "ra_caller.rs": "pub fn rac(f: RaFoo) -> i32 {\n    let v = f;\n    v.ram()\n}\n"})
+    shas.append(repo.commit("c93 RaFoo::ram + impl RaAlias (= RaBar)::ram; the unknown receiver ties"))
+
+    repo.write({"ra_alias.rs": "pub type RaAlias = RaFoo;\n"})
+    shas.append(repo.commit("c94 retarget RaAlias to RaFoo -> one id, the caller binds"))
+
+    repo.write({"ra_alias.rs": "pub type RaAlias = RaBar;\n"})
+    shas.append(repo.commit("c95 retarget it back to RaBar -> two ids, the caller ties again"))
+
     return shas
 
 
