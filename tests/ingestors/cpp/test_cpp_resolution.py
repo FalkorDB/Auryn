@@ -177,3 +177,188 @@ def test_doc_property_reaches_nodes():
     assert _by_name(nodes, "Class", "Store").properties["doc"] == "Store persists widgets."
     assert _by_name(nodes, "Method", "put").properties["doc"] == "put stores a value."
     assert _by_name(nodes, "Function", "make").properties["doc"] == "make builds a Store."
+
+
+# -- receiver typing: member + constructor calls on locals/params, into and out of the project ----
+
+_LIB = (
+    "namespace p {"
+    " struct Store { Store(); void put(); };"
+    " Store makeStore();"
+    "}"
+)
+
+
+def _calls_from(edges, caller_fragment: str) -> dict:
+    """{callee tail: CALLS props} for every call out of the callable whose id contains `caller_fragment`."""
+    return {t: p for (f, t), p in _edges(edges, "CALLS").items() if caller_fragment in f}
+
+
+def _extern(nodes, qualified: str):
+    return next((n for n in nodes if n.key["id"] == f"extern://cpp/{qualified}"), None)
+
+
+def test_member_call_on_local_of_project_type():
+    _, edges = _resolve({"h.hpp": _LIB, "c.cpp": "namespace p { void run() { Store s; s.put(); } }"})
+    calls = _calls_from(edges, "func.run()")
+    assert calls["p.struct.store.method.put()"] == {"resolution": "name", "receiver_type": "Store"}
+
+
+def test_member_call_on_external_type_names_its_class():
+    nodes, edges = _resolve({"c.cpp": (
+        "#include <string>\n"
+        "void run() { lib::Client c; c.send(); std::string s; s.size(); }"
+    )})
+    calls = _calls_from(edges, "func.run()")
+    assert calls["extern://cpp/lib::Client::send"] == {"resolution": "external", "receiver_type": "Client"}
+    assert calls["extern://cpp/std::string::size"] == {"resolution": "external", "receiver_type": "string"}
+    send = _extern(nodes, "lib::Client::send")
+    assert send.label == "Function"  # the same placeholder shape as a `lib::Client::send()` call names
+    assert send.properties == {"name": "send", "qualified_name": "lib::Client::send", "resolved": False,
+                               "origin": "external", "linkage_key": "extern://cpp/lib::Client::send"}
+    assert _extern(nodes, "std::string::size").properties["origin"] == "stdlib"
+
+
+def test_pointer_arrow_and_smart_pointers():
+    _, edges = _resolve({"h.hpp": _LIB, "c.cpp": (
+        "namespace p { void run() {"
+        " Store* raw = nullptr; raw->put();"
+        " std::unique_ptr<Store> up; up->put(); up.reset();"
+        " lib::Client* c = nullptr; c->send();"
+        " Store notptr; notptr->put();"           # `->` on a non-pointer: unknowable, no guess
+        "} }"
+    )})
+    calls = _calls_from(edges, "func.run()")
+    assert "p.struct.store.method.put()" in calls
+    assert "extern://cpp/std::unique_ptr::reset" in calls  # `.` on the smart pointer is ITS member
+    assert "extern://cpp/lib::Client::send" in calls
+    assert not any("unique_ptr::put" in t or t.endswith("::put") for t in calls)
+
+
+def test_reference_and_pointer_parameters():
+    _, edges = _resolve({"h.hpp": _LIB, "c.cpp": (
+        "namespace p {"
+        " void a(const Store& s) { s.put(); }"
+        " void b(Store&& s) { s.put(); }"
+        " void c(const lib::Client& cl, lib::Client* cp) { cl.send(); cp->close(); }"
+        "}"
+    )})
+    assert "p.struct.store.method.put()" in _calls_from(edges, "func.a(")
+    assert "p.struct.store.method.put()" in _calls_from(edges, "func.b(")
+    assert set(_calls_from(edges, "func.c(")) == {"extern://cpp/lib::Client::send", "extern://cpp/lib::Client::close"}
+
+
+def test_auto_from_new_and_smart_pointer_factories():
+    _, edges = _resolve({"h.hpp": _LIB, "c.cpp": (
+        "namespace p { void run() {"
+        " auto a = new Store(); a->put();"
+        " auto u = std::make_unique<Store>(); u->put();"
+        " auto s = std::make_shared<lib::Client>(); s->send();"
+        " auto v = Store(); v.put();"            # `auto x = T(..)` -- T is a project type: trusted
+        " auto w = lib::Widget{}; w.draw();"      # `T{..}` is unambiguously a type
+        " const auto& r = v; r.put();"            # copies v's type
+        "} }"
+    )})
+    calls = _calls_from(edges, "func.run()")
+    assert "p.struct.store.method.put()" in calls
+    assert "extern://cpp/lib::Client::send" in calls
+    assert "extern://cpp/lib::Widget::draw" in calls
+    assert "extern://cpp/lib::Widget::Widget" in calls
+
+
+def test_constructor_calls_of_external_and_project_types():
+    _, edges = _resolve({"h.hpp": _LIB, "c.cpp": (
+        "namespace p { void run() {"
+        " lib::Client a(1); lib::Client b{2}; lib::Pool* q = new lib::Pool(3);"
+        " Store s(); Store t{};"
+        " lib::Quiet quiet;"                      # default construction isn't recorded (no call written)
+        "} }"
+    )})
+    calls = _calls_from(edges, "func.run()")
+    assert "extern://cpp/lib::Client::Client" in calls
+    assert "extern://cpp/lib::Pool::Pool" in calls
+    assert calls["p.struct.store.method.store()"] == {"resolution": "name"}  # the project ctor, as `new`
+    assert not any("Quiet" in t for t in calls)
+
+
+def test_inner_declaration_shadows_param_and_field():
+    _, edges = _resolve({"h.hpp": (
+        "namespace p {"
+        " struct Store { void put(); };"
+        " class Owner { Store store_; void work(Store s); };"
+        "}"
+    ), "c.cpp": (
+        "namespace p {"
+        " void Owner::work(Store s) {"
+        "   { lib::Client s; s.put(); }"          # block-local s shadows the Store param
+        "   lib::Client store_; store_.put();"     # local shadows the Store field
+        " }"
+        "}"
+    )})
+    calls = _calls_from(edges, "method.work(")
+    assert set(calls) == {"extern://cpp/lib::Client::put"}  # never Store::put
+
+
+def test_untyped_receiver_binds_nothing():
+    nodes, edges = _resolve({"h.hpp": _LIB, "c.cpp": (
+        "namespace p { void run(Holder h) {"
+        " auto x = make(); x.put();"              # `make` may return anything
+        " auto y = lib::build(); y.put();"         # qualified, still maybe a function
+        " h.inner.put(); makeStore().put();"       # receiver expressions
+        "} }"
+    )})
+    calls = _calls_from(edges, "func.run(")
+    assert not any(t.endswith("method.put()") for t in calls)  # no edge to the same-named project method
+    assert not any(t.endswith("::put") or t == "extern://cpp/put" for t in calls)  # and no invented type
+    assert "extern://cpp/Holder::put" not in calls and "extern://cpp/make::put" not in calls
+
+
+def test_template_parameter_receiver_is_not_a_class():
+    _, edges = _resolve({"c.cpp": (
+        "template <typename T> void run(T t, T* p) { t.put(); p->put(); }"
+        "template <typename T> class Box { T* item_; void go() { item_->put(); } };"
+    )})
+    assert not any("put" in t for _f, t in _edges(edges, "CALLS"))
+
+
+def test_using_declarations_and_namespace_aliases_qualify_external_types():
+    _, edges = _resolve({"c.cpp": (
+        "using lib::Client;\n"
+        "namespace fs = std::filesystem;\n"
+        "using namespace std;\n"
+        "void run() { Client c; c.send(); fs::path p; p.string(); string s; s.size(); }"
+    )})
+    calls = _calls_from(edges, "func.run()")
+    assert "extern://cpp/lib::Client::send" in calls
+    assert "extern://cpp/std::filesystem::path::string" in calls
+    # A `using namespace` directive can't say where `string` comes from -> named as written.
+    assert "extern://cpp/string::size" in calls
+
+
+def test_qualified_external_type_never_lands_on_same_named_project_type():
+    _, edges = _resolve({"c.cpp": (
+        "namespace app { class string { public: int size(); }; }"
+        "void run() { std::string s; s.size(); app::string t; t.size(); }"
+    )})
+    calls = _calls_from(edges, "func.run()")
+    assert "extern://cpp/std::string::size" in calls
+    assert "app.class.string.method.size()" in calls
+
+
+def test_cast_and_this_member_receivers():
+    _, edges = _resolve({"h.hpp": (
+        "namespace p {"
+        " struct Store { void put(); };"
+        " class Owner { Store store_; Store* next_; void work(void* raw); };"
+        "}"
+    ), "c.cpp": (
+        "namespace p {"
+        " void Owner::work(void* raw) {"
+        "   static_cast<Store*>(raw)->put();"     # a cast names its target type
+        "   this->store_.put(); this->next_->put();"  # `this->f` is the field, whatever a local is called
+        "   reinterpret_cast<lib::Ctx*>(raw)->bind();"
+        " }"
+        "}"
+    )})
+    calls = _calls_from(edges, "method.work(")
+    assert set(calls) == {"p.struct.store.method.put()", "extern://cpp/lib::Ctx::bind"}

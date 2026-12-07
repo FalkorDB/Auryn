@@ -34,7 +34,21 @@ class RawCall:
     complex to name. resolution.py uses it to prefer resolving against a field's/param's
     declared type."""
     scope: str | None = None  # the last scope segment of a qualified call `A::B::stat()` -> "B"
-    is_new: bool = False  # `new Widget()` -> resolves against Widget's constructor
+    is_new: bool = False
+    """A constructor call: `new Widget(..)`, or a declaration that constructs (`Widget w(..)`, `Widget w{..}`,
+    `auto w = Widget{..}`). `name` is the type's simple name; `receiver_type` the type as written."""
+    receiver_type: str | None = None
+    """The static type text, as written in a declaration, of what the call is made on: for a member call
+    whose receiver is a LOCAL (a local variable, parameter, lambda/catch parameter, range-for variable)
+    the declared type (`const Foo &`, `std::unique_ptr<Foo>`, or synthesized for `auto`: `Foo *` for
+    `auto p = new Foo`, `std::unique_ptr<Foo>` for `std::make_unique<Foo>`); for a constructor call the
+    constructed type (`lib::Foo`). "" = a member call whose receiver's type is unknowable from syntax (an
+    `auto x = make()` local, or a receiver expression like `a.b.m()` / `get().m()`): resolution then
+    makes no guess. None = not a local: resolution looks the receiver up among the class's fields."""
+    type_guess: bool = False
+    """`receiver_type` came from `auto x = Foo(..)`, which is a constructor only if `Foo` is a type (it
+    may be a function). Resolution trusts it only when it names a project type."""
+    arrow: bool = False  # the member call was made through `->` (pointer / smart-pointer receiver)
 
 
 @dataclass
@@ -57,6 +71,23 @@ class RawMethod:
     doc: str = ""  # shared `doc` property: the leading comment above the declaration, cleaned
     line_start: int = 0
     line_end: int = 0
+    # Template parameters in scope from `template<..>` prefixes on this definition (an out-of-line
+    # `template<class T> void Box<T>::m()` carries ["T"]); an in-class method also sees its class's.
+    type_parameters: list[str] = field(default_factory=list)
+    usings: RawUsings | None = None  # name-lookup context at the definition (see RawUsings)
+
+
+@dataclass(frozen=True)
+class RawUsings:
+    """What `using` says about names at a definition: `using namespace X;` directives, `using X::Y;`
+    declarations and `namespace A = X::Y;` aliases in effect at file/namespace scope plus those in the
+    callable's own body. Only used to NAME a type that is not in the project (an `extern://` key): an
+    unqualified `string` under `using namespace std;` is `std::string`. One instance is shared by every
+    definition in the same scope."""
+
+    directives: tuple[str, ...] = ()  # "std"
+    declarations: tuple[str, ...] = ()  # "std::string"
+    aliases: tuple[tuple[str, str], ...] = ()  # ("fs", "std::filesystem")
 
 
 @dataclass
@@ -109,6 +140,8 @@ class RawFunction:
     doc: str = ""  # shared `doc` property: the leading comment above the declaration, cleaned
     line_start: int = 0
     line_end: int = 0
+    type_parameters: list[str] = field(default_factory=list)  # from `template<..>` (see RawMethod)
+    usings: RawUsings | None = None
 
 
 @dataclass

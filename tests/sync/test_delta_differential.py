@@ -822,7 +822,7 @@ def _build_rust(repo: GitRepo) -> list[str]:
 
 
 def _build_cpp(repo: GitRepo) -> list[str]:
-    """8 valid commits exercising C++'s authored-shared model -- the structural union of C and Java PLUS
+    """12 valid commits exercising C++'s authored-shared model -- the structural union of C and Java PLUS
     the feature no other authored language has: OUT-OF-LINE method definitions (a method declared in a
     class body in a .hpp, defined `Class::method(){..}` in a separate .cc, so one method node is
     co-authored by two files). Headers use `.hpp` so the C++ ingestor OWNS them (plain `.h` is the C
@@ -832,7 +832,10 @@ def _build_cpp(repo: GitRepo) -> list[str]:
     ADD A NEW .cc defining a method the .hpp only DECLARED, header untouched (the new-file member-owner
     pull -- graph provenance alone can't find the owner, so a parse-driven pull brings in the owner type's
     whole contributor set); RENAME the .cc (out-of-line DEFINES moves file); plus namespace tier, inline
-    method, free-function proto/def split, cross-file EXTENDS, add/delete file, and a docs-only no-op."""
+    method, free-function proto/def split, cross-file EXTENDS, add/delete file, and a docs-only no-op.
+    c9-c12: member/constructor calls into a class outside the project (extern placeholders) whose class
+    then ENTERS the project in a new header the untouched caller already #includes, loses a member, and
+    leaves again."""
     shas = []
 
     repo.write({
@@ -972,6 +975,60 @@ def _build_cpp(repo: GitRepo) -> list[str]:
     # docs-only: no C++ change at all -> C++ delta must be empty.
     repo.write({"README.md": "# demo\n"})
     shas.append(repo.commit("c8 docs-only (no C++ change)"))
+
+    # Receiver-typed member calls + constructor calls on a class that is NOT in the project yet: each one
+    # is an `extern://cpp/<Type>::<member>` placeholder, named as written (qualified, via a using-declaration,
+    # and bare inside the namespace).
+    repo.write({
+        "use.cc": (
+            '#include "thing.hpp"\n'
+            "using ext::Thing;\n"
+            "int use(ext::Thing& r) {\n"
+            "  ext::Thing t(1);\n"                    # ctor -> extern ext::Thing::Thing
+            "  Thing* p = new Thing(2);\n"
+            "  return t.go() + p->go() + r.gone();\n"  # gone() is never defined
+            "}\n"
+            "namespace ext { int near(Thing& t) { return t.go(); } }\n"
+        ),
+        # only a `T(..)`-initialized auto local: a call typed by a GUESS, bound once T is a project class
+        "guess.cc": '#include "thing.hpp"\nint guess() { auto g = ext::Thing(3); return g.go(); }\n',
+    })
+    shas.append(repo.commit("c9 calls into a class that isn't in the project -> extern placeholders"))
+
+    # ADD the class in a NEW header -- use.cc is untouched and its #include was dangling, so neither the
+    # import closure nor a linkage key finds it: the type-placeholder pull must, so go()/the ctor bind to
+    # the real members and gone() (a member Thing lacks) is dropped, exactly as a full recompute does.
+    repo.write({
+        "thing.hpp": (
+            "#pragma once\n"
+            "namespace ext {\n"
+            "class Thing {\n"
+            "public:\n"
+            "  Thing(int n);\n"
+            "  int go();\n"
+            "};\n"
+            "}\n"
+        ),
+    })
+    shas.append(repo.commit("c10 add thing.hpp: the placeholders' class enters the project"))
+
+    # remove go() from the class -> its callers re-resolve (reverse-dep) to nothing (a member Thing lacks).
+    repo.write({
+        "thing.hpp": (
+            "#pragma once\n"
+            "namespace ext {\n"
+            "class Thing {\n"
+            "public:\n"
+            "  Thing(int n);\n"
+            "};\n"
+            "}\n"
+        ),
+    })
+    shas.append(repo.commit("c11 drop Thing::go"))
+
+    # delete the header -> back to placeholders for every call into Thing.
+    repo.rm("thing.hpp")
+    shas.append(repo.commit("c12 delete thing.hpp: Thing leaves the project again"))
 
     return shas
 

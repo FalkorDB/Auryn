@@ -35,7 +35,7 @@ from dataclasses import dataclass, field
 
 from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.ingestors.cpp import ids
-from auryn.ingestors.cpp.raw_model import RawCall, RawFile, RawFunction, RawMethod, RawType
+from auryn.ingestors.cpp.raw_model import RawCall, RawFile, RawFunction, RawMethod, RawType, RawUsings
 
 _IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 # Type tokens that are never a project type -- C++ primitives/keywords appearing in type text.
@@ -44,6 +44,11 @@ _NON_TYPE_TOKENS = frozenset(
      "const", "volatile", "auto", "wchar_t", "char8_t", "char16_t", "char32_t", "size_t",
      "struct", "class", "enum", "union", "typename", "static", "mutable", "constexpr"}
 )
+# Words that qualify a declared type without naming it (`const Foo &`, `struct stat`, `typename T::x`).
+_TYPE_QUALIFIER_RE = re.compile(r"\b(?:const|volatile|struct|class|union|enum|typename|static|mutable|constexpr|"
+                                r"inline|register|thread_local)\b")
+# Wrappers whose `->` reaches the wrapped object: `p->m()` on a `std::unique_ptr<Foo>` calls Foo::m.
+_POINTER_WRAPPERS = frozenset({"unique_ptr", "shared_ptr", "auto_ptr", "optional"})
 
 
 @dataclass
@@ -78,6 +83,8 @@ class _MethodRec:
     doc: str
     line_start: int
     line_end: int
+    type_parameters: list = field(default_factory=list)  # the definition's template params
+    usings: RawUsings | None = None  # the definition's `using` context (types its calls name)
 
 
 @dataclass
@@ -240,10 +247,12 @@ def resolve(raw_files: list[RawFile], project_id: str) -> Iterator[GraphNode | G
     # Pass 2: hierarchy, type references, calls. `externs` dedups placeholder Function nodes for
     # unresolved (std/system/other-repo) calls across the whole project (ADR 0004).
     externs: set[str] = set()
+    entries_by_id = {e.type_id: e for e in entries}
     for e in entries:
         yield from _emit_hierarchy(e, type_index)
         yield from _emit_type_references(e, methods_by_type[e.type_id], type_index)
-        yield from _emit_calls_for_type(e, methods_by_type[e.type_id], type_index, method_index, function_index, externs)
+        yield from _emit_calls_for_type(e, methods_by_type[e.type_id], type_index, method_index, function_index, externs,
+                                        _type_generics(e, entries_by_id))
     for fr in func_recs:
         yield from _emit_function_depends_on(fr, type_index)
         yield from _emit_function_calls(fr, type_index, method_index, function_index, externs)
@@ -444,10 +453,12 @@ def resolve_incremental(emit_raws: list[RawFile], project_id: str, index: CppGra
 
     # Pass 2: hierarchy, type refs, calls -- resolved against the merged indexes.
     externs: set[str] = set()
+    entries_by_id = {e.type_id: e for e in entries}  # a nested type's parents are in its own (emit) file
     for e in entries:
         yield from _emit_hierarchy(e, type_index)
         yield from _emit_type_references(e, methods_by_type[e.type_id], type_index)
-        yield from _emit_calls_for_type(e, methods_by_type[e.type_id], type_index, method_index, function_index, externs)
+        yield from _emit_calls_for_type(e, methods_by_type[e.type_id], type_index, method_index, function_index, externs,
+                                        _type_generics(e, entries_by_id))
     for fr in func_recs:
         yield from _emit_function_depends_on(fr, type_index)
         yield from _emit_function_calls(fr, type_index, method_index, function_index, externs)
@@ -519,6 +530,7 @@ def _merge_methods(e: _Entry, out_of_line: list[RawMethod]) -> list[_MethodRec]:
                 params=list(m.params), is_static=m.is_static, is_virtual=m.is_virtual,
                 is_const=m.is_const, defined=m.is_definition, calls=list(m.calls),
                 source=m.source, doc=m.doc, line_start=m.line_start, line_end=m.line_end,
+                type_parameters=list(m.type_parameters), usings=m.usings,
             )
             order.append(mid)
             return
@@ -526,6 +538,7 @@ def _merge_methods(e: _Entry, out_of_line: list[RawMethod]) -> list[_MethodRec]:
         if m.is_definition and not cur.defined:
             cur.defined = True
             cur.calls = list(m.calls)
+            cur.type_parameters, cur.usings = list(m.type_parameters), m.usings
             cur.source = m.source
             cur.line_start, cur.line_end = m.line_start, m.line_end
             cur.params = list(m.params)  # the definition's params carry names
@@ -642,8 +655,8 @@ def _cpp_origin(qualified: str) -> str:
 
 def _external_free_call(call: RawCall) -> str | None:
     """The qualified free-function name for an unresolved call we can name across repos (ADR 0004),
-    or None for a constructor / receiver-typed member call we can't attribute to a free function."""
-    if call.is_new or (call.receiver is not None and call.receiver != "this"):
+    or None for a constructor / member call, which can't be a free function."""
+    if call.is_new or call.receiver_type is not None or (call.receiver is not None and call.receiver != "this"):
         return None
     return f"{call.scope}::{call.name}" if call.scope else call.name
 
@@ -746,102 +759,256 @@ def _pick_function(candidates: list[_FuncRec], from_namespace: str) -> str:
     return sorted(pool, key=lambda c: c.function_id)[0].function_id
 
 
-def _resolve_call(call: RawCall, from_namespace: str, current_type_id: str | None, member_types: dict[str, str],
-                  type_index, method_index: dict[str, list[_MethodIndexEntry]],
-                  function_index: dict[str, list[_FuncRec]]):
-    """(target_label, target_id, extra_props) or None. `new X()` -> X's constructor; a
-    `Class::x()` qualified call -> that class's method (else a namespace free function); a
-    receiver naming a known field/param -> that type's method; a bare/`this` call -> the same
-    type's method (implicit this), else a free function."""
-    if call.is_new:
-        target = _resolve_type(call.name, from_namespace, type_index)
-        if target is not None:
-            ctors = [c for c in method_index.get(call.name, [])
-                     if c.owner_type_id == target.type_id and c.kind == "CONSTRUCTOR"]
-            if ctors:
-                return "Method", _pick_method(ctors), {}
+def _split_type(text: str) -> tuple[list[str], list[str], int]:
+    """`ns::Box<A, B<C>> *` -> (["ns", "Box"], ["A", "B<C>"], 1): the `::` segments outside template
+    brackets, the top-level template arguments of the LAST segment, and the pointer depth."""
+    segs: list[str] = []
+    args: list[str] = []
+    cur, arg, depth, ptr = "", "", 0, 0
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch == "<":
+            depth += 1
+            if depth == 1:
+                args, arg = [], ""
+                i += 1
+                continue
+        elif ch == ">":
+            depth -= 1
+            if depth == 0:
+                args.append(arg.strip())
+                i += 1
+                continue
+            if depth < 0:
+                return [], [], 0  # unbalanced: not a type we can read
+        if depth >= 1:
+            if ch == "," and depth == 1:
+                args.append(arg.strip())
+                arg = ""
+            else:
+                arg += ch
+        elif text.startswith("::", i):
+            segs.append(cur.strip())
+            cur, args = "", []
+            i += 2
+            continue
+        elif ch == "*":
+            ptr += 1
+        else:
+            cur += ch
+        i += 1
+    segs.append(cur.strip())
+    if segs and segs[0] == "":  # `::Foo` -- the global namespace
+        segs = segs[1:]
+    return segs, args, ptr
+
+
+def _static_type(type_text: str | None, arrow: bool, generics) -> str | None:
+    """The class a member call dispatches on, from its receiver's declared type: `ns::Foo` (template
+    arguments dropped) for `ns::Foo`/`const ns::Foo &`/`ns::Foo<int>`, and through `->` for `Foo *`,
+    `std::unique_ptr<Foo>`/`shared_ptr`/`optional`. None when the declaration doesn't name a class: a
+    primitive, `auto`, a template parameter, decltype, or a `->` on something that isn't a pointer."""
+    if not type_text:
         return None
+    text = _TYPE_QUALIFIER_RE.sub(" ", type_text).replace("&", " ")
+    segs, args, ptr = _split_type(text)
+    if not segs:
+        return None
+    if arrow:
+        if ptr == 1:
+            ptr = 0
+        elif ptr == 0 and segs[-1] in _POINTER_WRAPPERS and segs[:-1] in ([], ["std"]) and args:
+            return _static_type(args[0], False, generics)
+        else:
+            return None
+    if ptr:
+        return None
+    if any(not _IDENTIFIER_RE.fullmatch(sg) for sg in segs):
+        return None
+    if segs[0] in generics or segs[-1] in _NON_TYPE_TOKENS or segs[-1] in ("decltype", "auto"):
+        return None
+    return "::".join(segs)
+
+
+def _canonical_type(written: str, usings: RawUsings | None) -> str:
+    """A written type name made as certain as the source allows: a namespace alias in its head is
+    expanded (`fs::path` -> `std::filesystem::path`) and an unqualified name brought in by a using-
+    declaration is qualified (`using lib::Widget;` -> `lib::Widget`). A `using namespace` directive is
+    NOT applied: it can't say which namespace a name came from, and the name keys a shared node."""
+    if usings is None:
+        return written
+    segs = written.split("::")
+    for alias, target in usings.aliases:
+        if segs[0] == alias and len(segs) > 1:
+            return "::".join([target, *segs[1:]])
+    if len(segs) == 1:
+        for decl in usings.declarations:
+            if decl.rsplit("::", 1)[-1] == written:
+                return decl
+    return written
+
+
+def _canonical_type_text(type_text: str | None, usings: RawUsings | None) -> str | None:
+    """`_canonical_type` applied to the class name inside a declared type text (`const fs::path &`)."""
+    if not type_text or usings is None or not (usings.aliases or usings.declarations):
+        return type_text
+    return re.sub(r"(?<![\w:])[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*",
+                  lambda m: _canonical_type(m.group(0), usings), type_text)
+
+
+def _project_type(qualified: str, from_namespace: str, type_index):
+    """The project type a (possibly qualified) type name denotes, by its simple name -- as
+    `_resolve_type` -- but a written qualifier must agree: `a::b::Foo` binds a project `Foo` only when
+    `a::b` ends the namespace + enclosing-class path it sits under, so `std::string` never lands on a
+    project `string`. (incremental._type_placeholder_keys enumerates exactly these spellings.)"""
+    segs = qualified.split("::")
+    cands = type_index.get(segs[-1])
+    if not cands:
+        return None
+    if len(segs) > 1:
+        q = [s.lower() for s in segs[:-1]]
+        cands = [c for c in cands if _type_path(c)[-len(q):] == q]
+        if not cands:
+            return None
+    same = [c for c in cands if c.namespace == from_namespace]
+    return sorted(same or cands, key=lambda m: m.type_id)[0]
+
+
+def _type_path(t) -> list[str]:
+    """The lowercased namespace + enclosing-class path a type sits under (`app::Outer` for a nested
+    `app::Outer::Foo`). The enclosing classes are read off the type id (`...app.class.outer.class.foo`),
+    which a graph-seeded stub carries as well as a parsed entry."""
+    chain: list[str] = []
+    parent = t.type_id.rsplit(".", 2)[0]
+    while True:
+        head, _, rest = parent.rpartition(".")
+        head2, _, slug = head.rpartition(".")
+        if not head2 or slug not in _KIND_BY_SLUG:
+            break
+        chain.insert(0, rest.split("`", 1)[0])
+        parent = head2
+    return [p.lower() for p in t.namespace.split("::") if p] + chain
+
+
+@dataclass
+class _CallCtx:
+    """What a callable's calls resolve against besides the project indexes."""
+    namespace: str
+    current_type_id: str | None
+    field_types: dict  # field name -> declared type text (the enclosing class's fields)
+    generics: frozenset  # template parameters in scope (never a class to call into)
+    usings: RawUsings | None
+
+
+def _resolve_call(call: RawCall, ctx: _CallCtx, type_index, method_index: dict[str, list[_MethodIndexEntry]],
+                  function_index: dict[str, list[_FuncRec]]):
+    """("Method"|"Function", target_id, extra_props) for a project callee, ("extern", qualified, extra_props)
+    for a nameable callee outside the project (ADR 0004), or None. A constructor call -> the type's
+    constructor; a `Class::x()` qualified call -> that class's method (else a namespace free function); a
+    member call -> a method of its receiver's static type (a local's / parameter's declared type, else the
+    class's field), or nothing when that type is unknown; a bare/`this` call -> the same type's method
+    (implicit this), else a free function."""
+    if call.is_new:
+        static = _static_type(_canonical_type_text(call.receiver_type or call.name, ctx.usings), False, ctx.generics)
+        if static is None:
+            return None
+        target = _project_type(static, ctx.namespace, type_index)
+        if target is not None:
+            ctors = [c for c in method_index.get(target.name, [])
+                     if c.owner_type_id == target.type_id and c.kind == "CONSTRUCTOR"]
+            return ("Method", _pick_method(ctors), {}) if ctors else None  # implicit ctor: nothing to call
+        return "extern", f"{static}::{static.rsplit('::', 1)[-1]}", {}
 
     if call.scope:
-        target = _resolve_type(call.scope, from_namespace, type_index)
+        target = _resolve_type(call.scope, ctx.namespace, type_index)
         if target is not None:
             matches = [c for c in method_index.get(call.name, []) if c.owner_type_id == target.type_id]
             if matches:
                 return "Method", _pick_method(matches), {"receiver_type": target.name}
         fns = function_index.get(call.name)  # `ns::free_function()`
         if fns:
-            return "Function", _pick_function(fns, from_namespace), {}
+            return "Function", _pick_function(fns, ctx.namespace), {}
         return None
 
-    if call.receiver is not None and call.receiver != "this":
-        rtype = member_types.get(call.receiver)
-        if rtype is None:
-            return None  # unknown receiver (a local variable we don't track) -> no guess
-        for type_name in _referenced_names(rtype):
-            target = _resolve_type(type_name, from_namespace, type_index)
-            if target is None:
-                continue
-            matches = [c for c in method_index.get(call.name, []) if c.owner_type_id == target.type_id]
-            if matches:
-                return "Method", _pick_method(matches), {"receiver_type": target.name}
-        return None
+    if call.receiver_type is not None or (call.receiver is not None and call.receiver != "this"):
+        rtype = call.receiver_type if call.receiver_type is not None else ctx.field_types.get(call.receiver)
+        static = _static_type(_canonical_type_text(rtype, ctx.usings), call.arrow, ctx.generics)
+        if static is None:
+            return None  # an `auto x = make()` local, `a.b.m()`, an untracked name: no guess
+        target = _project_type(static, ctx.namespace, type_index)
+        if target is None:
+            if call.type_guess:
+                return None  # `auto x = Foo(..)` where Foo isn't a project type: maybe a function
+            return "extern", f"{static}::{call.name}", {"receiver_type": static.rsplit("::", 1)[-1]}
+        matches = [c for c in method_index.get(call.name, []) if c.owner_type_id == target.type_id]
+        if matches:
+            return "Method", _pick_method(matches), {"receiver_type": target.name}
+        return None  # a project type without this member (inherited, or dangling): no edge, as Java
 
     # bare or `this` call: prefer the same type's method (implicit this), then a free function.
-    if current_type_id is not None:
-        same = [c for c in method_index.get(call.name, []) if c.owner_type_id == current_type_id]
+    if ctx.current_type_id is not None:
+        same = [c for c in method_index.get(call.name, []) if c.owner_type_id == ctx.current_type_id]
         if same:
             return "Method", _pick_method(same), {}
     fns = function_index.get(call.name)
     if fns:
-        return "Function", _pick_function(fns, from_namespace), {}
+        return "Function", _pick_function(fns, ctx.namespace), {}
     return None
 
 
-def _emit_calls_for_type(e: _Entry, methods: list[_MethodRec], type_index,
-                         method_index, function_index, externs: set[str]) -> Iterator[GraphNode | GraphEdge]:
+def _type_generics(e, by_id: dict) -> frozenset:
+    """Template parameters of a type and every type it is nested in."""
+    out: set[str] = set()
+    cur = e
+    while cur is not None:
+        out.update(cur.raw_type.type_parameters)
+        cur = by_id.get(cur.parent_type_id) if cur.parent_type_id else None
+    return frozenset(out)
+
+
+def _emit_calls_for_type(e: _Entry, methods: list[_MethodRec], type_index, method_index, function_index,
+                         externs: set[str], type_generics: frozenset = frozenset()) -> Iterator[GraphNode | GraphEdge]:
     field_types = {f.name: f.type for f in e.raw_type.fields if f.type}
     for r in methods:
-        member_types = dict(field_types)
-        member_types.update({p.name: p.type for p in r.params if p.name and p.type})
-        emitted: set[str] = set()
-        for call in r.calls:
-            hit = _resolve_call(call, e.namespace, e.type_id, member_types, type_index, method_index, function_index)
-            if hit is None:
-                yield from _emit_external_call("Method", r.method_id, call, emitted, externs)
-                continue
-            target_label, target_id, extra = hit
-            if target_id in emitted:
-                continue
-            emitted.add(target_id)
-            yield GraphEdge("CALLS", "Method", {"id": r.method_id}, target_label, {"id": target_id},
-                            {"resolution": "name", **extra})
+        ctx = _CallCtx(e.namespace, e.type_id, field_types, type_generics | frozenset(r.type_parameters), r.usings)
+        yield from _emit_calls("Method", r.method_id, r.calls, ctx, type_index, method_index, function_index, externs)
 
 
 def _emit_function_calls(fr: _FuncRec, type_index, method_index, function_index,
                          externs: set[str]) -> Iterator[GraphNode | GraphEdge]:
-    member_types = {p.name: p.type for p in fr.raw.params if p.name and p.type}
+    ctx = _CallCtx(fr.namespace, None, {}, frozenset(fr.raw.type_parameters), fr.raw.usings)
+    yield from _emit_calls("Function", fr.function_id, fr.raw.calls, ctx, type_index, method_index,
+                           function_index, externs)
+
+
+def _emit_calls(from_label: str, from_id: str, calls, ctx: _CallCtx, type_index, method_index, function_index,
+                externs: set[str]) -> Iterator[GraphNode | GraphEdge]:
     emitted: set[str] = set()
-    for call in fr.raw.calls:
-        hit = _resolve_call(call, fr.namespace, None, member_types, type_index, method_index, function_index)
+    for call in calls:
+        hit = _resolve_call(call, ctx, type_index, method_index, function_index)
         if hit is None:
-            yield from _emit_external_call("Function", fr.function_id, call, emitted, externs)
+            qualified = _external_free_call(call)
+            if qualified is not None:
+                yield from _emit_external_call(from_label, from_id, qualified, {}, emitted, externs)
             continue
-        target_label, target_id, extra = hit
-        if target_id in emitted:
+        target_label, target, extra = hit
+        if target_label == "extern":
+            yield from _emit_external_call(from_label, from_id, target, extra, emitted, externs)
             continue
-        emitted.add(target_id)
-        yield GraphEdge("CALLS", "Function", {"id": fr.function_id}, target_label, {"id": target_id},
+        if target in emitted:
+            continue
+        emitted.add(target)
+        yield GraphEdge("CALLS", from_label, {"id": from_id}, target_label, {"id": target},
                         {"resolution": "name", **extra})
 
 
-def _emit_external_call(from_label: str, from_id: str, call: RawCall, emitted: set[str],
+def _emit_external_call(from_label: str, from_id: str, qualified: str, extra: dict, emitted: set[str],
                         externs: set[str]) -> Iterator[GraphNode | GraphEdge]:
     """An unresolved call the resolver could not bind in-project -> a placeholder Function keyed by
-    its cross-repo linkage (std/system or a not-yet-ingested sibling repo), ADR 0004. Only
-    free/namespaced calls are nameable this way; constructors / receiver-typed member calls skip."""
-    qualified = _external_free_call(call)
-    if qualified is None:
-        return
+    its cross-repo linkage (std/system or a not-yet-ingested sibling repo), ADR 0004: a free/namespaced
+    function (`ns::f`), or a member / constructor of a class outside the project (`std::string::size`,
+    `lib::Widget::Widget`) -- the same `extern://cpp/<qualified>` shape a `Widget::create()` call names."""
     eid = ids.extern_function_key(qualified)
     if eid in emitted:
         return
@@ -849,7 +1016,7 @@ def _emit_external_call(from_label: str, from_id: str, call: RawCall, emitted: s
     if eid not in externs:
         externs.add(eid)
         yield _external_function_node(qualified)
-    yield GraphEdge("CALLS", from_label, {"id": from_id}, "Function", {"id": eid}, {"resolution": "external"})
+    yield GraphEdge("CALLS", from_label, {"id": from_id}, "Function", {"id": eid}, {"resolution": "external", **extra})
 
 
 # -- C-family: macros + #includes ----------------------------------------------------------
@@ -947,6 +1114,7 @@ def _method_to_function(md: RawMethod, namespace: str) -> RawFunction:
         name=md.name, namespace=namespace, return_type=md.return_type or "",
         params=list(md.params), is_definition=md.is_definition, calls=list(md.calls),
         signature="", source=md.source, doc=md.doc, line_start=md.line_start, line_end=md.line_end,
+        type_parameters=list(md.type_parameters), usings=md.usings,
     )
 
 

@@ -7,6 +7,26 @@ All notable changes to Auryn are documented here. The format is based on
 ## [Unreleased]
 
 ### Added
+- **C++: member and constructor calls resolve by the receiver's declared type.** The fast pass now
+  reads the static type of a call's receiver from the declarations in scope: locals (`Foo x;`,
+  `Foo x(..)`, `Foo* p = ..`, `auto p = new Foo`, `auto p = std::make_unique<Foo>(..)`,
+  `auto x = Foo{..}`), parameters (incl. `const Foo&`), lambda and `catch` parameters, range-for
+  variables, `static_cast<Foo*>(..)` and `this->field_`, with inner blocks shadowing outer ones.
+  `x.m()` / `p->m()` (through `*`, `unique_ptr`, `shared_ptr`, `optional`) reaches the project
+  class's method; on a class outside the project it is a `CALLS` to an `extern://cpp/<Type>::m`
+  placeholder (`extern://cpp/std::string::size`, `extern://cpp/lib::Client::send`), the same shape a
+  `Client::create()` call already named. `Foo x(..)` / `Foo x{..}` / `new Foo(..)` of an outside class
+  calls `extern://cpp/<Type>::<Type>`. A using-declaration or namespace alias qualifies the name
+  (`using lib::Client;`, `fs::path`); a `using namespace` directive does not, since it can't say
+  where a name comes from. A written qualifier must match: `std::string` never lands on a project
+  `string`. When the type can't be read (`auto x = make()`, `a.b.m()`, `get().m()`, a template
+  parameter) the call binds nothing: it no longer falls back to a same-named method of the calling
+  class or a project free function, or to a bare `extern://cpp/m` placeholder. Incremental resync
+  re-resolves an untouched caller's placeholders when their class enters the project. On leveldb:
+  `CALLS` 3,200 -> 4,040; calls reaching a project method 666 -> 1,057. Gone: 60 edges a receiver
+  expression sent to a same-named method or free function by name alone (30 of them a method
+  "calling itself") and 101 bare-name placeholders (`extern://cpp/Next`). 187 new placeholder nodes,
+  64 of them `std::` (edges to `std::` placeholders 167 -> 598).
 - **GraphQL seam — new `auryn-graphql` plugin (#951).** A client's GraphQL operation now links to
   the resolver that serves it, across languages and repos. Each schema root field
   (`Query`/`Mutation`/`Subscription`) is an `APIEndpoint` keyed by its coordinate (`route`

@@ -22,7 +22,7 @@ Correctness (incremental == full recompute, node/edge-identical) is enforced by 
 from __future__ import annotations
 
 from auryn.core.cpp_headers import HEADER_SUFFIX, is_cpp_header_blob
-from auryn.core.graph_client import GraphWriter, semantic_label
+from auryn.core.graph_client import SHARED_NODE_LABEL, GraphWriter, semantic_label
 from auryn.core.graph_model import GraphNode
 from auryn.core.incremental_scoped import ChangeSet, ScopedSpec, incremental_sync_authored
 from auryn.ingestors.cpp import ids, resolution
@@ -80,17 +80,22 @@ def _cpp_referenced_names(rf) -> set[str]:
         add_type_text(fn.return_type)
         for p in fn.params:
             add_type_text(p.type)
-        names.update(c.name for c in fn.calls)
-        names.update(c.scope for c in fn.calls if c.scope)
+        _add_call_names(fn.calls, names, add_type_text)
     for md in rf.member_defs:
         if md.owner_name:
             names.add(md.owner_name)
         add_type_text(md.return_type)
         for p in md.params:
             add_type_text(p.type)
-        names.update(c.name for c in md.calls)
-        names.update(c.scope for c in md.calls if c.scope)
+        _add_call_names(md.calls, names, add_type_text)
     return {n for n in names if n}
+
+
+def _add_call_names(calls, names: set[str], add_type_text) -> None:
+    names.update(c.name for c in calls)
+    names.update(c.scope for c in calls if c.scope)
+    for c in calls:
+        add_type_text(c.receiver_type)  # a local's declared type / a constructed type
 
 
 def _collect_type_names(rt, names: set[str], add_type_text) -> None:
@@ -100,8 +105,7 @@ def _collect_type_names(rt, names: set[str], add_type_text) -> None:
         add_type_text(m.return_type)
         for p in m.params:
             add_type_text(p.type)
-        names.update(c.name for c in m.calls)
-        names.update(c.scope for c in m.calls if c.scope)
+        _add_call_names(m.calls, names, add_type_text)
     for f in rt.fields:
         add_type_text(f.type)
     for nested in rt.nested_types:
@@ -131,8 +135,9 @@ def _cpp_defined_symbol_ids(raw, proj_id: str) -> list[tuple[str, str]]:
 def _cpp_satisfied_linkage_keys(raws) -> set[str]:
     """The extern:// linkages the emit set's free-function definitions can satisfy: an untouched caller
     pointing at `extern://cpp/<qualified>` re-binds when an emit file defines that free function. Mirrors
-    _emit_function's linkage_key exactly. (Methods carry no linkage_key -- C++ cross-repo calls are
-    free/namespaced functions only, as in resolution._external_free_call.)"""
+    _emit_function's linkage_key exactly. (Methods carry no linkage_key; an untouched caller of a
+    placeholder for a member of a class -- `extern://cpp/<Type>::m` -- that an emit file now defines is
+    pulled by `_type_placeholder_caller_files` instead.)"""
     out: set[str] = set()
     for rf in raws:
         for fn in rf.functions:
@@ -159,7 +164,7 @@ def _cpp_displaced_emit_files(writer: GraphWriter, proj_id: str, raws) -> set[st
     external definitions of one free function don't link), so it is pathological; the normal multi-variant
     case where the colliding files already EXIST is handled by the graph co-definer closure + path-sorting."""
     lo, hi = proj_id + "/", proj_id + "/" + chr(0xFFFF)
-    out: set[str] = set()
+    out: set[str] = _type_placeholder_caller_files(writer, proj_id, raws)
     owner_names = sorted({md.owner_name for raw in raws for md in raw.member_defs if md.owner_name})
     if owner_names:
         for (fid,) in writer.ro_query(
@@ -197,6 +202,71 @@ def _cpp_displaced_emit_files(writer: GraphWriter, proj_id: str, raws) -> set[st
         for (fid,) in writer.ro_query(
             "MATCH (f:File)-[:DEFINES]->(m:Method)<-[:HAS_METHOD]-(t) WHERE t.id IN $ids "
             "RETURN DISTINCT f.id", {"ids": chunk},
+        ).result_set:
+            out.add(str(fid))
+    return out
+
+
+def _type_placeholder_keys(raw, proj_id: str) -> dict[str, set[str]]:
+    """`extern://cpp/<q>` for every way a call could have NAMED a class this file defines while it was
+    not a project type: each qualification `resolution._project_type` would bind to it -- the trailing
+    segments of its namespace + enclosing-class path (`Foo`, `Outer::Foo`, `detail::Outer::Foo`, ...).
+    A member placeholder is `<key>::<member>`; `<key>` itself is a `Foo(..)` call, which an
+    `auto x = Foo(..)` local's calls are typed by once `Foo` is a project class. Keyed by type id."""
+    out: dict[str, set[str]] = {}
+    entries: list = []
+    for rt in raw.types:
+        resolution._flatten(rt, "", proj_id, None, entries)
+    by_id = {e.type_id: e for e in entries}
+    for e in entries:
+        path, cur = [e.name], e
+        while cur.parent_type_id and cur.parent_type_id in by_id:
+            cur = by_id[cur.parent_type_id]
+            path.insert(0, cur.name)
+        path = [p for p in e.namespace.split("::") if p] + path
+        out.setdefault(e.type_id, set()).update(
+            ids.extern_function_key("::".join(path[-k:])) for k in range(1, len(path) + 1))
+    return out
+
+
+def _type_placeholder_caller_files(writer: GraphWriter, proj_id: str, raws) -> set[str]:
+    """Files whose calls point at a placeholder for a MEMBER of a class the emit set defines --
+    `extern://cpp/Foo::m`, `extern://cpp/Foo::Foo` -- recorded while `Foo` wasn't a project type (a
+    `Foo f; f.m()`, `Foo f(..)`, `Foo::create()` naming a class outside the project). Now that `Foo` is
+    in the project, a full resolve binds such a call to `Foo`'s method, or to nothing when `Foo` lacks
+    it; either way the untouched caller must re-resolve. Keyed by the class's NAME, not one linkage
+    key: the call named it as written, which may be any qualification resolution accepts (see
+    `_type_placeholder_keys`). Only for a class NEW to the graph: one already in it was a project type
+    when its callers were resolved (a `Foo(..)` temporary of it stays a placeholder for good, so looking
+    again would pull every such caller on every sync). An id-range index seek per spelling.
+    Placeholders are shared across repos, so a caller may be another project's file: the engine keeps
+    only this project's (as for `_placeholder_caller_files`)."""
+    by_type: dict[str, set[str]] = {}
+    for raw in raws:
+        for tid, ks in _type_placeholder_keys(raw, proj_id).items():
+            by_type.setdefault(tid, set()).update(ks)
+    tids = sorted(by_type)
+    for i in range(0, len(tids), 1000):
+        for (tid,) in writer.ro_query(f"MATCH (t:{SHARED_NODE_LABEL}) WHERE t.id IN $ids RETURN t.id",
+                                      {"ids": tids[i:i + 1000]}).result_set:
+            by_type.pop(str(tid), None)
+    keys = sorted({k for ks in by_type.values() for k in ks})
+    if not keys:
+        return set()
+    ranges = [[k + "::", k + "::" + chr(0xFFFF)] for k in keys]
+    # Two plain queries, not one: FalkorDB plans `UNWIND .. MATCH (p) WHERE p.id >= r[0] .. MATCH (x)-->(p)`
+    # as a label scan that drops the UNWIND (no rows), while the bare UNWIND + range keeps its index scan.
+    placeholder_ids: set[str] = set(keys)  # the `Foo(..)` placeholders, matched exactly below
+    for i in range(0, len(ranges), 500):
+        placeholder_ids.update(str(pid) for (pid,) in writer.ro_query(
+            "UNWIND $ranges AS r MATCH (p:Function) WHERE p.id >= r[0] AND p.id < r[1] AND p.resolved = false "
+            "RETURN p.id", {"ranges": ranges[i:i + 500]}).result_set)
+    out: set[str] = set()
+    ph = sorted(placeholder_ids)
+    for i in range(0, len(ph), 1000):
+        for (fid,) in writer.ro_query(  # anchored on the placeholder ids (a File-range anchor scans the project)
+            "MATCH (p:Function) WHERE p.id IN $ids MATCH (x)-[:CALLS]->(p) MATCH (f:File)-[:DEFINES|DECLARES]->(x) "
+            "RETURN DISTINCT f.id", {"ids": ph[i:i + 1000]},
         ).result_set:
             out.add(str(fid))
     return out
