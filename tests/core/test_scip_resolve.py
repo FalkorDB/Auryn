@@ -173,6 +173,25 @@ def test_positioned_pins_that_disagree_across_documents_remain_ambiguous():
         assert result.metrics["ambiguous"] == 1
 
 
+def test_a_column_pin_and_a_line_match_that_disagree_do_not_depend_on_document_order():
+    # One document pins `target` by column among two same-line candidates; another holds a single line-only
+    # match. They select different ids, so the symbol stays ambiguous in BOTH document orders.
+    a_left = replace(_loc("a_left", "target", 1, 1), source_range=((0, 0), (0, 20)))
+    a_right = replace(_loc("a_right", "target", 1, 1), source_range=((0, 30), (0, 50)))
+    single = replace(_loc("single", "target", 1, 1), rel_path="src/other.rs")
+    caller = replace(_loc("caller", "caller", 2, 2), source_range=((1, 0), (1, 30)))
+    doc_a = _index(_FILE, [
+        _occ(_sym("target"), 0, is_def=True, col=3),  # pins a_left
+        _occ(_sym("caller"), 1, is_def=True, col=3),
+        _occ(_sym("target"), 1, col=20),
+    ])
+    doc_b = _index(single.rel_path, [_occ(_sym("target"), 0, is_def=True, col=3)])  # line-only: single
+    for index in (doc_a + doc_b, doc_b + doc_a):
+        result = resolve_calls(index, [a_left, a_right, single, caller])
+        assert not result.edges
+        assert result.metrics["ambiguous"] == 1
+
+
 def test_require_call_site_keeps_real_calls_and_filters_value_references():
     # `caller` calls `target()` on line 3 and references `other` as a value on line 10 (never called).
     caller = _loc("caller", "caller", 1, 12, {("target", 3)})

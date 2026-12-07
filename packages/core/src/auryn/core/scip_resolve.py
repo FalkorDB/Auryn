@@ -322,9 +322,12 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
     symbol_to_loc: dict[str, CallableLocation] = {}
     ambiguous_defs: set[str] = set()  # same-line same-name defs we couldn't pin -> leave to the fast pass
     same_line_defs: dict[tuple[str, str, int], set[str | None]] = defaultdict(set)
-    # Ids a symbol was pinned to by a column among same-line same-name candidates, across ALL documents:
-    # two documents pinning different ids is a conflict too, which the per-line sets above can't see.
-    positioned_pins: dict[str, set[str]] = defaultdict(set)
+    # Every id a symbol's definitions uniquely selected, across ALL documents, and the symbols where one of
+    # those selections came from a column among same-line same-name candidates. A column-pinned symbol whose
+    # documents select different ids is a conflict the per-line sets above can't see; deciding it after the
+    # loop keeps the result independent of document order. (Plain line-only matches keep their old routing.)
+    unique_pins: dict[str, set[str]] = defaultdict(set)
+    column_pinned: set[str] = set()
     for doc in documents:
         path = _doc_path(doc.relative_path)
         locs = by_path.get(path, [])
@@ -359,17 +362,18 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
                     candidates.update(positioned)
                 else:
                     candidates.add(exact[0].id if len(exact) == 1 else None)
-                if len(exact) == 1:
-                    positioned_pins[occ.symbol].add(exact[0].id)
+                if len(exact) == 1 and len(positioned) == 1:
+                    column_pinned.add(occ.symbol)
             if len(exact) == 1:
                 symbol_to_loc[occ.symbol] = exact[0]
+                unique_pins[occ.symbol].add(exact[0].id)
             else:
                 # A plausible in-source definition still hasn't been identified. Keep its fast
                 # edge rather than discarding it as external or guessing which location owns it.
                 ambiguous_defs.add(occ.symbol)
     # A conflicting fit on one source line invalidates the symbol regardless of document order.
     conflicting = {symbol for (symbol, _, _), candidates in same_line_defs.items() if len(candidates) > 1}
-    conflicting |= {symbol for symbol, pins in positioned_pins.items() if len(pins) > 1}
+    conflicting |= {symbol for symbol in column_pinned if len(unique_pins[symbol]) > 1}
     for symbol in conflicting:
         symbol_to_loc.pop(symbol, None)
         ambiguous_defs.add(symbol)
