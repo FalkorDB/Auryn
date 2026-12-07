@@ -1078,3 +1078,50 @@ def test_extension_visibility_uses_the_callers_imports_for_an_inherited_member()
     # `Ext` is imported where the call is written, so `client.Mark()` may be the project extension:
     # no `HttpClient.Mark` placeholder.
     assert _placeholder_ids(items) == []
+
+
+# -- Review follow-ups, round 5 (PR #963) ------------------------------------------------------
+
+
+def test_bare_call_in_an_overriding_class_binds_the_override():
+    items = _resolve("""
+        namespace Acme.App {
+            public class Base : System.Net.Http.HttpClient { public virtual object GetAsync(string url) => null; }
+            public class Derived : Base {
+                public override object GetAsync(string url) => null;
+                public void Load() { GetAsync("/api/items"); }
+            }
+        }""")
+    assert _edges_from(items, "CALLS", "Load") == ["csharp://demo/ns/acme.app.class.derived.method.getasync(string)"]
+    assert _edges_from(items, "CALLS_API", "Load") == []
+
+
+def test_private_base_method_does_not_hide_the_route():
+    items = _resolve("""
+        namespace Acme.App {
+            public class Base : System.Net.Http.HttpClient { private object GetAsync(string url) => null; }
+            public class Derived : Base { public void Load() { GetAsync("/api/items"); } }
+        }""")
+    assert _edges_from(items, "CALLS", "Load") == []
+    assert _edges_from(items, "CALLS_API", "Load") == ["extern://http/GET:/api/items"]
+
+
+def test_member_without_access_modifier_is_private():
+    items = _resolve("""
+        namespace Acme {
+            public class Hidden { void Ping() { } }
+            public class Svc { public void Run() { var x = Make(); x.Ping(); } object Make() => null; }
+        }""")
+    assert _calls_from(items, "Run") == ["csharp://demo/ns/acme.class.svc.method.make()"]
+
+
+def test_this_call_considers_instance_methods_only():
+    items = _resolve("""
+        namespace Acme.App {
+            public class ApiClient : System.Net.Http.HttpClient {
+                public object GetAsync(string url) => null;
+                public static object GetAsync(int key) => null;
+                public void Load() { this.GetAsync("/api/items"); }
+            }
+        }""")
+    assert _edges_from(items, "CALLS", "Load") == ["csharp://demo/ns/acme.app.class.apiclient.method.getasync(string)"]

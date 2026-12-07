@@ -87,14 +87,26 @@ class _MethodShape:
     accessibility: str = "public"
 
 
-def _method_shape(method: RawMethod) -> _MethodShape:
+_ACCESS_MODIFIERS = frozenset({"public", "private", "protected", "internal"})
+
+
+def _method_shape(method: RawMethod, declaring_kind: str = "Class") -> _MethodShape:
     required = sum(1 for p in method.parameters if not p.has_default and p.direction != "PARAMS")
     has_params_array = any(p.direction == "PARAMS" for p in method.parameters)
     return _MethodShape(
         required, None if has_params_array else len(method.parameters),
         method.kind != "ORDINARY" or "static" in method.modifiers or method.is_extension, method.is_extension,
-        method.accessibility,
+        _effective_accessibility(method, declaring_kind),
     )
+
+
+def _effective_accessibility(method: RawMethod, declaring_kind: str) -> str:
+    """The member's real accessibility: as written, else C#'s default -- `public` in an interface,
+    `private` in a class/struct/record (RawMethod.accessibility collapses an unwritten one to an
+    informational `internal`)."""
+    if _ACCESS_MODIFIERS & set(method.modifiers):
+        return method.accessibility
+    return "public" if declaring_kind == "Interface" else "private"
 
 
 def _fits(shape: _MethodShape | None, arg_count: int, static_call: bool) -> bool:
@@ -157,7 +169,7 @@ def resolve(raw_files: list[RawFile], project_id: str, dto_name_suffixes: tuple[
         for method in entry.raw_type.methods:
             method_id = _method_id(entry.type_id, method)
             method_index[method.name].append((entry.type_id, method_id, entry.namespace))
-            shape = method_shapes.setdefault(method_id, _method_shape(method))
+            shape = method_shapes.setdefault(method_id, _method_shape(method, entry.kind))
             if method.is_extension:
                 extensions[method.name].append((entry.namespace, shape))
 
@@ -912,25 +924,38 @@ def _method_on_type(
     pass misjudged), and when the nearest type with fitting ones has several (overload resolution
     by argument TYPE is the deep pass's)."""
     shapes = method_shapes or {}
+    fitting = _nearest_fitting(
+        target, candidates, type_index,
+        lambda c: arg_count is None or _fits(shapes.get(c[1]), arg_count, static_call),
+    )
+    return _pick(fitting) if len(fitting) == 1 else None
+
+
+def _nearest_fitting(
+    target: _TypeEntry,
+    candidates: list[tuple[str, str, str]],
+    type_index: dict[str, list[_TypeEntry]],
+    accepts,
+) -> list[tuple[str, str, str]]:
+    """The distinct candidates `accepts` admits on the NEAREST inheritance level of `target` that has
+    any: `target` itself, else its project base classes (base interfaces only for an interface
+    target), level by level -- every type at one distance competes (an interface's two base
+    interfaces may both offer a fitting overload), and a shared ancestor is visited once. An
+    override on `target` wins over the base method it overrides (it is nearer)."""
     follow_interfaces = target.kind == "Interface"
     seen: set[str] = set()
     level = [target]
-    # Level by level: every type at one inheritance distance competes (an interface's two base
-    # interfaces may both offer a fitting overload); a shared ancestor is visited once.
     while level:
         level = [t for t in {t.type_id: t for t in level if t.type_id not in seen}.values()]
         seen.update(t.type_id for t in level)
         level_ids = {t.type_id for t in level}
-        fitting = {
-            c[1]: c for c in candidates
-            if c[0] in level_ids and (arg_count is None or _fits(shapes.get(c[1]), arg_count, static_call))
-        }
+        fitting = {c[1]: c for c in candidates if c[0] in level_ids and accepts(c)}
         if fitting:
-            return _pick(list(fitting.values())) if len(fitting) == 1 else None
+            return list(fitting.values())
         level = [
             b for t in level for b in _project_bases(t, type_index) if follow_interfaces or b.kind != "Interface"
         ]
-    return None
+    return []
 
 
 def _member_types(entry: _TypeEntry, type_index: dict[str, list[_TypeEntry]]) -> dict[str, _MemberType]:
@@ -958,20 +983,6 @@ def _member_types(entry: _TypeEntry, type_index: dict[str, list[_TypeEntry]]) ->
                     member_types[name] = _MemberType("" if type_text == "dynamic" else type_text, part.namespace, part.scope)
         queue.extend(base for base in _project_bases(current, type_index) if base.kind != "Interface")
     return member_types
-
-
-def _type_chain(entry: _TypeEntry, type_index: dict[str, list[_TypeEntry]]) -> set[str]:
-    """`entry`'s type id plus those of its project base classes (transitively) -- and of its base
-    interfaces only when `entry` is itself an interface (a class doesn't expose their members)."""
-    follow_interfaces = entry.kind == "Interface"
-    chain: set[str] = set()
-    queue = [entry]
-    while queue:
-        current = queue.pop(0)
-        if current.type_id not in chain:
-            chain.add(current.type_id)
-            queue.extend(b for b in _project_bases(current, type_index) if follow_interfaces or b.kind != "Interface")
-    return chain
 
 
 def _type_params_in_scope(entry: _TypeEntry, entries_by_id: dict[str, _TypeEntry]) -> frozenset[str]:
@@ -1243,7 +1254,6 @@ def _emit_calls(
     scope = entry.scope
     member_types = _member_types(entry, type_index)
     type_type_params = _type_params_in_scope(entry, entries_by_id)
-    own_chain: set[str] | None = None  # the caller's type + its project bases (computed on demand)
 
     for method in entry.raw_type.methods:
         method_id = _method_id(entry.type_id, method)
@@ -1261,20 +1271,23 @@ def _emit_calls(
             # `Cache.GetAsync`, or a `GetAsync(int, int)`, must not hide a real route.
             if call.http_url:
                 if call.receiver in (None, "this"):
-                    # A bare call binds a method of the caller's own type chain that can take it
-                    # (tier 3's name-only pick may be an unrelated or unfitting one); only when
-                    # there is none is it the inherited HttpClient call -> the route. Several
-                    # fitting ones: a project call we can't pin down -- no edge, no route.
-                    if own_chain is None:
-                        own_chain = _type_chain(entry, type_index)
-                    own = {
-                        c[1]: c for c in method_index.get(call.name, ())
-                        if c[0] in own_chain
-                        and _fits(method_shapes.get(c[1]), call.arg_count, static_call=method_shapes[c[1]].is_static)
-                    }
+                    # A bare / `this.` call binds the method of the caller's own type chain that
+                    # can take it, nearest level first (an override beats the base method), and
+                    # only one it can reach (a base's private method can't be); `this.` takes
+                    # instance methods only. One -> CALLS; several at that level -> a project call
+                    # we can't pin down, no edge and no route; none -> the inherited HttpClient
+                    # call, i.e. the route.
+                    instance_only = call.receiver == "this"
+                    own = _nearest_fitting(
+                        entry, method_index.get(call.name, []), type_index,
+                        lambda c: (shape := method_shapes[c[1]]) is not None
+                        and (not (instance_only and shape.is_static))
+                        and _fits(shape, call.arg_count, static_call=shape.is_static)
+                        and (shape.accessibility != "private" or c[0] == entry.type_id),
+                    )
                     if len(own) > 1:
                         continue
-                    target = _pick(list(own.values())) if own else None
+                    target = _pick(own) if own else None
                 elif target is None and _project_or_type_variable_receiver(
                     call, entry.namespace, type_index, member_types, scope, type_params
                 ):
