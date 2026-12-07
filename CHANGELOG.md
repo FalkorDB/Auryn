@@ -92,7 +92,8 @@ All notable changes to Auryn are documented here. The format is based on
   placeholder when the type isn't in the project (`Map<..> m; m.put(..)` -> `java.util.Map#put`). A
   type pinned by an import or written qualified (`import a.Store`, `java.util.List<..>`) binds only
   the project type of that fqcn, never a same-named one in another package; a nested `Outer.Inner`
-  binds only the `Inner` nested in that `Outer`. A receiver whose type
+  binds only the `Inner` nested in that `Outer`, and a nested type's public method carries the
+  `linkage_key` a consumer's placeholder uses (`p.Outer.Inner#m`, was `p.Inner#m`). A receiver whose type
   can't be read from its declaration (`var x = foo()`, an untyped lambda parameter, a type variable
   `T`, the enclosing class's too) gets no edge instead of a guess. A field inherited from a superclass
   is not typed yet and keeps the old name match, as does a `CONSTANT_CASE` receiver (`LOG.info()`). A

@@ -528,3 +528,16 @@ def test_ambiguous_supertype_name_ends_the_inherited_walk():
         "q/Use.java": "package q; public class Use { void run(Child c) { c.save(); c.load(); } }",
     })
     assert _calls_from(edges, "use.method.run(child)") == {}
+
+
+def test_nested_method_linkage_key_carries_the_enclosing_chain():
+    """A consumer names a nested type `p.Outer.Inner` (`import p.Outer.Inner`, or written qualified), so
+    its placeholder is `extern://java/p.Outer.Inner#m`; the defining repo's real method must carry that
+    same key to heal it."""
+    nodes, edges = _resolve({
+        "p/Outer.java": "package p; public class Outer { public static class Inner { public void put() {} } }",
+        "q/Use.java": "package q; public class Use { void run(r.Outer.Inner x) { x.put(); } }",
+    })
+    put = next(n for n in nodes if n.label == "Method" and n.properties["name"] == "put")
+    assert put.properties["linkage_key"] == "extern://java/p.Outer.Inner#put"
+    assert set(_calls_from(edges, "use.method.run(r.outer.inner)")) == {"extern://java/r.Outer.Inner#put"}

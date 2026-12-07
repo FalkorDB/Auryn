@@ -75,6 +75,7 @@ class _Entry:
     module: str = ""  # the declaring file's Maven/Gradle module -- biases same-module resolution
     seed_ctor_id: str | None = None  # a NON-emit (seed) type's constructor id, for `new` resolution
     outer_type_parameters: tuple = ()  # the enclosing types' type variables (an inner class's `K`)
+    qualified: str = ""  # the canonical name a consumer writes: `p.Outer.Inner` for a nested type
 
 
 @dataclass
@@ -290,7 +291,7 @@ def _emit_packages(file_packages: list[tuple[str, str, str]], project_id: str) -
 # -- flattening ----------------------------------------------------------------------------
 
 def _flatten(rt: RawType, file_id: str, scope_root: str, parent_type_id: str | None, package: str,
-             entries: list[_Entry], module: str, outer_type_parameters: tuple = ()) -> None:
+             entries: list[_Entry], module: str, outer_type_parameters: tuple = (), outer_qualified: str = "") -> None:
     """`scope_root` is the file's per-file scope root (its Module for a subproject, else the Project --
     see _scope_root), which the package tier and default-package types nest under, so two modules'
     identically-named packages/types stay distinct."""
@@ -306,11 +307,13 @@ def _flatten(rt: RawType, file_id: str, scope_root: str, parent_type_id: str | N
         scope_id, scope_label = scope_root, ("Module" if module else "Project")
         tid = ids.type_id(scope_id, rt.kind, rt.name, rt.type_parameters)
 
+    outer = outer_qualified or package
+    qualified = f"{outer}.{rt.name}" if outer else rt.name
     entries.append(_Entry(tid, rt.kind, rt.name, package, rt, file_id, parent_type_id, scope_id, scope_label,
-                          module=module, outer_type_parameters=outer_type_parameters))
+                          module=module, outer_type_parameters=outer_type_parameters, qualified=qualified))
     for nested in rt.nested_types:
         _flatten(nested, file_id, scope_root, tid, package, entries, module,
-                 outer_type_parameters + tuple(rt.type_parameters))
+                 outer_type_parameters + tuple(rt.type_parameters), qualified)
 
 
 # -- pass 1: nodes + structural edges ------------------------------------------------------
@@ -824,9 +827,10 @@ def _fqcn(simple: str, imports: dict[str, str]) -> str:
 
 
 def _type_fqcn(e: _Entry) -> str:
-    """The type's fully-qualified name (matching its node's `qualified_name`), used as the owner
-    portion of a real method's cross-repo linkage key."""
-    return f"{e.package}.{e.name}" if e.package else e.name
+    """The type's canonical name -- enclosing types included (`p.Outer.Inner`), as a consumer imports or
+    writes it -- used as the owner portion of a real method's cross-repo linkage key, so a placeholder a
+    consumer keyed `extern://java/p.Outer.Inner#m` heals onto it."""
+    return e.qualified or (f"{e.package}.{e.name}" if e.package else e.name)
 
 
 def _external_method_node(ext: _Extern) -> GraphNode:

@@ -98,9 +98,12 @@ def _java_satisfied_linkage_keys(raws) -> set[str]:
     re-binds when an emit file adds that public/protected method. Mirrors _emit_method's key exactly."""
     out: set[str] = set()
     for rf in raws:
-        for rt in _walk_types(rf):
-            fqcn = f"{rt.package}.{rt.name}" if rt.package else rt.name
-            for m in rt.methods:
+        entries: list = []
+        for rt in rf.types:
+            resolution._flatten(rt, "", "", None, rf.package, entries, "")
+        for e in entries:
+            fqcn = resolution._type_fqcn(e)  # nested: `p.Outer.Inner`, as the emitted linkage_key
+            for m in e.raw_type.methods:
                 if m.accessibility in ("public", "protected"):
                     out.add(ids.extern_method_key(f"{fqcn}#{m.name}"))
     return out
