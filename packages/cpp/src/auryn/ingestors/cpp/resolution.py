@@ -611,12 +611,13 @@ def _parent_kind(e: _Entry) -> str:
 # -- resolution refs (core.incremental_scoped.RESOLUTION_REFS) ------------------------------------------
 # A callable records the lookup keys its call resolution depended on, so an incremental resync can pull the
 # caller when what those keys denote changes (incremental._rebinding_caller_files). C++'s keys are the ids of
-# the project types its calls were resolved through.
+# the project types its calls were resolved through, plus `constructor_name_key`s.
 
 
 def receiver_type_keys(refs: dict, callable_id: str) -> set[str]:
     """C++'s resolution keys for one callable: the project type ids its calls were resolved through (a local's,
-    parameter's or field's class, a constructed class; not its own) -- with or without a CALLS edge."""
+    parameter's or field's class, a constructed class; not its own) -- with or without a CALLS edge -- plus a
+    `constructor_name_key` per `Foo(..)` that fell through to a constructor."""
     return refs.get(callable_id, set())
 
 
@@ -889,13 +890,14 @@ def _canonical_type_text(type_text: str | None, usings: RawUsings | None,
                   lambda m: _canonical_type(m.group(0), usings, generics), type_text)
 
 
-def _project_type(qualified: str, from_namespace: str, type_index):
-    """The project type a (possibly qualified) type name denotes, by its simple name -- as
-    `_resolve_type` -- but a written qualifier must agree: `a::b::Foo` binds a project `Foo` only when
-    `a::b` ends the namespace + enclosing-class path it sits under, so `std::string` never lands on a
-    project `string`. A globally qualified `::a::Foo` must match the whole path, so it never binds an
-    `x::a::Foo` the caller's namespace would otherwise prefer. (incremental._type_placeholder_keys
-    enumerates exactly these spellings.)"""
+def _project_type(qualified: str, from_namespace: str, type_index, scope_path: list[str] | None = None):
+    """The project type a (possibly qualified) type name denotes. Unqualified: by simple name, as
+    `_resolve_type` (the caller's namespace preferred). Qualified: a written `a::b::Foo` is looked up the way
+    C++ does it, relative to the caller's enclosing scopes, innermost first, then globally -- so `std::string`
+    never lands on a project `string`, and a global caller's `std::string` never on a project
+    `vendor::std::string`. `scope_path` is the caller's lowercased namespace + enclosing-class path (default:
+    its namespace). A globally qualified `::a::Foo` must match the whole path. (incremental.
+    _type_placeholder_keys enumerates every trailing spelling, a superset of these.)"""
     exact = qualified.startswith("::")
     segs = qualified.lstrip(":").split("::")
     cands = type_index.get(segs[-1])
@@ -903,9 +905,14 @@ def _project_type(qualified: str, from_namespace: str, type_index):
         return None
     if len(segs) > 1 or exact:
         q = [s.lower() for s in segs[:-1]]
-        cands = [c for c in cands if (_type_path(c) == q if exact else _type_path(c)[-len(q):] == q)]
-        if not cands:
-            return None
+        if scope_path is None:
+            scope_path = [p.lower() for p in from_namespace.split("::") if p]
+        heads = [[]] if exact else [scope_path[:k] for k in range(len(scope_path), -1, -1)]
+        for head in heads:
+            hits = [c for c in cands if _type_path(c) == head + q]
+            if hits:
+                return sorted(hits, key=lambda m: m.type_id)[0]
+        return None
     same = [c for c in cands if c.namespace == from_namespace]
     return sorted(same or cands, key=lambda m: m.type_id)[0]
 
@@ -935,6 +942,8 @@ class _CallCtx:
     generics: frozenset  # template parameters in scope (never a class to call into)
     usings: RawUsings | None  # the callable's own lookup context (a body `using` rides on its calls)
     field_usings: RawUsings | None = None  # the context the class body -- so its fields' types -- was written in
+    field_generics: frozenset = frozenset()  # the CLASS's template parameters (a field's type isn't the method's)
+    scope_path: list | None = None  # lowercased namespace + enclosing-class path a qualified name is relative to
 
 
 def _resolve_call(call: RawCall, ctx: _CallCtx, type_index, method_index: dict[str, list[_MethodIndexEntry]],
@@ -955,14 +964,18 @@ def _resolve_call(call: RawCall, ctx: _CallCtx, type_index, method_index: dict[s
                               False, ctx.generics)
         if static is None:
             return None
-        target = _project_type(static, ctx.namespace, type_index)
+        target = _project_type(static, ctx.namespace, type_index, ctx.scope_path)
         if target is not None:
             return _constructor(target, method_index, deps)
         bare = static.lstrip(":")
         return "extern", f"{bare}::{bare.rsplit('::', 1)[-1]}", {}
 
     if call.scope:
-        target = _resolve_type(call.scope, ctx.namespace, type_index)
+        qualifier = _canonical_type(call.qualifier or call.scope, usings, ctx.generics)
+        # the class a `Q::m()` names, by its WHOLE canonical qualifier (`std::string::size()` never reaches a
+        # project `app::string`); a dependent `T::m()` names none
+        target = None if qualifier.split("::")[0] in ctx.generics else \
+            _project_type(qualifier, ctx.namespace, type_index, ctx.scope_path)
         if target is not None:
             _depend(deps, target)
             matches = [c for c in method_index.get(call.name, []) if c.owner_type_id == target.type_id]
@@ -972,18 +985,23 @@ def _resolve_call(call: RawCall, ctx: _CallCtx, type_index, method_index: dict[s
         if fns:
             return "Function", _pick_function(fns, ctx.namespace), {}
         target = _project_type(_canonical_type(_written_callee(call), usings, ctx.generics), ctx.namespace,
-                               type_index)
-        return _constructor(target, method_index, deps) if target is not None else None  # `ns::Foo(..)`
+                               type_index, ctx.scope_path)
+        if target is None:
+            return None
+        _depend_name(deps, call.name)
+        return _constructor(target, method_index, deps)  # `ns::Foo(..)`
 
     if call.receiver_type is not None or (call.receiver is not None and call.receiver != "this"):
         if call.receiver_type is not None:
             rtype = _canonical_type_text(call.receiver_type, usings, ctx.generics)
-        else:  # a field: its type was written in the class body, not where the call is
-            rtype = _canonical_type_text(ctx.field_types.get(call.receiver), ctx.field_usings, ctx.generics)
-        static = _static_type(rtype, call.arrow, ctx.generics)
+            generics = ctx.generics
+        else:  # a field: its type was written in the class body (its usings, its template scope), not the method
+            generics = ctx.field_generics
+            rtype = _canonical_type_text(ctx.field_types.get(call.receiver), ctx.field_usings, generics)
+        static = _static_type(rtype, call.arrow, generics)
         if static is None:
             return None  # an `auto x = obj.get()` local, `a.b.m()`, an untracked name: no guess
-        target = _project_type(static, ctx.namespace, type_index)
+        target = _project_type(static, ctx.namespace, type_index, ctx.scope_path)
         if target is None:
             if call.type_guess:
                 return None  # `auto x = Foo(..)` where Foo isn't a project type: maybe a function
@@ -1005,10 +1023,23 @@ def _resolve_call(call: RawCall, ctx: _CallCtx, type_index, method_index: dict[s
     if fns:
         return "Function", _pick_function(fns, ctx.namespace), {}
     if call.receiver is None:  # `Foo(..)`: a temporary of a project class
-        target = _project_type(_canonical_type(call.name, usings, ctx.generics), ctx.namespace, type_index)
+        target = _project_type(_canonical_type(call.name, usings, ctx.generics), ctx.namespace, type_index,
+                               ctx.scope_path)
         if target is not None:
+            _depend_name(deps, call.name)
             return _constructor(target, method_index, deps)
     return None
+
+
+def constructor_name_key(name: str) -> str:
+    """The resolution key of a `Foo(..)` call that bound a constructor only because no free function is named
+    `Foo`: a function of that name added anywhere takes it over (incremental._rebinding_caller_files)."""
+    return f"ctor-call:{name}"
+
+
+def _depend_name(deps: dict | None, name: str) -> None:
+    if deps is not None:
+        deps.setdefault(constructor_name_key(name), "")
 
 
 def _depend(deps: dict | None, target) -> None:
@@ -1044,7 +1075,7 @@ def _emit_calls_for_type(e: _Entry, methods: list[_MethodRec], type_index, metho
     field_types = {f.name: f.type for f in e.raw_type.fields if f.type}
     for r in methods:
         ctx = _CallCtx(e.namespace, e.type_id, field_types, type_generics | frozenset(r.type_parameters), r.usings,
-                       e.raw_type.usings)
+                       e.raw_type.usings, type_generics, _type_path(e) + [e.name.lower()])
         yield from _emit_calls("Method", r.method_id, r.calls, ctx, type_index, method_index, function_index, externs,
                                refs)
 

@@ -956,7 +956,7 @@ def _build_rust(repo: GitRepo) -> list[str]:
 
 
 def _build_cpp(repo: GitRepo) -> list[str]:
-    """17 valid commits exercising C++'s authored-shared model -- the structural union of C and Java PLUS
+    """18 valid commits exercising C++'s authored-shared model -- the structural union of C and Java PLUS
     the feature no other authored language has: OUT-OF-LINE method definitions (a method declared in a
     class body in a .hpp, defined `Class::method(){..}` in a separate .cc, so one method node is
     co-authored by two files). Headers use `.hpp` so the C++ ingestor OWNS them (plain `.h` is the C
@@ -972,7 +972,8 @@ def _build_cpp(repo: GitRepo) -> list[str]:
     leaves again. c13-c17: re-bindings no removed id and no direct #include leads to -- a class reached only
     through a TRANSITIVE include gains a member and then leaves the project, a same-named class and free
     function in the caller's own namespace displace the global ones, and a class named through a namespace
-    alias enters the project. `test_cpp_member_call_corpus_binds_as_claimed` pins what each hop binds."""
+    alias enters the project; c18 a free function takes over a `Widget2(1)` constructor call.
+    `test_cpp_member_call_corpus_binds_as_claimed` pins what each hop binds."""
     shas = []
 
     repo.write({
@@ -1174,7 +1175,10 @@ def _build_cpp(repo: GitRepo) -> list[str]:
         "ext/all.hpp": '#pragma once\n#include "widget.hpp"\n',
         "wuse.cc": '#include "ext/all.hpp"\nint wuse() { ext::Widget w; return w.spin() + w.later(); }\n',
         "wmiss.cc": '#include "ext/all.hpp"\nint wmiss() { ext::Widget w; return w.never(); }\n',
-        "common.hpp": "#pragma once\nclass Gadget {\npublic:\n  void m();\n};\nvoid helper();\n",
+        "common.hpp": ("#pragma once\nclass Gadget {\npublic:\n  void m();\n};\nvoid helper();\n"
+                       "class Widget2 {\npublic:\n  Widget2(int n);\n};\n"),
+        # `Widget2(1)` binds the constructor only for want of a function named Widget2 (see c18)
+        "app4.cc": '#include "common.hpp"\nnamespace app {\nvoid run4() { Widget2(1); }\n}\n',
         "app.cc": '#include "common.hpp"\nnamespace app {\nvoid run() { Gadget g; g.m(); helper(); }\n}\n',
         # only a local of the global class: no DEPENDS_ON / EXTENDS ties it to ::Gadget -- only its resolution refs
         "app2.cc": '#include "common.hpp"\nnamespace app {\nvoid run2() { Gadget g; g.m(); }\n}\n',
@@ -1206,6 +1210,12 @@ def _build_cpp(repo: GitRepo) -> list[str]:
     repo.write({"gizmo.hpp": (
         "#pragma once\nnamespace ext2 {\nclass Gizmo {\npublic:\n  Gizmo(int n);\n  int go();\n};\n}\n")})
     shas.append(repo.commit("c17 a class named through a namespace alias enters the project"))
+
+    # A free function `app::Widget2(int)` appears in a header nobody includes: a full resolve now prefers it
+    # over Widget2's constructor for the untouched run4(), though the class didn't change -- only the
+    # caller's recorded constructor-call name finds it.
+    repo.write({"app_fn.hpp": "#pragma once\nnamespace app {\nvoid Widget2(int n);\n}\n"})
+    shas.append(repo.commit("c18 a free function takes over a constructor-bound call"))
 
     return shas
 
@@ -1295,8 +1305,11 @@ def test_cpp_member_call_corpus_binds_as_claimed(tmp_path, falkordb_connection):
               ("app.func.run3(", "namespace/app.func.helper2()")},
              {("app.func.run(", "diff_cpp.class.gadget.method.m()"),
               ("app.func.run2(", "diff_cpp.class.gadget.method.m()")}),
-        16: ({("func.al_use(", "ext2.class.gizmo.method.gizmo(int)"), ("func.al_use(", "ext2.class.gizmo.method.go()")},
+        16: ({("func.al_use(", "ext2.class.gizmo.method.gizmo(int)"), ("func.al_use(", "ext2.class.gizmo.method.go()"),
+              ("app.func.run4(", "diff_cpp.class.widget2.method.widget2(int)")},
              set()),
+        17: ({("app.func.run4(", "namespace/app.func.widget2(int)")},
+             {("app.func.run4(", "diff_cpp.class.widget2.method.widget2(int)")}),
     }
     for i, (present, absent) in expected.items():
         g = fresh_graph(falkordb_connection, "cpp_claims")

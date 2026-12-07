@@ -338,6 +338,8 @@ def parse_source(source: bytes, path_label: str, parser=None) -> RawFile:
                 if fname in _SMART_FACTORIES and first is not None and qualifier in ([], ["std"]):
                     return f"{_SMART_FACTORIES[fname]}<{type_text(first)}>", False, cur_usings
                 return "", False, None
+            if fn is not None and fn.type == "identifier" and any(txt(fn) in sc for sc in scopes):
+                return "", False, None  # `Foo()` calls a local / parameter named Foo (a functor), not a ctor
             if fn is not None and fn.type in ("identifier", "qualified_identifier"):
                 return txt(fn), True, cur_usings  # `Foo(..)`: a constructor iff Foo is a type -- resolution decides
             return "", False, None
@@ -351,7 +353,7 @@ def parse_source(source: bytes, path_label: str, parser=None) -> RawFile:
         """{name: (declared type, False, ctx)} for the parameters of a function/lambda declarator or a
         catch clause; `ctx` is the body-`using` context they were written in (None for the callable's own). Found through `declarator_shape`, which also reaches the name under a `&`/`&&` (the
         RawParameter names miss it there), with the name and any default value cut from the type."""
-        out: dict[str, tuple[str, bool, None]] = {}
+        out: dict[str, tuple[str, bool, RawUsings | None]] = {}
         plist = owner.child_by_field_name("parameters") if owner is not None else None
         for p in plist.children if plist is not None else ():
             if p.type not in ("parameter_declaration", "optional_parameter_declaration"):
@@ -461,6 +463,8 @@ def parse_source(source: bytes, path_label: str, parser=None) -> RawFile:
         def on_call(n) -> None:
             fn = n.child_by_field_name("function")
             if fn is not None and fn.type == "identifier":
+                if any(txt(fn) in sc for sc in scopes):
+                    return  # `f()` on a local / parameter (a functor, lambda, function pointer): no named callee
                 add(RawCall(name=txt(fn), usings=body_usings[-1]))  # `Foo(..)` may construct a Foo
             elif fn is not None and fn.type == "field_expression":
                 arg = fn.child_by_field_name("argument")
@@ -564,7 +568,10 @@ def parse_source(source: bytes, path_label: str, parser=None) -> RawFile:
             if any(not c.is_named and c.type == "namespace" for c in n.children):
                 directives.append(text)
             elif "::" in text:
-                decls.append(text)
+                # `using fs::path;` under `namespace fs = std::filesystem;` imports std::filesystem::path
+                head, _, rest = text.partition("::")
+                expanded = next((t for a, t in reversed(aliases) if a == head), None)
+                decls.append(f"{expanded}::{rest}" if expanded else text)
         return RawUsings(_last_wins(directives), _last_wins(decls), _last_wins(aliases))
 
     # -- members -------------------------------------------------------------------------
@@ -777,7 +784,10 @@ def parse_source(source: bytes, path_label: str, parser=None) -> RawFile:
                     # A `using` inside a namespace stays in it, and is back in effect when the namespace is
                     # reopened later in the file (`namespace app { namespace svc = lib; } namespace app { .. }`).
                     key = tuple(new_ns) if name_node is not None else None
-                    start = _merged(usings, ns_additions.get(key)) if key is not None else usings
+                    start = usings
+                    if key is not None:  # each namespace entered, outermost first (`namespace app::ui` sees app's)
+                        for k in range(len(ns_path) + 1, len(new_ns) + 1):
+                            start = _merged(start, ns_additions.get(tuple(new_ns[:k])))
                     end = walk(body, new_ns, start)
                     if key is not None:
                         ns_additions[key] = _merged(ns_additions.get(key), _added(start, end))

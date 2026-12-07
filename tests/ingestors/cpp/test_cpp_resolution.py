@@ -563,3 +563,68 @@ def test_template_parameter_construction_binds_nothing():
     )})
     assert set(_calls_from(edges, "func.dep(")) == {"extern://cpp/consume"}
     assert "~.struct.t.method.t()" in _calls_from(edges, "func.concrete(")
+
+
+def test_qualified_call_names_its_class_by_the_whole_qualifier():
+    _, edges = _resolve({"c.cpp": (
+        "namespace app { struct string { static void size(); };"
+        " struct Client { static void create(); };"
+        " void f() { std::string::size(); lib::net::Client::create(); string::size(); } }"
+    )})
+    assert set(_calls_from(edges, "app.func.f(")) == {
+        "extern://cpp/std::string::size", "extern://cpp/lib::net::Client::create",  # not app::string / app::Client
+        "app.struct.string.method.size()"}                                            # the unqualified one is
+
+
+def test_relative_qualifier_resolves_from_the_callers_scopes_then_global():
+    _, edges = _resolve({"c.cpp": (
+        "namespace vendor { namespace std { struct string { void size(); }; }"
+        " void inner(std::string& s) { s.size(); } }"     # inside vendor: vendor::std::string
+        "void outer(std::string& s) { s.size(); }"         # global: the real std::string
+    )})
+    assert set(_calls_from(edges, "vendor.func.inner(")) == {"vendor::std.struct.string.method.size()"}
+    assert set(_calls_from(edges, "func.outer(")) == {"extern://cpp/std::string::size"}
+
+
+def test_a_call_through_a_local_never_guesses_a_constructor():
+    _, edges = _resolve({"c.cpp": (
+        "struct Foo { Foo(); void go(); };"
+        "void run(Factory Foo) { auto x = Foo(); x.go(); Foo(); }"
+        "void plain() { auto y = Foo(); y.go(); }"
+    )})
+    assert _calls_from(edges, "func.run(") == {}
+    assert set(_calls_from(edges, "func.plain(")) == {"~.struct.foo.method.foo()", "~.struct.foo.method.go()"}
+
+
+def test_using_declaration_through_a_namespace_alias_is_expanded():
+    _, edges = _resolve({"c.cpp": (
+        "namespace fs = std::filesystem;\n"
+        "using fs::path;\n"
+        "void run(path p) { p.empty(); }"
+    )})
+    assert set(_calls_from(edges, "func.run(")) == {"extern://cpp/std::filesystem::path::empty"}
+
+
+def test_field_type_keeps_the_class_template_scope():
+    _, edges = _resolve({"h.hpp": (
+        "struct T { void go(); };"
+        "struct Owner { T field; template <class T> void run(); };"
+    ), "c.cpp": "template <class T> void Owner::run() { field.go(); }"})
+    assert set(_calls_from(edges, "method.run(")) == {"~.struct.t.method.go()"}
+
+
+def test_compact_nested_namespace_sees_the_outer_alias():
+    _, edges = _resolve({"c.cpp": (
+        "namespace lib { struct Client { void send(); }; }"
+        "namespace app { namespace svc = lib; }"
+        "namespace app::ui { void run(svc::Client& c) { c.send(); } }"
+    )})
+    assert set(_calls_from(edges, "app::ui.func.run(")) == {"lib.struct.client.method.send()"}
+
+
+def test_constructor_fallback_records_its_name():
+    from auryn.ingestors.cpp.resolution import constructor_name_key
+
+    nodes, _ = _resolve({"c.cpp": "struct Widget { Widget(int); };\nnamespace app { void run() { Widget(1); } }"})
+    run = next(n for n in nodes if n.label == "Function" and n.properties.get("name") == "run")
+    assert constructor_name_key("Widget") in run.properties[RESOLUTION_REFS]

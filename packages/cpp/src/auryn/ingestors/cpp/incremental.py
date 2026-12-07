@@ -228,7 +228,8 @@ def _rebinding_caller_files(writer: GraphWriter, proj_id: str, raws, removed_fil
         that bound `::Thing` now prefers the new one. Its parameter / field / base references to `::Thing`
         are DEPENDS_ON / EXTENDS edges, so those dependents are pulled too (a field's via its owner).
       - a NEW free function shares its name with an existing one (`app::helper` next to `::helper`): the
-        existing one's callers re-pick; or with a placeholder (`extern://cpp/helper`): its callers bind it.
+        existing one's callers re-pick; or with a placeholder (`extern://cpp/helper`): its callers bind it; or
+        with a class whose constructor a `Widget(1)` bound for want of a function (`constructor_name_key`).
     Each refs lookup (core `resolution_ref_caller_files`) runs only when the emit set adds or drops such a symbol."""
     # Every id of this project: a global-namespace symbol is `<proj>.class.x`, a namespaced one `<proj>/namespace/..`
     # ('.' and '/' are adjacent code points, so one range holds both and nothing else).
@@ -297,6 +298,9 @@ def _rebinding_caller_files(writer: GraphWriter, proj_id: str, raws, removed_fil
         # takes over a bare `helper()` placeholder (`extern://cpp/helper`) and an `x::helper()` one -- keys
         # `satisfied_linkage_keys` (the exact `app::helper`) can't name. Pull every same-named placeholder's
         # callers; a member placeholder of that name (`std::string::size`) is over-pulled, harmlessly.
+        # ...and a `Foo(..)` that bound a project constructor only because no function was named Foo: a full
+        # resolve now prefers the function (the class itself didn't change, so nothing else revisits it).
+        out |= resolution_ref_caller_files(writer, proj_id, keys={resolution.constructor_name_key(n) for n in fn_names})
         plo = ids.extern_function_key("")
         out.update(str(fid) for (fid,) in writer.ro_query(
             "MATCH (p:Function) WHERE p.id >= $plo AND p.id < $phi AND p.resolved = false AND p.name IN $names "
