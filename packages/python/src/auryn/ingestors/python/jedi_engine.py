@@ -201,10 +201,11 @@ _PLAIN_ALIAS = re.compile(r"\s*[A-Za-z_]\w*\s*=\s*(?P<rhs>[A-Za-z_][\w.]*)\s*(#.
 
 def _project_module_alias_rhs(d, script, line: int, col: int, project) -> tuple[str, int, int] | None:
     """(path, line, col) of the last name on the right of `name = some.dotted.name` (or a plain
-    `name = other`, the same re-export of a local or imported function) when `d` is such a
-    statement at module scope in a project file and has one value; else None. A local, a
-    `self.x` callback, a branch-dependent alias or the stdlib's own aliases (`Lock = _allocate_lock`)
-    have no single certain target, so they keep goto's answer. The path is Jedi's own (unresolved):
+    `name = other`, the same re-export of a function defined in or imported into that module) when
+    `d` is such a statement at module scope in a project file and has one value; else None. An
+    assignment inside a function, a `self.x` callback or a branch-dependent alias has no single
+    certain target, and the stdlib's own aliases (`Lock = _allocate_lock`) lie outside the project
+    root, so all of them keep goto's answer. The path is Jedi's own (unresolved):
     under a symlinked root (macOS temp dirs) a resolved path would fall outside the project."""
     if d.type != "statement" or d.parent().type != "module" or not d.module_path:
         return None
