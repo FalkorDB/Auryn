@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796636208965,
+  "lastUpdate": 1796637965867,
   "repoUrl": "https://github.com/FalkorDB/Auryn",
   "entries": {
     "Auryn benchmarks": [
@@ -6582,6 +6582,255 @@ window.BENCHMARK_DATA = {
           {
             "name": "Hook startup — Wall time (not gated)",
             "value": 0.1916,
+            "unit": "s"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "swilly22@users.noreply.github.com",
+            "name": "Roi Lipman",
+            "username": "swilly22"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a022cf1f1992290293e4168b126de2fba8543f87",
+          "message": "feat(cpp): resolve member and constructor calls by the receiver's declared type (#964)\n\n* feat(cpp): resolve member and constructor calls by the receiver's declared type\n\nx.m() / p->m() resolve through the static type of locals, parameters,\nfields, lambda/catch params, range-for variables and casts: a project\nclass reaches its method, an outside class becomes an\nextern://cpp/<Type>::m placeholder (std ones tagged origin=stdlib), and\nan outside constructor extern://cpp/<Type>::<Type>. Unknown types get no\nedge instead of falling through to a same-named method or a bare\nplaceholder. Incremental: callers on a placeholder are re-resolved when\nthat class enters the project.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(cpp): declarations bind and construct the way C++ reads them\n\nReview-thread fixes on the parser side of receiver typing:\n- `Foo s();`, `Foo f(int);`, `Foo g(Bar b);` declare a function: no local, no\n  constructor call. A parameter list still counts as an initializer when every\n  \"parameter\" also reads as an argument (`Slice k(buf)`, `Random r(seed())`).\n- Each declarator binds right after its own initializer (`Foo a{}, b{a.m()}`),\n  and a range-for variable after the range expression (`for (Item x : x.items())`).\n- A `using` / namespace alias in a body holds from where it appears to the end\n  of its block. It rides on the calls it affects (`RawCall.usings`); a local\n  keeps the context of its declaration. A later declaration wins.\n- A class records the context its body was written in, for its fields' types.\n- `mine::make_unique<T>()` no longer types a local as `std::unique_ptr<T>`.\n- Defaulted and variadic template type parameters (`class T = int`,\n  `typename... Ts`) are template parameters.\n- RawUsings / RawCall docs describe the implemented policy.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(cpp): resolve receiver types in their own scope; bind constructor temporaries\n\n- A type is canonicalized with the `using` context it was written in: the call's\n  or the local's for a body `using`, the class's for a field. A template\n  parameter shadows an import of the same name.\n- `::Client` must match the whole path, so it never binds `app::Client` from\n  inside `app`. The placeholder key drops the leading `::`.\n- A bare or qualified `Foo(..)` that names a project class (and no free function)\n  calls its constructor, or nothing for an implicit one, instead of an\n  `extern://cpp/Foo` placeholder. This covers `auto x = Foo(args)`.\n- A qualified free call's placeholder expands a namespace alias\n  (`fs::exists` -> `extern://cpp/std::filesystem::exists`).\n- A callable gets a DEPENDS_ON to every project class its calls resolve through,\n  even when that class lacks the member, so a resync can find the caller.\n- Tests no longer let one caller's edge mask another's.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(cpp): resync re-resolves callers a class's new or moved members rebind\n\nThe reverse-dep closure follows only REMOVED ids, and the import closure only\ndirect includers. Neither finds an untouched caller whose binding changes\nbecause a symbol was ADDED. `_rebinding_caller_files` (in the displacement\nhook) pulls three groups of callers:\n- the DEPENDS_ON dependents of an existing class that gains a method,\n  constructor or overload;\n- the dependents and subclasses of a same-named class, when a new class\n  appears in a caller's namespace (`app::Gadget` next to `::Gadget`);\n- the callers of a same-named function, when a new free function appears\n  (`app::helper` next to `::helper`).\nThe body-level DEPENDS_ON also lets the reverse-dep closure find a member-less\ncaller when its class leaves the project.\n\nThe differential corpus gains c13-c17. These cover a transitive include, a\nremoved class with a member-less caller, a namespace displacement, and an\naliased class that enters the project. A new test checks that a full ingest\nbinds what each hop claims, so incremental==full can't pass vacuously.\nCHANGELOG lists the new behaviour and the known gaps.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* refactor(cpp): record receiver-type lookups in hidden _recv_refs, not DEPENDS_ON\n\nThe DEPENDS_ON edges from a callable to every project class its calls go\nthrough were resync bookkeeping, not structure: they cluttered queries,\npath-finding and the viewer, and blurred what DEPENDS_ON means. They are gone.\nDEPENDS_ON is back to signature, field and base types only, as on main.\n\nEach C++ Method / Function now carries `_recv_refs`: the sorted ids of the\nproject types its calls were resolved through (not its own class). It is\nNone when there are none, so a resync clears a stale list. The pattern\nmirrors Rust's `_path_refs`, and the `_` prefix hides it from query output.\nCalls are resolved before the nodes are emitted so each node can carry its\nrefs. The CALLS items are still yielded at their pass-2 position, in the\nsame order.\n\n`_rebinding_caller_files` queries `_recv_refs` for three cases: a class\nthat gains a member, a class that leaves the project (this used to ride the\nreverse-dep closure over the edge), and a same-named rival of a new class.\nThe rival case also keeps the existing DEPENDS_ON/EXTENDS pulls for\nparameter, field and base references. The corpus gains `app2.cc`, a caller\nlinked to `::Gadget` only through `_recv_refs`, so hop c16 exercises the\nrival lookup on its own.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* refactor(cpp): write resolution refs through one replaceable seam\n\nThe core is about to gain a shared resolution-refs mechanism, lifted from\nRust's `_path_refs`, that Java will adopt as well. C++ must not grow its\nown copy. The C++ key computation (`receiver_type_keys`) is now separate\nfrom the property (`RESOLUTION_REFS` + `resolution_refs_value`) and from\nthe query (`incremental._callers_by_resolution_refs`). Adopting the shared\nAPI swaps those definitions and nothing else. The property is named\n`_resolution_refs` for now, and C++ adds no `_recv_refs` name of its own.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* refactor(core): one shared resolution-refs resync handle for every ingestor\n\nLift Rust's `_path_refs` into core/incremental_scoped as a neutral,\nlanguage-agnostic mechanism: `RESOLUTION_REFS = \"_resolution_refs\"`,\n`resolution_refs_value(keys)` for the writer side, and\n`resolution_ref_caller_files(writer, proj_id, keys, prefixes, labels)` for\nthe resync side. Keys stay opaque and language-defined. Rust now writes\nthe shared property and calls the core query; behaviour is unchanged.\n`_path_refs` was never released, so it is renamed without a compat read.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* refactor(cpp): adopt core resolution refs; core helper takes an optional id range\n\nC++ now writes the core `RESOLUTION_REFS: resolution_refs_value(keys)`\nproperty, where the keys are the project type ids a callable's calls were\nresolved through. It pulls callers with the core `resolution_ref_caller_files`\nand has no property or query of its own.\n\nThe core helper anchors on `proj_id + \"/\"`. C++ global-namespace symbols are\n`<proj>.func.f()`, so that range missed them: `wuse()` in hop c14 would not be\npulled. The helper gains an optional `id_range=(lo, hi)`. Its default is\nunchanged, so Rust keeps the same behaviour.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(cpp): second review round on receiver typing\n\n- A qualified call keeps its whole written qualifier (`RawCall.qualifier`), so\n  `lib::net::Client::create()` names `extern://cpp/lib::net::Client::create`,\n  not `Client::create`. The two no longer dedup into one call either.\n- A using-declaration also qualifies a bare call (`using lib::helper; helper()`)\n  and the head of a qualified name (`Client::create()`, `Client::Handle&`).\n- Lambda and catch parameters carry the body-`using` context they were\n  written in.\n- `auto [x, y] = p` leaves the elements untyped instead of typing them as\n  `p`'s class.\n- A namespace's own usings come back when it is reopened later in the file,\n  and stay inside it.\n- A namespace-alias target is expanded through the earlier aliases when it is\n  declared (`namespace b = a::filesystem;` after `namespace a = std;`).\n- `T()` of a template parameter constructs nothing, instead of binding a\n  same-named project class.\n- Resync: the first project function named `helper` takes over an untouched\n  caller's `extern://cpp/helper` (or `x::helper`) placeholder. A full resolve\n  binds a free call by name, and the exact-linkage closure can't name that key.\n  Differential hop c16 now covers it (`app3.cc`).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* perf(core): resolution-ref lookups seek the Entity.id range index; empty labels query nothing\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(core): anchor resolution-ref lookups on the defining file's id range\n\nA callable's id need not sit under proj_id + '/' (Java default-package types, C++ global-namespace\nsymbols use '<proj>.'), but every File id does. Still an Entity.id range-index scan.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(cpp): final review round -- C++ name lookup, functor locals, ctor-vs-function resync\n\n- A qualified call `Q::m()` finds its class by the whole canonical qualifier\n  (`std::string::size()` and `lib::net::Client::create()` no longer land on a\n  project `app::string` / `app::Client`). A dependent `T::m()` finds none.\n- A qualified type name resolves the way C++ looks it up: relative to the\n  caller's enclosing namespaces and classes, innermost first, then globally.\n  A global caller's `std::string` no longer binds `vendor::std::string`.\n- `f()` / `auto x = Foo()` on a local or parameter (a functor, lambda or\n  function pointer) names no callee and guesses no constructor.\n- `using fs::path;` with `fs` a namespace alias imports\n  `std::filesystem::path`.\n- A field's type uses the CLASS's template scope, not the method's. This\n  restores a `field.go()` edge lost under `template<class T> Owner::run()`.\n- `namespace app::ui` sees `app`'s own aliases.\n- Resync: a `Foo(..)` that bound a constructor only because no function was\n  named `Foo` records `ctor-call:Foo` in its resolution refs. A new function\n  of that name pulls the caller back. Differential hop c18 covers it.\n- `param_bindings`' `out` annotation.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(cpp): qualified, rooted and aliased names look up like C++; ambiguous calls bind nothing\n\n- A qualified call resolves its qualifier from the caller's scopes, innermost first: a class\n  there gives its method (or nothing), a namespace its function. It never binds a same-named\n  function elsewhere by bare name. A dependent T::m() and an undeclared this->m() bind nothing.\n- A leading :: is kept on calls and using-declarations. A namespace-scope alias or\n  using-declaration is anchored to the scope that declared it.\n- An unqualified type searches the enclosing scopes first. If it is still ambiguous, it gives\n  no edge and depends on every candidate.\n- auto x = Widget(1) is typed only when the initializer constructs Widget.\n  Widget make(Arg) with a project type Arg constructs nothing.\n- Incremental: a qualified free-function definition counts as an added function. A new class\n  pulls the callers recorded under its type-name key (Q::f() bound to a namespace function, or\n  a vexing-parse argument). New differential hops c19-c21.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* docs(changelog): reproducible leveldb figures for C++ receiver-typed calls\n\nRe-measured with a full fast-pass ingest that counts CALLS edges in the graph, on main and on\nthis branch. Also notes that DB::Open calls name a placeholder until export-macro classes are\nparsed.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(cpp): out-of-line definitions attach by their whole owner scope; ::f() stays global\n\n- A qualified definition is a class's member only when its whole owner scope names that class,\n  with template arguments dropped, looked up from where it is written.\n  - If the owner scope is a namespace, it is that namespace's free function\n    (void app::Widget3(int) is app::Widget3, not ::Widget3).\n  - If the scope runs through a class that isn't modelled, it stays in the namespace where it\n    is written.\n  Full resolve, incremental resolve and the incremental added-function scan share one helper.\n- Incremental: an out-of-line definition that adds a member makes its class GROW. The owner check\n  ignores classes held only by the emit set or removed files. The owner-file pull now includes\n  global-namespace classes.\n- A rooted ::f() keeps its root and binds only a global f.\n- New differential hops c22 and c23. c19 claims app::Widget3. The CHANGELOG leveldb figures are\n  re-measured with a full ingest.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(cpp): a qualified definition is a namespace's function only when the project declares that namespace\n\n- An out-of-line definition through a class that isn't a project class (ExternalOuter::Inner::run,\n  or an export-macro class the parser can't read) now stays in the namespace where it is written.\n  It is no longer filed under a made-up namespace. A namespace counts as declared when a project\n  type or function is declared in it. A definition records the namespace its owner scope names in\n  its resolution refs, so that namespace appearing or going re-resolves it on resync. New\n  differential hops c24 and c25.\n- Tests: Box<K>::put leaves no free-function duplicate, and a definition through an unknown class\n  stays in its namespace.\n- The CHANGELOG leveldb figures are re-measured.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-07T12:03:50+02:00",
+          "tree_id": "9756323e00ab9fecc3eefb82ae06fa72c32fca98",
+          "url": "https://github.com/FalkorDB/Auryn/commit/a022cf1f1992290293e4168b126de2fba8543f87"
+        },
+        "date": 1796637964619,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Deep pass (SCIP) — DB read queries",
+            "value": 164,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB records read",
+            "value": 16229,
+            "unit": "records"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB items written",
+            "value": 679,
+            "unit": "items"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB write queries",
+            "value": 68,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — CPU instructions",
+            "value": 2208206792,
+            "unit": "instr"
+          },
+          {
+            "name": "Deep pass (SCIP) — Python peak memory",
+            "value": 3714194,
+            "unit": "bytes"
+          },
+          {
+            "name": "Deep pass (SCIP) — Wall time (not gated)",
+            "value": 1.2838,
+            "unit": "s"
+          },
+          {
+            "name": "Embeddings — DB read queries",
+            "value": 29,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — DB records read",
+            "value": 7367,
+            "unit": "records"
+          },
+          {
+            "name": "Embeddings — DB items written",
+            "value": 1069,
+            "unit": "items"
+          },
+          {
+            "name": "Embeddings — DB write queries",
+            "value": 109,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — CPU instructions",
+            "value": 329580687,
+            "unit": "instr"
+          },
+          {
+            "name": "Embeddings — Python peak memory",
+            "value": 2999884,
+            "unit": "bytes"
+          },
+          {
+            "name": "Embeddings — Wall time (not gated)",
+            "value": 0.3182,
+            "unit": "s"
+          },
+          {
+            "name": "Cold ingest — DB read queries",
+            "value": 284,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — DB records read",
+            "value": 24292,
+            "unit": "records"
+          },
+          {
+            "name": "Cold ingest — DB items written",
+            "value": 49851,
+            "unit": "items"
+          },
+          {
+            "name": "Cold ingest — DB write queries",
+            "value": 305,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — CPU instructions",
+            "value": 6534652365,
+            "unit": "instr"
+          },
+          {
+            "name": "Cold ingest — Python peak memory",
+            "value": 23362154,
+            "unit": "bytes"
+          },
+          {
+            "name": "Cold ingest — Wall time (not gated)",
+            "value": 3.7839,
+            "unit": "s"
+          },
+          {
+            "name": "Agent queries (MCP) — Answer size",
+            "value": 116895,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — DB read queries",
+            "value": 166,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — DB records read",
+            "value": 48232,
+            "unit": "records"
+          },
+          {
+            "name": "Agent queries (MCP) — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "Agent queries (MCP) — DB write queries",
+            "value": 0,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — CPU instructions",
+            "value": 497106503,
+            "unit": "instr"
+          },
+          {
+            "name": "Agent queries (MCP) — Python peak memory",
+            "value": 4158129,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — Wall time (not gated)",
+            "value": 0.4669,
+            "unit": "s"
+          },
+          {
+            "name": "One-commit resync — DB read queries",
+            "value": 197,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — DB records read",
+            "value": 28431,
+            "unit": "records"
+          },
+          {
+            "name": "One-commit resync — DB items written",
+            "value": 72,
+            "unit": "items"
+          },
+          {
+            "name": "One-commit resync — DB write queries",
+            "value": 78,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — CPU instructions",
+            "value": 1689152577,
+            "unit": "instr"
+          },
+          {
+            "name": "One-commit resync — Python peak memory",
+            "value": 3411416,
+            "unit": "bytes"
+          },
+          {
+            "name": "One-commit resync — Wall time (not gated)",
+            "value": 0.9378,
+            "unit": "s"
+          },
+          {
+            "name": "No-op resync — DB read queries",
+            "value": 29,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — DB records read",
+            "value": 47,
+            "unit": "records"
+          },
+          {
+            "name": "No-op resync — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "No-op resync — DB write queries",
+            "value": 0,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — CPU instructions",
+            "value": 730489871,
+            "unit": "instr"
+          },
+          {
+            "name": "No-op resync — Python peak memory",
+            "value": 218694,
+            "unit": "bytes"
+          },
+          {
+            "name": "No-op resync — Wall time (not gated)",
+            "value": 0.1002,
+            "unit": "s"
+          },
+          {
+            "name": "Hook startup — CPU instructions",
+            "value": 978990740,
+            "unit": "instr"
+          },
+          {
+            "name": "Hook startup — Wall time (not gated)",
+            "value": 0.2111,
             "unit": "s"
           }
         ]
