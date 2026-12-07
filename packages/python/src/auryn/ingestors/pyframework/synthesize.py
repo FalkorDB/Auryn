@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import ast
 import logging
-import re
 from dataclasses import dataclass
 
 from auryn.core.git_source import GitRepoCache
@@ -61,7 +60,7 @@ def parse_routes(decorator: str) -> list[RouteInfo]:
     # The dotted target of a `@patcher.patch("pkg.mod.func")` test decorator is not an HTTP route.
     # Only for `patch`: a path without a leading slash ("{item_id}", "items.json") is kept on the
     # other verbs, since a router prefix completes it.
-    if attr == "patch" and _DOTTED_NAME.fullmatch(path):
+    if attr == "patch" and _is_dotted_name(path):
         return []
     if attr in _METHOD_VERBS:
         return [RouteInfo(attr.upper(), path, "fastapi")]
@@ -71,7 +70,11 @@ def parse_routes(decorator: str) -> list[RouteInfo]:
     return []
 
 
-_DOTTED_NAME = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+")
+def _is_dotted_name(path: str) -> bool:
+    """`pkg.mod.func`: two or more Python identifiers (non-ASCII ones included) joined by dots."""
+    parts = path.split(".")
+    return len(parts) > 1 and all(p.isidentifier() for p in parts)
+
 # Known test-double names, matched whole: a router that merely ends in `_mock` stays a router.
 _MOCK_NAMES = frozenset({"mock", "mocker", "respx", "respx_mock", "requests_mock", "httpx_mock"})
 

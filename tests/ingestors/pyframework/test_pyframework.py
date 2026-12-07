@@ -146,3 +146,9 @@ def test_a_flask_route_on_an_app_named_like_a_test_double_is_kept():
     # test doubles have verb methods, not Flask's `route`: only verb calls are filtered by receiver
     assert parse_routes("mock.route('/x')") == [RouteInfo("GET", "/x", "flask")]
     assert parse_routes("self.requests_mock.route('/x', methods=['POST'])") == [RouteInfo("POST", "/x", "flask")]
+
+
+def test_a_patch_target_with_unicode_identifiers_is_not_a_route():
+    # Python identifiers may be non-ASCII: `@um.patch("pkg.é")` is still a dotted patch target
+    assert parse_routes("um.patch('pkg.é')") == []
+    assert parse_routes("um.patch('paquet.función')") == []
