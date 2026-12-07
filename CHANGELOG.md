@@ -88,8 +88,11 @@ All notable changes to Auryn are documented here. The format is based on
   Foo<T>()`, target-typed `Foo x = new()`, casts and `as`, `foreach (Foo f ...)`, `using var` /
   `using (...)`, `catch (FooException e)`, `out Foo x`, `is Foo f`, typed lambda parameters. A call
   on one resolves like a call on a typed field: to the type's method (or its project base's, or a
-  project extension method), else to a placeholder. Placeholder ids are namespace-qualified where
-  the file's `using`s (incl. aliases, `global using` and the SDK's implicit usings) settle it for
+  visible project extension method whose `this` type can hold it). A call on an external type that
+  none of those reach becomes a placeholder; a project type that lacks the method is dropped as
+  dangling, as before. Placeholder ids are namespace-qualified where
+  the file's `using`s (incl. aliases, `global using` and the SDK's implicit usings; a namespace block's
+  `using`s only inside that block) settle it for
   well-known types, so they match the Roslyn deep pass: `extern://csharp/System.Net.Http.HttpClient.GetAsync`,
   `System.Console.WriteLine`, `System.String.Trim`, `int.Parse` → `System.Int32.Parse`. Other external
   types stay bare (`Widget.Spin`), as before. A receiver whose type isn't known (`var x = Make()`, `x =>`)
