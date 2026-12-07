@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796630689310,
+  "lastUpdate": 1796632143485,
   "repoUrl": "https://github.com/FalkorDB/Auryn",
   "entries": {
     "Auryn benchmarks": [
@@ -5835,6 +5835,255 @@ window.BENCHMARK_DATA = {
           {
             "name": "Hook startup — Wall time (not gated)",
             "value": 0.1892,
+            "unit": "s"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "30608+jkordish@users.noreply.github.com",
+            "name": "Joseph Kordish",
+            "username": "jkordish"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "af83c35f60f4e8b04de1800fa4b67daa79058018",
+          "message": "fix(rust): keep specialized impl methods distinct (#960)\n\n* fix(rust): distinguish specialized impl methods\n\n* docs: record Rust impl method identity fix\n\n* fix(rust): distinguish reference-only impl targets\n\n* fix(rust): scope specialization rebuilds to candidate changes\n\n* fix(rust): preserve candidate order in specialization routing\n\n* fix(rust): avoid rebuilds for unchanged working-tree declarations\n\n* fix(rust): re-decide specialized calls incrementally instead of rebuilding\n\nAn edit that adds or removes a specialized impl candidate used to force a\nfull project rebuild, gated by per-file declaration digests stored on File\nnodes and a separate working-tree comparison. Use the displacement hook\n#947 introduced instead: callers record what decided them, and the hook\npulls them when that changes.\n\n- A call that specialized impls tie on records `Owner::name` in the\n  caller's `_path_refs` (_specialized_tie; also the unknown-receiver\n  name-based tie).\n- _specialized_caller_files: for each (owner, method) group the edit\n  touches that has or had a specialized candidate, pull the callers bound\n  to a sibling (CALLS edge) and the callers that recorded the tie. An impl\n  through an alias also stands for the alias chain's targets.\n- Drop the force_full_on_changes override, rust_declarations,\n  declaration_digests and the File.rust_declaration_digests_v1 property.\n\nThe PR's parity tests pass unchanged and now re-parse only the edited file\nand the re-decided callers (e.g. [4, 4, 0, 4] -> [4, 2, 0, 2]). Corpus\nc79-c81 adds a sibling and removes it; each hop fails with the hook or\nthe tie record disabled.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(rust): lowercase specialized id components, no trailing separator\n\nMethod ids lowercase the name and parameter types; the `#impl=`\ncomponents now follow suit. An impl with Self arguments and no trait\narguments ended its id in `:` (`read()#impl=%3Cu8%3E:`), which `ask`\ntrims as sentence punctuation, so a pasted id missed its node. Trailing\nempty components are dropped; positions stay unambiguous.\n\nCHANGELOG: describe the incremental re-decision and follow the type-alias\nentry's precedent for adopting new ids (picked up as files change, or\n`auryn forget` + ingest to refresh at once).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(rust): keep specialized id arguments in their written case\n\nLowercasing the `#impl=` components folded `impl Value<'A'>` and\n`impl Value<'a'>` (and `Slot<U8>`/`Slot<u8>`) onto one id. Names and\nparameter types are lowercased elsewhere because they never decide\nbetween two Rust items (no overloading); these arguments are the only\ndiscriminator, so they stay as written. The trailing-separator fix stays.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(rust): re-decide unknown-receiver calls and foreign-stub spellings incrementally\n\nReview follow-up. Two incremental != full cases:\n\n- A method call on a receiver of unknown type is decided by every project\n  method of its name, across owners. Adding UrA<bool>::ur while UrB::ur is\n  bound (or a plain UrC::ur), or removing a non-specialized sibling, left\n  the caller stale: the owner-keyed hook never looked at other owners. Such\n  a call now records `*::name` in `_path_refs`, and\n  _unknown_receiver_caller_files pulls those callers when a touched file\n  adds, removes or reshapes a method of that name (per-file multiset of\n  takes_self/arity over distinct ids; body edits pull nothing). This also\n  closes the plain-owner case, which predates this PR.\n- A foreign-type stub is named after its first impl's spelling\n  (`use std::vec::Vec as Bytes`). An impl written `std::vec::Vec<u16>`\n  missed the group, and the stub's other definer was not re-authored. An\n  impl now also keys the stub id its path names, and the stub's definer\n  files are pulled.\n\nRecorded ties of every touched group are re-decided, specialized or not.\nCorpus c82-c89; c84, c85/c86 and c88 each fail with the matching piece\ndisabled.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* docs: state the same-spelling limit and unknown-receiver re-decision\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* refactor(core): one shared resolution-refs resync handle for every ingestor\n\nLift Rust's `_path_refs` into core/incremental_scoped as a neutral,\nlanguage-agnostic mechanism: `RESOLUTION_REFS = \"_resolution_refs\"`,\n`resolution_refs_value(keys)` for the writer side, and\n`resolution_ref_caller_files(writer, proj_id, keys, prefixes, labels)` for\nthe resync side. Keys stay opaque and language-defined. Rust now writes\nthe shared property and calls the core query; behaviour is unchanged.\n`_path_refs` was never released, so it is renamed without a compat read.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* perf(core): resolution-ref lookups seek the Entity.id range index; empty labels query nothing\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(core): anchor resolution-ref lookups on the defining file's id range\n\nA callable's id need not sit under proj_id + '/' (Java default-package types, C++ global-namespace\nsymbols use '<proj>.'), but every File id does. Still an Entity.id range-index scan.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(rust): key unknown-receiver invalidation on method identity\n\nReview follow-up.\n\n- The before side grouped rows by (file, name, shape) with no method id,\n  so two same-named, same-shaped methods in one file collapsed into one row\n  and a body edit there pulled every `*::name` caller. Each side now counts\n  (owner, id below the owner, takes_self, arity) per distinct method; the\n  after side computes the id as the emitter does (written owner followed\n  through aliases, which add their specialization arguments).\n- cfg alternatives respelled onto one id (`impl Cs<u16>` -> `Cs<u8>` beside\n  an untouched `impl Cs<u8>`) kept the same shapes, so `*::cm` callers were\n  not re-decided. Identity keys catch it. The merged node is also written\n  by its first definer in path order, and the engine's co-definer closure\n  sees only ids a file defined before the edit, so the other definers of a\n  newly taken method id are pulled too.\n- The PR's ref lookups use core resolution_ref_caller_files directly;\n  the alias table is shared by both hooks.\n\nCorpus c90-c92 (fails with identity keys or the co-definer pull disabled);\na routing test pins the body edit beside same-shaped methods to one\nre-parsed file (fails with the collapsed before side).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(rust): resolve post-edit method owners from post-edit aliases only\n\nReview follow-up. The unknown-receiver identity comparison followed an\nemitted impl's owner through the union of the graph's (pre-edit) and the\nemit files' aliases, picking the smallest target. Retargeting\n`RaAlias = RaBar` to `RaFoo` thus still resolved to RaBar, the method's\nidentity looked unchanged, and `*::ram` callers were not re-decided. The\npost-edit alias and real-type tables now drop what the touched files\ndefined in the graph and add what the emit files define; the pre-edit\nside keeps reading owners from the graph.\n\nCorpus c93-c95 retargets an alias across owners onto a cfg alternative's\nid; c94 fails with the old owner_of (stale caller).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Roi Lipman <roilipman@gmail.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-07T10:27:11+02:00",
+          "tree_id": "0f553405391b6c9de8a8031fe51de4aa0b7865e4",
+          "url": "https://github.com/FalkorDB/Auryn/commit/af83c35f60f4e8b04de1800fa4b67daa79058018"
+        },
+        "date": 1796632142351,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Deep pass (SCIP) — DB read queries",
+            "value": 164,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB records read",
+            "value": 16229,
+            "unit": "records"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB items written",
+            "value": 679,
+            "unit": "items"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB write queries",
+            "value": 68,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — CPU instructions",
+            "value": 2207319273,
+            "unit": "instr"
+          },
+          {
+            "name": "Deep pass (SCIP) — Python peak memory",
+            "value": 3760654,
+            "unit": "bytes"
+          },
+          {
+            "name": "Deep pass (SCIP) — Wall time (not gated)",
+            "value": 1.2097,
+            "unit": "s"
+          },
+          {
+            "name": "Embeddings — DB read queries",
+            "value": 29,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — DB records read",
+            "value": 7316,
+            "unit": "records"
+          },
+          {
+            "name": "Embeddings — DB items written",
+            "value": 1069,
+            "unit": "items"
+          },
+          {
+            "name": "Embeddings — DB write queries",
+            "value": 109,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — CPU instructions",
+            "value": 329572150,
+            "unit": "instr"
+          },
+          {
+            "name": "Embeddings — Python peak memory",
+            "value": 2999884,
+            "unit": "bytes"
+          },
+          {
+            "name": "Embeddings — Wall time (not gated)",
+            "value": 0.3266,
+            "unit": "s"
+          },
+          {
+            "name": "Cold ingest — DB read queries",
+            "value": 284,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — DB records read",
+            "value": 23578,
+            "unit": "records"
+          },
+          {
+            "name": "Cold ingest — DB items written",
+            "value": 49041,
+            "unit": "items"
+          },
+          {
+            "name": "Cold ingest — DB write queries",
+            "value": 305,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — CPU instructions",
+            "value": 6421960165,
+            "unit": "instr"
+          },
+          {
+            "name": "Cold ingest — Python peak memory",
+            "value": 23159280,
+            "unit": "bytes"
+          },
+          {
+            "name": "Cold ingest — Wall time (not gated)",
+            "value": 3.5373,
+            "unit": "s"
+          },
+          {
+            "name": "Agent queries (MCP) — Answer size",
+            "value": 117244,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — DB read queries",
+            "value": 166,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — DB records read",
+            "value": 47514,
+            "unit": "records"
+          },
+          {
+            "name": "Agent queries (MCP) — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "Agent queries (MCP) — DB write queries",
+            "value": 0,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — CPU instructions",
+            "value": 497118859,
+            "unit": "instr"
+          },
+          {
+            "name": "Agent queries (MCP) — Python peak memory",
+            "value": 4157845,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — Wall time (not gated)",
+            "value": 0.5028,
+            "unit": "s"
+          },
+          {
+            "name": "One-commit resync — DB read queries",
+            "value": 197,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — DB records read",
+            "value": 28074,
+            "unit": "records"
+          },
+          {
+            "name": "One-commit resync — DB items written",
+            "value": 72,
+            "unit": "items"
+          },
+          {
+            "name": "One-commit resync — DB write queries",
+            "value": 78,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — CPU instructions",
+            "value": 1684615368,
+            "unit": "instr"
+          },
+          {
+            "name": "One-commit resync — Python peak memory",
+            "value": 3404586,
+            "unit": "bytes"
+          },
+          {
+            "name": "One-commit resync — Wall time (not gated)",
+            "value": 0.9774,
+            "unit": "s"
+          },
+          {
+            "name": "No-op resync — DB read queries",
+            "value": 29,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — DB records read",
+            "value": 47,
+            "unit": "records"
+          },
+          {
+            "name": "No-op resync — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "No-op resync — DB write queries",
+            "value": 0,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — CPU instructions",
+            "value": 728042869,
+            "unit": "instr"
+          },
+          {
+            "name": "No-op resync — Python peak memory",
+            "value": 217986,
+            "unit": "bytes"
+          },
+          {
+            "name": "No-op resync — Wall time (not gated)",
+            "value": 0.1002,
+            "unit": "s"
+          },
+          {
+            "name": "Hook startup — CPU instructions",
+            "value": 960832432,
+            "unit": "instr"
+          },
+          {
+            "name": "Hook startup — Wall time (not gated)",
+            "value": 0.2264,
             "unit": "s"
           }
         ]
