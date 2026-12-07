@@ -28,6 +28,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 
 from auryn.core.graph_model import GraphEdge, GraphNode
+from auryn.core.incremental_scoped import RESOLUTION_REFS, resolution_refs_value
 from auryn.ingestors.rust import cargo, ids
 from auryn.ingestors.rust.raw_model import RawCall, RawConst, RawFunction, RawImpl, RawType, SourceRange
 
@@ -575,7 +576,7 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
             yield from _depends_on("Field", fid, [f.type], type_index, e.type_id)
 
     # A callable id several files define (two crate-root `fn main`) is ONE node, written by its first
-    # definer, while every definer's CALLS flow. Its `_path_refs` must name every definer's path calls too,
+    # definer, while every definer's CALLS flow. Its resolution refs must name every definer's path calls too,
     # or a resync can't find the later ones: resolve those (rare) callables once up front for their refs.
     definers = Counter(cal.id for cal in callables)
     shared_refs: dict[str, set[str]] = defaultdict(set)
@@ -713,9 +714,9 @@ def _emit_callable_node(cal: _Callable, linkage_key: str | None, unresolved_call
         # (`_specialized_tie`): a candidate added or removed on that owner re-decides it. And
         # `*::name` for a method call on a receiver of unknown type, decided by every project
         # method of that name.
-        # Internal (`_`-prefixed: hidden from query output); None, not absent, when empty, so a resync
-        # clears a stale list.
-        "_path_refs": list(path_refs) or None,
+        # Stored on the shared core resolution-refs property (core/incremental_scoped.RESOLUTION_REFS):
+        # internal, hidden from query output; None, not absent, when empty, so a resync clears a stale list.
+        RESOLUTION_REFS: resolution_refs_value(path_refs),
     }
     if linkage_key is not None:  # ADR 0004: a `pub` callable is externally visible -> cross-repo key
         props["linkage_key"] = linkage_key
@@ -878,7 +879,7 @@ def _specialized_tie(cands, name: str, refs: set[str] | None) -> bool:
     """Whether `cands` (method_index entries for one owner) tie between specialized impls
     (`impl Slot<u8>` + `impl Slot<String>`): the fast pass can't pick one, so the call stays
     unresolved for the deep pass. An abstaining caller has no edge a resync could follow, so it
-    records `Owner::name` in `refs` (`_path_refs`); incremental._specialized_caller_files pulls it
+    records `Owner::name` in `refs` (its resolution refs); incremental._specialized_caller_files pulls it
     when that owner gains or loses a `name` candidate."""
     matches = {c[1] for c in cands}
     if len(matches) < 2 or not any(ids.IMPL_SPECIALIZATION_MARKER in mid for mid in matches):

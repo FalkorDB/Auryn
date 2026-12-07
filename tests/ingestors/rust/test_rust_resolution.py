@@ -1445,7 +1445,7 @@ def test_fast_abstains_when_specialized_methods_are_ambiguous():
     callers = {node.key["id"] for node in nodes if node.properties.get("name") in {"dot", "path"}}
     assert not [edge for edge in edges if edge.rel_type == "CALLS" and edge.from_key["id"] in callers]
     # With no edge to follow, each caller records the tie for an incremental resync to re-decide.
-    refs = {node.properties["name"]: node.properties["_path_refs"] for node in nodes if node.key["id"] in callers}
+    refs = {node.properties["name"]: node.properties["_resolution_refs"] for node in nodes if node.key["id"] in callers}
     assert refs == {"dot": ["Slot::read"], "path": ["Slot::read"]}
 
 
@@ -1626,21 +1626,21 @@ def test_a_callable_records_the_names_its_path_calls_were_decided_by():
         ),
     })
     fns = _nodes(nodes, "Function")
-    assert fns["a"].properties["_path_refs"] == ["f", "qf", "util", "write"]
-    assert fns["b"].properties["_path_refs"] == ["f"]
-    assert fns["d"].properties["_path_refs"] == ["g", "qv"]
-    assert fns["e"].properties["_path_refs"] is None
+    assert fns["a"].properties["_resolution_refs"] == ["f", "qf", "util", "write"]
+    assert fns["b"].properties["_resolution_refs"] == ["f"]
+    assert fns["d"].properties["_resolution_refs"] == ["g", "qv"]
+    assert fns["e"].properties["_resolution_refs"] is None
 
 
-def test_a_definer_shared_callable_records_every_definers_path_refs():
+def test_a_definer_shared_callable_records_every_definers_resolution_refs():
     # Two root files define the same `fn dup()`: one node (first definer's props), but a later
-    # definer's `qf::write()` must still be on its `_path_refs`.
+    # definer's `qf::write()` must still be on its `_resolution_refs`.
     nodes, _edges_ = _resolve({
         "a.rs": "pub fn dup() {}",
         "b.rs": "pub mod qf {} pub fn dup() { qf::write(); }",
     })
     (dup,) = [n for n in nodes if n.label == "Function" and n.properties["name"] == "dup"]
-    assert dup.properties["_path_refs"] == ["qf", "write"]
+    assert dup.properties["_resolution_refs"] == ["qf", "write"]
 
 
 def test_a_path_call_matches_the_whole_module_path_it_writes():

@@ -35,7 +35,12 @@ from collections import Counter, defaultdict
 
 from auryn.core.graph_client import SHARED_NODE_LABEL, GraphWriter, semantic_label
 from auryn.core.graph_model import GraphNode
-from auryn.core.incremental_scoped import ChangeSet, ScopedSpec, incremental_sync_authored
+from auryn.core.incremental_scoped import (
+    ChangeSet,
+    ScopedSpec,
+    incremental_sync_authored,
+    resolution_ref_caller_files,
+)
 from auryn.ingestors.rust import cargo, ids, resolution
 from auryn.ingestors.rust.file_parser import parse_source
 from auryn.ingestors.rust.plugin import EXCLUDED_DIR_NAMES as _EXCLUDED_DIR_NAMES
@@ -178,7 +183,8 @@ def _rust_function_defs(raw, proj_id: str) -> list[tuple[str, str, str]]:
 def _path_ref_caller_files(writer: GraphWriter, proj_id: str, emit_raws, touched_fids,
                            declared: set[str], added_modules: set[str]) -> set[str]:
     """Files defining a caller whose free-function path calls an edit can re-decide without removing the
-    id they point at (or with no edge at all): those whose `_path_refs` (resolution._emit_callable_node)
+    id they point at (or with no edge at all): those whose resolution refs (core RESOLUTION_REFS, written by
+    resolution._emit_callable_node)
     hold a name the edit adds or drops within this project --
 
     - a module name new to the project (`added_modules`), or one whose last declaration goes: a touched
@@ -227,10 +233,7 @@ def _path_ref_caller_files(writer: GraphWriter, proj_id: str, emit_raws, touched
     names = sorted(before | added_modules | types_before | crates | {name for name, _ in added_fns})
     if not names:
         return set()
-    out = {str(f) for (f,) in writer.ro_query(
-        "MATCH (x) WHERE (x:Function OR x:Method) AND x.id >= $lo AND x.id < $hi "
-        "AND any(n IN x._path_refs WHERE n IN $names) "
-        "MATCH (f:File)-[:DEFINES]->(x) RETURN DISTINCT f.id", {"lo": lo, "hi": hi, "names": names}).result_set}
+    out = resolution_ref_caller_files(writer, proj_id, names)
     by_crate: dict[str, set[str]] = defaultdict(set)
     for name, crate in added_fns:
         by_crate[crate].add(name)
@@ -263,7 +266,7 @@ def _specialized_caller_files(writer: GraphWriter, proj_id: str, emit_raws, touc
     (`impl Slot<u8>` + `impl Slot<String>`), stays unresolved (resolution._specialized_tie); with one
     candidate it binds. So adding or removing a candidate flips untouched callers without removing the
     id they point at: a caller bound to a surviving sibling (found by its CALLS edge), or one that
-    abstained (no edge; it recorded `Owner::name` in `_path_refs`).
+    abstained (no edge; it recorded `Owner::name` in its resolution refs).
 
     A group is an owner and a method name; it counts when the edit touches one of its methods and a
     specialized candidate is or was in it. Touched groups come from the methods the touched (emit or
@@ -350,21 +353,15 @@ def _specialized_caller_files(writer: GraphWriter, proj_id: str, emit_raws, touc
 
 
 def _path_ref_holders(writer: GraphWriter, lo: str, hi: str, refs) -> set[str]:
-    """Files defining a callable whose `_path_refs` hold any of `refs`."""
-    if not refs:
-        return set()
-    return {str(f) for (f,) in writer.ro_query(
-        "MATCH (x) WHERE (x:Function OR x:Method) AND x.id >= $lo AND x.id < $hi "
-        "AND any(r IN x._path_refs WHERE r IN $refs) "
-        "MATCH (f:File)-[:DEFINES]->(x) RETURN DISTINCT f.id",
-        {"lo": lo, "hi": hi, "refs": sorted(refs)}).result_set}
+    """Files defining a callable whose resolution refs (core RESOLUTION_REFS) hold any of `refs`."""
+    return resolution_ref_caller_files(writer, lo[:-1], refs)
 
 
 def _unknown_receiver_caller_files(writer: GraphWriter, proj_id: str, emit_raws, touched_fids) -> set[str]:
     """Files defining a caller whose method call on a receiver of unknown type an edit re-decides. Such
     a call is decided by every project method of its name -- their distinct ids, whether each takes
     `self`, and its arity (resolution._resolve_call) -- across owners, and it recorded `*::name` in
-    `_path_refs`. Pull those callers for each name whose methods a touched file adds, removes or
+    its resolution refs. Pull those callers for each name whose methods a touched file adds, removes or
     reshapes: compare, per touched file, each name's (takes_self, arity) multiset over distinct
     methods before the edit (the graph's nodes) and after it (the emit raws, one entry per id the
     file writes -- a cfg alternative sharing an id keeps its FIRST definition, as the node does). A
