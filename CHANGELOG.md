@@ -104,7 +104,7 @@ All notable changes to Auryn are documented here. The format is based on
   (`Console`, an external base's `Response`) never binds a project method by name. Also: `AddScoped<IFoo, Foo>()` is a call of `AddScoped` (type arguments used to be
   part of the name, so it never bound), and a receiver typed `List<Repo>` no longer binds to a
   `Repo` method. On eShopOnWeb (254 files) / MediatR (160): variable-name placeholders 153 / 384 → 0;
-  fast placeholders whose id matches a Roslyn placeholder 0 of 55 / 0 of 160 → 32 / 86; external
+  fast placeholders whose id matches a Roslyn placeholder 0 of 55 / 0 of 160 → 32 / 82; external
   CALLS 598 / 1242 → 428 / 695; project CALLS 254 / 675 → 242 / 525. The dropped project edges were
   mostly arbitrary picks among same-named methods (`licenseValidator.Validate` → a test class's
   `Validate`, `mediator.Send` → a test mediator) and extension-method calls (`services.AddMediatR()`,
