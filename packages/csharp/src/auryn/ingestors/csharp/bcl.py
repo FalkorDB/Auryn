@@ -174,12 +174,6 @@ COMMON_METHOD_NAMES = frozenset({
     "Cancel", "HasFlag", "Release", "Set", "ThrowIfCancellationRequested",
 })
 
-# STATIC-only BCL method names (`int.Parse(s)`, `Guid.TryParse(s, out g)`). They guard only a
-# receiver that may BE a type name (an undeclared capitalized identifier, a keyword type): an
-# instance receiver -- a local, a parameter, a field -- can't call a static method, so for it a
-# unique project `Parse` still binds.
-COMMON_STATIC_METHOD_NAMES = frozenset({"Parse", "TryParse"})
-
 # Value types (structs) among the catalogued and keyword types: `int? x` / `DateTime? d` is a
 # `System.Nullable<T>`, so a call on it (`x.GetValueOrDefault()`) is a `System.Nullable` member to
 # Roslyn -- unlike `string? s`, a nullable REFERENCE annotation that leaves the type `System.String`.
