@@ -171,3 +171,32 @@ def test_java_typed_receivers_track_incremental(tmp_path, falkordb_connection):
     reports = walk_and_assert(falkordb_connection, repo, tmp_path / "cache", [shas[i] for i in idx],
                               project="jrecv", label="java recv leap")
     _assert_incremental(reports, "java recv leap")
+
+
+def test_duplicate_type_winner_matches_full(tmp_path, falkordb_connection):
+    """Two files define one type id (`src/main` and `src/test` copies of `app.Box`). The definition a full
+    resolve keeps (first by path) decides the call; the delta must judge the edit by that same one."""
+    repo = GitRepo.init(tmp_path / "repo")
+    main, test = "src/main/java/app/Box.java", "src/test/java/app/Box.java"
+    use = "package app;\n\npublic class Use {\n    void run() {\n        Box b = null;\n        b.fill();\n    }\n}\n"
+    repo.write({"src/main/java/app/Use.java": use, main: _cls("app", "Box", "empty")})
+    shas = [repo.commit("c1 Box without fill")]
+    repo.write({main: _cls("app", "Box", "fill"), test: _cls("app", "Box", "other")})
+    shas.append(repo.commit("c2 main Box gains fill; a test Box (sorts after) lacks it"))
+    walk_and_assert(falkordb_connection, repo, tmp_path / "cache", shas + [shas[0], shas[1]], project="jdup",
+                    label="java dup winner")
+
+
+def test_case_only_type_rename_re_resolves_callers(tmp_path, falkordb_connection):
+    """`app.Foo` -> `app.FOO` keeps the lowercased type and method ids, yet `Foo f` in the same package now
+    names `other.Foo` (wildcard import): the caller must re-resolve."""
+    repo = GitRepo.init(tmp_path / "repo")
+    use = ("package app;\n\nimport other.*;\n\npublic class Use {\n    void run() {\n        Foo f = null;\n"
+           "        f.save();\n    }\n}\n")
+    foo = "package app;\n\nclass {name} {{\n    public void save() {{}}\n}}\n"
+    repo.write({"app/Use.java": use, "app/Foo.java": foo.format(name="Foo"), "other/Foo.java": _cls("other", "Foo", "save")})
+    shas = [repo.commit("c1 Foo f -> app.Foo.save")]
+    repo.write({"app/Foo.java": foo.format(name="FOO")})
+    shas.append(repo.commit("c2 app.Foo renamed FOO: Foo f -> other.Foo.save"))
+    walk_and_assert(falkordb_connection, repo, tmp_path / "cache", shas + [shas[0]], project="jcase",
+                    label="java case rename")

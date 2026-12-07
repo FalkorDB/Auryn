@@ -132,14 +132,18 @@ def _recv_ref_caller_files(writer: GraphWriter, proj_id: str, emit_raws, after: 
         ).result_set:
             before[str(tid)] = (str(name), sup or None, tuple(ifaces or ()),
                                 {(str(mid), str(mname)) for mid, mname in methods if mid is not None})
-    now = {e.type_id: (e.name, e.raw_type.superclass or None, tuple(e.raw_type.interfaces),
-                       {(resolution._method_id(e.type_id, m), m.name) for m in e.raw_type.methods}) for e in after}
+    now: dict[str, tuple[str, str | None, tuple, set[tuple[str, str]]]] = {}
+    for e in after:  # `after` is in path order: keep-first == the definition _resolve keeps for a shared id
+        now.setdefault(e.type_id, (e.name, e.raw_type.superclass or None, tuple(e.raw_type.interfaces),
+                                   {(resolution._method_id(e.type_id, m), m.name) for m in e.raw_type.methods}))
     prefixes: set[str] = set()
     keys: set[str] = set()
     for tid in before.keys() | now.keys():
         old, new = before.get(tid), now.get(tid)
-        if old is None or new is None or old[1:3] != new[1:3]:
-            prefixes.add(f"{(old or new)[0]}#")
+        if old is None or new is None or old[:3] != new[:3]:
+            # added / removed / re-parented -- or renamed by case only (`Foo` -> `FOO` keeps the lowercased
+            # id), which re-decides callers under either name
+            prefixes.update(f"{x[0]}#" for x in (old, new) if x is not None)
         else:
             keys.update(f"{new[0]}#{mname}" for _, mname in old[3] ^ new[3])
     return resolution_ref_caller_files(writer, proj_id, keys, prefixes, labels=("Method",))
@@ -168,7 +172,8 @@ def _java_displaced_caller_files(writer: GraphWriter, proj_id: str, emit_raws, r
     # (`p.Outer.Inner` for a nested type).
     after: list = []
     dotted: dict[str, str] = {}
-    for raw in emit_raws:
+    # Path order, like _resolve: where two files define one type id, the first is the definition it keeps.
+    for raw in sorted(emit_raws, key=lambda rf: resolution._norm(rf.path)):
         module = javamod.module_for_path(raw.path)
         scope_root = resolution._scope_root(proj_id, module)
         entries: list = []
