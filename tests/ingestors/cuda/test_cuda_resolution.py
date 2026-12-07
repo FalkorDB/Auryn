@@ -127,3 +127,18 @@ def test_launch_from_method_carries_method_from_label():
     )
     edges = _launches(items)
     assert len(edges) == 1 and edges[0].from_label == "Method"
+
+
+def test_host_member_calls_typed_by_receiver_through_shared_cpp_resolver():
+    # CUDA host code gets C++'s receiver typing unchanged: a local of a project type reaches its method,
+    # a thrust/std object is named by its class, and neither disturbs the launch edge.
+    items = _resolve(
+        b"struct Grid { void sync(); };\n"
+        b"__global__ void k() {}\n"
+        b"void run() { Grid g; g.sync(); thrust::device_vector<int> v(8); v.size(); k<<<1, 1>>>(); }\n"
+    )
+    calls = {i.to_key["id"]: i.properties for i in items if isinstance(i, GraphEdge) and i.rel_type == "CALLS"}
+    assert calls[f"{_PROJ}.struct.grid.method.sync()"]["receiver_type"] == "Grid"
+    assert calls["extern://cpp/thrust::device_vector::size"]["resolution"] == "external"
+    assert "extern://cpp/thrust::device_vector::device_vector" in calls
+    assert len(_launches(items)) == 1

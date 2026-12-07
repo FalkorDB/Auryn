@@ -7,6 +7,52 @@ All notable changes to Auryn are documented here. The format is based on
 ## [Unreleased]
 
 ### Added
+- **C++: member and constructor calls resolve by the receiver's declared type.** The fast pass now
+  reads the static type of a call's receiver from the declarations in scope: locals (`Foo x;`,
+  `Foo x(..)`, `Foo* p = ..`, `auto p = new Foo`, `auto p = std::make_unique<Foo>(..)`,
+  `auto x = Foo{..}`), parameters (incl. `const Foo&`), lambda and `catch` parameters, range-for
+  variables, `static_cast<Foo*>(..)` and `this->field_`, with inner blocks shadowing outer ones.
+  `x.m()` / `p->m()` (through `*`, `unique_ptr`, `shared_ptr`, `optional`) reaches the project
+  class's method; on a class outside the project it is a `CALLS` to an `extern://cpp/<Type>::m`
+  placeholder (`extern://cpp/std::string::size`, `extern://cpp/lib::Client::send`), the same shape a
+  `Client::create()` call already named. `Foo x(..)` / `Foo x{..}` / `new Foo(..)` of an outside class
+  calls `extern://cpp/<Type>::<Type>`. A `Foo(..)` temporary of a project class calls its constructor
+  (or nothing, for an implicit one) instead of an `extern://cpp/Foo` placeholder. `Foo s();` declares
+  a function, so it constructs nothing. A using-declaration or namespace alias qualifies the name
+  (`using lib::Client;`, `fs::path`) from where it appears to the end of its block, survives a
+  reopened namespace, and also qualifies a bare call or the head of a qualified name
+  (`Client::create()` -> `extern://cpp/lib::Client::create`). A qualified call's placeholder keeps the
+  whole written qualifier (`a::b::f`, not `b::f`). A field's type is
+  read in the class's own context. A template parameter shadows an import. A `using namespace`
+  directive is not applied, since it can't say where a name comes from. A written qualifier must
+  match: `std::string` never lands on a project `string`, and `::Client` never lands on `app::Client`.
+  Names are looked up the way C++ does it: relative to the caller's enclosing namespaces and classes,
+  innermost first, then globally. A leading `::` is kept on calls and using-declarations, and a
+  namespace-scope alias or using-declaration resolves from the scope where it was declared. An
+  unqualified type found in no enclosing scope binds only when it is the project's single type of that
+  name. A qualified call never falls back to a same-named function in another namespace; a dependent
+  `T::m()`, a `this->m()` the class doesn't declare, and a `Q::m()` on a project class without `m` bind
+  nothing. `auto x = Widget(1)` types `x` only when the call constructs a `Widget`, not when a function
+  named `Widget` answers it, and `Widget make(Arg);` with a project type `Arg` declares a function.
+  When the type can't be read (`auto x = obj.get()`, `a.b.m()`, `get().m()`, a template parameter)
+  the call binds nothing: it no longer falls back to a same-named method of the calling class or a
+  project free function, or to a bare `extern://cpp/m` placeholder. A callable now records, in a
+  hidden `_resolution_refs` property (not an edge), every project class its calls go through, even when
+  that class lacks the member. Incremental resync uses it to re-resolve an untouched caller when that class gains a member, loses one, leaves
+  the project, or is displaced by a same-named class in the caller's namespace. It also re-resolves
+  the caller when a placeholder's class enters the project. On leveldb (a full fast-pass ingest,
+  counting `CALLS` edges out of C++ callables in the graph, main -> this change): `CALLS` 3,200 ->
+  3,750; calls reaching a project method 666 -> 939; calls to `extern://cpp/` placeholders 1,844 ->
+  2,187, of them to `std::` 167 -> 607; placeholder nodes 304 -> 380. An out-of-line definition now
+  belongs to the class its whole owner scope names (template arguments dropped), else to the namespace
+  it names when the project declares one (`void app::f() {}` is `app::f`), else it stays in the
+  namespace it is written in; never to a same-named class elsewhere. A `::f()` call binds only a
+  global `f`. Until export-macro classes (`class LEVELDB_EXPORT DB`) are parsed, which is a known gap,
+  `DB::Open(..)` calls name the placeholder `extern://cpp/DB::Open`, and calls through such a class
+  (`it->Next()` on a `leveldb::Iterator`) reach nothing. Other known gaps: calls do not reach inherited methods,
+  members through a typedef, default construction (`Foo x;`), or the right overload (the first by id
+  wins). C++ methods carry no `linkage_key`, so a member placeholder does not heal across
+  repositories.
 - **GraphQL seam — new `auryn-graphql` plugin (#951).** A client's GraphQL operation now links to
   the resolver that serves it, across languages and repos. Each schema root field
   (`Query`/`Mutation`/`Subscription`) is an `APIEndpoint` keyed by its coordinate (`route`
