@@ -174,7 +174,6 @@ def resolve(raw_files: list[RawFile], project_id: str) -> Iterator[GraphNode | G
         for f in rf.functions:
             if f.namespace:
                 note_ns(f.namespace, fid)
-    yield from _emit_namespaces(namespaces_seen, project_id)
 
     # Flatten every (possibly nested) type into a scoped entry.
     entries: list[_Entry] = []
@@ -196,14 +195,17 @@ def resolve(raw_files: list[RawFile], project_id: str) -> Iterator[GraphNode | G
     extra_functions: list[tuple[str, RawFunction]] = []  # (rel_path, converted free function)
     for rf in raw_files:
         for md in rf.member_defs:
-            inferred_ns = _join_ns([md.namespace, *md.owner_scope[:-1]])
-            owner = _resolve_type(md.owner_name or "", inferred_ns, type_index)
+            owner = owner_type(md, type_index)
             if owner is not None:
                 defs_by_type[owner.type_id].append((file_ids[rf.path], md))
                 mid = ids.method_id(owner.type_id, md.name, [p.type for p in md.params])
                 _note(method_prov, mid, "Method", file_ids[rf.path], md.is_definition)
             else:  # e.g. `int myns::helper()` -- a namespace-qualified free function definition
-                extra_functions.append((rf.path, _method_to_function(md, inferred_ns)))
+                fn = owner_function(md, type_index)
+                if fn.namespace:
+                    note_ns(fn.namespace, file_ids[rf.path])
+                extra_functions.append((rf.path, fn))
+    yield from _emit_namespaces(namespaces_seen, project_id)
 
     # Merge in-class declarations with out-of-line definitions -> one _MethodRec per method.
     methods_by_type: dict[str, list[_MethodRec]] = {}
@@ -298,15 +300,14 @@ def callable_locations(raw_files: list[RawFile], project_id: str):
     extra_functions: list[tuple[str, RawFunction]] = []
     for rf in raw_files:  # out-of-line member definitions
         for md in rf.member_defs:
-            inferred_ns = _join_ns([md.namespace, *md.owner_scope[:-1]])
-            owner = _resolve_type(md.owner_name or "", inferred_ns, type_index)
+            owner = owner_type(md, type_index)
             if owner is not None:
                 defs_by_type[owner.type_id].append(md)
                 mid = ids.method_id(owner.type_id, md.name, [p.type for p in md.params])
                 if md.is_definition:  # the out-of-line body wins
                     def_file[mid] = file_ids[rf.path]
             else:
-                extra_functions.append((rf.path, _method_to_function(md, inferred_ns)))
+                extra_functions.append((rf.path, owner_function(md, type_index)))
 
     out = []
     for e in entries:  # methods: merged decl+def (def-preferred line span), keyed to the def file
@@ -367,7 +368,6 @@ def resolve_incremental(emit_raws: list[RawFile], project_id: str, index: CppGra
         for f in rf.functions:
             if f.namespace:
                 note_ns(f.namespace, fid)
-    yield from _emit_namespaces(namespaces_seen, project_id)
 
     # Flatten the emit set's types, recording provenance.
     entries: list[_Entry] = []
@@ -394,14 +394,17 @@ def resolve_incremental(emit_raws: list[RawFile], project_id: str, index: CppGra
     extra_functions: list[tuple[str, RawFunction]] = []
     for rf in emit_raws:
         for md in rf.member_defs:
-            inferred_ns = _join_ns([md.namespace, *md.owner_scope[:-1]])
-            owner = _resolve_type(md.owner_name or "", inferred_ns, type_index)
+            owner = owner_type(md, type_index)
             if owner is not None:
                 defs_by_type[owner.type_id].append((file_ids[rf.path], md))
                 mid = ids.method_id(owner.type_id, md.name, [p.type for p in md.params])
                 _note(method_prov, mid, "Method", file_ids[rf.path], md.is_definition)
             else:
-                extra_functions.append((rf.path, _method_to_function(md, inferred_ns)))
+                fn = owner_function(md, type_index)
+                if fn.namespace:
+                    note_ns(fn.namespace, file_ids[rf.path])
+                extra_functions.append((rf.path, fn))
+    yield from _emit_namespaces(namespaces_seen, project_id)
 
     # Merge in-class decls with out-of-line defs per emit type; build the merged method index.
     methods_by_type: dict[str, list[_MethodRec]] = {}
@@ -682,6 +685,8 @@ def _external_free_call(call: RawCall, usings: RawUsings | None = None) -> str |
 def _written_callee(call: RawCall) -> str:
     """`A::B::f` for a qualified call (its whole written scope), `f` for a bare one."""
     qualifier = call.qualifier or call.scope
+    if qualifier == "::":
+        return f"::{call.name}"
     return f"{qualifier}::{call.name}" if qualifier else call.name
 
 
@@ -1009,7 +1014,7 @@ def _resolve_call(call: RawCall, ctx: _CallCtx, type_index, method_index: dict[s
         bare = _extern_name(static)
         return "extern", f"{bare}::{bare.rsplit('::', 1)[-1]}", {}
 
-    if call.scope:
+    if call.scope or call.qualifier:
         # canonicalized WITH the name: an alias head needs a segment after it (`al::Gizmo` -> `::ext2::Gizmo`)
         qualifier = _canonical_type(_written_callee(call), usings, ctx.generics).rsplit("::", 1)[0]
         if qualifier.split("::")[0] in ctx.generics:
@@ -1081,12 +1086,16 @@ def _resolve_qualified(qualifier: str, name: str, ctx: _CallCtx, type_index, met
     scope_path = ctx.scope_path
     if scope_path is None:
         scope_path = [p.lower() for p in ctx.namespace.split("::") if p]
-    heads, segs = _lookup_heads(qualifier, scope_path)
+    if qualifier.strip(":"):
+        heads, segs = _lookup_heads(qualifier, scope_path)
+    else:  # `::f()`: the global namespace only
+        heads, segs = [[]], []
     q = [p.lower() for p in segs]
-    classes = type_index.get(segs[-1], [])
+    classes = type_index.get(segs[-1], []) if segs else []
     named_types = type_index.get(name, [])
     fns = function_index.get(name, [])
-    _depend_type_name(deps, segs[-1])
+    if segs:
+        _depend_type_name(deps, segs[-1])
     for head in heads:
         cls = [c for c in classes if _type_path(c) == head + q[:-1]]
         if cls:
@@ -1343,6 +1352,32 @@ def _emit_provenance(type_prov, method_prov, func_prov, ns_prov) -> Iterator[Gra
 
 
 # -- helpers -------------------------------------------------------------------------------
+
+def _owner_segments(md: RawMethod) -> list[str]:
+    """The owner scope of an out-of-line definition, template arguments dropped (`SkipList<K, C>` -> `SkipList`)."""
+    return [re.sub(r"<.*>", "", seg).strip() for seg in md.owner_scope]
+
+
+def owner_type(md: RawMethod, type_index):
+    """The class an out-of-line `A::B::f() {..}` definition belongs to: its WHOLE owner scope `A::B` (template
+    arguments dropped) looked up as C++ does from the namespace the definition is written in (`_project_type`),
+    never a same-named class elsewhere. None: no project class is `A::B` (`owner_function`). Shared by full and
+    incremental resolution and incremental's added-function scan."""
+    segs = _owner_segments(md)
+    if not segs or not all(segs):
+        return None
+    return _project_type("::".join(segs), md.namespace, type_index)
+
+
+def owner_function(md: RawMethod, type_index) -> RawFunction:
+    """An out-of-line definition no class owns, as a free function. Its owner scope is a namespace (`void
+    app::f() {}` -> `app::f`) unless it runs through a class -- a template (`SkipList<K, C>::Iterator`) or a
+    project class whose nested class isn't modelled -- in which case it stays in the namespace it is written in."""
+    segs = _owner_segments(md)
+    through_class = any("<" in seg for seg in md.owner_scope) or any(
+        _project_type("::".join(segs[:k]), md.namespace, type_index) is not None for k in range(1, len(segs)))
+    return _method_to_function(md, md.namespace if through_class else _join_ns([md.namespace, *segs]))
+
 
 def _method_to_function(md: RawMethod, namespace: str) -> RawFunction:
     return RawFunction(

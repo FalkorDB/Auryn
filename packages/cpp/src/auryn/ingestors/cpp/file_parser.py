@@ -502,8 +502,8 @@ def parse_source(source: bytes, path_label: str, parser=None) -> RawFile:
                 # `::lib::Client::make()`: tree-sitter gives the leading `::` no scope; keep it, the call is global
                 root = "::" if fn.child_by_field_name("scope") is None else ""
                 if final:
-                    add(RawCall(name=final, scope=segs[-1] if segs else None,
-                                qualifier=root + "::".join(segs) if len(segs) > 1 or (root and segs) else None,
+                    add(RawCall(name=final, scope=segs[-1] if segs else None,  # `::f()`: qualifier "::"
+                                qualifier=root + "::".join(segs) if len(segs) > 1 or root else None,
                                 usings=body_usings[-1]))
 
         _POP = object()

@@ -168,10 +168,11 @@ def _cpp_displaced_emit_files(writer: GraphWriter, proj_id: str, raws, _removed_
     co-definer closure keys on the new file's absent provenance). This is an ODR violation in C++ (two
     external definitions of one free function don't link), so it is pathological; the normal multi-variant
     case where the colliding files already EXIST is handled by the graph co-definer closure + path-sorting."""
-    lo, hi = proj_id + "/", proj_id + "/" + chr(0xFFFF)
+    # every type id of this project: a global one is `<proj>.class.x`, a namespaced one `<proj>/namespace/..`
+    lo, hi = proj_id + ".", proj_id + "/" + chr(0xFFFF)
     out: set[str] = _type_placeholder_caller_files(writer, proj_id, raws)
     out |= _rebinding_caller_files(writer, proj_id, raws, _removed_file_ids)
-    owner_names = sorted({md.owner_name for raw in raws for md in raw.member_defs if md.owner_name})
+    owner_names = sorted({seg for raw in raws for md in raw.member_defs for seg in resolution._owner_segments(md) if seg})
     if owner_names:
         for (fid,) in writer.ro_query(
             f"MATCH (f:File)-[:DEFINES|DECLARES]->(t) WHERE t.name IN $names AND {_TYPE_LABEL_PRED} "
@@ -240,30 +241,45 @@ def _rebinding_caller_files(writer: GraphWriter, proj_id: str, raws, removed_fil
     methods_by_type: dict[str, set[str]] = {}
     type_names: dict[str, str] = {}
     function_names: dict[str, str] = {}
+    set_fids = sorted({ids.file_id(proj_id, raw.path) for raw in raws} | {str(f) for f in removed_file_ids})
+    owner_index: dict[str, list] = {}  # the emit set's classes + every surviving one an out-of-line def may name
     for raw in raws:
         entries: list = []
         for rt in raw.types:
             resolution._flatten(rt, "", proj_id, None, entries)
         for e in entries:
             type_names[e.type_id] = e.name
+            owner_index.setdefault(e.name, []).append(e)
             methods_by_type.setdefault(e.type_id, set()).update(
                 ids.method_id(e.type_id, m.name, [p.type for p in m.params]) for m in e.raw_type.methods)
         for fn in raw.functions:
             function_names[resolution._make_func_rec(fn, proj_id).function_id] = fn.name
-    # A qualified definition whose owner is no class (`void app::Widget2(int) {}`) is a namespace's free
-    # function -- resolution's own classification: no project type of the owner's name, here or in the graph.
-    owner_names = sorted({md.owner_name for raw in raws for md in raw.member_defs if md.owner_name})
-    class_names = set(type_names.values())
+    # Out-of-line definitions, classified exactly as resolution does (`resolution.owner_type`): a method of the
+    # class its WHOLE owner scope names -- it may be new (`Foo::later()` added in a .cc: Foo GROWS) -- or, when
+    # that scope is a namespace (`void app::Widget2(int) {}`), a free function. Classes only the emit set or
+    # removed files held are gone from the graph's side: the emit set's parse stands in for them.
+    owner_names = sorted({seg for raw in raws for md in raw.member_defs for seg in resolution._owner_segments(md)})
     if owner_names:
-        class_names |= {str(n) for (n,) in writer.ro_query(
-            f"MATCH (t) WHERE t.name IN $names AND {_TYPE_LABEL_PRED} AND t.id >= $lo AND t.id < $hi RETURN DISTINCT t.name",
-            {"names": owner_names, "lo": lo, "hi": hi}).result_set}
+        for tid, label, tname, qn in writer.ro_query(
+            f"MATCH (f:File)-[:DEFINES|DECLARES]->(t) WHERE t.name IN $names AND {_TYPE_LABEL_PRED} "
+            f"AND f.id >= $flo AND f.id < $fhi AND NOT f.id IN $fids "
+            f"RETURN DISTINCT t.id, {semantic_label('t')}, t.name, t.qualified_name",
+            {"names": owner_names, "fids": set_fids, "flo": proj_id + "/file/", "fhi": proj_id + "/file/" + chr(0xFFFF)},
+        ).result_set:
+            if str(tid) not in type_names:
+                owner_index.setdefault(str(tname), []).append(
+                    resolution._TypeStub(str(tid), str(label), str(tname), _namespace_of(qn, str(tname))))
     for raw in raws:
         for md in raw.member_defs:
-            if md.owner_name and md.owner_name not in class_names:
-                fn = resolution._method_to_function(md, resolution._join_ns([md.namespace, *md.owner_scope[:-1]]))
+            owner = resolution.owner_type(md, owner_index)
+            if owner is not None:
+                methods_by_type.setdefault(owner.type_id, set()).add(
+                    ids.method_id(owner.type_id, md.name, [p.type for p in md.params]))
+            else:
+                fn = resolution.owner_function(md, owner_index)
                 function_names[resolution._make_func_rec(fn, proj_id).function_id] = fn.name
-    wanted = sorted(set(type_names) | set(function_names) | {m for ms in methods_by_type.values() for m in ms})
+    wanted = sorted(set(type_names) | set(methods_by_type) | set(function_names)
+                    | {m for ms in methods_by_type.values() for m in ms})
     existing: set[str] = set()
     for i in range(0, len(wanted), 1000):
         existing.update(str(nid) for (nid,) in writer.ro_query(
@@ -273,7 +289,6 @@ def _rebinding_caller_files(writer: GraphWriter, proj_id: str, raws, removed_fil
 
     # Types the emit set's files (or the removed files) held that no longer exist anywhere: gone from the parse
     # and from every file outside the set.
-    set_fids = sorted({ids.file_id(proj_id, raw.path) for raw in raws} | {str(f) for f in removed_file_ids})
     gone: set[str] = set()
     for i in range(0, len(set_fids), 1000):
         gone.update(str(tid) for (tid,) in writer.ro_query(

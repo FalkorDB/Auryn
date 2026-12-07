@@ -710,3 +710,34 @@ def test_vexing_parse_with_a_type_argument_declares_a_function():
     )})
     assert _calls_from(edges, "func.decl(") == {}
     assert set(_calls_from(edges, "func.built(")) == {"~.struct.widget.method.widget(int)"}
+
+
+def test_rooted_bare_call_is_global():
+    _, edges = _resolve({"c.cpp": "void f();\nnamespace app { void f(); void run() { ::f(); } }"})
+    assert set(_calls_from(edges, "app.func.run(")) == {"~.func.f()"}  # not app::f
+
+
+def test_qualified_definition_attaches_by_its_whole_owner_scope():
+    nodes, _ = _resolve({"c.cpp": (
+        "struct Widget3 { Widget3(int); };"
+        "namespace app { void run(); }"
+        "namespace lib { struct C { void m(); }; }"
+        "void app::Widget3(int n) {}"   # namespace app's function, not the unrelated ::Widget3's constructor
+        "void lib::C::m() {}"
+    )})
+    ids_ = {_tail(n.key) for n in nodes}
+    assert "app.func.widget3(int)" in ids_
+    assert not any(i.startswith("~.func.widget3") for i in ids_)
+    assert "lib.struct.c.method.m()" in ids_ and not any(".func.m(" in i for i in ids_)
+
+
+def test_template_owner_attaches_and_unmodelled_nested_owner_stays_in_its_namespace():
+    nodes, _ = _resolve({"c.h": (
+        "namespace leveldb { template <class K> class Box { public: void put(); };"
+        " template <class K> void Box<K>::put() {}"
+        " template <class K> void Box<K>::Iter::next() {} }"
+    )})
+    ids_ = {_tail(n.key) for n in nodes}
+    assert any(i.startswith("leveldb.class.box") and i.endswith(".method.put()") for i in ids_)
+    assert "leveldb.func.next()" in ids_  # Box<K>::Iter isn't modelled: no `Box<K>::Iter` namespace
+    assert not any("box" in i and ".func." in i for i in ids_)

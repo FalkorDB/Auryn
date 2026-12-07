@@ -1054,7 +1054,8 @@ def _build_cpp(repo: GitRepo) -> list[str]:
     function in the caller's own namespace displace the global ones, and a class named through a namespace
     alias enters the project; c18 a free function takes over a `Widget2(1)` constructor call, c19 the same
     through a qualified definition; c20 a class displaces a `Q::f()` namespace-function binding; c21 a
-    vexing-parse argument becomes a type.
+    vexing-parse argument becomes a type; c22 an out-of-line definition alone adds a member; c23 a class
+    goes and its out-of-line member becomes a free function.
     `test_cpp_member_call_corpus_binds_as_claimed` pins what each hop binds."""
     shas = []
 
@@ -1274,6 +1275,13 @@ def _build_cpp(repo: GitRepo) -> list[str]:
         "qf.hpp": "#pragma once\nnamespace Q {\nvoid f();\n}\n",
         "app6.cc": '#include "qf.hpp"\nnamespace app {\nvoid run6() { Q::f(); }\n}\n',
         "app7.cc": '#include "common.hpp"\nnamespace app {\nvoid run7() { Widget2 w(Arg7); }\n}\n',
+        # c22-c23 setups: a class whose new member only an out-of-line definition will add, and a class whose
+        # out-of-line member becomes a free function when the class goes
+        "gear.hpp": "#pragma once\nclass Gear {\npublic:\n  int spin();\n};\n",
+        "guse.cc": '#include "gear.hpp"\nint guse() { Gear g; return g.extra(); }\n',
+        "foo8.hpp": "#pragma once\nclass Foo8 {\npublic:\n  void bar8();\n};\n",
+        "foo8.cc": '#include "foo8.hpp"\nvoid Foo8::bar8() {}\n',
+        "app8.cc": "int run8() { bar8(); return 0; }\n",
     })
     shas.append(repo.commit("c13 callers behind a transitive include, global names, an aliased class"))
 
@@ -1319,6 +1327,15 @@ def _build_cpp(repo: GitRepo) -> list[str]:
     # Arg7 becomes a type: `Widget2 w(Arg7);` now declares a function, so run7() constructs nothing.
     repo.write({"arg7.hpp": "#pragma once\nclass Arg7 {};\n"})
     shas.append(repo.commit("c21 a vexing-parse argument becomes a type"))
+
+    # Gear GROWS through an out-of-line definition alone (gear.hpp untouched): guse()'s `g.extra()` now binds.
+    repo.write({"gear_extra.cc": '#include "gear.hpp"\nint Gear::extra() { return 1; }\n'})
+    shas.append(repo.commit("c22 an out-of-line definition adds a member an untouched caller calls"))
+
+    # Foo8 leaves: `void Foo8::bar8() {}` is now namespace Foo8's free function, and run8()'s bare `bar8()`
+    # binds it -- the owner check must not see the class the removed header held.
+    repo.rm("foo8.hpp")
+    shas.append(repo.commit("c23 a class goes; its out-of-line member becomes a free function"))
 
     return shas
 
@@ -1381,7 +1398,7 @@ def test_backward_and_leap_walk_matches_full(corpus, falkordb_connection):
 
 
 def test_cpp_member_call_corpus_binds_as_claimed(tmp_path, falkordb_connection):
-    """The c9-c21 hops are only a meaningful incremental==full check if a full ingest binds what each hop
+    """The c9-c23 hops are only a meaningful incremental==full check if a full ingest binds what each hop
     claims; an implementation that drops every receiver-typed edge would otherwise pass vacuously."""
     from auryn.core.graph_client import GraphWriter
 
@@ -1416,10 +1433,13 @@ def test_cpp_member_call_corpus_binds_as_claimed(tmp_path, falkordb_connection):
               ("app.func.run6(", "namespace/q.func.f()"),
               ("app.func.run7(", "diff_cpp.class.widget2.method.widget2(int)")},
              {("app.func.run4(", "diff_cpp.class.widget2.method.widget2(int)")}),
-        18: ({("app.func.run5(", "diff_cpp.func.widget3(int)")},
+        18: ({("app.func.run5(", "diff_cpp/namespace/app.func.widget3(int)")},
              {("app.func.run5(", "diff_cpp.class.widget3.method.widget3(int)")}),
         19: ({("app.func.run6(", "namespace/app.class.q.method.f()")}, {("app.func.run6(", "namespace/q.func.f()")}),
-        20: (set(), {("app.func.run7(", "diff_cpp.class.widget2.method.widget2(int)")}),
+        20: (set(),
+             {("app.func.run7(", "diff_cpp.class.widget2.method.widget2(int)"), ("func.guse(", "class.gear.method.extra()")}),
+        21: ({("func.guse(", "diff_cpp.class.gear.method.extra()")}, set()),
+        22: ({("func.run8(", "diff_cpp/namespace/foo8.func.bar8()")}, {("func.run8(", "extern://cpp/bar8")}),
     }
     for i, (present, absent) in expected.items():
         g = fresh_graph(falkordb_connection, "cpp_claims")
