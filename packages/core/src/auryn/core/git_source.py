@@ -25,6 +25,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import subprocess
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -300,6 +301,22 @@ class GitRepoCache:
                     (members if is_storable_path(m.name) else unstorable).append(m)
                 log_skipped_unstorable(sorted(m.name for m in unstorable))
                 tar.extractall(dest, members=members, filter="data")
+
+    def checkout_into(self, sha: str, dest_dir: Path) -> Path:
+        """Bring the PERSISTENT directory `dest_dir` to the tree at `sha` and return it -- for a deep pass whose
+        build state should outlive one sync (Lean's `.lake/`), where `working_tree`'s fresh temp copy would
+        rebuild from cold every time. Only the files that differ from the last checkout into `dest_dir` are
+        rewritten (an unchanged file keeps its mtime, so an incremental build stays incremental), files gone
+        from the tree are deleted, and anything untracked -- the build output -- is left alone. The index that
+        tracks it sits beside the directory (`<dest_dir>.index`), and the bare cache's HEAD is not touched.
+        The caller serialises concurrent use of one `dest_dir`."""
+        refuse_option_like(sha)
+        dest = Path(dest_dir)
+        dest.mkdir(parents=True, exist_ok=True)
+        env = {**os.environ, "GIT_INDEX_FILE": str(dest.parent / f"{dest.name}.index")}
+        subprocess.run(["git", f"--git-dir={self._path}", f"--work-tree={dest}", "read-tree", "--reset", "-u", sha],
+                       env=env, check=True, capture_output=True)
+        return dest
 
     @contextmanager
     def working_tree(self, sha: str) -> Iterator[Path]:

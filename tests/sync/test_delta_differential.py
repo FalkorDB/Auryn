@@ -30,7 +30,7 @@ Authored-shared languages additionally exercise, in their corpus and cross-repo,
 (decl/def) split, the multi-definition collision (two `main`), and definition-removed-declaration-
 remains; cross-repo bidirectional export/import + demote/upgrade lives in test_delta_cross_repo.py.
 
-Currently gated: python, typescript, bash, c, go.
+Currently gated: python, typescript, bash, c, go (and every language in `_CORPORA`).
 
 NOT covered here (by design): commits with *broken* files. Last-known-good keeps the prior
 symbols on a parse failure, so delta != full at a broken commit — that invariant lives in
@@ -1353,6 +1353,79 @@ def _build_cpp(repo: GitRepo) -> list[str]:
     return shas
 
 
+def _build_lean(repo: GitRepo) -> list[str]:
+    """Lean binds names globally (namespaces, `open`s, a dotted declaration's own prefix), so beyond the shared
+    matrix the corpus changes a DEFINING file while the file whose binding moves (App.lean) stays untouched --
+    the cases no edge leads a resync to, one mechanism per hop so none masks another: a field making
+    `Box.extra` resolve (c2), a module appearing for an existing `import` (c4), new names -- one shadowing an
+    `open`ed binding, one resolving a dangling reference (c5), a def turning theorem (c8), a name two files
+    declare losing its first declarer (c11), and a lakefile renaming an untouched file's module (c12: the
+    resync must fall back to a full recompute; c13 edits it, which must not make it a module)."""
+    shas = []
+    lib = ("namespace Lib\n\nprivate def secret (n : Nat) : Nat := n\n\n"
+           "def helper (n : Nat) : Nat := secret n + 1\n\nstructure Box where\n  val : Nat\n{extra}\nend Lib\n{tail}")
+    app = ("import Lib\nimport Extra\n{imports}\nopen Lib\n\n"
+           "def run (n : Nat) : Nat := {run}\n\n"
+           "def get (n : Nat) : Nat := Box.extra n\n\n"
+           "def Foo.go (n : Nat) : Nat := helper n\n\n"
+           "theorem run_pos (n : Nat) : 0 < run n + 1 := by simp [run, later]\n")
+    extra = "  extra : Nat\n"
+    repo.write({
+        "Lib.lean": lib.format(extra="", tail=""),
+        "App.lean": app.format(imports="", run="helper n"),
+    })
+    shas.append(repo.commit("c1 base: run->Lib.helper via open; Box.extra, later and module Extra unresolved"))
+
+    repo.write({"Lib.lean": lib.format(extra=extra, tail="")})
+    shas.append(repo.commit("c2 Lib only: Box gains extra, so App.get's Box.extra binds Box"))
+
+    repo.write({
+        "Util.lean": "import Lib\n\nnamespace Util\n\ndef twice (n : Nat) : Nat := Lib.helper (Lib.helper n)\n\nend Util\n",
+        "Spec.lean": "theorem Util.twice.ok : True := trivial\n",
+        "App.lean": app.format(imports="import Util\n", run="Util.twice n"),
+    })
+    shas.append(repo.commit("c3 add Util.lean (+ Spec.lean's Util.twice.ok); run retargets helper -> Util.twice"))
+
+    repo.write({"Extra.lean": "def Extra.unused : Nat := 0\n"})
+    shas.append(repo.commit("c4 add Extra.lean: App's `import Extra` resolves"))
+
+    repo.write({
+        "Extra.lean": "def Extra.unused : Nat := 0\n\ndef Foo.helper (n : Nat) : Nat := n\n",
+        "Lib.lean": lib.format(extra=extra, tail="\ndef Lib.later : Nat := 0\n"),
+    })
+    shas.append(repo.commit("c5 new names: Foo.helper shadows Lib.helper in Foo.go; later resolves in run_pos"))
+
+    repo.rm("Util.lean")
+    shas.append(repo.commit("c6 delete Util.lean: run's call goes; Util.twice.ok (a name under it) stays"))
+
+    repo.mv("Lib.lean", "Core/Lib.lean")
+    shas.append(repo.commit("c7 rename Lib.lean -> Core/Lib.lean: module Lib -> Core.Lib, private id moves"))
+
+    later_thm = "\ntheorem Lib.later : True := trivial\n"
+    repo.write({"Core/Lib.lean": lib.format(extra=extra, tail=later_thm)})
+    shas.append(repo.commit("c8 later turns def -> theorem (App untouched)"))
+
+    repo.write({
+        "Core/Lib.lean": lib.format(extra=extra, tail=later_thm + "\ndef Shared.x : Nat := Lib.helper 1\n"),
+        "Extra.lean": "def Extra.unused : Nat := 0\n\ndef Foo.helper (n : Nat) : Nat := n\n\ndef Shared.x : Nat := 2\n",
+    })
+    shas.append(repo.commit("c9 two files declare Shared.x (Core/Lib.lean, first by path, wins)"))
+
+    repo.write({"README.md": "# demo\n"})  # docs-only: no Lean change -> empty delta (noop coverage)
+    shas.append(repo.commit("c10 docs-only (no Lean change)"))
+
+    repo.write({"Core/Lib.lean": lib.format(extra=extra, tail=later_thm)})
+    shas.append(repo.commit("c11 Shared.x loses its first declarer: Extra.lean's becomes the node"))
+
+    repo.write({"Core/lakefile.lean": "import Lake\nopen Lake DSL\n\npackage core\n\nlean_lib Lib\n"})
+    shas.append(repo.commit("c12 add Core/lakefile.lean: untouched Core/Lib.lean's module Core.Lib -> Lib (full)"))
+
+    repo.write({"Core/lakefile.lean": "import Lake\nopen Lake DSL\n\npackage core\n\n@[default_target]\nlean_lib Lib\n"})
+    shas.append(repo.commit("c13 edit the lakefile, same roots: incremental, and still not a module"))
+
+    return shas
+
+
 _CORPORA = {
     "python": (_build_python, "diff_py"),
     "typescript": (_build_typescript, "diff_ts"),
@@ -1362,6 +1435,7 @@ _CORPORA = {
     "go": (_build_go, "diff_go"),
     "java": (_build_java, "diff_java"),
     "rust": (_build_rust, "diff_rust"),
+    "lean": (_build_lean, "diff_lean"),
 }
 
 
@@ -1472,6 +1546,69 @@ def test_cpp_member_call_corpus_binds_as_claimed(tmp_path, falkordb_connection):
         missing = [pair for pair in present if not has(*pair)]
         unexpected = [pair for pair in absent if has(*pair)]
         assert not missing and not unexpected, f"c{i + 1}: missing {missing}, unexpected {unexpected}\n{sorted(calls)}"
+
+
+def test_lean_corpus_binds_as_claimed(tmp_path, falkordb_connection):
+    """Each Lean hop is only a meaningful incremental==full check if a full ingest binds what it claims -- a
+    resolver that bound nothing would pass the oracle vacuously."""
+    from auryn.core.graph_client import GraphWriter
+
+    from ._helpers import drop, fresh_graph, ingest_repo
+
+    repo = GitRepo.init(tmp_path / "repo")
+    shas = _build_lean(repo)
+    p = "lean://diff_lean/"
+    expected = {  # commit index -> facts that must / must not hold: (rel, from id, to id, lines or None)
+        0: ({("CALLS", "decl/run", "decl/Lib.helper", None)},
+            {("DEPENDS_ON", "decl/get", "decl/Lib.Box", None), ("CALLS", "decl/run_pos", "decl/Lib.later", None),
+             ("IMPORTS", "module/App", "module/Extra", None)}),
+        1: ({("DEPENDS_ON", "decl/get", "decl/Lib.Box", (8,))}, set()),
+        2: ({("CALLS", "decl/run", "decl/Util.twice", None), ("IMPORTS", "module/App", "module/Util", None)},
+            {("CALLS", "decl/run", "decl/Lib.helper", None)}),
+        3: ({("IMPORTS", "module/App", "module/Extra", None), ("CALLS", "decl/Foo.go", "decl/Lib.helper", None)},
+            {("CALLS", "decl/run_pos", "decl/Lib.later", None)}),
+        4: ({("CALLS", "decl/Foo.go", "decl/Foo.helper", None), ("CALLS", "decl/run_pos", "decl/Lib.later", None)},
+            {("CALLS", "decl/Foo.go", "decl/Lib.helper", None)}),
+        5: (set(), {("CALLS", "decl/run", "decl/Util.twice", None)}),
+        6: ({("CALLS", "decl/Lib.helper", "decl/Core.Lib/private/Lib.secret", None)}, set()),
+        7: ({("CALLS", "decl/run_pos", "decl/Lib.later", None)}, set()),
+        8: ({("CALLS", "decl/Shared.x", "decl/Lib.helper", None)}, set()),
+        10: (set(), {("CALLS", "decl/Shared.x", "decl/Lib.helper", None)}),
+        11: (set(), set()),
+        12: (set(), set()),
+    }
+    for i, (present, absent) in expected.items():
+        g = fresh_graph(falkordb_connection, "lean_claims")
+        try:
+            ingest_repo(GraphWriter(g), repo, shas[i], tmp_path / "cache", "diff_lean")
+            edges = {(str(r), str(a), str(b)): ln for r, a, b, ln in g.ro_query(
+                "MATCH (a)-[r]->(b) RETURN type(r), a.id, b.id, r.lines").result_set}
+            nodes = dict(g.ro_query("MATCH (n) WHERE n.id STARTS WITH $p RETURN n.id, labels(n)", {"p": p}).result_set)
+        finally:
+            drop(g)
+
+        def holds(rel: str, a: str, b: str, lines) -> bool:
+            got = edges.get((rel, p + a, p + b), False)
+            return got is not False and (lines is None or tuple(got or ()) == lines)
+
+        missing = [f for f in present if not holds(*f)]
+        unexpected = [f for f in absent if holds(*f)]
+        assert not missing and not unexpected, f"c{i + 1}: missing {missing}, unexpected {unexpected}\n{edges}"
+        if i == 4:  # the `Foo` namespace is declared by two files, the namespace chain hangs off the Project
+            assert ("HAS_NAMESPACE", "lean://diff_lean", p + "ns/Foo") in edges
+            assert ("HAS_FUNCTION", p + "ns/Foo", p + "decl/Foo.helper") in edges
+            assert ("DEFINES", p + "file/Extra.lean", p + "ns/Foo") in edges
+            assert ("DEFINES", p + "file/App.lean", p + "ns/Foo") in edges
+        if i == 5:
+            assert p + "decl/Util.twice.ok" in nodes and p + "decl/Util.twice" not in nodes
+        if i == 7:
+            assert "Theorem" in nodes[p + "decl/Lib.later"]
+        if i == 8:  # both declarers DEFINE the shared node; the first by path supplies it
+            assert ("DEFINES", p + "file/Core/Lib.lean", p + "decl/Shared.x") in edges
+            assert ("DEFINES", p + "file/Extra.lean", p + "decl/Shared.x") in edges
+        if i in (11, 12):
+            assert p + "module/Lib" in nodes and p + "module/Core.Lib" not in nodes
+            assert not any("lakefile" in n for n in nodes)
 
 
 def test_delta_languages_are_gated():

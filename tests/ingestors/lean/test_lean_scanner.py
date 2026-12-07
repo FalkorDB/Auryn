@@ -1,0 +1,87 @@
+"""The fast Lean scanner: declarations, their names and ranges, and the names their bodies write."""
+
+from __future__ import annotations
+
+from auryn.ingestors.lean.scanner import parse_source
+
+
+def _decls(src: str):
+    return {d.name: d for d in parse_source(src.encode(), "M.lean").decls}
+
+
+def test_declarations_are_named_by_their_namespaces():
+    d = _decls(
+        "namespace A.B\n"                       # 1
+        "def f (n : Nat) : Nat := n\n"          # 2
+        "theorem f_id : f 1 = 1 := rfl\n"       # 3
+        "def Tree.size : Nat := 0\n"            # 4  a dotted name nests further
+        "def _root_.top : Nat := 0\n"           # 5  `_root_` escapes the namespace
+        "end A.B\n"                             # 6
+        "structure S where\n  x : Nat\n"        # 7
+    )
+    assert set(d) == {"A.B.f", "A.B.f_id", "A.B.Tree.size", "top", "S"}
+    assert (d["A.B.f_id"].kind, d["A.B.f"].kind, d["S"].kind) == ("theorem", "def", "structure")
+    assert d["S"].namespace == "" and d["A.B.f"].namespace == "A.B"
+
+
+def test_a_range_starts_at_the_doc_comment_and_runs_to_the_next_command():
+    d = _decls(
+        "/-- Doubles. -/\n"                     # 1
+        "@[simp]\n"                             # 2
+        "def double : Nat → Nat\n"              # 3
+        "| 0 => 0\n"                            # 4  match arms at column 0 continue the declaration
+        "| n + 1 => double n + 2\n"             # 5
+        "termination_by n => n\n"               # 6
+        "\n"
+        "theorem t : True := trivial\n"         # 8
+    )
+    dbl = d["double"]
+    assert (dbl.line_start, dbl.line_end, dbl.doc) == (1, 6, "Doubles.")
+    assert (d["t"].line_start, d["t"].line_end) == (8, 8)
+
+
+def test_modifiers_private_and_kinds():
+    d = _decls(
+        "private theorem hidden : True := trivial\n"
+        "protected noncomputable def pd : Nat := 0\n"
+        "class inductive C where\n  | a\n"
+        "inductive T where\n  | leaf\n  | node (l r : T)\n"
+        "abbrev Ab := Nat\n"
+        "instance named : Inhabited Nat := ⟨0⟩\n"
+        "instance : Inhabited Bool := ⟨true⟩\n"   # anonymous: Lean names it; the deep pass adds it
+        "axiom ax : False\n"
+    )
+    assert set(d) == {"hidden", "pd", "C", "T", "Ab", "named", "ax"}
+    assert d["hidden"].private and not d["pd"].private
+    assert (d["C"].kind, d["T"].kind, d["Ab"].kind, d["named"].kind, d["ax"].kind) == \
+        ("class", "inductive", "def", "instance", "axiom")  # a `class inductive` is a class, as Lean says
+    assert {"leaf", "node", "mk"} <= set(d["T"].members)
+
+
+def test_body_names_skip_comments_strings_and_field_access():
+    d = _decls(
+        "def g : Nat := 0\n"
+        "def f (x : List Nat) : Nat :=\n"
+        "  -- g in a comment\n"
+        "  let s := \"g in a string\"\n"
+        "  x.length + g + /- g -/ List.length x\n"
+    )
+    refs = [(r.name, r.line) for r in d["f"].refs]
+    assert ("g", 5) in refs and ("List.length", 5) in refs
+    assert not any(n == "g" and ln in (3, 4) for n, ln in refs)
+    assert not any(n == "length" for n, _ in refs)  # `x.length` is field notation on a local
+
+
+def test_namespaces_sections_and_opens_are_scoped():
+    rf = parse_source(
+        b"namespace A\n"
+        b"section\n"
+        b"open B\n"
+        b"def f : Nat := 0\n"
+        b"end\n"
+        b"def g : Nat := 0\n"
+        b"end A\n"
+        b"import X\n", "M.lean")
+    d = {x.name: x for x in rf.decls}
+    assert "B" in d["A.f"].opens and "A.B" in d["A.f"].opens
+    assert d["A.g"].opens == [] and d["A.g"].namespace == "A"

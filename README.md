@@ -183,12 +183,15 @@ Sixteen languages plus live SQL and Oracle schemas, all **auto-detected** by `au
 | Java · C · C++ · CUDA | `java` `c` `cpp` `cuda` | tree-sitter |
 | Go · Rust · PHP · Julia | `go` `rust` `php` `julia` | tree-sitter |
 | Ruby · Kotlin · Swift · Bash | `ruby` `kotlin` `swift` `bash` | tree-sitter |
+| Lean 4 | `lean` | line scanner → Lean itself via `lake` (deep) |
 | PL/SQL files | `oracle` | vendored ANTLR |
 | Oracle (live DB) | `oracle-live` | oracledb + ANTLR |
 | SQL schema (live DB) | `sql` `sql-all` | SQLAlchemy, any dialect |
 | Cross-language links | `http` `orm` `grpc` `graphql` `events` | HTTP call → endpoint, ORM model → table, gRPC call → handler, GraphQL operation → resolver, publisher → subscriber |
 
 The deep C# engine needs the [.NET SDK](https://dotnet.microsoft.com/) on `PATH`. Without it, C# falls back to tree-sitter automatically.
+
+The deep Lean engine needs [elan](https://github.com/leanprover/elan) (`lake` on `PATH` or in `~/.elan/bin`). It runs `lake build` in each Lake project: a local directory **in place**, writing the project's own `.lake/`; a git URL in a checkout kept under the cache (`lean-builds/`), so the next commit rebuilds only what changed. Without elan, Lean keeps the fast scanner.
 
 </details>
 

@@ -1,0 +1,198 @@
+"""Lean binding for the AUTHORED-SHARED incremental resync engine (core/incremental_scoped.py, ADR 0005).
+
+A Lean declaration is keyed by its full name, not by its file (`lean://p/decl/Tree.insert`), and a namespace is
+shared by every file declaring something in it -- so, like Go and C, a file's contribution is what it DEFINES:
+its Module, its declarations (several files may declare one name; see resolution.py) and the Namespaces they sit
+in (aggregation nodes, refcounted). The fast pass only: the deep pass builds whole Lake projects, and always
+recomputes in full.
+
+Name binding is global, so the standard closures (callers of a removed declaration) are not enough on their
+own. A NEW name can bind a reference no edge points at yet (no placeholder: an unbound Lean name leaves no
+trace), or shadow a binding from an inner namespace; a type gaining or losing a constructor/field rebinds
+`T.ctor`; a declaration changing kind (def -> theorem) changes its callers' edges; a module appearing turns
+an `import` of it into an IMPORTS edge. `displaced_caller_files` finds those files from the
+`_resolution_refs` every declaration and module records (resolution.py). Correctness (incremental == full)
+is the job of tests/sync/test_delta_differential.py."""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+from dataclasses import dataclass, field
+
+from auryn.core.graph_client import SHARED_NODE_LABEL, GraphWriter, semantic_label
+from auryn.core.graph_model import GraphNode
+from auryn.core.incremental_scoped import ScopedSpec, resolution_ref_caller_files
+from auryn.ingestors.lean import ids, resolution
+from auryn.ingestors.lean.binding import TYPE_LABELS, DeclIndex, Target, label_of
+from auryn.ingestors.lean.deep import LAKEFILES, module_of
+from auryn.ingestors.lean.plugin import EXCLUDED_DIR_NAMES, FILE_SUFFIXES
+from auryn.ingestors.lean.resolution import SourceFile
+from auryn.ingestors.lean.scanner import parse_source
+from auryn.ingestors.lean.schema import NODE_SCHEMAS
+
+__all__ = ["lean_spec", "read_lean_index"]
+
+DECL_LABELS = ("Theorem", "Function", "Struct", "Class", "Inductive")
+_PROVENANCE_RELS = ("DEFINES",)
+# Source-owned: a declaration's uses, a module's file and imports.
+_LATERAL_RELS = ("CALLS", "DEPENDS_ON", "DEFINED_IN", "IMPORTS")
+# Target-owned: the spine. A Namespace is an aggregation node, so the edges INTO one are only ever upserted;
+# it is reclaimed with them once no file DEFINES it.
+_CONTAINMENT_RELS = ("HAS_FILE", "HAS_MODULE", "HAS_NAMESPACE", "HAS_SUBNAMESPACE", "HAS_THEOREM",
+                     "HAS_FUNCTION", "HAS_TYPE")
+_SYMBOL_REF_RELS = ("CALLS", "DEPENDS_ON")
+
+
+@dataclass
+class LeanIndex:
+    """The declarations and modules of every file a resync does NOT re-emit."""
+    decls: DeclIndex = field(default_factory=DeclIndex)
+    modules: set[str] = field(default_factory=set)
+
+
+def _scope_key(path: str) -> str:
+    """A file's scope key: its normalised path, exactly what `ids.file_id` keys."""
+    return path.replace("\\", "/").lstrip("./")
+
+
+def read_lean_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], names: set[str]) -> LeanIndex:
+    """Every declaration (and module) the files outside `exclude_keys` define, rebuilt from the graph so the
+    re-emitted files bind names exactly as a full ingest would. `names` is unused: binding may reach any
+    namespace, so the whole index is read."""
+    idx = LeanIndex()
+    lo, hi = proj_id + "/file/", proj_id + "/file/" + chr(0xFFFF)
+    excluded = {ids.file_id(proj_id, k) for k in exclude_keys}
+    fids = [str(f) for (f,) in writer.ro_query(
+        f"MATCH (f:{SHARED_NODE_LABEL}) WHERE f.id >= $lo AND f.id < $hi AND f:File RETURN f.id",
+        {"lo": lo, "hi": hi}).result_set if str(f) not in excluded]
+    if not fids:
+        return idx
+    idx.modules = {str(m) for (m,) in writer.ro_query(
+        "MATCH (f:File)-[:DEFINES]->(m:Module) WHERE f.id IN $fids RETURN DISTINCT m.name", {"fids": fids}
+    ).result_set}
+    label_pred = " OR ".join(f"d:{label}" for label in DECL_LABELS)
+    rows = writer.ro_query(
+        f"MATCH (f:File)-[:DEFINES]->(d) WHERE f.id IN $fids AND ({label_pred}) "
+        f"RETURN DISTINCT d.qualified_name, d.module, d.private, {semantic_label('d')}, d.members",
+        {"fids": fids}).result_set
+    for name, module, private, label, members in rows:
+        idx.decls.add(Target(str(name), str(module), bool(private), str(label)), list(members or []))
+    return idx
+
+
+def _defined_symbol_ids(raw, proj_id: str) -> list[tuple[str, str]]:
+    """(id, label) of what a file defines, by the ids resolution.py emits: its module, declarations and
+    namespaces. Drives the engine's narrowing -- only a name a change REMOVES pulls in its callers."""
+    out = [(ids.module_id(proj_id, raw.module), "Module")]
+    for d in raw.decls:
+        out.append((ids.decl_id(proj_id, d.name, raw.module, d.private), label_of(d.kind)))
+        out.extend((ids.namespace_id(proj_id, ns), "Namespace") for ns in resolution._prefixes(d.name))
+    return out
+
+
+def _displaced_caller_files(writer: GraphWriter, proj_id: str, raws: list, removed_file_ids: list[str]) -> set[str]:
+    """Files outside the change whose bindings the re-emitted files may have changed without an edge leading
+    to them (see the module doc): those naming a NEW declaration's last component or a type's changed member,
+    calling a declaration whose kind changed, or importing a NEW module. Over-pulling only costs a re-parse."""
+    decls: dict[str, tuple[str, set[str]]] = {}  # id -> (label, the names a reference to it ends with)
+    members: dict[str, set[str]] = {}
+    modules: dict[str, str] = {}
+    for rf in raws:
+        modules[ids.module_id(proj_id, rf.module)] = rf.module
+        for d in rf.decls:
+            i = ids.decl_id(proj_id, d.name, rf.module, d.private)
+            label = label_of(d.kind)
+            old = decls.get(i)
+            decls[i] = (old[0] if old else label, (old[1] if old else set()) | {d.name.rsplit(".", 1)[-1]})
+            if label in TYPE_LABELS:
+                members.setdefault(i, set()).update(d.members)
+    if not decls and not modules:
+        return set()
+    existing = {str(i): (str(lbl), set(m or [])) for i, lbl, m in writer.ro_query(
+        f"MATCH (n:{SHARED_NODE_LABEL}) WHERE n.id IN $ids RETURN n.id, {semantic_label('n')}, n.members",
+        {"ids": list(decls) + list(modules)}).result_set}
+
+    keys: set[str] = set()
+    relabeled: list[str] = []
+    for i, (label, short) in decls.items():
+        new_members = members.get(i, set())
+        if i not in existing:
+            keys |= short | new_members
+            continue
+        old_label, old_members = existing[i]
+        if old_label != label:
+            relabeled.append(i)
+        keys |= old_members ^ new_members
+    out = resolution_ref_caller_files(writer, proj_id, keys, labels=DECL_LABELS)
+    added_modules = {f"import:{m}" for i, m in modules.items() if i not in existing}
+    out |= resolution_ref_caller_files(writer, proj_id, added_modules, labels=("Module",))
+    if relabeled:
+        out |= {str(f) for (f,) in writer.ro_query(
+            f"MATCH (x)-[:{'|'.join(_SYMBOL_REF_RELS)}]->(n:{SHARED_NODE_LABEL}) WHERE n.id IN $ids "
+            "MATCH (f:File)-[:DEFINES]->(x) RETURN DISTINCT f.id", {"ids": relabeled}).result_set}
+    return out
+
+
+def _resolve_incremental(raws: list, proj_id: str, index: LeanIndex):
+    files = [SourceFile(path=rf.path, module=rf.module, raw=rf) for rf in raws]
+    return resolution.resolve(files, proj_id, base=index.decls, known_modules=index.modules)
+
+
+def project_node(project_name: str, repo_uri: str, proj_id: str, target_sha: str, ref: str | None, *,
+                 roots: list[str], depth: str) -> GraphNode:
+    """The Project, with the Lake roots its module names were derived from: a resync whose roots differ
+    renames modules in untouched files, so git_sync recomputes in full instead (`lake_roots`)."""
+    return GraphNode("Project", {"id": proj_id}, {
+        "name": project_name, "repo_uri": repo_uri, "commit_sha": target_sha, "ref": ref, "depth": depth,
+        "lake_roots": json.dumps(roots)})
+
+
+_BASE_SPEC = ScopedSpec(
+    language="lean",
+    node_schemas=tuple(NODE_SCHEMAS),
+    node_labels=tuple(s.label for s in NODE_SCHEMAS),
+    file_suffixes=tuple(FILE_SUFFIXES),
+    excluded_dir_names=frozenset(EXCLUDED_DIR_NAMES),
+    symbol_ref_rels=_SYMBOL_REF_RELS,
+    lateral_rels=_LATERAL_RELS,
+    containment_rels=_CONTAINMENT_RELS,
+    targetable_labels=DECL_LABELS,
+    # An IMPORTS edge points at a Module keyed by name, not by file, so the engine's file-keyed import closure
+    # can't follow it; a module that appears is handled by `_displaced_caller_files`, one that goes by the
+    # node's own removal (its inbound IMPORTS go with it, as a full ingest would not emit them).
+    import_rel=None,
+    import_target_labels=(),
+    project_id=ids.project_id,
+    scope_id_for_path=ids.file_id,
+    scope_key_for_path=_scope_key,
+    parse=parse_source,  # replaced per sync by lean_spec, which knows the Lake roots
+    is_broken=lambda rf: False,  # the scanner reads any text
+    referenced_names=lambda rf: set(),  # read_lean_index reads the whole index
+    read_index=read_lean_index,
+    resolve_incremental=_resolve_incremental,
+    project_node=lambda *a: None,  # replaced per sync by lean_spec
+    # Nothing nests under a Lean id, and `.` is part of every name: the default child separator would make the
+    # removal of `Tree` sweep `Tree.insert`.
+    child_sep="\x1f",
+    claims_path=lambda path, _read: path.rsplit("/", 1)[-1] not in LAKEFILES,
+    provenance_rels=_PROVENANCE_RELS,
+    definition_rels=_PROVENANCE_RELS,
+    defined_symbol_ids=_defined_symbol_ids,
+    aggregation_labels=("Namespace",),
+    displaced_caller_files=_displaced_caller_files,
+)
+
+
+def lean_spec(roots: list[str]) -> ScopedSpec:
+    """The spec for one sync: module names come from the Lake roots at the target commit."""
+
+    def parse(source: bytes, path: str):
+        rf = parse_source(source, path)
+        rf.module = module_of(path, roots)
+        return rf
+
+    def proj(project_name, repo_uri, proj_id, target_sha, ref):
+        return project_node(project_name, repo_uri, proj_id, target_sha, ref, roots=roots, depth="fast")
+
+    return dataclasses.replace(_BASE_SPEC, parse=parse, project_node=proj)

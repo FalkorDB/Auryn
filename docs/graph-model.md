@@ -234,6 +234,15 @@ shape — but all use `Function`/`Method` for callables, `CALLS` with `resolutio
   **FQCN**, never the Gradle module name), so the `Module` carries no linkage key and heals nothing —
   cross-repo linkage stays FQCN-based (`extern://java/<fqcn>#<member>`). Kotlin adds top-level
   `Function`s/`Field`s (`HAS_FUNCTION`).
+- **Lean 4** — one node per declaration, labelled by what it is: `Theorem` (theorem, lemma, axiom),
+  `Function` (def, abbrev, instance, opaque), `Struct`, `Class`, `Inductive`; a `Module` per file
+  (`IMPORTS` between project modules), and a `Namespace` per name prefix (`Tree.insert` is in `Tree`),
+  chained from the Project by `HAS_NAMESPACE` / `HAS_SUBNAMESPACE`; a declaration sits in both its
+  Module and its Namespace. A use of another declaration is `CALLS` (to a theorem or function) or
+  `DEPENDS_ON` (to a type). Ids keep Lean's case-sensitive full names; a private declaration's id
+  includes its module. A file `DEFINES` its module, declarations and namespaces (the authored-shared
+  incremental resync's ownership handle). The fast pass is a line scanner and resyncs incrementally;
+  the deep pass builds each Lake project and reads Lean's own proof terms (`resolution: "resolved"`).
 - **C# / C / C++** — class/namespace models; `EXTENDS`/`IMPLEMENTS`/`DEPENDS_ON`;
   C uses `DEFINES`/`DECLARES`/`INCLUDES`/`REFERENCES`.
 - **Python** — two-phase: stdlib `ast` fast pass, then a Jedi deep pass (inferred types,

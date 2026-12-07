@@ -7,6 +7,49 @@ All notable changes to Auryn are documented here. The format is based on
 ## [Unreleased]
 
 ### Added
+- **Lean 4 support (`auryn-lean`).** Each declaration is a node: `Theorem` (theorem, lemma,
+  axiom), `Function` (def, abbrev, instance, opaque), `Struct`, `Class` or `Inductive`, with its
+  full name, doc, source and line range. Each file is a `Module` with `IMPORTS`. A use of another
+  declaration is `CALLS` (to a theorem or function) or `DEPENDS_ON` (to a type), with the lines
+  it is written on, so `ask` and `locate` cite proof steps (`call L881: ... WFb_weaken hg`).
+  - The fast pass is a line scanner: no grammar and no toolchain. It reads Lean's column-0
+    commands and binds names the way Lean does (namespaces, `open`, a dotted declaration's own
+    prefix, private visibility, `T.ctor` as a use of `T`).
+  - The deep pass runs `lake build` in each Lake project **in place**, then a bundled exporter
+    (`Export.lean`, under the project's pinned toolchain) reports every constant each proof term
+    and type uses. A recursive or pattern-matching definition's auxiliaries (`f._f`, `f.match_1`)
+    are folded into `f`. The deep pass also adds the anonymous and `deriving` instances the
+    scanner can't name. A module that doesn't build keeps the fast pass. Without elan, the reason
+    is recorded for `auryn_status`.
+  - Measured on FalkorDB's 35 proof projects (718 files, 21,843 declarations):
+    - The fast pass takes 10 s.
+    - The deep pass takes 5.7 min the first time (every `lake build`) and 63 s once built. All 35
+      projects built and exported.
+    - The scanner misses 2 of the declarations users wrote. The deep pass adds 865 more, mostly
+      `deriving` and anonymous instances (an instance's methods fold into it).
+    - Against Lean's own uses, the fast edges score precision 0.958 and recall 0.653.
+      - The misses are uses never written down: unfolding, elaborated types, lemmas `simp` finds
+        by itself.
+      - The false hits are names a `simp [..]` list mentions but the proof doesn't need, which
+        the deep pass drops.
+  - Every name prefix is a `Namespace` (`Tree.insert` is in `Tree`), chained from the Project by
+    `HAS_NAMESPACE` / `HAS_SUBNAMESPACE`. A declaration sits in its Module and its Namespace.
+  - The fast pass resyncs incrementally (the authored-shared engine). Lean binds names globally, so
+    a change can rebind a name in a file nobody touched: a new declaration shadowing an `open`ed
+    name or resolving a dangling one, a field added to a type, a def turned theorem, a module
+    appearing for an existing `import`. Each declaration records the names it writes
+    (`_resolution_refs`), and the resync re-parses the files those name. A lakefile added or removed
+    renames modules, so it falls back to a full recompute. The differential oracle has a Lean
+    corpus with one hop per case, and each mechanism's mutant fails it. On FalkorDB's proofs at
+    three real commits, the incremental graph equals a full ingest (0 diffs, 24k nodes and 149k
+    edges). End to end it takes 6.5 s and 8.7 s against 16.9 s and 18.1 s for a full ingest.
+  - For a git source (a URL), the deep pass builds in a checkout kept under the cache
+    (`lean-builds/`), not a fresh temp copy, so the next commit rebuilds only what changed. Core's
+    `GitRepoCache.checkout_into` brings that checkout to a commit and rewrites only the changed
+    files. On the same proofs, end to end: the first deep ingest took 641 s, and the next two commits
+    88 s and 120 s; the second commit alone, without the cache, took 382 s.
+    `AURYN_LEAN_BUILD_CACHE=0` turns the cache off.
+  - Core treats `Theorem` as a callable (locate, `ask`, embeddings) and `Inductive` as a type.
 - **C++: member and constructor calls resolve by the receiver's declared type.** The fast pass now
   reads the static type of a call's receiver from the declarations in scope: locals (`Foo x;`,
   `Foo x(..)`, `Foo* p = ..`, `auto p = new Foo`, `auto p = std::make_unique<Foo>(..)`,

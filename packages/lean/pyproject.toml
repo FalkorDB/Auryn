@@ -1,0 +1,21 @@
+[project]
+name = "auryn-lean"
+version = "0.1.0"
+description = "Lean 4 language plugin for Auryn: a fast line scanner (no grammar, no toolchain) extracting each declaration -- theorems, definitions, instances, structures, classes and inductives -- with its namespace, line range and the declarations its body names (CALLS to theorems/functions, DEPENDS_ON types), plus module imports; and a deep pass that builds each Lake project in place and asks Lean itself what every declaration uses."
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+dependencies = [
+    "auryn-core",
+]
+
+# Import-light lazy GitLanguage (nothing imported until a source has .lean files). See core/registry.py.
+[project.entry-points."auryn.languages"]
+lean = "auryn.ingestors.lean.plugin"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/auryn"]
