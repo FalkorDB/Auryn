@@ -240,21 +240,25 @@ def resolution_ref_caller_files(writer: GraphWriter, proj_id: str, keys: Iterabl
                                 prefixes: Iterable[str] = (),
                                 labels: tuple[str, ...] = ("Function", "Method")) -> set[str]:
     """File ids defining a callable (`labels`) of project `proj_id` whose `RESOLUTION_REFS` hold any
-    of `keys` exactly or start with any of `prefixes`. Empty `keys` and `prefixes` -> empty set, no
-    query. Anchored on the project's id range (`proj_id + "/"` ..), with `IS NOT NULL` tested before
-    `any(..)` so callables without refs are skipped cheaply. Run it against the pre-edit graph."""
+    of `keys` exactly or start with any of `prefixes`. Empty `keys`/`prefixes` or empty `labels` -> empty
+    set, no query. Anchored on the DEFINING FILE's id range (`proj_id + "/file/"` ..), not the callable's:
+    a callable id need not sit under `proj_id + "/"` (Java default-package types are `<proj>.class...`,
+    C++ global-namespace symbols `<proj>.class.x`), but every file id does. The range runs through the
+    shared `Entity.id` index (a range index scan, not an all-node scan), and `IS NOT NULL` is tested
+    before `any(..)` so callables without refs are skipped cheaply. Run it against the pre-edit graph."""
     keys, prefixes = sorted(set(keys)), sorted(set(prefixes))
-    if not keys and not prefixes:
+    if not labels or (not keys and not prefixes):
         return set()
-    lo, hi = _range(proj_id + "/")
+    lo, hi = _range(proj_id + "/file/")
     label_pred = " OR ".join(f"x:{label}" for label in labels)
     if prefixes:
         match = f"any(r IN x.{RESOLUTION_REFS} WHERE r IN $keys OR any(p IN $prefixes WHERE r STARTS WITH p))"
     else:
         match = f"any(r IN x.{RESOLUTION_REFS} WHERE r IN $keys)"
     return {str(f) for (f,) in writer.ro_query(
-        f"MATCH (x) WHERE ({label_pred}) AND x.id >= $lo AND x.id < $hi AND x.{RESOLUTION_REFS} IS NOT NULL "
-        f"AND {match} MATCH (f:File)-[:DEFINES]->(x) RETURN DISTINCT f.id",
+        f"MATCH (f:{SHARED_NODE_LABEL}) WHERE f.id >= $lo AND f.id < $hi AND f:File "
+        f"MATCH (f)-[:DEFINES]->(x) WHERE ({label_pred}) AND x.{RESOLUTION_REFS} IS NOT NULL AND {match} "
+        "RETURN DISTINCT f.id",
         {"lo": lo, "hi": hi, "keys": keys, "prefixes": prefixes}).result_set}
 
 
