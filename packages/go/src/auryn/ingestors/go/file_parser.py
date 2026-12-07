@@ -564,7 +564,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
     def receiver_arity(node) -> int:
         """How many generic args the receiver type carries (`*Stack[T, U]` -> 2; 0 when not generic)."""
         while node is not None and node.type in ("pointer_type", "parenthesized_type"):
-            node = next(iter(node.named_children), None)
+            node = next((c for c in node.named_children if c.type != "comment"), None)
         if node is None or node.type != "generic_type":
             return 0
         args = fieldn(node, "type_arguments") or next(

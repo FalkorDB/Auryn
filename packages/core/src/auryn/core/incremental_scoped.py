@@ -137,6 +137,11 @@ class ScopedSpec:
     # narrowing: only symbols ADDED/REMOVED by a changed file (id diff vs the graph) drive the
     # reverse-dep closure -- editing a body or adding a symbol pulls no callers (ADR 0002-v2 / 0005).
     defined_symbol_ids: Callable[[object, str], list[tuple[str, str]]] | None = None
+    # Optional OVER-approximation of ids a parsed file may define that `defined_symbol_ids` can't name
+    # exactly (a Go method, whose owner type's kind/arity live in another file). Used ONLY to seek the
+    # existing definers of a symbol a changed file newly co-defines; never for removal detection, which
+    # needs exact ids. A candidate naming no graph node is inert.
+    co_definer_candidate_ids: Callable[[object, str], Iterable[str]] | None = None
     # The subset of `provenance_rels` that owns a node's DEFINITION data (props, lateral edges,
     # children). The rest (e.g. C's DECLARES) own only the provenance edge itself -- a file that
     # merely DECLARES a symbol must not drag that symbol's definition-owned edges into the read-back
@@ -581,7 +586,10 @@ def incremental_sync_authored(
             # A changed file that NEWLY defines a symbol another file already defines (a second `fn main`, a
             # same-id function in a file added later) has no DEFINES edge yet for the seed below to follow:
             # seek the existing definers by the parsed ids instead, so the shared node re-reduces as in full.
-            late = _definer_file_ids(writer, spec, new_ids) - emit_ids - removed_set
+            seek_ids = set(new_ids)
+            if spec.co_definer_candidate_ids is not None:
+                seek_ids.update(i for _, r in changed_parsed for i in spec.co_definer_candidate_ids(r, proj_id))
+            late = _definer_file_ids(writer, spec, seek_ids) - emit_ids - removed_set
             emit_ids |= late
             affected_keys |= {scope_id_to_key[f] for f in late
                               if f in scope_id_to_key and scope_id_to_key[f] not in changed_keys}

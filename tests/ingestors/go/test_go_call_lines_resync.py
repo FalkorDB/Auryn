@@ -21,15 +21,18 @@ def test_an_edge_loses_its_lines_when_its_caller_id_gains_a_second_definer(graph
     assert graph.ro_query(_QUERY).result_set == [[None]]
 
 
-def test_method_symbol_ids_cover_every_kind_and_grouped_generic_arity():
-    # The co-definer lookup must find the emitted id even when the receiver's type is declared in
-    # another file with another kind, or with grouped params (`[K, V any]` records one name).
+def test_method_candidate_ids_cover_every_kind_and_arity_but_never_reach_removal_detection():
+    # The co-definer seek must find the emitted id whatever kind/arity the owner's declaration (maybe in
+    # another file, maybe a twin of different arity) gives it; the EXACT defined-ids list must not carry
+    # these guesses, or a real removal (a type gaining a parameter) would be hidden.
     from auryn.ingestors.go import ids, incremental, resolution
     from auryn.ingestors.go.file_parser import parse_source
     proj = ids.project_id("demo")
-    decl = parse_source(b"package p\ntype Pair[K, V any] struct{}\n", "p/a.go")
-    meth = parse_source(b"package p\nfunc (x *Pair[K, /* c */ V]) M() {}\n", "p/b.go")
-    pid = ids.package_id(proj, resolution._pkg_key(resolution._dir_of(decl.path), decl.package))
-    t = decl.types[0]
-    emitted = ids.method_id(ids.type_id(pid, t.kind, t.name, t.type_parameters), "M", [])
-    assert emitted in {i for i, _ in incremental._go_defined_symbol_ids(meth, proj)}
+    meth = parse_source(b"package p\nfunc (x * /* c */ Pair[K, /* c */ V]) M() {}\n", "p/b.go")
+    assert meth.functions[0].receiver.type_arity == 2
+    pid = ids.package_id(proj, resolution._pkg_key(resolution._dir_of(meth.path), meth.package))
+    cands = set(incremental._go_method_candidate_ids(meth, proj))
+    for kind in ids.TYPE_KINDS:
+        for arity in (1, 2, 3):  # grouped `[K, V any]` -> 1; exact -> 2; a twin's wider declaration -> 3
+            assert ids.method_id(ids.type_id(pid, kind, "Pair", [""] * arity), "M", []) in cands
+    assert not any(lbl == "Method" for _, lbl in incremental._go_defined_symbol_ids(meth, proj))

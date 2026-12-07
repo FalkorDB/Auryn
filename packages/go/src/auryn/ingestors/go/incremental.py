@@ -77,14 +77,11 @@ def _go_referenced_names(rf) -> set[str]:
 def _go_defined_symbol_ids(raw, proj_id: str) -> list[tuple[str, str]]:
     """(node_id, label) of the program-global symbols this file defines, via the SAME id functions
     the emitter uses -- drives v2 reverse-dep narrowing (only added/removed ids re-resolve callers).
-    Functions/types/consts are computed precisely (owner-independent). A METHOD's id embeds its receiver
-    type's id, whose name the receiver spells but whose KIND and declared arity live in the type's
-    declaration, possibly in another file (which may even declare a different kind than a local twin) and
-    possibly with grouped parameters (`[K, V any]` records one name): the method is listed once per kind
-    and per arity up to the receiver's (a package has one type per name, so at most one candidate is real). They let a NEW file defining an existing method id (a
-    build-tagged twin `func (c *Conn) Fd()`) pull that method's other definers into the emit set, as the
-    shared node needs (its CALLS lose their lines, #950). A candidate that names no graph node is inert;
-    one that does is the method this file really defines.
+    Functions/types/consts are computed precisely (owner-independent). METHODS are omitted: a
+    method's id depends on its receiver type's id, which may live in another (non-emit) file; omitting
+    them just makes methods conservatively 'always changed' (their callers are pulled) -- correct,
+    only un-narrowed. A guessed id here would hide a real removal. (Their co-definer seek uses the
+    over-approximating `_go_method_candidate_ids` instead.)
 
     The package id is keyed by the file's DIRECTORY (pure path, no go.mod needed) -- plus the
     external-test-package discriminator (`_pkg_key`) -- the same key the emitter uses, so these ids
@@ -92,20 +89,36 @@ def _go_defined_symbol_ids(raw, proj_id: str) -> list[tuple[str, str]]:
     pid = ids.package_id(proj_id, resolution._pkg_key(resolution._dir_of(raw.path), raw.package))
     out: list[tuple[str, str]] = []
     for fn in raw.functions:
-        ptypes = [p.type for p in fn.parameters]
         if fn.receiver is None:
-            out.append((ids.function_id(pid, fn.name, ptypes), "Function"))
-            continue
-        n = fn.receiver.type_arity
-        for arity in range(1, n + 1) if n else (0,):
-            tparams = [""] * arity  # only the arity reaches the id
-            for kind in ids.TYPE_KINDS:
-                out.append((ids.method_id(ids.type_id(pid, kind, fn.receiver.type_name, tparams), fn.name,
-                                          ptypes), "Method"))
+            out.append((ids.function_id(pid, fn.name, [p.type for p in fn.parameters]), "Function"))
     for t in raw.types:
         out.append((ids.type_id(pid, t.kind, t.name, t.type_parameters), t.kind))
     for c in raw.consts:
         out.append((ids.const_id(pid, c.name), "Const"))
+    return out
+
+
+# Generic arities tried for a method's owner type beyond the receiver's own: a build-tagged twin may
+# declare the type with a different arity, and grouped `[K, V any]` records fewer names than the receiver.
+_CANDIDATE_MAX_ARITY = 4
+
+
+def _go_method_candidate_ids(raw, proj_id: str) -> list[str]:
+    """Every id each method in this file COULD have: its owner type's kind and declared arity live in the
+    type's declaration (often another file), so list one per kind and per arity. A package has one type
+    per name, so the extra candidates name no node and are inert. Lets a NEW file defining an existing
+    method id (a build-tagged twin `func (c *Conn) Fd()`) pull that method's other definers into the
+    emit set, as the shared node needs (its CALLS lose their lines, #950). Co-definer seek only."""
+    pid = ids.package_id(proj_id, resolution._pkg_key(resolution._dir_of(raw.path), raw.package))
+    out: list[str] = []
+    for fn in raw.functions:
+        if fn.receiver is None:
+            continue
+        ptypes = [p.type for p in fn.parameters]
+        for arity in range(max(fn.receiver.type_arity, _CANDIDATE_MAX_ARITY) + 1):
+            tparams = [""] * arity  # only the arity reaches the id
+            for kind in ids.TYPE_KINDS:
+                out.append(ids.method_id(ids.type_id(pid, kind, fn.receiver.type_name, tparams), fn.name, ptypes))
     return out
 
 
@@ -238,6 +251,7 @@ GO_SPEC = ScopedSpec(
     definition_rels=("DEFINES",),  # no headers -> no declaration/definition split
     linkable_labels=("Function", "Method"),
     defined_symbol_ids=_go_defined_symbol_ids,
+    co_definer_candidate_ids=_go_method_candidate_ids,
     # Module (go.mod) and Package (dir) are aggregation tiers co-authored by every member file; their
     # props are id-derived, so they're excluded from the co-DEFINER winner closure (editing one file
     # must not pull its siblings). Both stay provenance-owned (File-DEFINES-*) for refcount GC + in the
