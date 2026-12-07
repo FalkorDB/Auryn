@@ -44,6 +44,15 @@ class RawCall:
     is_new: bool = False  # `new Widget()` -> resolves against a constructor
     line: int = 0  # 1-based line of the callee identifier (method name, or the created type) -- what SCIP
     # anchors an occurrence to; feeds the deep pass's line-precise call-site gate. 0 = not captured.
+    receiver_local: bool = False
+    """True when `receiver` names a local variable or parameter in scope at the call site (block
+    scoping respected; it shadows any same-named field). resolution.py then types the receiver from
+    `receiver_type` alone -- never from a field, never by guessing a same-named project method."""
+    receiver_type: str | None = None
+    """For a `receiver_local` receiver, its declared type as written ("Store", "List<String>"; a
+    `var x = new T(...)` / `var x = (T) y` gives "T"). None when the type isn't knowable from the
+    declaration (`var x = foo()`, an untyped lambda parameter, a multi-catch, a type variable). For a
+    `new` call, the created type as written when it is qualified (`Outer.Inner`, `p.Foo`), else None."""
 
 
 @dataclass
