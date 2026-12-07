@@ -104,8 +104,9 @@ All notable changes to Auryn are documented here. The format is based on
   loses the called method; it also re-resolves a caller left on a placeholder (`extern://java/Store#put`
   or `extern://java/com.lib.Client#send`) when that type is added to the project, which fixes the same
   staleness for `new Store()` and `Store.m()`. A new overload of the called method counts as a change.
-  These callers are found through the resolution refs every callable now records (shared with Rust), so
-  the graph schema version goes to 2: on upgrade, local graphs are rebuilt once.
+  These callers are found through the resolution refs every callable now records (shared with Rust).
+  An existing graph picks up the new call resolution as its files change; to refresh it all at once,
+  `auryn forget` the repo (this drops its graph, embeddings included) and ingest it again.
 - **Rust deep call attribution uses source columns.** Calls reported by rust-analyzer, including
   calls inside macros, attach to the function that contains them when several functions share a
   line. Declaration ranges distinguish same-named definitions with distinct SCIP symbols.
