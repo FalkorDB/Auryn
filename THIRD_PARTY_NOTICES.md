@@ -25,10 +25,10 @@ The bundle includes these libraries:
 | [amator](https://github.com/anvaka/amator) | 1.1.0 | Andrei Kashcha | MIT |
 | [ngraph.merge](https://github.com/anvaka/ngraph.merge) | 1.0.0 | Andrei Kashcha | MIT |
 | [ngraph.graph](https://github.com/anvaka/ngraph.graph) | 20.1.2 | Andrei Kashcha | BSD-3-Clause |
-| [ngraph.events](https://github.com/anvaka/ngraph.events) | 1.4.0 | Andrei Kashcha | BSD-3-Clause |
+| [ngraph.events](https://github.com/anvaka/ngraph.events) | 1.4.0, and 1.2.1 nested under w-gl | Andrei Kashcha | BSD-3-Clause |
 | [ngraph.random](https://github.com/anvaka/ngraph.random) | 1.2.0 | Andrei Kashcha | BSD-3-Clause |
-| [gl-matrix](https://github.com/toji/gl-matrix) | via w-gl | Brandon Jones, Colin MacKenzie IV | MIT |
-| [bezier-easing](https://github.com/gre/bezier-easing) | via w-gl | Gaëtan Renaudeau | MIT |
+| [gl-matrix](https://github.com/toji/gl-matrix) | 3.4.4 (via w-gl) | Brandon Jones, Colin MacKenzie IV | MIT |
+| [bezier-easing](https://github.com/gre/bezier-easing) | 2.1.0 (via w-gl) | Gaëtan Renaudeau | MIT |
 
 When updating the bundle, update all four together: `vivagraph.min.js`, `vivagraph.LICENSE.txt` (the
 new release's `LICENSE` + `THIRD-PARTY-NOTICES.md`), `vivagraph.bundled-licenses.txt` (each bundled
