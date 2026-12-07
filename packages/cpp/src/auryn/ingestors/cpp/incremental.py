@@ -269,7 +269,7 @@ def _rebinding_caller_files(writer: GraphWriter, proj_id: str, raws, removed_fil
             "RETURN DISTINCT t.id", {"tids": sorted(gone), "fids": set_fids}).result_set}
         gone -= kept
 
-    out = resolution_ref_caller_files(writer, proj_id, id_range=(lo, hi), keys=grown | gone)
+    out = resolution_ref_caller_files(writer, proj_id, keys=grown | gone)
 
     new_types = sorted(t for t in type_names if t not in existing)
     if new_types:
@@ -278,7 +278,7 @@ def _rebinding_caller_files(writer: GraphWriter, proj_id: str, raws, removed_fil
             "AND NOT t.id IN $new RETURN t.id",
             {"names": sorted({type_names[t] for t in new_types}), "new": new_types, "lo": lo, "hi": hi}).result_set)
         if rivals:
-            out |= resolution_ref_caller_files(writer, proj_id, id_range=(lo, hi), keys=rivals)
+            out |= resolution_ref_caller_files(writer, proj_id, keys=rivals)
             for q in ("MATCH (x)-[:DEPENDS_ON|EXTENDS]->(t) MATCH (f:File)-[:DEFINES|DECLARES]->(x) RETURN DISTINCT f.id",
                       "MATCH (o)-[:HAS_FIELD]->(x)-[:DEPENDS_ON]->(t) MATCH (f:File)-[:DEFINES|DECLARES]->(o) "
                       "RETURN DISTINCT f.id"):
