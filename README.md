@@ -239,6 +239,12 @@ uv run pytest --cov=auryn --cov-report=term-missing
 
 Tests run against embedded FalkorDB by default, with no server and no Docker. Set `AURYN_TEST_BACKEND=server` for a real one. New language ingestors are very welcome: start at [CONTRIBUTING.md](CONTRIBUTING.md). Issues and pull requests are welcome too.
 
+## Acknowledgements
+
+The graph viewer is rendered with [VivaGraphJS](https://github.com/anvaka/VivaGraphJS) by
+[Andrei Kashcha](https://github.com/anvaka), used under the BSD-3-Clause license. Thank you. See
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for it and the libraries it bundles.
+
 <p align="center">If Auryn helps your agent, a ⭐ helps other developers find it.</p>
 
 <div align="center">

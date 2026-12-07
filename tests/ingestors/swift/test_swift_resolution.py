@@ -235,3 +235,38 @@ def test_doc_property_reaches_nodes():
 def test_nested_types_use_has_nested_type():
     _, edges = _resolve({"F.swift": "struct Outer {\n  struct Inner {}\n}"})
     assert ("~.struct.outer", "~.struct.outer.struct.inner") in _edges(edges, "HAS_NESTED_TYPE")
+
+
+def test_two_call_shapes_to_one_target_union_into_one_edge():
+    # `helper()`, `self.helper()` and a call whose callee is on a continuation line, plus a call under
+    # `return a + helper()` (tree-sitter-swift hangs the call suffix on the whole `a + helper`): all
+    # resolve to ONE method, so ONE edge whose `lines` is every site, sorted.
+    _, edges = _resolve({
+        "a.swift": (
+            "struct S {\n"
+            "    func helper() -> Int { 1 }\n"
+            "    func run() -> Int {\n"
+            "        let a = helper()\n"            # 4
+            "        let b = self.helper()\n"       # 5
+            "        let c = self\n"
+            "            .helper()\n"               # 7
+            "        return a + helper()\n"         # 8
+            "    }\n"
+            "}\n"
+        ),
+    })
+    calls = [e for e in edges if e.rel_type == "CALLS"]
+    assert len(calls) == 1
+    assert calls[0].properties["lines"] == [4, 5, 7, 8]
+
+
+def test_a_method_defined_in_two_files_gets_no_lines():
+    # The same Method id from two files is emitted once, but a line means nothing without its file,
+    # so its CALLS edge carries an explicit `lines: None` (as every other ingestor does).
+    _, edges = _resolve({
+        "a.swift": "struct S {\n    func helper() {}\n    func run() {\n        helper()\n    }\n}\n",
+        "b.swift": "struct S {\n    func helper() {}\n\n\n    func run() {\n        helper()\n    }\n}\n",
+    })
+    calls = [e for e in edges if e.rel_type == "CALLS"]
+    assert len(calls) == 1
+    assert "lines" in calls[0].properties and calls[0].properties["lines"] is None

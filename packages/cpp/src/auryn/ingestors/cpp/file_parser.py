@@ -392,6 +392,13 @@ def parse_source(source: bytes, path_label: str, parser=None) -> RawFile:
         first = next(iter(args.named_children), None) if args is not None else None
         return type_text(first) if first is not None else None
 
+    def callee_line(fn) -> int:
+        """1-based line of a callee's final name token: descend `a::b<T>` through its `name` fields."""
+        while fn.type in ("qualified_identifier", "template_function", "template_type") and \
+                fn.child_by_field_name("name") is not None:
+            fn = fn.child_by_field_name("name")
+        return fn.start_point[0] + 1
+
     def collect_calls(body, fdecl=None, usings: RawUsings = _NO_USINGS) -> list[RawCall]:
         """Every call in `body`, with the static type of each member call's receiver when a declaration in
         scope gives it -- locals, the parameters of `fdecl`, lambda/catch parameters, range-for variables,
@@ -402,18 +409,22 @@ def parse_source(source: bytes, path_label: str, parser=None) -> RawFile:
         if body is None:
             return []
         out: list[RawCall] = []
-        seen: set = set()
+        seen: dict = {}  # call shape -> its RawCall, which collects every site's line
         # name -> (declared type text, is_guess, lookup context or None); innermost scope last.
         scopes: list[dict[str, tuple[str, bool, RawUsings | None]]] = [param_bindings(fdecl)]
         # The body-`using` context per scope (None = only the callable's own); innermost last.
         body_usings: list[RawUsings | None] = [None]
 
-        def add(call: RawCall) -> None:
+        def add(call: RawCall, at) -> None:
+            """Record `call`, whose callee identifier is node `at`; a repeat of the same shape adds its line."""
             key = (call.name, call.receiver, call.scope, call.qualifier, call.is_new, call.receiver_type,
                    call.type_guess, call.arrow, call.ambiguous_args, call.usings)
-            if call.name and key not in seen:
-                seen.add(key)
+            if not call.name:
+                return
+            if key not in seen:
+                seen[key] = call
                 out.append(call)
+            seen[key].lines.append(callee_line(at))
 
         def declare(decl_type: str, is_auto: bool, declarator, value) -> None:
             binding = next((c for c in declarator.children if c.type == "structured_binding_declarator"), None) \
@@ -453,11 +464,12 @@ def parse_source(source: bytes, path_label: str, parser=None) -> RawFile:
                                   and p.named_children[0].type in ("type_identifier", "qualified_identifier")
                                   and not any(txt(p.named_children[0]) in sc for sc in scopes))
                 add(RawCall(name=simple_type_name(ctor_type), is_new=True, receiver_type=ctor_type,
-                            ambiguous_args=ambiguous, usings=body_usings[-1]))
+                            ambiguous_args=ambiguous, usings=body_usings[-1]), tnode)
             if is_auto and value is not None and value.type == "compound_literal_expression":
                 t = class_type_text(value.child_by_field_name("type"))  # `auto w = Widget{..}` constructs too
                 if t:
-                    add(RawCall(name=simple_type_name(t), is_new=True, receiver_type=t, usings=body_usings[-1]))
+                    add(RawCall(name=simple_type_name(t), is_new=True, receiver_type=t, usings=body_usings[-1]),
+                        value.child_by_field_name("type"))
 
         def on_range_variable(n) -> None:
             """Bind a range-for variable once the range expression was walked (it sees the OUTER names)."""
@@ -471,7 +483,7 @@ def parse_source(source: bytes, path_label: str, parser=None) -> RawFile:
             if fn is not None and fn.type == "identifier":
                 if any(txt(fn) in sc for sc in scopes):
                     return  # `f()` on a local / parameter (a functor, lambda, function pointer): no named callee
-                add(RawCall(name=txt(fn), usings=body_usings[-1]))  # `Foo(..)` may construct a Foo
+                add(RawCall(name=txt(fn), usings=body_usings[-1]), fn)  # `Foo(..)` may construct a Foo
             elif fn is not None and fn.type == "field_expression":
                 arg = fn.child_by_field_name("argument")
                 fld = fn.child_by_field_name("field")
@@ -480,23 +492,23 @@ def parse_source(source: bytes, path_label: str, parser=None) -> RawFile:
                 if fld is None:
                     return
                 if arg is not None and arg.type == "this":
-                    add(RawCall(name=txt(fld), receiver="this", arrow=arrow))
+                    add(RawCall(name=txt(fld), receiver="this", arrow=arrow), fld)
                 elif arg is not None and arg.type == "identifier":
                     recv = txt(arg)
                     local = next((sc[recv] for sc in reversed(scopes) if recv in sc), None)
                     if local is None:  # not a local -> resolution consults the class's fields
-                        add(RawCall(name=txt(fld), receiver=recv, arrow=arrow))
+                        add(RawCall(name=txt(fld), receiver=recv, arrow=arrow), fld)
                     else:
                         add(RawCall(name=txt(fld), receiver=recv, receiver_type=local[0],
-                                    type_guess=local[1], arrow=arrow, usings=local[2] if local[0] else None))
+                                    type_guess=local[1], arrow=arrow, usings=local[2] if local[0] else None), fld)
                 elif arg is not None and arg.type == "field_expression" and \
                         (inner := arg.child_by_field_name("argument")) is not None and inner.type == "this" and \
                         (member := arg.child_by_field_name("field")) is not None:
-                    add(RawCall(name=txt(fld), receiver=txt(member), arrow=arrow))  # `this->f_.m()`: a field
+                    add(RawCall(name=txt(fld), receiver=txt(member), arrow=arrow), fld)  # `this->f_.m()`: a field
                 elif (cast := cast_type(arg)) is not None:  # `static_cast<Foo*>(p)->m()`
-                    add(RawCall(name=txt(fld), receiver_type=cast, arrow=arrow, usings=body_usings[-1]))
+                    add(RawCall(name=txt(fld), receiver_type=cast, arrow=arrow, usings=body_usings[-1]), fld)
                 else:  # `a.b.m()`, `get().m()`, `(*p).m()`: the receiver's type is unknown
-                    add(RawCall(name=txt(fld), receiver_type="", arrow=arrow))
+                    add(RawCall(name=txt(fld), receiver_type="", arrow=arrow), fld)
             elif fn is not None and fn.type == "qualified_identifier":
                 segs, final = split_qualified(fn)
                 # `::lib::Client::make()`: tree-sitter gives the leading `::` no scope; keep it, the call is global
@@ -504,7 +516,7 @@ def parse_source(source: bytes, path_label: str, parser=None) -> RawFile:
                 if final:
                     add(RawCall(name=final, scope=segs[-1] if segs else None,  # `::f()`: qualifier "::"
                                 qualifier=root + "::".join(segs) if len(segs) > 1 or root else None,
-                                usings=body_usings[-1]))
+                                usings=body_usings[-1]), fn)
 
         _POP = object()
         stack: list = list(reversed(body.children))
@@ -547,7 +559,7 @@ def parse_source(source: bytes, path_label: str, parser=None) -> RawFile:
                 nm = first_type_name(tnode)
                 if nm:
                     add(RawCall(name=nm, is_new=True, receiver_type=class_type_text(tnode) or nm,
-                                usings=body_usings[-1]))
+                                usings=body_usings[-1]), tnode)
             elif t == "using_declaration" or t == "namespace_alias_definition":
                 body_usings[-1] = with_usings(body_usings[-1] or usings, [n])
             stack.extend(reversed(children))

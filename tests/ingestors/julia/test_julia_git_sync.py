@@ -91,3 +91,38 @@ def test_reingest_is_idempotent(graph):
     ingest.ingest_directory(GraphWriter(graph), str(_SAMPLE), project_name="acme")
     after = q("MATCH (n) RETURN count(n)")[0][0]
     assert before == after
+
+
+def test_caller_gaining_a_second_definer_loses_its_stale_lines(graph, tmp_path):
+    """A caller Method id with ONE definer carries `lines`; when a later commit adds a second file defining
+    the same id the edge must end up with NO `lines`, as a fresh build has (the writer's `SET r += props`
+    never removes an omitted key, so the emitter must send an explicit None)."""
+    import git
+    from auryn.core.git_source import GitRepoCache
+    from auryn.ingestors.julia.git_sync import sync_at
+
+    origin = tmp_path / "origin"
+    repo = git.Repo.init(str(origin), initial_branch="main")
+    with repo.config_writer() as cw:
+        cw.set_value("user", "email", "t@e.com")
+        cw.set_value("user", "name", "T")
+    body = "helper() = 1\nrun() = helper()\n"
+    (origin / "a.jl").write_text(body)
+    repo.index.add(["a.jl"])
+    c1 = repo.index.commit("one definer").hexsha
+    (origin / "b.jl").write_text(body)
+    repo.index.add(["b.jl"])
+    c2 = repo.index.commit("second definer").hexsha
+
+    cache = GitRepoCache(str(origin), tmp_path / "cache")
+    cache.fetch()
+    writer = GraphWriter(graph)
+
+    def sync(sha):
+        return sync_at(writer, cache, sha, project_name="demo", repo_uri=str(origin), ref="main")
+
+    q = "MATCH (:Method {name:'run'})-[r:CALLS]->(:Function {name:'helper'}) RETURN r.lines"
+    sync(c1)
+    assert graph.query(q).result_set == [[[2]]]
+    sync(c2)
+    assert graph.query(q).result_set == [[None]]

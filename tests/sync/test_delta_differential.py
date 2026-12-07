@@ -232,9 +232,24 @@ def _build_c(repo: GitRepo) -> list[str]:
     })
     shas.append(repo.commit("c6 add struct Point + area(struct Point)"))
 
+    # call-site `lines` (#950): service.c grows a leading comment (greet's call line shifts, util/types
+    # untouched), and TWO .c files define the same extern `dup` (no single body -> its CALLS carry no lines).
+    repo.write({
+        "service.c": '#include "util.h"\n/* shifted */\n\n'
+        "int greet(int v) {\n  return\n    helper2(v);\n}\n",
+        "dup_a.c": "int helper2(int y);\nint dup(void) { return helper2(1); }\n",
+        "dup_b.c": "int helper2(int y);\nint dup(void) {\n  return helper2(2);\n}\n",
+    })
+    shas.append(repo.commit("c7 service.c call line shifts; dup defined in two .c files (no lines)"))
+
+    # a SECOND definer of `greet` (whose greet->helper2 edge already carries lines) arrives in a LATER commit
+    # than the first: the edge must lose its lines (explicit None -- `SET r +=` never removes an absent key).
+    repo.write({"greet_dup.c": "int greet(int v) { return v; }\n"})
+    shas.append(repo.commit("c8 second file defines greet (an already-lined caller) -> its edges lose lines"))
+
     # docs-only: no C change at all -> C delta must be empty
     repo.write({"README.md": "# demo\n"})
-    shas.append(repo.commit("c7 docs-only (no C change)"))
+    shas.append(repo.commit("c9 docs-only (no C change)"))
 
     return shas
 
@@ -337,6 +352,19 @@ def _build_go(repo: GitRepo) -> list[str]:
         "mv/b.go": "package mv\n\ntype Moved struct {\n\tn int\n}\n\nfunc Other() int {\n\treturn 1\n}\n",  # Moved now here
     })
     shas.append(repo.commit("c15 move type Moved a.go->b.go (a.go kept); DEFINED_IN must retarget, no stale edge"))
+
+    # call-site `lines` (#950) on a METHOD a later file also defines (build-tagged twins): `func (c *Conn) Fd()`
+    # lives in fd_linux.go (its CALLS carry lines), then fd_windows.go -- a NEW file, Conn's own file untouched --
+    # defines the same method id. Full gives the conflated caller `lines: None`; incremental must pull the
+    # untouched fd_linux.go (an existing definer of a METHOD id the new file defines) to clear its lines too.
+    repo.write({
+        "tw/conn.go": "package tw\n\ntype Conn struct {\n\tn int\n}\n\nfunc sys() int {\n\treturn 1\n}\n",
+        "tw/fd_linux.go": "//go:build linux\n\npackage tw\n\nfunc (c *Conn) Fd() int {\n\treturn sys()\n}\n",
+    })
+    shas.append(repo.commit("c16 add package tw: Conn + method Fd (fd_linux.go) calling sys (lined)"))
+
+    repo.write({"tw/fd_windows.go": "//go:build windows\n\npackage tw\n\nfunc (c *Conn) Fd() int {\n\n\treturn sys()\n}\n"})
+    shas.append(repo.commit("c17 build-tag twin fd_windows.go defines Conn.Fd again -> its CALLS lose lines"))
 
     return shas
 
@@ -498,6 +526,20 @@ def _build_java(repo: GitRepo) -> list[str]:
         "MvOther.java": "package app;\n\npublic class MvOther {\n    public int o() {\n        return 1;\n    }\n}\n\nclass Moved {\n    int n;\n}\n",
     })
     shas.append(repo.commit("c23 move class Moved MvHolder.java->MvOther.java (both kept); DEFINED_IN retargets"))
+
+    # call-site `lines` (#950) on a type id two files define (javac rejects it; source trees still carry it):
+    # the first file by path wins the node, and with no single body its CALLS carry `lines: None`. Then ONLY the
+    # winner changes: incremental must still see the losing definer (else it re-emits the winner alone, with
+    # numeric lines); then the winner goes, and the loser's copy must take over as in a full build.
+    dup = "package app;\n\nclass Dup {{\n{pad}    int f() {{\n        return Util.helper2(1);\n    }}\n}}\n"
+    repo.write({"DupA.java": dup.format(pad=""), "DupB.java": dup.format(pad="\n")})
+    shas.append(repo.commit("c24 DupA.java + DupB.java both define app.Dup (no single body -> no lines)"))
+
+    repo.write({"DupA.java": dup.format(pad="\n\n")})
+    shas.append(repo.commit("c25 only the winning definer DupA.java changes (loser untouched)"))
+
+    repo.rm("DupA.java")
+    shas.append(repo.commit("c26 the winning definer goes; DupB.java's Dup takes over (with lines)"))
 
     return shas
 
@@ -1032,6 +1074,25 @@ def _build_rust(repo: GitRepo) -> list[str]:
     repo.write({"ra_alias.rs": "pub type RaAlias = RaBar;\n"})
     shas.append(repo.commit("c95 retarget it back to RaBar -> two ids, the caller ties again"))
 
+
+    # CALL-SITE LINES (#950) on a callable id that gains a second definer in a LATER commit: a full
+    # recompute gives the shared node's edges no `lines` (a line is meaningless without its file), so the
+    # incremental must re-emit the first, untouched definer too rather than keep its old lines.
+    repo.write({"ln_a.rs": "pub fn lnshared() -> i32 {\n    lnhelp()\n}\n",
+                "ln_h.rs": "pub fn lnhelp() -> i32 {\n    1\n}\n"})
+    shas.append(repo.commit("c-ln1 lnshared() calls lnhelp() -> its edge carries lines [2]"))
+
+    repo.write({"ln_b.rs": "pub fn lnshared() -> i32 {\n\n    lnhelp()\n}\n"})
+    shas.append(repo.commit("c-ln2 a second file defines lnshared() -> the shared edge carries no lines"))
+
+    # The same for a METHOD id (cfg-gated twins in two files): methods are not in the v2 defined-symbol ids,
+    # so the late definer must still reach the first one some other way.
+    repo.write({"lm_t.rs": "pub struct Lm;\n", "lm_a.rs": "#[cfg(unix)]\nimpl Lm {\n    pub fn go(&self) -> i32 {\n        lnhelp()\n    }\n}\n"})
+    shas.append(repo.commit("c-ln3 Lm::go() calls lnhelp() -> its edge carries lines [4]"))
+
+    repo.write({"lm_b.rs": "#[cfg(not(unix))]\nimpl Lm {\n    pub fn go(&self) -> i32 {\n\n        lnhelp()\n    }\n}\n"})
+    shas.append(repo.commit("c-ln4 a second file defines Lm::go() -> the shared edge carries no lines"))
+
     return shas
 
 
@@ -1349,6 +1410,42 @@ def _build_cpp(repo: GitRepo) -> list[str]:
     # ...and comes back: z2 is zed's again
     repo.write({"nsz.hpp": "#pragma once\nnamespace zed {\nclass Z1 {};\n}\n"})
     shas.append(repo.commit("c25 the namespace a qualified definition names appears"))
+
+    # (Appended after the receiver-typing hops so their indices -- test_cpp_member_call_corpus_binds_as_claimed --
+    # stay put.) call-site `lines` (#950): geo_impl.cc grows two leading lines so every out-of-line method's call
+    # line shifts while geo.hpp is UNTOUCHED (the lines must follow the .cc body, not the header), and two
+    # .cc files define the same free function `twice` (no single body -> its CALLS carry no lines).
+    repo.write({
+        "geo_impl.cc": (
+            '#include "geo.hpp"\n'
+            "// shifted\n"
+            "\n"
+            "namespace geo {\n"
+            "double clamp(double x) { return x < 0.0 ? 0.0 : x; }\n"
+            "double Shape::area() const {\n  return clamp(\n    scale(3.14));\n}\n"
+            "double Shape::perimeter() const { return 4.0 * scale(1.0); }\n"
+            "double scale(double x) { return x * 2.0; }\n"
+            "}\n"
+        ),
+        "twice_a.cc": '#include "geo.hpp"\nnamespace geo { double twice(double x) { return scale(x); } }\n',
+        "twice_b.cc": '#include "geo.hpp"\nnamespace geo { double twice(double x) {\n  return scale(x);\n} }\n',
+    })
+    shas.append(repo.commit("c26 geo_impl.cc call lines shift (header untouched); twice defined in two .cc (no lines)"))
+
+    # a SECOND .cc defining Shape::perimeter (whose perimeter->scale edge already carries lines) arrives in a
+    # LATER commit than the first definer: the edge must lose its lines (explicit None, see above).
+    repo.write({"perim2.cc": '#include "geo.hpp"\nnamespace geo {\ndouble Shape::perimeter() const { return scale(2.0); }\n}\n'})
+    shas.append(repo.commit("c27 second .cc defines Shape::perimeter (already-lined caller) -> edges lose lines"))
+
+    # an INLINE method body in two headers (`W::go()` in w_a.hpp, then a second copy in a new w_b.hpp): two type
+    # entries for one W, each merging its own one body -- the method id has two bodies, so no lines.
+    w = '#pragma once\n#include "geo.hpp"\nnamespace geo {\nclass W {\n public:\n{pad}  double go() const { return scale(1.0); }\n};\n}\n'
+    repo.write({"w_a.hpp": w.replace("{pad}", "")})
+    shas.append(repo.commit("c28 w_a.hpp: inline W::go (one body -> lined)"))
+
+    repo.write({"w_b.hpp": w.replace("{pad}", "\n")})
+    shas.append(repo.commit("c29 w_b.hpp: a second inline W::go body -> its CALLS lose lines"))
+
 
     return shas
 

@@ -46,6 +46,9 @@ class RawCall:
     """
     receiver: str | None = None   # for "instance": the bare local/@ivar receiver text
     qualifier: str | None = None  # for "constant": the constant path as written ("A::B")
+    lines: list[int] = field(default_factory=list)
+    """1-based line of the method-name token at every call site with this call's shape -- one RawCall
+    stands for all of them (see collect_calls) -- in source order: the CALLS edge's `lines` evidence."""
 
 
 @dataclass
