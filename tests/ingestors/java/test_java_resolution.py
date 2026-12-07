@@ -414,3 +414,79 @@ def test_static_type_receiver_resolves_on_that_type():
     assert "p.class.store.method.open()" in calls and "p.class.cache.method.open()" not in calls
     assert "extern://java/java.util.Collections#sort" in calls
     assert "p.class.use.method.sort(object)" not in calls
+
+
+def test_imported_or_qualified_receiver_type_never_binds_a_same_named_project_type():
+    """A receiver type the source pins to an fqcn (an import, or written qualified) binds only the
+    project type of that fqcn -- not a same-named type the simple-name bias would prefer."""
+    nodes, edges = _resolve({
+        "q/Store.java": "package q; public class Store { public void put() {} }",  # caller's own package
+        "q/List.java": "package q; public class List { public void add() {} }",
+        "a/Store.java": "package a; public class Store { public void put() {} }",
+        "q/Use.java": (
+            "package q; import a.Store; import java.util.Map;"
+            "public class Use {"
+            " void imported(Store s) { s.put(); }"
+            " void qualified(java.util.List<String> xs) { xs.add(); }"
+            " void nested(Map.Entry<String, String> e) { e.getKey(); }"
+            "}"
+        ),
+    })
+    assert set(_calls_from(edges, "use.method.imported(store)")) == {"a.class.store.method.put()"}
+    assert set(_calls_from(edges, "use.method.qualified(java.util.list<string>)")) == {"extern://java/java.util.List#add"}
+    assert set(_calls_from(edges, "use.method.nested(map.entry<string, string>)")) == {
+        "extern://java/java.util.Map.Entry#getKey"}
+
+
+def test_typed_receiver_finds_an_inherited_project_method():
+    _, edges = _resolve({
+        "p/Base.java": "package p; public abstract class Base implements Saver { public void save() {} }",
+        "p/Saver.java": "package p; public interface Saver extends Closer { void save(); }",
+        "p/Closer.java": "package p; public interface Closer { void close(); }",
+        "p/Child.java": "package p; public class Child extends Base {}",
+        "p/Other.java": "package p; public class Other { public void save() {} public void close() {} }",
+        "p/Use.java": "package p; public class Use { void run(Child c, Saver s) { c.save(); c.close(); s.close(); } }",
+    })
+    calls = _calls_from(edges, "use.method.run(child,saver)")
+    # the superclass's method wins over the interface's; an interface's super-interface is searched too
+    assert calls == {
+        "p.class.base.method.save()": {"resolution": "name", "receiver_type": "Child"},
+        "p.interface.closer.method.close()": {"resolution": "name", "receiver_type": "Child"},
+    }
+
+
+def test_receiver_type_edge_cases():
+    """A CONSTANT_CASE receiver is an (inherited) field, not a type; `Outer<String>.Inner` resolves on
+    `Inner`; a `$` in a type name is legal; an enclosing type's type variable names no type."""
+    nodes, edges = _resolve({
+        "p/Store.java": "package p; public class Store { public void put() {} }",
+        "p/Base.java": "package p; public class Base { protected static final Store STORE = null; }",
+        "p/Outer.java": "package p; public class Outer<T> { public class Inner { public void run() {} } }",
+        "p/Impl.java": "package p; public class Store$Impl { public void drop() {} }",
+        "p/Use.java": (
+            "package p; public class Use<K> extends Base {"
+            " void consts() { STORE.put(); }"
+            " void member(Outer<String>.Inner i) { i.run(); }"
+            " void dollar(Store$Impl s) { s.drop(); }"
+            " class Inner2 { K key; void f() { key.m(); } }"
+            "}"
+        ),
+    })
+    assert set(_calls_from(edges, "use`1.method.consts()")) == {"p.class.store.method.put()"}  # name fallback, as before
+    assert set(_calls_from(edges, "use`1.method.member(outer<string>.inner)")) == {"p.class.outer`1.class.inner.method.run()"}
+    assert set(_calls_from(edges, "use`1.method.dollar(store$impl)")) == {"p.class.store$impl.method.drop()"}
+    assert _calls_from(edges, "inner2.method.f()") == {}
+    assert not any("extern://java/K#" in n.key["id"] or "extern://java/STORE#" in n.key["id"] for n in nodes)
+
+
+def test_method_records_the_receiver_types_its_calls_were_decided_by():
+    nodes, _ = _resolve({
+        "p/Base.java": "package p; public class Base { public void save() {} }",
+        "p/Child.java": "package p; public class Child extends Base implements Ext {}",
+        "p/Box.java": "package p; public class Box {}",
+        "p/Use.java": "package p; public class Use { void run(Child c, Box b) { c.save(); b.fill(); new Box(); } }",
+    })
+    run = next(n for n in nodes if n.label == "Method" and n.properties["name"] == "run")
+    # Child then Base for save (found there; the interface wasn't needed), Box for the missing fill, and
+    # `new Box()` with no constructor
+    assert run.properties["_recv_refs"] == ["Base#save", "Box#Box", "Box#fill", "Child#save"]

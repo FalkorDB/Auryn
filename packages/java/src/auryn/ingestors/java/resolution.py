@@ -73,6 +73,7 @@ class _Entry:
     scope_label: str | None  # "Package" | "Module" (top-level only; None if nested)
     module: str = ""  # the declaring file's Maven/Gradle module -- biases same-module resolution
     seed_ctor_id: str | None = None  # a NON-emit (seed) type's constructor id, for `new` resolution
+    outer_type_parameters: tuple = ()  # the enclosing types' type variables (an inner class's `K`)
 
 
 @dataclass
@@ -88,11 +89,14 @@ class JavaGraphIndex:
     method_index: dict = field(default_factory=dict)   # name -> [(type_id, method_id, package, module)]
 
 
-def make_type_stub(type_id: str, kind: str, name: str, package: str, module: str, ctor_id: str | None) -> _Entry:
+def make_type_stub(type_id: str, kind: str, name: str, package: str, module: str, ctor_id: str | None,
+                   superclass: str | None = None, interfaces: list[str] | None = None) -> _Entry:
     """A lightweight `_Entry` for a NON-emit type the seed provides: only id/kind/name/package/module
     are needed to point a resolved edge at it (module biases same-module resolution); `ctor_id` (its
-    graph constructor, if any) lets an emit file's `new` resolve without the raw type body."""
-    return _Entry(type_id, kind, name, package, RawType(kind=kind, name=name, package=package),
+    graph constructor, if any) lets an emit file's `new` resolve without the raw type body; the
+    supertype names let a typed receiver find a method the type inherits."""
+    raw = RawType(kind=kind, name=name, package=package, superclass=superclass or None, interfaces=list(interfaces or []))
+    return _Entry(type_id, kind, name, package, raw,
                   file_id="", parent_type_id=None, scope_id="", scope_label=None, module=module, seed_ctor_id=ctor_id)
 
 
@@ -198,17 +202,20 @@ def _resolve(raw_files: list[RawFile], project_id: str, seed: "JavaGraphIndex | 
         for name, tuples in seed.method_index.items():
             method_index[name].extend(tuples)
 
+    # Calls resolve first: each Method node records the receiver types its calls were decided by.
+    calls = {e.type_id: _resolve_calls(e, type_index, method_index, imports_by_file.get(e.file_id, {}))
+             for e in emit_entries}
     # Pass 1: nodes + structural edges (so pass 2's cross-refs always have a landing node). EMIT ONLY
     # the emit entries; seed entries exist purely as resolution targets.
     for e in emit_entries:
-        yield from _emit_type_and_members(e)
+        yield from _emit_type_and_members(e, calls[e.type_id])
     # Pass 2: cross-references. `emitted_externs` dedups placeholder nodes across the whole pass
     # so N callers of one JDK/other-repo method MERGE onto a single node (ADR 0004).
     emitted_externs: set[str] = set()
     for e in emit_entries:
         yield from _emit_hierarchy(e, type_index)
         yield from _emit_type_references(e, type_index)
-        yield from _emit_calls(e, type_index, method_index, imports_by_file.get(e.file_id, {}), emitted_externs)
+        yield from _emit_calls(e, calls[e.type_id], emitted_externs)
 
 
 # -- modules & packages --------------------------------------------------------------------
@@ -281,7 +288,7 @@ def _emit_packages(file_packages: list[tuple[str, str, str]], project_id: str) -
 # -- flattening ----------------------------------------------------------------------------
 
 def _flatten(rt: RawType, file_id: str, scope_root: str, parent_type_id: str | None, package: str,
-             entries: list[_Entry], module: str) -> None:
+             entries: list[_Entry], module: str, outer_type_parameters: tuple = ()) -> None:
     """`scope_root` is the file's per-file scope root (its Module for a subproject, else the Project --
     see _scope_root), which the package tier and default-package types nest under, so two modules'
     identically-named packages/types stay distinct."""
@@ -297,9 +304,11 @@ def _flatten(rt: RawType, file_id: str, scope_root: str, parent_type_id: str | N
         scope_id, scope_label = scope_root, ("Module" if module else "Project")
         tid = ids.type_id(scope_id, rt.kind, rt.name, rt.type_parameters)
 
-    entries.append(_Entry(tid, rt.kind, rt.name, package, rt, file_id, parent_type_id, scope_id, scope_label, module=module))
+    entries.append(_Entry(tid, rt.kind, rt.name, package, rt, file_id, parent_type_id, scope_id, scope_label,
+                          module=module, outer_type_parameters=outer_type_parameters))
     for nested in rt.nested_types:
-        _flatten(nested, file_id, scope_root, tid, package, entries, module)
+        _flatten(nested, file_id, scope_root, tid, package, entries, module,
+                 outer_type_parameters + tuple(rt.type_parameters))
 
 
 # -- pass 1: nodes + structural edges ------------------------------------------------------
@@ -331,7 +340,7 @@ def _type_properties(rt: RawType) -> dict:
     return props
 
 
-def _emit_type_and_members(e: _Entry) -> Iterator[GraphNode | GraphEdge]:
+def _emit_type_and_members(e: _Entry, calls: dict | None = None) -> Iterator[GraphNode | GraphEdge]:
     # `module` lets read_java_index reconstruct an incremental stub's module for same-module
     # resolution bias without re-parsing (ADR 0005) -- the only non-id-derivable fact a stub needs.
     yield GraphNode(e.kind, {"id": e.type_id}, {**_type_properties(e.raw_type), "module": e.module})
@@ -346,7 +355,9 @@ def _emit_type_and_members(e: _Entry) -> Iterator[GraphNode | GraphEdge]:
 
     owner_fqcn = _type_fqcn(e)
     for m in e.raw_type.methods:
-        yield from _emit_method(e.type_id, e.kind, m, owner_fqcn, e.file_id)
+        mid = _method_id(e.type_id, m)
+        refs = calls[mid][1] if calls and mid in calls else ()
+        yield from _emit_method(e.type_id, e.kind, m, owner_fqcn, e.file_id, refs)
     for f in e.raw_type.fields:
         yield from _emit_field(e.type_id, e.kind, f)
     for member in e.raw_type.enum_members:
@@ -373,7 +384,8 @@ def _method_id(type_id: str, m: RawMethod) -> str:
     return ids.method_id(type_id, m.name, [p.type for p in m.parameters])
 
 
-def _emit_method(type_id: str, type_label: str, m: RawMethod, owner_fqcn: str, file_id: str) -> Iterator[GraphNode | GraphEdge]:
+def _emit_method(type_id: str, type_label: str, m: RawMethod, owner_fqcn: str, file_id: str,
+                 recv_refs=()) -> Iterator[GraphNode | GraphEdge]:
     mid = _method_id(type_id, m)
     props = {
         "name": m.name,
@@ -389,6 +401,15 @@ def _emit_method(type_id: str, type_label: str, m: RawMethod, owner_fqcn: str, f
         "doc": m.doc,
         "line_start": m.line_start,
         "line_end": m.line_end,
+        # `Type#member` for every type a typed receiver's call was looked up on (the declared type, the
+        # supertypes searched, the supertype names that aren't project types), and `Type#Type` for a
+        # `new Type()` dropped because the project type declares no constructor. Such a call can be dropped
+        # (the type lacks the member) or bound through a supertype, leaving no edge that changes when a
+        # type of that name is added, removed or re-parented, or gains or loses that member -- yet a full
+        # resolve would decide it anew. This is the handle an incremental resync pulls the caller by
+        # (incremental._java_displaced_caller_files). Internal (`_`-prefixed: hidden from query output);
+        # None, not absent, when empty, so a resync clears a stale list.
+        "_recv_refs": sorted(recv_refs) or None,
     }
     # ADR 0004: an externally-visible method carries a project-INDEPENDENT cross-repo key, so a
     # placeholder emitted by another repo's call heals onto it (reconcile). Name-based
@@ -496,7 +517,8 @@ def _pick_method(candidates: list[tuple[str, str, str, str]], e: _Entry) -> str:
 
 
 def _resolve_call(call: RawCall, e: _Entry, member_types: dict[str, str], imports: dict[str, str],
-                  type_index: dict[str, list[_Entry]], method_index: dict[str, list[tuple[str, str, str, str]]]):
+                  type_index: dict[str, list[_Entry]], method_index: dict[str, list[tuple[str, str, str, str]]],
+                  refs: set[str] | None = None):
     """Resolve one call to one of:
       * ``("local", target_method_id, extra_props)`` -- binds to a project Method (as before);
       * ``("extern", _Extern)`` -- a callee we can NAME but that isn't defined here (a JDK/stdlib
@@ -507,10 +529,12 @@ def _resolve_call(call: RawCall, e: _Entry, member_types: dict[str, str], import
 
     `new X()` -> X's constructor. An identifier receiver is typed, in Java's own lookup order: a local
     variable / parameter in scope (its declared type -- an untyped one binds NOTHING rather than a
-    same-named guess), else a field (its declared type), else a type name (a static `Type.m()`); the
-    call then resolves on that type. A bare / `this` call prefers the same type, then same package,
-    then anywhere; an identifier receiver none of the above can type (an inherited field) keeps that
-    best-effort name match."""
+    same-named guess), else a field declared on the calling type (its declared type), else a type name
+    (a static `Type.m()`); the call then resolves on that type or the nearest project supertype that
+    declares the member. A bare / `this` call prefers the same type, then same package, then anywhere;
+    an identifier receiver none of the above can type (an inherited field) keeps that best-effort name
+    match. `refs` collects the `Type#member` keys a typed receiver was decided by (see _emit_method)."""
+    refs = refs if refs is not None else set()
     if call.is_new:
         target = _resolve_target(call.name, type_index, e.package, e.module)
         if target is not None:
@@ -519,7 +543,10 @@ def _resolve_call(call: RawCall, e: _Entry, member_types: dict[str, str], import
                 return "local", _method_id(target.type_id, ctor), {}
             if target.seed_ctor_id:  # a NON-emit target: its constructor id came from the graph seed
                 return "local", target.seed_ctor_id, {}
-            return None  # a project type's implicit/absent constructor -> intra-project, drop
+            # a project type's implicit/absent constructor -> intra-project, drop. No edge then ties the
+            # caller to the type, so the type's removal (a placeholder again) pulls it by this key.
+            refs.add(f"{call.name}#{call.name}")
+            return None
         # `new` of a type not in this project -> external constructor (member = the type's name).
         return _extern_result(call.name, call.name, imports, receiver_type=None)
 
@@ -529,16 +556,17 @@ def _resolve_call(call: RawCall, e: _Entry, member_types: dict[str, str], import
         if call.receiver_local:  # a local/parameter shadows any same-named field
             if call.receiver_type is None:
                 return None  # `var x = foo()` / untyped lambda param: unknown type -> never guess
-            return _resolve_on_type(call.receiver_type, call.name, e, candidates, imports, type_index)
+            return _resolve_on_type(call.receiver_type, call.name, e, candidates, imports, type_index, refs)
         rtype = member_types.get(recv)
         if rtype is not None:
-            return _resolve_on_type(rtype, call.name, e, candidates, imports, type_index)
+            return _resolve_on_type(rtype, call.name, e, candidates, imports, type_index, refs)
         # A bare identifier receiver that isn't a local or a field: a static `Type.method` call when
         # it names a type -- a project type (resolve on it), or an import-bound / known java.lang /
         # capitalized-per-convention external type (a placeholder, never a same-named project method).
+        # A CONSTANT_CASE name is a constant by convention (an inherited `LOG` / `STORE` field), not a type.
         if _resolve_target(recv, type_index, e.package, e.module) is not None or recv in imports \
-                or recv in _JAVA_LANG or recv[:1].isupper():
-            return _resolve_on_type(recv, call.name, e, candidates, imports, type_index)
+                or recv in _JAVA_LANG or (recv[:1].isupper() and not _is_constant_case(recv)):
+            return _resolve_on_type(recv, call.name, e, candidates, imports, type_index, refs)
         # Untypeable (e.g. a field inherited from a superclass): best-effort name match, as before.
         return ("local", _pick_method(candidates, e), {}) if candidates else None
 
@@ -550,34 +578,134 @@ def _resolve_call(call: RawCall, e: _Entry, member_types: dict[str, str], import
     return "local", _pick_method(candidates, e), {}
 
 
+def _is_constant_case(name: str) -> bool:
+    """`LOG`, `DEFAULT_STORE`: Java's naming convention for a constant (a field), never a type's name."""
+    return len(name) > 1 and name.upper() == name and any(ch.isalpha() for ch in name)
+
+
+def _strip_type_args(type_text: str) -> str:
+    """Drop balanced `<...>` type arguments, keeping what follows them: `Outer<String>.Inner` ->
+    `Outer.Inner`, `List<Store>` -> `List`, `Map<K, List<V>>[]` -> `Map[]`."""
+    out, depth = [], 0
+    for ch in type_text:
+        if ch == "<":
+            depth += 1
+        elif ch == ">":
+            depth = max(0, depth - 1)
+        elif depth == 0:
+            out.append(ch)
+    return "".join(out)
+
+
+def _is_java_identifier(segment: str) -> bool:
+    """A legal Java identifier: Unicode letters/digits/`_` (Python's rules) plus `$` (`Store$Impl`)."""
+    return segment.replace("$", "_").isidentifier()
+
+
 def _receiver_head(type_text: str) -> tuple[str, str | None] | None:
-    """`(simple name, written fqcn or None)` of the type a receiver's declared type denotes -- the
-    OUTER type (`List` for `List<Store>`, never a type argument), `("Entry", "java.util.Map.Entry")`
-    for a qualified one. None when no method can be named on it: a primitive, an array, empty text."""
-    head = type_text.split("<", 1)[0].strip()
-    if not head or "[" in type_text.split(">")[-1] or head in _NON_TYPE_TOKENS:
+    """`(simple name, written qualified name or None)` of the type a receiver's declared type denotes --
+    the OUTER type (`List` for `List<Store>`, never a type argument), `("Entry", "Map.Entry")` for a
+    qualified one, `("Inner", "Outer.Inner")` for `Outer<String>.Inner`. None when no method can be named
+    on it: a primitive, an array, empty or unparseable text."""
+    head = "".join(_strip_type_args(type_text).split())
+    if not head or "[" in head or head in _NON_TYPE_TOKENS:
         return None
-    if not _IDENTIFIER_RE.fullmatch(head.replace(".", "_")):
+    segments = head.split(".")
+    if not all(_is_java_identifier(s) for s in segments):
         return None
-    return (head.rsplit(".", 1)[-1], head) if "." in head else (head, None)
+    return (segments[-1], head) if len(segments) > 1 else (head, None)
+
+
+def _pinned_fqcn(simple: str, written: str | None, imports: dict[str, str]) -> str | None:
+    """The fqcn the source pins a receiver type to, or None when only its simple name is known: a
+    fully-qualified `a.b.Foo` as written; `Map.Entry` with `Map` imported -> `java.util.Map.Entry`; a
+    simple name with a single-type import -> the import. An unimported `Outer.Inner` / simple name (same
+    package, a wildcard import, java.lang) isn't pinned."""
+    if written is None:
+        return imports.get(simple)
+    outer, rest = written.split(".", 1)
+    if not outer[:1].isupper():
+        return written
+    outer_fqcn = imports.get(outer)
+    return f"{outer_fqcn}.{rest}" if outer_fqcn else None
+
+
+def _resolve_fqcn(fqcn: str, simple: str, type_index: dict[str, list[_Entry]], e: _Entry) -> _Entry | None:
+    """The project type named `fqcn` (`p.Foo`, or a nested `p.Outer.Inner`), else None -- never a
+    same-named type of another package. A nested type shares its package (its `qualified_name` is
+    `p.Inner`), so its enclosing segments must name project types of that package."""
+    def matches(t: _Entry) -> bool:
+        if t.package and not fqcn.startswith(t.package + "."):
+            return False
+        segments = (fqcn[len(t.package) + 1:] if t.package else fqcn).split(".")
+        return segments[-1] == t.name and all(
+            any(o.package == t.package for o in type_index.get(n, ())) for n in segments[:-1])
+    pool = [t for t in type_index.get(simple, ()) if matches(t)]
+    return _resolve_target(simple, {simple: pool}, e.package, e.module) if pool else None
+
+
+def _supertypes(t: _Entry, type_index: dict[str, list[_Entry]], consulted: set[str]) -> Iterator[_Entry]:
+    """`t`, then its project superclass chain, then the project interfaces those implement or extend,
+    breadth-first -- the order Java finds an inherited method in (a class's method wins over an
+    interface's). Each supertype name resolves as EXTENDS/IMPLEMENTS does; a cycle stops. `consulted`
+    collects every supertype name looked up, project type or not."""
+    seen = {t.type_id}
+    chain = [t]
+    cur = t
+    while cur.raw_type.superclass:
+        consulted.add(cur.raw_type.superclass)
+        sup = _resolve_target(cur.raw_type.superclass, type_index, cur.package, cur.module)
+        if sup is None or sup.type_id in seen:
+            break
+        seen.add(sup.type_id)
+        chain.append(sup)
+        cur = sup
+    yield from chain
+    queue = list(chain)
+    i = 0
+    while i < len(queue):
+        cur = queue[i]
+        i += 1
+        for name in cur.raw_type.interfaces:
+            consulted.add(name)
+            sup = _resolve_target(name, type_index, cur.package, cur.module)
+            if sup is not None and sup.type_id not in seen:
+                seen.add(sup.type_id)
+                queue.append(sup)
+                yield sup
 
 
 def _resolve_on_type(type_text: str, member: str, e: _Entry, candidates: list[tuple[str, str, str, str]],
-                     imports: dict[str, str], type_index: dict[str, list[_Entry]]):
+                     imports: dict[str, str], type_index: dict[str, list[_Entry]], refs: set[str]):
     """Resolve `member` called on a receiver of static type `type_text` (a local's, a parameter's or a
-    field's declared type, or a static call's type name): a PROJECT type -> its own method of that name
-    (or ``None`` if it has none: intra-project dangling, GUARD per ADR 0004); a non-project type -> a
-    placeholder keyed by the type's fqcn (ADR 0004); a type variable / primitive / array -> ``None``."""
+    field's declared type, or a static call's type name): a PROJECT type -> its own method of that name,
+    else the nearest project supertype's (``None`` if none declares it: intra-project dangling, GUARD per
+    ADR 0004); a non-project type -> a placeholder keyed by the type's fqcn (ADR 0004); a type variable
+    (the caller's or an enclosing type's) / primitive / array -> ``None``. A type the source pins to an
+    fqcn (written qualified, or imported) only matches the project type of that fqcn."""
     head = _receiver_head(type_text)
-    if head is None or head[0] in e.raw_type.type_parameters:
+    if head is None or head[0] in e.raw_type.type_parameters or head[0] in e.outer_type_parameters:
         return None
     simple, written = head
-    target_type = _resolve_target(simple, type_index, e.package, e.module)
+    pinned = _pinned_fqcn(simple, written, imports)
+    if pinned is not None:
+        target_type = _resolve_fqcn(pinned, simple, type_index, e)
+    else:
+        target_type = _resolve_target(simple, type_index, e.package, e.module)
+    consulted = {simple}
     if target_type is not None:
-        matches = [c for c in candidates if c[0] == target_type.type_id]
-        return ("local", _pick(matches), {"receiver_type": target_type.name}) if matches else None
-    fqcn = None
-    if written is not None:  # `a.b.Foo` is already an fqcn; `Map.Entry` qualifies its outer type
+        hit = None
+        for owner in _supertypes(target_type, type_index, consulted):
+            consulted.add(owner.name)
+            matches = [c for c in candidates if c[0] == owner.type_id]
+            if matches:
+                hit = "local", _pick(matches), {"receiver_type": target_type.name}
+                break
+        refs.update(f"{n}#{member}" for n in consulted)
+        return hit
+    refs.update(f"{n}#{member}" for n in consulted)
+    fqcn = pinned
+    if fqcn is None and written is not None:  # `a.b.Foo` is already an fqcn; `Map.Entry` qualifies its outer type
         outer, rest = written.split(".", 1)
         fqcn = f"{_fqcn(outer, imports)}.{rest}" if outer[:1].isupper() else written
     return _extern_result(simple, member, imports, receiver_type=simple, fqcn=fqcn)
@@ -599,14 +727,24 @@ def _extern_result(type_simple: str, member: str, imports: dict[str, str], recei
     )
 
 
-def _emit_calls(e: _Entry, type_index: dict[str, list[_Entry]], method_index: dict[str, list[tuple[str, str, str, str]]],
-                imports: dict[str, str], emitted_externs: set[str]) -> Iterator[GraphNode | GraphEdge]:
+def _resolve_calls(e: _Entry, type_index: dict[str, list[_Entry]], method_index: dict[str, list[tuple[str, str, str, str]]],
+                   imports: dict[str, str]) -> dict[str, tuple[list, set[str]]]:
+    """method id -> (each call's resolution, in source order; the `Type#member` keys its typed receivers
+    were decided by)."""
     member_types = {f.name: f.type for f in e.raw_type.fields if f.type}
+    out: dict[str, tuple[list, set[str]]] = {}
+    for m in e.raw_type.methods:
+        refs: set[str] = set()
+        hits = [_resolve_call(call, e, member_types, imports, type_index, method_index, refs) for call in m.calls]
+        out[_method_id(e.type_id, m)] = (hits, refs)
+    return out
+
+
+def _emit_calls(e: _Entry, calls: dict[str, tuple[list, set[str]]], emitted_externs: set[str]) -> Iterator[GraphNode | GraphEdge]:
     for m in e.raw_type.methods:
         mid = _method_id(e.type_id, m)
         emitted: set[str] = set()  # dedup CALLS targets from this method (project id or placeholder id)
-        for call in m.calls:
-            hit = _resolve_call(call, e, member_types, imports, type_index, method_index)
+        for hit in calls[mid][0]:
             if hit is None:
                 continue
             if hit[0] == "local":
