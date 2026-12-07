@@ -138,6 +138,19 @@ All notable changes to Auryn are documented here. The format is based on
 - **Rust incremental: moving a methodless impl no longer leaves a stale `IMPLEMENTS` edge.** Editing
   `impl Marker for Pool {}` into `impl Marker for Other {}` kept `Pool IMPLEMENTS Marker` when `Pool`'s
   own file was not re-synced. The read-back now claims every impl edge the edited file authored.
+- **Rust method IDs distinguish specialized impls.** Written receiver reference qualifiers and
+  generic arguments distinguish impl methods with the same name and signature, so `Slot<u8>::read`
+  and `Slot<String>::read` are two nodes (`..method.read()#impl=%3Cu8%3E`) and each caller reaches
+  only the body for the arguments it spells. The arguments are keyed as written, so two different
+  types brought into scope under the same spelling (`a::Foo` and `b::Foo` in `Slot<Foo>`) still
+  share an id. Ambiguous specialized calls stay unresolved in fast mode. Rust-analyzer can recover
+  their edges during a deep ingest. An incremental resync re-decides an untouched caller when a
+  candidate is added, removed, re-identified or reshaped: a caller bound to a sibling is found by its
+  `CALLS` edge, one left unresolved records the tie (`Slot::read`) in its internal resolution refs
+  (`_resolution_refs`), and a method call on a receiver of unknown type records its name
+  (`*::read`), since every project method of that name decides it. An existing graph picks up the
+  new IDs as their files change; to refresh them all at once, `auryn forget` the repo (this drops its
+  graph, embeddings included) and ingest it again with its original options.
 - **Rust: a call to an external type's method no longer loses its edge when the type is named two
   ways.** `Arc::clone(&a)` made its `extern://rust/Arc::clone` placeholder a `Function` and
   `self.a.clone()` made the same id a `Method`; the node is written once, so the call site whose
