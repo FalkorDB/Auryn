@@ -34,6 +34,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 
 from auryn.core.graph_model import GraphEdge, GraphNode
+from auryn.core.incremental_scoped import RESOLUTION_REFS, resolution_refs_value
 from auryn.ingestors.cpp import ids
 from auryn.ingestors.cpp.raw_model import RawCall, RawFile, RawFunction, RawMethod, RawType, RawUsings
 
@@ -607,20 +608,10 @@ def _parent_kind(e: _Entry) -> str:
     return _KIND_BY_SLUG.get(tail, "Class")
 
 
-# -- resolution refs: the SEAM to the shared core mechanism ---------------------------------------------
+# -- resolution refs (core.incremental_scoped.RESOLUTION_REFS) ------------------------------------------
 # A callable records the lookup keys its call resolution depended on, so an incremental resync can pull the
 # caller when what those keys denote changes (incremental._rebinding_caller_files). C++'s keys are the ids of
-# the project types its calls were resolved through (`receiver_type_keys`, below). The property NAME and the
-# value encoding are deliberately confined to these two definitions: they are to be replaced by the shared
-# core API being lifted from Rust's `_path_refs` (one neutral property + writer/query helpers) -- a one-line
-# swap here and in incremental._callers_by_resolution_refs. `_`-prefixed: hidden from query output.
-RESOLUTION_REFS = "_resolution_refs"
-
-
-def resolution_refs_value(keys) -> list[str] | None:
-    """The property value for a callable's keys: sorted; None (not absent) when empty, so a resync clears a
-    stale list."""
-    return sorted(keys) or None
+# the project types its calls were resolved through.
 
 
 def receiver_type_keys(refs: dict, callable_id: str) -> set[str]:
@@ -1061,7 +1052,7 @@ def _emit_calls(from_label: str, from_id: str, calls, ctx: _CallCtx, type_index,
     (a local's / field's class, a constructed class; not the callable's own) goes into `refs[from_id]`: the
     caller's binding depends on that class's members, so a resync must revisit the caller when the class
     gains, loses or leaves them. It lands on the callable as its hidden resolution refs
-    (see RESOLUTION_REFS and incremental._rebinding_caller_files) -- bookkeeping, not an edge."""
+    (core RESOLUTION_REFS; see incremental._rebinding_caller_files) -- bookkeeping, not an edge."""
     emitted: set[str] = set()
     deps: dict[str, str] = {}
     for call in calls:

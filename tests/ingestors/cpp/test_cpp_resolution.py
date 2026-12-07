@@ -7,6 +7,7 @@ the C-family INCLUDES/macro edges."""
 
 from __future__ import annotations
 
+from auryn.core.incremental_scoped import RESOLUTION_REFS
 from auryn.ingestors.cpp import resolution
 from auryn.ingestors.cpp.file_parser import parse_source
 from auryn.ingestors.cpp.ids import project_id
@@ -491,7 +492,7 @@ def test_callables_record_the_types_their_calls_resolve_through():
         "}"
     )})
     run = next(n for n in nodes if n.label == "Function" and n.properties.get("name") == "run")
-    refs = resolution.RESOLUTION_REFS
+    refs = RESOLUTION_REFS
     assert [_tail({"id": t}) for t in run.properties[refs]] == ["p.struct.other", "p.struct.store"]
     assert next(n for n in nodes if n.properties.get("name") == "none").properties[refs] is None
     assert {t for (f, t) in _edges(edges, "DEPENDS_ON") if "func.run(" in f} == {"p.struct.store"}  # signature only
@@ -502,4 +503,4 @@ def test_a_method_records_types_but_not_its_own_class():
     nodes, _ = _resolve({"h.hpp": _LIB + "namespace p { struct Self { void a(); void b(); Store s_; }; }",
                          "c.cpp": "namespace p { void Self::a() { Self other; other.b(); s_.put(); } }"})
     a = next(n for n in nodes if n.label == "Method" and n.properties.get("name") == "a")
-    assert [_tail({"id": t}) for t in a.properties[resolution.RESOLUTION_REFS]] == ["p.struct.store"]
+    assert [_tail({"id": t}) for t in a.properties[RESOLUTION_REFS]] == ["p.struct.store"]

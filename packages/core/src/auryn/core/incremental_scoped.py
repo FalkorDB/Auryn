@@ -238,15 +238,18 @@ def resolution_refs_value(keys: Iterable[str]) -> list[str] | None:
 
 def resolution_ref_caller_files(writer: GraphWriter, proj_id: str, keys: Iterable[str] = (),
                                 prefixes: Iterable[str] = (),
-                                labels: tuple[str, ...] = ("Function", "Method")) -> set[str]:
+                                labels: tuple[str, ...] = ("Function", "Method"),
+                                id_range: tuple[str, str] | None = None) -> set[str]:
     """File ids defining a callable (`labels`) of project `proj_id` whose `RESOLUTION_REFS` hold any
     of `keys` exactly or start with any of `prefixes`. Empty `keys` and `prefixes` -> empty set, no
     query. Anchored on the project's id range (`proj_id + "/"` ..), with `IS NOT NULL` tested before
-    `any(..)` so callables without refs are skipped cheaply. Run it against the pre-edit graph."""
+    `any(..)` so callables without refs are skipped cheaply. Run it against the pre-edit graph.
+    `id_range` = (lo, hi) overrides that range for a language whose ids don't all sit under `proj_id + "/"`
+    (C++'s global-namespace symbols are `<proj>.func.f()`)."""
     keys, prefixes = sorted(set(keys)), sorted(set(prefixes))
     if not keys and not prefixes:
         return set()
-    lo, hi = _range(proj_id + "/")
+    lo, hi = id_range if id_range is not None else _range(proj_id + "/")
     label_pred = " OR ".join(f"x:{label}" for label in labels)
     if prefixes:
         match = f"any(r IN x.{RESOLUTION_REFS} WHERE r IN $keys OR any(p IN $prefixes WHERE r STARTS WITH p))"
