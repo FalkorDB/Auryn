@@ -72,8 +72,10 @@ def method_id(owner_type_id: str, name: str, param_types: list[str], trait_name:
 
     Empty components preserve the position of the Self, trait, and alias arguments; trailing empty
     ones are dropped, so an id never ends in `:` (which `ask` would read as sentence punctuation).
-    Components are lowercased like the name and parameter types. Methods with no specialization
-    retain the base ID and optional trait suffix.
+    Components keep their written case, unlike the name and parameter types: those never decide
+    between two Rust items (there is no overloading), while these are the only thing telling
+    `impl Value<'A'>` from `impl Value<'a'>`. Methods with no specialization retain the base ID and
+    optional trait suffix.
     """
     signature = ",".join((t or "").lower() for t in param_types)
     base = f"{owner_type_id}.method.{name.lower()}({signature})"
@@ -84,7 +86,7 @@ def method_id(owner_type_id: str, name: str, param_types: list[str], trait_name:
         parts = list(specialization)
         while not parts[-1]:
             parts.pop()
-        encoded = ":".join(quote(args.lower(), safe="") for args in parts)
+        encoded = ":".join(quote(args, safe="") for args in parts)
         base = f"{base}{IMPL_SPECIALIZATION_MARKER}{encoded}"
     return base
 
