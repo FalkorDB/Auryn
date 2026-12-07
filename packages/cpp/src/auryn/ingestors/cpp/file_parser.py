@@ -39,6 +39,7 @@ from pathlib import Path
 from auryn.core.docstrings import leading_comment
 from auryn.ingestors.cpp.grammar import new_parser
 from auryn.ingestors.cpp.raw_model import (
+    ANCHOR,
     RawBase,
     RawCall,
     RawField,
@@ -409,7 +410,7 @@ def parse_source(source: bytes, path_label: str, parser=None) -> RawFile:
 
         def add(call: RawCall) -> None:
             key = (call.name, call.receiver, call.scope, call.qualifier, call.is_new, call.receiver_type,
-                   call.type_guess, call.arrow, call.usings)
+                   call.type_guess, call.arrow, call.ambiguous_args, call.usings)
             if call.name and key not in seen:
                 seen.add(key)
                 out.append(call)
@@ -446,8 +447,13 @@ def parse_source(source: bytes, path_label: str, parser=None) -> RawFile:
             _n, depth, ref = declarator_shape(d)
             if ctor_type and not depth and not ref and value is not None and \
                     value.type in ("argument_list", "initializer_list", "parameter_list"):
+                # `Widget w(buf);` vs `Widget make(Arg);`: a bare name that isn't a local may be a type
+                ambiguous = tuple(txt(p.named_children[0]) for p in value.named_children
+                                  if value.type == "parameter_list" and len(p.named_children) == 1
+                                  and p.named_children[0].type in ("type_identifier", "qualified_identifier")
+                                  and not any(txt(p.named_children[0]) in sc for sc in scopes))
                 add(RawCall(name=simple_type_name(ctor_type), is_new=True, receiver_type=ctor_type,
-                            usings=body_usings[-1]))
+                            ambiguous_args=ambiguous, usings=body_usings[-1]))
             if is_auto and value is not None and value.type == "compound_literal_expression":
                 t = class_type_text(value.child_by_field_name("type"))  # `auto w = Widget{..}` constructs too
                 if t:
@@ -493,9 +499,12 @@ def parse_source(source: bytes, path_label: str, parser=None) -> RawFile:
                     add(RawCall(name=txt(fld), receiver_type="", arrow=arrow))
             elif fn is not None and fn.type == "qualified_identifier":
                 segs, final = split_qualified(fn)
+                # `::lib::Client::make()`: tree-sitter gives the leading `::` no scope; keep it, the call is global
+                root = "::" if fn.child_by_field_name("scope") is None else ""
                 if final:
                     add(RawCall(name=final, scope=segs[-1] if segs else None,
-                                qualifier="::".join(segs) if len(segs) > 1 else None, usings=body_usings[-1]))
+                                qualifier=root + "::".join(segs) if len(segs) > 1 or (root and segs) else None,
+                                usings=body_usings[-1]))
 
         _POP = object()
         stack: list = list(reversed(body.children))
@@ -544,8 +553,16 @@ def parse_source(source: bytes, path_label: str, parser=None) -> RawFile:
             stack.extend(reversed(children))
         return out
 
-    def with_usings(base: RawUsings, nodes) -> RawUsings:
-        """`base` extended by `using namespace X;` / `using X::Y;` / `namespace A = X::Y;` nodes."""
+    def anchored(written: str, ns_path: list[str] | None) -> str:
+        """A namespace-scope `using` / alias target, kept to the scope it was declared in (raw_model.ANCHOR):
+        rooted at file scope, anchored inside a namespace, as written in a body (`ns_path` None)."""
+        if ns_path is None or written.startswith("::"):
+            return written
+        return "::" + "::".join([*ns_path, ANCHOR, written]) if ns_path else "::" + written
+
+    def with_usings(base: RawUsings, nodes, ns_path: list[str] | None = None) -> RawUsings:
+        """`base` extended by `using namespace X;` / `using X::Y;` / `namespace A = X::Y;` nodes, declared in
+        namespace `ns_path` (None: in a callable's body)."""
         directives, decls, aliases = list(base.directives), list(base.declarations), list(base.aliases)
         for n in nodes:
             if n.type == "namespace_alias_definition":
@@ -559,19 +576,20 @@ def parse_source(source: bytes, path_label: str, parser=None) -> RawFile:
                     written = txt(target).replace(" ", "")
                     head, sep, rest = written.partition("::")
                     expanded = next((t for a, t in reversed(aliases) if a == head), None)
-                    aliases.append((txt(name), f"{expanded}{sep}{rest}" if expanded else written))
+                    aliases.append((txt(name), f"{expanded}{sep}{rest}" if expanded else anchored(written, ns_path)))
                 continue
             target = next((c for c in n.named_children), None)
             if target is None:
                 continue
-            text = txt(target).replace(" ", "").lstrip(":")
+            text = txt(target).replace(" ", "")
             if any(not c.is_named and c.type == "namespace" for c in n.children):
-                directives.append(text)
-            elif "::" in text:
-                # `using fs::path;` under `namespace fs = std::filesystem;` imports std::filesystem::path
+                directives.append(text.lstrip(":"))
+            elif "::" in text.lstrip(":"):
+                # `using fs::path;` under `namespace fs = std::filesystem;` imports std::filesystem::path; a
+                # rooted `using ::lib::Client;` names the global one
                 head, _, rest = text.partition("::")
-                expanded = next((t for a, t in reversed(aliases) if a == head), None)
-                decls.append(f"{expanded}::{rest}" if expanded else text)
+                expanded = next((t for a, t in reversed(aliases) if a == head), None) if head else None
+                decls.append(f"{expanded}::{rest}" if expanded else anchored(text, ns_path))
         return RawUsings(_last_wins(directives), _last_wins(decls), _last_wins(aliases))
 
     # -- members -------------------------------------------------------------------------
@@ -769,7 +787,7 @@ def parse_source(source: bytes, path_label: str, parser=None) -> RawFile:
         for child in node.children:
             kind = child.type
             if kind in ("using_declaration", "namespace_alias_definition"):
-                usings = with_usings(usings, [child])
+                usings = with_usings(usings, [child], ns_path)
                 continue
             if kind == "namespace_definition":
                 name_node = child.child_by_field_name("name")

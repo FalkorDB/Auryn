@@ -229,7 +229,10 @@ def _rebinding_caller_files(writer: GraphWriter, proj_id: str, raws, removed_fil
         are DEPENDS_ON / EXTENDS edges, so those dependents are pulled too (a field's via its owner).
       - a NEW free function shares its name with an existing one (`app::helper` next to `::helper`): the
         existing one's callers re-pick; or with a placeholder (`extern://cpp/helper`): its callers bind it; or
-        with a class whose constructor a `Widget(1)` bound for want of a function (`constructor_name_key`).
+        with a class whose constructor a `Widget(1)` bound for want of a function (`constructor_name_key`). A
+        qualified definition whose owner is no class (`void app::f() {}`) counts as a new free function.
+      - a NEW class takes over a call that named no class of its name: a `Q::f()` bound to namespace Q's
+        function, a vexing-parse `Widget w(Q);` read as a construction (`type_name_key`).
     Each refs lookup (core `resolution_ref_caller_files`) runs only when the emit set adds or drops such a symbol."""
     # Every id of this project: a global-namespace symbol is `<proj>.class.x`, a namespaced one `<proj>/namespace/..`
     # ('.' and '/' are adjacent code points, so one range holds both and nothing else).
@@ -247,6 +250,19 @@ def _rebinding_caller_files(writer: GraphWriter, proj_id: str, raws, removed_fil
                 ids.method_id(e.type_id, m.name, [p.type for p in m.params]) for m in e.raw_type.methods)
         for fn in raw.functions:
             function_names[resolution._make_func_rec(fn, proj_id).function_id] = fn.name
+    # A qualified definition whose owner is no class (`void app::Widget2(int) {}`) is a namespace's free
+    # function -- resolution's own classification: no project type of the owner's name, here or in the graph.
+    owner_names = sorted({md.owner_name for raw in raws for md in raw.member_defs if md.owner_name})
+    class_names = set(type_names.values())
+    if owner_names:
+        class_names |= {str(n) for (n,) in writer.ro_query(
+            f"MATCH (t) WHERE t.name IN $names AND {_TYPE_LABEL_PRED} AND t.id >= $lo AND t.id < $hi RETURN DISTINCT t.name",
+            {"names": owner_names, "lo": lo, "hi": hi}).result_set}
+    for raw in raws:
+        for md in raw.member_defs:
+            if md.owner_name and md.owner_name not in class_names:
+                fn = resolution._method_to_function(md, resolution._join_ns([md.namespace, *md.owner_scope[:-1]]))
+                function_names[resolution._make_func_rec(fn, proj_id).function_id] = fn.name
     wanted = sorted(set(type_names) | set(function_names) | {m for ms in methods_by_type.values() for m in ms})
     existing: set[str] = set()
     for i in range(0, len(wanted), 1000):
@@ -278,6 +294,10 @@ def _rebinding_caller_files(writer: GraphWriter, proj_id: str, raws, removed_fil
             f"MATCH (t) WHERE t.name IN $names AND {_TYPE_LABEL_PRED} AND t.id >= $lo AND t.id < $hi "
             "AND NOT t.id IN $new RETURN t.id",
             {"names": sorted({type_names[t] for t in new_types}), "new": new_types, "lo": lo, "hi": hi}).result_set)
+        # ...and a class whose arrival rebinds a call that named no class of its name: a `Q::f()` bound to
+        # namespace Q's function, a vexing-parse construction whose argument it is (resolution.type_name_key)
+        out |= resolution_ref_caller_files(
+            writer, proj_id, keys={resolution.type_name_key(type_names[t]) for t in new_types})
         if rivals:
             out |= resolution_ref_caller_files(writer, proj_id, keys=rivals)
             for q in ("MATCH (x)-[:DEPENDS_ON|EXTENDS]->(t) MATCH (f:File)-[:DEFINES|DECLARES]->(x) RETURN DISTINCT f.id",

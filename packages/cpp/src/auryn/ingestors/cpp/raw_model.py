@@ -50,6 +50,10 @@ class RawCall:
     """`receiver_type` came from `auto x = Foo(..)`, which is a constructor only if `Foo` is a type (it
     may be a function). Resolution trusts it only when it names a project type."""
     arrow: bool = False  # the member call was made through `->` (pointer / smart-pointer receiver)
+    ambiguous_args: tuple[str, ...] = ()
+    """For a constructor call read off the most vexing parse (`Widget w(buf);`): the bare or qualified
+    names in its `(..)` that are not locals. Each may be a value (a construction) or a type (`Widget
+    make(Arg);` declares a function); resolution constructs nothing when one names a project type."""
     usings: RawUsings | None = None
     """The lookup context `receiver_type` was written in, when a `using` / namespace alias in the
     callable's BODY is in effect there: the local's declaration point for a local, the call itself for a
@@ -95,7 +99,14 @@ class RawUsings:
 
     directives: tuple[str, ...] = ()  # "std"
     declarations: tuple[str, ...] = ()  # "std::string"
-    aliases: tuple[tuple[str, str], ...] = ()  # ("fs", "std::filesystem")
+    aliases: tuple[tuple[str, str], ...] = ()  # ("fs", "::std::filesystem")
+
+
+# A namespace-scope `using` / alias target is looked up where it is DECLARED, not where it is used. One
+# declared at file scope is stored rooted (`::lib`); one declared inside `app` as `::app::<ANCHOR>::lib`:
+# `lib` looked up from `app`'s scopes, innermost first (resolution._lookup_heads). A body `using` stays as
+# written: its lookup scope is the caller's own.
+ANCHOR = "__auryn_from__"
 
 
 @dataclass

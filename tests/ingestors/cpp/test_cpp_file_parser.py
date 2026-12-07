@@ -348,8 +348,8 @@ def test_calls_carry_the_receivers_declared_type_by_scope():
     assert ("go", "other", None, False, False, False) in got          # not a local: a field, maybe
     assert ("Foo", None, "Foo", False, False, True) in got            # `Foo built(1, 2)` constructs
     assert fn.type_parameters == ["T"]
-    assert fn.usings.declarations == ("lib::Client",)
-    assert fn.usings.aliases == (("fs", "std::filesystem"),)
+    assert fn.usings.declarations == ("::lib::Client",)  # a file-scope import, rooted where it was declared
+    assert fn.usings.aliases == (("fs", "::std::filesystem"),)
     assert fn.usings.directives == ()               # a body `using` is block-scoped: not the callable's...
     baz = next(c for c in fn.calls if c.receiver_type == "Baz")
     assert baz.usings.directives == ("std",)        # ...it rides on the locals declared after it

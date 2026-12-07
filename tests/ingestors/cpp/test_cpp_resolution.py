@@ -628,3 +628,85 @@ def test_constructor_fallback_records_its_name():
     nodes, _ = _resolve({"c.cpp": "struct Widget { Widget(int); };\nnamespace app { void run() { Widget(1); } }"})
     run = next(n for n in nodes if n.label == "Function" and n.properties.get("name") == "run")
     assert constructor_name_key("Widget") in run.properties[RESOLUTION_REFS]
+
+
+def test_dependent_qualified_call_binds_nothing():
+    _, edges = _resolve({"c.cpp": "void go();\ntemplate <class T> void run() { T::go(); }"})
+    assert _calls_from(edges, "func.run(") == {}  # neither ::go nor extern://cpp/T::go
+
+
+def test_qualified_call_never_binds_by_bare_name():
+    _, edges = _resolve({"c.cpp": (
+        "namespace other { void size(); void create(); }"
+        "struct Client { void send(); };"
+        "void f() { std::string::size(); Client::create(); other::size(); }"
+    )})
+    assert set(_calls_from(edges, "func.f(")) == {  # Client has no create(): nothing, not other::create
+        "extern://cpp/std::string::size", "other.func.size()"}
+
+
+def test_this_call_stops_at_the_class():
+    _, edges = _resolve({"c.cpp": "void m();\nstruct A { void run() { this->m(); } };"})
+    assert _calls_from(edges, "method.run(") == {}  # not ::m, not extern://cpp/m
+
+
+_TWO_LIBS = ("namespace lib { struct Client { static void make(); void send(); }; }"
+             "namespace app { namespace lib { struct Client { static void make(); void send(); }; } }")
+
+
+def test_leading_scope_operator_call_is_global():
+    _, edges = _resolve({"c.cpp": _TWO_LIBS + "namespace app { void run() { ::lib::Client::make(); } }"})
+    assert set(_calls_from(edges, "app.func.run(")) == {"lib.struct.client.method.make()"}
+
+
+def test_leading_scope_operator_using_declaration_is_global():
+    _, edges = _resolve({"c.cpp": _TWO_LIBS + "namespace app { using ::lib::Client; void use(Client& c) { c.send(); } }"})
+    assert set(_calls_from(edges, "app.func.use(")) == {"lib.struct.client.method.send()"}
+
+
+def test_namespace_alias_is_looked_up_where_it_is_declared():
+    _, edges = _resolve({"c.cpp": (
+        "namespace lib { struct Client { void send(); }; }"
+        "namespace svc = lib;"
+        "namespace app { namespace lib { struct Client { void send(); }; }"
+        " void run(svc::Client& c) { c.send(); } }"
+    )})
+    assert set(_calls_from(edges, "app.func.run(")) == {"lib.struct.client.method.send()"}  # not app::lib's
+
+
+def test_unqualified_type_searches_enclosing_scopes_first():
+    _, edges = _resolve({"c.cpp": (
+        "namespace aaa { struct Client { void send(); }; }"
+        "namespace app { struct Client { void send(); }; namespace ui { void run(Client& c) { c.send(); } } }"
+        "struct Client { void send(); };"
+        "namespace x { void amb(Client& c) { c.send(); } }"
+    )})
+    assert set(_calls_from(edges, "app::ui.func.run(")) == {"app.struct.client.method.send()"}
+    assert set(_calls_from(edges, "x.func.amb(")) == {"~.struct.client.method.send()"}  # the global one
+
+
+def test_ambiguous_unqualified_type_binds_nothing():
+    _, edges = _resolve({"c.cpp": (
+        "namespace aaa { struct Client { void send(); }; }"
+        "namespace bbb { struct Client { void send(); }; }"
+        "namespace app { void run(Client& c) { c.send(); } }"
+    )})
+    assert _calls_from(edges, "app.func.run(") == {}
+
+
+def test_auto_from_a_function_call_is_not_a_constructor_guess():
+    _, edges = _resolve({"c.cpp": (
+        "struct Widget { void go(); };"
+        "namespace app { int Widget(int); void run() { auto x = Widget(1); x.go(); } }"
+    )})
+    assert set(_calls_from(edges, "app.func.run(")) == {"app.func.widget(int)"}  # no ::Widget::go
+
+
+def test_vexing_parse_with_a_type_argument_declares_a_function():
+    _, edges = _resolve({"c.cpp": (
+        "struct Arg {}; struct Widget { Widget(int); };"
+        "void decl() { Widget make(Arg); }"
+        "void built(int buf) { Widget w(buf); }"
+    )})
+    assert _calls_from(edges, "func.decl(") == {}
+    assert set(_calls_from(edges, "func.built(")) == {"~.struct.widget.method.widget(int)"}

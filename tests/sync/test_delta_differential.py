@@ -1052,7 +1052,9 @@ def _build_cpp(repo: GitRepo) -> list[str]:
     leaves again. c13-c17: re-bindings no removed id and no direct #include leads to -- a class reached only
     through a TRANSITIVE include gains a member and then leaves the project, a same-named class and free
     function in the caller's own namespace displace the global ones, and a class named through a namespace
-    alias enters the project; c18 a free function takes over a `Widget2(1)` constructor call.
+    alias enters the project; c18 a free function takes over a `Widget2(1)` constructor call, c19 the same
+    through a qualified definition; c20 a class displaces a `Q::f()` namespace-function binding; c21 a
+    vexing-parse argument becomes a type.
     `test_cpp_member_call_corpus_binds_as_claimed` pins what each hop binds."""
     shas = []
 
@@ -1256,7 +1258,8 @@ def _build_cpp(repo: GitRepo) -> list[str]:
         "wuse.cc": '#include "ext/all.hpp"\nint wuse() { ext::Widget w; return w.spin() + w.later(); }\n',
         "wmiss.cc": '#include "ext/all.hpp"\nint wmiss() { ext::Widget w; return w.never(); }\n',
         "common.hpp": ("#pragma once\nclass Gadget {\npublic:\n  void m();\n};\nvoid helper();\n"
-                       "class Widget2 {\npublic:\n  Widget2(int n);\n};\n"),
+                       "class Widget2 {\npublic:\n  Widget2(int n);\n};\n"
+                       "class Widget3 {\npublic:\n  Widget3(int n);\n};\n"),
         # `Widget2(1)` binds the constructor only for want of a function named Widget2 (see c18)
         "app4.cc": '#include "common.hpp"\nnamespace app {\nvoid run4() { Widget2(1); }\n}\n',
         "app.cc": '#include "common.hpp"\nnamespace app {\nvoid run() { Gadget g; g.m(); helper(); }\n}\n',
@@ -1265,6 +1268,12 @@ def _build_cpp(repo: GitRepo) -> list[str]:
         # a call no project function answers yet: the bare placeholder extern://cpp/helper2
         "app3.cc": "namespace app {\nint run3() { return helper2(); }\n}\n",
         "alias.cc": "namespace al = ext2;\nint al_use() { auto g = al::Gizmo(3); return g.go(); }\n",
+        # c19-c21 setups: a constructor call a qualified DEFINITION will take over, a `Q::f()` bound to namespace
+        # Q's function, and a vexing-parse construction whose argument isn't a type yet
+        "app5.cc": '#include "common.hpp"\nnamespace app {\nvoid run5() { Widget3(1); }\n}\n',
+        "qf.hpp": "#pragma once\nnamespace Q {\nvoid f();\n}\n",
+        "app6.cc": '#include "qf.hpp"\nnamespace app {\nvoid run6() { Q::f(); }\n}\n',
+        "app7.cc": '#include "common.hpp"\nnamespace app {\nvoid run7() { Widget2 w(Arg7); }\n}\n',
     })
     shas.append(repo.commit("c13 callers behind a transitive include, global names, an aliased class"))
 
@@ -1296,6 +1305,20 @@ def _build_cpp(repo: GitRepo) -> list[str]:
     # caller's recorded constructor-call name finds it.
     repo.write({"app_fn.hpp": "#pragma once\nnamespace app {\nvoid Widget2(int n);\n}\n"})
     shas.append(repo.commit("c18 a free function takes over a constructor-bound call"))
+
+    # The same through a QUALIFIED definition `void app::Widget3(int)` (a member def whose owner is no class):
+    # the added-function scan must classify it as resolution does to find run5()'s constructor-call name.
+    repo.write({"app_fn2.cc": "void app::Widget3(int n) {}\n"})
+    shas.append(repo.commit("c19 a qualified free-function definition takes over a constructor-bound call"))
+
+    # A class app::Q appears in a header nobody includes: run6()'s `Q::f()` now names app::Q::f, not the
+    # namespace function ::Q::f it is bound to -- only the caller's recorded type name finds it.
+    repo.write({"app_q.hpp": "#pragma once\nnamespace app {\nclass Q {\npublic:\n  static void f();\n};\n}\n"})
+    shas.append(repo.commit("c20 a class displaces a qualified free-function binding"))
+
+    # Arg7 becomes a type: `Widget2 w(Arg7);` now declares a function, so run7() constructs nothing.
+    repo.write({"arg7.hpp": "#pragma once\nclass Arg7 {};\n"})
+    shas.append(repo.commit("c21 a vexing-parse argument becomes a type"))
 
     return shas
 
@@ -1358,7 +1381,7 @@ def test_backward_and_leap_walk_matches_full(corpus, falkordb_connection):
 
 
 def test_cpp_member_call_corpus_binds_as_claimed(tmp_path, falkordb_connection):
-    """The c9-c17 hops are only a meaningful incremental==full check if a full ingest binds what each hop
+    """The c9-c21 hops are only a meaningful incremental==full check if a full ingest binds what each hop
     claims; an implementation that drops every receiver-typed edge would otherwise pass vacuously."""
     from auryn.core.graph_client import GraphWriter
 
@@ -1388,8 +1411,15 @@ def test_cpp_member_call_corpus_binds_as_claimed(tmp_path, falkordb_connection):
         16: ({("func.al_use(", "ext2.class.gizmo.method.gizmo(int)"), ("func.al_use(", "ext2.class.gizmo.method.go()"),
               ("app.func.run4(", "diff_cpp.class.widget2.method.widget2(int)")},
              set()),
-        17: ({("app.func.run4(", "namespace/app.func.widget2(int)")},
+        17: ({("app.func.run4(", "namespace/app.func.widget2(int)"),
+              ("app.func.run5(", "diff_cpp.class.widget3.method.widget3(int)"),
+              ("app.func.run6(", "namespace/q.func.f()"),
+              ("app.func.run7(", "diff_cpp.class.widget2.method.widget2(int)")},
              {("app.func.run4(", "diff_cpp.class.widget2.method.widget2(int)")}),
+        18: ({("app.func.run5(", "diff_cpp.func.widget3(int)")},
+             {("app.func.run5(", "diff_cpp.class.widget3.method.widget3(int)")}),
+        19: ({("app.func.run6(", "namespace/app.class.q.method.f()")}, {("app.func.run6(", "namespace/q.func.f()")}),
+        20: (set(), {("app.func.run7(", "diff_cpp.class.widget2.method.widget2(int)")}),
     }
     for i, (present, absent) in expected.items():
         g = fresh_graph(falkordb_connection, "cpp_claims")

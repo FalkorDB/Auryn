@@ -26,6 +26,14 @@ All notable changes to Auryn are documented here. The format is based on
   read in the class's own context. A template parameter shadows an import. A `using namespace`
   directive is not applied, since it can't say where a name comes from. A written qualifier must
   match: `std::string` never lands on a project `string`, and `::Client` never lands on `app::Client`.
+  Names are looked up the way C++ does it: relative to the caller's enclosing namespaces and classes,
+  innermost first, then globally. A leading `::` is kept on calls and using-declarations, and a
+  namespace-scope alias or using-declaration resolves from the scope where it was declared. An
+  unqualified type found in no enclosing scope binds only when it is the project's single type of that
+  name. A qualified call never falls back to a same-named function in another namespace; a dependent
+  `T::m()`, a `this->m()` the class doesn't declare, and a `Q::m()` on a project class without `m` bind
+  nothing. `auto x = Widget(1)` types `x` only when the call constructs a `Widget`, not when a function
+  named `Widget` answers it, and `Widget make(Arg);` with a project type `Arg` declares a function.
   When the type can't be read (`auto x = obj.get()`, `a.b.m()`, `get().m()`, a template parameter)
   the call binds nothing: it no longer falls back to a same-named method of the calling class or a
   project free function, or to a bare `extern://cpp/m` placeholder. A callable now records, in a
