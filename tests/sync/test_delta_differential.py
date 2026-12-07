@@ -1178,6 +1178,8 @@ def _build_cpp(repo: GitRepo) -> list[str]:
         "app.cc": '#include "common.hpp"\nnamespace app {\nvoid run() { Gadget g; g.m(); helper(); }\n}\n',
         # only a local of the global class: no DEPENDS_ON / EXTENDS ties it to ::Gadget -- only its resolution refs
         "app2.cc": '#include "common.hpp"\nnamespace app {\nvoid run2() { Gadget g; g.m(); }\n}\n',
+        # a call no project function answers yet: the bare placeholder extern://cpp/helper2
+        "app3.cc": "namespace app {\nint run3() { return helper2(); }\n}\n",
         "alias.cc": "namespace al = ext2;\nint al_use() { auto g = al::Gizmo(3); return g.go(); }\n",
     })
     shas.append(repo.commit("c13 callers behind a transitive include, global names, an aliased class"))
@@ -1196,7 +1198,7 @@ def _build_cpp(repo: GitRepo) -> list[str]:
     # app::Gadget / app::helper appear in a header nobody includes: run() (in namespace app) now prefers
     # them over the global ones it is bound to, though nothing it points at was removed.
     repo.write({"app_gadget.hpp": (
-        "#pragma once\nnamespace app {\nclass Gadget {\npublic:\n  void m();\n};\nvoid helper();\n}\n")})
+        "#pragma once\nnamespace app {\nclass Gadget {\npublic:\n  void m();\n};\nvoid helper();\nint helper2();\n}\n")})
     shas.append(repo.commit("c16 same-named class + free function in the caller's namespace"))
 
     # ext2::Gizmo enters the project: `al::Gizmo(3)` was the placeholder extern://cpp/ext2::Gizmo (the alias
@@ -1283,13 +1285,14 @@ def test_cpp_member_call_corpus_binds_as_claimed(tmp_path, falkordb_connection):
         11: ({("func.use(", "extern://cpp/ext::Thing::go"), ("func.use(", "extern://cpp/ext::Thing::Thing")}, set()),
         12: ({("func.wuse(", "ext.class.widget.method.spin()"), ("app.func.run(", "diff_cpp.class.gadget.method.m()"),
               ("app.func.run(", "diff_cpp.func.helper()"), ("func.al_use(", "extern://cpp/ext2::Gizmo"),
-              ("app.func.run2(", "diff_cpp.class.gadget.method.m()")},
+              ("app.func.run2(", "diff_cpp.class.gadget.method.m()"), ("app.func.run3(", "extern://cpp/helper2")},
              {("func.wuse(", "ext.class.widget.method.later()")}),
         13: ({("func.wuse(", "ext.class.widget.method.later()")}, set()),
         14: ({("func.wmiss(", "extern://cpp/ext::Widget::never")}, set()),
         15: ({("app.func.run(", "namespace/app.class.gadget.method.m()"),
               ("app.func.run(", "namespace/app.func.helper()"),
-              ("app.func.run2(", "namespace/app.class.gadget.method.m()")},
+              ("app.func.run2(", "namespace/app.class.gadget.method.m()"),
+              ("app.func.run3(", "namespace/app.func.helper2()")},
              {("app.func.run(", "diff_cpp.class.gadget.method.m()"),
               ("app.func.run2(", "diff_cpp.class.gadget.method.m()")}),
         16: ({("func.al_use(", "ext2.class.gizmo.method.gizmo(int)"), ("func.al_use(", "ext2.class.gizmo.method.go()")},

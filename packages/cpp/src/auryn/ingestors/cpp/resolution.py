@@ -670,10 +670,18 @@ def _cpp_origin(qualified: str) -> str:
 def _external_free_call(call: RawCall, usings: RawUsings | None = None) -> str | None:
     """The qualified free-function name for an unresolved call we can name across repos (ADR 0004),
     or None for a constructor / member call, which can't be a free function. A namespace alias in the
-    qualifier is expanded (`fs::exists` -> `std::filesystem::exists`), so the key names the real scope."""
+    qualifier is expanded (`fs::exists` -> `std::filesystem::exists`) and a using-declaration applied
+    (`using lib::helper; helper()` -> `lib::helper`, `using lib::Client; Client::create()` ->
+    `lib::Client::create`), over the WHOLE written qualifier (`a::b::f`, not `b::f`)."""
     if call.is_new or call.receiver_type is not None or (call.receiver is not None and call.receiver != "this"):
         return None
-    return _canonical_type(f"{call.scope}::{call.name}", usings) if call.scope else call.name
+    return _canonical_type(_written_callee(call), usings)
+
+
+def _written_callee(call: RawCall) -> str:
+    """`A::B::f` for a qualified call (its whole written scope), `f` for a bare one."""
+    qualifier = call.qualifier or call.scope
+    return f"{qualifier}::{call.name}" if qualifier else call.name
 
 
 def _external_function_node(qualified: str) -> GraphNode:
@@ -853,7 +861,8 @@ def _static_type(type_text: str | None, arrow: bool, generics) -> str | None:
 def _canonical_type(written: str, usings: RawUsings | None, generics: frozenset = frozenset()) -> str:
     """A written type name made as certain as the source allows: a namespace alias in its head is
     expanded (`fs::path` -> `std::filesystem::path`) and an unqualified name brought in by a using-
-    declaration is qualified (`using lib::Widget;` -> `lib::Widget`), the latest one in scope winning. A
+    declaration is qualified (`using lib::Widget;` -> `lib::Widget`, `Widget::Handle` ->
+    `lib::Widget::Handle`), the latest one in scope winning. A
     `using namespace` directive is NOT applied: it can't say which namespace a name came from, and the
     name keys a shared node. A template parameter (`generics`) shadows any import of the same name, and a
     globally qualified `::Foo` is already exact."""
@@ -865,10 +874,9 @@ def _canonical_type(written: str, usings: RawUsings | None, generics: frozenset 
     for alias, target in reversed(usings.aliases):
         if segs[0] == alias and len(segs) > 1:
             return "::".join([target, *segs[1:]])
-    if len(segs) == 1:
-        for decl in reversed(usings.declarations):
-            if decl.rsplit("::", 1)[-1] == written:
-                return decl
+    for decl in reversed(usings.declarations):  # `Widget` / `Widget::Handle` after `using lib::Widget;`
+        if decl.rsplit("::", 1)[-1] == segs[0]:
+            return "::".join([decl, *segs[1:]])
     return written
 
 
@@ -963,8 +971,8 @@ def _resolve_call(call: RawCall, ctx: _CallCtx, type_index, method_index: dict[s
         fns = function_index.get(call.name)  # `ns::free_function()`
         if fns:
             return "Function", _pick_function(fns, ctx.namespace), {}
-        target = _project_type(_canonical_type(f"{call.scope}::{call.name}", usings, ctx.generics),
-                               ctx.namespace, type_index)
+        target = _project_type(_canonical_type(_written_callee(call), usings, ctx.generics), ctx.namespace,
+                               type_index)
         return _constructor(target, method_index, deps) if target is not None else None  # `ns::Foo(..)`
 
     if call.receiver_type is not None or (call.receiver is not None and call.receiver != "this"):
@@ -987,6 +995,8 @@ def _resolve_call(call: RawCall, ctx: _CallCtx, type_index, method_index: dict[s
         return None  # a project type without this member (inherited, or dangling): no edge, as Java
 
     # bare or `this` call: prefer the same type's method (implicit this), then a free function.
+    if call.receiver is None and call.name in ctx.generics:
+        return _NO_TARGET  # `T()` of a template parameter: a dependent construction, no class to bind
     if ctx.current_type_id is not None:
         same = [c for c in method_index.get(call.name, []) if c.owner_type_id == ctx.current_type_id]
         if same:

@@ -84,6 +84,24 @@ def _last_wins(items: list) -> tuple:
     return tuple(reversed(dict.fromkeys(reversed(items))))
 
 
+def _merged(base: RawUsings | None, extra: RawUsings | None) -> RawUsings:
+    """`base` followed by `extra` (later wins)."""
+    if extra is None or extra == _NO_USINGS:
+        return base or _NO_USINGS
+    if base is None or base == _NO_USINGS:
+        return extra
+    return RawUsings(_last_wins([*base.directives, *extra.directives]),
+                     _last_wins([*base.declarations, *extra.declarations]),
+                     _last_wins([*base.aliases, *extra.aliases]))
+
+
+def _added(start: RawUsings, end: RawUsings) -> RawUsings:
+    """What `end` holds that `start` didn't: a scope's own `using`s."""
+    return RawUsings(tuple(d for d in end.directives if d not in start.directives),
+                     tuple(d for d in end.declarations if d not in start.declarations),
+                     tuple(a for a in end.aliases if a not in start.aliases))
+
+
 def parse_file(path: str) -> RawFile:
     return parse_source(Path(path).read_bytes(), path)
 
@@ -329,9 +347,9 @@ def parse_source(source: bytes, path_label: str, parser=None) -> RawFile:
                     return scope[txt(value)]
         return "", False, None
 
-    def param_bindings(owner) -> dict[str, tuple[str, bool, None]]:
-        """{name: (declared type, False, None)} for the parameters of a function/lambda declarator or a
-        catch clause. Found through `declarator_shape`, which also reaches the name under a `&`/`&&` (the
+    def param_bindings(owner, ctx: RawUsings | None = None) -> dict[str, tuple[str, bool, RawUsings | None]]:
+        """{name: (declared type, False, ctx)} for the parameters of a function/lambda declarator or a
+        catch clause; `ctx` is the body-`using` context they were written in (None for the callable's own). Found through `declarator_shape`, which also reaches the name under a `&`/`&&` (the
         RawParameter names miss it there), with the name and any default value cut from the type."""
         out: dict[str, tuple[str, bool, None]] = {}
         plist = owner.child_by_field_name("parameters") if owner is not None else None
@@ -343,7 +361,7 @@ def parse_source(source: bytes, path_label: str, parser=None) -> RawFile:
             if nnode is None or nnode.type != "identifier":
                 continue
             eq = next((c for c in p.children if not c.is_named and txt(c) == "="), None)
-            out[txt(nnode)] = (written_type(p, nnode, upto=eq.start_byte if eq is not None else None), False, None)
+            out[txt(nnode)] = (written_type(p, nnode, upto=eq.start_byte if eq is not None else None), False, ctx)
         return out
 
     def constructs(plist) -> bool:
@@ -388,13 +406,20 @@ def parse_source(source: bytes, path_label: str, parser=None) -> RawFile:
         body_usings: list[RawUsings | None] = [None]
 
         def add(call: RawCall) -> None:
-            key = (call.name, call.receiver, call.scope, call.is_new, call.receiver_type, call.type_guess,
-                   call.arrow, call.usings)
+            key = (call.name, call.receiver, call.scope, call.qualifier, call.is_new, call.receiver_type,
+                   call.type_guess, call.arrow, call.usings)
             if call.name and key not in seen:
                 seen.add(key)
                 out.append(call)
 
         def declare(decl_type: str, is_auto: bool, declarator, value) -> None:
+            binding = next((c for c in declarator.children if c.type == "structured_binding_declarator"), None) \
+                if declarator.type == "init_declarator" else None
+            if binding is not None or declarator.type == "structured_binding_declarator":
+                for name in (binding or declarator).named_children:  # `auto [a, b] = p`: an element's type
+                    if name.type == "identifier":                   # isn't p's -- unknown, no guess
+                        scopes[-1][txt(name)] = ("", False, None)
+                return
             nnode, depth, ref = declarator_shape(declarator)
             if nnode is None or nnode.type != "identifier":
                 return
@@ -465,7 +490,8 @@ def parse_source(source: bytes, path_label: str, parser=None) -> RawFile:
             elif fn is not None and fn.type == "qualified_identifier":
                 segs, final = split_qualified(fn)
                 if final:
-                    add(RawCall(name=final, scope=segs[-1] if segs else None, usings=body_usings[-1]))
+                    add(RawCall(name=final, scope=segs[-1] if segs else None,
+                                qualifier="::".join(segs) if len(segs) > 1 else None, usings=body_usings[-1]))
 
         _POP = object()
         stack: list = list(reversed(body.children))
@@ -487,9 +513,9 @@ def parse_source(source: bytes, path_label: str, parser=None) -> RawFile:
                 if t == "lambda_expression":
                     ld = n.child_by_field_name("declarator")
                     if ld is not None:
-                        scopes[-1].update(param_bindings(ld))
+                        scopes[-1].update(param_bindings(ld, body_usings[-1]))
                 elif t == "catch_clause":
-                    scopes[-1].update(param_bindings(n))
+                    scopes[-1].update(param_bindings(n, body_usings[-1]))
                 elif t == "for_range_loop":
                     right = n.child_by_field_name("right")
                     at = next((i + 1 for i, c in enumerate(children) if right is not None and c.id == right.id),
@@ -523,7 +549,13 @@ def parse_source(source: bytes, path_label: str, parser=None) -> RawFile:
                 target = next((c for i, c in enumerate(n.children)
                                if c.is_named and n.field_name_for_child(i) != "name"), None)
                 if name is not None and target is not None:
-                    aliases.append((txt(name), txt(target).replace(" ", "")))
+                    # Expand the target's head through the aliases declared BEFORE this one (`namespace b =
+                    # a::fs;` after `namespace a = std;` -> `std::fs`), so a lookup needs one step. Only earlier
+                    # aliases: `namespace detail = detail::impl;` names the outer `detail`, not itself.
+                    written = txt(target).replace(" ", "")
+                    head, sep, rest = written.partition("::")
+                    expanded = next((t for a, t in reversed(aliases) if a == head), None)
+                    aliases.append((txt(name), f"{expanded}{sep}{rest}" if expanded else written))
                 continue
             target = next((c for c in n.named_children), None)
             if target is None:
@@ -742,7 +774,13 @@ def parse_source(source: bytes, path_label: str, parser=None) -> RawFile:
                 else:
                     new_ns = ns_path + [txt(name_node)]
                 if body is not None:
-                    walk(body, new_ns, usings)
+                    # A `using` inside a namespace stays in it, and is back in effect when the namespace is
+                    # reopened later in the file (`namespace app { namespace svc = lib; } namespace app { .. }`).
+                    key = tuple(new_ns) if name_node is not None else None
+                    start = _merged(usings, ns_additions.get(key)) if key is not None else usings
+                    end = walk(body, new_ns, start)
+                    if key is not None:
+                        ns_additions[key] = _merged(ns_additions.get(key), _added(start, end))
             elif kind in _TRANSPARENT or kind == "declaration_list":
                 usings = walk(child, ns_path, usings)
             elif kind == "preproc_include":
@@ -782,5 +820,6 @@ def parse_source(source: bytes, path_label: str, parser=None) -> RawFile:
                 build_function_or_memberdef(child, "::".join(ns_path), is_def=False, usings=usings)
         return usings
 
+    ns_additions: dict[tuple, RawUsings] = {}  # namespace path -> the usings its own blocks declared
     walk(tree.root_node, [], _NO_USINGS)
     return rf

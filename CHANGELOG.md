@@ -19,7 +19,10 @@ All notable changes to Auryn are documented here. The format is based on
   calls `extern://cpp/<Type>::<Type>`. A `Foo(..)` temporary of a project class calls its constructor
   (or nothing, for an implicit one) instead of an `extern://cpp/Foo` placeholder. `Foo s();` declares
   a function, so it constructs nothing. A using-declaration or namespace alias qualifies the name
-  (`using lib::Client;`, `fs::path`) from where it appears to the end of its block. A field's type is
+  (`using lib::Client;`, `fs::path`) from where it appears to the end of its block, survives a
+  reopened namespace, and also qualifies a bare call or the head of a qualified name
+  (`Client::create()` -> `extern://cpp/lib::Client::create`). A qualified call's placeholder keeps the
+  whole written qualifier (`a::b::f`, not `b::f`). A field's type is
   read in the class's own context. A template parameter shadows an import. A `using namespace`
   directive is not applied, since it can't say where a name comes from. A written qualifier must
   match: `std::string` never lands on a project `string`, and `::Client` never lands on `app::Client`.

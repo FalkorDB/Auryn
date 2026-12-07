@@ -34,6 +34,7 @@ class RawCall:
     complex to name. resolution.py uses it to prefer resolving against a field's/param's
     declared type."""
     scope: str | None = None  # the last scope segment of a qualified call `A::B::stat()` -> "B"
+    qualifier: str | None = None  # the whole written scope when it has several segments (`A::B`), else None
     is_new: bool = False
     """A constructor call: `new Widget(..)`, or a declaration that constructs (`Widget w(..)`, `Widget w{..}`,
     `auto w = Widget{..}`). `name` is the type's simple name; `receiver_type` the type as written."""

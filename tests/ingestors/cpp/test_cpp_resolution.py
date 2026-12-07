@@ -504,3 +504,62 @@ def test_a_method_records_types_but_not_its_own_class():
                          "c.cpp": "namespace p { void Self::a() { Self other; other.b(); s_.put(); } }"})
     a = next(n for n in nodes if n.label == "Method" and n.properties.get("name") == "a")
     assert [_tail({"id": t}) for t in a.properties[RESOLUTION_REFS]] == ["p.struct.store"]
+
+
+def test_placeholder_keys_use_the_whole_qualifier_and_using_declarations():
+    _, edges = _resolve({"c.cpp": (
+        "using lib::helper;\n"
+        "using lib::Client;\n"
+        "void run(Client::Handle& h) { lib::net::Client::create(); helper(); Client::create(); h.send(); }"
+    )})
+    calls = set(_calls_from(edges, "func.run("))
+    assert calls == {"extern://cpp/lib::net::Client::create",  # not `Client::create`
+                     "extern://cpp/lib::helper",               # the using-declaration names the bare call
+                     "extern://cpp/lib::Client::create",       # ...and the head of a qualified one
+                     "extern://cpp/lib::Client::Handle::send"}  # ...and the head of a qualified type
+
+
+def test_lambda_and_catch_parameters_see_the_body_alias():
+    _, edges = _resolve({"c.cpp": (
+        "void run() { namespace fs = std::filesystem;"
+        " [](fs::path x) { x.stem(); };"
+        " try {} catch (const fs::filesystem_error& e) { e.what(); } }"
+    )})
+    calls = set(_calls_from(edges, "func.run()"))
+    assert {"extern://cpp/std::filesystem::path::stem", "extern://cpp/std::filesystem::filesystem_error::what"} <= calls
+
+
+def test_structured_binding_elements_are_untyped():
+    _, edges = _resolve({"c.cpp": (
+        "struct Leaf { void go(); };"
+        "struct Pair { Leaf a; Leaf b; void go(); };"
+        "void elems(Pair p) { auto [x, y] = p; x.go(); y.go(); }"
+        "void whole(Pair p) { auto q = p; q.go(); }"
+    )})
+    assert _calls_from(edges, "func.elems(") == {}                               # an element isn't a Pair
+    assert set(_calls_from(edges, "func.whole(")) == {"~.struct.pair.method.go()"}  # a whole-object copy is
+
+
+def test_reopened_namespace_keeps_its_alias_and_alias_chains_expand():
+    _, edges = _resolve({"c.cpp": (
+        "namespace app { namespace svc = lib; }"
+        "namespace app { void run(svc::Client* c) { c->send(); } }"
+        "namespace other { void run(svc::Client* c) { c->send(); } }"  # the alias stays inside `app`
+        "namespace a = std;\n"
+        "namespace b = a::filesystem;\n"
+        "namespace c = b;\n"
+        "void chain(b::path p, c::path q) { p.stem(); q.stem(); }"
+    )})
+    assert set(_calls_from(edges, "app.func.run(")) == {"extern://cpp/lib::Client::send"}
+    assert set(_calls_from(edges, "other.func.run(")) == {"extern://cpp/svc::Client::send"}
+    assert set(_calls_from(edges, "func.chain(")) == {"extern://cpp/std::filesystem::path::stem"}
+
+
+def test_template_parameter_construction_binds_nothing():
+    _, edges = _resolve({"c.cpp": (
+        "struct T { T(); };"
+        "template <class T> void dep() { consume(T()); }"
+        "void concrete() { consume(T()); }"
+    )})
+    assert set(_calls_from(edges, "func.dep(")) == {"extern://cpp/consume"}
+    assert "~.struct.t.method.t()" in _calls_from(edges, "func.concrete(")

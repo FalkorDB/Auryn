@@ -228,7 +228,7 @@ def _rebinding_caller_files(writer: GraphWriter, proj_id: str, raws, removed_fil
         that bound `::Thing` now prefers the new one. Its parameter / field / base references to `::Thing`
         are DEPENDS_ON / EXTENDS edges, so those dependents are pulled too (a field's via its owner).
       - a NEW free function shares its name with an existing one (`app::helper` next to `::helper`): the
-        existing one's callers re-pick.
+        existing one's callers re-pick; or with a placeholder (`extern://cpp/helper`): its callers bind it.
     Each refs lookup (core `resolution_ref_caller_files`) runs only when the emit set adds or drops such a symbol."""
     # Every id of this project: a global-namespace symbol is `<proj>.class.x`, a namespaced one `<proj>/namespace/..`
     # ('.' and '/' are adjacent code points, so one range holds both and nothing else).
@@ -287,10 +287,21 @@ def _rebinding_caller_files(writer: GraphWriter, proj_id: str, raws, removed_fil
 
     new_functions = sorted(f for f in function_names if f not in existing)
     if new_functions:
+        fn_names = sorted({function_names[f] for f in new_functions})
         out.update(str(fid) for (fid,) in writer.ro_query(
             "MATCH (g:Function) WHERE g.name IN $names AND g.id >= $lo AND g.id < $hi AND NOT g.id IN $new "
             "MATCH (x)-[:CALLS]->(g) MATCH (f:File)-[:DEFINES|DECLARES]->(x) RETURN DISTINCT f.id",
-            {"names": sorted({function_names[f] for f in new_functions}), "new": new_functions, "lo": lo, "hi": hi},
+            {"names": fn_names, "new": new_functions, "lo": lo, "hi": hi},
+        ).result_set)
+        # A free call binds a project function by NAME, whatever namespace it is in, so the first `app::helper`
+        # takes over a bare `helper()` placeholder (`extern://cpp/helper`) and an `x::helper()` one -- keys
+        # `satisfied_linkage_keys` (the exact `app::helper`) can't name. Pull every same-named placeholder's
+        # callers; a member placeholder of that name (`std::string::size`) is over-pulled, harmlessly.
+        plo = ids.extern_function_key("")
+        out.update(str(fid) for (fid,) in writer.ro_query(
+            "MATCH (p:Function) WHERE p.id >= $plo AND p.id < $phi AND p.resolved = false AND p.name IN $names "
+            "MATCH (x)-[:CALLS]->(p) MATCH (f:File)-[:DEFINES|DECLARES]->(x) RETURN DISTINCT f.id",
+            {"plo": plo, "phi": plo + chr(0xFFFF), "names": fn_names},
         ).result_set)
     return out
 
