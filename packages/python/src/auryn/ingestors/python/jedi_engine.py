@@ -196,10 +196,9 @@ def _goto_callee(script: "jedi.Script", line: int, col: int, project: "jedi.Proj
             return (target.full_name, target.module_name, str(target.module_path))
         path, line, col = rhs
         script = script_for(path)
-    else:
-        # out of hops on a longer chain (or a cycle): bind nothing rather than the alias statement,
-        # whose name may be a project def it rebinds (`def f5(): ...` then `f5 = a4.f4`)
-        return None
+    # out of hops on a longer chain (or a cycle): bind nothing rather than the alias statement,
+    # whose name may be a project def it rebinds (`def f5(): ...` then `f5 = a4.f4`)
+    return None
 
 
 _ALIAS_HOPS = 4  # `a = b.f` re-exported again as `c = a.f`: follow a short chain, never a cycle
