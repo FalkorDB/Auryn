@@ -349,8 +349,9 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
             if len(hits) > 1 and any(getattr(loc, "source_range", None) for loc in hits):
                 candidates = same_line_defs[occ.symbol, path, occ.start_line]
                 positioned = {loc.id for loc in exact if getattr(loc, "source_range", None) is not None}
-                # Two distinct spans containing the point are a conflict on their own.
-                # An unanchored definition contributes no candidate unless another definition fits.
+                # Record what this occurrence pins: one id, or None when no single span holds it.
+                # Two positioned spans both holding it conflict outright. The veto below fires when
+                # one symbol's occurrences on this line pin different outcomes; a lone None does not.
                 if len(positioned) > 1:
                     candidates.update(positioned)
                 else:
