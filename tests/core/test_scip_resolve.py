@@ -7,6 +7,8 @@ against a real captured index."""
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from auryn.core.scip_resolve import CallableLocation, _simple_name, resolve_calls
 
 # -- a minimal SCIP protobuf encoder (inverse of core.scip's reader) -----------------------------
@@ -79,6 +81,115 @@ def _loc(node_id: str, name: str, line_start: int, line_end: int,
 def _edges(locations: list[CallableLocation], occs: list[bytes], **kw) -> set[tuple[str, str]]:
     return {(e.from_key["id"], e.to_key["id"])
             for e in resolve_calls(_index(_FILE, occs), locations, **kw).edges}
+
+
+def test_declaration_ranges_distinguish_same_line_definitions_and_callers():
+    left = replace(_loc("left", "same", 1, 1), source_range=((0, 0), (0, 20)))
+    right = replace(_loc("right", "same", 1, 1), source_range=((0, 30), (0, 50)))
+    caller = replace(_loc("caller", "caller", 2, 2), source_range=((1, 0), (1, 30)))
+    occurrences = [
+        _occ(_sym("same", "left/"), 0, is_def=True, col=3),
+        _occ(_sym("same", "right/"), 0, is_def=True, col=33),
+        _occ(_sym("caller"), 1, is_def=True, col=3),
+        _occ(_sym("same", "right/"), 1, col=20),
+        _occ(_sym("same", "left/"), 1, col=30),  # declaration end, outside the caller
+    ]
+    assert _edges([left, right, caller], occurrences) == {("caller", "right")}
+
+
+def test_conflicting_definition_of_a_positioned_symbol_remains_ambiguous():
+    target = replace(_loc("target", "target", 1, 1), source_range=((0, 0), (0, 20)))
+    same_line_sibling = replace(_loc("sibling", "target", 1, 1), source_range=((0, 30), (0, 50)))
+    caller = replace(_loc("caller", "caller", 2, 2), source_range=((1, 0), (1, 30)))
+    other = replace(target, id="other", rel_path="src/other.rs")
+    other_doc = _index(other.rel_path, [_occ(_sym("target"), 0, is_def=True, col=3)])
+    locations = [target, same_line_sibling, caller, other]
+    for duplicates in ((3, 25), (25, 3), (3, 33)):
+        occurrences = [_occ(_sym("target"), 0, is_def=True, col=col) for col in duplicates]
+        occurrences += [_occ(_sym("caller"), 1, is_def=True, col=3), _occ(_sym("target"), 1, col=20)]
+        conflicting_doc = _index(_FILE, occurrences)
+        for index in (conflicting_doc, other_doc + conflicting_doc, conflicting_doc + other_doc):
+            result = resolve_calls(index, locations)
+            assert not result.edges
+            assert result.covered_ids == {"caller"}
+            assert result.metrics["ambiguous"] == 1
+            assert result.seen_by_caller == {}
+
+
+def test_positioned_definitions_keep_existing_cross_document_routing():
+    old = _loc("old", "target", 1, 1)
+    other = replace(old, id="other", rel_path="src/other.rs")
+    caller = _loc("caller", "caller", 2, 2)
+    definition = _occ(_sym("target"), 0, is_def=True, col=3)
+    index = _index(_FILE, [definition, _occ(_sym("target"), 1, col=20)])
+    index += _index(other.rel_path, [definition])
+    positions = [
+        replace(old, source_range=((0, 0), (0, 20))),
+        replace(other, source_range=((0, 0), (0, 20))),
+        replace(caller, source_range=((1, 0), (1, 30))),
+    ]
+    baseline = resolve_calls(index, [old, other, caller]).edges
+    assert [(edge.from_key["id"], edge.to_key["id"]) for edge in baseline] == [("caller", "other")]
+    assert resolve_calls(index, positions).edges == baseline
+
+
+def test_overlapping_positioned_definitions_veto_cross_document_match():
+    target = replace(_loc("target", "target", 1, 1), source_range=((0, 0), (0, 20)))
+    sibling = replace(target, id="sibling", source_range=((0, 10), (0, 25)))
+    other = replace(target, id="other", rel_path="src/other.rs")
+    caller = replace(_loc("caller", "caller", 2, 2), source_range=((1, 0), (1, 30)))
+    other_doc = _index(other.rel_path, [_occ(_sym("target"), 0, is_def=True, col=3)])
+    locations = [target, sibling, other, caller]
+    # Column 15 matches both declarations. Column 30 has no declaration anchor.
+    for column, expected in ((15, []), (30, [("caller", "other")])):
+        doc = _index(_FILE, [
+            _occ(_sym("target"), 0, is_def=True, col=column),
+            _occ(_sym("caller"), 1, is_def=True, col=3),
+            _occ(_sym("target"), 1, col=20),
+        ])
+        for index in (doc + other_doc, other_doc + doc):
+            result = resolve_calls(index, locations)
+            assert [(edge.from_key["id"], edge.to_key["id"]) for edge in result.edges] == expected
+
+
+def test_positioned_pins_that_disagree_across_documents_remain_ambiguous():
+    # Each document holds two same-line `target` declarations, and the one SCIP symbol's column pins a
+    # DIFFERENT one in each. Neither per-line set conflicts, so without a cross-document check the last
+    # document would win and reversing the order would flip the call target.
+    a_left = replace(_loc("a_left", "target", 1, 1), source_range=((0, 0), (0, 20)))
+    a_right = replace(_loc("a_right", "target", 1, 1), source_range=((0, 30), (0, 50)))
+    b_left = replace(a_left, id="b_left", rel_path="src/other.rs")
+    b_right = replace(a_right, id="b_right", rel_path="src/other.rs")
+    caller = replace(_loc("caller", "caller", 2, 2), source_range=((1, 0), (1, 30)))
+    doc_a = _index(_FILE, [
+        _occ(_sym("target"), 0, is_def=True, col=3),  # pins a_left
+        _occ(_sym("caller"), 1, is_def=True, col=3),
+        _occ(_sym("target"), 1, col=20),
+    ])
+    doc_b = _index(b_left.rel_path, [_occ(_sym("target"), 0, is_def=True, col=33)])  # pins b_right
+    for index in (doc_a + doc_b, doc_b + doc_a):
+        result = resolve_calls(index, [a_left, a_right, b_left, b_right, caller])
+        assert not result.edges
+        assert result.metrics["ambiguous"] == 1
+
+
+def test_a_column_pin_and_a_line_match_that_disagree_do_not_depend_on_document_order():
+    # One document pins `target` by column among two same-line candidates; another holds a single line-only
+    # match. They select different ids, so the symbol stays ambiguous in BOTH document orders.
+    a_left = replace(_loc("a_left", "target", 1, 1), source_range=((0, 0), (0, 20)))
+    a_right = replace(_loc("a_right", "target", 1, 1), source_range=((0, 30), (0, 50)))
+    single = replace(_loc("single", "target", 1, 1), rel_path="src/other.rs")
+    caller = replace(_loc("caller", "caller", 2, 2), source_range=((1, 0), (1, 30)))
+    doc_a = _index(_FILE, [
+        _occ(_sym("target"), 0, is_def=True, col=3),  # pins a_left
+        _occ(_sym("caller"), 1, is_def=True, col=3),
+        _occ(_sym("target"), 1, col=20),
+    ])
+    doc_b = _index(single.rel_path, [_occ(_sym("target"), 0, is_def=True, col=3)])  # line-only: single
+    for index in (doc_a + doc_b, doc_b + doc_a):
+        result = resolve_calls(index, [a_left, a_right, single, caller])
+        assert not result.edges
+        assert result.metrics["ambiguous"] == 1
 
 
 def test_require_call_site_keeps_real_calls_and_filters_value_references():
