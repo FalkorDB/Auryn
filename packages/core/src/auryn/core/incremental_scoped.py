@@ -212,6 +212,62 @@ def _range(prefix: str) -> tuple[str, str]:
     return prefix, prefix + chr(0xFFFF)
 
 
+# Resolution refs: the shared resync handle for a call whose OUTCOME rests on names the graph has no
+# edge for. Name-based call resolution can drop a call, or bind it to a fallback, because of what the
+# project lacks (no `mod qf` for `qf::write()`, no `put` on `Store` for `s.put()`); adding or removing a
+# symbol elsewhere then re-decides that call, yet no CALLS edge or placeholder points at the changed
+# node, so the reverse-dependency closure can't see the caller. Each callable records, on this property,
+# the keys its resolution depended on; an incremental resync pulls the files of callers whose keys the
+# edit touches (`resolution_ref_caller_files`) and re-resolves them.
+#
+# Contract:
+# - keys are opaque strings, defined by the language (Rust: module/type/crate/function names; a
+#   language may use structured keys such as `Type#member` and match them by prefix `Type#`). Core
+#   never parses them; it only matches exact keys or `STARTS WITH` prefixes.
+# - the value is a sorted list, or None when empty (`resolution_refs_value`) -- None, not absent, so
+#   a resync's property overwrite clears a stale list, and nodes without refs carry nothing.
+# - `_`-prefixed: internal resync bookkeeping, hidden from query output (graph_queries), never an edge.
+RESOLUTION_REFS = "_resolution_refs"
+
+
+def resolution_refs_value(keys: Iterable[str]) -> list[str] | None:
+    """The `RESOLUTION_REFS` property value for a callable whose resolution depended on `keys`:
+    a sorted, de-duplicated list, or None when there are none."""
+    return sorted(set(keys)) or None
+
+
+def _resolution_ref_query(labels: tuple[str, ...], with_prefixes: bool) -> str:
+    """The Cypher `resolution_ref_caller_files` issues (params `$lo`/`$hi`/`$keys`/`$prefixes`); a
+    separate builder so a test can plan the exact query and assert the Entity.id range seek."""
+    label_pred = " OR ".join(f"x:{label}" for label in labels)
+    if with_prefixes:
+        match = f"any(r IN x.{RESOLUTION_REFS} WHERE r IN $keys OR any(p IN $prefixes WHERE r STARTS WITH p))"
+    else:
+        match = f"any(r IN x.{RESOLUTION_REFS} WHERE r IN $keys)"
+    return (f"MATCH (f:{SHARED_NODE_LABEL}) WHERE f.id >= $lo AND f.id < $hi AND f:File "
+            f"MATCH (f)-[:DEFINES]->(x) WHERE ({label_pred}) AND x.{RESOLUTION_REFS} IS NOT NULL AND {match} "
+            "RETURN DISTINCT f.id")
+
+
+def resolution_ref_caller_files(writer: GraphWriter, proj_id: str, keys: Iterable[str] = (),
+                                prefixes: Iterable[str] = (),
+                                labels: tuple[str, ...] = ("Function", "Method")) -> set[str]:
+    """File ids defining a callable (`labels`) of project `proj_id` whose `RESOLUTION_REFS` hold any
+    of `keys` exactly or start with any of `prefixes`. Empty `keys`/`prefixes` or empty `labels` -> empty
+    set, no query. Anchored on the DEFINING FILE's id range (`proj_id + "/file/"` ..), not the callable's:
+    a callable id need not sit under `proj_id + "/"` (Java default-package types are `<proj>.class...`,
+    C++ global-namespace symbols `<proj>.class.x`), but every file id does. The range runs through the
+    shared `Entity.id` index (a range index scan, not an all-node scan), and `IS NOT NULL` is tested
+    before `any(..)` so callables without refs are skipped cheaply. Run it against the pre-edit graph."""
+    keys, prefixes = sorted(set(keys)), sorted(set(prefixes))
+    if not labels or (not keys and not prefixes):
+        return set()
+    lo, hi = _range(proj_id + "/file/")
+    return {str(f) for (f,) in writer.ro_query(
+        _resolution_ref_query(labels, bool(prefixes)),
+        {"lo": lo, "hi": hi, "keys": keys, "prefixes": prefixes}).result_set}
+
+
 def _claimed_files(source, target_sha: str, spec: "ScopedSpec") -> dict[str, str]:
     """`{path: blob_sha}` for every file matching `spec.file_suffixes` that this language OWNS. When
     `spec.claims_path` is set it disowns a suffix match another language claims by content -- C's `.h`
