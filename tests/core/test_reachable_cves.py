@@ -3,9 +3,9 @@
 
 from __future__ import annotations
 
-from auryn.core.osv import Vuln
+import auryn.core.osv as osv_mod
+import auryn.core.sbom as sbom_mod
 from auryn.core.reachable_cves import reachable_cves, reachable_externs
-from auryn.core.sbom import Dependency
 
 
 class _Rows:
@@ -42,7 +42,7 @@ _WRITER = _FakeWriter(
 
 
 def _vuln(eco, name, sev="HIGH", symbols=()):
-    return Vuln(Dependency(eco, name, "1.0", "m"), f"OSV-{name}", f"CVE-{name}", "", sev, None, list(symbols))
+    return osv_mod.Vuln(sbom_mod.Dependency(eco, name, "1.0", "m"), f"OSV-{name}", f"CVE-{name}", "", sev, None, list(symbols))
 
 
 def test_reachable_externs_bfs():
@@ -158,10 +158,8 @@ def test_cli_text_report_with_nothing_reachable_does_not_crash(monkeypatch, tmp_
     from click.testing import CliRunner
 
     import auryn.cli as cli_mod
-    import auryn.core.osv as osv_mod
-    import auryn.core.sbom as sbom_mod
 
-    deps = [Dependency("PyPI", "leftpad", "1.0", "m"), Dependency("Maven", "org.x:y", "1.0", "m")]
+    deps = [sbom_mod.Dependency("PyPI", "leftpad", "1.0", "m"), sbom_mod.Dependency("Maven", "org.x:y", "1.0", "m")]
     vulns = [_vuln("PyPI", "leftpad"), _vuln("Maven", "org.x:y")]
 
     class _Client:
@@ -182,3 +180,59 @@ def test_cli_text_report_with_nothing_reachable_does_not_crash(monkeypatch, tmp_
     assert res.exit_code == 0, res.output
     assert "0 reachable" in res.output and "1 unknown" in res.output and "1 filtered as unreachable" in res.output
     assert "[unknown] org.x:y" in res.output and "[not reachable] leftpad" in res.output
+
+
+def test_only_a_project_callable_named_main_is_an_entrypoint(graph):
+    # A class named `Main` and an extern placeholder for a library's `Main` are not where this program
+    # starts: counting them would trace from nowhere and report "unreachable" instead of "unknown".
+    from auryn.core.graph_client import GraphWriter
+    from auryn.core.reachable_cves import _entrypoints
+
+    graph.query(
+        "CREATE (:Class {id:'python://lib.Main', name:'Main'}), "
+        "(:Method {id:'extern://csharp/Vendor.Program.Main', name:'Main'}), "
+        "(:Function {id:'go://app.main', name:'main'})")
+    assert _entrypoints(GraphWriter(graph)) == {"go://app.main"}
+
+
+def _run_cli(monkeypatch, tmp_path, deps, vulns, *args):
+    from click.testing import CliRunner
+
+    import auryn.cli as cli_mod
+
+    class _Client:
+        def list_graphs(self):
+            return ["g"]
+
+        def select_graph(self, name):
+            return _WRITER
+
+    monkeypatch.setattr(sbom_mod, "read_sbom", lambda root, errors=None: deps)
+    monkeypatch.setattr(osv_mod, "query_vulns", lambda d, errors=None: vulns)
+    monkeypatch.setattr(cli_mod, "connect_client", lambda *a, **k: _Client())
+    monkeypatch.setattr(cli_mod, "_resolve_connection", lambda *a, **k: None)
+    monkeypatch.setattr(cli_mod, "GraphWriter", lambda g: g)
+    monkeypatch.setattr(cli_mod, "_fast_depth_projects", lambda g: [])
+    return CliRunner().invoke(cli_mod.cli, ["reachable-cves", str(tmp_path), "--graph-name", "g", *args])
+
+
+def test_cli_json_keeps_unknown_rows_and_warns_on_stderr(monkeypatch, tmp_path):
+    # A scan whose only CVE is undecided must not print a clean `[]`: the unknown row is in the default
+    # JSON (possibly affected), and the warning still goes to stderr so stdout stays parseable.
+    import json
+
+    deps = [sbom_mod.Dependency("PyPI", "leftpad", "1.0", "m"), sbom_mod.Dependency("Maven", "org.x:y", "1.0", "m")]
+    res = _run_cli(monkeypatch, tmp_path, deps, [_vuln("PyPI", "leftpad"), _vuln("Maven", "org.x:y")], "--json")
+    assert res.exit_code == 0, res.output
+    rows = json.loads(res.stdout)
+    assert [(r["package"], r["status"]) for r in rows] == [("org.x:y", "unknown")]
+    assert "not analysed" in res.stderr and "possibly affected" in res.stderr
+
+
+def test_cli_text_lists_unknown_without_all_and_does_not_claim_nothing_reachable(monkeypatch, tmp_path):
+    deps = [sbom_mod.Dependency("Maven", "org.x:y", "1.0", "m")]
+    res = _run_cli(monkeypatch, tmp_path, deps, [_vuln("Maven", "org.x:y")])
+    assert res.exit_code == 0, res.output
+    assert "[unknown] org.x:y" in res.stdout
+    assert "No CVEs were confirmed reachable; 1 could not be analysed" in res.stdout
+    assert "None of the known CVEs" not in res.stdout

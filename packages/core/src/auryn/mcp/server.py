@@ -530,7 +530,10 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         """Dependency CVEs your code can actually REACH -- the ones worth acting on. Reads the tree's
         dependency manifests (`path`, default '.'), looks each up in the public OSV database, and keeps
         only the CVEs whose package is reachable from an entrypoint (HTTP/gRPC handler or `main`) in the
-        graph -- cutting the lockfile noise a plain scanner floods you with. The SBOM and the graph must
+        graph -- cutting the lockfile noise a plain scanner floods you with. CVEs the analysis can't decide
+        (an ecosystem without call mapping, or no entrypoint in the graph) come back in `unknown` with a
+        reason: treat them as POSSIBLY AFFECTED, not clean. Only `filtered_unreachable` is noise, and it
+        means no path was found from a detected entrypoint, not proven safe. The SBOM and the graph must
         describe the SAME tree: when `graph` is omitted it is resolved from `path` (not the session
         default), so scanning another repo's `path` can't silently match it against this repo's graph.
         Network + disk read; nothing is written to the graph."""
@@ -548,7 +551,8 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         errors: list[str] = []  # anything that makes the scan INCOMPLETE: bad manifests, OSV failures
         deps = read_sbom(root, errors=errors)
         if not deps:
-            return {"graph": gname, "root": root, "dependencies": 0, "reachable": [],
+            return {"graph": gname, "root": root, "dependencies": 0, "known_cves": 0, "reachable_count": 0,
+                    "unknown_count": 0, "filtered_unreachable": 0, "reachable": [], "unknown": [],
                     "hint": f"no dependency manifests under {root}"}
         deepening = _deepening(g)  # a fast-depth graph may under-report reachability (name-based resolution)
         rows = _reachable(GraphWriter(g), query_vulns(deps, errors=errors))
