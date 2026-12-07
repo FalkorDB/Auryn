@@ -110,6 +110,75 @@ def test_symbol_confirmation_respects_the_advisory_import_path():
     assert hit.reachable and hit.symbol_confirmed
 
 
-def test_unsupported_ecosystem_is_unreachable():
-    # Maven has no extern-scheme mapping (no reader yet) -> never matched.
-    assert not reachable_cves(_WRITER, [_vuln("Maven", "org.apache:commons-lang3")])[0].reachable
+def test_unsupported_ecosystem_is_unknown_not_unreachable():
+    # Maven has no extern-scheme mapping yet. We did not look, so we must not claim "not reachable":
+    # a team could file that as "not affected".
+    r = reachable_cves(_WRITER, [_vuln("Maven", "org.apache:commons-lang3")])[0]
+    assert not r.reachable
+    assert r.status == "unknown"
+    assert "Maven" in r.unknown_reason
+
+
+def test_a_graph_with_no_entrypoint_makes_every_verdict_unknown():
+    # A library (or a framework whose handlers we don't detect) has no entrypoint, so there is nothing to
+    # trace from. Even a package the code calls must not read as "unreachable".
+    no_entries = _FakeWriter(entries=[], calls=[("lib/f", "extern://python/requests::get")])
+    rv = reachable_cves(no_entries, [_vuln("PyPI", "requests"), _vuln("PyPI", "leftpad")])
+    assert {r.status for r in rv} == {"unknown"}
+    assert all("entrypoint" in r.unknown_reason for r in rv)
+
+
+def test_status_splits_reachable_unknown_and_unreachable_and_sorts_unknown_above_noise():
+    rv = reachable_cves(_WRITER, [
+        _vuln("PyPI", "leftpad", sev="CRITICAL"),   # genuinely unreachable
+        _vuln("NuGet", "Newtonsoft.Json", sev="LOW"),  # unknown: no mapping
+        _vuln("PyPI", "requests", sev="LOW"),       # reachable
+    ])
+    assert [r.status for r in rv] == ["reachable", "unknown", "unreachable"]
+    assert rv[2].unknown_reason is None
+
+
+def test_csharp_Main_is_an_entrypoint(graph):
+    # Real-graph check of the entrypoint query (the fake writer doesn't evaluate Cypher): C#'s `Main`
+    # must count as an entrypoint just like `main`.
+    from auryn.core.graph_client import GraphWriter
+    from auryn.core.reachable_cves import reachable_externs
+
+    graph.query(
+        "CREATE (m:Method {id:'csharp://App.Program.Main', name:'Main'}), "
+        "(h:Method {id:'csharp://App.Svc.Run', name:'Run'}), "
+        "(x:Method {id:'extern://csharp/Newtonsoft.Json.JsonConvert.DeserializeObject', name:'DeserializeObject'}), "
+        "(m)-[:CALLS]->(h), (h)-[:CALLS]->(x)")
+    assert reachable_externs(GraphWriter(graph)) == {"extern://csharp/Newtonsoft.Json.JsonConvert.DeserializeObject"}
+
+
+def test_cli_text_report_with_nothing_reachable_does_not_crash(monkeypatch, tmp_path):
+    # Regression: the "nothing reachable" branch referenced an undefined name and crashed with a
+    # NameError. Also checks that unknown verdicts are surfaced, not counted as filtered noise.
+    from click.testing import CliRunner
+
+    import auryn.cli as cli_mod
+    import auryn.core.osv as osv_mod
+    import auryn.core.sbom as sbom_mod
+
+    deps = [Dependency("PyPI", "leftpad", "1.0", "m"), Dependency("Maven", "org.x:y", "1.0", "m")]
+    vulns = [_vuln("PyPI", "leftpad"), _vuln("Maven", "org.x:y")]
+
+    class _Client:
+        def list_graphs(self):
+            return ["g"]
+
+        def select_graph(self, name):
+            return _WRITER  # GraphWriter(g).ro_query delegates to g; the fake already speaks ro_query
+
+    monkeypatch.setattr(sbom_mod, "read_sbom", lambda root, errors=None: deps)
+    monkeypatch.setattr(osv_mod, "query_vulns", lambda d, errors=None: vulns)
+    monkeypatch.setattr(cli_mod, "connect_client", lambda *a, **k: _Client())
+    monkeypatch.setattr(cli_mod, "_resolve_connection", lambda *a, **k: None)
+    monkeypatch.setattr(cli_mod, "GraphWriter", lambda g: g)
+    monkeypatch.setattr(cli_mod, "_fast_depth_projects", lambda g: [])
+
+    res = CliRunner().invoke(cli_mod.cli, ["reachable-cves", str(tmp_path), "--graph-name", "g", "--all"])
+    assert res.exit_code == 0, res.output
+    assert "0 reachable" in res.output and "1 unknown" in res.output and "1 filtered as unreachable" in res.output
+    assert "[unknown] org.x:y" in res.output and "[not reachable] leftpad" in res.output

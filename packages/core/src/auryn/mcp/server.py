@@ -534,19 +534,26 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
                     "hint": f"no dependency manifests under {root}"}
         deepening = _deepening(g)  # a fast-depth graph may under-report reachability (name-based resolution)
         rows = _reachable(GraphWriter(g), query_vulns(deps, errors=errors))
-        reachable = [r for r in rows if r.reachable]
+        reachable = [r for r in rows if r.status == "reachable"]
+        unknown = [r for r in rows if r.status == "unknown"]
         out = {
             "graph": gname, "root": root, "dependencies": len(deps),
             "known_cves": len(rows), "reachable_count": len(reachable),
-            "filtered_unreachable": len(rows) - len(reachable),
+            "unknown_count": len(unknown),
+            "filtered_unreachable": len(rows) - len(reachable) - len(unknown),
             "reachable": [{
                 "package": r.vuln.dep.name, "version": r.vuln.dep.version, "ecosystem": r.vuln.dep.ecosystem,
                 "cve": r.vuln.id, "severity": r.vuln.severity, "summary": r.vuln.summary, "via": r.via,
                 "symbol_confirmed": r.symbol_confirmed,
             } for r in reachable],
+            "unknown": [{
+                "package": r.vuln.dep.name, "version": r.vuln.dep.version, "ecosystem": r.vuln.dep.ecosystem,
+                "cve": r.vuln.id, "severity": r.vuln.severity, "reason": r.unknown_reason,
+            } for r in unknown],
             "note": "reachable = a function reachable from an entrypoint calls into the package (judged at "
                     "the extern:// package boundary); symbol_confirmed = the exact vulnerable symbol was on "
-                    "a reached call (higher confidence, Go advisories).",
+                    "a reached call (higher confidence, Go advisories). unknown = the analysis could not "
+                    "decide (see each reason) -- treat as possibly affected, never as 'not affected'.",
         }
         if errors:  # a dropped manifest/OSV lookup -> partial; never present a partial scan as clean
             out["incomplete"] = True

@@ -9,6 +9,12 @@ these for Go), an exact hit on a reached placeholder RAISES confidence to symbol
 lowers it (our call graph can under-capture a call, and for a security report a package-level reach is
 still a reach -- we never hide a reachable package behind a symbol we failed to resolve).
 
+Three verdicts, not two. "Not reachable" is a claim (a team may file it as "not affected"), so it is only
+made when the analysis could actually have found a path. When it couldn't, the verdict is UNKNOWN, with a
+reason: the package's ecosystem has no call mapping yet (e.g. Maven/NuGet), or the graph has no
+entrypoint to start from (a library, or a framework whose handlers we don't detect). An unknown is never
+counted as filtered noise.
+
 Scope: this reads the `extern://` placeholder layer, which is present on a normally-ingested graph. A
 graph built with `--include-deps` resolves those calls to the real in-graph dependency functions instead
 (the placeholder is healed away), so into-dependency symbol reachability over real nodes is a documented
@@ -37,32 +43,64 @@ _ECOSYSTEM_LANG = {"Go": "go", "PyPI": "python", "npm": "typescript", "crates.io
 _BOUNDARY = ("/", ".", ":")
 
 
+REACHABLE, UNREACHABLE, UNKNOWN = "reachable", "unreachable", "unknown"
+
+
 @dataclass
 class ReachableVuln:
     vuln: Vuln
     reachable: bool
     via: str | None            # a reached extern id that proves it (None when unreachable)
     symbol_confirmed: bool = False  # the exact vulnerable symbol was on a reached call (higher confidence)
+    unknown_reason: str | None = None  # set when the analysis could not decide (status == "unknown")
+
+    @property
+    def status(self) -> str:
+        """`reachable`, `unreachable` (a path was looked for and none exists), or `unknown` (the analysis
+        could not look -- see `unknown_reason`). Only `unreachable` may be read as "not affected"."""
+        if self.reachable:
+            return REACHABLE
+        return UNKNOWN if self.unknown_reason else UNREACHABLE
 
 
 def reachable_cves(writer: GraphWriter, vulns: list[Vuln]) -> list[ReachableVuln]:
-    """Each vuln tagged reachable / not, by matching its package (and, when confident, its affected
-    symbols) against the external call targets reachable from an entrypoint. Sorted reachable-first,
-    then symbol-confirmed, then by severity."""
-    reached = reachable_externs(writer)
-    out = [ReachableVuln(v, *_match(v, reached)) for v in vulns]
-    out.sort(key=lambda r: (not r.reachable, not r.symbol_confirmed, -_sev_rank(r.vuln.severity), r.vuln.dep.name))
+    """Each vuln tagged reachable / unreachable / unknown, by matching its package (and, when confident,
+    its affected symbols) against the external call targets reachable from an entrypoint. Sorted
+    reachable-first, then unknown (undecided must not sink below the noise), then by severity."""
+    entries = _entrypoints(writer)
+    reached = _bfs_externs(writer, entries) if entries else set()
+    out = []
+    for v in vulns:
+        if _extern_prefix(v.dep) is None:
+            out.append(ReachableVuln(v, False, None, unknown_reason=(
+                f"no call mapping for the {v.dep.ecosystem} ecosystem yet -- reachability not analysed")))
+        elif not entries:
+            out.append(ReachableVuln(v, False, None, unknown_reason=(
+                "no entrypoint found in the graph (no HTTP/gRPC handler or main) -- nothing to trace from")))
+        else:
+            out.append(ReachableVuln(v, *_match(v, reached)))
+    order = {REACHABLE: 0, UNKNOWN: 1, UNREACHABLE: 2}
+    out.sort(key=lambda r: (order[r.status], not r.symbol_confirmed, -_sev_rank(r.vuln.severity), r.vuln.dep.name))
     return out
 
 
-def reachable_externs(writer: GraphWriter) -> set[str]:
-    """Every `extern://` call target reachable from an entrypoint. Entrypoints are HTTP/gRPC handlers
-    (anything with an outgoing EXPOSES_ENDPOINT / IMPLEMENTS_RPC) and `main` functions. Done as a BFS over
-    the CALLS graph read once -- cheaper and more controllable than a variable-length Cypher path."""
-    entries = {str(r[0]) for r in writer.ro_query(
-        "MATCH (e) WHERE (e)-[:EXPOSES_ENDPOINT]->() OR (e)-[:IMPLEMENTS_RPC]->() OR e.name = 'main' "
+def _entrypoints(writer: GraphWriter) -> set[str]:
+    """HTTP/gRPC handlers (anything with an outgoing EXPOSES_ENDPOINT / IMPLEMENTS_RPC) and program entry
+    functions. The name match is case-insensitive: C#'s entry point is `Main`, Java/Go/C/Rust use `main`."""
+    return {str(r[0]) for r in writer.ro_query(
+        "MATCH (e) WHERE (e)-[:EXPOSES_ENDPOINT]->() OR (e)-[:IMPLEMENTS_RPC]->() OR toLower(e.name) = 'main' "
         "RETURN DISTINCT e.id"
     ).result_set}
+
+
+def reachable_externs(writer: GraphWriter) -> set[str]:
+    """Every `extern://` call target reachable from an entrypoint (see `_entrypoints`)."""
+    return _bfs_externs(writer, _entrypoints(writer))
+
+
+def _bfs_externs(writer: GraphWriter, entries: set[str]) -> set[str]:
+    """BFS over the CALLS graph read once -- cheaper and more controllable than a variable-length Cypher
+    path -- collecting the `extern://` targets reached from `entries`."""
     adj: dict[str, list[str]] = defaultdict(list)
     for a, b in writer.ro_query("MATCH (a)-[:CALLS]->(b) RETURN a.id, b.id").result_set:
         adj[str(a)].append(str(b))

@@ -532,7 +532,9 @@ def reachable_cves_cmd(path, graph_name, show_all, as_json, host, port, username
     g = client.select_graph(gname)
     vulns = query_vulns(deps, errors=errors)
     rows = _reachable(GraphWriter(g), vulns)
-    reachable = [r for r in rows if r.reachable]
+    reachable = [r for r in rows if r.status == "reachable"]
+    unknown = [r for r in rows if r.status == "unknown"]
+    unreachable = [r for r in rows if r.status == "unreachable"]
     fast = _fast_depth_projects(g)  # name-based call resolution may miss edges -> under-report reachability
     # An incomplete scan (unreadable manifest, OSV failure, or a not-yet-deep graph) must never read as a
     # clean result -- warn on stderr so --json stdout stays pure.
@@ -550,17 +552,27 @@ def reachable_cves_cmd(path, graph_name, show_all, as_json, host, port, username
         shown = rows if show_all else reachable
         click.echo(_json.dumps([{
             "package": r.vuln.dep.name, "version": r.vuln.dep.version, "ecosystem": r.vuln.dep.ecosystem,
-            "cve": r.vuln.id, "severity": r.vuln.severity, "reachable": r.reachable, "via": r.via,
+            "cve": r.vuln.id, "severity": r.vuln.severity, "status": r.status, "reachable": r.reachable,
+            "unknown_reason": r.unknown_reason, "via": r.via,
             "symbol_confirmed": r.symbol_confirmed, "summary": r.vuln.summary, "manifest": r.vuln.dep.manifest,
         } for r in shown], indent=2))
         return
 
     click.echo(f"{len(deps)} dependencies · {len(rows)} known CVEs · "
-               f"{click.style(str(len(reachable)), bold=True)} reachable from an entrypoint "
-               f"({len(rows) - len(reachable)} filtered as unreachable)")
+               f"{click.style(str(len(reachable)), bold=True)} reachable from an entrypoint · "
+               f"{len(unknown)} unknown · {len(unreachable)} filtered as unreachable")
+    if unknown:  # undecided is NOT "not affected" -- say why, once per reason
+        reasons: dict[str, int] = {}
+        for r in unknown:
+            reasons[r.unknown_reason or "?"] = reasons.get(r.unknown_reason or "?", 0) + 1
+        for reason, n in reasons.items():
+            click.echo(click.style(f"warning: {n} CVE(s) not analysed — {reason}. Treat them as possibly "
+                                   "affected.", fg="yellow"), err=True)
     if not reachable:
         msg = "None of the known CVEs are reachable from an entrypoint."
-        click.echo(msg if not osv_errors else msg + " (but some OSV lookups failed — see warning above)")
+        if unknown:
+            msg += f" {len(unknown)} could not be analysed (see warning above)."
+        click.echo(msg if not errors else msg + " Some lookups also failed (see warning above).")
     for r in reachable:
         sev = (r.vuln.severity or "").upper()
         tag = click.style(f"[{sev or '—'}]", fg={"CRITICAL": "red", "HIGH": "red", "MODERATE": "yellow"}.get(sev))
@@ -570,9 +582,10 @@ def reachable_cves_cmd(path, graph_name, show_all, as_json, host, port, username
             click.echo(f"      {r.vuln.summary}")
         click.echo(f"      reached via {r.via}")
     if show_all:
-        for r in rows:
-            if not r.reachable:
-                click.echo(f"  [not reachable] {r.vuln.dep.name} {r.vuln.id} [{r.vuln.severity or '—'}]")
+        for r in unknown:
+            click.echo(f"  [unknown] {r.vuln.dep.name} {r.vuln.id} [{r.vuln.severity or '—'}]  {r.unknown_reason}")
+        for r in unreachable:
+            click.echo(f"  [not reachable] {r.vuln.dep.name} {r.vuln.id} [{r.vuln.severity or '—'}]")
 
 
 @cli.command("serve")
