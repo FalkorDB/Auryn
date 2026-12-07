@@ -115,12 +115,12 @@ All notable changes to Auryn are documented here. The format is based on
   types brought into scope under the same spelling (`a::Foo` and `b::Foo` in `Slot<Foo>`) still
   share an id. Ambiguous specialized calls stay unresolved in fast mode. Rust-analyzer can recover
   their edges during a deep ingest. An incremental resync re-decides an untouched caller when a
-  candidate is added, removed or reshaped: a caller bound to a sibling is found by its `CALLS` edge,
-  one left unresolved records the tie (`Slot::read`) in its internal `_resolution_refs`, and a method call
-  on a receiver of unknown type records its name (`*::read`), since every project method of that
-  name decides it. An existing graph picks up the new IDs as their files change; to refresh them all
-  at once, `auryn forget` the repo (this drops its graph, embeddings included) and ingest it again
-  with its original options.
+  candidate is added, removed, re-identified or reshaped: a caller bound to a sibling is found by its
+  `CALLS` edge, one left unresolved records the tie (`Slot::read`) in its internal resolution refs
+  (`_resolution_refs`), and a method call on a receiver of unknown type records its name
+  (`*::read`), since every project method of that name decides it. An existing graph picks up the
+  new IDs as their files change; to refresh them all at once, `auryn forget` the repo (this drops its
+  graph, embeddings included) and ingest it again with its original options.
 - **Rust: a call to an external type's method no longer loses its edge when the type is named two
   ways.** `Arc::clone(&a)` made its `extern://rust/Arc::clone` placeholder a `Function` and
   `self.a.clone()` made the same id a `Method`; the node is written once, so the call site whose

@@ -26,6 +26,25 @@ def test_rust_unrelated_edits_in_specialized_project_stay_incremental(tmp_path, 
     assert [lang_report(report, "rust").result.files_parsed for report in reports] == [5, 1, 1]
 
 
+def test_rust_body_edit_beside_same_shaped_methods_pulls_no_unknown_receiver_caller(tmp_path, falkordb_connection):
+    # Two same-named, same-shaped methods in one file: a body edit changes no candidate, so the
+    # unknown-receiver caller (`*::tally`) is not re-parsed.
+    repo = GitRepo.init(tmp_path / "repo")
+    pair = "pub struct A; pub struct B; impl A {{ pub fn tally(&self) -> u8 {{ {} }} }} impl B {{ pub fn tally(&self) -> u8 {{ 2 }} }}"
+    first = repo.write({
+        "src/lib.rs": "mod pair; mod caller;",
+        "src/pair.rs": pair.format(1),
+        "src/caller.rs": "pub fn call(a: crate::pair::A) -> u8 { let x = a; x.tally() }",
+    }).commit("two tally methods and an unknown-receiver caller")
+    edited = repo.write({"src/pair.rs": pair.format(3)}).commit("body edit")
+
+    reports = walk_and_assert(
+        falkordb_connection, repo, tmp_path / "cache", [first, edited],
+        project="rust-same-shape-body-edit", label="same-shaped methods body edit",
+    )
+    assert [lang_report(report, "rust").result.files_parsed for report in reports] == [3, 1]
+
+
 def test_rust_ordinary_sibling_can_change_specialized_call_candidates(tmp_path, falkordb_connection):
     repo = GitRepo.init(tmp_path / "repo")
     first = repo.write({

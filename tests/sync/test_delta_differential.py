@@ -1001,6 +1001,21 @@ def _build_rust(repo: GitRepo) -> list[str]:
     repo.rm("lr_right.rs")
     shas.append(repo.commit("c89 remove it -> the caller binds Bytes<u8>::lread again"))
 
+    # cfg alternatives: `impl Cs<u8>` and `impl Cs<u16>` are two ids, so an unknown-receiver `v.cm()`
+    # ties. Respelling the second as `Cs<u8>` folds them onto one id (same shape, same file count) and
+    # the call binds; only the ids changed, so the caller's `*::cm` must still be re-decided.
+    repo.write({"cs_a.rs": "pub struct Cs<T>(pub T);\n\n#[cfg(unix)]\nimpl Cs<u8> {\n"
+                           "    pub fn cm(&self) -> i32 {\n        1\n    }\n}\n",
+                "cs_b.rs": "#[cfg(not(unix))]\nimpl Cs<u16> {\n    pub fn cm(&self) -> i32 {\n        2\n    }\n}\n",
+                "cs_caller.rs": "pub fn csc(c: Cs<u8>) -> i32 {\n    let v = c;\n    v.cm()\n}\n"})
+    shas.append(repo.commit("c90 cfg impls Cs<u8>::cm + Cs<u16>::cm; the unknown receiver ties"))
+
+    repo.write({"cs_b.rs": "#[cfg(not(unix))]\nimpl Cs<u8> {\n    pub fn cm(&self) -> i32 {\n        2\n    }\n}\n"})
+    shas.append(repo.commit("c91 respell the second as Cs<u8> -> one id, the caller binds"))
+
+    repo.write({"cs_b.rs": "#[cfg(not(unix))]\nimpl Cs<u16> {\n    pub fn cm(&self) -> i32 {\n        2\n    }\n}\n"})
+    shas.append(repo.commit("c92 back to Cs<u16> -> two ids, the caller ties again"))
+
     return shas
 
 
