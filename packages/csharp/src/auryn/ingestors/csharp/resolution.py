@@ -84,6 +84,7 @@ class _MethodShape:
     max_args: int | None  # None: a `params` array takes any number
     is_static: bool  # static (incl. an extension method, called statically on its class)
     is_extension: bool
+    accessibility: str = "public"
 
 
 def _method_shape(method: RawMethod) -> _MethodShape:
@@ -92,6 +93,7 @@ def _method_shape(method: RawMethod) -> _MethodShape:
     return _MethodShape(
         required, None if has_params_array else len(method.parameters),
         method.kind != "ORDINARY" or "static" in method.modifiers or method.is_extension, method.is_extension,
+        method.accessibility,
     )
 
 
@@ -672,20 +674,20 @@ def _resolve_call(
         if call.receiver_local:
             receiver_type = call.receiver_type
             if receiver_type is None:
-                return _unknown_receiver_target(call, candidates, method_shapes)
+                return _unknown_receiver_target(call, candidates, method_shapes, from_type_id)
         elif call.receiver in bcl.KEYWORD_TYPES:
             receiver_type = call.receiver  # `int.Parse(s)` -- a static call on a keyword type
         elif call.receiver in member_types:
             member = member_types[call.receiver]
             if not member.type_text:  # a `dynamic` member: untyped
-                return _unknown_receiver_target(call, candidates, method_shapes)
+                return _unknown_receiver_target(call, candidates, method_shapes, from_type_id)
             receiver_type, type_namespace, type_scope = member.type_text, member.namespace, member.scope
         else:
             receiver_type = None
         if receiver_type is not None:
             type_name, project_types = _resolve_type(receiver_type, type_scope, type_namespace, type_index)
             if type_name == "dynamic":
-                return _unknown_receiver_target(call, candidates, method_shapes)
+                return _unknown_receiver_target(call, candidates, method_shapes, from_type_id)
             if not type_name or type_name.rsplit(".", 1)[-1] in type_params:
                 return None
             # A non-project type (BCL / another repo) can't own a project method: no edge here --
@@ -703,7 +705,7 @@ def _resolve_call(
             return _unique_method(
                 target_types or [], candidates, type_index, call.arg_count, method_shapes, static_call=True
             )
-        return _unknown_receiver_target(call, candidates, method_shapes)
+        return _unknown_receiver_target(call, candidates, method_shapes, from_type_id)
 
     same_type = [c for c in candidates if c[0] == from_type_id]
     if same_type:
@@ -727,9 +729,11 @@ def _unique_method(
     *,
     static_call: bool,
 ) -> tuple[str, str] | None:
-    """The method a call binds on whichever of `target_types` (the receiver type's same-tier
-    candidates) declares a fitting one -- or None when none does, or when two different types do
-    (a genuine ambiguity this pass can't settle)."""
+    """The method a call binds on the receiver's ONE project type -- None when the receiver's
+    type name denotes several project types (C# itself can't resolve it: no edge, even if only one
+    of them has a fitting method), or when no fitting method is found."""
+    if len(target_types) != 1:
+        return None
     targets = {
         target for target in (
             _method_on_type(t, candidates, type_index, arg_count, method_shapes, static_call=static_call)
@@ -846,11 +850,13 @@ def _unknown_receiver_target(
     call: RawCall,
     candidates: list[tuple[str, str, str]],
     method_shapes: dict[str, _MethodShape] | None,
+    from_type_id: str = "",
 ) -> tuple[str, str] | None:
     """Tier 2 of _resolve_call: the project method an untyped receiver's call can reach -- when
     exactly ONE instance method of that name can take the call's argument count -- or None when
     there is none or several (even overloads of one type: which one binds is a type question), or
-    when the name is a common BCL method the receiver may just as well be calling. Extension
+    when the name is a common BCL method the receiver may just as well be calling. A private or
+    protected method counts only on the caller's own type (nowhere else could the call reach it). Extension
     methods are never candidates here (whether one applies is a type question -- the deep pass's)."""
     if call.name in bcl.COMMON_METHOD_NAMES:
         return None
@@ -858,8 +864,14 @@ def _unknown_receiver_target(
     fitting = {
         c[1]: c for c in candidates
         if (shape := shapes.get(c[1])) is not None and _fits(shape, call.arg_count, static_call=False)
+        and (shape.accessibility in _CALLABLE_FROM_ANYWHERE or c[0] == from_type_id)
     }
     return _pick(list(fitting.values())) if len(fitting) == 1 else None
+
+
+# Accessibility that lets an unrelated type call a method (the untyped rule's caller is unrelated
+# to the candidate's type, except when it IS that type).
+_CALLABLE_FROM_ANYWHERE = frozenset({"public", "internal", "protected internal"})
 
 
 def _parts(entry: _TypeEntry, type_index: dict[str, list[_TypeEntry]]) -> list[_TypeEntry]:
@@ -902,19 +914,22 @@ def _method_on_type(
     shapes = method_shapes or {}
     follow_interfaces = target.kind == "Interface"
     seen: set[str] = set()
-    queue = [target]
-    while queue:
-        current = queue.pop(0)
-        if current.type_id in seen:
-            continue
-        seen.add(current.type_id)
+    level = [target]
+    # Level by level: every type at one inheritance distance competes (an interface's two base
+    # interfaces may both offer a fitting overload); a shared ancestor is visited once.
+    while level:
+        level = [t for t in {t.type_id: t for t in level if t.type_id not in seen}.values()]
+        seen.update(t.type_id for t in level)
+        level_ids = {t.type_id for t in level}
         fitting = {
             c[1]: c for c in candidates
-            if c[0] == current.type_id and (arg_count is None or _fits(shapes.get(c[1]), arg_count, static_call))
+            if c[0] in level_ids and (arg_count is None or _fits(shapes.get(c[1]), arg_count, static_call))
         }
         if fitting:
             return _pick(list(fitting.values())) if len(fitting) == 1 else None
-        queue.extend(b for b in _project_bases(current, type_index) if follow_interfaces or b.kind != "Interface")
+        level = [
+            b for t in level for b in _project_bases(t, type_index) if follow_interfaces or b.kind != "Interface"
+        ]
     return None
 
 
@@ -946,14 +961,16 @@ def _member_types(entry: _TypeEntry, type_index: dict[str, list[_TypeEntry]]) ->
 
 
 def _type_chain(entry: _TypeEntry, type_index: dict[str, list[_TypeEntry]]) -> set[str]:
-    """`entry`'s type id plus those of all its project bases/interfaces (transitively)."""
+    """`entry`'s type id plus those of its project base classes (transitively) -- and of its base
+    interfaces only when `entry` is itself an interface (a class doesn't expose their members)."""
+    follow_interfaces = entry.kind == "Interface"
     chain: set[str] = set()
     queue = [entry]
     while queue:
         current = queue.pop(0)
         if current.type_id not in chain:
             chain.add(current.type_id)
-            queue.extend(_project_bases(current, type_index))
+            queue.extend(b for b in _project_bases(current, type_index) if follow_interfaces or b.kind != "Interface")
     return chain
 
 
@@ -1032,7 +1049,7 @@ def _resolve_type(
     project_types = _project_types_for(name, type_index, namespace, scope, arity)
     text = type_text.strip()
     if text.endswith("?") and not text.rstrip("?").rstrip().endswith("]"):
-        if _is_bcl_value_type(name) or (project_types and all(_is_value_kind(m) for m in project_types)):
+        if _is_bcl_value_type(name) or (project_types is not None and len(project_types) == 1 and _is_value_kind(project_types[0])):
             return "System.Nullable", []
     return name, project_types
 
@@ -1123,6 +1140,7 @@ def _external_callee(
     if call.receiver is None or call.receiver == "this" or call.receiver_type_variable:
         return None
     scope = scope or _FileScope(bcl.IMPLICIT_USINGS, {})
+    caller_scope = scope  # extensions are looked up where the CALL is written
     type_namespace = from_namespace
     if call.receiver_local:
         receiver_type_text = call.receiver_type
@@ -1151,11 +1169,39 @@ def _external_callee(
     known_type = type_name_receiver and (
         qualified_type != receiver_type or call.receiver in bcl.KEYWORD_TYPES or call.receiver in scope.aliases
     )
-    if not known_type and _visible_extension(call, extensions or {}, from_namespace, scope):
+    if not known_type and _visible_extension(call, extensions or {}, from_namespace, caller_scope):
         return None
     receiver_type = qualified_type
     qualified = f"{receiver_type}.{call.name}"
     return qualified, call.name, _csharp_origin(receiver_type)
+
+
+def _project_or_type_variable_receiver(
+    call: RawCall,
+    from_namespace: str,
+    type_index: dict[str, list[_TypeEntry]],
+    member_types: dict[str, _MemberType],
+    scope: _FileScope | None,
+    type_params: frozenset[str],
+) -> bool:
+    """Whether a call's receiver is known NOT to be an HttpClient: a type variable, or a receiver
+    whose type is a project type (or a name that may be one -- ambiguous)."""
+    if call.receiver_type_variable or call.receiver in type_params:
+        return True
+    namespace = from_namespace
+    if call.receiver_local:
+        text = call.receiver_type
+    elif call.receiver in member_types:
+        member = member_types[call.receiver]
+        text, namespace, scope = member.type_text, member.namespace, member.scope or scope
+    elif _maybe_type_name(call.receiver, scope):
+        text = call.receiver
+    else:
+        return False
+    if not text:
+        return False
+    name, project_types = _resolve_type(text, scope, namespace, type_index)
+    return name.rsplit(".", 1)[-1] in type_params or project_types is None or bool(project_types)
 
 
 def _visible_extension(
@@ -1214,14 +1260,25 @@ def _emit_calls(
             # method can take the call's arguments: tier 3's name-only pick of some unrelated
             # `Cache.GetAsync`, or a `GetAsync(int, int)`, must not hide a real route.
             if call.http_url:
-                if target is not None and call.receiver in (None, "this"):
+                if call.receiver in (None, "this"):
+                    # A bare call binds a method of the caller's own type chain that can take it
+                    # (tier 3's name-only pick may be an unrelated or unfitting one); only when
+                    # there is none is it the inherited HttpClient call -> the route. Several
+                    # fitting ones: a project call we can't pin down -- no edge, no route.
                     if own_chain is None:
                         own_chain = _type_chain(entry, type_index)
-                    shape = method_shapes.get(target[1])
-                    if target[0] not in own_chain or not (
-                        shape is None or _fits(shape, call.arg_count, static_call=shape.is_static)
-                    ):
-                        target = None
+                    own = {
+                        c[1]: c for c in method_index.get(call.name, ())
+                        if c[0] in own_chain
+                        and _fits(method_shapes.get(c[1]), call.arg_count, static_call=method_shapes[c[1]].is_static)
+                    }
+                    if len(own) > 1:
+                        continue
+                    target = _pick(list(own.values())) if own else None
+                elif target is None and _project_or_type_variable_receiver(
+                    call, entry.namespace, type_index, member_types, scope, type_params
+                ):
+                    continue  # an unresolved call on a project type / type variable: not HttpClient
                 if target is None:
                     yield from _emit_http_call(method_id, call, emitted_externs)
                     continue

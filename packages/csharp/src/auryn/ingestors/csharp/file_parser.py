@@ -605,6 +605,7 @@ _CS_HTTP_METHODS = {
 _SCOPE_KINDS = frozenset({
     "block", "for_statement", "foreach_statement", "using_statement", "catch_clause", "switch_section",
     "lambda_expression", "anonymous_method_expression", "local_function_statement", "query_expression",
+    "switch_expression_arm",
 })
 # Query clauses that introduce a range variable (`from x in xs`, `join y in ys ...`, `let z = ...`):
 # visible only inside their query_expression, and never inside the clause's own source expression.

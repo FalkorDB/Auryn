@@ -952,3 +952,129 @@ def test_only_a_visible_fitting_project_extension_suppresses_a_placeholder():
         "extern://csharp/System.Net.Http.HttpClient.CancelPendingRequests",
         "extern://csharp/System.Net.Http.HttpClient.SendAsync",
     ]
+
+
+# -- Review follow-ups, round 4 (PR #963) ------------------------------------------------------
+
+
+def test_receiver_naming_two_imported_project_types_binds_nothing():
+    items = _resolve("""
+        namespace Alpha { public class Repo { public void Save() { } public static void Create() { } } }
+        namespace Beta { public class Repo { } }
+        """, """
+        using Alpha;
+        using Beta;
+        namespace App {
+            public class Svc {
+                public void Run(Repo r) { r.Save(); }
+                public void Make() { Repo.Create(); }
+            }
+        }""")
+    # Only Alpha.Repo has the methods, but `Repo` itself is ambiguous in C#: no edge.
+    assert _calls_from(items, "Run") == []
+    assert _calls_from(items, "Make") == []
+
+
+def test_untyped_receiver_never_binds_another_types_private_method():
+    items = _resolve("""
+        namespace Acme {
+            public class Hidden { private void Ping() { } }
+            public class Svc { public void Run() { var x = Make(); x.Ping(); } object Make() => null; }
+        }""")
+    assert _calls_from(items, "Run") == ["csharp://demo/ns/acme.class.svc.method.make()"]
+
+
+def test_switch_expression_arm_pattern_variable_is_scoped_to_its_arm():
+    items = _resolve("""
+        namespace Acme {
+            public class Repo { public int Read() => 0; }
+            public class Other { public int Read() => 0; }
+            public class Svc {
+                Other item;
+                public int Run(object value) => value switch { Repo item => item.Read(), _ => item.Read() };
+            }
+        }""")
+    assert _calls_from(items, "Run") == [
+        "csharp://demo/ns/acme.class.other.method.read()",
+        "csharp://demo/ns/acme.class.repo.method.read()",
+    ]
+
+
+def test_competing_base_interface_overloads_bind_nothing():
+    items = _resolve("""
+        namespace Acme {
+            public interface INumbers { void Ping(int n); }
+            public interface IText { void Ping(string s); }
+            public interface ICombined : INumbers, IText { }
+            public class Svc { public void Run(ICombined i) { i.Ping("x"); } }
+        }""")
+    assert _calls_from(items, "Run") == []
+
+
+def test_ambiguous_nullable_project_type_is_not_system_nullable():
+    items = _resolve("""
+        namespace Alpha { public struct Money { } }
+        namespace Beta { public struct Money { } }
+        """, """
+        using Alpha;
+        using Beta;
+        namespace App { public class Svc { public void Run(Money? m) { m.GetValueOrDefault(); } } }
+        """)
+    assert _calls_from(items, "Run") == []
+    assert _placeholder_ids(items) == []
+
+
+def test_project_receiver_ambiguous_overload_is_not_a_route():
+    items = _resolve("""
+        namespace Acme.App {
+            public class Store {
+                public object GetAsync<T>(string key) => null;
+                public object GetAsync<T>(string key, int flags = 0) => null;
+            }
+            public class Svc {
+                Store store;
+                public void Run() { store.GetAsync<int>("cache/items"); }
+                public void Generic<T>() { T.GetAsync<int>("/api/items"); }
+            }
+        }""")
+    assert _edges_from(items, "CALLS_API", "Run") == [] and _edges_from(items, "CALLS", "Run") == []
+    assert _edges_from(items, "CALLS_API", "Generic") == []
+
+
+def test_bare_http_call_binds_the_fitting_own_overload():
+    items = _resolve("""
+        namespace Acme.App {
+            public class ApiClient : System.Net.Http.HttpClient {
+                public object GetAsync(int key, int flags) => null;
+                public object GetAsync(string url) => null;
+                public void Load() { GetAsync("/api/items"); }
+            }
+        }""")
+    assert _edges_from(items, "CALLS", "Load") == ["csharp://demo/ns/acme.app.class.apiclient.method.getasync(string)"]
+    assert _edges_from(items, "CALLS_API", "Load") == []
+
+
+def test_interface_default_method_does_not_hide_a_class_callers_route():
+    items = _resolve("""
+        namespace Acme.App {
+            public interface IRoute { object GetAsync(string url) => null; }
+            public class Client : System.Net.Http.HttpClient, IRoute {
+                public void Load() { GetAsync("/api/items"); }
+            }
+        }""")
+    assert _edges_from(items, "CALLS_API", "Load") == ["extern://http/GET:/api/items"]
+
+
+def test_extension_visibility_uses_the_callers_imports_for_an_inherited_member():
+    items = _resolve("""
+        namespace Ext { public static class E { public static void Mark(this object o) { } } }
+        """, """
+        using System.Net.Http;
+        namespace Lib { public class Base { protected HttpClient client; } }
+        """, """
+        using Ext;
+        namespace Lib { public class Derived : Base { public void Run() { client.Mark(); } } }
+        """)
+    # `Ext` is imported where the call is written, so `client.Mark()` may be the project extension:
+    # no `HttpClient.Mark` placeholder.
+    assert _placeholder_ids(items) == []
