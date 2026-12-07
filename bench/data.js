@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796632143485,
+  "lastUpdate": 1796633919819,
   "repoUrl": "https://github.com/FalkorDB/Auryn",
   "entries": {
     "Auryn benchmarks": [
@@ -6084,6 +6084,255 @@ window.BENCHMARK_DATA = {
           {
             "name": "Hook startup — Wall time (not gated)",
             "value": 0.2264,
+            "unit": "s"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "swilly22@users.noreply.github.com",
+            "name": "Roi Lipman",
+            "username": "swilly22"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "bab39d1906facc4d2d8a4ac1114d2d26fa08d506",
+          "message": "fix(csharp): type local variables in the fast pass; no more variable-name placeholders (#963)\n\n* fix(csharp): type local variables in the fast pass; no more variable-name placeholders\n\nThe tree-sitter pass infers local and parameter types from declarations\n(Foo x, var x = new Foo<T>(), target-typed new(), casts, foreach, using,\ncatch, out, is-patterns, typed lambdas) with scoping, and resolves x.M() on\nthat type. External ids are namespace-qualified through usings for a\ncurated table of well-known BCL types (bcl.py), converging with the ids\nRoslyn emits; unknown namespaces stay bare rather than guessed. Untyped\nreceivers bind only when one project type fits by arity and the name is\nnot a common BCL method (Rust #884/#919 precedent). Parse cache bumped to 3.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(csharp): parse C# scoping the resolver needs (review of #963)\n\n- A namespace block's `using`s (and aliases) are recorded on the types\n  declared in that block, not on the whole file, so sibling blocks that\n  import different same-named types no longer overwrite each other.\n- `global using Alias = T;` is recorded as a project-wide alias.\n- A query expression opens a scope: its range variables (from/join/let)\n  expire with the query, and are bound only after the clause's source,\n  so `from client in client.Items` reads the outer `client`.\n- A local function's generic type parameters join the method's\n  type_parameters, so a receiver typed `T` there is a type variable.\n- A `dynamic` parameter (method, lambda, local function) is untyped.\n- Parse cache bumped to v4 (RawType/RawFile shape changed).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(csharp): bind typed receivers by full name, scope and arity (review of #963)\n\n- Each type declaration resolves with its own visible usings: file\n  top-level + its namespace block(s) + `global using` (incl. aliases) +\n  SDK implicit usings; a partial type's parts each keep their file's.\n- Receiver types are alias-expanded before the project lookup, and a\n  dotted type must match a project type's qualified name, so\n  `System.Text.StringBuilder` never binds to `Acme.StringBuilder` and\n  `using R = Acme.Repo; R.Create()` / `R r; r.Save()` resolve.\n- An inherited field/property type is read in its declaring type's\n  namespace and usings. `dynamic` members are untyped.\n- `int?`/`DateTime?`/a project struct `S?` is `System.Nullable`, as in\n  Roslyn; `string?` stays `System.String`.\n- A project extension method counts only when its namespace is visible\n  to the caller and its `this` type can hold the receiver (rejects only\n  on proof of a mismatch).\n- A typed or static call skips a nearer same-named overload that can't\n  take the argument count and continues to the base types.\n- An HttpClient-shaped call that binds a project method is a CALLS edge,\n  not a route (matches the Roslyn pass, which detects HttpClient by type).\n- HttpClient method names join the untyped-receiver BCL guard;\n  `Parse`/`TryParse` guard only a receiver that may be a type name.\n\neShopOnWeb and MediatR fast-pass output is unchanged by these fixes.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* docs(changelog): placeholders are for external receivers only (review of #963)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(csharp): scope local-function type parameters per call; keep base refs as written (review of #963)\n\n- A local function's generic type parameters are in scope only inside it:\n  the walker marks a call whose local receiver is typed with one\n  (RawCall.receiver_type_variable) instead of adding them to the whole\n  method's type_parameters, which hid same-named types elsewhere in it.\n- RawType.base_refs keeps each base reference as written (`Alpha.Base<int>`)\n  so receiver lookup can resolve it in the declaring scope, by arity.\n- Parse cache bumped to v5.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(csharp): no edge beats a wrong edge -- drop fast-pass extension binding (review of #963)\n\nRemoved (left to the Roslyn deep pass):\n- Project extension-method binding on a receiver (`x.Ext()`), typed or\n  untyped, with its applicability heuristics. A call whose name a project\n  extension declares gets no external placeholder either, unless the\n  receiver names a known type (`Int32.TryParse`).\n- The \"nearest by name\" fallback when no method fits the call; an\n  instance call no longer binds a static overload (or vice versa).\n- The static-only BCL guard list (no longer reachable).\n\nFixed:\n- Scopes are per type declaration, so two partial parts in one file keep\n  their own namespace-block usings.\n- Static receivers (`Repo.Create()`) and base types use the import-aware\n  lookup; bases are resolved as written in the declaring part's scope; a\n  name that could mean two project types binds nothing.\n- A dotted receiver type must be reachable from the caller's namespace or\n  imports; a visible catalogued external type beats an unimported project\n  type of the same name; the receiver's generic arity must match.\n- `System.Int32?`, `System.DateTime?` and aliases of value types are\n  System.Nullable, like `int?`.\n- A lowercase `using` alias receiver is a type name.\n- A `dynamic` member still shadows an inherited typed one; members of all\n  parts of a partial type are seen.\n- A bare HttpClient-shaped call keeps its route unless it binds on the\n  caller's own type chain.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* docs(changelog): extension calls left to the deep pass; refreshed counts (review of #963)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* docs(changelog): MediatR Roslyn-matching placeholders are 82 of 160 (review of #963)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(csharp): settle type-variable status where a local is declared (review of #963)\n\nA local function's type parameter marks the bindings declared with it\n(and `T.Create()` on it), not every receiver whose type text matches at a\ncall inside the function -- a captured outer `StringBuilder b` keeps its type.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(csharp): no edge on ambiguous overloads, interfaces or names (review of #963)\n\nWrong-edge fixes:\n- Overloads still fitting after the argument-count filter bind nothing,\n  for typed and untyped receivers alike.\n- A class receiver follows only base classes; base interfaces only for an\n  interface receiver.\n- A constructed generic alias (`using R = Repo<int>;`) takes its arity\n  from the alias target, for instance, static, base and placeholder lookup.\n- Enclosing namespaces are searched nearest-first, then the global\n  namespace, then imports; a visible catalogued external type imported\n  alongside a project type of that name is ambiguous (no edge, no\n  placeholder).\n- `T.Create()` on a generic type parameter binds nothing.\n- Commas inside tuple/array type arguments don't count toward arity.\n- `dynamic?` is untyped.\n- Nullable project structs are recognised by resolved kind, so\n  `Acme.Money?` is System.Nullable like `Money?`.\n- A bare HttpClient-shaped call keeps its route unless its own-chain\n  target can take the call's arguments.\n\nRecall fixes:\n- An alias receiver naming a type keeps its placeholder.\n- Only a project extension visible to the caller and taking the call's\n  arguments suppresses an external placeholder.\n\nTests: per-spelling nullable reference assertions, plus a regression test\nper fix.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* docs(changelog): ambiguous overloads bind nothing; MediatR project CALLS 525 -> 490 (review of #963)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(csharp): no edge or route for ambiguous receivers, overloads and scopes (review of #963)\n\n- A receiver type name that denotes two project types binds nothing,\n  instance and static calls alike; an ambiguous nullable project type is\n  not System.Nullable.\n- Competing overloads at the same inheritance distance (two base\n  interfaces) bind nothing.\n- The untyped rule ignores another type's private/protected methods.\n- A switch-expression arm scopes its pattern variable.\n- HTTP: a bare call binds the caller's own fitting method (class bases\n  only for a class); several fitting -> nothing; none -> the route. An\n  unresolved call on a project-typed or type-variable receiver is not a\n  route.\n- Extension visibility for placeholder suppression uses the caller's\n  imports, not the inherited member's.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* docs(changelog): interface receivers search base interfaces (review of #963)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(csharp): bare/this HTTP-shaped calls take the nearest reachable own method (review of #963)\n\n- Nearest inheritance level first, so an override wins over its base\n  method instead of making the call look ambiguous; one fitting method ->\n  CALLS, several at that level -> nothing, none -> the route.\n- A base class's private method is not reachable and doesn't hide the\n  route; `this.` considers instance methods only.\n- A member with no access modifier is private in a class/struct/record\n  (public in an interface) for the untyped-receiver accessibility check.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-07T10:56:20+02:00",
+          "tree_id": "97b79745d27e5abb36a10656729e8aca8102f7f1",
+          "url": "https://github.com/FalkorDB/Auryn/commit/bab39d1906facc4d2d8a4ac1114d2d26fa08d506"
+        },
+        "date": 1796633919291,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Deep pass (SCIP) — DB read queries",
+            "value": 164,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB records read",
+            "value": 16229,
+            "unit": "records"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB items written",
+            "value": 679,
+            "unit": "items"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB write queries",
+            "value": 68,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — CPU instructions",
+            "value": 2208280945,
+            "unit": "instr"
+          },
+          {
+            "name": "Deep pass (SCIP) — Python peak memory",
+            "value": 3699252,
+            "unit": "bytes"
+          },
+          {
+            "name": "Deep pass (SCIP) — Wall time (not gated)",
+            "value": 1.5845,
+            "unit": "s"
+          },
+          {
+            "name": "Embeddings — DB read queries",
+            "value": 29,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — DB records read",
+            "value": 7316,
+            "unit": "records"
+          },
+          {
+            "name": "Embeddings — DB items written",
+            "value": 1069,
+            "unit": "items"
+          },
+          {
+            "name": "Embeddings — DB write queries",
+            "value": 109,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — CPU instructions",
+            "value": 329596197,
+            "unit": "instr"
+          },
+          {
+            "name": "Embeddings — Python peak memory",
+            "value": 2999884,
+            "unit": "bytes"
+          },
+          {
+            "name": "Embeddings — Wall time (not gated)",
+            "value": 0.3578,
+            "unit": "s"
+          },
+          {
+            "name": "Cold ingest — DB read queries",
+            "value": 284,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — DB records read",
+            "value": 23578,
+            "unit": "records"
+          },
+          {
+            "name": "Cold ingest — DB items written",
+            "value": 49041,
+            "unit": "items"
+          },
+          {
+            "name": "Cold ingest — DB write queries",
+            "value": 305,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — CPU instructions",
+            "value": 6421216341,
+            "unit": "instr"
+          },
+          {
+            "name": "Cold ingest — Python peak memory",
+            "value": 23201285,
+            "unit": "bytes"
+          },
+          {
+            "name": "Cold ingest — Wall time (not gated)",
+            "value": 4.6929,
+            "unit": "s"
+          },
+          {
+            "name": "Agent queries (MCP) — Answer size",
+            "value": 117244,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — DB read queries",
+            "value": 166,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — DB records read",
+            "value": 47514,
+            "unit": "records"
+          },
+          {
+            "name": "Agent queries (MCP) — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "Agent queries (MCP) — DB write queries",
+            "value": 0,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — CPU instructions",
+            "value": 497138081,
+            "unit": "instr"
+          },
+          {
+            "name": "Agent queries (MCP) — Python peak memory",
+            "value": 4157133,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — Wall time (not gated)",
+            "value": 0.5651,
+            "unit": "s"
+          },
+          {
+            "name": "One-commit resync — DB read queries",
+            "value": 197,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — DB records read",
+            "value": 28074,
+            "unit": "records"
+          },
+          {
+            "name": "One-commit resync — DB items written",
+            "value": 72,
+            "unit": "items"
+          },
+          {
+            "name": "One-commit resync — DB write queries",
+            "value": 78,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — CPU instructions",
+            "value": 1685663630,
+            "unit": "instr"
+          },
+          {
+            "name": "One-commit resync — Python peak memory",
+            "value": 3405242,
+            "unit": "bytes"
+          },
+          {
+            "name": "One-commit resync — Wall time (not gated)",
+            "value": 1.1647,
+            "unit": "s"
+          },
+          {
+            "name": "No-op resync — DB read queries",
+            "value": 29,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — DB records read",
+            "value": 47,
+            "unit": "records"
+          },
+          {
+            "name": "No-op resync — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "No-op resync — DB write queries",
+            "value": 0,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — CPU instructions",
+            "value": 728064268,
+            "unit": "instr"
+          },
+          {
+            "name": "No-op resync — Python peak memory",
+            "value": 217758,
+            "unit": "bytes"
+          },
+          {
+            "name": "No-op resync — Wall time (not gated)",
+            "value": 0.1375,
+            "unit": "s"
+          },
+          {
+            "name": "Hook startup — CPU instructions",
+            "value": 978990129,
+            "unit": "instr"
+          },
+          {
+            "name": "Hook startup — Wall time (not gated)",
+            "value": 0.2486,
             "unit": "s"
           }
         ]
