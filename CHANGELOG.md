@@ -105,14 +105,15 @@ All notable changes to Auryn are documented here. The format is based on
   `impl Marker for Pool {}` into `impl Marker for Other {}` kept `Pool IMPLEMENTS Marker` when `Pool`'s
   own file was not re-synced. The read-back now claims every impl edge the edited file authored.
 - **Rust method IDs distinguish specialized impls.** Written receiver reference qualifiers and
-  generic arguments distinguish impl methods with the same name and signature. Ambiguous
-  specialized calls stay unresolved in fast mode. Rust-analyzer can recover their edges during a
-  deep ingest. To refresh existing IDs, forget the project (removing its indexed data and
-  embeddings), then repeat its original ingest command with the same backend, source, and options.
-  For a local directory ingested with defaults, run `auryn forget .` followed by `auryn ingest dir .`
-  from its root. With custom graph and project names, run `auryn forget --graph GRAPH --project PROJECT`
-  and `auryn ingest --graph-name GRAPH dir . --project-name PROJECT`, keeping any original depth,
-  filters, and resync trigger.
+  generic arguments distinguish impl methods with the same name and signature, so `Slot<u8>::read`
+  and `Slot<String>::read` are two nodes (`..method.read()#impl=%3Cu8%3E`) and each caller reaches
+  only its own body. Ambiguous specialized calls stay unresolved in fast mode. Rust-analyzer can
+  recover their edges during a deep ingest. An incremental resync re-decides an untouched caller
+  when a candidate is added to or removed from its call: a caller bound to a sibling is found by its
+  `CALLS` edge, and one left unresolved records the tie (`Slot::read`) in its internal `_path_refs`.
+  An existing graph picks up the new IDs as their files change; to refresh them all at once,
+  `auryn forget` the repo (this drops its graph, embeddings included) and ingest it again with its
+  original options.
 - **Rust: a call to an external type's method no longer loses its edge when the type is named two
   ways.** `Arc::clone(&a)` made its `extern://rust/Arc::clone` placeholder a `Function` and
   `self.a.clone()` made the same id a `Method`; the node is written once, so the call site whose

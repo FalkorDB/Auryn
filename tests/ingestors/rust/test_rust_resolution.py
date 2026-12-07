@@ -1502,6 +1502,22 @@ def test_blanket_impl_does_not_change_method_id():
     assert method.key["id"].endswith(".struct.blanket`1.method.preserved()")
 
 
+def test_specialized_method_id_is_lowercased_and_survives_ask():
+    from auryn.core.ask import _node_ids
+
+    nodes, _ = _resolve({"lib.rs": """
+        trait Value<const N: u8> { fn value(&self); }
+        struct Slot<T>(T);
+        impl Slot<String> { fn read(&self) {} }
+        impl Value<1> for Slot<u8> { fn value(&self) {} }
+    """})
+    ids = {n.properties["name"]: n.key["id"] for n in nodes if n.label == "Method" and ".struct." in n.key["id"]}
+    assert ids["read"].endswith("method.read()#impl=%3Cstring%3E")  # no trailing empty trait component
+    assert ids["value"].endswith("method.value()#value#impl=%3Cu8%3E:%3C1%3E")
+    for mid in ids.values():  # `ask` takes a pasted id whole
+        question = f"who calls {mid}?"
+        assert [question[a:b] for a, b in _node_ids(question)] == [mid]
+
 
 def test_a_path_call_binds_a_free_function_only_through_a_project_module():
     # `fs::write()` (std, via `use std::fs`) and `PH::make()` (no such module) must not bind to an unrelated

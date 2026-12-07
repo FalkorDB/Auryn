@@ -70,8 +70,10 @@ def method_id(owner_type_id: str, name: str, param_types: list[str], trait_name:
               *, specialization: tuple[str, ...] = ()) -> str:
     """Append `#impl=` with colon-separated, percent-encoded specialization components.
 
-    Empty components preserve the position of the Self, trait, and alias arguments. Methods with
-    no specialization retain the base ID and optional trait suffix.
+    Empty components preserve the position of the Self, trait, and alias arguments; trailing empty
+    ones are dropped, so an id never ends in `:` (which `ask` would read as sentence punctuation).
+    Components are lowercased like the name and parameter types. Methods with no specialization
+    retain the base ID and optional trait suffix.
     """
     signature = ",".join((t or "").lower() for t in param_types)
     base = f"{owner_type_id}.method.{name.lower()}({signature})"
@@ -79,7 +81,10 @@ def method_id(owner_type_id: str, name: str, param_types: list[str], trait_name:
     if trait_name:
         base = f"{base}#{trait_name.lower()}"
     if any(specialization):
-        encoded = ":".join(quote(args, safe="") for args in specialization)
+        parts = list(specialization)
+        while not parts[-1]:
+            parts.pop()
+        encoded = ":".join(quote(args.lower(), safe="") for args in parts)
         base = f"{base}{IMPL_SPECIALIZATION_MARKER}{encoded}"
     return base
 
