@@ -88,13 +88,14 @@ def _entrypoints(writer: GraphWriter) -> set[str]:
     """HTTP/gRPC handlers (anything with an outgoing EXPOSES_ENDPOINT / IMPLEMENTS_RPC) and program
     entries: a project function/method named `main` (Go/Rust/C/C++/Java/Python), C#'s `Main` (only
     C# spells it that way, so `Main` elsewhere is just a name), and an executable Python script module
-    `main` (`main.py`, whose top-level calls hang off the Module). A class named `main`/`Main` or an
+    `main` (`main.py`, whose top-level calls hang off the Module; only Python runs a module as a script). A class named `main`/`Main` or an
     `extern://` placeholder for a library's entry is not where this program starts -- counting it would
     turn "unknown" into "unreachable"."""
     return {str(r[0]) for r in writer.ro_query(
         "MATCH (e) WHERE (e)-[:EXPOSES_ENDPOINT]->() OR (e)-[:IMPLEMENTS_RPC]->() "
         "OR (NOT e.id STARTS WITH 'extern://' AND ("
-        "((e:Function OR e:Method OR e:Module) AND e.name = 'main') "
+        "((e:Function OR e:Method) AND e.name = 'main') "
+        "OR (e:Module AND e.name = 'main' AND e.id STARTS WITH 'python://') "
         "OR (e:Method AND e.name = 'Main' AND e.id STARTS WITH 'csharp://'))) "
         "RETURN DISTINCT e.id"
     ).result_set}
