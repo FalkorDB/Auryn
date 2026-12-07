@@ -133,6 +133,7 @@ fn direct() {}
 fn outer_macro() -> bool { true }
 fn inline_hidden() {}
 fn inline_visible() {}
+fn inline_macro() -> bool { true }
 fn outer() {
     fn nested() {
         hidden();
@@ -144,7 +145,7 @@ fn outer() {
 }
 """
         'fn sibling() {} fn compact() { let _ = "日本語の文字列でバイト列の桁を調べる"; '
-        'fn local() { inline_hidden(); } local(); inline_visible(); }\n'
+        'fn local() { inline_hidden(); } local(); inline_visible(); assert!(inline_macro()); }\n'
     ).encode()
     rows = source.splitlines()
     inline_col = rows[-1].index(b"inline_hidden()")
@@ -158,11 +159,11 @@ fn outer() {
         col = row.index(needle) + needle.index(identifier)
         return scip.Occurrence(f"rust-analyzer cargo raprobe 0.1.0 {name}().", line, is_definition, col)
 
-    names = ("hidden", "hidden_macro", "direct", "outer_macro", "inline_hidden", "inline_visible")
+    names = ("hidden", "hidden_macro", "direct", "outer_macro", "inline_hidden", "inline_visible", "inline_macro")
     defs = tuple(occurrence(source, f"fn {name}(", name, is_definition=True)
                  for name in (*names, "outer", "sibling", "compact"))
     calls = ("hidden();", "assert!(hidden_macro()", "direct();", "assert!(outer_macro()",
-             "inline_hidden();", "inline_visible();")
+             "inline_hidden();", "inline_visible();", "assert!(inline_macro()")
     refs = tuple(occurrence(source, call, name) for call, name in zip(calls, names, strict=True))
     other_occurrences = (
         occurrence(other, "fn unblocked(", "unblocked", is_definition=True),
@@ -177,10 +178,11 @@ fn outer() {
     by_id = {loc.id: loc.name for loc in locs}
     assert {(by_id[e.from_key["id"]], by_id[e.to_key["id"]]) for e in deep.edges} == {
         ("outer", "direct"), ("outer", "outer_macro"), ("compact", "inline_visible"),
-        ("unblocked", "inline_hidden"),
+        ("compact", "inline_macro"), ("unblocked", "inline_hidden"),
     }
     assert {by_id[caller]: seen for caller, seen in deep.seen_by_caller.items()} == {
-        "outer": {"direct", "outer_macro"}, "compact": {"inline_visible"}, "unblocked": {"inline_hidden"},
+        "outer": {"direct", "outer_macro"}, "compact": {"inline_visible", "inline_macro"},
+        "unblocked": {"inline_hidden"},
     }
 
 
@@ -236,6 +238,12 @@ def test_deep_inline_resolves_calls_end_to_end(graph, tmp_path):
     # Copy the cargo fixture out of the repo (rust-analyzer writes a target/ dir) and ingest it deep.
     proj = tmp_path / "raprobe"
     shutil.copytree(_SRC, proj)
+    lib = proj / "src" / "lib.rs"
+    with lib.open("a", encoding="utf-8") as source:
+        source.write(
+            '\nfn macro_target() -> bool { true }\n'
+            'pub fn blank() {} pub fn from_assert() { let _ = "日本語"; assert!(macro_target()); }\n'
+        )
     report = ingest.ingest_directory(GraphWriter(graph), str(proj), project_name="rae", deep="inline")
 
     rust = next(r for r in report.languages if r.language == "rust")
@@ -248,6 +256,11 @@ def test_deep_inline_resolves_calls_end_to_end(graph, tmp_path):
         "WHERE m.id CONTAINS '.struct.fast.method.run' RETURN 1"
     ).result_set
     assert hit == [[1]]
+    macro_callers = graph.ro_query(
+        "MATCH (f:Function)-[c:CALLS {resolution:'resolved'}]->(:Function {name:'macro_target'}) "
+        "RETURN f.name, f.unresolved_calls"
+    ).result_set
+    assert macro_callers == [["from_assert", 0]]
     # fn-pointer calls deep CANNOT resolve stay counted (not blindly zeroed) -- plain and macro-internal
     for name in ("calls_param", "macro_fnptr"):
         rp = graph.ro_query(f"MATCH (f:Function {{name:'{name}'}}) RETURN f.unresolved_calls").result_set

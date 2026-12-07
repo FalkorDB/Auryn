@@ -3,8 +3,8 @@ scip-typescript, and future scip-java/scip-go/...). The fast tree-sitter passes 
 name*, so a method on an untyped/`dyn`/generic receiver, or a cross-module/crate callee, is dropped or
 guessed. A SCIP indexer resolves them precisely; this module turns a SCIP index + the fast pass's
 callable locations into resolved CALLS edges by **occurrence containment**: a *reference* occurrence of
-a callable symbol that falls inside a callable's line span is a call from that callable to the referenced
-one. Node ids come from the fast pass (`CallableLocation`) -- ids embed only syntactic signatures, so a
+a callable symbol inside an enclosing callable's source span is attributed to that caller.
+Node ids come from the fast pass (`CallableLocation`) -- ids embed only syntactic signatures, so a
 deep edge lands on the exact Function/Method node the fast pass authored, with no type inference here.
 
 Language-agnostic by construction: it reads only the standardized SCIP symbol grammar (scip-code.org) --
@@ -12,8 +12,11 @@ the 5-part `<scheme> <manager> <package> <version> <descriptor>` string, callabl
 `().` -- which every SCIP indexer emits. The per-language runner (producing the `index.scip` bytes) and
 the `CallableLocation` bridge live in each language's ingestor; everything here is shared.
 
-The containment join is (file, line)-granular -- the first range element is a plain line number, encoding-
-independent. A language that records each call site's name+line (`CallableLocation.called_sites`) tells a
+Containment matches the file and line span. A language that supplies `CallableLocation.source_range`
+also bounds definition and caller attribution by a half-open span with 0-based rows and columns.
+Columns must use the indexer's encoding (UTF-8 byte offsets for rust-analyzer).
+
+A language that records each call site's name+line (`CallableLocation.called_sites`) tells a
 real call from a value reference via `resolve_calls(require_call_site=True)` -- a reference to a callable on
 a line with no syntactic call of that name (`return helper`) is a value use, not a call. A line alone cannot
 recognize an ALIASED call (`import {helper as h}; h()` -- SCIP names the occurrence `helper`, the fast parse
@@ -43,10 +46,9 @@ _RANGE_START = itemgetter(0)
 @dataclass(frozen=True)
 class CallableLocation:
     """Where a project callable lives, keyed by its graph node id -- the join the deep (SCIP) pass needs:
-    SCIP reports a resolved call by (file, line); this maps that back to the fast pass's Function/Method
-    node, and its [line_start, line_end] span attributes a call site to the enclosing callable by
-    containment. A language may subclass this to carry extra per-callable signal it needs when recomputing
-    its own honesty metrics (e.g. Rust's macro call count) -- `resolve_calls` reads only the fields here."""
+    The inclusive line span and optional source range map SCIP occurrences to the fast pass's
+    Function/Method node in the same file. A language may also carry per-callable data for its own
+    metrics (e.g. Rust's macro call count). `resolve_calls` uses the fields documented here."""
 
     id: str
     label: str  # "Function" | "Method" -- the node label the deep CALLS edge must point at
@@ -90,6 +92,9 @@ class CallableLocation:
     """Half-open spans of unindexed nested callables: a reference in one cannot belong to an indexed
     caller, even if it overlaps that caller's line span. Rows and columns are 0-based, in the indexer's
     position encoding (e.g. UTF-8 byte columns for rust-analyzer). Applies only to this file."""
+    source_range: ScipRange | None = None
+    """Optional half-open declaration span with 0-based rows and columns in the indexer's encoding.
+    When supplied, a definition or call reference must lie inside the span to match this callable."""
 
 
 @dataclass
@@ -209,6 +214,11 @@ def _span(loc: CallableLocation) -> int:
     return loc.line_end - loc.line_start
 
 
+def _in_source_range(loc: CallableLocation, position: tuple[int, int]) -> bool:
+    span = getattr(loc, "source_range", None)
+    return span is None or span[0] <= position < span[1]
+
+
 def _merge_ranges(ranges: list[ScipRange]) -> list[ScipRange]:
     """Return sorted, disjoint half-open ranges for predecessor lookup."""
     merged: list[ScipRange] = []
@@ -231,9 +241,8 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
     whose fast parse actually called that name, so same-line siblings disambiguate) and resolved to the
     in-source callable the symbol defines (`resolution:"resolved"`). A reference whose symbol isn't
     defined in this project (stdlib / other package) is counted but gets no edge -- the fast pass's
-    extern:// placeholder covers it. A symbol whose definition the line-only join can't disambiguate (2+
-    same-named callables on one line) is left UNRESOLVED -- no edge, not counted as identified, and the
-    caller's fast edge to it is kept. `covered_ids` are the callables SCIP analyzed, so the overlay
+    extern:// placeholder covers it. A symbol with ambiguous definitions leaves the caller's fast
+    edge in place and counts as unresolved. `covered_ids` are the callables SCIP analyzed, so the overlay
     touches only those; `seen_by_caller` drives both the unresolved recompute and which fast name-edges
     the overlay drops.
 
@@ -300,7 +309,9 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
             call_name_at[(loc.id, site_line, site_col)] = site_name
 
     def attribute(locs, line_1based, col, callee_name):  # a reference -> its enclosing CALLER
-        hits = [loc for loc in locs if loc.line_start <= line_1based <= loc.line_end]
+        position = (line_1based - 1, col)
+        hits = [loc for loc in locs if loc.line_start <= line_1based <= loc.line_end
+                and _in_source_range(loc, position)]
         # prefer a containing callable with a recorded call SITE at this exact position (column-precise and
         # name-agnostic, so an aliased call still attributes), else one the fast parse saw call this name,
         # else innermost -- so a call the fast parse missed still attributes to the tightest enclosing scope.
@@ -310,8 +321,16 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
 
     symbol_to_loc: dict[str, CallableLocation] = {}
     ambiguous_defs: set[str] = set()  # same-line same-name defs we couldn't pin -> leave to the fast pass
+    same_line_defs: dict[tuple[str, str, int], set[str | None]] = defaultdict(set)
+    # Every id a symbol's definitions uniquely selected, across ALL documents, and the symbols where one of
+    # those selections came from a column among same-line same-name candidates. A column-pinned symbol whose
+    # documents select different ids is a conflict the per-line sets above can't see; deciding it after the
+    # loop keeps the result independent of document order. (Plain line-only matches keep their old routing.)
+    unique_pins: dict[str, set[str]] = defaultdict(set)
+    column_pinned: set[str] = set()
     for doc in documents:
-        locs = by_path.get(_doc_path(doc.relative_path), [])
+        path = _doc_path(doc.relative_path)
+        locs = by_path.get(path, [])
         for occ in doc.occurrences:
             if not occ.is_definition:
                 continue
@@ -326,18 +345,38 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
             nm = _simple_name(occ.symbol)
             if is_iface_term:
                 nm = nm[:-1] if nm.endswith(".") else nm
-            hits = sorted((loc for loc in locs if loc.line_start <= occ.start_line + 1 <= loc.line_end
-                           and loc.name == nm
-                           and bool(getattr(loc, "is_interface_method", False)) == is_iface_term), key=_span)
+            hits = [loc for loc in locs if loc.line_start <= occ.start_line + 1 <= loc.line_end
+                    and loc.name == nm
+                    and bool(getattr(loc, "is_interface_method", False)) == is_iface_term]
             if not hits:
                 continue
-            if len(hits) >= 2:
-                # 2+ same-named callables span this definition line -- the line-only join can't tell which
-                # symbol defines which (whatever their body lengths), so leave them to the fast pass rather
-                # than risk mapping both symbols to the shortest-span location.
-                ambiguous_defs.add(occ.symbol)
+            position = (occ.start_line, occ.start_char)
+            exact = [loc for loc in hits if _in_source_range(loc, position)]
+            if len(hits) > 1 and any(getattr(loc, "source_range", None) for loc in hits):
+                candidates = same_line_defs[occ.symbol, path, occ.start_line]
+                positioned = {loc.id for loc in exact if getattr(loc, "source_range", None) is not None}
+                # Record what this occurrence pins: one id, or None when no single span holds it.
+                # Two positioned spans both holding it conflict outright. The veto below fires when
+                # one symbol's occurrences on this line pin different outcomes; a lone None does not.
+                if len(positioned) > 1:
+                    candidates.update(positioned)
+                else:
+                    candidates.add(exact[0].id if len(exact) == 1 else None)
+                if len(exact) == 1 and len(positioned) == 1:
+                    column_pinned.add(occ.symbol)
+            if len(exact) == 1:
+                symbol_to_loc[occ.symbol] = exact[0]
+                unique_pins[occ.symbol].add(exact[0].id)
             else:
-                symbol_to_loc[occ.symbol] = hits[0]
+                # A plausible in-source definition still hasn't been identified. Keep its fast
+                # edge rather than discarding it as external or guessing which location owns it.
+                ambiguous_defs.add(occ.symbol)
+    # A conflicting fit on one source line invalidates the symbol regardless of document order.
+    conflicting = {symbol for (symbol, _, _), candidates in same_line_defs.items() if len(candidates) > 1}
+    conflicting |= {symbol for symbol in column_pinned if len(unique_pins[symbol]) > 1}
+    for symbol in conflicting:
+        symbol_to_loc.pop(symbol, None)
+        ambiguous_defs.add(symbol)
     covered_ids = {loc.id for loc in symbol_to_loc.values()}
 
     edges: dict[tuple[str, str], GraphEdge] = {}

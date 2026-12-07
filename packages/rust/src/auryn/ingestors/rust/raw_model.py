@@ -76,6 +76,7 @@ class RawFunction:
     line_start: int = 0
     line_end: int = 0
     nested_function_ranges: tuple[SourceRange, ...] = ()  # half-open, 0-based rows and UTF-8 byte columns
+    source_range: SourceRange | None = None  # half-open declaration span in the same coordinates
 
 
 @dataclass
