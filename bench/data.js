@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796637965867,
+  "lastUpdate": 1796649711904,
   "repoUrl": "https://github.com/FalkorDB/Auryn",
   "entries": {
     "Auryn benchmarks": [
@@ -6831,6 +6831,255 @@ window.BENCHMARK_DATA = {
           {
             "name": "Hook startup — Wall time (not gated)",
             "value": 0.2111,
+            "unit": "s"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "avi.avni@gmail.com",
+            "name": "Avi Avni",
+            "username": "AviAvni"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "63da5ed4772d5812e311c7d7dc4743f0b5ad7fe9",
+          "message": "feat: every language's CALLS edge carries its call-site lines (#950) (#969)\n\n* feat: every language's CALLS edge carries its call-site lines (#950)\n\nOnly the Python ingestor wrote `lines` (the call-site evidence ask, compact\nlocate and get_context cite as `call L<n>: <code>`), so every other\nlanguage's callers had no site to cite. Each fast pass now records the\n1-based line of every call's callee identifier and unions them per\n(caller, target) onto one edge, capped at 20: Rust, Go, Java, Kotlin,\nTypeScript, C#, PHP, C, C++ (and CUDA through it), Bash, Julia, Ruby, Swift\nand PL/SQL (which also stores site_code, its routines having no\nline_start). The deep passes keep them too: the shared SCIP resolver\nrecords each gated reference's line, and the Roslyn extractor each\ninvocation's callee name.\n\nA caller id defined in more than one file (Rust's collapsed mod-tests fns,\nGo init, C# partials, a C function defined twice) gets `lines: null`: a\nline means nothing without its file. Explicit null, not an omitted key,\nbecause the writer merges props (SET r += ...) and only a null clears lines\nan edge kept from when the id had one definer.\n\nIncremental: a changed file that newly defines an existing symbol id now\npulls that id's existing definers into the emit set (they were reachable\nonly through DEFINES edges the new file doesn't have yet), so the shared\nnode re-reduces as a full build does. Found by a new Rust corpus step.\n\nAlso: Swift no longer drops a call on the right of a binary operator\n(`return a + helper()`), which the shared fixture exposed; the C# parse\ncache is bumped for RawCall.line.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix: address AI review findings on call-site lines (#969)\n\nWrong or lost evidence:\n- C# Roslyn: one edge per emitted (caller, target), unioning direct + DI-resolved\n  lines; multi-file decided by emitted caller id; unwrap parenthesized callees.\n- C# fast pass, Bash, Swift: union sites across same-id definitions; Swift\n  multi-file callers get lines: None.\n- C++: inline method bodies counted across type entries; deep pass (SCIP) honours\n  a multi_file flag so a reduced location list can't re-add lines.\n- PL/SQL: multi-line parameter defaults keep their newlines (later lines no\n  longer shift); Julia parametrized callee uses the type name's line.\n\nIncremental == full:\n- Go: receiver methods are in the defined-symbol set (build-tag twins).\n- Java: a losing duplicate-type file still DEFINES the type, so the co-definer\n  closure finds it.\n\nTests: tighter Java/TS/Bash fixtures, PL/SQL forced onto the Python path,\naccelerator parity ignores position-only fields, new differential steps.\nCHANGELOG: Swift entry under Fixed, C++ template gap, refresh note.\n\nRecall-only follow-ups tracked in #971.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix: Go method co-definer ids cover every kind and grouped generic arity; review round 2 (#969)\n\n- Go incremental: list a method's id per type kind and per arity up to the\n  receiver's (a twin may declare another kind; grouped [K, V any] records one\n  name); receiver arity ignores comments.\n- Java test can no longer pass on an empty location list; parity docstring\n  states the call_sites exclusion.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(plsql): a param default starting on the next line keeps its newline (#969)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(core,go): guessed method ids seek co-definers only, never mask a removal (#969)\n\nRound-2 listed Go method id candidates in defined_symbol_ids, which also\ndrives removal detection: a type gaining a type parameter kept its old\nmethod id 'defined', so callers weren't re-resolved. New optional\nScopedSpec.co_definer_candidate_ids feeds only the late co-definer seek;\nGo methods leave defined_symbol_ids again (conservatively 'changed').\nCandidates span every kind and arities 0..max(receiver, 4) so a twin of a\ndifferent arity is found; receiver unwrap skips comments.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\nCo-authored-by: Roi Lipman <roilipman@gmail.com>",
+          "timestamp": "2026-12-07T15:19:47+02:00",
+          "tree_id": "725b54e91b9497ba4ee79782fae3fd4ddaa59087",
+          "url": "https://github.com/FalkorDB/Auryn/commit/63da5ed4772d5812e311c7d7dc4743f0b5ad7fe9"
+        },
+        "date": 1796649711073,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Deep pass (SCIP) — DB read queries",
+            "value": 164,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB records read",
+            "value": 16229,
+            "unit": "records"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB items written",
+            "value": 713,
+            "unit": "items"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB write queries",
+            "value": 68,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — CPU instructions",
+            "value": 2232123579,
+            "unit": "instr"
+          },
+          {
+            "name": "Deep pass (SCIP) — Python peak memory",
+            "value": 3769301,
+            "unit": "bytes"
+          },
+          {
+            "name": "Deep pass (SCIP) — Wall time (not gated)",
+            "value": 1.3317,
+            "unit": "s"
+          },
+          {
+            "name": "Embeddings — DB read queries",
+            "value": 29,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — DB records read",
+            "value": 7367,
+            "unit": "records"
+          },
+          {
+            "name": "Embeddings — DB items written",
+            "value": 1069,
+            "unit": "items"
+          },
+          {
+            "name": "Embeddings — DB write queries",
+            "value": 109,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — CPU instructions",
+            "value": 329585704,
+            "unit": "instr"
+          },
+          {
+            "name": "Embeddings — Python peak memory",
+            "value": 2999884,
+            "unit": "bytes"
+          },
+          {
+            "name": "Embeddings — Wall time (not gated)",
+            "value": 0.3221,
+            "unit": "s"
+          },
+          {
+            "name": "Cold ingest — DB read queries",
+            "value": 284,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — DB records read",
+            "value": 24292,
+            "unit": "records"
+          },
+          {
+            "name": "Cold ingest — DB items written",
+            "value": 51116,
+            "unit": "items"
+          },
+          {
+            "name": "Cold ingest — DB write queries",
+            "value": 305,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — CPU instructions",
+            "value": 6594746942,
+            "unit": "instr"
+          },
+          {
+            "name": "Cold ingest — Python peak memory",
+            "value": 23454700,
+            "unit": "bytes"
+          },
+          {
+            "name": "Cold ingest — Wall time (not gated)",
+            "value": 3.8574,
+            "unit": "s"
+          },
+          {
+            "name": "Agent queries (MCP) — Answer size",
+            "value": 116895,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — DB read queries",
+            "value": 166,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — DB records read",
+            "value": 48232,
+            "unit": "records"
+          },
+          {
+            "name": "Agent queries (MCP) — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "Agent queries (MCP) — DB write queries",
+            "value": 0,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — CPU instructions",
+            "value": 497102492,
+            "unit": "instr"
+          },
+          {
+            "name": "Agent queries (MCP) — Python peak memory",
+            "value": 4164369,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — Wall time (not gated)",
+            "value": 0.4854,
+            "unit": "s"
+          },
+          {
+            "name": "One-commit resync — DB read queries",
+            "value": 197,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — DB records read",
+            "value": 28431,
+            "unit": "records"
+          },
+          {
+            "name": "One-commit resync — DB items written",
+            "value": 72,
+            "unit": "items"
+          },
+          {
+            "name": "One-commit resync — DB write queries",
+            "value": 78,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — CPU instructions",
+            "value": 1695225798,
+            "unit": "instr"
+          },
+          {
+            "name": "One-commit resync — Python peak memory",
+            "value": 3412305,
+            "unit": "bytes"
+          },
+          {
+            "name": "One-commit resync — Wall time (not gated)",
+            "value": 0.9635,
+            "unit": "s"
+          },
+          {
+            "name": "No-op resync — DB read queries",
+            "value": 29,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — DB records read",
+            "value": 47,
+            "unit": "records"
+          },
+          {
+            "name": "No-op resync — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "No-op resync — DB write queries",
+            "value": 0,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — CPU instructions",
+            "value": 732315384,
+            "unit": "instr"
+          },
+          {
+            "name": "No-op resync — Python peak memory",
+            "value": 217887,
+            "unit": "bytes"
+          },
+          {
+            "name": "No-op resync — Wall time (not gated)",
+            "value": 0.1003,
+            "unit": "s"
+          },
+          {
+            "name": "Hook startup — CPU instructions",
+            "value": 980050428,
+            "unit": "instr"
+          },
+          {
+            "name": "Hook startup — Wall time (not gated)",
+            "value": 0.2116,
             "unit": "s"
           }
         ]
