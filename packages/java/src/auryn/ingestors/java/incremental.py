@@ -100,7 +100,7 @@ def _java_satisfied_linkage_keys(raws) -> set[str]:
     return out
 
 
-def _java_displaced_caller_files(writer: GraphWriter, proj_id: str, emit_raws) -> set[str]:
+def _java_displaced_caller_files(writer: GraphWriter, proj_id: str, emit_raws, _removed_file_ids=()) -> set[str]:
     """Finding-3 displacement (ADR 0005): a newly-ADDED type can out-bias a reference already bound to
     a DIFFERENT type of the same SIMPLE NAME. The resolver matches by simple name with a precedence --
     same-module+package, then same-package, then same-module, then any (by id) -- so adding `Helper`

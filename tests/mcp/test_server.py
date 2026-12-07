@@ -18,6 +18,7 @@ import git
 import pytest
 from mcp.client import Client
 
+from auryn.core.graph_client import GraphWriter
 from auryn.mcp.server import create_server
 
 
@@ -579,6 +580,53 @@ def test_deepening_note_while_a_project_is_shallow(falkordb_connection, graph):
     assert "deepening" not in _call_tool(server, "auryn_status", {}).structured_content
 
 
+def test_deepening_note_says_why_a_deep_pass_cannot_run(falkordb_connection, graph):
+    # A deep pass whose tool is missing leaves the project at "fast" for good: the note must say why
+    # (so the agent can tell the user what to install) and must not send it polling for "deep".
+    graph.query(
+        "CREATE (:Project {id:'rust://demo', name:'demo', depth:'fast', commit_sha:'a1', "
+        "deep_unavailable:'rust-analyzer not found on PATH', deep_unavailable_sha:'a1'}), "
+        "(a:Function {id:'a', name:'caller'}), (b:Function {id:'b', name:'helper'}) "
+        "CREATE (a)-[:CALLS]->(b)"
+    )
+    server = create_server(falkordb_connection, graph.name)
+
+    note = _call_tool(server, "auryn_status", {}).structured_content["deepening"]
+    assert note["deep_unavailable"] == {"rust://demo": "rust-analyzer not found on PATH"}
+    assert "poll auryn_status" not in note["note"] and "final depth" in note["note"]
+
+    # A second shallow project with no recorded reason may still have a pass landing: poll again.
+    graph.query("CREATE (:Project {id:'py://demo', name:'demo', depth:'fast'})")
+    note = _call_tool(server, "auryn_status", {}).structured_content["deepening"]
+    assert "poll auryn_status" in note["note"] and note["deep_unavailable"] == {"rust://demo": "rust-analyzer not found on PATH"}
+
+    # Once deep lands the stale reason is ignored with the rest of the note.
+    graph.query("MATCH (p:Project) SET p.depth = 'deep'")
+    assert "deepening" not in _call_tool(server, "auryn_status", {}).structured_content
+
+
+def test_a_reason_from_an_earlier_commit_keeps_the_poll_wording(falkordb_connection, graph):
+    # The deep pass failed at commit A; the tool was then installed and the project re-indexed at B,
+    # whose fast pass landed while its deep pass runs async. A's reason says nothing about B's pass, so
+    # the note must keep asking to poll rather than declare 'fast' final.
+    graph.query(
+        "CREATE (:Project {id:'rust://demo', name:'demo', depth:'fast', commit_sha:'b2', "
+        "deep_unavailable:'rust-analyzer not found on PATH', deep_unavailable_sha:'a1'}), "
+        "(a:Function {id:'a', name:'caller'}), (b:Function {id:'b', name:'helper'}) "
+        "CREATE (a)-[:CALLS]->(b)"
+    )
+    server = create_server(falkordb_connection, graph.name)
+    note = _call_tool(server, "auryn_status", {}).structured_content["deepening"]
+    assert "poll auryn_status" in note["note"] and "final depth until" not in note["note"]
+    assert "deep_unavailable" not in note
+
+    # B's own deep pass fails too: now it's final, with B's reason.
+    GraphWriter(graph).record_deep_unavailable("rust://demo", "rust-analyzer component missing", "b2")
+    note = _call_tool(server, "auryn_status", {}).structured_content["deepening"]
+    assert note["deep_unavailable"] == {"rust://demo": "rust-analyzer component missing"}
+    assert "poll auryn_status" not in note["note"]
+
+
 # -- agent-evidence design §2/§4: tool profile, definition size, compact get_context ---------------
 
 _AGENT_TOOLS = {
@@ -647,3 +695,46 @@ def test_empty_graph_hint_never_points_at_a_hidden_tool(falkordb_connection, gra
     assert "list_graphs" not in hint and "use_graph" not in hint
 
 
+
+
+def test_reachable_cves_separates_unknown_from_filtered_unreachable(falkordb_connection, graph, monkeypatch, tmp_path):
+    # One CVE with no call mapping (Maven -> unknown) and one whose package nothing calls (PyPI ->
+    # unreachable, since `main` is a real entrypoint): the two counts must not be swapped or merged.
+    import auryn.core.osv as osv_mod
+    import auryn.core.sbom as sbom_mod
+
+    graph.query("CREATE (:Function {id:'python://app.main', name:'main'})")
+    deps = [sbom_mod.Dependency("PyPI", "leftpad", "1.0", "m"), sbom_mod.Dependency("Maven", "org.x:y", "1.0", "m")]
+    vulns = [osv_mod.Vuln(d, f"OSV-{d.name}", f"CVE-{d.name}", "", "HIGH", None, []) for d in deps]
+    monkeypatch.setattr(sbom_mod, "read_sbom", lambda root, errors=None: deps)
+    monkeypatch.setattr(osv_mod, "query_vulns", lambda d, errors=None: vulns)
+    server = create_server(falkordb_connection, graph.name, tools="all")
+
+    out = _call_tool(server, "reachable_cves", {"path": str(tmp_path), "graph": graph.name}).structured_content
+    assert (out["reachable_count"], out["unknown_count"], out["filtered_unreachable"]) == (0, 1, 1)
+    assert [u["package"] for u in out["unknown"]] == ["org.x:y"]
+    assert out["unknown"][0]["reason"].startswith("no call mapping for the Maven ecosystem")
+
+
+def test_reachable_cves_with_no_manifests_keeps_the_response_shape(falkordb_connection, graph, monkeypatch, tmp_path):
+    import auryn.core.sbom as sbom_mod
+
+    graph.query("CREATE (:Function {id:'python://app.main', name:'main'})")
+    monkeypatch.setattr(sbom_mod, "read_sbom", lambda root, errors=None: [])
+    server = create_server(falkordb_connection, graph.name, tools="all")
+    out = _call_tool(server, "reachable_cves", {"path": str(tmp_path), "graph": graph.name}).structured_content
+    assert (out["unknown_count"], out["filtered_unreachable"], out["unknown"]) == (0, 0, [])
+
+
+def test_reachable_cves_with_only_unreadable_manifests_is_incomplete(falkordb_connection, graph, monkeypatch, tmp_path):
+    import auryn.core.sbom as sbom_mod
+
+    def _read(root, errors=None):
+        errors.append("package-lock.json: invalid JSON")
+        return []
+
+    graph.query("CREATE (:Function {id:'python://app.main', name:'main'})")
+    monkeypatch.setattr(sbom_mod, "read_sbom", _read)
+    server = create_server(falkordb_connection, graph.name, tools="all")
+    out = _call_tool(server, "reachable_cves", {"path": str(tmp_path), "graph": graph.name}).structured_content
+    assert out["incomplete"] is True and "invalid JSON" in out["warning"]
