@@ -87,10 +87,12 @@ All notable changes to Auryn are documented here. The format is based on
   their declarations, with block scoping and shadowing of same-named fields: `Foo x`, `var x = new
   Foo<T>()`, target-typed `Foo x = new()`, casts and `as`, `foreach (Foo f ...)`, `using var` /
   `using (...)`, `catch (FooException e)`, `out Foo x`, `is Foo f`, typed lambda parameters. A call
-  on one resolves like a call on a typed field: to the type's method (or its project base's, or a
-  visible project extension method whose `this` type can hold it). A call on an external type that
-  none of those reach becomes a placeholder; a project type that lacks the method is dropped as
-  dangling, as before. Placeholder ids are namespace-qualified where
+  on one resolves like a call on a typed field: to an instance method of the type (or of its
+  nearest project base) that can take the call's arguments, the type looked up through the
+  caller's namespace and `using`s, by full name when written qualified, and by generic arity. A
+  call on an external type becomes a placeholder; a project type that lacks a fitting method, or a
+  name that could mean two project types, gets no edge. Project extension methods called as
+  `x.Ext()` are left to the Roslyn deep pass (no edge, and no placeholder for that name). Placeholder ids are namespace-qualified where
   the file's `using`s (incl. aliases, `global using` and the SDK's implicit usings; a namespace block's
   `using`s only inside that block) settle it for
   well-known types, so they match the Roslyn deep pass: `extern://csharp/System.Net.Http.HttpClient.GetAsync`,
@@ -99,13 +101,14 @@ All notable changes to Auryn are documented here. The format is based on
   follows the Rust fast pass's rule (#884/#919): it binds only if the arity-fitting project methods
   of that name are on one type and the name isn't a common BCL method (`Add`, `ToString`, `Where`,
   ...); otherwise the call stays unresolved, with no placeholder. An undeclared capitalized receiver
-  (`Console`, an external base's `Response`) reaches a project method only through an extension method. Also: `AddScoped<IFoo, Foo>()` is a call of `AddScoped` (type arguments used to be
+  (`Console`, an external base's `Response`) never binds a project method by name. Also: `AddScoped<IFoo, Foo>()` is a call of `AddScoped` (type arguments used to be
   part of the name, so it never bound), and a receiver typed `List<Repo>` no longer binds to a
   `Repo` method. On eShopOnWeb (254 files) / MediatR (160): variable-name placeholders 153 / 384 → 0;
-  fast placeholders whose id matches a Roslyn placeholder 0 of 55 / 0 of 160 → 29 / 86; external
-  CALLS 598 / 1242 → 400 / 695; project CALLS 254 / 675 → 253 / 607. The dropped project edges were
+  fast placeholders whose id matches a Roslyn placeholder 0 of 55 / 0 of 160 → 32 / 86; external
+  CALLS 598 / 1242 → 428 / 695; project CALLS 254 / 675 → 242 / 525. The dropped project edges were
   mostly arbitrary picks among same-named methods (`licenseValidator.Validate` → a test class's
-  `Validate`, `mediator.Send` → a test mediator). Existing graphs pick up the new ids on the next
+  `Validate`, `mediator.Send` → a test mediator) and extension-method calls (`services.AddMediatR()`,
+  `type.IsConcrete()`, `json.FromJson<T>()`), which the deep pass binds by type. Existing graphs pick up the new ids on the next
   resync to a new commit: C# recomputes the whole project, removes the stale `CALLS` and deletes
   placeholders left with no callers. Cross-repo healing (ADR 0004) is unaffected: real methods keep
   their fully-qualified `linkage_key`, and the only placeholders that changed spelling are the
