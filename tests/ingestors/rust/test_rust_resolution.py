@@ -1470,21 +1470,21 @@ def test_a_callable_records_the_names_its_path_calls_were_decided_by():
         ),
     })
     fns = _nodes(nodes, "Function")
-    assert fns["a"].properties["_path_refs"] == ["f", "qf", "util", "write"]
-    assert fns["b"].properties["_path_refs"] == ["f"]
-    assert fns["d"].properties["_path_refs"] == ["g", "qv"]
-    assert fns["e"].properties["_path_refs"] is None
+    assert fns["a"].properties["_resolution_refs"] == ["f", "qf", "util", "write"]
+    assert fns["b"].properties["_resolution_refs"] == ["f"]
+    assert fns["d"].properties["_resolution_refs"] == ["g", "qv"]
+    assert fns["e"].properties["_resolution_refs"] is None
 
 
 def test_a_definer_shared_callable_records_every_definers_path_refs():
     # Two root files define the same `fn dup()`: one node (first definer's props), but a later
-    # definer's `qf::write()` must still be on its `_path_refs`.
+    # definer's `qf::write()` must still be on its `_resolution_refs`.
     nodes, _edges_ = _resolve({
         "a.rs": "pub fn dup() {}",
         "b.rs": "pub mod qf {} pub fn dup() { qf::write(); }",
     })
     (dup,) = [n for n in nodes if n.label == "Function" and n.properties["name"] == "dup"]
-    assert dup.properties["_path_refs"] == ["qf", "write"]
+    assert dup.properties["_resolution_refs"] == ["qf", "write"]
 
 
 def test_a_path_call_matches_the_whole_module_path_it_writes():
