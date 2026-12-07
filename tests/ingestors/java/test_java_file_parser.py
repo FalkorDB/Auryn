@@ -174,6 +174,50 @@ def test_call_receiver_local_typing_respects_scope():
     assert got[("x", "lam")] == (True, None)             # untyped lambda parameter
 
 
+def test_call_receiver_scope_follows_java_scope_rules():
+    """Each local binds only where Java puts it in scope; elsewhere the same name is the field (not a
+    local), so resolution types it from the field's declaration instead of the local's."""
+    rf = _parse(
+        """
+        class A {
+          Store s; Store x; Store q; Store r; Factory second; Bag it;
+          void f(Object o, Store p) {
+            if (o instanceof Cache s) { s.a1(); } else { s.a2(); }
+            s.a3();
+            if (!(o instanceof Cache x)) return;
+            x.b1();
+            switch (k) { case 1: Cache q = null; q.c1(); break; }
+            q.c2();
+            try (Cache r = open()) { r.d1(); } catch (E e) { r.d2(); } finally { r.d3(); }
+            { Cache s = null; s.e1(); } s.e1();
+            Store first = second.f1(), second = null; second.f2();
+            for (Item it : it.g1()) { it.g2(); }
+            Runnable rr = new Runnable() { public void run() { p.h1(); } Cache p; };
+            boolean b = o instanceof Cache z && z.i1();
+            int w = o instanceof Cache y ? y.j1() : y.j2();
+            switch (o) { case Foo ff -> ff.k1(); case Point(Bar bb, int yy) when bb.k2() -> {} default -> {} }
+          }
+        }
+        """
+    )
+    (m,) = rf.types[0].methods
+    got = [(c.receiver, c.name, c.receiver_local, c.receiver_type) for c in m.calls if c.receiver]
+    field = (False, None)
+    assert got == [
+        ("s", "a1", True, "Cache"), ("s", "a2", *field), ("s", "a3", *field),  # pattern: true branch only
+        ("x", "b1", True, "Cache"),            # negated pattern: in scope after the exiting `if`
+        ("q", "c1", True, "Cache"), ("q", "c2", *field),  # an old-style case local ends with the switch
+        ("r", "d1", True, "Cache"), ("r", "d2", *field), ("r", "d3", *field),  # resource: not in catch/finally
+        ("s", "e1", True, "Cache"), ("s", "e1", *field),  # same line, different bindings: both kept
+        ("second", "f1", *field), ("second", "f2", True, "Store"),  # bound at its own declarator
+        ("it", "g1", *field), ("it", "g2", True, "Item"),  # for-each variable: the body, not the iterable
+        ("p", "h1", True, "Cache"),            # an anonymous class's field, declared after the method
+        ("z", "i1", True, "Cache"),            # `&&` right side
+        ("y", "j1", True, "Cache"), ("y", "j2", *field),  # ternary: true branch only
+        ("ff", "k1", True, "Foo"), ("bb", "k2", True, "Bar"),  # case patterns, incl. a record component
+    ]
+
+
 # -- doc comments (shared `doc` property via core.docstrings.leading_comment) ---------------
 
 

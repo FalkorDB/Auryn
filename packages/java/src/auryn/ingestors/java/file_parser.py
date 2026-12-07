@@ -47,11 +47,11 @@ _TYPE_DECL_KINDS = {
 _ACCESS_KEYWORDS = ("public", "private", "protected")
 # Nodes that open a new lexical scope for local variables (collect_calls' receiver typing). A plain
 # `switch_block_statement_group` is deliberately absent: an old-style `case` group's locals are scoped
-# to the whole switch block (fall-through), unlike an arrow `switch_rule`'s.
+# to the whole `switch_block` (fall-through), unlike an arrow `switch_rule`'s. A for-each and a
+# try-with-resources scope only part of their children, so collect_calls opens those scopes itself.
 _SCOPE_KINDS = frozenset({
-    "block", "constructor_body", "for_statement", "enhanced_for_statement", "catch_clause",
-    "try_with_resources_statement", "lambda_expression", "switch_rule", "class_body",
-    "method_declaration", "constructor_declaration",
+    "block", "constructor_body", "for_statement", "catch_clause", "lambda_expression", "switch_block",
+    "switch_rule", "class_body", "method_declaration", "constructor_declaration",
 })
 
 
@@ -232,20 +232,113 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             text += "[]"  # C-style array declarator `Foo x[]`
         return text
 
+    def can_complete_normally(stmt) -> bool:
+        """False only for a statement that surely transfers control (return/throw/break/continue/yield,
+        or a block / if-else ending in one). Unsure -> True, which introduces no pattern variable after
+        an `if` (the name then falls back to a field, as before)."""
+        if stmt is None:
+            return True
+        t = stmt.type
+        if t in ("return_statement", "throw_statement", "break_statement", "continue_statement", "yield_statement"):
+            return False
+        if t == "block":
+            stmts = [c for c in stmt.named_children if c.type not in ("line_comment", "block_comment")]
+            return can_complete_normally(stmts[-1]) if stmts else True
+        if t == "if_statement" and field(stmt, "alternative") is not None:
+            return can_complete_normally(field(stmt, "consequence")) or can_complete_normally(field(stmt, "alternative"))
+        return True
+
+    def contains_break(node) -> bool:
+        todo = [node] if node is not None else []
+        while todo:
+            n = todo.pop()
+            if n.type == "break_statement":
+                return True
+            todo.extend(n.children)
+        return False
+
     def collect_calls(body, params: list[RawParameter], generics: frozenset) -> list[RawCall]:
         """Every call site in `body`, in source order. Walks with a block-scope chain so an identifier
         receiver that names a local variable / parameter in scope is typed from ITS declaration
-        (shadowing a field, an outer local, or a sibling block's same-named local)."""
+        (shadowing a field, an outer local, or a sibling block's same-named local). Each name is bound
+        where Java's scope rules put it: a local from its own declarator on (not before a sibling
+        declarator's initializer); a for-each variable in the loop body only (not in its iterable); a
+        try resource in the resources and the try block (not in catch/finally); a pattern variable
+        where it is definitely matched (the true branch, after an `if` whose other branch exits, the
+        right side of `&&`); an anonymous/local class's fields across its whole body."""
         if body is None:
             return []
+
+        def pattern_vars(pattern) -> dict[str, str | None]:
+            """name -> declared type for every variable a pattern binds: `Foo f` (type_pattern) and each
+            record-pattern component `Point(Foo f, int y)`, nested record patterns included."""
+            found: dict[str, str | None] = {}
+            todo = [pattern] if pattern is not None else []
+            while todo:
+                p = todo.pop()
+                kids = p.named_children
+                if p.type in ("type_pattern", "record_pattern_component") and len(kids) >= 2 \
+                        and kids[-1].type == "identifier":
+                    found[txt(kids[-1])] = declared_type(kids[0], None, generics)
+                    continue
+                todo.extend(kids)
+            return found
+
+        def bindings(cond) -> tuple[dict, dict]:
+            """(pattern variables `cond` binds when TRUE, when FALSE) -- Java's flow scoping (JLS 6.3.1):
+            `o instanceof Foo f` binds f when true; `!` swaps; `a && b` binds both sides' when-true,
+            `a || b` both sides' when-false; anything else binds nothing."""
+            if cond is None:
+                return {}, {}
+            t = cond.type
+            if t == "parenthesized_expression":
+                inner = cond.named_children
+                return bindings(inner[0]) if inner else ({}, {})
+            if t == "instanceof_expression":
+                name_node = field(cond, "name")
+                if name_node is not None:
+                    return {txt(name_node): declared_type(field(cond, "right"), None, generics)}, {}
+                return pattern_vars(field(cond, "pattern")), {}
+            if t == "unary_expression" and txt(field(cond, "operator")) == "!":
+                when_true, when_false = bindings(field(cond, "operand"))
+                return when_false, when_true
+            if t == "binary_expression":
+                op = txt(field(cond, "operator"))
+                if op == "&&":
+                    return {**bindings(field(cond, "left"))[0], **bindings(field(cond, "right"))[0]}, {}
+                if op == "||":
+                    return {}, {**bindings(field(cond, "left"))[1], **bindings(field(cond, "right"))[1]}
+            return {}, {}
+
         out: list[RawCall] = []
         seen: set = set()
         root = _Scope(None)
         for p in params:
             root.declare(p.name, None if p.is_varargs or _head_name(p.type) in generics else (p.type or None))
-        stack = [(body, root)]
+        # (node, scope) to walk, or (None, (scope, names)) = bind `names` into `scope` once reached --
+        # pushed beneath a node's children, so it applies after the whole subtree (a pattern variable
+        # an `if` introduces for the statements that follow it).
+        stack: list = [(body, root)]
+
+        def push_children(n, scope, by_field: dict | None = None) -> None:
+            kids = n.children
+            for i in range(len(kids) - 1, -1, -1):
+                f = n.field_name_for_child(i) if by_field else None
+                stack.append((kids[i], by_field.get(f, scope) if by_field else scope))
+
+        def bound(parent: _Scope, names: dict) -> _Scope:
+            s = _Scope(parent)
+            for k, v in names.items():
+                s.declare(k, v)
+            return s
+
         while stack:
             n, scope = stack.pop()
+            if n is None:  # a deferred binding
+                target, names = scope
+                for k, v in names.items():
+                    target.declare(k, v)
+                continue
             t = n.type
             if t in _SCOPE_KINDS:
                 scope = _Scope(scope)
@@ -263,7 +356,8 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 line = (name_node.start_point[0] + 1) if name_node is not None else 0
                 # the line is part of the dedup key: the deep pass's line-precise gate needs EVERY call
                 # site's line, so `store.put()` on two lines keeps both (a name-only key would drop one).
-                key = (nm, recv, False, line)
+                # So is the receiver's binding: `{ Cache s; s.put(); } s.put();` on one line is two calls.
+                key = (nm, recv, False, line, local, rtype)
                 if nm and key not in seen:
                     seen.add(key)
                     out.append(RawCall(name=nm, receiver=recv, is_new=False, line=line,
@@ -277,19 +371,69 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                     seen.add(key)
                     out.append(RawCall(name=nm, receiver=None, is_new=True, line=line))
             # -- declarations: bind into the CURRENT scope, visible to the later siblings / subtree --
-            elif t in ("local_variable_declaration", "field_declaration"):  # field: an anonymous/local class
-                type_node = field(n, "type")
-                for d in n.children:
-                    if d.type == "variable_declarator":
-                        scope.declare(txt(field(d, "name")), declared_type(type_node, d, generics))
-            elif t in ("formal_parameter", "resource", "enhanced_for_statement"):
+            elif t == "class_body":  # an anonymous/local class: its fields are visible in all its methods
+                for member in n.children:
+                    if member.type == "field_declaration":
+                        type_node = field(member, "type")
+                        for d in member.children:
+                            if d.type == "variable_declarator":
+                                scope.declare(txt(field(d, "name")), declared_type(type_node, d, generics))
+            elif t == "variable_declarator" and n.parent is not None \
+                    and n.parent.type in ("local_variable_declaration", "field_declaration"):
+                # bound at its own declarator, before its initializer: `Store a = b.m(), b = ..;` reads the
+                # OUTER `b` in a's initializer (the field), not the local declared after it.
+                scope.declare(txt(field(n, "name")), declared_type(field(n.parent, "type"), n, generics))
+            elif t in ("formal_parameter", "resource"):
                 name_node = field(n, "name")
                 if name_node is not None:  # a Java 9 `try (existing)` resource has no name
-                    type_node = field(n, "type")
-                    # a for-each's `value` is the ITERABLE, not an initializer: `for (var x : new L())`
-                    # gives x the ELEMENT type, which isn't written -> unknown.
-                    foreach_var = t == "enhanced_for_statement" and _type_text(type_node) == "var"
-                    scope.declare(txt(name_node), None if foreach_var else declared_type(type_node, n, generics))
+                    scope.declare(txt(name_node), declared_type(field(n, "type"), n, generics))
+            elif t == "enhanced_for_statement":
+                # the variable is in scope in the BODY only; the iterable sees the enclosing names.
+                # A for-each's `value` is the ITERABLE, not an initializer: `for (var x : new L())` gives x
+                # the ELEMENT type, which isn't written -> unknown.
+                name_node, type_node = field(n, "name"), field(n, "type")
+                names = {} if name_node is None else {
+                    txt(name_node): None if _type_text(type_node) == "var" else declared_type(type_node, n, generics)}
+                push_children(n, scope, {"body": bound(scope, names)})
+                continue
+            elif t == "try_with_resources_statement":
+                resources = _Scope(scope)  # resources + the try block; catch/finally see the enclosing scope
+                push_children(n, scope, {"resources": resources, "body": resources})
+                continue
+            elif t == "if_statement":
+                when_true, when_false = bindings(field(n, "condition"))
+                then_s, else_s = field(n, "consequence"), field(n, "alternative")
+                after: dict = {}
+                if else_s is None:
+                    after = when_false if not can_complete_normally(then_s) else {}
+                else:
+                    then_ok, else_ok = can_complete_normally(then_s), can_complete_normally(else_s)
+                    after = when_true if then_ok and not else_ok else when_false if else_ok and not then_ok else {}
+                if after:  # `if (!(o instanceof Foo f)) return; f.m();`
+                    stack.append((None, (scope, after)))
+                push_children(n, scope, {"consequence": bound(scope, when_true), "alternative": bound(scope, when_false)})
+                continue
+            elif t == "while_statement":
+                when_true, when_false = bindings(field(n, "condition"))
+                if when_false and not contains_break(field(n, "body")):
+                    stack.append((None, (scope, when_false)))
+                push_children(n, scope, {"body": bound(scope, when_true)})
+                continue
+            elif t == "for_statement":
+                push_children(n, scope, {"body": bound(scope, bindings(field(n, "condition"))[0])})
+                continue
+            elif t == "ternary_expression":
+                when_true, when_false = bindings(field(n, "condition"))
+                push_children(n, scope, {"consequence": bound(scope, when_true), "alternative": bound(scope, when_false)})
+                continue
+            elif t == "binary_expression" and txt(field(n, "operator")) in ("&&", "||"):
+                when_true, when_false = bindings(field(n, "left"))
+                right = when_true if txt(field(n, "operator")) == "&&" else when_false
+                push_children(n, scope, {"right": bound(scope, right)})
+                continue
+            elif t == "pattern" and n.parent is not None and n.parent.type == "switch_label":
+                for k, v in pattern_vars(n).items():  # `case Foo f ->`: bound in the case's own scope
+                    scope.declare(k, v)
             elif t == "spread_parameter":
                 declarator = next((c for c in n.children if c.type == "variable_declarator"), None)
                 if declarator is not None:
@@ -299,14 +443,6 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 types = [c for c in catch_type.named_children] if catch_type is not None else []
                 # a multi-catch `A | B e` has no single declared type -> unknown
                 scope.declare(txt(field(n, "name")), declared_type(types[0], None, generics) if len(types) == 1 else None)
-            elif t == "instanceof_expression":
-                name_node = field(n, "name")  # `o instanceof Foo f` -- flow-scoped; bound in the enclosing scope
-                if name_node is not None:
-                    scope.declare(txt(name_node), declared_type(field(n, "right"), None, generics))
-            elif t == "type_pattern":  # `case Foo f ->` / `instanceof` record-less pattern
-                kids = n.named_children
-                if len(kids) >= 2 and kids[-1].type == "identifier":
-                    scope.declare(txt(kids[-1]), declared_type(kids[0], None, generics))
             elif t == "lambda_expression":
                 params_node = field(n, "parameters")
                 if params_node is not None and params_node.type == "identifier":
@@ -315,7 +451,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                     for c in params_node.named_children:
                         scope.declare(txt(c), None)
                 # typed `(Foo a) -> ...` binds via its formal_parameter children
-            stack.extend((c, scope) for c in reversed(n.children))
+            push_children(n, scope)
         return out
 
     def build_method(node, kind: str, generics: frozenset, scope_params: list[RawParameter] | None = None) -> RawMethod:
