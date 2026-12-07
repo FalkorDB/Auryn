@@ -18,7 +18,6 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import itertools
-import json
 import logging
 import os
 import time
@@ -54,17 +53,18 @@ def sync_at(writer, source, target_sha: str, project_name: str, repo_uri: str, r
         return LanguageIngestResult(commit_sha=target_sha, elapsed_seconds=time.monotonic() - started)
 
     excluded = set(EXCLUDED_DIR_NAMES)
-    lakefiles = [p for name in lean_deep.LAKEFILES for p, _ in source.list_files(target_sha, name, excluded)]
-    roots = lean_deep.lake_roots(lakefiles)
+    lake_entries = [(p, b) for name in lean_deep.LAKEFILES for p, b in source.list_files(target_sha, name, excluded)]
+    roots = lean_deep.lake_roots([p for p, _ in lake_entries])
+    srcdirs = _src_dirs(source, lake_entries, roots)
 
     # Incremental resync, fast pass only. GUARD: the Lake roots name every module, so when they moved (a
     # lakefile added or removed) untouched files' modules -- and their private declarations' ids -- move too,
     # which only a full recompute re-emits.
     if (not deep and current_sha and current_sha != target_sha
-            and writer.get_property("Project", {"id": proj_id}, "lake_roots") == json.dumps(roots)):
+            and writer.get_property("Project", {"id": proj_id}, "lake_roots") == incremental.roots_signature(roots, srcdirs)):
         from auryn.core.incremental_scoped import route_incremental
 
-        stats = route_incremental(writer, incremental.lean_spec(roots), source, target_sha, ref, current_sha,
+        stats = route_incremental(writer, incremental.lean_spec(roots, srcdirs), source, target_sha, ref, current_sha,
                                   project_name=project_name, repo_uri=repo_uri, logger=logger)
         if stats is not None:
             return _finish(writer, proj_id, source, LanguageIngestResult(
@@ -79,19 +79,22 @@ def sync_at(writer, source, target_sha: str, project_name: str, repo_uri: str, r
                                preload=["auryn.ingestors.lean.scanner"], logger=logger)
     files = []
     for rf in raws:
-        rf.module = lean_deep.module_of(rf.path, roots)
-        files.append(SourceFile(path=rf.path, module=rf.module, raw=rf))
+        rf.module = lean_deep.module_of(rf.path, roots, srcdirs)
+        files.append(SourceFile(path=rf.path, module=rf.module, raw=rf, root=lean_deep.root_of(rf.path, roots)))
 
     export = None
     depth = "fast"
     if deep:
-        export = _deep_export(writer, source, target_sha, proj_id, roots, files, repo_uri, cache_root)
-        if export is None and current_sha == target_sha:
+        export = _deep_export(writer, source, target_sha, proj_id, roots, files, repo_uri, cache_root, srcdirs)
+        if (export is None or not export.modules) and current_sha == target_sha:
+            # nothing Lean exported: the graph already holds this commit's fast pass
             return LanguageIngestResult(commit_sha=target_sha, elapsed_seconds=time.monotonic() - started)
-        depth = "deep" if export is not None and export.modules else "fast"
+        # "deep" only when Lean covered every Lake project: a partial export keeps "fast", so a same-commit
+        # retry still runs the deep pass once the failure clears
+        depth = "deep" if export is not None and export.modules and not export.incomplete else "fast"
 
     project_node = incremental.project_node(project_name, repo_uri, proj_id, target_sha, ref, roots=roots,
-                                            depth=depth)
+                                            srcdirs=srcdirs, depth=depth)
 
     def make_target():  # re-iterable: stream_apply runs it once for nodes, once for edges
         return itertools.chain([project_node], resolution.resolve(files, proj_id, export))
@@ -118,27 +121,51 @@ def _finish(writer, proj_id: str, source, result: LanguageIngestResult) -> Langu
     return result
 
 
+def _src_dirs(source, lake_entries, roots: list[str]) -> dict[str, list[str]]:
+    """Each Lake root's configured library source dirs (`srcDir`), read from its lakefile."""
+    out: dict[str, list[str]] = {}
+    for path, blob in lake_entries:
+        root = path.rsplit("/", 1)[0] if "/" in path else ""
+        if root not in roots:
+            continue
+        try:
+            text = source.read_blob(blob).decode("utf-8", "replace")
+        except Exception as exc:  # noqa: BLE001 -- an unreadable lakefile: Lake's default layout
+            logger.warning("lean: could not read %s (%s); assuming Lake's default source layout", path, exc)
+            continue
+        dirs = lean_deep.src_dirs(text)
+        if dirs:
+            out[root] = sorted(set(out.get(root, [])) | set(dirs), key=len, reverse=True)
+    return out
+
+
 def _deep_export(writer, source, target_sha: str, proj_id: str, roots: list[str], files: list[SourceFile],
-                 repo_uri: str, cache_root: Path | None):
+                 repo_uri: str, cache_root: Path | None, srcdirs: dict[str, list[str]] | None = None):
     """Lean's view of every Lake project, or None (recorded on the Project) when there is no Lean to run."""
     by_root: dict[str, list[str]] = {}
+    imports: dict[str, list[str]] = {}
     for f in files:
         root = max((r for r in roots if r == "" or f.path.startswith(r + "/")), key=len, default=None)
         if root is not None:
             by_root.setdefault(root, []).append(f.module)
+            imports[f.module] = list(f.raw.imports)
     if not by_root:
         _record_deep_unavailable(writer, proj_id, "no Lake project (lakefile.lean / lakefile.toml)", target_sha)
         return None
     try:
         lean_deep.find_lake()  # before any checkout: no toolchain, no work
         with _build_tree(source, target_sha, repo_uri, cache_root) as workdir:
-            export = lean_deep.export(str(workdir), roots, by_root)
+            export = lean_deep.export(str(workdir), roots, by_root, imports, srcdirs)
     except lean_deep.LeanUnavailable as exc:
         logger.warning("lean deep pass unavailable (%s); keeping the fast pass", exc)
         _record_deep_unavailable(writer, proj_id, str(exc), target_sha)
         return None
     if not export.modules:
         _record_deep_unavailable(writer, proj_id, "no Lake project built (see the ingest log)", target_sha)
+    elif export.incomplete:
+        _record_deep_unavailable(writer, proj_id, "partial: some modules didn't build or export in "
+                                 + ", ".join(r or "." for r in export.incomplete) + " (they keep the fast pass)",
+                                 target_sha)
     return export
 
 
@@ -186,7 +213,7 @@ def _record_deep_unavailable(writer, proj_id: str, reason: str, sha: str) -> Non
         return
     try:
         record(proj_id, reason, sha)
-    except Exception:  # noqa: BLE001
+    except Exception:
         logger.warning("could not record why the Lean deep pass was unavailable", exc_info=True)
 
 

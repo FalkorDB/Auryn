@@ -49,7 +49,7 @@ flowchart LR
     Y([You]) -- plain-language question --> A[Your coding agent]
     A -- MCP tools --> M[Auryn]
     M -- read-only queries --> F[(FalkorDB codegraph)]
-    R[[Your repo<br/>16 languages + SQL]] -- ingest / incremental resync --> F
+    R[[Your repo<br/>17 languages + SQL]] -- ingest / incremental resync --> F
 ```
 
 1. **Parse.** Auryn reads every file and builds a codegraph of functions, types, tables and endpoints, plus the edges between them (`CALLS`, `EXTENDS`, `READS`/`WRITES`, `DEPENDS_ON`).
@@ -168,7 +168,7 @@ Blast radius: the two callers on the left. Closure: everything it reaches on the
 
 ## What it can read
 
-Sixteen languages plus live SQL and Oracle schemas, all **auto-detected** by `auryn ingest` in a single pass. Live databases are read with `auryn run <name>`. With a custom install (see [Choose your plugins](#choose-your-plugins)), only the installed plugins run. A missing plugin for one of the 15 programming languages is installed the first time its files are found (unless `AURYN_AUTO_INSTALL=0`). The others are never installed automatically: name them on the core, e.g. `auryn-core[oracle]` for PL/SQL files (`.pks`, `.pkb`, `.sql`, …), `auryn-core[sql]` for live SQL databases, and `auryn-core[http,orm,grpc,graphql,events]` for the cross-language links.
+Seventeen languages plus live SQL and Oracle schemas, all **auto-detected** by `auryn ingest` in a single pass. Live databases are read with `auryn run <name>`. With a custom install (see [Choose your plugins](#choose-your-plugins)), only the installed plugins run. A missing plugin for one of the 16 programming languages is installed the first time its files are found (unless `AURYN_AUTO_INSTALL=0`). The others are never installed automatically: name them on the core, e.g. `auryn-core[oracle]` for PL/SQL files (`.pks`, `.pkb`, `.sql`, …), `auryn-core[sql]` for live SQL databases, and `auryn-core[http,orm,grpc,graphql,events]` for the cross-language links.
 
 <details>
 <summary><b>All sources and engines</b></summary>
@@ -191,7 +191,7 @@ Sixteen languages plus live SQL and Oracle schemas, all **auto-detected** by `au
 
 The deep C# engine needs the [.NET SDK](https://dotnet.microsoft.com/) on `PATH`. Without it, C# falls back to tree-sitter automatically.
 
-The deep Lean engine needs [elan](https://github.com/leanprover/elan) (`lake` on `PATH` or in `~/.elan/bin`). It runs `lake build` in each Lake project: a local directory **in place**, writing the project's own `.lake/`; a git URL in a checkout kept under the cache (`lean-builds/`), so the next commit rebuilds only what changed. Without elan, Lean keeps the fast scanner.
+The deep Lean engine needs [elan](https://github.com/leanprover/elan) (`lake` on `PATH` or in `~/.elan/bin`). It runs `lake build` in each Lake project: a local directory **in place**, writing the project's own `.lake/`; a git URL in a checkout kept under the cache (`lean-builds/`), so the next commit rebuilds only what changed (`AURYN_LEAN_BUILD_CACHE=0` builds in a fresh temporary copy instead). Without elan, Lean keeps the fast scanner. **The deep pass runs the project's build:** `lake build` executes the lakefile and any Lean code it builds, so enable it only for sources you trust (a git URL's code comes from that remote).
 
 </details>
 

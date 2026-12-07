@@ -69,7 +69,7 @@ def test_a_private_declaration_is_visible_in_its_own_file_only():
 
 def test_deep_pass_takes_lean_uses_and_folds_auxiliaries():
     files = _files(Lib=_LIB, App="import Lib\nopen Lib\ntheorem uses : size T.leaf = 0 := by\n  simp\n")
-    deep = DeepExport(modules={"Lib", "App"}, rows=[
+    deep = DeepExport(modules={("", "Lib"), ("", "App")}, rows=[
         {"m": "Lib", "n": "Lib.T", "p": False, "k": "inductive", "s": 2, "e": 4, "u": []},
         # a recursive def's body is its `_f` auxiliary: its uses are the def's
         {"m": "Lib", "n": "Lib.size", "p": False, "k": "def", "s": 5, "e": 7, "u": ["Lib.size._f"]},
@@ -93,7 +93,7 @@ def test_deep_pass_takes_lean_uses_and_folds_auxiliaries():
 
 def test_an_uncovered_module_keeps_the_fast_pass():
     files = _files(Lib=_LIB, App="import Lib\ntheorem uses : Lib.size Lib.T.leaf = 0 := rfl\n")
-    deep = DeepExport(modules={"Lib"}, rows=[
+    deep = DeepExport(modules={("", "Lib")}, rows=[
         {"m": "Lib", "n": "Lib.T", "p": False, "k": "inductive", "s": 2, "e": 4, "u": []},
         {"m": "Lib", "n": "Lib.size", "p": False, "k": "def", "s": 5, "e": 7, "u": ["Lib.T"]},
         {"m": "Lib", "n": "Lib.size_leaf", "p": False, "k": "theorem", "s": 8, "e": 8, "u": ["Lib.size"]},
@@ -111,3 +111,75 @@ def test_a_dotted_declaration_name_opens_its_prefix_for_the_body():
         "end Lib\n"
     ))
     assert ("Lib.Tree.size", "Lib.Tree.leaves") in _edges(resolve(files, _P))
+
+
+# ---- review fixes: binding --------------------------------------------------------------------------
+
+from auryn.ingestors.lean.binding import DeclIndex, Target
+
+
+def _t(name, module="M", private=False, label="Function"):
+    return Target(name, module, private, label)
+
+
+def test_binding_honours_restricted_opens_and_root():
+    idx = DeclIndex()
+    for t in (_t("f"), _t("N.f"), _t("N.g"), _t("R.x")):
+        idx.add(t, path=t.module)
+    assert idx.lookup("f", "M", ["N|-f", ""]) == _t("f")        # hidden: the root f
+    assert idx.lookup("g", "M", ["N|-f", ""]) == _t("N.g")
+    assert idx.lookup("g", "M", ["N|+f", ""]) is None           # only f is opened
+    assert idx.lookup("y", "M", ["R|=y:x", ""]) == _t("R.x")    # renamed
+    assert idx.lookup("_root_.f", "M", ["N", ""]) == _t("f")    # `_root_.` skips the scopes
+
+
+def test_binding_sees_only_imported_modules():
+    idx = DeclIndex()
+    idx.add(_t("helper", "Other"), path="Other.lean")
+    idx.add(_t("helper", "Lib"), path="Lib.lean")
+    idx.set_imports({"App": {"Lib"}, "Lib": set(), "Other": set()})
+    assert idx.lookup("helper", "App", [""]) == _t("helper", "Lib")  # Other.lean is earlier, but not imported
+    assert idx.lookup("helper", "Nobody", [""]) is None
+
+
+def test_members_are_per_declaration():
+    idx = DeclIndex()
+    a, b = _t("S", "A", True, "Struct"), _t("S", "B", True, "Struct")
+    idx.add(a, ["a"], path="A.lean")
+    idx.add(b, ["b"], path="B.lean")
+    assert idx.lookup("S.b", "B", [""]) == b and idx.lookup("S.a", "B", [""]) is None
+
+
+def test_first_declarer_by_path_whatever_the_order_added():
+    idx = DeclIndex()
+    idx.add(_t("x", "Z"), path="Z.lean")
+    idx.add(_t("x", "A"), path="A.lean")
+    assert idx.public["x"] == _t("x", "A")
+
+
+def _sf(path, module, src, root=""):
+    rf = parse_source(src.encode(), path)
+    rf.module = module
+    return SourceFile(path=path, module=module, raw=rf, root=root)
+
+
+def test_an_authored_instance_helper_keeps_its_own_node():
+    """`def instNat.helper` is written by the user (the scanner saw it), so it is not an instance method."""
+    f = _sf("M.lean", "M", "instance instNat : Inhabited Nat := ⟨0⟩\n\ndef instNat.helper : Nat := 1\n")
+    deep = DeepExport(modules={("", "M")}, rows=[
+        {"m": "M", "n": "instNat", "p": False, "k": "instance", "s": 1, "e": 1, "u": []},
+        {"m": "M", "n": "instNat.helper", "p": False, "k": "def", "s": 3, "e": 3, "u": []},
+    ])
+    assert {"instNat", "instNat.helper"} <= set(_nodes(resolve([f], "lean://p", deep)))
+
+
+def test_same_module_name_in_two_lake_projects_is_not_confused():
+    """`a/Main.lean` built, `z/Main.lean` didn't: z keeps its scanner declarations, and a's exported rows
+    don't attach to z."""
+    a = _sf("a/Main.lean", "Main", "def onlyA : Nat := 0\n", root="a")
+    z = _sf("z/Main.lean", "Main", "def onlyZ : Nat := 0\n", root="z")
+    deep = DeepExport(modules={("a", "Main")}, rows=[
+        {"m": "Main", "n": "onlyA", "p": False, "k": "def", "s": 1, "e": 1, "u": [], "r": "a"}])
+    nodes = _nodes(resolve([a, z], "lean://p", deep))
+    assert nodes["onlyA"].properties["file_path"] == "a/Main.lean"
+    assert nodes["onlyZ"].properties["file_path"] == "z/Main.lean"

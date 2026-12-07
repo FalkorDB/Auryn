@@ -34,8 +34,10 @@ language-specific labels/edges where its concepts genuinely don't map.
 | `EnumMember` | A member of an enum (every language — never `EnumCase`/`EnumVariant`). |
 | `Const` | A named constant (every language — never `Constant`). |
 
-Callables are always `Function` (free) or `Method` (bound) — never a language-specific name —
-so call-graph traversal is uniform.
+Callables are `Function` (free) or `Method` (bound), so call-graph traversal is uniform. The exceptions
+are kinds with no function/method counterpart, which every traversal still treats as callables
+(`graph_queries.CALLABLE_LABELS`): `Procedure` and `Trigger` (SQL/PL-SQL), `Constructor`, and Lean's
+`Theorem`.
 
 **The vocabulary is deliberately minimal — one name per concept, no aliases.** A language reuses the
 shared labels/edges and only introduces its own when the concept *genuinely differs*. Convergences already
@@ -242,7 +244,8 @@ shape — but all use `Function`/`Method` for callables, `CALLS` with `resolutio
   `DEPENDS_ON` (to a type). Ids keep Lean's case-sensitive full names; a private declaration's id
   includes its module. A file `DEFINES` its module, declarations and namespaces (the authored-shared
   incremental resync's ownership handle). The fast pass is a line scanner and resyncs incrementally;
-  the deep pass builds each Lake project and reads Lean's own proof terms (`resolution: "resolved"`).
+  the optional deep pass builds each Lake project and reads Lean's own proof terms (`resolution:
+  "resolved"` for the modules Lean exported; a module that didn't build keeps the fast pass's `"name"`).
 - **C# / C / C++** — class/namespace models; `EXTENDS`/`IMPLEMENTS`/`DEPENDS_ON`;
   C uses `DEFINES`/`DECLARES`/`INCLUDES`/`REFERENCES`.
 - **Python** — two-phase: stdlib `ast` fast pass, then a Jedi deep pass (inferred types,

@@ -38,7 +38,7 @@ All notable changes to Auryn are documented here. The format is based on
     a change can rebind a name in a file nobody touched: a new declaration shadowing an `open`ed
     name or resolving a dangling one, a field added to a type, a def turned theorem, a module
     appearing for an existing `import`. Each declaration records the names it writes
-    (`_resolution_refs`), and the resync re-parses the files those name. A lakefile added or removed
+    (`_resolution_refs`), and the resync re-parses the files that use those names. A lakefile added or removed
     renames modules, so it falls back to a full recompute. The differential oracle has a Lean
     corpus with one hop per case, and each mechanism's mutant fails it. On FalkorDB's proofs at
     three real commits, the incremental graph equals a full ingest (0 diffs, 24k nodes and 149k

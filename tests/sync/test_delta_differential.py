@@ -41,7 +41,7 @@ from __future__ import annotations
 
 import pytest
 
-from ._helpers import GitRepo, lang_report, python_report, walk_and_assert
+from ._helpers import GitRepo, lang_report, walk_and_assert
 
 
 # ── corpora ──────────────────────────────────────────────────────────────────────────
@@ -1457,7 +1457,9 @@ def _build_lean(repo: GitRepo) -> list[str]:
     `Box.extra` resolve (c2), a module appearing for an existing `import` (c4), new names -- one shadowing an
     `open`ed binding, one resolving a dangling reference (c5), a def turning theorem (c8), a name two files
     declare losing its first declarer (c11), and a lakefile renaming an untouched file's module (c12: the
-    resync must fall back to a full recompute; c13 edits it, which must not make it a module)."""
+    resync must fall back to a full recompute; c13 edits it, which must not make it a module), then a shared
+    name gaining an earlier (c15) and a later (c18) declarer, the winning type dropping a member (c16), and a
+    module dropping an import an untouched importer relied on (c17)."""
     shas = []
     lib = ("namespace Lib\n\nprivate def secret (n : Nat) : Nat := n\n\n"
            "def helper (n : Nat) : Nat := secret n + 1\n\nstructure Box where\n  val : Nat\n{extra}\nend Lib\n{tail}")
@@ -1496,6 +1498,8 @@ def _build_lean(repo: GitRepo) -> list[str]:
     shas.append(repo.commit("c6 delete Util.lean: run's call goes; Util.twice.ok (a name under it) stays"))
 
     repo.mv("Lib.lean", "Core/Lib.lean")
+    # App follows the move (`import Core.Lib`): a module sees only what it imports, as in Lean
+    repo.write({"App.lean": app.format(imports="import Util\nimport Core.Lib\n", run="Util.twice n")})
     shas.append(repo.commit("c7 rename Lib.lean -> Core/Lib.lean: module Lib -> Core.Lib, private id moves"))
 
     later_thm = "\ntheorem Lib.later : True := trivial\n"
@@ -1519,6 +1523,28 @@ def _build_lean(repo: GitRepo) -> list[str]:
 
     repo.write({"Core/lakefile.lean": "import Lake\nopen Lake DSL\n\npackage core\n\n@[default_target]\nlean_lib Lib\n"})
     shas.append(repo.commit("c13 edit the lakefile, same roots: incremental, and still not a module"))
+
+    # Declarer order, winner members and import visibility -- each changed in a file the binding user
+    # (Use.lean / Top.lean) doesn't touch.
+    repo.write({
+        "Zed.lean": "def Shared.y : Nat := 1\n\nstructure Shared.S where\n  a : Nat\n",
+        "Use.lean": "import Zed\nimport Aaa\n\ndef useY : Nat := Shared.y\n\ndef useA := Shared.S.a\n",
+        "Mid.lean": "import Zed\n\ndef mid : Nat := 0\n",
+        "Top.lean": "import Mid\n\ndef topY : Nat := Shared.y\n",
+    })
+    shas.append(repo.commit("c14 Zed declares Shared.y / Shared.S; Top sees Zed through Mid"))
+
+    repo.write({"Aaa.lean": "def Shared.y : Nat := 2\n\nstructure Shared.S where\n  a : Nat\n"})
+    shas.append(repo.commit("c15 Aaa (earlier by path) also declares Shared.y / Shared.S: it becomes the winner"))
+
+    repo.write({"Aaa.lean": "def Shared.y : Nat := 2\n\nstructure Shared.S where\n  b : Nat\n"})
+    shas.append(repo.commit("c16 the winning Shared.S drops field a: Use's Shared.S.a stops binding"))
+
+    repo.write({"Mid.lean": "def mid : Nat := 0\n"})
+    shas.append(repo.commit("c17 Mid drops `import Zed`: Top no longer sees Shared.y"))
+
+    repo.write({"Zzz.lean": "/-- the last declarer by path -/\ndef Shared.y : Nat := 3\n"})
+    shas.append(repo.commit("c18 Zzz (last by path) also declares Shared.y: Aaa stays the node's declarer"))
 
     return shas
 
@@ -1673,6 +1699,13 @@ def test_lean_corpus_binds_as_claimed(tmp_path, falkordb_connection):
         10: (set(), {("CALLS", "decl/Shared.x", "decl/Lib.helper", None)}),
         11: (set(), set()),
         12: (set(), set()),
+        13: ({("CALLS", "decl/useY", "decl/Shared.y", None), ("CALLS", "decl/topY", "decl/Shared.y", None),
+              ("DEPENDS_ON", "decl/useA", "decl/Shared.S", None)}, set()),
+        14: ({("CALLS", "decl/useY", "decl/Shared.y", None), ("DEPENDS_ON", "decl/useA", "decl/Shared.S", None)},
+             set()),
+        15: ({("CALLS", "decl/useY", "decl/Shared.y", None)}, {("DEPENDS_ON", "decl/useA", "decl/Shared.S", None)}),
+        16: (set(), {("CALLS", "decl/topY", "decl/Shared.y", None)}),
+        17: ({("CALLS", "decl/useY", "decl/Shared.y", None)}, set()),
     }
     for i, (present, absent) in expected.items():
         g = fresh_graph(falkordb_connection, "lean_claims")
@@ -1698,6 +1731,14 @@ def test_lean_corpus_binds_as_claimed(tmp_path, falkordb_connection):
             assert ("DEFINES", p + "file/App.lean", p + "ns/Foo") in edges
         if i == 5:
             assert p + "decl/Util.twice.ok" in nodes and p + "decl/Util.twice" not in nodes
+        if i in (14, 17):  # the first declarer by path supplies a shared name's properties
+            g2 = fresh_graph(falkordb_connection, "lean_claims")
+            try:
+                ingest_repo(GraphWriter(g2), repo, shas[i], tmp_path / "cache", "diff_lean")
+                fp = g2.ro_query("MATCH (n {id: $id}) RETURN n.file_path", {"id": p + "decl/Shared.y"}).result_set
+            finally:
+                drop(g2)
+            assert fp == [["Aaa.lean"]]
         if i == 7:
             assert "Theorem" in nodes[p + "decl/Lib.later"]
         if i == 8:  # both declarers DEFINE the shared node; the first by path supplies it

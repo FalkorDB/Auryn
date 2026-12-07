@@ -11,8 +11,17 @@ def project_id(project_name: str) -> str:
     return f"lean://{project_name}"
 
 
+def normalize_path(rel_path: str) -> str:
+    """A repo-relative path with `/` separators and no leading `./` (only that literal prefix: a leading dot
+    is part of a name like `.tools/`)."""
+    p = rel_path.replace(chr(92), "/")
+    while p.startswith("./"):
+        p = p[2:]
+    return p.lstrip("/")
+
+
 def file_id(proj_id: str, rel_path: str) -> str:
-    return f"{proj_id}/file/{rel_path.replace(chr(92), '/').lstrip('./')}"
+    return f"{proj_id}/file/{normalize_path(rel_path)}"
 
 
 def module_id(proj_id: str, module: str) -> str:

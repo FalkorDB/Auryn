@@ -72,7 +72,8 @@ def _toolchain() -> str | None:
     if shutil.which("lake") is None and not lean_deep.Path.home().joinpath(".elan/bin/lake").is_file():
         return None
     try:
-        out = subprocess.run([lean_deep.find_lake().replace("lake", "lean"), "--version"], capture_output=True,
+        lean = str(lean_deep.Path(lean_deep.find_lake()).with_name("lean"))  # the sibling binary, not a substring
+        out = subprocess.run([lean, "--version"], capture_output=True,
                              text=True, timeout=60).stdout
     except (OSError, subprocess.SubprocessError, lean_deep.LeanUnavailable):
         return None

@@ -31,11 +31,14 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import git
-
 from auryn.core import generated
 from auryn.core.dep_policy import effective_excluded_dirs
 from auryn.core.local_source import log_skipped_generated
-from auryn.core.source_filter import SourceFilter, is_storable_path, log_skipped_unstorable
+from auryn.core.source_filter import (
+    SourceFilter,
+    is_storable_path,
+    log_skipped_unstorable,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -121,6 +124,18 @@ def repos_cache_dir(cache_root: Path | None = None) -> Path:
     rather than in any one ingestor so nothing in core has to import an ingestor to
     find it."""
     return (cache_root or cache_home()) / "repos"
+
+
+def clean_git_env() -> dict:
+    """The environment with Git's location overrides removed, so a `git` subprocess honors the repository
+    and work tree it is given instead of an inherited GIT_DIR / GIT_WORK_TREE / GIT_INDEX_FILE /
+    GIT_OBJECT_DIRECTORY / GIT_COMMON_DIR / GIT_NAMESPACE -- all set inside a git hook, one of Auryn's
+    triggers."""
+    env = dict(os.environ)
+    for var in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+                "GIT_COMMON_DIR", "GIT_NAMESPACE"):
+        env.pop(var, None)
+    return env
 
 
 class GitRepoCache:
@@ -313,9 +328,11 @@ class GitRepoCache:
         refuse_option_like(sha)
         dest = Path(dest_dir)
         dest.mkdir(parents=True, exist_ok=True)
-        env = {**os.environ, "GIT_INDEX_FILE": str(dest.parent / f"{dest.name}.index")}
-        subprocess.run(["git", f"--git-dir={self._path}", f"--work-tree={dest}", "read-tree", "--reset", "-u", sha],
-                       env=env, check=True, capture_output=True)
+        env = {**clean_git_env(), "GIT_INDEX_FILE": str(dest.parent / f"{dest.name}.index")}
+        cmd = ["git", f"--git-dir={self._path}", f"--work-tree={dest}", "read-tree", "--reset", "-u", sha]
+        run = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
+        if run.returncode != 0:
+            raise git.GitCommandError(cmd, run.returncode, run.stderr, run.stdout)
         return dest
 
     @contextmanager

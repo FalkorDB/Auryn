@@ -23,7 +23,14 @@ from dataclasses import dataclass, field
 from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.core.incremental_scoped import RESOLUTION_REFS, resolution_refs_value
 from auryn.ingestors.lean import ids
-from auryn.ingestors.lean.binding import TYPE_LABELS, DeclIndex, Target, label_of, scopes_for, unmangle
+from auryn.ingestors.lean.binding import (
+    TYPE_LABELS,
+    DeclIndex,
+    Target,
+    label_of,
+    scopes_for,
+    unmangle,
+)
 from auryn.ingestors.lean.raw_model import RawDecl, RawFile
 
 # Cap on call-site lines stored per edge (as every ingestor caps them).
@@ -36,13 +43,17 @@ class SourceFile:
     path: str  # repo-relative
     module: str  # the Lean module the file is (`FalkorCore.Value`)
     raw: RawFile
+    root: str = ""  # the Lake project (directory) the file belongs to; "" = the repo root / none
 
 
 @dataclass
 class DeepExport:
-    """What Lean exported (deep.py): the rows of every module it covered."""
-    modules: set[str] = field(default_factory=set)
+    """What Lean exported (deep.py): the rows of every module it covered. Two Lake projects in one repo may
+    each have a module of the same name, so a module is covered as (Lake root, module); each row carries its
+    root in `"r"`."""
+    modules: set[tuple[str, str]] = field(default_factory=set)
     rows: list[dict] = field(default_factory=list)
+    incomplete: list[str] = field(default_factory=list)  # Lake roots whose modules weren't all exported
 
 
 @dataclass
@@ -56,19 +67,21 @@ class _Node:
 
 
 def resolve(files: list[SourceFile], proj_id: str, deep: DeepExport | None = None, *,
-            base: DeclIndex | None = None, known_modules: set[str] | None = None) -> Iterator[GraphNode | GraphEdge]:
+            base: DeclIndex | None = None, known_modules: set[str] | None = None,
+            known_imports: dict[str, set[str]] | None = None) -> Iterator[GraphNode | GraphEdge]:
     """The subgraph of `files`. A full ingest passes every file; an incremental resync (incremental.py) passes
     the files it re-emits, with `base` -- the declarations of every other file, read back from the graph --
-    and `known_modules`, the project's other modules (an `import` of one is an IMPORTS edge)."""
+    and `known_modules` / `known_imports`, the project's other modules and what each imports (an `import` of
+    one is an IMPORTS edge; what a module imports is what its names can bind to)."""
     files = sorted(files, key=lambda f: f.path)  # the first declarer of a shared name wins: same in both paths
     covered = deep.modules if deep is not None else set()
-    by_module = {f.module: f for f in files}
-    modules = set(by_module) | (known_modules or set())
+    by_module = {(f.root, f.module): f for f in files}
+    modules = {f.module for f in files} | (known_modules or set())
     scanned: dict[tuple[str, str], RawDecl] = {(f.module, d.name): d for f in files for d in f.raw.decls}
 
     nodes: list[_Node] = []
     for f in files:
-        if f.module in covered:
+        if (f.root, f.module) in covered:
             continue
         for d in f.raw.decls:
             nodes.append(_Node(Target(d.name, f.module, d.private, label_of(d.kind)), d.kind, d.line_start,
@@ -78,22 +91,28 @@ def resolve(files: list[SourceFile], proj_id: str, deep: DeepExport | None = Non
     rows = deep.rows if deep is not None else []
     instances = {(r["m"], r["n"]) for r in rows if r["k"] == "instance"}
     for row in rows:
-        if row["m"] not in by_module:
+        f = by_module.get((row.get("r", ""), row["m"]))
+        if f is None:
             continue
-        if row["k"] == "aux" or (row["k"] == "def" and (row["m"], row["n"].rpartition(".")[0]) in instances):
+        if row["k"] == "aux" or (row["k"] == "def" and (row["m"], row["n"].rpartition(".")[0]) in instances
+                                 and (row["m"], row["n"]) not in scanned):
             # a definition nested in an instance is its method (`instReprF.repr`, a derived `….decEq`): the
-            # instance's, like any auxiliary
+            # instance's, like any auxiliary -- unless the user wrote it as its own declaration
+            # (`def instNat.helper`), which the scanner saw
             aux.append(row)
             continue
-        f = by_module[row["m"]]
-        nodes.append(_Node(Target(row["n"], row["m"], row["p"], label_of(row["k"])), row["k"], row["s"], row["e"], f,
-                           scanned.get((row["m"], row["n"]))))
+        nodes.append(_Node(Target(row["n"], row["m"], row["p"], label_of(row["k"])), row["k"], row.get("s", 0),
+                           row.get("e", 0), f, scanned.get((row["m"], row["n"]))))
         uses[(row["m"], row["n"])].update(unmangle(u) for u in row["u"])
     nodes.sort(key=lambda n: n.file.path)  # stable: a file's declarations keep their order
 
     index = base if base is not None else DeclIndex()
+    imports = dict(known_imports or {})
+    for f in files:
+        imports[f.module] = set(imports.get(f.module, set())) | (set(f.raw.imports) & modules)
+    index.set_imports({m: {i for i in imps if i in modules} for m, imps in imports.items()})
     for n in nodes:
-        index.add(n.target, n.decl.members if n.decl is not None else None)
+        index.add(n.target, n.decl.members if n.decl is not None else None, path=n.file.path)
     for row in aux:  # an auxiliary's uses are its declaration's: a recursive def's callees live in `f._f`
         own = index.owner(row["n"], row["m"] if row["p"] else None)
         if own is not None:
@@ -160,7 +179,7 @@ def resolve(files: list[SourceFile], proj_id: str, deep: DeepExport | None = Non
     for i, group in declarers.items():
         n = group[0]
         written = _written(n, index)  # target -> the lines the body names it on
-        if n.target.module in covered:
+        if (n.file.root, n.target.module) in covered:
             targets = {index.owner(name, module) for name, module in uses[(n.target.module, n.target.name)]}
             resolution = "resolved"
         else:

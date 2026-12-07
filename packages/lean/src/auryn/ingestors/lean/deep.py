@@ -8,10 +8,13 @@ pass (`resolution` covers a module only when Lean exported it)."""
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
+import re
 import shutil
+import signal
 import subprocess
 from pathlib import Path
 
@@ -45,16 +48,60 @@ def lake_roots(paths: list[str]) -> list[str]:
     return sorted(roots, key=lambda r: (r.count("/"), r))
 
 
-def module_of(path: str, roots: list[str]) -> str:
-    """A `.lean` file's module name: its path under the innermost Lake project holding it (`srcDir` = the
-    project dir, Lake's default), dots for slashes."""
+_SRC_DIR = re.compile(r"""\bsrcDir\s*(?::=|=)\s*"([^"]+)\"""")
+
+
+def src_dirs(lakefile_text: str) -> list[str]:
+    """The library source directories a lakefile configures (`srcDir := "src"` in lakefile.lean,
+    `srcDir = "src"` in lakefile.toml), normalised; empty = Lake's default (the project dir itself)."""
+    return sorted({d.strip("./").rstrip("/") for d in _SRC_DIR.findall(lakefile_text) if d.strip("./")},
+                  key=len, reverse=True)
+
+
+def module_of(path: str, roots: list[str], srcdirs: dict[str, list[str]] | None = None) -> str:
+    """A `.lean` file's module name: its path under the innermost Lake project holding it, below the
+    library's `srcDir` when one is configured and the file lies under it (Lake's default: the project dir),
+    dots for slashes."""
     root = max((r for r in roots if r == "" or path.startswith(r + "/")), key=len, default="")
     rel = path[len(root) + 1:] if root else path
+    for d in (srcdirs or {}).get(root, []):
+        if rel.startswith(d + "/"):
+            rel = rel[len(d) + 1:]
+            break
     return rel[:-len(".lean")].replace("/", ".")
 
 
-def export(workdir: str, roots: list[str], modules_by_root: dict[str, list[str]]) -> DeepExport:
-    """Build each Lake project in place and export what Lean knows about its modules."""
+def root_of(path: str, roots: list[str]) -> str:
+    """The innermost Lake root holding `path` ("" when none)."""
+    return max((r for r in roots if r == "" or path.startswith(r + "/")), key=len, default="")
+
+
+def _run(cmd: list[str], cwd: Path, timeout: int) -> subprocess.CompletedProcess:
+    """`subprocess.run`, but in its own process group, and on timeout the WHOLE group is killed: `lake` starts
+    `lean` workers as ordinary children, which a plain timeout would leave running (and building into the
+    shared checkout after its lock is released)."""
+    proc = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                            start_new_session=os.name == "posix")
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        if os.name == "posix":
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
+        proc.communicate()
+        raise
+    return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+
+
+def export(workdir: str, roots: list[str], modules_by_root: dict[str, list[str]],
+           imports: dict[str, list[str]] | None = None,
+           srcdirs: dict[str, list[str]] | None = None) -> DeepExport:
+    """Build each Lake project in place and export what Lean knows about its modules. `imports` (module ->
+    the modules it imports) lets a module count as built only when everything it imports, transitively, is
+    built too: the exporter loads the whole closure, and a stale upstream .olean would export old
+    declarations under a fresh-looking module."""
     lake = find_lake()
     out = DeepExport()
     for root in roots:
@@ -63,7 +110,7 @@ def export(workdir: str, roots: list[str], modules_by_root: dict[str, list[str]]
             continue
         cwd = Path(workdir, root)
         try:
-            build = subprocess.run([lake, "build"], cwd=cwd, capture_output=True, text=True, timeout=_BUILD_TIMEOUT)
+            build = _run([lake, "build"], cwd, _BUILD_TIMEOUT)
         except subprocess.TimeoutExpired:
             logger.warning("lean deep pass: `lake build` in %s took over %ss; using what built", root or ".",
                            _BUILD_TIMEOUT)
@@ -71,25 +118,55 @@ def export(workdir: str, roots: list[str], modules_by_root: dict[str, list[str]]
             if build.returncode != 0:
                 logger.warning("lean deep pass: `lake build` in %s failed; using the modules that built:\n%s",
                                root or ".", (build.stdout + build.stderr)[-2000:])
-        built = [m for m in mods if _built(cwd, m)]
+        fresh = _Freshness(cwd, set(mods), imports or {}, (srcdirs or {}).get(root, []))
+        built = [m for m in mods if fresh(m)]
+        if len(built) < len(mods):
+            out.incomplete.append(root)
         if not built:
             continue
         try:
-            run = subprocess.run([lake, "env", "lean", "--run", str(EXPORTER), *built], cwd=cwd, capture_output=True,
-                                 text=True, timeout=_EXPORT_TIMEOUT)
+            run = _run([lake, "env", "lean", "--run", str(EXPORTER), *built], cwd, _EXPORT_TIMEOUT)
         except subprocess.TimeoutExpired:
             logger.warning("lean deep pass: the exporter timed out in %s", root or ".")
+            out.incomplete.append(root)
             continue
         if run.returncode != 0:
             logger.warning("lean deep pass: the exporter failed in %s:\n%s", root or ".", run.stderr[-2000:])
+            out.incomplete.append(root)
             continue
-        out.rows.extend(json.loads(line) for line in run.stdout.splitlines() if line.startswith("{"))
-        out.modules.update(built)
+        try:
+            rows = [json.loads(line) for line in run.stdout.splitlines() if line.startswith("{")]
+        except json.JSONDecodeError as exc:
+            logger.warning("lean deep pass: unreadable exporter output in %s (%s); keeping the fast pass",
+                           root or ".", exc)
+            out.incomplete.append(root)
+            continue
+        for row in rows:
+            row["r"] = root
+        out.rows.extend(rows)
+        out.modules.update((root, m) for m in built)
     return out
 
 
-def _built(cwd: Path, module: str) -> bool:
-    """Whether `module` has an .olean no older than its source (a stale one would export old declarations)."""
-    rel = module.replace(".", "/")
-    olean, src = cwd / ".lake" / "build" / "lib" / "lean" / f"{rel}.olean", cwd / f"{rel}.lean"
-    return olean.is_file() and src.is_file() and olean.stat().st_mtime >= src.stat().st_mtime
+class _Freshness:
+    """Whether a module's .olean is current: no older than its source, and every module of this project it
+    imports (transitively) current too."""
+
+    def __init__(self, cwd: Path, mods: set[str], imports: dict[str, list[str]], srcdirs: list[str]):
+        self.cwd, self.mods, self.imports, self.srcdirs = cwd, mods, imports, srcdirs
+        self.memo: dict[str, bool] = {}
+
+    def __call__(self, module: str) -> bool:
+        if module in self.memo:
+            return self.memo[module]
+        self.memo[module] = False  # an import cycle can't build: never fresh
+        ok = self._own(module) and all(self(m) for m in self.imports.get(module, ()) if m in self.mods)
+        self.memo[module] = ok
+        return ok
+
+    def _own(self, module: str) -> bool:
+        rel = module.replace(".", "/")
+        olean = self.cwd / ".lake" / "build" / "lib" / "lean" / f"{rel}.olean"
+        srcs = [self.cwd / d / f"{rel}.lean" for d in self.srcdirs] + [self.cwd / f"{rel}.lean"]
+        src = next((p for p in srcs if p.is_file()), None)
+        return olean.is_file() and src is not None and olean.stat().st_mtime >= src.stat().st_mtime

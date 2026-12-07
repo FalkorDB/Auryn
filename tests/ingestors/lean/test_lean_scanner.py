@@ -55,7 +55,8 @@ def test_modifiers_private_and_kinds():
     assert d["hidden"].private and not d["pd"].private
     assert (d["C"].kind, d["T"].kind, d["Ab"].kind, d["named"].kind, d["ax"].kind) == \
         ("class", "inductive", "def", "instance", "axiom")  # a `class inductive` is a class, as Lean says
-    assert {"leaf", "node", "mk"} <= set(d["T"].members)
+    # an inductive has only the constructors it lists (Lean gives a structure, not an inductive, `mk`)
+    assert {"leaf", "node"} <= set(d["T"].members) and "mk" not in d["T"].members
 
 
 def test_body_names_skip_comments_strings_and_field_access():
@@ -69,7 +70,8 @@ def test_body_names_skip_comments_strings_and_field_access():
     refs = [(r.name, r.line) for r in d["f"].refs]
     assert ("g", 5) in refs and ("List.length", 5) in refs
     assert not any(n == "g" and ln in (3, 4) for n, ln in refs)
-    assert not any(n == "length" for n, _ in refs)  # `x.length` is field notation on a local
+    # `x.length` is field notation on the parameter `x`: neither it nor `length` is a reference
+    assert not any(n in ("length", "x.length") or n.startswith("x.") for n, _ in refs)
 
 
 def test_namespaces_sections_and_opens_are_scoped():
@@ -85,3 +87,48 @@ def test_namespaces_sections_and_opens_are_scoped():
     d = {x.name: x for x in rf.decls}
     assert "B" in d["A.f"].opens and "A.B" in d["A.f"].opens
     assert d["A.g"].opens == [] and d["A.g"].namespace == "A"
+
+
+# ---- review fixes: scopes, opens, binders, bodies, members --------------------------------------------
+
+def test_modified_section_is_a_section():
+    rf = parse_source(b"namespace A\nnoncomputable section\ndef f : Nat := 0\nend\ndef g : Nat := 0\nend A\n", "M.lean")
+    assert [d.name for d in rf.decls] == ["A.f", "A.g"]  # `end` closed the section, not namespace A
+
+
+def test_open_in_applies_to_the_next_command_only():
+    rf = parse_source(b"open X in\ndef first := X.value\nopen Y in def same := 1\ndef later := value\n", "M.lean")
+    d = {x.name: x for x in rf.decls}
+    assert "X" in d["first"].opens and "Y" in d["same"].opens  # a declaration on the `in` line is read
+    assert d["later"].opens == []
+
+
+def test_restricted_opens_are_kept():
+    rf = parse_source(b"open N hiding f g\nopen M (a)\nopen R renaming x \xe2\x86\x92 y\ndef k := 0\n", "M.lean")
+    assert rf.decls[0].opens == ["N|-f,g", "M|+a", "R|=y:x"]
+
+
+def test_parameters_and_local_binders_are_not_references():
+    d = _decls(
+        "def g : Nat := 0\n"
+        "def f (g : Nat) {h} [inst : Inhabited Nat] : Nat :=\n"
+        "  let k := g + h\n"
+        "  (fun m => m + k) 1\n"
+        "def t (xs : List Nat) : Nat := match xs with\n"
+        "  | [] => 0\n"
+        "  | y :: ys => y + t ys\n"
+    )
+    assert not {r.name for r in d["f"].refs} & {"g", "h", "k", "m", "inst"}
+    assert not {r.name for r in d["t"].refs} & {"y", "ys", "xs"} and "t" in {r.name for r in d["t"].refs}
+
+
+def test_a_literal_only_body_line_stays_in_the_declaration():
+    d = _decls('def greeting : String :=\n  "hello"\n\ndef other : Nat := 0\n')
+    assert d["greeting"].line_end == 2 and d["greeting"].source.endswith('"hello"')
+
+
+def test_only_structures_get_mk_and_a_named_constructor_replaces_it():
+    d = _decls("inductive T where\n  | leaf\nstructure P where\n  x : Nat\nstructure Q where\n  point ::\n  y : Nat\n")
+    assert "mk" not in d["T"].members
+    assert "mk" in d["P"].members
+    assert "point" in d["Q"].members and "mk" not in d["Q"].members

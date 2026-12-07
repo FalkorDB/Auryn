@@ -30,6 +30,7 @@ class RawDecl:
 class RawFile:
     path: str
     module: str = ""  # the Lean module the file is (`FalkorCore.Value`); set by whoever knows the Lake roots
+    root: str = ""  # the Lake project (directory) holding the file; set alongside `module`
     imports: list[str] = field(default_factory=list)  # module names (`FalkorCore.Value`)
     decls: list[RawDecl] = field(default_factory=list)
     text_lines: list[str] = field(default_factory=list)  # the file's lines, for declarations only Lean saw
