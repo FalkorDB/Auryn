@@ -88,7 +88,8 @@ All notable changes to Auryn are documented here. The format is based on
   Foo<T>()`, target-typed `Foo x = new()`, casts and `as`, `foreach (Foo f ...)`, `using var` /
   `using (...)`, `catch (FooException e)`, `out Foo x`, `is Foo f`, typed lambda parameters. A call
   on one resolves like a call on a typed field: to the one instance method of the type (or of its
-  nearest project base class) that can take the call's arguments, the type looked up through the
+  nearest project base class, or nearest base interface when the receiver is an interface) that
+  can take the call's arguments, the type looked up through the
   caller's namespace (nearest first) and `using`s, by full name when written qualified, and by
   generic arity. A call on an external type becomes a placeholder; a project type that lacks a
   fitting method, several fitting overloads, or a name that could mean two types, gets no edge. Project extension methods called as
