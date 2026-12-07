@@ -624,11 +624,11 @@ def _walk_calls(
     kind = node.type
     if kind in _SCOPE_KINDS:
         scopes = [*scopes, {}]
-        if kind in ("lambda_expression", "anonymous_method_expression", "local_function_statement"):
-            _declare_parameters(node.child_by_field_name("parameters"), scopes[-1])
         if kind == "local_function_statement":
             # Its generic type parameters are in scope inside it only (`void L<T>(T x)`).
             type_vars = type_vars | frozenset(_type_parameters(node))
+        if kind in ("lambda_expression", "anonymous_method_expression", "local_function_statement"):
+            _declare_parameters(node.child_by_field_name("parameters"), scopes[-1], type_vars)
     if kind == "invocation_expression":
         func = node.child_by_field_name("function")
         if func is not None:
@@ -638,8 +638,13 @@ def _walk_calls(
             if call.receiver is not None and call.receiver != "this":
                 local_type = _lookup_local(scopes, call.receiver)
                 if local_type is not None:
-                    call.receiver_local, call.receiver_type = True, local_type or None
-                    call.receiver_type_variable = local_type.rstrip("?").strip() in type_vars
+                    # A binding's type-variable status was settled where it was declared: a local
+                    # function's `T` doesn't retype a variable it merely captures.
+                    is_type_var = local_type == _TYPE_VARIABLE
+                    call.receiver_local, call.receiver_type = True, (None if is_type_var else local_type or None)
+                    call.receiver_type_variable = is_type_var
+                elif call.receiver in type_vars:  # `T.Create()` on a local function's type parameter
+                    call.receiver_type_variable = True
             verb = _CS_HTTP_METHODS.get(call.name.lower())
             if verb is not None:  # gate the arg walk on the cheap name check (perf)
                 url = _first_string_arg(node)
@@ -654,14 +659,20 @@ def _walk_calls(
         right = node.child_by_field_name("right")
         if right is not None:
             _walk_calls(right, calls, scopes, type_vars)
-        _declare_target(node.child_by_field_name("left"), _declared_type(node.child_by_field_name("type")), scopes[-1])
+        _declare_target(
+            node.child_by_field_name("left"), _binding(_declared_type(node.child_by_field_name("type")), type_vars),
+            scopes[-1],
+        )
         body = node.child_by_field_name("body")
         if body is not None:
             _walk_calls(body, calls, scopes, type_vars)
         return
     elif kind in ("catch_declaration", "declaration_expression", "declaration_pattern", "recursive_pattern"):
         # `catch (FooException e)`, `out Foo x` / `out var x`, `is Foo f`, `is Foo { } f`.
-        _declare_target(node.child_by_field_name("name"), _declared_type(node.child_by_field_name("type")), scopes[-1])
+        _declare_target(
+            node.child_by_field_name("name"), _binding(_declared_type(node.child_by_field_name("type")), type_vars),
+            scopes[-1],
+        )
     elif kind in _RANGE_CLAUSE_KINDS:
         # A query range variable (untyped here), bound in the query's scope only once its source
         # has been walked -- `from client in client.Items` reads the OUTER `client`; a `join`'s key
@@ -688,7 +699,7 @@ def _walk_variable_declaration(
     """`Foo x = ...`, `var x = new Foo()`, `Foo x = new()`, `using var x = ...`, a `using (...)`
     resource, a `for` initializer: walk each initializer, THEN declare its variable (C# forbids a
     local in its own initializer, so the initializer's calls must not see it)."""
-    declared = _declared_type(node.child_by_field_name("type"))
+    declared = _binding(_declared_type(node.child_by_field_name("type")), type_vars)
     for declarator in node.named_children:
         if declarator.type != "variable_declarator":
             continue
@@ -699,12 +710,26 @@ def _walk_variable_declaration(
                 value = child
         if value is not None:
             _walk_calls(value, calls, scopes, type_vars)
-        local_type = declared if declared is not None else (_initializer_type(value) if value is not None else "")
+        local_type = declared if declared is not None else (
+            _binding(_initializer_type(value), type_vars) if value is not None else ""
+        )
         if name_node is not None:
             scopes[-1][name_node.text.decode()] = local_type
         else:  # `var (a, b) = ...` deconstruction -- element types aren't inferable syntactically
             tuple_node = next((c for c in declarator.named_children if c.type == "tuple_pattern"), None)
             _declare_target(tuple_node, "", scopes[-1])
+
+
+_TYPE_VARIABLE = "\x00type-variable"
+"""Scope entry for a binding declared with a local function's generic type parameter (`T x`)."""
+
+
+def _binding(type_text: str | None, type_vars: frozenset[str]) -> str | None:
+    """A declared type as a scope entry: _TYPE_VARIABLE when it names a type parameter of an
+    enclosing local function (`T`, `T?`), else unchanged."""
+    if type_text and type_vars and type_text.rstrip("?").strip() in type_vars:
+        return _TYPE_VARIABLE
+    return type_text
 
 
 def _declared_type(type_node) -> str | None:
@@ -748,7 +773,7 @@ def _declare_target(node, local_type: str | None, scope: dict[str, str]) -> None
         _declare_target(child, "", scope)
 
 
-def _declare_parameters(params_node, scope: dict[str, str]) -> None:
+def _declare_parameters(params_node, scope: dict[str, str], type_vars: frozenset[str] = frozenset()) -> None:
     """A lambda's / anonymous method's / local function's parameters: `(Foo x) => ...` is typed,
     an implicit `x => ...` (parameters is the bare `implicit_parameter`) is not."""
     if params_node is None:
@@ -758,7 +783,7 @@ def _declare_parameters(params_node, scope: dict[str, str]) -> None:
         return
     for param in _parameters(params_node):
         if param.name:
-            scope[param.name] = _param_type(param.type)
+            scope[param.name] = _binding(_param_type(param.type), type_vars) or ""
 
 
 def _lookup_local(scopes: list[dict[str, str]], name: str) -> str | None:
