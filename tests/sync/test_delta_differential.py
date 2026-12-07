@@ -818,6 +818,140 @@ def _build_rust(repo: GitRepo) -> list[str]:
     repo.write({"ph2.rs": "pub struct PH2;\nimpl PH2 {\n    pub fn build() -> i32 {\n        3\n    }\n}\n"})
     shas.append(repo.commit("c50 add a real struct PH2 -> the untouched caller reaches PH2::build"))
 
+    # PATH-CALL QUALIFIER: `qf::write()` binds a project free fn `write` only once `qf` is a project
+    # module. A same-named fn in an unrelated module never captures it; adding module `qf` must
+    # re-resolve the untouched caller off its extern placeholder.
+    repo.write({
+        "qf_caller.rs": "pub fn qfc() -> i32 {\n    qf::write()\n}\n",
+        "qf_other.rs": "pub mod qa {\n    pub fn write() -> i32 {\n        5\n    }\n}\n",
+    })
+    shas.append(repo.commit("c51 a caller of qf::write() + an unrelated qa::write() -> an extern qf::write"))
+
+    repo.write({"qf.rs": "pub mod qf {\n    pub fn write() -> i32 {\n        6\n    }\n}\n"})
+    shas.append(repo.commit("c52 add inline mod qf with write() -> the untouched caller reaches qf::write"))
+
+    # Removing module `qf` (the caller and `qa::write` untouched) must put the caller back on the extern
+    # placeholder. `qa::write` sorts first, so a qualifier-blind pick would have bound the caller to it in
+    # c52 -- an edge no removed id leads back to.
+    repo.write({"qf.rs": "pub fn unrelated() -> i32 {\n    7\n}\n"})
+    shas.append(repo.commit("c53 remove mod qf -> the untouched caller is back on extern qf::write"))
+
+    # A module `qf` WITHOUT `write` drops `qf::write()` (an intra-project dangling ref: no edge, no
+    # placeholder), so its later removal leaves nothing a closure follows -- only the caller's
+    # `_module_refs` lead back to it.
+    repo.write({"qf.rs": "pub mod qf {\n    pub fn other() -> i32 {\n        8\n    }\n}\n"})
+    shas.append(repo.commit("c54 add mod qf without write() -> the untouched caller's call is dropped"))
+
+    repo.write({"qf.rs": "pub fn unrelated() -> i32 {\n    7\n}\n"})
+    shas.append(repo.commit("c55 remove that mod qf -> the dropped call is back on extern qf::write"))
+
+    # `mod qf;` loads a file module, whose functions sit at the crate root, so `qf::write()` binds the
+    # crate-root `write`. Deleting the declaration's file keeps that target, yet `qf` is no module now.
+    repo.write({"qf_decl.rs": "pub mod qf;\n", "qf_root.rs": "pub fn write() -> i32 {\n    9\n}\n"})
+    shas.append(repo.commit("c56 declare mod qf + a crate-root write() -> the caller binds it"))
+
+    repo.rm("qf_decl.rs")
+    shas.append(repo.commit("c57 delete the mod qf declaration -> the caller is back on extern qf::write"))
+
+    # A dropped or fallback-bound path call re-decides when a FUNCTION of its name is added, with no
+    # removed id or placeholder to follow -- only the caller's `_path_refs` lead back to it.
+    repo.rm("qf_root.rs")
+    repo.write({"qf.rs": "pub mod qf {\n    pub fn other() -> i32 {\n        8\n    }\n}\n"})
+    shas.append(repo.commit("c58 an existing mod qf without write() -> the caller's call is dropped"))
+
+    repo.write({"qf.rs": "pub mod qf {\n    pub fn other() -> i32 {\n        8\n    }\n\n"
+                         "    pub fn write() -> i32 {\n        6\n    }\n}\n"})
+    shas.append(repo.commit("c59 add write() to that existing mod qf -> the untouched caller binds it"))
+
+    # A rooted `crate::qr::write()` names no module the caller can lead with; it rests on `write` alone.
+    repo.write({"qr_caller.rs": "pub fn qrc() -> i32 {\n    crate::qr::write()\n}\n"})
+    shas.append(repo.commit("c60 a caller of crate::qr::write() with no mod qr -> dropped"))
+
+    repo.write({"qr.rs": "pub mod qr {\n    pub fn write() -> i32 {\n        10\n    }\n}\n"})
+    shas.append(repo.commit("c61 add mod qr with write() -> the untouched rooted caller binds it"))
+
+    # `use qv::util as u; u::write()` before any `qv` is an extern `u::write`; adding `mod qv` makes the
+    # alias project code. The placeholder is named by `u`, so only the recorded alias head `qv` finds it.
+    repo.write({"qu_caller.rs": "use qv::util as u;\n\npub fn quc() -> i32 {\n    u::write()\n}\n"})
+    shas.append(repo.commit("c62 a caller of u::write() through use qv::util as u, no qv -> extern u::write"))
+
+    repo.write({"qv.rs": "pub mod qv {\n    pub mod util {\n        pub fn write() -> i32 {\n"
+                         "            11\n        }\n    }\n}\n"})
+    shas.append(repo.commit("c63 add mod qv::util with write() -> the aliased caller binds it"))
+
+    # Workspace crates: `util::parse()` in crate wb falls back to crate wa's `util::parse` while wb has
+    # none, and `wa::late()` is a placeholder while wa has no `late`.
+    repo.write({
+        "crates/wa/src/lib.rs": "pub mod util {\n    pub fn parse() -> i32 {\n        1\n    }\n}\n",
+        "crates/wb/src/lib.rs": "pub mod util {\n    pub fn other() -> i32 {\n        2\n    }\n}\n",
+        "crates/wb/src/caller.rs": "pub fn wbc() -> i32 {\n    util::parse() + wa::late()\n}\n",
+    })
+    shas.append(repo.commit("c64 crate wb calls util::parse() (only wa has it) and wa::late() (extern)"))
+
+    repo.write({"crates/wb/src/lib.rs": "pub mod util {\n    pub fn other() -> i32 {\n        2\n    }\n\n"
+                                        "    pub fn parse() -> i32 {\n        3\n    }\n}\n"})
+    shas.append(repo.commit("c65 wb adds its own util::parse -> the untouched caller leaves wa's for it"))
+
+    repo.write({"crates/wa/src/lib.rs": "pub mod util {\n    pub fn parse() -> i32 {\n        1\n    }\n}\n\n"
+                                        "pub fn late() -> i32 {\n    4\n}\n"})
+    shas.append(repo.commit("c66 wa adds late() -> the untouched caller's extern wa::late binds it"))
+
+    # One callable id, two definers: the node keeps the first definer's props, but the second's
+    # `mq::write()` (dropped: mq has no write) must still lead a resync back when `mq` goes.
+    repo.write({
+        "md_a.rs": "pub fn mdup() -> i32 {\n    1\n}\n",
+        "md_b.rs": "pub fn mdup() -> i32 {\n    mq::write()\n}\n",
+        "mq.rs": "pub mod mq {\n    pub fn other() -> i32 {\n        12\n    }\n}\n",
+    })
+    shas.append(repo.commit("c67 two definers of mdup(); the second calls mq::write() (dropped)"))
+
+    repo.rm("mq.rs")
+    shas.append(repo.commit("c68 remove mod mq -> the shared mdup() is on extern mq::write"))
+
+    # `PZ::make()` is dropped while `PZ` is a project type (no placeholder for a project name); deleting
+    # the type makes it a placeholder, with no edge or placeholder to lead the resync back.
+    repo.write({"pz.rs": "pub struct PZ;\n", "pz_caller.rs": "pub fn pzc() -> i32 {\n    PZ::make()\n}\n"})
+    shas.append(repo.commit("c69 a caller of PZ::make() while PZ is a project type -> dropped"))
+
+    repo.rm("pz.rs")
+    shas.append(repo.commit("c70 delete type PZ -> the untouched caller is on extern PZ::make"))
+
+    # `wa::late()` from crate wb binds crate wa's root `late`; once a project MODULE `wa` exists, the path
+    # is module-led and wb's own root `late` wins -- only the recorded leading name `wa` finds the caller.
+    repo.write({"crates/wb/src/lib.rs": "pub mod util {\n    pub fn other() -> i32 {\n        2\n    }\n\n"
+                                        "    pub fn parse() -> i32 {\n        3\n    }\n}\n\n"
+                                        "pub fn late() -> i32 {\n    5\n}\n"})
+    shas.append(repo.commit("c71 wb adds its own root late(); wa::late() still names crate wa"))
+
+    repo.write({"wa_mod.rs": "pub mod wa {}\n"})
+    shas.append(repo.commit("c72 add a project mod wa -> wa::late() is module-led, wb's own late wins"))
+
+    # `use wc::util as w; w::parse()` is an extern `w::parse` until a workspace crate `wc` exists.
+    repo.write({"qd_caller.rs": "use wc::util as w;\n\npub fn qdc() -> i32 {\n    w::parse()\n}\n"})
+    shas.append(repo.commit("c73 a caller of w::parse() through use wc::util as w, no crate wc -> extern"))
+
+    repo.write({"crates/wc/src/lib.rs": "pub mod util {\n    pub fn parse() -> i32 {\n        13\n    }\n}\n"})
+    shas.append(repo.commit("c74 add workspace crate wc with util::parse -> the aliased caller binds it"))
+
+    # A root alias `use wd as d` names no project code until a crate `wd` exists: `d::top()` stays the
+    # extern `d::top`, and only the recorded head `wd` leads the resync back once it does.
+    repo.write({"qe_caller.rs": "use wd as d;\n\npub fn qec() -> i32 {\n    d::top()\n}\n"})
+    shas.append(repo.commit("c75 a caller of d::top() through use wd as d, no crate wd -> extern d::top"))
+
+    repo.write({"crates/wd/src/lib.rs": "pub fn top() -> i32 {\n    14\n}\n"})
+    shas.append(repo.commit("c76 add workspace crate wd with top() -> the root-aliased caller binds it"))
+
+    # `struct PT` wins the name over `type PT = HashMap<..>`, so `PT::make()` is dropped (a project type
+    # without `make`). Deleting the struct leaves the alias: the call now names `HashMap::make`, though
+    # a definition named `PT` survives.
+    repo.write({"pt.rs": "pub struct PT;\n",
+                "pt_alias.rs": "pub type PT = std::collections::HashMap<i32, i32>;\n",
+                "pt_caller.rs": "pub fn ptc() -> i32 {\n    PT::make()\n}\n"})
+    shas.append(repo.commit("c77 struct PT + alias PT; PT::make() is dropped"))
+
+    repo.rm("pt.rs")
+    shas.append(repo.commit("c78 delete struct PT -> the alias wins; PT::make() names HashMap::make"))
+
     return shas
 
 

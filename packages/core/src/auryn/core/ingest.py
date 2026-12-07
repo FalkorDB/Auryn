@@ -826,6 +826,19 @@ def _run_deep_phase(
         logger.info("Deep phase skipped (deep=off); graph stays shallow for: %s", names)
         return deep_results, {lang.language: "skipped" for lang in to_deepen}
 
+    # A deep attempt at target_sha starts now (here, in a thread, or in the deepen daemon), so a reason
+    # an earlier attempt at this commit recorded is no longer the answer: clear it, or status would say
+    # "fast is final" while this pass lands. The one seam every deep mode goes through; the daemon's
+    # replay passes here again on its way to inline. Only the languages being deepened: another
+    # language of this project (say its fast pass failed this run) keeps a reason that still holds.
+    # Only a status hint, so it never blocks the pass.
+    deepened = [pid for lang in to_deepen
+                if (pid := _deep_project_id(lang.language, project_name, solution_name)) is not None]
+    try:
+        writer.clear_deep_unavailable(deepened, target_sha)
+    except Exception:
+        logger.warning("Could not clear stale deep-unavailable reasons for %r", project_name, exc_info=True)
+
     if deep == "background":
         # Upgrade in a daemon thread on a sibling writer (own Graph object, shared pooled
         # client) so the caller gets the fast graph back now. See ingest.DEEP_MODES.
@@ -1001,6 +1014,25 @@ def deep_failure_scope():
         for thread in collected:
             thread.join()
         holder["failed"] = set(deep_failures(collected))
+
+
+# The Project id scheme of each language whose deep pass records `deep_unavailable` (see
+# GraphWriter.record_deep_unavailable). Core can't import the plugins' own `project_id` helpers (optional,
+# lazily loaded packages), so the schemes are mirrored here, like the cleanup schemes in
+# _ingest_from_source; a language missing here keeps its commit-scoped reason, just without the clear.
+_DEEP_PROJECT_SCHEMES = {"rust": "rust://", "go": "go://", "java": "java://", "cpp": "cpp://",
+                         "typescript": "ts://", "csharp": "csharp://"}
+
+
+def _deep_project_id(language: str, project_name: str, solution_name: str | None) -> str | None:
+    """The Project id `language`'s ingestor gives this project, or None for a language not in
+    _DEEP_PROJECT_SCHEMES. C# nests a project under its solution (csharp.config.project_id)."""
+    scheme = _DEEP_PROJECT_SCHEMES.get(language)
+    if scheme is None:
+        return None
+    if language == "csharp" and solution_name:
+        return f"{scheme}{solution_name}/{project_name}"
+    return f"{scheme}{project_name}"
 
 
 def _project_exists(writer: GraphWriter, project_id: str) -> bool:

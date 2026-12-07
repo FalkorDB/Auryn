@@ -146,7 +146,7 @@ def _cpp_satisfied_linkage_keys(raws) -> set[str]:
     return out
 
 
-def _cpp_displaced_emit_files(writer: GraphWriter, proj_id: str, raws) -> set[str]:
+def _cpp_displaced_emit_files(writer: GraphWriter, proj_id: str, raws, _removed_file_ids=()) -> set[str]:
     """Extra emit files a PARSE-DRIVEN lookup finds that the graph-provenance closures miss because the
     emit file is BRAND NEW (its own edges aren't in the graph yet, ADR 0005). The C++ out-of-line case: a
     new .cc with `Class::method(){..}` -- `_comember_owner_file_ids` can't pull `Class`'s file because it

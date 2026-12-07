@@ -173,18 +173,36 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         depth, so they never trip this). This is what tells an agent a who_calls/impact result might be
         incomplete."""
         try:
-            rows = g.ro_query("MATCH (p:Project) WHERE p.depth = 'fast' RETURN DISTINCT p.name").result_set
+            rows = g.ro_query(
+                "MATCH (p:Project) WHERE p.depth = 'fast' "
+                "RETURN p.id, p.name, p.deep_unavailable, p.deep_unavailable_sha = p.commit_sha").result_set
         except Exception:
             return None  # a malformed/empty graph must never break a read
-        pending = sorted({str(r[0]) for r in rows if r and r[0] is not None})
+        rows = [r for r in rows if r and r[1] is not None]
+        pending = sorted({str(r[1]) for r in rows})
         if not pending:
             return None
-        return {"depth": "fast", "projects": pending,
-                "note": "these projects are at 'fast' depth: call resolution is name-based, so deep-only "
-                        "edges (trait/generic dispatch, untyped-receiver and cross-module/crate calls) may "
-                        "be missing. With deep analysis async by default this usually means a deep pass is "
-                        "still landing -- poll auryn_status until depth is 'deep'. If deep is disabled or "
-                        "unavailable here, 'fast' is the final depth."}
+        edges = ("these projects are at 'fast' depth: call resolution is name-based, so deep-only edges "
+                 "(trait/generic dispatch, untyped-receiver and cross-module/crate calls) may be missing. ")
+        # A deep pass whose tool couldn't run records why on its Project (`deep_unavailable`), stamped
+        # with the commit it was tried at. Only a reason for the project's CURRENT commit means its pass
+        # isn't coming: one left from an earlier commit says nothing about the pass a re-index may have
+        # started since (it could be landing now), so it's ignored and the agent keeps polling.
+        unavailable = {str(r[0]): str(r[2]) for r in rows if r[2] and r[3] is True}
+        note = {"depth": "fast", "projects": pending}
+        if unavailable:
+            note["deep_unavailable"] = unavailable
+        if unavailable and len(unavailable) == len(rows):
+            note["note"] = (edges + "Deep analysis could not run for them (see deep_unavailable for why), so "
+                            "'fast' is their final depth until that is fixed and they are re-indexed -- "
+                            "don't poll for 'deep'.")
+        else:
+            note["note"] = (edges + "With deep analysis async by default this usually means a deep pass is "
+                            "still landing -- poll auryn_status until depth is 'deep'. If deep is disabled "
+                            "or unavailable here, 'fast' is the final depth"
+                            + (" (deep_unavailable lists the projects whose deep tool couldn't run)."
+                               if unavailable else "."))
+        return note
 
     def _attach_deepening(g, out: dict, note_before: dict | None) -> dict:
         """Attach the deepening note to a call-resolution-dependent result, closing the TOCTOU in BOTH
