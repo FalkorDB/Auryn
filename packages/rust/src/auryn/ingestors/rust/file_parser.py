@@ -547,6 +547,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             line_start=ls,
             line_end=le,
             nested_function_ranges=nested_ranges,
+            source_range=(tuple(node.start_point), tuple(node.end_point)),
         )
 
     def struct_fields(body) -> list[RawField]:
