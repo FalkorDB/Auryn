@@ -133,7 +133,117 @@ def _rust_type_defs(raw, proj_id: str) -> list[tuple[str, str, str]]:
     return out
 
 
-def _rust_alias_displaced_files(writer: GraphWriter, proj_id: str, emit_raws) -> set[str]:
+def _rust_module_names(raw) -> set[str]:
+    """The segment name of every module the file declares or defines (`mod x;`, `mod x { .. }`, nested)."""
+    out: set[str] = set()
+    stack = list(getattr(raw, "modules", []))
+    while stack:
+        m = stack.pop()
+        out.add(m.name)
+        stack.extend(getattr(m, "modules", []))
+    return out
+
+
+def _placeholder_caller_files(writer: GraphWriter, names) -> set[str]:
+    """Files defining a caller of an `extern://rust/<name>::..` placeholder, for each name."""
+    out: set[str] = set()
+    for name in sorted(names):
+        prefix = f"extern://rust/{name}::"
+        out |= {str(f) for (f,) in writer.ro_query(
+            f"MATCH (p:{SHARED_NODE_LABEL}) WHERE p.id >= $lo AND p.id < $hi AND p.resolved = false "
+            "MATCH (x)-[:CALLS]->(p) MATCH (f:File)-[:DEFINES]->(x) RETURN DISTINCT f.id",
+            {"lo": prefix, "hi": prefix + chr(0xFFFF)}).result_set}
+    return out
+
+
+def _rust_function_defs(raw, proj_id: str) -> list[tuple[str, str, str]]:
+    """(function_id, name, crate name) of every free function the file defines, nested modules too -- the
+    SAME ids the emitter computes. The crate name is the one a crate-qualified call matches (resolution
+    `_scope_parts`)."""
+    out: list[tuple[str, str, str]] = []
+    ct = cargo.crate_target_for_path(raw.path)
+    cid = ids.crate_id(proj_id, ct.package_dir, ct.kind, ct.name)
+    crate = ct.name.lower()
+    stack = [(raw, cid, "")]
+    while stack:
+        scope, scope_id, dotted = stack.pop()
+        for fn in getattr(scope, "functions", []):
+            out.append((ids.function_id(scope_id, fn.name, [p.type for p in fn.parameters]), fn.name, crate))
+        for m in getattr(scope, "modules", []):
+            child = f"{dotted}.{m.name}" if dotted else m.name
+            stack.append((m, ids.module_id(cid, child), child))
+    return out
+
+
+def _path_ref_caller_files(writer: GraphWriter, proj_id: str, emit_raws, touched_fids,
+                           declared: set[str], added_modules: set[str]) -> set[str]:
+    """Files defining a caller whose free-function path calls an edit can re-decide without removing the
+    id they point at (or with no edge at all): those whose `_path_refs` (resolution._emit_callable_node)
+    hold a name the edit adds or drops within this project --
+
+    - a module name new to the project (`added_modules`), or one whose last declaration goes: a touched
+      (emit or removed) file declared it before the edit, the emit files don't (`declared`), and no
+      other file of this project does;
+    - a type name one of whose definitions a touched file drops (`PH::make()` is dropped while `PH` is
+      a project type, a placeholder once it isn't);
+    - a crate that gains its first file or loses its last (`use dep::util as u` reads as project code
+      only while `dep` is a workspace crate);
+    - the name of a newly added free function: a dropped `qf::write()` now binds it, and a fallback
+      (a crate-root `write`, another crate's) loses to it.
+
+    A newly added function also re-decides a crate-qualified call already on a placeholder
+    (`othercrate::write()` -> `extern://rust/othercrate::write` before that crate had one): pull the
+    callers of placeholders under the crate's name that end in the function's name.
+    The graph is still the pre-edit one here."""
+    lo, hi = proj_id + "/", proj_id + "/" + chr(0xFFFF)
+    touched = list(touched_fids)
+    before = {str(n) for (n,) in writer.ro_query(
+        "MATCH (f:File)-[:DEFINES]->(m:Module) WHERE f.id IN $fids RETURN DISTINCT m.name",
+        {"fids": touched}).result_set} - declared
+    if before:
+        before -= {str(n) for (n,) in writer.ro_query(
+            "MATCH (f:File)-[:DEFINES]->(m:Module) WHERE m.name IN $names AND f.id >= $lo AND f.id < $hi "
+            "AND NOT f.id IN $fids RETURN DISTINCT m.name",
+            {"names": sorted(before), "lo": lo, "hi": hi, "fids": touched}).result_set}
+    # Every type a touched file defined that the emit files no longer do: even with a same-named
+    # definition surviving, the one a name resolves to can change (a struct gone, an alias left).
+    type_ids_after = {tid for raw in emit_raws for tid, _, _ in _rust_type_defs(raw, proj_id)}
+    types_before = {str(n) for tid, n in writer.ro_query(
+        "MATCH (f:File)-[:DEFINES]->(t) WHERE f.id IN $fids AND (t:Struct OR t:Enum OR t:Interface OR t:TypeAlias) "
+        "AND NOT t.id CONTAINS '.externtype.' RETURN DISTINCT t.id, t.name", {"fids": touched}).result_set
+        if str(tid) not in type_ids_after}
+    all_fids = [str(fid) for (fid,) in writer.ro_query(
+        "MATCH (f:File) WHERE f.id >= $lo AND f.id < $hi RETURN f.id", {"lo": lo, "hi": hi}).result_set]
+    path_of = {fid: fid[len(proj_id) + len("/file/"):] for fid in all_fids}
+    gone_fids = set(touched) - {ids.file_id(proj_id, raw.path) for raw in emit_raws}
+    crates = resolution._crate_names(path_of.values()) ^ (
+        resolution._crate_names(p for fid, p in path_of.items() if fid not in gone_fids)
+        | resolution._crate_names(raw.path for raw in emit_raws))
+    fn_defs = [d for raw in emit_raws for d in _rust_function_defs(raw, proj_id)]
+    existing = {str(fid) for (fid,) in writer.ro_query(
+        "MATCH (f:Function) WHERE f.id IN $ids RETURN f.id", {"ids": [fid for fid, _, _ in fn_defs]}
+    ).result_set} if fn_defs else set()
+    added_fns = {(name, crate) for fid, name, crate in fn_defs if fid not in existing}
+    names = sorted(before | added_modules | types_before | crates | {name for name, _ in added_fns})
+    if not names:
+        return set()
+    out = {str(f) for (f,) in writer.ro_query(
+        "MATCH (x) WHERE (x:Function OR x:Method) AND x.id >= $lo AND x.id < $hi "
+        "AND any(n IN x._path_refs WHERE n IN $names) "
+        "MATCH (f:File)-[:DEFINES]->(x) RETURN DISTINCT f.id", {"lo": lo, "hi": hi, "names": names}).result_set}
+    by_crate: dict[str, set[str]] = defaultdict(set)
+    for name, crate in added_fns:
+        by_crate[crate].add(name)
+    for crate, fns in sorted(by_crate.items()):
+        prefix = f"extern://rust/{crate}::"
+        out |= {str(f) for (f,) in writer.ro_query(
+            f"MATCH (p:{SHARED_NODE_LABEL}) WHERE p.id >= $plo AND p.id < $phi AND p.resolved = false "
+            "AND p.name IN $fns MATCH (x)-[:CALLS]->(p) MATCH (f:File)-[:DEFINES]->(x) RETURN DISTINCT f.id",
+            {"plo": prefix, "phi": prefix + chr(0xFFFF), "fns": sorted(fns)}).result_set}
+    return out
+
+
+def _rust_displaced_caller_files(writer: GraphWriter, proj_id: str, emit_raws, removed_file_ids=()) -> set[str]:
     """Files whose alias-bound edges an edit can change WITHOUT removing any symbol id -- the two cases
     the reverse-dependency closure can't see:
 
@@ -146,10 +256,17 @@ def _rust_alias_displaced_files(writer: GraphWriter, proj_id: str, emit_raws) ->
     - a newly ADDED type of any kind (`type PH = Pool` or `struct PH`) that an untouched caller already
       names through an `extern://rust/PH::..` placeholder (`PH::make()` written before PH existed):
       pull the placeholder's callers so they re-resolve to the real type.
+    - a newly ADDED module name (`mod qf`) that an untouched caller already names through an
+      `extern://rust/qf::..` placeholder: `qf::write()` now binds a project `write` (or, with no such
+      function, is dropped as an intra-project dangling ref), so pull the placeholder's callers too.
+    - a free-function path call decided by a module or function name the edit adds or drops in this
+      project (`_path_ref_caller_files`): `qf::write()` dropped, or bound to a fallback, re-decides when
+      `mod qf` or a `write` comes or goes, with no removed id or placeholder to follow.
 
     The aliases considered are those the emit files define after the edit AND those they defined before
     it (a renamed or removed alias's methodless impl must lose its edge too).
-    No-op unless the emit set defines or defined an alias, or adds a type."""
+    No-op unless the emit set defines or defined an alias, adds a type or a free function, or adds or
+    drops a module name."""
     lo, hi = proj_id + "/", proj_id + "/" + chr(0xFFFF)
     defs = [d for raw in emit_raws for d in _rust_type_defs(raw, proj_id)]
     alias_ids = {tid for tid, kind, _ in defs if kind == "TypeAlias"}
@@ -164,12 +281,7 @@ def _rust_alias_displaced_files(writer: GraphWriter, proj_id: str, emit_raws) ->
             {"ids": [tid for tid, _, _ in defs]}).result_set}
         added_any = sorted({name for tid, _, name in defs if tid not in existing})
         added_names = sorted({name for tid, kind, name in defs if tid not in existing and kind != "TypeAlias"})
-        for name in added_any:  # placeholder callers of a newly real type name (`extern://rust/PH::make`)
-            prefix = f"extern://rust/{name}::"
-            out |= {str(f) for (f,) in writer.ro_query(
-                f"MATCH (p:{SHARED_NODE_LABEL}) WHERE p.id >= $lo AND p.id < $hi AND p.resolved = false "
-                "MATCH (x)-[:CALLS]->(p) MATCH (f:File)-[:DEFINES]->(x) RETURN DISTINCT f.id",
-                {"lo": prefix, "hi": prefix + chr(0xFFFF)}).result_set}
+        out |= _placeholder_caller_files(writer, added_any)  # `extern://rust/PH::make` -> real type PH
         if added_names:
             displaced = [str(aid) for (aid,) in writer.ro_query(
                 "MATCH (a:TypeAlias) WHERE a.name IN $names AND a.id >= $lo AND a.id < $hi RETURN a.id",
@@ -179,6 +291,16 @@ def _rust_alias_displaced_files(writer: GraphWriter, proj_id: str, emit_raws) ->
                 out |= {str(f) for (f,) in writer.ro_query(
                     "MATCH (x)-[:DEPENDS_ON]->(a:TypeAlias) WHERE a.id IN $ids "
                     "MATCH (f:File)-[:DEFINES]->(x) RETURN DISTINCT f.id", {"ids": displaced}).result_set}
+    module_names = set().union(*(_rust_module_names(raw) for raw in emit_raws)) if emit_raws else set()
+    added_modules: set[str] = set()
+    if module_names:  # module names no file declared before the edit: `extern://rust/qf::write` -> mod qf
+        known = {str(n) for (n,) in writer.ro_query(
+            "MATCH (m:Module) WHERE m.name IN $names AND m.id >= $lo AND m.id < $hi RETURN DISTINCT m.name",
+            {"names": sorted(module_names), "lo": lo, "hi": hi}).result_set}
+        added_modules = module_names - known
+        out |= _placeholder_caller_files(writer, added_modules)
+    out |= _path_ref_caller_files(writer, proj_id, emit_raws, [*emit_file_ids, *removed_file_ids],
+                                  module_names, added_modules)
     if not alias_ids:
         return out
     # Follow each alias's (old) chain to the concrete types it named; collect their impl files.
@@ -314,6 +436,7 @@ def read_rust_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], n
     ).result_set:
         if mname is not None:
             idx.project_module_names.add(str(mname))
+    idx.crate_names = resolution._crate_names(fid[len(proj_id) + len("/file/"):] for fid in seed_file_ids)
     return idx
 
 
@@ -367,8 +490,8 @@ RUST_SPEC = ScopedSpec(
     # isn't listed here.
     type_impl_rels=("IMPLEMENTS",),
     # Alias retargets and alias-name displacement move edges without removing a symbol id (see
-    # _rust_alias_displaced_files); pull those files so they re-resolve exactly as a full recompute.
-    displaced_caller_files=_rust_alias_displaced_files,
+    # _rust_displaced_caller_files); pull those files so they re-resolve exactly as a full recompute.
+    displaced_caller_files=_rust_displaced_caller_files,
 )
 
 

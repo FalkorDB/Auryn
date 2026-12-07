@@ -1368,3 +1368,204 @@ def test_a_chain_into_a_foreign_alias_reaches_its_local_impl():
     calls = _edges(edges, "CALLS")
     assert any(s == "~.fn.go()" and t.endswith("method.tally()#tally") for s, t in calls)
     assert any(s == "~.struct.h.method.n()" and t.endswith("method.tally()#tally") for s, t in calls)
+
+
+def test_a_path_call_binds_a_free_function_only_through_a_project_module():
+    # `fs::write()` (std, via `use std::fs`) and `PH::make()` (no such module) must not bind to an unrelated
+    # project free function that merely shares the name; `util::helper()` names a real project module.
+    # The decision is the LEADING segment's: `othercrate::util::helper()` is external though `util` is
+    # ours. And a project-module qualifier never reaches into a differently named inline module:
+    # `util::write()` must not bind `tests::write`.
+    nodes, edges = _resolve({
+        "lib.rs": (
+            "use std::fs;"
+            " pub mod tests { pub fn write() {} pub fn make() {} }"
+            " pub mod util { pub fn helper() {} }"
+            " pub fn save() { fs::write(\"a\", \"b\"); }"
+            " pub fn other() { PH::make(); }"
+            " pub fn uses() { util::helper(); }"
+            " pub fn uses_rooted() { crate::util::helper(); }"
+            " pub fn foreign() { othercrate::util::helper(); }"
+            " pub fn sibling() { util::write(); }"
+            " pub struct R; pub trait Enc { fn helper(); } impl Enc for R { fn helper() {} }"
+            " pub fn qualified() { <R as Enc>::helper(); }"
+        ),
+    })
+    calls = _edges(edges, "CALLS")
+    assert not any(t.endswith("tests.fn.write()") for _, t in calls)
+    assert not any(t.endswith("tests.fn.make()") for _, t in calls)
+    assert ("~.fn.save()", "extern://rust/fs::write") in calls
+    assert ("~.fn.other()", "extern://rust/PH::make") in calls
+    assert ("~.fn.uses()", "util.fn.helper()") in calls
+    assert ("~.fn.uses_rooted()", "util.fn.helper()") in calls
+    assert ("~.fn.foreign()", "extern://rust/othercrate::util::helper") in calls
+    assert not any(s == "~.fn.sibling()" for s, _ in calls)  # `util` has no `write`: an intra-project dangling ref
+    # `<R as Enc>::helper()` is neither the free `util::helper` nor a placeholder named `<R as Enc>::helper`
+    assert not any(s == "~.fn.qualified()" and ("fn.helper()" in t or t.startswith("extern://")) for s, t in calls)
+
+
+def _calls_by_id(edges) -> set[tuple[str, str]]:
+    return {(e.from_key["id"], e.to_key["id"]) for e in edges if e.rel_type == "CALLS"}
+
+
+def test_a_crate_relative_path_call_prefers_the_callers_own_crate():
+    # Both crates define `util::parse` and `helper`; `api` sorts first, so a workspace-wide pick binds
+    # `core`'s calls to `api`. A `mod` in `src/main.rs` loads a file the path layout puts in the LIBRARY
+    # crate, so with no candidate in the caller's own crate another crate's is still taken.
+    _nodes_, edges = _resolve({
+        "crates/api/src/lib.rs": "pub mod util { pub fn parse() {} } pub fn helper() {}",
+        "crates/core/src/lib.rs": (
+            "pub mod util { pub fn parse() {} } pub fn helper() {}"
+            " pub fn a() { crate::util::parse(); } pub fn b() { util::parse(); } pub fn c() { crate::helper(); }"
+        ),
+        "crates/core/src/main.rs": "mod cli; fn main() { cli::run(); }",
+        "crates/core/src/cli.rs": "pub fn run() {}",
+    })
+    core = "rust://demo/crate/crates/core/lib.core"
+    calls = _calls_by_id(edges)
+    assert (f"{core}.fn.a()", f"{core}/module/util.fn.parse()") in calls
+    assert (f"{core}.fn.b()", f"{core}/module/util.fn.parse()") in calls
+    assert (f"{core}.fn.c()", f"{core}.fn.helper()") in calls
+    assert ("rust://demo/crate/crates/core/bin.core.fn.main()", f"{core}.fn.run()") in calls
+
+
+def test_a_use_alias_of_a_project_module_reaches_its_functions():
+    # `use crate::util as u; u::helper()` is `crate::util::helper()`, not an external `u::helper`;
+    # a `use` of a foreign path (`use std::fs`) keeps the written name for the placeholder.
+    _nodes_, edges = _resolve({
+        "lib.rs": (
+            "use crate::util as u; use std::fs;"
+            " pub mod tests { pub fn helper() {} }"
+            " pub mod util { pub fn helper() {} }"
+            " pub fn aliased() { u::helper(); } pub fn missing() { u::nothing(); }"
+            " pub fn save() { fs::write(); }"
+        ),
+    })
+    calls = _edges(edges, "CALLS")
+    assert ("~.fn.aliased()", "util.fn.helper()") in calls
+    assert not any(s == "~.fn.missing()" for s, _ in calls)  # project code: a dangling ref, no placeholder
+    assert ("~.fn.save()", "extern://rust/fs::write") in calls
+
+
+def test_a_crate_rooted_call_binds_a_crate_root_function_only():
+    _nodes_, edges = _resolve({
+        "lib.rs": "pub mod tests { pub fn write() {} } pub fn go() { crate::write(); crate::tests::write(); }",
+    })
+    calls = _edges(edges, "CALLS")
+    assert ("~.fn.go()", "tests.fn.write()") in calls
+    assert len([1 for s, _ in calls if s == "~.fn.go()"]) == 1  # `crate::write()` names no inline-module fn
+
+
+def test_a_callable_records_the_names_its_path_calls_were_decided_by():
+    # The incremental handle for a call a later edit re-decides with no edge or placeholder to follow:
+    # `qf::write()` is dropped (qf has no `write`), `crate::util::f()` and `u::g()` bind, and
+    # `c::h()` (`use qv::util as c`, no `qv` yet) is an extern placeholder that `mod qv` would re-read.
+    # `std::mem::drop()` involves no project name.
+    nodes, _edges_ = _resolve({
+        "lib.rs": (
+            "use qv::util as c; use crate::util as u;"
+            " pub mod qf {} pub mod util { pub fn f() {} pub fn g() {} }"
+            " pub fn a() { qf::write(); util::f(); std::mem::drop(1); } pub fn b() { crate::util::f(); }"
+            " pub fn d() { u::g(); c::h(); } pub fn e() { std::mem::drop(1); }"
+        ),
+    })
+    fns = _nodes(nodes, "Function")
+    assert fns["a"].properties["_path_refs"] == ["f", "qf", "util", "write"]
+    assert fns["b"].properties["_path_refs"] == ["f"]
+    assert fns["d"].properties["_path_refs"] == ["g", "qv"]
+    assert fns["e"].properties["_path_refs"] is None
+
+
+def test_a_definer_shared_callable_records_every_definers_path_refs():
+    # Two root files define the same `fn dup()`: one node (first definer's props), but a later
+    # definer's `qf::write()` must still be on its `_path_refs`.
+    nodes, _edges_ = _resolve({
+        "a.rs": "pub fn dup() {}",
+        "b.rs": "pub mod qf {} pub fn dup() { qf::write(); }",
+    })
+    (dup,) = [n for n in nodes if n.label == "Function" and n.properties["name"] == "dup"]
+    assert dup.properties["_path_refs"] == ["qf", "write"]
+
+
+def test_a_path_call_matches_the_whole_module_path_it_writes():
+    # `util::sub::helper()` is not `other::sub::helper`; with `fm` a file module (no scope of its own)
+    # its `sub` is the innermost module in the id, which still fits.
+    _nodes_, edges = _resolve({
+        "lib.rs": (
+            "pub mod util { pub mod sub { pub fn helper() {} } }"
+            " pub mod other { pub mod sub { pub fn helper() {} pub fn only() {} } }"
+            " pub fn go() { util::sub::helper(); } pub fn miss() { util::sub::only(); }"
+        ),
+        "fm.rs": "pub mod sub { pub fn lone() {} }",
+        "use_fm.rs": "mod fm; pub fn via() { fm::sub::lone(); }",
+    })
+    calls = _edges(edges, "CALLS")
+    assert ("~.fn.go()", "util.sub.fn.helper()") in calls
+    assert not any(s == "~.fn.miss()" for s, _ in calls)
+    assert ("~.fn.via()", "sub.fn.lone()") in calls
+
+
+def test_a_root_imported_alone_reads_as_that_root():
+    _nodes_, edges = _resolve({"lib.rs": "use crate as c; pub fn f() {} pub fn go() { c::f(); }"})
+    assert ("~.fn.go()", "~.fn.f()") in _edges(edges, "CALLS")
+
+
+def test_a_package_directory_named_module_is_not_read_as_a_module_scope():
+    assert resolution._scope_parts("rust://p/crate/crates/module/lib.module") == (
+        "rust://p/crate/crates/module/lib.module", "module", ())
+    assert resolution._scope_parts("rust://p/crate/crates/module/lib.module/module/a.b") == (
+        "rust://p/crate/crates/module/lib.module", "module", ("a", "b"))
+
+
+def test_a_module_named_like_a_target_kind_stays_a_module():
+    assert resolution._scope_parts("rust://demo/crate/crates/dep/lib.dep/module/lib.util") == (
+        "rust://demo/crate/crates/dep/lib.dep", "dep", ("lib", "util"))
+    assert resolution._scope_parts("rust://demo/crate/lib.p/module/lib.bar") == (
+        "rust://demo/crate/lib.p", "p", ("lib", "bar"))
+
+
+def test_a_workspace_crate_path_and_its_aliases_reach_that_crates_functions():
+    # `dep::util::helper()` fits `dep`'s `util` module, not its `other::helper`; `use dep::util as u` and
+    # `use dep as d` are project code (a workspace crate), not externs named `u::..` / `d::..`. A foreign
+    # alias keeps its written placeholder name.
+    _nodes_, edges = _resolve({
+        "crates/dep/src/lib.rs": (
+            "pub mod util { pub fn helper() {} } pub mod other { pub fn helper() {} pub fn stray() {} }"
+            " pub fn top() {}"
+        ),
+        "crates/app/src/lib.rs": (
+            "use dep::util as u; use dep as d; use serde::de as sd;"
+            " pub fn a() { dep::util::helper(); } pub fn b() { dep::util::stray(); }"
+            " pub fn c() { u::helper(); } pub fn e() { d::top(); } pub fn g() { sd::thing(); }"
+        ),
+    })
+    app, dep = "rust://demo/crate/crates/app/lib.app", "rust://demo/crate/crates/dep/lib.dep"
+    calls = _calls_by_id(edges)
+    assert (f"{app}.fn.a()", f"{dep}/module/util.fn.helper()") in calls
+    assert (f"{app}.fn.b()", "extern://rust/dep::util::stray") in calls
+    assert (f"{app}.fn.c()", f"{dep}/module/util.fn.helper()") in calls
+    assert (f"{app}.fn.e()", f"{dep}.fn.top()") in calls
+    assert (f"{app}.fn.g()", "extern://rust/sd::thing") in calls
+
+
+def test_a_path_from_a_crate_root_does_not_reach_into_another_parent_module():
+    # `crate::util::helper()` / `dep::util::helper()` start at the crate root: `outer::util::helper` is
+    # not them, though a relative `util::helper()` from inside `outer` would be. An absolute
+    # `use ::dep::util as u` / `use ::dep as d` names the workspace crate `dep`.
+    _nodes_, edges = _resolve({
+        "crates/dep/src/lib.rs": "pub mod outer { pub mod util { pub fn helper() {} } } pub fn top() {}",
+        "crates/app/src/lib.rs": (
+            "use ::dep::util as u; use ::dep as d; pub mod outer { pub mod util { pub fn own() {} } }"
+            " pub fn a() { crate::util::own(); } pub fn b() { dep::util::helper(); }"
+            " pub fn c() { outer::util::own(); } pub fn e() { d::top(); } pub fn g() { dep::outer::util::helper(); }"
+            " pub fn h() { u::helper(); }"
+        ),
+    })
+    app, dep = "rust://demo/crate/crates/app/lib.app", "rust://demo/crate/crates/dep/lib.dep"
+    calls = _calls_by_id(edges)
+    assert not any(s == f"{app}.fn.a()" for s, _ in calls)
+    assert (f"{app}.fn.b()", "extern://rust/dep::util::helper") in calls
+    assert (f"{app}.fn.c()", f"{app}/module/outer.util.fn.own()") in calls
+    assert (f"{app}.fn.e()", f"{dep}.fn.top()") in calls
+    assert (f"{app}.fn.g()", f"{dep}/module/outer.util.fn.helper()") in calls
+    assert (f"{app}.fn.h()", "extern://rust/dep::util::helper") in calls  # read as `dep::util`, not `u`
