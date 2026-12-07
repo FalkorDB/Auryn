@@ -124,13 +124,22 @@ def resolve(raw_files: list[RawFile], project_id: str) -> Iterator[GraphNode | G
     # Pass 2: cross-references. `emitted_externs` dedups placeholder nodes across the whole pass
     # (ADR 0004) so every caller of the same missing symbol MERGEs onto one node.
     emitted_externs: set[str] = set()
+    # Callable ids defined by more than one file (namespace-scoped ids: the same class or function name in
+    # one namespace across files) -- their CALLS edges merge, so they carry no call-site `lines` (#950).
+    definers: dict[str, set[str]] = defaultdict(set)
+    for e in entries:
+        for m in e.raw_type.methods:
+            definers[_method_id(e.type_id, m)].add(e.file_id)
+    for fe in func_entries:
+        definers[fe.func_id].add(fe.file_id)
+    conflated = frozenset(i for i, files in definers.items() if len(files) > 1)
     for e in entries:
         yield from _emit_hierarchy(e, type_index)
         yield from _emit_type_references(e, type_index)
-        yield from _emit_calls(e, type_index, method_index, function_index, emitted_externs)
+        yield from _emit_calls(e, type_index, method_index, function_index, emitted_externs, conflated)
     for fe in func_entries:
         yield from _emit_function_references(fe, type_index)
-        yield from _emit_function_calls(fe, type_index, method_index, function_index, emitted_externs)
+        yield from _emit_function_calls(fe, type_index, method_index, function_index, emitted_externs, conflated)
 
 
 # -- scope / namespaces --------------------------------------------------------------------
@@ -397,17 +406,31 @@ def _resolve_call(call, from_type_id: str | None, from_namespace: str, receiver_
     return "Method", _pick(same_ns or cands), {}
 
 
+# Cap on call-site lines stored per CALLS edge (as the Python ingestor caps them): enough to cite every site of
+# a normal call relationship, bounded so a generated/huge function can't bloat one edge.
+_MAX_CALL_LINES = 20
+
+
 def _emit_callable_calls(from_label, from_id, from_type_id, from_namespace, calls, receiver_types,
-                         type_index, method_index, function_index, emitted_externs) -> Iterator[GraphNode | GraphEdge]:
+                         type_index, method_index, function_index, emitted_externs,
+                         conflated=frozenset()) -> Iterator[GraphNode | GraphEdge]:
+    # One CALLS edge per (caller, target), carrying the line of every call site that reached it (`lines`,
+    # sorted, capped; #950). Buffered so each edge is complete when yielded. A caller id defined by several
+    # files (ids are namespace-scoped, not file-scoped) merges their edges, and a line means nothing without
+    # its file -- those carry no `lines` rather than whichever definer wrote last.
+    edge_lines: dict[str, set[int]] = {}
+    out: list[GraphNode | GraphEdge] = []
     emitted: set[str] = set()
     for call in calls:
         hit = _resolve_call(call, from_type_id, from_namespace, receiver_types, type_index, method_index, function_index)
         if hit is not None:
             target_label, target_id, extra = hit
+            edge_lines.setdefault(target_id, set()).update(call.lines)
             if target_id in emitted:
                 continue
             emitted.add(target_id)
-            yield GraphEdge("CALLS", from_label, {"id": from_id}, target_label, {"id": target_id}, {"resolution": "name", **extra})
+            out.append(GraphEdge("CALLS", from_label, {"id": from_id}, target_label, {"id": target_id},
+                                 {"resolution": "name", **extra}))
             continue
         # Unresolved (ADR 0004): a PHP built-in, a vendor/other-repo callable, or a sibling repo's
         # symbol not yet ingested. When it's nameable, surface a placeholder reached by an ordinary
@@ -418,16 +441,24 @@ def _emit_callable_calls(from_label, from_id, from_type_id, from_namespace, call
             continue
         label, qualified, short, origin = ext
         eid = ids.extern_function_key(qualified)
+        edge_lines.setdefault(eid, set()).update(call.lines)
         if eid in emitted:
             continue
         emitted.add(eid)
         if eid not in emitted_externs:  # one placeholder node per missing symbol; edges per caller
             emitted_externs.add(eid)
-            yield GraphNode(label, {"id": eid}, {
+            out.append(GraphNode(label, {"id": eid}, {
                 "name": short, "qualified_name": qualified,
                 "resolved": False, "origin": origin, "linkage_key": eid,
-            })
-        yield GraphEdge("CALLS", from_label, {"id": from_id}, label, {"id": eid}, {"resolution": "external"})
+            }))
+        out.append(GraphEdge("CALLS", from_label, {"id": from_id}, label, {"id": eid}, {"resolution": "external"}))
+    for item in out:
+        if isinstance(item, GraphEdge):
+            # An explicit None (not an omitted key) so a resync clears a `lines` an earlier build wrote:
+            # edges are merged with `SET r += props`, which never removes an absent key.
+            lines = None if from_id in conflated else edge_lines.get(item.to_key["id"])
+            item.properties["lines"] = sorted(lines)[:_MAX_CALL_LINES] if lines else None
+    yield from out
 
 
 def _qualify_class(name_or_type: str, from_namespace: str) -> str | None:
@@ -489,23 +520,25 @@ def _external_placeholder(call, from_namespace: str, receiver_types: dict[str, s
     return ("Method", f"{cls}::{call.name}", call.name, "external") if cls else None
 
 
-def _emit_calls(e: _Entry, type_index, method_index, function_index, emitted_externs) -> Iterator[GraphNode | GraphEdge]:
+def _emit_calls(e: _Entry, type_index, method_index, function_index, emitted_externs,
+                conflated=frozenset()) -> Iterator[GraphNode | GraphEdge]:
     property_types = {p.name: p.type for p in e.raw_type.properties if p.type}
     for m in e.raw_type.methods:
         mid = _method_id(e.type_id, m)
         receiver_types = {**property_types, **{p.name: p.type for p in m.parameters if p.type}}
         yield from _emit_callable_calls(
             "Method", mid, e.type_id, e.namespace, m.calls, receiver_types,
-            type_index, method_index, function_index, emitted_externs,
+            type_index, method_index, function_index, emitted_externs, conflated,
         )
 
 
-def _emit_function_calls(fe: _FuncEntry, type_index, method_index, function_index, emitted_externs) -> Iterator[GraphNode | GraphEdge]:
+def _emit_function_calls(fe: _FuncEntry, type_index, method_index, function_index, emitted_externs,
+                         conflated=frozenset()) -> Iterator[GraphNode | GraphEdge]:
     fn = fe.raw_func
     receiver_types = {p.name: p.type for p in fn.parameters if p.type}
     yield from _emit_callable_calls(
         "Function", fe.func_id, None, fe.namespace, fn.calls, receiver_types,
-        type_index, method_index, function_index, emitted_externs,
+        type_index, method_index, function_index, emitted_externs, conflated,
     )
 
 
