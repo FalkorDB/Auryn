@@ -551,9 +551,14 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         errors: list[str] = []  # anything that makes the scan INCOMPLETE: bad manifests, OSV failures
         deps = read_sbom(root, errors=errors)
         if not deps:
-            return {"graph": gname, "root": root, "dependencies": 0, "known_cves": 0, "reachable_count": 0,
-                    "unknown_count": 0, "filtered_unreachable": 0, "reachable": [], "unknown": [],
-                    "hint": f"no dependency manifests under {root}"}
+            empty = {"graph": gname, "root": root, "dependencies": 0, "known_cves": 0, "reachable_count": 0,
+                     "unknown_count": 0, "filtered_unreachable": 0, "reachable": [], "unknown": [],
+                     "hint": f"no dependency manifests under {root}"}
+            if errors:  # every manifest failed to parse -> incomplete, never a clean empty result
+                empty["incomplete"] = True
+                empty["warning"] = (f"{len(errors)} manifest(s) could not be read, so nothing was checked. "
+                                    "First: " + errors[0])
+            return empty
         deepening = _deepening(g)  # a fast-depth graph may under-report reachability (name-based resolution)
         rows = _reachable(GraphWriter(g), query_vulns(deps, errors=errors))
         reachable = [r for r in rows if r.status == "reachable"]

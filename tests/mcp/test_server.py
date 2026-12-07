@@ -724,3 +724,17 @@ def test_reachable_cves_with_no_manifests_keeps_the_response_shape(falkordb_conn
     server = create_server(falkordb_connection, graph.name, tools="all")
     out = _call_tool(server, "reachable_cves", {"path": str(tmp_path), "graph": graph.name}).structured_content
     assert (out["unknown_count"], out["filtered_unreachable"], out["unknown"]) == (0, 0, [])
+
+
+def test_reachable_cves_with_only_unreadable_manifests_is_incomplete(falkordb_connection, graph, monkeypatch, tmp_path):
+    import auryn.core.sbom as sbom_mod
+
+    def _read(root, errors=None):
+        errors.append("package-lock.json: invalid JSON")
+        return []
+
+    graph.query("CREATE (:Function {id:'python://app.main', name:'main'})")
+    monkeypatch.setattr(sbom_mod, "read_sbom", _read)
+    server = create_server(falkordb_connection, graph.name, tools="all")
+    out = _call_tool(server, "reachable_cves", {"path": str(tmp_path), "graph": graph.name}).structured_content
+    assert out["incomplete"] is True and "invalid JSON" in out["warning"]
