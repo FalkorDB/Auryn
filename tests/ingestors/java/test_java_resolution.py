@@ -5,6 +5,7 @@ constructor)."""
 
 from __future__ import annotations
 
+from auryn.core.incremental_scoped import RESOLUTION_REFS
 from auryn.ingestors.java.file_parser import parse_source
 from auryn.ingestors.java import resolution
 from auryn.ingestors.java.ids import project_id
@@ -202,8 +203,8 @@ def test_real_methods_carry_linkage_key():
     by_name = {n.properties["name"]: n for n in nodes if n.label == "Method"}
     assert by_name["charge"].properties["linkage_key"] == "extern://java/com.acme.Billing#charge"
     assert by_name["total"].properties["linkage_key"] == "extern://java/com.acme.Billing#total"
-    assert "linkage_key" not in by_name["pkg"].properties
-    assert "linkage_key" not in by_name["secret"].properties
+    assert by_name["pkg"].properties["linkage_key"] is None  # None (not absent): a resync clears it
+    assert by_name["secret"].properties["linkage_key"] is None
 
 
 def test_doc_property_reaches_nodes():
@@ -223,3 +224,479 @@ def test_doc_property_reaches_nodes():
     put = next(n for n in nodes if n.label == "Method" and n.properties["name"] == "put")
     assert store.properties["doc"] == "Store persists widgets."
     assert put.properties["doc"] == "Puts a value."
+
+
+# -- local-variable / parameter receivers ---------------------------------------------------
+
+def _calls_from(edges, method_tail):
+    """{to_id_tail: props} of the CALLS edges leaving the method whose id ends with `method_tail`."""
+    out = {}
+    for e in edges:
+        if e.rel_type == "CALLS" and e.from_key["id"].endswith(method_tail):
+            out[e.to_key["id"].replace(_PROJ + "/package/", "")] = e.properties or {}
+    return out
+
+
+_STORE = "package p; public class Store { public void put(String v) {} public void flush() {} }"
+_CACHE = "package p; public class Cache { public void put(String v) {} }"
+
+
+def test_local_variable_of_project_type_resolves_on_its_type():
+    _, edges = _resolve({
+        "p/Store.java": _STORE,
+        "p/Cache.java": _CACHE,  # a same-named `put` on another type -- must NOT be the target
+        "p/Use.java": (
+            "package p; public class Use {"
+            " void run() { Store s = make(); s.put(\"x\"); final Store t = null; t.flush(); }"
+            " Store make() { return null; }"
+            " }"
+        ),
+    })
+    calls = _calls_from(edges, "use.method.run()")
+    assert calls["p.class.store.method.put(string)"].get("receiver_type") == "Store"
+    assert "p.class.store.method.flush()" in calls
+    assert "p.class.cache.method.put(string)" not in calls
+
+
+def test_parameter_receiver_resolves_on_its_declared_type():
+    _, edges = _resolve({
+        "p/Store.java": _STORE,
+        "p/Cache.java": _CACHE,
+        "p/Use.java": "package p; public class Use { void run(Cache c) { c.put(\"x\"); } }",
+    })
+    calls = _calls_from(edges, "use.method.run(cache)")
+    assert set(calls) == {"p.class.cache.method.put(string)"}
+
+
+def test_local_variable_of_external_type_becomes_exact_placeholder():
+    nodes, edges = _resolve({
+        "p/Store.java": _STORE,  # a project `put` exists -- the JDK call must not bind to it
+        "p/Use.java": (
+            "package p;"
+            "import java.util.Map;"
+            "import java.util.HashMap;"
+            "import com.thirdparty.Client;"
+            "public class Use {"
+            " void run(Client client) {"
+            "  Map<String, String> m = new HashMap<>();"
+            "  m.put(\"k\", \"v\");"
+            "  client.send();"
+            "  java.util.List<String> xs = null; xs.clear();"  # written fully-qualified
+            " }"
+            "}"
+        ),
+    })
+    calls = _calls_from(edges, "use.method.run(client)")
+    assert calls["extern://java/java.util.Map#put"] == {"resolution": "external", "receiver_type": "Map"}
+    assert calls["extern://java/com.thirdparty.Client#send"]["receiver_type"] == "Client"
+    assert "extern://java/java.util.List#clear" in calls
+    assert "p.class.store.method.put(string)" not in calls
+    ph = _placeholders(nodes)
+    assert ph["extern://java/java.util.Map#put"].properties["origin"] == "stdlib"
+    assert ph["extern://java/com.thirdparty.Client#send"].properties["origin"] == "external"
+
+
+def test_var_with_new_and_cast_infers_the_type():
+    _, edges = _resolve({
+        "p/Store.java": _STORE,
+        "p/Cache.java": _CACHE,
+        "p/Use.java": (
+            "package p; public class Use {"
+            " void run(Object o) { var s = new Store(); s.flush(); var c = (Cache) o; c.put(\"x\"); }"
+            " }"
+        ),
+    })
+    calls = _calls_from(edges, "use.method.run(object)")
+    assert "p.class.store.method.flush()" in calls
+    assert "p.class.cache.method.put(string)" in calls
+    assert "p.class.store.method.put(string)" not in calls
+
+
+def test_inner_block_redeclaration_shadows_and_ends_with_its_block():
+    _, edges = _resolve({
+        "p/Store.java": _STORE,
+        "p/Cache.java": _CACHE,
+        "p/Use.java": (
+            "package p; public class Use {"
+            " private Store x;"
+            " void run(boolean b) {"
+            "  if (b) { Cache x = null; x.put(\"in\"); }"  # inner local shadows the Store field
+            "  x.flush();"                                # block ended -> the field again
+            " }"
+            " void other() { for (int i = 0; i < 1; i++) { Cache x = null; } x.put(\"f\"); }"
+            " }"
+        ),
+    })
+    run = _calls_from(edges, "use.method.run(boolean)")
+    assert "p.class.cache.method.put(string)" in run
+    assert "p.class.store.method.put(string)" not in run
+    assert "p.class.store.method.flush()" in run
+    other = _calls_from(edges, "use.method.other()")  # the loop's `x` is out of scope -> field Store
+    assert set(other) == {"p.class.store.method.put(string)"}
+
+
+def test_enhanced_for_catch_resources_and_typed_lambda_params():
+    _, edges = _resolve({
+        "p/Store.java": _STORE,
+        "p/Cache.java": _CACHE,
+        "p/Use.java": (
+            "package p; import java.util.List; public class Use {"
+            " void run(List<Store> stores, List<Cache> caches) {"
+            "  for (Store s : stores) { s.flush(); }"
+            "  caches.forEach((Cache c) -> c.put(\"x\"));"
+            "  try (Store r = new Store()) { r.put(\"y\"); } catch (IllegalStateException ex) { ex.printStackTrace(); }"
+            " }"
+            " }"
+        ),
+    })
+    calls = _calls_from(edges, "use.method.run(list<store>,list<cache>)")
+    assert "p.class.store.method.flush()" in calls
+    assert "p.class.cache.method.put(string)" in calls
+    assert "p.class.store.method.put(string)" in calls
+    assert any(t.endswith("IllegalStateException#printStackTrace") for t in calls)  # catch param typed
+    # `List<Store>` is a List, not a Store: forEach goes to java.util.List, never a project method
+    assert "extern://java/java.util.List#forEach" in calls
+
+
+def test_unknown_type_receiver_never_binds_a_same_named_project_method():
+    nodes, edges = _resolve({
+        "p/Store.java": _STORE,
+        "p/Use.java": (
+            "package p; import java.util.List; public class Use {"
+            " void run(List<String> names) {"
+            "  var s = lookup(); s.put(\"x\");"             # `var` from a call: type unknown
+            "  names.forEach(n -> n.flush());"               # untyped lambda parameter
+            " }"
+            " <T> void gen(T t) { t.flush(); }"              # a type variable names no type
+            " Object lookup() { return null; }"
+            " }"
+        ),
+    })
+    run = _calls_from(edges, "use.method.run(list<string>)")
+    assert not any(t.startswith("p.class.store") for t in run)
+    assert not any("#put" in t or "#flush" in t for t in run)  # and no invented placeholder either
+    assert _calls_from(edges, "use.method.gen(t)") == {}
+
+
+def test_wildcard_import_keeps_bare_name_but_resolves_project_types():
+    nodes, edges = _resolve({
+        "com/acme/model/Store.java": "package com.acme.model; public class Store { public void put(String v) {} }",
+        "com/acme/model/Cache.java": "package com.acme.model; public class Cache { public void put(String v) {} }",
+        "com/acme/app/Use.java": (
+            "package com.acme.app;"
+            "import com.acme.model.*;"
+            "import org.lib.*;"
+            "public class Use {"
+            " void run() { Cache c = new Cache(); c.put(\"x\"); Widget w = null; w.put(\"y\"); }"
+            " }"
+        ),
+    })
+    calls = _calls_from(edges, "use.method.run()")
+    # a project type reached through a wildcard import resolves by simple name
+    assert "com.acme.model.class.cache.method.put(string)" in calls
+    assert "com.acme.model.class.store.method.put(string)" not in calls
+    # a wildcard-imported external type can't be qualified -> the bare simple name (current behaviour),
+    # and never the project's same-named `put`
+    assert "extern://java/Widget#put" in calls
+
+
+def test_static_type_receiver_resolves_on_that_type():
+    _, edges = _resolve({
+        "p/Store.java": "package p; public class Store { public static void open() {} }",
+        "p/Cache.java": "package p; public class Cache { public static void open() {} }",
+        "p/Use.java": (
+            "package p; import java.util.Collections; public class Use {"
+            " void run() { Store.open(); Collections.sort(null); }"
+            " static void sort(Object o) {}"
+            " }"
+        ),
+    })
+    calls = _calls_from(edges, "use.method.run()")
+    assert "p.class.store.method.open()" in calls and "p.class.cache.method.open()" not in calls
+    assert "extern://java/java.util.Collections#sort" in calls
+    assert "p.class.use.method.sort(object)" not in calls
+
+
+def test_imported_or_qualified_receiver_type_never_binds_a_same_named_project_type():
+    """A receiver type the source pins to an fqcn (an import, or written qualified) binds only the
+    project type of that fqcn -- not a same-named type the simple-name bias would prefer."""
+    nodes, edges = _resolve({
+        "q/Store.java": "package q; public class Store { public void put() {} }",  # caller's own package
+        "q/List.java": "package q; public class List { public void add() {} }",
+        "a/Store.java": "package a; public class Store { public void put() {} }",
+        "q/Use.java": (
+            "package q; import a.Store; import java.util.Map;"
+            "public class Use {"
+            " void imported(Store s) { s.put(); }"
+            " void qualified(java.util.List<String> xs) { xs.add(); }"
+            " void nested(Map.Entry<String, String> e) { e.getKey(); }"
+            "}"
+        ),
+    })
+    assert set(_calls_from(edges, "use.method.imported(store)")) == {"a.class.store.method.put()"}
+    assert set(_calls_from(edges, "use.method.qualified(java.util.list<string>)")) == {"extern://java/java.util.List#add"}
+    assert set(_calls_from(edges, "use.method.nested(map.entry<string, string>)")) == {
+        "extern://java/java.util.Map.Entry#getKey"}
+
+
+def test_typed_receiver_finds_an_inherited_project_method():
+    _, edges = _resolve({
+        "p/Base.java": "package p; public abstract class Base implements Saver { public void save() {} }",
+        "p/Saver.java": "package p; public interface Saver extends Closer { void save(); }",
+        "p/Closer.java": "package p; public interface Closer { void close(); }",
+        "p/Child.java": "package p; public class Child extends Base {}",
+        "p/Other.java": "package p; public class Other { public void save() {} public void close() {} }",
+        "p/Use.java": "package p; public class Use { void run(Child c) { c.save(); c.close(); } void iface(Saver s) { s.close(); } }",
+    })
+    # the superclass's method wins over the interface's; an interface's super-interface is searched too
+    assert _calls_from(edges, "use.method.run(child)") == {
+        "p.class.base.method.save()": {"resolution": "name", "receiver_type": "Child"},
+        "p.interface.closer.method.close()": {"resolution": "name", "receiver_type": "Child"},
+    }
+    # an interface-typed receiver walks its own super-interfaces (a separate caller: the edge above
+    # to the same target would otherwise hide a miss here)
+    assert _calls_from(edges, "use.method.iface(saver)") == {
+        "p.interface.closer.method.close()": {"resolution": "name", "receiver_type": "Saver"},
+    }
+
+
+def test_receiver_type_edge_cases():
+    """A CONSTANT_CASE receiver is an (inherited) field, not a type; `Outer<String>.Inner` resolves on
+    `Inner`; a `$` in a type name is legal; an enclosing type's type variable names no type."""
+    nodes, edges = _resolve({
+        "p/Store.java": "package p; public class Store { public void put() {} }",
+        "p/Base.java": "package p; public class Base { protected static final Store STORE = null; }",
+        "p/Outer.java": "package p; public class Outer<T> { public class Inner { public void run() {} } }",
+        "p/Impl.java": "package p; public class Store$Impl { public void drop() {} }",
+        "p/Use.java": (
+            "package p; public class Use<K> extends Base {"
+            " void consts() { STORE.put(); }"
+            " void member(Outer<String>.Inner i) { i.run(); }"
+            " void dollar(Store$Impl s) { s.drop(); }"
+            " class Inner2 { K key; void f() { key.m(); } }"
+            "}"
+        ),
+    })
+    assert set(_calls_from(edges, "use`1.method.consts()")) == {"p.class.store.method.put()"}  # name fallback, as before
+    assert set(_calls_from(edges, "use`1.method.member(outer<string>.inner)")) == {"p.class.outer`1.class.inner.method.run()"}
+    assert set(_calls_from(edges, "use`1.method.dollar(store$impl)")) == {"p.class.store$impl.method.drop()"}
+    assert _calls_from(edges, "inner2.method.f()") == {}
+    assert not any("extern://java/K#" in n.key["id"] or "extern://java/STORE#" in n.key["id"] for n in nodes)
+
+
+def test_method_records_the_receiver_types_its_calls_were_decided_by():
+    nodes, _ = _resolve({
+        "p/Base.java": "package p; public class Base { public void save() {} }",
+        "p/Child.java": "package p; public class Child extends Base implements Ext {}",
+        "p/Box.java": "package p; public class Box {}",
+        "p/Use.java": "package p; public class Use { void run(Child c, Box b) { c.save(); b.fill(); new Box(); } }",
+    })
+    run = next(n for n in nodes if n.label == "Method" and n.properties["name"] == "run")
+    # Child then Base for save (found there; the interface wasn't needed), Box for the missing fill, and
+    # `new Box()` with no constructor
+    assert run.properties[RESOLUTION_REFS] == ["Base#save", "Box#Box", "Box#fill", "Child#save"]
+
+
+def test_nested_receiver_type_matches_its_whole_enclosing_chain():
+    """`Outer1.Inner` / `p.Outer1.Inner` bind only the Inner nested in Outer1 -- not Outer2's, not a
+    top-level `p.Inner`; a project `Outer3` without an `Inner` gives no edge rather than a guess."""
+    _, edges = _resolve({
+        "p/Outer1.java": "package p; public class Outer1 { public static class Inner { public void put() {} } }",
+        "p/Outer2.java": "package p; public class Outer2 { public static class Inner { public void put() {} } }",
+        "p/Inner.java": "package p; public class Inner { public void put() {} }",
+        "p/Outer3.java": "package p; public class Outer3 {}",
+        "q/Use.java": (
+            "package q; import p.Outer2;"
+            "public class Use {"
+            " void written(p.Outer1.Inner a) { a.put(); }"
+            " void imported(Outer2.Inner b) { b.put(); }"
+            " void missing(p.Outer3.Inner c, Outer3.Inner d) { c.put(); d.put(); }"
+            "}"
+        ),
+        "p/Same.java": "package p; public class Same { void local(Outer1.Inner x) { x.put(); } }",
+    })
+    assert set(_calls_from(edges, "use.method.written(p.outer1.inner)")) == {"p.class.outer1.class.inner.method.put()"}
+    assert set(_calls_from(edges, "use.method.imported(outer2.inner)")) == {"p.class.outer2.class.inner.method.put()"}
+    assert _calls_from(edges, "use.method.missing(p.outer3.inner,outer3.inner)") == {"extern://java/p.Outer3.Inner#put": {
+        "resolution": "external", "receiver_type": "Inner"}}  # q has no Outer3: only the qualified one is pinned
+    assert set(_calls_from(edges, "same.method.local(outer1.inner)")) == {"p.class.outer1.class.inner.method.put()"}
+
+
+def test_ambiguous_supertype_name_ends_the_inherited_walk():
+    """`q.Child extends Base` with both `p.Base` and `q.Base` in the project: which one Java means
+    depends on imports, so the inherited lookup stops there -- no edge, not the wrong base's method."""
+    _, edges = _resolve({
+        "p/Base.java": "package p; public class Base { public void save() {} }",
+        "q/Base.java": "package q; public class Base { public void load() {} }",
+        "q/Child.java": "package q; import p.Base; public class Child extends Base {}",
+        "q/Use.java": "package q; public class Use { void run(Child c) { c.save(); c.load(); } }",
+    })
+    assert _calls_from(edges, "use.method.run(child)") == {}
+
+
+def test_nested_method_linkage_key_carries_the_enclosing_chain():
+    """A consumer names a nested type `p.Outer.Inner` (`import p.Outer.Inner`, or written qualified), so
+    its placeholder is `extern://java/p.Outer.Inner#m`; the defining repo's real method must carry that
+    same key to heal it."""
+    nodes, edges = _resolve({
+        "p/Outer.java": "package p; public class Outer { public static class Inner { public void put() {} } }",
+        "q/Use.java": "package q; public class Use { void run(r.Outer.Inner x) { x.put(); } }",
+    })
+    put = next(n for n in nodes if n.label == "Method" and n.properties["name"] == "put")
+    assert put.properties["linkage_key"] == "extern://java/p.Outer.Inner#put"
+    assert set(_calls_from(edges, "use.method.run(r.outer.inner)")) == {"extern://java/r.Outer.Inner#put"}
+
+
+def test_overriding_interface_method_wins_over_the_one_it_overrides():
+    """No class declares save(): `AOverride extends ZBase` redeclares it, so Java selects AOverride's,
+    whatever order `implements` lists them in; two unrelated declaring interfaces -> no edge."""
+    for order in ("ZBase, AOverride", "AOverride, ZBase"):
+        _, edges = _resolve({
+            "p/ZBase.java": "package p; public interface ZBase { default void save() {} }",
+            "p/AOverride.java": "package p; public interface AOverride extends ZBase { default void save() {} }",
+            "p/Other.java": "package p; public interface Other { default void save() {} }",
+            "p/Child.java": f"package p; public abstract class Child implements {order} {{}}",
+            "p/Both.java": "package p; public abstract class Both implements ZBase, Other {}",
+            "p/Use.java": "package p; public class Use { void run(Child c) { c.save(); } void both(Both b) { b.save(); } }",
+        })
+        assert set(_calls_from(edges, "use.method.run(child)")) == {"p.interface.aoverride.method.save()"}, order
+        assert _calls_from(edges, "use.method.both(both)") == {}, order  # ZBase vs Other: ambiguous
+
+
+def test_member_type_in_scope_wins_over_a_same_named_type_elsewhere():
+    _, edges = _resolve({
+        "p/A.java": "package p; public class A { public static class Inner { } }",
+        "p/Z.java": "package p; public class Z { public static class Inner { public void put() {} }"
+                    " void run(Inner x) { x.put(); } }",
+    })
+    assert set(_calls_from(edges, "z.method.run(inner)")) == {"p.class.z.class.inner.method.put()"}
+
+
+def test_type_variable_guards_follow_java_scoping():
+    """A qualified `p.Store` is the type even where a type parameter is named `Store`; a local class's
+    generic method's `T` is a type variable (no `extern://java/T#run`)."""
+    nodes, edges = _resolve({
+        "p/Store.java": "package p; public class Store { public void put() {} }",
+        "q/C.java": (
+            "package q; public class C<Store> {"
+            " void f(p.Store x) { x.put(); }"
+            " void g() { class L { <T extends Runnable> void h(T t) { t.run(); } } }"
+            "}"
+        ),
+    })
+    assert set(_calls_from(edges, "c`1.method.f(p.store)")) == {"p.class.store.method.put()"}
+    assert not any(n.key["id"].startswith("extern://java/T#") for n in nodes)
+    assert _calls_from(edges, "c`1.method.g()") == {}
+
+
+def test_methods_sharing_a_lowercased_id_keep_both_bodies():
+    """`run()` and `Run()` are one Method node (ids are lowercased): it carries both bodies' calls and refs."""
+    nodes, edges = _resolve({
+        "p/A.java": "package p; public class A { public void a() {} }",
+        "p/B.java": "package p; public class B { public void b() {} }",
+        "p/T.java": "package p; public class T { void run() { A x = null; x.a(); } void Run() { B y = null; y.b(); } }",
+    })
+    calls = {e.to_key["id"].split("/package/")[-1] for e in edges
+             if e.rel_type == "CALLS" and e.from_key["id"].split("/package/")[-1].startswith("p.class.t.method.run(")}
+    assert calls == {"p.class.a.method.a()", "p.class.b.method.b()"}
+    refs = set()
+    for n in nodes:
+        if n.label == "Method" and n.properties["name"] in ("run", "Run"):
+            refs |= set(n.properties[RESOLUTION_REFS] or ())
+    assert {"A#a", "B#b"} <= refs
+
+
+def test_new_of_a_qualified_type_keeps_the_written_type():
+    """`new Outer.Inner()` creates the nested type: never a same-named top-level `Inner`, and when `Outer`
+    isn't in the project the placeholder is `Outer.Inner#Inner`, not `Inner#Inner`."""
+    nodes, edges = _resolve({
+        "p/Inner.java": "package p; public class Inner { public Inner() {} }",
+        "p/Box.java": "package p; public class Box { public static class Inner { public Inner() {} } }",
+        "p/Use.java": "package p; public class Use { void a() { new Outer.Inner(); } void b() { new Box.Inner(); } }",
+    })
+    assert set(_calls_from(edges, "use.method.a()")) == {"extern://java/Outer.Inner#Inner"}
+    assert set(_calls_from(edges, "use.method.b()")) == {"p.class.box.class.inner.method.inner()"}
+
+
+def test_member_type_in_scope_wins_over_an_import():
+    _, edges = _resolve({
+        "q/Inner.java": "package q; public class Inner { public void other() {} }",
+        "p/Use.java": "package p; import q.Inner; public class Use {"
+                      " static class Inner { void put() {} } void run(Inner x) { x.put(); } }",
+    })
+    assert set(_calls_from(edges, "use.method.run(inner)")) == {"p.class.use.class.inner.method.put()"}
+
+
+def test_private_superclass_method_is_not_inherited():
+    """`Child extends Base` with a private `Base.save()` doesn't inherit it (Java would pick an interface
+    default instead): no edge rather than the private method. A class's own private method still binds."""
+    _, edges = _resolve({
+        "p/Base.java": "package p; public class Base { private void save() {} void own(Base b) { b.save(); } }",
+        "p/Saver.java": "package p; public interface Saver { default void save() {} }",
+        "p/Child.java": "package p; public class Child extends Base implements Saver {}",
+        "p/Use.java": "package p; public class Use { void run(Child c) { c.save(); } }",
+    })
+    assert _calls_from(edges, "use.method.run(child)") == {}
+    assert set(_calls_from(edges, "base.method.own(base)")) == {"p.class.base.method.save()"}
+
+
+def test_private_superclass_overload_is_not_a_candidate():
+    """A private `Base.save()` beside a visible `Base.save(int)`: only the visible overload is inherited."""
+    _, edges = _resolve({
+        "p/Base.java": "package p; public class Base { private void save() {} public void save(int n) {} }",
+        "p/Child.java": "package p; public class Child extends Base {}",
+        "p/Use.java": "package p; public class Use { void run(Child c) { c.save(1); } }",
+    })
+    assert set(_calls_from(edges, "use.method.run(child)")) == {"p.class.base.method.save(int)"}
+
+
+def test_qualified_nested_type_resolves_its_enclosing_type_first():
+    """`Outer.Inner` names `Outer` as a simple name would (the same package's `p.Outer`), then ITS `Inner`
+    -- never another package's or another enclosing type's `...Outer.Inner`. Same for `new`."""
+    _, edges = _resolve({
+        "p/Outer.java": "package p; public class Outer { public static class Inner { public Inner() {} public void put() {} } }",
+        "p/A.java": "package p; public class A { public static class Outer {"
+                    " public static class Inner { public Inner() {} } } }",
+        "a/Outer.java": "package a; public class Outer { public static class Inner { public Inner() {} public void put() {} } }",
+        "p/Use.java": "package p; public class Use { void run(Outer.Inner x) { x.put(); } void make() { new Outer.Inner(); } }",
+    })
+    assert set(_calls_from(edges, "use.method.run(outer.inner)")) == {"p.class.outer.class.inner.method.put()"}
+    assert set(_calls_from(edges, "use.method.make()")) == {"p.class.outer.class.inner.method.inner()"}
+
+
+def test_type_use_annotation_in_a_qualified_new_is_not_part_of_the_type():
+    """`new p.@A Foo()` is `p.Foo` (here not a project type): never the same-named `q.Foo`."""
+    _, edges = _resolve({
+        "q/Foo.java": "package q; public class Foo { public Foo() {} }",
+        "q/Use.java": "package q; public class Use { void make() { new p.@A Foo(); } }",
+    })
+    assert set(_calls_from(edges, "use.method.make()")) == {"extern://java/p.Foo#Foo"}
+
+
+def test_external_nested_new_records_its_enclosing_type():
+    """`new Outer.Inner()` with no project `Outer` is a placeholder decided by the name `Outer`: the caller
+    records `Outer#Inner`, so adding a project `Outer` re-resolves it."""
+    nodes, edges = _resolve({"p/Use.java": "package p; public class Use { void make() { new Outer.Inner(); } }"})
+    assert set(_calls_from(edges, "use.method.make()")) == {"extern://java/Outer.Inner#Inner"}
+    make = next(n for n in nodes if n.label == "Method" and n.properties["name"] == "make")
+    assert "Outer#Inner" in make.properties[RESOLUTION_REFS]
+
+
+def test_call_spelled_like_the_second_of_two_case_variant_methods_binds_nothing():
+    """`run()` then `Run()` share one node, named `run`: a `t.Run()` has no node of that name to bind
+    (a graph-seeded resolve couldn't find it either)."""
+    _, edges = _resolve({
+        "p/T.java": "package p; public class T { public void run() {} public void Run() {} }",
+        "p/Use.java": "package p; public class Use { void a(T t) { t.Run(); } void b(T t) { t.run(); } }",
+    })
+    assert _calls_from(edges, "use.method.a(t)") == {}
+    assert set(_calls_from(edges, "use.method.b(t)")) == {"p.class.t.method.run()"}
+
+
+def test_methods_sharing_a_lowercased_id_emit_one_node():
+    """`run()` and `Run()` are one Method id: one node, from the first declaration (deterministic)."""
+    nodes, _ = _resolve({"p/T.java": "package p; public class T { public void run() {} public void Run() {} }"})
+    methods = [n for n in nodes if n.label == "Method" and n.properties["name"].lower() == "run"]
+    assert len(methods) == 1
+    assert methods[0].properties["name"] == "run"
+    assert methods[0].properties["linkage_key"] == "extern://java/p.T#run"

@@ -80,6 +80,40 @@ All notable changes to Auryn are documented here. The format is based on
   http2.Framer.ReadFrame` now resolves end-to-end.
 
 ### Fixed
+- **Java: a call on a local variable or parameter resolves on its declared type.** `Store s = …;
+  s.put(x)` used to edge to whichever project method was named `put`, or to nothing when the project
+  had none. The fast pass now types an identifier receiver the way Java looks it up: a local or
+  parameter in scope (`Foo x`, `final Foo x`, `var x = new Foo()` / `(Foo) y`, for-each, catch,
+  try-with-resources, typed lambda parameters, `instanceof` / `case` patterns where the pattern
+  matched; inner blocks shadow outer names and fields), then a field declared on the calling class,
+  then a type name for a static `Type.m()`. The call binds to that type's method, or to the nearest
+  project supertype's (superclasses first, then interfaces; a supertype name shared by two project
+  types ends the search, since only imports could tell them apart; among interfaces, an interface overridden by another declaring
+  interface is skipped, and unrelated ones give no edge; a superclass's private method is not inherited:
+  only its visible overloads are candidates, and none gives no edge), or to an `extern://java/<fqcn>#<m>`
+  placeholder when the type isn't in the project (`Map<..> m; m.put(..)` -> `java.util.Map#put`). A
+  type pinned by an import or written qualified (`import a.Store`, `java.util.List<..>`) binds only
+  the project type of that fqcn, never a same-named one in another package; a nested `Outer.Inner`
+  binds only the `Inner` nested in the `Outer` that name means there (a member type, else a top-level
+  type), never another package's `Outer.Inner`; an unqualified name prefers a member type of the calling
+  class or its enclosing classes, even over an import; `new Outer.Inner()` creates that nested type (`new p.@A Foo()` is `p.Foo`); and a nested type's public method carries the
+  `linkage_key` a consumer's placeholder uses (`p.Outer.Inner#m`, was `p.Inner#m`). A receiver whose type
+  can't be read from its declaration (`var x = foo()`, an untyped lambda parameter, a type variable
+  `T`, the enclosing class's too) gets no edge instead of a guess. A field inherited from a superclass
+  is not typed yet and keeps the old name match, as does a `CONSTANT_CASE` receiver (`LOG.info()`). A
+  field typed `List<Store>` now resolves on `List`, not on `Store`. On gson's main sources: 544 wrong
+  project `CALLS` removed (e.g. `buffer.toString()` on a `StringBuilder` went to
+  `FieldAttributes.toString`), 307 correct ones added (`in.peek()` -> `JsonReader.peek`), and 434 more
+  calls reach a JDK/external placeholder. An incremental resync re-resolves such a caller when the
+  receiver's type, or a supertype it was looked up on, is added, removed or re-parented, or gains or
+  loses the called method or changes its accessibility; it also re-resolves a caller left on a placeholder (`extern://java/Store#put`
+  or `extern://java/com.lib.Client#send`) when that type is added to the project, which fixes the same
+  staleness for `new Store()` and `Store.m()`. A new overload of the called method counts as a change.
+  Two methods whose names differ only by case share one node, named by the first; a call spelled like
+  the other gets no edge. A method turned private loses its stale `linkage_key` on resync.
+  These callers are found through the resolution refs every callable now records (shared with Rust).
+  An existing graph picks up the new call resolution as its files change; to refresh it all at once,
+  `auryn forget` the repo (this drops its graph, embeddings included) and ingest it again.
 - **C#: a call on a local variable resolves through the variable's type, never its name.** The
   tree-sitter pass made `var client = new HttpClient(); client.GetAsync(url)` a call of
   `extern://csharp/client.GetAsync` (the variable name as the type), and bound an untyped
