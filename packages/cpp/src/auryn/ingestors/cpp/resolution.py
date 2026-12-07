@@ -607,11 +607,26 @@ def _parent_kind(e: _Entry) -> str:
     return _KIND_BY_SLUG.get(tail, "Class")
 
 
-def _recv_refs(refs: dict, callable_id: str) -> list[str] | None:
-    """The hidden `_recv_refs` prop: the project type ids a callable's calls were resolved through, which an
-    incremental resync pulls the caller by (incremental._rebinding_caller_files). `_`-prefixed, so hidden from
-    query output; None, not absent, when empty, so a resync clears a stale list."""
-    return sorted(refs.get(callable_id, ())) or None
+# -- resolution refs: the SEAM to the shared core mechanism ---------------------------------------------
+# A callable records the lookup keys its call resolution depended on, so an incremental resync can pull the
+# caller when what those keys denote changes (incremental._rebinding_caller_files). C++'s keys are the ids of
+# the project types its calls were resolved through (`receiver_type_keys`, below). The property NAME and the
+# value encoding are deliberately confined to these two definitions: they are to be replaced by the shared
+# core API being lifted from Rust's `_path_refs` (one neutral property + writer/query helpers) -- a one-line
+# swap here and in incremental._callers_by_resolution_refs. `_`-prefixed: hidden from query output.
+RESOLUTION_REFS = "_resolution_refs"
+
+
+def resolution_refs_value(keys) -> list[str] | None:
+    """The property value for a callable's keys: sorted; None (not absent) when empty, so a resync clears a
+    stale list."""
+    return sorted(keys) or None
+
+
+def receiver_type_keys(refs: dict, callable_id: str) -> set[str]:
+    """C++'s resolution keys for one callable: the project type ids its calls were resolved through (a local's,
+    parameter's or field's class, a constructed class; not its own) -- with or without a CALLS edge."""
+    return refs.get(callable_id, set())
 
 
 def _emit_method(type_id: str, type_label: str, r: _MethodRec, refs: dict) -> Iterator[GraphNode | GraphEdge]:
@@ -627,7 +642,7 @@ def _emit_method(type_id: str, type_label: str, r: _MethodRec, refs: dict) -> It
         "doc": r.doc,
         "line_start": r.line_start,
         "line_end": r.line_end,
-        "_recv_refs": _recv_refs(refs, r.method_id),
+        RESOLUTION_REFS: resolution_refs_value(receiver_type_keys(refs, r.method_id)),
     })
     yield GraphEdge("HAS_METHOD", type_label, {"id": type_id}, "Method", {"id": r.method_id})
     for i, p in enumerate(r.params):
@@ -692,7 +707,7 @@ def _emit_function(fr: _FuncRec, refs: dict) -> Iterator[GraphNode | GraphEdge]:
         "doc": fn.doc,
         "line_start": fn.line_start,
         "line_end": fn.line_end,
-        "_recv_refs": _recv_refs(refs, fr.function_id),
+        RESOLUTION_REFS: resolution_refs_value(receiver_type_keys(refs, fr.function_id)),
     })
     yield GraphEdge("HAS_FUNCTION", fr.scope_label, {"id": fr.scope_id}, "Function", {"id": fr.function_id})
     for i, p in enumerate(fn.params):
@@ -1045,8 +1060,8 @@ def _emit_calls(from_label: str, from_id: str, calls, ctx: _CallCtx, type_index,
     """The callable's CALLS edges (+ `extern://` placeholders). Every project type a call was resolved through
     (a local's / field's class, a constructed class; not the callable's own) goes into `refs[from_id]`: the
     caller's binding depends on that class's members, so a resync must revisit the caller when the class
-    gains, loses or leaves them. It lands on the callable as the hidden `_recv_refs` property
-    (see _resolve_calls_up_front and incremental._rebinding_caller_files) -- bookkeeping, not an edge."""
+    gains, loses or leaves them. It lands on the callable as its hidden resolution refs
+    (see RESOLUTION_REFS and incremental._rebinding_caller_files) -- bookkeeping, not an edge."""
     emitted: set[str] = set()
     deps: dict[str, str] = {}
     for call in calls:
@@ -1071,7 +1086,7 @@ def _emit_calls(from_label: str, from_id: str, calls, ctx: _CallCtx, type_index,
 
 
 def _resolve_calls_up_front(entries, methods_by_type, func_recs, type_index, method_index, function_index):
-    """Resolve every callable's calls BEFORE its node is emitted, so the node can carry `_recv_refs` (the types
+    """Resolve every callable's calls BEFORE its node is emitted, so the node can carry its resolution refs (the types
     its calls were resolved through). Returns (per-entry CALLS items, per-function CALLS items, refs); the
     items are yielded at their usual pass-2 position, in the same order, so placeholder dedup is unchanged."""
     externs: set[str] = set()

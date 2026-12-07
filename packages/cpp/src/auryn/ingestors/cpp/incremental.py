@@ -208,11 +208,25 @@ def _cpp_displaced_emit_files(writer: GraphWriter, proj_id: str, raws, _removed_
     return out
 
 
+def _callers_by_resolution_refs(writer: GraphWriter, lo: str, hi: str, keys) -> set[str]:
+    """File ids defining a callable in the id range [lo, hi) whose resolution refs contain one of `keys`.
+    The query half of the seam in resolution.RESOLUTION_REFS, to be replaced by the shared core helper. A list
+    property has no index, so this scans the project's callables, as Rust's `_path_refs` pull does."""
+    if not keys:
+        return set()
+    return {str(fid) for (fid,) in writer.ro_query(
+        f"MATCH (x) WHERE (x:Method OR x:Function) AND x.id >= $lo AND x.id < $hi "
+        f"AND any(k IN x.{resolution.RESOLUTION_REFS} WHERE k IN $keys) "
+        "MATCH (f:File)-[:DEFINES|DECLARES]->(x) RETURN DISTINCT f.id",
+        {"lo": lo, "hi": hi, "keys": sorted(keys)}).result_set}
+
+
 def _rebinding_caller_files(writer: GraphWriter, proj_id: str, raws, removed_file_ids=()) -> set[str]:
     """Files whose calls may bind differently though nothing they have an edge to was removed -- the cases the
     reverse-dep closure (edges into removed ids) and the import closure (direct includers) can't see. Every
-    callable records, in its hidden `_recv_refs` property, the project types its calls were resolved through
-    (resolution._emit_calls) -- with or without a CALLS edge -- and that is what these pulls key on:
+    callable records, in its hidden resolution refs (resolution.RESOLUTION_REFS), the project types its calls
+    were resolved through (resolution.receiver_type_keys) -- with or without a CALLS edge -- and that is what
+    these pulls key on:
       - an existing class GAINS a method (or a constructor, or an overload): an untouched `Foo f; f.m()` that
         bound nothing (Foo lacked m) or bound another overload now binds it. (A class's own methods are
         pulled by the co-member closure.)
@@ -223,8 +237,7 @@ def _rebinding_caller_files(writer: GraphWriter, proj_id: str, raws, removed_fil
         are DEPENDS_ON / EXTENDS edges, so those dependents are pulled too (a field's via its owner).
       - a NEW free function shares its name with an existing one (`app::helper` next to `::helper`): the
         existing one's callers re-pick.
-    The `_recv_refs` lookups scan the project's callables (a list property has no index), as Rust's
-    `_path_refs` pull does; each runs only when the emit set adds or drops such a symbol."""
+    Each refs lookup (`_callers_by_resolution_refs`) runs only when the emit set adds or drops such a symbol."""
     # Every id of this project: a global-namespace symbol is `<proj>.class.x`, a namespaced one `<proj>/namespace/..`
     # ('.' and '/' are adjacent code points, so one range holds both and nothing else).
     lo, hi = proj_id + ".", proj_id + "/" + chr(0xFFFF)
@@ -247,16 +260,6 @@ def _rebinding_caller_files(writer: GraphWriter, proj_id: str, raws, removed_fil
         existing.update(str(nid) for (nid,) in writer.ro_query(
             f"MATCH (n:{SHARED_NODE_LABEL}) WHERE n.id IN $ids RETURN n.id", {"ids": wanted[i:i + 1000]}).result_set)
 
-    def ref_callers(type_ids) -> set[str]:
-        """Files defining a callable whose `_recv_refs` names one of `type_ids`."""
-        if not type_ids:
-            return set()
-        return {str(fid) for (fid,) in writer.ro_query(
-            "MATCH (x) WHERE (x:Method OR x:Function) AND x.id >= $lo AND x.id < $hi "
-            "AND any(t IN x._recv_refs WHERE t IN $tids) "
-            "MATCH (f:File)-[:DEFINES|DECLARES]->(x) RETURN DISTINCT f.id",
-            {"lo": lo, "hi": hi, "tids": sorted(type_ids)}).result_set}
-
     grown = {t for t, ms in methods_by_type.items() if t in existing and ms - existing}
 
     # Types the emit set's files (or the removed files) held that no longer exist anywhere: gone from the parse
@@ -274,7 +277,7 @@ def _rebinding_caller_files(writer: GraphWriter, proj_id: str, raws, removed_fil
             "RETURN DISTINCT t.id", {"tids": sorted(gone), "fids": set_fids}).result_set}
         gone -= kept
 
-    out = ref_callers(grown | gone)
+    out = _callers_by_resolution_refs(writer, lo, hi, grown | gone)
 
     new_types = sorted(t for t in type_names if t not in existing)
     if new_types:
@@ -283,7 +286,7 @@ def _rebinding_caller_files(writer: GraphWriter, proj_id: str, raws, removed_fil
             "AND NOT t.id IN $new RETURN t.id",
             {"names": sorted({type_names[t] for t in new_types}), "new": new_types, "lo": lo, "hi": hi}).result_set)
         if rivals:
-            out |= ref_callers(rivals)
+            out |= _callers_by_resolution_refs(writer, lo, hi, rivals)
             for q in ("MATCH (x)-[:DEPENDS_ON|EXTENDS]->(t) MATCH (f:File)-[:DEFINES|DECLARES]->(x) RETURN DISTINCT f.id",
                       "MATCH (o)-[:HAS_FIELD]->(x)-[:DEPENDS_ON]->(t) MATCH (f:File)-[:DEFINES|DECLARES]->(o) "
                       "RETURN DISTINCT f.id"):
@@ -330,7 +333,7 @@ def _type_placeholder_caller_files(writer: GraphWriter, proj_id: str, raws) -> s
     it; either way the untouched caller must re-resolve. Keyed by the class's NAME, not one linkage
     key: the call named it as written, which may be any qualification resolution accepts (see
     `_type_placeholder_keys`). Only for a class NEW to the graph: one already in it was a project type
-    when its callers were resolved (their calls bound it, or recorded it in `_recv_refs` -- see
+    when its callers were resolved (their calls bound it, or recorded it in their resolution refs -- see
     `_rebinding_caller_files`),
     so looking again would pull every such caller on every sync. An id-range index seek per spelling.
     Placeholders are shared across repos, so a caller may be another project's file: the engine keeps

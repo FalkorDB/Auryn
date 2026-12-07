@@ -1176,7 +1176,7 @@ def _build_cpp(repo: GitRepo) -> list[str]:
         "wmiss.cc": '#include "ext/all.hpp"\nint wmiss() { ext::Widget w; return w.never(); }\n',
         "common.hpp": "#pragma once\nclass Gadget {\npublic:\n  void m();\n};\nvoid helper();\n",
         "app.cc": '#include "common.hpp"\nnamespace app {\nvoid run() { Gadget g; g.m(); helper(); }\n}\n',
-        # only a local of the global class: no DEPENDS_ON / EXTENDS ties it to ::Gadget -- only its `_recv_refs`
+        # only a local of the global class: no DEPENDS_ON / EXTENDS ties it to ::Gadget -- only its resolution refs
         "app2.cc": '#include "common.hpp"\nnamespace app {\nvoid run2() { Gadget g; g.m(); }\n}\n',
         "alias.cc": "namespace al = ext2;\nint al_use() { auto g = al::Gizmo(3); return g.go(); }\n",
     })

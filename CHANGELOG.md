@@ -26,7 +26,7 @@ All notable changes to Auryn are documented here. The format is based on
   When the type can't be read (`auto x = obj.get()`, `a.b.m()`, `get().m()`, a template parameter)
   the call binds nothing: it no longer falls back to a same-named method of the calling class or a
   project free function, or to a bare `extern://cpp/m` placeholder. A callable now records, in a
-  hidden `_recv_refs` property (not an edge), every project class its calls go through, even when
+  hidden `_resolution_refs` property (not an edge), every project class its calls go through, even when
   that class lacks the member. Incremental resync uses it to re-resolve an untouched caller when that class gains a member, loses one, leaves
   the project, or is displaced by a same-named class in the caller's namespace. It also re-resolves
   the caller when a placeholder's class enters the project. On leveldb: `CALLS` 3,200 -> 4,040; calls

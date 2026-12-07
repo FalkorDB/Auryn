@@ -481,7 +481,7 @@ def test_namespace_alias_names_placeholders_by_their_real_scope():
 
 
 def test_callables_record_the_types_their_calls_resolve_through():
-    # `_recv_refs` (hidden) names every project class a call went through -- even one that lacks the member --
+    # The hidden resolution refs name every project class a call went through -- even one lacking the member --
     # so a resync can find the caller when that class gains, loses or leaves members. It is bookkeeping, not
     # graph structure: no DEPENDS_ON beyond the signature's.
     nodes, edges = _resolve({"h.hpp": _LIB + "namespace p { struct Other { }; }", "c.cpp": (
@@ -491,8 +491,9 @@ def test_callables_record_the_types_their_calls_resolve_through():
         "}"
     )})
     run = next(n for n in nodes if n.label == "Function" and n.properties.get("name") == "run")
-    assert [_tail({"id": t}) for t in run.properties["_recv_refs"]] == ["p.struct.other", "p.struct.store"]
-    assert next(n for n in nodes if n.properties.get("name") == "none").properties["_recv_refs"] is None
+    refs = resolution.RESOLUTION_REFS
+    assert [_tail({"id": t}) for t in run.properties[refs]] == ["p.struct.other", "p.struct.store"]
+    assert next(n for n in nodes if n.properties.get("name") == "none").properties[refs] is None
     assert {t for (f, t) in _edges(edges, "DEPENDS_ON") if "func.run(" in f} == {"p.struct.store"}  # signature only
     assert not any(t.endswith("missing") or "missing()" in t for t in _calls_from(edges, "func.run("))
 
@@ -501,4 +502,4 @@ def test_a_method_records_types_but_not_its_own_class():
     nodes, _ = _resolve({"h.hpp": _LIB + "namespace p { struct Self { void a(); void b(); Store s_; }; }",
                          "c.cpp": "namespace p { void Self::a() { Self other; other.b(); s_.put(); } }"})
     a = next(n for n in nodes if n.label == "Method" and n.properties.get("name") == "a")
-    assert [_tail({"id": t}) for t in a.properties["_recv_refs"]] == ["p.struct.store"]
+    assert [_tail({"id": t}) for t in a.properties[resolution.RESOLUTION_REFS]] == ["p.struct.store"]
