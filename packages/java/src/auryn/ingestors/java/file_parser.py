@@ -179,30 +179,69 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
     def _type_text(node) -> str:
         return " ".join(txt(node).split()) if node is not None else ""
 
-    def local_types(body, params: list[RawParameter]) -> dict[str, str]:
-        """name -> declared type for the method's parameters and every typed local it declares
-        (`T x = ...`, `for (T x : ...)`, try-with-resources). Method-wide, not block-scoped: a
-        name re-declared with another type in a sibling block keeps the first -- rare, and still a
-        typed receiver. `var` declarations are left out (their type isn't written)."""
-        out = {p.name: p.type for p in params if p.name and p.type}
-        if body is None:
-            return out
-        stack = [body]
-        while stack:
-            n = stack.pop()
-            if n.type in ("local_variable_declaration", "enhanced_for_statement", "resource"):
-                type_text = _type_text(field(n, "type"))
-                if type_text and type_text != "var":
-                    names = [field(d, "name") for d in n.children if d.type == "variable_declarator"]
-                    if n.type != "local_variable_declaration":
-                        names = [field(n, "name")]
-                    for nm in names:
-                        if nm is not None:
-                            out.setdefault(txt(nm), type_text)
-            stack.extend(n.children)
-        return out
+    _COMMENTS = ("line_comment", "block_comment")
 
-    def arg_info(node, locals_: dict[str, str]) -> tuple[str | None, str | None]:
+    def _args(args_node) -> list:
+        """An argument list's expressions -- tree-sitter exposes comments as named children too."""
+        return [a for a in args_node.named_children if a.type not in _COMMENTS] if args_node is not None else []
+
+    class _Locals:
+        """The method's parameters and locals, each with the source range it is in scope for, so a
+        name resolves to the declaration visible AT a position: a nested block's `B x` doesn't
+        leak into a sibling block or shadow the field `x` outside it. A local whose type isn't
+        written (`var x = f()`) is still recorded -- type None -- so it shadows a same-named field."""
+
+        def __init__(self, body, params: list[RawParameter]):
+            far = body.end_byte if body is not None else 0
+            # (name, type | None, visible_from, visible_to)
+            self.decls = [(p.name, (p.type + "[]") if p.is_varargs else p.type, -1, far)
+                          for p in params if p.name and p.type]
+            stack = [body] if body is not None else []
+            while stack:
+                n = stack.pop()
+                if n.type == "local_variable_declaration":
+                    scope_end = n.parent.end_byte if n.parent is not None else far
+                    declared = _type_text(field(n, "type"))
+                    for d in n.children:
+                        if d.type == "variable_declarator" and field(d, "name") is not None:
+                            t = declared if declared != "var" else self._var_type(field(d, "value"))
+                            self.decls.append((txt(field(d, "name")), t or None, d.start_byte, scope_end))
+                elif n.type in ("enhanced_for_statement", "resource", "catch_formal_parameter"):
+                    scope = n
+                    if n.type == "resource":  # a resource is visible through its try statement
+                        while scope is not None and scope.type != "try_with_resources_statement":
+                            scope = scope.parent
+                    elif n.type == "catch_formal_parameter":
+                        scope = n.parent  # the catch clause
+                    nm = field(n, "name")
+                    if nm is None and n.type == "catch_formal_parameter":
+                        nm = next((c for c in n.children if c.type == "identifier"), None)
+                    type_node = field(n, "type")
+                    if type_node is None and n.type == "catch_formal_parameter":
+                        type_node = next((c for c in n.children if c.type == "catch_type"), None)
+                    declared = _type_text(type_node)
+                    if nm is not None and scope is not None and declared:
+                        self.decls.append((txt(nm), None if declared == "var" else declared,
+                                           nm.start_byte, scope.end_byte))
+                stack.extend(n.children)
+
+        @staticmethod
+        def _var_type(value) -> str | None:
+            # `var x = new T(...)` states its type; any other initializer would need inference
+            if value is not None and value.type == "object_creation_expression":
+                name_node = first_type_name_node(field(value, "type"))
+                return txt(name_node) if name_node is not None else None
+            return None
+
+        def lookup(self, name: str | None, pos: int) -> tuple[bool, str | None]:
+            """(is a local/parameter here, its declared type or None)."""
+            best = None
+            for nm, t, start, end in self.decls:
+                if nm == name and start <= pos <= end and (best is None or start > best[0]):
+                    best = (start, t)
+            return (True, best[1]) if best else (False, None)
+
+    def arg_info(node, locals_: _Locals) -> tuple[str | None, str | None]:
         """(static type, field-candidate identifier) of one argument expression -- only what is
         visible without type inference; anything else is (None, None) = fits any parameter."""
         t = node.type
@@ -225,20 +264,21 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             return (_type_text(field(node, "type")) or None), None
         if t == "identifier":
             name = txt(node)
-            return (locals_[name], None) if name in locals_ else (None, name)
+            is_local, declared = locals_.lookup(name, node.start_byte)
+            return (declared, None) if is_local else (None, name)
         return None, None
 
-    def receiver_chain(obj, locals_: dict[str, str]):
-        """(base_kind, base, steps) for a receiver built by `new T()` / a name / `this` followed by
-        up to 8 method calls; None for anything else (a field access, an array, a lambda...)."""
+    def receiver_chain(obj, locals_: _Locals):
+        """(base_kind, base, steps[, base_type]) for a receiver built by `new T()` / a name / `this`
+        followed by up to 8 method calls; None for anything else (a field access, an array, a
+        lambda...). A "var" base carries its local/parameter type when it is one (None = `var`)."""
         steps = []
         while obj is not None and len(steps) <= 8:
             if obj.type == "parenthesized_expression":
                 obj = next(iter(obj.named_children), None)
                 continue
             if obj.type == "method_invocation":
-                args_node = field(obj, "arguments")
-                steps.append((txt(field(obj, "name")), len(args_node.named_children) if args_node is not None else 0))
+                steps.append((txt(field(obj, "name")), len(_args(field(obj, "arguments")))))
                 obj = field(obj, "object")
                 if obj is None:
                     return None  # a bare call starts the chain: its owner isn't named here
@@ -248,22 +288,17 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 name_node = first_type_name_node(field(obj, "type"))
                 return ("new", txt(name_node), steps) if name_node is not None else None
             if obj.type == "identifier":
-                return ("var", txt(obj), steps)
+                is_local, declared = locals_.lookup(txt(obj), obj.start_byte)
+                return ("var", txt(obj), steps, declared, is_local) if is_local else ("var", txt(obj), steps)
             if obj.type == "this":
                 return ("this", "", steps)
             return None
         return None
 
-    def chain_of(obj, locals_: dict[str, str]):
-        chain = receiver_chain(obj, locals_)
-        if chain is not None and chain[0] == "var" and chain[1] in locals_:
-            return ("var", chain[1], chain[2], locals_[chain[1]])
-        return chain
-
     def collect_calls(body, params: list[RawParameter] | None = None) -> list[RawCall]:
         if body is None:
             return []
-        locals_ = local_types(body, params or [])
+        locals_ = _Locals(body, params or [])
         out: list[RawCall] = []
         seen: set = set()
         stack = [body]
@@ -282,19 +317,20 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                     chained = True  # a chain / field access / super: the receiver can't be named
                 nm = txt(name_node)
                 line = (name_node.start_point[0] + 1) if name_node is not None else 0
-                args_node = field(n, "arguments")
-                args = [arg_info(a, locals_) for a in args_node.named_children] if args_node is not None else []
-                # the line is part of the dedup key: the deep pass's line-precise gate needs EVERY call
-                # site's line, so `store.put()` on two lines keeps both (a name-only key would drop one).
-                # The argument count is too: two overloads called on one line are two calls.
-                key = (nm, recv, False, line, len(args))
+                args = [arg_info(a, locals_) for a in _args(field(n, "arguments"))]
+                recv_local, recv_type = (locals_.lookup(recv, obj.start_byte)
+                                         if recv not in (None, "this") else (False, None))
+                # Every call SITE is kept (keyed by the callee identifier's offset): the deep pass's
+                # line-precise gate needs each one's line, and `send(1); send("x")` on one line -- or
+                # `a.x().x()` -- are distinct calls that may bind to different overloads.
+                key = (nm, name_node.start_byte if name_node is not None else n.start_byte)
                 if nm and key not in seen:
                     seen.add(key)
                     out.append(RawCall(
                         name=nm, receiver=recv, is_new=False, line=line,
-                        receiver_type=locals_.get(recv) if recv not in (None, "this") else None,
+                        receiver_type=recv_type, receiver_is_local=recv_local,
                         chained=chained, arg_count=len(args),
-                        receiver_chain=chain_of(obj, locals_) if chained else None,
+                        receiver_chain=receiver_chain(obj, locals_) if chained else None,
                         arg_types=[a[0] for a in args], arg_names=[a[1] for a in args],
                     ))
             elif n.type == "object_creation_expression":

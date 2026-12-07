@@ -100,12 +100,20 @@ def owning_module_dir(file_dir: str, module_dirs) -> str | None:
 
 def import_path_for_dir(file_dir: str, module_map: dict[str, str]) -> str:
     """The canonical import path of the package in `file_dir`: the owning module's path + the dir
-    relative to that module. Falls back to the repo-relative dir when no go.mod covers it (so a
-    module-less repo still keys packages distinctly by directory, just without a module prefix)."""
+    relative to that module. A `vendor/` tree under a module root is Go vendoring, where
+    `<module>/vendor/<import-path>` IS the package `<import-path>` -- so it's keyed by that import
+    path, letting a call into a vendored dependency resolve to the vendored package itself rather
+    than to a `<module>/vendor/...` key that nothing imports (this is what makes
+    `auryn ingest --include-deps` give app -> dependency reachability). Falls back to the
+    repo-relative dir when no go.mod covers it (so a module-less repo still keys packages
+    distinctly by directory, just without a module prefix)."""
     d = _norm(file_dir)
     owner = owning_module_dir(d, module_map.keys())
     if owner is None:
-        return d  # no module: best-effort repo-relative dir
-    module_path = module_map[owner]
+        return d  # no module -> no Go vendoring possible; best-effort repo-relative dir (a
+        #            module-less `vendor/foo` is an ordinary package, not the import path `foo`)
     rel = d[len(owner):].lstrip("/") if owner else d
+    if rel.startswith("vendor/"):  # Go vendoring: the import path is the dir below vendor/
+        return rel[len("vendor/"):]
+    module_path = module_map[owner]
     return f"{module_path}/{rel}" if rel else module_path

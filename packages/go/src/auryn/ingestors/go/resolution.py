@@ -28,9 +28,10 @@ from collections import defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 
+from auryn.core import http_seam
 from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.ingestors.go import gomod, ids
-from auryn.ingestors.go.raw_model import RawFile, RawFunction, RawType
+from auryn.ingestors.go.raw_model import RawCall, RawFile, RawFunction, RawType
 
 # ADR 0004: a best-effort Go standard-library root set. An unresolved call into an imported
 # package whose import path's FIRST segment is one of these is surfaced with origin="stdlib" (a
@@ -124,10 +125,13 @@ def callable_locations(raw_files: list[RawFile], project_id: str):
     are a subset of resolve()'s Function/Method node ids. The core.scip_resolve import is deferred here
     (deep-only) so the fast pass never requires it (buildable against an older auryn-core).
 
-    Interface method SPECS are deliberately excluded: scip-go encodes them as *term* descriptors
-    (`Reader#Read.`, not `Read().`), so they never match the callable-symbol gate and a call through an
-    interface-typed receiver resolves (in scip-go) to the interface term rather than a concrete method --
-    interface-dispatch deep resolution is a follow-up, so including these locations would be dead weight."""
+    Interface method SPECS are included as `is_interface_method=True` locations: scip-go encodes them as
+    *term* descriptors (`Reader#Read.`, not `Read().`), and `core.scip_resolve` maps that term form onto a
+    flagged location -- so a call through an interface-typed receiver (a gRPC client `stub.Method()`, or any
+    `iface.Method()`) resolves to the interface method node. Their ids match `_emit_type`'s interface-method
+    nodes, so the deep edge lands byte-identically. This is interface-DISPATCH resolution: the edge targets
+    the interface method, not the (statically unknown) concrete implementation -- the correct representation,
+    and what the gRPC seam turns into a client-side CALLS_RPC."""
     from auryn.core.scip_resolve import CallableLocation
 
     raw_files = sorted(raw_files, key=lambda rf: _norm(rf.path))
@@ -161,6 +165,18 @@ def callable_locations(raw_files: list[RawFile], project_id: str):
             out.append(CallableLocation(cid, label, rel, rfn.line_start, rfn.line_end, rfn.name,
                                         frozenset(name for name, _ in rfn.call_sites),
                                         frozenset(rfn.call_sites)))
+        # Interface method specs -> flagged locations, so a call through an interface-typed receiver
+        # deep-resolves to the interface method (gRPC client dispatch). Id matches _emit_type's.
+        for rt in rf.types:
+            if rt.kind != "Interface":
+                continue
+            owner_tid = type_id_by_pkey_name.get((pkey, rt.name))
+            if owner_tid is None:
+                continue
+            for m in rt.methods:
+                mid = ids.method_id(owner_tid, m.name, [p.type for p in m.parameters])
+                out.append(CallableLocation(mid, "Method", rel, m.line_start, m.line_end, m.name,
+                                            frozenset(), frozenset(), is_interface_method=True))
     return out
 
 
@@ -368,6 +384,7 @@ def _resolve(raw_files: list[RawFile], project_id: str, seed: "GoGraphIndex | No
 
     resolver = _Resolver(project_import_paths, type_by_import_path, type_by_name,
                          func_by_name, method_by_name, qualifier_to_ip)
+    _apply_route_prefixes(funcs, resolver)  # ADR 0006: reconstruct each route's full (sub)router prefix
     for t in types:
         if t.raw is None:
             continue  # a seed stub (non-emit type) -- not re-emitted, only a resolution target
@@ -376,6 +393,9 @@ def _resolve(raw_files: list[RawFile], project_id: str, seed: "GoGraphIndex | No
     for f in funcs:
         yield from _emit_func_depends(f, resolver)
         for it in _emit_calls(f, resolver):  # extern placeholder nodes also dedup by id
+            if _once(it):
+                yield it
+        for it in _emit_routes(f, resolver):  # ADR 0006: route-keyed APIEndpoint nodes dedup by id
             if _once(it):
                 yield it
 
@@ -413,6 +433,7 @@ class _Resolver:
         """A "Name" (same-package only) or "pkg.Name" (cross-package via the import block) ref -> a
         project type, or None. Bare names never resolve across packages (Go forbids unqualified
         cross-package references), so no wrong-package guess is possible."""
+        ref = ref.lstrip("*").strip()  # a `*Server` pointer ref resolves to the `Server` type (CodeRabbit #898)
         if "." in ref:
             qualifier, name = ref.split(".", 1)
             ip = self.ip_for_qualifier(qualifier, import_paths)
@@ -561,10 +582,154 @@ def _depends(from_label, from_id, refs, from_import_path, import_paths, skip_typ
         yield GraphEdge("DEPENDS_ON", from_label, {"id": from_id}, target.kind, {"id": target.type_id})
 
 
+def _http_endpoint_node(method: str, route: str) -> tuple[str, GraphNode]:
+    """ADR 0006: the shared route-keyed APIEndpoint placeholder id + node (same keying as C#/TS)."""
+    endpoint_id = http_seam.endpoint_placeholder_key(method, route)
+    return endpoint_id, GraphNode("APIEndpoint", {"id": endpoint_id},
+                                  {"name": f"{method} {route}", "route": route, "http_method": method,
+                                   "resolved": False, "provenance": "http-derived"})
+
+
+def _apply_route_prefixes(funcs: list[_Func], r: _Resolver) -> None:
+    """ADR 0006 / cross-language HTTP seam: rewrite each route's path to its FULL prefix by resolving the
+    (sub)router it was registered on back to its mount point. Covers the dominant real-world Go idiom
+    where the prefix is established in one body (`apiv2 := r.PathPrefix("/api/v2").Subrouter()`) but the
+    handlers are registered in helper functions that receive that subrouter as a PARAMETER
+    (`a.registerBoardsRoutes(apiv2)` -> `func (a *API) registerBoardsRoutes(r *mux.Router) { r.HandleFunc(...) }`).
+    The intra-function case (mount + registration in one body) needs no propagation; the inter-procedural
+    case is resolved by a small fixpoint over the router-forwarding call sites. Records the result on
+    `route.prefix` (idempotent SET) -- it never mutates `route.route`, because stream_apply re-runs
+    resolution for its node pass and again for its edge pass over these SAME raw objects, and an in-place
+    prepend would double-apply on the second pass (`_emit_routes` composes prefix + route at emit time).
+
+    Known limitations (both conservative -- they under-prefix rather than mis-prefix, and a full ingest is
+    always correct): (1) a helper mounted under TWO different routers (`register(r)` AND `register(v2)`)
+    binds one prefix per parameter, so a route it registers is emitted once, under whichever prefix won
+    the fixpoint -- not once per mount. (2) An INCREMENTAL resync passes only the changed files here; a
+    forward whose source function is in an unchanged (graph-seeded) file is invisible, so a route whose
+    prefix comes from across that boundary can be emitted bare until the next full ingest. Both are
+    uncommon (helpers are mounted once; routing files change rarely) and tracked for follow-up."""
+    by_id = {f.func_id: f for f in funcs}
+
+    def local_prefix(fid: str, var: str, table: dict, seen: frozenset) -> str:
+        """The mount prefix `var` carries inside function `fid`: a local subrouter var composes its base's
+        prefix + its own literal; a parameter carries whatever a caller forwarded it (`table`); the root
+        router / an unknown name carries none. `seen` breaks any var->base cycle."""
+        f = by_id.get(fid)
+        if f is None or var in seen:
+            return ""
+        for v, base, lit in f.raw.subrouters:
+            if v == var:
+                return (local_prefix(fid, base, table, seen | {var}) + lit) if base else lit
+        return table.get((fid, var), "")
+
+    # Resolve each forward ONCE (name-based, reusing the call resolver) to (caller, arg_var, callee_id,
+    # bound-parameter-name). A forward whose callee or bound parameter can't be named is dropped.
+    forwards: list[tuple[str, str, str, str]] = []
+    for f in funcs:
+        if not f.raw.router_forwards:
+            continue
+        member_types = _member_types(f)
+        for cname, crecv, arg_index, arg_var in f.raw.router_forwards:
+            hit = _resolve_call(RawCall(name=cname, receiver=crecv), f, member_types, r)
+            if hit is None:
+                continue
+            callee = by_id.get(hit[0])
+            if callee is None:
+                continue
+            params = callee.raw.parameters
+            if arg_index < len(params) and params[arg_index].name:
+                forwards.append((f.func_id, arg_var, callee.func_id, params[arg_index].name))
+
+    # Fixpoint: a prefixed argument binds its prefix to the callee's parameter; the callee may forward
+    # that parameter onward. Each pass fully recomputes the bindings from the previous pass's table, so a
+    # parameter forwarded two DIFFERENT prefixes converges to none (ambiguous -> don't guess). Bounded by
+    # the forward chain depth (real chains are 1-2 hops).
+    param_prefix: dict[tuple[str, str], str] = {}
+    for _ in range(len(forwards) + 1):
+        nxt: dict[tuple[str, str], str] = {}
+        conflict: set[tuple[str, str]] = set()
+        for caller_id, arg_var, callee_id, param_name in forwards:
+            p = local_prefix(caller_id, arg_var, param_prefix, frozenset())
+            if not p:
+                continue
+            key = (callee_id, param_name)
+            if key in nxt and nxt[key] != p:
+                conflict.add(key)
+            else:
+                nxt[key] = p
+        for key in conflict:
+            nxt.pop(key, None)
+        if nxt == param_prefix:
+            break
+        param_prefix = nxt
+
+    # Record the resolved prefix on each route by SETTING `route.prefix` (never mutating `route.route`):
+    # stream_apply re-runs resolution for its node pass and again for its edge pass, so an in-place
+    # prepend would double-apply on the second pass and the EXPOSES edge would point at a double-prefixed
+    # endpoint id the node pass never wrote. Setting is idempotent; `_emit_routes` composes the two.
+    for f in funcs:
+        for route in f.raw.routes:
+            route.prefix = local_prefix(f.func_id, route.router_receiver, param_prefix, frozenset()) \
+                if route.router_receiver else ""
+
+
+def _emit_routes(f: _Func, r: _Resolver) -> Iterator[GraphNode | GraphEdge]:
+    """ADR 0006 server side: each route this body registers becomes the route-keyed APIEndpoint a
+    caller of the same route+verb converges on, and the resolved handler EXPOSES_ENDPOINT it. Mirrors
+    C#'s attribute-routed emission -- a declaration node has NO `resolved:false`/`provenance` (the
+    stitch hook sets `resolved` when a handler exposes it)."""
+    member_types = _member_types(f)
+    for route in f.raw.routes:
+        full = "/" + "/".join(s for s in (route.prefix.strip("/"), route.route.strip("/")) if s) \
+            if route.prefix else route.route
+        norm = http_seam.normalize_route(full)
+        if not norm:
+            continue
+        endpoint_id = http_seam.endpoint_placeholder_key(route.http_method, norm)
+        yield GraphNode("APIEndpoint", {"id": endpoint_id},
+                        {"name": f"{route.http_method} {norm}", "route": norm, "http_method": route.http_method})
+        handler = _resolve_handler(route, f, member_types, r)
+        if handler is not None:
+            hid, hlabel = handler
+            yield GraphEdge("EXPOSES_ENDPOINT", hlabel, {"id": hid}, "APIEndpoint", {"id": endpoint_id})
+
+
+def _resolve_handler(route, f: _Func, member_types: dict, r: _Resolver):
+    """(handler_id, label) for the function/method a route registers, or None. A bare `home` -> a
+    same-package free function; `h.List` where `h` is a receiver/param/field of a known project type
+    -> that type's method -- the same name-based rules as a call target."""
+    name = route.handler_name
+    if not name:
+        return None
+    if route.handler_receiver is None:
+        cands = sorted(fid for (fid, ip) in r.func_by_name.get(name, []) if ip == f.import_path)
+        return (cands[0], "Function") if cands else None
+    type_ref = member_types.get(route.handler_receiver)
+    if type_ref is None:
+        return None
+    owner = r.resolve_type_ref(type_ref, f.import_path, f.import_paths)
+    if owner is None:
+        return None
+    cands = sorted(mid for (owner_id, mid) in r.method_by_name.get(name, []) if owner_id == owner.type_id)
+    return (cands[0], "Method") if cands else None
+
+
 def _emit_calls(f: _Func, r: _Resolver) -> Iterator[GraphNode | GraphEdge]:
     member_types = _member_types(f)
     emitted: set[str] = set()
+    http_emitted: set[str] = set()
     for call in f.raw.calls:
+        if call.http_url:  # ADR 0006 client side: route-keyed placeholder + CALLS_API
+            route = http_seam.normalize_route(call.http_url)
+            if route:
+                method = (call.http_method or "ANY").upper()
+                endpoint_id, node = _http_endpoint_node(method, route)
+                if endpoint_id not in http_emitted:
+                    http_emitted.add(endpoint_id)
+                    yield node
+                    yield GraphEdge("CALLS_API", f.label, {"id": f.func_id}, "APIEndpoint",
+                                    {"id": endpoint_id}, {"resolution": "name", "provenance": "http-derived"})
         hit = _resolve_call(call, f, member_types, r)
         if hit is not None:
             target_id, target_label = hit
@@ -603,7 +768,9 @@ def _member_types(f: _Func) -> dict:
     for p in rfn.parameters:
         if p.name:
             out[p.name] = p.type
-    if f.owner is not None:
+    for name, type_name in rfn.local_vars.items():  # `x := new(T)` locals (handler/receiver typing)
+        out.setdefault(name, type_name)             # lexical locals take precedence over receiver FIELDS
+    if f.owner is not None:                          # (a local `svc := new(B)` shadows a field `svc`, #898)
         for fld in f.owner.raw.fields:
             out.setdefault(fld.name, fld.type)
     return out

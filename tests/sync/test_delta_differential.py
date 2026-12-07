@@ -499,6 +499,32 @@ def _build_java(repo: GitRepo) -> list[str]:
     })
     shas.append(repo.commit("c23 move class Moved MvHolder.java->MvOther.java (both kept); DEFINED_IN retargets"))
 
+    # OVERLOAD SELECTION against UNTOUCHED callees: a varargs method, a builder chain followed through
+    # declared return types, and an overload inherited from a base type all live in files the caller's
+    # edit doesn't touch, so incremental resolves them from the graph seed -- it must bind as full does.
+    repo.write({
+        "OvBase.java": "package app;\n\npublic class OvBase {\n    public void put(String s) {\n    }\n}\n",
+        "OvChild.java": "package app;\n\npublic class OvChild extends OvBase {\n    public void put(Object o) {\n    }\n\n"
+        "    public void log(String... parts) {\n    }\n\n    public OvChild self() {\n        return this;\n    }\n}\n",
+        "OvUse.java": "package app;\n\npublic class OvUse {\n    public void a(OvChild c) {\n    }\n}\n",
+    })
+    shas.append(repo.commit("c24 add OvBase/OvChild (inherited overload, varargs, builder) + empty OvUse"))
+
+    repo.write({
+        "OvUse.java": "package app;\n\npublic class OvUse {\n    public void a(OvChild c) {\n"
+        "        c.put(\"x\");\n        c.log(\"a\", \"b\");\n        c.self().self().put(1);\n    }\n}\n",
+    })
+    shas.append(repo.commit("c25 OvUse calls inherited put(String), varargs log, chained put(Object)"))
+
+    # An overload ADDED beside the one an untouched caller is bound to: `put(Integer)` beats `put(Object)`
+    # for `put(1)`, so the caller's file must be revisited.
+    repo.write({
+        "OvChild.java": "package app;\n\npublic class OvChild extends OvBase {\n    public void put(Object o) {\n    }\n\n"
+        "    public void put(Integer i) {\n    }\n\n"
+        "    public void log(String... parts) {\n    }\n\n    public OvChild self() {\n        return this;\n    }\n}\n",
+    })
+    shas.append(repo.commit("c26 add overload put(Integer) on OvChild; OvUse's put(1) retargets"))
+
     return shas
 
 
@@ -668,6 +694,369 @@ def _build_rust(repo: GitRepo) -> list[str]:
 
     repo.write({"caller.rs": "pub fn use_it() -> i32 {\n    widgets::missing() + 1\n}\n"})  # edit caller ONLY; modhost stays seed
     shas.append(repo.commit("c21 edit caller.rs only -> widgets (seed module) guard must drop the call, no stale extern"))
+
+    # -- impl-for-FOREIGN-type lifecycle (#861) ---------------------------------------------
+    # `impl LocalTrait for orx_tree::DynNode` lands its methods on a per-crate foreign-type STUB
+    # (resolved=false Struct). The stub must stay incremental == full through: creation, a
+    # caller-only edit (the impl file stays in the SEED -- the receiver-typed call must resolve
+    # through the graph-seeded method index, and the stub must NOT leak into the seeded type
+    # stubs), a method rename (old method GC'd under the same stub), and deletion of the impl
+    # file (stub + methods refcount-GC'd).
+    repo.write({
+        "foreign_impl.rs": (
+            "use orx_tree::DynNode;\n\n"
+            "pub trait GetVars {\n    fn get_vars(&self) -> i32;\n}\n\n"
+            "impl GetVars for DynNode {\n    fn get_vars(&self) -> i32 {\n        7\n    }\n}\n"
+        ),
+        "foreign_caller.rs": (
+            "use orx_tree::DynNode;\n\n"
+            "pub fn consume(node: DynNode) -> i32 {\n    node.get_vars()\n}\n"
+        ),
+    })
+    shas.append(repo.commit("c22 add impl GetVars for orx_tree::DynNode (foreign stub) + receiver-typed caller"))
+
+    repo.write({"foreign_caller.rs": (
+        "use orx_tree::DynNode;\n\n"
+        "pub fn consume(node: DynNode) -> i32 {\n    node.get_vars() + 1\n}\n"
+    )})
+    shas.append(repo.commit("c23 edit foreign_caller.rs ONLY -> call resolves via the seeded stub methods"))
+
+    repo.write({"foreign_impl.rs": (
+        "use orx_tree::DynNode;\n\n"
+        "pub trait GetVars {\n    fn get_vars(&self) -> i32;\n    fn get_more(&self) -> i32;\n}\n\n"
+        "impl GetVars for DynNode {\n    fn get_vars(&self) -> i32 {\n        8\n    }\n"
+        "    fn get_more(&self) -> i32 {\n        9\n    }\n}\n"
+    )})
+    shas.append(repo.commit("c24 grow the foreign impl (new method under the same stub)"))
+
+    repo.rm("foreign_impl.rs")
+    repo.write({"foreign_caller.rs": "pub fn consume() -> i32 {\n    2\n}\n"})
+    shas.append(repo.commit("c25 delete the foreign impl -> stub + its methods refcount-GC'd"))
+
+    # -- type alias lifecycle -----------------------------------------------------------------
+    # `P::make()` resolves THROUGH `type P = Pool` to `Pool::make`. The alias lives in its OWN file, so
+    # changing it touches neither the types nor the caller. Editing only the caller keeps the alias in
+    # the SEED (its target must come back from the graph); retargeting only the alias must re-resolve
+    # the untouched caller (its DEPENDS_ON -> TypeAlias puts it in the alias's reverse-dependency
+    # closure, and an alias always counts as changed: its id survives a retarget); deleting the alias leaves no stale TypeAlias, DEPENDS_ON or CALLS.
+    repo.write({
+        "alias_types.rs": (
+            "pub struct Pool;\nimpl Pool {\n    pub fn make() -> i32 {\n        1\n    }\n}\n\n"
+            "pub struct Other;\nimpl Other {\n    pub fn make() -> i32 {\n        2\n    }\n}\n"
+        ),
+        "alias_def.rs": "pub type P = Pool;\n",
+        "alias_caller.rs": "pub fn go() -> i32 {\n    P::make()\n}\n",
+    })
+    shas.append(repo.commit("c26 add type P = Pool (own file) + a caller of P::make() (resolves to Pool::make)"))
+
+    repo.write({"alias_caller.rs": "pub fn go() -> i32 {\n    P::make() + 1\n}\n"})
+    shas.append(repo.commit("c27 edit alias_caller.rs ONLY -> P resolves via the seeded alias"))
+
+    repo.write({"alias_def.rs": "pub type P = Other;\n"})
+    shas.append(repo.commit("c28 retarget type P = Other (alias file ONLY) -> the untouched caller re-resolves"))
+
+    repo.rm("alias_def.rs")
+    shas.append(repo.commit("c29 delete the alias file -> no stale TypeAlias, DEPENDS_ON or CALLS"))
+
+    repo.write({
+        "alias_q.rs": "pub type Q = Pool;\n",
+        "alias_impl.rs": "impl Q {\n    pub fn extra() -> i32 {\n        3\n    }\n}\n",
+    })
+    shas.append(repo.commit("c30 add type Q = Pool + `impl Q` in a third file (extra() lands on Pool)"))
+
+    repo.write({"alias_q.rs": "pub type Q = Other;\n"})
+    shas.append(repo.commit("c31 retarget type Q = Other (alias file ONLY) -> extra() moves to Other"))
+
+    repo.write({
+        "alias_m.rs": "pub type M = std::collections::HashMap<u8, u8>;\n",
+        "alias_m_caller.rs": "pub fn fill() {\n    M::new();\n}\n",
+    })
+    shas.append(repo.commit("c32 add type M = HashMap (foreign) + caller M::new() -> extern HashMap::new"))
+
+    repo.write({"alias_m.rs": "pub type M = std::collections::BTreeMap<u8, u8>;\n"})
+    shas.append(repo.commit("c33 retarget M = BTreeMap (alias file ONLY) -> the caller's extern follows"))
+
+    repo.write({
+        "alias_chain_b.rs": "pub type B2 = Pool;\n",
+        "alias_chain_a.rs": "pub type A2 = B2;\n",
+        "alias_chain_caller.rs": "pub fn chain() -> i32 {\n    A2::make()\n}\n",
+    })
+    shas.append(repo.commit("c34 add a chain A2 = B2 = Pool (one file each) + a caller of A2::make()"))
+
+    repo.write({"alias_chain_b.rs": "pub type B2 = Other;\n"})
+    shas.append(repo.commit("c35 retarget the INNER link B2 = Other -> the caller through A2 re-resolves"))
+
+    repo.write({
+        "alias_marker.rs": "pub trait Marker {}\n",
+        "alias_r.rs": "pub type R = Pool;\n",
+        "alias_r_impl.rs": "impl Marker for R {}\n",
+    })
+    shas.append(repo.commit("c36 add a METHODLESS impl Marker for R (R = Pool): Pool IMPLEMENTS Marker"))
+
+    repo.write({"alias_r.rs": "pub type R = Other;\n"})
+    shas.append(repo.commit("c37 retarget R = Other (alias file ONLY) -> Other IMPLEMENTS Marker, not Pool"))
+
+    repo.write({
+        "alias_d.rs": "pub type D = Pool;\n",
+        "alias_d_caller.rs": "pub fn disp() -> i32 {\n    D::make()\n}\n",
+    })
+    shas.append(repo.commit("c38 add type D = Pool + a caller of D::make()"))
+
+    repo.write({"alias_d_struct.rs": "pub mod dmod {\n    pub struct D;\n    impl D {\n        pub fn make() -> i32 {\n            9\n        }\n    }\n}\n"})
+    shas.append(repo.commit("c39 add a real struct D (new file) -> it wins the name; the caller re-binds to it"))
+
+    repo.rm("alias_d_struct.rs")
+    shas.append(repo.commit("c40 delete the real D -> the caller falls back to the alias"))
+
+    repo.write({"impl_move.rs": "pub trait Marker2 {}\nimpl Marker2 for Pool {}\n"})
+    shas.append(repo.commit("c41 add a methodless impl Marker2 for Pool in its own file"))
+
+    repo.write({"impl_move.rs": "pub trait Marker2 {}\nimpl Marker2 for Other {}\n"})
+    shas.append(repo.commit("c42 the impl file moves the impl to Other (no alias) -> Pool's edge goes"))
+
+    repo.write({
+        "alias_tuple.rs": "pub type T2 = (u8, u8);\n",
+        "alias_tuple_caller.rs": "pub fn tup() -> i32 {\n    T2::extra()\n}\n",
+    })
+    shas.append(repo.commit("c43 add a tuple alias T2 + a caller of T2::extra() (dropped: T2 names no type)"))
+
+    repo.write({"alias_tuple.rs": "pub type T2 = Other;\n"})
+    shas.append(repo.commit("c44 retarget T2 = Other -> the once-dropped call now reaches Other::extra"))
+
+    repo.write({
+        "alias_ren.rs": "pub type RR = Pool;\n",
+        "alias_ren_impl.rs": "pub trait Marker3 {}\nimpl Marker3 for RR {}\n",
+    })
+    shas.append(repo.commit("c45 add type RR = Pool + a methodless impl Marker3 for RR (its own file)"))
+
+    repo.write({"alias_ren.rs": "pub type RS = Pool;\n"})
+    shas.append(repo.commit("c46 rename RR -> RS in place -> impl Marker3 for RR names nothing; Pool's edge goes"))
+
+    repo.write({"ph_caller.rs": "pub fn ph() -> i32 {\n    PH::extra()\n}\n"})
+    shas.append(repo.commit("c47 a caller of PH::extra() with no PH yet -> an extern PH::extra placeholder"))
+
+    repo.write({"ph_alias.rs": "pub type PH = Other;\n"})
+    shas.append(repo.commit("c48 add type PH = Other -> the untouched caller leaves the placeholder for Other::extra"))
+
+    repo.write({"ph2_caller.rs": "pub fn ph2() -> i32 {\n    PH2::build()\n}\n"})
+    shas.append(repo.commit("c49 a caller of PH2::build() with no PH2 yet -> an extern placeholder"))
+
+    repo.write({"ph2.rs": "pub struct PH2;\nimpl PH2 {\n    pub fn build() -> i32 {\n        3\n    }\n}\n"})
+    shas.append(repo.commit("c50 add a real struct PH2 -> the untouched caller reaches PH2::build"))
+
+    # PATH-CALL QUALIFIER: `qf::write()` binds a project free fn `write` only once `qf` is a project
+    # module. A same-named fn in an unrelated module never captures it; adding module `qf` must
+    # re-resolve the untouched caller off its extern placeholder.
+    repo.write({
+        "qf_caller.rs": "pub fn qfc() -> i32 {\n    qf::write()\n}\n",
+        "qf_other.rs": "pub mod qa {\n    pub fn write() -> i32 {\n        5\n    }\n}\n",
+    })
+    shas.append(repo.commit("c51 a caller of qf::write() + an unrelated qa::write() -> an extern qf::write"))
+
+    repo.write({"qf.rs": "pub mod qf {\n    pub fn write() -> i32 {\n        6\n    }\n}\n"})
+    shas.append(repo.commit("c52 add inline mod qf with write() -> the untouched caller reaches qf::write"))
+
+    # Removing module `qf` (the caller and `qa::write` untouched) must put the caller back on the extern
+    # placeholder. `qa::write` sorts first, so a qualifier-blind pick would have bound the caller to it in
+    # c52 -- an edge no removed id leads back to.
+    repo.write({"qf.rs": "pub fn unrelated() -> i32 {\n    7\n}\n"})
+    shas.append(repo.commit("c53 remove mod qf -> the untouched caller is back on extern qf::write"))
+
+    # A module `qf` WITHOUT `write` drops `qf::write()` (an intra-project dangling ref: no edge, no
+    # placeholder), so its later removal leaves nothing a closure follows -- only the caller's
+    # `_module_refs` lead back to it.
+    repo.write({"qf.rs": "pub mod qf {\n    pub fn other() -> i32 {\n        8\n    }\n}\n"})
+    shas.append(repo.commit("c54 add mod qf without write() -> the untouched caller's call is dropped"))
+
+    repo.write({"qf.rs": "pub fn unrelated() -> i32 {\n    7\n}\n"})
+    shas.append(repo.commit("c55 remove that mod qf -> the dropped call is back on extern qf::write"))
+
+    # `mod qf;` loads a file module, whose functions sit at the crate root, so `qf::write()` binds the
+    # crate-root `write`. Deleting the declaration's file keeps that target, yet `qf` is no module now.
+    repo.write({"qf_decl.rs": "pub mod qf;\n", "qf_root.rs": "pub fn write() -> i32 {\n    9\n}\n"})
+    shas.append(repo.commit("c56 declare mod qf + a crate-root write() -> the caller binds it"))
+
+    repo.rm("qf_decl.rs")
+    shas.append(repo.commit("c57 delete the mod qf declaration -> the caller is back on extern qf::write"))
+
+    # A dropped or fallback-bound path call re-decides when a FUNCTION of its name is added, with no
+    # removed id or placeholder to follow -- only the caller's `_resolution_refs` lead back to it.
+    repo.rm("qf_root.rs")
+    repo.write({"qf.rs": "pub mod qf {\n    pub fn other() -> i32 {\n        8\n    }\n}\n"})
+    shas.append(repo.commit("c58 an existing mod qf without write() -> the caller's call is dropped"))
+
+    repo.write({"qf.rs": "pub mod qf {\n    pub fn other() -> i32 {\n        8\n    }\n\n"
+                         "    pub fn write() -> i32 {\n        6\n    }\n}\n"})
+    shas.append(repo.commit("c59 add write() to that existing mod qf -> the untouched caller binds it"))
+
+    # A rooted `crate::qr::write()` names no module the caller can lead with; it rests on `write` alone.
+    repo.write({"qr_caller.rs": "pub fn qrc() -> i32 {\n    crate::qr::write()\n}\n"})
+    shas.append(repo.commit("c60 a caller of crate::qr::write() with no mod qr -> dropped"))
+
+    repo.write({"qr.rs": "pub mod qr {\n    pub fn write() -> i32 {\n        10\n    }\n}\n"})
+    shas.append(repo.commit("c61 add mod qr with write() -> the untouched rooted caller binds it"))
+
+    # `use qv::util as u; u::write()` before any `qv` is an extern `u::write`; adding `mod qv` makes the
+    # alias project code. The placeholder is named by `u`, so only the recorded alias head `qv` finds it.
+    repo.write({"qu_caller.rs": "use qv::util as u;\n\npub fn quc() -> i32 {\n    u::write()\n}\n"})
+    shas.append(repo.commit("c62 a caller of u::write() through use qv::util as u, no qv -> extern u::write"))
+
+    repo.write({"qv.rs": "pub mod qv {\n    pub mod util {\n        pub fn write() -> i32 {\n"
+                         "            11\n        }\n    }\n}\n"})
+    shas.append(repo.commit("c63 add mod qv::util with write() -> the aliased caller binds it"))
+
+    # Workspace crates: `util::parse()` in crate wb falls back to crate wa's `util::parse` while wb has
+    # none, and `wa::late()` is a placeholder while wa has no `late`.
+    repo.write({
+        "crates/wa/src/lib.rs": "pub mod util {\n    pub fn parse() -> i32 {\n        1\n    }\n}\n",
+        "crates/wb/src/lib.rs": "pub mod util {\n    pub fn other() -> i32 {\n        2\n    }\n}\n",
+        "crates/wb/src/caller.rs": "pub fn wbc() -> i32 {\n    util::parse() + wa::late()\n}\n",
+    })
+    shas.append(repo.commit("c64 crate wb calls util::parse() (only wa has it) and wa::late() (extern)"))
+
+    repo.write({"crates/wb/src/lib.rs": "pub mod util {\n    pub fn other() -> i32 {\n        2\n    }\n\n"
+                                        "    pub fn parse() -> i32 {\n        3\n    }\n}\n"})
+    shas.append(repo.commit("c65 wb adds its own util::parse -> the untouched caller leaves wa's for it"))
+
+    repo.write({"crates/wa/src/lib.rs": "pub mod util {\n    pub fn parse() -> i32 {\n        1\n    }\n}\n\n"
+                                        "pub fn late() -> i32 {\n    4\n}\n"})
+    shas.append(repo.commit("c66 wa adds late() -> the untouched caller's extern wa::late binds it"))
+
+    # One callable id, two definers: the node keeps the first definer's props, but the second's
+    # `mq::write()` (dropped: mq has no write) must still lead a resync back when `mq` goes.
+    repo.write({
+        "md_a.rs": "pub fn mdup() -> i32 {\n    1\n}\n",
+        "md_b.rs": "pub fn mdup() -> i32 {\n    mq::write()\n}\n",
+        "mq.rs": "pub mod mq {\n    pub fn other() -> i32 {\n        12\n    }\n}\n",
+    })
+    shas.append(repo.commit("c67 two definers of mdup(); the second calls mq::write() (dropped)"))
+
+    repo.rm("mq.rs")
+    shas.append(repo.commit("c68 remove mod mq -> the shared mdup() is on extern mq::write"))
+
+    # `PZ::make()` is dropped while `PZ` is a project type (no placeholder for a project name); deleting
+    # the type makes it a placeholder, with no edge or placeholder to lead the resync back.
+    repo.write({"pz.rs": "pub struct PZ;\n", "pz_caller.rs": "pub fn pzc() -> i32 {\n    PZ::make()\n}\n"})
+    shas.append(repo.commit("c69 a caller of PZ::make() while PZ is a project type -> dropped"))
+
+    repo.rm("pz.rs")
+    shas.append(repo.commit("c70 delete type PZ -> the untouched caller is on extern PZ::make"))
+
+    # `wa::late()` from crate wb binds crate wa's root `late`; once a project MODULE `wa` exists, the path
+    # is module-led and wb's own root `late` wins -- only the recorded leading name `wa` finds the caller.
+    repo.write({"crates/wb/src/lib.rs": "pub mod util {\n    pub fn other() -> i32 {\n        2\n    }\n\n"
+                                        "    pub fn parse() -> i32 {\n        3\n    }\n}\n\n"
+                                        "pub fn late() -> i32 {\n    5\n}\n"})
+    shas.append(repo.commit("c71 wb adds its own root late(); wa::late() still names crate wa"))
+
+    repo.write({"wa_mod.rs": "pub mod wa {}\n"})
+    shas.append(repo.commit("c72 add a project mod wa -> wa::late() is module-led, wb's own late wins"))
+
+    # `use wc::util as w; w::parse()` is an extern `w::parse` until a workspace crate `wc` exists.
+    repo.write({"qd_caller.rs": "use wc::util as w;\n\npub fn qdc() -> i32 {\n    w::parse()\n}\n"})
+    shas.append(repo.commit("c73 a caller of w::parse() through use wc::util as w, no crate wc -> extern"))
+
+    repo.write({"crates/wc/src/lib.rs": "pub mod util {\n    pub fn parse() -> i32 {\n        13\n    }\n}\n"})
+    shas.append(repo.commit("c74 add workspace crate wc with util::parse -> the aliased caller binds it"))
+
+    # A root alias `use wd as d` names no project code until a crate `wd` exists: `d::top()` stays the
+    # extern `d::top`, and only the recorded head `wd` leads the resync back once it does.
+    repo.write({"qe_caller.rs": "use wd as d;\n\npub fn qec() -> i32 {\n    d::top()\n}\n"})
+    shas.append(repo.commit("c75 a caller of d::top() through use wd as d, no crate wd -> extern d::top"))
+
+    repo.write({"crates/wd/src/lib.rs": "pub fn top() -> i32 {\n    14\n}\n"})
+    shas.append(repo.commit("c76 add workspace crate wd with top() -> the root-aliased caller binds it"))
+
+    # `struct PT` wins the name over `type PT = HashMap<..>`, so `PT::make()` is dropped (a project type
+    # without `make`). Deleting the struct leaves the alias: the call now names `HashMap::make`, though
+    # a definition named `PT` survives.
+    repo.write({"pt.rs": "pub struct PT;\n",
+                "pt_alias.rs": "pub type PT = std::collections::HashMap<i32, i32>;\n",
+                "pt_caller.rs": "pub fn ptc() -> i32 {\n    PT::make()\n}\n"})
+    shas.append(repo.commit("c77 struct PT + alias PT; PT::make() is dropped"))
+
+    repo.rm("pt.rs")
+    shas.append(repo.commit("c78 delete struct PT -> the alias wins; PT::make() names HashMap::make"))
+
+    # Specialized impls (`impl Sp<String>` beside `impl<T> Sp<T>`) have distinct method ids, and a call
+    # they tie on stays unresolved. Adding one unbinds an untouched caller of its sibling (followed by
+    # the CALLS edge); removing it binds the call again (followed by the caller's recorded `Sp::sread`).
+    repo.write({"sp.rs": "pub struct Sp<T>(pub T);\n\nimpl<T> Sp<T> {\n    pub fn sread(&self) -> i32 {\n"
+                         "        1\n    }\n}\n",
+                "sp_caller.rs": "pub fn spc(s: &Sp<u8>) -> i32 {\n    s.sread()\n}\n"})
+    shas.append(repo.commit("c79 one generic Sp::sread; the caller binds it"))
+
+    repo.write({"sp_text.rs": "impl Sp<String> {\n    pub fn sread(&self) -> i32 {\n        2\n    }\n}\n"})
+    shas.append(repo.commit("c80 add impl Sp<String>::sread -> the untouched caller's call ties, no edge"))
+
+    repo.rm("sp_text.rs")
+    shas.append(repo.commit("c81 remove it -> the untouched caller binds the generic sread again"))
+
+    # A receiver of unknown type (`let u = ..; u.ur()`) is decided by every project method of its name,
+    # across owners: the caller records `*::ur`. Adding a second owner's method unbinds it (plain, then
+    # specialized), removing a non-specialized one binds it again.
+    repo.write({"ur_b.rs": "pub struct UrB;\n\nimpl UrB {\n    pub fn ur(&self) -> i32 {\n        1\n    }\n}\n",
+                "ur_a.rs": "pub struct UrA<T>(pub T);\n\nimpl UrA<u8> {\n    pub fn ur() -> i32 {\n        2\n    }\n}\n",
+                "ur_caller.rs": "pub fn urc(b: UrB) -> i32 {\n    let u = b;\n    u.ur()\n}\n"})
+    shas.append(repo.commit("c82 UrB::ur(&self) + associated UrA<u8>::ur; the unknown receiver binds UrB::ur"))
+
+    repo.write({"ur_a_bool.rs": "impl UrA<bool> {\n    pub fn ur(&self) -> i32 {\n        3\n    }\n}\n"})
+    shas.append(repo.commit("c83 add UrA<bool>::ur(&self) on another owner -> the caller ties, no edge"))
+
+    repo.rm("ur_a_bool.rs")
+    shas.append(repo.commit("c84 remove it -> the caller binds UrB::ur again"))
+
+    repo.write({"ur_c.rs": "pub struct UrC;\n\nimpl UrC {\n    pub fn ur(&self) -> i32 {\n        4\n    }\n}\n"})
+    shas.append(repo.commit("c85 add plain UrC::ur(&self) -> the caller ties"))
+
+    repo.rm("ur_c.rs")
+    shas.append(repo.commit("c86 remove the non-specialized UrC::ur -> the caller binds UrB::ur again"))
+
+    # A foreign-type stub is named after its first impl's spelling (`Bytes`); an impl written as
+    # `std::vec::Vec<u16>` reaches the same stub only by its id.
+    repo.write({"lr_trait.rs": "pub trait LocalRead {\n    fn lread(&self) -> i32;\n}\n",
+                "lr_left.rs": "use std::vec::Vec as Bytes;\n\nimpl LocalRead for Bytes<u8> {\n"
+                              "    fn lread(&self) -> i32 {\n        1\n    }\n}\n",
+                "lr_caller.rs": "pub fn lrc(v: &std::vec::Vec<u8>) -> i32 {\n    v.lread()\n}\n"})
+    shas.append(repo.commit("c87 impl LocalRead for Bytes<u8> (use Vec as Bytes); the caller binds it"))
+
+    repo.write({"lr_right.rs": "impl LocalRead for std::vec::Vec<u16> {\n    fn lread(&self) -> i32 {\n"
+                               "        2\n    }\n}\n"})
+    shas.append(repo.commit("c88 add impl LocalRead for std::vec::Vec<u16> -> the same stub ties"))
+
+    repo.rm("lr_right.rs")
+    shas.append(repo.commit("c89 remove it -> the caller binds Bytes<u8>::lread again"))
+
+    # cfg alternatives: `impl Cs<u8>` and `impl Cs<u16>` are two ids, so an unknown-receiver `v.cm()`
+    # ties. Respelling the second as `Cs<u8>` folds them onto one id (same shape, same file count) and
+    # the call binds; only the ids changed, so the caller's `*::cm` must still be re-decided.
+    repo.write({"cs_a.rs": "pub struct Cs<T>(pub T);\n\n#[cfg(unix)]\nimpl Cs<u8> {\n"
+                           "    pub fn cm(&self) -> i32 {\n        1\n    }\n}\n",
+                "cs_b.rs": "#[cfg(not(unix))]\nimpl Cs<u16> {\n    pub fn cm(&self) -> i32 {\n        2\n    }\n}\n",
+                "cs_caller.rs": "pub fn csc(c: Cs<u8>) -> i32 {\n    let v = c;\n    v.cm()\n}\n"})
+    shas.append(repo.commit("c90 cfg impls Cs<u8>::cm + Cs<u16>::cm; the unknown receiver ties"))
+
+    repo.write({"cs_b.rs": "#[cfg(not(unix))]\nimpl Cs<u8> {\n    pub fn cm(&self) -> i32 {\n        2\n    }\n}\n"})
+    shas.append(repo.commit("c91 respell the second as Cs<u8> -> one id, the caller binds"))
+
+    repo.write({"cs_b.rs": "#[cfg(not(unix))]\nimpl Cs<u16> {\n    pub fn cm(&self) -> i32 {\n        2\n    }\n}\n"})
+    shas.append(repo.commit("c92 back to Cs<u16> -> two ids, the caller ties again"))
+
+    # Retargeting an alias across owners moves the method an `impl RaAlias` block defines: from RaBar
+    # to (lexically later) RaFoo, where a cfg alternative already has `ram` -> one id, the call binds.
+    # The post-edit owner must come from the emitted alias, not the pre-edit one still in the graph.
+    repo.write({"ra_types.rs": "pub struct RaBar;\n\npub struct RaFoo;\n\n#[cfg(unix)]\nimpl RaFoo {\n"
+                               "    pub fn ram(&self) -> i32 {\n        1\n    }\n}\n",
+                "ra_alias.rs": "pub type RaAlias = RaBar;\n",
+                "ra_impl.rs": "#[cfg(not(unix))]\nimpl RaAlias {\n    pub fn ram(&self) -> i32 {\n        2\n    }\n}\n",
+                "ra_caller.rs": "pub fn rac(f: RaFoo) -> i32 {\n    let v = f;\n    v.ram()\n}\n"})
+    shas.append(repo.commit("c93 RaFoo::ram + impl RaAlias (= RaBar)::ram; the unknown receiver ties"))
+
+    repo.write({"ra_alias.rs": "pub type RaAlias = RaFoo;\n"})
+    shas.append(repo.commit("c94 retarget RaAlias to RaFoo -> one id, the caller binds"))
+
+    repo.write({"ra_alias.rs": "pub type RaAlias = RaBar;\n"})
+    shas.append(repo.commit("c95 retarget it back to RaBar -> two ids, the caller ties again"))
 
     return shas
 

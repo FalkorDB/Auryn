@@ -161,6 +161,39 @@ def read_go_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], nam
     return idx
 
 
+def _routing_change_forces_full(changes: ChangeSet, source, target_sha: str) -> bool:
+    """A changed Go file that participates in INTER-PROCEDURAL HTTP routing -> abandon the incremental
+    resync for a full recompute, so cross-file subrouter prefixes stay full==incremental. A route's
+    `/api/v2` mount can be established in one function and FORWARDED as an argument into a handler-
+    registering helper in a DIFFERENT file (resolution._apply_route_prefixes); the scoped emit set of an
+    incremental resync wouldn't see the forwarding side, so a route registered on the forwarded router
+    parameter would be emitted bare. Only INTER-procedural routing files trip this -- a self-contained
+    intra-function mount (subrouter var defined AND used in one body) resolves correctly from the emit set
+    alone, so ordinary route files don't force a fallback. Routing files change rarely; the cost is a full
+    recompute on those edits only."""
+    present = [p for p in changes.present_paths() if p.endswith(tuple(_FILE_SUFFIXES))]
+    if not present:
+        return False
+    present_set = set(present)
+    blob_of = {path: blob for suf in _FILE_SUFFIXES
+               for path, blob in source.list_files(target_sha, suf, set(_EXCLUDED_DIR_NAMES))
+               if path in present_set}
+    for path, blob in blob_of.items():
+        try:
+            rf = parse_source(source.read_blob(blob), path)
+        except Exception:
+            return True  # can't analyze the change -> be safe and recompute fully
+        for fn in rf.functions:
+            if fn.router_forwards:
+                return True  # forwards a (sub)router into another function -> prefix flows across files
+            local_subs = {v for (v, _b, _l) in fn.subrouters}
+            params = {prm.name for prm in fn.parameters if prm.name}
+            if any(rt.router_receiver and rt.router_receiver not in local_subs and rt.router_receiver in params
+                   for rt in fn.routes):
+                return True  # registers routes on a router PARAMETER -> its prefix comes from a caller
+    return False
+
+
 GO_SPEC = ScopedSpec(
     language="go",
     node_schemas=tuple(NODE_SCHEMAS),
@@ -203,6 +236,10 @@ GO_SPEC = ScopedSpec(
     # resyncing a file that merely references T deletes T's methods defined in sibling files (the
     # authored-engine cross-file-member data loss -- same class as Rust `impl` blocks).
     type_member_rels=("HAS_METHOD",),
+    # Cross-file HTTP route prefixes can't be resolved from a scoped emit set (a mount is forwarded into
+    # a handler-registering helper in another file) -> fall back to a full recompute for such edits, so
+    # incremental == full always holds (mirrors the go.mod structural-change guard in sync_at).
+    force_full_on_changes=_routing_change_forces_full,
 )
 
 

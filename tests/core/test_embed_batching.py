@@ -43,6 +43,19 @@ def test_single_longest_document_fits_a_batch_alone():
     assert batches == [docs]                                    # default budget >= MAX_CHARS**2
 
 
+def test_batch_char_budget_tracks_one_longest_document(monkeypatch):
+    """#855: the default budget is MAX_CHARS**2, so a whole batch never costs more memory than one
+    longest document (peak ~= baseline + single-document attention, ~2.9 GB) rather than ~6x it."""
+    monkeypatch.delenv("AURYN_EMBED_BATCH_BUDGET", raising=False)
+    assert worker._batch_char_budget() == MAX_CHARS * MAX_CHARS
+    # an override below one document's window is clamped up -- a single longest doc is the minimum
+    monkeypatch.setenv("AURYN_EMBED_BATCH_BUDGET", "1000")
+    assert worker._batch_char_budget() == MAX_CHARS * MAX_CHARS
+    # a larger override is honored (trade memory for throughput on a bigger machine)
+    monkeypatch.setenv("AURYN_EMBED_BATCH_BUDGET", str(4 * MAX_CHARS * MAX_CHARS))
+    assert worker._batch_char_budget() == 4 * MAX_CHARS * MAX_CHARS
+
+
 def test_embed_batch_halves_on_allocation_failure_and_preserves_order():
     class _FlakyEmbedder:
         def __init__(self):

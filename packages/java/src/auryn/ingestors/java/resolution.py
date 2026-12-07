@@ -95,13 +95,24 @@ class JavaGraphIndex:
     packages: set = field(default_factory=set)
     type_index: dict = field(default_factory=dict)     # name -> [_Entry stub]
     method_index: dict = field(default_factory=dict)   # name -> [(type_id, method_id, package, module)]
+    # Signature facts overload selection needs for the untouched methods (as the full resolve reads
+    # them off the raw methods): varargs, declared return types (builder chains), declared parameter
+    # types (case kept: `Float` vs `float`).
+    varargs_ids: set = field(default_factory=set)
+    return_types: dict = field(default_factory=dict)   # method id -> declared return type
+    param_types: dict = field(default_factory=dict)    # method id -> [declared parameter type]
 
 
-def make_type_stub(type_id: str, kind: str, name: str, package: str, module: str, ctor_id: str | None) -> _Entry:
+def make_type_stub(type_id: str, kind: str, name: str, package: str, module: str, ctor_id: str | None,
+                   supertypes: list[str] | None = None, type_parameters: list[str] | None = None) -> _Entry:
     """A lightweight `_Entry` for a NON-emit type the seed provides: only id/kind/name/package/module
     are needed to point a resolved edge at it (module biases same-module resolution); `ctor_id` (its
-    graph constructor, if any) lets an emit file's `new` resolve without the raw type body."""
-    return _Entry(type_id, kind, name, package, RawType(kind=kind, name=name, package=package),
+    graph constructor, if any) lets an emit file's `new` resolve without the raw type body.
+    `supertypes` (simple names of its project EXTENDS/IMPLEMENTS targets) and `type_parameters` let
+    overload selection see inherited methods and generic parameters as a full resolve does."""
+    raw = RawType(kind=kind, name=name, package=package, interfaces=list(supertypes or []),
+                  type_parameters=list(type_parameters or []))
+    return _Entry(type_id, kind, name, package, raw,
                   file_id="", parent_type_id=None, scope_id="", scope_label=None, module=module, seed_ctor_id=ctor_id)
 
 
@@ -156,7 +167,7 @@ def callable_locations(raw_files: list[RawFile], project_id: str):
     return out
 
 
-def _resolve(raw_files: list[RawFile], project_id: str, seed: "JavaGraphIndex | None") -> Iterator[GraphNode | GraphEdge]:
+def _resolve(raw_files: list[RawFile], project_id: str, seed: JavaGraphIndex | None) -> Iterator[GraphNode | GraphEdge]:
     # Stable path order so a symbol somehow defined in several files reduces to an order-INDEPENDENT
     # winner -- identical here and in resolve_incremental's subset (ADR 0005). Java forbids duplicate
     # FQNs so this is belt-and-braces, but keeps the invariant the engine relies on.
@@ -207,14 +218,20 @@ def _resolve(raw_files: list[RawFile], project_id: str, seed: "JavaGraphIndex | 
         for name, tuples in seed.method_index.items():
             method_index[name].extend(tuples)
 
+    emit_methods = [(_method_id(e.type_id, m), m) for e in emit_entries for m in e.raw_type.methods]
     ctx = _CallContext(
         type_index=type_index, method_index=method_index,
-        varargs_ids={_method_id(e.type_id, m) for e in emit_entries for m in e.raw_type.methods
-                     if m.parameters and m.parameters[-1].is_varargs},
+        varargs_ids={mid for mid, m in emit_methods if m.parameters and m.parameters[-1].is_varargs},
         by_type_id={x.type_id: x for xs in type_index.values() for x in xs},
-        return_types={_method_id(e.type_id, m): m.return_type for e in emit_entries for m in e.raw_type.methods
-                      if m.return_type},
+        return_types={mid: m.return_type for mid, m in emit_methods if m.return_type},
+        param_types={mid: [p.type for p in m.parameters] for mid, m in emit_methods},
     )
+    if seed is not None:  # untouched methods: the same signature facts, read back from the graph
+        ctx.varargs_ids |= seed.varargs_ids
+        for mid, rt in seed.return_types.items():
+            ctx.return_types.setdefault(mid, rt)
+        for mid, pts in seed.param_types.items():
+            ctx.param_types.setdefault(mid, pts)
 
     # Pass 1: nodes + structural edges (so pass 2's cross-refs always have a landing node). EMIT ONLY
     # the emit entries; seed entries exist purely as resolution targets.
@@ -334,6 +351,13 @@ def _type_properties(rt: RawType) -> dict:
         "line_start": rt.line_start,
         "line_end": rt.line_end,
     }
+    # Preserve supertype NAMES even when the base/interface is EXTERNAL (a build-generated gRPC `*ImplBase`
+    # not in the repo): resolution emits EXTENDS/IMPLEMENTS edges only for IN-PROJECT targets, so without
+    # this the inheritance signal is lost for generated-at-build bases (grpc.stitch reads these). Emitted
+    # UNCONDITIONALLY (None / absent when there is none) so an incremental edit that REMOVES a supertype
+    # CLEARS the stale value -- `SET n += props` is additive, so a dropped key would otherwise linger.
+    props["superclass"] = rt.superclass or None
+    props["interfaces"] = list(rt.interfaces) or None
     if rt.kind == "Class":
         props.update(is_abstract="abstract" in rt.modifiers, is_final="final" in rt.modifiers,
                      is_static="static" in rt.modifiers)
@@ -493,7 +517,7 @@ def _depends_on(from_label: str, from_id: str, names: set[str], e: _Entry, type_
 
 
 def _resolve_call(call: RawCall, e: _Entry, member_types: dict[str, str], imports: dict[str, str],
-                  ctx: "_CallContext"):
+                  ctx: _CallContext):
     """Resolve one call to one of:
       * ``("local", target_method_id, extra_props)`` -- binds to a project Method (as before);
       * ``("extern", _Extern)`` -- a callee we can NAME but that isn't defined here (a JDK/stdlib
@@ -522,50 +546,50 @@ def _resolve_call(call: RawCall, e: _Entry, member_types: dict[str, str], import
     candidates = method_index.get(call.name)
     if not candidates:
         # No project method of this name -> external if we can name the receiver's owning type.
-        return _extern_call(call, e, member_types, imports, type_index)
+        return _extern_call(call, e, member_types, imports, ctx)
 
     if call.receiver is not None and call.receiver != "this":
-        rtype = call.receiver_type or member_types.get(call.receiver)
+        rtype = call.receiver_type if call.receiver_is_local else (call.receiver_type or member_types.get(call.receiver))
         if rtype is not None:
-            resolved_project = False
-            for type_name in _referenced_names(rtype):
-                target_type = _resolve_target(type_name, type_index, e.package, e.module)
-                if target_type is None:
-                    continue
-                resolved_project = True
-                matches = _on_type_or_ancestors(target_type, candidates, ctx)
-                if matches:
-                    chosen = _choose(matches, call, e, member_types, ctx)
-                    return ("local", chosen, {"receiver_type": target_type.name}) if chosen else None
-            if resolved_project:
-                return None  # receiver is a project type, but missing this member -> intra-project
+            owner = _owner(rtype, e, imports, ctx)
+            if owner is _UNKNOWN:
+                return _unique(candidates, call, e, member_types, ctx)  # a type variable: no owner to bind on
+            if owner is None:
+                return None  # an array: its methods are Object's
+            target_type, simple, fqcn = owner
+            if target_type is not None:
+                matches = _visible_overloads(target_type, candidates, ctx)
+                chosen = _choose(matches, call, e, member_types, ctx) if matches else None
+                return ("local", chosen, {"receiver_type": target_type.name}) if chosen else None
             # receiver's type is external -> name the call on that type (ADR 0004).
-            head = next(iter(_referenced_names(rtype)), None)
-            return _extern_result(head, call.name, imports, receiver_type=head) if head else None
-        # Not a typed variable: a static `Type.method(...)` on a project type binds to that type only.
-        target_type = _resolve_target(call.receiver, type_index, e.package, e.module) if call.receiver[:1].isupper() else None
-        if target_type is not None:
-            matches = _on_type_or_ancestors(target_type, candidates, ctx)
-            chosen = _choose(matches, call, e, member_types, ctx) if matches else None
-            return ("local", chosen, {"receiver_type": target_type.name}) if chosen else None
+            return _extern_result(simple, call.name, imports, receiver_type=simple, fqcn=fqcn)
+        if call.receiver_is_local:
+            return _unique(candidates, call, e, member_types, ctx)  # `var x = f()`: the type is hidden
+        # Not a typed variable: a static `Type.method(...)` on a project type binds to that type only;
+        # one on a type we can name but that isn't the project's is that type's (never a namesake's).
+        if _looks_like_type(call.receiver, imports):
+            target_type = _resolve_type_name(call.receiver, imports, e, ctx)
+            if target_type is not None:
+                matches = _visible_overloads(target_type, candidates, ctx)
+                chosen = _choose(matches, call, e, member_types, ctx) if matches else None
+                return ("local", chosen, {"receiver_type": target_type.name}) if chosen else None
+            return _extern_call(call, e, member_types, imports, ctx)
         return _unique(candidates, call, e, member_types, ctx)  # a variable of unknown type
 
     if call.chained:
-        rtype = _chain_type(call.receiver_chain, e, member_types, ctx)
+        rtype = _chain_type(call.receiver_chain, e, member_types, imports, ctx)
         if rtype is _EXTERNAL:
             return None  # the chain runs on a JDK/external type: never a project method
-        if rtype is not None:
-            target_type = _resolve_target(rtype, type_index, e.package, e.module)
-            matches = _on_type_or_ancestors(target_type, candidates, ctx) if target_type is not None else []
-            if matches:
-                chosen = _choose(matches, call, e, member_types, ctx)
-                return ("local", chosen, {"receiver_type": target_type.name}) if chosen else None
+        if isinstance(rtype, _Entry):
+            matches = _visible_overloads(rtype, candidates, ctx)
+            chosen = _choose(matches, call, e, member_types, ctx) if matches else None
+            return ("local", chosen, {"receiver_type": rtype.name}) if chosen else None
         return _unique(candidates, call, e, member_types, ctx)  # `a().b()`: the receiver's type is hidden
 
     # bare `b()` / `this.b()`: the calling type, its ancestors, then its enclosing types.
     owner: _Entry | None = e
     while owner is not None:
-        matches = _on_type_or_ancestors(owner, candidates, ctx)
+        matches = _visible_overloads(owner, candidates, ctx)
         if matches:
             chosen = _choose(matches, call, e, member_types, ctx)
             return ("local", chosen, {}) if chosen else None
@@ -579,22 +603,29 @@ def _resolve_call(call: RawCall, e: _Entry, member_types: dict[str, str], import
 class _CallContext:
     type_index: dict
     method_index: dict
-    varargs_ids: set  # method ids whose last parameter is `T...` (emit entries; seeds read as fixed)
+    varargs_ids: set  # method ids whose last parameter is `T...`
     by_type_id: dict  # type_id -> _Entry
-    return_types: dict = field(default_factory=dict)  # method id -> declared return type (emit entries)
+    return_types: dict = field(default_factory=dict)  # method id -> declared return type
+    param_types: dict = field(default_factory=dict)  # method id -> parameter types as declared (case kept)
     lower_names: dict | None = None  # lower-case simple type name -> type_index key (built on first use)
 
 
 _PRIMITIVES = frozenset({"int", "long", "short", "byte", "char", "boolean", "float", "double"})
-_BOXED = frozenset({"integer", "long", "short", "byte", "character", "boolean", "float", "double", "number"})
-_UNBOX = {"integer": "int", "character": "char"}
-_FINAL_JDK = _PRIMITIVES | _BOXED | {"string"}
+_BOXES = {"Integer": "int", "Long": "long", "Short": "short", "Byte": "byte", "Character": "char",
+          "Boolean": "boolean", "Float": "float", "Double": "double"}
+# JLS 5.1.2 widening primitive conversions, by source type.
+_WIDENING = {
+    "byte": frozenset({"short", "int", "long", "float", "double"}),
+    "short": frozenset({"int", "long", "float", "double"}),
+    "char": frozenset({"int", "long", "float", "double"}),
+    "int": frozenset({"long", "float", "double"}),
+    "long": frozenset({"float", "double"}),
+    "float": frozenset({"double"}),
+}
+# The supertypes of String and the boxes (all final): the only reference types that accept them.
 _FINAL_JDK_SUPERS = frozenset({"object", "serializable", "comparable", "constable", "constantdesc"})
-
-
-def _kind(t: str) -> str:
-    """Primitive/boxed family: numbers widen into each other; boolean and char stand alone."""
-    return "bool" if t == "boolean" else "char" if t in ("char", "character") else "num"
+_ARRAY_SUPERS = frozenset({"object", "cloneable", "serializable"})
+_UNKNOWN = "<unknown>"  # a receiver typed by a type variable
 
 
 def _param_types(method_id: str) -> list[str]:
@@ -615,21 +646,99 @@ def _param_types(method_id: str) -> list[str]:
     return out
 
 
-def _simple(type_text: str | None) -> str | None:
-    """`java.util.List<String>` -> `list`; `String[]` -> `string[]` (lower-case, generics dropped)."""
+def _erase(type_text: str | None) -> str | None:
+    """`java.util.List<String>` -> `java.util.List`; `@Nullable Foo` -> `Foo` (annotations and type
+    arguments dropped, array dimensions kept)."""
     if not type_text:
         return None
-    t = re.sub(r"<.*>", "", type_text).replace(" ", "").lower()
-    arrays = t.count("[]")
-    base = t.replace("[]", "").replace("...", "").rsplit(".", 1)[-1]
-    return base + "[]" * arrays
+    t = re.sub(r"@[\w.]+(\([^)]*\))?", "", type_text)
+    while "<" in t:  # innermost first, so `Map<K, List<V>>.Entry` erases cleanly
+        nxt = re.sub(r"<[^<>]*>", "", t)
+        if nxt == t:
+            break
+        t = nxt
+    t = t.replace(" ", "").replace("...", "[]")
+    return t or None
+
+
+def _canon(type_text: str | None, type_vars, cased: bool = True) -> str | None:
+    """A type in the one form `_fits` compares: primitives as written, a box as `box:<primitive>`,
+    a reference type as its lower-case simple name, a type variable as `?`, plus `[]` per array
+    dimension. `cased=False` reads a lower-cased method id, where `float` may also be a `Float`
+    (read as the primitive -- the graph id can't tell them apart)."""
+    t = _erase(type_text)
+    if not t:
+        return None
+    dims = t.count("[]")
+    base = t.replace("[]", "").rsplit(".", 1)[-1]
+    if not base:
+        return None
+    if base in type_vars or (len(base) == 1 and base.isalpha() and (base.isupper() or not cased)):
+        base = "?"
+    elif cased:
+        base = "box:" + _BOXES[base] if base in _BOXES else base if base in _PRIMITIVES else base.lower()
+    else:
+        base = base.lower()
+        base = {"integer": "box:int", "character": "box:char"}.get(base, base)
+    return base + "[]" * dims
+
+
+def _type_vars(t: _Entry | None, ctx: _CallContext) -> set[str]:
+    """The type variables in scope in `t`'s body: its own and its enclosing types'."""
+    out: set[str] = set()
+    seen = 0
+    while t is not None and seen < 16:
+        out.update(t.raw_type.type_parameters)
+        t = ctx.by_type_id.get(t.parent_type_id) if t.parent_type_id else None
+        seen += 1
+    return out | {v.lower() for v in out}
 
 
 def _project_type(simple: str, e: _Entry, ctx: _CallContext) -> _Entry | None:
-    if ctx.lower_names is None:  # method ids are lower-case; type_index keys keep their case
+    if ctx.lower_names is None:  # canonical names are lower-case; type_index keys keep their case
         ctx.lower_names = {name.lower(): name for name, entries in ctx.type_index.items() if entries}
     name = ctx.lower_names.get(simple)
     return _resolve_target(name, ctx.type_index, e.package, e.module) if name else None
+
+
+def _looks_like_type(name: str, imports: dict[str, str]) -> bool:
+    """A bare receiver that names a type by Java convention (`Math`, `Streams`) or by import --
+    not an ALL_CAPS constant (`LOG`), which is a field we can't see."""
+    return name in imports or name in _JAVA_LANG or (name[:1].isupper() and not name.isupper())
+
+
+def _resolve_type_name(name: str, imports: dict[str, str], e: _Entry, ctx: _CallContext) -> _Entry | None:
+    """The project type a simple name means in this file: its single-type import decides when there
+    is one (an import naming no project type means an external type -> None); else the usual
+    module/package bias."""
+    fq = imports.get(name)
+    if fq is not None:
+        pool = [x for x in ctx.type_index.get(name, []) if fq.startswith(x.package + ".") or not x.package]
+        return _resolve_target(name, {name: pool}, e.package, e.module) if pool else None
+    return _resolve_target(name, ctx.type_index, e.package, e.module)
+
+
+def _owner(type_text: str, e: _Entry, imports: dict[str, str], ctx: _CallContext):
+    """Who owns a method called on a value of declared type `type_text`: `(project _Entry | None,
+    simple name, fqcn)`; `_UNKNOWN` for a type variable; None for an array or nothing nameable. Uses
+    the erased OUTER type only -- `List<JsonArray>` is a List -- and keeps a written qualification."""
+    t = _erase(type_text)
+    if not t or "[]" in t:
+        return None
+    parts = [p for p in t.split(".") if p]
+    if not parts:
+        return None
+    simple = parts[-1]
+    if simple in _type_vars(e, ctx):
+        return _UNKNOWN
+    if parts[0][:1].islower() and len(parts) > 1:  # package-qualified: `java.util.List`, `p.Gson`
+        pkg = ".".join(p for p in parts[:-1] if p[:1].islower())
+        pool = [x for x in ctx.type_index.get(simple, []) if x.package == pkg]
+        entry = _resolve_target(simple, {simple: pool}, e.package, e.module) if pool else None
+        return entry, simple, t
+    entry = _resolve_type_name(simple, imports, e, ctx)
+    fqcn = _fqcn(parts[0], imports) + ("." + ".".join(parts[1:]) if len(parts) > 1 else "")
+    return entry, simple, fqcn
 
 
 def _ancestors(t: _Entry, ctx: _CallContext) -> list[_Entry]:
@@ -649,107 +758,197 @@ def _ancestors(t: _Entry, ctx: _CallContext) -> list[_Entry]:
     return out
 
 
-def _on_type_or_ancestors(t: _Entry, candidates, ctx: _CallContext):
-    """Candidates declared on `t`, else on its nearest supertype that declares the name."""
+def _visible_overloads(t: _Entry, candidates, ctx: _CallContext):
+    """The candidates callable on `t`: declared on it or inherited from a supertype, an override
+    hiding the ancestor method with the same signature (Java selects among inherited overloads too)."""
+    out, sigs = [], set()
     for a in _ancestors(t, ctx):
-        here = [c for c in candidates if c[0] == a.type_id]
-        if here:
-            return here
-    return []
+        for c in candidates:
+            if c[0] == a.type_id:
+                sig = tuple(_canon(p, (), cased=c[1] not in ctx.param_types) for p in _declared_params(c[1], ctx))
+                sig = (c[1][c[1].rfind(".method.") + 8: c[1].find("(", c[1].rfind(".method."))], sig)
+                if sig not in sigs:
+                    sigs.add(sig)
+                    out.append(c)
+    return out
 
 
-def _fits(arg: str | None, param: str, e: _Entry, ctx: _CallContext) -> bool:
-    """Can an argument of (simple, lower-case) type `arg` be passed for `param`? Only a clear
-    mismatch says no; anything we can't see (unknown arg, generic `T`, a JDK type) fits."""
-    if arg is None or arg == param or param in ("object", "t"):
+def _declared_params(method_id: str, ctx: _CallContext) -> list[str]:
+    declared = ctx.param_types.get(method_id)
+    return list(declared) if declared is not None else _param_types(method_id)
+
+
+def _fits(arg: str | None, param: str | None, loose: bool, e: _Entry, ctx: _CallContext) -> bool:
+    """Can an argument of canonical type `arg` be passed for `param` (`_canon` forms)? `loose` allows
+    boxing/unboxing (JLS 15.12.2.3); without it only identity and widening (15.12.2.2). Only a clear
+    mismatch says no: an unknown argument, a type variable or a JDK/external parameter fits."""
+    if arg is None or param is None or arg == param:
         return True
-    if ("[]" in arg) != ("[]" in param):
+    if param.startswith("?"):  # a type variable (or an array of one)
+        return param == "?" or arg.endswith("[]")
+    if arg.endswith("[]"):
+        if not param.endswith("[]"):
+            return param in _ARRAY_SUPERS  # every array is an Object, Cloneable and Serializable
+        ac, pc = arg[:-2], param[:-2]
+        if ac in _PRIMITIVES or pc in _PRIMITIVES:
+            return ac == pc
+        return _fits(ac, pc, False, e, ctx)
+    if param.endswith("[]"):
         return False
-    if param in _PRIMITIVES or param in _BOXED:
-        if arg not in _PRIMITIVES and arg not in _BOXED:
+    if arg in _PRIMITIVES:
+        if param in _PRIMITIVES:
+            return param in _WIDENING.get(arg, ())
+        if not loose:
             return False
+        if param.startswith("box:"):
+            return param[4:] == arg
         if param == "number":
-            return _kind(arg) == "num"
-        if param in _BOXED and param not in _PRIMITIVES:  # Integer/Character: itself or its primitive
-            return arg in (param, _UNBOX.get(param, param))
-        return _kind(arg) == _kind(param)  # a primitive (or same-named box) takes its own kind
-    if arg in _FINAL_JDK:  # String / boxes / primitives: final, so only their few supertypes accept them
-        return param in _FINAL_JDK_SUPERS or (arg == "string" and param == "charsequence")
+            return arg not in ("boolean", "char")
+        return param in _FINAL_JDK_SUPERS  # boxed, then widened to one of the box's supertypes
+    if param in _PRIMITIVES:  # unboxing, then widening
+        return loose and arg.startswith("box:") and (param == arg[4:] or param in _WIDENING.get(arg[4:], ()))
+    if arg.startswith("box:"):
+        return param in _FINAL_JDK_SUPERS or (param == "number" and arg[4:] not in ("boolean", "char"))
+    if param.startswith("box:"):
+        return False  # the boxes are final: no other reference type is one
+    if arg == "object":
+        return param == "object"  # the root type: only Object (or a type variable) takes it
+    if arg == "string":
+        return param in _FINAL_JDK_SUPERS or param == "charsequence"
+    if param == "object":
+        return True
     target = _project_type(param, e, ctx)
     if target is None:
-        return True  # a JDK/external param: any reference type may implement it
+        return True  # a JDK/external param (Number included): any non-final reference type may be one
     source = _project_type(arg, e, ctx)
-    # a project parameter type takes only itself or a project subtype (a JDK class can't extend it)
+    # a project parameter type takes only itself or a project subtype (a library compiled without
+    # this project can't implement or extend a project type)
     return source is not None and any(a.type_id == target.type_id for a in _ancestors(source, ctx))
 
 
-def _arg_types(call: RawCall, member_types: dict[str, str]) -> list[str | None]:
+def _arg_types(call: RawCall, member_types: dict[str, str], caller_vars) -> list[str | None]:
     names = call.arg_names or [None] * len(call.arg_types)
-    return [_simple(t or (member_types.get(n) if n else None)) for t, n in zip(call.arg_types, names)]
+    out = [_canon(t or (member_types.get(n) if n else None), caller_vars) for t, n in zip(call.arg_types, names, strict=False)]
+    out = [None if a is not None and a.startswith("?") else a for a in out]  # a type variable: unknown
+    return out + [None] * max(0, (call.arg_count or 0) - len(out))
+
+
+def _owner_vars(method_id: str, ctx: _CallContext) -> set[str]:
+    owner = ctx.by_type_id.get(method_id[: method_id.rfind(".method.")])
+    return _type_vars(owner, ctx) if owner is not None else set()
 
 
 def _choose(matches, call: RawCall, e: _Entry, member_types: dict[str, str], ctx: _CallContext) -> str | None:
-    """The one overload among `matches` this call can be, or None. Filters by argument count
-    (varargs-aware) and by the argument types we can see; when several still fit, Java's own rule
-    for an exact match (every argument's type known and equal to the parameter's) breaks the tie.
-    Anything still ambiguous is left unresolved -- no edge beats a wrong one."""
+    """The one overload among `matches` this call can be, or None, in javac's three phases
+    (JLS 15.12.2): applicable by identity/widening, then with boxing, then as variable arity --
+    the first phase with an applicable method decides. Several applicable in that phase: the most
+    specific wins, but only when every argument's type is known (an unknown argument could make a
+    less specific overload the right one). Anything still ambiguous is left unresolved -- no edge
+    beats a wrong one."""
     if call.arg_count is None:
         ids_ = sorted({c[1] for c in matches})
         return ids_[0] if len(ids_) == 1 else None
-    args = _arg_types(call, member_types)
-    fitting = []
+    args = _arg_types(call, member_types, _type_vars(e, ctx))
+    n = call.arg_count
+    sigs = {}
     for c in matches:
-        params = [_simple(p) or p for p in _param_types(c[1])]
-        varargs = c[1] in ctx.varargs_ids
-        if varargs:
-            if call.arg_count < len(params) - 1:
-                continue
-            fixed = params[:-1]
-            if not all(_fits(a, p, e, ctx) for a, p in zip(args, fixed)):
-                continue
-        elif call.arg_count != len(params) or not all(_fits(a, p, e, ctx) for a, p in zip(args, params)):
+        mid = c[1]
+        if mid in sigs:
             continue
-        fitting.append((c[1], params, varargs))
-    ids_ = sorted({f[0] for f in fitting})
-    if len(ids_) == 1:
-        return ids_[0]
-    exact = sorted({mid for mid, params, varargs in fitting
-                    if not varargs and len(params) == len(args) and all(a is not None and a == p for a, p in zip(args, params))})
-    return exact[0] if len(exact) == 1 else None
+        tvars = _owner_vars(mid, ctx)
+        cased = mid in ctx.param_types
+        params = [_canon(p, tvars, cased=cased) for p in _declared_params(mid, ctx)]
+        varargs = mid in ctx.varargs_ids
+        if varargs and params and params[-1] is not None and not params[-1].endswith("[]"):
+            params[-1] += "[]"  # a declared `T...` is a `T[]` parameter
+        sigs[mid] = (params, varargs)
+
+    def fixed_arity(loose):
+        return [mid for mid, (params, _) in sigs.items()
+                if len(params) == n and all(_fits(a, p, loose, e, ctx) for a, p in zip(args, params, strict=True))]
+
+    def variable_arity():
+        out = []
+        for mid, (params, varargs) in sigs.items():
+            if not varargs or n < len(params) - 1:
+                continue
+            comp = params[-1][:-2] if params[-1] else None
+            expanded = params[:-1] + [comp] * (n - len(params) + 1)
+            if all(_fits(a, p, True, e, ctx) for a, p in zip(args, expanded, strict=True)):
+                out.append(mid)
+        return out
+
+    def expanded(mid, k):
+        params, varargs = sigs[mid]
+        if not varargs or len(params) == k:
+            return params
+        comp = params[-1][:-2] if params[-1] else None
+        return params[:-1] + [comp] * max(0, k - len(params) + 1)
+
+    for phase, applicable in ((1, lambda: fixed_arity(False)), (2, lambda: fixed_arity(True)), (3, variable_arity)):
+        found = sorted(applicable())
+        if not found:
+            continue
+        if len(found) == 1:
+            return found[0]
+        if any(a is None for a in args):
+            return None
+        k = n if phase == 3 else None
+
+        def more_specific(m1, m2, k=k):
+            p1 = expanded(m1, k) if k is not None else sigs[m1][0]
+            p2 = expanded(m2, k) if k is not None else sigs[m2][0]
+            return len(p1) == len(p2) and all(_fits(a, b, False, e, ctx) for a, b in zip(p1, p2, strict=True))
+
+        best = [m for m in found if all(o == m or more_specific(m, o) for o in found)]
+        best = [m for m in best if not any(o != m and more_specific(o, m) for o in found)]
+        if len(best) == 1:
+            return best[0]
+        # Specificity between two external types isn't visible here (does Class implement Type?);
+        # an overload whose parameters are exactly the arguments' types is still the one javac picks.
+        exact = [m for m in found if sigs[m][0] == args and (phase != 3 or not sigs[m][1])]
+        return exact[0] if len(exact) == 1 else None
+    return None
 
 
 _EXTERNAL = "<external>"  # a receiver chain known to run on a JDK/external type
 
 
-def _chain_type(chain, e: _Entry, member_types: dict[str, str], ctx: _CallContext) -> str | None:
-    """The simple type name a receiver chain evaluates to, following each step's declared return
-    type on a project type (`new GsonBuilder().setX().create()` -> GsonBuilder -> GsonBuilder);
-    `_EXTERNAL` once it reaches a type we can name that isn't the project's; None when a step is
-    ambiguous or its type can't be seen."""
+def _chain_type(chain, e: _Entry, member_types: dict[str, str], imports: dict[str, str], ctx: _CallContext):
+    """The project type (`_Entry`) a receiver chain evaluates to, following each step's declared
+    return type (`new GsonBuilder().setX().create()` -> GsonBuilder -> GsonBuilder); `_EXTERNAL` once
+    it reaches a type we can name that isn't the project's; None when a step is ambiguous or its type
+    can't be seen. An unbound capitalized base (`Arrays.asList(a).get(0)`) is a static call on that type."""
     if not chain:
         return None
     kind, base, steps = chain[0], chain[1], chain[2]
+    declared_by = e  # the type whose scope a declared type name is read in
     if kind == "new":
         current = base
     elif kind == "this":
         current = e.name
+    elif (len(chain) > 4 and chain[4]) or (len(chain) > 3 and chain[3]):
+        current = chain[3]  # a local/parameter: its declared type (None for `var`)
     else:
-        current = chain[3] if len(chain) > 3 else member_types.get(base)
+        current = member_types.get(base) or (base if _looks_like_type(base, imports) else None)
     for name, argc in steps:
-        head = next(iter(_referenced_names(current or "")), None)
-        owner = _resolve_target(head, ctx.type_index, e.package, e.module) if head else None
-        if owner is None:
-            return _EXTERNAL if head else None  # a known JDK/external type: the rest of the chain is too
-        matches = _on_type_or_ancestors(owner, ctx.method_index.get(name, []), ctx)
+        owner = _owner(current, declared_by, imports, ctx) if current else None
+        if owner is None or owner is _UNKNOWN:
+            return None
+        entry = owner[0]
+        if entry is None:
+            return _EXTERNAL  # a known JDK/external type: the rest of the chain is too
+        matches = _visible_overloads(entry, ctx.method_index.get(name, []), ctx)
         step = RawCall(name=name, arg_count=argc, arg_types=[None] * argc)
         chosen = _choose(matches, step, e, member_types, ctx) if matches else None
         current = ctx.return_types.get(chosen) if chosen else None
         if not current:
             return None
-    head = next(iter(_referenced_names(current or "")), None)
-    if head and _resolve_target(head, ctx.type_index, e.package, e.module) is None:
-        return _EXTERNAL
-    return head
+        declared_by = ctx.by_type_id.get(chosen[: chosen.rfind(".method.")]) or e
+    owner = _owner(current, declared_by, imports, ctx) if current else None
+    if owner is None or owner is _UNKNOWN:
+        return None
+    return owner[0] if owner[0] is not None else _EXTERNAL
 
 
 def _unique(candidates, call: RawCall, e: _Entry, member_types: dict[str, str], ctx: _CallContext):
@@ -759,35 +958,40 @@ def _unique(candidates, call: RawCall, e: _Entry, member_types: dict[str, str], 
 
 
 def _extern_call(call: RawCall, e: _Entry, member_types: dict[str, str], imports: dict[str, str],
-                 type_index: dict[str, list[_Entry]]):
+                 ctx: _CallContext):
     """A call with no project method of its name -> a placeholder when we can name the owning type
-    (a field receiver's declared type, or a static `Type.method` receiver), else ``None`` (a bare
+    (a typed receiver's declared type, or a static `Type.method` receiver), else ``None`` (a bare
     `foo()` / `this.foo()` / a chained receiver: the owner is unknowable, so skip). A receiver that
     resolves to a *project* type is intra-project dangling -> dropped (GUARD, ADR 0004)."""
     recv = call.receiver
     if recv is None or recv == "this":
         return None  # unqualified / inherited call -- can't name the owning type
-    rtype = call.receiver_type or member_types.get(recv)
+    rtype = call.receiver_type if call.receiver_is_local else (call.receiver_type or member_types.get(recv))
     if rtype is not None:  # receiver is a typed local/param/field -> its declared type owns the method
-        head = next(iter(_referenced_names(rtype)), None)
-        if head is None:
+        owner = _owner(rtype, e, imports, ctx)
+        if owner is None or owner is _UNKNOWN:
             return None
-        if _resolve_target(head, type_index, e.package, e.module) is not None:
+        entry, simple, fqcn = owner
+        if entry is not None:
             return None  # project type missing the member -> intra-project dangling, drop
-        return _extern_result(head, call.name, imports, receiver_type=head)
+        return _extern_result(simple, call.name, imports, receiver_type=simple, fqcn=fqcn)
+    if call.receiver_is_local:
+        return None  # a `var` local of unknown type -- can't name the owning type
     # A bare identifier receiver that isn't a field: a static `Type.method` call when it names a
     # type (import-bound, a known java.lang type, or capitalized per Java convention).
-    if _resolve_target(recv, type_index, e.package, e.module) is not None:
-        return None  # static call on a PROJECT type missing the member -> intra-project, drop
     if recv in imports or recv in _JAVA_LANG or recv[:1].isupper():
+        if _resolve_type_name(recv, imports, e, ctx) is not None:
+            return None  # static call on a PROJECT type missing the member -> intra-project, drop
         return _extern_result(recv, call.name, imports, receiver_type=recv)
     return None  # a local variable of unknown type -- can't name the owning type
 
 
-def _extern_result(type_simple: str, member: str, imports: dict[str, str], receiver_type: str | None):
+def _extern_result(type_simple: str, member: str, imports: dict[str, str], receiver_type: str | None,
+                   fqcn: str | None = None):
     """Build the `("extern", _Extern)` result for a call on `type_simple.member` -- resolving the
-    type's fqcn from this file's imports so the linkage key matches the real definition's."""
-    fqcn = _fqcn(type_simple, imports)
+    type's fqcn from this file's imports (unless the caller already knows it, from a written
+    qualification) so the linkage key matches the real definition's."""
+    fqcn = fqcn or _fqcn(type_simple, imports)
     qualified = f"{fqcn}#{member}"
     return "extern", _Extern(
         linkage=ids.extern_method_key(qualified),
@@ -798,7 +1002,7 @@ def _extern_result(type_simple: str, member: str, imports: dict[str, str], recei
     )
 
 
-def _emit_calls(e: _Entry, ctx: "_CallContext", imports: dict[str, str],
+def _emit_calls(e: _Entry, ctx: _CallContext, imports: dict[str, str],
                 emitted_externs: set[str]) -> Iterator[GraphNode | GraphEdge]:
     member_types = {f.name: f.type for f in e.raw_type.fields if f.type}
     for m in e.raw_type.methods:

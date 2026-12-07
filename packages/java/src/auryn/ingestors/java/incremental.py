@@ -100,7 +100,7 @@ def _java_satisfied_linkage_keys(raws) -> set[str]:
     return out
 
 
-def _java_displaced_caller_files(writer: GraphWriter, proj_id: str, emit_raws) -> set[str]:
+def _java_displaced_caller_files(writer: GraphWriter, proj_id: str, emit_raws, _removed_file_ids=()) -> set[str]:
     """Finding-3 displacement (ADR 0005): a newly-ADDED type can out-bias a reference already bound to
     a DIFFERENT type of the same SIMPLE NAME. The resolver matches by simple name with a precedence --
     same-module+package, then same-package, then same-module, then any (by id) -- so adding `Helper`
@@ -118,6 +118,7 @@ def _java_displaced_caller_files(writer: GraphWriter, proj_id: str, emit_raws) -
     lo, hi = proj_id + "/", proj_id + "/" + chr(0xFFFF)
     # (type_id, simple name) of every type the emit set defines (nested included).
     defined: list[tuple[str, str]] = []
+    methods: list[tuple[str, str]] = []  # (method id, name) the emit set defines
     for raw in emit_raws:
         module = javamod.module_for_path(raw.path)
         scope_root = resolution._scope_root(proj_id, module)
@@ -125,6 +126,7 @@ def _java_displaced_caller_files(writer: GraphWriter, proj_id: str, emit_raws) -
         for rt in raw.types:
             resolution._flatten(rt, "", scope_root, None, raw.package, entries, module)
         defined.extend((e.type_id, e.name) for e in entries)
+        methods.extend((resolution._method_id(e.type_id, m), m.name) for e in entries for m in e.raw_type.methods)
     if not defined:
         return set()
     # Only a genuinely ADDED type (id not already in the graph) can change an existing reference's
@@ -132,10 +134,22 @@ def _java_displaced_caller_files(writer: GraphWriter, proj_id: str, emit_raws) -
     # Match the shared :Entity label (every node carries it) so this is an id-INDEX seek over just the
     # emitted ids, not a full-graph scan -- the hook runs on every Java edit, including body-only ones.
     existing = {str(tid) for (tid,) in writer.ro_query(
-        f"MATCH (t:{SHARED_NODE_LABEL}) WHERE t.id IN $ids RETURN t.id", {"ids": [t for t, _ in defined]}).result_set}
+        f"MATCH (t:{SHARED_NODE_LABEL}) WHERE t.id IN $ids RETURN t.id",
+        {"ids": [t for t, _ in defined] + [m for m, _ in methods]}).result_set}
     added_names = {name for tid, name in defined if tid not in existing}
+    # (c) An overload ADDED to an existing type can be a better fit for a call already bound to a
+    # same-named method -- here or on a super/subtype (`f(String)` beside `f(Object)`) -- so revisit
+    # the files calling a project method of that name, as a full resolve would re-select.
+    added_methods = sorted({name for mid, name in methods
+                            if mid not in existing and mid[: mid.rfind(".method.")] in existing})
+    overload_callers: set[str] = set()
+    if added_methods:
+        overload_callers = {str(fid) for (fid,) in writer.ro_query(
+            "MATCH (f:File)-[:DEFINES]->(:Method)-[:CALLS]->(m:Method) "
+            "WHERE m.name IN $names AND m.id >= $lo AND m.id < $hi RETURN DISTINCT f.id",
+            {"names": added_methods, "lo": lo, "hi": hi}).result_set if fid is not None}
     if not added_names:
-        return set()
+        return overload_callers
     names = list(added_names)
     # (a) Files whose definitions reference a project type of that simple name via a TYPE edge. The
     # referencing source is a Type (EXTENDS/IMPLEMENTS -> its own DEFINED_IN file) or a Method/Field
@@ -160,7 +174,7 @@ def _java_displaced_caller_files(writer: GraphWriter, proj_id: str, emit_raws) -
         "AND t.id >= $lo AND t.id < $hi RETURN DISTINCT f.id",
         {"names": names, "lo": lo, "hi": hi},
     ).result_set
-    return out | {str(fid) for (fid,) in ctor_rows if fid is not None}
+    return out | {str(fid) for (fid,) in ctor_rows if fid is not None} | overload_callers
 
 
 def _java_defined_symbol_ids(raw, proj_id: str) -> list[tuple[str, str]]:
@@ -219,29 +233,58 @@ def read_java_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], n
     ).result_set:
         ctor_by_type.setdefault(str(tid), str(mid))
 
-    for tid, label, tname, qn, module in writer.ro_query(
+    # A stub's project supertypes, so overload selection sees its inherited methods (as the full
+    # resolve does from the raw type's extends/implements).
+    supers_by_type: dict[str, list[str]] = {}
+    for tid, sname in writer.ro_query(
+        "MATCH (file:File)-[:DEFINES]->(t)-[:EXTENDS|IMPLEMENTS]->(s) WHERE file.id IN $fids "
+        "RETURN t.id, s.name", {"fids": seed_file_ids},
+    ).result_set:
+        if sname is not None:
+            supers_by_type.setdefault(str(tid), []).append(str(sname))
+
+    for tid, label, tname, qn, module, tparams in writer.ro_query(
         f"MATCH (file:File)-[:DEFINES]->(t) WHERE file.id IN $fids "
         f"AND (t:Class OR t:Interface OR t:Enum OR t:Record) "
-        f"RETURN DISTINCT t.id, {semantic_label('t')}, t.name, t.qualified_name, t.module", {"fids": seed_file_ids},
+        f"RETURN DISTINCT t.id, {semantic_label('t')}, t.name, t.qualified_name, t.module, t.type_parameters",
+        {"fids": seed_file_ids},
     ).result_set:
         tid, label, tname = str(tid), str(label), str(tname)
         qn = str(qn) if qn is not None else tname
         pkg = qn.rsplit(".", 1)[0] if "." in qn else ""
         idx.type_index.setdefault(tname, []).append(
-            resolution.make_type_stub(tid, label, tname, pkg, str(module) if module is not None else "", ctor_by_type.get(tid))
+            resolution.make_type_stub(tid, label, tname, pkg, str(module) if module is not None else "",
+                                      ctor_by_type.get(tid), sorted(supers_by_type.get(tid, [])),
+                                      [str(t) for t in (tparams or [])])
         )
 
     # method_index carries the owner type's module (via t.module) so an incremental resolve biases
     # same-module method binding exactly as the full resolve does (keeps two modules' same-package
     # methods from cross-binding).
-    for mname, owner_id, mid, qn, module in writer.ro_query(
+    for mname, owner_id, mid, qn, module, rtype in writer.ro_query(
         "MATCH (file:File)-[:DEFINES]->(m:Method), (t)-[:HAS_METHOD]->(m) "
-        "WHERE file.id IN $fids RETURN m.name, t.id, m.id, t.qualified_name, t.module", {"fids": seed_file_ids},
+        "WHERE file.id IN $fids RETURN m.name, t.id, m.id, t.qualified_name, t.module, m.return_type",
+        {"fids": seed_file_ids},
     ).result_set:
         qn = str(qn) if qn is not None else ""
         pkg = qn.rsplit(".", 1)[0] if "." in qn else ""
         idx.method_index.setdefault(str(mname), []).append(
             (str(owner_id), str(mid), pkg, str(module) if module is not None else ""))
+        if rtype:
+            idx.return_types[str(mid)] = str(rtype)
+
+    # Declared parameter types and varargs, which overload selection reads off a raw method in a full
+    # resolve (the lower-cased method id can't tell `Float` from `float`, nor `T...` from `T`).
+    params: dict[str, dict[int, str]] = {}
+    for mid, pos, ptype, is_varargs in writer.ro_query(
+        "MATCH (file:File)-[:DEFINES]->(m:Method)-[:HAS_PARAMETER]->(p:Parameter) WHERE file.id IN $fids "
+        "RETURN m.id, p.position, p.type, p.is_varargs", {"fids": seed_file_ids},
+    ).result_set:
+        params.setdefault(str(mid), {})[int(pos)] = str(ptype) if ptype is not None else ""
+        if is_varargs:
+            idx.varargs_ids.add(str(mid))
+    for mid, by_pos in params.items():
+        idx.param_types[mid] = [by_pos[i] for i in sorted(by_pos)]
     return idx
 
 

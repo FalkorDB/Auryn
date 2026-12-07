@@ -46,13 +46,17 @@ class RawCall:
     """The declared type of a `receiver` that is a local variable or parameter of the calling
     method (as written, e.g. "Gson", "List<String>"); None when the receiver isn't one (a field is
     looked up later, in resolution.py) or its type isn't written (`var`)."""
+    receiver_is_local: bool = False
+    """True when `receiver` names a local variable or parameter in scope at the call -- even one
+    whose type isn't written (`var`), which then shadows a same-named field."""
     chained: bool = False
     """True when the call HAS a receiver we can't name (a method chain `a().b()`, a field access
     `x.y.b()`, `super.b()`); False for a bare `b()` and for an identifier/`this` receiver."""
     receiver_chain: tuple | None = None
     """For a `chained` call, how its receiver is built when that is followable: `(base_kind,
-    base, steps)` with base_kind "new" (base = the created type), "var" (base = an identifier, its
-    local/param type in `receiver_type` when known) or "this", and steps = `[(method, arg_count)]`
+    base, steps[, base_type, base_is_local])` with base_kind "new" (base = the created type), "var"
+    (base = an identifier; when it is a local/parameter, its declared type -- None for `var` -- and
+    True follow) or "this", and steps = `[(method, arg_count)]`
     applied in order -- `new B().x().y()` calling `y` is ("new", "B", [("x", 0)]). None otherwise."""
     arg_count: int | None = None  # number of arguments; None = not captured (picks no overload)
     arg_types: list[str | None] = field(default_factory=list)

@@ -42,7 +42,7 @@ from auryn.core.home import (
     server_lock_path,
     store_db_path,
 )
-from auryn.core.platform_support import LOCAL_UNSUPPORTED_MESSAGE, local_backend_supported
+from auryn.core.platform_support import local_backend_supported, local_unsupported_message
 
 logger = logging.getLogger("auryn.server")
 
@@ -139,8 +139,8 @@ def ensure_server(backend: Backend | None = None) -> FalkorDBConfig:
             ssl=backend.ssl,
         )
 
-    if not local_backend_supported():  # native Windows: no POSIX redis-server / no fcntl
-        raise RuntimeError(LOCAL_UNSUPPORTED_MESSAGE)
+    if not local_backend_supported():  # no falkordb-lite here (Windows, x86_64 macOS, old glibc)
+        raise RuntimeError(local_unsupported_message())
 
     info = _read_server_info()
     if _live(info):
@@ -201,8 +201,8 @@ def run_server(port: int | None = None, db_path: str | None = None) -> None:
     """The daemon body (``auryn serve``): start the bundled falkordb-lite server on a
     (random, loopback-only) port, publish the rendezvous file, and block until terminated.
     Normally spawned detached by :func:`ensure_server`; runnable directly to inspect/debug."""
-    if not local_backend_supported():  # native Windows: no POSIX redis-server / no fcntl
-        raise RuntimeError(LOCAL_UNSUPPORTED_MESSAGE)
+    if not local_backend_supported():  # no falkordb-lite here (Windows, x86_64 macOS, old glibc)
+        raise RuntimeError(local_unsupported_message())
     port = port or _free_port()
     db = Path(db_path) if db_path else store_db_path()
     db.parent.mkdir(parents=True, exist_ok=True)
@@ -211,7 +211,7 @@ def run_server(port: int | None = None, db_path: str | None = None) -> None:
     # policy as the live-DB drivers -- a remote-only machine never needs it.
     from auryn.core.plugins import ensure_importable
 
-    module = ensure_importable("redislite.falkordb_client", "falkordblite>=0.10")
+    module = ensure_importable("redislite.falkordb_client", "falkordblite>=0.13.1")
     server = module.FalkorDB(str(db), serverconfig={"port": str(port), "bind": _LOOPBACK})
     server.list_graphs()  # force the round-trip that confirms the server is actually up
     server_pid = getattr(getattr(server, "connection", None), "pid", None)  # the redis-server pid

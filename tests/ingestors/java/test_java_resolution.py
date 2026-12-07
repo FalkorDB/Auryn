@@ -395,3 +395,176 @@ def test_chain_on_an_external_type_never_binds_to_a_project_method():
     })
     assert not any("mapper" in t for t in _calls_from(edges, "use.method.f(java.util.list<string>)"))
     assert not any("mapper" in t for t in _calls_from(edges, "use.method.g()"))
+
+
+# -- review follow-ups: JLS phases, scoping, receivers ------------------------------------
+
+_SINK = ("package p; public class Sink {"
+         " public void put(String s) {} public void put(int i) {} public void put(Object o) {}"
+         " }")
+
+
+def test_two_overloads_called_on_one_line_are_two_calls():
+    _, edges = _resolve({"p/Sink.java": _SINK, "p/Use.java": (
+        "package p; public class Use { void f(Sink s) { s.put(\"x\"); s.put(1); } }")})
+    assert _calls_from(edges, "use.method.f(sink)") == {
+        "p.class.sink.method.put(string)", "p.class.sink.method.put(int)"}
+
+
+def test_inherited_overload_is_selected_over_the_subtype_one():
+    _, edges = _resolve({
+        "p/Base.java": "package p; public class Base { public void f(String s) {} }",
+        "p/Child.java": "package p; public class Child extends Base { public void f(Object o) {} }",
+        "p/Use.java": "package p; public class Use { void g(Child c) { c.f(\"x\"); c.f(1); } }",
+    })
+    assert _calls_from(edges, "use.method.g(child)") == {
+        "p.class.base.method.f(string)", "p.class.child.method.f(object)"}
+
+
+def test_primitive_widening_is_directional_and_precedes_boxing():
+    _, edges = _resolve({
+        "p/W.java": (
+            "package p; public class W {"
+            " public void a(int i) {} public void a(Object o) {}"
+            " public void b(int i) {} public void b(float f) {}"
+            " public void c(Float f) {} public void c(double d) {}"
+            " }"),
+        "p/Use.java": (
+            "package p; public class Use {"
+            " void ch(W w) { w.a('x'); }"
+            " void lg(W w) { w.b(1L); }"
+            " void fl(W w) { w.c(1.0f); }"
+            " }"),
+    })
+    assert _calls_from(edges, "use.method.ch(w)") == {"p.class.w.method.a(int)"}  # char widens to int
+    assert _calls_from(edges, "use.method.lg(w)") == {"p.class.w.method.b(float)"}  # long can't narrow to int
+    assert _calls_from(edges, "use.method.fl(w)") == {"p.class.w.method.c(double)"}  # widening before boxing
+
+
+def test_variable_arity_arguments_are_type_checked():
+    _, edges = _resolve({
+        "p/L.java": (
+            "package p; public class L {"
+            " public void log(String... s) {} public void log(int... i) {}"
+            " }"),
+        "p/Use.java": (
+            "package p; public class Use {"
+            " void one(L l) { l.log(\"x\"); }"
+            " void two(L l) { l.log(\"a\", \"b\"); }"
+            " void ints(L l) { l.log(1, 2); }"
+            " void arr(L l, String[] xs) { l.log(xs); }"
+            " }"),
+    })
+    assert _calls_from(edges, "use.method.one(l)") == {"p.class.l.method.log(string)"}
+    assert _calls_from(edges, "use.method.two(l)") == {"p.class.l.method.log(string)"}
+    assert _calls_from(edges, "use.method.ints(l)") == {"p.class.l.method.log(int)"}
+    assert _calls_from(edges, "use.method.arr(l,string[])") == {"p.class.l.method.log(string)"}
+
+
+def test_local_type_is_block_scoped_and_var_shadows_a_field():
+    _, edges = _resolve({
+        "p/A.java": "package p; public class A { public void run() {} }",
+        "p/B.java": "package p; public class B { public void run() {} }",
+        "p/Use.java": (
+            "package p; public class Use {"
+            " A x;"
+            " void f(boolean c) { if (c) { B x = new B(); x.run(); } x.run(); }"
+            " void g() { var x = pick(); x.run(); }"
+            " Object pick() { return null; }"
+            " }"),
+    })
+    assert _calls_from(edges, "use.method.f(boolean)") == {"p.class.b.method.run()", "p.class.a.method.run()"}
+    assert not any("run" in t for t in _calls_from(edges, "use.method.g()"))  # `var x` hides the field
+
+
+def test_varargs_parameter_is_an_array_inside_the_method():
+    _, edges = _resolve({
+        "p/Acc.java": "package p; public class Acc { public void accept(String s) {} public void accept(Object o) {} }",
+        "p/Use.java": "package p; public class Use { void f(Acc a, String... values) { a.accept(values); } }",
+    })
+    assert _calls_from(edges, "use.method.f(acc,string)") == {"p.class.acc.method.accept(object)"}
+
+
+def test_comments_in_an_argument_list_are_not_arguments():
+    _, edges = _resolve({
+        "p/Fl.java": "package p; public class Fl { public void set(Object a, boolean b) {} }",
+        "p/Use.java": "package p; public class Use { void f(Fl x, Object a) { x.set(a, /* flag */ true); } }",
+    })
+    assert _calls_from(edges, "use.method.f(fl,object)") == {"p.class.fl.method.set(object,boolean)"}
+
+
+def test_generic_receiver_resolves_on_its_outer_type():
+    _, edges = _resolve({
+        "p/JsonArray.java": "package p; public class JsonArray { public Object get(int i) { return null; } }",
+        "p/Use.java": (
+            "package p; public class Use {"
+            " Object f(java.util.List<JsonArray> xs) { return xs.get(0); }"
+            " int g(java.util.List<String> ys) { return ys.size(); }"
+            " }"),
+    })
+    assert not any("jsonarray" in t for t in _calls_from(edges, "use.method.f(java.util.list<jsonarray>)"))
+    assert any(t.endswith("java.util.List#size") for t in _calls_from(edges, "use.method.g(java.util.list<string>)"))
+
+
+def test_static_receiver_follows_the_files_import():
+    _, edges = _resolve({
+        "a/Service.java": "package a; public class Service { public static void run() {} }",
+        "b/Service.java": "package b; public class Service { public static void run() {} }",
+        "c/Use.java": "package c; import b.Service; public class Use { void f() { Service.run(); } }",
+    })
+    assert _calls_from(edges, "use.method.f()") == {"b.class.service.method.run()"}
+
+
+def test_static_call_on_an_external_type_never_binds_to_a_project_namesake():
+    _, edges = _resolve({
+        "p/Util.java": "package p; public class Util { public static int max(int a, int b) { return a; }"
+                       " public Object get(int i) { return null; } }",
+        "p/Use.java": (
+            "package p; public class Use {"
+            " int f() { return Math.max(1, 2); }"
+            " Object g(Object a) { return java.util.Arrays.asList(a).get(0); }"
+            " Object h(Object a) { return Arrays.asList(a).get(0); }"
+            " void i() { var xs = new java.util.ArrayList<String>(); xs.clear(); }"
+            " }"),
+        "p/Helper.java": "package p; public class Helper { public void clear() {} }",
+    })
+    assert not any("util" in t for t in _calls_from(edges, "use.method.f()"))
+    assert not any("util" in t for t in _calls_from(edges, "use.method.h(object)"))
+    assert not any("helper" in t for t in _calls_from(edges, "use.method.i()"))
+
+
+def test_chain_on_a_project_type_lacking_the_member_does_not_fall_back():
+    _, edges = _resolve({
+        "p/Foo.java": "package p; public class Foo { public Foo self() { return this; } }",
+        "p/Other.java": "package p; public class Other { public void bar() {} }",
+        "p/Use.java": "package p; public class Use { void f() { new Foo().self().bar(); } }",
+    })
+    assert not any("other" in t for t in _calls_from(edges, "use.method.f()"))
+
+
+def test_type_variable_parameter_is_not_rejected():
+    # E could be String here: f(E) vs f(Object) can't be told apart without inference -> no edge,
+    # rather than the Object overload by elimination.
+    _, edges = _resolve({
+        "p/Box.java": "package p; public class Box<E extends CharSequence> { public void f(E e) {} public void f(Object o) {} }",
+        "p/Use.java": "package p; public class Use { void g(Box<String> b) { b.f(\"x\"); } }",
+    })
+    assert not any(".f(" in t for t in _calls_from(edges, "use.method.g(box<string>)"))
+
+
+def test_array_and_number_supertypes_are_admitted():
+    _, edges = _resolve({
+        "p/K.java": (
+            "package p; public class K {"
+            " public void f(Cloneable c) {} public void f(Object o) {}"
+            " public void w(Number n) {} public void w(Object o) {}"
+            " }"),
+        "p/CustomNumber.java": "package p; public class CustomNumber extends Number {}",
+        "p/Use.java": (
+            "package p; public class Use {"
+            " void a(K k, String[] xs) { k.f(xs); }"
+            " void b(K k) { k.w(new CustomNumber()); }"
+            " }"),
+    })
+    assert _calls_from(edges, "use.method.a(k,string[])") == {"p.class.k.method.f(cloneable)"}
+    assert _calls_from(edges, "use.method.b(k)") == {"p.class.k.method.w(number)"}
