@@ -84,18 +84,24 @@ All notable changes to Auryn are documented here. The format is based on
   s.put(x)` used to edge to whichever project method was named `put`, or to nothing when the project
   had none. The fast pass now types an identifier receiver the way Java looks it up: a local or
   parameter in scope (`Foo x`, `final Foo x`, `var x = new Foo()` / `(Foo) y`, for-each, catch,
-  try-with-resources, typed lambda parameters, `instanceof` / `case` patterns; inner blocks shadow
-  outer names and fields), then a field, then a type name for a static `Type.m()`. The call binds to
-  that type's own method, or to an `extern://java/<fqcn>#<m>` placeholder when the type isn't in the
-  project (`Map<..> m; m.put(..)` -> `java.util.Map#put`). A receiver whose type can't be read from
-  its declaration (`var x = foo()`, an untyped lambda parameter, a type variable `T`) gets no edge
-  instead of a guess. A field typed `List<Store>` now resolves on `List`, not on `Store`. On gson's
-  main sources: 544 wrong project `CALLS` removed (e.g. `buffer.toString()` on a `StringBuilder`
-  went to `FieldAttributes.toString`), 307 correct ones added (`in.peek()` -> `JsonReader.peek`), and
-  434 more calls reach a JDK/external placeholder. An incremental resync re-resolves a caller left on
-  a bare-named placeholder (`extern://java/Store#put`, a same-package type with no import) when that
-  type is added to the project; this also fixes the same staleness for `new Store()` and
-  `Store.m()`.
+  try-with-resources, typed lambda parameters, `instanceof` / `case` patterns where the pattern
+  matched; inner blocks shadow outer names and fields), then a field declared on the calling class,
+  then a type name for a static `Type.m()`. The call binds to that type's method, or to the nearest
+  project supertype's (superclasses first, then interfaces), or to an `extern://java/<fqcn>#<m>`
+  placeholder when the type isn't in the project (`Map<..> m; m.put(..)` -> `java.util.Map#put`). A
+  type pinned by an import or written qualified (`import a.Store`, `java.util.List<..>`) binds only
+  the project type of that fqcn, never a same-named one in another package. A receiver whose type
+  can't be read from its declaration (`var x = foo()`, an untyped lambda parameter, a type variable
+  `T`, the enclosing class's too) gets no edge instead of a guess. A field inherited from a superclass
+  is not typed yet and keeps the old name match, as does a `CONSTANT_CASE` receiver (`LOG.info()`). A
+  field typed `List<Store>` now resolves on `List`, not on `Store`. On gson's main sources: 544 wrong
+  project `CALLS` removed (e.g. `buffer.toString()` on a `StringBuilder` went to
+  `FieldAttributes.toString`), 307 correct ones added (`in.peek()` -> `JsonReader.peek`), and 434 more
+  calls reach a JDK/external placeholder. An incremental resync re-resolves such a caller when the
+  receiver's type, or a supertype it was looked up on, is added, removed or re-parented, or gains or
+  loses the called method; it also re-resolves a caller left on a placeholder (`extern://java/Store#put`
+  or `extern://java/com.lib.Client#send`) when that type is added to the project, which fixes the same
+  staleness for `new Store()` and `Store.m()`.
 - **`ask` resolves a node id passed back to it.** When a name is ambiguous, `ask` lists candidates with `id=<id>` and says to "call again with one qualified name (or id)". Passing one of those ids back split it at the first `(`, so `ask` answered for a word from the parameter list instead: `who calls rust://..pending.method.get_node_attribute(nodeid,u16)` returned the callers of struct `NodeId`, and a Python `..func.dataset_dir(cache,sf)` answered for `cache`. `ask` now takes a written-out id whole, including parameter lists with spaces (`&dyn sink`), generic arity markers (``pagetree`1``), and an id wrapped in backticks or `(...)`. On the FalkorDB graph, 400 of 400 sampled callable ids now answer for the right node. Before the fix, the same sweep aborted on a query timeout.
 - **MCP: reading a graph that was never built returns the empty-graph hint, not a Redis error.** On a fresh install, or after a `FLUSHALL` wiped the graph (a dev server shared with test runs), the session's graph key does not exist. `locate` (its default text form), `related`, `get_entities`, `run_cypher` and the other read tools then failed with FalkorDB's `Invalid graph operation on empty key`, which gives an agent nothing to act on. They now answer with the hint `auryn_status` gives, which names the recovery step (`index_repository(path='.')`, or `list_graphs` when it is exposed). Only the JSON form of `locate` handled this before.
 - **Rust: a path call binds a project free function only when its leading segment names project code.** `fs::write(..)`, `env::var(..)` or `PH::make()` used to fall back to any project function with the same name (`tests::write`, `widgets::make`), whatever the path said. The path's leading segment now decides, as it already did for external placeholders. `crate::` or a project module (`util::sub::helper()`, `crate::util::helper()`) keeps functions whose module path fits the written one, or at a crate root, never ones inside differently named inline modules (`other::sub::helper`); `crate::f()` keeps crate-root functions only. `self::f()` and `super::f()` keep every same-named project function. All of these prefer the caller's own crate over another workspace crate's same-named function. A workspace crate (`native_deps::util::build()`) keeps that crate's functions whose module path fits the rest of the path; anything else, including `othercrate::util::helper()` when the project has a `util` module, goes to the external path, so `fs::write` becomes `extern://rust/fs::write`. A `use` alias of project code is spelled out first (`use crate::util as u; u::helper()`, `use crate as c; c::f()`, `use dep::util as u` for a workspace crate `dep`). A fully qualified `<T as Trait>::f()` no longer becomes a placeholder named after the whole `<..>` text. On FalkorDB this removes 98 wrong internal CALLS edges, and internal-edge precision against rust-analyzer goes from 0.941 to 0.950 with recall unchanged. On an incremental resync, each such call is re-resolved when the project gains or loses what decided it, even when it was dropped or bound to a fallback: each callable records the module and function names its path calls were decided by (an internal `_path_refs` property), and adding or removing a module, removing a type, adding or removing a workspace crate, or adding a free function, of one of those names pulls the caller; adding a module or type also re-resolves callers on an `extern://rust/<name>::..` placeholder, and adding a function to a workspace crate re-resolves callers of that crate's matching placeholders. Not followed: a function re-exported by `pub use` (`util::f()` for `pub use self::inner::f` in `util`) is not bound to it, and may stay unbound or fall back to a same-named crate-root function.

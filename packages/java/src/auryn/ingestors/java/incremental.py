@@ -101,7 +101,47 @@ def _java_satisfied_linkage_keys(raws) -> set[str]:
     return out
 
 
-def _java_displaced_caller_files(writer: GraphWriter, proj_id: str, emit_raws, _removed_file_ids=()) -> set[str]:
+def _recv_ref_caller_files(writer: GraphWriter, proj_id: str, emit_raws, after: list, removed_file_ids: list[str]) -> set[str]:
+    """Files defining a method whose typed-receiver calls an edit can re-decide without touching an edge
+    they have (resolution._emit_method's `_recv_refs`): `s.put()` on a `Store` that lacks `put` has no
+    edge; one bound to `Base.put` through `Child extends Base` has none to `Child`. Pull those whose
+    `_recv_refs` hold a key the edit changes:
+
+    - `Name#*` for a type of that name the edit adds or removes, or whose superclass / interfaces change;
+    - `Name#m` for a method name a surviving type gains or loses.
+
+    `after` = the `_Entry`s the emit files define; the graph is still the pre-edit one here."""
+    lo, hi = proj_id + "/", proj_id + "/" + chr(0xFFFF)
+    touched = sorted({ids.file_id(proj_id, raw.path) for raw in emit_raws} | set(removed_file_ids))
+    before: dict[str, tuple[str, str | None, tuple, set[str]]] = {}  # type id -> (name, superclass, interfaces, methods)
+    if touched:
+        for tid, name, sup, ifaces, methods in writer.ro_query(
+            "MATCH (f:File)-[:DEFINES]->(t) WHERE f.id IN $fids AND (t:Class OR t:Interface OR t:Enum OR t:Record) "
+            "OPTIONAL MATCH (t)-[:HAS_METHOD]->(m:Method) "
+            "RETURN t.id, t.name, t.superclass, t.interfaces, collect(m.name)", {"fids": touched},
+        ).result_set:
+            before[str(tid)] = (str(name), sup or None, tuple(ifaces or ()), {str(n) for n in methods})
+    now = {e.type_id: (e.name, e.raw_type.superclass or None, tuple(e.raw_type.interfaces),
+                       {m.name for m in e.raw_type.methods}) for e in after}
+    prefixes: set[str] = set()
+    keys: set[str] = set()
+    for tid in before.keys() | now.keys():
+        old, new = before.get(tid), now.get(tid)
+        if old is None or new is None or old[1:3] != new[1:3]:
+            prefixes.add(f"{(old or new)[0]}#")
+        else:
+            keys.update(f"{new[0]}#{m}" for m in old[3] ^ new[3])
+    if not prefixes and not keys:
+        return set()
+    return {str(fid) for (fid,) in writer.ro_query(
+        "MATCH (x:Method) WHERE x.id >= $lo AND x.id < $hi AND x._recv_refs IS NOT NULL "
+        "AND any(r IN x._recv_refs WHERE r IN $keys OR any(p IN $prefixes WHERE r STARTS WITH p)) "
+        "MATCH (f:File)-[:DEFINES]->(x) RETURN DISTINCT f.id",
+        {"lo": lo, "hi": hi, "keys": sorted(keys), "prefixes": sorted(prefixes)},
+    ).result_set}
+
+
+def _java_displaced_caller_files(writer: GraphWriter, proj_id: str, emit_raws, removed_file_ids=()) -> set[str]:
     """Finding-3 displacement (ADR 0005): a newly-ADDED type can out-bias a reference already bound to
     a DIFFERENT type of the same SIMPLE NAME. The resolver matches by simple name with a precedence --
     same-module+package, then same-package, then same-module, then any (by id) -- so adding `Helper`
@@ -115,19 +155,29 @@ def _java_displaced_caller_files(writer: GraphWriter, proj_id: str, emit_raws, _
     guess) makes it correct across every precedence tier at once -- a root-scoped caller, a same-module
     caller in another package, a cross-module caller -- and precise: only files that actually reference
     the name are pulled. A no-op when the edit adds no NEW type (a body edit keeps the same id, so it's
-    excluded) or when nothing references the added name."""
+    excluded) or when nothing references the added name.
+
+    Also pulls, for any edit, the callers whose typed-receiver calls it re-decides without an edge to
+    follow (_recv_ref_caller_files)."""
     lo, hi = proj_id + "/", proj_id + "/" + chr(0xFFFF)
-    # (type_id, simple name) of every type the emit set defines (nested included).
-    defined: list[tuple[str, str]] = []
+    # Every type the emit set defines (nested included), and its qualified name as a source writes it
+    # (`p.Outer.Inner` for a nested type).
+    after: list = []
+    dotted: dict[str, str] = {}
     for raw in emit_raws:
         module = javamod.module_for_path(raw.path)
         scope_root = resolution._scope_root(proj_id, module)
         entries: list = []
         for rt in raw.types:
             resolution._flatten(rt, "", scope_root, None, raw.package, entries, module)
-        defined.extend((e.type_id, e.name) for e in entries)
+        for e in entries:
+            outer = dotted.get(e.parent_type_id) if e.parent_type_id else (e.package or None)
+            dotted[e.type_id] = f"{outer}.{e.name}" if outer else e.name
+        after.extend(entries)
+    defined = [(e.type_id, e.name) for e in after]
+    out = _recv_ref_caller_files(writer, proj_id, emit_raws, after, list(removed_file_ids))
     if not defined:
-        return set()
+        return out
     # Only a genuinely ADDED type (id not already in the graph) can change an existing reference's
     # preferred target; a body edit reuses the id, so it's skipped -- no needless reparse (PR #9 #3).
     # Match the shared :Entity label (every node carries it) so this is an id-INDEX seek over just the
@@ -136,7 +186,7 @@ def _java_displaced_caller_files(writer: GraphWriter, proj_id: str, emit_raws, _
         f"MATCH (t:{SHARED_NODE_LABEL}) WHERE t.id IN $ids RETURN t.id", {"ids": [t for t, _ in defined]}).result_set}
     added_names = {name for tid, name in defined if tid not in existing}
     if not added_names:
-        return set()
+        return out
     names = list(added_names)
     # (a) Files whose definitions reference a project type of that simple name via a TYPE edge. The
     # referencing source is a Type (EXTENDS/IMPLEMENTS -> its own DEFINED_IN file) or a Method/Field
@@ -150,7 +200,7 @@ def _java_displaced_caller_files(writer: GraphWriter, proj_id: str, emit_raws, _
         "RETURN f1.id, f2.id",
         {"names": names, "lo": lo, "hi": hi},
     ).result_set
-    out = {str(fid) for row in rows for fid in row if fid is not None}
+    out |= {str(fid) for row in rows for fid in row if fid is not None}
     # (b) Constructor-ONLY callers: `new X()` is a CALLS to X's constructor Method, NOT a DEPENDS_ON,
     # so a method that merely constructs X (no field/param/extends of it) is invisible to (a). Follow
     # the CALLS through the constructor's owning type to the caller's file (PR #9 follow-up #1).
@@ -162,12 +212,15 @@ def _java_displaced_caller_files(writer: GraphWriter, proj_id: str, emit_raws, _
         {"names": names, "lo": lo, "hi": hi},
     ).result_set
     out |= {str(fid) for (fid,) in ctor_rows if fid is not None}
-    # (c) Callers of a BARE-named placeholder: a type the caller couldn't qualify (a same-package type
-    # with no import, or one reached only via a wildcard import) is keyed `extern://java/<Name>#<m>`,
-    # which no real definition's fqcn linkage key satisfies -- so adding `Name` to the project would
-    # leave the caller on the stale placeholder while a full resolve binds it (a typed local/field/
-    # parameter receiver, a static `Name.m()`, or `new Name()`). An id-range seek per added name.
-    bare = [(ids.extern_method_key(f"{n}#"), ids.extern_method_key(f"{n}#") + chr(0xFFFF)) for n in names]
+    # (c) Callers of a placeholder under an added type: one the caller couldn't qualify (a same-package
+    # type with no import, or one reached only via a wildcard import) is keyed `extern://java/<Name>#<m>`,
+    # which no real definition's fqcn linkage key satisfies; one under the type's fqcn
+    # (`extern://java/p.Name#<m>`, an imported or qualified type) is satisfied only when the added type
+    # declares a public/protected `m`. Either way a full resolve now binds the call to the project type
+    # (or drops it: a missing member, an absent constructor) while the caller would stay on the stale
+    # placeholder. An id-range seek per added name and per added type's fqcn.
+    prefixes = set(names) | {dotted[tid] for tid, _ in defined if tid not in existing}
+    bare = [(ids.extern_method_key(f"{n}#"), ids.extern_method_key(f"{n}#") + chr(0xFFFF)) for n in sorted(prefixes)]
     bare_rows = writer.ro_query(
         # `WITH DISTINCT ph` is load-bearing: without it FalkorDB's planner drops the range filter's
         # rows once the second MATCH is joined (returns nothing).
@@ -235,16 +288,18 @@ def read_java_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], n
     ).result_set:
         ctor_by_type.setdefault(str(tid), str(mid))
 
-    for tid, label, tname, qn, module in writer.ro_query(
+    for tid, label, tname, qn, module, sup, ifaces in writer.ro_query(
         f"MATCH (file:File)-[:DEFINES]->(t) WHERE file.id IN $fids "
         f"AND (t:Class OR t:Interface OR t:Enum OR t:Record) "
-        f"RETURN DISTINCT t.id, {semantic_label('t')}, t.name, t.qualified_name, t.module", {"fids": seed_file_ids},
+        f"RETURN DISTINCT t.id, {semantic_label('t')}, t.name, t.qualified_name, t.module, t.superclass, t.interfaces",
+        {"fids": seed_file_ids},
     ).result_set:
         tid, label, tname = str(tid), str(label), str(tname)
         qn = str(qn) if qn is not None else tname
         pkg = qn.rsplit(".", 1)[0] if "." in qn else ""
         idx.type_index.setdefault(tname, []).append(
-            resolution.make_type_stub(tid, label, tname, pkg, str(module) if module is not None else "", ctor_by_type.get(tid))
+            resolution.make_type_stub(tid, label, tname, pkg, str(module) if module is not None else "", ctor_by_type.get(tid),
+                                      superclass=str(sup) if sup else None, interfaces=[str(i) for i in ifaces or ()])
         )
 
     # method_index carries the owner type's module (via t.module) so an incremental resolve biases
