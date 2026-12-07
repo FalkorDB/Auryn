@@ -1,9 +1,10 @@
-Licenses of the libraries bundled into vivagraph.min.js (VivaGraph 1.0.0-alpha.3),
-reproduced verbatim from each project's repository. VivaGraph's own license and the
-notices for gl-matrix and bezier-easing are in vivagraph.LICENSE.txt, next to this file.
+Licenses of the libraries bundled into vivagraph.min.js (VivaGraph 1.0.0-alpha.3), reproduced
+verbatim from the exact versions VivaGraph's package-lock.json resolves at that release. VivaGraph's
+own license and the notices for gl-matrix and bezier-easing are in vivagraph.LICENSE.txt, next to
+this file.
 
 ==============================================================================
-ngraph.forcelayout (MIT) -- https://github.com/anvaka/ngraph.forcelayout
+ngraph.forcelayout commit e9430f79dfbf (MIT) -- https://github.com/anvaka/ngraph.forcelayout
 ==============================================================================
 
 MIT License
@@ -29,12 +30,12 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-w-gl (MIT) -- https://github.com/anvaka/w-gl
+w-gl 0.21.1 (MIT) -- https://github.com/anvaka/w-gl
 ==============================================================================
 
 The MIT License (MIT)
 
-Copyright (c) 2017-2026 Andrei Kashcha
+Copyright (c) 2017-2023 Andrei Kashcha
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -55,12 +56,12 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-amator (MIT) -- https://github.com/anvaka/amator
+amator 1.1.0 (MIT) -- https://github.com/anvaka/amator
 ==============================================================================
 
 The MIT License (MIT)
 
-Copyright (c) 2016-2026 Andrei Kashcha
+Copyright (c) 2016 Andrei Kashcha
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -81,12 +82,12 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-ngraph.merge (MIT) -- https://github.com/anvaka/ngraph.merge
+ngraph.merge 1.0.0 (MIT) -- https://github.com/anvaka/ngraph.merge
 ==============================================================================
 
 The MIT License (MIT)
 
-Copyright (c) 2013-2026 Andrei Kashcha
+Copyright (c) 2013-2019 Andrei Kashcha
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -107,7 +108,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-ngraph.graph (BSD-3-Clause) -- https://github.com/anvaka/ngraph.graph
+ngraph.graph 20.1.2 (BSD-3-Clause) -- https://github.com/anvaka/ngraph.graph
 ==============================================================================
 
 Copyright (c) 2013 - 2026, Andrei Kashcha
@@ -139,10 +140,10 @@ ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ==============================================================================
-ngraph.events (BSD-3-Clause) -- https://github.com/anvaka/ngraph.events
+ngraph.events 1.4.0 (BSD-3-Clause) -- https://github.com/anvaka/ngraph.events
 ==============================================================================
 
-Copyright (c) 2013-2026 Andrei Kashcha
+Copyright (c) 2013-2025 Andrei Kashcha
 All rights reserved.
 
 Redistribution and use in source and binary forms, with or without modification,
@@ -171,10 +172,10 @@ ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ==============================================================================
-ngraph.random (BSD-3-Clause) -- https://github.com/anvaka/ngraph.random
+ngraph.random 1.2.0 (BSD-3-Clause) -- https://github.com/anvaka/ngraph.random
 ==============================================================================
 
-Copyright (c) 2013-2026, Andrei Kashcha
+Copyright (c) 2013-2025, Andrei Kashcha
 All rights reserved.
 
 Redistribution and use in source and binary forms, with or without modification,

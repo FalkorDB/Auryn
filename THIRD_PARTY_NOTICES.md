@@ -18,17 +18,19 @@ Kashcha, vendored as a prebuilt bundle.
 
 The bundle includes these libraries:
 
-| Library | Author | License |
-|---|---|---|
-| [ngraph.forcelayout](https://github.com/anvaka/ngraph.forcelayout) | Andrei Kashcha | MIT |
-| [w-gl](https://github.com/anvaka/w-gl) | Andrei Kashcha | MIT |
-| [amator](https://github.com/anvaka/amator) | Andrei Kashcha | MIT |
-| [ngraph.merge](https://github.com/anvaka/ngraph.merge) | Andrei Kashcha | MIT |
-| [ngraph.graph](https://github.com/anvaka/ngraph.graph) | Andrei Kashcha | BSD-3-Clause |
-| [ngraph.events](https://github.com/anvaka/ngraph.events) | Andrei Kashcha | BSD-3-Clause |
-| [ngraph.random](https://github.com/anvaka/ngraph.random) | Andrei Kashcha | BSD-3-Clause |
-| [gl-matrix](https://github.com/toji/gl-matrix) | Brandon Jones, Colin MacKenzie IV | MIT |
-| [bezier-easing](https://github.com/gre/bezier-easing) | Gaëtan Renaudeau | MIT |
+| Library | Version | Author | License |
+|---|---|---|---|
+| [ngraph.forcelayout](https://github.com/anvaka/ngraph.forcelayout) | commit e9430f7 | Andrei Kashcha | MIT |
+| [w-gl](https://github.com/anvaka/w-gl) | 0.21.1 | Andrei Kashcha | MIT |
+| [amator](https://github.com/anvaka/amator) | 1.1.0 | Andrei Kashcha | MIT |
+| [ngraph.merge](https://github.com/anvaka/ngraph.merge) | 1.0.0 | Andrei Kashcha | MIT |
+| [ngraph.graph](https://github.com/anvaka/ngraph.graph) | 20.1.2 | Andrei Kashcha | BSD-3-Clause |
+| [ngraph.events](https://github.com/anvaka/ngraph.events) | 1.4.0 | Andrei Kashcha | BSD-3-Clause |
+| [ngraph.random](https://github.com/anvaka/ngraph.random) | 1.2.0 | Andrei Kashcha | BSD-3-Clause |
+| [gl-matrix](https://github.com/toji/gl-matrix) | via w-gl | Brandon Jones, Colin MacKenzie IV | MIT |
+| [bezier-easing](https://github.com/gre/bezier-easing) | via w-gl | Gaëtan Renaudeau | MIT |
 
-When updating the bundle, replace all three files together and copy the license texts from the new
-release.
+When updating the bundle, update all four together: `vivagraph.min.js`, `vivagraph.LICENSE.txt` (the
+new release's `LICENSE` + `THIRD-PARTY-NOTICES.md`), `vivagraph.bundled-licenses.txt` (each bundled
+library's license at the version the release's `package-lock.json` resolves), and this file (version and
+table).
