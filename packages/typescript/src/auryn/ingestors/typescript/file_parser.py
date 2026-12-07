@@ -347,6 +347,96 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                         method = _string_literal(val).upper()
         return (url or None), method
 
+    def _callable_ref_name(node) -> str | None:
+        """Simple name of a callable REFERENCE value: `fn` -> 'fn'; `a.b.Handler` -> 'Handler';
+        `X.Handler.bind(this)` -> 'Handler'; `handler as Handler` / `(handler)` / `handler!` -> 'handler'
+        (TS wrappers). Anonymous arrow/function -> None. Note `.call(...)`/`.apply(...)` INVOKE the callable
+        (the value is its return, e.g. a factory result), so they are NOT bound references and stay None."""
+        while node is not None and node.type in _TRANSPARENT_CALLEES:  # `h as T`, `(h)`, `h!`, `<T>h`
+            node = next((c for c in node.named_children if c.type in _CALLEE_EXPR_NODES), None)
+        if node is not None and node.type == "call_expression":  # unwrap `handler.bind(this)` only
+            callee = field(node, "function")
+            if (callee is not None and callee.type == "member_expression"
+                    and txt(field(callee, "property")) == "bind"):
+                node = field(callee, "object")
+            else:
+                return None
+        if node is None:
+            return None
+        if node.type == "identifier":
+            return txt(node)
+        if node.type == "member_expression":
+            prop = field(node, "property")
+            return txt(prop) if prop is not None else None
+        return None  # arrow_function / function_expression (anonymous) / anything else
+
+    def _unwrap_arg(node):
+        """Peel TS transparent wrappers off a positional arg so the object gate and the descriptor see
+        through them: `({m: fn})` -> the object; `pkg.Foo.service as any` -> the member expression. The
+        value is the first named child (skipping any leading comment), except `<T>x` (type_assertion)
+        where it is the last."""
+        while node is not None and node.type in _TRANSPARENT_CALLEES:
+            kids = [c for c in node.named_children if c.type != "comment"]
+            if not kids:
+                return None
+            node = kids[-1] if node.type == "type_assertion" else kids[0]
+        return node
+
+    def _handler_args(call_node) -> tuple[list, str | None]:
+        """Handlers REGISTERED by a call that passes an object-literal of callables -- the gRPC
+        `server.addService(desc, {method: fn})` shape (and config objects with callback values).
+        Returns `([(binding, handler_name)], register-target text)`, where the target is the first
+        argument that is neither the handler object nor an inline function -- the gRPC service descriptor
+        (`pkg.Foo.service`), an HTTP route, an event name. Named callables only; the gate (an object arg
+        must be present) keeps the arg walk off the hot path of ordinary calls."""
+        args = field(call_node, "arguments")
+        if args is None:
+            return [], None
+        pos = [u for a in args.children
+               if a.type not in (",", "(", ")", "comment") and (u := _unwrap_arg(a)) is not None]
+        if not any(a.type == "object" for a in pos):
+            return [], None
+        bindings: dict[str, str] = {}
+        order: list[str] = []
+        target = None
+        for a in pos:
+            if a.type == "object":
+                # Resolve each key to its LAST value within this object (JS semantics). The last value is
+                # tracked even when it has no callable name (an anonymous `() => {}` or a factory call), so a
+                # duplicate that shadows a named handler with a non-nameable one correctly links NOTHING.
+                last: dict[str, str | None] = {}
+                seq: list[str] = []
+                for prop in a.children:
+                    if prop.type == "spread_element":
+                        # `{...other}` can inject or overwrite ANY key, so every key declared BEFORE it is
+                        # now uncertain -> drop them. Keys declared AFTER the spread still win, so they are
+                        # recorded normally below (another spread would drop them again).
+                        last.clear()
+                        seq.clear()
+                        continue
+                    key = val = None
+                    if prop.type == "pair":
+                        key = txt(field(prop, "key")).strip("\"'`")
+                        val = _callable_ref_name(field(prop, "value"))  # None if anonymous / not a reference
+                    elif prop.type in ("shorthand_property_identifier", "shorthand_property_identifier_pattern"):
+                        key = txt(prop) or None
+                        val = key
+                    if key:
+                        if key not in last:
+                            seq.append(key)
+                        last[key] = val  # last occurrence wins, even when it is None
+                for key in seq:
+                    if last[key]:
+                        if key not in bindings:
+                            order.append(key)
+                        bindings[key] = last[key]
+                    elif key in bindings:  # a later object re-declared the key with a non-nameable value
+                        del bindings[key]
+                        order.remove(key)
+            elif target is None and a.type not in ("arrow_function", "function_expression"):
+                target = txt(a)  # skip a leading inline callable; the descriptor is the first non-callable arg
+        return [(k, bindings[k]) for k in order], (target or None)
+
     def _configured_client_vars() -> frozenset[str]:
         """Names bound to a configured HTTP client -- `const api = axios.create(...)` -- so a later
         `api.get(...)` counts as HTTP. Precise (only axios.create), so no false positive on any x.get()."""
@@ -403,9 +493,11 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                         http_url = http_method = None
                         if not is_new and _is_http_idiom(nm, recv, http_client_vars):  # gate the arg walk (perf)
                             http_url, http_method = _http_request(n, nm)
+                        handler_args, register_target = ([], None) if is_new else _handler_args(n)
                         out.append(RawCall(name=nm, receiver=recv, is_new=is_new, http_url=http_url,
                                            http_method=http_method, line=line, col=col,
-                                           member_callee=callee is not None and callee.type == "member_expression"))
+                                           member_callee=callee is not None and callee.type == "member_expression",
+                                           handler_args=handler_args, register_target=register_target))
             elif n.type in _JSX_ELEMENTS:
                 tag = field(n, "name")
                 if _is_component_tag(tag):

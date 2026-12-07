@@ -24,6 +24,8 @@ import importlib
 import importlib.metadata
 import logging
 import os
+import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -157,13 +159,18 @@ def ensure_importable(module: str, pip_spec: str | None = None, *, auto_install:
     packaging extra without the file-based ingestors ever carrying them: a lean install omits
     them, and the first live run pulls just the one needed -- no manual pip step. The pip spec
     is always hardcoded by the caller (never derived from untrusted input), so the security
-    posture matches install_plugin (see module docstring)."""
+    posture matches install_plugin (see module docstring).
+
+    A spec with a `>=` floor is also enforced on an install that is already there: an older
+    version is upgraded (same opt-out), or, when that is off or fails, kept with a warning naming
+    the upgrade -- e.g. falkordblite below 0.13.1 can't start its server on Ubuntu 22.04."""
+    spec = pip_spec or module
+    _ensure_version_floor(spec, auto_install, module)
     try:
         return importlib.import_module(module)
     except ImportError:
         pass
 
-    spec = pip_spec or module
     if not auto_install_enabled(auto_install):
         raise ImportError(
             f"'{module}' is required for this ingestor but is not installed, and auto-install "
@@ -176,3 +183,80 @@ def ensure_importable(module: str, pip_spec: str | None = None, *, auto_install:
             f"manually with:  pip install '{spec}'."
         )
     return importlib.import_module(module)
+
+
+def _version_floor(spec: str) -> tuple[str, tuple[int, ...]] | None:
+    """(distribution, floor) for a plain `name>=X.Y.Z` spec; None for anything else (no floor,
+    or a form this deliberately simple check doesn't parse -- those are never enforced)."""
+    match = re.fullmatch(r"\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*>=\s*(\d+(?:\.\d+)*)\s*", spec)
+    if not match:
+        return None
+    return match.group(1), tuple(int(part) for part in match.group(2).split("."))
+
+
+def _satisfies(version: str, minimum: tuple[int, ...]) -> bool:
+    """Whether `version` meets the `>=` floor `minimum`, by its numeric release. As in PEP 440, a
+    pre-release or dev build of the floor release itself ('0.13.1rc1', '0.13.1.dev2' for >=0.13.1)
+    is below it; a post-release ('0.13.1.post1') or local build ('0.13.1+abc') is not."""
+    match = re.match(r"\d+(?:\.\d+)*", version)
+    if not match:
+        return False
+    release = tuple(int(part) for part in match.group(0).split("."))
+    width = max(len(release), len(minimum))
+    release, floor = release + (0,) * (width - len(release)), minimum + (0,) * (width - len(minimum))
+    if release != floor:
+        return release > floor
+    suffix = version[match.end():].lower().lstrip(".-_")
+    return not re.match(r"(a|alpha|b|beta|c|rc|pre|preview|dev)\d*", suffix)
+
+
+_WINDOWS_SHELL_SPECIAL = set(' \t<>|&^()%!;,"\'')
+
+
+def _shell_command(argv: list[str], *, windows: bool | None = None) -> str:
+    """`argv` quoted for copy-paste into the user's shell (`>=` must not become a redirect).
+    On Windows, double-quote any argument with a cmd.exe/PowerShell metacharacter (list2cmdline
+    only quotes whitespace, so it would leave `pkg>=1.0` bare)."""
+    if windows is None:
+        windows = os.name == "nt"
+    if not windows:
+        return shlex.join(argv)
+    return " ".join(
+        '"' + arg.replace('"', '\\"') + '"' if not arg or set(arg) & _WINDOWS_SHELL_SPECIAL else arg
+        for arg in argv
+    )
+
+
+def _ensure_version_floor(spec: str, auto_install: bool | None, module: str | None = None) -> None:
+    """Upgrade an installed distribution that is older than `spec`'s `>=` floor. Checked BEFORE the
+    import, so the upgraded code is what gets imported. Never raises: an old version that can't be
+    upgraded is kept (it may work fine elsewhere) and a warning names the fix."""
+    floor = _version_floor(spec)
+    if floor is None:
+        return
+    name, minimum = floor
+    try:
+        installed = importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        return  # not installed: the import fails and the regular install path handles it
+    if _satisfies(installed, minimum):
+        return
+    if auto_install_enabled(auto_install):
+        try:
+            upgraded = install_plugin(spec, label="dependency")
+        except OSError as exc:  # the installer itself couldn't start (e.g. a broken uv launcher)
+            logger.warning("Could not run the installer to upgrade %s: %s", name, exc)
+            upgraded = False
+        if upgraded:
+            if module is not None and module in sys.modules:
+                # already imported earlier in this process: the old code stays loaded until restart
+                logger.warning("Upgraded %s %s -> %r; restart Auryn to use the new version.",
+                               name, installed, spec)
+            else:
+                logger.info("Upgraded %s %s -> %r", name, installed, spec)
+            return
+    logger.warning(
+        "%s %s is installed but Auryn needs %r; continuing with %s. Upgrade it in Auryn's own "
+        "environment with:  %s",
+        name, installed, spec, installed, _shell_command(_install_command("-U", spec)),
+    )

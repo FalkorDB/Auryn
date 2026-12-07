@@ -18,8 +18,10 @@
 </div>
 
 <!-- Top-left: brand, graph picker, search -->
-<section class="panel command">
+<section class="panel command" id="command-panel">
   <div class="brandline">
+    <button class="panel-toggle" id="panel-toggle" type="button" aria-controls="command-panel side-panel"
+            aria-expanded="true" aria-label="Hide panel" title="Hide panel">☰</button>
     <span class="brandmark" aria-hidden="true"></span>
     <h1>Code Graph</h1>
     <span class="sep"></span>
@@ -42,7 +44,7 @@
 </section>
 
 <!-- Left: legend / display controls / git -->
-<section class="panel legend">
+<section class="panel legend" id="side-panel">
   <div class="tabs" role="tablist">
     <button class="tab" role="tab" data-tab="display" aria-selected="true">Display</button>
     <button class="tab" role="tab" data-tab="path" aria-selected="false">Path</button>
@@ -173,7 +175,20 @@
       <p class="placeholder" id="git-empty">Select a graph to see its tracked sources.</p>
     </div>
   </div>
+
+  <section class="panel status" id="status" hidden>
+    <span class="metric"><b id="stat-nodes">0</b> nodes</span>
+    <span class="divider"></span>
+    <span class="metric"><b id="stat-edges">0</b> edges</span>
+    <span class="note" id="stat-note"></span>
+  </section>
 </section>
+
+<!-- Drag or use arrow keys to resize the left panels. -->
+<div class="side-resizer" id="side-resizer" role="separator" aria-orientation="vertical"
+     aria-label="Resize panel" aria-controls="command-panel side-panel" tabindex="0"
+     aria-valuemin="300" aria-valuemax="720" aria-valuenow="328"
+     title="Drag to resize"></div>
 
 <!-- Right: node inspector -->
 <aside class="panel inspector" id="inspector" aria-live="polite">
@@ -185,14 +200,6 @@
   <div class="insp-actions" id="insp-actions"></div>
   <div class="insp-body scroll" id="insp-body"></div>
 </aside>
-
-<!-- Bottom-left: live status -->
-<section class="panel status" id="status" hidden>
-  <span class="metric"><b id="stat-nodes">0</b> nodes</span>
-  <span class="divider"></span>
-  <span class="metric"><b id="stat-edges">0</b> edges</span>
-  <span class="note" id="stat-note"></span>
-</section>
 
 <!-- Bottom-right: canvas controls -->
 <section class="panel controls" id="controls" hidden>
@@ -216,10 +223,8 @@
 
 <div class="toast" id="toast" role="status"></div>
 
-<!-- Vendored WebGL graph stack (UMD → window globals) -->
-<script src="/js/vendor/graphology.umd.min.js"></script>
-<script src="/js/vendor/graphology-library.min.js"></script>
-<script src="/js/vendor/sigma.min.js"></script>
+<!-- Vendored WebGL graph library (UMD → window.Viva) -->
+<script src="/js/vendor/vivagraph.min.js"></script>
 <script type="module" src="/js/app.js"></script>
 </body>
 </html>

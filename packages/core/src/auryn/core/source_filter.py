@@ -11,8 +11,11 @@ allow and a deny name the same thing, deny wins.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterable
 from dataclasses import dataclass
+
+logger = logging.getLogger(__name__)
 
 
 def _norm_suffix(s: str) -> str:
@@ -73,3 +76,37 @@ class SourceFilter:
         if self.exclude_suffixes:
             parts.append(f"skip-ext={sorted(self.exclude_suffixes)}")
         return ", ".join(parts) or "no filter"
+
+
+def is_storable_path(rel: str) -> bool:
+    """Whether a repo-relative path can be stored in the graph. A filename that isn't valid UTF-8
+    reaches Python as lone surrogates (os.fsdecode / GitPython's surrogateescape), which no graph
+    string can hold: every id derived from the path would be rejected, and the file can't be
+    ingested. ASCII (nearly every path) is answered without encoding."""
+    if rel.isascii():
+        return True
+    try:
+        rel.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _path_bytes(path: str) -> str:
+    """The name as the raw bytes it came from (surrogateescape round-trips U+DC80..U+DCFF); any
+    other lone surrogate (possible in a Windows name) is shown escaped. Never raises."""
+    try:
+        return repr(path.encode("utf-8", "surrogateescape"))
+    except UnicodeEncodeError:
+        return repr(path.encode("utf-8", "backslashreplace"))
+
+
+def log_skipped_unstorable(paths: list[str]) -> None:
+    """One warning for the files skipped by is_storable_path, naming them (escaped, as raw bytes)."""
+    if paths:
+        shown = ", ".join(_path_bytes(p) for p in paths[:5])
+        more = f" (+{len(paths) - 5} more)" if len(paths) > 5 else ""
+        logger.warning(
+            "skipped %d file(s) whose name isn't valid UTF-8, so it can't be stored in the graph: %s%s",
+            len(paths), shown, more,
+        )

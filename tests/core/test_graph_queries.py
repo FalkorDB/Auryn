@@ -330,7 +330,10 @@ class TestShortestPath:
 
         graph.ro_query = spy
         assert gq.shortest_path(graph, "d", "a", max_depth=6, directed=False)["found"] is True
-        assert sent and not [q for q in sent if "*" in q]
+        # The file-path lookup run on the found nodes is a directed walk up from one bound
+        # node (`<-[...*1..8]-`), not the crashing undirected two-endpoint pattern.
+        search = [q for q in sent if "file_path" not in q]
+        assert search and not [q for q in search if "*" in q]
 
     def test_undirected_prefers_the_shortest_of_several_paths(self, graph):
         # a long route s->x1->x2->x3->t and a short one with arrows pointing both ways s<-m->t

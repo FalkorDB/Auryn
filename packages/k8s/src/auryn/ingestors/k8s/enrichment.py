@@ -8,6 +8,6 @@ from auryn.ingestors.k8s.stitch import run as _run
 
 # order 120 > docker `deploy` (100) and compose `deploy-compose` (110), so BUILDS_IMAGE edges from
 # those arms already exist when this recomputes image `resolved`.
-register_graph_enrichment(GraphEnrichment(name="deploy-k8s", run=_run, order=120))
+register_graph_enrichment(GraphEnrichment(name="deploy-k8s", run=_run, order=120, pure=True))
 
 __all__ = ["_run"]

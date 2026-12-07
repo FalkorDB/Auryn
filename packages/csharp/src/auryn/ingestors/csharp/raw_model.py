@@ -39,6 +39,20 @@ class RawCall:
     chained member access). resolution.py uses this to prefer resolving against the
     receiver's declared field/property type over a same-type-name coincidence --
     see its docstring for why that matters."""
+    receiver_local: bool = False
+    """The receiver names a local variable or parameter of the enclosing member (incl. a
+    lambda/local-function parameter, a foreach/catch/pattern/out variable) -- so it shadows any
+    same-named field, and is never itself a type name."""
+    receiver_type: str | None = None
+    """For a local receiver: its static type text as declared (`Foo x`, `foreach (Foo f ...)`,
+    `out Foo x`, `is Foo f`) or as syntactically inferable for `var` (`new Foo<T>()`, a cast,
+    `as Foo`, a string literal). None when it can't be inferred (`var x = Make()`) -- such a call
+    is left unresolved rather than guessed."""
+    receiver_type_variable: bool = False
+    """The local receiver is typed with a generic type parameter of an enclosing LOCAL function
+    (`void L<T>(T x) { x.M(); }`) -- a type variable, so neither a project nor an external type."""
+    arg_count: int = 0
+    """Arguments at the call site -- disambiguates an untyped-receiver call by arity."""
     http_url: str | None = None  # request URL/route when this is an HttpClient call (ADR 0006)
     http_method: str | None = None  # GET/POST/… derived from the HttpClient method name
 
@@ -57,6 +71,13 @@ class RawMethod:
     """Leading documentation comment (incl. `///` XML docs), markers stripped -- the
     natural-language half of the `doc + source` document the embedding layer embeds.
     See core.docstrings and docs/graph-model.md's shared `doc` property."""
+    type_parameters: list[str] = field(default_factory=list)
+    """The method's own generic type parameters (`T` in `void M<T>(T x)`): a receiver typed
+    `T` is a type variable, never an external type to placeholder. (A local function's are
+    tracked per call: RawCall.receiver_type_variable.)"""
+    is_extension: bool = False
+    """An extension method (`this` on its first parameter): callable on an instance with one
+    argument fewer than it declares."""
     calls: list[RawCall] = field(default_factory=list)
     """Every call invoked in this method's body -- best-effort structural fact
     gathered while we still have the AST; resolution.py is what turns one into an
@@ -113,6 +134,9 @@ class RawType:
     """Simple names only (generic args/qualifiers already stripped in file_parser,
     where the AST is still available) -- unresolved as EXTENDS vs IMPLEMENTS until
     resolution.py's project-wide type index exists."""
+    base_refs: list[str] = field(default_factory=list)
+    """base_list as written (namespace/alias qualifier and generic arguments kept), same order --
+    so a receiver lookup can resolve `Alpha.Base<int>` in the declaring file's scope, by arity."""
     is_value_type: bool = False  # "record struct" / "readonly record struct"
     underlying_type: str | None = None  # Enum only
     return_type: str | None = None  # Delegate only
@@ -122,6 +146,12 @@ class RawType:
     doc: str = ""
     """Leading documentation comment (incl. `///` XML docs), markers stripped -- see
     RawMethod.doc / core.docstrings for the shared `doc` property."""
+    using_namespaces: list[str] = field(default_factory=list)
+    """Namespaces imported by `using` directives of the enclosing `namespace X { using Y; ... }`
+    block(s) -- visible only to the types declared in that block, unlike RawFile's top-level ones.
+    Set on top-level types only (a nested type sees its outermost type's)."""
+    using_aliases: dict[str, str] = field(default_factory=dict)
+    """`using Alias = Target;` directives of the enclosing namespace block(s), as using_namespaces."""
     nested_types: list[RawType] = field(default_factory=list)
     methods: list[RawMethod] = field(default_factory=list)
     properties: list[RawProperty] = field(default_factory=list)
@@ -134,4 +164,13 @@ class RawType:
 class RawFile:
     path: str
     using_namespaces: list[str] = field(default_factory=list)
+    """Namespaces imported by the file's top-level (compilation-unit) `using` directives -- visible
+    to every type in the file. Aliases and `using static` excluded; a namespace block's own usings
+    live on its types (RawType.using_namespaces)."""
+    using_aliases: dict[str, str] = field(default_factory=dict)
+    """Top-level `using Alias = Target;` -> {"Alias": "Target"}."""
+    global_usings: list[str] = field(default_factory=list)
+    """The subset of using_namespaces declared `global using` -- visible in every file of the project."""
+    global_aliases: dict[str, str] = field(default_factory=dict)
+    """`global using Alias = Target;` -- an alias visible in every file of the project."""
     types: list[RawType] = field(default_factory=list)

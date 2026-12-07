@@ -61,9 +61,10 @@ arbitrary read-only **Cypher**. Two ways to run it:
 - **Remote** — point at an existing/shared FalkorDB (host/port/creds).
 
 **3. MCP server (agent access layer).** Exposes a curated, bounded, evidence-backed tool set over one
-graph: check status, locate a symbol, who-calls / callees, shortest path, change-impact, the full
-behavioral closure of an entry point, one-node context, the schema, and raw read-only Cypher — plus
-`index_repository` to build the graph on first use. Every query tool is *structurally* read-only
+graph: check status, locate a symbol (or search_code by meaning), `related` (one point->set
+traversal covering callers/callees, sub/supertypes and change-impact), path_between, get_entities
+to hydrate ids, the schema, and raw read-only Cypher — plus `index_repository` to build the graph
+on first use. Every query tool is *structurally* read-only
 (`GRAPH.RO_QUERY`), so it cannot mutate the graph regardless of input.
 
 **4. Web viewer (human exploration).** A WebGL graph explorer over the same read layer: colour by

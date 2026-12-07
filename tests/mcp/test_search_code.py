@@ -70,9 +70,10 @@ def test_search_code_returns_semantic_hits(falkordb_connection, graph, monkeypat
     assert top["id"] == "f1" and top["kind"] == "Function"
     assert top["qualified_name"] == "db.connect"
     assert "connection" in top["snippet"].lower()
-    # id is pivotable into the structural tools
-    ctx = _call_tool(server, "get_context", {"node_id": top["id"]})
-    assert ctx.is_error is False
+    # id is pivotable into the structural tools -- hydrate it with get_entities
+    hydrated = _call_tool(server, "get_entities", {"ids": [top["id"]]})
+    assert hydrated.is_error is False
+    assert hydrated.structured_content["entities"][0]["id"] == "f1"
 
 
 def test_search_code_lexical_mode_needs_no_model(falkordb_connection, graph, monkeypatch):
