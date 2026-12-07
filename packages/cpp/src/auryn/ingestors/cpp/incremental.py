@@ -165,7 +165,7 @@ def _cpp_displaced_emit_files(writer: GraphWriter, proj_id: str, raws, _removed_
     case where the colliding files already EXIST is handled by the graph co-definer closure + path-sorting."""
     lo, hi = proj_id + "/", proj_id + "/" + chr(0xFFFF)
     out: set[str] = _type_placeholder_caller_files(writer, proj_id, raws)
-    out |= _rebinding_caller_files(writer, proj_id, raws)
+    out |= _rebinding_caller_files(writer, proj_id, raws, _removed_file_ids)
     owner_names = sorted({md.owner_name for raw in raws for md in raw.member_defs if md.owner_name})
     if owner_names:
         for (fid,) in writer.ro_query(
@@ -208,21 +208,23 @@ def _cpp_displaced_emit_files(writer: GraphWriter, proj_id: str, raws, _removed_
     return out
 
 
-def _rebinding_caller_files(writer: GraphWriter, proj_id: str, raws) -> set[str]:
-    """Files whose calls may bind differently because the emit set ADDS a symbol, though none of their
-    edges points at anything removed -- the cases the reverse-dep closure (removed ids only) can't see:
-      - an existing class gains a method (or a constructor, or an overload): an untouched `Foo f; f.m()`
-        that bound nothing (Foo lacked m) or bound another overload now binds it. Every caller that
-        resolved a call through Foo carries a DEPENDS_ON to it (resolution._emit_calls), with or without
-        a CALLS edge, so its dependents are pulled. A class's own methods are pulled by the co-member
-        closure.
-      - a NEW class shares its name with an existing one (`app::Thing` next to `::Thing`): a caller in
-        `app` that bound `::Thing` -- its methods, constructor, a parameter or base of that type -- now
-        prefers the new one. Pulled through the existing class's DEPENDS_ON / EXTENDS dependents (a field's
-        through the class that owns it).
+def _rebinding_caller_files(writer: GraphWriter, proj_id: str, raws, removed_file_ids=()) -> set[str]:
+    """Files whose calls may bind differently though nothing they have an edge to was removed -- the cases the
+    reverse-dep closure (edges into removed ids) and the import closure (direct includers) can't see. Every
+    callable records, in its hidden `_recv_refs` property, the project types its calls were resolved through
+    (resolution._emit_calls) -- with or without a CALLS edge -- and that is what these pulls key on:
+      - an existing class GAINS a method (or a constructor, or an overload): an untouched `Foo f; f.m()` that
+        bound nothing (Foo lacked m) or bound another overload now binds it. (A class's own methods are
+        pulled by the co-member closure.)
+      - a class LEAVES the project: an untouched `Foo f; f.never()` had no edge into Foo, yet a full resolve
+        now names `extern://cpp/Foo::never`.
+      - a NEW class shares its name with an existing one (`app::Thing` next to `::Thing`): a caller in `app`
+        that bound `::Thing` now prefers the new one. Its parameter / field / base references to `::Thing`
+        are DEPENDS_ON / EXTENDS edges, so those dependents are pulled too (a field's via its owner).
       - a NEW free function shares its name with an existing one (`app::helper` next to `::helper`): the
         existing one's callers re-pick.
-    Each query is anchored on an id / name index seek and only runs when the emit set adds such a symbol."""
+    The `_recv_refs` lookups scan the project's callables (a list property has no index), as Rust's
+    `_path_refs` pull does; each runs only when the emit set adds or drops such a symbol."""
     # Every id of this project: a global-namespace symbol is `<proj>.class.x`, a namespaced one `<proj>/namespace/..`
     # ('.' and '/' are adjacent code points, so one range holds both and nothing else).
     lo, hi = proj_id + ".", proj_id + "/" + chr(0xFFFF)
@@ -245,23 +247,48 @@ def _rebinding_caller_files(writer: GraphWriter, proj_id: str, raws) -> set[str]
         existing.update(str(nid) for (nid,) in writer.ro_query(
             f"MATCH (n:{SHARED_NODE_LABEL}) WHERE n.id IN $ids RETURN n.id", {"ids": wanted[i:i + 1000]}).result_set)
 
-    out: set[str] = set()
-    grown = sorted(t for t, ms in methods_by_type.items() if t in existing and ms - existing)
-    for i in range(0, len(grown), 1000):
-        out.update(str(fid) for (fid,) in writer.ro_query(
-            f"MATCH (t:{SHARED_NODE_LABEL}) WHERE t.id IN $ids MATCH (x)-[:DEPENDS_ON]->(t) "
-            "MATCH (f:File)-[:DEFINES|DECLARES]->(x) RETURN DISTINCT f.id", {"ids": grown[i:i + 1000]}).result_set)
+    def ref_callers(type_ids) -> set[str]:
+        """Files defining a callable whose `_recv_refs` names one of `type_ids`."""
+        if not type_ids:
+            return set()
+        return {str(fid) for (fid,) in writer.ro_query(
+            "MATCH (x) WHERE (x:Method OR x:Function) AND x.id >= $lo AND x.id < $hi "
+            "AND any(t IN x._recv_refs WHERE t IN $tids) "
+            "MATCH (f:File)-[:DEFINES|DECLARES]->(x) RETURN DISTINCT f.id",
+            {"lo": lo, "hi": hi, "tids": sorted(type_ids)}).result_set}
+
+    grown = {t for t, ms in methods_by_type.items() if t in existing and ms - existing}
+
+    # Types the emit set's files (or the removed files) held that no longer exist anywhere: gone from the parse
+    # and from every file outside the set.
+    set_fids = sorted({ids.file_id(proj_id, raw.path) for raw in raws} | {str(f) for f in removed_file_ids})
+    gone: set[str] = set()
+    for i in range(0, len(set_fids), 1000):
+        gone.update(str(tid) for (tid,) in writer.ro_query(
+            f"MATCH (f:File)-[:DEFINES|DECLARES]->(t) WHERE f.id IN $fids AND {_TYPE_LABEL_PRED} RETURN DISTINCT t.id",
+            {"fids": set_fids[i:i + 1000]}).result_set)
+    gone -= set(type_names)
+    if gone:
+        kept = {str(tid) for (tid,) in writer.ro_query(
+            f"MATCH (f:File)-[:DEFINES|DECLARES]->(t) WHERE t.id IN $tids AND {_TYPE_LABEL_PRED} AND NOT f.id IN $fids "
+            "RETURN DISTINCT t.id", {"tids": sorted(gone), "fids": set_fids}).result_set}
+        gone -= kept
+
+    out = ref_callers(grown | gone)
 
     new_types = sorted(t for t in type_names if t not in existing)
     if new_types:
-        params = {"names": sorted({type_names[t] for t in new_types}), "new": new_types, "lo": lo, "hi": hi}
-        rivals = (f"MATCH (t) WHERE t.name IN $names AND {_TYPE_LABEL_PRED} AND t.id >= $lo AND t.id < $hi "
-                  "AND NOT t.id IN $new ")
-        for tail in ("MATCH (x)-[:DEPENDS_ON|EXTENDS]->(t) MATCH (f:File)-[:DEFINES|DECLARES]->(x) "
-                     "RETURN DISTINCT f.id",
-                     "MATCH (o)-[:HAS_FIELD]->(x)-[:DEPENDS_ON]->(t) MATCH (f:File)-[:DEFINES|DECLARES]->(o) "
-                     "RETURN DISTINCT f.id"):
-            out.update(str(fid) for (fid,) in writer.ro_query(rivals + tail, params).result_set)
+        rivals = sorted(str(tid) for (tid,) in writer.ro_query(
+            f"MATCH (t) WHERE t.name IN $names AND {_TYPE_LABEL_PRED} AND t.id >= $lo AND t.id < $hi "
+            "AND NOT t.id IN $new RETURN t.id",
+            {"names": sorted({type_names[t] for t in new_types}), "new": new_types, "lo": lo, "hi": hi}).result_set)
+        if rivals:
+            out |= ref_callers(rivals)
+            for q in ("MATCH (x)-[:DEPENDS_ON|EXTENDS]->(t) MATCH (f:File)-[:DEFINES|DECLARES]->(x) RETURN DISTINCT f.id",
+                      "MATCH (o)-[:HAS_FIELD]->(x)-[:DEPENDS_ON]->(t) MATCH (f:File)-[:DEFINES|DECLARES]->(o) "
+                      "RETURN DISTINCT f.id"):
+                out.update(str(fid) for (fid,) in writer.ro_query(
+                    f"MATCH (t:{SHARED_NODE_LABEL}) WHERE t.id IN $ids " + q, {"ids": rivals}).result_set)
 
     new_functions = sorted(f for f in function_names if f not in existing)
     if new_functions:
@@ -303,7 +330,8 @@ def _type_placeholder_caller_files(writer: GraphWriter, proj_id: str, raws) -> s
     it; either way the untouched caller must re-resolve. Keyed by the class's NAME, not one linkage
     key: the call named it as written, which may be any qualification resolution accepts (see
     `_type_placeholder_keys`). Only for a class NEW to the graph: one already in it was a project type
-    when its callers were resolved (their calls bound it, or depend on it -- `_rebinding_caller_files`),
+    when its callers were resolved (their calls bound it, or recorded it in `_recv_refs` -- see
+    `_rebinding_caller_files`),
     so looking again would pull every such caller on every sync. An id-range index seek per spelling.
     Placeholders are shared across repos, so a caller may be another project's file: the engine keeps
     only this project's (as for `_placeholder_caller_files`)."""

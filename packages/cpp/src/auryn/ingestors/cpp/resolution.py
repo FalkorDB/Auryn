@@ -235,27 +235,27 @@ def resolve(raw_files: list[RawFile], project_id: str) -> Iterator[GraphNode | G
     for fr in func_recs:
         function_index[fr.raw.name].append(fr)
 
+    type_calls, fn_calls, refs = _resolve_calls_up_front(entries, methods_by_type, func_recs, type_index,
+                                                         method_index, function_index)
+
     # Pass 1: nodes + structural edges (so pass 2's cross-refs always have a landing node).
     for e in entries:
-        yield from _emit_type_and_members(e, methods_by_type[e.type_id])
+        yield from _emit_type_and_members(e, methods_by_type[e.type_id], refs)
     for fr in func_recs:
-        yield from _emit_function(fr)
+        yield from _emit_function(fr, refs)
 
     # File provenance (ADR 0005): File-DEFINES/DECLARES -> every program-global entity + namespace.
     yield from _emit_provenance(type_prov, method_prov, func_prov, ns_prov)
 
-    # Pass 2: hierarchy, type references, calls. `externs` dedups placeholder Function nodes for
-    # unresolved (std/system/other-repo) calls across the whole project (ADR 0004).
-    externs: set[str] = set()
-    entries_by_id = {e.type_id: e for e in entries}
-    for e in entries:
+    # Pass 2: hierarchy, type references, calls (resolved above; placeholder Function nodes for unresolved
+    # std/system/other-repo calls are deduped across the whole project, ADR 0004).
+    for e, calls in zip(entries, type_calls):
         yield from _emit_hierarchy(e, type_index)
         yield from _emit_type_references(e, methods_by_type[e.type_id], type_index)
-        yield from _emit_calls_for_type(e, methods_by_type[e.type_id], type_index, method_index, function_index, externs,
-                                        _type_generics(e, entries_by_id))
-    for fr in func_recs:
+        yield from calls
+    for fr, calls in zip(func_recs, fn_calls):
         yield from _emit_function_depends_on(fr, type_index)
-        yield from _emit_function_calls(fr, type_index, method_index, function_index, externs)
+        yield from calls
 
     # C-family: macros (file/preprocessor-scoped, mirrors the C ingestor) + resolved #includes.
     yield from _emit_macros(raw_files, project_id)
@@ -436,6 +436,9 @@ def resolve_incremental(emit_raws: list[RawFile], project_id: str, index: CppGra
     for fr in func_recs:
         function_index[fr.raw.name].append(fr)
 
+    type_calls, fn_calls, refs = _resolve_calls_up_front(entries, methods_by_type, func_recs, type_index,
+                                                         method_index, function_index)
+
     # Pass 1: nodes + structural edges. A forward-decl of a type DEFINED in a surviving file emits no
     # node (DECLARES provenance only, below) -- a sparse re-emit would clobber the real definition.
     for e in entries:
@@ -445,23 +448,20 @@ def resolve_incremental(emit_raws: list[RawFile], project_id: str, index: CppGra
             # per type occurrence (incl. forward decls), so omitting it would diverge (PR #18 review).
             yield GraphEdge("DEFINED_IN", e.kind, {"id": e.type_id}, "File", {"id": e.file_id})
             continue
-        yield from _emit_type_and_members(e, methods_by_type[e.type_id])
+        yield from _emit_type_and_members(e, methods_by_type[e.type_id], refs)
     for fr in func_recs:
         if not fr.raw.is_definition and fr.function_id in index.defined_function_ids:
             continue  # prototype of a function defined elsewhere -> DECLARES provenance only
-        yield from _emit_function(fr)
+        yield from _emit_function(fr, refs)
 
-    # Pass 2: hierarchy, type refs, calls -- resolved against the merged indexes.
-    externs: set[str] = set()
-    entries_by_id = {e.type_id: e for e in entries}  # a nested type's parents are in its own (emit) file
-    for e in entries:
+    # Pass 2: hierarchy, type refs, calls -- resolved (above) against the merged indexes.
+    for e, calls in zip(entries, type_calls):
         yield from _emit_hierarchy(e, type_index)
         yield from _emit_type_references(e, methods_by_type[e.type_id], type_index)
-        yield from _emit_calls_for_type(e, methods_by_type[e.type_id], type_index, method_index, function_index, externs,
-                                        _type_generics(e, entries_by_id))
-    for fr in func_recs:
+        yield from calls
+    for fr, calls in zip(func_recs, fn_calls):
         yield from _emit_function_depends_on(fr, type_index)
-        yield from _emit_function_calls(fr, type_index, method_index, function_index, externs)
+        yield from calls
 
     yield from _emit_macros(emit_raws, project_id)
     # Includes resolve against the WHOLE project. Union the seed's full-path map with the emit files', THEN
@@ -575,7 +575,7 @@ def _type_properties(rt: RawType) -> dict:
     return props
 
 
-def _emit_type_and_members(e: _Entry, methods: list[_MethodRec]) -> Iterator[GraphNode | GraphEdge]:
+def _emit_type_and_members(e: _Entry, methods: list[_MethodRec], refs: dict) -> Iterator[GraphNode | GraphEdge]:
     yield GraphNode(e.kind, {"id": e.type_id}, _type_properties(e.raw_type))
     if e.parent_type_id is not None:
         yield GraphEdge("HAS_NESTED_TYPE", _parent_kind(e), {"id": e.parent_type_id}, e.kind, {"id": e.type_id})
@@ -584,7 +584,7 @@ def _emit_type_and_members(e: _Entry, methods: list[_MethodRec]) -> Iterator[Gra
     yield GraphEdge("DEFINED_IN", e.kind, {"id": e.type_id}, "File", {"id": e.file_id})
 
     for r in methods:
-        yield from _emit_method(e.type_id, e.kind, r)
+        yield from _emit_method(e.type_id, e.kind, r, refs)
     for f in e.raw_type.fields:
         fid = ids.field_id(e.type_id, f.name)
         yield GraphNode("Field", {"id": fid}, {
@@ -607,7 +607,14 @@ def _parent_kind(e: _Entry) -> str:
     return _KIND_BY_SLUG.get(tail, "Class")
 
 
-def _emit_method(type_id: str, type_label: str, r: _MethodRec) -> Iterator[GraphNode | GraphEdge]:
+def _recv_refs(refs: dict, callable_id: str) -> list[str] | None:
+    """The hidden `_recv_refs` prop: the project type ids a callable's calls were resolved through, which an
+    incremental resync pulls the caller by (incremental._rebinding_caller_files). `_`-prefixed, so hidden from
+    query output; None, not absent, when empty, so a resync clears a stale list."""
+    return sorted(refs.get(callable_id, ())) or None
+
+
+def _emit_method(type_id: str, type_label: str, r: _MethodRec, refs: dict) -> Iterator[GraphNode | GraphEdge]:
     yield GraphNode("Method", {"id": r.method_id}, {
         "name": r.name,
         "kind": r.kind,
@@ -620,6 +627,7 @@ def _emit_method(type_id: str, type_label: str, r: _MethodRec) -> Iterator[Graph
         "doc": r.doc,
         "line_start": r.line_start,
         "line_end": r.line_end,
+        "_recv_refs": _recv_refs(refs, r.method_id),
     })
     yield GraphEdge("HAS_METHOD", type_label, {"id": type_id}, "Method", {"id": r.method_id})
     for i, p in enumerate(r.params):
@@ -670,7 +678,7 @@ def _external_function_node(qualified: str) -> GraphNode:
     })
 
 
-def _emit_function(fr: _FuncRec) -> Iterator[GraphNode | GraphEdge]:
+def _emit_function(fr: _FuncRec, refs: dict) -> Iterator[GraphNode | GraphEdge]:
     fn = fr.raw
     qualified = _cpp_qualified(fn.namespace, fn.name)
     yield GraphNode("Function", {"id": fr.function_id}, {
@@ -684,6 +692,7 @@ def _emit_function(fr: _FuncRec) -> Iterator[GraphNode | GraphEdge]:
         "doc": fn.doc,
         "line_start": fn.line_start,
         "line_end": fn.line_end,
+        "_recv_refs": _recv_refs(refs, fr.function_id),
     })
     yield GraphEdge("HAS_FUNCTION", fr.scope_label, {"id": fr.scope_id}, "Function", {"id": fr.function_id})
     for i, p in enumerate(fn.params):
@@ -1015,38 +1024,29 @@ def _type_generics(e, by_id: dict) -> frozenset:
 
 
 def _emit_calls_for_type(e: _Entry, methods: list[_MethodRec], type_index, method_index, function_index,
-                         externs: set[str], type_generics: frozenset = frozenset()) -> Iterator[GraphNode | GraphEdge]:
+                         externs: set[str], type_generics: frozenset, refs: dict) -> Iterator[GraphNode | GraphEdge]:
     field_types = {f.name: f.type for f in e.raw_type.fields if f.type}
     for r in methods:
         ctx = _CallCtx(e.namespace, e.type_id, field_types, type_generics | frozenset(r.type_parameters), r.usings,
                        e.raw_type.usings)
-        signature = _signature_deps(r.return_type, r.params, e.namespace, type_index)
         yield from _emit_calls("Method", r.method_id, r.calls, ctx, type_index, method_index, function_index, externs,
-                               signature)
+                               refs)
 
 
 def _emit_function_calls(fr: _FuncRec, type_index, method_index, function_index,
-                         externs: set[str]) -> Iterator[GraphNode | GraphEdge]:
+                         externs: set[str], refs: dict) -> Iterator[GraphNode | GraphEdge]:
     ctx = _CallCtx(fr.namespace, None, {}, frozenset(fr.raw.type_parameters), fr.raw.usings)
-    signature = _signature_deps(fr.raw.return_type, fr.raw.params, fr.namespace, type_index)
     yield from _emit_calls("Function", fr.function_id, fr.raw.calls, ctx, type_index, method_index,
-                           function_index, externs, signature)
-
-
-def _signature_deps(return_type, params, namespace: str, type_index) -> set[str]:
-    """The type ids `_depends_on` already links a callable to through its signature."""
-    names = set(_referenced_names(return_type))
-    for p in params:
-        names.update(_referenced_names(p.type))
-    return {t.type_id for n in names if (t := _resolve_type(n, namespace, type_index)) is not None}
+                           function_index, externs, refs)
 
 
 def _emit_calls(from_label: str, from_id: str, calls, ctx: _CallCtx, type_index, method_index, function_index,
-                externs: set[str], signature_deps: set[str] = frozenset()) -> Iterator[GraphNode | GraphEdge]:
-    """The callable's CALLS edges (+ `extern://` placeholders), then a DEPENDS_ON to every project type a call
-    was resolved through (a local's / field's class, a constructed class) that the signature doesn't already
-    name: the caller's binding depends on that class's members, which is how a resync finds the caller when
-    the class gains, loses or leaves them (incremental._cpp_displaced_emit_files)."""
+                externs: set[str], refs: dict) -> Iterator[GraphNode | GraphEdge]:
+    """The callable's CALLS edges (+ `extern://` placeholders). Every project type a call was resolved through
+    (a local's / field's class, a constructed class; not the callable's own) goes into `refs[from_id]`: the
+    caller's binding depends on that class's members, so a resync must revisit the caller when the class
+    gains, loses or leaves them. It lands on the callable as the hidden `_recv_refs` property
+    (see _resolve_calls_up_front and incremental._rebinding_caller_files) -- bookkeeping, not an edge."""
     emitted: set[str] = set()
     deps: dict[str, str] = {}
     for call in calls:
@@ -1067,9 +1067,21 @@ def _emit_calls(from_label: str, from_id: str, calls, ctx: _CallCtx, type_index,
         emitted.add(target)
         yield GraphEdge("CALLS", from_label, {"id": from_id}, target_label, {"id": target},
                         {"resolution": "name", **extra})
-    for tid, kind in sorted(deps.items()):
-        if tid != ctx.current_type_id and tid not in signature_deps:
-            yield GraphEdge("DEPENDS_ON", from_label, {"id": from_id}, kind, {"id": tid})
+    refs.setdefault(from_id, set()).update(t for t in deps if t != ctx.current_type_id)
+
+
+def _resolve_calls_up_front(entries, methods_by_type, func_recs, type_index, method_index, function_index):
+    """Resolve every callable's calls BEFORE its node is emitted, so the node can carry `_recv_refs` (the types
+    its calls were resolved through). Returns (per-entry CALLS items, per-function CALLS items, refs); the
+    items are yielded at their usual pass-2 position, in the same order, so placeholder dedup is unchanged."""
+    externs: set[str] = set()
+    refs: dict[str, set[str]] = {}
+    entries_by_id = {e.type_id: e for e in entries}  # a nested type's parents are in its own file
+    type_calls = [list(_emit_calls_for_type(e, methods_by_type[e.type_id], type_index, method_index, function_index,
+                                            externs, _type_generics(e, entries_by_id), refs)) for e in entries]
+    fn_calls = [list(_emit_function_calls(fr, type_index, method_index, function_index, externs, refs))
+                for fr in func_recs]
+    return type_calls, fn_calls, refs
 
 
 def _emit_external_call(from_label: str, from_id: str, qualified: str, extra: dict, emitted: set[str],

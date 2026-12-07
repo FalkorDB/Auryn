@@ -1176,6 +1176,8 @@ def _build_cpp(repo: GitRepo) -> list[str]:
         "wmiss.cc": '#include "ext/all.hpp"\nint wmiss() { ext::Widget w; return w.never(); }\n',
         "common.hpp": "#pragma once\nclass Gadget {\npublic:\n  void m();\n};\nvoid helper();\n",
         "app.cc": '#include "common.hpp"\nnamespace app {\nvoid run() { Gadget g; g.m(); helper(); }\n}\n',
+        # only a local of the global class: no DEPENDS_ON / EXTENDS ties it to ::Gadget -- only its `_recv_refs`
+        "app2.cc": '#include "common.hpp"\nnamespace app {\nvoid run2() { Gadget g; g.m(); }\n}\n',
         "alias.cc": "namespace al = ext2;\nint al_use() { auto g = al::Gizmo(3); return g.go(); }\n",
     })
     shas.append(repo.commit("c13 callers behind a transitive include, global names, an aliased class"))
@@ -1280,13 +1282,16 @@ def test_cpp_member_call_corpus_binds_as_claimed(tmp_path, falkordb_connection):
         10: (set(), {("func.use(", "ext.class.thing.method.go()"), ("func.guess(", "ext.class.thing.method.go()")}),
         11: ({("func.use(", "extern://cpp/ext::Thing::go"), ("func.use(", "extern://cpp/ext::Thing::Thing")}, set()),
         12: ({("func.wuse(", "ext.class.widget.method.spin()"), ("app.func.run(", "diff_cpp.class.gadget.method.m()"),
-              ("app.func.run(", "diff_cpp.func.helper()"), ("func.al_use(", "extern://cpp/ext2::Gizmo")},
+              ("app.func.run(", "diff_cpp.func.helper()"), ("func.al_use(", "extern://cpp/ext2::Gizmo"),
+              ("app.func.run2(", "diff_cpp.class.gadget.method.m()")},
              {("func.wuse(", "ext.class.widget.method.later()")}),
         13: ({("func.wuse(", "ext.class.widget.method.later()")}, set()),
         14: ({("func.wmiss(", "extern://cpp/ext::Widget::never")}, set()),
         15: ({("app.func.run(", "namespace/app.class.gadget.method.m()"),
-              ("app.func.run(", "namespace/app.func.helper()")},
-             {("app.func.run(", "diff_cpp.class.gadget.method.m()")}),
+              ("app.func.run(", "namespace/app.func.helper()"),
+              ("app.func.run2(", "namespace/app.class.gadget.method.m()")},
+             {("app.func.run(", "diff_cpp.class.gadget.method.m()"),
+              ("app.func.run2(", "diff_cpp.class.gadget.method.m()")}),
         16: ({("func.al_use(", "ext2.class.gizmo.method.gizmo(int)"), ("func.al_use(", "ext2.class.gizmo.method.go()")},
              set()),
     }
