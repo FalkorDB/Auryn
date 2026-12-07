@@ -69,8 +69,9 @@ class RawMethod:
     natural-language half of the `doc + source` document the embedding layer embeds.
     See core.docstrings and docs/graph-model.md's shared `doc` property."""
     type_parameters: list[str] = field(default_factory=list)
-    """The method's own generic type parameters (`T` in `void M<T>(T x)`): a receiver typed
-    `T` is a type variable, never an external type to placeholder."""
+    """The method's own generic type parameters (`T` in `void M<T>(T x)`), plus those of the local
+    functions in its body (`void L<U>(U u)`): a receiver typed with one is a type variable, never an
+    external type to placeholder."""
     is_extension: bool = False
     """An extension method (`this` on its first parameter): callable on an instance with one
     argument fewer than it declares."""
@@ -139,6 +140,12 @@ class RawType:
     doc: str = ""
     """Leading documentation comment (incl. `///` XML docs), markers stripped -- see
     RawMethod.doc / core.docstrings for the shared `doc` property."""
+    using_namespaces: list[str] = field(default_factory=list)
+    """Namespaces imported by `using` directives of the enclosing `namespace X { using Y; ... }`
+    block(s) -- visible only to the types declared in that block, unlike RawFile's top-level ones.
+    Set on top-level types only (a nested type sees its outermost type's)."""
+    using_aliases: dict[str, str] = field(default_factory=dict)
+    """`using Alias = Target;` directives of the enclosing namespace block(s), as using_namespaces."""
     nested_types: list[RawType] = field(default_factory=list)
     methods: list[RawMethod] = field(default_factory=list)
     properties: list[RawProperty] = field(default_factory=list)
@@ -151,10 +158,13 @@ class RawType:
 class RawFile:
     path: str
     using_namespaces: list[str] = field(default_factory=list)
-    """Namespaces imported by ordinary `using` directives (top-level or namespace-scoped; aliases
-    and `using static` excluded)."""
+    """Namespaces imported by the file's top-level (compilation-unit) `using` directives -- visible
+    to every type in the file. Aliases and `using static` excluded; a namespace block's own usings
+    live on its types (RawType.using_namespaces)."""
     using_aliases: dict[str, str] = field(default_factory=dict)
-    """`using Alias = Target;` -> {"Alias": "Target"}."""
+    """Top-level `using Alias = Target;` -> {"Alias": "Target"}."""
     global_usings: list[str] = field(default_factory=list)
     """The subset of using_namespaces declared `global using` -- visible in every file of the project."""
+    global_aliases: dict[str, str] = field(default_factory=dict)
+    """`global using Alias = Target;` -- an alias visible in every file of the project."""
     types: list[RawType] = field(default_factory=list)
