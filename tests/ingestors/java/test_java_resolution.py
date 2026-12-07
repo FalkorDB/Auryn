@@ -223,3 +223,194 @@ def test_doc_property_reaches_nodes():
     put = next(n for n in nodes if n.label == "Method" and n.properties["name"] == "put")
     assert store.properties["doc"] == "Store persists widgets."
     assert put.properties["doc"] == "Puts a value."
+
+
+# -- local-variable / parameter receivers ---------------------------------------------------
+
+def _calls_from(edges, method_tail):
+    """{to_id_tail: props} of the CALLS edges leaving the method whose id ends with `method_tail`."""
+    out = {}
+    for e in edges:
+        if e.rel_type == "CALLS" and e.from_key["id"].endswith(method_tail):
+            out[e.to_key["id"].replace(_PROJ + "/package/", "")] = e.properties or {}
+    return out
+
+
+_STORE = "package p; public class Store { public void put(String v) {} public void flush() {} }"
+_CACHE = "package p; public class Cache { public void put(String v) {} }"
+
+
+def test_local_variable_of_project_type_resolves_on_its_type():
+    _, edges = _resolve({
+        "p/Store.java": _STORE,
+        "p/Cache.java": _CACHE,  # a same-named `put` on another type -- must NOT be the target
+        "p/Use.java": (
+            "package p; public class Use {"
+            " void run() { Store s = make(); s.put(\"x\"); final Store t = null; t.flush(); }"
+            " Store make() { return null; }"
+            " }"
+        ),
+    })
+    calls = _calls_from(edges, "use.method.run()")
+    assert calls["p.class.store.method.put(string)"].get("receiver_type") == "Store"
+    assert "p.class.store.method.flush()" in calls
+    assert "p.class.cache.method.put(string)" not in calls
+
+
+def test_parameter_receiver_resolves_on_its_declared_type():
+    _, edges = _resolve({
+        "p/Store.java": _STORE,
+        "p/Cache.java": _CACHE,
+        "p/Use.java": "package p; public class Use { void run(Cache c) { c.put(\"x\"); } }",
+    })
+    calls = _calls_from(edges, "use.method.run(cache)")
+    assert set(calls) == {"p.class.cache.method.put(string)"}
+
+
+def test_local_variable_of_external_type_becomes_exact_placeholder():
+    nodes, edges = _resolve({
+        "p/Store.java": _STORE,  # a project `put` exists -- the JDK call must not bind to it
+        "p/Use.java": (
+            "package p;"
+            "import java.util.Map;"
+            "import java.util.HashMap;"
+            "import com.thirdparty.Client;"
+            "public class Use {"
+            " void run(Client client) {"
+            "  Map<String, String> m = new HashMap<>();"
+            "  m.put(\"k\", \"v\");"
+            "  client.send();"
+            "  java.util.List<String> xs = null; xs.clear();"  # written fully-qualified
+            " }"
+            "}"
+        ),
+    })
+    calls = _calls_from(edges, "use.method.run(client)")
+    assert calls["extern://java/java.util.Map#put"] == {"resolution": "external", "receiver_type": "Map"}
+    assert calls["extern://java/com.thirdparty.Client#send"]["receiver_type"] == "Client"
+    assert "extern://java/java.util.List#clear" in calls
+    assert "p.class.store.method.put(string)" not in calls
+    ph = _placeholders(nodes)
+    assert ph["extern://java/java.util.Map#put"].properties["origin"] == "stdlib"
+    assert ph["extern://java/com.thirdparty.Client#send"].properties["origin"] == "external"
+
+
+def test_var_with_new_and_cast_infers_the_type():
+    _, edges = _resolve({
+        "p/Store.java": _STORE,
+        "p/Cache.java": _CACHE,
+        "p/Use.java": (
+            "package p; public class Use {"
+            " void run(Object o) { var s = new Store(); s.flush(); var c = (Cache) o; c.put(\"x\"); }"
+            " }"
+        ),
+    })
+    calls = _calls_from(edges, "use.method.run(object)")
+    assert "p.class.store.method.flush()" in calls
+    assert "p.class.cache.method.put(string)" in calls
+    assert "p.class.store.method.put(string)" not in calls
+
+
+def test_inner_block_redeclaration_shadows_and_ends_with_its_block():
+    _, edges = _resolve({
+        "p/Store.java": _STORE,
+        "p/Cache.java": _CACHE,
+        "p/Use.java": (
+            "package p; public class Use {"
+            " private Store x;"
+            " void run(boolean b) {"
+            "  if (b) { Cache x = null; x.put(\"in\"); }"  # inner local shadows the Store field
+            "  x.flush();"                                # block ended -> the field again
+            " }"
+            " void other() { for (int i = 0; i < 1; i++) { Cache x = null; } x.put(\"f\"); }"
+            " }"
+        ),
+    })
+    run = _calls_from(edges, "use.method.run(boolean)")
+    assert "p.class.cache.method.put(string)" in run
+    assert "p.class.store.method.put(string)" not in run
+    assert "p.class.store.method.flush()" in run
+    other = _calls_from(edges, "use.method.other()")  # the loop's `x` is out of scope -> field Store
+    assert set(other) == {"p.class.store.method.put(string)"}
+
+
+def test_enhanced_for_catch_resources_and_typed_lambda_params():
+    _, edges = _resolve({
+        "p/Store.java": _STORE,
+        "p/Cache.java": _CACHE,
+        "p/Use.java": (
+            "package p; import java.util.List; public class Use {"
+            " void run(List<Store> stores, List<Cache> caches) {"
+            "  for (Store s : stores) { s.flush(); }"
+            "  caches.forEach((Cache c) -> c.put(\"x\"));"
+            "  try (Store r = new Store()) { r.put(\"y\"); } catch (IllegalStateException ex) { ex.printStackTrace(); }"
+            " }"
+            " }"
+        ),
+    })
+    calls = _calls_from(edges, "use.method.run(list<store>,list<cache>)")
+    assert "p.class.store.method.flush()" in calls
+    assert "p.class.cache.method.put(string)" in calls
+    assert "p.class.store.method.put(string)" in calls
+    assert any(t.endswith("IllegalStateException#printStackTrace") for t in calls)  # catch param typed
+    # `List<Store>` is a List, not a Store: forEach goes to java.util.List, never a project method
+    assert "extern://java/java.util.List#forEach" in calls
+
+
+def test_unknown_type_receiver_never_binds_a_same_named_project_method():
+    nodes, edges = _resolve({
+        "p/Store.java": _STORE,
+        "p/Use.java": (
+            "package p; import java.util.List; public class Use {"
+            " void run(List<String> names) {"
+            "  var s = lookup(); s.put(\"x\");"             # `var` from a call: type unknown
+            "  names.forEach(n -> n.flush());"               # untyped lambda parameter
+            " }"
+            " <T> void gen(T t) { t.flush(); }"              # a type variable names no type
+            " Object lookup() { return null; }"
+            " }"
+        ),
+    })
+    run = _calls_from(edges, "use.method.run(list<string>)")
+    assert not any(t.startswith("p.class.store") for t in run)
+    assert not any("#put" in t or "#flush" in t for t in run)  # and no invented placeholder either
+    assert _calls_from(edges, "use.method.gen(t)") == {}
+
+
+def test_wildcard_import_keeps_bare_name_but_resolves_project_types():
+    nodes, edges = _resolve({
+        "com/acme/model/Store.java": "package com.acme.model; public class Store { public void put(String v) {} }",
+        "com/acme/model/Cache.java": "package com.acme.model; public class Cache { public void put(String v) {} }",
+        "com/acme/app/Use.java": (
+            "package com.acme.app;"
+            "import com.acme.model.*;"
+            "import org.lib.*;"
+            "public class Use {"
+            " void run() { Cache c = new Cache(); c.put(\"x\"); Widget w = null; w.put(\"y\"); }"
+            " }"
+        ),
+    })
+    calls = _calls_from(edges, "use.method.run()")
+    # a project type reached through a wildcard import resolves by simple name
+    assert "com.acme.model.class.cache.method.put(string)" in calls
+    assert "com.acme.model.class.store.method.put(string)" not in calls
+    # a wildcard-imported external type can't be qualified -> the bare simple name (current behaviour),
+    # and never the project's same-named `put`
+    assert "extern://java/Widget#put" in calls
+
+
+def test_static_type_receiver_resolves_on_that_type():
+    _, edges = _resolve({
+        "p/Store.java": "package p; public class Store { public static void open() {} }",
+        "p/Cache.java": "package p; public class Cache { public static void open() {} }",
+        "p/Use.java": (
+            "package p; import java.util.Collections; public class Use {"
+            " void run() { Store.open(); Collections.sort(null); }"
+            " static void sort(Object o) {}"
+            " }"
+        ),
+    })
+    calls = _calls_from(edges, "use.method.run()")
+    assert "p.class.store.method.open()" in calls and "p.class.cache.method.open()" not in calls
+    assert "extern://java/java.util.Collections#sort" in calls
+    assert "p.class.use.method.sort(object)" not in calls

@@ -501,12 +501,16 @@ def _resolve_call(call: RawCall, e: _Entry, member_types: dict[str, str], import
       * ``("local", target_method_id, extra_props)`` -- binds to a project Method (as before);
       * ``("extern", _Extern)`` -- a callee we can NAME but that isn't defined here (a JDK/stdlib
         or other-repo method) -> a placeholder, ADR 0004;
-      * ``None`` -- a callee we genuinely can't name (a bare/inherited call), or an intra-project
-        dangling reference (a missing member of a *project* type -- deliberately left dropped, so
-        an incremental resync leaves no stale `extern://` behind).
+      * ``None`` -- a callee we genuinely can't name (a bare/inherited call, a local of unknown type),
+        or an intra-project dangling reference (a missing member of a *project* type -- deliberately
+        left dropped, so an incremental resync leaves no stale `extern://` behind).
 
-    `new X()` -> X's constructor; a receiver naming a known field prefers that field's type's
-    method; a bare / `this` call prefers the same type, then same package, then anywhere."""
+    `new X()` -> X's constructor. An identifier receiver is typed, in Java's own lookup order: a local
+    variable / parameter in scope (its declared type -- an untyped one binds NOTHING rather than a
+    same-named guess), else a field (its declared type), else a type name (a static `Type.m()`); the
+    call then resolves on that type. A bare / `this` call prefers the same type, then same package,
+    then anywhere; an identifier receiver none of the above can type (an inherited field) keeps that
+    best-effort name match."""
     if call.is_new:
         target = _resolve_target(call.name, type_index, e.package, e.module)
         if target is not None:
@@ -519,66 +523,72 @@ def _resolve_call(call: RawCall, e: _Entry, member_types: dict[str, str], import
         # `new` of a type not in this project -> external constructor (member = the type's name).
         return _extern_result(call.name, call.name, imports, receiver_type=None)
 
-    candidates = method_index.get(call.name)
-    if not candidates:
-        # No project method of this name -> external if we can name the receiver's owning type.
-        return _extern_call(call, e, member_types, imports, type_index)
-
-    if call.receiver is not None and call.receiver != "this":
-        rtype = member_types.get(call.receiver)
+    candidates = method_index.get(call.name) or []
+    recv = call.receiver
+    if recv is not None and recv != "this":
+        if call.receiver_local:  # a local/parameter shadows any same-named field
+            if call.receiver_type is None:
+                return None  # `var x = foo()` / untyped lambda param: unknown type -> never guess
+            return _resolve_on_type(call.receiver_type, call.name, e, candidates, imports, type_index)
+        rtype = member_types.get(recv)
         if rtype is not None:
-            resolved_project = False
-            for type_name in _referenced_names(rtype):
-                target_type = _resolve_target(type_name, type_index, e.package, e.module)
-                if target_type is None:
-                    continue
-                resolved_project = True
-                matches = [c for c in candidates if c[0] == target_type.type_id]
-                if matches:
-                    return "local", _pick(matches), {"receiver_type": target_type.name}
-            if resolved_project:
-                return None  # receiver is a project type, but missing this member -> intra-project
-            # receiver's type is external -> name the call on that type (ADR 0004).
-            head = next(iter(_referenced_names(rtype)), None)
-            return _extern_result(head, call.name, imports, receiver_type=head) if head else None
-        return "local", _pick_method(candidates, e), {}
+            return _resolve_on_type(rtype, call.name, e, candidates, imports, type_index)
+        # A bare identifier receiver that isn't a local or a field: a static `Type.method` call when
+        # it names a type -- a project type (resolve on it), or an import-bound / known java.lang /
+        # capitalized-per-convention external type (a placeholder, never a same-named project method).
+        if _resolve_target(recv, type_index, e.package, e.module) is not None or recv in imports \
+                or recv in _JAVA_LANG or recv[:1].isupper():
+            return _resolve_on_type(recv, call.name, e, candidates, imports, type_index)
+        # Untypeable (e.g. a field inherited from a superclass): best-effort name match, as before.
+        return ("local", _pick_method(candidates, e), {}) if candidates else None
 
+    if not candidates:
+        return None  # unqualified / inherited call with no project method -- can't name the owner
     same_type = [c for c in candidates if c[0] == e.type_id]  # same-module already (type_id is module-scoped)
     if same_type:
         return "local", _pick(same_type), {}
     return "local", _pick_method(candidates, e), {}
 
 
-def _extern_call(call: RawCall, e: _Entry, member_types: dict[str, str], imports: dict[str, str],
-                 type_index: dict[str, list[_Entry]]):
-    """A call with no project method of its name -> a placeholder when we can name the owning type
-    (a field receiver's declared type, or a static `Type.method` receiver), else ``None`` (a bare
-    `foo()` / `this.foo()` / a chained receiver: the owner is unknowable, so skip). A receiver that
-    resolves to a *project* type is intra-project dangling -> dropped (GUARD, ADR 0004)."""
-    recv = call.receiver
-    if recv is None or recv == "this":
-        return None  # unqualified / inherited call -- can't name the owning type
-    rtype = member_types.get(recv)
-    if rtype is not None:  # receiver is a field -> its declared type owns the method
-        head = next(iter(_referenced_names(rtype)), None)
-        if head is None:
-            return None
-        if _resolve_target(head, type_index, e.package, e.module) is not None:
-            return None  # project type missing the member -> intra-project dangling, drop
-        return _extern_result(head, call.name, imports, receiver_type=head)
-    # A bare identifier receiver that isn't a field: a static `Type.method` call when it names a
-    # type (import-bound, a known java.lang type, or capitalized per Java convention).
-    if _resolve_target(recv, type_index, e.package, e.module) is not None:
-        return None  # static call on a PROJECT type missing the member -> intra-project, drop
-    if recv in imports or recv in _JAVA_LANG or recv[:1].isupper():
-        return _extern_result(recv, call.name, imports, receiver_type=recv)
-    return None  # a local variable of unknown type -- can't name the owning type
+def _receiver_head(type_text: str) -> tuple[str, str | None] | None:
+    """`(simple name, written fqcn or None)` of the type a receiver's declared type denotes -- the
+    OUTER type (`List` for `List<Store>`, never a type argument), `("Entry", "java.util.Map.Entry")`
+    for a qualified one. None when no method can be named on it: a primitive, an array, empty text."""
+    head = type_text.split("<", 1)[0].strip()
+    if not head or "[" in type_text.split(">")[-1] or head in _NON_TYPE_TOKENS:
+        return None
+    if not _IDENTIFIER_RE.fullmatch(head.replace(".", "_")):
+        return None
+    return (head.rsplit(".", 1)[-1], head) if "." in head else (head, None)
 
 
-def _extern_result(type_simple: str, member: str, imports: dict[str, str], receiver_type: str | None):
+def _resolve_on_type(type_text: str, member: str, e: _Entry, candidates: list[tuple[str, str, str, str]],
+                     imports: dict[str, str], type_index: dict[str, list[_Entry]]):
+    """Resolve `member` called on a receiver of static type `type_text` (a local's, a parameter's or a
+    field's declared type, or a static call's type name): a PROJECT type -> its own method of that name
+    (or ``None`` if it has none: intra-project dangling, GUARD per ADR 0004); a non-project type -> a
+    placeholder keyed by the type's fqcn (ADR 0004); a type variable / primitive / array -> ``None``."""
+    head = _receiver_head(type_text)
+    if head is None or head[0] in e.raw_type.type_parameters:
+        return None
+    simple, written = head
+    target_type = _resolve_target(simple, type_index, e.package, e.module)
+    if target_type is not None:
+        matches = [c for c in candidates if c[0] == target_type.type_id]
+        return ("local", _pick(matches), {"receiver_type": target_type.name}) if matches else None
+    fqcn = None
+    if written is not None:  # `a.b.Foo` is already an fqcn; `Map.Entry` qualifies its outer type
+        outer, rest = written.split(".", 1)
+        fqcn = f"{_fqcn(outer, imports)}.{rest}" if outer[:1].isupper() else written
+    return _extern_result(simple, member, imports, receiver_type=simple, fqcn=fqcn)
+
+
+def _extern_result(type_simple: str, member: str, imports: dict[str, str], receiver_type: str | None,
+                   fqcn: str | None = None):
     """Build the `("extern", _Extern)` result for a call on `type_simple.member` -- resolving the
-    type's fqcn from this file's imports so the linkage key matches the real definition's."""
-    fqcn = _fqcn(type_simple, imports)
+    type's fqcn from this file's imports (unless the source wrote it qualified: `fqcn`) so the linkage
+    key matches the real definition's."""
+    fqcn = fqcn or _fqcn(type_simple, imports)
     qualified = f"{fqcn}#{member}"
     return "extern", _Extern(
         linkage=ids.extern_method_key(qualified),

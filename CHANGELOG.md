@@ -80,6 +80,22 @@ All notable changes to Auryn are documented here. The format is based on
   http2.Framer.ReadFrame` now resolves end-to-end.
 
 ### Fixed
+- **Java: a call on a local variable or parameter resolves on its declared type.** `Store s = …;
+  s.put(x)` used to edge to whichever project method was named `put`, or to nothing when the project
+  had none. The fast pass now types an identifier receiver the way Java looks it up: a local or
+  parameter in scope (`Foo x`, `final Foo x`, `var x = new Foo()` / `(Foo) y`, for-each, catch,
+  try-with-resources, typed lambda parameters, `instanceof` / `case` patterns; inner blocks shadow
+  outer names and fields), then a field, then a type name for a static `Type.m()`. The call binds to
+  that type's own method, or to an `extern://java/<fqcn>#<m>` placeholder when the type isn't in the
+  project (`Map<..> m; m.put(..)` -> `java.util.Map#put`). A receiver whose type can't be read from
+  its declaration (`var x = foo()`, an untyped lambda parameter, a type variable `T`) gets no edge
+  instead of a guess. A field typed `List<Store>` now resolves on `List`, not on `Store`. On gson's
+  main sources: 544 wrong project `CALLS` removed (e.g. `buffer.toString()` on a `StringBuilder`
+  went to `FieldAttributes.toString`), 307 correct ones added (`in.peek()` -> `JsonReader.peek`), and
+  434 more calls reach a JDK/external placeholder. An incremental resync re-resolves a caller left on
+  a bare-named placeholder (`extern://java/Store#put`, a same-package type with no import) when that
+  type is added to the project; this also fixes the same staleness for `new Store()` and
+  `Store.m()`.
 - **`ask` resolves a node id passed back to it.** When a name is ambiguous, `ask` lists candidates with `id=<id>` and says to "call again with one qualified name (or id)". Passing one of those ids back split it at the first `(`, so `ask` answered for a word from the parameter list instead: `who calls rust://..pending.method.get_node_attribute(nodeid,u16)` returned the callers of struct `NodeId`, and a Python `..func.dataset_dir(cache,sf)` answered for `cache`. `ask` now takes a written-out id whole, including parameter lists with spaces (`&dyn sink`), generic arity markers (``pagetree`1``), and an id wrapped in backticks or `(...)`. On the FalkorDB graph, 400 of 400 sampled callable ids now answer for the right node. Before the fix, the same sweep aborted on a query timeout.
 - **MCP: reading a graph that was never built returns the empty-graph hint, not a Redis error.** On a fresh install, or after a `FLUSHALL` wiped the graph (a dev server shared with test runs), the session's graph key does not exist. `locate` (its default text form), `related`, `get_entities`, `run_cypher` and the other read tools then failed with FalkorDB's `Invalid graph operation on empty key`, which gives an agent nothing to act on. They now answer with the hint `auryn_status` gives, which names the recovery step (`index_repository(path='.')`, or `list_graphs` when it is exposed). Only the JSON form of `locate` handled this before.
 - **Rust: a bare call routed through a local `let` binding no longer edges to a same-named project function (#934).** A `let callback = …; callback();` (and `if/while let`, `for`, `match` arms, let-chains, closures, block-local items) shadows a project function of the same name; the call now counts as unresolved instead of a false `CALLS` edge. A block-level `use crate::f` that provably names an authored crate-entry function restores a static edge. Extends #924 to local scopes.

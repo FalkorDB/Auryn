@@ -42,6 +42,14 @@ class RawCall:
     to name -- a field_access or method chain). resolution.py uses it to prefer resolving
     against a field's declared type over a same-name coincidence."""
     is_new: bool = False  # `new Widget()` -> resolves against a constructor
+    receiver_local: bool = False
+    """True when `receiver` names a local variable or parameter in scope at the call site (block
+    scoping respected; it shadows any same-named field). resolution.py then types the receiver from
+    `receiver_type` alone -- never from a field, never by guessing a same-named project method."""
+    receiver_type: str | None = None
+    """For a `receiver_local` receiver, its declared type as written ("Store", "List<String>"; a
+    `var x = new T(...)` / `var x = (T) y` gives "T"). None when the type isn't knowable from the
+    declaration (`var x = foo()`, an untyped lambda parameter, a multi-catch, a type variable)."""
     line: int = 0  # 1-based line of the callee identifier (method name, or the created type) -- what SCIP
     # anchors an occurrence to; feeds the deep pass's line-precise call-site gate. 0 = not captured.
 

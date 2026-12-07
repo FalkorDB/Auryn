@@ -45,6 +45,44 @@ _TYPE_DECL_KINDS = {
     "record_declaration": "Record",
 }
 _ACCESS_KEYWORDS = ("public", "private", "protected")
+# Nodes that open a new lexical scope for local variables (collect_calls' receiver typing). A plain
+# `switch_block_statement_group` is deliberately absent: an old-style `case` group's locals are scoped
+# to the whole switch block (fall-through), unlike an arrow `switch_rule`'s.
+_SCOPE_KINDS = frozenset({
+    "block", "constructor_body", "for_statement", "enhanced_for_statement", "catch_clause",
+    "try_with_resources_statement", "lambda_expression", "switch_rule", "class_body",
+    "method_declaration", "constructor_declaration",
+})
+
+
+class _Scope:
+    """One lexical scope of a method body: name -> declared type text (None = a local whose type isn't
+    knowable from its declaration). `lookup` walks outward, so an inner declaration shadows an outer one."""
+
+    __slots__ = ("names", "parent")
+
+    def __init__(self, parent: "_Scope | None"):
+        self.names: dict[str, str | None] = {}
+        self.parent = parent
+
+    def declare(self, name: str, type_text: str | None) -> None:
+        if name:
+            self.names[name] = type_text
+
+    def lookup(self, name: str) -> tuple[bool, str | None]:
+        """(is a local/parameter in scope, its declared type or None)."""
+        scope = self
+        while scope is not None:
+            if name in scope.names:
+                return True, scope.names[name]
+            scope = scope.parent
+        return False, None
+
+
+def _head_name(type_text: str | None) -> str:
+    """The simple name a type-as-written denotes: `Foo` for `Foo`, `List<T>`, `Foo[]`, `a.b.Foo`."""
+    head = (type_text or "").split("<", 1)[0].split("[", 1)[0].strip()
+    return head.rsplit(".", 1)[-1]
 
 
 def parse_file(path: str) -> RawFile:
@@ -179,22 +217,48 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
     def _type_text(node) -> str:
         return " ".join(txt(node).split()) if node is not None else ""
 
-    def collect_calls(body) -> list[RawCall]:
+    def declared_type(type_node, declarator=None, generics: frozenset = frozenset()) -> str | None:
+        """A local's static type as written, for receiver typing. `var` takes the initializer's type
+        when it is written there (`new T(...)`, `(T) x`); a type variable of the enclosing method/type
+        (`T x`) names no concrete type. None = not knowable from the declaration."""
+        if _type_text(type_node) == "var":
+            value = field(declarator, "value")
+            written = value is not None and value.type in ("object_creation_expression", "cast_expression")
+            type_node = field(value, "type") if written else None
+        text = _type_text(type_node)
+        if not text or text == "var" or _head_name(text) in generics:
+            return None
+        if declarator is not None and any(c.type == "dimensions" for c in declarator.children):
+            text += "[]"  # C-style array declarator `Foo x[]`
+        return text
+
+    def collect_calls(body, params: list[RawParameter], generics: frozenset) -> list[RawCall]:
+        """Every call site in `body`, in source order. Walks with a block-scope chain so an identifier
+        receiver that names a local variable / parameter in scope is typed from ITS declaration
+        (shadowing a field, an outer local, or a sibling block's same-named local)."""
         if body is None:
             return []
         out: list[RawCall] = []
         seen: set = set()
-        stack = [body]
+        root = _Scope(None)
+        for p in params:
+            root.declare(p.name, None if p.is_varargs or _head_name(p.type) in generics else (p.type or None))
+        stack = [(body, root)]
         while stack:
-            n = stack.pop()
-            if n.type == "method_invocation":
+            n, scope = stack.pop()
+            t = n.type
+            if t in _SCOPE_KINDS:
+                scope = _Scope(scope)
+            if t == "method_invocation":
                 name_node = field(n, "name")
                 obj = field(n, "object")
                 recv = None
+                local, rtype = False, None
                 if obj is not None and obj.type == "this":
                     recv = "this"
                 elif obj is not None and obj.type == "identifier":
                     recv = txt(obj)
+                    local, rtype = scope.lookup(recv)
                 nm = txt(name_node)
                 line = (name_node.start_point[0] + 1) if name_node is not None else 0
                 # the line is part of the dedup key: the deep pass's line-precise gate needs EVERY call
@@ -202,8 +266,9 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 key = (nm, recv, False, line)
                 if nm and key not in seen:
                     seen.add(key)
-                    out.append(RawCall(name=nm, receiver=recv, is_new=False, line=line))
-            elif n.type == "object_creation_expression":
+                    out.append(RawCall(name=nm, receiver=recv, is_new=False, line=line,
+                                       receiver_local=local, receiver_type=rtype))
+            elif t == "object_creation_expression":
                 name_node = first_type_name_node(field(n, "type"))  # the FINAL type identifier, not the
                 nm = txt(name_node) if name_node is not None else None  # scoped type's start -- SCIP anchors
                 line = (name_node.start_point[0] + 1) if name_node is not None else 0  # <init> here
@@ -211,14 +276,56 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 if nm and key not in seen:
                     seen.add(key)
                     out.append(RawCall(name=nm, receiver=None, is_new=True, line=line))
-            stack.extend(n.children)
+            # -- declarations: bind into the CURRENT scope, visible to the later siblings / subtree --
+            elif t in ("local_variable_declaration", "field_declaration"):  # field: an anonymous/local class
+                type_node = field(n, "type")
+                for d in n.children:
+                    if d.type == "variable_declarator":
+                        scope.declare(txt(field(d, "name")), declared_type(type_node, d, generics))
+            elif t in ("formal_parameter", "resource", "enhanced_for_statement"):
+                name_node = field(n, "name")
+                if name_node is not None:  # a Java 9 `try (existing)` resource has no name
+                    type_node = field(n, "type")
+                    # a for-each's `value` is the ITERABLE, not an initializer: `for (var x : new L())`
+                    # gives x the ELEMENT type, which isn't written -> unknown.
+                    foreach_var = t == "enhanced_for_statement" and _type_text(type_node) == "var"
+                    scope.declare(txt(name_node), None if foreach_var else declared_type(type_node, n, generics))
+            elif t == "spread_parameter":
+                declarator = next((c for c in n.children if c.type == "variable_declarator"), None)
+                if declarator is not None:
+                    scope.declare(txt(field(declarator, "name")), None)  # `T... xs` is an array
+            elif t == "catch_formal_parameter":
+                catch_type = next((c for c in n.children if c.type == "catch_type"), None)
+                types = [c for c in catch_type.named_children] if catch_type is not None else []
+                # a multi-catch `A | B e` has no single declared type -> unknown
+                scope.declare(txt(field(n, "name")), declared_type(types[0], None, generics) if len(types) == 1 else None)
+            elif t == "instanceof_expression":
+                name_node = field(n, "name")  # `o instanceof Foo f` -- flow-scoped; bound in the enclosing scope
+                if name_node is not None:
+                    scope.declare(txt(name_node), declared_type(field(n, "right"), None, generics))
+            elif t == "type_pattern":  # `case Foo f ->` / `instanceof` record-less pattern
+                kids = n.named_children
+                if len(kids) >= 2 and kids[-1].type == "identifier":
+                    scope.declare(txt(kids[-1]), declared_type(kids[0], None, generics))
+            elif t == "lambda_expression":
+                params_node = field(n, "parameters")
+                if params_node is not None and params_node.type == "identifier":
+                    scope.declare(txt(params_node), None)  # untyped `x -> ...`
+                elif params_node is not None and params_node.type == "inferred_parameters":
+                    for c in params_node.named_children:
+                        scope.declare(txt(c), None)
+                # typed `(Foo a) -> ...` binds via its formal_parameter children
+            stack.extend((c, scope) for c in reversed(n.children))
         return out
 
-    def build_method(node, kind: str) -> RawMethod:
+    def build_method(node, kind: str, generics: frozenset, scope_params: list[RawParameter] | None = None) -> RawMethod:
+        """`generics` = the enclosing types' type variables; `scope_params` = extra names in scope in the
+        body that aren't the method's own parameters (a record compact constructor's components)."""
         keywords, annotations = modifiers_of(node)
         throws_node = next((c for c in node.children if c.type == "throws"), None)
         throws = [first_type_name(c) for c in throws_node.named_children] if throws_node is not None else []
         body = field(node, "body")
+        params = parameters(field(node, "parameters"))
         ls, le = lines(node)
         return RawMethod(
             name=txt(field(node, "name")),
@@ -226,10 +333,10 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             accessibility=accessibility(keywords),
             modifiers=keywords,
             return_type=_type_text(field(node, "type")) if kind == "ORDINARY" else None,
-            parameters=parameters(field(node, "parameters")),
+            parameters=params,
             throws=[t for t in throws if t],
             annotations=annotations,
-            calls=collect_calls(body),
+            calls=collect_calls(body, (scope_params or []) + params, generics | set(type_parameters(node))),
             source=txt(node),
             doc=leading_comment(node, source),
             line_start=ls, line_end=le,
@@ -261,19 +368,20 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 out.append(RawEnumMember(name=txt(field(c, "name")), arguments=args))
         return out
 
-    def dispatch_member(member, rt: RawType) -> None:
+    def dispatch_member(member, rt: RawType, generics: frozenset) -> None:
         if member.type == "field_declaration":
             rt.fields.extend(build_fields(member))
         elif member.type == "method_declaration":
-            rt.methods.append(build_method(member, "ORDINARY"))
+            rt.methods.append(build_method(member, "ORDINARY", generics))
         elif member.type == "constructor_declaration":
-            rt.methods.append(build_method(member, "CONSTRUCTOR"))
-        elif member.type == "compact_constructor_declaration":  # record compact ctor
-            rt.methods.append(build_method(member, "CONSTRUCTOR"))
+            rt.methods.append(build_method(member, "CONSTRUCTOR", generics))
+        elif member.type == "compact_constructor_declaration":  # record compact ctor: components in scope
+            rt.methods.append(build_method(member, "CONSTRUCTOR", generics, rt.record_components))
         elif member.type in _TYPE_DECL_KINDS:
-            rt.nested_types.append(build_type(member, rt.package))
+            rt.nested_types.append(build_type(member, rt.package, generics))
 
-    def build_type(node, package: str) -> RawType:
+    def build_type(node, package: str, outer_generics: frozenset = frozenset()) -> RawType:
+        """`outer_generics` = the enclosing types' type variables (visible in a nested type's bodies)."""
         kind = _TYPE_DECL_KINDS[node.type]
         keywords, annotations = modifiers_of(node)
         ls, le = lines(node)
@@ -299,17 +407,18 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         body = field(node, "body")
         if body is None:
             return rt
+        generics = outer_generics | frozenset(rt.type_parameters)
 
         if body.type == "enum_body":
             rt.enum_members = enum_members(body)
             decls = next((c for c in body.children if c.type == "enum_body_declarations"), None)
             if decls is not None:
                 for member in decls.children:
-                    dispatch_member(member, rt)
+                    dispatch_member(member, rt, generics)
             return rt
 
         for member in body.children:  # class_body / interface_body
-            dispatch_member(member, rt)
+            dispatch_member(member, rt, generics)
         return rt
 
     for child in tree.root_node.children:

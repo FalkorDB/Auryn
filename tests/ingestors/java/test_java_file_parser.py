@@ -138,6 +138,42 @@ def test_call_extraction_receiver_and_new():
     assert ("Widget", None, True) in calls
 
 
+
+def test_call_receiver_local_typing_respects_scope():
+    rf = _parse(
+        """
+        class C<K> {
+          Field f;
+          <T> void m(Store store, T t, K k) {
+            store.put();
+            { Cache store = null; store.inner(); }
+            store.after();
+            f.field();
+            var w = new Widget<>(); w.go();
+            var u = make(); u.go2();
+            t.tv(); k.kv();
+            for (Item it : items) it.each();
+            for (var v : new Bag()) v.elem();
+            list.forEach(x -> x.lam());
+          }
+        }
+        """
+    )
+    (m,) = rf.types[0].methods
+    got = {(c.receiver, c.name): (c.receiver_local, c.receiver_type) for c in m.calls if c.receiver}
+    assert got[("store", "put")] == (True, "Store")
+    assert got[("store", "inner")] == (True, "Cache")   # inner block shadows the parameter
+    assert got[("store", "after")] == (True, "Store")   # ... only until its block ends
+    assert got[("f", "field")] == (False, None)          # a field: typed later, in resolution
+    assert got[("w", "go")] == (True, "Widget<>")
+    assert got[("u", "go2")] == (True, None)             # `var` from a call: unknown
+    assert got[("t", "tv")] == (True, None)              # method type variable
+    assert got[("k", "kv")] == (True, None)              # class type variable
+    assert got[("it", "each")] == (True, "Item")
+    assert got[("v", "elem")] == (True, None)            # for-each `var`: the element type isn't written
+    assert got[("x", "lam")] == (True, None)             # untyped lambda parameter
+
+
 # -- doc comments (shared `doc` property via core.docstrings.leading_comment) ---------------
 
 

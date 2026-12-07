@@ -78,6 +78,7 @@ def _java_referenced_names(rf) -> set[str]:
         names.update(rt.interfaces)
         for m in rt.methods:
             names.update(c.name for c in m.calls)
+            names.update(n for c in m.calls for n in resolution._referenced_names(c.receiver_type))
             names.update(resolution._referenced_names(m.return_type))
             for p in m.parameters:
                 names.update(resolution._referenced_names(p.type))
@@ -160,7 +161,22 @@ def _java_displaced_caller_files(writer: GraphWriter, proj_id: str, emit_raws) -
         "AND t.id >= $lo AND t.id < $hi RETURN DISTINCT f.id",
         {"names": names, "lo": lo, "hi": hi},
     ).result_set
-    return out | {str(fid) for (fid,) in ctor_rows if fid is not None}
+    out |= {str(fid) for (fid,) in ctor_rows if fid is not None}
+    # (c) Callers of a BARE-named placeholder: a type the caller couldn't qualify (a same-package type
+    # with no import, or one reached only via a wildcard import) is keyed `extern://java/<Name>#<m>`,
+    # which no real definition's fqcn linkage key satisfies -- so adding `Name` to the project would
+    # leave the caller on the stale placeholder while a full resolve binds it (a typed local/field/
+    # parameter receiver, a static `Name.m()`, or `new Name()`). An id-range seek per added name.
+    bare = [(ids.extern_method_key(f"{n}#"), ids.extern_method_key(f"{n}#") + chr(0xFFFF)) for n in names]
+    bare_rows = writer.ro_query(
+        # `WITH DISTINCT ph` is load-bearing: without it FalkorDB's planner drops the range filter's
+        # rows once the second MATCH is joined (returns nothing).
+        f"UNWIND $ranges AS r MATCH (ph:{SHARED_NODE_LABEL}) WHERE ph.id >= r[0] AND ph.id < r[1] "
+        "WITH DISTINCT ph MATCH (f:File)-[:DEFINES]->(:Method)-[:CALLS]->(ph) "
+        "WHERE f.id >= $lo AND f.id < $hi RETURN DISTINCT f.id",
+        {"ranges": [list(r) for r in bare], "lo": lo, "hi": hi},
+    ).result_set
+    return out | {str(fid) for (fid,) in bare_rows if fid is not None}
 
 
 def _java_defined_symbol_ids(raw, proj_id: str) -> list[tuple[str, str]]:
