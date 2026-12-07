@@ -163,9 +163,29 @@ COMMON_METHOD_NAMES = frozenset({
     # Task / delegates / async
     "BeginInvoke", "ConfigureAwait", "ContinueWith", "DynamicInvoke", "EndInvoke", "GetAwaiter", "GetResult",
     "Invoke", "Wait", "WaitAsync",
+    # HttpClient (incl. System.Net.Http.Json's extensions) -- an untyped `client` is as likely an HttpClient
+    "DeleteAsync", "DeleteFromJsonAsync", "GetAsync", "GetByteArrayAsync", "GetFromJsonAsync", "GetStreamAsync",
+    "GetStringAsync", "PatchAsJsonAsync", "PatchAsync", "PostAsJsonAsync", "PostAsync", "PutAsJsonAsync", "PutAsync",
+    "SendAsync",
     # IDisposable / streams / readers / writers
     "Close", "CopyToAsync", "Dispose", "DisposeAsync", "Flush", "FlushAsync", "Read", "ReadAsync", "ReadLine",
     "ReadLineAsync", "ReadToEnd", "ReadToEndAsync", "Seek", "Write", "WriteAsync", "WriteLine", "WriteLineAsync",
     # misc value types / enums / lazy / cancellation / sync
-    "Cancel", "HasFlag", "Release", "Set", "ThrowIfCancellationRequested", "TryParse", "Parse",
+    "Cancel", "HasFlag", "Release", "Set", "ThrowIfCancellationRequested",
+})
+
+# STATIC-only BCL method names (`int.Parse(s)`, `Guid.TryParse(s, out g)`). They guard only a
+# receiver that may BE a type name (an undeclared capitalized identifier, a keyword type): an
+# instance receiver -- a local, a parameter, a field -- can't call a static method, so for it a
+# unique project `Parse` still binds.
+COMMON_STATIC_METHOD_NAMES = frozenset({"Parse", "TryParse"})
+
+# Value types (structs) among the catalogued and keyword types: `int? x` / `DateTime? d` is a
+# `System.Nullable<T>`, so a call on it (`x.GetValueOrDefault()`) is a `System.Nullable` member to
+# Roslyn -- unlike `string? s`, a nullable REFERENCE annotation that leaves the type `System.String`.
+VALUE_TYPES = frozenset({
+    *(k for k in KEYWORD_TYPES if k not in ("string", "object")),
+    "Boolean", "Byte", "CancellationToken", "Char", "DateOnly", "DateTime", "DateTimeOffset", "Decimal", "Double",
+    "Guid", "ImmutableArray", "Int16", "Int32", "Int64", "JsonElement", "KeyValuePair", "Memory", "ReadOnlyMemory",
+    "ReadOnlySpan", "Span", "SpinLock", "TimeOnly", "TimeSpan", "ValueTask", "ValueTuple",
 })
