@@ -384,13 +384,29 @@ def _unknown_receiver_caller_files(writer: GraphWriter, proj_id: str, emit_raws,
         below = mid[len(oid):] if mid.startswith(oid) else mid
         before[str(fid)][(str(name), str(oname), below, not bool(assoc), int(pcount))] += 1
     impls = [impl for raw in emit_raws for scope in _scopes(raw) for impl in scope.impls if impl.methods]
-    aliases = _alias_table(writer, proj_id, emit_raws) if impls else {}
-    real = set()  # a real type wins a name tie over a same-named alias (resolution._resolve_target)
+    # The POST-edit alias and type tables: the graph's minus what the touched files defined (stale),
+    # plus what the emit files define now. A union would let a retargeted alias resolve to its old
+    # target and hide the change.
+    lo, hi = proj_id + "/", proj_id + "/" + chr(0xFFFF)
+    touched = set(touched_fids)
+    aliases: dict[str, set[tuple[str, str]]] = defaultdict(set)
+    real: set[str] = set()  # a real type wins a name tie over a same-named alias (resolution._resolve_target)
+    if impls:
+        for fid, name, aliased, spec in writer.ro_query(
+            "MATCH (f:File)-[:DEFINES]->(a:TypeAlias) WHERE a.id >= $lo AND a.id < $hi "
+            "RETURN f.id, a.name, a.aliased, a.alias_specialization", {"lo": lo, "hi": hi}).result_set:
+            if str(fid) not in touched:
+                aliases[str(name)].add((str(aliased or ""), str(spec or "")))
+        for raw in emit_raws:
+            for scope in _scopes(raw):
+                for rt in scope.types:
+                    if rt.kind == "TypeAlias":
+                        aliases[rt.name].add((rt.aliased, rt.alias_specialization))
     if aliases:
-        lo, hi = proj_id + "/", proj_id + "/" + chr(0xFFFF)
-        real = {str(n) for (n,) in writer.ro_query(
-            "MATCH (t) WHERE (t:Struct OR t:Enum OR t:Interface) AND t.id >= $lo AND t.id < $hi "
-            "AND t.name IN $names RETURN DISTINCT t.name", {"lo": lo, "hi": hi, "names": sorted(aliases)}).result_set}
+        real = {str(n) for fid, n in writer.ro_query(
+            "MATCH (f:File)-[:DEFINES]->(t) WHERE (t:Struct OR t:Enum OR t:Interface) AND t.id >= $lo "
+            "AND t.id < $hi AND t.name IN $names RETURN DISTINCT f.id, t.name",
+            {"lo": lo, "hi": hi, "names": sorted(aliases)}).result_set if str(fid) not in touched}
         real |= {rt.name for raw in emit_raws for scope in _scopes(raw) for rt in scope.types
                  if rt.kind != "TypeAlias" and rt.name in aliases}
 

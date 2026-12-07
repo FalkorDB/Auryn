@@ -1016,6 +1016,22 @@ def _build_rust(repo: GitRepo) -> list[str]:
     repo.write({"cs_b.rs": "#[cfg(not(unix))]\nimpl Cs<u16> {\n    pub fn cm(&self) -> i32 {\n        2\n    }\n}\n"})
     shas.append(repo.commit("c92 back to Cs<u16> -> two ids, the caller ties again"))
 
+    # Retargeting an alias across owners moves the method an `impl RaAlias` block defines: from RaBar
+    # to (lexically later) RaFoo, where a cfg alternative already has `ram` -> one id, the call binds.
+    # The post-edit owner must come from the emitted alias, not the pre-edit one still in the graph.
+    repo.write({"ra_types.rs": "pub struct RaBar;\n\npub struct RaFoo;\n\n#[cfg(unix)]\nimpl RaFoo {\n"
+                               "    pub fn ram(&self) -> i32 {\n        1\n    }\n}\n",
+                "ra_alias.rs": "pub type RaAlias = RaBar;\n",
+                "ra_impl.rs": "#[cfg(not(unix))]\nimpl RaAlias {\n    pub fn ram(&self) -> i32 {\n        2\n    }\n}\n",
+                "ra_caller.rs": "pub fn rac(f: RaFoo) -> i32 {\n    let v = f;\n    v.ram()\n}\n"})
+    shas.append(repo.commit("c93 RaFoo::ram + impl RaAlias (= RaBar)::ram; the unknown receiver ties"))
+
+    repo.write({"ra_alias.rs": "pub type RaAlias = RaFoo;\n"})
+    shas.append(repo.commit("c94 retarget RaAlias to RaFoo -> one id, the caller binds"))
+
+    repo.write({"ra_alias.rs": "pub type RaAlias = RaBar;\n"})
+    shas.append(repo.commit("c95 retarget it back to RaBar -> two ids, the caller ties again"))
+
     return shas
 
 
