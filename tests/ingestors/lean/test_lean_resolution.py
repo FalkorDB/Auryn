@@ -209,3 +209,11 @@ def test_instance_methods_are_per_lake_root():
         {"m": "Main", "n": "instX.go", "p": False, "k": "def", "s": 2, "e": 2, "u": [], "r": "z"},
     ])
     assert "instX.go" in _nodes(resolve([a, z], "lean://p", deep))
+
+
+def test_declarer_members_are_keyed_by_file_not_module():
+    """Two Lake roots each declare `S` in a module named `Main`: each declarer's members stay its own."""
+    a = _sf("a/Main.lean", "Main", "structure S where\n  a : Nat\n", root="a")
+    z = _sf("z/Main.lean", "Main", "structure S where\n  b : Nat\n", root="z")
+    per = set(_nodes(resolve([a, z], "lean://p"))["S"].properties["_declarer_members"])
+    assert {"a/Main.lean\ta", "z/Main.lean\tb"} <= per and not any(e.startswith("Main\t") for e in per)

@@ -4,6 +4,7 @@ the Lake project in place and replaces them with Lean's own uses."""
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
@@ -68,21 +69,37 @@ def test_fast_pass_owns_lean_files(graph, tmp_path):
         ["Demo/Lib.lean"]]
 
 
+def _lake() -> str | None:
+    """A `lake` to opt the deep tests in with: AURYN_LEAN_LAKE, else one installed by elan (the tests opt
+    in explicitly; the ingestor itself never auto-discovers it)."""
+    for cand in (os.environ.get("AURYN_LEAN_LAKE"), shutil.which("lake"),
+                 str(lean_deep.Path.home() / ".elan" / "bin" / "lake")):
+        if cand and lean_deep.Path(cand).is_file():
+            return cand
+    return None
+
+
 def _toolchain() -> str | None:
-    if shutil.which("lake") is None and not lean_deep.Path.home().joinpath(".elan/bin/lake").is_file():
+    lake = _lake()
+    if lake is None:
         return None
     try:
-        lean = str(lean_deep.Path(lean_deep.find_lake()).with_name("lean"))  # the sibling binary, not a substring
+        lean = str(lean_deep.Path(lake).with_name("lean"))  # the sibling binary, not a substring
         out = subprocess.run([lean, "--version"], capture_output=True,
                              text=True, timeout=60).stdout
-    except (OSError, subprocess.SubprocessError, lean_deep.LeanUnavailable):
+    except (OSError, subprocess.SubprocessError):
         return None
     m = re.search(r"version (\d+\.\d+\.\d+\S*?)[,\s]", out)
     return f"leanprover/lean4:v{m.group(1)}" if m else None
 
 
+@pytest.fixture
+def lean_opt_in(monkeypatch):
+    monkeypatch.setenv("AURYN_LEAN_LAKE", _lake())
+
+
 @pytest.mark.skipif(_toolchain() is None, reason="no Lean toolchain (elan/lake) installed")
-def test_deep_pass_builds_in_place_and_takes_leans_uses(graph, tmp_path):
+def test_deep_pass_builds_in_place_and_takes_leans_uses(graph, tmp_path, lean_opt_in):
     _project(tmp_path, _toolchain())
     ingest.ingest_directory(GraphWriter(graph), str(tmp_path), project_name="demo", deep="inline")
     assert (tmp_path / ".lake" / "build" / "lib" / "lean" / "Demo" / "Use.olean").is_file()  # built in place
@@ -124,7 +141,7 @@ def _git(root, *args) -> str:
 
 
 @pytest.mark.skipif(_toolchain() is None, reason="no Lean toolchain (elan/lake) installed")
-def test_deep_pass_of_a_git_source_keeps_its_build_between_commits(graph, tmp_path):
+def test_deep_pass_of_a_git_source_keeps_its_build_between_commits(graph, tmp_path, lean_opt_in):
     """A git source (a URL) builds in a checkout kept under the cache root, so the next commit's deep pass
     rebuilds only what changed -- not the whole project from a cold temp copy -- and the repo stays unbuilt."""
     repo, cache = tmp_path / "repo", tmp_path / "cache"
@@ -149,3 +166,19 @@ def test_deep_pass_of_a_git_source_keeps_its_build_between_commits(graph, tmp_pa
     assert use.stat().st_mtime_ns > use_built  # the edited one: rebuilt in the same tree
     assert _q(graph, "MATCH (p:Project {id: 'lean://demo'}) RETURN p.depth") == [["deep"]]
     assert _q(graph, "MATCH (t:Theorem {qualified_name: 'extra'}) RETURN t.module") == [["Demo.Use"]]
+
+
+def test_deep_pass_is_opt_in(graph, tmp_path, monkeypatch):
+    """`lake build` runs the project's code, so without AURYN_LEAN_LAKE the deep pass never runs a `lake`
+    found on PATH -- the fast pass stands and the reason is recorded."""
+    fake = tmp_path / "bin" / "lake"
+    fake.parent.mkdir()
+    fake.write_text("#!/bin/sh\ntouch \"$PWD/LAKE_RAN\"\n")
+    fake.chmod(0o755)
+    monkeypatch.delenv("AURYN_LEAN_LAKE", raising=False)
+    monkeypatch.setenv("PATH", f"{fake.parent}{os.pathsep}{os.environ.get('PATH', '')}")
+    proj = tmp_path / "proj"
+    _project(proj)
+    ingest.ingest_directory(GraphWriter(graph), str(proj), project_name="demo", deep="inline")
+    assert not (proj / "LAKE_RAN").exists()
+    assert _q(graph, "MATCH (p:Project {id: 'lean://demo'}) RETURN p.depth") == [["fast"]]

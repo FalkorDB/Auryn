@@ -13,11 +13,11 @@ import json
 import logging
 import os
 import re
-import shutil
 import signal
 import subprocess
 from pathlib import Path
 
+from auryn.core import scip_runner
 from auryn.ingestors.lean.resolution import DeepExport
 
 logger = logging.getLogger(__name__)
@@ -29,15 +29,24 @@ _BUILD_TIMEOUT = int(os.environ.get("AURYN_LEAN_BUILD_TIMEOUT", "3600"))
 _EXPORT_TIMEOUT = int(os.environ.get("AURYN_LEAN_EXPORT_TIMEOUT", "900"))
 
 
-class LeanUnavailable(RuntimeError):
-    """No Lean toolchain (`lake`) to run: the caller keeps the fast pass and records why."""
+class LeanUnavailable(scip_runner.ScipIndexerUnavailable):
+    """No (opted-in) Lean toolchain to run: the caller keeps the fast pass and records why."""
+
+
+_LAKE_ENV = "AURYN_LEAN_LAKE"
+_INSTALL_HINT = (
+    "deep Lean analysis is OFF: set AURYN_LEAN_LAKE to a `lake` binary (e.g. ~/.elan/bin/lake) to opt in. "
+    "It is not auto-discovered on PATH because `lake build` runs the project's lakefile and builds its code "
+    "-- for a git URL, code from that remote. Install Lean via elan (https://github.com/leanprover/elan)."
+)
 
 
 def find_lake() -> str:
-    lake = shutil.which("lake") or str(Path.home() / ".elan" / "bin" / "lake")
-    if not Path(lake).is_file():
-        raise LeanUnavailable("no `lake` on PATH or in ~/.elan/bin (install Lean via elan)")
-    return lake
+    """The `lake` to run, from the explicit AURYN_LEAN_LAKE opt-in only -- never PATH or ~/.elan
+    auto-discovery: like scip-java / scip-clang, a deep pass that executes the repo's build is a deliberate
+    per-environment opt-in (core.scip_runner.resolve_trusted_tool, `which=None`)."""
+    return scip_runner.resolve_trusted_tool(env_var=_LAKE_ENV, which=None, unavailable=LeanUnavailable,
+                                            hint=_INSTALL_HINT)[0]
 
 
 def lake_roots(paths: list[str]) -> list[str]:
@@ -105,6 +114,8 @@ def export(workdir: str, roots: list[str], modules_by_root: dict[str, list[str]]
     `Main`). A module counts as covered only when the exporter returned rows for it -- or it has no
     declarations to return (`nonempty` lists the (root, module)s the scanner saw declarations in)."""
     lake = find_lake()
+    if scip_runner.is_inside(lake, workdir):  # a `lake` shipped inside the tree being built must never run
+        raise LeanUnavailable(f"refusing a `lake` inside the indexed tree ({lake})")
     out = DeepExport()
     for root in roots:
         mods = modules_by_root.get(root, [])

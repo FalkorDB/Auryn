@@ -152,9 +152,10 @@ def resolve(files: list[SourceFile], proj_id: str, deep: DeepExport | None = Non
         }
         if n.target.label in TYPE_LABELS:
             props["members"] = sorted(set(d.members)) or None if d is not None else None
-            # every declarer's own members ("<module>\t<member>"): the node shows the winner's, but binding is
-            # per declarer, and a resync must restore each one's (resync bookkeeping: an underscore prop)
-            props["_declarer_members"] = sorted({f"{m.target.module}\t{x}" for m in group if m.decl is not None
+            # every declarer's own members ("<declaring file path>\t<member>": the path, since two Lake roots
+            # may share a module name): the node shows the winner's, but binding is per declarer, and a resync
+            # must restore each one's (resync bookkeeping: an underscore prop)
+            props["_declarer_members"] = sorted({f"{m.file.path}\t{x}" for m in group if m.decl is not None
                                                  for x in m.decl.members}) or None
         yield GraphNode(n.target.label, {"id": i}, props)
         has = _HAS.get(n.target.label, "HAS_TYPE")

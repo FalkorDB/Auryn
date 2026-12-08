@@ -191,7 +191,7 @@ Seventeen languages plus live SQL and Oracle schemas, all **auto-detected** by `
 
 The deep C# engine needs the [.NET SDK](https://dotnet.microsoft.com/) on `PATH`. Without it, C# falls back to tree-sitter automatically.
 
-The deep Lean engine needs [elan](https://github.com/leanprover/elan) (`lake` on `PATH` or in `~/.elan/bin`). It runs `lake build` in each Lake project: a local directory **in place**, writing the project's own `.lake/`; a git URL in a checkout kept under the cache (`lean-builds/`), so the next commit rebuilds only what changed (`AURYN_LEAN_BUILD_CACHE=0` builds in a fresh temporary copy instead). Without elan, Lean keeps the fast scanner. **The deep pass runs the project's build, and it is on by default** whenever elan is installed: `lake build` executes the lakefile and any Lean code it builds (a git URL's code comes from that remote). For a source you don't trust, ingest with `--deep off`.
+The deep Lean engine is **opt-in**, like deep Java and C++: `lake build` runs the project's lakefile and builds its code (for a git URL, code from that remote), so set `AURYN_LEAN_LAKE` to a `lake` binary from [elan](https://github.com/leanprover/elan) (e.g. `~/.elan/bin/lake`) to enable it; it is never auto-discovered on `PATH`. It runs `lake build` in each Lake project: a local directory **in place**, writing the project's own `.lake/`; a git URL in a checkout kept under the cache (`lean-builds/`), so the next commit rebuilds only what changed (`AURYN_LEAN_BUILD_CACHE=0` builds in a fresh temporary copy instead). Without the opt-in, Lean keeps the fast scanner and `auryn_status` says why.
 
 </details>
 

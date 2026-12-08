@@ -350,6 +350,29 @@ _TACTIC_NAMES = (
 _MATCH_ARM = re.compile(r"^\s*\|([^=\n]*)=>")
 
 
+def _binder_names(span: str) -> list[str]:
+    """The names a binder span binds: every identifier except a bracketed group's type annotation (`(x y : T)`
+    binds x, y -- never T; `⟨a, b⟩` binds a, b)."""
+    kept: list[str] = []
+    depth, skip_to, i, n = 0, None, 0, len(span)
+    while i < n:
+        ch = span[i]
+        if ch in _OPEN:
+            depth += 1
+        elif ch in _CLOSE:
+            if skip_to is not None and depth == skip_to:
+                skip_to = None
+            depth = max(0, depth - 1)
+        elif ch == ":" and depth and skip_to is None:
+            skip_to = depth  # the rest of this group is its type
+        if skip_to is None:
+            kept.append(ch)
+        else:
+            kept.append(" ")
+        i += 1
+    return re.findall(_IDENT, "".join(kept))
+
+
 def _pattern_names(text: str) -> list[str]:
     """The names a tactic's binding pattern introduces, in order, stopping at the first tactic keyword (a
     pattern never contains one: `rcases h with h1 | h2  exact g` binds h1, h2 -- not g)."""
@@ -372,7 +395,7 @@ def _local_names(body_lines: list[str]) -> set[str]:
         for m in rx.finditer(text):
             out.update(m.group(1).split())
     for m in _LEAD_BINDERS.finditer(text):
-        out.update(re.findall(_IDENT, _binder_span(text, m.end())))
+        out.update(_binder_names(_binder_span(text, m.end())))
     for m in _LET_LIKE.finditer(text):
         out.update(re.findall(_IDENT, m.group(1)))
     for rx in _TACTIC_NAMES:

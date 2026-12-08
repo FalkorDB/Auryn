@@ -19,8 +19,9 @@ All notable changes to Auryn are documented here. The format is based on
     (`Export.lean`, under the project's pinned toolchain) reports every constant each proof term
     and type uses. A recursive or pattern-matching definition's auxiliaries (`f._f`, `f.match_1`)
     are folded into `f`. The deep pass also adds the anonymous and `deriving` instances the
-    scanner can't name. A module that doesn't build keeps the fast pass. Without elan, the reason
-    is recorded for `auryn_status`.
+    scanner can't name. A module that doesn't build keeps the fast pass. The deep pass is opt-in
+    (`AURYN_LEAN_LAKE`, never PATH auto-discovery), since `lake build` runs the project's code;
+    without it, the reason is recorded for `auryn_status`.
   - Measured on FalkorDB's 35 proof projects (718 files, 21,843 declarations):
     - The fast pass takes 10 s.
     - The deep pass takes 5.7 min the first time (every `lake build`) and 63 s once built. All 35

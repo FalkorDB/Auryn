@@ -164,3 +164,9 @@ def test_tuple_binders_and_tactic_patterns():
     assert not {"a", "b"} & {r.name for r in d["snd"].refs}
     assert not {"x", "y"} & {r.name for r in d["swap"].refs}
     assert "g" in {r.name for r in d["t"].refs} and not {"h1", "h2"} & {r.name for r in d["t"].refs}
+
+
+def test_binder_type_annotations_stay_references():
+    d = _decls("def f := fun (x : Box) => x\ndef g := ∀ (n : Nat), n = n\n")
+    assert "Box" in {r.name for r in d["f"].refs} and "x" not in {r.name for r in d["f"].refs}
+    assert "Nat" in {r.name for r in d["g"].refs} and "n" not in {r.name for r in d["g"].refs}

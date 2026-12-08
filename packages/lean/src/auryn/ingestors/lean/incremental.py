@@ -61,12 +61,12 @@ def _scope_key(path: str) -> str:
     return ids.normalize_path(path)
 
 
-def _members_of(per_declarer, module: str) -> list[str] | None:
-    """One declarer's members from a type node's `_declarer_members` ("<module>\t<member>"); None when the
-    node predates it (then the shared `members` stands in)."""
+def _members_of(per_declarer, path: str) -> list[str] | None:
+    """One declarer's members from a type node's `_declarer_members` ("<declaring file path>\t<member>");
+    None when the node predates it (then the shared `members` stands in)."""
     if not per_declarer:
         return None
-    return [e.split("\t", 1)[1] for e in map(str, per_declarer) if e.split("\t", 1)[0] == module]
+    return [e.split("\t", 1)[1] for e in map(str, per_declarer) if e.split("\t", 1)[0] == path]
 
 
 def _module_imports(refs) -> set[str]:
@@ -103,7 +103,7 @@ def read_lean_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], n
         f"RETURN f.path, d.qualified_name, coalesce(fm.name, d.module), d.private, {semantic_label('d')}, "
         f"d.members, d._declarer_members", {"fids": fids}).result_set
     for path, name, module, private, label, members, per_declarer in sorted(rows, key=lambda r: str(r[0])):
-        own = _members_of(per_declarer, str(module))  # this declarer's own members, not the winner's
+        own = _members_of(per_declarer, str(path))  # this declarer's own members, not the winner's
         idx.decls.add(Target(str(name), str(module), bool(private), str(label)),
                       own if own is not None else list(members or []), path=str(path))
     return idx
@@ -127,7 +127,7 @@ def _displaced_caller_files(writer: GraphWriter, proj_id: str, raws: list, remov
     by the engine's co-definer closure.) Over-pulling only costs a re-parse."""
     decls: dict[str, tuple[str, set[str]]] = {}  # id -> (label, the names a reference to it ends with)
     members: dict[str, set[str]] = {}  # a type id -> the WINNING (first by path) re-emitted declarer's members
-    module_members: dict[tuple[str, str], set[str]] = {}  # (type id, declaring module) -> its members
+    module_members: dict[tuple[str, str], set[str]] = {}  # (type id, declaring file path) -> its members
     modules: dict[str, str] = {}
     new_imports: dict[str, set[str]] = {}
     for rf in sorted(raws, key=lambda r: r.path):
@@ -141,7 +141,7 @@ def _displaced_caller_files(writer: GraphWriter, proj_id: str, raws: list, remov
             if label in TYPE_LABELS:
                 if i not in members:
                     members[i] = set(d.members)
-                module_members.setdefault((i, rf.module), set()).update(d.members)
+                module_members.setdefault((i, rf.path), set()).update(d.members)
     # A removed module stops being visible to everything that imported it, transitively (a full ingest
     # drops those bindings); its importers' IMPORTS edges go with it, so read them now, pre-edit.
     removed_importers = _transitive_importer_files(writer, removed_file_ids) - set(removed_file_ids)
@@ -186,19 +186,19 @@ def _displaced_caller_files(writer: GraphWriter, proj_id: str, raws: list, remov
         keys |= old_members ^ new_members
     # every re-emitted declarer's OWN member changes (a non-winning declarer's member binds for the
     # modules that see only it)
-    for (i, mod), now in module_members.items():
-        keys |= now ^ old_module_members.get((i, mod), set())
+    for (i, path), now in module_members.items():
+        keys |= now ^ old_module_members.get((i, path), set())
     # a re-emitted module that STOPPED declaring a name others still declare: its importers lose that
     # binding, though the name lives on (no removed-symbol closure sees it)
     reemitted = {ids.file_id(proj_id, rf.path): rf for rf in raws}
+    now_ids = {fid: {ids.decl_id(proj_id, d.name, rf.module, d.private) for d in rf.decls}
+               for fid, rf in reemitted.items()}  # once per file, not per row
     if reemitted:
         label_pred = " OR ".join(f"d:{x}" for x in DECL_LABELS)
         for fid, did, qname in writer.ro_query(
                 f"MATCH (f:File)-[:DEFINES]->(d) WHERE f.id IN $fids AND ({label_pred}) RETURN f.id, d.id, "
                 "d.qualified_name", {"fids": list(reemitted)}).result_set:
-            rf = reemitted.get(str(fid))
-            if rf is not None and str(did) not in {ids.decl_id(proj_id, d.name, rf.module, d.private)
-                                                   for d in rf.decls}:
+            if str(fid) in now_ids and str(did) not in now_ids[str(fid)]:
                 keys.add(str(qname).rsplit(".", 1)[-1])
     out = removed_importers | resolution_ref_caller_files(writer, proj_id, keys, labels=DECL_LABELS)
     added_modules = {f"import:{m}" for i, m in modules.items() if i not in existing}

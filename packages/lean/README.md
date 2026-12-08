@@ -27,9 +27,10 @@ pip install "auryn-core[lean]"              # Auryn with only this plugin
   can't see: anonymous and `deriving` instances. A module that doesn't build keeps the fast pass.
   `AURYN_LEAN_BUILD_TIMEOUT` (seconds, default 3600) bounds one project's build.
 
-  **The deep pass runs code, and it is on by default** whenever elan is installed: `lake build` executes the
-  project's lakefile and builds its Lean code (for a git URL, that code comes from the remote). For a source
-  you don't trust, ingest with `--deep off`.
+  **The deep pass is opt-in, because it runs code.** `lake build` executes the project's lakefile and builds
+  its Lean code (for a git URL, code from that remote). Like deep Java and C++, it runs only when
+  `AURYN_LEAN_LAKE` points at a `lake` binary (e.g. `~/.elan/bin/lake`); it is never auto-discovered on
+  `PATH`, and a `lake` inside the indexed tree is refused.
 
   A local directory builds in its own `.lake/`. A git source (a URL) builds in a checkout kept under the
   cache root (`<cache>/lean-builds/`, one per repo), which the next commit's deep pass brings up to date by
