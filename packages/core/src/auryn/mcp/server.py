@@ -163,15 +163,35 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
             state["embedder"] = get_embedder()
         return state["embedder"]
 
-    def _deepening(g) -> dict | None:
+    def _result_project_ids(payload: Any) -> set[str]:
+        """Collect language-qualified Project IDs (e.g. ``go://moby``) referenced in a tool result."""
+        found: set[str] = set()
+        stack: list[Any] = [payload]
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, dict):
+                for k, v in cur.items():
+                    if k in ("id", "node_id", "project_id", "from_id", "to_id") and isinstance(v, str) and "://" in v:
+                        scheme, rest = v.split("://", 1)
+                        proj = rest.split("/", 1)[0].split("::", 1)[0]
+                        if scheme and proj:
+                            found.add(f"{scheme}://{proj}")
+                    elif isinstance(v, (dict, list)):
+                        stack.append(v)
+            elif isinstance(cur, list):
+                stack.extend(cur)
+        return found
+
+    def _deepening(g, *, project_ids: set[str] | None = None) -> dict | None:
         """A note when any Project is still at depth="fast": call resolution is name-based, so deep-only
         edges (trait/generic dispatch, untyped-receiver and cross-module/crate calls) may be missing.
         With deep analysis async by default a fast project usually has a deep pass (jedi / Roslyn /
         rust-analyzer) still landing -- but "fast" is ALSO the final depth when deep is disabled or its
         tool is unavailable, so the note names the state and lets the agent poll rather than promising a
-        pass is inbound. Returns None once every two-phase project is "deep" (single-phase projects set no
-        depth, so they never trip this). This is what tells an agent a who_calls/impact result might be
-        incomplete."""
+        pass is inbound. Returns None once every relevant two-phase project is "deep" (single-phase
+        projects set no depth, so they never trip this). When ``project_ids`` is non-empty, only
+        projects in that set trigger the note so a deep Go project is not flagged because another
+        language's Project in the same repo is still ``fast`` (#967)."""
         try:
             rows = g.ro_query(
                 "MATCH (p:Project) WHERE p.depth = 'fast' "
@@ -179,6 +199,8 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         except Exception:
             return None  # a malformed/empty graph must never break a read
         rows = [r for r in rows if r and r[1] is not None]
+        if project_ids:
+            rows = [r for r in rows if str(r[0]) in project_ids]
         pending = sorted({str(r[1]) for r in rows})
         if not pending:
             return None
@@ -189,7 +211,7 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         # isn't coming: one left from an earlier commit says nothing about the pass a re-index may have
         # started since (it could be landing now), so it's ignored and the agent keeps polling.
         unavailable = {str(r[0]): str(r[2]) for r in rows if r[2] and r[3] is True}
-        note = {"depth": "fast", "projects": pending}
+        note = {"depth": "fast", "projects": pending, "project_ids": sorted({str(r[0]) for r in rows})}
         if unavailable:
             note["deep_unavailable"] = unavailable
         if unavailable and len(unavailable) == len(rows):
@@ -213,7 +235,16 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         "fast" between the snapshot and the traversal, and we'd otherwise hand back a shallow result with
         no warning. The re-check costs one extra (cheap, Project-only) read, and only in the steady
         all-deep state; while anything is still deepening, note_before already carries the note."""
-        note = note_before if note_before is not None else _deepening(g)
+        scoped_ids = _result_project_ids(out)
+        if scoped_ids:
+            # Filter note_before (or re-check) to the language-qualified project(s) present in `out` (#967).
+            note = _deepening(g, project_ids=scoped_ids)
+            if note is None and note_before is not None:
+                before_ids = set(note_before.get("project_ids") or ())
+                if before_ids & scoped_ids:
+                    note = note_before
+        else:
+            note = note_before if note_before is not None else _deepening(g)
         if note is not None:
             out["deepening"] = note
         return out
