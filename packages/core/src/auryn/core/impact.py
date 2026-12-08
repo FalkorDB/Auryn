@@ -19,7 +19,7 @@ from __future__ import annotations
 import re
 import subprocess
 
-from auryn.core.graph_client import semantic_label
+from auryn.core.graph_client import SHARED_NODE_LABEL, ro_rows_chunked, semantic_label
 from auryn.core.graph_client import GraphWriter
 from auryn.core.graph_queries import DEFAULT_IMPACT_EDGE_TYPES
 
@@ -173,19 +173,38 @@ def impact_of_diff(
     base_projects = {_project_of(i) for i in changed_ids}
     pattern = "|".join(DEFAULT_IMPACT_EDGE_TYPES)  # edge types are our own constants -> safe to interpolate
 
-    all_rows = graph.ro_query(
-        f"MATCH (dep)-[:{pattern}*1..{max_depth}]->(c) WHERE c.id IN $ids AND NOT dep.id IN $ids "
+    # #975: start from the changed symbols' :Entity id index (chunked `c.id IN $ids` seeks) and walk to
+    # their dependents; the `NOT dep.id IN $ids` exclusion, the cross-slice DISTINCT and the LIMIT are
+    # applied here, since a membership test per traversed row is list-sized. Each slice may return up to
+    # limit+1 rows that survive the exclusion (+ len(changed) that don't): a slice that hits that cap
+    # alone proves truncation, and one that doesn't returned its complete answer.
+    changed_set = set(changed_ids)
+    rows = ro_rows_chunked(
+        graph,
+        f"MATCH (c:{SHARED_NODE_LABEL}) WHERE c.id IN $ids "
+        f"MATCH (dep:{SHARED_NODE_LABEL})-[:{pattern}*1..{max_depth}]->(c) "
         "RETURN DISTINCT dep.id, dep.name, " + semantic_label("dep") + " LIMIT $lim",
-        {"ids": changed_ids, "lim": limit + 1},
-    ).result_set
+        {"ids": changed_ids, "lim": limit + 1 + len(changed_ids)},
+        "ids",
+    )
+    seen: set = set()
+    all_rows = []
+    for row in rows:
+        if row[0] not in changed_set and row[0] not in seen:
+            seen.add(row[0])
+            all_rows.append(row)
     truncated = len(all_rows) > limit
     all_rows = all_rows[:limit]
     direct_ids = {
         r[0]
-        for r in graph.ro_query(
-            f"MATCH (dep)-[:{pattern}]->(c) WHERE c.id IN $ids AND NOT dep.id IN $ids RETURN DISTINCT dep.id",
+        for r in ro_rows_chunked(
+            graph,
+            f"MATCH (c:{SHARED_NODE_LABEL}) WHERE c.id IN $ids "
+            f"MATCH (dep:{SHARED_NODE_LABEL})-[:{pattern}]->(c) RETURN DISTINCT dep.id",
             {"ids": changed_ids},
-        ).result_set
+            "ids",
+        )
+        if r[0] not in changed_set
     }
 
     affected = [
@@ -197,10 +216,13 @@ def impact_of_diff(
     endpoints = sorted(
         {
             r[0]
-            for r in graph.ro_query(
-                "MATCH (m)-[:EXPOSES_ENDPOINT]->(e) WHERE m.id IN $ids RETURN DISTINCT e.name",
+            for r in ro_rows_chunked(
+                graph,
+                f"MATCH (m:{SHARED_NODE_LABEL}) WHERE m.id IN $ids "
+                "MATCH (m)-[:EXPOSES_ENDPOINT]->(e) RETURN DISTINCT e.name",
                 {"ids": affected_ids + changed_ids},
-            ).result_set
+                "ids",
+            )
             if r[0]
         }
     )

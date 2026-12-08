@@ -22,7 +22,7 @@ Correctness (incremental == full recompute, node/edge-identical) is enforced by 
 from __future__ import annotations
 
 from auryn.core.cpp_headers import HEADER_SUFFIX, is_cpp_header_blob
-from auryn.core.graph_client import SHARED_NODE_LABEL, GraphWriter, semantic_label
+from auryn.core.graph_client import SHARED_NODE_LABEL, GraphWriter, ro_rows_chunked, semantic_label
 from auryn.core.graph_model import GraphNode
 from auryn.core.incremental_scoped import (
     ChangeSet,
@@ -174,18 +174,20 @@ def _cpp_displaced_emit_files(writer: GraphWriter, proj_id: str, raws, _removed_
     out |= _rebinding_caller_files(writer, proj_id, raws, _removed_file_ids)
     owner_names = sorted({seg for raw in raws for md in raw.member_defs for seg in resolution._owner_segments(md) if seg})
     if owner_names:
-        for (fid,) in writer.ro_query(
+        for (fid,) in ro_rows_chunked(
+            writer,
             f"MATCH (f:File)-[:DEFINES|DECLARES]->(t) WHERE t.name IN $names AND {_TYPE_LABEL_PRED} "
             f"AND t.id >= $lo AND t.id < $hi RETURN DISTINCT f.id",
-            {"names": owner_names, "lo": lo, "hi": hi},
-        ).result_set:
+            {"names": owner_names, "lo": lo, "hi": hi}, "names",
+        ):
             out.add(str(fid))
-        for (fid,) in writer.ro_query(
+        for (fid,) in ro_rows_chunked(
+            writer,
             f"MATCH (f:File)-[:DEFINES]->(m:Method), (t)-[:HAS_METHOD]->(m) "
             f"WHERE t.name IN $names AND {_TYPE_LABEL_PRED} AND t.id >= $lo AND t.id < $hi "
             f"RETURN DISTINCT f.id",
-            {"names": owner_names, "lo": lo, "hi": hi},
-        ).result_set:
+            {"names": owner_names, "lo": lo, "hi": hi}, "names",
+        ):
             out.add(str(fid))
     # Co-DECLARER pull: for each TYPE the emit set defines, pull the file(s) that merely DECLARE it (a
     # `class X;` forward declaration in another header). DEFINED_IN (type->File) is a lateral multi-file
@@ -200,17 +202,13 @@ def _cpp_displaced_emit_files(writer: GraphWriter, proj_id: str, raws, _removed_
     # recompute uses the DEFINITION's (so a param `batch` vs an unnamed `arg3` strands a Parameter node).
     type_ids = [sid for raw in raws for sid, lbl in _cpp_defined_symbol_ids(raw, proj_id)
                 if lbl in ("Class", "Struct", "Union", "Enum")]
-    for i in range(0, len(type_ids), 1000):
-        chunk = type_ids[i:i + 1000]
-        for (fid,) in writer.ro_query(
-            "MATCH (f:File)-[:DECLARES]->(t) WHERE t.id IN $ids RETURN DISTINCT f.id", {"ids": chunk},
-        ).result_set:
-            out.add(str(fid))
-        for (fid,) in writer.ro_query(
-            "MATCH (f:File)-[:DEFINES]->(m:Method)<-[:HAS_METHOD]-(t) WHERE t.id IN $ids "
-            "RETURN DISTINCT f.id", {"ids": chunk},
-        ).result_set:
-            out.add(str(fid))
+    if type_ids:
+        out.update(str(fid) for (fid,) in ro_rows_chunked(
+            writer, "MATCH (f:File)-[:DECLARES]->(t) WHERE t.id IN $ids RETURN DISTINCT f.id", {"ids": type_ids}, "ids"))
+        out.update(str(fid) for (fid,) in ro_rows_chunked(
+            writer,
+            "MATCH (f:File)-[:DEFINES]->(m:Method)<-[:HAS_METHOD]-(t) WHERE t.id IN $ids RETURN DISTINCT f.id",
+            {"ids": type_ids}, "ids"))
     return out
 
 
@@ -260,24 +258,34 @@ def _rebinding_caller_files(writer: GraphWriter, proj_id: str, raws, removed_fil
     # removed files held are gone from the graph's side: the emit set's parse stands in for them.
     owner_names = sorted({seg for raw in raws for md in raw.member_defs for seg in resolution._owner_segments(md)})
     if owner_names:
-        for tid, label, tname, qn in writer.ro_query(
+        set_fid_set = set(set_fids)
+        rows = ro_rows_chunked(
+            writer,
             f"MATCH (f:File)-[:DEFINES|DECLARES]->(t) WHERE t.name IN $names AND {_TYPE_LABEL_PRED} "
-            f"AND f.id >= $flo AND f.id < $fhi AND NOT f.id IN $fids "
-            f"RETURN DISTINCT t.id, {semantic_label('t')}, t.name, t.qualified_name",
-            {"names": owner_names, "fids": set_fids, "flo": proj_id + "/file/", "fhi": proj_id + "/file/" + chr(0xFFFF)},
-        ).result_set:
+            f"AND f.id >= $flo AND f.id < $fhi "
+            f"RETURN DISTINCT t.id, {semantic_label('t')}, t.name, t.qualified_name, f.id",
+            {"names": owner_names, "flo": proj_id + "/file/", "fhi": proj_id + "/file/" + chr(0xFFFF)}, "names",
+        )
+        # `NOT f.id IN $fids` can't be chunked: filter here, then DISTINCT over the type columns
+        for tid, label, tname, qn in dict.fromkeys(tuple(r[:4]) for r in rows if str(r[4]) not in set_fid_set):
             if str(tid) not in type_names:
                 owner_index.setdefault(str(tname), []).append(
                     resolution._TypeStub(str(tid), str(label), str(tname), _namespace_of(qn, str(tname))))
     # ...and a namespace-qualified one lives in its namespace only while the project declares it: the namespaces
     # the surviving files declare, plus the emit set's own.
     emit_ns = resolution.namespace_ids(raws, proj_id)
-    graph_ns: dict[str, bool] = {}  # namespace id -> declared by a file outside the set
-    for nid, outside in writer.ro_query(
+    # namespace id -> declared by a file outside the set: it has more declaring files than the set has. (No
+    # per-row `f.id IN $fids` over every namespace definition: that list can't be chunked inside an aggregate.)
+    set_ns_files: dict[str, set[str]] = {}
+    for nid, fid in ro_rows_chunked(
+            writer, "MATCH (f:File)-[:DEFINES]->(n:Namespace) WHERE f.id IN $fids RETURN DISTINCT n.id, f.id",
+            {"fids": set_fids}, "fids"):
+        set_ns_files.setdefault(str(nid), set()).add(str(fid))
+    graph_ns: dict[str, bool] = {
+        str(nid): int(total) > len(set_ns_files.get(str(nid), ()))
+        for nid, total in writer.ro_query(
             "MATCH (f:File)-[:DEFINES]->(n:Namespace) WHERE f.id >= $flo AND f.id < $fhi "
-            "RETURN n.id, max(CASE WHEN f.id IN $fids THEN 0 ELSE 1 END)",
-            {"fids": set_fids, "flo": proj_id + "/file/", "fhi": proj_id + "/file/" + chr(0xFFFF)}).result_set:
-        graph_ns[str(nid)] = bool(outside)
+            "RETURN n.id, count(DISTINCT f.id)", {"flo": proj_id + "/file/", "fhi": proj_id + "/file/" + chr(0xFFFF)}).result_set}
     known_ns = emit_ns | {n for n, outside in graph_ns.items() if outside}
     for raw in raws:
         for md in raw.member_defs:
@@ -290,25 +298,25 @@ def _rebinding_caller_files(writer: GraphWriter, proj_id: str, raws, removed_fil
                 function_names[resolution._make_func_rec(fn, proj_id).function_id] = fn.name
     wanted = sorted(set(type_names) | set(methods_by_type) | set(function_names)
                     | {m for ms in methods_by_type.values() for m in ms})
-    existing: set[str] = set()
-    for i in range(0, len(wanted), 1000):
-        existing.update(str(nid) for (nid,) in writer.ro_query(
-            f"MATCH (n:{SHARED_NODE_LABEL}) WHERE n.id IN $ids RETURN n.id", {"ids": wanted[i:i + 1000]}).result_set)
+    existing = {str(nid) for (nid,) in ro_rows_chunked(
+        writer, f"MATCH (n:{SHARED_NODE_LABEL}) WHERE n.id IN $ids RETURN n.id", {"ids": wanted}, "ids")}
 
     grown = {t for t, ms in methods_by_type.items() if t in existing and ms - existing}
 
     # Types the emit set's files (or the removed files) held that no longer exist anywhere: gone from the parse
     # and from every file outside the set.
-    gone: set[str] = set()
-    for i in range(0, len(set_fids), 1000):
-        gone.update(str(tid) for (tid,) in writer.ro_query(
-            f"MATCH (f:File)-[:DEFINES|DECLARES]->(t) WHERE f.id IN $fids AND {_TYPE_LABEL_PRED} RETURN DISTINCT t.id",
-            {"fids": set_fids[i:i + 1000]}).result_set)
+    gone = {str(tid) for (tid,) in ro_rows_chunked(
+        writer,
+        f"MATCH (f:File)-[:DEFINES|DECLARES]->(t) WHERE f.id IN $fids AND {_TYPE_LABEL_PRED} RETURN DISTINCT t.id",
+        {"fids": set_fids}, "fids")}
     gone -= set(type_names)
     if gone:
-        kept = {str(tid) for (tid,) in writer.ro_query(
-            f"MATCH (f:File)-[:DEFINES|DECLARES]->(t) WHERE t.id IN $tids AND {_TYPE_LABEL_PRED} AND NOT f.id IN $fids "
-            "RETURN DISTINCT t.id", {"tids": sorted(gone), "fids": set_fids}).result_set}
+        in_set = set(set_fids)
+        kept = {str(tid) for tid, fid in ro_rows_chunked(
+            writer,
+            f"MATCH (f:File)-[:DEFINES|DECLARES]->(t) WHERE t.id IN $tids AND {_TYPE_LABEL_PRED} "
+            "RETURN DISTINCT t.id, f.id", {"tids": sorted(gone)}, "tids")
+            if str(fid) not in in_set}  # `NOT f.id IN $fids` can't be chunked: filter here
         gone -= kept
 
     out = resolution_ref_caller_files(writer, proj_id, keys=grown | gone)
@@ -319,10 +327,11 @@ def _rebinding_caller_files(writer: GraphWriter, proj_id: str, raws, removed_fil
 
     new_types = sorted(t for t in type_names if t not in existing)
     if new_types:
-        rivals = sorted(str(tid) for (tid,) in writer.ro_query(
-            f"MATCH (t) WHERE t.name IN $names AND {_TYPE_LABEL_PRED} AND t.id >= $lo AND t.id < $hi "
-            "AND NOT t.id IN $new RETURN t.id",
-            {"names": sorted({type_names[t] for t in new_types}), "new": new_types, "lo": lo, "hi": hi}).result_set)
+        rivals = sorted({str(tid) for (tid,) in ro_rows_chunked(
+            writer,
+            f"MATCH (t) WHERE t.name IN $names AND {_TYPE_LABEL_PRED} AND t.id >= $lo AND t.id < $hi RETURN t.id",
+            {"names": sorted({type_names[t] for t in new_types}), "lo": lo, "hi": hi}, "names")}
+            - set(new_types))  # `NOT t.id IN $new` can't be chunked: filter here
         # ...and a class whose arrival rebinds a call that named no class of its name: a `Q::f()` bound to
         # namespace Q's function, a vexing-parse construction whose argument it is (resolution.type_name_key)
         out |= resolution_ref_caller_files(
@@ -332,17 +341,19 @@ def _rebinding_caller_files(writer: GraphWriter, proj_id: str, raws, removed_fil
             for q in ("MATCH (x)-[:DEPENDS_ON|EXTENDS]->(t) MATCH (f:File)-[:DEFINES|DECLARES]->(x) RETURN DISTINCT f.id",
                       "MATCH (o)-[:HAS_FIELD]->(x)-[:DEPENDS_ON]->(t) MATCH (f:File)-[:DEFINES|DECLARES]->(o) "
                       "RETURN DISTINCT f.id"):
-                out.update(str(fid) for (fid,) in writer.ro_query(
-                    f"MATCH (t:{SHARED_NODE_LABEL}) WHERE t.id IN $ids " + q, {"ids": rivals}).result_set)
+                out.update(str(fid) for (fid,) in ro_rows_chunked(
+                    writer, f"MATCH (t:{SHARED_NODE_LABEL}) WHERE t.id IN $ids " + q, {"ids": rivals}, "ids"))
 
     new_functions = sorted(f for f in function_names if f not in existing)
     if new_functions:
         fn_names = sorted({function_names[f] for f in new_functions})
-        out.update(str(fid) for (fid,) in writer.ro_query(
-            "MATCH (g:Function) WHERE g.name IN $names AND g.id >= $lo AND g.id < $hi AND NOT g.id IN $new "
-            "MATCH (x)-[:CALLS]->(g) MATCH (f:File)-[:DEFINES|DECLARES]->(x) RETURN DISTINCT f.id",
-            {"names": fn_names, "new": new_functions, "lo": lo, "hi": hi},
-        ).result_set)
+        new_set = set(new_functions)
+        out.update(str(fid) for gid, fid in ro_rows_chunked(
+            writer,
+            "MATCH (g:Function) WHERE g.name IN $names AND g.id >= $lo AND g.id < $hi "
+            "MATCH (x)-[:CALLS]->(g) MATCH (f:File)-[:DEFINES|DECLARES]->(x) RETURN DISTINCT g.id, f.id",
+            {"names": fn_names, "lo": lo, "hi": hi}, "names",
+        ) if str(gid) not in new_set)  # `NOT g.id IN $new` can't be chunked: filter here
         # A free call binds a project function by NAME, whatever namespace it is in, so the first `app::helper`
         # takes over a bare `helper()` placeholder (`extern://cpp/helper`) and an `x::helper()` one -- keys
         # `satisfied_linkage_keys` (the exact `app::helper`) can't name. Pull every same-named placeholder's
@@ -351,11 +362,12 @@ def _rebinding_caller_files(writer: GraphWriter, proj_id: str, raws, removed_fil
         # resolve now prefers the function (the class itself didn't change, so nothing else revisits it).
         out |= resolution_ref_caller_files(writer, proj_id, keys={resolution.constructor_name_key(n) for n in fn_names})
         plo = ids.extern_function_key("")
-        out.update(str(fid) for (fid,) in writer.ro_query(
+        out.update(str(fid) for (fid,) in ro_rows_chunked(
+            writer,
             "MATCH (p:Function) WHERE p.id >= $plo AND p.id < $phi AND p.resolved = false AND p.name IN $names "
             "MATCH (x)-[:CALLS]->(p) MATCH (f:File)-[:DEFINES|DECLARES]->(x) RETURN DISTINCT f.id",
-            {"plo": plo, "phi": plo + chr(0xFFFF), "names": fn_names},
-        ).result_set)
+            {"plo": plo, "phi": plo + chr(0xFFFF), "names": fn_names}, "names",
+        ))
     return out
 
 
@@ -398,11 +410,9 @@ def _type_placeholder_caller_files(writer: GraphWriter, proj_id: str, raws) -> s
     for raw in raws:
         for tid, ks in _type_placeholder_keys(raw, proj_id).items():
             by_type.setdefault(tid, set()).update(ks)
-    tids = sorted(by_type)
-    for i in range(0, len(tids), 1000):
-        for (tid,) in writer.ro_query(f"MATCH (t:{SHARED_NODE_LABEL}) WHERE t.id IN $ids RETURN t.id",
-                                      {"ids": tids[i:i + 1000]}).result_set:
-            by_type.pop(str(tid), None)
+    for (tid,) in ro_rows_chunked(writer, f"MATCH (t:{SHARED_NODE_LABEL}) WHERE t.id IN $ids RETURN t.id",
+                                  {"ids": sorted(by_type)}, "ids"):
+        by_type.pop(str(tid), None)
     keys = sorted({k for ks in by_type.values() for k in ks})
     if not keys:
         return set()
@@ -414,15 +424,15 @@ def _type_placeholder_caller_files(writer: GraphWriter, proj_id: str, raws) -> s
         placeholder_ids.update(str(pid) for (pid,) in writer.ro_query(
             "UNWIND $ranges AS r MATCH (p:Function) WHERE p.id >= r[0] AND p.id < r[1] AND p.resolved = false "
             "RETURN p.id", {"ranges": ranges[i:i + 500]}).result_set)
-    out: set[str] = set()
-    ph = sorted(placeholder_ids)
-    for i in range(0, len(ph), 1000):
-        for (fid,) in writer.ro_query(  # anchored on the placeholder ids (a File-range anchor scans the project)
-            "MATCH (p:Function) WHERE p.id IN $ids MATCH (x)-[:CALLS]->(p) MATCH (f:File)-[:DEFINES|DECLARES]->(x) "
-            "RETURN DISTINCT f.id", {"ids": ph[i:i + 1000]},
-        ).result_set:
-            out.add(str(fid))
-    return out
+    return {str(fid) for (fid,) in ro_rows_chunked(  # anchored on the placeholder ids (a File-range anchor scans the project)
+        writer,
+        "MATCH (p:Function) WHERE p.id IN $ids MATCH (x)-[:CALLS]->(p) MATCH (f:File)-[:DEFINES|DECLARES]->(x) "
+        "RETURN DISTINCT f.id", {"ids": sorted(placeholder_ids)}, "ids")}
+
+
+def _distinct_rows(rows) -> list:
+    """`rows` deduped in first-seen order: DISTINCT over a chunked read only holds within a slice."""
+    return list(dict.fromkeys(tuple(row) for row in rows))
 
 
 def read_cpp_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], names: set[str]) -> resolution.CppGraphIndex:
@@ -451,45 +461,51 @@ def read_cpp_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], na
         return idx
 
     # Type stubs (name -> [_TypeStub]) for EXTENDS/DEPENDS_ON/call-receiver resolution.
-    for tid, label, tname, qn in writer.ro_query(
+    # DISTINCT over a chunked read only holds within a slice: _distinct_rows dedupes across them.
+    for tid, label, tname, qn in _distinct_rows(ro_rows_chunked(
+        writer,
         f"MATCH (file:File)-[:DEFINES|DECLARES]->(t) WHERE file.id IN $fids AND {_TYPE_LABEL_PRED} "
-        f"RETURN DISTINCT t.id, {semantic_label('t')}, t.name, t.qualified_name", {"fids": seed_file_ids},
-    ).result_set:
+        f"RETURN DISTINCT t.id, {semantic_label('t')}, t.name, t.qualified_name", {"fids": seed_file_ids}, "fids",
+    )):
         tname = str(tname)
         idx.type_index.setdefault(tname, []).append(
             resolution._TypeStub(str(tid), str(label), tname, _namespace_of(qn, tname)))
 
     # Method entries (name -> [_MethodIndexEntry], incl constructors) for CALLS / `new X()` resolution.
-    for mname, owner_id, mid, kind, owner_qn in writer.ro_query(
+    for mname, owner_id, mid, kind, owner_qn in _distinct_rows(ro_rows_chunked(
+        writer,
         "MATCH (file:File)-[:DEFINES|DECLARES]->(m:Method), (t)-[:HAS_METHOD]->(m) "
         "WHERE file.id IN $fids RETURN DISTINCT m.name, t.id, m.id, m.kind, t.qualified_name",
-        {"fids": seed_file_ids},
-    ).result_set:
+        {"fids": seed_file_ids}, "fids",
+    )):
         idx.method_index.setdefault(str(mname), []).append(
             resolution._MethodIndexEntry(str(owner_id), str(mid), str(kind), _namespace_of(owner_qn, "")))
 
     # Free-function stubs (name -> [_FuncStub]) for free-function CALLS resolution.
-    for fname, fnid, qn in writer.ro_query(
+    for fname, fnid, qn in _distinct_rows(ro_rows_chunked(
+        writer,
         "MATCH (file:File)-[:DEFINES|DECLARES]->(fn:Function) WHERE file.id IN $fids "
-        "RETURN DISTINCT fn.name, fn.id, fn.qualified_name", {"fids": seed_file_ids},
-    ).result_set:
+        "RETURN DISTINCT fn.name, fn.id, fn.qualified_name", {"fids": seed_file_ids}, "fids",
+    )):
         fname = str(fname)
         idx.function_index.setdefault(fname, []).append(
             resolution._FuncStub(str(fnid), _namespace_of(qn, fname)))
 
     # ids DEFINED (not merely declared) by a surviving file: a forward-decl / prototype in the emit set
     # for one of these emits only its DECLARES provenance, never a sparse node (ADR 0005 ownership).
-    idx.namespace_ids = frozenset(str(n) for (n,) in writer.ro_query(
-        "MATCH (f:File)-[:DEFINES]->(n:Namespace) WHERE f.id IN $fids RETURN DISTINCT n.id", {"fids": seed_file_ids},
-    ).result_set)
+    idx.namespace_ids = frozenset(str(n) for (n,) in ro_rows_chunked(
+        writer, "MATCH (f:File)-[:DEFINES]->(n:Namespace) WHERE f.id IN $fids RETURN DISTINCT n.id",
+        {"fids": seed_file_ids}, "fids"))
     idx.defined_type_ids = frozenset(
-        str(tid) for (tid,) in writer.ro_query(
-            f"MATCH (file:File)-[:DEFINES]->(t) WHERE file.id IN $fids AND {_TYPE_LABEL_PRED} "
-            f"RETURN DISTINCT t.id", {"fids": seed_file_ids}).result_set)
+        str(tid) for (tid,) in ro_rows_chunked(
+            writer,
+            f"MATCH (file:File)-[:DEFINES]->(t) WHERE file.id IN $fids AND {_TYPE_LABEL_PRED} RETURN DISTINCT t.id",
+            {"fids": seed_file_ids}, "fids"))
     idx.defined_function_ids = frozenset(
-        str(fnid) for (fnid,) in writer.ro_query(
-            "MATCH (file:File)-[:DEFINES]->(fn:Function) WHERE file.id IN $fids "
-            "RETURN DISTINCT fn.id", {"fids": seed_file_ids}).result_set)
+        str(fnid) for (fnid,) in ro_rows_chunked(
+            writer,
+            "MATCH (file:File)-[:DEFINES]->(fn:Function) WHERE file.id IN $fids RETURN DISTINCT fn.id",
+            {"fids": seed_file_ids}, "fids"))
     return idx
 
 

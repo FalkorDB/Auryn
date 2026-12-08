@@ -196,6 +196,26 @@ All notable changes to Auryn are documented here. The format is based on
   (`.src`) keeps it, and a Lean type's embedding keeps its parameters and result type
   (`inductive Box {α : Type} : Type`), not just its name.
 
+- **Large ingests and resyncs no longer time out on a list lookup, and a failure is no longer silent
+  (#975).** On newer FalkorDB engines (`edge`, and the one falkordblite bundles, i.e. the default
+  local backend), `WHERE n.key IN $list` costs about keys × rows even on an indexed property. The
+  cross-repo linkage lookup sends one key per symbol the ingest touched. On 7 Python repos (about
+  7.6k files) one such query took 5 s and timed out the whole Python pass at the 1 s default; a
+  300-commit Django resync hit 2.4 s. The same query takes about 45 ms on FalkorDB 4.22.
+  - Every lookup whose list can grow with the repo now goes through one helper,
+    `ro_rows_chunked`, which splits the list into 2,000-key slices and runs them in parallel over
+    up to 8 pooled connections. On 80k keys: 7.2 s as one query, 81 ms chunked.
+  - Covered: the linkage lookups, the resync engine, every language's resync index reads (which
+    sent every file id in the project even for a one-file edit), the GraphQL, HTTP and gRPC
+    stitches, C# endpoint resync, impact, git tags and the viewer's Expand All.
+  - `NOT x IN $list` filters, which can't be split, now filter in Python instead.
+  - Reads now carry the same 30 s per-query timeout as writes (#857), instead of the server's 1 s
+    default.
+  - A read that still sends more than 2,000 items in one query is logged, so a new one is caught.
+  - `auryn ingest` and `auryn sync` exit non-zero when a language's pass fails, not only its deep
+    pass. Before, the summary printed `python: ERROR ...` and exited 0.
+  - When the background deep pass gives up after its retries, the reason is recorded on the
+    project. `auryn_status` and `auryn list` now report it, instead of a log line only.
 - **Incremental resync: a file pulled in late re-authors shared nodes with their other definers.**
   The authored-shared engine re-closed the co-member closures over files that its displacement and
   placeholder steps add, but not the co-definer closure. An untouched file pulled in that way, sharing

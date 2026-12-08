@@ -12,7 +12,7 @@ has two shapes:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 @dataclass
@@ -20,6 +20,9 @@ class ProjectInfo:
     name: str
     languages: list[str]
     commit_shas: dict[str, str]  # lang -> short sha
+    # lang -> why its deep pass can't run AT the current commit (a deep tool missing, or the deepen
+    # daemon gave up after its retries) -- the same commit-scoped reason auryn_status reports.
+    deep_unavailable: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -44,17 +47,23 @@ class ForgetError(Exception):
 
 
 def _projects_in(graph) -> dict[str, dict]:
-    """Project nodes grouped by name -> {langs:set, shas:dict}; {} if not an Auryn graph."""
+    """Project nodes grouped by name -> {langs:set, shas:dict, deep_unavailable:dict}; {} if not an Auryn
+    graph. A `deep_unavailable` reason counts only when stamped at the project's current commit."""
     try:
-        rows = graph.ro_query("MATCH (p:Project) RETURN p.id, p.name, p.commit_sha").result_set
+        rows = graph.ro_query(
+            "MATCH (p:Project) RETURN p.id, p.name, p.commit_sha, "
+            "CASE WHEN p.depth = 'fast' AND p.deep_unavailable_sha = p.commit_sha THEN p.deep_unavailable END"
+        ).result_set
     except Exception:
         return {}
     by_name: dict[str, dict] = {}
-    for pid, pname, sha in rows:
+    for pid, pname, sha, why in rows:
         lang = pid.split("://", 1)[0]
-        info = by_name.setdefault(pname, {"langs": set(), "shas": {}})
+        info = by_name.setdefault(pname, {"langs": set(), "shas": {}, "deep_unavailable": {}})
         info["langs"].add(lang)
         info["shas"][lang] = (sha or "")[:12]
+        if why:
+            info["deep_unavailable"][lang] = str(why)
     return by_name
 
 
@@ -70,7 +79,8 @@ def list_ingested(client) -> list[GraphInfo]:
             continue
         nodes = g.ro_query("MATCH (n) RETURN count(n)").result_set[0][0]
         edges = g.ro_query("MATCH ()-[r]->() RETURN count(r)").result_set[0][0]
-        projects = [ProjectInfo(nm, sorted(v["langs"]), v["shas"]) for nm, v in sorted(by_name.items())]
+        projects = [ProjectInfo(nm, sorted(v["langs"]), v["shas"], v["deep_unavailable"])
+                    for nm, v in sorted(by_name.items())]
         out.append(GraphInfo(name, projects, nodes, edges))
     return out
 

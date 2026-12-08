@@ -56,7 +56,7 @@ class _FakeClient:
         class _G:
             _name = name
 
-            def ro_query(self, cypher, params=None):  # the daemon's "is this project here?" check
+            def ro_query(self, cypher, params=None, timeout=None):  # the daemon's "is this project here?" check
                 return _FakeResult([[1]] if exists else [])
 
         return _G()
@@ -140,6 +140,33 @@ def test_process_request_retries_then_drops(monkeypatch, tmp_path):
         assert attempts[key] == n and req.exists()  # re-queued
     daemon._process_request(req, client=None, attempts=attempts)
     assert not req.exists() and key not in attempts  # dropped after _MAX_ATTEMPTS
+
+
+def test_a_dropped_request_is_recorded_on_the_project(monkeypatch, tmp_path):
+    # #975: after its retries the daemon dropped the request with only a log line, so the project sat at
+    # depth=fast with nothing telling the user. The drop now stamps `deep_unavailable` (at the project's
+    # current commit) on its still-fast Projects -- what auryn_status and `auryn list` report.
+    writes = []
+
+    class _Recording(_FakeClient):
+        def select_graph(self, name):
+            g = super().select_graph(name)
+            g.query = lambda cypher, params=None, timeout=None: writes.append((name, cypher, params))
+            return g
+
+    monkeypatch.setattr(ingest_mod, "ingest_directory",
+                        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("Query timed out")))
+    monkeypatch.setattr(daemon, "_connect", _Recording)
+    req = _enqueue_raw("g-drop", str(tmp_path))
+    attempts: dict = {}
+    for _ in range(daemon._MAX_ATTEMPTS):
+        daemon._process_request(req, client=None, attempts=attempts)
+    assert not req.exists()                                    # dropped...
+    assert len(writes) == 1                                    # ...and recorded once, on the drop only
+    graph, cypher, params = writes[0]
+    assert graph == "g-drop" and "deep_unavailable" in cypher and "p.depth = 'fast'" in cypher
+    assert params["n"] == "proj"                               # the request's project
+    assert "Query timed out" in params["why"] and str(daemon._MAX_ATTEMPTS) in params["why"]
 
 
 @pytest.mark.parametrize("payload", ["not json{", "[]", '{"graph": 1}', '{"graph": "g"}', '{"local_dir": "/x"}'])

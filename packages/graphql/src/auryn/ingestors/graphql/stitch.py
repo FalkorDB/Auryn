@@ -38,7 +38,7 @@ import re
 from collections import Counter
 
 from auryn.core import graphql_seam as gs
-from auryn.core.graph_client import SHARED_NODE_LABEL, GraphWriter, semantic_label
+from auryn.core.graph_client import SHARED_NODE_LABEL, GraphWriter, ro_rows_chunked, semantic_label, write_chunked
 from auryn.core.graph_model import GraphEdge, NodeSchema
 from auryn.core.graph_sync import fingerprint
 
@@ -333,6 +333,9 @@ def _project_of(module_id: str) -> str:
 
 
 def _module_rows(writer: GraphWriter, paths: list[str]):
+    """(id, label, path) of the Modules at `paths`. Module paths have no usable index (coalesce over two
+    props), so this tests every Module row against the list -- callers keep `paths` small (the <= 500
+    sample below); repo-sized lookups go through _project_modules instead (#975)."""
     return writer.ro_query(
         f"MATCH (m:Module) WHERE coalesce(m.file_path, m.path) IN $paths "
         f"RETURN m.id, {semantic_label('m')}, coalesce(m.file_path, m.path)", {"paths": paths}
@@ -350,6 +353,17 @@ def _this_project(writer: GraphWriter, files) -> str | None:
     if not votes or (len(votes) == 2 and votes[0][1] == votes[1][1]):
         return None  # none, or a tie (the same files ingested as two projects): can't attribute safely
     return votes[0][0]
+
+
+def _project_modules(writer: GraphWriter, project: str) -> dict[str, str]:
+    """{path: module id} for every Module of `project`. One Module scan with a constant-cost id test
+    (`CONTAINS '://<project>/'`, re-checked exactly here) and the path match done in Python -- a
+    repo-sized `coalesce(path) IN $paths` would re-test every Module against the whole list (#975)."""
+    rows = writer.ro_query(
+        "MATCH (m:Module) WHERE m.id CONTAINS $needle RETURN m.id, coalesce(m.file_path, m.path)",
+        {"needle": f"://{project}/"},
+    ).result_set
+    return {str(p): str(mid) for mid, p in rows if p is not None and _project_of(str(mid)) == project}
 
 
 def _read_modules(writer: GraphWriter, source, files, project: str | None):
@@ -370,8 +384,7 @@ def _read_modules(writer: GraphWriter, source, files, project: str | None):
         return [], complete
     mod_by_path: dict[str, str] = {}
     if project is not None:
-        mod_by_path = {str(p): str(mid) for mid, _lbl, p in _module_rows(writer, list(texts))
-                       if _project_of(str(mid)) == project}
+        mod_by_path = _project_modules(writer, project)
     return [(mod_by_path.get(p), p, t) for p, t in texts.items()], complete
 
 
@@ -412,8 +425,7 @@ def _persist_module_facts(writer: GraphWriter, project: str | None, module_facts
         stale = [str(r[0]) for r in writer.ro_query(
             "MATCH (m:Module) WHERE m.graphql_facts IS NOT NULL RETURN m.id").result_set
             if _project_of(str(r[0])) == project and module_facts.get(str(r[0])) is None]
-        if stale:
-            writer.query("MATCH (m:Module) WHERE m.id IN $ids REMOVE m.graphql_facts", {"ids": stale})
+        write_chunked(writer, "MATCH (m:Module) WHERE m.id IN $ids REMOVE m.graphql_facts", {"ids": stale}, "ids")
     for mid, facts in module_facts.items():
         if facts:
             writer.query("MATCH (m:Module {id: $id}) SET m.graphql_facts = $f", {"id": mid, "f": facts})
@@ -502,12 +514,23 @@ def _module_client_edges(writer: GraphWriter, all_facts, index: _Index) -> list[
         return edges
     names = sorted(definers)
     word = re.compile(r"(?<![\w$])(" + "|".join(re.escape(n) for n in names) + r")(?![\w$])")
-    for cid, lbl, src in writer.ro_query(
-        f"MATCH (c) WHERE (c:Function OR c:Method) AND c.source IS NOT NULL "
-        f"AND any(n IN $names WHERE c.source CONTAINS n) RETURN c.id, {semantic_label('c')}, c.source",
-        {"names": names},
-    ).result_set:
+    # One LABEL scan per kind (not an all-node scan). The per-row `any(... CONTAINS ...)` costs
+    # len(names) per callable however it's written, so the names are chunked (#975): each query stays
+    # bounded and the chunks run concurrently. A callable naming constants from two chunks comes back
+    # twice -- deduped by id; the regex below finds every name it uses regardless of which chunk hit.
+    seen: set[str] = set()
+    rows = []
+    for label in ("Function", "Method"):
+        rows += ro_rows_chunked(
+            writer,
+            f"MATCH (c:{label}) WHERE c.source IS NOT NULL "
+            f"AND any(n IN $names WHERE c.source CONTAINS n) RETURN c.id, {semantic_label('c')}, c.source",
+            {"names": names}, "names")
+    for cid, lbl, src in rows:
         cid = str(cid)
+        if cid in seen:
+            continue
+        seen.add(cid)
         own = next((mid for mid in by_module if cid.startswith(mid + ".")), None)
         for used in set(word.findall(str(src))):
             if own is not None and used in by_module[own]:
@@ -600,9 +623,9 @@ def _callables_named(writer: GraphWriter, names: set[str]) -> dict[str, list[tup
     if not names:
         return out
     for label in ("Function", "Method"):
-        for cid, name in writer.ro_query(
-                f"MATCH (c:{label}) WHERE c.name IN $names RETURN c.id, c.name", {"names": sorted(names)}
-        ).result_set:
+        for cid, name in ro_rows_chunked(  # index-driven `name IN $list`: chunked (#975)
+                writer, f"MATCH (c:{label}) WHERE c.name IN $names RETURN c.id, c.name",
+                {"names": sorted(names)}, "names"):
             out.setdefault(str(name), []).append((str(cid), label))
     return out
 
@@ -640,10 +663,10 @@ def _module_resolver_map_edges(writer: GraphWriter, all_facts, index: _Index) ->
     named: dict[tuple[str, str], tuple[str, str]] = {}
     if wanted:
         module_ids = sorted({m for m, _n in wanted}, key=len, reverse=True)
-        for cid, lbl, name in writer.ro_query(
-            "MATCH (c:Function) WHERE c.name IN $names RETURN c.id, 'Function', c.name",
-            {"names": sorted({n for _m, n in wanted})}
-        ).result_set:
+        for cid, lbl, name in ro_rows_chunked(  # index-driven `name IN $list`: chunked (#975)
+            writer, "MATCH (c:Function) WHERE c.name IN $names RETURN c.id, 'Function', c.name",
+            {"names": sorted({n for _m, n in wanted})}, "names",
+        ):
             mid = _module_of(str(cid), module_ids)
             # an unqualified map entry names a module-scope function -- never a class or interface member
             if mid and (mid, str(name)) in wanted and not any(

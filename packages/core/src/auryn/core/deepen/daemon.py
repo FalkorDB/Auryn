@@ -293,7 +293,7 @@ def _process_request(req: Path, client, attempts: dict[str, int]):
         _deepen(client, graph_name, local_dir, project_name, embed, workers)
         inflight.unlink(missing_ok=True)
         attempts.pop(key, None)
-    except Exception:
+    except Exception as exc:
         attempts[key] = attempts.get(key, 0) + 1
         n = attempts[key]
         if n < _MAX_ATTEMPTS:
@@ -308,10 +308,30 @@ def _process_request(req: Path, client, attempts: dict[str, int]):
                     os.replace(inflight, req)
         else:
             logger.exception("Deepening %r failed %d times; dropping request", key, n)
+            _record_dropped(client, graph_name, local_dir, project_name, exc)
             inflight.unlink(missing_ok=True)
             attempts.pop(key, None)
         client = None  # a DB error may have poisoned the client -- re-resolve next time
     return client
+
+
+def _record_dropped(client, graph_name: str, local_dir: str, project_name: str | None, exc: Exception) -> None:
+    """Put a dropped deep pass on record where `auryn_status` and `auryn list` read it: `deep_unavailable`
+    (+ the commit it was tried at) on this project's still-`fast` Projects -- the same commit-scoped stamp
+    a missing deep tool leaves, cleared by the next deep attempt. Without it the drop was only a daemon-log
+    line and the project silently stayed shallow (#975). Best-effort: the graph may be what failed."""
+    from auryn.core.graph_client import GraphWriter
+
+    name = project_name or Path(local_dir).resolve().name or "repo"  # ingest_directory's default name
+    why = f"the background deep pass failed {_MAX_ATTEMPTS} times: {type(exc).__name__}: {str(exc)[:300]}"
+    try:
+        GraphWriter((client or _connect()).select_graph(graph_name)).query(
+            "MATCH (p:Project {name: $n}) WHERE p.depth = 'fast' "
+            "SET p.deep_unavailable = $why, p.deep_unavailable_sha = p.commit_sha",
+            {"n": name, "why": why},
+        )
+    except Exception:  # noqa: BLE001 -- a status hint; never let it mask the drop itself
+        logger.warning("Could not record the dropped deep pass on %r", graph_name, exc_info=True)
 
 
 def _deepen(client, graph_name: str, local_dir: str, project_name: str | None, embed: str | None = None,

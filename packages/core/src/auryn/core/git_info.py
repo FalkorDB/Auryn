@@ -24,7 +24,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import git
-from auryn.core.graph_client import GraphWriter
+from auryn.core.graph_client import GraphWriter, write_chunked
 from auryn.core.graph_model import GraphEdge, GraphNode, NodeSchema
 from redis.exceptions import ResponseError
 
@@ -956,8 +956,10 @@ def sync_git_info(
     # re-adding, so each ends with exactly one target. Local tags: delete just these tags' TAGS_COMMIT
     # (leaves github-only tags' edges intact when a local tag counterpart is re-added here anyway).
     local_tag_ids = [f"{repo_id}/tag/{urllib.parse.quote(t.name, safe='')}" for t in local_tags]
-    if local_tag_ids:
-        writer.query("MATCH (t:GitTag)-[e:TAGS_COMMIT]->() WHERE t.id IN $ids DELETE e", {"ids": local_tag_ids})
+    # Serial 2000-id slices: a repo's tag list is repo-sized, and a list-membership test costs ~ list
+    # size per row on newer FalkorDB engines (#975).
+    write_chunked(writer, "MATCH (t:GitTag)-[e:TAGS_COMMIT]->() WHERE t.id IN $ids DELETE e",
+                  {"ids": local_tag_ids}, "ids")
     # Branches are fully re-enumerated from repo.heads below, so drop all of this repo's branch target
     # edges up front and re-add the current set.
     writer.query(

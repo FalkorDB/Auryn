@@ -12,6 +12,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import threading
 import time
 from collections import defaultdict
 from collections.abc import Iterator
@@ -430,6 +431,80 @@ def connect(config: FalkorDBConfig) -> Graph:
     return connect_client(config).select_graph(config.graph_name)
 
 
+_LIST_CHUNK = 2_000
+"""Most list items one read sends as a single `... IN $list` parameter (see ro_rows_chunked). On
+newer FalkorDB engines -- `edge`, and the build falkordblite bundles, i.e. Auryn's default local
+backend -- `MATCH (n:L) WHERE n.k IN $list` plans as an index scan PLUS a Filter that re-tests every
+returned row against the whole list, so its cost grows with keys x rows: 40k keys over 65k indexed
+nodes took ~2.5s there against ~45ms on 4.22.x, and an 80k-key linkage lookup took 5s and timed out
+an ingest (#975). Below ~2k keys the term is negligible on every engine measured (slowest chunk
+<= ~60ms on a 130k-node label), so a bounded chunk keeps each query short whatever the engine."""
+
+_LIST_WARN = _LIST_CHUNK
+"""A single read sending a list longer than this is flagged (see _warn_unchunked). Its own name, not
+_LIST_CHUNK, so a test can shrink the chunk (to drive every chunked read through several slices against
+a real graph) without the guard firing on every constant label list."""
+
+_LIST_READ_WORKERS = 8
+"""Chunks of one ro_rows_chunked call run concurrently over this many pooled connections -- shared
+process-wide (one executor, see _list_read_pool), so concurrent language passes can't multiply it
+past the server's query threads, which MCP readers share. Measured on 80k keys: 1 worker 363ms, 4
+115ms, 8 81ms, 16 81ms (the server's 11 threads saturate)."""
+
+_LIST_POOL: ThreadPoolExecutor | None = None
+_LIST_POOL_LOCK = threading.Lock()
+_WARNED_UNCHUNKED: set[str] = set()
+
+
+def _list_read_pool() -> ThreadPoolExecutor:
+    global _LIST_POOL
+    with _LIST_POOL_LOCK:
+        if _LIST_POOL is None:
+            _LIST_POOL = ThreadPoolExecutor(max_workers=_LIST_READ_WORKERS, thread_name_prefix="auryn-list-read")
+        return _LIST_POOL
+
+
+def _warn_unchunked(cypher: str, params: dict) -> None:
+    """Log (once per query text) a read sending a list past _LIST_WARN in one go: the guard that keeps
+    a new repo-sized `IN $list` from regressing #975 -- it should go through ro_rows_chunked."""
+    for name, value in params.items():
+        if isinstance(value, (list, tuple)) and len(value) > _LIST_WARN and cypher not in _WARNED_UNCHUNKED:
+            _WARNED_UNCHUNKED.add(cypher)
+            logger.warning(
+                "read sent a %d-item list as $%s in one query; route it through ro_rows_chunked (#975): %s",
+                len(value), name, " ".join(cypher.split())[:160],
+            )
+            return
+
+
+def ro_rows_chunked(reader, cypher: str, params: dict, chunk: str) -> list:
+    """The rows of a read-only `cypher` whose list parameter `params[chunk]` may be repo-sized: the list
+    is split into _LIST_CHUNK slices, the slices run concurrently (_LIST_READ_WORKERS, shared pool), and
+    their rows are concatenated in slice order. A list that fits in one slice is one ordinary query.
+
+    `reader` is anything with `.ro_query(cypher, params)` -- a GraphWriter (which adds the read timeout)
+    or a raw Graph. The query must be one whose result is the union of its per-slice results: a plain
+    `x IN $list` filter. DISTINCT and aggregates only hold within a slice, so the caller dedupes or
+    sums; a `NOT x IN $list` or a LIMIT/ORDER BY over the whole result can't be chunked at all."""
+    values = list(params.get(chunk) or ())
+    if len(values) <= _LIST_CHUNK:
+        return list(reader.ro_query(cypher, {**params, chunk: values}).result_set)
+    slices = [values[i:i + _LIST_CHUNK] for i in range(0, len(values), _LIST_CHUNK)]
+    results = _list_read_pool().map(lambda s: reader.ro_query(cypher, {**params, chunk: s}).result_set, slices)
+    return [row for rows in results for row in rows]
+
+
+def write_chunked(writer, cypher: str, params: dict, chunk: str) -> None:
+    """Run a write whose list parameter `params[chunk]` may be repo-sized one _LIST_CHUNK slice at a time,
+    serially -- the write-side twin of ro_rows_chunked (an `IN $list` SET/DELETE has the same keys x rows
+    cost, and FalkorDB runs one write per graph at a time, so slices gain nothing from concurrency). The
+    write must act on each list item independently (a plain `x IN $list` or `UNWIND $list`); an empty
+    list writes nothing."""
+    values = list(params.get(chunk) or ())
+    for i in range(0, len(values), _LIST_CHUNK):
+        writer.query(cypher, {**params, chunk: values[i:i + _LIST_CHUNK]})
+
+
 class GraphWriter:
     """Wraps a FalkorDB Graph with idempotent (MERGE-based) node/edge writes."""
 
@@ -717,8 +792,14 @@ class GraphWriter:
         return self._write(cypher, params)
 
     def ro_query(self, cypher: str, params: dict | None = None):
-        """Read-only Cypher (rejected by FalkorDB if it contains a write clause)."""
-        return self._graph.ro_query(cypher, params or {})
+        """Read-only Cypher (rejected by FalkorDB if it contains a write clause). Carries the same
+        per-query timeout as writes (_effective_write_timeout_ms) instead of the server's 1s default:
+        an ingest/resync read over a large repo can legitimately need more, and a timed-out read used
+        to fail the whole language pass (#975). A list parameter past _LIST_CHUNK is logged -- see
+        _warn_unchunked: such a read belongs in ro_rows_chunked."""
+        params = params or {}
+        _warn_unchunked(cypher, params)
+        return self._graph.ro_query(cypher, params, timeout=self._effective_write_timeout_ms())
 
     def node_exists(self, label: str, node_id: str) -> bool:
         """Used by ingestors that link into another ingestor's nodes (e.g. PL/SQL
