@@ -78,6 +78,7 @@ def test_deep_pass_exception_leaves_error_status_and_a_shallow_graph(graph, tmp_
     report = ingest.ingest_directory(GraphWriter(graph), str(root), cache_root=tmp_path / "cache", deep="inline")
     py = next(lang for lang in report.languages if lang.language == "python")
     assert py.deep_status == "error"   # the deep failure is captured (and will exit non-zero in the CLI)...
+    assert "Query timed out" in py.deep_error  # ...with its reason (the deepen daemon's drop stamp shows it)
     assert py.result is not None       # ...while the fast graph still landed (shallow but usable)
     assert _echo_ingest_report(report) == ["python"]   # ...and the CLI surfaces + signals it
 

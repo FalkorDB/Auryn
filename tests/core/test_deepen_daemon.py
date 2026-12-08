@@ -34,7 +34,7 @@ def _home(tmp_path, monkeypatch):
 class _Lang:
     deep_status: str
     language: str = "python"  # _deepen reads r.language when building its error list
-    error: str | None = None
+    deep_error: str | None = None
 
 
 @dataclass
@@ -180,6 +180,7 @@ def test_a_dropped_request_is_recorded_on_the_project(monkeypatch, tmp_path):
     graph, cypher, params = writes[0]
     assert graph == "g-drop" and "deep_unavailable" in cypher
     assert params["id"] == "python://proj" and params["sha"] == "abc123"  # its Project, at the tried commit
+    assert "p.commit_sha = $sha" in cypher                     # ...and only while still at that commit
     assert "Query timed out" in params["why"] and str(daemon._MAX_ATTEMPTS) in params["why"]
 
 

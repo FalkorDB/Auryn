@@ -324,7 +324,7 @@ class DeepPassFailed(RuntimeError):
 
     def __init__(self, graph_name: str, report, errored: list) -> None:
         super().__init__(f"deep pass errored for {graph_name!r}: "
-                         + ", ".join(f"{r.language} ({r.error})" if r.error else r.language for r in errored))
+                         + ", ".join(f"{r.language} ({r.deep_error})" if r.deep_error else r.language for r in errored))
         self.report = report
         self.errored = errored
 
@@ -346,8 +346,11 @@ def _record_dropped(graph_name: str, exc: DeepPassFailed) -> None:
             pid = _deep_project_id(r.language, report.project_name, report.solution_name)
             if pid is None:
                 continue
-            why = f"the background deep pass failed {_MAX_ATTEMPTS} times" + (f": {str(r.error)[:300]}" if r.error else "")
-            writer.record_deep_unavailable(pid, why, report.commit_sha)
+            why = (f"the background deep pass failed {_MAX_ATTEMPTS} times"
+                   + (f": {str(r.deep_error)[:300]}" if r.deep_error else ""))
+            # Only while the Project is still at the attempted commit: the lock was released after the
+            # attempt, and an ingest since may have moved it on (and recorded its own reason).
+            writer.record_deep_unavailable(pid, why, report.commit_sha, only_if_current=True)
     except Exception:  # noqa: BLE001 -- a status hint; never let it mask the drop itself
         logger.warning("Could not record the dropped deep pass on %r", graph_name, exc_info=True)
 

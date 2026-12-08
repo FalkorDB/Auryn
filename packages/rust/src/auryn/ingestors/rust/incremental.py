@@ -33,7 +33,14 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 
-from auryn.core.graph_client import SHARED_NODE_LABEL, GraphWriter, ro_rows_chunked, semantic_label
+from auryn.core.graph_client import (
+    SHARED_NODE_LABEL,
+    GraphWriter,
+    pair_slices,
+    ro_rows_chunked,
+    ro_rows_each,
+    semantic_label,
+)
 from auryn.core.graph_model import GraphNode
 from auryn.core.incremental_scoped import (
     ChangeSet,
@@ -318,12 +325,11 @@ def _specialized_caller_files(writer: GraphWriter, proj_id: str, emit_raws, touc
     # Canonicalize every group to its owner's NAME (what a tie records and what callers match on).
     owners = sorted({o for o, _ in groups})
     named: set[tuple[str, str]] = {g for g in groups if ".externtype." not in g[0]}
-    for oname, oid, n, spec in ro_rows_chunked(
+    for oname, oid, n, spec in ro_rows_each(
         writer,
         "MATCH (o)-[:HAS_METHOD]->(m:Method) WHERE m.id >= $lo AND m.id < $hi AND m.name IN $names "
         "AND (o.name IN $owners OR o.id IN $owners) RETURN DISTINCT o.name, o.id, m.name, m.id CONTAINS $marker",
-        {"lo": lo, "hi": hi, "owners": owners, "names": sorted({n for _, n in groups}), "marker": marker},
-        ("owners", "names"),  # a row matches a slice by name OR id: still the union over slices
+        pair_slices(groups, "owners", "names", {"lo": lo, "hi": hi, "marker": marker}),
     ):
         keys = [k for k in ((str(oname), str(n)), (str(oid), str(n))) if k in groups]
         if not keys:
@@ -334,13 +340,12 @@ def _specialized_caller_files(writer: GraphWriter, proj_id: str, emit_raws, touc
     specialized &= named
     out: set[str] = set()
     if specialized:
-        out |= {str(f) for o, n, f in ro_rows_chunked(
+        out |= {str(f) for o, n, f in ro_rows_each(
             writer,
             "MATCH (o)-[:HAS_METHOD]->(m:Method)<-[:CALLS]-(x) WHERE m.id >= $lo AND m.id < $hi "
             "AND m.name IN $names AND o.name IN $owners "
             "MATCH (f:File)-[:DEFINES]->(x) RETURN DISTINCT o.name, m.name, f.id",
-            {"lo": lo, "hi": hi, "owners": sorted({o for o, _ in specialized}),
-             "names": sorted({n for _, n in specialized})}, ("owners", "names"))
+            pair_slices(specialized, "owners", "names", {"lo": lo, "hi": hi}))
             if (str(o), str(n)) in specialized}
     out |= resolution_ref_caller_files(writer, proj_id, {f"{o}::{n}" for o, n in named})
     # A new impl of an existing foreign-type stub co-authors it, and the stub takes the name of the
@@ -465,12 +470,13 @@ def _unknown_receiver_caller_files(writer: GraphWriter, proj_id: str, emit_raws,
              if not any(k[1] == owner and k[2] == below for k in before.get(fid, ()))}
     if taken:
         lo, hi = proj_id + "/", proj_id + "/" + chr(0xFFFF)
+        # Only the owners go to the query; the (owner, id-suffix) pair test below is exact, and a name
+        # list on top would be a second repo-sized list to slice.
         out |= {str(f) for f, oid, oname, mid in ro_rows_chunked(
             writer,
             "MATCH (f:File)-[:DEFINES]->(m:Method)<-[:HAS_METHOD]-(o) WHERE m.id >= $lo AND m.id < $hi "
-            "AND o.name IN $owners AND m.name IN $names RETURN DISTINCT f.id, o.id, o.name, m.id",
-            {"lo": lo, "hi": hi, "owners": sorted({o for o, _ in taken}),
-             "names": sorted({k[0] for fid in after for k in after[fid]})}, ("owners", "names"))
+            "AND o.name IN $owners RETURN DISTINCT f.id, o.id, o.name, m.id",
+            {"lo": lo, "hi": hi, "owners": sorted({o for o, _ in taken})}, "owners")
             if (str(oname), str(mid)[len(str(oid)):]) in taken}
     return out
 

@@ -268,9 +268,16 @@ def resolution_ref_caller_files(writer: GraphWriter, proj_id: str, keys: Iterabl
     if not labels or (not keys and not prefixes):
         return set()
     lo, hi = _range(proj_id + "/file/")
-    return {str(f) for (f,) in ro_rows_chunked(
-        writer, _resolution_ref_query(labels, bool(prefixes)),
-        {"lo": lo, "hi": hi, "keys": keys, "prefixes": prefixes}, ("keys", "prefixes"))}
+    # The match is `ref IN keys OR ref starts with a prefix`: one chunked query per list, unioned.
+    out: set[str] = set()
+    if keys:
+        out |= {str(f) for (f,) in ro_rows_chunked(
+            writer, _resolution_ref_query(labels, False), {"lo": lo, "hi": hi, "keys": keys}, "keys")}
+    if prefixes:
+        out |= {str(f) for (f,) in ro_rows_chunked(
+            writer, _resolution_ref_query(labels, True),
+            {"lo": lo, "hi": hi, "keys": [], "prefixes": prefixes}, "prefixes")}
+    return out
 
 
 def _claimed_files(source, target_sha: str, spec: "ScopedSpec") -> dict[str, str]:

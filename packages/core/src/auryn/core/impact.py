@@ -183,10 +183,12 @@ def impact_of_diff(
         reader,
         f"MATCH (c:{SHARED_NODE_LABEL}) WHERE c.id IN $ids "
         f"MATCH (dep:{SHARED_NODE_LABEL})-[:{pattern}*1..{max_depth}]->(c) "
-        # Grouped by id, so LIMIT counts distinct dependents: two nodes may share an id under different
-        # labels, and a (id, name, label) DISTINCT would spend the cap on both and under-report truncation.
-        "WITH dep.id AS id, head(collect(dep.name)) AS name, head(collect(" + semantic_label("dep") + ")) AS kind "
-        "RETURN id, name, kind LIMIT $lim",
+        # LIMIT counts distinct dependent ids (two nodes may share an id under different labels, and an
+        # (id, name, label) DISTINCT would spend the cap on both and under-report truncation), and it is
+        # applied before the metadata lookup, so the walk can stop at the cap.
+        "WITH DISTINCT dep.id AS id LIMIT $lim "
+        f"MATCH (d:{SHARED_NODE_LABEL} {{id: id}}) "
+        "RETURN id, head(collect(d.name)), head(collect(" + semantic_label("d") + "))",
         {"ids": changed_ids, "lim": limit + 1 + len(changed_ids)},
         "ids",
     )

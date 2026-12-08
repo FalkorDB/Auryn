@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from auryn.core import graph_client
-from auryn.core.graph_client import _LIST_WARN, GraphWriter, ro_rows_chunked
+from auryn.core.graph_client import _LIST_WARN, GraphWriter, pair_slices, ro_rows_chunked, ro_rows_each
 
 CHUNK = 50  # pinned here: the suite-wide fixture shrinks the chunk to 3 (tests/conftest.py)
 
@@ -72,22 +72,22 @@ def test_repeated_keys_are_sent_once():
     assert r.calls == [2]
 
 
-def test_several_lists_run_every_combination_of_slices():
-    # `a.k IN $xs AND b.k IN $ys`: a matching pair (x, y) lies in exactly one (x-slice, y-slice) query.
-    xs = [f"x{i}" for i in range(CHUNK + 1)]
-    ys = [f"y{i}" for i in range(2 * CHUNK + 1)]
-    pairs = {("x0", "y0"), (xs[-1], ys[-1]), ("x3", ys[CHUNK])}
-    seen = []
+def test_pair_slices_bound_both_lists_and_keep_every_pair_in_one_slice():
+    # `o IN $owners AND n IN $names` over (owner, name) pairs: slicing each list on its own would run
+    # every combination of slices; slicing the pairs is linear and still finds every pair.
+    pairs = {(f"o{i % 7}", f"n{i}") for i in range(2 * CHUNK + 5)}
+    sets = pair_slices(pairs, "owners", "names", {"lo": 1})
+    assert len(sets) == 3 and all(len(p["owners"]) <= CHUNK and len(p["names"]) <= CHUNK for p in sets)
+    assert all(p["lo"] == 1 for p in sets)
+    assert all(any(o in p["owners"] and n in p["names"] for p in sets) for o, n in pairs)
 
     class _R:
         def ro_query(self, cypher, params=None):
-            seen.append((len(params["xs"]), len(params["ys"])))
-            return SimpleNamespace(result_set=[[x, y] for x, y in sorted(pairs)
-                                               if x in params["xs"] and y in params["ys"]])
+            return SimpleNamespace(result_set=[[o, n] for o, n in sorted(pairs)
+                                               if o in params["owners"] and n in params["names"]])
 
-    rows = ro_rows_chunked(_R(), "q", {"xs": xs, "ys": ys}, ("xs", "ys"))
-    assert sorted(map(tuple, rows)) == sorted(pairs)             # each pair once, none lost
-    assert len(seen) == 2 * 3 and max(max(s) for s in seen) <= CHUNK
+    rows = ro_rows_each(_R(), "q", sets)
+    assert {tuple(r) for r in rows} == pairs                     # complete (duplicates the caller filters)
 
 
 def test_slices_run_concurrently():

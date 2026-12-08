@@ -25,6 +25,7 @@ except Exception:  # pragma: no cover - defensive
     Path = None
 
 from auryn.core.graph_client import (
+    _LIST_WARN,
     first_semantic_label,
     ro_rows_chunked,
     semantic_label,
@@ -487,22 +488,23 @@ def all_nodes_and_edges(graph: Graph, limit: int = DEFAULT_ALL_LIMIT) -> dict:
     node_ids = [n["id"] for n in nodes]
 
     # Seek the page's nodes by id in bounded slices (a page-sized `a.id IN $ids` index seek costs ~keys x
-    # rows on newer engines, #975), then keep only edges whose far end is on the page -- tested here, in
-    # Cypher, against the whole page, so off-page edges never cross the wire. That test runs per traversed
-    # edge, not per index row, so it costs what it always has.
+    # rows on newer engines, #975), then keep only edges whose far end is on the page. For a page up to
+    # one slice that test runs in Cypher (`b.id IN $page`), so off-page edges never cross the wire; a
+    # larger page (`?limit=`) would make it a list scan per traversed edge, so it moves to a Python set.
+    in_query = len(node_ids) <= _LIST_WARN
     edge_rows = ro_rows_chunked(
         _TimedReader(graph),
-        """
-        MATCH (a:Entity) WHERE a.id IN $ids
-        MATCH (a)-[r]->(b:Entity) WHERE b.id IN $page
-        RETURN type(r), properties(r), a.id, b.id
-        """,
-        {"ids": node_ids, "page": node_ids},
+        "MATCH (a:Entity) WHERE a.id IN $ids "
+        "MATCH (a)-[r]->(b:Entity) " + ("WHERE b.id IN $page " if in_query else "")
+        + "RETURN type(r), properties(r), a.id, b.id",
+        {"ids": node_ids, "page": node_ids if in_query else []},
         "ids",
     )
+    page = set(node_ids)
     edges = [
         {"from": from_id, "to": to_id, "type": rel_type, "properties": _visible_properties(dict(props))}
         for rel_type, props, from_id, to_id in edge_rows
+        if to_id in page
     ]
     return {"nodes": nodes, "edges": edges, "truncated": truncated}
 

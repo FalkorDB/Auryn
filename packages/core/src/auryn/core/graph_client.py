@@ -9,7 +9,6 @@ standard approach. All property *values* are passed as bound query parameters.
 
 from __future__ import annotations
 
-import itertools
 import logging
 import os
 import re
@@ -488,29 +487,42 @@ def _dedupe(values) -> list:
         return values
 
 
-def ro_rows_chunked(reader, cypher: str, params: dict, chunk: str | tuple[str, ...]) -> list:
+def ro_rows_chunked(reader, cypher: str, params: dict, chunk: str) -> list:
     """The rows of a read-only `cypher` whose list parameter `params[chunk]` may be repo-sized: the list
     is deduped, split into _LIST_CHUNK slices, the slices run concurrently (_LIST_READ_WORKERS, shared
     pool), and their rows are concatenated in slice order. A list that fits in one slice is one ordinary
-    query. `chunk` may name several list parameters (a tuple): each is sliced, and the query runs once
-    per combination of slices.
+    query.
 
     `reader` is anything with `.ro_query(cypher, params)` -- a GraphWriter (which adds the read timeout)
-    or a raw Graph. The query must be one whose result is the union of its per-slice results: positive
-    `x IN $list` filters, ANDed or ORed (with several lists, a row matching through any combination of
-    items is found by the combination holding them). DISTINCT and aggregates only hold within a slice, so
-    the caller dedupes or sums; a `NOT x IN $list` or a LIMIT/ORDER BY over the whole result can't be
-    chunked at all."""
-    names = (chunk,) if isinstance(chunk, str) else tuple(chunk)
-    per_name = []
-    for name in names:
-        values = _dedupe(params.get(name))
-        per_name.append([values[i:i + _LIST_CHUNK] for i in range(0, len(values), _LIST_CHUNK)] or [values])
-    combos = [dict(zip(names, combo)) for combo in itertools.product(*per_name)]
-    if len(combos) == 1:
-        return list(reader.ro_query(cypher, {**params, **combos[0]}).result_set)
-    results = _list_read_pool().map(lambda c: reader.ro_query(cypher, {**params, **c}).result_set, combos)
+    or a raw Graph. The query must be one whose result is the union of its per-slice results: a positive
+    `x IN $list` filter. DISTINCT and aggregates only hold within a slice, so the caller dedupes or sums;
+    a `NOT x IN $list` or a LIMIT/ORDER BY over the whole result can't be chunked at all. A query with a
+    second large list must not slice both independently (that runs every combination of slices): see
+    pair_slices, or split an OR into one chunked query per list."""
+    values = _dedupe(params.get(chunk))
+    slices = [values[i:i + _LIST_CHUNK] for i in range(0, len(values), _LIST_CHUNK)] or [values]
+    return ro_rows_each(reader, cypher, [{**params, chunk: s} for s in slices])
+
+
+def ro_rows_each(reader, cypher: str, param_sets: list[dict]) -> list:
+    """The rows of `cypher` run once per params dict in `param_sets`, concurrently (the shared pool) when
+    there is more than one, concatenated in order. The building block of ro_rows_chunked, for callers that
+    slice their own params (pair_slices)."""
+    if len(param_sets) == 1:
+        return list(reader.ro_query(cypher, param_sets[0]).result_set)
+    results = _list_read_pool().map(lambda p: reader.ro_query(cypher, p).result_set, param_sets)
     return [row for rows in results for row in rows]
+
+
+def pair_slices(pairs, first: str, second: str, params: dict) -> list[dict]:
+    """Params for a query that filters on two lists drawn from one set of `(a, b)` pairs (`x IN $first
+    AND y IN $second`, the caller keeping only rows whose (x, y) is a pair): one dict per _LIST_CHUNK
+    pairs, each carrying only that slice's a's and b's. Every pair lies in one slice, so the union of the
+    slices' rows holds every pair's rows, and no list exceeds _LIST_CHUNK -- in len(pairs)/_LIST_CHUNK
+    queries, where slicing both lists independently would run every combination of slices."""
+    ordered = sorted(set(pairs))
+    chunks = [ordered[i:i + _LIST_CHUNK] for i in range(0, len(ordered), _LIST_CHUNK)] or [[]]
+    return [{**params, first: sorted({a for a, _ in c}), second: sorted({b for _, b in c})} for c in chunks]
 
 
 def write_chunked(writer, cypher: str, params: dict, chunk: str) -> None:
@@ -984,16 +996,21 @@ class GraphWriter:
             return None
         return result.result_set[0][0]
 
-    def record_deep_unavailable(self, project_id: str, reason: str, commit_sha: str) -> None:
+    def record_deep_unavailable(self, project_id: str, reason: str, commit_sha: str,
+                                only_if_current: bool = False) -> None:
         """Record on a Project why its deep pass couldn't run AT `commit_sha` (`deep_unavailable` +
         `deep_unavailable_sha`), for `auryn_status`. The reason is commit-scoped: status honors it only
         while the Project is still at that commit, so a later fast re-index at a NEW commit (whose own
         deep pass may yet land) or a concurrent ingest that moved the Project past this attempt never
         inherits a stale "fast is final". A retry at the SAME commit is covered by
         `clear_deep_unavailable`, which the deep phase calls before each attempt. A no-op when the
-        Project doesn't exist yet -- a caller whose fallback creates it records again afterwards."""
+        Project doesn't exist yet -- a caller whose fallback creates it records again afterwards.
+        `only_if_current` writes only while the Project is still at `commit_sha`: for a caller recording
+        after releasing the sync lock (the deepen daemon), so a Project a later ingest moved on -- with
+        its own reason, maybe -- is left alone."""
+        guard = " WHERE p.commit_sha = $sha" if only_if_current else ""
         self._write(
-            "MATCH (p:Project {id: $id}) SET p.deep_unavailable = $why, p.deep_unavailable_sha = $sha",
+            "MATCH (p:Project {id: $id})" + guard + " SET p.deep_unavailable = $why, p.deep_unavailable_sha = $sha",
             {"id": project_id, "why": reason, "sha": commit_sha})
 
     def clear_deep_unavailable(self, project_ids: list[str], commit_sha: str) -> int:

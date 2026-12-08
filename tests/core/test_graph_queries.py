@@ -386,8 +386,8 @@ class TestDetectCommunities:
         assert gq.detect_communities(graph)["communities"] == gq.detect_communities(graph)["communities"]
 
 def test_all_nodes_and_edges_keeps_only_edges_between_returned_nodes(graph, monkeypatch):
-    # #975: edges are fetched from each page node's out-edges (in id slices) and the far endpoint is
-    # tested in Python -- an edge leaving the page must still be dropped, slicing must not change it.
+    # #975: edges are fetched from the page's nodes in id slices; the far endpoint is tested in Cypher for
+    # a page up to one slice and in Python above it. Either way an edge leaving the page is dropped.
     import auryn.core.graph_client as gc
 
     graph.query(
@@ -406,6 +406,8 @@ def test_all_nodes_and_edges_keeps_only_edges_between_returned_nodes(graph, monk
     page, kept, out = edges(2)
     assert out["truncated"] is True and len(page) == 2
     assert kept == {e for e in full if e[0] in page and e[2] in page}
+    monkeypatch.setattr(gq, "_LIST_WARN", 1)                     # a "large" page: far end tested in Python
+    assert edges(2)[1] == kept and edges(10)[1] == full
 
 
 def test_run_read_query_resolves_edge_endpoints_it_did_not_return(graph):
