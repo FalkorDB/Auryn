@@ -66,6 +66,7 @@ dependencies = [
     "auryn-kotlin==0.1.0",
     "auryn-swift==0.1.0",
     "auryn-julia==0.1.0",
+    "auryn-lean==0.1.0",
     "auryn-bash==0.1.0",
     # database schemas (file-based; the live-DB drivers are the extras below)
     "auryn-sql==0.1.0",
@@ -150,6 +151,7 @@ auryn-go = { workspace = true }
 auryn-rust = { workspace = true }
 auryn-php = { workspace = true }
 auryn-julia = { workspace = true }
+auryn-lean = { workspace = true }
 auryn-ruby = { workspace = true }
 auryn-kotlin = { workspace = true }
 auryn-swift = { workspace = true }
@@ -184,6 +186,7 @@ dev = [
     "auryn-rust",
     "auryn-php",
     "auryn-julia",
+    "auryn-lean",
     "auryn-ruby",
     "auryn-kotlin",
     "auryn-swift",
@@ -243,6 +246,7 @@ source = [
     "packages/rust/src/auryn",
     "packages/php/src/auryn",
     "packages/julia/src/auryn",
+    "packages/lean/src/auryn",
 ]
 branch = true
 omit = ["*/ingestors/plsql/grammar/*"]

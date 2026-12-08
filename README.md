@@ -49,7 +49,7 @@ flowchart LR
     Y([You]) -- plain-language question --> A[Your coding agent]
     A -- MCP tools --> M[Auryn]
     M -- read-only queries --> F[(FalkorDB codegraph)]
-    R[[Your repo<br/>16 languages + SQL]] -- ingest / incremental resync --> F
+    R[[Your repo<br/>17 languages + SQL]] -- ingest / incremental resync --> F
 ```
 
 1. **Parse.** Auryn reads every file and builds a codegraph of functions, types, tables and endpoints, plus the edges between them (`CALLS`, `EXTENDS`, `READS`/`WRITES`, `DEPENDS_ON`).
@@ -168,7 +168,7 @@ Blast radius: the two callers on the left. Closure: everything it reaches on the
 
 ## What it can read
 
-Sixteen languages plus live SQL and Oracle schemas, all **auto-detected** by `auryn ingest` in a single pass. Live databases are read with `auryn run <name>`. With a custom install (see [Choose your plugins](#choose-your-plugins)), only the installed plugins run. A missing plugin for one of the 15 programming languages is installed the first time its files are found (unless `AURYN_AUTO_INSTALL=0`). The others are never installed automatically: name them on the core, e.g. `auryn-core[oracle]` for PL/SQL files (`.pks`, `.pkb`, `.sql`, …), `auryn-core[sql]` for live SQL databases, and `auryn-core[http,orm,grpc,graphql,events]` for the cross-language links.
+Seventeen languages plus live SQL and Oracle schemas, all **auto-detected** by `auryn ingest` in a single pass. Live databases are read with `auryn run <name>`. With a custom install (see [Choose your plugins](#choose-your-plugins)), only the installed plugins run. A missing plugin for one of the 16 programming languages is installed the first time its files are found (unless `AURYN_AUTO_INSTALL=0`). The others are never installed automatically: name them on the core, e.g. `auryn-core[oracle]` for PL/SQL files (`.pks`, `.pkb`, `.sql`, …), `auryn-core[sql]` for live SQL databases, and `auryn-core[http,orm,grpc,graphql,events]` for the cross-language links.
 
 <details>
 <summary><b>All sources and engines</b></summary>
@@ -183,12 +183,15 @@ Sixteen languages plus live SQL and Oracle schemas, all **auto-detected** by `au
 | Java · C · C++ · CUDA | `java` `c` `cpp` `cuda` | tree-sitter |
 | Go · Rust · PHP · Julia | `go` `rust` `php` `julia` | tree-sitter |
 | Ruby · Kotlin · Swift · Bash | `ruby` `kotlin` `swift` `bash` | tree-sitter |
+| Lean 4 | `lean` | line scanner → Lean itself via `lake` (deep) |
 | PL/SQL files | `oracle` | vendored ANTLR |
 | Oracle (live DB) | `oracle-live` | oracledb + ANTLR |
 | SQL schema (live DB) | `sql` `sql-all` | SQLAlchemy, any dialect |
 | Cross-language links | `http` `orm` `grpc` `graphql` `events` | HTTP call → endpoint, ORM model → table, gRPC call → handler, GraphQL operation → resolver, publisher → subscriber |
 
 The deep C# engine needs the [.NET SDK](https://dotnet.microsoft.com/) on `PATH`. Without it, C# falls back to tree-sitter automatically.
+
+The deep Lean engine is **opt-in**, like deep Java and C++: `lake build` runs the project's lakefile and builds its code (for a git URL, code from that remote), so set `AURYN_LEAN_LAKE` to a `lake` binary from [elan](https://github.com/leanprover/elan) (e.g. `~/.elan/bin/lake`) to enable it; it is never auto-discovered on `PATH`. It runs `lake build` in each Lake project: a local directory **in place**, writing the project's own `.lake/`; a git URL in a checkout kept under the cache (`lean-builds/`), so the next commit rebuilds only what changed (`AURYN_LEAN_BUILD_CACHE=0` builds in a fresh temporary copy instead). Without the opt-in, Lean keeps the fast scanner and `auryn_status` says why.
 
 </details>
 
