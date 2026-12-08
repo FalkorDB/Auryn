@@ -117,8 +117,11 @@ _LEAN_BODY = re.compile(r"\bwhere\b|:=|(?<!\|)\|(?!\|)")
 def _lean_header(source: str) -> str:
     """A Lean type's signature: from its keyword up to the first `where` / `:=` / `|` outside brackets (the
     doc comment and attributes before the keyword are dropped)."""
-    m = re.search(r"\b(?:structure|class|inductive)\b", source)
-    text = source[m.start():] if m else source
+    # comments (`/- .. -/`, `-- ..`) and strings are prose, not syntax: a doc comment saying "a structure
+    # that ..." must neither start the header nor end it
+    masked = re.sub(r'/-.*?-/|--[^\n]*|"(?:[^"\\]|\\.)*"', lambda m: " " * len(m.group(0)), source, flags=re.S)
+    m = re.search(r"\b(?:structure|class|inductive)\b", masked)
+    text = masked[m.start():] if m else masked
     depth = 0
     for i, ch in enumerate(text):
         if ch in "([{⦃⟨":

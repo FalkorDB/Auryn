@@ -1619,6 +1619,18 @@ def _build_lean(repo: GitRepo) -> list[str]:
     repo.write({"Main.lean": top_main.format(x="\ndef more : Nat := 0\n")})
     shas.append(repo.commit("c35 a caller-only edit of the root Main: still not bound through Core/Main's imports"))
 
+    # A per-FILE import change the module-level check can't see: the root Main already imports B, so when
+    # Core/Main switches A -> B the shared Module node's imports look unchanged. Core/Top (untouched, imports
+    # Core/Main) must flip from AA.v to BB.v (#982).
+    repo.write({"Core/A.lean": "def AA.v : Nat := 0\n", "Core/B.lean": "def BB.v : Nat := 0\n",
+                "Core/Main.lean": "import A\n\ndef goCore : Nat := 2\n",
+                "Core/Top.lean": "import Main\n\ndef topA : Nat := AA.v\n\ndef topB : Nat := BB.v\n",
+                "Main.lean": "import B\n\nprivate def helper : Nat := 1\n\ndef goTop : Nat := helper\n"})
+    shas.append(repo.commit("c36 Core/Main imports A (Core/Top sees AA.v); the root Main imports B"))
+
+    repo.write({"Core/Main.lean": "import B\n\ndef goCore : Nat := 2\n"})
+    shas.append(repo.commit("c37 Core/Main switches A -> B: untouched Core/Top now sees BB.v, not AA.v"))
+
     return shas
 
 
@@ -1804,6 +1816,8 @@ def test_lean_corpus_binds_as_claimed(tmp_path, falkordb_connection):
               ("CALLS", "decl/goCore", "decl/Main/private/helper", None)}),
         33: ({("CALLS", "decl/goCore", "decl/Dep.later", None)}, {("CALLS", "decl/topLater", "decl/Dep.later", None)}),
         34: (set(), {("CALLS", "decl/topLater", "decl/Dep.later", None)}),
+        35: ({("CALLS", "decl/topA", "decl/AA.v", None)}, {("CALLS", "decl/topB", "decl/BB.v", None)}),
+        36: ({("CALLS", "decl/topB", "decl/BB.v", None)}, {("CALLS", "decl/topA", "decl/AA.v", None)}),
     }
     for i, (present, absent) in expected.items():
         g = fresh_graph(falkordb_connection, "lean_claims")

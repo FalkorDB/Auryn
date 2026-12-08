@@ -218,6 +218,15 @@ def _displaced_caller_files(writer: GraphWriter, proj_id: str, raws: list, remov
             "MATCH (f:File)-[:DEFINES]->(x) RETURN DISTINCT f.id", {"ids": relabeled}).result_set}
     # A module whose imports changed changes what every module importing it (transitively) can see.
     changed = [i for i, m in modules.items() if i in existing and existing[i][2] != new_imports.get(m, set())]
+    # ... and per FILE: same-named modules in two Lake roots share one Module node, so compare each re-emitted
+    # file's imports with what THAT file recorded (`_imports`); a change pulls its module's importers too
+    fids = {ids.file_id(proj_id, rf.path): rf for rf in raws}
+    if fids:
+        for fid, old in writer.ro_query("MATCH (f:File) WHERE f.id IN $ids RETURN f.id, f._imports",
+                                        {"ids": list(fids)}).result_set:
+            rf = fids.get(str(fid))
+            if rf is not None and old is not None and {str(x) for x in old} != set(rf.imports):
+                changed.append(ids.module_id(proj_id, rf.module))
     if changed:
         out |= {str(f) for (f,) in writer.ro_query(
             f"MATCH (x:Module)-[:IMPORTS*1..]->(m:{SHARED_NODE_LABEL}) WHERE m.id IN $ids "

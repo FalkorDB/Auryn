@@ -130,7 +130,7 @@ def resolve(files: list[SourceFile], proj_id: str, deep: DeepExport | None = Non
         # `_imports`: what THIS file imports (the Module node is shared by two Lake roots' same-named modules,
         # so a resync reads each file's own imports from here -- resync bookkeeping, an underscore prop)
         yield GraphNode("File", {"id": fid}, {"path": f.path, "name": f.path.rsplit("/", 1)[-1],
-                                              "_imports": sorted(set(f.raw.imports)) or None})
+                                              "_imports": sorted(set(f.raw.imports))})  # [] = imports none
         yield GraphNode("Module", {"id": mid}, {
             "name": f.module, "qualified_name": f.module, "file_path": f.path,
             RESOLUTION_REFS: resolution_refs_value(f"import:{m}" for m in f.raw.imports)})
