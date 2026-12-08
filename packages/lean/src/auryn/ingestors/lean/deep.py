@@ -44,9 +44,17 @@ _INSTALL_HINT = (
 def find_lake() -> str:
     """The `lake` to run, from the explicit AURYN_LEAN_LAKE opt-in only -- never PATH or ~/.elan
     auto-discovery: like scip-java / scip-clang, a deep pass that executes the repo's build is a deliberate
-    per-environment opt-in (core.scip_runner.resolve_trusted_tool, `which=None`)."""
-    return scip_runner.resolve_trusted_tool(env_var=_LAKE_ENV, which=None, unavailable=LeanUnavailable,
-                                            hint=_INSTALL_HINT)[0]
+    per-environment opt-in (core.scip_runner.resolve_trusted_tool, `which=None`).
+
+    The path is returned as GIVEN (absolute, symlinks NOT resolved): elan's `~/.elan/bin/lake` is a symlink to
+    the elan proxy, which picks the tool by argv[0], so running its realpath would run `elan`, not `lake`.
+    The containment check (`scip_runner.is_inside`) still realpaths it."""
+    scip_runner.resolve_trusted_tool(env_var=_LAKE_ENV, which=None, unavailable=LeanUnavailable,
+                                     hint=_INSTALL_HINT)  # validates: set, and an existing file
+    lake = os.path.abspath(os.environ[_LAKE_ENV])
+    if not os.access(lake, os.X_OK):
+        raise LeanUnavailable(f"AURYN_LEAN_LAKE ({lake}) is not executable")
+    return lake
 
 
 def lake_roots(paths: list[str]) -> list[str]:
@@ -89,8 +97,11 @@ def _run(cmd: list[str], cwd: Path, timeout: int) -> subprocess.CompletedProcess
     """`subprocess.run`, but in its own process group, and on timeout the WHOLE group is killed: `lake` starts
     `lean` workers as ordinary children, which a plain timeout would leave running (and building into the
     shared checkout after its lock is released)."""
-    proc = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                            start_new_session=os.name == "posix")
+    try:
+        proc = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                start_new_session=os.name == "posix")
+    except OSError as exc:  # the toolchain can't be launched: keep the fast pass, never abort the ingest
+        raise LeanUnavailable(f"could not run {cmd[0]!r}: {exc}") from exc
     try:
         out, err = proc.communicate(timeout=timeout)
     except BaseException:  # a timeout, or the sync itself cancelled (Ctrl-C): never leave workers behind

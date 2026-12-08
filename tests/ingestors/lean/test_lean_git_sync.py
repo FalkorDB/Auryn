@@ -182,3 +182,22 @@ def test_deep_pass_is_opt_in(graph, tmp_path, monkeypatch):
     ingest.ingest_directory(GraphWriter(graph), str(proj), project_name="demo", deep="inline")
     assert not (proj / "LAKE_RAN").exists()
     assert _q(graph, "MATCH (p:Project {id: 'lean://demo'}) RETURN p.depth") == [["fast"]]
+    (why,), = _q(graph, "MATCH (p:Project {id: 'lean://demo'}) RETURN p.deep_unavailable")
+    assert "AURYN_LEAN_LAKE" in why
+
+
+def test_opt_in_runs_the_given_path_not_its_realpath(tmp_path, monkeypatch):
+    """elan's `~/.elan/bin/lake` is a symlink to a proxy that dispatches on argv[0]: the deep pass must run the
+    path as given. A non-executable opt-in is unavailable, never an exception out of the ingest."""
+    proxy = tmp_path / "elan"
+    proxy.write_text("#!/bin/sh\n")
+    proxy.chmod(0o755)
+    link = tmp_path / "lake"
+    link.symlink_to(proxy)
+    monkeypatch.setenv("AURYN_LEAN_LAKE", str(link))
+    assert lean_deep.find_lake() == str(link)
+    plain = tmp_path / "not-exec"
+    plain.write_text("x")
+    monkeypatch.setenv("AURYN_LEAN_LAKE", str(plain))
+    with pytest.raises(lean_deep.LeanUnavailable):
+        lean_deep.find_lake()

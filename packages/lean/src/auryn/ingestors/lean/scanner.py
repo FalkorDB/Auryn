@@ -363,8 +363,8 @@ def _binder_names(span: str) -> list[str]:
             if skip_to is not None and depth == skip_to:
                 skip_to = None
             depth = max(0, depth - 1)
-        elif ch == ":" and depth and skip_to is None:
-            skip_to = depth  # the rest of this group is its type
+        elif ch == ":" and depth and skip_to is None and span[i + 1:i + 2] != ":" and span[i - 1:i] != ":":
+            skip_to = depth  # the rest of this group is its type (`::` is the cons pattern, not a type)
         if skip_to is None:
             kept.append(ch)
         else:

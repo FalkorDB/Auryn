@@ -104,3 +104,9 @@ def test_a_built_module_the_exporter_skipped_is_not_covered(tmp_path, monkeypatc
     _fake_lake(monkeypatch, '{"m": "A", "n": "a", "p": false, "k": "def", "s": 1, "e": 1, "u": []}\n')
     out = deep.export(str(tmp_path), [""], {"": ["A", "B"]}, nonempty={("", "A"), ("", "B")})
     assert out.modules == {("", "A")} and out.incomplete == [""]
+
+
+def test_a_toolchain_that_cannot_launch_is_unavailable(tmp_path):
+    import pytest as _pt
+    with _pt.raises(deep.LeanUnavailable):
+        deep._run([str(tmp_path / "missing-lake"), "build"], tmp_path, timeout=5)

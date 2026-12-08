@@ -170,3 +170,8 @@ def test_binder_type_annotations_stay_references():
     d = _decls("def f := fun (x : Box) => x\ndef g := ∀ (n : Nat), n = n\n")
     assert "Box" in {r.name for r in d["f"].refs} and "x" not in {r.name for r in d["f"].refs}
     assert "Nat" in {r.name for r in d["g"].refs} and "n" not in {r.name for r in d["g"].refs}
+
+
+def test_cons_pattern_in_a_binder_is_not_a_type():
+    d = _decls("def tl := fun (x :: xs) => xs\n")
+    assert not {"x", "xs"} & {r.name for r in d["tl"].refs}
