@@ -59,7 +59,9 @@ def parse_routes(decorator: str) -> list[RouteInfo]:
         return []
     # The dotted target of a `@patcher.patch("pkg.mod.func")` test decorator is not an HTTP route.
     # Only for `patch`: a path without a leading slash ("{item_id}", "items.json") is kept on the
-    # other verbs, since a router prefix completes it.
+    # other verbs, since a router prefix completes it. The trade-off: a real `router.patch("items.json")`
+    # under a prefix is dropped too, because "items.json" is also a valid dotted Python name. That
+    # route is rare; hundreds of `@mock.patch("pkg.mod")` decorators in a test suite are not.
     if attr == "patch" and _is_dotted_name(path):
         return []
     if attr in _METHOD_VERBS:
@@ -74,6 +76,7 @@ def _is_dotted_name(path: str) -> bool:
     """`pkg.mod.func`: two or more Python identifiers (non-ASCII ones included) joined by dots."""
     parts = path.split(".")
     return len(parts) > 1 and all(p.isidentifier() for p in parts)
+
 
 # Known test-double names, matched whole: a router that merely ends in `_mock` stays a router.
 _MOCK_NAMES = frozenset({"mock", "mocker", "respx", "respx_mock", "requests_mock", "httpx_mock"})
@@ -95,7 +98,8 @@ def _is_mock_receiver(node: ast.expr) -> bool:
 
 
 def _is_mock_name(name: str) -> bool:
-    return name.lower() in _MOCK_NAMES
+    # Python names are case-sensitive: `Mock` or `MOCKER` is someone's own object, not the double.
+    return name in _MOCK_NAMES
 
 
 def _first_str_arg(call: ast.Call) -> str | None:

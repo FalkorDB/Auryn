@@ -152,3 +152,10 @@ def test_a_patch_target_with_unicode_identifiers_is_not_a_route():
     # Python identifiers may be non-ASCII: `@um.patch("pkg.é")` is still a dotted patch target
     assert parse_routes("um.patch('pkg.é')") == []
     assert parse_routes("um.patch('paquet.función')") == []
+
+
+def test_test_double_names_match_case_sensitively():
+    # Python names are case-sensitive: `Mock` and `MOCKER` are not the `mock`/`mocker` doubles
+    assert parse_routes("Mock.get('/x')") == [RouteInfo("GET", "/x", "fastapi")]
+    assert parse_routes("MOCKER.patch('/items/{id}')") == [RouteInfo("PATCH", "/items/{id}", "fastapi")]
+    assert parse_routes("self.Requests_Mock.get('/x')") == [RouteInfo("GET", "/x", "fastapi")]
