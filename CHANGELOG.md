@@ -7,6 +7,50 @@ All notable changes to Auryn are documented here. The format is based on
 ## [Unreleased]
 
 ### Added
+- **Lean 4 support (`auryn-lean`).** Each declaration is a node: `Theorem` (theorem, lemma,
+  axiom), `Function` (def, abbrev, instance, opaque), `Struct`, `Class` or `Inductive`, with its
+  full name, doc, source and line range. Each file is a `Module` with `IMPORTS`. A use of another
+  declaration is `CALLS` (to a theorem or function) or `DEPENDS_ON` (to a type), with the lines
+  it is written on, so `ask` and `locate` cite proof steps (`call L881: ... WFb_weaken hg`).
+  - The fast pass is a line scanner: no grammar and no toolchain. It reads Lean's column-0
+    commands and binds names the way Lean does (namespaces, `open`, a dotted declaration's own
+    prefix, private visibility, `T.ctor` as a use of `T`).
+  - The deep pass runs `lake build` in each Lake project **in place**, then a bundled exporter
+    (`Export.lean`, under the project's pinned toolchain) reports every constant each proof term
+    and type uses. A recursive or pattern-matching definition's auxiliaries (`f._f`, `f.match_1`)
+    are folded into `f`. The deep pass also adds the anonymous and `deriving` instances the
+    scanner can't name. A module that doesn't build keeps the fast pass. The deep pass is opt-in
+    (`AURYN_LEAN_LAKE`, never PATH auto-discovery), since `lake build` runs the project's code;
+    without it, the reason is recorded for `auryn_status`.
+  - Measured on FalkorDB's 35 proof projects (718 files, 21,843 declarations):
+    - The fast pass takes 10 s.
+    - The deep pass takes 5.7 min the first time (every `lake build`) and 63 s once built. All 35
+      projects built and exported.
+    - The scanner misses 2 of the declarations users wrote. The deep pass adds 865 more, mostly
+      `deriving` and anonymous instances (an instance's methods fold into it).
+    - Against Lean's own uses, the fast edges score precision 0.958 and recall 0.653.
+      - The misses are uses never written down: unfolding, elaborated types, lemmas `simp` finds
+        by itself.
+      - The false hits are names a `simp [..]` list mentions but the proof doesn't need, which
+        the deep pass drops.
+  - Every name prefix is a `Namespace` (`Tree.insert` is in `Tree`), chained from the Project by
+    `HAS_NAMESPACE` / `HAS_SUBNAMESPACE`. A declaration sits in its Module and its Namespace.
+  - The fast pass resyncs incrementally (the authored-shared engine). Lean binds names globally, so
+    a change can rebind a name in a file nobody touched: a new declaration shadowing an `open`ed
+    name or resolving a dangling one, a field added to a type, a def turned theorem, a module
+    appearing for an existing `import`. Each declaration records the names it writes
+    (`_resolution_refs`), and the resync re-parses the files that use those names. A lakefile added or removed
+    renames modules, so it falls back to a full recompute. The differential oracle has a Lean
+    corpus with one hop per case, and each mechanism's mutant fails it. On FalkorDB's proofs at
+    three real commits, the incremental graph equals a full ingest (0 diffs, 24k nodes and 149k
+    edges). End to end it takes 6.5 s and 8.7 s against 16.9 s and 18.1 s for a full ingest.
+  - For a git source (a URL), the deep pass builds in a checkout kept under the cache
+    (`lean-builds/`), not a fresh temp copy, so the next commit rebuilds only what changed. Core's
+    `GitRepoCache.checkout_into` brings that checkout to a commit and rewrites only the changed
+    files. On the same proofs, end to end: the first deep ingest took 641 s, and the next two commits
+    88 s and 120 s; the second commit alone, without the cache, took 382 s.
+    `AURYN_LEAN_BUILD_CACHE=0` turns the cache off.
+  - Core treats `Theorem` as a callable (locate, `ask`, embeddings) and `Inductive` as a type.
 - **C++: member and constructor calls resolve by the receiver's declared type.** The fast pass now
   reads the static type of a call's receiver from the declarations in scope: locals (`Foo x;`,
   `Foo x(..)`, `Foo* p = ..`, `auto p = new Foo`, `auto p = std::make_unique<Foo>(..)`,
@@ -146,6 +190,28 @@ All notable changes to Auryn are documented here. The format is based on
 
 ### Fixed
 - **`ask` no longer answers for a project named in passing.** `who calls delete_if_exists (oslo.utils fileutils)` answered for the `oslo.utils` Project ("no callers") because the function name was ambiguous and the project name was the first unique hit. Names in the question that say where a symbol lives (code-like names, or words after `in`/`under` or in parentheses) now narrow an ambiguous subject, matched as whole segments of its qualified name or file path (split on `.`, `/`, `::`, `#` and `\`, so C++, Rust, Java and PHP names narrow too); a place that matches none of the candidates, or two places that disagree, leave the list of candidates. A uniquely resolved Project/Module/Package/File/Namespace/Crate (or a C# Solution, Oracle Schema or Database) is passed over when the question writes it as a place (`in X`, `(X)`) or it places a code-like callable the question names (and doesn't exclude), wherever it sits in the question, so `show usage of oslo_utils.fileutils` still answers for the module. A name after `from` says where the callers are, so it does not narrow (`who calls delete_if_exists from nova.utils`), and `in images.py` is not a place cue for `images`. A place named right after an excluding or alternative word (`excluding nova`, `not in nova`, `apart from nova`, `oslo.utils or nova`) is not used to narrow: the question gets the list of candidates. In a path question a module stays an endpoint, even one that holds the other end (`path from fetch_image to images`), unless the question marks it as a place (`in X`, `(X)`). A name whose lookup filled its 50-row cap is not narrowed, since the one match for the place may not be the only one.
+- **Lean: imports are per Lake project (#979).** Two Lake projects in one repository may each have a
+  module `Main`; binding used one import set for both, so one project's `Main` could see what only the other
+  imported. Visibility is now keyed by (Lake project, module), an `import` resolves within the importer's own
+  project first, and a resync reads each file's own imports. Also: a `srcDir` starting with a dot
+  (`.src`) keeps it, and a Lean type's embedding keeps its parameters and result type
+  (`inductive Box {α : Type} : Type`), not just its name.
+
+- **Incremental resync: a file pulled in late re-authors shared nodes with their other definers.**
+  The authored-shared engine re-closed the co-member closures over files that its displacement and
+  placeholder steps add, but not the co-definer closure. An untouched file pulled in that way, sharing
+  a node with another untouched file, re-authored that node alone, and the other file's half of it
+  was dropped (incremental != full). Lean hit it when two Lake projects each had a module `Main`.
+- **Lean: same-named modules in two Lake projects keep their private declarations apart.** Each one's
+  `private def helper` used to share one node; a private id now carries its Lake project (#974).
+- **Lean: constructors and fields written on a declaration's first line are members.** `structure P
+  where x :: (a : Nat)`, `inductive D | yes | no` (also with a `deriving` line after it) and several
+  `| ctor`s on one line used to give no members, so `T.ctor` didn't bind (#974). A `|` inside a
+  structure's field default (a `match`) is not a constructor, and a guillemet name (`«field name»`)
+  stays one member.
+- **Type embeddings list the members stored on the type node.** A type's embedding document now also
+  includes the `members` its node stores, so semantic search can tell variants apart: Lean inductives,
+  and C, C++ and TypeScript enums.
 - **Swift: a call on the right of a binary operator is no longer dropped.** tree-sitter-swift parses
   `return a + helper()` as a call whose callee is `a + helper`, so `helper` got no CALLS edge.
 - **Java: a call on a local variable or parameter resolves on its declared type.** `Store s = …;
