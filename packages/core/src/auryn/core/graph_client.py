@@ -499,9 +499,16 @@ def ro_rows_chunked(reader, cypher: str, params: dict, chunk: str) -> list:
     a `NOT x IN $list` or a LIMIT/ORDER BY over the whole result can't be chunked at all. A query with a
     second large list must not slice both independently (that runs every combination of slices): see
     pair_slices, or split an OR into one chunked query per list."""
+    return ro_rows_each(reader, cypher, list_slices(params, chunk))
+
+
+def list_slices(params: dict, chunk: str) -> list[dict]:
+    """The params of each query ro_rows_chunked runs: `params` with `params[chunk]` deduped and replaced
+    by one _LIST_CHUNK slice (one dict, holding the whole list, when it fits). For a caller that needs
+    each slice's rows apart (ro_rows_each with its own per-slice params)."""
     values = _dedupe(params.get(chunk))
     slices = [values[i:i + _LIST_CHUNK] for i in range(0, len(values), _LIST_CHUNK)] or [values]
-    return ro_rows_each(reader, cypher, [{**params, chunk: s} for s in slices])
+    return [{**params, chunk: s} for s in slices]
 
 
 def ro_rows_each(reader, cypher: str, param_sets: list[dict]) -> list:

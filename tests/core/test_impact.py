@@ -360,3 +360,15 @@ def test_truncation_counts_distinct_dependent_ids(graph, monkeypatch):
     report = impact_of_diff(graph, {"p/x.py": [(1, 2)]}, limit=1)
     assert report["truncated"] is True                         # d and e both depend on c; the cap is 1
     assert len(report["impact"]["affected"]) == 1
+
+
+def test_a_dependent_is_reported_with_its_own_name_and_kind(graph, monkeypatch):
+    # A node that shares a dependent's id but doesn't depend on the change must not lend it its name/kind.
+    graph.query(
+        "CREATE (c:Function:Entity {id: 'p/c', name: 'c'}), "
+        "(:Module:Entity {id: 'p/x', name: 'unrelated_module'}), "
+        "(:Method:Entity {id: 'p/x', name: 'caller'})-[:CALLS]->(c)")
+    monkeypatch.setattr("auryn.core.impact.symbols_in_ranges",
+                        lambda g, changed: ([{"id": "p/c", "name": "c", "kind": "Function"}], set(changed)))
+    (dep,) = impact_of_diff(graph, {"p/x.py": [(1, 2)]})["impact"]["affected"]
+    assert (dep["id"], dep["name"], dep["kind"]) == ("p/x", "caller", "Method")
