@@ -349,17 +349,6 @@ def test_fallback_steps_aside_for_a_name_the_module_binds_twice(tmp_path):
                 if e.from_key["id"] == "python://demo/module/tests.test_core.func.test_it()"]
 
 
-def test_collect_queries_includes_module_scope_calls():
-    # a top-level (module-scope) call -- e.g. a module-level lambda's body -- must be in the jedi query
-    # set, else the precomputed oracle returns no target for it during deep ingestion (#785 review)
-    from auryn.ingestors.python.jedi_engine import _collect_queries
-
-    m = parse_module(b"def helper():\n    return 1\n\nx = helper()\n", "m.py")
-    assert m.calls  # the parser captured the module-scope call
-    _types, call_positions = _collect_queries(m)
-    assert (m.calls[0].line, m.calls[0].col) in call_positions
-
-
 def test_a_stalled_pool_falls_back_to_inline_instead_of_hanging(tmp_path, monkeypatch):
     """A worker pool that never finishes a batch (workers that never start, or wedge) must not hang
     the deep pass forever: after the stall timeout it is abandoned and the batches run inline."""
@@ -772,3 +761,14 @@ def test_abandoning_a_pool_logs_each_workers_exit_code(caplog):
         jedi_engine._abandon(_pool([]))
     assert "worker exit codes: pid 101: None, pid 102: -9" in caplog.text
     assert "worker exit codes: no workers" in caplog.text
+
+
+def test_collect_queries_includes_module_scope_calls():
+    # a top-level (module-scope) call -- e.g. a module-level lambda's body -- must be in the jedi query
+    # set, else the precomputed oracle returns no target for it during deep ingestion (#785 review)
+    from auryn.ingestors.python.jedi_engine import _collect_queries
+
+    m = parse_module(b"def helper():\n    return 1\n\nx = helper()\n", "m.py")
+    assert m.calls  # the parser captured the module-scope call
+    _types, call_positions = _collect_queries(m)
+    assert (m.calls[0].line, m.calls[0].col) in call_positions

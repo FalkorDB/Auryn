@@ -12,14 +12,13 @@ _jedi_sync_at) and hands this oracle that directory; module paths are repo-relat
 
 from __future__ import annotations
 
+import concurrent.futures
 import logging
 import multiprocessing
 import os
-import signal
-import threading
 from collections.abc import Sequence
-from concurrent.futures import FIRST_COMPLETED, wait
 from pathlib import Path
+from threading import TIMEOUT_MAX
 
 import jedi
 
@@ -221,7 +220,7 @@ def _stall_seconds() -> float:
         value = float(os.environ.get("AURYN_POOL_STALL_SECONDS", ""))
     except ValueError:
         return _STALL_SECONDS
-    return value if 0 < value <= threading.TIMEOUT_MAX else _STALL_SECONDS
+    return value if 0 < value <= TIMEOUT_MAX else _STALL_SECONDS
 
 
 def _run_pool(source_dir: str, payloads: list, workers: int) -> list:
@@ -238,7 +237,8 @@ def _run_pool(source_dir: str, payloads: list, workers: int) -> list:
         finished = [True] * len(futures)
         pending = set(futures)
         while pending:
-            done, pending = wait(pending, timeout=stall, return_when=FIRST_COMPLETED)
+            done, pending = concurrent.futures.wait(
+                pending, timeout=stall, return_when=concurrent.futures.FIRST_COMPLETED)
             if not done:
                 finished = [f.done() for f in futures]
                 logger.warning("Jedi worker pool (%d workers) made no progress for %.3gs; running its %d "
@@ -347,6 +347,7 @@ def _kill_forkserver() -> None:
     pid in the same step). If that lock can't be had, nothing is killed."""
     try:
         import multiprocessing.forkserver
+        import signal  # here, not at the top: only POSIX has SIGKILL
 
         server = multiprocessing.forkserver._forkserver
         if not server._lock.acquire(timeout=_ABANDON_GRACE_SECONDS):
