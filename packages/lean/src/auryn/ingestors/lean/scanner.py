@@ -257,8 +257,10 @@ def parse_source(source: bytes, path: str) -> RawFile:
 
 
 def _atoms(text: str) -> list[str]:
-    """Identifiers in `text`, a guillemet name (`«field name»`) kept whole and unquoted."""
-    return [t.replace("«", "").replace("»", "") for t in re.findall(_ATOM, text)]
+    """Identifiers in `text`, a guillemet name (`«field name»`) kept whole and unquoted. A BARE `where` /
+    `deriving` is syntax, not a name; quoted (`«where»`) it is a name and is kept."""
+    return [t.replace("«", "").replace("»", "") for t in re.findall(_ATOM, text)
+            if t not in ("where", "deriving")]
 
 
 def _ctor_bars(text: str) -> list[str]:
@@ -269,11 +271,37 @@ def _ctor_bars(text: str) -> list[str]:
             for n in re.findall(rf"(?<!\|)\|(?!\|)\s*({_ATOM})", masked)]
 
 
-def _field_names(tail: str) -> list[str]:
-    """Field names at the start of `tail`: `a b : T` or parenthesised binders `(a : Nat) (b c : T)`."""
+def _field_names(tail: str, groups: bool = True) -> list[str]:
+    """Field names at the start of `tail`: `a b : T`, or (when `groups`) parenthesised binders
+    `(a : Nat) (b c : T)` -- each LEADING, balanced group's names before its top-level `:` (so a field type's
+    own binder, `(f : (arg : Nat) → Bool)`, adds `f` only)."""
     t = tail.lstrip()
     if t.startswith("("):
-        return [n for grp in re.findall(r"\(([^()]*?)\s*:", t) for n in _atoms(grp)]
+        if not groups:
+            return []
+        names: list[str] = []
+        while t.startswith("("):
+            depth, close = 0, len(t)
+            for i, ch in enumerate(t):
+                depth += ch == "("
+                depth -= ch == ")"
+                if depth == 0:
+                    close = i
+                    break
+            inner = t[1:close]
+            depth, colon = 0, None
+            for i, ch in enumerate(inner):
+                if ch in "([{":
+                    depth += 1
+                elif ch in ")]}":
+                    depth -= 1
+                elif ch == ":" and depth == 0 and inner[i + 1:i + 2] != "=":
+                    colon = i
+                    break
+            if colon is not None:
+                names.extend(_atoms(inner[:colon]))
+            t = t[close + 1:].lstrip()
+        return names
     m = re.match(rf"({_ATOM}(?:\s+{_ATOM})*)\s*:(?!=)", t)
     return _atoms(m.group(1)) if m else []
 
@@ -318,10 +346,12 @@ def _members(lines: list[str], start: int, end: int, kind: str) -> list[str]:
             out.extend(_field_names(ln[m.end():]))
             continue
         if ln[:1].isspace():
-            out.extend(_field_names(ln))
+            # an indented line starting with `(` is a type's continuation (`f :` then `(b : Nat) → Nat`), not
+            # a field group -- groups are read only right after `ctor ::` or on the header line
+            out.extend(_field_names(ln, groups=False))
     if kind in ("structure", "class") and not named_ctor:
         out.insert(0, "mk")
-    return [n for n in dict.fromkeys(out) if n not in ("deriving", "where")]
+    return list(dict.fromkeys(out))
 
 
 def _literal_only(raw_line: str) -> bool:

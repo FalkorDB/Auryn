@@ -1593,7 +1593,8 @@ def _build_lean(repo: GitRepo) -> list[str]:
     repo.write({"RenLib.lean": "def N2.other : Nat := 0\n\ndef N2.x : Nat := 1\n"})
     shas.append(repo.commit("c30 RenLib adds N2.x: RenUse's renamed `y` (untouched) binds it"))
 
-    # Two Lake projects (the repository root and Core/) each with a module `Main` and its own private
+    # A Lake project (Core/, which has a lakefile) and the repository root (outside any Lake project) each
+    # with a module `Main` and its own private
     # `helper`: Lean keeps them apart, so the graph must too (#974). Core/Main also names `Dep.later`,
     # which its import Dep doesn't declare yet; c32 adds it, so untouched Core/Main is bound again and its
     # helper must come back from the graph with its project; c33 drops that helper.

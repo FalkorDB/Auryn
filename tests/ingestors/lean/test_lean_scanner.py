@@ -214,3 +214,14 @@ def test_header_members_edge_cases():
     assert set(d["Foo|Bar"].members) == {"ctor", "other"}
     assert set(d["D"].members) == {"yes", "no"}
     assert "field name" in d["Q"].members
+
+
+def test_member_scan_ignores_type_binders_and_keeps_quoted_keywords():
+    d = _decls(
+        "structure P where x :: (f : (arg : Nat) → Bool) (g : Nat)\n"
+        "structure S where\n  f :\n    (b : Nat) → Nat\n"
+        "structure W where\n  «where» : Nat\n  «deriving» : Nat\n"
+    )
+    assert set(d["P"].members) == {"x", "f", "g"}  # not the field type's own binder `arg`
+    assert "b" not in d["S"].members  # a type's continuation line is not a field group
+    assert {"where", "deriving"} <= set(d["W"].members)  # quoted, they are names

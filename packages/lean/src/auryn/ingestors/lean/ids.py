@@ -42,7 +42,8 @@ def root_of_decl_id(decl_id_: str) -> str:
     rest = decl_id_.split("/decl/", 1)[-1]
     if "/private/" not in rest:
         return ""
-    scope = rest.split("/private/", 1)[0]  # `<root>::<module>`; a root (a directory) may itself hold `::`,
+    scope = rest.rpartition("/private/")[0]  # `<root>::<module>` -- the LAST `/private/` precedes the name
+    # (a root path may hold a `private` directory); a root (a directory) may itself hold `::`,
     return scope.rpartition("::")[0]  # a module (dotted) never does -- so split at the LAST one
 
 

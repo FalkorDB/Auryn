@@ -249,3 +249,9 @@ def test_root_of_decl_id_with_a_root_holding_double_colons():
     from auryn.ingestors.lean import ids
     i = ids.decl_id("lean://p", "helper", "Main", True, root="a::b/Core")
     assert ids.root_of_decl_id(i) == "a::b/Core"
+
+
+def test_root_of_decl_id_with_a_private_directory_in_the_root():
+    from auryn.ingestors.lean import ids
+    for root in ("vendor/private/a", "vendor/private/b"):
+        assert ids.root_of_decl_id(ids.decl_id("lean://p", "h", "Main", True, root=root)) == root
