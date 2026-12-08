@@ -157,8 +157,12 @@ def _cued(word: str, query: str, *, every: bool = False) -> bool:
                     or any(a < m.start() < b for a, b in spans))
 
     return bool(hits) and (all if every else any)(placed(m) for m in hits)
-# Containers: named in passing they say where a symbol lives, they are not its subject.
-_CONTAINER_LABELS = frozenset({"Project", "Module", "Package", "File", "Namespace", "Crate"})
+
+
+# Containers: named in passing they say where a symbol lives, they are not its subject. None of
+# them has CALLS edges: C# `Solution` holds Projects, Oracle `Schema` holds procedures and tables.
+_CONTAINER_LABELS = frozenset({"Solution", "Project", "Module", "Package", "File", "Namespace", "Crate",
+                               "Schema"})
 
 
 def _is_strong(c: str, query: str) -> bool:

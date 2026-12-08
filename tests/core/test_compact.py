@@ -697,3 +697,22 @@ def test_ask_does_not_narrow_past_an_alternative_or_excluded_name_that_matches_n
     assert not text.startswith("callers of oslo_utils.fileutils.delete_if_exists"), text
     if "fetch_image" not in tail:
         assert "matches 2 symbols" in text, text
+
+
+@pytest.mark.parametrize(("container", "callee", "question"), [
+    # C#: an optional root Solution holds Projects, never calls anything
+    ("(:Solution {id:'csharp://MySolution', name:'MySolution'})", "Method", "who calls Save in MySolution"),
+    # Oracle: a Schema holds procedures, never calls anything
+    ("(:Schema {id:'oracle://HR', name:'HR'})", "Procedure", "who calls Save in HR"),
+])
+def test_ask_never_answers_for_a_solution_or_schema_when_the_named_callable_is_ambiguous(
+        graph, container, callee, question):
+    graph.query(
+        f"""
+        CREATE {container},
+               (:{callee} {{id:'s1', name:'Save', qualified_name:'Shop.Orders.Save', signature:'Save()', line_start:3}}),
+               (:{callee} {{id:'s2', name:'Save', qualified_name:'Shop.Users.Save', signature:'Save()', line_start:9}})
+        """
+    )
+    text = ask_mod.ask(graph, question)
+    assert "matches 2 symbols" in text, text
