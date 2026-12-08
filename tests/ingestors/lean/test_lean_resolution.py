@@ -198,3 +198,14 @@ def test_exported_uses_stay_per_lake_root():
     ])
     edges = _edges(resolve([a, z], "lean://p", deep))
     assert ("run", "fromA") in edges and ("run", "fromZ") not in edges
+
+
+def test_instance_methods_are_per_lake_root():
+    """`instX` is an instance in root a only: z's exporter-only `def instX.go` is its own declaration."""
+    a = _sf("a/Main.lean", "Main", "def onlyA : Nat := 0\n", root="a")
+    z = _sf("z/Main.lean", "Main", "def onlyZ : Nat := 0\n", root="z")
+    deep = DeepExport(modules={("a", "Main"), ("z", "Main")}, rows=[
+        {"m": "Main", "n": "instX", "p": False, "k": "instance", "s": 1, "e": 1, "u": [], "r": "a"},
+        {"m": "Main", "n": "instX.go", "p": False, "k": "def", "s": 2, "e": 2, "u": [], "r": "z"},
+    ])
+    assert "instX.go" in _nodes(resolve([a, z], "lean://p", deep))

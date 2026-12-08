@@ -313,9 +313,28 @@ def _open_entries(body: str, cur: str) -> list[str]:
 _IDENT = rf"(?:{_ATOM})"
 _BINDER_GROUP = re.compile(rf"[(\{{⦃\[]\s*((?:{_IDENT}\s+)*{_IDENT})\s*:(?!=)")  # (x y : T) {{x : T}} [i : C]
 _IMPLICIT_BARE = re.compile(rf"[{{⦃]\s*((?:{_IDENT}\s+)*{_IDENT})\s*[}}⦄]")  # {{x y}}
-# A binder keyword and what follows it up to `=>`/`↦`/`,`/`:`/`∈` -- a plain character class, so no
-# backtracking blow-up on a long identifier or an unfinished line. The names are then picked out of it.
-_LEAD_BINDERS = re.compile(r"(?:\bfun\b|λ|∀|∃|\bforall\b|\bexists\b|Π|Σ)([^=↦,:∈\n]*)")
+# A binder keyword; its binders run to the first `=>`/`↦`/`,`/`:`/`∈` OUTSIDE brackets (`_binder_span`),
+# so `fun ⟨a, b⟩ =>` and `fun (x, y) =>` keep every name -- a linear scan, no regex backtracking.
+_LEAD_BINDERS = re.compile(r"(?:\bfun\b|λ|∀|∃|\bforall\b|\bexists\b|Π|Σ)")
+_OPEN, _CLOSE = "(⟨[{⦃", ")⟩]}⦄"
+
+
+def _binder_span(text: str, i: int) -> str:
+    """The binder text after a binder keyword ending at `i`: up to the first `=>`, `↦`, `,`, `:`, `∈` or
+    newline at bracket depth 0."""
+    depth, j, n = 0, i, len(text)
+    while j < n:
+        ch = text[j]
+        if ch in _OPEN:
+            depth += 1
+        elif ch in _CLOSE:
+            if depth == 0:
+                break
+            depth -= 1
+        elif depth == 0 and (ch in ",:∈↦\n" or text.startswith("=>", j)):
+            break
+        j += 1
+    return text[i:j]
 # `let x`, `let ⟨a, b⟩`, `have h`, `let rec f`, `let mut x`, `for x in`.
 _LET_LIKE = re.compile(r"\b(?:let(?:\s+rec|\s+mut)?|have|for)\s+(⟨[^⟩\n]*⟩|[^\s:=(]+)")
 # Tactics that INTRODUCE names, and only the part of the line that names them: `intro a b`, `rintro ⟨a, b⟩`,
@@ -324,11 +343,22 @@ _LET_LIKE = re.compile(r"\b(?:let(?:\s+rec|\s+mut)?|have|for)\s+(⟨[^⟩\n]*⟩
 _TACTIC_NAMES = (
     re.compile(r"\b(?:intro|intros|rintro)\b([^\n:=|]*)"),
     re.compile(r"\bobtain\s+([^:=\n]*)"),
-    re.compile(r"\brcases\b[^\n]*?\bwith\b([^\n]*)"),
+    re.compile(r"\brcases\b[^\n;]*?\bwith\b([^\n;]*)"),
     re.compile(r"\bcase\s+\S+\s+([^=\n]*)=>"),
     re.compile(r"\bnext\s+([^=\n]*)=>"),
 )
 _MATCH_ARM = re.compile(r"^\s*\|([^=\n]*)=>")
+
+
+def _pattern_names(text: str) -> list[str]:
+    """The names a tactic's binding pattern introduces, in order, stopping at the first tactic keyword (a
+    pattern never contains one: `rcases h with h1 | h2  exact g` binds h1, h2 -- not g)."""
+    names = []
+    for w in re.findall(_IDENT, text):
+        if w in _KEYWORDS:
+            break
+        names.append(w)
+    return names
 
 
 def _local_names(body_lines: list[str]) -> set[str]:
@@ -342,12 +372,12 @@ def _local_names(body_lines: list[str]) -> set[str]:
         for m in rx.finditer(text):
             out.update(m.group(1).split())
     for m in _LEAD_BINDERS.finditer(text):
-        out.update(re.findall(_IDENT, m.group(1)))
+        out.update(re.findall(_IDENT, _binder_span(text, m.end())))
     for m in _LET_LIKE.finditer(text):
         out.update(re.findall(_IDENT, m.group(1)))
     for rx in _TACTIC_NAMES:
         for m in rx.finditer(text):
-            out.update(re.findall(_IDENT, m.group(1)))
+            out.update(_pattern_names(m.group(1)))
     for ln in body_lines:
         m = _MATCH_ARM.match(ln)
         if m:

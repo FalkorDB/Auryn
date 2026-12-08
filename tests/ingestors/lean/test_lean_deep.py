@@ -4,6 +4,7 @@ how a broken exporter or a stale upstream is handled."""
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import time
 
@@ -77,7 +78,8 @@ def _alive(pid: int) -> bool:
     return bool(stat) and not stat.startswith("Z")
 
 
-@pytest.mark.skipif(os.name != "posix", reason="process-group kill is POSIX-only")
+@pytest.mark.skipif(os.name != "posix" or shutil.which("ps") is None,
+                    reason="process-group kill is POSIX-only; the liveness check needs `ps`")
 def test_run_kills_the_whole_process_group_on_timeout(tmp_path):
     """`lake` starts `lean` workers as children: a timeout must take them down too."""
     pidfile = tmp_path / "child.pid"

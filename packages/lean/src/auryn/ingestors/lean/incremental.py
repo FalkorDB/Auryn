@@ -61,6 +61,14 @@ def _scope_key(path: str) -> str:
     return ids.normalize_path(path)
 
 
+def _members_of(per_declarer, module: str) -> list[str] | None:
+    """One declarer's members from a type node's `_declarer_members` ("<module>\t<member>"); None when the
+    node predates it (then the shared `members` stands in)."""
+    if not per_declarer:
+        return None
+    return [e.split("\t", 1)[1] for e in map(str, per_declarer) if e.split("\t", 1)[0] == module]
+
+
 def _module_imports(refs) -> set[str]:
     """The modules a Module node's `_resolution_refs` (`import:<Module>`) record it importing."""
     return {r[len("import:"):] for r in (refs or []) if str(r).startswith("import:")}
@@ -93,9 +101,11 @@ def read_lean_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], n
         f"MATCH (f:File)-[:DEFINES]->(d) WHERE f.id IN $fids AND ({label_pred}) "
         f"OPTIONAL MATCH (f)-[:DEFINES]->(fm:Module) "
         f"RETURN f.path, d.qualified_name, coalesce(fm.name, d.module), d.private, {semantic_label('d')}, "
-        f"d.members", {"fids": fids}).result_set
-    for path, name, module, private, label, members in sorted(rows, key=lambda r: str(r[0])):
-        idx.decls.add(Target(str(name), str(module), bool(private), str(label)), list(members or []), path=str(path))
+        f"d.members, d._declarer_members", {"fids": fids}).result_set
+    for path, name, module, private, label, members, per_declarer in sorted(rows, key=lambda r: str(r[0])):
+        own = _members_of(per_declarer, str(module))  # this declarer's own members, not the winner's
+        idx.decls.add(Target(str(name), str(module), bool(private), str(label)),
+                      own if own is not None else list(members or []), path=str(path))
     return idx
 
 
@@ -117,6 +127,7 @@ def _displaced_caller_files(writer: GraphWriter, proj_id: str, raws: list, remov
     by the engine's co-definer closure.) Over-pulling only costs a re-parse."""
     decls: dict[str, tuple[str, set[str]]] = {}  # id -> (label, the names a reference to it ends with)
     members: dict[str, set[str]] = {}  # a type id -> the WINNING (first by path) re-emitted declarer's members
+    module_members: dict[tuple[str, str], set[str]] = {}  # (type id, declaring module) -> its members
     modules: dict[str, str] = {}
     new_imports: dict[str, set[str]] = {}
     for rf in sorted(raws, key=lambda r: r.path):
@@ -127,16 +138,24 @@ def _displaced_caller_files(writer: GraphWriter, proj_id: str, raws: list, remov
             label = label_of(d.kind)
             old = decls.get(i)
             decls[i] = (old[0] if old else label, (old[1] if old else set()) | {d.name.rsplit(".", 1)[-1]})
-            if label in TYPE_LABELS and i not in members:
-                members[i] = set(d.members)
+            if label in TYPE_LABELS:
+                if i not in members:
+                    members[i] = set(d.members)
+                module_members.setdefault((i, rf.module), set()).update(d.members)
     # A removed module stops being visible to everything that imported it, transitively (a full ingest
     # drops those bindings); its importers' IMPORTS edges go with it, so read them now, pre-edit.
     removed_importers = _transitive_importer_files(writer, removed_file_ids) - set(removed_file_ids)
     if not decls and not modules:
         return removed_importers
-    existing = {str(i): (str(lbl), set(m or []), _module_imports(refs)) for i, lbl, m, refs in writer.ro_query(
-        f"MATCH (n:{SHARED_NODE_LABEL}) WHERE n.id IN $ids RETURN n.id, {semantic_label('n')}, n.members, "
-        f"n.{RESOLUTION_REFS}", {"ids": list(decls) + list(modules)}).result_set}
+    existing = {}
+    old_module_members: dict[tuple[str, str], set[str]] = {}
+    for i, lbl, m, refs, per_declarer in writer.ro_query(
+            f"MATCH (n:{SHARED_NODE_LABEL}) WHERE n.id IN $ids RETURN n.id, {semantic_label('n')}, n.members, "
+            f"n.{RESOLUTION_REFS}, n._declarer_members", {"ids": list(decls) + list(modules)}).result_set:
+        existing[str(i)] = (str(lbl), set(m or []), _module_imports(refs))
+        for e in map(str, per_declarer or []):
+            mod, _, member = e.partition("\t")
+            old_module_members.setdefault((str(i), mod), set()).add(member)
 
     # Which modules declared each existing name before: a re-emitted module that NEWLY declares an existing
     # name makes it visible where it wasn't (its importers), like a brand-new name.
@@ -165,6 +184,22 @@ def _displaced_caller_files(writer: GraphWriter, proj_id: str, raws: list, remov
         if old_label != label:
             relabeled.append(i)
         keys |= old_members ^ new_members
+    # every re-emitted declarer's OWN member changes (a non-winning declarer's member binds for the
+    # modules that see only it)
+    for (i, mod), now in module_members.items():
+        keys |= now ^ old_module_members.get((i, mod), set())
+    # a re-emitted module that STOPPED declaring a name others still declare: its importers lose that
+    # binding, though the name lives on (no removed-symbol closure sees it)
+    reemitted = {ids.file_id(proj_id, rf.path): rf for rf in raws}
+    if reemitted:
+        label_pred = " OR ".join(f"d:{x}" for x in DECL_LABELS)
+        for fid, did, qname in writer.ro_query(
+                f"MATCH (f:File)-[:DEFINES]->(d) WHERE f.id IN $fids AND ({label_pred}) RETURN f.id, d.id, "
+                "d.qualified_name", {"fids": list(reemitted)}).result_set:
+            rf = reemitted.get(str(fid))
+            if rf is not None and str(did) not in {ids.decl_id(proj_id, d.name, rf.module, d.private)
+                                                   for d in rf.decls}:
+                keys.add(str(qname).rsplit(".", 1)[-1])
     out = removed_importers | resolution_ref_caller_files(writer, proj_id, keys, labels=DECL_LABELS)
     added_modules = {f"import:{m}" for i, m in modules.items() if i not in existing}
     importers = resolution_ref_caller_files(writer, proj_id, added_modules, labels=("Module",))

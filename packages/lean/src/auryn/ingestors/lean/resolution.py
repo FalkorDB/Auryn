@@ -89,12 +89,12 @@ def resolve(files: list[SourceFile], proj_id: str, deep: DeepExport | None = Non
     uses: dict[tuple[str, str, str], set[tuple[str, str | None]]] = defaultdict(set)  # (root, module, name) -> uses
     aux: list[dict] = []
     rows = deep.rows if deep is not None else []
-    instances = {(r["m"], r["n"]) for r in rows if r["k"] == "instance"}
+    instances = {(r.get("r", ""), r["m"], r["n"]) for r in rows if r["k"] == "instance"}
     for row in rows:
         f = by_module.get((row.get("r", ""), row["m"]))
         if f is None:
             continue
-        if row["k"] == "aux" or (row["k"] == "def" and (row["m"], row["n"].rpartition(".")[0]) in instances
+        if row["k"] == "aux" or (row["k"] == "def" and (f.root, row["m"], row["n"].rpartition(".")[0]) in instances
                                  and (f.root, row["m"], row["n"]) not in scanned):
             # a definition nested in an instance is its method (`instReprF.repr`, a derived `….decEq`): the
             # instance's, like any auxiliary -- unless the user wrote it as its own declaration
@@ -152,6 +152,10 @@ def resolve(files: list[SourceFile], proj_id: str, deep: DeepExport | None = Non
         }
         if n.target.label in TYPE_LABELS:
             props["members"] = sorted(set(d.members)) or None if d is not None else None
+            # every declarer's own members ("<module>\t<member>"): the node shows the winner's, but binding is
+            # per declarer, and a resync must restore each one's (resync bookkeeping: an underscore prop)
+            props["_declarer_members"] = sorted({f"{m.target.module}\t{x}" for m in group if m.decl is not None
+                                                 for x in m.decl.members}) or None
         yield GraphNode(n.target.label, {"id": i}, props)
         has = _HAS.get(n.target.label, "HAS_TYPE")
         prefixes = _prefixes(n.target.name)

@@ -151,3 +151,16 @@ def test_long_binders_scan_in_linear_time():
     parse_source(("def f := fun " + "a" * 20000 + "\n").encode(), "X.lean")
     parse_source(("theorem x : ∀ " + "b" * 20000 + " ∈ S, True := trivial\n").encode(), "Y.lean")
     assert time.monotonic() - start < 2
+
+
+def test_tuple_binders_and_tactic_patterns():
+    """Every name of a bracketed binder pattern is local (`fun ⟨a, b⟩`, `fun (x, y)`), and a tactic's pattern
+    stops at the next tactic (`rcases h with h1 | h2  exact g` still uses g)."""
+    d = _decls(
+        "def snd : Nat × Nat → Nat := fun ⟨a, b⟩ => b\n"
+        "def swap := fun (x, y) => (y, x)\n"
+        "theorem t : True := by\n  rcases h with h1 | h2  exact g\n"
+    )
+    assert not {"a", "b"} & {r.name for r in d["snd"].refs}
+    assert not {"x", "y"} & {r.name for r in d["swap"].refs}
+    assert "g" in {r.name for r in d["t"].refs} and not {"h1", "h2"} & {r.name for r in d["t"].refs}

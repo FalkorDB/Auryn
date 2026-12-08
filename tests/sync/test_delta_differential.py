@@ -1461,7 +1461,9 @@ def _build_lean(repo: GitRepo) -> list[str]:
     name gaining an earlier (c15) and a later (c18) declarer, the winning type dropping a member (c16), and a
     module dropping an import an untouched importer relied on (c17); then a binding through a non-winning
     declarer (c19), a deleted module hiding names from a transitive importer (c20), an existing name gaining a
-    declarer an unresolved user can see (c22), and a new module exposing names two imports up (c24)."""
+    declarer an unresolved user can see (c22), a new module exposing names two imports up (c24), a
+    non-winning declarer's own members surviving a caller-only resync (c26) and changing (c27), and a module
+    dropping a name others still declare (c28)."""
     shas = []
     lib = ("namespace Lib\n\nprivate def secret (n : Nat) : Nat := n\n\n"
            "def helper (n : Nat) : Nat := secret n + 1\n\nstructure Box where\n  val : Nat\n{extra}\nend Lib\n{tail}")
@@ -1567,6 +1569,20 @@ def _build_lean(repo: GitRepo) -> list[str]:
 
     repo.write({"Bridge.lean": "import Q\n"})
     shas.append(repo.commit("c24 add Bridge (imports Q): Hi, two imports up and untouched, now sees Shared.q"))
+
+    zonly = "import Zed\n\ndef zA := Shared.S.a\n\ndef zC := Shared.S.c\n{extra}"
+    repo.write({"Zonly.lean": zonly.format(extra="")})
+    shas.append(repo.commit("c25 Zonly sees only Zed: Shared.S.a binds through Zed's own S (Aaa's has b)"))
+
+    repo.write({"Zonly.lean": zonly.format(extra="\ndef zz : Nat := 0\n")})
+    shas.append(repo.commit("c26 a caller-only edit of Zonly: Zed's S keeps its own members on resync"))
+
+    repo.write({"Zed.lean": "def Shared.y : Nat := 1\n\nstructure Shared.S where\n  a : Nat\n  c : Nat\n"})
+    shas.append(repo.commit("c27 Zed (a non-winning declarer) adds S.c: Zonly's zC (untouched) binds"))
+
+    repo.write({"Aaa.lean": "def Shared.y : Nat := 20\n\nstructure Shared.S where\n  b : Nat\n",
+                "Bee.lean": "def filler : Nat := 0\n"})
+    shas.append(repo.commit("c28 Bee stops declaring Shared.y (Aaa edits it): Only (sees only Bee) unbinds"))
 
     return shas
 
@@ -1734,6 +1750,10 @@ def test_lean_corpus_binds_as_claimed(tmp_path, falkordb_connection):
         21: ({("CALLS", "decl/onlyY", "decl/Shared.y", None)}, set()),
         22: (set(), {("CALLS", "decl/hiQ", "decl/Shared.q", None)}),
         23: ({("CALLS", "decl/hiQ", "decl/Shared.q", None)}, set()),
+        24: ({("DEPENDS_ON", "decl/zA", "decl/Shared.S", None)}, {("DEPENDS_ON", "decl/zC", "decl/Shared.S", None)}),
+        25: ({("DEPENDS_ON", "decl/zA", "decl/Shared.S", None)}, set()),
+        26: ({("DEPENDS_ON", "decl/zC", "decl/Shared.S", None)}, set()),
+        27: (set(), {("CALLS", "decl/onlyY", "decl/Shared.y", None)}),
     }
     for i, (present, absent) in expected.items():
         g = fresh_graph(falkordb_connection, "lean_claims")
