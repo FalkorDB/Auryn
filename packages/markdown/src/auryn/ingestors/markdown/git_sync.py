@@ -65,14 +65,17 @@ def sync_at(writer, source, target_sha: str, *, project_name: str, repo_uri: str
     proj_id = project_id(project_name)
 
     writer.setup_schema(NODE_SCHEMAS)
-    current_sha = writer.get_property("Project", {"id": proj_id}, "commit_sha")
-    if current_sha == target_sha:
+    # The copies setting the graph was read with: a sync at the same commit under another one re-reads.
+    mode = "keep" if keep_copies() else "skip"
+    rows = writer.ro_query("MATCH (p:Project {id: $id}) RETURN p.commit_sha, p.doc_copies", {"id": proj_id}).result_set
+    current_sha, current_mode = rows[0] if rows else (None, None)
+    if current_sha == target_sha and current_mode == mode:
         return SyncStats(commit_sha=target_sha, elapsed_seconds=time.monotonic() - started)
     project_node = GraphNode(
         "Project", {"id": proj_id},
-        {"name": project_name, "repo_uri": repo_uri, "commit_sha": target_sha, "ref": ref},
+        {"name": project_name, "repo_uri": repo_uri, "commit_sha": target_sha, "ref": ref, "doc_copies": mode},
     )
-    if current_sha:
+    if current_sha and current_sha != target_sha:
         stats = _incremental(writer, source, target_sha, current_sha, proj_id, project_node, started)
         if stats is not None:
             _stamp_worktree(writer, proj_id, source)

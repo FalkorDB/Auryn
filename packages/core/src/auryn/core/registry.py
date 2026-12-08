@@ -233,7 +233,10 @@ class GraphEnrichment:
     `pure` declares the hook a function of the graph and of the source tree at `target_sha` only:
     no other input, no effect outside the graph. A pure hook is skipped by a no-op resync -- nothing
     it reads changed since it last ran (see ingest._hook_stamp). Leave it False for a hook that
-    reads anything else (the network, the clock, other files) or acts outside the graph."""
+    reads anything else (the network, the clock, other files) or acts outside the graph.
+
+    `env` names the environment variables a pure hook reads as settings. Their values are part of
+    what it last ran with, so changing one re-runs it at the same commit."""
 
     name: str
     run: Callable[..., Any]
@@ -241,6 +244,7 @@ class GraphEnrichment:
     order: int = 100          # ascending run order within a phase
     source: str = "plugin"    # "plugin" (entry point) | "local" (~/.auryn/hooks)
     pure: bool = False        # skippable by a no-op resync (see above)
+    env: tuple[str, ...] = ()  # the settings a pure hook reads (see above)
 
 
 def register_graph_enrichment(enrichment: GraphEnrichment) -> None:

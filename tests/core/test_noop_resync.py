@@ -75,6 +75,27 @@ def test_a_noop_resync_skips_pure_hooks_until_something_changes(graph, tmp_path,
     assert probes["pure"] == 5
 
 
+def test_a_pure_hook_reruns_when_a_setting_it_reads_changes(graph, tmp_path, monkeypatch):
+    runs = []
+    registry.register_graph_enrichment(GraphEnrichment(
+        "zz-env-probe", lambda writer, repo, sha: runs.append(1), order=998, pure=True, env=("ZZ_PROBE_MODE",)))
+    try:
+        writer, repo = GraphWriter(graph), _repo(tmp_path)
+        _ingest(writer, repo)
+        _ingest(writer, repo)
+        assert len(runs) == 1  # nothing changed: skipped
+        monkeypatch.setenv("ZZ_PROBE_MODE", "all")
+        _ingest(writer, repo)
+        assert len(runs) == 2  # same source, another setting: re-run
+        _ingest(writer, repo)
+        assert len(runs) == 2
+        monkeypatch.delenv("ZZ_PROBE_MODE")
+        _ingest(writer, repo)
+        assert len(runs) == 3  # and back
+    finally:
+        registry._ENRICHMENT_REGISTRY.pop("zz-env-probe", None)
+
+
 def test_a_failed_hook_is_retried_by_the_next_noop(graph, tmp_path, probes):
     writer, repo = GraphWriter(graph), _repo(tmp_path)
     fail = {"on": True}

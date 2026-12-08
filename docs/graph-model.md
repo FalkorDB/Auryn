@@ -311,7 +311,8 @@ file, and the `docs` stitch links what it names to the code.
 ```
 
 `code` is a File, a named type, a callable, a member (`Field`, `Property`, `EnumMember`, `Const`), a
-module or package, or a C/C++ `Macro`. A Section keeps its text in `doc`. Each `MENTIONS` says how
+module or package, or a C/C++ `Macro`. A Section keeps its text in `doc`. The docs `Project` keeps the
+`AURYN_DOC_COPIES` mode it read the docs with (`doc_copies`: `skip` or `keep`). Each `MENTIONS` says how
 the name was written (`via`: `link`, `code_span`, `import`, `doc_link`) and how it matched
 (`resolution`: `path`, `line`, `name`, `variable`, `import`, `member`, `scope`, `qualified`, or
 `several` with the number of `candidates`; `placeholder` on an edge to a `CodeRef`).

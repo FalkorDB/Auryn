@@ -74,3 +74,19 @@ def test_an_edit_to_a_copy_changes_nothing_and_an_ordinary_edit_stays_incrementa
         _same_as_full(falkordb_connection, g, repo.root, "en edit")
     finally:
         drop(g)
+
+
+def test_changing_the_copies_setting_rereads_the_docs_at_the_same_commit(repo, falkordb_connection, monkeypatch):
+    repo.write(ENGLISH).commit("en")
+    g = fresh_graph(falkordb_connection, "copies")
+    try:
+        ingest_dir(GraphWriter(g), repo.root, project="wt")
+        assert _docs(g) == ["README.md", *sorted(ENGLISH)]
+        monkeypatch.setenv("AURYN_DOC_COPIES", "keep")
+        ingest_dir(GraphWriter(g), repo.root, project="wt")
+        assert _docs(g) == sorted({**BASE, **ENGLISH})
+        monkeypatch.delenv("AURYN_DOC_COPIES")
+        ingest_dir(GraphWriter(g), repo.root, project="wt")
+        assert _docs(g) == ["README.md", *sorted(ENGLISH)]
+    finally:
+        drop(g)

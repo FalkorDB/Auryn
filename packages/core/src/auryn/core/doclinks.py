@@ -369,8 +369,11 @@ def _broken_links(raw: bytes, broken: list[dict], standard: str) -> list[DocLink
     for link in broken:
         written = link["reference"].strip()
         target = written if standard == "kdoc" else written.strip("`")
-        if standard == "pydoc" and "." not in target and not written.startswith("`"):
-            continue  # autorefs: a bare [word] is prose; a single name is written [`name`][]
+        if standard == "pydoc" and (link["link_type"] == "Shortcut"
+                                    or ("." not in target and not written.startswith("`"))):
+            continue  # autorefs reads `[x][]` and `[text][x]` only; a single name is written [`name`][]
+        if standard == "godoc" and not _go_doc_link(raw, link["span"]["start"], link["span"]["end"], target):
+            continue
         if standard == "rustdoc":
             target = _rust_path(target)
             if _rust_primitive(target):
@@ -378,6 +381,19 @@ def _broken_links(raw: bytes, broken: list[dict], standard: str) -> list[DocLink
         if target and rule.match(target):
             out.append(DocLink(_markdown_target(target, standard), "link", _line_of(raw, link["span"]["start"])))
     return out
+
+
+def _go_doc_link(raw: bytes, start: int, end: int, target: str) -> bool:
+    """Whether go/doc reads the brackets at `raw[start:end]` as a doc link. They must be set off by a
+    space, punctuation or the start or end of the text on both sides, so `s[i]` and `map[ast.Expr]T` are
+    code. A name with no dot must be exported (`[Name]`): go/doc also links `[pkg]` to an imported
+    package, which a lower-case word in brackets can't be told from here."""
+    before = raw[:start].decode("utf-8", "replace")[-1:]
+    after = raw[end:end + 4].decode("utf-8", "ignore")[:1]
+    if any(c.isalnum() or c == "_" for c in (before, after)):
+        return False
+    name = target.lstrip("*").rsplit("/", 1)[-1]
+    return "." in name or name[:1].isupper()
 
 
 def _rustdoc(doc: str) -> list[DocLink]:
@@ -405,7 +421,8 @@ def _godoc(doc: str) -> list[DocLink]:
         source = raw[rng["start"]:rng["end"]]
         close = source.find(b"](")
         target = source[1:close].decode("utf-8", "replace").strip() if close > 0 else ""
-        if target and _SPEC_NAME["godoc"].match(target):
+        if (target and _SPEC_NAME["godoc"].match(target)
+                and _go_doc_link(raw, rng["start"], rng["start"] + close + 1, target)):
             out.append(DocLink(_markdown_target(target, "godoc"), "link", _line_of(raw, rng["start"])))
     out.sort(key=lambda link: link.line)
     return out
@@ -612,11 +629,12 @@ def _docc(doc: str) -> list[DocLink]:
     return out
 
 
-_DOCC_DISAMBIGUATION = re.compile(r"-(?:swift\.\w+(?:\.\w+)?|[0-9a-z]{3,6}|[a-z]+)$")
+# A DocC disambiguation suffix: a symbol kind (`-swift.enum.case`, `-enum.case`, `-property`) or a hash.
+_DOCC_DISAMBIGUATION = re.compile(r"-(?:[a-z]+(?:\.[a-z]+)*|[0-9a-z]{3,6})$")
 
 
 def _docc_target(symbol: str) -> str:
-    """`Foo/bar(_:)` -> `Foo/bar`; `Foo/init(name:)-3xyz` -> `Foo/init`."""
+    """`Foo/bar(_:)` -> `Foo/bar`; `Foo/init(name:)-3xyz` -> `Foo/init`; `Foo/red-enum.case` -> `Foo/red`."""
     parts = [_strip_call(_DOCC_DISAMBIGUATION.sub("", p)) for p in symbol.split("/")]
     return "/".join(p for p in parts if p)
 
@@ -671,6 +689,9 @@ def _pydoc(doc: str) -> list[DocLink]:
 # docutils keeps its role and directive tables process-wide, and a parse that swaps one for its own (as
 # the markdown plugin's reST reader does) must not run beside another parse: every docutils parse holds it.
 DOCUTILS_LOCK = threading.Lock()
+# Sphinx directives whose argument and body are prose, so may hold roles (`.. seealso:: :class:`X``).
+# docutils does not know them and drops their text with an error; this parse reads them as a container.
+_PROSE_DIRECTIVES = ("seealso", "deprecated", "versionadded", "versionchanged", "versionremoved")
 _DOCUTILS_SETTINGS = {
     "report_level": 5, "halt_level": 5, "warning_stream": False, "file_insertion_enabled": False,
     "raw_enabled": False,
@@ -679,17 +700,35 @@ _DOCUTILS_SETTINGS = {
 
 @cache
 def _docutils() -> SimpleNamespace:
-    """docutils' reST parser, its inliner and the settings a docstring is parsed with (docutils is
-    imported on first use)."""
+    """docutils' reST parser, its inliner, the settings a docstring is parsed with and the directive table
+    the parse swaps in: docutils' own plus `_PROSE_DIRECTIVES` (docutils is imported on first use)."""
     from docutils import frontend, nodes
-    from docutils.parsers.rst import Parser, states
+    from docutils.parsers.rst import Directive, Parser, directives, states
     from docutils.utils import new_document, unescape
+
+    class Prose(Directive):
+        """A Sphinx directive read as its argument's inline text followed by its body."""
+
+        optional_arguments = 1
+        final_argument_whitespace = True
+        has_content = True
+
+        def run(self):
+            node = nodes.container()
+            if self.arguments:
+                text, _messages = self.state.inline_text(self.arguments[0], self.lineno)
+                node += text
+            if self.content:
+                self.state.nested_parse(self.content, self.content_offset, node)
+            return [node]
 
     settings = frontend.get_default_settings(Parser)
     for key, value in _DOCUTILS_SETTINGS.items():
         setattr(settings, key, value)
+    table = dict(directives._directives)
+    table.update(dict.fromkeys(_PROSE_DIRECTIVES, Prose))
     return SimpleNamespace(nodes=nodes, Parser=Parser, Inliner=states.Inliner, new_document=new_document,
-                           unescape=unescape, settings=settings)
+                           unescape=unescape, settings=settings, directives=directives, table=table)
 
 
 def _sphinx_roles(doc: str) -> list[DocLink]:
@@ -698,7 +737,9 @@ def _sphinx_roles(doc: str) -> list[DocLink]:
     how it shows or where the search starts.
 
     docutils does not know Sphinx's roles. This parse's own inliner reads them (set on the instance:
-    docutils builds its patterns from the class), so nothing is registered in docutils' role table."""
+    docutils builds its patterns from the class), so nothing is registered in docutils' role table. The
+    Sphinx directives that hold prose come from a directive table swapped in for the parse and put back
+    after, under DOCUTILS_LOCK."""
     d = _docutils()
     out: list[DocLink] = []
     inliner = d.Inliner()
@@ -727,7 +768,12 @@ def _sphinx_roles(doc: str) -> list[DocLink]:
     inliner.interpreted = interpreted
     document = d.new_document("<docstring>", copy.copy(d.settings))
     with DOCUTILS_LOCK:
-        d.Parser(inliner=inliner).parse(doc, document)
+        saved = d.directives._directives
+        d.directives._directives = d.table
+        try:
+            d.Parser(inliner=inliner).parse(doc, document)
+        finally:
+            d.directives._directives = saved
     return out
 
 

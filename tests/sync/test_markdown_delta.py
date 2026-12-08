@@ -73,3 +73,26 @@ def test_an_rst_document_that_includes_a_changed_one_syncs_like_a_full_recompute
     }).commit("base")]
     refs.append(repo.write({"docs/notes.md": "# Notes\n## Later\nSecond.\n"}).commit("edit"))
     walk_and_assert(falkordb_connection, repo, tmp_path / "cache", refs, project="demo", label="rst includes md")
+
+
+def test_turning_every_kind_of_link_on_and_off_restitches_at_the_same_commit(tmp_path, falkordb_connection,
+                                                                             monkeypatch):
+    repo = GitRepo.init(tmp_path / "repo")
+    repo.write({"app/core.py": "def settle_all():\n    return 1\n",
+                "README.md": "# Readme\nCall `settle_all` here.\n"}).commit("base")
+    g = fresh_graph(falkordb_connection, "links_env")
+
+    def linked():
+        return [r[0] for r in g.query("MATCH (d)-[:MENTIONS]->(f:Function) RETURN f.name").result_set]
+
+    try:
+        ingest_dir(GraphWriter(g), repo.root, project="repo")
+        assert linked() == []  # a bare name links only with AURYN_DOC_LINKS=all
+        monkeypatch.setenv("AURYN_DOC_LINKS", "all")
+        ingest_dir(GraphWriter(g), repo.root, project="repo")
+        assert linked() == ["settle_all"]
+        monkeypatch.delenv("AURYN_DOC_LINKS")
+        ingest_dir(GraphWriter(g), repo.root, project="repo")
+        assert linked() == []
+    finally:
+        drop(g)

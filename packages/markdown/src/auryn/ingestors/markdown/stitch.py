@@ -123,7 +123,8 @@ def _line_queries() -> tuple[str, ...]:
     the symbol's own `file_path` (C, TypeScript); a walk down `DEFINES`/`HAS_*` from the file node that
     never enters a package or module (Python, Go, Rust, Java, C++, Bash); or a `DEFINED_IN` edge from the
     symbol or from the type that HAS it (PHP, Julia, and Kotlin/Swift/Ruby/C# methods)."""
-    queries = ["MATCH (n) WHERE n.file_path = $p AND " + _IN_LINES]
+    # The symbols' own labels, not every node: an unlabelled match scans the whole graph for each link.
+    queries = [by_label(list(SYMBOL_LABELS), "MATCH (n:{label}) WHERE n.file_path = $p AND " + _IN_LINES)]
     for label, prop in _SOURCE_FILE_NODES:
         queries.append(
             f"MATCH pt = (f:{label})-[*1..3]->(n) WHERE f.{prop} = $p "

@@ -25,6 +25,7 @@ import functools
 import os
 import threading
 import time
+from pathlib import Path
 from typing import Any
 
 import git
@@ -139,22 +140,26 @@ def tool_profile(name: str | None = None) -> frozenset[str]:
     return TOOL_PROFILES[profile_name(name)]
 
 
-def _source_roots(graph_name: str) -> list[str]:
+def _source_roots(graph_name: str, own_graph: str | None = None) -> list[str]:
     """Where a graph's repo-relative paths live on disk, for explore's source check: the repo the
-    agent runs in, then every registered checkout of `graph_name`. A registered directory is resolved
-    (`~` expanded, symlinks followed) before its default graph name is derived, as cli.py's
+    agent runs in, when `graph_name` is the session's own graph (`own_graph`) or the one that repo is
+    registered to, then every registered checkout of `graph_name`. Another graph's paths are never
+    tried under the agent's repo: its `setup.py` is not that graph's. A registered directory is
+    resolved (`~` expanded, symlinks followed) before its default graph name is derived, as cli.py's
     `_graph_for` does."""
-    roots = [os.environ.get("CLAUDE_PROJECT_DIR") or "", os.getcwd()]
+    here = [d for d in (os.environ.get("CLAUDE_PROJECT_DIR"), os.getcwd()) if d]
+    registered: list[tuple[Path, str]] = []
     try:
         from auryn.core.app_config import load_config
 
         for reg in load_config().repos:
             root = resolve_project_root(reg.local_dir)
-            if (reg.graph_name or default_graph_name(root)) == graph_name:
-                roots.append(str(root))
+            registered.append((root, reg.graph_name or default_graph_name(root)))
     except Exception:
-        pass  # no config: the agent's own repo is enough
-    return roots
+        pass  # no config: only the session's own graph has a checkout, the agent's repo
+    own = graph_name == own_graph or any(
+        name == graph_name and root == resolve_project_root(d) for d in here for root, name in registered)
+    return (here if own else []) + [str(root) for root, name in registered if name == graph_name]
 
 
 def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *, embed: str | None = None) -> MCPServer:
@@ -499,7 +504,8 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         @tool(read_only, "read", structured_output=False, description=_EXPLORE_ASK_DOC)
         def ask(query: str, budget: int = explore_mod.DEFAULT_BUDGET, graph: str | None = None) -> str:
             g, gname = _read_graph(graph)
-            return _text(g, _deepening(g), explore_mod.explore, g, query, budget, _source_roots(gname))
+            return _text(g, _deepening(g), explore_mod.explore, g, query, budget,
+                         _source_roots(gname, graph_name))
     else:
         @tool(read_only, "read", structured_output=False)
         def ask(query: str, budget: int = compact.DEFAULT_BUDGET, graph: str | None = None) -> str:

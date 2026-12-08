@@ -134,9 +134,21 @@ def test_godoc_links():
     assert targets(doc, "godoc") == ["Account.Close", "bytes.Buffer", "Ledger"]
 
 
+def test_godoc_brackets_inside_code_words_are_not_links():
+    """go/doc links brackets set off by a space or punctuation only, and a name without a dot only
+    when it is exported: an index or a map type in a doc comment is code."""
+    doc = "Gets s[i] from a map[ast.Expr]T, see ([Account.Close]), [Ledger](x) and [json] or [count].\n"
+    assert targets(doc, "godoc") == ["Account.Close", "Ledger"]
+
+
 def test_docc_symbol_links():
     doc = "Opens it; see ``close()``, ``Account/balance-swift.property`` and ``init(_:)``.\nNot `single` backticks."
     assert targets(doc, "docc") == ["close", "Account/balance", "init"]
+
+
+def test_docc_kind_suffixes_with_or_without_swift_are_dropped():
+    doc = "See ``Color/red-enum.case``, ``Size/zero-type.property``, ``Foo/bar-swift.method`` and ``init(_:)-3xyz``."
+    assert targets(doc, "docc") == ["Color/red", "Size/zero", "Foo/bar", "init"]
 
 
 def test_documenter_ref_links():
@@ -148,6 +160,22 @@ def test_pydoc_sphinx_roles_and_autorefs():
     doc = ("Opens it; see :meth:`AccountPy.close`, :py:class:`~bank.Ledger`, :func:`the f <bank.f>` and\n"
            ":class:`!NotLinked`. Also [the account][bank.AccountPy] and [`close`][] and [plain words].\n")
     assert targets(doc, "pydoc") == ["AccountPy.close", "bank.Ledger", "bank.f", "bank.AccountPy", "close"]
+
+
+def test_pydoc_bracketed_words_without_a_reference_are_not_autorefs():
+    """mkdocs-autorefs reads `[x][]` and `[text][x]`, never a lone `[x]`: an index in a docstring is not a
+    link."""
+    doc = "Reads settings[self.name] and [bank.Ledger], then [the ledger][bank.Ledger] and [`post`][]."
+    assert targets(doc, "pydoc") == ["bank.Ledger", "post"]
+
+
+def test_pydoc_reads_roles_inside_sphinx_prose_directives():
+    """docutils does not know `seealso`, `deprecated` or the `version*` directives; their argument and body
+    are prose, and their roles are links on their own lines."""
+    doc = ("Summary.\n\n.. seealso:: :class:`bank.Ledger`\n\n.. deprecated:: 2.0\n   Use :func:`bank.open` instead.\n"
+           "\n.. versionchanged:: 1.1 Takes :meth:`Acct.close`.\n")
+    assert [(link.target, link.line) for link in doc_links(doc, "pydoc")] == [
+        ("bank.Ledger", 2), ("bank.open", 5), ("Acct.close", 7)]
 
 
 def test_pydoc_role_line_is_its_own_line():

@@ -92,7 +92,22 @@ def test_source_roots_find_a_checkout_registered_by_a_symlink_or_a_home_path(tmp
     monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))  # what `~` expands to on Windows
     register_repo(RepoRegistration(local_dir="~/other"))
     assert str(other.resolve()) in server_mod._source_roots(default_graph_name(other.resolve()))
-    assert server_mod._source_roots("no-such-graph")[2:] == []
+    assert server_mod._source_roots("no-such-graph") == []
+
+
+def test_another_graphs_files_are_never_read_from_the_agents_repo(tmp_path, monkeypatch):
+    """`ask(graph=<other>)` must not show the agent's own `setup.py` as the other graph's."""
+    here, other = tmp_path / "here", tmp_path / "other"
+    here.mkdir()
+    other.mkdir()
+    monkeypatch.chdir(here)
+    monkeypatch.delenv("CLAUDE_PROJECT_DIR", raising=False)
+    register_repo(RepoRegistration(local_dir=str(other)))
+    other_graph = default_graph_name(other.resolve())
+    assert server_mod._source_roots(other_graph, own_graph="here-graph") == [str(other.resolve())]
+    assert server_mod._source_roots("here-graph", own_graph="here-graph") == [str(here)]
+    register_repo(RepoRegistration(local_dir=str(here)))  # the agent's repo, registered: its graph is its own
+    assert str(here) in server_mod._source_roots(default_graph_name(here.resolve()))
 
 
 def test_the_module_the_hooks_read_imports_no_graph_stack():
