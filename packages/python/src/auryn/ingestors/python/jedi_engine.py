@@ -19,11 +19,40 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import jedi
+import parso.cache
 
 from auryn.core.parallel import make_process_pool, resolve_workers
 from auryn.ingestors.python.raw_model import RawFunction, RawModule
 
 logger = logging.getLogger(__name__)
+
+
+def _tolerate_torn_parso_cache() -> None:
+    """Make an unreadable parso cache file a cache miss, as a missing one already is.
+
+    parso writes its on-disk pickle cache in place (open 'wb', then dump), and every Jedi process
+    on the machine shares it -- our pool workers, and an editor's language server. A process can
+    so read a file another is still writing, typically a typeshed stub (builtins.pyi, functools.pyi)
+    on a cold cache. parso lets that EOFError / UnpicklingError escape, Jedi passes it up, and the
+    call being resolved silently lost its edge: which edges went missing depended on timing. On a
+    miss parso parses the source again, so the answer no longer depends on the cache.
+    Installed on import, so the forkserver and every worker started from it carry it."""
+    load = parso.cache._load_from_file_system
+    if getattr(load, "_auryn_tolerant", False):
+        return
+
+    def load_or_miss(hashed_grammar, path, p_time, cache_path=None):
+        try:
+            return load(hashed_grammar, path, p_time, cache_path=cache_path)
+        except Exception as exc:  # a torn or foreign file: any failure to read a cache is a miss
+            logger.debug("unreadable parso cache file for %s (%r); parsing the source", path, exc)
+            return None
+
+    load_or_miss._auryn_tolerant = True
+    parso.cache._load_from_file_system = load_or_miss
+
+
+_tolerate_torn_parso_cache()
 
 
 def _dotted_by_file(source_dir: str, modules: Sequence[RawModule]) -> dict[str, str]:

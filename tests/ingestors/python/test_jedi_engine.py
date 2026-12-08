@@ -636,3 +636,42 @@ def test_an_alias_whose_right_hand_side_resolves_to_nothing_gives_no_answer(tmp_
     })
     oracle = JediOracle(str(tmp_path), modules)
     assert oracle.resolve_call(str(tmp_path / "pkg/m.py"), 5, 6) is None
+
+
+@pytest.mark.parametrize("oracle_kind", ["inline", "precomputed"])
+def test_a_torn_parso_cache_file_is_a_cache_miss_not_a_lost_edge(tmp_path, monkeypatch, oracle_kind):
+    """parso writes its pickle cache in place, so a process can read a stub's cache file (here
+    typeshed's builtins.pyi, for `classmethod`) while another Jedi process is still writing it.
+    That read raised EOFError, the call lost its edge, and which edges went missing depended on
+    timing: a cold cache under parallel workers (CI, a first ingest) dropped some. A torn file is
+    now a cache miss, so parso parses the source again."""
+    import parso.cache
+
+    import jedi
+
+    files = {
+        "pkg/__init__.py": "",
+        "pkg/b.py": "class Box:\n    @classmethod\n    def make(cls):\n        return cls()\n\n\nmake = Box.make\n",
+        "pkg/u.py": "from pkg import b\n\n\ndef go():\n    b.make()\n",
+    }
+    want = {"python://demo/module/pkg.b.class.box.method.make(cls)"}
+    cache = tmp_path / "jedi-cache"
+    monkeypatch.setattr(jedi.settings, "cache_directory", str(cache))
+    # parso's in-memory cache would answer before the files are read; Jedi holds the dict itself,
+    # so it is emptied in place and refilled afterwards rather than replaced
+    saved = {grammar: dict(items) for grammar, items in parso.cache.parser_cache.items()}
+    try:
+        parso.cache.parser_cache.clear()
+        targets = _call_targets(tmp_path / "warm", files, "python://demo/module/pkg.u.func.go()", oracle_kind)
+        assert {t for t in targets if t.startswith("python://demo/")} == want, targets
+
+        pickles = list(cache.rglob("*.pkl"))
+        assert pickles, "jedi wrote no parso cache files"
+        for p in pickles:  # what a reader sees mid-write: the first half of the pickle
+            p.write_bytes(p.read_bytes()[: p.stat().st_size // 2])
+        parso.cache.parser_cache.clear()  # so the next parse reads the torn files
+        targets = _call_targets(tmp_path / "torn", files, "python://demo/module/pkg.u.func.go()", oracle_kind)
+        assert {t for t in targets if t.startswith("python://demo/")} == want, targets
+    finally:
+        parso.cache.parser_cache.clear()
+        parso.cache.parser_cache.update(saved)
