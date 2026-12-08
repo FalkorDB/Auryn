@@ -522,8 +522,18 @@ def _resolve_registrations(raw, method_index, func_index) -> "dict[str, list[str
     return out
 
 
+# Cap on call-site lines stored per CALLS edge (as the Python ingestor caps them): enough to cite every site of
+# a normal call relationship, bounded so a generated/huge function can't bloat one edge.
+_MAX_CALL_LINES = 20
+
+
 def _emit_calls(scope: _Scope, items: list) -> None:
     http_seen: set = set()
+    # (caller id, target label, target id) -> the line of every call site that reached it (`lines`, #950).
+    # Keyed across ALL callables sharing a caller id: overloads / redeclarations in one file share an id and
+    # their edges merge on it, so each must carry the same union rather than whichever wrote last.
+    edge_lines: dict[tuple, set[int]] = {}
+    edges: list[tuple[tuple, GraphEdge]] = []
     for call_owner in scope.callables:
         emitted: set[tuple] = set()
         for call in call_owner.calls:
@@ -535,11 +545,21 @@ def _emit_calls(scope: _Scope, items: list) -> None:
                 continue
             label, target, extra = hit
             key = (label, target)
+            lines_key = (call_owner.node_id, label, target)
+            if call.line:
+                edge_lines.setdefault(lines_key, set()).add(call.line)
             if key in emitted:
                 continue
             emitted.add(key)
-            items.append(GraphEdge("CALLS", call_owner.label, {"id": call_owner.node_id},
-                                   label, {"id": target}, {**_NAME, **extra}))
+            edge = GraphEdge("CALLS", call_owner.label, {"id": call_owner.node_id},
+                             label, {"id": target}, {**_NAME, **extra})
+            items.append(edge)
+            edges.append((lines_key, edge))
+    for lines_key, edge in edges:
+        # None (not an omitted key) when no site was recorded, so a resync clears a stale `lines`
+        # (edges merge with `SET r += props`, which never removes an absent key).
+        recorded = edge_lines.get(lines_key)
+        edge.properties["lines"] = sorted(recorded)[:_MAX_CALL_LINES] if recorded else None
 
 
 # -- shared member emission ---------------------------------------------------------------
