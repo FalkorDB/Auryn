@@ -1,6 +1,6 @@
 {
   "name": "auryn",
-  "version": "0.8.6",
+  "version": "0.8.21",
   "description": "Code graph for Claude Code. Indexes your repository into a FalkorDB code graph and answers structural questions (where is X defined, who calls it, what breaks if it changes, how an endpoint runs end to end) in one tool call instead of grep and file reads.",
   "author": {
     "name": "FalkorDB",
@@ -9,5 +9,27 @@
   "homepage": "https://github.com/FalkorDB/Auryn",
   "repository": "https://github.com/FalkorDB/Auryn",
   "license": "MIT",
-  "keywords": ["code-graph", "knowledge-graph", "code-intelligence", "static-analysis", "impact-analysis", "falkordb", "mcp"]
+  "keywords": [
+    "code-graph",
+    "knowledge-graph",
+    "code-intelligence",
+    "static-analysis",
+    "impact-analysis",
+    "falkordb",
+    "mcp"
+  ],
+  "network": {
+    "hosts": [
+      "pypi.org",
+      "files.pythonhosted.org",
+      "github.com",
+      "*.githubusercontent.com",
+      "huggingface.co",
+      "*.huggingface.co",
+      "*.hf.co",
+      "api.github.com",
+      "api.osv.dev",
+      "api.nuget.org"
+    ]
+  }
 }
