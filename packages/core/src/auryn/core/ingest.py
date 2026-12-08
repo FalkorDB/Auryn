@@ -390,13 +390,15 @@ def run_post_hooks(
     # Every graph-wide stitch rebuilds its layer clear-then-write across several queries; two ingests of
     # different repos into one graph must not interleave them (#954). One lease per graph, held for the
     # whole hook run: hooks read each other's output, so the run is the unit.
-    lease = getattr(writer, "exclusive", None)
-    with (lease("post-hooks") if lease is not None else contextlib.nullcontext(True)):
-        return _run_selected_hooks(writer, source, target_sha, selected, reports, skip_pure)
+    exclusive = getattr(writer, "exclusive", None)
+    with (exclusive("post-hooks") if exclusive is not None else contextlib.nullcontext(None)) as lease:
+        return _run_selected_hooks(writer, source, target_sha, selected, reports, skip_pure, lease)
 
 
-def _run_selected_hooks(writer, source, target_sha, selected, reports, skip_pure):
+def _run_selected_hooks(writer, source, target_sha, selected, reports, skip_pure, lease=None):
     for enrichment in selected:
+        if lease is not None and lease.lost:  # the lease lapsed during the last hook: wait to retake it
+            lease.reacquire(wait_s=1800.0)
         if skip_pure and enrichment.pure:
             continue
         if not enrichment.pure:

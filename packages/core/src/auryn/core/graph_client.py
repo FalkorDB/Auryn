@@ -887,59 +887,25 @@ class GraphWriter:
             return None
         return result.result_set[0][0]
 
-    # Release / renew a lease only while it is still OURS (compare-and-act, atomic on the server).
-    _LEASE_RELEASE = "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end return 0"
-    _LEASE_RENEW = ("if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('PEXPIRE', KEYS[1], ARGV[2]) "
-                    "end return 0")
-
     @contextlib.contextmanager
     def exclusive(self, purpose: str, *, ttl_s: float = 600.0, wait_s: float = 1800.0,
-                  poll_s: float = 0.25) -> Iterator[bool]:
+                  poll_s: float = 0.25) -> Iterator[GraphLease]:
         """Hold a lease named `purpose` on THIS graph while the block runs, so two writers -- other processes,
-        other machines sharing the FalkorDB -- take turns. The lease is a key beside the graph
-        (`auryn:lease:<graph>:<purpose>`, invisible to GRAPH.LIST) set with NX + a TTL, renewed while held,
-        and released only by its holder, so a crashed holder frees it after `ttl_s` at most.
-
-        Yields True once held. Waits up to `wait_s` for a holder to finish; past that, or when the server
-        refuses the key (an ACL without string-key rights), it logs and yields False -- the block runs
-        unserialized, as before this lease existed, rather than never."""
-        key = f"auryn:lease:{self._graph.name}:{purpose}"
-        token = uuid.uuid4().hex
-        ttl_ms = max(1000, int(ttl_s * 1000))
+        other machines sharing the FalkorDB -- take turns. See `GraphLease`. Yields the lease: truthy once
+        held; falsy when it couldn't be taken (gave up after `wait_s`, or the server refused the commands,
+        e.g. an ACL) -- the block then runs unserialized, as before this lease existed, rather than never."""
         client = self._graph.client
-        deadline = time.monotonic() + wait_s
-        waited = False
+        # a Redis client (embedded) talks Redis itself; falkordb-py's FalkorDB wrapper (server) keeps one in
+        # `.connection` (a plain redis.Redis also HAS a `.connection` attribute -- None -- so test eval first)
+        redis = client if hasattr(client, "eval") else client.connection
+        lease = GraphLease(redis,
+                           f"auryn:lease:{self._graph.name}:{purpose}", ttl_s=ttl_s, label=purpose,
+                           graph=self._graph.name)
+        lease.acquire(wait_s, poll_s)
         try:
-            while not client.set(key, token, nx=True, px=ttl_ms):
-                if not waited:
-                    logger.info("Waiting for another writer's %s on graph %s to finish", purpose, self._graph.name)
-                    waited = True
-                if time.monotonic() >= deadline:
-                    logger.warning("Gave up waiting %ss for the %s lease on graph %s; running without it",
-                                   wait_s, purpose, self._graph.name)
-                    yield False
-                    return
-                time.sleep(poll_s)
-        except RedisError as exc:
-            logger.debug("No %s lease on graph %s (%s); running without it", purpose, self._graph.name, exc)
-            yield False
-            return
-        stop = threading.Event()
-
-        def renew() -> None:  # keep a long run's lease alive; a dead process stops renewing and it expires
-            while not stop.wait(ttl_s / 3):
-                with contextlib.suppress(RedisError):
-                    client.eval(self._LEASE_RENEW, 1, key, token, ttl_ms)
-
-        renewer = threading.Thread(target=renew, name=f"lease-{purpose}", daemon=True)
-        renewer.start()
-        try:
-            yield True
+            yield lease
         finally:
-            stop.set()
-            renewer.join(timeout=5)
-            with contextlib.suppress(RedisError):
-                client.eval(self._LEASE_RELEASE, 1, key, token)
+            lease.release()
 
     def record_deep_unavailable(self, project_id: str, reason: str, commit_sha: str) -> None:
         """Record on a Project why its deep pass couldn't run AT `commit_sha` (`deep_unavailable` +
@@ -1279,3 +1245,101 @@ class GraphWriter:
             return []  # no full-text index yet -> lexical search unavailable, degrade to empty
         columns = [name for _, name in result.header]
         return [dict(zip(columns, row)) for row in result.result_set]
+
+
+class GraphLease:
+    """A lease on a graph's server: a key (`auryn:lease:<graph>:<purpose>`, invisible to GRAPH.LIST) set with
+    NX + a TTL by a Lua script -- so a server that refuses EVAL refuses the lease up front, instead of
+    granting one that could never be renewed or released -- renewed by a daemon thread while held, and
+    released only by its holder (compare-and-delete). A crashed holder frees it within the TTL.
+
+    A renewal that fails (the key expired or vanished, the server unreachable) marks the lease `lost` with
+    a warning; `reacquire()` waits for it again. That bounds an overlap to the step in flight -- a lease
+    without fencing can't stop a writer that already lost it mid-step."""
+
+    _ACQUIRE = "return redis.call('SET', KEYS[1], ARGV[1], 'NX', 'PX', ARGV[2])"
+    _RENEW = ("if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('PEXPIRE', KEYS[1], ARGV[2]) "
+              "end return 0")
+    _RELEASE = "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end return 0"
+
+    def __init__(self, redis, key: str, *, ttl_s: float, label: str, graph: str):
+        self._redis, self.key, self._label, self._graph = redis, key, label, graph
+        self._token = uuid.uuid4().hex
+        self._ttl_ms = max(1000, int(ttl_s * 1000))
+        self.held = False
+        self.lost = False
+        self._stop = threading.Event()
+        self._renewer: threading.Thread | None = None
+
+    def __bool__(self) -> bool:
+        return self.held and not self.lost
+
+    def acquire(self, wait_s: float, poll_s: float = 0.25) -> bool:
+        deadline = time.monotonic() + wait_s
+        waited = False
+        while True:
+            try:
+                got = self._redis.eval(self._ACQUIRE, 1, self.key, self._token, self._ttl_ms)
+            except RedisError as exc:
+                logger.warning("Couldn't take the %s lease on graph %s (%s); running without it", self._label,
+                               self._graph, exc)
+                return False
+            if got:
+                self.held, self.lost = True, False
+                self._start_renewer()
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                logger.warning("Gave up waiting %ss for the %s lease on graph %s; running without it", wait_s,
+                               self._label, self._graph)
+                return False
+            if not waited:
+                logger.info("Waiting for another writer's %s on graph %s to finish", self._label, self._graph)
+                waited = True
+            time.sleep(min(poll_s, remaining))
+
+    def reacquire(self, wait_s: float, poll_s: float = 0.25) -> bool:
+        """After a lost lease: stop renewing and wait for it again."""
+        self._stop_renewer()
+        self.held = False
+        self._token = uuid.uuid4().hex
+        return self.acquire(wait_s, poll_s)
+
+    def release(self) -> None:
+        self._stop_renewer()
+        if not self.held:
+            return
+        try:
+            self._redis.eval(self._RELEASE, 1, self.key, self._token)
+        except RedisError as exc:
+            logger.warning("Couldn't release the %s lease on graph %s (%s); it expires in %ss", self._label,
+                           self._graph, exc, self._ttl_ms // 1000)
+        self.held = False
+
+    def _start_renewer(self) -> None:
+        self._stop = threading.Event()
+        interval = self._ttl_ms / 3000  # from the clamped TTL: never a busy loop
+
+        def renew() -> None:
+            while not self._stop.wait(interval):
+                try:
+                    ok = self._redis.eval(self._RENEW, 1, self.key, self._token, self._ttl_ms)
+                except RedisError as exc:
+                    ok, why = 0, str(exc)
+                else:
+                    why = "the key expired or another writer holds it"
+                if not ok:
+                    self.lost = True
+                    logger.warning("Lost the %s lease on graph %s (%s); the next step waits to retake it",
+                                   self._label, self._graph, why)
+                    return
+
+        self._renewer = threading.Thread(target=renew, name=f"lease-{self._label}", daemon=True)
+        self._renewer.start()
+
+    def _stop_renewer(self) -> None:
+        self._stop.set()
+        if self._renewer is not None:
+            self._renewer.join(timeout=5)
+            self._renewer = None
+
