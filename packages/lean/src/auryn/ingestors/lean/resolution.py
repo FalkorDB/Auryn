@@ -148,7 +148,7 @@ def resolve(files: list[SourceFile], proj_id: str, deep: DeepExport | None = Non
             "private": n.target.private, "module": n.target.module, "file_path": n.file.path,
             "line_start": n.line_start, "line_end": n.line_end, "doc": d.doc if d is not None else "",
             "source": source,
-            RESOLUTION_REFS: resolution_refs_value(r.name.rsplit(".", 1)[-1] for r in d.refs) if d else None,
+            RESOLUTION_REFS: resolution_refs_value(_ref_keys(d)) if d else None,
         }
         if n.target.label in TYPE_LABELS:
             props["members"] = sorted(set(d.members)) or None if d is not None else None
@@ -194,6 +194,23 @@ def resolve(files: list[SourceFile], proj_id: str, deep: DeepExport | None = Non
             lines = sorted(written.get(t, ()))[:_MAX_LINES]
             yield GraphEdge("DEPENDS_ON" if t.label in TYPE_LABELS else "CALLS", n.target.label, {"id": i},
                             t.label, {"id": nid(t)}, {"resolution": resolution, "lines": lines or None})
+
+
+def _ref_keys(d: RawDecl) -> set[str]:
+    """What a resync matches to find this declaration's callers (`_resolution_refs`): the last component of
+    every name its body writes -- and, for a name written through a renaming open (`open N renaming x → y`,
+    then `y`), the last component of what it stands for (`x`), so adding `N.x` pulls this file too."""
+    renames: dict[str, str] = {}
+    for o in d.opens:
+        ns, _, restriction = o.partition("|")
+        if restriction.startswith("="):
+            for pair in restriction[1:].split(","):
+                new, _, old = pair.partition(":")
+                if new and old:
+                    renames[new] = old
+    keys = {r.name.rsplit(".", 1)[-1] for r in d.refs}
+    keys |= {renames[r.name].rsplit(".", 1)[-1] for r in d.refs if r.name in renames}
+    return keys
 
 
 def _prefixes(name: str) -> list[str]:

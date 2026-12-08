@@ -168,6 +168,7 @@ def test_deep_pass_of_a_git_source_keeps_its_build_between_commits(graph, tmp_pa
     assert _q(graph, "MATCH (t:Theorem {qualified_name: 'extra'}) RETURN t.module") == [["Demo.Use"]]
 
 
+@pytest.mark.skipif(os.name != "posix", reason="a fake `lake` shell script on PATH needs POSIX")
 def test_deep_pass_is_opt_in(graph, tmp_path, monkeypatch):
     """`lake build` runs the project's code, so without AURYN_LEAN_LAKE the deep pass never runs a `lake`
     found on PATH -- the fast pass stands and the reason is recorded."""
@@ -186,6 +187,7 @@ def test_deep_pass_is_opt_in(graph, tmp_path, monkeypatch):
     assert "AURYN_LEAN_LAKE" in why
 
 
+@pytest.mark.skipif(os.name != "posix", reason="elan's symlinked launcher and the executable bit are POSIX")
 def test_opt_in_runs_the_given_path_not_its_realpath(tmp_path, monkeypatch):
     """elan's `~/.elan/bin/lake` is a symlink to a proxy that dispatches on argv[0]: the deep pass must run the
     path as given. A non-executable opt-in is unavailable, never an exception out of the ingest."""

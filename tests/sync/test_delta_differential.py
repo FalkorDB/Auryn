@@ -1463,7 +1463,8 @@ def _build_lean(repo: GitRepo) -> list[str]:
     declarer (c19), a deleted module hiding names from a transitive importer (c20), an existing name gaining a
     declarer an unresolved user can see (c22), a new module exposing names two imports up (c24), a
     non-winning declarer's own members surviving a caller-only resync (c26) and changing (c27), and a module
-    dropping a name others still declare (c28)."""
+    dropping a name others still declare (c28), and a name written through a renaming open whose target
+    appears (c30)."""
     shas = []
     lib = ("namespace Lib\n\nprivate def secret (n : Nat) : Nat := n\n\n"
            "def helper (n : Nat) : Nat := secret n + 1\n\nstructure Box where\n  val : Nat\n{extra}\nend Lib\n{tail}")
@@ -1583,6 +1584,13 @@ def _build_lean(repo: GitRepo) -> list[str]:
     repo.write({"Aaa.lean": "def Shared.y : Nat := 20\n\nstructure Shared.S where\n  b : Nat\n",
                 "Bee.lean": "def filler : Nat := 0\n"})
     shas.append(repo.commit("c28 Bee stops declaring Shared.y (Aaa edits it): Only (sees only Bee) unbinds"))
+
+    repo.write({"RenLib.lean": "def N2.other : Nat := 0\n",
+                "RenUse.lean": "import RenLib\n\nopen N2 renaming x \u2192 y\n\ndef useRen : Nat := y\n"})
+    shas.append(repo.commit("c29 RenUse writes `y`, renamed from N2.x, which doesn't exist yet: unresolved"))
+
+    repo.write({"RenLib.lean": "def N2.other : Nat := 0\n\ndef N2.x : Nat := 1\n"})
+    shas.append(repo.commit("c30 RenLib adds N2.x: RenUse's renamed `y` (untouched) binds it"))
 
     return shas
 
@@ -1754,6 +1762,8 @@ def test_lean_corpus_binds_as_claimed(tmp_path, falkordb_connection):
         25: ({("DEPENDS_ON", "decl/zA", "decl/Shared.S", None)}, set()),
         26: ({("DEPENDS_ON", "decl/zC", "decl/Shared.S", None)}, set()),
         27: (set(), {("CALLS", "decl/onlyY", "decl/Shared.y", None)}),
+        28: (set(), {("CALLS", "decl/useRen", "decl/N2.x", None)}),
+        29: ({("CALLS", "decl/useRen", "decl/N2.x", None)}, set()),
     }
     for i, (present, absent) in expected.items():
         g = fresh_graph(falkordb_connection, "lean_claims")
