@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796721306500,
+  "lastUpdate": 1796727780385,
   "repoUrl": "https://github.com/FalkorDB/Auryn",
   "entries": {
     "Auryn benchmarks": [
@@ -7578,6 +7578,255 @@ window.BENCHMARK_DATA = {
           {
             "name": "Hook startup — Wall time (not gated)",
             "value": 0.1612,
+            "unit": "s"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "avi.avni@gmail.com",
+            "name": "Avi Avni",
+            "username": "AviAvni"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c0f6875f7ebd62069db5e3bbf5c3aa75a8ef4658",
+          "message": "fix(lean): #974 follow-ups -- exporter, header-line members, per-project private ids; engine co-definer re-close (#976)\n\n* fix(lean): #974 follow-ups -- exporter, header-line members, per-project private ids; engine co-definer re-close\n\n- Export.lean: dedupe a declaration's used constants through a NameHashSet\n  (order kept, linear). Output is byte-identical on four FalkorDB proof\n  projects. A row without a declaration range stays \"aux\": on a test\n  project all 13 such rows are compiler-made (mk.inj, injEq, sizeOf_spec,\n  ...), and emitting their kind would add 12 wrong line-0 nodes.\n- Scanner: read members written on a declaration's first line (`where x ::`,\n  `where a b : T`, `| ctor`, `inductive D | yes | no`, several `|` per line).\n- Embeddings: a type's document also lists `members` stored on the type node\n  (Lean inductives, C/C++/TS enums).\n- Ids: a private declaration's id carries its Lake root when that isn't the\n  repository root, so two projects' `Main` keep their own `helper`. Module\n  ids and public ids stay name-keyed. Every decl_id call passes the root,\n  including the removed-declaration check in _displaced_caller_files;\n  without it every private in a non-root project looked removed on each\n  resync (an over-pull, harmless but wasteful).\n- Engine (incremental_scoped): the step-2d fixpoint now runs the co-definer\n  closure too, and runs whenever 2b or 2c can add files. A file pulled in by\n  displacement that shares a node with an untouched file (two projects'\n  `Main` module) re-authored it alone, so incremental != full. This was\n  pre-existing; the new Lean corpus hop c32 shows it.\n\nCloses #974\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(lean): #976 review -- header-member edge cases, cross-root private owners, id parse, 2d guard\n\n- Members: parenthesised fields after a named constructor (`x :: (a : Nat)`);\n  `|` bars count only for inductive-style types (a structure's field-default\n  `match` arms aren't constructors); a `|` inside `«..»` isn't a bar; inline\n  constructors are read across a `deriving` continuation; guillemet names\n  (`«field name»`) stay whole.\n- DeclIndex.owner: a private constant is looked up in the caller's Lake root,\n  then in any other root declaring privates in that module.\n- root_of_decl_id splits `<root>::<module>` at the LAST `::` (a directory may\n  hold `::`; a dotted module never does).\n- incremental_scoped 2d re-closes only when 2b/2c actually added files (C\n  always configures satisfied_linkage_keys, so it re-queried every resync).\n- CHANGELOG: the enum-embedding change gets its own entry; the field example\n  is now supported; the add() docstring names the root.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(lean): #976 review round 2 -- type binders aren't members, quoted keywords are, `/private/` in roots\n\n- Field groups read only each leading, balanced group's names before its\n  top-level `:` (`(f : (arg : Nat) → Bool)` adds `f`, not `arg`), and only on\n  the header line / after `ctor ::` -- an indented line starting with `(` is a\n  type's continuation, not a field group.\n- A bare `where`/`deriving` is syntax; a quoted `«where»` is a name and kept.\n- root_of_decl_id splits at the LAST `/private/` (a root path may hold a\n  `private` directory).\n- Corpus comment: Core/ is a Lake project, the repository root is not.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\nCo-authored-by: Roi Lipman <roilipman@gmail.com>",
+          "timestamp": "2026-12-08T13:01:19+02:00",
+          "tree_id": "4eb548de27d8076607abcedb61eea6c8a5684486",
+          "url": "https://github.com/FalkorDB/Auryn/commit/c0f6875f7ebd62069db5e3bbf5c3aa75a8ef4658"
+        },
+        "date": 1796727779258,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Deep pass (SCIP) — DB read queries",
+            "value": 164,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB records read",
+            "value": 16229,
+            "unit": "records"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB items written",
+            "value": 713,
+            "unit": "items"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB write queries",
+            "value": 70,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — CPU instructions",
+            "value": 2237049714,
+            "unit": "instr"
+          },
+          {
+            "name": "Deep pass (SCIP) — Python peak memory",
+            "value": 3748291,
+            "unit": "bytes"
+          },
+          {
+            "name": "Deep pass (SCIP) — Wall time (not gated)",
+            "value": 1.0185,
+            "unit": "s"
+          },
+          {
+            "name": "Embeddings — DB read queries",
+            "value": 36,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — DB records read",
+            "value": 7448,
+            "unit": "records"
+          },
+          {
+            "name": "Embeddings — DB items written",
+            "value": 1069,
+            "unit": "items"
+          },
+          {
+            "name": "Embeddings — DB write queries",
+            "value": 109,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — CPU instructions",
+            "value": 331123000,
+            "unit": "instr"
+          },
+          {
+            "name": "Embeddings — Python peak memory",
+            "value": 3000431,
+            "unit": "bytes"
+          },
+          {
+            "name": "Embeddings — Wall time (not gated)",
+            "value": 0.25,
+            "unit": "s"
+          },
+          {
+            "name": "Cold ingest — DB read queries",
+            "value": 284,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — DB records read",
+            "value": 24292,
+            "unit": "records"
+          },
+          {
+            "name": "Cold ingest — DB items written",
+            "value": 51116,
+            "unit": "items"
+          },
+          {
+            "name": "Cold ingest — DB write queries",
+            "value": 307,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — CPU instructions",
+            "value": 6600529006,
+            "unit": "instr"
+          },
+          {
+            "name": "Cold ingest — Python peak memory",
+            "value": 23336965,
+            "unit": "bytes"
+          },
+          {
+            "name": "Cold ingest — Wall time (not gated)",
+            "value": 3.1198,
+            "unit": "s"
+          },
+          {
+            "name": "Agent queries (MCP) — Answer size",
+            "value": 116895,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — DB read queries",
+            "value": 166,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — DB records read",
+            "value": 48232,
+            "unit": "records"
+          },
+          {
+            "name": "Agent queries (MCP) — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "Agent queries (MCP) — DB write queries",
+            "value": 0,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — CPU instructions",
+            "value": 497618142,
+            "unit": "instr"
+          },
+          {
+            "name": "Agent queries (MCP) — Python peak memory",
+            "value": 4158900,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — Wall time (not gated)",
+            "value": 0.347,
+            "unit": "s"
+          },
+          {
+            "name": "One-commit resync — DB read queries",
+            "value": 191,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — DB records read",
+            "value": 28242,
+            "unit": "records"
+          },
+          {
+            "name": "One-commit resync — DB items written",
+            "value": 72,
+            "unit": "items"
+          },
+          {
+            "name": "One-commit resync — DB write queries",
+            "value": 80,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — CPU instructions",
+            "value": 1699419499,
+            "unit": "instr"
+          },
+          {
+            "name": "One-commit resync — Python peak memory",
+            "value": 3412200,
+            "unit": "bytes"
+          },
+          {
+            "name": "One-commit resync — Wall time (not gated)",
+            "value": 0.744,
+            "unit": "s"
+          },
+          {
+            "name": "No-op resync — DB read queries",
+            "value": 29,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — DB records read",
+            "value": 47,
+            "unit": "records"
+          },
+          {
+            "name": "No-op resync — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "No-op resync — DB write queries",
+            "value": 0,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — CPU instructions",
+            "value": 735443639,
+            "unit": "instr"
+          },
+          {
+            "name": "No-op resync — Python peak memory",
+            "value": 218903,
+            "unit": "bytes"
+          },
+          {
+            "name": "No-op resync — Wall time (not gated)",
+            "value": 0.078,
+            "unit": "s"
+          },
+          {
+            "name": "Hook startup — CPU instructions",
+            "value": 981765138,
+            "unit": "instr"
+          },
+          {
+            "name": "Hook startup — Wall time (not gated)",
+            "value": 0.1627,
             "unit": "s"
           }
         ]
