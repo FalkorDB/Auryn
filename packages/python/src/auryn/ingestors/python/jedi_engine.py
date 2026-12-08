@@ -324,9 +324,10 @@ def _forkserver_in_use_elsewhere(manager, procs) -> bool:
     which code outside Auryn never would; the kill runs only after a full stall timeout plus the
     grace period, when the alternative is a process that never exits."""
     try:
-        from concurrent.futures import process
+        import concurrent.futures.process
 
-        if any(t is not manager and t.is_alive() for t in list(process._threads_wakeups)):
+        wakeups = concurrent.futures.process._threads_wakeups
+        if any(t is not manager and t.is_alive() for t in list(wakeups)):
             return True
         ours = {id(p) for p in procs}
         return any(id(c) not in ours and _started_by_forkserver(c) for c in multiprocessing.active_children())
