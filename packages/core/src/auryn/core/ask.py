@@ -161,9 +161,11 @@ def _cued(word: str, query: str, *, every: bool = False) -> bool:
 
 # Containers: named in passing they say where a symbol lives, they are not its subject. None of
 # them has CALLS edges: C# `Solution` holds Projects, Oracle `Schema` holds procedures and tables,
-# and an Oracle `Database` holds Schemas.
+# an Oracle `Database` holds Schemas, and a type holds its methods (calls go to the methods; an
+# instantiation goes to the constructor).
 _CONTAINER_LABELS = frozenset({"Solution", "Project", "Module", "Package", "File", "Namespace", "Crate",
-                               "Schema", "Database"})
+                               "Schema", "Database",
+                               "Class", "Interface", "Struct", "Trait", "Enum", "Record", "Protocol", "Object"})
 
 
 def _is_strong(c: str, query: str) -> bool:
@@ -281,11 +283,12 @@ def _resolve_first(graph, cands: list[str], n: int = 1, *, prefer_callable: bool
         if r is None:
             continue
         pool, total = r
-        # "in oslo.utils", "(oslo.utils fileutils)" may pick one -- unless the name lookup filled
-        # its row cap: then the one match for the place may not be the only one in the graph
-        if len(pool) > 1 and total < gq.SYMBOL_LOOKUP_LIMIT:
+        # A lookup that filled its row cap may have left a same-named symbol out: then neither
+        # one match for the place, nor the one callable among the rows returned, is the only one.
+        capped = total >= gq.SYMBOL_LOOKUP_LIMIT
+        if len(pool) > 1 and not capped:  # "in oslo.utils", "(oslo.utils fileutils)" may pick one
             pool = _narrow(pool, c, cands, query) or pool
-        hit = pool[0] if len(pool) == 1 else None
+        hit = pool[0] if len(pool) == 1 and not capped else None
         if hit is not None and hit.label in _CONTAINER_LABELS and is_hint(c):
             continue
         if hit is not None:

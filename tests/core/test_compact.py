@@ -732,4 +732,35 @@ def test_ask_does_not_narrow_a_symbol_lookup_that_hit_its_row_cap(graph):
     )
     text = ask_mod.ask(graph, "who calls save in pkg7")
     assert not text.startswith("callers of pkg7.save"), text
-    assert f"matches {cap} symbols" in text, text
+    assert f"matches at least {cap} symbols" in text, text
+
+
+def test_ask_does_not_answer_for_the_one_callable_a_capped_lookup_happened_to_return(graph):
+    # The lookup filled its cap with non-callables and one callable: preferring callables leaves
+    # one hit, but another `save` function may be past the cap, so that one proves nothing.
+    cap = ask_mod.gq.SYMBOL_LOOKUP_LIMIT
+    graph.query("CREATE (:Function {id: 'fn', name: 'save', qualified_name: 'pkg.a.save', "
+                "signature: 'save()', line_start: 1})")
+    graph.query(
+        "UNWIND range(1, $n) AS i "
+        "CREATE (:Module {id: 'm' + toString(i), name: 'save', qualified_name: 'pkg' + toString(i) + '.save'})",
+        {"n": cap},
+    )
+    text = ask_mod.ask(graph, "who calls save")
+    assert not text.startswith("callers of"), text
+    assert f"matches at least {cap} symbols" in text, text
+
+
+def test_ask_uses_a_class_named_as_a_place_to_pick_the_method(graph):
+    # `in Store` says where save lives: a Class holds methods and has no CALLS edges of its own,
+    # so it is a place here, not the subject ("callers of Store": none).
+    graph.query(
+        """
+        CREATE (:Class {id:'c1', name:'Store', qualified_name:'pkg.svc.Store', line_start:1}),
+               (:Class {id:'c2', name:'Cache', qualified_name:'pkg.svc.Cache', line_start:20}),
+               (:Method {id:'s1', name:'save', qualified_name:'pkg.svc.Store.save', signature:'save()', line_start:3}),
+               (:Method {id:'s2', name:'save', qualified_name:'pkg.svc.Cache.save', signature:'save()', line_start:22})
+        """
+    )
+    text = ask_mod.ask(graph, "who calls save in Store")
+    assert text.startswith("callers of pkg.svc.Store.save"), text
