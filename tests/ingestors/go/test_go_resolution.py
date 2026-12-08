@@ -103,7 +103,7 @@ def test_cross_package_depends_and_calls():
     assert ("app.struct.Service.field.store", "model.struct.Store") in dep  # qualified cross-pkg field
     calls = _edges(edges, "CALLS")
     key = ("app.func.NewService()", "model.func.New()")
-    assert key in calls and calls[key] == {"resolution": "name"}            # package-qualified call
+    assert key in calls and calls[key] == {"resolution": "name", "lines": [4]}            # package-qualified call
 
 
 def test_calls_bare_and_receiver_typed():
@@ -166,7 +166,7 @@ def test_stdlib_call_becomes_placeholder():
     assert ph.properties["origin"] == "stdlib"
     assert ph.properties["linkage_key"] == eid
     calls = _edges(edges, "CALLS")
-    assert calls[("app.func.Run()", eid)] == {"resolution": "external"}
+    assert calls[("app.func.Run()", eid)] == {"resolution": "external", "lines": [3]}
 
 
 def test_third_party_call_has_external_origin():
@@ -202,7 +202,7 @@ def test_external_method_call_via_typed_param():
     assert ph.properties["resolved"] is False
     assert ph.properties["origin"] == "stdlib"
     calls = _edges(edges, "CALLS")
-    assert calls[("app.func.Use(io.Reader)", eid)] == {"resolution": "external"}
+    assert calls[("app.func.Use(io.Reader)", eid)] == {"resolution": "external", "lines": [3]}
 
 
 def test_real_callables_carry_linkage_key():
@@ -267,3 +267,35 @@ def test_doc_property_reaches_nodes():
     assert _by_name(nodes, "Struct", "Store").properties["doc"] == "Store persists widgets."
     assert _by_name(nodes, "Function", "New").properties["doc"] == "New builds a Store."
     assert _by_name(nodes, "Method", "Put").properties["doc"] == "Put stores a value."
+
+
+def test_a_calls_edge_carries_every_call_site_line_of_its_target():
+    # #950: one edge per (caller, target) with the line of each site's callee identifier -- a selector
+    # whose method name sits on a continuation line, and two call shapes (receivers `a`, `b`) that resolve
+    # to the same method unioned into one edge.
+    _, edges = _resolve({
+        "app/a.go": (
+            "package app\n"                                  # 1
+            "type S struct{}\n"                              # 2
+            "func (s *S) Run() int { return 1 }\n"           # 3
+            "func caller(a *S, b *S) int {\n"                # 4
+            "\tx := a.\n"                                    # 5
+            "\t\tRun()\n"                                    # 6
+            "\treturn x + b.Run() + a.Run()\n"               # 7
+            "}\n"
+        ),
+    })
+    calls = _edges(edges, "CALLS")
+    assert calls[("app.func.caller(*S,*S)", "app.struct.S.method.Run()")]["lines"] == [6, 7]
+
+
+def test_a_caller_id_defined_in_several_files_carries_no_call_site_lines():
+    # `init` is declared once per file and shares one id: its CALLS edges merge across files, and a line
+    # without its file would be last-writer-wins (full != incremental), so no `lines` at all.
+    _, edges = _resolve({
+        "app/a.go": "package app\nfunc helper() {}\nfunc init() {\n\thelper()\n}\n",
+        "app/b.go": "package app\nfunc init() {\n\n\thelper()\n}\nfunc other() {\n\thelper()\n}\n",
+    })
+    calls = _edges(edges, "CALLS")
+    assert calls[("app.func.init()", "app.func.helper()")]["lines"] is None  # present and None, not omitted
+    assert calls[("app.func.other()", "app.func.helper()")]["lines"] == [7]

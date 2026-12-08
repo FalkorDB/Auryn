@@ -290,6 +290,14 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             return frozenset()
         return frozenset(name for param in params.named_children for name in pattern_bindings(param))
 
+    def _callee_line(fn) -> int:
+        """The 1-based line of a call's callee identifier -- the last token of the callee expression
+        (`b` in `a\n    .b()`, `y` in `X::y()`), the line SCIP anchors the reference to. A turbofish
+        (`f::<T>()`) is unwrapped to `f` first."""
+        while fn.type == "generic_function" and fieldn(fn, "function") is not None:
+            fn = fieldn(fn, "function")
+        return fn.end_point[0] + 1
+
     def _extract_callee(fn) -> RawCall | None:
         if fn is None:
             return None
@@ -391,7 +399,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         if body is None:
             return []
         out: list[RawCall] = []
-        seen: set = set()
+        seen: dict = {}  # call shape -> its RawCall, which collects every site's line
         # Empty strings denote locals. An explicit competing import must prove a value target
         # in resolution; a type-only import does not turn a call through a local into a static call.
         visible = dict.fromkeys(bindings, "")
@@ -528,8 +536,9 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                     # shapes that may resolve to distinct methods (#872).
                     key = (call.name, call.kind, call.receiver, call.qualifier, call.path, call.arg_count)
                     if key not in seen:
-                        seen.add(key)
+                        seen[key] = call
                         out.append(call)
+                    seen[key].lines.append(_callee_line(fieldn(n, "function")))
             if n.child_count:
                 stack.append(iter(reversed(n.children)))
         return out

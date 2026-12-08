@@ -634,6 +634,7 @@ def _walk_calls(
         func = node.child_by_field_name("function")
         if func is not None:
             call = _call_reference(func)
+            call.line = _callee_line(func)
             args = node.child_by_field_name("arguments")
             call.arg_count = sum(1 for a in args.named_children if a.type == "argument") if args is not None else 0
             if call.receiver is not None and call.receiver != "this":
@@ -829,6 +830,17 @@ def _interpolated_route(text: str) -> str:
         elif depth == 0:
             out.append(ch)
     return "".join(out).lstrip("$@").strip('"')
+
+
+def _callee_line(node) -> int:
+    """1-based line of an invocation's callee identifier -- the last name token of its callee expression
+    (type arguments, which may sit on a later line, are not part of the name)."""
+    while node.type in ("member_access_expression", "generic_name"):
+        inner = node.child_by_field_name("name") if node.type == "member_access_expression" else node.children[0]
+        if inner is None:
+            break
+        node = inner
+    return node.end_point[0] + 1
 
 
 def _call_reference(node) -> RawCall:

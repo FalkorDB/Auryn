@@ -53,6 +53,25 @@ All notable changes to Auryn are documented here. The format is based on
   members through a typedef, default construction (`Foo x;`), or the right overload (the first by id
   wins). C++ methods carry no `linkage_key`, so a member placeholder does not heal across
   repositories.
+- **Call-site evidence for every language (#950).** A CALLS edge now carries `lines`, the sorted
+  1-based lines of the call sites that produced it (capped at 20), in Rust, Go, Java, Kotlin,
+  TypeScript, C#, PHP, C, C++, CUDA, Bash, Julia, Ruby, Swift and PL/SQL -- before, only Python
+  wrote them, so `ask` and compact `locate` could cite a call site
+  (`call L733: ...`) only for Python callers. The line is the callee identifier's (the method name
+  on a continuation line, the last segment of `a::b::f()`), and calls of one target merge into one
+  edge. The deep passes keep it too: the shared SCIP resolver (Rust, Go, Java, TypeScript, C++)
+  records each resolved reference's line, and the Roslyn extractor each invocation's. A caller id
+  defined in more than one file (Rust's collapsed `mod tests` functions, Go `init`, C# partial
+  methods, a C function defined twice) gets `lines: null` instead: a line means nothing without its
+  file. PL/SQL also stores `site_code`, as Python does for module-level callers, since its routines
+  have no `line_start`. On FalkorDB every C, Bash and Python edge and all but 109 of 13,771 Rust
+  fast edges carry lines; every sampled Rust and C line contains the callee's name, and 99.6% of
+  rust-analyzer deep-edge lines do (the rest are real `Index`/`Deref` operator calls and
+  `use ... as` aliases). Not covered: the optional PL/SQL C++ accelerator (`plsql_accel`) reports
+  no call positions, so with it installed PL/SQL edges carry none; and C++ template calls
+  (`f<int>()`) are still not captured at all. An existing graph gains `lines` as its files change;
+  to refresh it all at once, `auryn forget` the repo (this drops its graph, embeddings included)
+  and ingest it again.
 - **GraphQL seam — new `auryn-graphql` plugin (#951).** A client's GraphQL operation now links to
   the resolver that serves it, across languages and repos. Each schema root field
   (`Query`/`Mutation`/`Subscription`) is an `APIEndpoint` keyed by its coordinate (`route`
@@ -127,6 +146,8 @@ All notable changes to Auryn are documented here. The format is based on
 
 ### Fixed
 - **`ask` no longer answers for a project named in passing.** `who calls delete_if_exists (oslo.utils fileutils)` answered for the `oslo.utils` Project ("no callers") because the function name was ambiguous and the project name was the first unique hit. Names in the question that say where a symbol lives (code-like names, or words after `in`/`under` or in parentheses) now narrow an ambiguous subject, matched as whole segments of its qualified name or file path (split on `.`, `/`, `::`, `#` and `\`, so C++, Rust, Java and PHP names narrow too); a place that matches none of the candidates, or two places that disagree, leave the list of candidates. A uniquely resolved Project/Module/Package/File/Namespace/Crate is passed over when the question writes it as a place (`in X`, `(X)`) or it places a code-like callable the question names (and doesn't exclude), wherever it sits in the question, so `show usage of oslo_utils.fileutils` still answers for the module. A name after `from` says where the callers are, so it does not narrow (`who calls delete_if_exists from nova.utils`), and `in images.py` is not a place cue for `images`. A place named right after an excluding or alternative word (`excluding nova`, `not in nova`, `apart from nova`, `oslo.utils or nova`) is not used to narrow: the question gets the list of candidates. In a path question a module stays an endpoint, even one that holds the other end (`path from fetch_image to images`), unless the question marks it as a place (`in X`, `(X)`).
+- **Swift: a call on the right of a binary operator is no longer dropped.** tree-sitter-swift parses
+  `return a + helper()` as a call whose callee is `a + helper`, so `helper` got no CALLS edge.
 - **Java: a call on a local variable or parameter resolves on its declared type.** `Store s = …;
   s.put(x)` used to edge to whichever project method was named `put`, or to nothing when the project
   had none. The fast pass now types an identifier receiver the way Java looks it up: a local or
@@ -161,6 +182,12 @@ All notable changes to Auryn are documented here. The format is based on
   These callers are found through the resolution refs every callable now records (shared with Rust).
   An existing graph picks up the new call resolution as its files change; to refresh it all at once,
   `auryn forget` the repo (this drops its graph, embeddings included) and ingest it again.
+- **Incremental resync: a file that newly defines an existing symbol id re-reduces it as a full
+  build does.** The co-definer closure followed only DEFINES edges already in the graph, so a file
+  added (or edited) to define a second `fn main`, a same-id Rust function or a C function another
+  file already defines never pulled the existing definer in: the shared node took the new file's
+  props, where a full recompute keeps the first definer's. The closure now also seeks the existing
+  definers of every symbol id the changed files parse to. Found by a new Rust differential step.
 - **C#: a call on a local variable resolves through the variable's type, never its name.** The
   tree-sitter pass made `var client = new HttpClient(); client.GetAsync(url)` a call of
   `extern://csharp/client.GetAsync` (the variable name as the type), and bound an untyped
@@ -342,6 +369,9 @@ All notable changes to Auryn are documented here. The format is based on
   unchanged.
 
 ### Changed
+- **Third-party notices for the viewer's VivaGraphJS bundle.** The full licenses of the libraries
+  bundled into `vivagraph.min.js` (ngraph.*, w-gl, amator) now ship next to it in `auryn-core`, a new
+  `THIRD_PARTY_NOTICES.md` lists the vendored code, and the README credits VivaGraphJS by Andrei Kashcha.
 - **BREAKING (MCP output): `locate` returns compact text by default**, not JSON. A client that
   parses the old structured records must pass `format="json"` to `locate` to get the full-record
   view back. Interactive agents get the cheaper compact text automatically.

@@ -139,14 +139,14 @@ def resolve(raw_files, project_id: str) -> Iterator[GraphNode | GraphEdge]:
         type_index[e.name].append(e)
 
     # -- attach extensions to their resolved owning type -----------------------------------
-    ext_attachments: list[tuple[_Entry, object, str]] = []  # (owner_entry, RawExtension, ext_module)
+    ext_attachments: list[tuple[_Entry, object, str, str]] = []  # (owner_entry, RawExtension, ext_module, file_id)
     for rf in raw_files:
         ext_module = module_id_of[rf.path]
         for ext in rf.extensions:
             # `extension Foo` resolves to the Foo visible in THIS file's module first.
             owner = _resolve_target(ext.type_name, type_index, ext_module)
             if owner is not None:  # an extension of a non-project type has no landing node
-                ext_attachments.append((owner, ext, ext_module))
+                ext_attachments.append((owner, ext, ext_module, file_ids[rf.path]))
 
     # -- callables (Method: own + extension members + init ; Function: top-level) ----------
     callables: list[_Callable] = []
@@ -154,8 +154,13 @@ def resolve(raw_files, project_id: str) -> Iterator[GraphNode | GraphEdge]:
     method_index: dict[str, list[tuple[str, str, str]]] = defaultdict(list)  # name -> (owner_id, method_id, owner_name)
     function_index: dict[str, list[tuple[str, str]]] = defaultdict(list)  # name -> (func_id, scope_id)
 
-    def _add_method(owner: _Entry, m: RawFunction, decl_module: str) -> None:
+    # Every file defining each callable id. The id is emitted once (first definition wins), but a line
+    # means nothing without its file, so an id defined in more than one file gets `lines: None`.
+    definer_files: dict[str, set[str]] = defaultdict(set)
+
+    def _add_method(owner: _Entry, m: RawFunction, decl_module: str, file_id: str) -> None:
         mid = ids.method_id(owner.type_id, m.name, [p.type for p in m.parameters])
+        definer_files[mid].add(file_id)
         if mid in seen_callables:
             return
         seen_callables.add(mid)
@@ -164,14 +169,15 @@ def resolve(raw_files, project_id: str) -> Iterator[GraphNode | GraphEdge]:
 
     for e in entries:
         for m in e.raw.methods:
-            _add_method(e, m, e.module_id)
-    for owner, ext, ext_module in ext_attachments:
+            _add_method(e, m, e.module_id, e.file_id)
+    for owner, ext, ext_module, ext_file in ext_attachments:
         for m in ext.methods:  # an extension member is DECLARED in the extension's module, not the owner's
-            _add_method(owner, m, ext_module)
+            _add_method(owner, m, ext_module, ext_file)
     for rf in raw_files:
         mid = module_id_of[rf.path]
         for fn in rf.functions:
             fid = ids.function_id(mid, fn.name, [p.type for p in fn.parameters])
+            definer_files[fid].add(file_ids[rf.path])
             if fid in seen_callables:
                 continue
             seen_callables.add(fid)
@@ -194,7 +200,7 @@ def resolve(raw_files, project_id: str) -> Iterator[GraphNode | GraphEdge]:
     for e in entries:
         for p in e.raw.properties:
             _add_property(e.type_id, e.kind, p, e.module_id)
-    for owner, ext, ext_module in ext_attachments:
+    for owner, ext, ext_module, _ext_file in ext_attachments:
         for p in ext.properties:
             _add_property(owner.type_id, owner.kind, p, ext_module)
 
@@ -210,7 +216,7 @@ def resolve(raw_files, project_id: str) -> Iterator[GraphNode | GraphEdge]:
     # -- pass 2: hierarchy, type references, calls -----------------------------------------
     for e in entries:
         yield from _emit_hierarchy(e, type_index)
-    for owner, ext, ext_module in ext_attachments:  # `extension Foo: Bar` adds a conformance to Foo
+    for owner, ext, ext_module, _ext_file in ext_attachments:  # `extension Foo: Bar` adds a conformance to Foo
         for name in ext.conformances:
             target = _resolve_target(name, type_index, ext_module)
             if target is not None and target.kind == "Interface" and target.type_id != owner.type_id:
@@ -222,7 +228,9 @@ def resolve(raw_files, project_id: str) -> Iterator[GraphNode | GraphEdge]:
 
     emitted_externs: set[str] = set()
     for cal in callables:
-        yield from _emit_calls(cal, type_members, type_index, function_index, method_index, emitted_externs)
+        conflated = len(definer_files[cal.id]) > 1
+        yield from _emit_calls(cal, type_members, type_index, function_index, method_index, emitted_externs,
+                               conflated)
         type_texts = [cal.raw.return_type] + [p.type for p in cal.raw.parameters]
         yield from _depends_on(cal.label, cal.id, type_texts, type_index, cal.owner_id, cal.decl_module)
 
@@ -475,37 +483,52 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
     return None
 
 
+# Cap on call-site lines stored per CALLS edge (as the Python ingestor caps them).
+_MAX_CALL_LINES = 20
+
+
 def _emit_calls(cal: _Callable, type_members, type_index, function_index, method_index,
-                emitted_externs: set[str]) -> Iterator[GraphNode | GraphEdge]:
+                emitted_externs: set[str], conflated: bool = False) -> Iterator[GraphNode | GraphEdge]:
     member_types: dict[str, str] = {}
     if cal.owner_id:
         member_types.update(type_members.get(cal.owner_id, {}))
     member_types.update({p.name: p.type for p in cal.raw.parameters if p.type})
 
-    emitted: set[str] = set()
+    # One CALLS edge per (caller, target), carrying the line of every call site that reached it.
+    edges: dict[str, GraphEdge] = {}
+    sites: dict[str, set[int]] = {}
     for call in cal.raw.calls:
         hit = _resolve_call(call, cal, member_types, type_index, function_index, method_index)
         if hit is None:
             continue
         if isinstance(hit, _External):
-            if hit.eid in emitted:
+            if hit.eid in edges:
+                sites[hit.eid].update(call.lines)
                 continue
-            emitted.add(hit.eid)
+            sites[hit.eid] = set(call.lines)
             if hit.eid not in emitted_externs:
                 emitted_externs.add(hit.eid)
                 yield GraphNode(hit.label, {"id": hit.eid}, {
                     "name": hit.name, "qualified_name": hit.qualified, "resolved": False,
                     "origin": hit.origin, "linkage_key": hit.eid,
                 })
-            yield GraphEdge("CALLS", cal.label, {"id": cal.id}, hit.label, {"id": hit.eid},
-                            {"resolution": "external", **hit.extra})
+            edges[hit.eid] = GraphEdge("CALLS", cal.label, {"id": cal.id}, hit.label, {"id": hit.eid},
+                                       {"resolution": "external", **hit.extra})
             continue
         target_id, target_label, extra = hit
-        if target_id == cal.id or target_id in emitted:
+        if target_id == cal.id:
             continue
-        emitted.add(target_id)
-        yield GraphEdge("CALLS", cal.label, {"id": cal.id}, target_label, {"id": target_id},
-                        {"resolution": "name", **extra})
+        if target_id in edges:
+            sites[target_id].update(call.lines)
+            continue
+        sites[target_id] = set(call.lines)
+        edges[target_id] = GraphEdge("CALLS", cal.label, {"id": cal.id}, target_label, {"id": target_id},
+                                     {"resolution": "name", **extra})
+    for key, edge in edges.items():
+        # A caller defined in more than one file gets an explicit None (not an omitted key): its lines
+        # can't be tied to one file, and the writer's `SET r += props` only clears stale lines on null.
+        edge.properties["lines"] = None if conflated else sorted(sites[key])[:_MAX_CALL_LINES]
+        yield edge
 
 
 def _depends_on(source_label: str, source_id: str, type_texts, type_index, skip_type_id: str | None,

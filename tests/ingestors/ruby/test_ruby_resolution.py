@@ -237,3 +237,37 @@ def test_doc_property_reaches_nodes():
     assert _nodes(nodes, "Class")["Store"].properties["doc"] == "Store persists widgets."
     assert _nodes(nodes, "Method")["put"].properties["doc"] == "put stores a value."
     assert _nodes(nodes, "Module")["Greet"].properties["doc"] == "A greeter."
+
+
+def test_two_call_shapes_to_one_target_union_into_one_edge():
+    # `helper`, `helper()`/`helper 1` (command) and `self.helper` (self) are different call shapes that
+    # resolve to the one method: ONE edge whose `lines` is every site, sorted -- a call whose method
+    # token sits on a continuation line is attributed to that line.
+    _, edges = _resolve({
+        "app.rb": (
+            "class Foo\n"
+            "  def helper(x = 1); x; end\n"
+            "  def run\n"
+            "    helper\n"                  # 4
+            "    self.helper(2)\n"          # 5
+            "    self\n"
+            "      .helper(3)\n"            # 7
+            "    helper(4)\n"               # 8
+            "  end\n"
+            "end\n"
+        ),
+    })
+    calls = [e for e in edges if e.rel_type == "CALLS"]
+    assert len(calls) == 1
+    assert calls[0].properties["lines"] == [4, 5, 7, 8]
+
+
+def test_calls_of_a_method_defined_in_two_files_carry_no_lines():
+    # A reopened class defines the same Method id from two files: their CALLS merge on one edge, and a
+    # line without its file would be a lie -> no `lines`.
+    _, edges = _resolve({
+        "a.rb": "class Foo\n  def helper; end\n  def run\n    helper\n  end\nend\n",
+        "b.rb": "class Foo\n  def helper; end\n  def run\n    helper\n  end\nend\n",
+    })
+    calls = [e for e in edges if e.rel_type == "CALLS"]
+    assert calls and all(e.properties["lines"] is None for e in calls)  # explicit None, not omitted
