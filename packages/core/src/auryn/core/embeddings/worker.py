@@ -213,6 +213,16 @@ def _gather_type_members(writer: GraphWriter, pending: list[tuple[str, str, dict
                 vals = [s for s in sigs if s]
                 if vals:
                     out[tid] = vals
+            # Member names a type stores on itself, having no member nodes: an enum's values (C, C++,
+            # TypeScript) or a Lean inductive's constructors. Its declaration header is often only the first
+            # line, which leaves them out.
+            for tid, names in writer.ro_query(
+                f"MATCH (t:{label}) WHERE t.id IN $ids AND t.members IS NOT NULL RETURN t.id, t.members",
+                {"ids": chunk},
+            ).result_set:
+                vals = [str(n) for n in (names if isinstance(names, list) else []) if n]
+                if vals:
+                    out[tid] = out.get(tid, []) + [v for v in vals if v not in out.get(tid, [])]
     return out
 
 
@@ -264,7 +274,7 @@ def embed_graph(
     # fingerprint rides along so the write can drop a vector whose node changed underneath it.
     documents: list[tuple[str, str, str, str | None]] = []
     for kind_label, node_id, props in pending:
-        document = build_document(kind_label, props, members=members.get(node_id))
+        document = build_document(kind_label, props, members=members.get(node_id), node_id=node_id)
         if document:
             documents.append((kind_label, node_id, document, props.get("_fingerprint")))
     for kind_label, node_id, props in containers:

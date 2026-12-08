@@ -1699,7 +1699,7 @@ def detect_communities(graph: Graph, ids: Sequence[str] | None = None) -> dict:
 
 # Labels a call-oriented question is about. A name that matches one of these AND a Parameter /
 # Attribute / Module of the same name resolves to the callable.
-CALLABLE_LABELS = ("Function", "Method", "Procedure", "Constructor", "Trigger")
+CALLABLE_LABELS = ("Function", "Method", "Procedure", "Constructor", "Trigger", "Theorem")  # Theorem: Lean
 # Labels never offered as a symbol match: a parameter called `label` is not what "who calls label"
 # means.
 _UNRESOLVABLE_LABELS = ("Parameter",)
