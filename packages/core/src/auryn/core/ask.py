@@ -165,7 +165,8 @@ def _cued(word: str, query: str, *, every: bool = False) -> bool:
 # instantiation goes to the constructor).
 _CONTAINER_LABELS = frozenset({"Solution", "Project", "Module", "Package", "File", "Namespace", "Crate",
                                "Schema", "Database",
-                               "Class", "Interface", "Struct", "Trait", "Enum", "Record", "Protocol", "Object"})
+                               "Class", "Interface", "Struct", "Trait", "Enum", "Record", "Protocol", "Object",
+                               "Union"})
 
 
 def _is_strong(c: str, query: str) -> bool:

@@ -700,6 +700,8 @@ def test_ask_does_not_narrow_past_an_alternative_or_excluded_name_that_matches_n
 
 
 @pytest.mark.parametrize(("container", "callee", "question"), [
+    # C++: a union holds methods; the calls go to them
+    ("(:Union {id:'cpp://U', name:'MyUnion'})", "Method", "who calls Save in MyUnion"),
     # C#: an optional root Solution holds Projects, never calls anything
     ("(:Solution {id:'csharp://MySolution', name:'MySolution'})", "Method", "who calls Save in MySolution"),
     # Oracle: a Schema holds procedures, never calls anything
@@ -746,6 +748,8 @@ def test_ask_does_not_answer_for_the_one_callable_a_capped_lookup_happened_to_re
         "CREATE (:Module {id: 'm' + toString(i), name: 'save', qualified_name: 'pkg' + toString(i) + '.save'})",
         {"n": cap},
     )
+    # the case under test: the function is among the capped rows (LIMIT has no ORDER BY)
+    assert "fn" in {n.properties["id"] for n in ask_mod.gq.find_symbol(graph, "save")}
     text = ask_mod.ask(graph, "who calls save")
     assert not text.startswith("callers of"), text
     assert f"matches at least {cap} symbols" in text, text
