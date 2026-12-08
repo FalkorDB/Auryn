@@ -704,6 +704,8 @@ def test_ask_does_not_narrow_past_an_alternative_or_excluded_name_that_matches_n
     ("(:Solution {id:'csharp://MySolution', name:'MySolution'})", "Method", "who calls Save in MySolution"),
     # Oracle: a Schema holds procedures, never calls anything
     ("(:Schema {id:'oracle://HR', name:'HR'})", "Procedure", "who calls Save in HR"),
+    # Oracle: a Database holds Schemas
+    ("(:Database {id:'oracle://db/PROD', name:'PROD'})", "Procedure", "who calls Save in PROD"),
 ])
 def test_ask_never_answers_for_a_solution_or_schema_when_the_named_callable_is_ambiguous(
         graph, container, callee, question):
@@ -716,3 +718,18 @@ def test_ask_never_answers_for_a_solution_or_schema_when_the_named_callable_is_a
     )
     text = ask_mod.ask(graph, question)
     assert "matches 2 symbols" in text, text
+
+
+def test_ask_does_not_narrow_a_symbol_lookup_that_hit_its_row_cap(graph):
+    # The name lookup returns at most SYMBOL_LOOKUP_LIMIT rows. When it is full, one match for the
+    # place among them proves nothing: another `save` in pkg7 may be past the cap.
+    cap = ask_mod.gq.SYMBOL_LOOKUP_LIMIT
+    graph.query(
+        "UNWIND range(0, $n - 1) AS i "
+        "CREATE (:Function {id: 'f' + toString(i), name: 'save', qualified_name: 'pkg' + toString(i) + '.save', "
+        "signature: 'save()', line_start: 1})",
+        {"n": cap},
+    )
+    text = ask_mod.ask(graph, "who calls save in pkg7")
+    assert not text.startswith("callers of pkg7.save"), text
+    assert f"matches {cap} symbols" in text, text
