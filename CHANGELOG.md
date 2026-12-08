@@ -189,14 +189,6 @@ All notable changes to Auryn are documented here. The format is based on
   http2.Framer.ReadFrame` now resolves end-to-end.
 
 ### Fixed
-- **`path_between` with `directed=false` no longer crashes FalkorDB (#891).** The undirected search
-  used a variable-length pattern between two bound endpoints, which segfaults FalkorDB 4.22. It is
-  now a bidirectional breadth-first search of one-hop queries. Each reply has one row per distinct
-  neighbour and is paged below FalkorDB's result-set cap, so a hub can't truncate a level. A
-  node's self-relationship counts as a one-hop path. If a concurrent sync removes the found route
-  before it is fetched, the search runs again. The whole search has one time budget (15 s) and a
-  cap on visited nodes; when it hits either, the result carries `stopped_at_limit: true` and `ask`
-  says the search stopped instead of reporting that there is no path.
 - **Python: `@mock.patch(...)` test decorators are no longer read as HTTP PATCH endpoints.** The route parser took any verb-named attribute call as a route, so `@mock.patch("nova.utils.execute")` became an `APIEndpoint` `PATCH nova.utils.execute`, and an OpenStack graph got hundreds of them. A verb decorator called directly on a test double (`mock`, `unittest.mock`, `mocker`, `respx`, `respx_mock`, `requests_mock`, `httpx_mock`, or a `self.` or `cls.` attribute with one of those names) is skipped, and a dotted Python name like `"pkg.mod.func"` is not taken as a `PATCH` route path. Names match whole, and only the immediate receiver counts, so `mock_app.get`, `api_mock.get`, `mock.router.get` and `api.mock.get` keep their routes, as does a path without a leading slash (`"{item_id}"`, `"items.json"` on a non-PATCH verb) that a router prefix completes.
 - **Lean: imports are per Lake project (#979).** Two Lake projects in one repository may each have a
   module `Main`; binding used one import set for both, so one project's `Main` could see what only the other
@@ -222,6 +214,14 @@ All notable changes to Auryn are documented here. The format is based on
   and C, C++ and TypeScript enums.
 - **Swift: a call on the right of a binary operator is no longer dropped.** tree-sitter-swift parses
   `return a + helper()` as a call whose callee is `a + helper`, so `helper` got no CALLS edge.
+- **`path_between` with `directed=false` no longer crashes FalkorDB (#891).** The undirected search
+  used a variable-length pattern between two bound endpoints, which segfaults FalkorDB 4.22. It is
+  now a bidirectional breadth-first search of one-hop queries. Each reply has one row per distinct
+  neighbour and is paged below FalkorDB's result-set cap, so a hub can't truncate a level. A
+  node's self-relationship counts as a one-hop path. If a concurrent sync removes the found route
+  before it is fetched, the search runs again. The whole search has one time budget (15 s) and a
+  cap on visited nodes; when it hits either, the result carries `stopped_at_limit: true` and `ask`
+  says the search stopped instead of reporting that there is no path.
 - **Java: a call on a local variable or parameter resolves on its declared type.** `Store s = …;
   s.put(x)` used to edge to whichever project method was named `put`, or to nothing when the project
   had none. The fast pass now types an identifier receiver the way Java looks it up: a local or
