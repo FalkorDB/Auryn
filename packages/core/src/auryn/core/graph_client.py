@@ -9,10 +9,13 @@ standard approach. All property *values* are passed as bound query parameters.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import re
+import threading
 import time
+import uuid
 from collections import defaultdict
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -883,6 +886,60 @@ class GraphWriter:
         if not result.result_set:
             return None
         return result.result_set[0][0]
+
+    # Release / renew a lease only while it is still OURS (compare-and-act, atomic on the server).
+    _LEASE_RELEASE = "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end return 0"
+    _LEASE_RENEW = ("if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('PEXPIRE', KEYS[1], ARGV[2]) "
+                    "end return 0")
+
+    @contextlib.contextmanager
+    def exclusive(self, purpose: str, *, ttl_s: float = 600.0, wait_s: float = 1800.0,
+                  poll_s: float = 0.25) -> Iterator[bool]:
+        """Hold a lease named `purpose` on THIS graph while the block runs, so two writers -- other processes,
+        other machines sharing the FalkorDB -- take turns. The lease is a key beside the graph
+        (`auryn:lease:<graph>:<purpose>`, invisible to GRAPH.LIST) set with NX + a TTL, renewed while held,
+        and released only by its holder, so a crashed holder frees it after `ttl_s` at most.
+
+        Yields True once held. Waits up to `wait_s` for a holder to finish; past that, or when the server
+        refuses the key (an ACL without string-key rights), it logs and yields False -- the block runs
+        unserialized, as before this lease existed, rather than never."""
+        key = f"auryn:lease:{self._graph.name}:{purpose}"
+        token = uuid.uuid4().hex
+        ttl_ms = max(1000, int(ttl_s * 1000))
+        client = self._graph.client
+        deadline = time.monotonic() + wait_s
+        waited = False
+        try:
+            while not client.set(key, token, nx=True, px=ttl_ms):
+                if not waited:
+                    logger.info("Waiting for another writer's %s on graph %s to finish", purpose, self._graph.name)
+                    waited = True
+                if time.monotonic() >= deadline:
+                    logger.warning("Gave up waiting %ss for the %s lease on graph %s; running without it",
+                                   wait_s, purpose, self._graph.name)
+                    yield False
+                    return
+                time.sleep(poll_s)
+        except RedisError as exc:
+            logger.debug("No %s lease on graph %s (%s); running without it", purpose, self._graph.name, exc)
+            yield False
+            return
+        stop = threading.Event()
+
+        def renew() -> None:  # keep a long run's lease alive; a dead process stops renewing and it expires
+            while not stop.wait(ttl_s / 3):
+                with contextlib.suppress(RedisError):
+                    client.eval(self._LEASE_RENEW, 1, key, token, ttl_ms)
+
+        renewer = threading.Thread(target=renew, name=f"lease-{purpose}", daemon=True)
+        renewer.start()
+        try:
+            yield True
+        finally:
+            stop.set()
+            renewer.join(timeout=5)
+            with contextlib.suppress(RedisError):
+                client.eval(self._LEASE_RELEASE, 1, key, token)
 
     def record_deep_unavailable(self, project_id: str, reason: str, commit_sha: str) -> None:
         """Record on a Project why its deep pass couldn't run AT `commit_sha` (`deep_unavailable` +

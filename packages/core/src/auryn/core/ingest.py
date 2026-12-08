@@ -384,7 +384,19 @@ def run_post_hooks(
     reports: dict[str, object] = {}
     if hooks is None:
         hooks = discover_graph_enrichments()
-    for enrichment in select_enrichments(hooks, disabled=disabled, only=only, skip=skip):
+    selected = list(select_enrichments(hooks, disabled=disabled, only=only, skip=skip))
+    if not selected or (skip_pure and all(e.pure for e in selected)):
+        return reports  # nothing will run (a verified no-op): no lease either
+    # Every graph-wide stitch rebuilds its layer clear-then-write across several queries; two ingests of
+    # different repos into one graph must not interleave them (#954). One lease per graph, held for the
+    # whole hook run: hooks read each other's output, so the run is the unit.
+    lease = getattr(writer, "exclusive", None)
+    with (lease("post-hooks") if lease is not None else contextlib.nullcontext(True)):
+        return _run_selected_hooks(writer, source, target_sha, selected, reports, skip_pure)
+
+
+def _run_selected_hooks(writer, source, target_sha, selected, reports, skip_pure):
+    for enrichment in selected:
         if skip_pure and enrichment.pure:
             continue
         if not enrichment.pure:

@@ -189,6 +189,12 @@ All notable changes to Auryn are documented here. The format is based on
   http2.Framer.ReadFrame` now resolves end-to-end.
 
 ### Fixed
+- **Post hooks take turns per graph (#954).** Every graph-wide stitch (HTTP, gRPC, GraphQL, …) rebuilds
+  its layer clear-then-write across several queries, so two ingests of different repos into one graph could
+  interleave and briefly drop links one side didn't see. A hook run now holds a lease on the graph's server
+  (a key beside the graph, set with NX and a TTL, renewed while held, released only by its holder), so
+  writers in other processes or on other machines sharing the FalkorDB take turns. A crashed holder frees
+  it within the TTL; a writer that can't take it after 30 minutes, or lacks rights to the key, runs as before.
 
 - **Swift: a call on the right of a binary operator is no longer dropped.** tree-sitter-swift parses
   `return a + helper()` as a call whose callee is `a + helper`, so `helper` got no CALLS edge.
