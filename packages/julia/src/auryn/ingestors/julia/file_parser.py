@@ -40,9 +40,10 @@ C-family grammars:
 
 from __future__ import annotations
 
+import inspect
 from pathlib import Path
 
-from auryn.core.docstrings import clean_comment, leading_comment
+from auryn.core.docstrings import leading_comment
 from auryn.ingestors.julia.grammar import new_parser
 from auryn.ingestors.julia.raw_model import (
     RawCall,
@@ -104,11 +105,17 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         `string_literal`, NOT a comment, so `leading_comment` (which only walks comment siblings)
         never sees it. Prefer that string docstring when the previous named sibling is a string
         literal vertically adjacent to the declaration (same blank-line-gap rule as comments);
-        otherwise fall back to a `#` comment block."""
+        otherwise fall back to a `#` comment block.
+
+        A string docstring is Markdown, not a comment: it is dedented the way Julia dedents a
+        triple-quoted string, and its `#` headings and `*` list markers stay (comment-marker
+        cleaning would strip them)."""
         prev = node.prev_named_sibling
         if (prev is not None and "string" in prev.type
                 and node.start_point[0] - prev.end_point[0] <= 1):
-            return clean_comment(string_doc_text(prev))
+            # cleandoc already drops the blank first and last lines; a further strip would cut the
+            # indent of an opening signature line, which Documenter renders as a code block.
+            return inspect.cleandoc(string_doc_text(prev))
         return leading_comment(node, source)
 
     def simple_name(node) -> str:

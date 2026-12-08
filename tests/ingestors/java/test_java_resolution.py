@@ -739,3 +739,91 @@ def test_a_type_two_files_define_is_defined_by_both_and_its_calls_carry_no_lines
     raw = [parse_source(src.encode(), path) for path, src in files.items()]
     locs = resolution.callable_locations(raw, _PROJ)
     assert locs and all(loc.multi_file for loc in locs)
+
+
+def test_annotation_type_is_an_interface_node_with_its_elements():
+    # An `@interface` is a type javadoc links to (`{@link SerializedName}`): an Interface node marked
+    # `is_annotation`, its elements Methods, its constants Fields -- each with its own doc.
+    nodes, edges = _resolve({
+        "p/Name.java": (
+            "package p;\n"
+            "/** Names a field; see {@link Store}. */\n"
+            "public @interface Name {\n"
+            "  /** The name, or {@link Store#put(String)}. */\n"
+            "  String value() default \"\";\n"
+            "  /** Unset. */\n"
+            "  int NONE = -1;\n"
+            "}\n"
+        ),
+        "p/Store.java": "package p;\npublic class Store { public void put(String v) {} }\n",
+    })
+    by_name = {n.properties["name"]: n for n in nodes if n.label in ("Interface", "Method", "Field")}
+    ann = by_name["Name"]
+    assert ann.label == "Interface" and ann.properties["is_annotation"] is True
+    assert ann.properties["doc_links"] == ["Store"]
+    assert by_name["value"].label == "Method" and by_name["value"].properties["return_type"] == "String"
+    assert by_name["value"].properties["doc_links"] == ["Store#put(String)"]
+    none = by_name["NONE"]
+    assert none.properties["doc"] == "Unset." and none.properties["accessibility"] == "public"
+    assert none.properties["is_static"] and none.properties["is_final"]
+    assert ("p.interface.name", "p.interface.name.method.value()") in _edges(edges, "HAS_METHOD")
+    # None, not absent: `interface Name` shares the `@interface`'s id, so a resync must clear the mark.
+    assert next(n for n in nodes if n.properties.get("name") == "Store").properties["is_annotation"] is None
+
+
+def test_field_and_enum_constant_docs_and_lines():
+    nodes, _ = _resolve({
+        "p/Policy.java": (
+            "package p;\n"
+            "public enum Policy {\n"
+            "  /** Like {@link Store}. */\n"
+            "  STRICT,\n"
+            "  LENIENT;\n"
+            "  /** Default, see {@link #STRICT}. */\n"
+            "  static final Policy DEFAULT = STRICT, OTHER = LENIENT;\n"
+            "}\n"
+        ),
+        "p/Store.java": "package p;\npublic class Store {}\n",
+    })
+    by_name = {n.properties["name"]: n for n in nodes if n.label in ("EnumMember", "Field")}
+    strict, lenient = by_name["STRICT"].properties, by_name["LENIENT"].properties
+    assert (strict["doc"], strict["doc_links"], strict["line_start"]) == ("Like {@link Store}.", ["Store"], 4)
+    assert lenient["doc"] == "" and lenient.get("doc_links") is None and lenient["line_start"] == 5
+    for name in ("DEFAULT", "OTHER"):  # one comment documents every declarator of the declaration
+        f = by_name[name].properties
+        assert (f["doc_links"], f["line_start"], f["line_end"]) == (["#STRICT"], 7, 7)
+
+
+def test_file_imports_property():
+    nodes, _ = _resolve({
+        "p/A.java": (
+            "package p;\n"
+            "import java.util.List;\n"
+            "import java.util.*;\n"
+            "import static java.util.Collections.emptyList;\n"
+            "import static java.util.Objects.*;\n"
+            "public class A {}\n"
+        ),
+        "p/B.java": "package p;\npublic class B {}\n",
+    })
+    files = {n.properties["name"]: n.properties for n in nodes if n.label == "File"}
+    assert files["A.java"]["imports"] == [
+        "List=java.util.List", "*=java.util", "emptyList=java.util.Collections.emptyList", "*=java.util.Objects"]
+    # None, not absent, so a resync of a file whose last import was removed clears the stale list.
+    assert "imports" in files["B.java"] and files["B.java"]["imports"] is None
+
+
+def test_package_doc_on_its_package_info_file():
+    # javadoc's package doc is the `/** */` above `package` in package-info.java: it lands on that File
+    # (Package nodes are co-authored by every file of the package). Elsewhere, and when absent, both
+    # props are written as None so a removed comment clears.
+    nodes, _ = _resolve({
+        "p/package-info.java": "/** Widgets; start at {@link Store}. */\npackage p;\n",
+        "p/Store.java": "/** Not a package doc. */\npackage p;\npublic class Store {}\n",
+        "q/package-info.java": "/* License. */\npackage q;\n",
+    })
+    files = {n.properties["path"]: n.properties for n in nodes if n.label == "File"}
+    info = files["p/package-info.java"]
+    assert (info["doc"], info["doc_links"]) == ("Widgets; start at {@link Store}.", ["Store"])
+    for path in ("p/Store.java", "q/package-info.java"):
+        assert "doc" in files[path] and files[path]["doc"] is None and files[path]["doc_links"] is None

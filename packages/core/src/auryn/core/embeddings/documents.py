@@ -4,7 +4,8 @@ Each embeddable node's vector is built from a compact *document*, not its raw so
 
 - **Callables** (`Function`/`Method`): `doc` + `source` -- the intent (leading comment) plus the
   full implementation including in-body comments. This is the highest-signal document and needs
-  no synthesis.
+  no synthesis. A `doc` the source already holds (a Python docstring) is left out, so it is not
+  embedded twice.
 - **Named types** (`Class`/`Struct`/`Interface`/...): `doc` + a synthesized declaration header +
   (when the caller supplies them) member signatures. A type's raw `source` inlines its methods'
   *bodies*, which are already embedded on their own `Method` nodes -- embedding the raw class
@@ -71,6 +72,9 @@ def build_document(label: str, properties: dict, *, members: list[str] | None = 
 
     if label in CALLABLE_LABELS:
         body = str(properties.get("source") or "").strip()
+        # A doc the source holds (a Python docstring) is embedded once, if the part the budget keeps has it.
+        if doc and _contains(body[:MAX_CHARS - len(name) - 1], doc):
+            doc = ""
     elif label in TYPE_LABELS:
         header = _declaration_header(str(properties.get("source") or ""),
                                      lean=bool(node_id and node_id.startswith("lean://")))
@@ -80,6 +84,12 @@ def build_document(label: str, properties: dict, *, members: list[str] | None = 
 
     document = _assemble(name, doc, body)
     return document or None
+
+
+def _contains(source: str, doc: str) -> bool:
+    """Whether `source` holds `doc`, whitespace aside: a docstring's continuation lines keep their
+    indentation in the source, not in the cleaned `doc`."""
+    return " ".join(doc.split()) in " ".join(source.split())
 
 
 def _assemble(name: str, doc: str, body: str, budget: int = MAX_CHARS) -> str:

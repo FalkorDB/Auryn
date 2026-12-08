@@ -8,10 +8,13 @@ Every node type / field name below was confirmed empirically against tree-sitter
 
 - top level: `package_declaration` (child scoped_identifier/identifier), `import_declaration`
   (scoped_identifier + optional `asterisk`/`static`), and the type declarations
-  `class_declaration` / `interface_declaration` / `enum_declaration` / `record_declaration`.
+  `class_declaration` / `interface_declaration` / `enum_declaration` / `record_declaration` /
+  `annotation_type_declaration` (an `@interface`: an Interface marked `is_annotation`).
 - class: fields `name`, `type_parameters`, `superclass` (single), `interfaces`
   (super_interfaces -> type_list), `body` (class_body); interface uses `extends_interfaces`.
-- members: `field_declaration` (modifiers + [type] + repeated [declarator] variable_declarator),
+- members: `field_declaration` (modifiers + [type] + repeated [declarator] variable_declarator;
+  an interface's or `@interface`'s constant is a `constant_declaration` of the same shape),
+  an `@interface` element is `annotation_type_element_declaration` ([type], [name], no parameters),
   `method_declaration` ([type]=return, [name], [parameters], optional `throws`, [body]),
   `constructor_declaration` (no return type), nested type declarations.
 - modifiers: keyword tokens (public/static/final/abstract/...) are ANONYMOUS children of the
@@ -43,7 +46,10 @@ _TYPE_DECL_KINDS = {
     "interface_declaration": "Interface",
     "enum_declaration": "Enum",
     "record_declaration": "Record",
+    "annotation_type_declaration": "Interface",  # `@interface`; marked RawType.is_annotation
 }
+# An interface's (and `@interface`'s) constants are implicitly `public static final` (JLS 9.3).
+_CONSTANT_MODIFIERS = ("public", "static", "final")
 _ACCESS_KEYWORDS = ("public", "private", "protected")
 # Nodes that open a new lexical scope for local variables (collect_calls' receiver typing). A plain
 # `switch_block_statement_group` is deliberately absent: an old-style `case` group's locals are scoped
@@ -522,8 +528,11 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
 
     def build_fields(node) -> list[RawField]:
         keywords, annotations = modifiers_of(node)
+        if node.type == "constant_declaration":
+            keywords = list(dict.fromkeys((*keywords, *_CONSTANT_MODIFIERS)))
         type_text = _type_text(field(node, "type"))
         ls, le = lines(node)
+        doc = leading_comment(node, source)  # `int a, b;` -- one comment documents every declarator
         out = []
         for declarator in node.children:
             if declarator.type != "variable_declarator":
@@ -532,7 +541,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             out.append(
                 RawField(
                     name=txt(name_node), type=type_text, accessibility=accessibility(keywords),
-                    modifiers=keywords, annotations=annotations, line_start=ls, line_end=le,
+                    modifiers=keywords, annotations=annotations, doc=doc, line_start=ls, line_end=le,
                 )
             )
         return out
@@ -543,13 +552,15 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             if c.type == "enum_constant":
                 arglist = field(c, "arguments")
                 args = [txt(a) for a in arglist.named_children] if arglist is not None else []
-                out.append(RawEnumMember(name=txt(field(c, "name")), arguments=args))
+                ls, le = lines(c)
+                out.append(RawEnumMember(name=txt(field(c, "name")), arguments=args,
+                                         doc=leading_comment(c, source), line_start=ls, line_end=le))
         return out
 
     def dispatch_member(member, rt: RawType, generics: frozenset) -> None:
-        if member.type == "field_declaration":
+        if member.type in ("field_declaration", "constant_declaration"):
             rt.fields.extend(build_fields(member))
-        elif member.type == "method_declaration":
+        elif member.type in ("method_declaration", "annotation_type_element_declaration"):
             rt.methods.append(build_method(member, "ORDINARY", generics))
         elif member.type == "constructor_declaration":
             rt.methods.append(build_method(member, "CONSTRUCTOR", generics))
@@ -567,6 +578,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             kind=kind, name=txt(field(node, "name")), package=package,
             accessibility=accessibility(keywords), modifiers=keywords,
             type_parameters=type_parameters(node), annotations=annotations,
+            is_annotation=node.type == "annotation_type_declaration",
             source=txt(node), doc=leading_comment(node, source), line_start=ls, line_end=le,
         )
 
@@ -595,7 +607,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                     dispatch_member(member, rt, generics)
             return rt
 
-        for member in body.children:  # class_body / interface_body
+        for member in body.children:  # class_body / interface_body / annotation_type_body
             dispatch_member(member, rt, generics)
         return rt
 
@@ -603,6 +615,11 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         if child.type == "package_declaration":
             name_node = next((c for c in child.children if c.type in ("scoped_identifier", "identifier")), None)
             rf.package = txt(name_node)
+            # javadoc reads a package's doc only from the `/** */` above `package` in package-info.java.
+            above = child.prev_named_sibling
+            if (Path(path_label).name == "package-info.java" and above is not None
+                    and source[above.start_byte:above.end_byte].startswith(b"/**")):
+                rf.doc = leading_comment(child, source)
         elif child.type == "import_declaration":
             name_node = next((c for c in child.children if c.type in ("scoped_identifier", "identifier")), None)
             rf.imports.append(

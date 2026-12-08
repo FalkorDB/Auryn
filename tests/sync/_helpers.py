@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
-from auryn.core.graph_client import GraphWriter
+from auryn.core.graph_client import GraphWriter, semantic_label
 from auryn.core.ingest import ingest_directory, ingest_repository
 
 
@@ -105,11 +105,13 @@ def lang_report(report, lang: str):
 def dump(graph, id_prefix: str = "") -> tuple[dict, dict]:
     """(nodes, edges) as plain dicts, `_fingerprint` stripped, optionally scoped to ids under
     `id_prefix` (for per-project isolation checks). Order-independent (keyed by label+id /
-    type+endpoints)."""
+    type+endpoints). The label is the node's dedicated one (`semantic_label`): `labels(n)[0]`
+    follows label-creation order, which differs between a graph built in one pass and one built
+    hop by hop."""
     nodes = {
         (label, nid): {k: v for k, v in props.items() if k != "_fingerprint"}
         for label, nid, props in graph.ro_query(
-            "MATCH (n) WHERE n.id STARTS WITH $p RETURN labels(n)[0], n.id, properties(n)",
+            f"MATCH (n) WHERE n.id STARTS WITH $p RETURN {semantic_label('n')}, n.id, properties(n)",
             {"p": id_prefix},
         ).result_set
     }

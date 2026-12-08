@@ -49,8 +49,12 @@ def _default_run(cmd: list[str]) -> subprocess.CompletedProcess:
 
 
 def _skill_source() -> Path:
-    """The bundled skill shipped inside the package (works for editable and wheel installs)."""
-    return Path(__file__).resolve().parent.parent / "assets" / "skills" / _SKILL_NAME
+    """The bundled skill shipped inside the package (works for editable and wheel installs): the
+    explore profile's (one tool that answers with source; core/explore.py) or the default one."""
+    from auryn.core import explore_profile
+
+    folder = "skills-explore" if explore_profile.enabled() else "skills"
+    return Path(__file__).resolve().parent.parent / "assets" / folder / _SKILL_NAME
 
 
 def _remove_skill(dest: Path) -> None:

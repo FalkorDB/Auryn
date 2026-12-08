@@ -78,6 +78,15 @@ def test_callable_document_is_doc_plus_source():
     assert doc == "app.db.connect\nOpen a connection.\ndef connect():\n    return db()"
 
 
+def test_callable_document_leaves_out_a_doc_its_source_holds():
+    # A Python docstring is the node's `doc` and also inside its `source`: embedded once, so it does not
+    # take the body's character budget twice. Its continuation lines are indented only in the source.
+    src = 'def connect():\n    """Open a\n    connection."""\n    return db()'
+    doc = build_document("Function", {"qualified_name": "app.db.connect", "doc": "Open a\nconnection.",
+                                      "source": src})
+    assert doc == "app.db.connect\n" + src
+
+
 def test_callable_document_without_doc():
     doc = build_document("Method", {"name": "run", "source": "void run() {}"})
     assert doc == "run\nvoid run() {}"

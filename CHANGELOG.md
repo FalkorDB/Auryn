@@ -7,6 +7,54 @@ All notable changes to Auryn are documented here. The format is based on
 ## [Unreleased]
 
 ### Added
+- **Docs in the graph (`auryn-markdown`, [ADR 0009](docs/adr/0009-documentation-layer.md)).** Each
+  Markdown (`.md`, `.mdx`) and reST file is a `Document`, each heading a `Section` (`HAS_SECTION`,
+  nested by level) with its text, and a relative link to another doc or heading is `LINKS_TO`. They
+  are read with the parsers their renderers use: pulldown-cmark (through pyromark) and docutils, plus
+  MkDocs notes and tabs.
+  - A `docs` enrichment links what a section names to the code (`MENTIONS`): a code span
+    (`Ledger.post`; `request.form` is `Request.form`), an import in a code example, a path, or a link
+    to a source file (`billing.py#L40` names the symbol on that line). Each edge says how the name was
+    written (`via`) and how it matched (`resolution`). A name with no match keeps a `CodeRef`
+    placeholder with the reason (`not_found`, `external`, `ambiguous`), which links by itself when
+    the code appears.
+  - Two kinds of mention stay placeholders by default (`reason: kind_off`; `AURYN_DOC_LINKS=all`
+    links them): a bare name and a name several symbols share. Blind judges checked 580 links from
+    six repos: links to code files 100 of 100 right, qualified names 96 of 100, a variable's member
+    95 of 99, bare names 88 of 100, shared names 26 of 100.
+  - An import whose full path names nothing falls back to a symbol inside the module it is imported
+    from, never to a same-named one elsewhere (`from typing import get_origin` is not the project's
+    own `get_origin`). On six repos not used to build this rule, 121 of 121 import links were right.
+  - Translated and old-version copies of the docs (`docs/zh-CN/`, `versioned_docs/version-1.2/`,
+    `README.ja.md`) are left out when most of their pages have a twin in the main docs.
+    `AURYN_DOC_COPIES=keep` reads them.
+  - Incremental: a commit re-reads the docs it changed and the docs that link into them, and the
+    stitch writes only the edges and placeholders that changed. Walking commits forward, back and
+    repeated gives the same graph as a full ingest.
+  - `get_context` returns a `docs` block: what the symbol's doc links to, and the sections and doc
+    comments that name it, each with file and line, surest first.
+- **Doc-comment links.** A link inside a doc comment, in its language's own syntax
+  (`{@link Foo#bar(int)}`, `[Foo::bar]`, `[pkg.Name]`, `<see cref="Foo.Bar"/>`, `:meth:` roles), is
+  read with that language's standard doc parser (`core.doclinks`) into the symbol's `doc_links`.
+  The docs stitch resolves it the way the doc tool does, from the documented symbol outward: its
+  members, its enclosing and parent types, its package, its file's imports. A resolved link is
+  `MENTIONS {via: "doc_link"}`; call and impact queries never follow it. Java,
+  Kotlin, Go, Rust, Swift, C#, TypeScript, Julia and Python; Java and Go store a file's imports on
+  its `File` (`imports`), so an imported name resolves to what the import says.
+- **`AURYN_MCP_TOOLS=explore`: `ask` answers with the code.** Opt-in; the default tool set is
+  unchanged. The MCP server advertises `ask` alone, and its answer carries the verbatim,
+  line-numbered source of what the question needs, in the Read tool's shape and checked against
+  the files on disk, under the map of callers and callees, within a token budget. When the
+  question's words match them, it also quotes the explaining comment inside that code (read at query
+  time, so existing graphs have it) and the doc sections that explain it. Set the variable when
+  running `auryn install` too, so the session note, the nudges and the installed skill point at
+  `ask`.
+- **`ask` reads type hierarchies and longer questions.** Subtypes and supertypes of a type (direct
+  or transitive, over `EXTENDS` and `IMPLEMENTS`), the inheritance chain between two types, the
+  closest supertype two types share, and the types with the most subtypes. In longer questions:
+  the two ends of a path, an ambiguous name in backticks (answered with its candidates), "the whole
+  closure" (as deep as the graph goes), and impact and transitive-caller counts past the usual node
+  cap.
 - **Lean 4 support (`auryn-lean`).** Each declaration is a node: `Theorem` (theorem, lemma,
   axiom), `Function` (def, abbrev, instance, opaque), `Struct`, `Class` or `Inductive`, with its
   full name, doc, source and line range. Each file is a `Module` with `IMPORTS`. A use of another
@@ -435,6 +483,21 @@ All notable changes to Auryn are documented here. The format is based on
   unchanged.
 
 ### Changed
+- **Symbol docs: Python reads the docstring, and a doc comment keeps its indentation.**
+  - Python's `doc` is the declaration's docstring (PEP 257), else the `#` comment block above it,
+    which was all it read before. The docstring is what Python's doc tools read, and where its
+    cross-references live. The embedded text holds a docstring once, inside the source.
+  - In every language `doc` keeps its indentation, less what all its lines share, so a code
+    example inside a doc comment stays code. The TypeScript, C# and PL/SQL parse caches move to v8,
+    v7 and v4 (one-time reparse).
+  - Java: an `@interface` is an `Interface` with `is_annotation: true`, and its elements are
+    `Method`s. An interface's constants are `Field`s with the implicit `public static final`.
+    Fields and enum constants carry `doc` and `line_start`/`line_end`, and the File of a
+    `package-info.java` carries the package doc. A Go File carries its package comment.
+  - C#: a node the Roslyn deep pass writes takes the doc the tree-sitter pass reads for the same
+    id (Roslyn reads no doc comments), so it no longer keeps a missing or stale doc.
+  - Existing graphs pick these up as their files change. To get them everywhere, `auryn forget`
+    the repo and index it again.
 - **Third-party notices for the viewer's VivaGraphJS bundle.** The full licenses of the libraries
   bundled into `vivagraph.min.js` (ngraph.*, w-gl, amator) now ship next to it in `auryn-core`, a new
   `THIRD_PARTY_NOTICES.md` lists the vendored code, and the README credits VivaGraphJS by Andrei Kashcha.

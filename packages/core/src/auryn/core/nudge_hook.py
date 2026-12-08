@@ -221,6 +221,7 @@ def _relative(path: str, roots: list[Path]) -> str:
 def nudge_text(graph, symbols: list[str], paths: list[str], roots: list[Path]) -> str:
     """One or two lines for the first symbol (else file/dir) the graph knows; '' if none."""
     from auryn.core import compact
+    from auryn.core import explore_profile
     from auryn.core import graph_queries as gq
 
     if symbols:
@@ -252,6 +253,12 @@ def nudge_text(graph, symbols: list[str], paths: list[str], roots: list[Path]) -
             callers, callees = (counts[0] if counts else (0, 0))
             more = f"; {same} more symbol(s) share the name" if same > 0 else ""
             lead = f"[auryn] `{name}` is at {best.location()} ({callers} callers, {callees} callees{more}). "
+            if explore_profile.enabled():
+                return (
+                    lead + f'mcp__auryn__ask("{name}") returns its source, line-numbered like Read, with its '
+                    f"callers and callees in one call -- or ask in plain words (\"how does {name} work\"); "
+                    f"treat what it returns as read."
+                )
             return (
                 lead + f'mcp__auryn__related("{name}", direction="in") gives its callers (direction="out" '
                 f"its callees; edge_types/max_depth for subtypes or transitive impact), then hydrate ids "
@@ -269,6 +276,10 @@ def nudge_text(graph, symbols: list[str], paths: list[str], roots: list[Path]) -
             "RETURN coalesce(n.file_path, n.path) LIMIT 1",
             {"p": rel, "tail": "/" + rel}, timeout=500,
         ).result_set
+        if rows and explore_profile.enabled():
+            return (f"[auryn] {rows[0][0]} is in the code graph. mcp__auryn__ask(\"{rows[0][0]}\") returns its "
+                    "current source, line-numbered like Read, with what it defines -- or ask a question about it "
+                    "in plain words; treat what it returns as read.")
         if rows:
             return (
                 f"[auryn] {rows[0][0]} is in the code graph. Find a node with mcp__auryn__locate, then "
@@ -281,6 +292,10 @@ def nudge_text(graph, symbols: list[str], paths: list[str], roots: list[Path]) -
                 "RETURN count(DISTINCT coalesce(n.file_path, n.path))",
                 {"d": rel + "/"}, timeout=500,
             ).result_set
+            if n and n[0][0] and explore_profile.enabled():
+                return (f"[auryn] {rel}/ has {n[0][0]} indexed files in the code graph. mcp__auryn__ask(\"<your "
+                        "question>\") returns the source of the code it needs, line-numbered like Read, in one "
+                        "call; treat what it returns as read.")
             if n and n[0][0]:
                 return (
                     f"[auryn] {rel}/ has {n[0][0]} indexed files in the code graph. "

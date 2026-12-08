@@ -16,6 +16,9 @@ dependencies = [
     # locate() first"). Revisit as its own task -- see MCP error-surfacing follow-up.
     "mcp>=1.2,<2.1",
     "tomli-w>=1.0",  # write ~/.auryn/config.toml (install manifest); reads use stdlib tomllib
+    # Doc-comment links (core/doclinks): pulldown-cmark, the Markdown engine rustdoc uses. KDoc, rustdoc,
+    # Go doc, DocC, Documenter and MkDocs docstrings are Markdown. Young binding: pin the minor.
+    "pyromark>=0.10.9,<0.11",
 ]
 
 [project.optional-dependencies]
@@ -70,6 +73,7 @@ terraform = ["auryn-terraform==0.1.0"]         # Terraform/OpenTofu (HCL) + the 
 helm = ["auryn-helm==0.1.0"]                   # Helm charts (render-free) + the `deploy-helm` stitch
 kustomize = ["auryn-kustomize==0.1.0"]         # Kustomize overlays (render-free) + the `deploy-kustomize` stitch
 ci = ["auryn-ci==0.1.0"]                        # GitHub Actions workflows + the `deploy-ci` BUILDS_IMAGE stitch
+markdown = ["auryn-markdown==0.1.0"]            # Markdown docs (sections, links) + the `docs` MENTIONS stitch
 # every plugin + both live-DB drivers: the same as `pip install "falkordb-auryn[all]"`
 all = [
     "auryn-python==0.1.0",
@@ -102,6 +106,7 @@ all = [
     "auryn-helm==0.1.0",
     "auryn-kustomize==0.1.0",
     "auryn-ci==0.1.0",
+    "auryn-markdown==0.1.0",
 ]
 
 [project.scripts]

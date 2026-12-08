@@ -33,6 +33,24 @@ def test_package_and_imports():
     assert by_path["example.com/acme/proj/model"].alias == "m"
 
 
+def test_dot_and_blank_imports_bind_no_alias():
+    rf = _parse(
+        """
+        package p
+
+        import (
+            . "strings"
+            _ "embed"
+            "fmt"
+        )
+        """
+    )
+    by_path = {i.path: i for i in rf.imports}
+    assert (by_path["strings"].alias, by_path["strings"].is_dot, by_path["strings"].is_blank) == (None, True, False)
+    assert (by_path["embed"].alias, by_path["embed"].is_dot, by_path["embed"].is_blank) == (None, False, True)
+    assert (by_path["fmt"].is_dot, by_path["fmt"].is_blank) == (False, False)
+
+
 def test_struct_fields_and_embedding():
     rf = _parse(
         """

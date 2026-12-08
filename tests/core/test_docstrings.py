@@ -85,3 +85,22 @@ def test_leading_comment_from_source_csharp_xml_doc():
         ]
     )
     assert leading_comment_from_source(text, 3, prefixes=("///", "//")) == "<summary>Gets the widget.</summary>"
+
+
+def test_clean_keeps_indentation_below_the_marker():
+    """Go, rustdoc, KDoc and Markdown mark a code example by indenting it: the indent survives, less the
+    one space after each marker (Go's `CommentGroup.Text` does the same), so `core.doclinks` sees code."""
+    raw = "/// See [Foo].\n///\n///     let x = [Bar];\n/// Done."
+    assert clean_comment(raw) == "See [Foo].\n\n    let x = [Bar];\nDone."
+    block = "/**\n * Text.\n *\n *   indented code\n */"
+    assert clean_comment(block) == "Text.\n\n  indented code"
+
+
+def test_clean_removes_indentation_every_line_shares():
+    assert clean_comment("//   one\n//   two\n//     three") == "one\ntwo\n  three"
+
+
+def test_text_on_the_opening_line_counts_for_no_shared_indent():
+    """`/* Text` starts at no column the next lines line up with (as a docstring's first line)."""
+    assert clean_comment("/* Doubles the input.\n   Pure arithmetic.\n     indented */") == (
+        "Doubles the input.\nPure arithmetic.\n  indented")

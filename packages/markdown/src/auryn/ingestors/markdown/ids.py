@@ -1,0 +1,32 @@
+"""Canonical id scheme for the Markdown graph (ADR 0009), the same shape as the other ingestors
+(`<lang>://<project>/...`) so one graph holds code and docs with interchangeable ids.
+
+- A document is `markdown://<project>/doc/<path>`.
+- A section is keyed off its document plus its de-duplicated anchor --
+  `markdown://<project>/doc/<path>#<anchor>` -- so the id reads like the GitHub URL of the heading
+  and stays stable while the text around it moves. A heading whose anchor is empty (all
+  punctuation) is keyed `_` (de-duplicated like any other anchor).
+"""
+
+from __future__ import annotations
+
+__all__ = ["project_id", "file_id", "section_id"]
+
+
+def project_id(project_name: str) -> str:
+    return f"markdown://{project_name}"
+
+
+def file_id(proj_id: str, rel_path: str) -> str:
+    # Only an exact leading `./` is stripped -- NOT every leading dot/slash (`.lstrip('./')` would turn
+    # `.github/README.md` into `github/README.md`).
+    rel = rel_path.replace(chr(92), "/")
+    while rel.startswith("./"):
+        rel = rel[2:]
+    return f"{proj_id}/doc/{rel}"
+
+
+def section_id(file_id_: str, key: str) -> str:
+    """A section's id: its document's id and `key`, the section's de-duplicated anchor (or `_`-based key
+    for an empty one)."""
+    return f"{file_id_}#{key}"

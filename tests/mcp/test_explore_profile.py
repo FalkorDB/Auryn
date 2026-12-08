@@ -1,0 +1,105 @@
+"""The `explore` tool profile (AURYN_MCP_TOOLS=explore): the server advertises `ask` alone and answers
+it with the code itself (core/explore.py), checked against the registered checkouts on disk; the
+installed skill points at that one tool. Every other profile keeps its tools."""
+
+from __future__ import annotations
+
+import asyncio
+
+from mcp.client import Client
+
+from auryn.core import agents, explore_profile
+from auryn.core.app_config import RepoRegistration, register_repo
+from auryn.core.project import default_graph_name
+from auryn.mcp import server as server_mod
+from auryn.mcp.server import EXPLORE_INSTRUCTIONS, INSTRUCTIONS, create_server
+
+
+def _seed(graph) -> None:
+    graph.query(
+        """
+        CREATE (m1:Module {id:'m1', name:'util', file_path:'pkg/util.py'}),
+               (m2:Module {id:'m2', name:'svc', file_path:'pkg/svc.py'}),
+               (t:Function {id:'t', name:'sanitize', qualified_name:'pkg.util.sanitize',
+                            signature:'sanitize(label: str) -> str', line_start:7,
+                            source:'def sanitize(label: str) -> str:\\n    return label.strip()'}),
+               (a:Function {id:'a', name:'save', qualified_name:'pkg.svc.save', signature:'save(x)',
+                            line_start:20, source:'def save(x):\\n    y = 1\\n    return sanitize(x)'})
+        CREATE (m1)-[:HAS_FUNCTION]->(t), (m2)-[:HAS_FUNCTION]->(a),
+               (a)-[:CALLS {resolution:'resolved', lines:[22]}]->(t)
+        """
+    )
+
+
+def _client_call(server, fn):
+    async def run():
+        async with Client(server) as c:
+            return await fn(c)
+    return asyncio.run(run())
+
+
+def test_explore_advertises_ask_alone_and_answers_with_source(falkordb_connection, graph, monkeypatch, tmp_path):
+    monkeypatch.setenv("AURYN_MCP_TOOLS", "explore")
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(tmp_path))
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "svc.py").write_text("\n" * 19 + "def save(x):\n    y = 1\n    return sanitize(x)\n")
+    _seed(graph)
+    server = create_server(falkordb_connection, graph.name)
+    assert server.instructions == EXPLORE_INSTRUCTIONS
+    tools = _client_call(server, lambda c: c.list_tools()).tools
+    assert [t.name for t in tools] == ["ask"]
+    assert "treat it as already Read" in tools[0].description
+    result = _client_call(server, lambda c: c.call_tool("ask", {"query": "who calls sanitize"}))
+    text = result.content[0].text
+    assert text.startswith("callers of pkg.util.sanitize")
+    assert "== pkg/svc.py" in text and "22\t    return sanitize(x)" in text  # current on disk
+    assert "(graph copy: file not on disk here)" in text  # pkg/util.py isn't in the temp repo
+
+
+def test_other_profiles_keep_their_tools_and_the_compact_ask(falkordb_connection, graph, monkeypatch):
+    _seed(graph)
+    server = create_server(falkordb_connection, graph.name)  # default profile
+    assert server.instructions == INSTRUCTIONS
+    assert "ask" not in {t.name for t in _client_call(server, lambda c: c.list_tools()).tools}
+    monkeypatch.setenv("AURYN_MCP_TOOLS", "all")
+    server = create_server(falkordb_connection, graph.name)
+    assert server.instructions == INSTRUCTIONS
+    tools = {t.name: t for t in _client_call(server, lambda c: c.list_tools()).tools}
+    assert "locate" in tools and "treat it as already Read" not in tools["ask"].description
+    text = _client_call(server, lambda c: c.call_tool("ask", {"query": "who calls sanitize"})).content[0].text
+    assert "source -- verbatim" not in text  # the compact answer, no source block
+
+
+def test_install_ships_the_skill_of_the_profile(monkeypatch):
+    assert not explore_profile.enabled()
+    assert "Its answer is the code itself" not in (agents._skill_source() / "SKILL.md").read_text()
+    monkeypatch.setenv("AURYN_MCP_TOOLS", " Explore ")
+    assert explore_profile.enabled()
+    skill = (agents._skill_source() / "SKILL.md").read_text()
+    assert "Its answer is the code itself" in skill and "ToolSearch" not in skill
+
+
+def test_source_roots_find_a_checkout_registered_by_a_symlink_or_a_home_path(tmp_path, monkeypatch):
+    # The graph name comes from the resolved directory, as indexing derives it.
+    real = tmp_path / "home" / "real"
+    real.mkdir(parents=True)
+    (tmp_path / "link").symlink_to(real)
+    register_repo(RepoRegistration(local_dir=str(tmp_path / "link")))
+    assert str(real.resolve()) in server_mod._source_roots(default_graph_name(real.resolve()))
+    other = tmp_path / "home" / "other"
+    other.mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    register_repo(RepoRegistration(local_dir="~/other"))
+    assert str(other.resolve()) in server_mod._source_roots(default_graph_name(other.resolve()))
+    assert server_mod._source_roots("no-such-graph")[2:] == []
+
+
+def test_the_module_the_hooks_read_imports_no_graph_stack():
+    import subprocess
+    import sys
+
+    code = ("import sys; from auryn.core import explore_profile; "
+            "print(sorted(m for m in ('falkordb', 'redis', 'auryn.core.explore', 'auryn.core.compact') "
+            "if m in sys.modules))")
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True).stdout
+    assert out.strip() == "[]"

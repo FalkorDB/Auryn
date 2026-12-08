@@ -49,13 +49,14 @@ logger = logging.getLogger(__name__)
 
 _EXCLUDED_DIR_NAMES: frozenset[str] = frozenset()
 
-_PARSE_CACHE_VERSION = 3
+_PARSE_CACHE_VERSION = 4
 """Bump whenever RawPlsqlFile's shape (or what parse_declarations extracts) changes.
 The blob-sha parse cache stores pickled RawPlsqlFile objects; a pickle written by an
 older shape would unpickle into the new class missing fields and blow up at use. The
 version is part of the cache directory name, so a bump simply starts a fresh cache
 (old dirs are ignored, harmless) rather than crashing on a stale entry -- and
-_load_cached additionally treats any unreadable/foreign pickle as a miss."""
+_load_cached additionally treats any unreadable/foreign pickle as a miss. v4 = `doc` keeps its
+indentation (core.docstrings)."""
 
 
 def _max_file_bytes() -> int:

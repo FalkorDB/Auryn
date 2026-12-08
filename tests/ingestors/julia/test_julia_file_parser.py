@@ -153,7 +153,9 @@ def test_doc_string_docstring_above_function():
     )
     (m,) = rf.functions
     assert m.name == "add"
-    assert m.doc == "add(a, b)\n\nAdds two numbers."  # quote-stripped + dedented
+    # Quote-stripped and dedented as Julia's own docstrings are (`inspect.cleandoc`'s rule): the
+    # signature line keeps its indent -- in Documenter's Markdown it is a code block, not prose.
+    assert m.doc == "    add(a, b)\n\nAdds two numbers."
 
 
 def test_doc_hash_comment_above_struct():

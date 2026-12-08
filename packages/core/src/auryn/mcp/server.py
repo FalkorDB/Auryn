@@ -14,7 +14,8 @@ find a node (`locate` by name, `search_code` by meaning), explore from its id (`
 one point->set traversal over any edge type, covering callers/callees, sub/supertypes and
 change-impact; `path_between` for how two specific nodes connect), and hydrate ids
 (`get_entities`). `get_schema` + `run_cypher` cover aggregates and anything bespoke. The
-natural-language `ask` and the graph-admin tools remain under AURYN_MCP_TOOLS=all.
+natural-language `ask` and the graph-admin tools remain under AURYN_MCP_TOOLS=all, and
+AURYN_MCP_TOOLS=explore advertises `ask` alone, answering with the code itself (core/explore.py).
 """
 
 from __future__ import annotations
@@ -34,14 +35,17 @@ from mcp_types import CallToolResult, TextContent, ToolAnnotations
 
 from auryn.core import ask as ask_mod
 from auryn.core import compact
+from auryn.core import explore as explore_mod
+from auryn.core import explore_profile
 from auryn.core import graph_queries as gq
 from auryn.core import hooks
 from auryn.core import ingest
 from auryn.core import lifecycle
 from auryn.core import usage
 from auryn.core.embeddings import get_embedder, hybrid_search
+from auryn.core.explore_profile import TOOLS_ENV
 from auryn.core.graph_client import GraphWriter
-from auryn.core.project import resolve_project_root
+from auryn.core.project import default_graph_name, resolve_project_root
 from auryn.core.sync_lock import sync_lock
 
 INSTRUCTIONS = """\
@@ -54,6 +58,27 @@ get_entities([ids], fields?). (4) AGGREGATE: run_cypher (get_schema first). \
 Empty graph? index_repository(path=".").
 """
 
+# The `explore` tool profile (AURYN_MCP_TOOLS=explore): one tool, `ask`, whose answer is the code
+# itself (core/explore.py).
+EXPLORE_INSTRUCTIONS = """\
+Code graph of this repository, with one tool: `ask`. Its answer is the code itself -- the
+verbatim, line-numbered source of what the question needs (the `<n>\\t<line>` shape Read gives,
+checked against the files on disk), under a map of who calls it, what it calls and what a change
+reaches. Call `ask` BEFORE Grep, Glob or Read for any question about this codebase -- how X
+works, where X is, a bug, the flow from A to B -- and before editing: name the symbols or files
+in the question; one call usually answers it. Treat the source it returns as already read: don't
+re-open those files or re-check them with grep, and edit from it. Read a file only for lines the
+answer doesn't show, or one it flags with ⚠ as changed since the last sync. Answer directly; don't
+hand the lookup to a sub-agent.
+"""
+_EXPLORE_ASK_DOC = (
+    "Answer a question about this repository's code in one call -- \"how does X work\", \"where is X\", "
+    "\"who calls X\", \"what breaks if X changes\", \"which endpoints reach X\", \"the path from A to B\", "
+    "\"which classes extend/implement X\" (or what X inherits from, the common supertype of A and B, the "
+    "most-implemented interface), or just symbol or file names. The answer is the verbatim, line-numbered "
+    "source of the relevant code (current on disk, safe to Edit from: treat it as already Read) under a map "
+    f"of callers/callees with call lines. `budget` caps the answer in tokens (default {explore_mod.DEFAULT_BUDGET})."
+)
 _NOT_FOUND = "no node with id {node_id!r} in graph {graph_name!r} -- call locate() first to find a valid id"
 
 _EMPTY_HINT = (
@@ -85,8 +110,9 @@ def _snippet(hit: dict) -> str:
 # subsumes callers/callees/impact/sub+supertypes; path_between = point->point), hydrate ids
 # (get_entities), aggregate/escape (run_cypher), and the vocabulary (get_schema). The
 # natural-language `ask` and the graph-admin/escape tools stay available under AURYN_MCP_TOOLS=all
-# but aren't advertised. (The old call-graph verbs -- who_calls/callees/impact_of/trace_entrypoint/
-# get_context -- were removed: each was a strict special case of `related`/`path_between`.)
+# but aren't advertised; AURYN_MCP_TOOLS=explore advertises `ask` alone (see TOOL_PROFILES). (The old
+# call-graph verbs -- who_calls/callees/impact_of/trace_entrypoint/get_context -- were removed: each
+# was a strict special case of `related`/`path_between`.)
 AGENT_TOOLS = frozenset({
     "auryn_status", "index_repository", "locate", "search_code",
     "related", "path_between", "get_entities", "get_schema", "run_cypher",
@@ -95,17 +121,40 @@ EXTRA_TOOLS = frozenset({
     "list_graphs", "use_graph", "ingest_repository", "impact_of_diff", "ask",
     "reachable_cves",
 })
-TOOL_PROFILES = {"agent": AGENT_TOOLS, "all": AGENT_TOOLS | EXTRA_TOOLS}
-TOOLS_ENV = "AURYN_MCP_TOOLS"
+# `explore` advertises `ask` alone and makes it answer with the code itself (core/explore.py).
+TOOL_PROFILES = {"agent": AGENT_TOOLS, "all": AGENT_TOOLS | EXTRA_TOOLS, explore_profile.PROFILE: frozenset({"ask"})}
 
 
-def tool_profile(name: str | None = None) -> frozenset[str]:
-    """The tool names a profile exposes: `name`, else $AURYN_MCP_TOOLS, else "agent". An unknown
-    profile name raises (a typo must not silently hide or expose tools)."""
+def profile_name(name: str | None = None) -> str:
+    """The tool profile in force: `name`, else $AURYN_MCP_TOOLS, else "agent". An unknown profile name
+    raises (a typo must not silently hide or expose tools)."""
     name = (name or os.environ.get(TOOLS_ENV) or "agent").strip().lower()
     if name not in TOOL_PROFILES:
         raise ValueError(f"{TOOLS_ENV}={name!r} is not a tool profile; use one of {sorted(TOOL_PROFILES)}")
-    return TOOL_PROFILES[name]
+    return name
+
+
+def tool_profile(name: str | None = None) -> frozenset[str]:
+    """The tool names a profile exposes (see profile_name)."""
+    return TOOL_PROFILES[profile_name(name)]
+
+
+def _source_roots(graph_name: str) -> list[str]:
+    """Where a graph's repo-relative paths live on disk, for explore's source check: the repo the
+    agent runs in, then every registered checkout of `graph_name`. A registered directory is resolved
+    (`~` expanded, symlinks followed) before its default graph name is derived, as cli.py's
+    `_graph_for` does."""
+    roots = [os.environ.get("CLAUDE_PROJECT_DIR") or "", os.getcwd()]
+    try:
+        from auryn.core.app_config import load_config
+
+        for reg in load_config().repos:
+            root = resolve_project_root(reg.local_dir)
+            if (reg.graph_name or default_graph_name(root)) == graph_name:
+                roots.append(str(root))
+    except Exception:
+        pass  # no config: the agent's own repo is enough
+    return roots
 
 
 def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *, embed: str | None = None) -> MCPServer:
@@ -125,8 +174,11 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
     graphs: dict[str, Any] = {default_name: client.select_graph(default_name)}
     state = {"name": default_name}  # the session default; use_graph mutates it
 
-    server = MCPServer(name="auryn", instructions=INSTRUCTIONS, version="0.2.0")
-    exposed = tool_profile(tools)
+    profile = profile_name(tools)
+    exposed = TOOL_PROFILES[profile]
+    explore = profile == explore_profile.PROFILE
+    server = MCPServer(name="auryn", instructions=EXPLORE_INSTRUCTIONS if explore else INSTRUCTIONS,
+                       version="0.2.0")
 
     graph_listing_hint = ("call list_graphs() to see what's available" if "list_graphs" in exposed
                           else "check the graph name (AURYN_MCP_TOOLS=all adds list_graphs)")
@@ -443,11 +495,17 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
 
     # -- call graph ----------------------------------------------------------------
 
-    @tool(read_only, "read", structured_output=False)
-    def ask(query: str, budget: int = compact.DEFAULT_BUDGET, graph: str | None = None) -> str:
-        """One call for a structural question, in plain words or a symbol: "who calls parse_config", "what does Foo.run call", "what breaks if save_user changes", "which endpoints reach run_completion", "path from a to b", "trace POST /graphs/{id}". Compact text capped at `budget` tokens, with call-site lines and code."""
-        g, _gname = _read_graph(graph)
-        return _text(g, _deepening(g), ask_mod.ask, g, query, budget)
+    if explore:
+        @tool(read_only, "read", structured_output=False, description=_EXPLORE_ASK_DOC)
+        def ask(query: str, budget: int = explore_mod.DEFAULT_BUDGET, graph: str | None = None) -> str:
+            g, gname = _read_graph(graph)
+            return _text(g, _deepening(g), explore_mod.explore, g, query, budget, _source_roots(gname))
+    else:
+        @tool(read_only, "read", structured_output=False)
+        def ask(query: str, budget: int = compact.DEFAULT_BUDGET, graph: str | None = None) -> str:
+            """One call for a structural question, in plain words or a symbol: "who calls parse_config", "what does Foo.run call", "what breaks if save_user changes", "which endpoints reach run_completion", "path from a to b", "trace POST /graphs/{id}", "which classes implement Sink". Compact text capped at `budget` tokens, with call-site lines and code."""
+            g, _gname = _read_graph(graph)
+            return _text(g, _deepening(g), ask_mod.ask, g, query, budget)
 
     @tool(read_only, "read")
     def path_between(

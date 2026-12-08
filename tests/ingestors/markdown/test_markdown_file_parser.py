@@ -1,0 +1,184 @@
+"""The Markdown parser (pulldown-cmark, through pyromark): headings (ATX + setext), sections and their line
+spans, GitHub anchors, fences/comments, code spans and links; and the link-target helpers. Pure -- no
+FalkorDB."""
+
+from __future__ import annotations
+
+from auryn.core.graph_model import GraphEdge
+from auryn.ingestors.markdown.build import build_graph
+from auryn.ingestors.markdown.file_parser import parse_source, slugify
+from auryn.ingestors.markdown.links import line_range, resolve_path, split_target
+
+
+def _titles(doc):
+    return [(s.level, s.title) for s in doc.sections]
+
+
+def test_atx_headings_and_section_spans():
+    doc = parse_source("# Billing\n\nCharges cards.\n\n## Refunds ##\nGive money back.\n\n")
+    assert _titles(doc) == [(1, "Billing"), (2, "Refunds")]
+    billing, refunds = doc.sections
+    assert (billing.line_start, billing.line_end) == (1, 3)  # trailing blank lines are not the section's
+    assert (refunds.line_start, refunds.line_end) == (5, 6)
+    assert refunds.text == "## Refunds ##\nGive money back."
+
+
+def test_not_headings():
+    doc = parse_source("#hashtag\n    # indented code\n#5 bolt\n")
+    assert doc.sections == ()
+
+
+def test_setext_headings():
+    doc = parse_source("Billing\n=======\n\nRefunds\nand returns\n---\ntext\n")
+    assert _titles(doc) == [(1, "Billing"), (2, "Refunds and returns")]
+    assert doc.sections[1].line_start == 4
+
+
+def test_thematic_break_is_not_a_heading():
+    doc = parse_source("# A\n\n---\n\n- item\n---\n")
+    assert _titles(doc) == [(1, "A")]
+
+
+def test_fences_and_comments_hide_headings_spans_and_links():
+    doc = parse_source(
+        "# Real\n"
+        "```python\n# not a heading\nx = `not_a_span` [x](y.py)\n```\n"
+        "~~~~\n```\n# still code\n~~~~\n"
+        "<!--\n# hidden\n-->\n"
+        "after `kept`\n"
+    )
+    assert _titles(doc) == [(1, "Real")]
+    assert doc.sections[0].code_spans == ("kept",)
+    assert doc.sections[0].links == ()
+
+
+def test_front_matter_title_and_preamble():
+    doc = parse_source("---\ntitle: \"Billing guide\"\ntags: [a]\n---\nIntro naming `charge()`.\n\n# Billing\n")
+    assert doc.title == "Billing guide"
+    assert doc.preamble == "Intro naming `charge()`."
+    assert doc.preamble_code_spans == ("charge()",)
+    assert doc.sections[0].line_start == 7  # line numbers count the front matter
+
+
+def test_title_falls_back_to_first_h1():
+    assert parse_source("intro\n\n## Two\n# One\n").title == "One"
+
+
+def test_document_without_headings_is_all_preamble():
+    doc = parse_source("Just a note about `run_job()`.\n")
+    assert doc.sections == ()
+    assert doc.preamble == "Just a note about `run_job()`."
+
+
+def test_anchors_follow_github():
+    assert slugify("Setup & Run") == "setup--run"
+    assert slugify("`charge_card()` [link](x.md)") == "charge_card-link"
+    assert slugify("Héllo Wörld") == "héllo-wörld"
+    doc = parse_source("## Setup\n## Setup\n## Setup\n## !!!\n## ???\n")
+    assert [s.anchor for s in doc.sections] == ["setup", "setup-1", "setup-2", "", ""]
+    assert [s.key for s in doc.sections] == ["setup", "setup-1", "setup-2", "_", "_-1"]
+
+
+def test_heading_titles_and_anchors_are_the_rendered_text():
+    """A heading's title is the text as it renders -- `<T>` in a code span and an escaped `&lt;u8&gt;` are
+    text, not tags -- and its anchor drops the brackets, as GitHub's does."""
+    doc = parse_source("## `Option<T>`\n## Vec&lt;u8&gt;\n## [Guide](guide.md) <em>new</em>\n")
+    assert [(s.title, s.anchor) for s in doc.sections] == [
+        ("Option<T>", "optiont"), ("Vec<u8>", "vecu8"), ("Guide new", "guide-new")]
+
+
+def test_code_spans_and_links():
+    doc = parse_source(
+        "# Use\n"
+        "Call `` `quoted` `` and `charge_card(amount)` then `charge_card(amount)` again.\n"
+        "See [the guide](docs/guide.md#install \"title\"), ![img](logo.png), and `[not](a-link.md)`.\n"
+        "Billing is [here][ref].\n"
+        "\n"
+        "# Links\n"
+        "[ref]: ../src/billing.py#L10\n"
+        "[unused]: ../src/unused.py\n"
+    )
+    use, defs = doc.sections
+    assert use.code_spans == ("`quoted`", "charge_card(amount)", "[not](a-link.md)")
+    # A reference link belongs to the section that uses it; a definition nothing uses is no link.
+    assert use.links == ("docs/guide.md#install", "../src/billing.py#L10")
+    assert defs.links == ()
+
+
+def test_heading_code_span_is_named_by_its_section():
+    (s,) = parse_source("## `Billing.charge`\nbody\n").sections
+    assert s.title == "Billing.charge"
+    assert s.code_spans == ("Billing.charge",)
+
+
+def test_crlf_input():
+    doc = parse_source(b"# One\r\ntext\r\n## Two\r\n")
+    assert _titles(doc) == [(1, "One"), (2, "Two")]
+
+
+def test_resolve_path():
+    assert resolve_path("docs/guide.md", "../src/billing.py") == "src/billing.py"
+    assert resolve_path("docs/guide.md", "/src/billing.py") == "src/billing.py"
+    assert resolve_path("docs/guide.md", "") == "docs/guide.md"
+    assert resolve_path("README.md", "../outside.py") is None
+
+
+def test_split_target_decodes_the_path_and_the_fragment():
+    assert split_target("../a%20b.md?x=1#h%C3%A9llo") == ("../a b.md", "héllo")
+
+
+def test_an_escaped_fragment_links_its_heading():
+    guide = parse_source("# Guide\n## Héllo\n")
+    readme = parse_source("# Readme\nSee [it](guide.md#h%C3%A9llo).\n")
+    links = [e.to_key["id"] for e in build_graph([("README.md", readme), ("guide.md", guide)], "markdown://demo")
+             if isinstance(e, GraphEdge) and e.rel_type == "LINKS_TO"]
+    assert links == ["markdown://demo/doc/guide.md#héllo"]
+
+
+def test_line_range():
+    assert line_range("L40") == (40, 40)
+    assert line_range("L40-L52") == (40, 52)
+    assert line_range("L40C3-L52C1") == (40, 52)
+    assert line_range("install") is None
+
+
+def test_mkdocs_notes_and_tabs_read_as_prose():
+    doc = parse_source(
+        "# Notes\n"
+        "!!! note \"Use `charge()`\"\n"
+        "    Call `inside_note()` here.\n"
+        "\n"
+        "=== \"Python\"\n"
+        "\n"
+        "    ```python\n"
+        "    from pkg.mod import Thing\n"
+        "    ```\n"
+        "\n"
+        "??? tip\n"
+        "    Folded `folded_name`.\n"
+    )
+    (notes,) = doc.sections
+    assert notes.code_spans == ("charge()", "inside_note()", "folded_name")
+    assert notes.imports == ("pkg.mod.Thing",)
+    assert (notes.line_start, notes.line_end) == (1, 12)
+
+
+def test_fences_in_lists_spans_over_two_lines_and_html_blocks():
+    doc = parse_source(
+        "# List\n"
+        "1. Step:\n"
+        "\n"
+        "    ```python\n"
+        "    from a.b import C\n"
+        "    ```\n"
+        "\n"
+        "2. A name broken `over\n"
+        "   two` lines.\n"
+        "\n"
+        "<div>\n"
+        "`not_in_html`\n"
+        "</div>\n"
+    )
+    (s,) = doc.sections
+    assert s.imports == ("a.b.C",)
+    assert s.code_spans == ("over two",)

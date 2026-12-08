@@ -10,6 +10,7 @@ dependencies = [
     "auryn-core",
     "tree-sitter>=0.26.0",
     "tree-sitter-java>=0.23.5",
+    "tree-sitter-javadoc>=0.3.1",  # doc-comment links: {@link}, @see, @throws
 ]
 
 # Import-light lazy GitLanguage (no tree-sitter import at discovery). See core/registry.py.

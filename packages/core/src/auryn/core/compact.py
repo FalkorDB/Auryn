@@ -174,6 +174,18 @@ def make_hits(graph, nodes: list[tuple[Node | dict, dict]]) -> list[Hit]:
     return hits
 
 
+def hits_by_id(graph, ids: list[str]) -> list[Hit]:
+    """The nodes with these ids as Hits, in the order given, each once (an id the graph lacks is
+    left out)."""
+    ids = [i for i in dict.fromkeys(ids) if i]
+    if not ids:
+        return []
+    rows = graph.ro_query("UNWIND $ids AS i MATCH (n:Entity {id: i}) RETURN n", {"ids": ids},
+                          timeout=gq.DEFAULT_QUERY_TIMEOUT_MS).result_set
+    hits = {h.id: h for h in make_hits(graph, [(r[0], {}) for r in rows])}
+    return [hits[i] for i in ids if i in hits]
+
+
 def hits_from_walk(graph, walk: dict) -> list[Hit]:
     pairs = []
     for w in walk["hits"]:
@@ -528,13 +540,14 @@ def _split_tests(hits: list[Hit], include_tests: bool) -> tuple[list[Hit], int]:
 
 
 def calls(graph, ref: str, direction: str, max_depth: int = 1, *, include_tests: bool = False,
-          budget: int | None = None) -> str:
-    """Callers (direction="callers") / callees (direction="callees") as compact text (for `ask`)."""
+          budget: int | None = None, limit: int = gq.DEFAULT_TRAVERSAL_LIMIT * 2) -> str:
+    """Callers (direction="callers") / callees (direction="callees") as compact text (for `ask`).
+    `limit` caps the nodes the walk reaches; the count line is exact below it."""
     center, ambiguous = resolve(graph, ref)
     if ambiguous:
         return ambiguous
     walk = gq.walk_levels(graph, center.id, "upstream" if direction == "callers" else "downstream",
-                          max_depth, ("CALLS",), limit=gq.DEFAULT_TRAVERSAL_LIMIT * 2)
+                          max_depth, ("CALLS",), limit=limit)
     hits, hidden = _split_tests(hits_from_walk(graph, walk), include_tests)
     flagged = _mark_broken(hits, center, walk["edges"], "upstream" if direction == "callers" else "downstream")
     with_sites = _attach_call_sites(hits, center, walk["edges"], direction)
@@ -547,7 +560,7 @@ def calls(graph, ref: str, direction: str, max_depth: int = 1, *, include_tests:
     if not hits:
         head[-1] = f"no {noun} in the graph" + (f" ({hidden} in tests hidden)" if hidden else "")
     if walk["truncated"]:
-        head.append(f"(walk stopped at {gq.DEFAULT_TRAVERSAL_LIMIT * 2} nodes)")
+        head.append(f"(walk stopped at {limit} nodes)")
     narrow = ("max_depth=1, " if max_depth > 1 else "") + 'budget=<more> or format="json"'
     return render(head, hits, budget=budget, edges=walk["edges"] if max_depth > 1 else None,
                   show_depth=max_depth > 1, show_test=include_tests,

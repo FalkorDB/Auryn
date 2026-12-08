@@ -467,15 +467,16 @@ def _ingest_from_source(
             files_detected += cpp_header_n      # ...and the C++ ingestor claims them
         if files_detected <= 0:
             # A header that flips C<->C++ can drop its old language to zero files; removing the last
-            # `Chart.yaml`/`values.yaml` drops helm to zero. Skipping would strand that language's prior
-            # nodes (incremental != full). So if it has NO files now but THIS project already has that
-            # language's subgraph, still run its sync -- it recomputes to empty and deletes the stale
-            # subgraph. A fresh or genuinely-absent language has none, so it still skips (no wasted
-            # engine import). Checked by this project's Project node (an index seek), not by scanning
-            # the graph for the scheme: that read every node -- other repos' too -- on every sync, and
-            # let another repo's nodes trigger this one's cleanup (#928).
+            # `Chart.yaml`/`values.yaml` drops helm to zero, and removing the last `.md` file drops
+            # markdown to zero. Skipping would strand that language's prior nodes (incremental !=
+            # full). So if it has NO files now but THIS project already has that language's subgraph,
+            # still run its sync -- it recomputes to empty and deletes the stale subgraph. A fresh or
+            # genuinely-absent language has none, so it still skips (no wasted engine import). Checked
+            # by this project's Project node (an index seek), not by scanning the graph for the
+            # scheme: that read every node -- other repos' too -- on every sync, and let another
+            # repo's nodes trigger this one's cleanup (#928).
             scheme = {"c": "c://", "cpp": "cpp://", "helm": "helm://",
-                      "kustomize": "kustomize://", "ci": "ci://"}.get(lang.language)
+                      "kustomize": "kustomize://", "ci": "ci://", "markdown": "markdown://"}.get(lang.language)
             has_stale = bool(scheme) and _project_exists(writer, f"{scheme}{project_name}")
             if not has_stale:
                 logger.info("No %s files in this source -- skipping", lang.language)

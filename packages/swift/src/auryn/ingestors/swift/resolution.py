@@ -28,9 +28,12 @@ from collections import defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 
+from auryn.core.doclinks import doc_properties
 from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.ingestors.swift import ids, swiftpm
 from auryn.ingestors.swift.raw_model import RawFunction, RawProperty, RawType
+
+_DOC_STANDARD = "docc"  # how this language writes links in doc comments (core.doclinks)
 
 _IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 # Tokens that appear in type text but never name a project type (Swift type keywords/sugar). A
@@ -273,7 +276,7 @@ def _emit_type(e: _Entry) -> Iterator[GraphNode | GraphEdge]:
         "type_parameters": list(rt.type_parameters),
         "is_final": "final" in rt.modifiers,
         "source": rt.source,
-        "doc": rt.doc,
+        **doc_properties(rt.doc, _DOC_STANDARD),
         "line_start": rt.line_start,
         "line_end": rt.line_end,
     }
@@ -323,7 +326,7 @@ def _emit_callable_node(cal: _Callable, linkage_key: str | None) -> Iterator[Gra
         "has_body": fn.has_body,
         "return_type": fn.return_type,
         "source": fn.source,
-        "doc": fn.doc,
+        **doc_properties(fn.doc, _DOC_STANDARD),
         "line_start": fn.line_start,
         "line_end": fn.line_end,
     }

@@ -213,6 +213,33 @@ def test_class_doc_and_method_doc():
     assert method.doc == "Draw the widget."
 
 
+def test_docstring_wins_over_a_leading_comment():
+    """A Python declaration's documentation is its docstring (what `help()` and Sphinx read); the `#`
+    comment above it is the fallback for one without a docstring."""
+    m = _module(
+        "\n".join(
+            [
+                "# A note for maintainers.",
+                "def connect():",
+                '    """Connect to the database.',
+                "",
+                "    See :func:`disconnect`.",
+                '    """',
+                "",
+                "# Close the connection.",
+                "class Pool:",
+                "    def drain(self):",
+                '        """   """',
+            ]
+        )
+    )
+    (fn,) = m.functions
+    assert fn.doc == "Connect to the database.\n\nSee :func:`disconnect`."
+    (cls,) = m.classes
+    assert cls.doc == "Close the connection."
+    assert cls.methods[0].doc == ""  # a blank docstring, no comment
+
+
 def test_no_leading_comment_is_empty():
     m = _module("def bare():\n    return 0\n")
     assert m.functions[0].doc == ""

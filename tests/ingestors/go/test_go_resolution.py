@@ -269,6 +269,42 @@ def test_doc_property_reaches_nodes():
     assert _by_name(nodes, "Method", "Put").properties["doc"] == "Put stores a value."
 
 
+def test_package_comment_and_imports_on_the_file():
+    # go/doc reads a package comment from whichever file has one, and resolves `[json.Marshal]` through
+    # the file's imports: both live on the File. Written as None when absent, so a resync clears them.
+    nodes, _ = _resolve({
+        "store/store.go": (
+            "// Package store keeps [Item] values; see [json.Marshal].\n"
+            "package store\n"
+            "import (\n"
+            '    "encoding/json"\n'
+            '    y "gopkg.in/yaml.v3"\n'
+            '    . "strings"\n'
+            '    _ "embed"\n'
+            '    "github.com/go-chi/chi/v5"\n'
+            ")\n"
+            "type Item struct{}\n"
+        ),
+        "store/other.go": "package store\ntype Other struct{}\n",
+    })
+    files = {n.properties["path"]: n.properties for n in nodes if n.label == "File"}
+    store = files["store/store.go"]
+    assert (store["doc"], store["doc_links"]) == (
+        "Package store keeps [Item] values; see [json.Marshal].", ["Item", "json.Marshal"])
+    # A dot import's names are used unqualified (`*=`); a blank import binds no name.
+    assert store["imports"] == ["json=encoding/json", "y=gopkg.in/yaml.v3", "*=strings", "chi=github.com/go-chi/chi/v5"]
+    other = files["store/other.go"]
+    assert {k: other[k] for k in ("doc", "doc_links", "imports")} == {"doc": None, "doc_links": None, "imports": None}
+
+
+def test_assumed_package_name():
+    # The name a non-aliased import binds when the package itself is not read (go/doc's rule).
+    assert resolution._assumed_package_name("encoding/json") == "json"
+    assert resolution._assumed_package_name("github.com/go-chi/chi/v5") == "chi"  # `/vN` is a version
+    assert resolution._assumed_package_name("gopkg.in/yaml.v3") == "yaml"  # cut at the first non-identifier
+    assert resolution._assumed_package_name("github.com/mattn/go-sqlite3") == "sqlite3"  # `go-` dropped
+
+
 def test_a_calls_edge_carries_every_call_site_line_of_its_target():
     # #950: one edge per (caller, target) with the line of each site's callee identifier -- a selector
     # whose method name sits on a continuation line, and two call shapes (receivers `a`, `b`) that resolve

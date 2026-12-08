@@ -1,0 +1,75 @@
+"""Markdown delta sync: a commit re-reads only the documents it changed (plus the documents whose links
+reach one of them), and the result equals a full recompute -- documents, sections, links and the docs
+stitch's MENTIONS and placeholders -- across forward, backward and repeated hops."""
+
+from __future__ import annotations
+
+from auryn.core.graph_client import GraphWriter
+
+from ._helpers import (
+    GitRepo,
+    assert_graphs_equal,
+    drop,
+    dump,
+    fresh_graph,
+    ingest_dir,
+    lang_report,
+    walk_and_assert,
+)
+
+
+def _repo(tmp_path):
+    repo = GitRepo.init(tmp_path / "repo")
+    refs = [repo.write({
+        "app/__init__.py": "",
+        "app/core.py": "def settle():\n    return 1\n",
+        "README.md": "# Readme\nSee [setup](docs/guide.md#setup) and `settle()`.\n",
+        "docs/guide.md": "# Guide\n## Setup\nRun `settle()`.\n",
+        "docs/other.md": "# Other\nLater: [later](new.md#later).\n",
+    }).commit("base")]
+    # A heading renamed: README's link to #setup falls back to the document.
+    refs.append(repo.write({"docs/guide.md": "# Guide\n## Install\nRun `settle()` then `refund()`.\n"}).commit("edit"))
+    # A new document an unchanged one already links into.
+    refs.append(repo.write({"docs/new.md": "# New\n## Later\nText.\n"}).commit("add"))
+    # Code only: `refund()` now resolves.
+    refs.append(repo.write({"app/core.py": "def settle():\n    return 1\n\n\ndef refund():\n    return 2\n"}).commit("code"))
+    refs.append(repo.mv("docs/new.md", "docs/renamed.md").commit("rename"))
+    refs.append(repo.rm("docs/other.md").commit("delete"))
+    return repo, refs
+
+
+def test_markdown_delta_equals_full_recompute(falkordb_connection, tmp_path):
+    repo, refs = _repo(tmp_path)
+    walk = [*refs, refs[2], refs[0], refs[-1], refs[-1]]  # forward, backward, a leap, a repeat
+    reports = walk_and_assert(falkordb_connection, repo, tmp_path / "cache", walk, project="demo", label="markdown")
+    # base -> edit re-reads guide.md and README.md (its link points into guide.md), not other.md.
+    assert lang_report(reports[1], "markdown").result.files_parsed == 2
+    # A code-only commit re-reads no document.
+    assert lang_report(reports[3], "markdown").result.files_parsed == 0
+
+
+def test_markdown_file_save_equals_full_recompute(falkordb_connection, tmp_path):
+    repo, _refs = _repo(tmp_path)
+    incr = fresh_graph(falkordb_connection, "md_save_incr")
+    full = fresh_graph(falkordb_connection, "md_save_full")
+    try:
+        ingest_dir(GraphWriter(incr), repo.root, "demo")
+        repo.write({"docs/guide.md": "# Guide\n## Renamed\nNow `refund()` only.\n"})  # saved, not committed
+        report = ingest_dir(GraphWriter(incr), repo.root, "demo")
+        assert lang_report(report, "markdown").result.files_parsed == 2
+        ingest_dir(GraphWriter(full), repo.root, "demo")
+        assert_graphs_equal(dump(full), dump(incr), "markdown file save")
+    finally:
+        drop(incr, full)
+
+
+def test_an_rst_document_that_includes_a_changed_one_syncs_like_a_full_recompute(falkordb_connection, tmp_path):
+    """An `.rst` document that includes a `.md` one is re-read when the `.md` changes, and only the full
+    path reads reStructuredText: the delta falls back to it, so the graph still equals a full recompute."""
+    repo = GitRepo.init(tmp_path / "repo")
+    refs = [repo.write({
+        "docs/index.rst": "Index\n=====\n\nCall :func:`settle`.\n\n.. include:: notes.md\n",
+        "docs/notes.md": "# Notes\nFirst.\n",
+    }).commit("base")]
+    refs.append(repo.write({"docs/notes.md": "# Notes\n## Later\nSecond.\n"}).commit("edit"))
+    walk_and_assert(falkordb_connection, repo, tmp_path / "cache", refs, project="demo", label="rst includes md")

@@ -1,0 +1,76 @@
+"""Trigger: a save in a git working tree that makes documents nobody touched become, or stop being, a
+translated copy (markdown copies.py). The incremental resync must end where a full recompute of the
+same files ends; an ordinary edit stays incremental."""
+
+from __future__ import annotations
+
+import pytest
+
+from auryn.core.graph_client import GraphWriter
+
+from ._helpers import GitRepo, assert_graphs_equal, drop, dump, fresh_graph, ingest_dir, lang_report
+
+BASE = {
+    "README.md": "# Demo\n",
+    "docs/zh/guide.md": "# 指南\n重试最多三次。\n",
+    "docs/zh/setup.md": "# 安装\n运行。\n",
+}
+ENGLISH = {
+    "docs/en/guide.md": "# Guide\nRetries are capped at three.\n",
+    "docs/en/setup.md": "# Setup\nRun it.\n",
+}
+
+
+@pytest.fixture
+def repo(tmp_path):
+    r = GitRepo.init(tmp_path / "wt").write(BASE)
+    r.commit("v1")
+    return r
+
+
+def _docs(g):
+    return sorted(r[0] for r in g.query("MATCH (d:Document) RETURN d.path").result_set)
+
+
+def _same_as_full(conn, g, root, label):
+    f = fresh_graph(conn, "copies_full")
+    try:
+        ingest_dir(GraphWriter(f), root, project="wt")
+        assert_graphs_equal(dump(f), dump(g), label)
+    finally:
+        drop(f)
+
+
+def test_english_twins_appearing_turn_the_untouched_translation_into_a_copy(repo, falkordb_connection):
+    g = fresh_graph(falkordb_connection, "copies")
+    try:
+        ingest_dir(GraphWriter(g), repo.root, project="wt")
+        assert _docs(g) == sorted(BASE)  # no English twin yet: the Chinese pages are the docs
+        repo.write(ENGLISH)
+        ingest_dir(GraphWriter(g), repo.root, project="wt")
+        assert _docs(g) == ["README.md", *sorted(ENGLISH)]
+        _same_as_full(falkordb_connection, g, repo.root, "en twins added")
+
+        repo.rm(*ENGLISH)  # the twins go again: the translation is the docs once more
+        ingest_dir(GraphWriter(g), repo.root, project="wt")
+        assert _docs(g) == sorted(BASE)
+        _same_as_full(falkordb_connection, g, repo.root, "en twins removed")
+    finally:
+        drop(g)
+
+
+def test_an_edit_to_a_copy_changes_nothing_and_an_ordinary_edit_stays_incremental(repo, falkordb_connection):
+    repo.write(ENGLISH).commit("en")
+    g = fresh_graph(falkordb_connection, "copies")
+    try:
+        ingest_dir(GraphWriter(g), repo.root, project="wt")
+        repo.write({"docs/zh/guide.md": "# 指南\n重试最多五次。\n"})
+        ingest_dir(GraphWriter(g), repo.root, project="wt")
+        assert _docs(g) == ["README.md", *sorted(ENGLISH)]
+
+        repo.write({"docs/en/guide.md": "# Guide\nRetries are capped at five.\n"})
+        report = ingest_dir(GraphWriter(g), repo.root, project="wt")
+        assert lang_report(report, "markdown").result.files_cached > 0, "expected the incremental path"
+        _same_as_full(falkordb_connection, g, repo.root, "en edit")
+    finally:
+        drop(g)
