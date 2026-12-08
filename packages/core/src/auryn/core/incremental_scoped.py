@@ -623,6 +623,7 @@ def incremental_sync_authored(
     with phase("parse"):
         parsed = changed_parsed + [(p, parse_file(source.read_blob(path_to_hash[p]), p)) for p in affected_paths]
 
+    _emit_before_2b = len(all_emit_paths)  # 2d below runs only if 2b/2c actually add files
     # 2b. Placeholder-satisfaction closure (bare-name resolution, e.g. C external calls): a newly
     #     DEFINED name may satisfy an extern:// placeholder an untouched caller already points at.
     if spec.satisfied_linkage_keys is not None:
@@ -670,8 +671,9 @@ def incremental_sync_authored(
     #     node with an untouched file (Lean: two Lake projects' same-named `Main` module) would otherwise
     #     re-author that node alone, and the read-back would drop the other file's half of it. No-op unless
     #     2b or 2c can add files.
-    if spec.definition_rels and (spec.type_member_rels or spec.member_owner_rels or spec.displaced_caller_files
-                                 or spec.satisfied_linkage_keys):
+    if spec.definition_rels and len(all_emit_paths) > _emit_before_2b and (
+            spec.type_member_rels or spec.member_owner_rels or spec.displaced_caller_files
+            or spec.satisfied_linkage_keys):
         _rm_set = set(removed_file_ids)
         while True:
             cur_emit_ids = {scope_id_for(proj_id, p) for p in all_emit_paths}

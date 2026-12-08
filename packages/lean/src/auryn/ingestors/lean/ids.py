@@ -40,7 +40,10 @@ def decl_id(proj_id: str, name: str, module: str, private: bool, root: str = "")
 def root_of_decl_id(decl_id_: str) -> str:
     """The Lake root a private declaration's id carries ("" for a public one, or one at the repository root)."""
     rest = decl_id_.split("/decl/", 1)[-1]
-    return rest.split("::", 1)[0] if "::" in rest and "/private/" in rest else ""
+    if "/private/" not in rest:
+        return ""
+    scope = rest.split("/private/", 1)[0]  # `<root>::<module>`; a root (a directory) may itself hold `::`,
+    return scope.rpartition("::")[0]  # a module (dotted) never does -- so split at the LAST one
 
 
 def namespace_id(proj_id: str, namespace: str) -> str:

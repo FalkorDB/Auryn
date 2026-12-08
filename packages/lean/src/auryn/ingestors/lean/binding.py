@@ -42,6 +42,7 @@ class DeclIndex:
     def __init__(self) -> None:
         self._public: dict[str, list[tuple[str, Target]]] = {}  # name -> [(declaring file path, target)]
         self.private: dict[tuple[str, str, str], Target] = {}  # (root, module, name) -> target
+        self._private_roots: dict[str, set[str]] = {}  # module -> the Lake roots declaring privates in it
         self._members: dict[Target, set[str]] = {}  # a type -> its constructor / field names
         # module -> the modules it imports (directly); None = unknown (no import restriction applies)
         self.imports: dict[str, set[str]] | None = None
@@ -53,12 +54,14 @@ class DeclIndex:
         return {name: decls[0][1] for name, decls in self._public.items()}
 
     def add(self, target: Target, members: list[str] | None = None, path: str = "") -> None:
-        """Register a declaration from the file at `path`. A private name is unique to its module."""
+        """Register a declaration from the file at `path`. A private name is unique to its Lake root and
+        module."""
         if target.private:
             key = (target.root, target.module, target.name)
             if key in self.private:
                 return
             self.private[key] = target
+            self._private_roots.setdefault(target.module, set()).add(target.root)
         else:
             decls = self._public.setdefault(target.name, [])
             if any(t == target for _, t in decls):
@@ -137,11 +140,14 @@ class DeclIndex:
     def owner(self, name: str, module: str | None, root: str = "") -> Target | None:
         """The declaration an elaborated constant belongs to: itself, else its nearest ancestor -- an
         auxiliary (`f._f`, `f.match_1`, `f.eq_1`), a constructor or a projection (`T.mk`, `T.key`) belongs to
-        `f` / `T`. `module` is set for a private constant (its defining module), None for a public one."""
+        `f` / `T`. `module` is set for a private constant (its defining module), None for a public one. A
+        private constant is looked up in `root` (the user's Lake root) first, then in any other root that
+        declares privates in that module -- the constant may live in another Lake project."""
+        roots = [root] + sorted(self._private_roots.get(module, set()) - {root}) if module is not None else []
         cur = name
         while cur:
             if module is not None:
-                hit = self.private.get((root, module, cur))
+                hit = next((t for r in roots if (t := self.private.get((r, module, cur))) is not None), None)
             else:
                 decls = self._public.get(cur)
                 hit = decls[0][1] if decls else None

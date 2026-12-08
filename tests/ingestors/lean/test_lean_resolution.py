@@ -232,3 +232,20 @@ def test_private_declarations_of_same_named_modules_in_two_lake_projects_stay_ap
     by_file = {n.properties["file_path"]: n.key["id"] for n in helpers}
     assert ("lean://p/decl/goA", by_file["a/Main.lean"]) in calls
     assert ("lean://p/decl/goZ", by_file["z/Main.lean"]) in calls
+
+
+def test_private_owner_found_in_another_lake_root():
+    """A deep use of a private constant from another Lake project still binds: the caller's root first, then
+    any other root declaring privates in that module."""
+    from auryn.ingestors.lean.binding import DeclIndex, Target
+    idx = DeclIndex()
+    t = Target("helper", "Lib", True, "Function", "z")
+    idx.add(t, path="z/Lib.lean")
+    assert idx.owner("helper", "Lib", "a") == t
+    assert idx.owner("helper._f", "Lib", "a") == t
+
+
+def test_root_of_decl_id_with_a_root_holding_double_colons():
+    from auryn.ingestors.lean import ids
+    i = ids.decl_id("lean://p", "helper", "Main", True, root="a::b/Core")
+    assert ids.root_of_decl_id(i) == "a::b/Core"

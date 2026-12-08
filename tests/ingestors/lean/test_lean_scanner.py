@@ -196,3 +196,21 @@ def test_fields_and_constructors_on_the_header_line_are_members():
     assert set(d["D"].members) == {"yes", "no"}
     assert "op" in d["K"].members
     assert set(d["S"].members) == {"mk", "y"}
+
+
+def test_header_members_edge_cases():
+    """Parenthesised fields after a named constructor; a structure's field-default `match` arms are not
+    constructors; `|` inside a guillemet name is not a bar; a `deriving` line after inline constructors;
+    a guillemet field name with a space stays one member."""
+    d = _decls(
+        "structure P where x :: (a : Nat) (b c : Int)\n"
+        "structure Cfg where\n  n : Nat := match true with\n  | true => 1\n  | false => 0\n"
+        "inductive «Foo|Bar» | ctor | other\n"
+        "inductive D | yes | no\n  deriving Repr\n"
+        "structure Q where\n  «field name» : Nat\n"
+    )
+    assert set(d["P"].members) == {"x", "a", "b", "c"}
+    assert "true" not in d["Cfg"].members and "false" not in d["Cfg"].members
+    assert set(d["Foo|Bar"].members) == {"ctor", "other"}
+    assert set(d["D"].members) == {"yes", "no"}
+    assert "field name" in d["Q"].members

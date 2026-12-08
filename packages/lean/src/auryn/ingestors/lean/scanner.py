@@ -256,14 +256,38 @@ def parse_source(source: bytes, path: str) -> RawFile:
     return rf
 
 
+def _atoms(text: str) -> list[str]:
+    """Identifiers in `text`, a guillemet name (`«field name»`) kept whole and unquoted."""
+    return [t.replace("«", "").replace("»", "") for t in re.findall(_ATOM, text)]
+
+
+def _ctor_bars(text: str) -> list[str]:
+    """Constructor names after `|` separators (`| leaf | node`, not `||`), ignoring a `|` inside a guillemet
+    name (`«Foo|Bar»`)."""
+    masked = re.sub(r"«[^»\n]*»", lambda m: m.group(0).replace("|", "\x00"), text)
+    return [n.replace("\x00", "|").replace("«", "").replace("»", "")
+            for n in re.findall(rf"(?<!\|)\|(?!\|)\s*({_ATOM})", masked)]
+
+
+def _field_names(tail: str) -> list[str]:
+    """Field names at the start of `tail`: `a b : T` or parenthesised binders `(a : Nat) (b c : T)`."""
+    t = tail.lstrip()
+    if t.startswith("("):
+        return [n for grp in re.findall(r"\(([^()]*?)\s*:", t) for n in _atoms(grp)]
+    m = re.match(rf"({_ATOM}(?:\s+{_ATOM})*)\s*:(?!=)", t)
+    return _atoms(m.group(1)) if m else []
+
+
 def _members(lines: list[str], start: int, end: int, kind: str) -> list[str]:
     """The constructor and field names a structure/class/inductive declares (`| leaf : ..`, `  key : Nat`,
     `  mk ::`), so a reference to `T.leaf` or `T.key` reads as a use of `T`. A structure or class has the
     constructor `mk` unless it names its own (`point ::`); an inductive has only the constructors it lists.
-    Members may also follow the header on its own line: `structure P where x : Nat`, `inductive C | a | b`."""
+    Members may also follow the header on its own line: `structure P where x : Nat`, `inductive C | a | b`.
+    `|` constructor bars count only for an inductive-style type: in a structure they are a field default's
+    `match` arms, not members."""
     out: list[str] = []
     named_ctor = False
-    ctor_bar = rf"(?<!\|)\|(?!\|)\s*({_ATOM})"  # `| leaf`, not `||`
+    bars = kind != "structure"
     header_end = start  # the line holding `where`, if the header runs onto later lines
     while header_end < end and not re.search(r"\bwhere\b", lines[header_end]) and \
             not re.match(rf"\s*(?:\||{_ATOM}\s*::|{_ATOM}(?:\s+{_ATOM})*\s*:(?!=))", lines[header_end + 1]):
@@ -273,30 +297,31 @@ def _members(lines: list[str], start: int, end: int, kind: str) -> list[str]:
         tail = head[1]
         m = re.match(rf"\s*({_ATOM})\s*::", tail)
         if m:
-            out.append(m.group(1))
+            out.extend(_atoms(m.group(1)))
             named_ctor = True
             tail = tail[m.end():]
-        m = re.match(rf"\s*({_ATOM}(?:\s+{_ATOM})*)\s*:(?!=)", tail)
-        if m:
-            out.extend(m.group(1).split())
-        out.extend(re.findall(ctor_bar, tail))
-    elif kind == "inductive":  # `inductive D | yes | no`: constructors straight after the signature
-        out.extend(re.findall(ctor_bar, lines[header_end]))
+        out.extend(_field_names(tail))
+        if bars:
+            out.extend(_ctor_bars(tail))
+    elif kind == "inductive":  # `inductive D | yes | no`: constructors after the signature, which may span
+        out.extend(_ctor_bars(" ".join(lines[start:header_end + 1])))  # lines (`deriving Repr` follows)
     for k in range(header_end + 1, end + 1):
         ln = lines[k]
         if re.match(r"\s*\|", ln):
-            out.extend(re.findall(ctor_bar, ln))
+            if bars:
+                out.extend(_ctor_bars(ln))
             continue
-        m = re.match(rf"\s+({_ATOM}(?:\s+{_ATOM})*)\s*:(?!=)", ln)
-        if m:
-            out.extend(m.group(1).split())
         m = re.match(rf"\s+({_ATOM})\s*::", ln)
         if m:
-            out.append(m.group(1))
+            out.extend(_atoms(m.group(1)))
             named_ctor = True
+            out.extend(_field_names(ln[m.end():]))
+            continue
+        if ln[:1].isspace():
+            out.extend(_field_names(ln))
     if kind in ("structure", "class") and not named_ctor:
         out.insert(0, "mk")
-    return list(dict.fromkeys(out))
+    return [n for n in dict.fromkeys(out) if n not in ("deriving", "where")]
 
 
 def _literal_only(raw_line: str) -> bool:
