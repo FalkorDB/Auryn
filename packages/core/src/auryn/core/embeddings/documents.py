@@ -21,11 +21,11 @@ the body is trimmed.
 
 from __future__ import annotations
 
-CALLABLE_LABELS = frozenset({"Function", "Method"})
+CALLABLE_LABELS = frozenset({"Function", "Method", "Theorem"})  # Theorem: a Lean proof, embedded by its source
 TYPE_LABELS = frozenset(
     {
         "Class", "Struct", "Interface", "Trait", "Enum", "Record", "Union",
-        "AbstractType", "PrimitiveType", "TypeAlias", "Delegate", "DTO",
+        "AbstractType", "PrimitiveType", "TypeAlias", "Delegate", "DTO", "Inductive",
     }
 )
 CONTAINER_LABELS = frozenset({"File", "Module", "Package", "Namespace"})

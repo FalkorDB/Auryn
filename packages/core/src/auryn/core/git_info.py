@@ -7,12 +7,11 @@ when available, otherwise the public REST API, and are gated by a public visibil
 
 from __future__ import annotations
 
-import json
 import functools
 import hashlib
 import http.client
+import json
 import logging
-import os
 import re
 import shutil
 import subprocess
@@ -21,14 +20,13 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import git
-from redis.exceptions import ResponseError
-
 from auryn.core.graph_client import GraphWriter
 from auryn.core.graph_model import GraphEdge, GraphNode, NodeSchema
+from redis.exceptions import ResponseError
 
 logger = logging.getLogger(__name__)
 
@@ -197,14 +195,11 @@ def _commit_file_changes(commit: git.Commit) -> list[dict]:
 
 def _clean_git_env() -> dict:
     """The environment with Git's location overrides removed, so a `git` subprocess honors `-C <dir>`
-    instead of an inherited GIT_DIR/GIT_WORK_TREE. Those are set inside a git hook -- which is one of
-    this feature's triggers -- and would otherwise make `git log` read a different checkout than the
-    one we passed with -C."""
-    env = dict(os.environ)
-    for var in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
-                "GIT_COMMON_DIR", "GIT_NAMESPACE"):
-        env.pop(var, None)
-    return env
+    instead of an inherited GIT_DIR/GIT_WORK_TREE (set inside a git hook, one of this feature's triggers).
+    Shared with `GitRepoCache.checkout_into`."""
+    from auryn.core.git_source import clean_git_env
+
+    return clean_git_env()
 
 
 def _batch_commit_file_changes(repo: git.Repo, commits: list[git.Commit]) -> dict[str, list[dict]]:
@@ -999,7 +994,7 @@ def sync_git_info(
     remote_due = force_remote or not previous_remote_sync
     if previous_remote_sync and not force_remote:
         try:
-            remote_due = datetime.now(timezone.utc) - datetime.fromisoformat(previous_remote_sync) >= timedelta(days=1)
+            remote_due = datetime.now(UTC) - datetime.fromisoformat(previous_remote_sync) >= timedelta(days=1)
         except ValueError:
             remote_due = True
     remote_synced_at = previous_remote_sync
@@ -1017,7 +1012,7 @@ def sync_git_info(
                 "releases": sum(n.label == "GitRelease" for n in remote_nodes),
                 "github_tags": sum(n.label == "GitTag" and n.properties.get("source") == "github" for n in remote_nodes),
             })
-            remote_synced_at = datetime.now(timezone.utc).isoformat()
+            remote_synced_at = datetime.now(UTC).isoformat()
         except _remote_errs as exc:
             logger.warning("GitHub metadata was skipped for %s: %s", canonical, exc)
             remote_nodes = []

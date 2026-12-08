@@ -54,6 +54,7 @@ PLUGIN_PACKAGES: dict[str, str] = {
     ".rs": "auryn-rust",
     ".java": "auryn-java",
     ".jl": "auryn-julia",
+    ".lean": "auryn-lean",
     ".rb": "auryn-ruby",
     ".php": "auryn-php",
     ".ts": "auryn-typescript",
