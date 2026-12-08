@@ -49,6 +49,7 @@ ruby = ["auryn-ruby==0.1.0"]
 kotlin = ["auryn-kotlin==0.1.0"]
 swift = ["auryn-swift==0.1.0"]
 julia = ["auryn-julia==0.1.0"]
+lean = ["auryn-lean==0.1.0"]                   # Lean 4 (deep pass needs elan/lake)
 bash = ["auryn-bash==0.1.0"]
 # database schemas
 sql = ["auryn-sql==0.1.0"]                     # relational-DB schemas (SQLAlchemy; SQLite works out of the box)
@@ -85,6 +86,7 @@ all = [
     "auryn-kotlin==0.1.0",
     "auryn-swift==0.1.0",
     "auryn-julia==0.1.0",
+    "auryn-lean==0.1.0",
     "auryn-bash==0.1.0",
     "auryn-sql[all]==0.1.0",
     "auryn-oracle[live]==0.1.0",
