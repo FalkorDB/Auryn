@@ -150,7 +150,9 @@ All notable changes to Auryn are documented here. The format is based on
   now a bidirectional breadth-first search of one-hop queries. Each reply has one row per distinct
   neighbour and is paged below FalkorDB's result-set cap, so a hub can't truncate a level. A
   node's self-relationship counts as a one-hop path. If a concurrent sync removes the found route
-  before it is fetched, the search runs again.
+  before it is fetched, the search runs again. The whole search has one time budget (15 s) and a
+  cap on visited nodes; when it hits either, the result carries `stopped_at_limit: true` and `ask`
+  says the search stopped instead of reporting that there is no path.
 - **Swift: a call on the right of a binary operator is no longer dropped.** tree-sitter-swift parses
   `return a + helper()` as a call whose callee is `a + helper`, so `helper` got no CALLS edge.
 - **Java: a call on a local variable or parameter resolves on its declared type.** `Store s = …;

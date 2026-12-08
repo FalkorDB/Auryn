@@ -493,6 +493,26 @@ class TestShortestPath:
         assert gq.shortest_path(graph, "d", "a", max_depth=3, directed=False)["hops"] == 3
         assert gq.shortest_path(graph, "d", "a", max_depth=2, directed=False)["found"] is False
 
+    def test_undirected_search_reports_the_visited_cap_not_a_missing_path(self, graph, monkeypatch):
+        # Undirected search crosses hubs, so a no-path search on a big graph can visit most of
+        # it. Past the cap it stops -- and must say so, not report the route as absent.
+        self._seed(graph)
+        monkeypatch.setattr(gq, "_PATH_MAX_VISITED", 2)
+        result = gq.shortest_path(graph, "a", "z", max_depth=6, directed=False)
+        assert result["found"] is False and result["stopped_at_limit"] is True
+
+    def test_undirected_search_reports_the_overall_deadline(self, graph, monkeypatch):
+        self._seed(graph)
+        monkeypatch.setattr(gq, "_PATH_SEARCH_BUDGET_S", 0.0)
+        result = gq.shortest_path(graph, "d", "a", max_depth=6, directed=False)
+        assert result["found"] is False and result["stopped_at_limit"] is True
+
+    def test_a_search_within_the_limits_is_not_marked_stopped(self, graph):
+        self._seed(graph)
+        assert gq.shortest_path(graph, "d", "a", directed=False)["stopped_at_limit"] is False
+        assert gq.shortest_path(graph, "a", "z", directed=False)["stopped_at_limit"] is False
+        assert gq.shortest_path(graph, "a", "d", directed=True)["stopped_at_limit"] is False
+
     def test_missing_endpoint_returns_none(self, graph):
         self._seed(graph)
         assert gq.shortest_path(graph, "a", "does-not-exist") is None
