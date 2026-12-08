@@ -72,9 +72,9 @@ class JediOracle:
         if not line:
             return None
         try:
-            for d in self._script(module_path).infer(line, col):
-                if d.name:
-                    return d.name
+            picked = _pick_inferred_type(self._script(module_path).infer(line, col))
+            if picked is not None:
+                return picked
         except Exception as e:  # jedi can raise on odd positions; degrade to unresolved
             logger.debug("jedi.infer failed at %s:%d:%d (%s)", module_path, line, col, e)
         return None
@@ -86,12 +86,32 @@ class JediOracle:
         if not line:
             return None
         try:
-            for d in self._script(module_path).goto(line, col, follow_imports=True):
-                if d.full_name:
-                    return _callee_name(d.full_name, d.module_name, str(d.module_path), self._dotted_by_file)
+            picked = _pick_resolved_call(self._script(module_path).goto(line, col, follow_imports=True))
+            if picked is not None:
+                full_name, module_name, mod_path = picked
+                return _callee_name(full_name, module_name, mod_path, self._dotted_by_file)
         except Exception as e:
             logger.debug("jedi.goto failed at %s:%d:%d (%s)", module_path, line, col, e)
         return None
+
+
+# -- deterministic candidate selection ---------------------------------------------
+
+
+def _pick_inferred_type(defs) -> str | None:
+    """Pick a deterministic type name when Jedi returns multiple ambiguous candidates (#933)."""
+    names = sorted(d.name for d in defs if d.name)
+    return names[0] if names else None
+
+
+def _pick_resolved_call(defs) -> tuple[str, str, str] | None:
+    """Pick a deterministic (full_name, module_name, module_path) tuple from Jedi goto results (#933)."""
+    candidates = sorted(
+        (d.full_name, d.module_name or "", str(d.module_path))
+        for d in defs
+        if d.full_name
+    )
+    return candidates[0] if candidates else None
 
 
 # -- parallel precompute -----------------------------------------------------------
@@ -161,10 +181,9 @@ def _infer_one(script: "jedi.Script", type_positions, call_positions):
         if not line:
             continue
         try:
-            for d in script.infer(line, col):
-                if d.name:
-                    types[(line, col)] = d.name
-                    break
+            picked = _pick_inferred_type(script.infer(line, col))
+            if picked is not None:
+                types[(line, col)] = picked
         except Exception:
             pass
     calls: dict[tuple[int, int], tuple[str, str, str]] = {}
@@ -172,10 +191,9 @@ def _infer_one(script: "jedi.Script", type_positions, call_positions):
         if not line:
             continue
         try:
-            for d in script.goto(line, col, follow_imports=True):
-                if d.full_name:
-                    calls[(line, col)] = (d.full_name, d.module_name, str(d.module_path))
-                    break
+            picked = _pick_resolved_call(script.goto(line, col, follow_imports=True))
+            if picked is not None:
+                calls[(line, col)] = picked
         except Exception:
             pass
     return types, calls
