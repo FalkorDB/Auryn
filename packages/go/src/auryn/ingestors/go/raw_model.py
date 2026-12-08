@@ -45,6 +45,9 @@ class RawCall:
     http_url: str | None = None  # request URL/route when this is an HTTP-client call (ADR 0006:
     # `http.Get/Post(url)`, `http.NewRequest(method, url, ...)`) -> a route-keyed APIEndpoint placeholder
     http_method: str | None = None  # GET/POST/... when derivable; None -> ANY at stitch
+    lines: list[int] = field(default_factory=list)
+    """1-based line of the callee identifier at every call site with this call's shape (one RawCall stands for
+    all of them, see collect_calls) -- the CALLS edge's `lines` call-site evidence."""
 
 
 @dataclass
@@ -77,6 +80,8 @@ class RawReceiver:
     name: str  # the receiver variable, e.g. "s" (Go's `this`); "" if omitted (`func (Store) F()`)
     type_name: str  # the receiver's owner type name, stripped of `*` and generic args ("Store")
     is_pointer: bool = False  # `func (s *Store)` vs `func (s Store)`
+    type_arity: int = 0  # generic args on the receiver type (`Stack[T, U]` -> 2): with type_name, the owner
+    # type's id up to its kind, so a method's id is derivable from this file alone (incremental.py)
 
 
 @dataclass

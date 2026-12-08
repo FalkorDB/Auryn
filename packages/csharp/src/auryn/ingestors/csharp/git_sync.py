@@ -77,12 +77,12 @@ DEFAULT_ENGINE = "roslyn"
 # yet a genuine re-ingest of an unchanged, already-deep project stays a no-op.
 _DEPTH_RANK = {None: 0, "": 0, "fast": 1, "deep": 2}
 
-_PARSE_CACHE_VERSION = 5
+_PARSE_CACHE_VERSION = 6
 """Bump when what `parse_source` extracts into a `RawFile` changes shape, so a stale
 on-disk pickle cache (which bypasses dataclass defaults on unpickle) can't feed back
 `RawFile`s missing a newly added field. v2 = the `doc` property was added; v3 = local receiver
 typing (RawCall.receiver_local/receiver_type), method type_parameters, using aliases/global usings; v4 = namespace-block usings on RawType, global aliases; v5 = RawType.base_refs,
-RawCall.receiver_type_variable. The version is
+RawCall.receiver_type_variable; v6 = RawCall.line (call-site evidence, #950). The version is
 part of the cache dir name, so bumping it simply starts a fresh cache."""
 
 # DEFAULT_CACHE_ROOT and repos_cache_dir now live in core/git_source.py (shared infra,

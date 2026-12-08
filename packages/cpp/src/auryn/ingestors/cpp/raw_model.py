@@ -59,6 +59,10 @@ class RawCall:
     """The lookup context `receiver_type` was written in, when a `using` / namespace alias in the
     callable's BODY is in effect there: the local's declaration point for a local, the call itself for a
     cast or a constructor. None = the callable's own context (`RawMethod.usings`) applies."""
+    lines: list[int] = field(default_factory=list)
+    """1-based line of the callee identifier (the last name segment of `a::b()`, the field of `o.m()`, the type
+    of `new T` / `T x(..)`) at every call site with this call's shape -- one RawCall stands for all of them (see
+    collect_calls). The CALLS edge's `lines` call-site evidence."""
 
 
 @dataclass

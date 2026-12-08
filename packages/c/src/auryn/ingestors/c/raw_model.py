@@ -32,6 +32,7 @@ class RawFunction:
     is_static: bool = False
     is_definition: bool = False  # True = has a body (function_definition); False = prototype
     calls: list[str] = field(default_factory=list)  # callee names seen in the body (definitions only)
+    call_lines: dict[str, list[int]] = field(default_factory=dict)  # callee name -> sorted 1-based lines of its call sites
     signature: str = ""  # header exactly as written: return type + name + precise param list, no body
     source: str = ""  # the entity's source text (as C#/PL/SQL store it) -- get_context returns it
     doc: str = ""  # shared `doc` property: the leading comment above the declaration, cleaned

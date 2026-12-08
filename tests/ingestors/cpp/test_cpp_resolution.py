@@ -191,8 +191,10 @@ _LIB = (
 
 
 def _calls_from(edges, caller_fragment: str) -> dict:
-    """{callee tail: CALLS props} for every call out of the callable whose id contains `caller_fragment`."""
-    return {t: p for (f, t), p in _edges(edges, "CALLS").items() if caller_fragment in f}
+    """{callee tail: CALLS props} for every call out of the callable whose id contains `caller_fragment`.
+    The props leave out the call-site `lines`, which the call-line tests pin (#950)."""
+    return {t: {k: v for k, v in p.items() if k != "lines"}
+            for (f, t), p in _edges(edges, "CALLS").items() if caller_fragment in f}
 
 
 def _extern(nodes, qualified: str):
@@ -753,3 +755,88 @@ def test_definition_through_an_unknown_class_stays_in_its_namespace():
     ids_ = {_tail(n.key) for n in nodes}
     assert "app.func.run()" in ids_ and not any("externalouter" in i for i in ids_)
     assert "app.func.helper()" in ids_
+
+def _calls(edges, caller_tail):
+    return {_tail(e.to_key): e.properties.get("lines", "ABSENT") for e in edges
+            if e.rel_type == "CALLS" and f"{caller_tail}(" in _tail(e.from_key)}
+
+
+def test_calls_lines_are_at_the_callee_identifier_for_multiline_calls():
+    """`ns::\\n f()` and `p\\n ->m()` anchor at the last name token's line; sites union onto one edge (#950)."""
+    _nodes_, edges = _resolve({"a.cc": (
+        "namespace ns { int f() { return 1; } }\n"        # 1
+        "struct W { int m() { return 2; } };\n"           # 2
+        "int run(W *w) {\n"                                # 3
+        "  int a = ns::\n"                                 # 4
+        "    f();\n"                                       # 5  identifier line
+        "  return a + w\n"                                 # 6
+        "    ->m() + ns::f();\n"                           # 7
+        "}\n")})
+    got = _calls(edges, "run")
+    assert [v for k, v in got.items() if k.endswith("f()")] == [[5, 7]]
+    assert [v for k, v in got.items() if k.endswith("m()")] == [[7]]
+
+
+def test_out_of_line_method_call_lines_come_from_the_cc_body():
+    """The header declares `go`, the .cc defines it: the lines are the .cc body's, not the header's."""
+    _nodes_, edges = _resolve({
+        "w.hpp": "int helper();\nclass W {\npublic:\n  int go();\n};\n",
+        "w.cc": '#include "w.hpp"\n\nint helper() { return 1; }\nint W::go() {\n  helper();\n  return helper();\n}\n',
+    })
+    assert list(_calls(edges, "go").values()) == [[5, 6]]
+
+
+def test_calls_have_no_lines_when_two_files_define_the_caller():
+    """Two .cc files defining the same free function: no single body, so no `lines` (full == incremental)."""
+    _nodes_, edges = _resolve({
+        "a.cc": "int helper() { return 1; }\nint twice() { return helper(); }\n",
+        "b.cc": "int helper();\nint twice() {\n  return helper();\n}\n",
+    })
+    assert list(_calls(edges, "twice").values()) == [None]
+
+
+def test_method_defined_in_two_cc_files_has_no_lines():
+    """An out-of-line method with bodies in two .cc files has no single body: no `lines` on its CALLS."""
+    _nodes_, edges = _resolve({
+        "w.hpp": "int helper();\nclass W {\npublic:\n  int go();\n};\n",
+        "a.cc": '#include "w.hpp"\nint helper() { return 1; }\nint W::go() { return helper(); }\n',
+        "b.cc": '#include "w.hpp"\nint W::go() {\n  return helper();\n}\n',
+    })
+    assert list(_calls(edges, "go").values()) == [None]
+
+
+def test_inline_method_with_a_body_in_two_headers_has_no_lines():
+    """A class repeated in two headers, each with an inline `W::go()` body: two type entries, one body each,
+    but two bodies for the ONE method id -- so no `lines` (counted method-id-wide, not per entry)."""
+    w = "int helper();\nclass W {\npublic:\n%s  int go() { return helper(); }\n};\n"
+    _nodes_, edges = _resolve({"a.hpp": w % "", "b.hpp": w % "\n", "h.cc": "int helper() { return 1; }\n"})
+    assert set(_calls(edges, "go").values()) == {None}
+
+
+def test_method_declared_in_two_headers_with_one_body_keeps_lines():
+    """Declarations do not count: a class declared in two headers with ONE out-of-line body keeps its lines."""
+    w = "int helper();\nclass W {\npublic:\n  int go();\n};\n"
+    _nodes_, edges = _resolve({"a.hpp": w, "b.hpp": w,
+                               "w.cc": '#include "a.hpp"\nint helper() { return 1; }\nint W::go() {\n  return helper();\n}\n'})
+    assert list(_calls(edges, "go").values()) == [[4]]
+
+
+def test_new_expression_line_is_the_type_names_line():
+    """`new ns::\\n Widget()` anchors at `Widget`'s line, not the `ns::` qualifier's."""
+    raw = parse_source(b"void f() {\n  auto* p = new ns::\n    Widget();\n}\n", "a.cc")
+    assert [(c.name, c.lines) for c in raw.functions[0].calls if c.is_new] == [("Widget", [3])]
+
+
+def test_callable_locations_flag_callables_with_bodies_in_several_files():
+    """The deep pass keeps ONE location per free-function id (and keys a repeated method to one file), so it
+    flags ids with several bodies `multi_file`: their deep CALLS then carry no lines, matching the fast pass."""
+    raw = [parse_source(src.encode(), path) for path, src in {
+        "a.cc": "int run() { return 1; }\nint solo() { return run(); }\n",
+        "b.cc": "int run() {\n  return 2;\n}\n",
+        "p.hpp": "int run();\nclass W {\npublic:\n  int go() { return 1; }\n  int one();\n};\n",
+        "q.hpp": "class W {\npublic:\n\n  int go() { return 1; }\n  int one();\n};\n",
+        "w.cc": '#include "p.hpp"\nint W::one() { return 1; }\n',
+    }.items()]
+    flags = {_tail({"id": loc.id}): loc.multi_file for loc in resolution.callable_locations(raw, _PROJ)}
+    assert flags["~.func.run()"] and flags["~.class.w.method.go()"]
+    assert not flags["~.func.solo()"] and not flags["~.class.w.method.one()"]

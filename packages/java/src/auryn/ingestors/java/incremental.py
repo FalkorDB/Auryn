@@ -6,8 +6,9 @@ nodes are aggregation points many files feed. The per-file ownership
 handle is the `File-[:DEFINES]->entity` edge (added in
 resolution.py, uniform with C/Go), emitted for every type AND method (a Java method is always
 co-located with its type, so both source at the same File). No headers -> no declaration/definition
-split (definition_rels == provenance_rels == ("DEFINES",)); Java forbids duplicate FQNs so the
-multi-definer collision path is a no-op here.
+split (definition_rels == provenance_rels == ("DEFINES",)). Java forbids duplicate FQNs, but a source tree
+can still repeat one: the first file by path wins the node and every other definer keeps only its
+File-DEFINES->type edge, which is what the co-definer closure follows to re-reduce the type.
 
 Supplies the two language-specific pieces -- reconstructing Java's resolution tables from the graph
 (`read_java_index`) and emitting a subset against them (`resolution.resolve_incremental`) -- plus the

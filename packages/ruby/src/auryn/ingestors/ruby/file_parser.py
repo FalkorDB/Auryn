@@ -211,28 +211,30 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             return []
         locals_ = _local_names(body)
         out: list[RawCall] = []
-        seen: set = set()
+        seen: dict = {}  # call shape -> its RawCall, which collects every site's line
 
-        def add(call: RawCall | None) -> None:
+        def add(call: RawCall | None, line: int) -> None:
             if call is None or not call.name:
                 return
             key = (call.name, call.kind, call.receiver, call.qualifier)
             if key not in seen:
-                seen.add(key)
+                seen[key] = call
                 out.append(call)
+            seen[key].lines.append(line)
 
         stack = [(body, None)]
         while stack:
             n, parent_type = stack.pop()
             t = n.type
             if t == "call":
-                add(_receiver_call(n))
+                method = fieldn(n, "method")  # the callee token: `b` in `a\n  .b(x)`
+                add(_receiver_call(n), (method if method is not None else n).start_point[0] + 1)
             elif t == "super":  # a bare `super` (with args it parses as a `call`)
-                add(RawCall(name="super", kind="super"))
+                add(RawCall(name="super", kind="super"), n.start_point[0] + 1)
             elif t == "identifier" and parent_type in _STATEMENT_CONTAINERS:
                 name = txt(n)
                 if name not in locals_ and name not in _BARE_SKIP:
-                    add(RawCall(name=name, kind="command"))
+                    add(RawCall(name=name, kind="command"), n.start_point[0] + 1)
             for c in n.children:
                 stack.append((c, t))
         return out
