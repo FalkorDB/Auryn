@@ -10,6 +10,7 @@ import pytest
 from click.testing import CliRunner
 
 from auryn.cli import cli
+from auryn.core import graph_client
 from auryn.core.impact import git_diff, git_toplevel, impact_of_diff, parse_unified_diff, symbols_in_ranges
 
 
@@ -332,8 +333,7 @@ def test_impact_of_diff_is_unchanged_when_the_changed_ids_are_chunked(graph, mon
     # changed-id exclusion are applied in Python, so slicing must not change the report.
     diff = {"orders/db.py": [(10, 12)], "orders/svc.py": [(20, 55)]}
     whole = impact_of_diff(graph, diff)
-    import auryn.core.graph_client as gc
-    monkeypatch.setattr(gc, "_LIST_CHUNK", 1)
+    monkeypatch.setattr(graph_client, "_LIST_CHUNK", 1)
     sliced = impact_of_diff(graph, diff)
     assert sorted(a["id"] for a in sliced["impact"]["affected"]) == sorted(a["id"] for a in whole["impact"]["affected"])
     assert sliced["impact"]["direct_callers"] == whole["impact"]["direct_callers"]
@@ -343,3 +343,20 @@ def test_impact_of_diff_is_unchanged_when_the_changed_ids_are_chunked(graph, mon
     assert len(changed) == 3 and not changed & {a["id"] for a in sliced["impact"]["affected"]}
     # truncation still trips when the cap is below the true blast radius
     assert impact_of_diff(graph, diff, limit=1)["truncated"] is True
+
+
+def test_truncation_counts_distinct_dependent_ids(graph, monkeypatch):
+    # Two nodes may share an id under different labels. The cap must count distinct ids, or same-id
+    # rows (and the changed symbol calling itself) use it up and a real extra caller goes unreported.
+    graph.query(
+        "CREATE (c:Function:Entity {id: 'p/c', name: 'c'}), (c)-[:CALLS]->(c), "
+        "(:Function:Entity {id: 'p/d', name: 'd'})-[:CALLS]->(c), "
+        "(:Method:Entity {id: 'p/d', name: 'd2'})-[:CALLS]->(c), "
+        "(:Module:Entity {id: 'p/d', name: 'd3'})-[:CALLS]->(c), "
+        "(:Class:Entity {id: 'p/d', name: 'd4'})-[:CALLS]->(c), "
+        "(:Function:Entity {id: 'p/e', name: 'e'})-[:CALLS]->(c)")
+    monkeypatch.setattr("auryn.core.impact.symbols_in_ranges",
+                        lambda g, changed: ([{"id": "p/c", "name": "c", "kind": "Function"}], set(changed)))
+    report = impact_of_diff(graph, {"p/x.py": [(1, 2)]}, limit=1)
+    assert report["truncated"] is True                         # d and e both depend on c; the cap is 1
+    assert len(report["impact"]["affected"]) == 1

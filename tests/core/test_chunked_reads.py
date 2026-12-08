@@ -66,6 +66,30 @@ def test_a_large_list_is_split_into_bounded_slices_and_every_row_comes_back_in_o
     assert rows == expected                                         # complete, and in slice order
 
 
+def test_repeated_keys_are_sent_once():
+    r = _Reader({"a": [["a", 1]]})
+    assert ro_rows_chunked(r, "q", {"ls": ["a", "a", "b", "a"]}, "ls") == [["a", 1]]
+    assert r.calls == [2]
+
+
+def test_several_lists_run_every_combination_of_slices():
+    # `a.k IN $xs AND b.k IN $ys`: a matching pair (x, y) lies in exactly one (x-slice, y-slice) query.
+    xs = [f"x{i}" for i in range(CHUNK + 1)]
+    ys = [f"y{i}" for i in range(2 * CHUNK + 1)]
+    pairs = {("x0", "y0"), (xs[-1], ys[-1]), ("x3", ys[CHUNK])}
+    seen = []
+
+    class _R:
+        def ro_query(self, cypher, params=None):
+            seen.append((len(params["xs"]), len(params["ys"])))
+            return SimpleNamespace(result_set=[[x, y] for x, y in sorted(pairs)
+                                               if x in params["xs"] and y in params["ys"]])
+
+    rows = ro_rows_chunked(_R(), "q", {"xs": xs, "ys": ys}, ("xs", "ys"))
+    assert sorted(map(tuple, rows)) == sorted(pairs)             # each pair once, none lost
+    assert len(seen) == 2 * 3 and max(max(s) for s in seen) <= CHUNK
+
+
 def test_slices_run_concurrently():
     keys = [f"k{i}" for i in range(6 * CHUNK)]
     r = _Reader({}, delay=0.05)

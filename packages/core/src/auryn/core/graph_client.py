@@ -9,6 +9,7 @@ standard approach. All property *values* are passed as bound query parameters.
 
 from __future__ import annotations
 
+import itertools
 import logging
 import os
 import re
@@ -477,20 +478,38 @@ def _warn_unchunked(cypher: str, params: dict) -> None:
             return
 
 
-def ro_rows_chunked(reader, cypher: str, params: dict, chunk: str) -> list:
+def _dedupe(values) -> list:
+    """`values` without repeats, first-seen order kept (an `x IN $list` filter doesn't care about repeats,
+    and every repeat costs another key in the keys x rows scan). Unhashable items are kept as given."""
+    values = list(values or ())
+    try:
+        return list(dict.fromkeys(values))
+    except TypeError:
+        return values
+
+
+def ro_rows_chunked(reader, cypher: str, params: dict, chunk: str | tuple[str, ...]) -> list:
     """The rows of a read-only `cypher` whose list parameter `params[chunk]` may be repo-sized: the list
-    is split into _LIST_CHUNK slices, the slices run concurrently (_LIST_READ_WORKERS, shared pool), and
-    their rows are concatenated in slice order. A list that fits in one slice is one ordinary query.
+    is deduped, split into _LIST_CHUNK slices, the slices run concurrently (_LIST_READ_WORKERS, shared
+    pool), and their rows are concatenated in slice order. A list that fits in one slice is one ordinary
+    query. `chunk` may name several list parameters (a tuple): each is sliced, and the query runs once
+    per combination of slices.
 
     `reader` is anything with `.ro_query(cypher, params)` -- a GraphWriter (which adds the read timeout)
-    or a raw Graph. The query must be one whose result is the union of its per-slice results: a plain
-    `x IN $list` filter. DISTINCT and aggregates only hold within a slice, so the caller dedupes or
-    sums; a `NOT x IN $list` or a LIMIT/ORDER BY over the whole result can't be chunked at all."""
-    values = list(params.get(chunk) or ())
-    if len(values) <= _LIST_CHUNK:
-        return list(reader.ro_query(cypher, {**params, chunk: values}).result_set)
-    slices = [values[i:i + _LIST_CHUNK] for i in range(0, len(values), _LIST_CHUNK)]
-    results = _list_read_pool().map(lambda s: reader.ro_query(cypher, {**params, chunk: s}).result_set, slices)
+    or a raw Graph. The query must be one whose result is the union of its per-slice results: positive
+    `x IN $list` filters, ANDed or ORed (with several lists, a row matching through any combination of
+    items is found by the combination holding them). DISTINCT and aggregates only hold within a slice, so
+    the caller dedupes or sums; a `NOT x IN $list` or a LIMIT/ORDER BY over the whole result can't be
+    chunked at all."""
+    names = (chunk,) if isinstance(chunk, str) else tuple(chunk)
+    per_name = []
+    for name in names:
+        values = _dedupe(params.get(name))
+        per_name.append([values[i:i + _LIST_CHUNK] for i in range(0, len(values), _LIST_CHUNK)] or [values])
+    combos = [dict(zip(names, combo)) for combo in itertools.product(*per_name)]
+    if len(combos) == 1:
+        return list(reader.ro_query(cypher, {**params, **combos[0]}).result_set)
+    results = _list_read_pool().map(lambda c: reader.ro_query(cypher, {**params, **c}).result_set, combos)
     return [row for rows in results for row in rows]
 
 

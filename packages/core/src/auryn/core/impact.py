@@ -19,8 +19,7 @@ from __future__ import annotations
 import re
 import subprocess
 
-from auryn.core.graph_client import SHARED_NODE_LABEL, ro_rows_chunked, semantic_label
-from auryn.core.graph_client import GraphWriter
+from auryn.core.graph_client import SHARED_NODE_LABEL, GraphWriter, ro_rows_chunked, semantic_label
 from auryn.core.graph_queries import DEFAULT_IMPACT_EDGE_TYPES
 
 _HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
@@ -179,11 +178,15 @@ def impact_of_diff(
     # limit+1 rows that survive the exclusion (+ len(changed) that don't): a slice that hits that cap
     # alone proves truncation, and one that doesn't returned its complete answer.
     changed_set = set(changed_ids)
+    reader = graph if isinstance(graph, GraphWriter) else GraphWriter(graph)  # reads carry the query timeout
     rows = ro_rows_chunked(
-        graph,
+        reader,
         f"MATCH (c:{SHARED_NODE_LABEL}) WHERE c.id IN $ids "
         f"MATCH (dep:{SHARED_NODE_LABEL})-[:{pattern}*1..{max_depth}]->(c) "
-        "RETURN DISTINCT dep.id, dep.name, " + semantic_label("dep") + " LIMIT $lim",
+        # Grouped by id, so LIMIT counts distinct dependents: two nodes may share an id under different
+        # labels, and a (id, name, label) DISTINCT would spend the cap on both and under-report truncation.
+        "WITH dep.id AS id, head(collect(dep.name)) AS name, head(collect(" + semantic_label("dep") + ")) AS kind "
+        "RETURN id, name, kind LIMIT $lim",
         {"ids": changed_ids, "lim": limit + 1 + len(changed_ids)},
         "ids",
     )
@@ -198,7 +201,7 @@ def impact_of_diff(
     direct_ids = {
         r[0]
         for r in ro_rows_chunked(
-            graph,
+            reader,
             f"MATCH (c:{SHARED_NODE_LABEL}) WHERE c.id IN $ids "
             f"MATCH (dep:{SHARED_NODE_LABEL})-[:{pattern}]->(c) RETURN DISTINCT dep.id",
             {"ids": changed_ids},
@@ -217,7 +220,7 @@ def impact_of_diff(
         {
             r[0]
             for r in ro_rows_chunked(
-                graph,
+                reader,
                 f"MATCH (m:{SHARED_NODE_LABEL}) WHERE m.id IN $ids "
                 "MATCH (m)-[:EXPOSES_ENDPOINT]->(e) RETURN DISTINCT e.name",
                 {"ids": affected_ids + changed_ids},

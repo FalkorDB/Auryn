@@ -270,7 +270,7 @@ def resolution_ref_caller_files(writer: GraphWriter, proj_id: str, keys: Iterabl
     lo, hi = _range(proj_id + "/file/")
     return {str(f) for (f,) in ro_rows_chunked(
         writer, _resolution_ref_query(labels, bool(prefixes)),
-        {"lo": lo, "hi": hi, "keys": keys, "prefixes": prefixes}, "keys")}
+        {"lo": lo, "hi": hi, "keys": keys, "prefixes": prefixes}, ("keys", "prefixes"))}
 
 
 def _claimed_files(source, target_sha: str, spec: "ScopedSpec") -> dict[str, str]:

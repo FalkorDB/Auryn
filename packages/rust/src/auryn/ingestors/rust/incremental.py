@@ -323,7 +323,7 @@ def _specialized_caller_files(writer: GraphWriter, proj_id: str, emit_raws, touc
         "MATCH (o)-[:HAS_METHOD]->(m:Method) WHERE m.id >= $lo AND m.id < $hi AND m.name IN $names "
         "AND (o.name IN $owners OR o.id IN $owners) RETURN DISTINCT o.name, o.id, m.name, m.id CONTAINS $marker",
         {"lo": lo, "hi": hi, "owners": owners, "names": sorted({n for _, n in groups}), "marker": marker},
-        "owners",  # a row matches a slice by name OR id: still the union over slices
+        ("owners", "names"),  # a row matches a slice by name OR id: still the union over slices
     ):
         keys = [k for k in ((str(oname), str(n)), (str(oid), str(n))) if k in groups]
         if not keys:
@@ -340,7 +340,7 @@ def _specialized_caller_files(writer: GraphWriter, proj_id: str, emit_raws, touc
             "AND m.name IN $names AND o.name IN $owners "
             "MATCH (f:File)-[:DEFINES]->(x) RETURN DISTINCT o.name, m.name, f.id",
             {"lo": lo, "hi": hi, "owners": sorted({o for o, _ in specialized}),
-             "names": sorted({n for _, n in specialized})}, "owners")
+             "names": sorted({n for _, n in specialized})}, ("owners", "names"))
             if (str(o), str(n)) in specialized}
     out |= resolution_ref_caller_files(writer, proj_id, {f"{o}::{n}" for o, n in named})
     # A new impl of an existing foreign-type stub co-authors it, and the stub takes the name of the
@@ -470,7 +470,7 @@ def _unknown_receiver_caller_files(writer: GraphWriter, proj_id: str, emit_raws,
             "MATCH (f:File)-[:DEFINES]->(m:Method)<-[:HAS_METHOD]-(o) WHERE m.id >= $lo AND m.id < $hi "
             "AND o.name IN $owners AND m.name IN $names RETURN DISTINCT f.id, o.id, o.name, m.id",
             {"lo": lo, "hi": hi, "owners": sorted({o for o, _ in taken}),
-             "names": sorted({k[0] for fid in after for k in after[fid]})}, "names")
+             "names": sorted({k[0] for fid in after for k in after[fid]})}, ("owners", "names"))
             if (str(oname), str(mid)[len(str(oid)):]) in taken}
     return out
 

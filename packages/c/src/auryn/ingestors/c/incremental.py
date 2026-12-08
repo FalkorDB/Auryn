@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import posixpath
 
-from auryn.core.graph_client import SHARED_NODE_LABEL, GraphWriter, ro_rows_chunked, semantic_label
+from auryn.core.graph_client import GraphWriter, ro_rows_chunked, semantic_label
 from auryn.core.graph_model import GraphNode
 from auryn.core.cpp_headers import HEADER_SUFFIX, is_cpp_header_blob
 from auryn.core.incremental_scoped import ChangeSet, ScopedSpec, incremental_sync_authored

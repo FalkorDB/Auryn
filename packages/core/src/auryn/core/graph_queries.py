@@ -25,8 +25,6 @@ except Exception:  # pragma: no cover - defensive
     Path = None
 
 from auryn.core.graph_client import (
-    _LIST_WARN,
-    SHARED_NODE_LABEL,
     first_semantic_label,
     ro_rows_chunked,
     semantic_label,
@@ -488,24 +486,23 @@ def all_nodes_and_edges(graph: Graph, limit: int = DEFAULT_ALL_LIMIT) -> dict:
     nodes = [serialize_node(row[0]) for row in node_rows[:limit]]
     node_ids = [n["id"] for n in nodes]
 
-    # Start from the indexed side (chunked `a.id IN $ids` seeks) and test the far endpoint against a
-    # Python set: a `b.id IN $ids` Filter would re-scan the whole (user-sized, `?limit=`) list for every
-    # out-edge of every node on the page (#975).
+    # Seek the page's nodes by id in bounded slices (a page-sized `a.id IN $ids` index seek costs ~keys x
+    # rows on newer engines, #975), then keep only edges whose far end is on the page -- tested here, in
+    # Cypher, against the whole page, so off-page edges never cross the wire. That test runs per traversed
+    # edge, not per index row, so it costs what it always has.
     edge_rows = ro_rows_chunked(
         _TimedReader(graph),
         """
         MATCH (a:Entity) WHERE a.id IN $ids
-        MATCH (a)-[r]->(b:Entity)
+        MATCH (a)-[r]->(b:Entity) WHERE b.id IN $page
         RETURN type(r), properties(r), a.id, b.id
         """,
-        {"ids": node_ids},
+        {"ids": node_ids, "page": node_ids},
         "ids",
     )
-    id_set = set(node_ids)
     edges = [
         {"from": from_id, "to": to_id, "type": rel_type, "properties": _visible_properties(dict(props))}
         for rel_type, props, from_id, to_id in edge_rows
-        if to_id in id_set
     ]
     return {"nodes": nodes, "edges": edges, "truncated": truncated}
 
@@ -1544,7 +1541,7 @@ def detect_communities(graph: Graph, ids: Sequence[str] | None = None) -> dict:
     RETURNED map to the caller's on-canvas nodes, so a large graph doesn't ship
     250k assignments just to colour a few hundred visible ones. Returns
     {communities: {node_id: community_id}, community_count}."""
-    if ids and len(ids) <= _LIST_WARN:
+    if ids:
         rows = graph.ro_query(
             "CALL algo.labelPropagation(NULL) YIELD node, communityId "
             "WITH node, communityId WHERE node.id IN $ids "
@@ -1557,11 +1554,6 @@ def detect_communities(graph: Graph, ids: Sequence[str] | None = None) -> dict:
             "CALL algo.labelPropagation(NULL) YIELD node, communityId RETURN node.id AS id, communityId",
             timeout=DEFAULT_QUERY_TIMEOUT_MS,
         ).result_set
-    if ids and len(ids) > _LIST_WARN:
-        # A long scope list: `node.id IN $ids` would re-scan it for every node in the graph (#975), and
-        # chunking would re-run the whole-graph algorithm per slice -- filter the full map here instead.
-        wanted = set(ids)
-        rows = [row for row in rows if row[0] in wanted]
     communities = {row[0]: row[1] for row in rows if row[0] is not None}
     return {"communities": communities, "community_count": len(set(communities.values()))}
 

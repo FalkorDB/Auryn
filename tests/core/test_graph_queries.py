@@ -385,15 +385,6 @@ class TestDetectCommunities:
         self._seed(graph)
         assert gq.detect_communities(graph)["communities"] == gq.detect_communities(graph)["communities"]
 
-    def test_a_long_id_scope_is_filtered_in_python_with_the_same_result(self, graph, monkeypatch):
-        # #975: past one list slice the scope is applied to the full map instead of `node.id IN $ids`
-        self._seed(graph)
-        scoped = gq.detect_communities(graph, ids=["a1", "b1", "zz"])
-        monkeypatch.setattr(gq, "_LIST_WARN", 1)
-        assert gq.detect_communities(graph, ids=["a1", "b1", "zz"]) == scoped
-        assert set(scoped["communities"]) == {"a1", "b1"}
-
-
 def test_all_nodes_and_edges_keeps_only_edges_between_returned_nodes(graph, monkeypatch):
     # #975: edges are fetched from each page node's out-edges (in id slices) and the far endpoint is
     # tested in Python -- an edge leaving the page must still be dropped, slicing must not change it.

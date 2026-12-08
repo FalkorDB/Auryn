@@ -34,6 +34,7 @@ def _home(tmp_path, monkeypatch):
 class _Lang:
     deep_status: str
     language: str = "python"  # _deepen reads r.language when building its error list
+    error: str | None = None
 
 
 @dataclass
@@ -142,31 +143,65 @@ def test_process_request_retries_then_drops(monkeypatch, tmp_path):
     assert not req.exists() and key not in attempts  # dropped after _MAX_ATTEMPTS
 
 
-def test_a_dropped_request_is_recorded_on_the_project(monkeypatch, tmp_path):
-    # #975: after its retries the daemon dropped the request with only a log line, so the project sat at
-    # depth=fast with nothing telling the user. The drop now stamps `deep_unavailable` (at the project's
-    # current commit) on its still-fast Projects -- what auryn_status and `auryn list` report.
-    writes = []
-
+def _recording_client(writes):
     class _Recording(_FakeClient):
         def select_graph(self, name):
             g = super().select_graph(name)
             g.query = lambda cypher, params=None, timeout=None: writes.append((name, cypher, params))
             return g
+    return _Recording
 
-    monkeypatch.setattr(ingest_mod, "ingest_directory",
-                        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("Query timed out")))
-    monkeypatch.setattr(daemon, "_connect", _Recording)
+
+def _errored_report(*a, **k):
+    return _ErrReport(languages=[_Lang("error", "python", "Query timed out"), _Lang("inline", "rust")])
+
+
+@dataclass
+class _ErrReport:
+    languages: list
+    project_name: str = "proj"
+    solution_name: str | None = None
+    commit_sha: str = "abc123"
+
+
+def test_a_dropped_request_is_recorded_on_the_project(monkeypatch, tmp_path):
+    # #975: after its retries the daemon dropped the request with only a log line, so the project sat at
+    # depth=fast with nothing telling the user. The drop now stamps the commit-scoped `deep_unavailable`
+    # on each errored language's Project -- what auryn_status and `auryn list` report.
+    writes = []
+    monkeypatch.setattr(ingest_mod, "ingest_directory", _errored_report)
+    monkeypatch.setattr(daemon, "_connect", _recording_client(writes))
     req = _enqueue_raw("g-drop", str(tmp_path))
     attempts: dict = {}
     for _ in range(daemon._MAX_ATTEMPTS):
         daemon._process_request(req, client=None, attempts=attempts)
     assert not req.exists()                                    # dropped...
-    assert len(writes) == 1                                    # ...and recorded once, on the drop only
+    assert len(writes) == 1                                    # ...recorded once, on the drop, errored lang only
     graph, cypher, params = writes[0]
-    assert graph == "g-drop" and "deep_unavailable" in cypher and "p.depth = 'fast'" in cypher
-    assert params["n"] == "proj"                               # the request's project
+    assert graph == "g-drop" and "deep_unavailable" in cypher
+    assert params["id"] == "python://proj" and params["sha"] == "abc123"  # its Project, at the tried commit
     assert "Query timed out" in params["why"] and str(daemon._MAX_ATTEMPTS) in params["why"]
+
+
+def test_a_drop_superseded_by_a_newer_request_records_nothing(monkeypatch, tmp_path):
+    # A newer request for the same project (a new checkout) will run its own deep pass: stamping "fast is
+    # final" for the old attempt would misreport it.
+    writes = []
+    monkeypatch.setattr(ingest_mod, "ingest_directory", _errored_report)
+    monkeypatch.setattr(daemon, "_connect", _recording_client(writes))
+    req = _enqueue_raw("g-drop", str(tmp_path))
+    attempts: dict = {req.name: daemon._MAX_ATTEMPTS - 1}
+
+    real = daemon._deepen
+
+    def _deepen_then_republish(*a, **k):
+        try:
+            real(*a, **k)
+        finally:
+            _enqueue_raw("g-drop", str(tmp_path))             # published while this attempt ran
+    monkeypatch.setattr(daemon, "_deepen", _deepen_then_republish)
+    daemon._process_request(req, client=None, attempts=attempts)
+    assert writes == [] and req.exists()                      # no stamp; the newer request stays queued
 
 
 @pytest.mark.parametrize("payload", ["not json{", "[]", '{"graph": 1}', '{"graph": "g"}', '{"local_dir": "/x"}'])

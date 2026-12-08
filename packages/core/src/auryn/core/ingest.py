@@ -1021,7 +1021,7 @@ def deep_failure_scope():
 # lazily loaded packages), so the schemes are mirrored here, like the cleanup schemes in
 # _ingest_from_source; a language missing here keeps its commit-scoped reason, just without the clear.
 _DEEP_PROJECT_SCHEMES = {"rust": "rust://", "go": "go://", "java": "java://", "cpp": "cpp://",
-                         "typescript": "ts://", "csharp": "csharp://"}
+                         "typescript": "ts://", "csharp": "csharp://", "python": "python://", "lean": "lean://"}
 
 
 def _deep_project_id(language: str, project_name: str, solution_name: str | None) -> str | None:
