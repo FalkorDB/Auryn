@@ -39,7 +39,13 @@ from auryn.ingestors.markdown.plugin import EXCLUDED_DIR_NAMES as _EXCLUDED_DIR_
 from auryn.ingestors.markdown.plugin import FILE_SUFFIXES as _FILE_SUFFIXES
 from auryn.ingestors.markdown.plugin import MATCH_PATTERNS as _MATCH_PATTERNS
 from auryn.ingestors.markdown.rst_parser import parse_rst_labels
-from auryn.ingestors.markdown.schema import DOC_SEARCH_LABEL, DOC_SEARCH_PROPERTIES, NODE_SCHEMAS, OWNED_LABELS
+from auryn.ingestors.markdown.schema import (
+    DOC_SEARCH_LABEL,
+    DOC_SEARCH_PROPERTIES,
+    MENTIONS_SCHEMAS,
+    NODE_SCHEMAS,
+    OWNED_LABELS,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -64,7 +70,7 @@ def sync_at(writer, source, target_sha: str, *, project_name: str, repo_uri: str
     started = time.monotonic()
     proj_id = project_id(project_name)
 
-    writer.setup_schema(NODE_SCHEMAS)
+    writer.setup_schema(NODE_SCHEMAS, MENTIONS_SCHEMAS)
     # The copies setting the graph was read with: a sync at the same commit under another one re-reads.
     mode = "keep" if keep_copies() else "skip"
     rows = writer.ro_query("MATCH (p:Project {id: $id}) RETURN p.commit_sha, p.doc_copies", {"id": proj_id}).result_set

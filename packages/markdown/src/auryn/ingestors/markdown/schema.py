@@ -4,8 +4,8 @@ document or section a relative link points at.
 
 `Project` matches the other ingestors; a document is a `Document` (not a code `File`), owned by it via
 `HAS_DOCUMENT`. The code seam (`MENTIONS`, a document or section -> the code it names) is synthesized by
-the `docs` enrichment (stitch.py), not the producer -- it needs the finished code graph -- so it declares
-no `EdgeSchema` here."""
+the `docs` enrichment (stitch.py), not the producer -- it needs the finished code graph -- so it is not
+in `EDGE_SCHEMAS`; `MENTIONS_SCHEMAS` only indexes it."""
 
 from __future__ import annotations
 
@@ -29,3 +29,8 @@ EDGE_SCHEMAS = [
     EdgeSchema(rel_type="HAS_SECTION"),   # Document -> Section, Section -> Section (nesting)
     EdgeSchema(rel_type="LINKS_TO"),      # Document|Section -> Document|Section (a relative .md link)
 ]
+
+# The docs stitch reads back the MENTIONS edges it wrote by their `provenance`. This index makes that read
+# a seek instead of a scan of every node. Both the producer and the stitch lay it down: a repo may have
+# doc comments and no documents.
+MENTIONS_SCHEMAS = [EdgeSchema(rel_type="MENTIONS", indexed_properties=("provenance",))]

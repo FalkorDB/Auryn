@@ -82,6 +82,7 @@ from auryn.ingestors.markdown.matching import (
     same_name,
     symbol_keys,
 )
+from auryn.ingestors.markdown.schema import MENTIONS_SCHEMAS
 
 __all__ = ["ALL_LINKS_ENV", "MAX_LINKED_CANDIDATES", "PLACEHOLDER_LABEL", "PLACEHOLDER_SCHEME", "PROVENANCE",
            "run", "stitch"]
@@ -644,8 +645,9 @@ def _apply(writer: GraphWriter, schema: Schema, placeholders: dict[str, dict],
             f"(b:{SHARED_NODE_LABEL} {{id: pr[1]}}) WHERE r.provenance = $p DELETE r",
             {"pairs": stale_edges[i:i + CHUNK], "p": PROVENANCE},
         )
+    if write_nodes or write_edges:
+        writer.setup_schema(PLACEHOLDER_SCHEMAS, MENTIONS_SCHEMAS)
     if write_nodes:
-        writer.setup_schema(PLACEHOLDER_SCHEMAS)
         writer.merge_nodes(write_nodes)
     if write_edges:
         writer.merge_edges(write_edges)
