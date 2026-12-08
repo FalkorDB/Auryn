@@ -34,10 +34,10 @@ language-specific labels/edges where its concepts genuinely don't map.
 | `EnumMember` | A member of an enum (every language — never `EnumCase`/`EnumVariant`). |
 | `Const` | A named constant (every language — never `Constant`). |
 
-Callables are `Function` (free) or `Method` (bound), so call-graph traversal is uniform. The exceptions
-are kinds with no function/method counterpart, which every traversal still treats as callables
-(`graph_queries.CALLABLE_LABELS`): `Procedure` and `Trigger` (SQL/PL-SQL), `Constructor`, and Lean's
-`Theorem`.
+Callables are `Function` (free) or `Method` (bound), so call-graph traversal is uniform. A few kinds
+have no function/method counterpart and keep their own label: `Procedure` and `Trigger` (SQL/PL-SQL),
+`Constructor`, and Lean's `Theorem`. Symbol lookup and ranking count them as callables
+(`graph_queries.CALLABLE_LABELS`); a query that walks `CALLS` reaches them like any other callee.
 
 **The vocabulary is deliberately minimal — one name per concept, no aliases.** A language reuses the
 shared labels/edges and only introduces its own when the concept *genuinely differs*. Convergences already

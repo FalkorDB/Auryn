@@ -143,19 +143,22 @@ def _deep_export(writer, source, target_sha: str, proj_id: str, roots: list[str]
                  repo_uri: str, cache_root: Path | None, srcdirs: dict[str, list[str]] | None = None):
     """Lean's view of every Lake project, or None (recorded on the Project) when there is no Lean to run."""
     by_root: dict[str, list[str]] = {}
-    imports: dict[str, list[str]] = {}
+    imports: dict[str, dict[str, list[str]]] = {}  # per Lake root: two projects may each have a `Main`
+    nonempty: set[tuple[str, str]] = set()
     for f in files:
         root = max((r for r in roots if r == "" or f.path.startswith(r + "/")), key=len, default=None)
         if root is not None:
             by_root.setdefault(root, []).append(f.module)
-            imports[f.module] = list(f.raw.imports)
+            imports.setdefault(root, {})[f.module] = list(f.raw.imports)
+            if f.raw.decls:
+                nonempty.add((root, f.module))
     if not by_root:
         _record_deep_unavailable(writer, proj_id, "no Lake project (lakefile.lean / lakefile.toml)", target_sha)
         return None
     try:
         lean_deep.find_lake()  # before any checkout: no toolchain, no work
         with _build_tree(source, target_sha, repo_uri, cache_root) as workdir:
-            export = lean_deep.export(str(workdir), roots, by_root, imports, srcdirs)
+            export = lean_deep.export(str(workdir), roots, by_root, imports, srcdirs, nonempty)
     except lean_deep.LeanUnavailable as exc:
         logger.warning("lean deep pass unavailable (%s); keeping the fast pass", exc)
         _record_deep_unavailable(writer, proj_id, str(exc), target_sha)

@@ -77,7 +77,7 @@ def resolve(files: list[SourceFile], proj_id: str, deep: DeepExport | None = Non
     covered = deep.modules if deep is not None else set()
     by_module = {(f.root, f.module): f for f in files}
     modules = {f.module for f in files} | (known_modules or set())
-    scanned: dict[tuple[str, str], RawDecl] = {(f.module, d.name): d for f in files for d in f.raw.decls}
+    scanned: dict[tuple[str, str, str], RawDecl] = {(f.root, f.module, d.name): d for f in files for d in f.raw.decls}
 
     nodes: list[_Node] = []
     for f in files:
@@ -86,7 +86,7 @@ def resolve(files: list[SourceFile], proj_id: str, deep: DeepExport | None = Non
         for d in f.raw.decls:
             nodes.append(_Node(Target(d.name, f.module, d.private, label_of(d.kind)), d.kind, d.line_start,
                                d.line_end, f, d))
-    uses: dict[tuple[str, str], set[tuple[str, str | None]]] = defaultdict(set)  # node key -> raw uses
+    uses: dict[tuple[str, str, str], set[tuple[str, str | None]]] = defaultdict(set)  # (root, module, name) -> uses
     aux: list[dict] = []
     rows = deep.rows if deep is not None else []
     instances = {(r["m"], r["n"]) for r in rows if r["k"] == "instance"}
@@ -95,15 +95,15 @@ def resolve(files: list[SourceFile], proj_id: str, deep: DeepExport | None = Non
         if f is None:
             continue
         if row["k"] == "aux" or (row["k"] == "def" and (row["m"], row["n"].rpartition(".")[0]) in instances
-                                 and (row["m"], row["n"]) not in scanned):
+                                 and (f.root, row["m"], row["n"]) not in scanned):
             # a definition nested in an instance is its method (`instReprF.repr`, a derived `….decEq`): the
             # instance's, like any auxiliary -- unless the user wrote it as its own declaration
             # (`def instNat.helper`), which the scanner saw
             aux.append(row)
             continue
         nodes.append(_Node(Target(row["n"], row["m"], row["p"], label_of(row["k"])), row["k"], row.get("s", 0),
-                           row.get("e", 0), f, scanned.get((row["m"], row["n"]))))
-        uses[(row["m"], row["n"])].update(unmangle(u) for u in row["u"])
+                           row.get("e", 0), f, scanned.get((f.root, row["m"], row["n"]))))
+        uses[(f.root, row["m"], row["n"])].update(unmangle(u) for u in row["u"])
     nodes.sort(key=lambda n: n.file.path)  # stable: a file's declarations keep their order
 
     index = base if base is not None else DeclIndex()
@@ -116,7 +116,7 @@ def resolve(files: list[SourceFile], proj_id: str, deep: DeepExport | None = Non
     for row in aux:  # an auxiliary's uses are its declaration's: a recursive def's callees live in `f._f`
         own = index.owner(row["n"], row["m"] if row["p"] else None)
         if own is not None:
-            uses[(own.module, own.name)].update(unmangle(u) for u in row["u"])
+            uses[(row.get("r", ""), own.module, own.name)].update(unmangle(u) for u in row["u"])
 
     def nid(t: Target) -> str:
         return ids.decl_id(proj_id, t.name, t.module, t.private)
@@ -180,7 +180,7 @@ def resolve(files: list[SourceFile], proj_id: str, deep: DeepExport | None = Non
         n = group[0]
         written = _written(n, index)  # target -> the lines the body names it on
         if (n.file.root, n.target.module) in covered:
-            targets = {index.owner(name, module) for name, module in uses[(n.target.module, n.target.name)]}
+            targets = {index.owner(name, module) for name, module in uses[(n.file.root, n.target.module, n.target.name)]}
             resolution = "resolved"
         else:
             targets = set(written)

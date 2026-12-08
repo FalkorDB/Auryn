@@ -1459,7 +1459,9 @@ def _build_lean(repo: GitRepo) -> list[str]:
     declare losing its first declarer (c11), and a lakefile renaming an untouched file's module (c12: the
     resync must fall back to a full recompute; c13 edits it, which must not make it a module), then a shared
     name gaining an earlier (c15) and a later (c18) declarer, the winning type dropping a member (c16), and a
-    module dropping an import an untouched importer relied on (c17)."""
+    module dropping an import an untouched importer relied on (c17); then a binding through a non-winning
+    declarer (c19), a deleted module hiding names from a transitive importer (c20), an existing name gaining a
+    declarer an unresolved user can see (c22), and a new module exposing names two imports up (c24)."""
     shas = []
     lib = ("namespace Lib\n\nprivate def secret (n : Nat) : Nat := n\n\n"
            "def helper (n : Nat) : Nat := secret n + 1\n\nstructure Box where\n  val : Nat\n{extra}\nend Lib\n{tail}")
@@ -1498,7 +1500,8 @@ def _build_lean(repo: GitRepo) -> list[str]:
     shas.append(repo.commit("c6 delete Util.lean: run's call goes; Util.twice.ok (a name under it) stays"))
 
     repo.mv("Lib.lean", "Core/Lib.lean")
-    # App follows the move (`import Core.Lib`): a module sees only what it imports, as in Lean
+    # App also imports `Core.Lib` (the template keeps `import Lib`, which c12's lakefile makes resolve again):
+    # a module sees only what it imports, as in Lean
     repo.write({"App.lean": app.format(imports="import Util\nimport Core.Lib\n", run="Util.twice n")})
     shas.append(repo.commit("c7 rename Lib.lean -> Core/Lib.lean: module Lib -> Core.Lib, private id moves"))
 
@@ -1545,6 +1548,25 @@ def _build_lean(repo: GitRepo) -> list[str]:
 
     repo.write({"Zzz.lean": "/-- the last declarer by path -/\ndef Shared.y : Nat := 3\n"})
     shas.append(repo.commit("c18 Zzz (last by path) also declares Shared.y: Aaa stays the node's declarer"))
+
+    repo.write({"Mid.lean": "import Zed\n\ndef mid : Nat := 0\n"})
+    shas.append(repo.commit("c19 Mid re-imports Zed: Top binds Shared.y through Zed, a NON-winning declarer"))
+
+    repo.rm("Mid.lean")
+    shas.append(repo.commit("c20 delete Mid: Top (untouched) no longer sees Zed's Shared.y"))
+
+    repo.write({"Bee.lean": "def filler : Nat := 0\n", "Only.lean": "import Bee\n\ndef onlyY : Nat := Shared.y\n"})
+    shas.append(repo.commit("c21 Only sees only Bee, which doesn't declare Shared.y: unresolved"))
+
+    repo.write({"Bee.lean": "def filler : Nat := 0\n\ndef Shared.y : Nat := 4\n"})
+    shas.append(repo.commit("c22 Bee declares the EXISTING Shared.y: Only (untouched) now binds it"))
+
+    repo.write({"Q.lean": "def Shared.q : Nat := 0\n", "Low.lean": "import Bridge\n\ndef low : Nat := 0\n",
+                "Hi.lean": "import Low\n\ndef hiQ : Nat := Shared.q\n"})
+    shas.append(repo.commit("c23 Hi -> Low -> (missing) Bridge: Shared.q in Q unseen"))
+
+    repo.write({"Bridge.lean": "import Q\n"})
+    shas.append(repo.commit("c24 add Bridge (imports Q): Hi, two imports up and untouched, now sees Shared.q"))
 
     return shas
 
@@ -1706,6 +1728,12 @@ def test_lean_corpus_binds_as_claimed(tmp_path, falkordb_connection):
         15: ({("CALLS", "decl/useY", "decl/Shared.y", None)}, {("DEPENDS_ON", "decl/useA", "decl/Shared.S", None)}),
         16: (set(), {("CALLS", "decl/topY", "decl/Shared.y", None)}),
         17: ({("CALLS", "decl/useY", "decl/Shared.y", None)}, set()),
+        18: ({("CALLS", "decl/topY", "decl/Shared.y", None)}, set()),
+        19: (set(), {("CALLS", "decl/topY", "decl/Shared.y", None)}),
+        20: (set(), {("CALLS", "decl/onlyY", "decl/Shared.y", None)}),
+        21: ({("CALLS", "decl/onlyY", "decl/Shared.y", None)}, set()),
+        22: (set(), {("CALLS", "decl/hiQ", "decl/Shared.q", None)}),
+        23: ({("CALLS", "decl/hiQ", "decl/Shared.q", None)}, set()),
     }
     for i, (present, absent) in expected.items():
         g = fresh_graph(falkordb_connection, "lean_claims")

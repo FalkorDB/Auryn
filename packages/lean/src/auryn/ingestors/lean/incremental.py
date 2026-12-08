@@ -87,10 +87,13 @@ def read_lean_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], n
     label_pred = " OR ".join(f"d:{label}" for label in DECL_LABELS)
     # one row per DECLARING file, with its path: the index orders a shared name's declarers by path, exactly
     # as a full ingest does, whichever file the resync re-emits
+    # A shared public name's node stores only its WINNER's module, so each declarer's module is read from
+    # its own file (the Module it DEFINES): a non-winning declarer must stay visible to its importers.
     rows = writer.ro_query(
         f"MATCH (f:File)-[:DEFINES]->(d) WHERE f.id IN $fids AND ({label_pred}) "
-        f"RETURN f.path, d.qualified_name, d.module, d.private, {semantic_label('d')}, d.members",
-        {"fids": fids}).result_set
+        f"OPTIONAL MATCH (f)-[:DEFINES]->(fm:Module) "
+        f"RETURN f.path, d.qualified_name, coalesce(fm.name, d.module), d.private, {semantic_label('d')}, "
+        f"d.members", {"fids": fids}).result_set
     for path, name, module, private, label, members in sorted(rows, key=lambda r: str(r[0])):
         idx.decls.add(Target(str(name), str(module), bool(private), str(label)), list(members or []), path=str(path))
     return idx
@@ -126,11 +129,28 @@ def _displaced_caller_files(writer: GraphWriter, proj_id: str, raws: list, remov
             decls[i] = (old[0] if old else label, (old[1] if old else set()) | {d.name.rsplit(".", 1)[-1]})
             if label in TYPE_LABELS and i not in members:
                 members[i] = set(d.members)
+    # A removed module stops being visible to everything that imported it, transitively (a full ingest
+    # drops those bindings); its importers' IMPORTS edges go with it, so read them now, pre-edit.
+    removed_importers = _transitive_importer_files(writer, removed_file_ids) - set(removed_file_ids)
     if not decls and not modules:
-        return set()
+        return removed_importers
     existing = {str(i): (str(lbl), set(m or []), _module_imports(refs)) for i, lbl, m, refs in writer.ro_query(
         f"MATCH (n:{SHARED_NODE_LABEL}) WHERE n.id IN $ids RETURN n.id, {semantic_label('n')}, n.members, "
         f"n.{RESOLUTION_REFS}", {"ids": list(decls) + list(modules)}).result_set}
+
+    # Which modules declared each existing name before: a re-emitted module that NEWLY declares an existing
+    # name makes it visible where it wasn't (its importers), like a brand-new name.
+    prior: dict[str, set[str]] = {}
+    shared_ids = [i for i in decls if i in existing]
+    if shared_ids:
+        for i, m in writer.ro_query(
+                f"MATCH (f:File)-[:DEFINES]->(n:{SHARED_NODE_LABEL}) WHERE n.id IN $ids "
+                "MATCH (f)-[:DEFINES]->(m:Module) RETURN n.id, m.name", {"ids": shared_ids}).result_set:
+            prior.setdefault(str(i), set()).add(str(m))
+    declaring: dict[str, set[str]] = {}
+    for rf in raws:
+        for d in rf.decls:
+            declaring.setdefault(ids.decl_id(proj_id, d.name, rf.module, d.private), set()).add(rf.module)
 
     keys: set[str] = set()
     relabeled: list[str] = []
@@ -139,13 +159,16 @@ def _displaced_caller_files(writer: GraphWriter, proj_id: str, raws: list, remov
         if i not in existing:
             keys |= short | new_members
             continue
+        if declaring.get(i, set()) - prior.get(i, set()):
+            keys |= short
         old_label, old_members, _ = existing[i]
         if old_label != label:
             relabeled.append(i)
         keys |= old_members ^ new_members
-    out = resolution_ref_caller_files(writer, proj_id, keys, labels=DECL_LABELS)
+    out = removed_importers | resolution_ref_caller_files(writer, proj_id, keys, labels=DECL_LABELS)
     added_modules = {f"import:{m}" for i, m in modules.items() if i not in existing}
-    out |= resolution_ref_caller_files(writer, proj_id, added_modules, labels=("Module",))
+    importers = resolution_ref_caller_files(writer, proj_id, added_modules, labels=("Module",))
+    out |= importers | _transitive_importer_files(writer, importers)  # they now see what the new module imports
     if relabeled:
         out |= {str(f) for (f,) in writer.ro_query(
             f"MATCH (x)-[:{'|'.join(_SYMBOL_REF_RELS)}]->(n:{SHARED_NODE_LABEL}) WHERE n.id IN $ids "
@@ -157,6 +180,17 @@ def _displaced_caller_files(writer: GraphWriter, proj_id: str, raws: list, remov
             f"MATCH (x:Module)-[:IMPORTS*1..]->(m:{SHARED_NODE_LABEL}) WHERE m.id IN $ids "
             "MATCH (f:File)-[:DEFINES]->(x) RETURN DISTINCT f.id", {"ids": changed}).result_set}
     return out
+
+
+def _transitive_importer_files(writer: GraphWriter, file_ids) -> set[str]:
+    """Files whose module imports, transitively, a module one of `file_ids` defines."""
+    file_ids = sorted(set(file_ids))
+    if not file_ids:
+        return set()
+    return {str(f) for (f,) in writer.ro_query(
+        "MATCH (g:File)-[:DEFINES]->(m:Module) WHERE g.id IN $fids "
+        "MATCH (x:Module)-[:IMPORTS*1..]->(m) MATCH (f:File)-[:DEFINES]->(x) RETURN DISTINCT f.id",
+        {"fids": file_ids}).result_set}
 
 
 def _resolve_incremental(raws: list, proj_id: str, index: LeanIndex):

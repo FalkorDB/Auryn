@@ -132,3 +132,22 @@ def test_only_structures_get_mk_and_a_named_constructor_replaces_it():
     assert "mk" not in d["T"].members
     assert "mk" in d["P"].members
     assert "point" in d["Q"].members and "mk" not in d["Q"].members
+
+
+def test_constructor_terms_and_tactic_operands_stay_references():
+    """`⟨g, 0⟩` USES g (only a binding pattern binds); `induction n using customRec` uses customRec."""
+    d = _decls(
+        "def pair : Nat × Nat := ⟨g, 0⟩\n"
+        "theorem t (n : Nat) : True := by\n  induction n using customRec\n  obtain ⟨a, b⟩ := h\n  exact ⟨myCtor, a⟩\n"
+    )
+    assert "g" in {r.name for r in d["pair"].refs}
+    refs = {r.name for r in d["t"].refs}
+    assert {"customRec", "myCtor"} <= refs and not {"a", "b", "n"} & refs
+
+
+def test_long_binders_scan_in_linear_time():
+    import time
+    start = time.monotonic()
+    parse_source(("def f := fun " + "a" * 20000 + "\n").encode(), "X.lean")
+    parse_source(("theorem x : ∀ " + "b" * 20000 + " ∈ S, True := trivial\n").encode(), "Y.lean")
+    assert time.monotonic() - start < 2

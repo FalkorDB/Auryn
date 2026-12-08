@@ -183,3 +183,18 @@ def test_same_module_name_in_two_lake_projects_is_not_confused():
     nodes = _nodes(resolve([a, z], "lean://p", deep))
     assert nodes["onlyA"].properties["file_path"] == "a/Main.lean"
     assert nodes["onlyZ"].properties["file_path"] == "z/Main.lean"
+
+
+def test_exported_uses_stay_per_lake_root():
+    """Both a/Main and z/Main export `run` (one node; a/Main.lean wins by path): only the winner's uses
+    become its edges."""
+    a = _sf("a/Main.lean", "Main", "def run : Nat := 0\ndef fromA : Nat := 0\n", root="a")
+    z = _sf("z/Main.lean", "Main", "def run : Nat := 0\ndef fromZ : Nat := 0\n", root="z")
+    deep = DeepExport(modules={("a", "Main"), ("z", "Main")}, rows=[
+        {"m": "Main", "n": "run", "p": False, "k": "def", "s": 1, "e": 1, "u": ["fromA"], "r": "a"},
+        {"m": "Main", "n": "fromA", "p": False, "k": "def", "s": 2, "e": 2, "u": [], "r": "a"},
+        {"m": "Main", "n": "run", "p": False, "k": "def", "s": 1, "e": 1, "u": ["fromZ"], "r": "z"},
+        {"m": "Main", "n": "fromZ", "p": False, "k": "def", "s": 2, "e": 2, "u": [], "r": "z"},
+    ])
+    edges = _edges(resolve([a, z], "lean://p", deep))
+    assert ("run", "fromA") in edges and ("run", "fromZ") not in edges

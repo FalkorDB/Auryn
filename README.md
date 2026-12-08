@@ -191,7 +191,7 @@ Seventeen languages plus live SQL and Oracle schemas, all **auto-detected** by `
 
 The deep C# engine needs the [.NET SDK](https://dotnet.microsoft.com/) on `PATH`. Without it, C# falls back to tree-sitter automatically.
 
-The deep Lean engine needs [elan](https://github.com/leanprover/elan) (`lake` on `PATH` or in `~/.elan/bin`). It runs `lake build` in each Lake project: a local directory **in place**, writing the project's own `.lake/`; a git URL in a checkout kept under the cache (`lean-builds/`), so the next commit rebuilds only what changed (`AURYN_LEAN_BUILD_CACHE=0` builds in a fresh temporary copy instead). Without elan, Lean keeps the fast scanner. **The deep pass runs the project's build:** `lake build` executes the lakefile and any Lean code it builds, so enable it only for sources you trust (a git URL's code comes from that remote).
+The deep Lean engine needs [elan](https://github.com/leanprover/elan) (`lake` on `PATH` or in `~/.elan/bin`). It runs `lake build` in each Lake project: a local directory **in place**, writing the project's own `.lake/`; a git URL in a checkout kept under the cache (`lean-builds/`), so the next commit rebuilds only what changed (`AURYN_LEAN_BUILD_CACHE=0` builds in a fresh temporary copy instead). Without elan, Lean keeps the fast scanner. **The deep pass runs the project's build, and it is on by default** whenever elan is installed: `lake build` executes the lakefile and any Lean code it builds (a git URL's code comes from that remote). For a source you don't trust, ingest with `--deep off`.
 
 </details>
 

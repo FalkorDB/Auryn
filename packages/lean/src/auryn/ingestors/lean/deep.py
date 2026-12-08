@@ -84,7 +84,7 @@ def _run(cmd: list[str], cwd: Path, timeout: int) -> subprocess.CompletedProcess
                             start_new_session=os.name == "posix")
     try:
         out, err = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
+    except BaseException:  # a timeout, or the sync itself cancelled (Ctrl-C): never leave workers behind
         if os.name == "posix":
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(proc.pid, signal.SIGKILL)
@@ -96,12 +96,14 @@ def _run(cmd: list[str], cwd: Path, timeout: int) -> subprocess.CompletedProcess
 
 
 def export(workdir: str, roots: list[str], modules_by_root: dict[str, list[str]],
-           imports: dict[str, list[str]] | None = None,
-           srcdirs: dict[str, list[str]] | None = None) -> DeepExport:
+           imports: dict[str, dict[str, list[str]]] | None = None,
+           srcdirs: dict[str, list[str]] | None = None, nonempty: set[tuple[str, str]] | None = None) -> DeepExport:
     """Build each Lake project in place and export what Lean knows about its modules. `imports` (module ->
     the modules it imports) lets a module count as built only when everything it imports, transitively, is
     built too: the exporter loads the whole closure, and a stale upstream .olean would export old
-    declarations under a fresh-looking module."""
+    declarations under a fresh-looking module. `imports` is per Lake root (two projects may each have a
+    `Main`). A module counts as covered only when the exporter returned rows for it -- or it has no
+    declarations to return (`nonempty` lists the (root, module)s the scanner saw declarations in)."""
     lake = find_lake()
     out = DeepExport()
     for root in roots:
@@ -118,7 +120,7 @@ def export(workdir: str, roots: list[str], modules_by_root: dict[str, list[str]]
             if build.returncode != 0:
                 logger.warning("lean deep pass: `lake build` in %s failed; using the modules that built:\n%s",
                                root or ".", (build.stdout + build.stderr)[-2000:])
-        fresh = _Freshness(cwd, set(mods), imports or {}, (srcdirs or {}).get(root, []))
+        fresh = _Freshness(cwd, set(mods), (imports or {}).get(root, {}), (srcdirs or {}).get(root, []))
         built = [m for m in mods if fresh(m)]
         if len(built) < len(mods):
             out.incomplete.append(root)
@@ -143,8 +145,15 @@ def export(workdir: str, roots: list[str], modules_by_root: dict[str, list[str]]
             continue
         for row in rows:
             row["r"] = root
-        out.rows.extend(rows)
-        out.modules.update((root, m) for m in built)
+        exported = {r.get("m") for r in rows}
+        covered = [m for m in built if m in exported or nonempty is None or (root, m) not in nonempty]
+        if len(covered) < len(built):  # Lean built it but exported nothing for it: keep the fast pass
+            logger.warning("lean deep pass: no export for %s in %s; they keep the fast pass",
+                           sorted(set(built) - set(covered)), root or ".")
+            if root not in out.incomplete:
+                out.incomplete.append(root)
+        out.rows.extend(r for r in rows if r.get("m") in covered)
+        out.modules.update((root, m) for m in covered)
     return out
 
 

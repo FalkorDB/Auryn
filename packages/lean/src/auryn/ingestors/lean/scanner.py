@@ -313,17 +313,29 @@ def _open_entries(body: str, cur: str) -> list[str]:
 _IDENT = rf"(?:{_ATOM})"
 _BINDER_GROUP = re.compile(rf"[(\{{⦃\[]\s*((?:{_IDENT}\s+)*{_IDENT})\s*:(?!=)")  # (x y : T) {{x : T}} [i : C]
 _IMPLICIT_BARE = re.compile(rf"[{{⦃]\s*((?:{_IDENT}\s+)*{_IDENT})\s*[}}⦄]")  # {{x y}}
-_LEAD_BINDERS = re.compile(rf"(?:\bfun\b|λ|∀|∃|\bforall\b|\bexists\b|Π|Σ)\s+((?:[(⟨]?\s*{_IDENT}[\s,⟩)]*)+?)\s*(?:=>|↦|,|:)")
-_LET_LIKE = re.compile(rf"\b(?:let(?:\s+rec)?|have|let\s+mut|for)\s+({_IDENT})")
-_TACTIC_NAMES = re.compile(r"\b(?:intro|intros|rintro|obtain|rcases|cases|induction|with|generalizing|next|case)\b([^\n:=|]*)")
-_ANON_CTOR = re.compile(r"⟨([^⟩]*)⟩")
+# A binder keyword and what follows it up to `=>`/`↦`/`,`/`:`/`∈` -- a plain character class, so no
+# backtracking blow-up on a long identifier or an unfinished line. The names are then picked out of it.
+_LEAD_BINDERS = re.compile(r"(?:\bfun\b|λ|∀|∃|\bforall\b|\bexists\b|Π|Σ)([^=↦,:∈\n]*)")
+# `let x`, `let ⟨a, b⟩`, `have h`, `let rec f`, `let mut x`, `for x in`.
+_LET_LIKE = re.compile(r"\b(?:let(?:\s+rec|\s+mut)?|have|for)\s+(⟨[^⟩\n]*⟩|[^\s:=(]+)")
+# Tactics that INTRODUCE names, and only the part of the line that names them: `intro a b`, `rintro ⟨a, b⟩`,
+# `obtain ⟨a, b⟩ := ..`, `rcases h with ⟨a, b⟩`, `case tag a b =>`, `next a b =>`. (`induction n using r`,
+# `cases h` name no binders -- Lean 4 binds those in `| ctor a b =>` arms, read below.)
+_TACTIC_NAMES = (
+    re.compile(r"\b(?:intro|intros|rintro)\b([^\n:=|]*)"),
+    re.compile(r"\bobtain\s+([^:=\n]*)"),
+    re.compile(r"\brcases\b[^\n]*?\bwith\b([^\n]*)"),
+    re.compile(r"\bcase\s+\S+\s+([^=\n]*)=>"),
+    re.compile(r"\bnext\s+([^=\n]*)=>"),
+)
 _MATCH_ARM = re.compile(r"^\s*\|([^=\n]*)=>")
 
 
 def _local_names(body_lines: list[str]) -> set[str]:
     """The names a declaration binds locally (best-effort, over its comment/string-blanked lines): parameters
     and binder groups, `fun`/`λ`/`∀`/`∃` variables, `let`/`have`/`for` names, tactic-introduced names, and
-    pattern variables in `| .. =>` match arms. Used to keep a parameter `g` from binding a global `g`."""
+    pattern variables in `| .. =>` match arms -- binding PATTERNS only: an anonymous-constructor term
+    `⟨g, 0⟩` uses `g`, it doesn't bind it. Used to keep a parameter `g` from binding a global `g`."""
     text = "\n".join(body_lines)
     out: set[str] = set()
     for rx in (_BINDER_GROUP, _IMPLICIT_BARE):
@@ -332,9 +344,10 @@ def _local_names(body_lines: list[str]) -> set[str]:
     for m in _LEAD_BINDERS.finditer(text):
         out.update(re.findall(_IDENT, m.group(1)))
     for m in _LET_LIKE.finditer(text):
-        out.add(m.group(1))
-    for m in _TACTIC_NAMES.finditer(text):
-        out.update(w for w in re.findall(_IDENT, m.group(1)) if w not in _KEYWORDS)
+        out.update(re.findall(_IDENT, m.group(1)))
+    for rx in _TACTIC_NAMES:
+        for m in rx.finditer(text):
+            out.update(re.findall(_IDENT, m.group(1)))
     for ln in body_lines:
         m = _MATCH_ARM.match(ln)
         if m:
@@ -342,6 +355,4 @@ def _local_names(body_lines: list[str]) -> set[str]:
                 w = pm.group(0).lstrip(" ,(⟨[|")
                 if w and w[0].islower() and not w.startswith("."):
                     out.add(w)
-    for m in _ANON_CTOR.finditer(text):
-        out.update(re.findall(_IDENT, m.group(1)))
     return {w for w in out if w not in _KEYWORDS and w != "_"}
