@@ -200,6 +200,10 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 fn = fn.named_children[0] if fn.named_children else None
             elif t == "generic_type":                     # `F[T]` / `x.M[T]` -- descend to the base name
                 fn = fieldn(fn, "type")
+            elif t in ("index_expression", "index_list_expression"):
+                # `F[T]()` / `sets.New[string]()` / `fetch[K, V](a, b)` parse as a call_expression
+                # whose function is an index_expression or index_list_expression (#970).
+                fn = fieldn(fn, "operand")
             elif t == "qualified_type":                   # `pkg.F` / `x.M` -- the final component is the callee
                 fn = fn.named_children[-1] if fn.named_children else None
             else:
@@ -444,6 +448,8 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 if site is not None:
                     call_sites.append(site)
                 call_line = site[1] if site is not None else n.start_point[0] + 1
+                while fn is not None and fn.type in ("index_expression", "index_list_expression"):
+                    fn = fieldn(fn, "operand")
                 if fn is not None and fn.type == "identifier":
                     name = txt(fn)
                     if name == "new":
