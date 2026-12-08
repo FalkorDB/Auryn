@@ -68,7 +68,7 @@ class _Node:
 
 def resolve(files: list[SourceFile], proj_id: str, deep: DeepExport | None = None, *,
             base: DeclIndex | None = None, known_modules: set[str] | None = None,
-            known_imports: dict[str, set[str]] | None = None) -> Iterator[GraphNode | GraphEdge]:
+            known_imports: dict[tuple[str, str], set[str]] | None = None) -> Iterator[GraphNode | GraphEdge]:
     """The subgraph of `files`. A full ingest passes every file; an incremental resync (incremental.py) passes
     the files it re-emits, with `base` -- the declarations of every other file, read back from the graph --
     and `known_modules` / `known_imports`, the project's other modules and what each imports (an `import` of
@@ -109,12 +109,13 @@ def resolve(files: list[SourceFile], proj_id: str, deep: DeepExport | None = Non
     nodes.sort(key=lambda n: n.file.path)  # stable: a file's declarations keep their order
 
     index = base if base is not None else DeclIndex()
-    imports = dict(known_imports or {})
+    # what each (Lake root, module) imports: the resync base's files plus the re-emitted ones
+    imports: dict[tuple[str, str], set[str]] = {k: set(v) for k, v in (known_imports or {}).items()}
     for f in files:
-        imports[f.module] = set(imports.get(f.module, set())) | (set(f.raw.imports) & modules)
-    index.set_imports({m: {i for i in imps if i in modules} for m, imps in imports.items()})
+        imports[(f.root, f.module)] = imports.get((f.root, f.module), set()) | set(f.raw.imports)
+    index.set_imports({k: {i for i in imps if i in modules} for k, imps in imports.items()})
     for n in nodes:
-        index.add(n.target, n.decl.members if n.decl is not None else None, path=n.file.path)
+        index.add(n.target, n.decl.members if n.decl is not None else None, path=n.file.path, root=n.file.root)
     for row in aux:  # an auxiliary's uses are its declaration's: a recursive def's callees live in `f._f`
         own = index.owner(row["n"], row["m"] if row["p"] else None, row.get("r", ""))
         if own is not None:
@@ -126,7 +127,10 @@ def resolve(files: list[SourceFile], proj_id: str, deep: DeepExport | None = Non
     # Pass 1: structure.
     for f in files:
         fid, mid = ids.file_id(proj_id, f.path), ids.module_id(proj_id, f.module)
-        yield GraphNode("File", {"id": fid}, {"path": f.path, "name": f.path.rsplit("/", 1)[-1]})
+        # `_imports`: what THIS file imports (the Module node is shared by two Lake roots' same-named modules,
+        # so a resync reads each file's own imports from here -- resync bookkeeping, an underscore prop)
+        yield GraphNode("File", {"id": fid}, {"path": f.path, "name": f.path.rsplit("/", 1)[-1],
+                                              "_imports": sorted(set(f.raw.imports)) or None})
         yield GraphNode("Module", {"id": mid}, {
             "name": f.module, "qualified_name": f.module, "file_path": f.path,
             RESOLUTION_REFS: resolution_refs_value(f"import:{m}" for m in f.raw.imports)})

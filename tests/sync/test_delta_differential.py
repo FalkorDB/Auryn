@@ -1610,6 +1610,15 @@ def _build_lean(repo: GitRepo) -> list[str]:
     repo.write({"Core/Main.lean": "import Dep\n\ndef goCore : Nat := 2 + Dep.later\n"})
     shas.append(repo.commit("c33 Core/Main drops its helper: the root project's helper and its caller stay"))
 
+    # Imports are per Lake project: only Core/Main imports Dep, so the root project's Main (same module
+    # name, no imports) must not see Dep.later -- in a full ingest, or a resync re-reading it (#979).
+    top_main = "private def helper : Nat := 1\n\ndef goTop : Nat := helper\n\ndef topLater : Nat := Dep.later\n{x}"
+    repo.write({"Main.lean": top_main.format(x="")})
+    shas.append(repo.commit("c34 the root Main writes Dep.later but doesn't import Dep: no edge"))
+
+    repo.write({"Main.lean": top_main.format(x="\ndef more : Nat := 0\n")})
+    shas.append(repo.commit("c35 a caller-only edit of the root Main: still not bound through Core/Main's imports"))
+
     return shas
 
 
@@ -1793,6 +1802,8 @@ def test_lean_corpus_binds_as_claimed(tmp_path, falkordb_connection):
               ("CALLS", "decl/goCore", "decl/Dep.later", None)},
              {("CALLS", "decl/goCore", "decl/Core::Main/private/helper", None),
               ("CALLS", "decl/goCore", "decl/Main/private/helper", None)}),
+        33: ({("CALLS", "decl/goCore", "decl/Dep.later", None)}, {("CALLS", "decl/topLater", "decl/Dep.later", None)}),
+        34: (set(), {("CALLS", "decl/topLater", "decl/Dep.later", None)}),
     }
     for i, (present, absent) in expected.items():
         g = fresh_graph(falkordb_connection, "lean_claims")

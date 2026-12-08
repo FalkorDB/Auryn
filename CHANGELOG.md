@@ -189,6 +189,12 @@ All notable changes to Auryn are documented here. The format is based on
   http2.Framer.ReadFrame` now resolves end-to-end.
 
 ### Fixed
+- **Lean: imports are per Lake project (#979).** Two Lake projects in one repository may each have a
+  module `Main`; binding used one import set for both, so one project's `Main` could see what only the other
+  imported. Visibility is now keyed by (Lake project, module), an `import` resolves within the importer's own
+  project first, and a resync reads each file's own imports. Also: a `srcDir` starting with a dot
+  (`.src`) keeps it, and a Lean type's embedding keeps its parameters and result type
+  (`inductive Box {α : Type} : Type`), not just its name.
 
 - **Incremental resync: a file pulled in late re-authors shared nodes with their other definers.**
   The authored-shared engine re-closed the co-member closures over files that its displacement and

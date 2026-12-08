@@ -137,7 +137,7 @@ def test_binding_sees_only_imported_modules():
     idx = DeclIndex()
     idx.add(_t("helper", "Other"), path="Other.lean")
     idx.add(_t("helper", "Lib"), path="Lib.lean")
-    idx.set_imports({"App": {"Lib"}, "Lib": set(), "Other": set()})
+    idx.set_imports({("", "App"): {"Lib"}, ("", "Lib"): set(), ("", "Other"): set()})
     assert idx.lookup("helper", "App", [""]) == _t("helper", "Lib")  # Other.lean is earlier, but not imported
     assert idx.lookup("helper", "Nobody", [""]) is None
 
@@ -255,3 +255,17 @@ def test_root_of_decl_id_with_a_private_directory_in_the_root():
     from auryn.ingestors.lean import ids
     for root in ("vendor/private/a", "vendor/private/b"):
         assert ids.root_of_decl_id(ids.decl_id("lean://p", "h", "Main", True, root=root)) == root
+
+
+def test_import_visibility_is_per_lake_root():
+    """Two Lake roots each have a `Main`; only z/Main imports Lib. a/Main must not see Lib's declarations,
+    and an import resolves to the importer's own root first (a's `Util`, not z's)."""
+    idx = DeclIndex()
+    idx.add(_t("N.value", "Lib"), path="z/Lib.lean", root="z")
+    idx.add(_t("u", "Util"), path="a/Util.lean", root="a")
+    idx.add(_t("u", "Util"), path="z/Util.lean", root="z")
+    idx.set_imports({("a", "Main"): {"Util"}, ("z", "Main"): {"Lib", "Util"}, ("z", "Lib"): set(),
+                     ("a", "Util"): set(), ("z", "Util"): set()})
+    assert idx.lookup("N.value", "Main", [""], "a") is None
+    assert idx.lookup("N.value", "Main", [""], "z") == _t("N.value", "Lib")
+    assert ("a", "Util") in idx.visible("Main", "a") and ("z", "Util") not in idx.visible("Main", "a")
