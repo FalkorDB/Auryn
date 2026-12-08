@@ -133,6 +133,16 @@ def test_by_default_only_explicit_mentions_link(graph, tmp_path, monkeypatch):
     ]
 
 
+def test_a_line_range_links_the_innermost_symbol_holding_all_of_it(graph, tmp_path):
+    guide = ("# Ranges\nSee [the class](../app/billing.py#L3-L8), [its methods](../app/billing.py#L4-L8) "
+             "and [across](../app/billing.py#L7-L12).\n")
+    _ingest(graph, tmp_path, {**_FILES, "docs/guide.md": guide})
+    assert _mentions(graph, "Ranges") == [
+        ("app.billing", "link", "path", "../app/billing.py#L7-L12"),  # no one symbol holds it: the file
+        ("app.billing.Billing", "link", "line", "../app/billing.py#L3-L8"),  # not `charge`, which only overlaps
+    ]
+
+
 def test_a_link_wins_over_its_own_code_span_text(graph, tmp_path):
     _ingest(graph, tmp_path, {**_FILES, "docs/guide.md": "# Both\nSee [`app/orders.py`](../app/orders.py).\n"})
     assert _mentions(graph, "Both") == [("app.orders", "link", "path", "../app/orders.py")]

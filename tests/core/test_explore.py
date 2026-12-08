@@ -529,3 +529,30 @@ def test_when_no_section_names_the_symbol_the_questions_other_words_find_docs(gr
     assert '"Restore" (docs/storage.md:58)' in text
     # a bare name alone would bring every section that uses the word: no docs
     assert "docs -- " not in explore.explore(graph, "how does `helper` work", roots=[documented])
+
+
+def test_a_path_outside_the_checkout_is_never_read(tmp_path_factory, repo):
+    outside = tmp_path_factory.mktemp("outside")
+    (outside / "secret.py").write_text("TOKEN = 1\n")
+    disk = explore.Disk([repo])
+    assert disk.lines("pkg/util.py") is not None  # inside the checkout: read
+    assert disk.lines(f"../{outside.name}/secret.py") is None
+    assert disk.lines(str(outside / "secret.py")) is None
+    try:
+        (repo / "pkg" / "link.py").symlink_to(outside / "secret.py")
+    except OSError:  # Windows without the symlink privilege
+        return
+    assert disk.lines("pkg/link.py") is None  # a tracked symlink that leads out
+
+
+def test_a_line_too_long_to_show_whole_is_marked_as_cut(graph, repo):
+    body = "def long_line():\n    return '" + "x" * 530 + "'"
+    (repo / "pkg" / "longline.py").write_text(body + "\n")
+    graph.query("CREATE (:Module {id:'mll', name:'longline', file_path:'pkg/longline.py'})-[:HAS_FUNCTION]->"
+                "(:Function {id:'ll', name:'long_line', qualified_name:'pkg.longline.long_line', "
+                "signature:'long_line()', line_start:1, source:$s})", {"s": body})
+    line = body.splitlines()[1]
+    cut = f"2\t{line[:500]} … [line cut at 500 of {len(line)} chars: Read it before editing]"
+    for question in ("long_line", "pkg/longline.py"):  # a symbol's source, and a file's
+        text = explore.explore(graph, question, roots=[repo])
+        assert cut in text and line not in text

@@ -152,7 +152,7 @@ _PY_INFO = frozenset({"python", "py", "python3", "pycon", "ipython", "pyi"})
 _JS_INFO = frozenset({"js", "javascript", "jsx", "mjs", "cjs", "ts", "typescript", "tsx"})
 _PY_FROM = re.compile(r"^\s*from\s+([A-Za-z_][\w.]*)\s+import\s+(.+)$")
 _PY_IMPORT = re.compile(r"^\s*import\s+([A-Za-z_][\w.]*(?:\s+as\s+\w+)?(?:\s*,\s*[A-Za-z_][\w.]*(?:\s+as\s+\w+)?)*)\s*$")
-_JS_IMPORT = re.compile(r"""^\s*import\s+(?:type\s+)?(.+?)\s+from\s+['"][^'"]+['"]""")
+_JS_IMPORT = re.compile(r"""^\s*import\s+(?:type\s+)?(.+?)\s+from\s+['"]([^'"]+)['"]""")
 _IDENT = re.compile(r"^[A-Za-z_$][\w$]*$")
 
 
@@ -160,9 +160,10 @@ def _imports(blocks: list[tuple[int, str, list[str]]], first: int, nxt: int) -> 
     """The names the fenced code blocks opening in lines `[first, nxt)` import, de-duplicated in order:
     Python `from pkg.mod import A, B as C` -> `pkg.mod.A`, `pkg.mod.B`; `import pkg.mod` -> `pkg.mod` (a
     single `import json` names a module, not this project's code, and is skipped); JavaScript/TypeScript
-    `import X, { A, B as C } from "..."` -> `X`, `A`, `B` (a JS module path is a file, not a name).
-    A block with no info string is read as either. Relative (`from . import x`) and star imports name
-    nothing resolvable."""
+    `import X, { A, B as C } from "./mod"` -> `X`, `A`, `B` (a JS module path is a file, not a name).
+    A JS import from a package (`from "react"`, not `./` or `../`) names that package's code, not this
+    project's, and is skipped. A block with no info string is read as either. Relative
+    (`from . import x`) and star imports name nothing resolvable."""
     out: dict[str, None] = {}
     for fence_line, info, code in blocks:
         if not first <= fence_line < nxt:
@@ -198,7 +199,7 @@ def _imports(blocks: list[tuple[int, str, list[str]]], first: int, nxt: int) -> 
             m = _JS_IMPORT.match(line) if script else None
             if m:
                 clause = m.group(1).strip()
-                if clause.startswith("* as"):
+                if clause.startswith("* as") or not m.group(2).startswith((".", "/")):
                     continue
                 for part in clause.replace("{", ",").replace("}", ",").split(","):
                     name = part.strip().split(" as ")[0].strip()

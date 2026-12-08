@@ -48,7 +48,8 @@ The same shape as the HTTP and ORM seams:
    small pre-pass turns MkDocs notes and tabs (`!!! note`, `=== "Tab"`) into the prose MkDocs renders.
    It emits Documents, Sections, `HAS_SECTION` and `LINKS_TO`, and stores on each Section the names it
    marks as code: inline code spans, imports in fenced code examples (Python `from a.b import C`,
-   JS/TS `import { C } from "…"`) and links to source files. It never reads the code.
+   JS/TS `import { C } from "./mod"`; an import from a package names that package's code, so it is
+   skipped) and links to source files. It never reads the code.
 2. **Language ingestors** create every function, class, type and field, and store each symbol's doc
    comment links next to its `doc` (see "Doc comments"). *What kind of thing a name is always comes
    from the code, never from the doc.*
@@ -78,7 +79,8 @@ Matching rules:
   is imported from: `from pkg import Name` finds a re-exported `pkg.sub.Name`, never a `Name`
   elsewhere in the project, and `from typing import get_origin` never finds the project's own
   `get_origin` just because the project also has a `typing` module.
-- A link with a line fragment (`billing.py#L40`) mentions the innermost symbol on that line.
+- A link with a line fragment (`billing.py#L40`) mentions the innermost symbol on that line. A range
+  (`#L40-L52`) mentions the innermost symbol holding all of it, or the file when no one symbol does.
 
 ### Which links are on by default
 

@@ -92,14 +92,16 @@ def sync_at(writer, source, target_sha: str, *, project_name: str, repo_uri: str
     listed = [(p, b) for p, b in listed if p not in skipped]
     roots = _sphinx_roots(source, target_sha) if any(p.endswith(RST_SUFFIX) for p, _ in listed) else []
     files = []
-    labels: dict[str, tuple[str, str]] = {}  # reStructuredText `.. _label:` -> (path, section key)
+    # (Sphinx project, reStructuredText `.. _label:`) -> (path, section key): a label is its project's own.
+    labels: dict[tuple[str | None, str], tuple[str, str]] = {}
     for path, blob_sha in listed:
         try:
             data = source.read_blob(blob_sha)
             if path.endswith(RST_SUFFIX):
                 parsed, doc_labels = parse_rst_labels(data, path, _root_of(path, roots))
+                project = _project_of(path, roots)
                 for label, key in doc_labels.items():
-                    labels.setdefault(label, (path, key))
+                    labels.setdefault((project, label), (path, key))
             else:
                 parsed = parse_source(data)
             files.append((path, parsed))
@@ -108,7 +110,8 @@ def sync_at(writer, source, target_sha: str, *, project_name: str, repo_uri: str
             # target, so this sync REMOVES its prior nodes -- no keep-last-good.
             logger.warning("failed to read document %s (its graph nodes are removed this sync)", path, exc_info=True)
     # Every `:ref:` becomes a link to its label's section, or goes when no document defines the label.
-    files = [(p, _resolve_refs(d, labels) if p.endswith(RST_SUFFIX) else d) for p, d in files]
+    files = [(p, _resolve_refs(d, labels, _project_of(p, roots)) if p.endswith(RST_SUFFIX) else d)
+             for p, d in files]
 
     # Don't stamp a phantom `markdown://<project>` on a source with no documents. Still proceed when a
     # prior subgraph exists, so removing the last document cleans it up (recompute-to-empty).
@@ -302,9 +305,17 @@ def _root_of(path: str, roots: list[str]) -> str:
     return posixpath.dirname(path)
 
 
-def _resolve_refs(doc: ParsedDoc, labels: dict[str, tuple[str, str]]) -> ParsedDoc:
+def _project_of(path: str, roots: list[str]) -> str | None:
+    """The Sphinx project a document is part of: the deepest `conf.py` folder above it, or None for a
+    document under no `conf.py` (those share one set of labels)."""
+    return next((root for root in roots if not root or path.startswith(root + "/")), None)
+
+
+def _resolve_refs(doc: ParsedDoc, labels: dict[tuple[str | None, str], tuple[str, str]],
+                  project: str | None) -> ParsedDoc:
     """Turn `ref:<label>` links into repo-root links to the labelled document or section (the form
-    build_graph resolves into LINKS_TO); a label no document defines is dropped."""
+    build_graph resolves into LINKS_TO), looking the label up in the document's own Sphinx project, as
+    Sphinx does; a label no document of that project defines is dropped."""
 
     def fix(links: tuple[str, ...]) -> tuple[str, ...]:
         out: dict[str, None] = {}
@@ -312,7 +323,7 @@ def _resolve_refs(doc: ParsedDoc, labels: dict[str, tuple[str, str]]) -> ParsedD
             if not link.startswith("ref:"):
                 out.setdefault(link, None)
                 continue
-            hit = labels.get(link[4:])
+            hit = labels.get((project, link[4:]))
             if hit:
                 path, key = hit
                 out.setdefault(f"/{path}#{key}" if key else f"/{path}", None)

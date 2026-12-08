@@ -68,3 +68,17 @@ def test_a_ref_to_a_label_no_document_defines_is_dropped(graph, tmp_path):
     left on the section."""
     q = _ingest(graph, tmp_path, {"notes.rst": "Notes\n=====\n\nSee :ref:`nowhere` and :doc:`other`.\n"})
     assert q("MATCH (s:Section {name: 'Notes'}) RETURN s.links") == [[["/other.rst"]]]
+
+
+def test_a_ref_resolves_within_its_own_sphinx_project(graph, tmp_path):
+    """Two Sphinx projects (each with its own `conf.py`) both define `install`: each `:ref:` links its own
+    project's section, as Sphinx builds each project apart."""
+    guide = "Guide\n=====\n\n.. _install:\n\nInstall\n-------\n\nSteps.\n"
+    index = "Index\n=====\n\nSee :ref:`install`.\n"
+    files = {f"{p}/{name}": text for p in ("alpha", "beta")
+             for name, text in (("conf.py", "project = 'x'\n"), ("guide.rst", guide), ("index.rst", index))}
+    q = _ingest(graph, tmp_path, files)
+    assert sorted(tuple(r) for r in q("MATCH (a {name: 'Index'})-[:LINKS_TO]->(b) RETURN a.id, b.id")) == [
+        ("markdown://demo/doc/alpha/index.rst#index", "markdown://demo/doc/alpha/guide.rst#install"),
+        ("markdown://demo/doc/beta/index.rst#index", "markdown://demo/doc/beta/guide.rst#install"),
+    ]

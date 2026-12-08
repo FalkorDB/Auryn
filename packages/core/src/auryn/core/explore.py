@@ -76,7 +76,7 @@ _MAX_MOST = 5  # the types with the most subtypes given source
 _MAX_HANDLERS = 3  # an endpoint's handlers given source
 _MAX_CALL_SITES = 3  # per caller
 _MAX_NAMED = 6  # symbols named in one question
-_LINE_MAX = 500  # a longer line (minified code) is clipped
+_LINE_MAX = 500  # a longer line (minified code) is cut, and marked as cut (see _shown)
 _WHOLE = 1 << 20  # a cap no body reaches: the whole body
 _TAIL_RESERVE = 160  # room kept for the closing "+N more" or "… not shown" line
 _CUT_OVERHEAD = 200  # a cut body's title, file header and "not shown" line
@@ -105,6 +105,14 @@ class Piece:
     head: bool = False  # the declaration lines only (a type in a hierarchy list), never regrown
 
 
+def _shown(code: str) -> str:
+    """A source line as shown: whole, or cut at _LINE_MAX with a mark, so a cut line is never taken for
+    the whole line and edited from."""
+    if len(code) <= _LINE_MAX:
+        return code
+    return f"{code[:_LINE_MAX]} … [line cut at {_LINE_MAX} of {len(code)} chars: Read it before editing]"
+
+
 def _split_lines(text: str) -> list[str]:
     """The lines of `text` as the Read tool numbers them: split at "\\n" only (a form feed, a U+2028
     or a lone "\\r" inside a line starts no new one), a "\\r" before it dropped, and no empty line
@@ -117,7 +125,8 @@ def _split_lines(text: str) -> list[str]:
 
 class Disk:
     """The files a graph's paths point to, read once per answer. `roots` are the directories a
-    repo-relative path is tried under, in order."""
+    repo-relative path is tried under, in order. A path is read only where it lands inside its root once
+    `..` and symlinks are followed, so a graph path never reads a file outside the checkout."""
 
     def __init__(self, roots):
         self.roots = [Path(r) for r in dict.fromkeys(str(r) for r in roots if r)]
@@ -129,10 +138,10 @@ class Disk:
         return self._files[path]
 
     def _read(self, path: str) -> list[str] | None:
-        p = Path(path)
-        for cand in ([p] if p.is_absolute() else [r / p for r in self.roots]):
+        for root in self.roots:
             try:
-                if cand.is_file():
+                cand = (root / path).resolve()  # an absolute path stays itself, and must be under the root
+                if cand.is_relative_to(root.resolve()) and cand.is_file():
                     return _split_lines(cand.read_text(encoding="utf-8", errors="replace"))
             except OSError:
                 continue
@@ -777,7 +786,7 @@ def _file_source(path: str, disk: Disk, room: int) -> str:
     out = [f"source -- {path}, current on disk, line-numbered like Read:"]
     used = len(out[0]) + 1
     for i, code in enumerate(lines, 1):
-        text = f"{i}\t{code[:_LINE_MAX]}"
+        text = f"{i}\t{_shown(code)}"
         if used + len(text) + 1 > room - _TAIL_RESERVE:
             out.append(f"… L{i}-{len(lines)} not shown ({len(lines) - i + 1} lines): ask about a symbol "
                        "in them, or Read those lines")
@@ -910,7 +919,7 @@ def _render_piece(piece: Piece, disk: Disk, cap: int) -> _Rendered:
             out.append("…")
             continue
         code = on_disk[n - 1] if on_disk is not None else lines[n - start]
-        out.append(f"{n}\t{code[:_LINE_MAX]}")
+        out.append(f"{n}\t{_shown(code)}")
     if piece.head:
         if left_out:
             out.append(f"… declaration only; body to L{start + len(lines) - 1}")

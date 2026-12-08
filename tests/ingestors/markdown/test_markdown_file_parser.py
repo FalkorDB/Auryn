@@ -182,3 +182,16 @@ def test_fences_in_lists_spans_over_two_lines_and_html_blocks():
     (s,) = doc.sections
     assert s.imports == ("a.b.C",)
     assert s.code_spans == ("over two",)
+
+
+def test_a_js_import_from_a_package_names_none_of_the_projects_code():
+    doc = parse_source(
+        "# Usage\n"
+        "```ts\n"
+        'import { buildRouter } from "external-router";\n'
+        "import Local, { helper as h } from './local';\n"
+        "import { up } from '../up';\n"
+        "```\n"
+    )
+    (s,) = doc.sections
+    assert s.imports == ("Local", "helper", "up")  # not `buildRouter`: another package's code

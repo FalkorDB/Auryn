@@ -15,8 +15,8 @@ the symbol's own project (a shared graph holds many repos), with the matching ru
 - An import in a code example (`from app.billing import Billing`): the symbol at its full path, else the
   one with its last name inside the module it is imported from, when that is one of the project's own.
 - A path: a relative link to a code file (`[billing](../src/billing.py)`) or a code span holding one
-  (`src/billing.py`) MENTIONS that file; a link with a line fragment (`billing.py#L40`) MENTIONS the
-  innermost symbol spanning those lines instead.
+  (`src/billing.py`) MENTIONS that file; a link with a line fragment (`billing.py#L40`, `#L40-L52`)
+  MENTIONS the innermost symbol holding all those lines instead, and the file when no one symbol does.
 
 For these it reads what every ingestor writes -- a symbol's `name`, stored `qualified_name` or
 `dotted_path`, containment edges (`HAS_*`, `DEFINES`, `DEFINED_IN`), `line_start`/`line_end` and
@@ -112,15 +112,15 @@ _NOT_SYMBOLS = frozenset({
 })
 
 _CONTAINS = "(type({r}) = 'DEFINES' OR type({r}) STARTS WITH 'HAS_')"
-_IN_LINES = (
-    "n.line_start > 0 AND n.line_start <= $hi AND n.line_end >= $lo "
+_IN_LINES = (  # the symbol holds the whole range, not just a part of it
+    "n.line_start > 0 AND n.line_start <= $lo AND n.line_end >= $hi "
     f"AND {semantic_label('n')} IN $labels RETURN n.id, {semantic_label('n')}, n.line_start, n.line_end"
 )
 _NOT_SCOPE = " OR ".join(f"x:{label}" for label in SCOPE_LABELS)
 
 
 def _line_queries() -> tuple[str, ...]:
-    """The symbols spanning a line range of a file, under every way an ingestor ties a symbol to its file:
+    """The symbols holding a line range of a file, under every way an ingestor ties a symbol to its file:
     the symbol's own `file_path` (C, TypeScript); a walk down `DEFINES`/`HAS_*` from the file node that
     never enters a package or module (Python, Go, Rust, Java, C++, Bash); or a `DEFINED_IN` edge from the
     symbol or from the type that HAS it (PHP, Julia, and Kotlin/Swift/Ruby/C# methods)."""
@@ -370,7 +370,8 @@ def _resolve_link(writer: GraphWriter, href: str, from_path: str, proj: str, pat
 
 def _innermost_symbol(writer: GraphWriter, path: str, lines: tuple[int, int], proj: str,
                       owners: Owners) -> tuple[str, str] | None:
-    """The smallest symbol of `proj` in file `path` spanning `lines`, or None."""
+    """The smallest symbol of `proj` in file `path` holding all of `lines`, or None: a range no one
+    symbol holds links the file."""
     lo, hi = lines
     best: tuple[int, str, str] | None = None
     params = {"p": path, "lo": lo, "hi": hi, "labels": list(SYMBOL_LABELS)}
