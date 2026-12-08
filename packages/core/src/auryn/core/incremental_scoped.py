@@ -137,6 +137,11 @@ class ScopedSpec:
     # narrowing: only symbols ADDED/REMOVED by a changed file (id diff vs the graph) drive the
     # reverse-dep closure -- editing a body or adding a symbol pulls no callers (ADR 0002-v2 / 0005).
     defined_symbol_ids: Callable[[object, str], list[tuple[str, str]]] | None = None
+    # Optional OVER-approximation of ids a parsed file may define that `defined_symbol_ids` can't name
+    # exactly (a Go method, whose owner type's kind/arity live in another file). Used ONLY to seek the
+    # existing definers of a symbol a changed file newly co-defines; never for removal detection, which
+    # needs exact ids. A candidate naming no graph node is inert.
+    co_definer_candidate_ids: Callable[[object, str], Iterable[str]] | None = None
     # The subset of `provenance_rels` that owns a node's DEFINITION data (props, lateral edges,
     # children). The rest (e.g. C's DECLARES) own only the provenance edge itself -- a file that
     # merely DECLARES a symbol must not drag that symbol's definition-owned edges into the read-back
@@ -544,6 +549,7 @@ def incremental_sync_authored(
     # a symbol pulls no callers.
     with phase("parse"):
         changed_parsed = [(p, parse_file(source.read_blob(path_to_hash[p]), p)) for p in changed_present]
+    new_ids: set[str] = set()
     if spec.defined_symbol_ids is not None:
         new_ids = {nid for _, r in changed_parsed for nid, _ in spec.defined_symbol_ids(r, proj_id)}
         removed_syms = [(nid, lbl) for nid, lbl in _defined_nodes(writer, spec, changed_file_ids) if nid not in new_ids]
@@ -577,6 +583,16 @@ def incremental_sync_authored(
             key_to_sid = {k: sid for sid, k in scope_id_to_key.items()}
             removed_set = set(removed_file_ids)
             emit_ids = (set(changed_file_ids) | {key_to_sid[k] for k in affected_keys if k in key_to_sid}) - removed_set
+            # A changed file that NEWLY defines a symbol another file already defines (a second `fn main`, a
+            # same-id function in a file added later) has no DEFINES edge yet for the seed below to follow:
+            # seek the existing definers by the parsed ids instead, so the shared node re-reduces as in full.
+            seek_ids = set(new_ids)
+            if spec.co_definer_candidate_ids is not None:
+                seek_ids.update(i for _, r in changed_parsed for i in spec.co_definer_candidate_ids(r, proj_id))
+            late = _definer_file_ids(writer, spec, seek_ids) - emit_ids - removed_set
+            emit_ids |= late
+            affected_keys |= {scope_id_to_key[f] for f in late
+                              if f in scope_id_to_key and scope_id_to_key[f] not in changed_keys}
             # Monotonic fixpoint: emit_ids only grows and is bounded by the file count, so it always
             # terminates -- no arbitrary round cap that could truncate a long cross-file chain and leave
             # the last type's impl file unpulled (PR #13 review). Cross-file IMPLEMENTS edges need no
@@ -802,6 +818,24 @@ def _cocontributor_file_ids(writer: GraphWriter, spec: ScopedSpec, node_ids: lis
     rows = writer.ro_query(
         f"MATCH (f:File)-[:{rel}]->(n:{SHARED_NODE_LABEL}) WHERE n.id IN $nids RETURN DISTINCT f.id",
         {"nids": list(node_ids)},
+    ).result_set
+    return {str(r[0]) for r in rows}
+
+
+def _definer_file_ids(writer: GraphWriter, spec: ScopedSpec, node_ids) -> set[str]:
+    """File ids that DEFINE any of `node_ids` (program-global symbol ids, aggregation nodes excluded). An
+    id-index seek; empty when nothing is passed."""
+    if not spec.definition_rels or not node_ids:
+        return set()
+    defn = "|".join(spec.definition_rels)
+    agg_filter = " AND NONE(l IN labels(s) WHERE l IN $agg)" if spec.aggregation_labels else ""
+    params = {"ids": sorted(node_ids)}
+    if spec.aggregation_labels:
+        params["agg"] = list(spec.aggregation_labels)
+    rows = writer.ro_query(
+        f"MATCH (s:{SHARED_NODE_LABEL}) WHERE s.id IN $ids{agg_filter} "
+        f"MATCH (f:File)-[:{defn}]->(s) RETURN DISTINCT f.id",
+        params,
     ).result_set
     return {str(r[0]) for r in rows}
 

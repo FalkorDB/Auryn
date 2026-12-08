@@ -229,11 +229,13 @@ def test_doc_property_reaches_nodes():
 # -- local-variable / parameter receivers ---------------------------------------------------
 
 def _calls_from(edges, method_tail):
-    """{to_id_tail: props} of the CALLS edges leaving the method whose id ends with `method_tail`."""
+    """{to_id_tail: props} of the CALLS edges leaving the method whose id ends with `method_tail`, without the
+    call-site `lines`, which the call-line tests pin (#950)."""
     out = {}
     for e in edges:
         if e.rel_type == "CALLS" and e.from_key["id"].endswith(method_tail):
-            out[e.to_key["id"].replace(_PROJ + "/package/", "")] = e.properties or {}
+            out[e.to_key["id"].replace(_PROJ + "/package/", "")] = {
+                k: v for k, v in (e.properties or {}).items() if k != "lines"}
     return out
 
 
@@ -700,3 +702,40 @@ def test_methods_sharing_a_lowercased_id_emit_one_node():
     assert len(methods) == 1
     assert methods[0].properties["name"] == "run"
     assert methods[0].properties["linkage_key"] == "extern://java/p.T#run"
+
+def test_a_calls_edge_carries_every_call_site_line_of_its_target():
+    # #950: one edge per (caller, target) with the line of each site's callee identifier -- a method name on
+    # a continuation line, and a bare call plus two receivers' calls (distinct call shapes) unioned.
+    _, edges = _resolve({
+        "G.java": (
+            "public class G {\n"                             # 1
+            "  int run() { return 1; }\n"                    # 2
+            "  int caller(G a) {\n"                          # 3
+            "    int x = a\n"                                # 4
+            "        .run();\n"                              # 5
+            "    return x + run()\n"                         # 6: bare call
+            "      + this.run()\n"                           # 7: `this` receiver
+            "      + a.run();\n"                             # 8: typed-parameter receiver
+            "  }\n"
+            "}\n"
+        ),
+    })
+    calls = _edges(edges, "CALLS")
+    # Each call shape sits on its own line, so dropping any one of them changes `lines`.
+    assert calls[("~.class.g.method.caller(g)", "~.class.g.method.run()")]["lines"] == [5, 6, 7, 8]
+
+
+def test_a_type_two_files_define_is_defined_by_both_and_its_calls_carry_no_lines():
+    """Javac rejects a repeated FQN, source trees still carry one: the first file by path wins the node, the
+    other keeps a File-DEFINES->type edge (what a resync follows to re-reduce it), and with no single body the
+    CALLS carry `lines: None` -- in the deep pass's locations too (multi_file)."""
+    dup = "package p;\nclass Dup {\n%s  int f() { return g(); }\n  int g() { return 1; }\n}\n"
+    files = {"p/A.java": dup % "", "p/B.java": dup % "\n"}
+    nodes, edges = _resolve(files)
+    assert sum(1 for n in nodes if n.key["id"].endswith("p.class.dup")) == 1
+    assert {k for k in _edges(edges, "DEFINES") if k[1] == "p.class.dup"} == {
+        ("~/file/p/A.java", "p.class.dup"), ("~/file/p/B.java", "p.class.dup")}
+    assert _edges(edges, "CALLS")[("p.class.dup.method.f()", "p.class.dup.method.g()")]["lines"] is None
+    raw = [parse_source(src.encode(), path) for path, src in files.items()]
+    locs = resolution.callable_locations(raw, _PROJ)
+    assert locs and all(loc.multi_file for loc in locs)

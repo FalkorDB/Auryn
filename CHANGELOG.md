@@ -53,6 +53,25 @@ All notable changes to Auryn are documented here. The format is based on
   members through a typedef, default construction (`Foo x;`), or the right overload (the first by id
   wins). C++ methods carry no `linkage_key`, so a member placeholder does not heal across
   repositories.
+- **Call-site evidence for every language (#950).** A CALLS edge now carries `lines`, the sorted
+  1-based lines of the call sites that produced it (capped at 20), in Rust, Go, Java, Kotlin,
+  TypeScript, C#, PHP, C, C++, CUDA, Bash, Julia, Ruby, Swift and PL/SQL -- before, only Python
+  wrote them, so `ask` and compact `locate` could cite a call site
+  (`call L733: ...`) only for Python callers. The line is the callee identifier's (the method name
+  on a continuation line, the last segment of `a::b::f()`), and calls of one target merge into one
+  edge. The deep passes keep it too: the shared SCIP resolver (Rust, Go, Java, TypeScript, C++)
+  records each resolved reference's line, and the Roslyn extractor each invocation's. A caller id
+  defined in more than one file (Rust's collapsed `mod tests` functions, Go `init`, C# partial
+  methods, a C function defined twice) gets `lines: null` instead: a line means nothing without its
+  file. PL/SQL also stores `site_code`, as Python does for module-level callers, since its routines
+  have no `line_start`. On FalkorDB every C, Bash and Python edge and all but 109 of 13,771 Rust
+  fast edges carry lines; every sampled Rust and C line contains the callee's name, and 99.6% of
+  rust-analyzer deep-edge lines do (the rest are real `Index`/`Deref` operator calls and
+  `use ... as` aliases). Not covered: the optional PL/SQL C++ accelerator (`plsql_accel`) reports
+  no call positions, so with it installed PL/SQL edges carry none; and C++ template calls
+  (`f<int>()`) are still not captured at all. An existing graph gains `lines` as its files change;
+  to refresh it all at once, `auryn forget` the repo (this drops its graph, embeddings included)
+  and ingest it again.
 - **GraphQL seam — new `auryn-graphql` plugin (#951).** A client's GraphQL operation now links to
   the resolver that serves it, across languages and repos. Each schema root field
   (`Query`/`Mutation`/`Subscription`) is an `APIEndpoint` keyed by its coordinate (`route`
@@ -128,6 +147,8 @@ All notable changes to Auryn are documented here. The format is based on
 ### Fixed
 - **Python: a call through a module-level alias reaches the real function.** A re-export by assignment (`execute = utils.execute` in neutron's `agent/common/utils.py`) stopped Jedi's `goto` at the assignment, so `utils.execute(...)` got no `CALLS` edge. The deep pass now binds such a call where a direct call to the alias's right-hand side would (so a decorated function, or a project alias of a stdlib name, gets the same edge as calling it directly), only when the alias is `name = dotted.name` or a plain `name = other` (`run = real`, `start = _impl`) at module scope in a project file with a single value, through a chain of up to four such aliases. Locals, `self.x` callbacks, branch-dependent aliases and the stdlib's own aliases are left as before, so they never get a guessed edge.
 - **Python: the deep pass no longer drops edges when Jedi processes share a cold cache.** parso writes its on-disk parse cache in place, so one Jedi process (a pool worker, or an editor's language server) could read a typeshed stub's cache file while another was still writing it. The read raised `EOFError`, and the call being resolved silently lost its `CALLS` edge, so which edges went missing depended on timing (seen as a flaky CI test on a fresh runner). An unreadable cache file is now a cache miss and parso parses the source again.
+- **Swift: a call on the right of a binary operator is no longer dropped.** tree-sitter-swift parses
+  `return a + helper()` as a call whose callee is `a + helper`, so `helper` got no CALLS edge.
 - **Java: a call on a local variable or parameter resolves on its declared type.** `Store s = …;
   s.put(x)` used to edge to whichever project method was named `put`, or to nothing when the project
   had none. The fast pass now types an identifier receiver the way Java looks it up: a local or
@@ -162,6 +183,12 @@ All notable changes to Auryn are documented here. The format is based on
   These callers are found through the resolution refs every callable now records (shared with Rust).
   An existing graph picks up the new call resolution as its files change; to refresh it all at once,
   `auryn forget` the repo (this drops its graph, embeddings included) and ingest it again.
+- **Incremental resync: a file that newly defines an existing symbol id re-reduces it as a full
+  build does.** The co-definer closure followed only DEFINES edges already in the graph, so a file
+  added (or edited) to define a second `fn main`, a same-id Rust function or a C function another
+  file already defines never pulled the existing definer in: the shared node took the new file's
+  props, where a full recompute keeps the first definer's. The closure now also seeks the existing
+  definers of every symbol id the changed files parse to. Found by a new Rust differential step.
 - **C#: a call on a local variable resolves through the variable's type, never its name.** The
   tree-sitter pass made `var client = new HttpClient(); client.GetAsync(url)` a call of
   `extern://csharp/client.GetAsync` (the variable name as the type), and bound an untyped
@@ -343,6 +370,9 @@ All notable changes to Auryn are documented here. The format is based on
   unchanged.
 
 ### Changed
+- **Third-party notices for the viewer's VivaGraphJS bundle.** The full licenses of the libraries
+  bundled into `vivagraph.min.js` (ngraph.*, w-gl, amator) now ship next to it in `auryn-core`, a new
+  `THIRD_PARTY_NOTICES.md` lists the vendored code, and the README credits VivaGraphJS by Andrei Kashcha.
 - **BREAKING (MCP output): `locate` returns compact text by default**, not JSON. A client that
   parses the old structured records must pass `format="json"` to `locate` to get the full-record
   view back. Interactive agents get the cheaper compact text automatically.

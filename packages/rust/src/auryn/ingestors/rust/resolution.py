@@ -597,6 +597,13 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
             type_by_id, caller_crate_id, workspace_crates)
         if cal.id in shared_refs:
             path_refs = sorted(shared_refs[cal.id])
+            # Its definers' CALLS merge onto one edge per target, and a line means nothing without its file:
+            # carry no call-site lines rather than one definer's (whichever wrote last). None, not an omitted
+            # key: the writer merges props (`SET r += ...`), so only an explicit null clears lines an edge
+            # kept from when this id had one definer.
+            for it in call_items:
+                if isinstance(it, GraphEdge) and it.rel_type == "CALLS":
+                    it.properties["lines"] = None
         for it in _emit_callable_node(cal, _real_linkage(cal, cal_crate, dotted_by_id, type_by_id),
                                       unresolved_calls, path_refs):
             if _once(it):
@@ -1392,6 +1399,9 @@ def _resolve_calls(cal: _Callable, type_fields, type_index, function_index, meth
 
     items: list[GraphNode | GraphEdge] = []
     emitted: set[str] = set()
+    # One CALLS edge per (caller, target), carrying the line of every call site that reached it (`lines`,
+    # sorted, capped at _MAX_CALL_LINES) -- the call-site evidence ask/locate/get_context cite (#950).
+    edge_lines: dict[str, set[int]] = {}
     unresolved = cal.raw.unresolved_macro_calls  # macro-internal calls never produce an edge
     path_refs: set[str] = set()
     for call in cal.raw.calls:
@@ -1414,8 +1424,10 @@ def _resolve_calls(cal: _Callable, type_fields, type_index, function_index, meth
             # keyed by its cross-repo linkage, reached by an ordinary CALLS edge (ADR 0004). A
             # later ingest of the defining repo heals the edge onto the real node (core reconcile).
             if hit.eid in emitted:
+                edge_lines.get(hit.eid, set()).update(call.lines)
                 continue
             emitted.add(hit.eid)
+            edge_lines[hit.eid] = set(call.lines)
             if hit.eid not in emitted_externs:
                 emitted_externs.add(hit.eid)
                 items.append(GraphNode(hit.label, {"id": hit.eid}, {
@@ -1426,12 +1438,24 @@ def _resolve_calls(cal: _Callable, type_fields, type_index, function_index, meth
                                    {"resolution": "external", **hit.extra}))
             continue
         target_id, target_label, extra = hit
-        if target_id == cal.id or target_id in emitted:
+        if target_id == cal.id:
+            continue
+        if target_id in emitted:
+            edge_lines.get(target_id, set()).update(call.lines)
             continue
         emitted.add(target_id)
+        edge_lines[target_id] = set(call.lines)
         items.append(GraphEdge("CALLS", cal.label, {"id": cal.id}, target_label, {"id": target_id},
                                {"resolution": "name", **extra}))
+    for item in items:
+        if isinstance(item, GraphEdge) and item.rel_type == "CALLS":
+            item.properties["lines"] = sorted(edge_lines[item.to_key["id"]])[:_MAX_CALL_LINES]
     return items, unresolved, sorted(path_refs)
+
+
+# Cap on call-site lines stored per CALLS edge (as the Python ingestor caps them): enough to cite every site of
+# a normal call relationship, bounded so a generated/huge function can't bloat one edge.
+_MAX_CALL_LINES = 20
 
 
 def _depends_on(source_label: str, source_id: str, type_texts, type_index, skip_type_id: str | None,

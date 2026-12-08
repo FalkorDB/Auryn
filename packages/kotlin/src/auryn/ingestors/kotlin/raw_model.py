@@ -45,6 +45,9 @@ class RawCall:
     resolving against a field/param's declared type over a same-name coincidence. Kotlin has no
     `new`: a receiver-less capitalized call that names a project type is resolved as that type's
     constructor by resolution.py (no is_new flag needed)."""
+    lines: list[int] = field(default_factory=list)
+    """1-based line of the callee identifier at every call site with this call's shape (one RawCall stands for
+    all of them, see collect_calls), in source order -- the CALLS edge's `lines` call-site evidence."""
 
 
 @dataclass

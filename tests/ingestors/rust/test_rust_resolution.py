@@ -1725,3 +1725,27 @@ def test_a_path_from_a_crate_root_does_not_reach_into_another_parent_module():
     assert (f"{app}.fn.e()", f"{dep}.fn.top()") in calls
     assert (f"{app}.fn.g()", f"{dep}/module/outer.util.fn.helper()") in calls
     assert (f"{app}.fn.h()", "extern://rust/dep::util::helper") in calls  # read as `dep::util`, not `u`
+
+
+def test_a_calls_edge_carries_every_call_site_line_of_its_target():
+    # #950: one edge per (caller, target), with the line of every call site's callee identifier --
+    # a method name on a continuation line, a turbofish, and two call shapes of one target unioned.
+    nodes, edges = _resolve({
+        "lib.rs": (
+            "pub struct S;\n"                                   # 1
+            "impl S {\n"                                        # 2
+            "    pub fn run(&self) -> i32 { 1 }\n"              # 3
+            "}\n"                                               # 4
+            "pub fn helper<T>() -> i32 { 1 }\n"                 # 5
+            "pub fn caller(s: S) -> i32 {\n"                    # 6
+            "    let a = helper::<u8>();\n"                     # 7
+            "    let b = crate::helper::<u8>();\n"              # 8
+            "    let c = s\n"                                   # 9
+            "        .run();\n"                                 # 10
+            "    a + b + c + helper::<u16>()\n"                 # 11
+            "}\n"
+        ),
+    })
+    calls = _edges(edges, "CALLS")
+    assert calls[("~.fn.caller(s)", "~.fn.helper()")]["lines"] == [7, 8, 11]
+    assert calls[("~.fn.caller(s)", "~.struct.s.method.run()")]["lines"] == [10]
