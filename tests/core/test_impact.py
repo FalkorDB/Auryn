@@ -325,3 +325,16 @@ def test_symbols_in_ranges_reports_mapped_paths(graph):
     syms, mapped = symbols_in_ranges(graph, {"orders/db.py": [(10, 12)], "config.yaml": [(1, 2)]})
     assert {s["name"] for s in syms} == {"get_connection"}
     assert mapped == {"orders/db.py"}  # config.yaml mapped nothing
+
+
+def test_symbols_in_ranges_maps_a_symbol_the_file_defines(graph):
+    # Rust attaches functions and methods as File -DEFINES-> symbol, with no file_path on the symbol
+    graph.query(
+        "CREATE (f:File {path:'graph/attrs.rs'}), "
+        "(fn:Function {id:'rust://g/attrs.get_all_attrs', name:'get_all_attrs', line_start:30, line_end:44}), "
+        "(caller:Function {id:'rust://g/q.run', name:'run', file_path:'graph/q.rs', line_start:1, line_end:9}) "
+        "CREATE (f)-[:DEFINES]->(fn), (caller)-[:CALLS]->(fn)"
+    )
+    report = impact_of_diff(graph, {"graph/attrs.rs": [(31, 31)]})
+    assert [s["name"] for s in report["changed_symbols"]] == ["get_all_attrs"]
+    assert report["impact"]["direct_callers"] == ["run"]
