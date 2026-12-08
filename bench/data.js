@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796729281204,
+  "lastUpdate": 1796739847156,
   "repoUrl": "https://github.com/FalkorDB/Auryn",
   "entries": {
     "Auryn benchmarks": [
@@ -8076,6 +8076,255 @@ window.BENCHMARK_DATA = {
           {
             "name": "Hook startup — Wall time (not gated)",
             "value": 0.2638,
+            "unit": "s"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "34807727+Naseem77@users.noreply.github.com",
+            "name": "Naseem Ali",
+            "username": "Naseem77"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "06522a3d54c11b916b8593b72e0edd0c45e50d55",
+          "message": "fix(python): don't turn @mock.patch test decorators into PATCH endpoints (#955)\n\n* Don't turn @mock.patch test decorators into PATCH endpoints\n\nVerb decorators on a mock receiver, or whose first argument isn't a URL path,\nare no longer read as routes.\n\n* Skip only whole mock names, so an app called mock_app keeps its routes\n\nThe mock-receiver check matched any name containing \"mock\", which also\ndropped real routes on objects like mock_app or hammock. Match whole names\n(mock, mocker, respx, *_mock) instead.\n\n* Add a CHANGELOG entry\n\n* Check only the immediate receiver for a test double, keep prefix-relative paths\n\nReview follow-up. The mock check walked the whole receiver chain, so\nmock.router.get('/users') and api.mock.get('/x') lost their routes. It\nnow looks at the object the verb is called on, as a bare name,\nunittest.mock, or a self./cls. attribute.\n\nThe leading-slash rule dropped real routes that a router prefix\ncompletes, like @router.get('{item_id}') under APIRouter(prefix='/item')\nor a Flask blueprint's bp.route('items'). Only a dotted Python name such\nas 'pkg.mod.func' is now rejected as a path.\n\n* Reject a dotted path only on patch, so items.json routes stay\n\nReview follow-up. The dotted-name rule dropped real prefix-relative\nroutes such as bp.route('items.json') or router.get('v1.users'). It now\napplies only to the patch verb, where a dotted string is a mock.patch\ntarget like 'nova.utils.execute'. The changelog also lists cls. among\nthe test-double receivers.\n\n* Match test doubles by known names, not any *_mock suffix\n\nReview follow-up. A router named api_mock lost its routes because every\nname ending in _mock counted as a test double. Only known names count\nnow: mock, mocker, respx, respx_mock, requests_mock, httpx_mock.\n\n* Filter test-double receivers on verb calls only, so a Flask route on an app named mock stays\n\n* Match a dotted patch target with isidentifier(), so non-ASCII names count\n\n* Match test-double names case-sensitively; note the router.patch(\"items.json\") trade-off\n\n---------\n\nCo-authored-by: Gal Shubeli <galshubeli93@gmail.com>",
+          "timestamp": "2026-12-08T16:21:37+02:00",
+          "tree_id": "41dc8c49fb9ca0ae60b4ba3f35ebc3d3f7acbdee",
+          "url": "https://github.com/FalkorDB/Auryn/commit/06522a3d54c11b916b8593b72e0edd0c45e50d55"
+        },
+        "date": 1796739845947,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Deep pass (SCIP) — DB read queries",
+            "value": 164,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB records read",
+            "value": 16229,
+            "unit": "records"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB items written",
+            "value": 713,
+            "unit": "items"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB write queries",
+            "value": 70,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — CPU instructions",
+            "value": 2235706463,
+            "unit": "instr"
+          },
+          {
+            "name": "Deep pass (SCIP) — Python peak memory",
+            "value": 3752632,
+            "unit": "bytes"
+          },
+          {
+            "name": "Deep pass (SCIP) — Wall time (not gated)",
+            "value": 1.6692,
+            "unit": "s"
+          },
+          {
+            "name": "Embeddings — DB read queries",
+            "value": 36,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — DB records read",
+            "value": 7448,
+            "unit": "records"
+          },
+          {
+            "name": "Embeddings — DB items written",
+            "value": 1069,
+            "unit": "items"
+          },
+          {
+            "name": "Embeddings — DB write queries",
+            "value": 109,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — CPU instructions",
+            "value": 331480916,
+            "unit": "instr"
+          },
+          {
+            "name": "Embeddings — Python peak memory",
+            "value": 3000431,
+            "unit": "bytes"
+          },
+          {
+            "name": "Embeddings — Wall time (not gated)",
+            "value": 0.3682,
+            "unit": "s"
+          },
+          {
+            "name": "Cold ingest — DB read queries",
+            "value": 284,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — DB records read",
+            "value": 24292,
+            "unit": "records"
+          },
+          {
+            "name": "Cold ingest — DB items written",
+            "value": 51116,
+            "unit": "items"
+          },
+          {
+            "name": "Cold ingest — DB write queries",
+            "value": 307,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — CPU instructions",
+            "value": 6594409754,
+            "unit": "instr"
+          },
+          {
+            "name": "Cold ingest — Python peak memory",
+            "value": 23381285,
+            "unit": "bytes"
+          },
+          {
+            "name": "Cold ingest — Wall time (not gated)",
+            "value": 5.0417,
+            "unit": "s"
+          },
+          {
+            "name": "Agent queries (MCP) — Answer size",
+            "value": 116895,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — DB read queries",
+            "value": 166,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — DB records read",
+            "value": 48232,
+            "unit": "records"
+          },
+          {
+            "name": "Agent queries (MCP) — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "Agent queries (MCP) — DB write queries",
+            "value": 0,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — CPU instructions",
+            "value": 497680718,
+            "unit": "instr"
+          },
+          {
+            "name": "Agent queries (MCP) — Python peak memory",
+            "value": 4160468,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — Wall time (not gated)",
+            "value": 0.5576,
+            "unit": "s"
+          },
+          {
+            "name": "One-commit resync — DB read queries",
+            "value": 191,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — DB records read",
+            "value": 28242,
+            "unit": "records"
+          },
+          {
+            "name": "One-commit resync — DB items written",
+            "value": 72,
+            "unit": "items"
+          },
+          {
+            "name": "One-commit resync — DB write queries",
+            "value": 80,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — CPU instructions",
+            "value": 1696091957,
+            "unit": "instr"
+          },
+          {
+            "name": "One-commit resync — Python peak memory",
+            "value": 3412141,
+            "unit": "bytes"
+          },
+          {
+            "name": "One-commit resync — Wall time (not gated)",
+            "value": 1.2033,
+            "unit": "s"
+          },
+          {
+            "name": "No-op resync — DB read queries",
+            "value": 29,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — DB records read",
+            "value": 47,
+            "unit": "records"
+          },
+          {
+            "name": "No-op resync — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "No-op resync — DB write queries",
+            "value": 0,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — CPU instructions",
+            "value": 735930971,
+            "unit": "instr"
+          },
+          {
+            "name": "No-op resync — Python peak memory",
+            "value": 219189,
+            "unit": "bytes"
+          },
+          {
+            "name": "No-op resync — Wall time (not gated)",
+            "value": 0.136,
+            "unit": "s"
+          },
+          {
+            "name": "Hook startup — CPU instructions",
+            "value": 981765741,
+            "unit": "instr"
+          },
+          {
+            "name": "Hook startup — Wall time (not gated)",
+            "value": 0.2536,
             "unit": "s"
           }
         ]
