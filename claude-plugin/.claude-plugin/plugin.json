@@ -9,6 +9,7 @@
   "homepage": "https://github.com/FalkorDB/Auryn",
   "repository": "https://github.com/FalkorDB/Auryn",
   "license": "MIT",
+  "icon": "./.claude-plugin/icon.png",
   "keywords": [
     "code-graph",
     "knowledge-graph",
