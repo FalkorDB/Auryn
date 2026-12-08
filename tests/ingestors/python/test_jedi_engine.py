@@ -677,13 +677,21 @@ def test_a_torn_parso_cache_file_is_a_cache_miss_not_a_lost_edge(tmp_path, monke
         parso.cache.parser_cache.update(saved)
 
 
-def test_a_parso_without_the_private_cache_loader_leaves_the_ingestor_importable(monkeypatch):
-    """The torn-cache patch wraps a private parso function. A parso release without it must cost
-    only the patch, not the import of the Python ingestor."""
-    import parso.cache
+def test_a_parso_without_the_private_cache_loader_leaves_the_ingestor_importable():
+    """The torn-cache patch wraps a private parso function and runs when jedi_engine is imported.
+    A parso release without that function must cost only the patch, not the import of the Python
+    ingestor. A fresh interpreter, so the import really runs (here it already happened)."""
+    import os
+    import subprocess
+    import sys
 
-    from auryn.ingestors.python import jedi_engine
-
-    monkeypatch.delattr(parso.cache, "_load_from_file_system")
-    jedi_engine._tolerate_torn_parso_cache()  # no AttributeError
-    assert not hasattr(parso.cache, "_load_from_file_system")
+    code = (
+        "import parso.cache\n"
+        "if hasattr(parso.cache, '_load_from_file_system'):\n"
+        "    del parso.cache._load_from_file_system\n"
+        "import auryn.ingestors.python.jedi_engine\n"
+        "assert not hasattr(parso.cache, '_load_from_file_system')\n"
+    )
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)}
+    done = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0, done.stderr
