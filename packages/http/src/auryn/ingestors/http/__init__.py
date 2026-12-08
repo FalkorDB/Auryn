@@ -11,6 +11,6 @@ from auryn.ingestors.http.stitch import run as _run
 # already exist when it matches callers to handlers. With the default order, `http-endpoints` sorted
 # alphabetically BEFORE `java-routes`/`python-routes` and ran first, so a route declared by an enrichment
 # (not by a language ingestor, e.g. C#) wouldn't resolve to its callers on a fresh single-pass ingest.
-register_graph_enrichment(GraphEnrichment(name="http-endpoints", run=_run, order=200))
+register_graph_enrichment(GraphEnrichment(name="http-endpoints", run=_run, order=200, pure=True))
 
 __all__ = ["_run"]

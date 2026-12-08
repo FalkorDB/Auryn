@@ -70,9 +70,10 @@ def test_search_code_returns_semantic_hits(falkordb_connection, graph, monkeypat
     assert top["id"] == "f1" and top["kind"] == "Function"
     assert top["qualified_name"] == "db.connect"
     assert "connection" in top["snippet"].lower()
-    # id is pivotable into the structural tools
-    ctx = _call_tool(server, "get_context", {"node_id": top["id"]})
-    assert ctx.is_error is False
+    # id is pivotable into the structural tools -- hydrate it with get_entities
+    hydrated = _call_tool(server, "get_entities", {"ids": [top["id"]]})
+    assert hydrated.is_error is False
+    assert hydrated.structured_content["entities"][0]["id"] == "f1"
 
 
 def test_search_code_lexical_mode_needs_no_model(falkordb_connection, graph, monkeypatch):
@@ -132,7 +133,7 @@ def test_run_cypher_strips_embedding_from_returned_entities(falkordb_connection,
         "CREATE (:Function {id:'f1', name:'connect', source:'def connect(): ...', "
         "embedding:[0.1, 0.2, 0.3], _fingerprint:'abc'})"
     )
-    server = create_server(falkordb_connection, graph.name)
+    server = create_server(falkordb_connection, graph.name, tools="all")
 
     content = _call_tool(server, "run_cypher", {"query": "MATCH (n:Function) RETURN n"}).structured_content
     node = next(n for n in content["nodes"] if n["id"] == "f1")

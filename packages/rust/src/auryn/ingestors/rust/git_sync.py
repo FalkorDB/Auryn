@@ -32,6 +32,19 @@ from auryn.ingestors.rust.schema import NODE_SCHEMAS
 logger = logging.getLogger(__name__)
 
 
+def _record_deep_unavailable(writer, proj_id: str, reason: str, sha: str) -> None:
+    """`GraphWriter.record_deep_unavailable`, skipped on an older auryn-core that lacks it (a plugin-only
+    upgrade), and a failed write is only logged: the reason is an auryn_status hint and must never cost
+    the tree-sitter fallback."""
+    record = getattr(writer, "record_deep_unavailable", None)
+    if record is None:
+        return
+    try:
+        record(proj_id, reason, sha)
+    except Exception:
+        logger.warning("Could not record why the deep pass is unavailable for %s", proj_id, exc_info=True)
+
+
 @dataclass
 class SyncStats:
     nodes_added: int = 0
@@ -153,11 +166,14 @@ def _deep_sync_at(writer, source, target_sha: str, files, proj_id: str, project_
         with source.working_tree(target_sha) as workdir:
             scip_bytes = rust_analyzer.run_scip(str(workdir))
     except rust_analyzer.RustAnalyzerUnavailable as exc:
-        # Don't roll a newer concurrent revision back to this one via the fast fallback: no-op if moved.
-        live = moved()
-        if live is not None:
-            return SyncStats(commit_sha=live, elapsed_seconds=time.monotonic() - started)
         logger.warning("rust deep pass unavailable (%s); falling back to tree-sitter", exc)
+        # Why this project stays at depth "fast", for auryn_status (it shows the reason while depth is "fast").
+        _record_deep_unavailable(writer, proj_id, str(exc), target_sha)
+        # No-op on a same-commit upgrade -- the fast graph the fallback would rebuild is already here --
+        # and never roll a newer concurrent revision back; else None builds the fast graph (as Go/Java).
+        live = moved()
+        if live is not None or is_upgrade:
+            return SyncStats(commit_sha=live or target_sha, elapsed_seconds=time.monotonic() - started)
         return None
 
     locations = resolution.callable_locations(files, proj_id)

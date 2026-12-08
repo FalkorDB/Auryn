@@ -25,15 +25,20 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import subprocess
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
 import git
-
 from auryn.core import generated
+from auryn.core.dep_policy import effective_excluded_dirs
 from auryn.core.local_source import log_skipped_generated
-from auryn.core.source_filter import SourceFilter
+from auryn.core.source_filter import (
+    SourceFilter,
+    is_storable_path,
+    log_skipped_unstorable,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -62,32 +67,53 @@ def refuse_option_like(rev: str) -> None:
 
 
 def parse_name_status(out: str, suffix: str) -> dict:
-    """Parse `git diff --name-status -M` output into {modified, added, deleted, renamed} of
+    """Parse `git diff -M --name-status -z` output into {modified, added, deleted, renamed} of
     `suffix` paths -- shared by GitRepoCache (commit-to-commit) and the working-tree source
     (worktree-vs-base). A rename crossing the suffix boundary degrades to add/delete of the
-    matching side."""
+    matching side.
+
+    `-z` because without it git C-quotes any path with a non-ASCII byte under the default
+    core.quotePath (`café.ts` -> `"caf\\303\\251.ts"`), which then failed the suffix match: such
+    files silently dropped out of every incremental change set. With `-z` paths come raw, NUL-
+    separated: `STATUS\\0path\\0`, or `STATUS\\0old\\0new\\0` for a rename/copy. A path that can't be
+    stored (a non-UTF-8 name, which the full listing skips too: see is_storable_path) is then left
+    out here as well -- it would otherwise reach graph queries as an id the client can't encode."""
     modified: list[str] = []
     added: list[str] = []
     deleted: list[str] = []
     renamed: list[tuple[str, str]] = []
-    for line in out.splitlines():
-        parts = line.split("\t")
-        code = parts[0][0] if parts and parts[0] else ""
-        if code == "R" and len(parts) >= 3:
-            old_p, new_p = parts[1], parts[2]
-            if old_p.endswith(suffix) and new_p.endswith(suffix):
+
+    def keep(p: str) -> bool:
+        return p.endswith(suffix) and is_storable_path(p)
+
+    tokens = out.split("\0")
+    i = 0
+    while i < len(tokens):
+        status = tokens[i]
+        if not status:  # trailing separator (or blank output)
+            i += 1
+            continue
+        code = status[0]
+        if code in ("R", "C"):
+            old_p, new_p = (tokens[i + 1:i + 3] + ["", ""])[:2]
+            i += 3
+            if code == "R" and keep(old_p) and keep(new_p):
                 renamed.append((old_p, new_p))
-            elif old_p.endswith(suffix):
+            elif code == "R" and keep(old_p):
                 deleted.append(old_p)
-            elif new_p.endswith(suffix):
+            elif keep(new_p):  # a copy only adds its destination
                 added.append(new_p)
-        elif len(parts) >= 2 and parts[1].endswith(suffix):
-            if code in ("A", "C"):
-                added.append(parts[1])
-            elif code == "D":
-                deleted.append(parts[1])
-            else:  # M, T (type change) -> re-process content
-                modified.append(parts[1])
+            continue
+        path = tokens[i + 1] if i + 1 < len(tokens) else ""
+        i += 2
+        if not keep(path):
+            continue
+        if code == "A":
+            added.append(path)
+        elif code == "D":
+            deleted.append(path)
+        else:  # M, T (type change) -> re-process content
+            modified.append(path)
     return {"modified": modified, "added": added, "deleted": deleted, "renamed": renamed}
 
 
@@ -98,6 +124,18 @@ def repos_cache_dir(cache_root: Path | None = None) -> Path:
     rather than in any one ingestor so nothing in core has to import an ingestor to
     find it."""
     return (cache_root or cache_home()) / "repos"
+
+
+def clean_git_env() -> dict:
+    """The environment with Git's location overrides removed, so a `git` subprocess honors the repository
+    and work tree it is given instead of an inherited GIT_DIR / GIT_WORK_TREE / GIT_INDEX_FILE /
+    GIT_OBJECT_DIRECTORY / GIT_COMMON_DIR / GIT_NAMESPACE -- all set inside a git hook, one of Auryn's
+    triggers."""
+    env = dict(os.environ)
+    for var in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+                "GIT_COMMON_DIR", "GIT_NAMESPACE"):
+        env.pop(var, None)
+    return env
 
 
 class GitRepoCache:
@@ -186,10 +224,14 @@ class GitRepoCache:
         detect_generated = generated.detection_enabled()
         files: list[tuple[str, str]] = []
         skipped: list[tuple[str, str]] = []
+        unstorable: list[str] = []
         for item in commit.tree.traverse():
             if item.type != "blob":
                 continue
             if not self._filter.allows(item.path):  # user include/exclude (dirs + suffixes)
+                continue
+            if not is_storable_path(item.path):  # a non-UTF-8 name (GitPython: surrogateescape)
+                unstorable.append(item.path)
                 continue
             if detect_generated:
                 # Read only the head -- a generator banner is at the top -- so this stays cheap.
@@ -201,13 +243,16 @@ class GitRepoCache:
             files.append((item.path, item.hexsha))
         if skipped:
             log_skipped_generated(sorted(skipped))
+        log_skipped_unstorable(sorted(unstorable))
         self._blob_cache[sha] = files
         return files
 
     def list_files(self, sha: str, suffix: str, excluded_dir_names: set[str]) -> list[tuple[str, str]]:
         """Every blob at `sha` whose path ends with `suffix`, excluding anything under a directory
         named in `excluded_dir_names` -- returns (relative_path, blob_sha) pairs. A cheap suffix/dir
-        filter over the cached one-time tree traversal (`_all_files`)."""
+        filter over the cached one-time tree traversal (`_all_files`). With dependency ingestion on
+        (AURYN_INGEST_DEPS), dependency dirs (vendor, node_modules, ...) are kept."""
+        excluded_dir_names = effective_excluded_dirs(excluded_dir_names)
         return [
             (path, blob_sha) for path, blob_sha in self._all_files(sha)
             if path.endswith(suffix) and not (excluded_dir_names & set(path.split("/")[:-1]))
@@ -221,6 +266,7 @@ class GitRepoCache:
         counterpart of `list_files`, over the same cached one-time tree traversal."""
         from auryn.core.registry import glob_matches
 
+        excluded_dir_names = effective_excluded_dirs(excluded_dir_names)
         return [
             (path, blob_sha) for path, blob_sha in self._all_files(sha)
             if glob_matches(path, patterns) and not (excluded_dir_names & set(path.split("/")[:-1]))
@@ -243,7 +289,7 @@ class GitRepoCache:
         repo = git.Repo(str(self._path))
         for sha in (old_sha, new_sha):  # `old_sha` is read back from the graph: never an option
             refuse_option_like(sha)
-        out = repo.git.diff("-M", "--name-status", old_sha, new_sha)
+        out = repo.git.diff("-M", "--name-status", "-z", old_sha, new_sha)
         return parse_name_status(out, suffix)
 
     def materialize(self, sha: str, dest_dir: Path) -> None:
@@ -263,7 +309,31 @@ class GitRepoCache:
             repo.archive(archive, treeish=sha)
             archive.seek(0)
             with tarfile.open(fileobj=archive) as tar:
-                tar.extractall(dest, filter="data")
+                # Leave out a non-UTF-8 name (see is_storable_path), as the listing does: a deep pass
+                # would only trip on it, and macOS/Windows can't even create it.
+                members, unstorable = [], []
+                for m in tar:
+                    (members if is_storable_path(m.name) else unstorable).append(m)
+                log_skipped_unstorable(sorted(m.name for m in unstorable))
+                tar.extractall(dest, members=members, filter="data")
+
+    def checkout_into(self, sha: str, dest_dir: Path) -> Path:
+        """Bring the PERSISTENT directory `dest_dir` to the tree at `sha` and return it -- for a deep pass whose
+        build state should outlive one sync (Lean's `.lake/`), where `working_tree`'s fresh temp copy would
+        rebuild from cold every time. Only the files that differ from the last checkout into `dest_dir` are
+        rewritten (an unchanged file keeps its mtime, so an incremental build stays incremental), files gone
+        from the tree are deleted, and anything untracked -- the build output -- is left alone. The index that
+        tracks it sits beside the directory (`<dest_dir>.index`), and the bare cache's HEAD is not touched.
+        The caller serialises concurrent use of one `dest_dir`."""
+        refuse_option_like(sha)
+        dest = Path(dest_dir)
+        dest.mkdir(parents=True, exist_ok=True)
+        env = {**clean_git_env(), "GIT_INDEX_FILE": str(dest.parent / f"{dest.name}.index")}
+        cmd = ["git", f"--git-dir={self._path}", f"--work-tree={dest}", "read-tree", "--reset", "-u", sha]
+        run = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
+        if run.returncode != 0:
+            raise git.GitCommandError(cmd, run.returncode, run.stderr, run.stdout)
+        return dest
 
     @contextmanager
     def working_tree(self, sha: str) -> Iterator[Path]:
