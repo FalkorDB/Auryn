@@ -271,6 +271,10 @@ def _abandon(pool) -> None:
     multiprocessing restarts the forkserver on its next use."""
     procs = list((getattr(pool, "_processes", None) or {}).values())
     manager = getattr(pool, "_executor_manager_thread", None)
+    # Why the pool stopped, read before anything is killed: an exit code of None is a worker alive
+    # but stuck, a negative one a worker killed by that signal (-9: the OOM killer, say), and no
+    # workers at all is a pool whose workers never started.
+    logger.warning("Jedi worker pool stalled; worker exit codes: %s", _exit_codes(procs))
     pool.shutdown(wait=False, cancel_futures=True)
     for proc in procs:
         try:
@@ -294,6 +298,18 @@ def _abandon(pool) -> None:
         manager.join(_ABANDON_GRACE_SECONDS)
         if manager.is_alive():
             logger.warning("Jedi worker pool did not shut down; the process may not exit on its own")
+
+
+def _exit_codes(procs) -> str:
+    """`pid 101: None, pid 102: -9` for the log line `_abandon` writes, or `no workers`."""
+    parts = []
+    for proc in procs:
+        try:
+            code = proc.exitcode
+        except Exception as exc:  # a Process we can no longer poll
+            code = f"unknown ({exc})"
+        parts.append(f"pid {getattr(proc, 'pid', '?')}: {code}")
+    return ", ".join(parts) or "no workers"
 
 
 def _forkserver_in_use_elsewhere(manager, procs) -> bool:

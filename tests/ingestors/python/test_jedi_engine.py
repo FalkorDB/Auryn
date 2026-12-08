@@ -738,3 +738,37 @@ def test_abandoning_a_pool_signals_only_workers_still_alive():
 
     jedi_engine._abandon(_Pool())
     assert signalled == [2]
+
+
+def test_abandoning_a_pool_logs_each_workers_exit_code(caplog):
+    """The log says why the pool stopped: None is a worker alive but stuck, a negative code a
+    worker killed by a signal, and an empty table a pool whose workers never started."""
+    import logging
+
+    from auryn.ingestors.python import jedi_engine
+
+    class _Proc:
+        def __init__(self, pid, exitcode):
+            self.pid, self.exitcode = pid, exitcode
+
+        def is_alive(self):
+            return self.exitcode is None
+
+        def kill(self):
+            pass
+
+    def _pool(procs):
+        class _Pool:
+            _processes = dict(enumerate(procs))
+            _executor_manager_thread = None
+
+            def shutdown(self, wait=True, cancel_futures=False):
+                pass
+
+        return _Pool()
+
+    with caplog.at_level(logging.WARNING, logger=jedi_engine.logger.name):
+        jedi_engine._abandon(_pool([_Proc(101, None), _Proc(102, -9)]))
+        jedi_engine._abandon(_pool([]))
+    assert "worker exit codes: pid 101: None, pid 102: -9" in caplog.text
+    assert "worker exit codes: no workers" in caplog.text
