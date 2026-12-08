@@ -189,6 +189,7 @@ All notable changes to Auryn are documented here. The format is based on
   http2.Framer.ReadFrame` now resolves end-to-end.
 
 ### Fixed
+- **Python: `@mock.patch(...)` test decorators are no longer read as HTTP PATCH endpoints.** The route parser took any verb-named attribute call as a route, so `@mock.patch("nova.utils.execute")` became an `APIEndpoint` `PATCH nova.utils.execute`, and an OpenStack graph got hundreds of them. A verb decorator called directly on a test double (`mock`, `unittest.mock`, `mocker`, `respx`, `respx_mock`, `requests_mock`, `httpx_mock`, or a `self.` or `cls.` attribute with one of those names) is skipped, and a dotted Python name like `"pkg.mod.func"` is not taken as a `PATCH` route path. Names match whole, and only the immediate receiver counts, so `mock_app.get`, `api_mock.get`, `mock.router.get` and `api.mock.get` keep their routes, as does a path without a leading slash (`"{item_id}"`, `"items.json"` on a non-PATCH verb) that a router prefix completes.
 - **Lean: imports are per Lake project (#979).** Two Lake projects in one repository may each have a
   module `Main`; binding used one import set for both, so one project's `Main` could see what only the other
   imported. Visibility is now keyed by (Lake project, module), an `import` resolves within the importer's own
