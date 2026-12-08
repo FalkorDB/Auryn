@@ -36,8 +36,13 @@ def _tolerate_torn_parso_cache() -> None:
     on a cold cache. parso lets that EOFError / UnpicklingError escape, Jedi passes it up, and the
     call being resolved silently lost its edge: which edges went missing depended on timing. On a
     miss parso parses the source again, so the answer no longer depends on the cache.
-    Installed on import, so the forkserver and every worker started from it carry it."""
-    load = parso.cache._load_from_file_system
+    Installed on import, so the forkserver and every worker started from it carry it. The function
+    is private to parso: a release without it skips the patch (a torn file then fails as before)
+    rather than breaking the import of this module."""
+    load = getattr(parso.cache, "_load_from_file_system", None)
+    if load is None:
+        logger.debug("parso.cache._load_from_file_system is gone; torn cache files aren't tolerated")
+        return
     if getattr(load, "_auryn_tolerant", False):
         return
 
