@@ -137,7 +137,7 @@ def test_binding_sees_only_imported_modules():
     idx = DeclIndex()
     idx.add(_t("helper", "Other"), path="Other.lean")
     idx.add(_t("helper", "Lib"), path="Lib.lean")
-    idx.set_imports({"App": {"Lib"}, "Lib": set(), "Other": set()})
+    idx.set_imports({("", "App"): {"Lib"}, ("", "Lib"): set(), ("", "Other"): set()})
     assert idx.lookup("helper", "App", [""]) == _t("helper", "Lib")  # Other.lean is earlier, but not imported
     assert idx.lookup("helper", "Nobody", [""]) is None
 
@@ -217,3 +217,55 @@ def test_declarer_members_are_keyed_by_file_not_module():
     z = _sf("z/Main.lean", "Main", "structure S where\n  b : Nat\n", root="z")
     per = set(_nodes(resolve([a, z], "lean://p"))["S"].properties["_declarer_members"])
     assert {"a/Main.lean\ta", "z/Main.lean\tb"} <= per and not any(e.startswith("Main\t") for e in per)
+
+
+def test_private_declarations_of_same_named_modules_in_two_lake_projects_stay_apart():
+    """#974: `a/Main.lean` and `z/Main.lean` (two Lake projects) each declare a private `helper`. Lean keeps
+    them apart; so must the graph: two nodes, and each file's `go` calls its own."""
+    src = "private def helper : Nat := 0\ndef go{} : Nat := helper\n"
+    a = _sf("a/Main.lean", "Main", src.format("A"), root="a")
+    z = _sf("z/Main.lean", "Main", src.format("Z"), root="z")
+    items = list(resolve([a, z], "lean://p"))
+    helpers = [n for n in _nodes(items).values() if n.properties.get("name") == "helper"]
+    assert len({n.key["id"] for n in helpers}) == 2
+    calls = {(e.from_key["id"], e.to_key["id"]) for e in items if isinstance(e, GraphEdge) and e.rel_type == "CALLS"}
+    by_file = {n.properties["file_path"]: n.key["id"] for n in helpers}
+    assert ("lean://p/decl/goA", by_file["a/Main.lean"]) in calls
+    assert ("lean://p/decl/goZ", by_file["z/Main.lean"]) in calls
+
+
+def test_private_owner_found_in_another_lake_root():
+    """A deep use of a private constant from another Lake project still binds: the caller's root first, then
+    any other root declaring privates in that module."""
+    from auryn.ingestors.lean.binding import DeclIndex, Target
+    idx = DeclIndex()
+    t = Target("helper", "Lib", True, "Function", "z")
+    idx.add(t, path="z/Lib.lean")
+    assert idx.owner("helper", "Lib", "a") == t
+    assert idx.owner("helper._f", "Lib", "a") == t
+
+
+def test_root_of_decl_id_with_a_root_holding_double_colons():
+    from auryn.ingestors.lean import ids
+    i = ids.decl_id("lean://p", "helper", "Main", True, root="a::b/Core")
+    assert ids.root_of_decl_id(i) == "a::b/Core"
+
+
+def test_root_of_decl_id_with_a_private_directory_in_the_root():
+    from auryn.ingestors.lean import ids
+    for root in ("vendor/private/a", "vendor/private/b"):
+        assert ids.root_of_decl_id(ids.decl_id("lean://p", "h", "Main", True, root=root)) == root
+
+
+def test_import_visibility_is_per_lake_root():
+    """Two Lake roots each have a `Main`; only z/Main imports Lib. a/Main must not see Lib's declarations,
+    and an import resolves to the importer's own root first (a's `Util`, not z's)."""
+    idx = DeclIndex()
+    idx.add(_t("N.value", "Lib"), path="z/Lib.lean", root="z")
+    idx.add(_t("u", "Util"), path="a/Util.lean", root="a")
+    idx.add(_t("u", "Util"), path="z/Util.lean", root="z")
+    idx.set_imports({("a", "Main"): {"Util"}, ("z", "Main"): {"Lib", "Util"}, ("z", "Lib"): set(),
+                     ("a", "Util"): set(), ("z", "Util"): set()})
+    assert idx.lookup("N.value", "Main", [""], "a") is None
+    assert idx.lookup("N.value", "Main", [""], "z") == _t("N.value", "Lib")
+    assert ("a", "Util") in idx.visible("Main", "a") and ("z", "Util") not in idx.visible("Main", "a")

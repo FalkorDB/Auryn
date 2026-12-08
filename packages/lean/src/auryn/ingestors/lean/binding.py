@@ -26,6 +26,9 @@ class Target:
     module: str  # the module that defines it
     private: bool
     label: str
+    # A private declaration's Lake project (the directory holding its lakefile); "" for a public one. Two
+    # projects may each have a module `Main` with its own private `helper`, which Lean keeps apart.
+    root: str = ""
 
 
 class DeclIndex:
@@ -37,30 +40,35 @@ class DeclIndex:
     as a full ingest does, whatever order they were added in."""
 
     def __init__(self) -> None:
-        self._public: dict[str, list[tuple[str, Target]]] = {}  # name -> [(declaring file path, target)]
-        self.private: dict[tuple[str, str], Target] = {}  # (module, name) -> target
+        # name -> [(declaring file path, target, the declaring file's Lake root)]
+        self._public: dict[str, list[tuple[str, Target, str]]] = {}
+        self.private: dict[tuple[str, str, str], Target] = {}  # (root, module, name) -> target
+        self._private_roots: dict[str, set[str]] = {}  # module -> the Lake roots declaring privates in it
         self._members: dict[Target, set[str]] = {}  # a type -> its constructor / field names
-        # module -> the modules it imports (directly); None = unknown (no import restriction applies)
-        self.imports: dict[str, set[str]] | None = None
-        self._visible: dict[str, set[str]] = {}
+        # (Lake root, module) -> the module names it imports (directly); None = unknown (no restriction)
+        self.imports: dict[tuple[str, str], set[str]] | None = None
+        self._roots_of: dict[str, set[str]] = {}  # module name -> the Lake roots that have such a module
+        self._visible: dict[tuple[str, str], set[tuple[str, str]]] = {}
 
     @property
     def public(self) -> dict[str, Target]:
         """The winner (first declarer by path) of every public name."""
         return {name: decls[0][1] for name, decls in self._public.items()}
 
-    def add(self, target: Target, members: list[str] | None = None, path: str = "") -> None:
-        """Register a declaration from the file at `path`. A private name is unique to its module."""
+    def add(self, target: Target, members: list[str] | None = None, path: str = "", root: str = "") -> None:
+        """Register a declaration from the file at `path`. A private name is unique to its Lake root and
+        module."""
         if target.private:
-            key = (target.module, target.name)
+            key = (target.root, target.module, target.name)
             if key in self.private:
                 return
             self.private[key] = target
+            self._private_roots.setdefault(target.module, set()).add(target.root)
         else:
             decls = self._public.setdefault(target.name, [])
-            if any(t == target for _, t in decls):
+            if any(t == target and r == root for _, t, r in decls):
                 return
-            decls.append((path, target))
+            decls.append((path, target, root))
             decls.sort(key=lambda pt: pt[0])
         if members:
             self._members.setdefault(target, set(members))
@@ -68,38 +76,48 @@ class DeclIndex:
     def members(self, target: Target) -> set[str]:
         return self._members.get(target, set())
 
-    def set_imports(self, imports: dict[str, set[str]]) -> None:
+    def set_imports(self, imports: dict[tuple[str, str], set[str]]) -> None:
         """Restrict binding to what a module can see: itself and everything it imports, transitively (Lean
-        makes no other module's declarations visible). Modules outside the project don't appear here."""
+        makes no other module's declarations visible). Keyed by (Lake root, module): two Lake projects may
+        each have a `Main` with different imports. An `import X` written in root `r` means `r`'s own `X`
+        when it has one, else any root's `X` (a Lake dependency in the same repo). Modules outside the
+        project don't appear here."""
         self.imports = imports
+        self._roots_of = {}
+        for r, m in imports:
+            self._roots_of.setdefault(m, set()).add(r)
         self._visible = {}
 
-    def visible(self, module: str) -> set[str] | None:
+    def visible(self, module: str, root: str = "") -> set[tuple[str, str]] | None:
         if self.imports is None:
             return None
-        if module not in self._visible:
-            seen, stack = {module}, [module]
+        start = (root, module)
+        if start not in self._visible:
+            seen, stack = {start}, [start]
             while stack:
-                for m in self.imports.get(stack.pop(), ()):
-                    if m not in seen:
-                        seen.add(m)
-                        stack.append(m)
-            self._visible[module] = seen
-        return self._visible[module]
+                r, m = stack.pop()
+                for imp in self.imports.get((r, m), ()):
+                    targets = {(r, imp)} if r in self._roots_of.get(imp, ()) else \
+                        {(r2, imp) for r2 in self._roots_of.get(imp, ())}
+                    for t in targets - seen:
+                        seen.add(t)
+                        stack.append(t)
+            self._visible[start] = seen
+        return self._visible[start]
 
-    def get(self, name: str, module: str) -> Target | None:
-        """The declaration `name` names when written in `module`: its own private one first, as Lean does,
-        then the first declarer (by path) among the modules `module` can see."""
-        hit = self.private.get((module, name))
+    def get(self, name: str, module: str, root: str = "") -> Target | None:
+        """The declaration `name` names when written in `module` of Lake root `root`: its own private one
+        first, as Lean does, then the first declarer (by path) among the (root, module)s it can see."""
+        hit = self.private.get((root, module, name))
         if hit is not None:
             return hit
-        vis = self.visible(module)
-        for _path, t in self._public.get(name, ()):
-            if vis is None or t.module in vis:
+        vis = self.visible(module, root)
+        for _path, t, r in self._public.get(name, ()):
+            if vis is None or (r, t.module) in vis:
                 return t
         return None
 
-    def lookup(self, written: str, module: str, scopes: list[str]) -> Target | None:
+    def lookup(self, written: str, module: str, scopes: list[str], root: str = "") -> Target | None:
         """Bind a written name as Lean's name resolution does, innermost scope first: each enclosing
         namespace (`scopes`, longest first), then each `open`ed one, then the root. A `T.ctor` / `T.field`
         that is no declaration of its own binds the type `T`. `_root_.x` names the root `x` only. An open
@@ -121,24 +139,27 @@ class DeclIndex:
                 elif kind == "-" and head in names.split(",") or kind == "+" and head not in names.split(","):
                     continue
             full = f"{ns}.{name}" if ns else name
-            hit = self.get(full, module)
+            hit = self.get(full, module, root)
             if hit is not None:
                 return hit
             owner_name, _, last = full.rpartition(".")
             if owner_name:
-                owner = self.get(owner_name, module)
+                owner = self.get(owner_name, module, root)
                 if owner is not None and last in self.members(owner):
                     return owner
         return None
 
-    def owner(self, name: str, module: str | None) -> Target | None:
+    def owner(self, name: str, module: str | None, root: str = "") -> Target | None:
         """The declaration an elaborated constant belongs to: itself, else its nearest ancestor -- an
         auxiliary (`f._f`, `f.match_1`, `f.eq_1`), a constructor or a projection (`T.mk`, `T.key`) belongs to
-        `f` / `T`. `module` is set for a private constant (its defining module), None for a public one."""
+        `f` / `T`. `module` is set for a private constant (its defining module), None for a public one. A
+        private constant is looked up in `root` (the user's Lake root) first, then in any other root that
+        declares privates in that module -- the constant may live in another Lake project."""
+        roots = [root] + sorted(self._private_roots.get(module, set()) - {root}) if module is not None else []
         cur = name
         while cur:
             if module is not None:
-                hit = self.private.get((module, cur))
+                hit = next((t for r in roots if (t := self.private.get((r, module, cur))) is not None), None)
             else:
                 decls = self._public.get(cur)
                 hit = decls[0][1] if decls else None

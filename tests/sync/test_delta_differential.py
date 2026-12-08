@@ -1462,9 +1462,10 @@ def _build_lean(repo: GitRepo) -> list[str]:
     module dropping an import an untouched importer relied on (c17); then a binding through a non-winning
     declarer (c19), a deleted module hiding names from a transitive importer (c20), an existing name gaining a
     declarer an unresolved user can see (c22), a new module exposing names two imports up (c24), a
-    non-winning declarer's own members surviving a caller-only resync (c26) and changing (c27), and a module
-    dropping a name others still declare (c28), and a name written through a renaming open whose target
-    appears (c30)."""
+    non-winning declarer's own members surviving a caller-only resync (c26) and changing (c27), a module
+    dropping a name others still declare (c28), a name written through a renaming open whose target
+    appears (c30), and two Lake projects' same-named modules each keeping their own private declaration,
+    also when bound again untouched (c31-c33)."""
     shas = []
     lib = ("namespace Lib\n\nprivate def secret (n : Nat) : Nat := n\n\n"
            "def helper (n : Nat) : Nat := secret n + 1\n\nstructure Box where\n  val : Nat\n{extra}\nend Lib\n{tail}")
@@ -1591,6 +1592,44 @@ def _build_lean(repo: GitRepo) -> list[str]:
 
     repo.write({"RenLib.lean": "def N2.other : Nat := 0\n\ndef N2.x : Nat := 1\n"})
     shas.append(repo.commit("c30 RenLib adds N2.x: RenUse's renamed `y` (untouched) binds it"))
+
+    # A Lake project (Core/, which has a lakefile) and the repository root (outside any Lake project) each
+    # with a module `Main` and its own private
+    # `helper`: Lean keeps them apart, so the graph must too (#974). Core/Main also names `Dep.later`,
+    # which its import Dep doesn't declare yet; c32 adds it, so untouched Core/Main is bound again and its
+    # helper must come back from the graph with its project; c33 drops that helper.
+    core_main = "import Dep\n\nprivate def helper : Nat := 2\n\ndef goCore : Nat := helper + Dep.later\n"
+    repo.write({"Main.lean": "private def helper : Nat := 1\n\ndef goTop : Nat := helper\n",
+                "Core/Main.lean": core_main,
+                "Core/Dep.lean": "def Dep.now : Nat := 0\n"})
+    shas.append(repo.commit("c31 Main and Core/Main each declare a private helper: two nodes, each called by its own"))
+
+    repo.write({"Core/Dep.lean": "def Dep.now : Nat := 0\n\ndef Dep.later : Nat := 1\n"})
+    shas.append(repo.commit("c32 Dep gains Dep.later: untouched Core/Main, bound again, keeps its own helper"))
+
+    repo.write({"Core/Main.lean": "import Dep\n\ndef goCore : Nat := 2 + Dep.later\n"})
+    shas.append(repo.commit("c33 Core/Main drops its helper: the root project's helper and its caller stay"))
+
+    # Imports are per Lake project: only Core/Main imports Dep, so the root project's Main (same module
+    # name, no imports) must not see Dep.later -- in a full ingest, or a resync re-reading it (#979).
+    top_main = "private def helper : Nat := 1\n\ndef goTop : Nat := helper\n\ndef topLater : Nat := Dep.later\n{x}"
+    repo.write({"Main.lean": top_main.format(x="")})
+    shas.append(repo.commit("c34 the root Main writes Dep.later but doesn't import Dep: no edge"))
+
+    repo.write({"Main.lean": top_main.format(x="\ndef more : Nat := 0\n")})
+    shas.append(repo.commit("c35 a caller-only edit of the root Main: still not bound through Core/Main's imports"))
+
+    # A per-FILE import change the module-level check can't see: the root Main already imports B, so when
+    # Core/Main switches A -> B the shared Module node's imports look unchanged. Core/Top (untouched, imports
+    # Core/Main) must flip from AA.v to BB.v (#982).
+    repo.write({"Core/A.lean": "def AA.v : Nat := 0\n", "Core/B.lean": "def BB.v : Nat := 0\n",
+                "Core/Main.lean": "import A\n\ndef goCore : Nat := 2\n",
+                "Core/Top.lean": "import Main\n\ndef topA : Nat := AA.v\n\ndef topB : Nat := BB.v\n",
+                "Main.lean": "import B\n\nprivate def helper : Nat := 1\n\ndef goTop : Nat := helper\n"})
+    shas.append(repo.commit("c36 Core/Main imports A (Core/Top sees AA.v); the root Main imports B"))
+
+    repo.write({"Core/Main.lean": "import B\n\ndef goCore : Nat := 2\n"})
+    shas.append(repo.commit("c37 Core/Main switches A -> B: untouched Core/Top now sees BB.v, not AA.v"))
 
     return shas
 
@@ -1764,6 +1803,21 @@ def test_lean_corpus_binds_as_claimed(tmp_path, falkordb_connection):
         27: (set(), {("CALLS", "decl/onlyY", "decl/Shared.y", None)}),
         28: (set(), {("CALLS", "decl/useRen", "decl/N2.x", None)}),
         29: ({("CALLS", "decl/useRen", "decl/N2.x", None)}, set()),
+        30: ({("CALLS", "decl/goTop", "decl/Main/private/helper", None),
+              ("CALLS", "decl/goCore", "decl/Core::Main/private/helper", None)},
+             {("CALLS", "decl/goCore", "decl/Main/private/helper", None)}),
+        31: ({("CALLS", "decl/goTop", "decl/Main/private/helper", None),
+              ("CALLS", "decl/goCore", "decl/Core::Main/private/helper", None),
+              ("CALLS", "decl/goCore", "decl/Dep.later", None)},
+             {("CALLS", "decl/goCore", "decl/Main/private/helper", None)}),
+        32: ({("CALLS", "decl/goTop", "decl/Main/private/helper", None),
+              ("CALLS", "decl/goCore", "decl/Dep.later", None)},
+             {("CALLS", "decl/goCore", "decl/Core::Main/private/helper", None),
+              ("CALLS", "decl/goCore", "decl/Main/private/helper", None)}),
+        33: ({("CALLS", "decl/goCore", "decl/Dep.later", None)}, {("CALLS", "decl/topLater", "decl/Dep.later", None)}),
+        34: (set(), {("CALLS", "decl/topLater", "decl/Dep.later", None)}),
+        35: ({("CALLS", "decl/topA", "decl/AA.v", None)}, {("CALLS", "decl/topB", "decl/BB.v", None)}),
+        36: ({("CALLS", "decl/topB", "decl/BB.v", None)}, {("CALLS", "decl/topA", "decl/AA.v", None)}),
     }
     for i, (present, absent) in expected.items():
         g = fresh_graph(falkordb_connection, "lean_claims")

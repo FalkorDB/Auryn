@@ -12,6 +12,7 @@ import contextlib
 import json
 import logging
 import os
+import posixpath
 import re
 import signal
 import subprocess
@@ -71,8 +72,12 @@ _SRC_DIR = re.compile(r"""\bsrcDir\s*(?::=|=)\s*"([^"]+)\"""")
 def src_dirs(lakefile_text: str) -> list[str]:
     """The library source directories a lakefile configures (`srcDir := "src"` in lakefile.lean,
     `srcDir = "src"` in lakefile.toml), normalised; empty = Lake's default (the project dir itself)."""
-    return sorted({d.strip("./").rstrip("/") for d in _SRC_DIR.findall(lakefile_text) if d.strip("./")},
-                  key=len, reverse=True)
+    out = set()
+    for d in _SRC_DIR.findall(lakefile_text):
+        norm = posixpath.normpath(d.replace("\\", "/")).lstrip("/")  # `./src/` -> `src`; `.src` stays `.src`
+        if norm and norm != ".":
+            out.add(norm)
+    return sorted(out, key=len, reverse=True)
 
 
 def module_of(path: str, roots: list[str], srcdirs: dict[str, list[str]] | None = None) -> str:

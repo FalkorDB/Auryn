@@ -68,7 +68,7 @@ class _Node:
 
 def resolve(files: list[SourceFile], proj_id: str, deep: DeepExport | None = None, *,
             base: DeclIndex | None = None, known_modules: set[str] | None = None,
-            known_imports: dict[str, set[str]] | None = None) -> Iterator[GraphNode | GraphEdge]:
+            known_imports: dict[tuple[str, str], set[str]] | None = None) -> Iterator[GraphNode | GraphEdge]:
     """The subgraph of `files`. A full ingest passes every file; an incremental resync (incremental.py) passes
     the files it re-emits, with `base` -- the declarations of every other file, read back from the graph --
     and `known_modules` / `known_imports`, the project's other modules and what each imports (an `import` of
@@ -84,7 +84,8 @@ def resolve(files: list[SourceFile], proj_id: str, deep: DeepExport | None = Non
         if (f.root, f.module) in covered:
             continue
         for d in f.raw.decls:
-            nodes.append(_Node(Target(d.name, f.module, d.private, label_of(d.kind)), d.kind, d.line_start,
+            nodes.append(_Node(Target(d.name, f.module, d.private, label_of(d.kind), f.root if d.private else ""),
+                               d.kind, d.line_start,
                                d.line_end, f, d))
     uses: dict[tuple[str, str, str], set[tuple[str, str | None]]] = defaultdict(set)  # (root, module, name) -> uses
     aux: list[dict] = []
@@ -101,30 +102,35 @@ def resolve(files: list[SourceFile], proj_id: str, deep: DeepExport | None = Non
             # (`def instNat.helper`), which the scanner saw
             aux.append(row)
             continue
-        nodes.append(_Node(Target(row["n"], row["m"], row["p"], label_of(row["k"])), row["k"], row.get("s", 0),
+        nodes.append(_Node(Target(row["n"], row["m"], row["p"], label_of(row["k"]), f.root if row["p"] else ""),
+                           row["k"], row.get("s", 0),
                            row.get("e", 0), f, scanned.get((f.root, row["m"], row["n"]))))
         uses[(f.root, row["m"], row["n"])].update(unmangle(u) for u in row["u"])
     nodes.sort(key=lambda n: n.file.path)  # stable: a file's declarations keep their order
 
     index = base if base is not None else DeclIndex()
-    imports = dict(known_imports or {})
+    # what each (Lake root, module) imports: the resync base's files plus the re-emitted ones
+    imports: dict[tuple[str, str], set[str]] = {k: set(v) for k, v in (known_imports or {}).items()}
     for f in files:
-        imports[f.module] = set(imports.get(f.module, set())) | (set(f.raw.imports) & modules)
-    index.set_imports({m: {i for i in imps if i in modules} for m, imps in imports.items()})
+        imports[(f.root, f.module)] = imports.get((f.root, f.module), set()) | set(f.raw.imports)
+    index.set_imports({k: {i for i in imps if i in modules} for k, imps in imports.items()})
     for n in nodes:
-        index.add(n.target, n.decl.members if n.decl is not None else None, path=n.file.path)
+        index.add(n.target, n.decl.members if n.decl is not None else None, path=n.file.path, root=n.file.root)
     for row in aux:  # an auxiliary's uses are its declaration's: a recursive def's callees live in `f._f`
-        own = index.owner(row["n"], row["m"] if row["p"] else None)
+        own = index.owner(row["n"], row["m"] if row["p"] else None, row.get("r", ""))
         if own is not None:
             uses[(row.get("r", ""), own.module, own.name)].update(unmangle(u) for u in row["u"])
 
     def nid(t: Target) -> str:
-        return ids.decl_id(proj_id, t.name, t.module, t.private)
+        return ids.decl_id(proj_id, t.name, t.module, t.private, t.root)
 
     # Pass 1: structure.
     for f in files:
         fid, mid = ids.file_id(proj_id, f.path), ids.module_id(proj_id, f.module)
-        yield GraphNode("File", {"id": fid}, {"path": f.path, "name": f.path.rsplit("/", 1)[-1]})
+        # `_imports`: what THIS file imports (the Module node is shared by two Lake roots' same-named modules,
+        # so a resync reads each file's own imports from here -- resync bookkeeping, an underscore prop)
+        yield GraphNode("File", {"id": fid}, {"path": f.path, "name": f.path.rsplit("/", 1)[-1],
+                                              "_imports": sorted(set(f.raw.imports))})  # [] = imports none
         yield GraphNode("Module", {"id": mid}, {
             "name": f.module, "qualified_name": f.module, "file_path": f.path,
             RESOLUTION_REFS: resolution_refs_value(f"import:{m}" for m in f.raw.imports)})
@@ -185,7 +191,7 @@ def resolve(files: list[SourceFile], proj_id: str, deep: DeepExport | None = Non
         n = group[0]
         written = _written(n, index)  # target -> the lines the body names it on
         if (n.file.root, n.target.module) in covered:
-            targets = {index.owner(name, module) for name, module in uses[(n.file.root, n.target.module, n.target.name)]}
+            targets = {index.owner(name, module, n.file.root) for name, module in uses[(n.file.root, n.target.module, n.target.name)]}
             resolution = "resolved"
         else:
             targets = set(written)
@@ -228,7 +234,7 @@ def _written(n: _Node, index: DeclIndex) -> dict[Target, set[int]]:
         return out
     scopes = scopes_for(d.namespace, d.name, d.opens)
     for ref in d.refs:
-        hit = index.lookup(ref.name, n.target.module, scopes)
+        hit = index.lookup(ref.name, n.target.module, scopes, n.file.root)
         if hit is not None:
             out[hit].add(ref.line)
     return out

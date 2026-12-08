@@ -256,27 +256,102 @@ def parse_source(source: bytes, path: str) -> RawFile:
     return rf
 
 
+def _atoms(text: str) -> list[str]:
+    """Identifiers in `text`, a guillemet name (`«field name»`) kept whole and unquoted. A BARE `where` /
+    `deriving` is syntax, not a name; quoted (`«where»`) it is a name and is kept."""
+    return [t.replace("«", "").replace("»", "") for t in re.findall(_ATOM, text)
+            if t not in ("where", "deriving")]
+
+
+def _ctor_bars(text: str) -> list[str]:
+    """Constructor names after `|` separators (`| leaf | node`, not `||`), ignoring a `|` inside a guillemet
+    name (`«Foo|Bar»`)."""
+    masked = re.sub(r"«[^»\n]*»", lambda m: m.group(0).replace("|", "\x00"), text)
+    return [n.replace("\x00", "|").replace("«", "").replace("»", "")
+            for n in re.findall(rf"(?<!\|)\|(?!\|)\s*({_ATOM})", masked)]
+
+
+def _field_names(tail: str, groups: bool = True) -> list[str]:
+    """Field names at the start of `tail`: `a b : T`, or (when `groups`) parenthesised binders
+    `(a : Nat) (b c : T)` -- each LEADING, balanced group's names before its top-level `:` (so a field type's
+    own binder, `(f : (arg : Nat) → Bool)`, adds `f` only)."""
+    t = tail.lstrip()
+    if t.startswith("("):
+        if not groups:
+            return []
+        names: list[str] = []
+        while t.startswith("("):
+            depth, close = 0, len(t)
+            for i, ch in enumerate(t):
+                depth += ch == "("
+                depth -= ch == ")"
+                if depth == 0:
+                    close = i
+                    break
+            inner = t[1:close]
+            depth, colon = 0, None
+            for i, ch in enumerate(inner):
+                if ch in "([{":
+                    depth += 1
+                elif ch in ")]}":
+                    depth -= 1
+                elif ch == ":" and depth == 0 and inner[i + 1:i + 2] != "=":
+                    colon = i
+                    break
+            if colon is not None:
+                names.extend(_atoms(inner[:colon]))
+            t = t[close + 1:].lstrip()
+        return names
+    m = re.match(rf"({_ATOM}(?:\s+{_ATOM})*)\s*:(?!=)", t)
+    return _atoms(m.group(1)) if m else []
+
+
 def _members(lines: list[str], start: int, end: int, kind: str) -> list[str]:
     """The constructor and field names a structure/class/inductive declares (`| leaf : ..`, `  key : Nat`,
     `  mk ::`), so a reference to `T.leaf` or `T.key` reads as a use of `T`. A structure or class has the
-    constructor `mk` unless it names its own (`point ::`); an inductive has only the constructors it lists."""
+    constructor `mk` unless it names its own (`point ::`); an inductive has only the constructors it lists.
+    Members may also follow the header on its own line: `structure P where x : Nat`, `inductive C | a | b`.
+    `|` constructor bars count only for an inductive-style type: in a structure they are a field default's
+    `match` arms, not members."""
     out: list[str] = []
-    for k in range(start, end + 1):
-        ln = lines[k]
-        m = re.match(rf"\s*\|\s*({_ATOM})", ln)
+    named_ctor = False
+    bars = kind != "structure"
+    header_end = start  # the line holding `where`, if the header runs onto later lines
+    while header_end < end and not re.search(r"\bwhere\b", lines[header_end]) and \
+            not re.match(rf"\s*(?:\||{_ATOM}\s*::|{_ATOM}(?:\s+{_ATOM})*\s*:(?!=))", lines[header_end + 1]):
+        header_end += 1
+    head = re.split(r"\bwhere\b", lines[header_end], maxsplit=1)
+    if len(head) == 2:  # what follows `where` on the header line
+        tail = head[1]
+        m = re.match(rf"\s*({_ATOM})\s*::", tail)
         if m:
-            out.append(m.group(1))
+            out.extend(_atoms(m.group(1)))
+            named_ctor = True
+            tail = tail[m.end():]
+        out.extend(_field_names(tail))
+        if bars:
+            out.extend(_ctor_bars(tail))
+    elif kind == "inductive":  # `inductive D | yes | no`: constructors after the signature, which may span
+        out.extend(_ctor_bars(" ".join(lines[start:header_end + 1])))  # lines (`deriving Repr` follows)
+    for k in range(header_end + 1, end + 1):
+        ln = lines[k]
+        if re.match(r"\s*\|", ln):
+            if bars:
+                out.extend(_ctor_bars(ln))
             continue
-        m = re.match(rf"\s+({_ATOM}(?:\s+{_ATOM})*)\s*:(?!=)", ln)
-        if m and k > start:
-            out.extend(m.group(1).split())
         m = re.match(rf"\s+({_ATOM})\s*::", ln)
         if m:
-            out.append(m.group(1))
-    if kind in ("structure", "class") and not any(re.match(rf"\s+{_ATOM}\s*::", lines[k])
-                                                   for k in range(start, end + 1)):
+            out.extend(_atoms(m.group(1)))
+            named_ctor = True
+            out.extend(_field_names(ln[m.end():]))
+            continue
+        if ln[:1].isspace():
+            # an indented line starting with `(` is a type's continuation (`f :` then `(b : Nat) → Nat`), not
+            # a field group -- groups are read only right after `ctor ::` or on the header line
+            out.extend(_field_names(ln, groups=False))
+    if kind in ("structure", "class") and not named_ctor:
         out.insert(0, "mk")
-    return out
+    return list(dict.fromkeys(out))
 
 
 def _literal_only(raw_line: str) -> bool:

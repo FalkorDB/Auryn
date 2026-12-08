@@ -3,7 +3,8 @@
 Lean 4 language plugin for Auryn. Each declaration becomes a node: `Theorem` (theorem, lemma, axiom),
 `Function` (def, abbrev, instance, opaque), `Struct`, `Class` or `Inductive`. A declaration's use of another
 is a `CALLS` edge (to a theorem or function) or a `DEPENDS_ON` edge (to a type), with the lines it is
-written on.
+written on (at most 20 per edge). The lines come from the scanner, so an edge only the deep pass finds -- a
+lemma `simp` used without the proof naming it -- has none.
 
 Part of [Auryn](https://github.com/FalkorDB/Auryn), which turns a codebase into a queryable knowledge graph for AI agents.
 

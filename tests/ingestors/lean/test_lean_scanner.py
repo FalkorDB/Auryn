@@ -175,3 +175,53 @@ def test_binder_type_annotations_stay_references():
 def test_cons_pattern_in_a_binder_is_not_a_type():
     d = _decls("def tl := fun (x :: xs) => xs\n")
     assert not {"x", "xs"} & {r.name for r in d["tl"].refs}
+
+
+# ---- #974: members declared on the header line -----------------------------------------------------------
+
+def test_fields_and_constructors_on_the_header_line_are_members():
+    d = _decls(
+        "structure P where x : Nat\n"                       # a field after `where`
+        "structure Q (α : Type) where mk' :: val : α\n"     # a named constructor, then a field
+        "structure R where a b : Nat\n"                     # a field group
+        "inductive C where | red | green\n"                 # constructors on one line
+        "inductive D | yes | no\n"                          # ... without `where`
+        "class K (α : Type) where op : α → α\n"
+        "structure S (f : Nat → Nat) where\n  y : Nat\n"    # a binder's `:` before `where` is no field
+    )
+    assert {"mk", "x"} <= set(d["P"].members)
+    assert {"mk'", "val"} <= set(d["Q"].members) and "mk" not in d["Q"].members
+    assert {"a", "b"} <= set(d["R"].members)
+    assert set(d["C"].members) == {"red", "green"}
+    assert set(d["D"].members) == {"yes", "no"}
+    assert "op" in d["K"].members
+    assert set(d["S"].members) == {"mk", "y"}
+
+
+def test_header_members_edge_cases():
+    """Parenthesised fields after a named constructor; a structure's field-default `match` arms are not
+    constructors; `|` inside a guillemet name is not a bar; a `deriving` line after inline constructors;
+    a guillemet field name with a space stays one member."""
+    d = _decls(
+        "structure P where x :: (a : Nat) (b c : Int)\n"
+        "structure Cfg where\n  n : Nat := match true with\n  | true => 1\n  | false => 0\n"
+        "inductive «Foo|Bar» | ctor | other\n"
+        "inductive D | yes | no\n  deriving Repr\n"
+        "structure Q where\n  «field name» : Nat\n"
+    )
+    assert set(d["P"].members) == {"x", "a", "b", "c"}
+    assert "true" not in d["Cfg"].members and "false" not in d["Cfg"].members
+    assert set(d["Foo|Bar"].members) == {"ctor", "other"}
+    assert set(d["D"].members) == {"yes", "no"}
+    assert "field name" in d["Q"].members
+
+
+def test_member_scan_ignores_type_binders_and_keeps_quoted_keywords():
+    d = _decls(
+        "structure P where x :: (f : (arg : Nat) → Bool) (g : Nat)\n"
+        "structure S where\n  f :\n    (b : Nat) → Nat\n"
+        "structure W where\n  «where» : Nat\n  «deriving» : Nat\n"
+    )
+    assert set(d["P"].members) == {"x", "f", "g"}  # not the field type's own binder `arg`
+    assert "b" not in d["S"].members  # a type's continuation line is not a field group
+    assert {"where", "deriving"} <= set(d["W"].members)  # quoted, they are names

@@ -21,6 +21,8 @@ the body is trimmed.
 
 from __future__ import annotations
 
+import re
+
 CALLABLE_LABELS = frozenset({"Function", "Method", "Theorem"})  # Theorem: a Lean proof, embedded by its source
 TYPE_LABELS = frozenset(
     {
@@ -53,7 +55,8 @@ def is_embeddable(label: str) -> bool:
     return label in EMBEDDABLE_LABELS
 
 
-def build_document(label: str, properties: dict, *, members: list[str] | None = None) -> str | None:
+def build_document(label: str, properties: dict, *, members: list[str] | None = None,
+                   node_id: str | None = None) -> str | None:
     """The text to embed for a node, or None if the node carries nothing worth embedding.
 
     `members` is optional extra context the caller (which has graph access, unlike this pure
@@ -69,7 +72,8 @@ def build_document(label: str, properties: dict, *, members: list[str] | None = 
     if label in CALLABLE_LABELS:
         body = str(properties.get("source") or "").strip()
     elif label in TYPE_LABELS:
-        header = _declaration_header(str(properties.get("source") or ""))
+        header = _declaration_header(str(properties.get("source") or ""),
+                                     lean=bool(node_id and node_id.startswith("lean://")))
         body = _join(header, _members_block(members))
     else:  # container
         body = _members_block(members)
@@ -90,15 +94,43 @@ def _assemble(name: str, doc: str, body: str, budget: int = MAX_CHARS) -> str:
     return _join(head, body[:remaining]).strip()
 
 
-def _declaration_header(source: str) -> str:
+def _declaration_header(source: str, *, lean: bool = False) -> str:
     """A type's declaration line(s) without its body: everything up to the opening `{` (C-family,
     Go, ...) or, for brace-less languages (Python `class Foo(Base):`), the first line. Captures the
-    name, bases/generics, and kind while excluding the member bodies embedded elsewhere."""
+    name, bases/generics, and kind while excluding the member bodies embedded elsewhere.
+
+    Lean (`lean`) has no body brace -- `{α : Type}` is an implicit binder -- so its header runs to the
+    `where` / `:=` / first top-level `|` that starts the body, keeping parameters and the result type
+    (`inductive Box {α : Type} : Type`)."""
     if not source:
         return ""
+    if lean:
+        return _lean_header(source)
     brace = source.find("{")
     head = source[:brace] if brace != -1 else source.split("\n", 1)[0]
     return head.strip()
+
+
+_LEAN_BODY = re.compile(r"\bwhere\b|:=|(?<!\|)\|(?!\|)")
+
+
+def _lean_header(source: str) -> str:
+    """A Lean type's signature: from its keyword up to the first `where` / `:=` / `|` outside brackets (the
+    doc comment and attributes before the keyword are dropped)."""
+    # comments (`/- .. -/`, `-- ..`) and strings are prose, not syntax: a doc comment saying "a structure
+    # that ..." must neither start the header nor end it
+    masked = re.sub(r'/-.*?-/|--[^\n]*|"(?:[^"\\]|\\.)*"', lambda m: " " * len(m.group(0)), source, flags=re.S)
+    m = re.search(r"\b(?:structure|class|inductive)\b", masked)
+    text = masked[m.start():] if m else masked
+    depth = 0
+    for i, ch in enumerate(text):
+        if ch in "([{⦃⟨":
+            depth += 1
+        elif ch in ")]}⦄⟩":
+            depth = max(0, depth - 1)
+        elif depth == 0 and _LEAN_BODY.match(text, i):
+            return " ".join(text[:i].split())
+    return " ".join(text.split("\n", 1)[0].split())
 
 
 def _members_block(members: list[str] | None) -> str:

@@ -190,6 +190,28 @@ All notable changes to Auryn are documented here. The format is based on
 
 ### Fixed
 - **Python: `@mock.patch(...)` test decorators are no longer read as HTTP PATCH endpoints.** The route parser took any verb-named attribute call as a route, so `@mock.patch("nova.utils.execute")` became an `APIEndpoint` `PATCH nova.utils.execute`, and an OpenStack graph got hundreds of them. A verb decorator called directly on a test double (`mock`, `unittest.mock`, `mocker`, `respx`, `respx_mock`, `requests_mock`, `httpx_mock`, or a `self.` or `cls.` attribute with one of those names) is skipped, and a dotted Python name like `"pkg.mod.func"` is not taken as a `PATCH` route path. Names match whole, and only the immediate receiver counts, so `mock_app.get`, `api_mock.get`, `mock.router.get` and `api.mock.get` keep their routes, as does a path without a leading slash (`"{item_id}"`, `"items.json"` on a non-PATCH verb) that a router prefix completes.
+- **Lean: imports are per Lake project (#979).** Two Lake projects in one repository may each have a
+  module `Main`; binding used one import set for both, so one project's `Main` could see what only the other
+  imported. Visibility is now keyed by (Lake project, module), an `import` resolves within the importer's own
+  project first, and a resync reads each file's own imports. Also: a `srcDir` starting with a dot
+  (`.src`) keeps it, and a Lean type's embedding keeps its parameters and result type
+  (`inductive Box {α : Type} : Type`), not just its name.
+
+- **Incremental resync: a file pulled in late re-authors shared nodes with their other definers.**
+  The authored-shared engine re-closed the co-member closures over files that its displacement and
+  placeholder steps add, but not the co-definer closure. An untouched file pulled in that way, sharing
+  a node with another untouched file, re-authored that node alone, and the other file's half of it
+  was dropped (incremental != full). Lean hit it when two Lake projects each had a module `Main`.
+- **Lean: same-named modules in two Lake projects keep their private declarations apart.** Each one's
+  `private def helper` used to share one node; a private id now carries its Lake project (#974).
+- **Lean: constructors and fields written on a declaration's first line are members.** `structure P
+  where x :: (a : Nat)`, `inductive D | yes | no` (also with a `deriving` line after it) and several
+  `| ctor`s on one line used to give no members, so `T.ctor` didn't bind (#974). A `|` inside a
+  structure's field default (a `match`) is not a constructor, and a guillemet name (`«field name»`)
+  stays one member.
+- **Type embeddings list the members stored on the type node.** A type's embedding document now also
+  includes the `members` its node stores, so semantic search can tell variants apart: Lean inductives,
+  and C, C++ and TypeScript enums.
 - **Swift: a call on the right of a binary operator is no longer dropped.** tree-sitter-swift parses
   `return a + helper()` as a call whose callee is `a + helper`, so `helper` got no CALLS edge.
 - **Java: a call on a local variable or parameter resolves on its declared type.** `Store s = …;
