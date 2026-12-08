@@ -89,6 +89,7 @@ def test_source_roots_find_a_checkout_registered_by_a_symlink_or_a_home_path(tmp
     other = tmp_path / "home" / "other"
     other.mkdir()
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))  # what `~` expands to on Windows
     register_repo(RepoRegistration(local_dir="~/other"))
     assert str(other.resolve()) in server_mod._source_roots(default_graph_name(other.resolve()))
     assert server_mod._source_roots("no-such-graph")[2:] == []

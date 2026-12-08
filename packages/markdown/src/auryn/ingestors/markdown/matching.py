@@ -132,22 +132,28 @@ def read_symbols(writer: GraphWriter, schema: Schema, owners: Owners,
     """Project -> lowercased name -> the symbols carrying it. Placeholders (`resolved: false`, `extern://`)
     are not code of the project and never match."""
     out: dict[str, dict[str, list[Candidate]]] = defaultdict(lambda: defaultdict(list))
-    if not names:
+    labels = [label for label in (*SYMBOL_LABELS, *MACRO_LABELS, *CONTAINER_LABELS, *MEMBER_LABELS, *CONST_LABELS)
+              if label in schema.labels]
+    if not names or not labels:
         return out
-    for label in (*SYMBOL_LABELS, *MACRO_LABELS, *CONTAINER_LABELS, *MEMBER_LABELS, *CONST_LABELS):
-        if label not in schema.labels:
-            continue
-        rows = writer.ro_query(
-            f"MATCH (n:{label}) WHERE n.name IN $names AND NOT n.id STARTS WITH 'extern://' "
-            "AND NOT n.id STARTS WITH 'markdown://' AND coalesce(n.resolved, true) <> false "
-            "RETURN n.id, n.name, coalesce(n.qualified_name, n.dotted_path)",
-            {"names": sorted(names)},
-        ).result_set
-        for nid, name, qname in rows:
-            cand = Candidate(label, str(nid), str(name), normalize_qualified(str(qname or "")))
-            for proj in owners.of(cand.id):
-                out[proj][cand.name.lower()].append(cand)
+    rows = writer.ro_query(
+        by_label(labels, "MATCH (n:{label}) WHERE n.name IN $names AND NOT n.id STARTS WITH 'extern://' "
+                         "AND NOT n.id STARTS WITH 'markdown://' AND coalesce(n.resolved, true) <> false "
+                         "RETURN '{label}' AS label, n.id AS id, n.name AS name, "
+                         "coalesce(n.qualified_name, n.dotted_path) AS qualified"),
+        {"names": sorted(names)},
+    ).result_set
+    for label, nid, name, qname in rows:
+        cand = Candidate(str(label), str(nid), str(name), normalize_qualified(str(qname or "")))
+        for proj in owners.of(cand.id):
+            out[proj][cand.name.lower()].append(cand)
     return out
+
+
+def by_label(labels: list[str], branch: str) -> str:
+    """One query that runs `branch` (a query with a `{label}` slot) for each label in turn, so a lookup
+    over many labels is one round trip, each branch still on its own label's index."""
+    return " UNION ALL ".join(branch.format(label=label) for label in labels)
 
 
 def read_containers(writer: GraphWriter, schema: Schema, ids: list[str]) -> Containers:

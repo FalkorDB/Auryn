@@ -71,6 +71,7 @@ from auryn.ingestors.markdown.matching import (
     Containers,
     Owners,
     Schema,
+    by_label,
     edge,
     project_of,
     qualified_match,
@@ -583,22 +584,21 @@ def _external_names(writer: GraphWriter, schema: Schema, refs: list[_Ref]) -> tu
     names = {part for ref in refs for part in ref.name.split(".")}
     modules: set[str] = set()
     symbols: set[str] = set()
-    if not names:
+    labels = [label for label in (*_EXTERN_LABELS, *CONTAINER_LABELS) if label in schema.labels]
+    if not names or not labels:
         return modules, symbols
-    for label in (*_EXTERN_LABELS, *CONTAINER_LABELS):
-        if label not in schema.labels:
-            continue
-        rows = writer.ro_query(
-            f"MATCH (n:{label}) WHERE n.name IN $names AND n.id STARTS WITH 'extern://' "
-            f"AND NOT n.id STARTS WITH '{PLACEHOLDER_SCHEME}' RETURN n.id, n.name",
-            {"names": sorted(names)},
-        ).result_set
-        for nid, name in rows:
-            symbols.add(str(name))
-            if label in CONTAINER_LABELS:
-                path = str(nid).split("://", 1)[1].split("/", 1)[-1]
-                parts = re.split(r"::|[./#]", path)
-                modules.update(".".join(parts[:i]) for i in range(1, len(parts) + 1))
+    rows = writer.ro_query(
+        by_label(labels, "MATCH (n:{label}) WHERE n.name IN $names AND n.id STARTS WITH 'extern://' "
+                         f"AND NOT n.id STARTS WITH '{PLACEHOLDER_SCHEME}' "
+                         "RETURN '{label}' AS label, n.id AS id, n.name AS name"),
+        {"names": sorted(names)},
+    ).result_set
+    for label, nid, name in rows:
+        symbols.add(str(name))
+        if label in CONTAINER_LABELS:
+            path = str(nid).split("://", 1)[1].split("/", 1)[-1]
+            parts = re.split(r"::|[./#]", path)
+            modules.update(".".join(parts[:i]) for i in range(1, len(parts) + 1))
     return modules, symbols
 
 

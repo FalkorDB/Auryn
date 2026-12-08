@@ -88,8 +88,13 @@ def build_document(label: str, properties: dict, *, members: list[str] | None = 
 
 def _contains(source: str, doc: str) -> bool:
     """Whether `source` holds `doc`, whitespace aside: a docstring's continuation lines keep their
-    indentation in the source, not in the cleaned `doc`."""
-    return " ".join(doc.split()) in " ".join(source.split())
+    indentation in the source, not in the cleaned `doc`. A source that holds the doc holds each of its
+    words, so the doc's longest word is looked for first: most docs are comments above the code, not
+    in it, and that test spares normalizing their whole source."""
+    words = doc.split()
+    if not words or max(words, key=len) not in source:
+        return False
+    return " ".join(words) in " ".join(source.split())
 
 
 def _assemble(name: str, doc: str, body: str, budget: int = MAX_CHARS) -> str:

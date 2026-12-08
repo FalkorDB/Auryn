@@ -355,9 +355,10 @@ def _load_heirs(writer: GraphWriter, schema: Schema, containers: Containers, ids
     if not ids or not present:
         return
     for i in range(0, len(ids), CHUNK):
+        # Walk up from the types, found by id: a walk that starts at `s` starts at every node.
         rows = writer.ro_query(
-            f"MATCH p = (s)-[:{present}*1..{_INHERIT_DEPTH}]->(t) WHERE t.id IN $ids "
-            "RETURN t.id, s.id, s.name, length(p)",
+            f"MATCH (t:{SHARED_NODE_LABEL}) WHERE t.id IN $ids "
+            f"MATCH p = (t)<-[:{present}*1..{_INHERIT_DEPTH}]-(s) RETURN t.id, s.id, s.name, length(p)",
             {"ids": ids[i:i + CHUNK]},
         ).result_set
         for tid, sid, name, hops in rows:
