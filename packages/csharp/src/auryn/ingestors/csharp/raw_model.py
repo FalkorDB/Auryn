@@ -55,6 +55,9 @@ class RawCall:
     """Arguments at the call site -- disambiguates an untyped-receiver call by arity."""
     http_url: str | None = None  # request URL/route when this is an HttpClient call (ADR 0006)
     http_method: str | None = None  # GET/POST/… derived from the HttpClient method name
+    line: int = 0
+    """1-based line of the callee identifier (`b` in a call split as `a` then `.b()` on the next line; the method name of a generic call) -- the
+    CALLS edge's `lines` call-site evidence; 0 when not captured."""
 
 
 @dataclass

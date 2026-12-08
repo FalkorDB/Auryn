@@ -7,6 +7,71 @@ All notable changes to Auryn are documented here. The format is based on
 ## [Unreleased]
 
 ### Added
+- **C++: member and constructor calls resolve by the receiver's declared type.** The fast pass now
+  reads the static type of a call's receiver from the declarations in scope: locals (`Foo x;`,
+  `Foo x(..)`, `Foo* p = ..`, `auto p = new Foo`, `auto p = std::make_unique<Foo>(..)`,
+  `auto x = Foo{..}`), parameters (incl. `const Foo&`), lambda and `catch` parameters, range-for
+  variables, `static_cast<Foo*>(..)` and `this->field_`, with inner blocks shadowing outer ones.
+  `x.m()` / `p->m()` (through `*`, `unique_ptr`, `shared_ptr`, `optional`) reaches the project
+  class's method; on a class outside the project it is a `CALLS` to an `extern://cpp/<Type>::m`
+  placeholder (`extern://cpp/std::string::size`, `extern://cpp/lib::Client::send`), the same shape a
+  `Client::create()` call already named. `Foo x(..)` / `Foo x{..}` / `new Foo(..)` of an outside class
+  calls `extern://cpp/<Type>::<Type>`. A `Foo(..)` temporary of a project class calls its constructor
+  (or nothing, for an implicit one) instead of an `extern://cpp/Foo` placeholder. `Foo s();` declares
+  a function, so it constructs nothing. A using-declaration or namespace alias qualifies the name
+  (`using lib::Client;`, `fs::path`) from where it appears to the end of its block, survives a
+  reopened namespace, and also qualifies a bare call or the head of a qualified name
+  (`Client::create()` -> `extern://cpp/lib::Client::create`). A qualified call's placeholder keeps the
+  whole written qualifier (`a::b::f`, not `b::f`). A field's type is
+  read in the class's own context. A template parameter shadows an import. A `using namespace`
+  directive is not applied, since it can't say where a name comes from. A written qualifier must
+  match: `std::string` never lands on a project `string`, and `::Client` never lands on `app::Client`.
+  Names are looked up the way C++ does it: relative to the caller's enclosing namespaces and classes,
+  innermost first, then globally. A leading `::` is kept on calls and using-declarations, and a
+  namespace-scope alias or using-declaration resolves from the scope where it was declared. An
+  unqualified type found in no enclosing scope binds only when it is the project's single type of that
+  name. A qualified call never falls back to a same-named function in another namespace; a dependent
+  `T::m()`, a `this->m()` the class doesn't declare, and a `Q::m()` on a project class without `m` bind
+  nothing. `auto x = Widget(1)` types `x` only when the call constructs a `Widget`, not when a function
+  named `Widget` answers it, and `Widget make(Arg);` with a project type `Arg` declares a function.
+  When the type can't be read (`auto x = obj.get()`, `a.b.m()`, `get().m()`, a template parameter)
+  the call binds nothing: it no longer falls back to a same-named method of the calling class or a
+  project free function, or to a bare `extern://cpp/m` placeholder. A callable now records, in a
+  hidden `_resolution_refs` property (not an edge), every project class its calls go through, even when
+  that class lacks the member. Incremental resync uses it to re-resolve an untouched caller when that class gains a member, loses one, leaves
+  the project, or is displaced by a same-named class in the caller's namespace. It also re-resolves
+  the caller when a placeholder's class enters the project. On leveldb (a full fast-pass ingest,
+  counting `CALLS` edges out of C++ callables in the graph, main -> this change): `CALLS` 3,200 ->
+  3,750; calls reaching a project method 666 -> 939; calls to `extern://cpp/` placeholders 1,844 ->
+  2,187, of them to `std::` 167 -> 607; placeholder nodes 304 -> 380. An out-of-line definition now
+  belongs to the class its whole owner scope names (template arguments dropped), else to the namespace
+  it names when the project declares one (`void app::f() {}` is `app::f`), else it stays in the
+  namespace it is written in; never to a same-named class elsewhere. A `::f()` call binds only a
+  global `f`. Until export-macro classes (`class LEVELDB_EXPORT DB`) are parsed, which is a known gap,
+  `DB::Open(..)` calls name the placeholder `extern://cpp/DB::Open`, and calls through such a class
+  (`it->Next()` on a `leveldb::Iterator`) reach nothing. Other known gaps: calls do not reach inherited methods,
+  members through a typedef, default construction (`Foo x;`), or the right overload (the first by id
+  wins). C++ methods carry no `linkage_key`, so a member placeholder does not heal across
+  repositories.
+- **Call-site evidence for every language (#950).** A CALLS edge now carries `lines`, the sorted
+  1-based lines of the call sites that produced it (capped at 20), in Rust, Go, Java, Kotlin,
+  TypeScript, C#, PHP, C, C++, CUDA, Bash, Julia, Ruby, Swift and PL/SQL -- before, only Python
+  wrote them, so `ask` and compact `locate` could cite a call site
+  (`call L733: ...`) only for Python callers. The line is the callee identifier's (the method name
+  on a continuation line, the last segment of `a::b::f()`), and calls of one target merge into one
+  edge. The deep passes keep it too: the shared SCIP resolver (Rust, Go, Java, TypeScript, C++)
+  records each resolved reference's line, and the Roslyn extractor each invocation's. A caller id
+  defined in more than one file (Rust's collapsed `mod tests` functions, Go `init`, C# partial
+  methods, a C function defined twice) gets `lines: null` instead: a line means nothing without its
+  file. PL/SQL also stores `site_code`, as Python does for module-level callers, since its routines
+  have no `line_start`. On FalkorDB every C, Bash and Python edge and all but 109 of 13,771 Rust
+  fast edges carry lines; every sampled Rust and C line contains the callee's name, and 99.6% of
+  rust-analyzer deep-edge lines do (the rest are real `Index`/`Deref` operator calls and
+  `use ... as` aliases). Not covered: the optional PL/SQL C++ accelerator (`plsql_accel`) reports
+  no call positions, so with it installed PL/SQL edges carry none; and C++ template calls
+  (`f<int>()`) are still not captured at all. An existing graph gains `lines` as its files change;
+  to refresh it all at once, `auryn forget` the repo (this drops its graph, embeddings included)
+  and ingest it again.
 - **GraphQL seam — new `auryn-graphql` plugin (#951).** A client's GraphQL operation now links to
   the resolver that serves it, across languages and repos. Each schema root field
   (`Query`/`Mutation`/`Subscription`) is an `APIEndpoint` keyed by its coordinate (`route`
@@ -86,6 +151,8 @@ All notable changes to Auryn are documented here. The format is based on
   neighbour and is paged below FalkorDB's result-set cap, so a hub can't truncate a level. A
   node's self-relationship counts as a one-hop path. If a concurrent sync removes the found route
   before it is fetched, the search runs again.
+- **Swift: a call on the right of a binary operator is no longer dropped.** tree-sitter-swift parses
+  `return a + helper()` as a call whose callee is `a + helper`, so `helper` got no CALLS edge.
 - **Java: a call on a local variable or parameter resolves on its declared type.** `Store s = …;
   s.put(x)` used to edge to whichever project method was named `put`, or to nothing when the project
   had none. The fast pass now types an identifier receiver the way Java looks it up: a local or
@@ -120,6 +187,12 @@ All notable changes to Auryn are documented here. The format is based on
   These callers are found through the resolution refs every callable now records (shared with Rust).
   An existing graph picks up the new call resolution as its files change; to refresh it all at once,
   `auryn forget` the repo (this drops its graph, embeddings included) and ingest it again.
+- **Incremental resync: a file that newly defines an existing symbol id re-reduces it as a full
+  build does.** The co-definer closure followed only DEFINES edges already in the graph, so a file
+  added (or edited) to define a second `fn main`, a same-id Rust function or a C function another
+  file already defines never pulled the existing definer in: the shared node took the new file's
+  props, where a full recompute keeps the first definer's. The closure now also seeks the existing
+  definers of every symbol id the changed files parse to. Found by a new Rust differential step.
 - **C#: a call on a local variable resolves through the variable's type, never its name.** The
   tree-sitter pass made `var client = new HttpClient(); client.GetAsync(url)` a call of
   `extern://csharp/client.GetAsync` (the variable name as the type), and bound an untyped
@@ -301,6 +374,9 @@ All notable changes to Auryn are documented here. The format is based on
   unchanged.
 
 ### Changed
+- **Third-party notices for the viewer's VivaGraphJS bundle.** The full licenses of the libraries
+  bundled into `vivagraph.min.js` (ngraph.*, w-gl, amator) now ship next to it in `auryn-core`, a new
+  `THIRD_PARTY_NOTICES.md` lists the vendored code, and the README credits VivaGraphJS by Andrei Kashcha.
 - **BREAKING (MCP output): `locate` returns compact text by default**, not JSON. A client that
   parses the old structured records must pass `format="json"` to `locate` to get the full-record
   view back. Interactive agents get the cheaper compact text automatically.
