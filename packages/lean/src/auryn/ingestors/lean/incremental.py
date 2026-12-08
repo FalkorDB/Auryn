@@ -101,10 +101,11 @@ def read_lean_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], n
         f"MATCH (f:File)-[:DEFINES]->(d) WHERE f.id IN $fids AND ({label_pred}) "
         f"OPTIONAL MATCH (f)-[:DEFINES]->(fm:Module) "
         f"RETURN f.path, d.qualified_name, coalesce(fm.name, d.module), d.private, {semantic_label('d')}, "
-        f"d.members, d._declarer_members", {"fids": fids}).result_set
-    for path, name, module, private, label, members, per_declarer in sorted(rows, key=lambda r: str(r[0])):
+        f"d.members, d._declarer_members, d.id", {"fids": fids}).result_set
+    for path, name, module, private, label, members, per_declarer, did in sorted(rows, key=lambda r: str(r[0])):
         own = _members_of(per_declarer, str(path))  # this declarer's own members, not the winner's
-        idx.decls.add(Target(str(name), str(module), bool(private), str(label)),
+        root = ids.root_of_decl_id(str(did)) if private else ""
+        idx.decls.add(Target(str(name), str(module), bool(private), str(label), root),
                       own if own is not None else list(members or []), path=str(path))
     return idx
 
@@ -114,7 +115,7 @@ def _defined_symbol_ids(raw, proj_id: str) -> list[tuple[str, str]]:
     namespaces. Drives the engine's narrowing -- only a name a change REMOVES pulls in its callers."""
     out = [(ids.module_id(proj_id, raw.module), "Module")]
     for d in raw.decls:
-        out.append((ids.decl_id(proj_id, d.name, raw.module, d.private), label_of(d.kind)))
+        out.append((ids.decl_id(proj_id, d.name, raw.module, d.private, getattr(raw, "root", "")), label_of(d.kind)))
         out.extend((ids.namespace_id(proj_id, ns), "Namespace") for ns in resolution._prefixes(d.name))
     return out
 
@@ -134,7 +135,7 @@ def _displaced_caller_files(writer: GraphWriter, proj_id: str, raws: list, remov
         modules[ids.module_id(proj_id, rf.module)] = rf.module
         new_imports[rf.module] = set(new_imports.get(rf.module, set())) | set(rf.imports)
         for d in rf.decls:
-            i = ids.decl_id(proj_id, d.name, rf.module, d.private)
+            i = ids.decl_id(proj_id, d.name, rf.module, d.private, getattr(rf, "root", ""))
             label = label_of(d.kind)
             old = decls.get(i)
             decls[i] = (old[0] if old else label, (old[1] if old else set()) | {d.name.rsplit(".", 1)[-1]})
@@ -169,7 +170,7 @@ def _displaced_caller_files(writer: GraphWriter, proj_id: str, raws: list, remov
     declaring: dict[str, set[str]] = {}
     for rf in raws:
         for d in rf.decls:
-            declaring.setdefault(ids.decl_id(proj_id, d.name, rf.module, d.private), set()).add(rf.module)
+            declaring.setdefault(ids.decl_id(proj_id, d.name, rf.module, d.private, getattr(rf, "root", "")), set()).add(rf.module)
 
     keys: set[str] = set()
     relabeled: list[str] = []
@@ -191,7 +192,7 @@ def _displaced_caller_files(writer: GraphWriter, proj_id: str, raws: list, remov
     # a re-emitted module that STOPPED declaring a name others still declare: its importers lose that
     # binding, though the name lives on (no removed-symbol closure sees it)
     reemitted = {ids.file_id(proj_id, rf.path): rf for rf in raws}
-    now_ids = {fid: {ids.decl_id(proj_id, d.name, rf.module, d.private) for d in rf.decls}
+    now_ids = {fid: {ids.decl_id(proj_id, d.name, rf.module, d.private, getattr(rf, "root", "")) for d in rf.decls}
                for fid, rf in reemitted.items()}  # once per file, not per row
     if reemitted:
         label_pred = " OR ".join(f"d:{x}" for x in DECL_LABELS)

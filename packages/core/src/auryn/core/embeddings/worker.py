@@ -213,6 +213,16 @@ def _gather_type_members(writer: GraphWriter, pending: list[tuple[str, str, dict
                 vals = [s for s in sigs if s]
                 if vals:
                     out[tid] = vals
+            # Member names a type stores on itself, having no member nodes: an enum's values (C, C++,
+            # TypeScript) or a Lean inductive's constructors. Its declaration header is often only the first
+            # line, which leaves them out.
+            for tid, names in writer.ro_query(
+                f"MATCH (t:{label}) WHERE t.id IN $ids AND t.members IS NOT NULL RETURN t.id, t.members",
+                {"ids": chunk},
+            ).result_set:
+                vals = [str(n) for n in (names if isinstance(names, list) else []) if n]
+                if vals:
+                    out[tid] = out.get(tid, []) + [v for v in vals if v not in out.get(tid, [])]
     return out
 
 

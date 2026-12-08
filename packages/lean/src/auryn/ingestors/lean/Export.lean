@@ -52,12 +52,24 @@ unsafe def main (args : List String) : IO UInt32 := do
     let used := ci.type.getUsedConstants ++ (match ci.value? (allowOpaque := true) with
       | some v => v.getUsedConstants
       | none => #[])
-    let uses := Json.arr (used.toList.eraseDups.map fun u => toJson u.toString).toArray
+    -- First occurrence of each constant, in order, through a hash set: `eraseDups` is quadratic, and a large
+    -- proof term mentions thousands of constants.
+    let mut seen : NameHashSet := {}
+    let mut uniq : Array Json := #[]
+    for u in used do
+      unless seen.contains u do
+        seen := seen.insert u
+        uniq := uniq.push (toJson u.toString)
+    let uses := Json.arr uniq
     let kind := kindOf env insts classes n ci
     let aux := kind.isEmpty || un.isInternalDetail || isAuxRecursor env n || isNoConfusion env n ||
       (env.getProjectionFnInfo? n).isSome
     let r ← if aux then pure none else
       Prod.fst <$> (findDeclarationRanges? n : CoreM _).toIO { fileName := "", fileMap := default } { env }
+    -- No declaration range means the compiler made it, whatever its kind: `T.mk.inj`, `T.mk.injEq`,
+    -- `T.ctor.sizeOf_spec`, `T.ctorIdx`, `T.ofNat`, `T.noConfusionType`, a derived instance's method
+    -- (`instInhabitedT.default`). Each stays "aux", so its uses fold into `T` or the instance instead of
+    -- making a node at line 0 (a derived instance itself has the `deriving` clause's range).
     let row := match r with
       | some rg => Json.mkObj [("m", toJson m.toString), ("n", toJson un.toString), ("p", toJson (isPrivateName n)),
           ("k", toJson kind), ("s", toJson rg.range.pos.line), ("e", toJson rg.range.endPos.line), ("u", uses)]

@@ -242,7 +242,8 @@ shape — but all use `Function`/`Method` for callables, `CALLS` with `resolutio
   chained from the Project by `HAS_NAMESPACE` / `HAS_SUBNAMESPACE`; a declaration sits in both its
   Module and its Namespace. A use of another declaration is `CALLS` (to a theorem or function) or
   `DEPENDS_ON` (to a type). Ids keep Lean's case-sensitive full names; a private declaration's id
-  includes its module. A file `DEFINES` its module, declarations and namespaces (the authored-shared
+  includes its module, and its Lake project when that isn't the repository root
+  (`lean://p/decl/Core::Main/private/helper`), since two projects may each have a module `Main`. A file `DEFINES` its module, declarations and namespaces (the authored-shared
   incremental resync's ownership handle). The fast pass is a line scanner and resyncs incrementally;
   the optional deep pass builds each Lake project and reads Lean's own proof terms (`resolution:
   "resolved"` for the modules Lean exported; a module that didn't build keeps the fast pass's `"name"`).
