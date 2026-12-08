@@ -513,6 +513,52 @@ class TestShortestPath:
         assert gq.shortest_path(graph, "a", "z", directed=False)["stopped_at_limit"] is False
         assert gq.shortest_path(graph, "a", "d", directed=True)["stopped_at_limit"] is False
 
+    def test_undirected_search_that_keeps_losing_its_route_is_stopped_not_absent(self, graph, monkeypatch):
+        # Every fetch finds the route changed under it: after the last retry the search hasn't
+        # finished, so it must not read as "no path".
+        self._seed(graph)
+        monkeypatch.setattr(gq, "_fetch_route", lambda *a, **k: None)
+        result = gq.shortest_path(graph, "d", "a", directed=False)
+        assert result["found"] is False and result["stopped_at_limit"] is True
+
+    def test_undirected_query_timeout_is_a_stopped_search_not_an_error(self, graph):
+        from redis.exceptions import ResponseError
+
+        self._seed(graph)
+        real_ro_query = graph.ro_query
+
+        def slow(q, params=None, *args, **kwargs):
+            if q.startswith("UNWIND $ids"):
+                raise ResponseError("Query timed out")
+            return real_ro_query(q, params, *args, **kwargs)
+
+        graph.ro_query = slow
+        result = gq.shortest_path(graph, "d", "a", directed=False)
+        assert result["found"] is False and result["stopped_at_limit"] is True
+
+    def test_undirected_queries_get_only_the_remaining_budget(self, graph, monkeypatch):
+        # A query started near the deadline must not get a fresh full timeout of its own.
+        self._seed(graph)
+        monkeypatch.setattr(gq, "_PATH_SEARCH_BUDGET_S", 2.0)
+        real_ro_query = graph.ro_query
+        timeouts = []
+
+        def spy(q, params=None, *args, **kwargs):
+            if q.startswith(("UNWIND", "MATCH (a:Entity {id: $id})-[r")):
+                timeouts.append(kwargs.get("timeout"))
+            return real_ro_query(q, params, *args, **kwargs)
+
+        graph.ro_query = spy
+        assert gq.shortest_path(graph, "d", "a", directed=False)["found"] is True
+        assert gq.shortest_path(graph, "a", "a", directed=False)["found"] is False
+        assert timeouts and all(t is not None and 0 < t <= 2000 for t in timeouts), timeouts
+
+    def test_a_self_loop_search_respects_the_budget(self, graph, monkeypatch):
+        graph.query("CREATE (a:Method {id: 'a', name: 'recurse'}) CREATE (a)-[:CALLS]->(a)")
+        monkeypatch.setattr(gq, "_PATH_SEARCH_BUDGET_S", 0.0)
+        result = gq.shortest_path(graph, "a", "a", directed=False)
+        assert result["found"] is False and result["stopped_at_limit"] is True
+
     def test_missing_endpoint_returns_none(self, graph):
         self._seed(graph)
         assert gq.shortest_path(graph, "a", "does-not-exist") is None

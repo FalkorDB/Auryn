@@ -235,6 +235,7 @@ def test_ask_path_says_when_the_search_stopped_at_its_limit(graph, monkeypatch):
     monkeypatch.setattr(ask_mod.gq, "_PATH_MAX_VISITED", 1)
     text = ask_mod.ask(graph, "path from sanitize to route")
     assert "stopped at its limit" in text and not text.startswith("no path")
+    assert "path_between(" in text and "directed=false" in text and "find_path" not in text
 
 
 def test_ask_with_just_a_symbol_gives_its_neighbourhood(graph):

@@ -279,7 +279,8 @@ def path_answer(graph, a: cx.Hit, b: cx.Hit, budget: int | None) -> str:
         if stopped:  # not "no path": a search cut short doesn't know the route is absent
             return (f"path from {cx.center_line(a)}\n  to {cx.center_line(b)} not found: no directed "
                     "path within 8 hops, and the undirected search stopped at its limit before "
-                    "finishing (a route may still exist; try find_path with edge_types or fewer hops)")
+                    "finishing (a route may still exist; try path_between(..., directed=false) with "
+                    "edge_types or fewer hops)")
         return (f"no path from {cx.center_line(a)}\n  to {cx.center_line(b)} within 8 hops "
                 "(tried CALLS, any edge, and undirected)")
     kind = "call path" if types else ("path (any edge)" if directed else "undirected path")

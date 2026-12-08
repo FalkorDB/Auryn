@@ -19,6 +19,7 @@ from collections.abc import Iterator, Sequence
 from falkordb import FalkorDB, Graph
 from falkordb.edge import Edge
 from falkordb.node import Node
+from redis.exceptions import ResponseError
 
 try:  # Path may be absent in older client versions; degrade gracefully
     from falkordb.path import Path
@@ -1294,6 +1295,21 @@ class _PathSearchStopped(Exception):
     """The undirected search hit its time or visited-node budget before it could finish."""
 
 
+def _search_query(graph: Graph, cypher: str, params: dict, deadline: float) -> list:
+    """One query of the undirected search, given only the time left of the search's budget (a
+    query started near the deadline gets no fresh full timeout). Running out of that time, before
+    or during the query, stops the search instead of raising a database error."""
+    remaining_ms = int((deadline - time.monotonic()) * 1000)
+    if remaining_ms <= 0:
+        raise _PathSearchStopped
+    try:
+        return graph.ro_query(cypher, params, timeout=remaining_ms).result_set
+    except ResponseError as exc:
+        if "timed out" in str(exc).lower():
+            raise _PathSearchStopped from exc
+        raise
+
+
 def _undirected_shortest_path(
     graph: Graph, from_id: str, to_id: str, max_depth: int, inner: str
 ) -> tuple[list[Node], list[dict]] | None:
@@ -1315,31 +1331,35 @@ def _undirected_shortest_path(
     edge of the route between the search and that fetch, the search runs again (on the graph as
     it now is), so a route that stays in the graph is never reported missing.
 
-    Bounded work: the whole search (all levels and retries) has one deadline,
-    `_PATH_SEARCH_BUDGET_S`, and holds at most `_PATH_MAX_VISITED` node ids. Past either it
-    raises `_PathSearchStopped`, so the caller can say the search stopped rather than claim
-    there is no path."""
-    if from_id == to_id:
-        return _self_loop(graph, from_id, inner)
+    Bounded work: the whole search (every query, level and retry, the final fetch too) has one
+    deadline, `_PATH_SEARCH_BUDGET_S`, each query gets only the time left of it, and the search
+    holds at most `_PATH_MAX_VISITED` node ids. Past either limit, or when every retry lost its
+    route to a concurrent sync, it raises `_PathSearchStopped`: the caller then says the search
+    stopped rather than claim there is no path."""
     deadline = time.monotonic() + _PATH_SEARCH_BUDGET_S
+    if from_id == to_id:
+        return _self_loop(graph, from_id, inner, deadline)
     for _ in range(_PATH_SEARCH_ATTEMPTS):
         ids = _bfs_route(graph, from_id, to_id, max_depth, inner, deadline)
         if ids is None:
             return None
-        found = _fetch_route(graph, ids, inner)
+        found = _fetch_route(graph, ids, inner, deadline)
         if found is not None:
             return found
-    return None  # the graph kept changing under every attempt
+    raise _PathSearchStopped  # the graph kept changing under every attempt: not "no path"
 
 
-def _self_loop(graph: Graph, node_id: str, inner: str) -> tuple[list[Node], list[dict]] | None:
+def _self_loop(
+    graph: Graph, node_id: str, inner: str, deadline: float
+) -> tuple[list[Node], list[dict]] | None:
     """The one-hop path from a node to itself: a self-relationship that passes the type filter."""
-    rows = graph.ro_query(
+    rows = _search_query(
+        graph,
         f"MATCH (a:Entity {{id: $id}})-[r{inner}]->(a) "
         "RETURN a, startNode(r).id, endNode(r).id, type(r), properties(r) LIMIT 1",
         {"id": node_id},
-        timeout=DEFAULT_QUERY_TIMEOUT_MS,
-    ).result_set
+        deadline,
+    )
     if not rows:
         return None
     node, src, dst, rel_type, props = rows[0]
@@ -1359,13 +1379,13 @@ def _expand(graph: Graph, ids: list[str], inner: str, deadline: float) -> Iterat
     can't shift the offset and make a page skip a neighbour that is still there."""
     after = ""
     while True:
-        _check_budget(deadline, 0)
-        rows = graph.ro_query(
+        rows = _search_query(
+            graph,
             f"UNWIND $ids AS fid MATCH (n:Entity {{id: fid}})-[{inner}]-(m:Entity) WHERE m.id > $after "
             "WITH m.id AS mid, min(n.id) AS nid RETURN mid, nid ORDER BY mid LIMIT $page",
             {"ids": ids, "after": after, "page": _PATH_EXPAND_PAGE},
-            timeout=DEFAULT_QUERY_TIMEOUT_MS,
-        ).result_set
+            deadline,
+        )
         yield from rows
         if len(rows) < _PATH_EXPAND_PAGE:
             return
@@ -1415,17 +1435,20 @@ def _bfs_route(
     return ids
 
 
-def _fetch_route(graph: Graph, ids: list[str], inner: str) -> tuple[list[Node], list[dict]] | None:
+def _fetch_route(
+    graph: Graph, ids: list[str], inner: str, deadline: float
+) -> tuple[list[Node], list[dict]] | None:
     """The nodes and one edge per hop of a found route (any of the parallel edges between the
     pair that passes the type filter); None if a hop no longer exists."""
-    rows = graph.ro_query(
+    rows = _search_query(
+        graph,
         "UNWIND range(0, size($ids) - 2) AS i "
         f"MATCH (x:Entity {{id: $ids[i]}})-[r{inner}]-(y:Entity {{id: $ids[i + 1]}}) "
         "WITH i, x, y, collect(r)[0] AS r "
         "RETURN i, x, y, startNode(r).id, endNode(r).id, type(r), properties(r) ORDER BY i",
         {"ids": ids},
-        timeout=DEFAULT_QUERY_TIMEOUT_MS,
-    ).result_set
+        deadline,
+    )
     if len(rows) != len(ids) - 1:  # graph changed under us between the search and the fetch
         return None
     nodes = [row[1] for row in rows] + [rows[-1][2]]
