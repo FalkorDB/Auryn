@@ -219,10 +219,10 @@ All notable changes to Auryn are documented here. The format is based on
   now a bidirectional breadth-first search of one-hop queries. Each reply has one row per distinct
   neighbour and is paged below FalkorDB's result-set cap, so a hub can't truncate a level. A
   node's self-relationship counts as a one-hop path. If a concurrent sync removes the found route
-  before it is fetched, the search runs again. The whole search has one time budget (15 s), which
-  each query gets only the rest of, and a cap on visited nodes. When it hits either, a query times
-  out, or every retry loses its route, the result carries `stopped_at_limit: true` and `ask` says
-  the search stopped instead of reporting that there is no path.
+  before it is fetched, the search runs again. The whole search has one time budget (15 s), and
+  each query gets only the time left of it; it also caps the nodes it visits. Running out of time,
+  reaching the cap, a query timing out, or every retry losing its route makes the result carry
+  `stopped_at_limit: true`, and `ask` then says the search stopped instead of reporting no path.
 - **Java: a call on a local variable or parameter resolves on its declared type.** `Store s = …;
   s.put(x)` used to edge to whichever project method was named `put`, or to nothing when the project
   had none. The fast pass now types an identifier receiver the way Java looks it up: a local or
