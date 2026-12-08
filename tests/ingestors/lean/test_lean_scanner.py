@@ -175,3 +175,24 @@ def test_binder_type_annotations_stay_references():
 def test_cons_pattern_in_a_binder_is_not_a_type():
     d = _decls("def tl := fun (x :: xs) => xs\n")
     assert not {"x", "xs"} & {r.name for r in d["tl"].refs}
+
+
+# ---- #974: members declared on the header line -----------------------------------------------------------
+
+def test_fields_and_constructors_on_the_header_line_are_members():
+    d = _decls(
+        "structure P where x : Nat\n"                       # a field after `where`
+        "structure Q (α : Type) where mk' :: val : α\n"     # a named constructor, then a field
+        "structure R where a b : Nat\n"                     # a field group
+        "inductive C where | red | green\n"                 # constructors on one line
+        "inductive D | yes | no\n"                          # ... without `where`
+        "class K (α : Type) where op : α → α\n"
+        "structure S (f : Nat → Nat) where\n  y : Nat\n"    # a binder's `:` before `where` is no field
+    )
+    assert {"mk", "x"} <= set(d["P"].members)
+    assert {"mk'", "val"} <= set(d["Q"].members) and "mk" not in d["Q"].members
+    assert {"a", "b"} <= set(d["R"].members)
+    assert set(d["C"].members) == {"red", "green"}
+    assert set(d["D"].members) == {"yes", "no"}
+    assert "op" in d["K"].members
+    assert set(d["S"].members) == {"mk", "y"}

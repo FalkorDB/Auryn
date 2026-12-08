@@ -259,24 +259,44 @@ def parse_source(source: bytes, path: str) -> RawFile:
 def _members(lines: list[str], start: int, end: int, kind: str) -> list[str]:
     """The constructor and field names a structure/class/inductive declares (`| leaf : ..`, `  key : Nat`,
     `  mk ::`), so a reference to `T.leaf` or `T.key` reads as a use of `T`. A structure or class has the
-    constructor `mk` unless it names its own (`point ::`); an inductive has only the constructors it lists."""
+    constructor `mk` unless it names its own (`point ::`); an inductive has only the constructors it lists.
+    Members may also follow the header on its own line: `structure P where x : Nat`, `inductive C | a | b`."""
     out: list[str] = []
-    for k in range(start, end + 1):
-        ln = lines[k]
-        m = re.match(rf"\s*\|\s*({_ATOM})", ln)
+    named_ctor = False
+    ctor_bar = rf"(?<!\|)\|(?!\|)\s*({_ATOM})"  # `| leaf`, not `||`
+    header_end = start  # the line holding `where`, if the header runs onto later lines
+    while header_end < end and not re.search(r"\bwhere\b", lines[header_end]) and \
+            not re.match(rf"\s*(?:\||{_ATOM}\s*::|{_ATOM}(?:\s+{_ATOM})*\s*:(?!=))", lines[header_end + 1]):
+        header_end += 1
+    head = re.split(r"\bwhere\b", lines[header_end], maxsplit=1)
+    if len(head) == 2:  # what follows `where` on the header line
+        tail = head[1]
+        m = re.match(rf"\s*({_ATOM})\s*::", tail)
         if m:
             out.append(m.group(1))
+            named_ctor = True
+            tail = tail[m.end():]
+        m = re.match(rf"\s*({_ATOM}(?:\s+{_ATOM})*)\s*:(?!=)", tail)
+        if m:
+            out.extend(m.group(1).split())
+        out.extend(re.findall(ctor_bar, tail))
+    elif kind == "inductive":  # `inductive D | yes | no`: constructors straight after the signature
+        out.extend(re.findall(ctor_bar, lines[header_end]))
+    for k in range(header_end + 1, end + 1):
+        ln = lines[k]
+        if re.match(r"\s*\|", ln):
+            out.extend(re.findall(ctor_bar, ln))
             continue
         m = re.match(rf"\s+({_ATOM}(?:\s+{_ATOM})*)\s*:(?!=)", ln)
-        if m and k > start:
+        if m:
             out.extend(m.group(1).split())
         m = re.match(rf"\s+({_ATOM})\s*::", ln)
         if m:
             out.append(m.group(1))
-    if kind in ("structure", "class") and not any(re.match(rf"\s+{_ATOM}\s*::", lines[k])
-                                                   for k in range(start, end + 1)):
+            named_ctor = True
+    if kind in ("structure", "class") and not named_ctor:
         out.insert(0, "mk")
-    return out
+    return list(dict.fromkeys(out))
 
 
 def _literal_only(raw_line: str) -> bool:

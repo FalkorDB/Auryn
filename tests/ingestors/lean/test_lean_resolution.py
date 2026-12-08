@@ -217,3 +217,18 @@ def test_declarer_members_are_keyed_by_file_not_module():
     z = _sf("z/Main.lean", "Main", "structure S where\n  b : Nat\n", root="z")
     per = set(_nodes(resolve([a, z], "lean://p"))["S"].properties["_declarer_members"])
     assert {"a/Main.lean\ta", "z/Main.lean\tb"} <= per and not any(e.startswith("Main\t") for e in per)
+
+
+def test_private_declarations_of_same_named_modules_in_two_lake_projects_stay_apart():
+    """#974: `a/Main.lean` and `z/Main.lean` (two Lake projects) each declare a private `helper`. Lean keeps
+    them apart; so must the graph: two nodes, and each file's `go` calls its own."""
+    src = "private def helper : Nat := 0\ndef go{} : Nat := helper\n"
+    a = _sf("a/Main.lean", "Main", src.format("A"), root="a")
+    z = _sf("z/Main.lean", "Main", src.format("Z"), root="z")
+    items = list(resolve([a, z], "lean://p"))
+    helpers = [n for n in _nodes(items).values() if n.properties.get("name") == "helper"]
+    assert len({n.key["id"] for n in helpers}) == 2
+    calls = {(e.from_key["id"], e.to_key["id"]) for e in items if isinstance(e, GraphEdge) and e.rel_type == "CALLS"}
+    by_file = {n.properties["file_path"]: n.key["id"] for n in helpers}
+    assert ("lean://p/decl/goA", by_file["a/Main.lean"]) in calls
+    assert ("lean://p/decl/goZ", by_file["z/Main.lean"]) in calls
