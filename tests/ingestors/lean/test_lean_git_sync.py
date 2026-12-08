@@ -203,3 +203,35 @@ def test_opt_in_runs_the_given_path_not_its_realpath(tmp_path, monkeypatch):
     monkeypatch.setenv("AURYN_LEAN_LAKE", str(plain))
     with pytest.raises(lean_deep.LeanUnavailable):
         lean_deep.find_lake()
+
+
+def test_resync_base_keeps_each_lake_roots_own_imports(graph, tmp_path):
+    """Two Lake projects each have a module `Main` (one shared Module node); only Core/Main imports Dep.
+    The resync base must read each FILE's own imports, keyed by (root, module) -- not the shared node's."""
+    from auryn.ingestors.lean.incremental import read_lean_index
+
+    (tmp_path / "Core").mkdir()
+    (tmp_path / "Core" / "lakefile.lean").write_text("import Lake\nopen Lake DSL\n\npackage core\n\nlean_lib Main\n")
+    (tmp_path / "Core" / "Main.lean").write_text("import Dep\n\ndef goCore : Nat := Dep.later\n")
+    (tmp_path / "Core" / "Dep.lean").write_text("def Dep.later : Nat := 1\n")
+    (tmp_path / "Main.lean").write_text("def goTop : Nat := 0\n")
+    ingest.ingest_directory(GraphWriter(graph), str(tmp_path), project_name="two", deep="off")
+    idx = read_lean_index(GraphWriter(graph), "lean://two", set(), set(), roots=["Core"])
+    assert idx.imports[("Core", "Main")] == {"Dep"}
+    assert idx.imports[("", "Main")] == set()
+
+
+def test_a_file_importing_nothing_never_inherits_another_roots_imports(graph, tmp_path):
+    """The root `Main` imports nothing; `Zed/Main` (written after it, so it last wrote the shared Module node)
+    imports Dep. The root file's entry must stay empty -- `[]` is stored, not "missing"."""
+    from auryn.ingestors.lean.incremental import read_lean_index
+
+    (tmp_path / "Zed").mkdir()
+    (tmp_path / "Zed" / "lakefile.lean").write_text("import Lake\nopen Lake DSL\n\npackage zed\n\nlean_lib Main\n")
+    (tmp_path / "Zed" / "Main.lean").write_text("import Dep\n\ndef goZed : Nat := Dep.later\n")
+    (tmp_path / "Zed" / "Dep.lean").write_text("def Dep.later : Nat := 1\n")
+    (tmp_path / "Main.lean").write_text("def goTop : Nat := 0\n")
+    ingest.ingest_directory(GraphWriter(graph), str(tmp_path), project_name="nz", deep="off")
+    idx = read_lean_index(GraphWriter(graph), "lean://nz", set(), set(), roots=["Zed"])
+    assert idx.imports[("Zed", "Main")] == {"Dep"}
+    assert idx.imports[("", "Main")] == set()

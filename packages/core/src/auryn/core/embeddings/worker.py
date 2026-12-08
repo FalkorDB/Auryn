@@ -274,7 +274,7 @@ def embed_graph(
     # fingerprint rides along so the write can drop a vector whose node changed underneath it.
     documents: list[tuple[str, str, str, str | None]] = []
     for kind_label, node_id, props in pending:
-        document = build_document(kind_label, props, members=members.get(node_id))
+        document = build_document(kind_label, props, members=members.get(node_id), node_id=node_id)
         if document:
             documents.append((kind_label, node_id, document, props.get("_fingerprint")))
     for kind_label, node_id, props in containers:

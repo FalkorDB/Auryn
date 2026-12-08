@@ -53,7 +53,7 @@ class LeanIndex:
     """The declarations, modules and module imports of every file a resync does NOT re-emit."""
     decls: DeclIndex = field(default_factory=DeclIndex)
     modules: set[str] = field(default_factory=set)
-    imports: dict[str, set[str]] = field(default_factory=dict)
+    imports: dict[tuple[str, str], set[str]] = field(default_factory=dict)  # (Lake root, module) -> imports
 
 
 def _scope_key(path: str) -> str:
@@ -74,7 +74,8 @@ def _module_imports(refs) -> set[str]:
     return {r[len("import:"):] for r in (refs or []) if str(r).startswith("import:")}
 
 
-def read_lean_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], names: set[str]) -> LeanIndex:
+def read_lean_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], names: set[str],
+                    roots: list[str] | None = None) -> LeanIndex:
     """Every declaration (and module) the files outside `exclude_keys` define, rebuilt from the graph so the
     re-emitted files bind names exactly as a full ingest would. `names` is unused: binding may reach any
     namespace, so the whole index is read."""
@@ -86,12 +87,17 @@ def read_lean_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], n
         {"lo": lo, "hi": hi}).result_set if str(f) not in excluded]
     if not fids:
         return idx
-    for name, refs in writer.ro_query(
-        f"MATCH (f:File)-[:DEFINES]->(m:Module) WHERE f.id IN $fids RETURN DISTINCT m.name, m.{RESOLUTION_REFS}",
-        {"fids": fids}
+    roots = roots or []
+    # each FILE's own imports (`_imports`), keyed by its (Lake root, module): two roots' same-named modules
+    # share one Module node, whose refs would merge their imports
+    for path, name, own_imports, refs in writer.ro_query(
+        f"MATCH (f:File)-[:DEFINES]->(m:Module) WHERE f.id IN $fids "
+        f"RETURN f.path, m.name, f._imports, m.{RESOLUTION_REFS}", {"fids": fids}
     ).result_set:
         idx.modules.add(str(name))
-        idx.imports[str(name)] = _module_imports(refs)
+        key = (root_of(str(path), roots), str(name))
+        found = {str(i) for i in own_imports} if own_imports is not None else _module_imports(refs)
+        idx.imports[key] = idx.imports.get(key, set()) | found
     label_pred = " OR ".join(f"d:{label}" for label in DECL_LABELS)
     # one row per DECLARING file, with its path: the index orders a shared name's declarers by path, exactly
     # as a full ingest does, whichever file the resync re-emits
@@ -106,7 +112,8 @@ def read_lean_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], n
         own = _members_of(per_declarer, str(path))  # this declarer's own members, not the winner's
         root = ids.root_of_decl_id(str(did)) if private else ""
         idx.decls.add(Target(str(name), str(module), bool(private), str(label), root),
-                      own if own is not None else list(members or []), path=str(path))
+                      own if own is not None else list(members or []), path=str(path),
+                      root=root_of(str(path), roots))
     return idx
 
 
@@ -211,6 +218,15 @@ def _displaced_caller_files(writer: GraphWriter, proj_id: str, raws: list, remov
             "MATCH (f:File)-[:DEFINES]->(x) RETURN DISTINCT f.id", {"ids": relabeled}).result_set}
     # A module whose imports changed changes what every module importing it (transitively) can see.
     changed = [i for i, m in modules.items() if i in existing and existing[i][2] != new_imports.get(m, set())]
+    # ... and per FILE: same-named modules in two Lake roots share one Module node, so compare each re-emitted
+    # file's imports with what THAT file recorded (`_imports`); a change pulls its module's importers too
+    fids = {ids.file_id(proj_id, rf.path): rf for rf in raws}
+    if fids:
+        for fid, old in writer.ro_query("MATCH (f:File) WHERE f.id IN $ids RETURN f.id, f._imports",
+                                        {"ids": list(fids)}).result_set:
+            rf = fids.get(str(fid))
+            if rf is not None and old is not None and {str(x) for x in old} != set(rf.imports):
+                changed.append(ids.module_id(proj_id, rf.module))
     if changed:
         out |= {str(f) for (f,) in writer.ro_query(
             f"MATCH (x:Module)-[:IMPORTS*1..]->(m:{SHARED_NODE_LABEL}) WHERE m.id IN $ids "
@@ -301,4 +317,7 @@ def lean_spec(roots: list[str], srcdirs: dict[str, list[str]] | None = None) -> 
         return project_node(project_name, repo_uri, proj_id, target_sha, ref, roots=roots, srcdirs=srcdirs,
                             depth="fast")
 
-    return dataclasses.replace(_BASE_SPEC, parse=parse, project_node=proj)
+    def read_index(writer, proj_id, exclude_keys, names):
+        return read_lean_index(writer, proj_id, exclude_keys, names, roots=roots)
+
+    return dataclasses.replace(_BASE_SPEC, parse=parse, project_node=proj, read_index=read_index)
