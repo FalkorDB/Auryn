@@ -43,6 +43,7 @@ def _client_call(server, fn):
 def test_explore_advertises_ask_alone_and_answers_with_source(falkordb_connection, graph, monkeypatch, tmp_path):
     monkeypatch.setenv("AURYN_MCP_TOOLS", "explore")
     monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(tmp_path))
+    register_repo(RepoRegistration(local_dir=str(tmp_path), graph_name=graph.name))  # the checkout of the graph
     (tmp_path / "pkg").mkdir()
     (tmp_path / "pkg" / "svc.py").write_text("\n" * 19 + "def save(x):\n    y = 1\n    return sanitize(x)\n")
     _seed(graph)
@@ -109,10 +110,13 @@ def test_another_graphs_files_are_never_read_from_the_agents_repo(tmp_path, monk
     monkeypatch.delenv("CLAUDE_PROJECT_DIR", raising=False)
     register_repo(RepoRegistration(local_dir=str(other)))
     other_graph = default_graph_name(other.resolve())
-    assert server_mod._source_roots(other_graph, own_graph="here-graph") == [str(other.resolve())]
-    assert server_mod._source_roots("here-graph", own_graph="here-graph") == [str(here)]
+    assert server_mod._source_roots(other_graph) == [str(other.resolve())]
+    # Unregistered: the graph indexed from this directory (its default name) reads it; a graph named
+    # otherwise has nothing that says where it was indexed from.
+    assert server_mod._source_roots(default_graph_name(here.resolve())) == [str(here.resolve())]
+    assert server_mod._source_roots("here-graph") == []
     register_repo(RepoRegistration(local_dir=str(here)))  # the agent's repo, registered: its graph is its own
-    assert str(here) in server_mod._source_roots(default_graph_name(here.resolve()))
+    assert str(here.resolve()) in server_mod._source_roots(default_graph_name(here.resolve()))
 
 
 def test_the_module_the_hooks_read_imports_no_graph_stack():
@@ -136,7 +140,49 @@ def test_each_of_the_agents_directories_is_judged_on_its_own(tmp_path, monkeypat
     monkeypatch.chdir(elsewhere)
     register_repo(RepoRegistration(local_dir=str(project)))
     graph = default_graph_name(project.resolve())
-    assert server_mod._source_roots(graph) == [str(project)]
-    assert server_mod._source_roots(graph, own_graph=graph) == [str(project)]
-    # The session's own graph, registered nowhere: named from CLAUDE_PROJECT_DIR, so that directory only.
-    assert server_mod._source_roots("own-graph", own_graph="own-graph") == [str(project)]
+    assert server_mod._source_roots(graph) == [str(project.resolve())]
+    assert server_mod._source_roots("named-otherwise") == []
+
+
+def _git(*args, cwd):
+    import subprocess
+
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args], cwd=cwd,
+                   check=True, capture_output=True)
+
+
+def test_a_subdirectory_reads_from_its_repos_top_and_a_worktree_from_itself(tmp_path, monkeypatch):
+    """The agent in `repo/sub` of a registered repo: `src/x.py` is the repo's, so it is read from the
+    repo's top, never from `repo/sub/src/x.py`. A linked worktree of the repo reads its own files first."""
+    repo = tmp_path / "repo"
+    (repo / "sub").mkdir(parents=True)
+    _git("init", "-q", cwd=repo)
+    _git("commit", "-q", "--allow-empty", "-m", "base", cwd=repo)
+    register_repo(RepoRegistration(local_dir=str(repo)))
+    graph = default_graph_name(repo.resolve())
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(repo / "sub"))
+    monkeypatch.chdir(tmp_path)
+    assert server_mod._source_roots(graph) == [str(repo.resolve())]
+    _git("worktree", "add", "-q", str(tmp_path / "wt"), cwd=repo)
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(tmp_path / "wt"))
+    assert server_mod._source_roots(graph) == [str((tmp_path / "wt").resolve()), str(repo.resolve())]
+
+
+def test_explore_in_a_subdirectory_reads_the_repos_file_not_a_same_path_one_below(
+        falkordb_connection, graph, monkeypatch, tmp_path):
+    """The agent runs in `repo/sub`, which happens to hold its own `pkg/svc.py`: the graph's file is the
+    repo's, so that one is read and checked, not the one below."""
+    monkeypatch.setenv("AURYN_MCP_TOOLS", "explore")
+    repo = tmp_path / "repo"
+    for base, body in ((repo, "    y = 1\n"), (repo / "sub", "    y = 2\n")):
+        (base / "pkg").mkdir(parents=True)
+        (base / "pkg" / "svc.py").write_text("\n" * 19 + "def save(x):\n" + body + "    return sanitize(x)\n")
+    _git("init", "-q", cwd=repo)
+    register_repo(RepoRegistration(local_dir=str(repo), graph_name=graph.name))
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(repo / "sub"))
+    monkeypatch.chdir(tmp_path)
+    _seed(graph)
+    server = create_server(falkordb_connection, graph.name)
+    text = _client_call(server, lambda c: c.call_tool("ask", {"query": "who calls sanitize"})).content[0].text
+    assert "21\t    y = 1" in text and "y = 2" not in text
+

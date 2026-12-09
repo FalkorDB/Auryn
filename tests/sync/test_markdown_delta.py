@@ -94,6 +94,14 @@ def test_a_sphinx_root_added_by_itself_relinks_the_unchanged_documents(falkordb_
                     label="sphinx root")
 
 
+def test_a_conf_py_in_a_repo_without_rest_docs_rereads_nothing(falkordb_connection, tmp_path):
+    """Sphinx roots only place reST links: in a Markdown-only repo a `conf.py` commit re-reads no document."""
+    repo, refs = _repo(tmp_path)
+    refs = [refs[-1], repo.write({"docs/conf.py": "project = 'docs'\n"}).commit("conf")]
+    reports = walk_and_assert(falkordb_connection, repo, tmp_path / "cache", refs, project="demo", label="conf.py")
+    assert lang_report(reports[1], "markdown").result.files_parsed == 0
+
+
 def test_a_docs_write_that_fails_leaves_no_commit_stamp(falkordb_connection, tmp_path, monkeypatch):
     """The stamp is cleared before the first write and set after the last, so a sync that fails between
     is never taken for done: the next one recomputes in full."""

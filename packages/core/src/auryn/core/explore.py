@@ -30,7 +30,8 @@ What gets source depends on the question's traversal (ask.Plan.kind):
 Every piece is checked against the file on disk (the repo the server runs in, else a registered
 checkout of the graph). Unchanged lines are shown. A file whose lines differ from the graph's copy
 gets no source, only a `⚠` line telling the agent to Read it, so what this hands over is always
-safe to edit from. A file not found on disk is shown from the graph's copy and labelled so.
+safe to edit from; a body cut short whose left-out lines changed keeps the lines it shows, with that
+`⚠` line. A file not found on disk is shown from the graph's copy and labelled so.
 
 Size: `budget` tokens (x4 chars) for the whole answer, never more than _MAX_CHARS -- above ~25K
 characters Claude Code moves a tool result into a file the agent has to Read back. The map gets at
@@ -899,6 +900,7 @@ class _Rendered(NamedTuple):
     status: str | None  # None (fine), "graph" (no file on disk here) or "stale" (the file changed)
     cut: bool = False  # lines were left out, and a "not shown" line says which: a bigger cap shows more
     outlined: bool = False  # a long type shown as an outline of its members
+    partial: bool = False  # the lines shown match, but a line of the symbol left out changed
 
 
 def _render_piece(piece: Piece, disk: Disk, cap: int) -> _Rendered:
@@ -920,13 +922,19 @@ def _render_piece(piece: Piece, disk: Disk, cap: int) -> _Rendered:
         left_out = 0 if outline else len(lines) - len(nums)  # no member found: a plain cut
     else:
         nums, left_out = _numbers(piece, len(lines), start, cap)
+    def matches(n: int) -> bool:
+        i = n - start
+        mine = lines[i] if 0 <= i < len(lines) else None
+        theirs = on_disk[n - 1] if 0 <= n - 1 < len(on_disk) else None
+        return mine is not None and theirs is not None and _same_line(mine, theirs, i == 0, i == len(lines) - 1)
+
+    partial = False
     if on_disk is not None:
-        for n in (x for x in nums if x is not None):
-            i = n - start
-            mine = lines[i] if 0 <= i < len(lines) else None
-            theirs = on_disk[n - 1] if 0 <= n - 1 < len(on_disk) else None
-            if mine is None or theirs is None or not _same_line(mine, theirs, i == 0, i == len(lines) - 1):
-                return _Rendered(title, "stale")
+        shown = {x for x in nums if x is not None}
+        if not all(map(matches, shown)):
+            return _Rendered(title, "stale")
+        # The lines left out are checked too: their change is the agent's to know (render_source warns).
+        partial = not all(matches(n) for n in range(start, start + len(lines)) if n not in shown)
     status = None if on_disk is not None else "graph"
     out = [title + ("  (graph copy: file not on disk here)" if status else "")]
     for n in nums:
@@ -946,7 +954,7 @@ def _render_piece(piece: Piece, disk: Disk, cap: int) -> _Rendered:
         out.append(f"… L{first}-{start + len(lines) - 1} not shown ({left_out} lines): "
                    f"ask(\"{h.short()}\") with budget=<more>, or Read those lines")
     return _Rendered("\n".join(out), status, cut=not piece.head and not outline and bool(left_out),
-                     outlined=outline)
+                     outlined=outline, partial=partial)
 
 
 def render_source(pieces: list[Piece], disk: Disk, room: int) -> str:
@@ -986,6 +994,8 @@ def render_source(pieces: list[Piece], disk: Disk, room: int) -> str:
             continue
         used += cost
         kept.append((piece, shown))
+        if shown.partial and h.path not in stale:  # its lines left out changed: warn as for a stale piece
+            stale.append(h.path)
     # The caps keep one long body from crowding out the rest; with room left over, the cut bodies
     # come back whole, most relevant first (agents otherwise Read exactly the lines left out).
     for i, (piece, shown) in enumerate(kept):

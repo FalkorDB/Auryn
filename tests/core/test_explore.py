@@ -337,6 +337,8 @@ def test_the_symbol_asked_about_keeps_its_matching_lines_when_lines_past_its_cap
     text = explore.explore(graph, "long_one", roots=[repo])
     assert "1\tdef long_one():" in text and "80\t    v78 = 78" in text
     assert "… L81-100 not shown (20 lines)" in text and "v95 = 0" not in text
+    # ... and says that a line it left out changed: the graph's facts about it may be out of date
+    assert "⚠ pkg/lng.py changed since the last sync: only the lines shown above still match it" in text
 
 
 @pytest.mark.parametrize("line", [

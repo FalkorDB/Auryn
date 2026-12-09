@@ -191,9 +191,10 @@ def _incremental(writer, source, target_sha: str, current_sha: str, proj_id: str
     changes = _changes(writer, source, target_sha, current_sha, proj_id)
     if changes is None:
         return None
-    if any(posixpath.basename(p) == _SPHINX_CONF for p in changes.present_paths() + changes.removed_paths()):
-        return None  # a Sphinx root appeared, went or moved: any reST link may now point elsewhere
     listed = dict(source.list_files_glob(target_sha, _MATCH_PATTERNS, set(_EXCLUDED_DIR_NAMES)))
+    if any(posixpath.basename(p) == _SPHINX_CONF for p in changes.present_paths() + changes.removed_paths()) \
+            and any(p.endswith(RST_SUFFIX) for p in listed):
+        return None  # a Sphinx root appeared, went or moved: any reST link may now point elsewhere
     skipped = _copies(listed)
     changed = {p for p in changes.present_paths()
                if p.endswith(_FILE_SUFFIXES) and not _excluded(p) and p not in skipped}

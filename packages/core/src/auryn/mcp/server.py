@@ -140,15 +140,17 @@ def tool_profile(name: str | None = None) -> frozenset[str]:
     return TOOL_PROFILES[profile_name(name)]
 
 
-def _source_roots(graph_name: str, own_graph: str | None = None) -> list[str]:
-    """Where a graph's repo-relative paths live on disk, for explore's source check: the repo the
-    agent runs in, when `graph_name` is the one that directory is registered to or the session's own
-    graph (`own_graph`, named from CLAUDE_PROJECT_DIR, else the cwd, as resolve_project_root picks),
-    then every registered checkout of `graph_name`. Each of the agent's two directories is judged on
-    its own, and another graph's paths are never tried under them: its `setup.py` is not that graph's.
+def _source_roots(graph_name: str) -> list[str]:
+    """Where a graph's repo-relative paths live on disk, for explore's source check: the checkout the
+    agent runs in, then every registered checkout of `graph_name`. Each of the agent's two directories
+    (CLAUDE_PROJECT_DIR and the cwd) is judged on its own. It counts as itself when `graph_name` is its
+    default name (the graph was indexed from it), else as its repo's top level when that repo is
+    registered to `graph_name` (a linked worktree reads its own files): a subdirectory never stands in
+    for the repo. Another graph's paths are never tried under them: its `setup.py` is not that graph's.
     A registered directory is resolved (`~` expanded, symlinks followed) before its default graph name
     is derived, as cli.py's `_graph_for` does."""
-    here = [d for d in (os.environ.get("CLAUDE_PROJECT_DIR"), os.getcwd()) if d]
+    from auryn.core.session_hook import repo_roots
+
     registered: list[tuple[Path, str]] = []
     try:
         from auryn.core.app_config import load_config
@@ -157,10 +159,22 @@ def _source_roots(graph_name: str, own_graph: str | None = None) -> list[str]:
             root = resolve_project_root(reg.local_dir)
             registered.append((root, reg.graph_name or default_graph_name(root)))
     except Exception:
-        pass  # no config: only the session's own graph has a checkout, the agent's repo
-    mine = [d for d in here if any(name == graph_name and root == resolve_project_root(d) for root, name in registered)]
-    if graph_name == own_graph and not mine:
-        mine = here[:1]
+        pass  # no config: only a graph indexed from the agent's own directory has a checkout here
+    mine: list[str] = []
+    for d in (os.environ.get("CLAUDE_PROJECT_DIR"), os.getcwd()):
+        if not d:
+            continue
+        path = resolve_project_root(d)
+        if default_graph_name(path) == graph_name:
+            mine.append(str(path))
+            continue
+        try:  # the worktree's top level, then its main checkout: the directories a registration names
+            tops = repo_roots(path)
+        except Exception:
+            tops = []
+        if tops and (tops[0] / ".git").exists() and any(
+                name == graph_name and root in tops for root, name in registered):
+            mine.append(str(tops[0]))
     return list(dict.fromkeys(mine + [str(root) for root, name in registered if name == graph_name]))
 
 
@@ -507,7 +521,7 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         def ask(query: str, budget: int = explore_mod.DEFAULT_BUDGET, graph: str | None = None) -> str:
             g, gname = _read_graph(graph)
             return _text(g, _deepening(g), explore_mod.explore, g, query, budget,
-                         _source_roots(gname, graph_name))
+                         _source_roots(gname))
     else:
         @tool(read_only, "read", structured_output=False)
         def ask(query: str, budget: int = compact.DEFAULT_BUDGET, graph: str | None = None) -> str:
