@@ -119,6 +119,9 @@ class DeepCalls:
     # `edges` because those are CALLS that drive the overlay's fast-edge drop logic; an IMPLEMENTS edge must
     # not. Lets reachability cross an interface-dispatched call: the call resolves to the interface-method spec
     # (a bodiless dead-end), and this edge bridges to the concrete impls that carry the reaching body.
+    defs: dict[str, CallableLocation] = field(default_factory=dict)  # version-free symbol -> the callable
+    # this index DEFINES (unambiguous ones only). A multi-index caller (Go: one scip-go run per module) passes
+    # the other indexes' `defs` back as `foreign_defs`, so a call into a sibling module resolves (see below).
 
 
 # A method/function descriptor in SCIP is `<name> '(' <disambiguator>? ')' '.'` -- it always ends `).`.
@@ -126,6 +129,16 @@ class DeepCalls:
 # overload hash into it (`name(9b79fb6aee4c0440).`). Params end `)` (no dot), terms/arrow-consts `.`,
 # types `#`, locals `local N` -- all correctly excluded by the `).` test / stripped by the regex.
 _METHOD_SUFFIX = re.compile(r"\([^()]*\)\.$")
+
+
+def unversioned_symbol(symbol: str) -> str:
+    """`symbol` without its version field (`<scheme> <manager> <package> <version> <descriptor>` ->
+    `<scheme> <manager> <package> <descriptor>`), so one index's reference matches another index's definition
+    of the same callable. scip-go writes the referencing module's view of the version (from its go.mod, or `.`)
+    while the defining module writes its own (git short-sha or `.`). Symbols with fewer fields (`local N`)
+    are returned unchanged."""
+    parts = symbol.split(" ", 4)
+    return " ".join(parts[:3] + parts[4:]) if len(parts) == 5 else symbol
 
 
 def _is_callable_symbol(symbol: str) -> bool:
@@ -240,7 +253,9 @@ def _merge_ranges(ranges: list[ScipRange]) -> list[ScipRange]:
 def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
                   *, require_syntactic_call: bool = False, require_call_site: bool = False,
                   emit_self_calls: bool = False, path_prefix: str = "",
-                  emit_implements: bool = False) -> DeepCalls:
+                  emit_implements: bool = False,
+                  foreign_defs: "dict[str, CallableLocation] | None" = None,
+                  defs_only: bool = False) -> DeepCalls:
     """Derive precise intra-project CALLS from a SCIP index + the fast pass's callable locations.
 
     A reference occurrence of a callable symbol is attributed to a containing callable (preferring one
@@ -285,7 +300,15 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
     interface-method spec, across to the concrete implementations that carry the reaching body -- so
     reachability (CALLS u IMPLEMENTS) can cross the dispatch. Opt-in and scoped by construction to languages
     that flag interface-method locations (only Go today): the interface side of a pair maps to a location only
-    when that location set `is_interface_method`, so a language that doesn't flag them emits nothing here."""
+    when that location set `is_interface_method`, so a language that doesn't flag them emits nothing here.
+
+    `foreign_defs`: callables defined by OTHER indexes of the same project, keyed by `unversioned_symbol`
+    (their `DeepCalls.defs`). A reference this index does not define is looked up there before it is counted
+    as external, so a call from one Go module into a sibling module of the same repo (a go.work workspace,
+    Kubernetes' staging/ modules) resolves to the project callable instead of being dropped. None = no change.
+
+    `defs_only`: stop after the definition pass and return only `defs` (plus `covered_ids`) -- the cheap first
+    pass a multi-index caller needs to build everyone's `foreign_defs` before resolving references."""
     documents = scip.parse_index(scip_bytes)
     # `path_prefix` re-bases a SCIP index produced for a SUB-DIRECTORY (e.g. scip-go run per Go module with
     # `--module-root=<dir>`, whose document paths are module-relative) back onto the repo-relative paths the
@@ -384,6 +407,17 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
         symbol_to_loc.pop(symbol, None)
         ambiguous_defs.add(symbol)
     covered_ids = {loc.id for loc in symbol_to_loc.values()}
+    defs = {unversioned_symbol(sym): loc for sym, loc in symbol_to_loc.items()}
+    if defs_only:
+        return DeepCalls([], {}, covered_ids, {}, defs=defs)
+    foreign = foreign_defs or {}
+
+    def lookup(symbol: str) -> "CallableLocation | None":
+        """The project callable `symbol` names: defined in this index, else in a sibling index."""
+        target = symbol_to_loc.get(symbol)
+        if target is None and foreign and symbol not in ambiguous_defs:
+            target = foreign.get(unversioned_symbol(symbol))
+        return target
 
     edges: dict[tuple[str, str], GraphEdge] = {}
     seen_by_caller: dict[str, set[str]] = defaultdict(set)
@@ -405,7 +439,8 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
             # flag is meant to isolate to Go (Copilot #896). Strip the term's trailing `.` so the require_call_site
             # gate's (name, line) compare and `seen_by_caller` use the plain method name the fast parse recorded.
             is_iface_term = ((not is_callable) and _is_interface_term_symbol(occ.symbol)
-                             and (occ.symbol in symbol_to_loc or occ.symbol in ambiguous_defs))
+                             and (occ.symbol in symbol_to_loc or occ.symbol in ambiguous_defs
+                                  or (foreign and unversioned_symbol(occ.symbol) in foreign)))
             if not (is_callable or is_iface_term):
                 continue
             if excluded:
@@ -443,7 +478,7 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
                     continue  # line-precise: no syntactic call to this name on this line -> a value reference
             elif require_syntactic_call and callee_name not in caller.called_names:
                 continue  # a reference, not a call (value use: `return helper` / `callback(helper)`)
-            target = symbol_to_loc.get(occ.symbol)
+            target = lookup(occ.symbol)
             if target is None:
                 if occ.symbol in ambiguous_defs:
                     metrics["ambiguous"] += 1  # NOT identified: counts as unresolved, fast edge kept
@@ -473,8 +508,8 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
         impl_seen: set[tuple[str, str]] = set()
         for doc in documents:
             for implementer_sym, implemented_sym in doc.implementations:
-                src = symbol_to_loc.get(implementer_sym)
-                dst = symbol_to_loc.get(implemented_sym)
+                src = lookup(implementer_sym)
+                dst = lookup(implemented_sym)
                 if src is None or dst is None or src.id == dst.id:
                     continue
                 k = (src.id, dst.id)
@@ -499,4 +534,4 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
         lines = sorted(set(edge.properties["lines"]))[:MAX_CALL_LINES]
         single = len(caller_files[caller_id]) == 1 and caller_id not in multi_file
         edge.properties["lines"] = lines if single else None
-    return DeepCalls(list(edges.values()), dict(seen_by_caller), covered_ids, metrics, impl_edges)
+    return DeepCalls(list(edges.values()), dict(seen_by_caller), covered_ids, metrics, impl_edges, defs)

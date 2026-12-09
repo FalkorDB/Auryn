@@ -701,3 +701,94 @@ def test_emit_implements_bridges_interface_dispatch_to_the_concrete_impl():
         seen2.add(n)
         stack2.extend(adj_calls.get(n, ()))
     assert sink.id not in seen2
+
+
+# -- calls between modules of one repo (go.work / Kubernetes staging/ modules) ----------------------------
+# scip-go runs once per module, so module A's call into module B is "external" in A's index. The deep pass
+# resolves those references against the other modules' definitions (`foreign_defs`), matching symbols
+# without their version field (A writes its go.mod's view of B's version, B writes its own).
+
+_LIB_SRC = b"""package meta
+
+type ObjectMeta struct{ Annotations map[string]string }
+
+func (m *ObjectMeta) SetAnnotations(a map[string]string) { m.Annotations = a }
+"""
+
+_APP_SRC = b"""package main
+
+import "example.com/lib/meta"
+
+type Pod struct{ ObjectMeta meta.ObjectMeta }
+
+func run(p *Pod) {
+\tp.ObjectMeta.SetAnnotations(nil)
+}
+"""
+
+_SET_DEF = "scip-go gomod example.com/lib 1a2b3c4d `example.com/lib/meta`/ObjectMeta#SetAnnotations()."
+_SET_REF = "scip-go gomod example.com/lib v0.0.0 `example.com/lib/meta`/ObjectMeta#SetAnnotations()."
+
+
+def _occ_at(symbol, src, line0, name, is_def=False):
+    col = src.split(b"\n")[line0].index(name.encode())
+    body = _lf(1, _vi(line0) + _vi(col) + _vi(col + len(name))) + _lf(2, symbol.encode())
+    if is_def:
+        body += _vi((3 << 3) | 0) + _vi(0x1)
+    return body
+
+
+def _two_module_locations():
+    files = [parse_source(_LIB_SRC, "lib/meta/meta.go"), parse_source(_APP_SRC, "app/main.go")]
+    locs = resolution.callable_locations(files, _PROJ)
+    return locs, next(loc for loc in locs if loc.name == "run"), \
+        next(loc for loc in locs if loc.name == "SetAnnotations")
+
+
+def _lib_index():  # module-relative paths, as scip-go writes them with --module-root=lib
+    return _scip_index("meta/meta.go", [_occ_at(_SET_DEF, _LIB_SRC, 4, "SetAnnotations", is_def=True)])
+
+
+def _app_index():
+    return _scip_index("main.go", [_occ_at(_SET_REF, _APP_SRC, 7, "SetAnnotations")])
+
+
+def test_unversioned_symbol_drops_only_the_version():
+    from auryn.core.scip_resolve import unversioned_symbol
+    assert unversioned_symbol(_SET_DEF) == unversioned_symbol(_SET_REF) == \
+        "scip-go gomod example.com/lib `example.com/lib/meta`/ObjectMeta#SetAnnotations()."
+    assert unversioned_symbol("local 3") == "local 3"
+
+
+def test_foreign_defs_resolve_a_call_into_another_index():
+    locs, run, set_ann = _two_module_locations()
+    lib = resolve_calls(_lib_index(), locs, require_call_site=True, path_prefix="lib", defs_only=True)
+    assert set(lib.defs.values()) == {set_ann} and lib.edges == []
+    # without the other module's definitions the call is external: no edge
+    alone = resolve_calls(_app_index(), locs, require_call_site=True, path_prefix="app")
+    assert alone.edges == [] and alone.metrics["external"] == 1
+    linked = resolve_calls(_app_index(), locs, require_call_site=True, path_prefix="app", foreign_defs=lib.defs)
+    assert {(e.from_key["id"], e.to_key["id"]) for e in linked.edges} == {(run.id, set_ann.id)}
+    assert linked.seen_by_caller[run.id] == {"SetAnnotations"}
+
+
+def test_deep_resolve_modules_links_calls_between_modules(monkeypatch):
+    locs, run, set_ann = _two_module_locations()
+    by_root = {"app": _app_index(), "lib": _lib_index()}
+    monkeypatch.setattr("auryn.ingestors.go.scip_go.run_scip",
+                        lambda root, containment_root=None, patterns=(): by_root[os.path.basename(root)])
+    deep = _gs._deep_resolve_modules("/repo", [_Mod("app"), _Mod("lib")], locs)
+    assert (run.id, set_ann.id) in {(e.from_key["id"], e.to_key["id"]) for e in deep.edges}
+
+
+def test_a_symbol_two_modules_define_stays_unresolved(monkeypatch):
+    # the same version-free symbol defined by two modules (e.g. a copied package) is ambiguous: no edge
+    locs, run, set_ann = _two_module_locations()
+    other = parse_source(_LIB_SRC, "lib2/meta/meta.go")
+    locs = locs + resolution.callable_locations([other], _PROJ)
+    lib2 = _scip_index("meta/meta.go", [_occ_at(_SET_DEF, _LIB_SRC, 4, "SetAnnotations", is_def=True)])
+    by_root = {"app": _app_index(), "lib": _lib_index(), "lib2": lib2}
+    monkeypatch.setattr("auryn.ingestors.go.scip_go.run_scip",
+                        lambda root, containment_root=None, patterns=(): by_root[os.path.basename(root)])
+    deep = _gs._deep_resolve_modules("/repo", [_Mod("app"), _Mod("lib"), _Mod("lib2")], locs)
+    assert not any(e.from_key["id"] == run.id for e in deep.edges)
