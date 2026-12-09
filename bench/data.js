@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796811927003,
+  "lastUpdate": 1796814653225,
   "repoUrl": "https://github.com/FalkorDB/Auryn",
   "entries": {
     "Auryn benchmarks": [
@@ -8823,6 +8823,255 @@ window.BENCHMARK_DATA = {
           {
             "name": "Hook startup — Wall time (not gated)",
             "value": 0.2367,
+            "unit": "s"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "galshubeli93@gmail.com",
+            "name": "Gal Shubeli",
+            "username": "galshubeli"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f85ab8359662812bcf995586d1e29787e710406b",
+          "message": "feat(claude-plugin): install Auryn as a Claude Code plugin (#825)\n\n* feat(claude-plugin): install Auryn as a Claude Code plugin\n\nclaude-plugin/ packages the `auryn` MCP server and skill as a Claude Code\nplugin, and .claude-plugin/marketplace.json at the repo root lists it, so\n`/plugin marketplace add FalkorDB/Auryn` then `/plugin install auryn@auryn`\ninstalls Auryn with no pip step. The server runs through uvx, pinned to an\nexact falkordb-auryn release (Anthropic's plugin directory blocks unpinned\nlaunchers); the plugin's version is that release.\n\ntests/test_claude_plugin.py keeps the plugin version and the pin equal, the\npin exact, the plugin's skill identical to the packaged one, and the\nmarketplace entry pointed at the plugin. The skill now names both tool\nprefixes (mcp__auryn__* after `auryn install`, mcp__plugin_auryn_auryn__*\nfrom the plugin). release.yml notes the post-release bump.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(claude-plugin): PR #825 review — pin 0.8.6, say which settings the plugin inherits\n\nThe plugin now runs falkordb-auryn 0.8.6, the latest release.\n\nReview follow-ups in the READMEs: the plugin reads ~/.auryn/config.toml like\n`auryn install`, so a remote backend or GitHub metadata chosen there carries\nover (local storage is only the fresh-machine default); the migration step\nremoves only Claude Code's registration (`claude mcp remove` + the skill\nfolder) instead of `auryn uninstall`, which deregisters every agent; git hooks\nare installed only with the `commit` resync trigger.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(claude-plugin): pin 0.8.21 and disclose runtime installs and lookups\n\n- Pin the plugin to falkordb-auryn 0.8.21, the latest release.\n- README: say what else Auryn can download or run: fastembed and watchdog\n  from PyPI on first use (AURYN_AUTO_INSTALL=0 turns this off), the\n  scip-go / scip-typescript / rust-analyzer indexers found on PATH,\n  scip-java / scip-clang only when pointed at, the one-time Roslyn build\n  for C# (dotnet publish, NuGet), and the OSV lookup in reachable_cves.\n- Requirements: the local backend needs an Apple-silicon Mac or Linux\n  with glibc 2.34+, matching falkordblite's wheels.\n- plugin.json: declare the hosts it reaches under network.hosts (a\n  declaration for the directory listing; it blocks nothing).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* docs(changelog): add the Claude Code plugin entry\n\nThe PR changes the packaged SKILL.md, so the changelog check asks for an\nentry.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* feat(claude-plugin): add the plugin icon\n\nThe directory takes a plugin's listing icon only the first time it is\nsaved or submitted, and the validator warned ICON_MISSING. The icon is\nthe \"A\" from the Auryn wordmark (the letter with its three graph dots),\nredrawn as a vector in the wordmark's colors and rendered at 1024 px.\nThe SVG source is in docs/images/auryn-icon.svg.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* docs(claude-plugin): answer the second round of review comments\n\n- Migration from `auryn install`: also delete Auryn's SessionStart and\n  PreToolUse hooks from Claude Code's settings.json (they name the\n  mcp__auryn__ tools the plugin doesn't have), and remove only the\n  skill's own SKILL.md instead of rm -rf on the folder. The root README\n  points at these steps and names the local-backend platforms.\n- Disclose what the deep pass can run and fetch: rust-analyzer runs\n  build.rs and proc macros and Cargo can download crates; scip-go can\n  download modules, and the Go toolchain since Auryn defaults\n  GOTOOLCHAIN=auto (GOTOOLCHAIN=local stops it). deep=\"off\" skips all\n  deep-pass indexers; commit/save resyncs never run them.\n- The hooks and the save watcher keep the uvx Python that started them:\n  re-index after a plugin update or `uv cache clean`, and stop the\n  watcher first with the save trigger.\n- \"in one tool call\" -> \"in a few tool calls\": the default tools find\n  a node, then follow it.\n- plugin.json: declare the Go proxy/checksum and crates.io hosts.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(claude-plugin): tie the plugin's skill and commands to the pinned release\n\nReview by Naseem on #825:\n- The plugin's skill is now the skill of the release it pins (v0.8.21),\n  not the moving packaged skill on main. The test compares it file by\n  file, recursively, with the skill at tag v<pin>, so a skill change\n  reaches plugin users only with a version bump. CI fetches that one tag\n  (the checkout is shallow and tagless). The step-0 prefix wording stays\n  in the packaged skill and reaches the plugin at the next bump.\n- The README's recovery commands (`auryn watch --stop`, `auryn forget`)\n  are pinned to the same version, and the test checks every `--from`\n  spec in the README.\n- Migration: skip the skill folder when it is a symlink, as\n  `auryn uninstall` does, so `rm` can't reach a folder of the user's own.\n- README: the plugin doesn't add the SessionStart/PreToolUse hooks that\n  `auryn install` does; say what users lose.\n- release.yml note: the bump also pins the README and copies the skill\n  from the release tag; `validate --strict` needs Claude Code 2.1.328+\n  (older versions reject `network` but still load the plugin).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(ci): fetch the plugin's release tag in the Windows job too\n\nThe Windows job also runs tests/test_claude_plugin.py, and its shallow\ncheckout has no tags, so the skill test failed there with \"tag v0.8.21\nis missing\". Fetch the tag there as well (bash shell).\n\nREADME, from the bot review: restart the server (restart Claude Code or\nreconnect from /mcp) before re-indexing after a plugin update or\n`uv cache clean`, since a running server re-writes its own (stale)\nPython into the hooks; and back up an edited SKILL.md before the\nmigration commands delete it.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(claude-plugin): check every uvx command; don't call deep=\"off\" safe for untrusted repos\n\n- Naseem on #825: the README test only looked at specs after `--from`.\n  It now finds every `uvx` command (inline code and fenced blocks) and\n  requires each to run falkordb-auryn at the plugin's pin, so a bare\n  `uvx falkordb-auryn==...` or a `uvx auryn ...` (another package) fails.\n- Qodo on #825: `deep=\"off\"` skips the deep-pass indexers, but Auryn's\n  background workers and resync hooks start `python -m auryn` with the\n  repository as the working folder, which puts it first on the import\n  path. The README no longer presents `deep=\"off\"` as the way to index an\n  untrusted repository and says to index only repositories you trust.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(claude-plugin): remove the old skill from the folder auryn install recorded\n\nNaseem on #825: the migration step deleted ~/.claude/skills/auryn/SKILL.md\nwhatever its owner, even when `auryn install` had put its skill elsewhere.\nThe README now removes the skill the way `auryn uninstall` does: it reads the\nskill folder recorded in ~/.auryn/config.toml and runs Auryn's own\n_remove_skill on it (from the pinned release), which deletes the skill's\nSKILL.md and the folder if empty, keeps other files, and leaves a symlinked\nfolder alone. No recorded skill -> nothing deleted.\n\nChecked in a throwaway AURYN_HOME: recorded folder (user file kept, an\nunrecorded SKILL.md elsewhere untouched), symlinked folder (kept), no config\n(nothing removed), folder with only SKILL.md (removed).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-09T13:08:11+02:00",
+          "tree_id": "25014057df611b89097acc3686f330dc77abadb1",
+          "url": "https://github.com/FalkorDB/Auryn/commit/f85ab8359662812bcf995586d1e29787e710406b"
+        },
+        "date": 1796814652147,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Deep pass (SCIP) — DB read queries",
+            "value": 164,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB records read",
+            "value": 16229,
+            "unit": "records"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB items written",
+            "value": 713,
+            "unit": "items"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB write queries",
+            "value": 70,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — CPU instructions",
+            "value": 2239014595,
+            "unit": "instr"
+          },
+          {
+            "name": "Deep pass (SCIP) — Python peak memory",
+            "value": 3752779,
+            "unit": "bytes"
+          },
+          {
+            "name": "Deep pass (SCIP) — Wall time (not gated)",
+            "value": 1.5331,
+            "unit": "s"
+          },
+          {
+            "name": "Embeddings — DB read queries",
+            "value": 36,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — DB records read",
+            "value": 7448,
+            "unit": "records"
+          },
+          {
+            "name": "Embeddings — DB items written",
+            "value": 1069,
+            "unit": "items"
+          },
+          {
+            "name": "Embeddings — DB write queries",
+            "value": 109,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — CPU instructions",
+            "value": 331370950,
+            "unit": "instr"
+          },
+          {
+            "name": "Embeddings — Python peak memory",
+            "value": 3000431,
+            "unit": "bytes"
+          },
+          {
+            "name": "Embeddings — Wall time (not gated)",
+            "value": 0.369,
+            "unit": "s"
+          },
+          {
+            "name": "Cold ingest — DB read queries",
+            "value": 284,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — DB records read",
+            "value": 24292,
+            "unit": "records"
+          },
+          {
+            "name": "Cold ingest — DB items written",
+            "value": 51116,
+            "unit": "items"
+          },
+          {
+            "name": "Cold ingest — DB write queries",
+            "value": 307,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — CPU instructions",
+            "value": 6594742828,
+            "unit": "instr"
+          },
+          {
+            "name": "Cold ingest — Python peak memory",
+            "value": 23422939,
+            "unit": "bytes"
+          },
+          {
+            "name": "Cold ingest — Wall time (not gated)",
+            "value": 4.6059,
+            "unit": "s"
+          },
+          {
+            "name": "Agent queries (MCP) — Answer size",
+            "value": 116783,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — DB read queries",
+            "value": 172,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — DB records read",
+            "value": 48554,
+            "unit": "records"
+          },
+          {
+            "name": "Agent queries (MCP) — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "Agent queries (MCP) — DB write queries",
+            "value": 0,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — CPU instructions",
+            "value": 499527953,
+            "unit": "instr"
+          },
+          {
+            "name": "Agent queries (MCP) — Python peak memory",
+            "value": 4159716,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — Wall time (not gated)",
+            "value": 0.556,
+            "unit": "s"
+          },
+          {
+            "name": "One-commit resync — DB read queries",
+            "value": 191,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — DB records read",
+            "value": 28242,
+            "unit": "records"
+          },
+          {
+            "name": "One-commit resync — DB items written",
+            "value": 72,
+            "unit": "items"
+          },
+          {
+            "name": "One-commit resync — DB write queries",
+            "value": 80,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — CPU instructions",
+            "value": 1697186464,
+            "unit": "instr"
+          },
+          {
+            "name": "One-commit resync — Python peak memory",
+            "value": 3411400,
+            "unit": "bytes"
+          },
+          {
+            "name": "One-commit resync — Wall time (not gated)",
+            "value": 1.109,
+            "unit": "s"
+          },
+          {
+            "name": "No-op resync — DB read queries",
+            "value": 29,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — DB records read",
+            "value": 47,
+            "unit": "records"
+          },
+          {
+            "name": "No-op resync — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "No-op resync — DB write queries",
+            "value": 0,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — CPU instructions",
+            "value": 735990411,
+            "unit": "instr"
+          },
+          {
+            "name": "No-op resync — Python peak memory",
+            "value": 218951,
+            "unit": "bytes"
+          },
+          {
+            "name": "No-op resync — Wall time (not gated)",
+            "value": 0.1241,
+            "unit": "s"
+          },
+          {
+            "name": "Hook startup — CPU instructions",
+            "value": 981763935,
+            "unit": "instr"
+          },
+          {
+            "name": "Hook startup — Wall time (not gated)",
+            "value": 0.2475,
             "unit": "s"
           }
         ]
