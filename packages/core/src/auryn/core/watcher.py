@@ -146,7 +146,7 @@ def run_watcher(stop_event: threading.Event | None = None,
             return
         log = open(watcher_log_path(), "ab")  # noqa: SIM115 -- handed to the child
         running[repo] = subprocess.Popen(
-            [sys.executable, "-m", "auryn", "sync", repo],
+            [sys.executable, "-P", "-m", "auryn", "sync", repo],
             stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
         )
         logger.info("resync %s", repo)
@@ -225,7 +225,7 @@ def ensure_watcher() -> bool:
     run_dir().mkdir(parents=True, exist_ok=True)
     log = open(watcher_log_path(), "ab")  # noqa: SIM115
     subprocess.Popen(
-        [sys.executable, "-m", "auryn", "watch", "--foreground"],
+        [sys.executable, "-P", "-m", "auryn", "watch", "--foreground"],
         stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True, close_fds=True,
     )
     deadline = time.time() + 10.0

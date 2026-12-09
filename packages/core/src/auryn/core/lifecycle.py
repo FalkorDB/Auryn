@@ -199,7 +199,7 @@ def wire_trigger(
 
     if trigger == "commit":
         if hooks.is_git_repo(local_dir):
-            wired = hooks.install(local_dir, [sys.executable, "-m", "auryn", "sync", local_dir])
+            wired = hooks.install(local_dir, [sys.executable, "-P", "-m", "auryn", "sync", local_dir])
             status["hooks_installed"] = "post-commit" in wired  # the one an ordinary commit runs
             if not wired and not hooks.owns_hooks_dir(local_dir):
                 status["note"] = ("the hooks directory is outside this repo's git dir (core.hooksPath, or a "

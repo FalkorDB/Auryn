@@ -935,7 +935,7 @@ def _spawn_git_info(writer: GraphWriter, repo_path: str | None, source_uri: str,
         try:
             from auryn.core.home import run_dir
             run_dir().mkdir(parents=True, exist_ok=True)
-            argv = [sys.executable, "-m", "auryn", "git-info", "sync", "--graph", graph_name,
+            argv = [sys.executable, "-P", "-m", "auryn", "git-info", "sync", "--graph", graph_name,
                     "--force-remote" if force_remote else "--no-force-remote",
                     "--source-uri", source_uri, str(repo_path)]
             # `with` closes the PARENT's fd right after Popen returns (the child already dup'd it) --

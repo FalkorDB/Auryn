@@ -151,9 +151,9 @@ _HOOK_EVENTS = frozenset({HOOK_ARGS[-1], "pre-tool-use"})  # the events we regis
 
 
 def hook_command(server_command: list[str], event_args: tuple[str, ...] = HOOK_ARGS) -> list[str]:
-    """`<python> -m auryn hook <event>`, from the MCP server command `<python> -m auryn mcp`."""
+    """`<python> -P -m auryn hook <event>`, from the MCP server command `<python> -P -m auryn mcp`."""
     base = list(server_command[:-1]) if server_command and server_command[-1] == "mcp" else [
-        sys.executable, "-m", "auryn"]
+        sys.executable, "-P", "-m", "auryn"]
     return base + list(event_args)
 
 

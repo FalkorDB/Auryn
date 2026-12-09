@@ -271,7 +271,7 @@ def _start_daemon() -> dict:
     run_dir().mkdir(parents=True, exist_ok=True)
     log = open(serve_log_path(), "ab")  # noqa: SIM115 -- handed to the child; closed on our exit
     proc = subprocess.Popen(
-        [sys.executable, "-m", "auryn", "serve"],
+        [sys.executable, "-P", "-m", "auryn", "serve"],
         stdin=subprocess.DEVNULL,
         stdout=log,
         stderr=log,
