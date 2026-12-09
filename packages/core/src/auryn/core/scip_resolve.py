@@ -149,6 +149,9 @@ def _is_interface_term_symbol(symbol: str) -> bool:
     return "#" in descriptor
 
 
+_SCIP_NAME_ALIASES = {"<constructor>": "constructor"}  # SCIP name -> the name a fast-pass location carries
+
+
 def _simple_name(symbol: str) -> str:
     """The callee's bare name from a SCIP symbol, across indexers:
     `rust-analyzer cargo crate 1.0 Fast#Run#run().`          -> `run`
@@ -351,6 +354,10 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
             nm = _simple_name(occ.symbol)
             if is_iface_term:
                 nm = nm[:-1] if nm.endswith(".") else nm
+            # scip-typescript names a constructor `<constructor>`; the fast pass names it `constructor`. Without
+            # this, no `new X()` maps to X's constructor, and the reference counts as external -- which also
+            # drops the fast `new X()` edge.
+            nm = _SCIP_NAME_ALIASES.get(nm, nm)
             hits = [loc for loc in locs if loc.line_start <= occ.start_line + 1 <= loc.line_end
                     and loc.name == nm
                     and bool(getattr(loc, "is_interface_method", False)) == is_iface_term]
