@@ -16,16 +16,51 @@ import concurrent.futures
 import logging
 import multiprocessing
 import os
-from collections.abc import Sequence
+import re
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from threading import TIMEOUT_MAX
 
 import jedi
+import parso.cache
 
 from auryn.core.parallel import make_process_pool, resolve_workers
 from auryn.ingestors.python.raw_model import RawFunction, RawModule
 
 logger = logging.getLogger(__name__)
+
+
+def _tolerate_torn_parso_cache() -> None:
+    """Make an unreadable parso cache file a cache miss, as a missing one already is.
+
+    parso writes its on-disk pickle cache in place (open 'wb', then dump), and every Jedi process
+    on the machine shares it -- our pool workers, and an editor's language server. A process can
+    so read a file another is still writing, typically a typeshed stub (builtins.pyi, functools.pyi)
+    on a cold cache. parso lets that EOFError / UnpicklingError escape, Jedi passes it up, and the
+    call being resolved silently lost its edge: which edges went missing depended on timing. On a
+    miss parso parses the source again, so the answer no longer depends on the cache.
+    Installed on import, so the forkserver and every worker started from it carry it. The function
+    is private to parso: a release without it skips the patch (a torn file then fails as before)
+    rather than breaking the import of this module."""
+    load = getattr(parso.cache, "_load_from_file_system", None)
+    if load is None:
+        logger.debug("parso.cache._load_from_file_system is gone; torn cache files aren't tolerated")
+        return
+    if getattr(load, "_auryn_tolerant", False):
+        return
+
+    def load_or_miss(hashed_grammar, path, p_time, cache_path=None):
+        try:
+            return load(hashed_grammar, path, p_time, cache_path=cache_path)
+        except Exception as exc:  # a torn or foreign file: any failure to read a cache is a miss
+            logger.debug("unreadable parso cache file for %s (%r); parsing the source", path, exc)
+            return None
+
+    load_or_miss._auryn_tolerant = True
+    parso.cache._load_from_file_system = load_or_miss
+
+
+_tolerate_torn_parso_cache()
 
 
 def _dotted_by_file(source_dir: str, modules: Sequence[RawModule]) -> dict[str, str]:
@@ -89,9 +124,9 @@ class JediOracle:
         if not line:
             return None
         try:
-            for d in self._script(module_path).goto(line, col, follow_imports=True):
-                if d.full_name:
-                    return _callee_name(d.full_name, d.module_name, str(d.module_path), self._dotted_by_file)
+            hit = _goto_callee(self._script(module_path), line, col, self._project, self._script)
+            if hit:
+                return _callee_name(hit[0], hit[1], hit[2], self._dotted_by_file)
         except Exception as e:
             logger.debug("jedi.goto failed at %s:%d:%d (%s)", module_path, line, col, e)
         return None
@@ -158,7 +193,84 @@ def _collect_queries(module: RawModule) -> tuple[list[tuple[int, int]], list[tup
     return type_positions, call_positions
 
 
-def _infer_one(script: "jedi.Script", type_positions, call_positions):
+def _goto_callee(script: "jedi.Script", line: int, col: int, project: "jedi.Project",
+                 script_for: Callable[[str], "jedi.Script"]) -> tuple[str, str, str] | None:
+    """(full_name, module_name, module_path) of the callable a call at (line, col) binds to.
+    goto stops at a module-level alias (`execute = utils.execute`), which is no callable node,
+    so for such an alias we bind where calling its right-hand side directly would. `script_for`
+    gives the (cached) Script of the alias's file."""
+    first = None
+    for _ in range(_ALIAS_HOPS + 1):  # the call site's own goto, then one per alias followed
+        named = [d for d in script.goto(line, col, follow_imports=True) if d.full_name]
+        if not named:
+            # nothing at the call site, or an alias whose right-hand side leads nowhere: never
+            # answer with the alias statement, whose name may be a project def it rebinds
+            return None
+        target = named[0]
+        if first is None:
+            first = target
+        elif target.type == "property":
+            # `_ = factory.primary`: the call runs what the getter returned, not the getter. Bind
+            # nothing: the alias's own name may also be a project def it rebinds (`f = x.prop`).
+            return None
+        several = len({(str(d.module_path), d.line) for d in named}) > 1
+        if several and target is not first:
+            # an alias's right-hand side names several definitions (its module imported two ways
+            # in try/except): picking one would be a guess, even when they infer to one value
+            return None
+        if several and any(_project_module_alias_rhs(d, script, line, col, project) is not None
+                           for d in named):
+            # the name is (re)bound by a project alias on some path (`def f` then `f = a.x` on
+            # one branch): goto lists the def and the assignments in no fixed order, and
+            # answering with any one of them would be a guess
+            return None
+        rhs = _project_module_alias_rhs(target, script, line, col, project)
+        if rhs is _UNCERTAIN:
+            # an alias with no single value (assigned on several branches, or to something Jedi
+            # can't infer): goto's answer would be the alias's own name, maybe a def it rebinds
+            return None
+        if rhs is None:
+            return (target.full_name, target.module_name, str(target.module_path))
+        path, line, col = rhs
+        script = script_for(path)
+    # out of hops on a longer chain (or a cycle): bind nothing rather than the alias statement,
+    # whose name may be a project def it rebinds (`def f5(): ...` then `f5 = a4.f4`)
+    return None
+
+
+_ALIAS_HOPS = 4  # `a = b.f` re-exported again as `c = a.f`: follow a short chain, never a cycle
+_PLAIN_ALIAS = re.compile(r"\s*[A-Za-z_]\w*\s*=\s*(?P<rhs>[A-Za-z_][\w.]*)\s*(#.*)?")
+
+
+_UNCERTAIN = object()  # an alias statement in a project module with no single value to follow
+
+
+def _project_module_alias_rhs(d, script, line: int, col: int, project) -> tuple[str, int, int] | object | None:
+    """(path, line, col) of the last name on the right of `name = some.dotted.name` (or a plain
+    `name = other`, the same re-export of a function defined in or imported into that module) when
+    `d` is such a statement at module scope in a project file and has one value; _UNCERTAIN when
+    it is such a statement without one value (a branch-dependent alias); else None. An assignment
+    inside a function or a `self.x` callback is no such statement, and the stdlib's own aliases
+    (`Lock = _allocate_lock`) lie outside the project root, so they keep goto's answer. The path is Jedi's own (unresolved):
+    under a symlinked root (macOS temp dirs) a resolved path would fall outside the project."""
+    if d.type != "statement" or d.parent().type != "module" or not d.module_path:
+        return None
+    path, root = Path(d.module_path).resolve(), Path(project.path).resolve()
+    if not path.is_relative_to(root) or "site-packages" in path.relative_to(root).parts:
+        return None
+    m = _PLAIN_ALIAS.fullmatch(d.get_line_code().rstrip("\n"))
+    # (line, col) in `script` is the reference whose goto gave `d`, so this infers every value
+    # the alias's name can hold. Inferring at d's own right-hand side would see one value per
+    # branch and follow `if win: f = a.x else: f = a.y` as if it were certain.
+    if not m:
+        return None
+    if len(script.infer(line, col)) != 1:
+        return _UNCERTAIN
+    return str(d.module_path), d.line, m.start("rhs") + m.group("rhs").rfind(".") + 1
+
+
+def _infer_one(script: "jedi.Script", type_positions, call_positions, project: "jedi.Project",
+                script_for: Callable[[str], "jedi.Script"]):
     types: dict[tuple[int, int], str] = {}
     for line, col in type_positions:
         if not line:
@@ -175,10 +287,9 @@ def _infer_one(script: "jedi.Script", type_positions, call_positions):
         if not line:
             continue
         try:
-            for d in script.goto(line, col, follow_imports=True):
-                if d.full_name:
-                    calls[(line, col)] = (d.full_name, d.module_name, str(d.module_path))
-                    break
+            hit = _goto_callee(script, line, col, project, script_for)
+            if hit:
+                calls[(line, col)] = hit
         except Exception:
             pass
     return types, calls
@@ -190,10 +301,17 @@ def _infer_worker(payload):
     batch are same-package neighbours). Takes/returns only picklable primitives."""
     source_dir, batch = payload
     project = jedi.Project(path=source_dir)
+    scripts: dict[str, jedi.Script] = {}  # alias files, shared across the batch
+
+    def script_for(path: str) -> jedi.Script:
+        if path not in scripts:
+            scripts[path] = jedi.Script(path=path, project=project)
+        return scripts[path]
+
     out = []
     for module_path, type_positions, call_positions in batch:
         script = jedi.Script(path=str(Path(source_dir) / module_path), project=project)
-        types, calls = _infer_one(script, type_positions, call_positions)
+        types, calls = _infer_one(script, type_positions, call_positions, project, script_for)
         out.append((module_path, types, calls))
     return out
 

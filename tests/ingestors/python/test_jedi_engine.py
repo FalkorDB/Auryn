@@ -772,3 +772,341 @@ def test_collect_queries_includes_module_scope_calls():
     assert m.calls  # the parser captured the module-scope call
     _types, call_positions = _collect_queries(m)
     assert (m.calls[0].line, m.calls[0].col) in call_positions
+
+
+@pytest.mark.parametrize("oracle_kind", ["inline", "precomputed"])
+def test_call_through_a_module_level_alias_reaches_the_aliased_function(tmp_path, oracle_kind):
+    """neutron's `agent/common/utils.py` re-exports helpers by assignment (`execute = utils.execute`)
+    and callers go through that module (`utils.execute(...)`). Jedi's goto stops at the assignment,
+    which is no callable node -- the call must follow the alias to the real function, not vanish."""
+    modules = _materialize(tmp_path, {
+        "pkg/__init__.py": "",
+        "pkg/linux/__init__.py": "",
+        "pkg/linux/utils.py": "def execute(cmd):\n    return cmd\n",
+        "pkg/common/__init__.py": "",
+        "pkg/common/utils.py": "from pkg.linux import utils\n\nexecute = utils.execute\n",
+        "pkg/agent.py": "from pkg.common import utils\n\n\ndef run():\n    return utils.execute('ls')\n",
+    })
+    if oracle_kind == "inline":
+        oracle = JediOracle(str(tmp_path), modules)
+    else:
+        oracle = build_precomputed_oracle(str(tmp_path), modules, workers=1)
+    items = list(resolution.resolve(modules, _PROJ, oracle=oracle))
+
+    targets = {str(e.to_key["id"]) for e in _edges_of(items, "CALLS")
+               if e.from_key["id"] == "python://demo/module/pkg.agent.func.run()"}
+    assert targets == {"python://demo/module/pkg.linux.utils.func.execute(cmd)"}
+
+
+def _call_targets(tmp_path, files, caller_id, oracle_kind):
+    modules = _materialize(tmp_path, files)
+    if oracle_kind == "inline":
+        oracle = JediOracle(str(tmp_path), modules)
+    else:
+        oracle = build_precomputed_oracle(str(tmp_path), modules, workers=1)
+    items = list(resolution.resolve(modules, _PROJ, oracle=oracle))
+    return {str(e.to_key["id"]) for e in _edges_of(items, "CALLS") if e.from_key["id"] == caller_id}
+
+
+_LOCAL_ALIASES = {
+    # a local rebound on a branch: one value would be a guess
+    "rebind": ({
+        "pkg/__init__.py": "",
+        "pkg/d.py": "def a():\n    pass\n\n\ndef b():\n    pass\n\n\n"
+                    "def go(flag):\n    h = a\n    if flag:\n        h = b\n    h()\n",
+    }, "python://demo/module/pkg.d.func.go(flag)"),
+    # a local copied from a parameter
+    "parameter": ({
+        "pkg/__init__.py": "",
+        "pkg/p.py": "def one():\n    pass\n\n\ndef two():\n    pass\n\n\n"
+                    "def apply(fn):\n    f = fn\n    f()\n\n\napply(one)\napply(two)\n",
+    }, "python://demo/module/pkg.p.func.apply(fn)"),
+    # a module-level alias with two values, one per branch
+    "conditional": ({
+        "pkg/__init__.py": "",
+        "pkg/a.py": "def x():\n    pass\n\n\ndef y():\n    pass\n",
+        "pkg/c.py": "import sys\n\nfrom pkg import a\n\nif sys.platform == 'win32':\n    f = a.x\nelse:\n    f = a.y\n",
+        "pkg/m.py": "from pkg import c\n\n\ndef go():\n    c.f()\n",
+    }, "python://demo/module/pkg.m.func.go()"),
+    # the same, but both branches infer to one shared value (the decorator's wrapper)
+    "conditional_shared_value": ({
+        "pkg/__init__.py": "",
+        "pkg/lib.py": "def deco(fn):\n    def wrapper(*a):\n        return fn(*a)\n    return wrapper\n\n\n"
+                      "@deco\ndef x():\n    pass\n\n\n@deco\ndef y():\n    pass\n",
+        "pkg/c.py": "import sys\n\nfrom pkg import lib\n\nif sys.platform == 'win32':\n    f = lib.x\nelse:\n    f = lib.y\n",
+        "pkg/m.py": "from pkg import c\n\n\ndef go():\n    c.f()\n",
+    }, "python://demo/module/pkg.m.func.go()"),
+    # one alias, but its right-hand side's module is imported two ways (and the targets share a
+    # decorator's wrapper, so they infer to one value)
+    "rhs_imported_two_ways": ({
+        "pkg/__init__.py": "",
+        "pkg/lib.py": "def deco(fn):\n    def wrapper(*a):\n        return fn(*a)\n    return wrapper\n",
+        "pkg/a.py": "from pkg.lib import deco\n\n\n@deco\ndef execute():\n    pass\n",
+        "pkg/b.py": "from pkg.lib import deco\n\n\n@deco\ndef execute():\n    pass\n",
+        "pkg/u.py": "try:\n    from pkg import a as impl\nexcept ImportError:\n    from pkg import b as impl\n\n"
+                    "execute = impl.execute\n",
+        "pkg/m.py": "from pkg import u\n\n\ndef go():\n    u.execute()\n",
+    }, "python://demo/module/pkg.m.func.go()"),
+}
+
+
+@pytest.mark.parametrize("oracle_kind", ["inline", "precomputed"])
+@pytest.mark.parametrize("case", sorted(_LOCAL_ALIASES))
+def test_an_alias_with_no_single_certain_target_binds_no_project_function(tmp_path, case, oracle_kind):
+    """Only a module-level alias with exactly one value is followed. A local or a branch-dependent
+    alias would bind to whichever value inference happens to see first."""
+    files, caller = _LOCAL_ALIASES[case]
+    targets = _call_targets(tmp_path, files, caller, oracle_kind)
+    assert not {t for t in targets if t.startswith("python://demo/")}, targets
+
+
+@pytest.mark.parametrize("oracle_kind", ["inline", "precomputed"])
+def test_stdlib_calls_keep_their_public_names(tmp_path, oracle_kind):
+    """Aliases inside the stdlib (`Lock = _allocate_lock`, `open = TarFile.open`) are not
+    followed: the extern keeps the name the caller used, not `_thread::*` or a descriptor."""
+    targets = _call_targets(tmp_path, {
+        "pkg/__init__.py": "",
+        "pkg/s.py": "import tarfile\nimport threading\n\n\ndef go():\n    tarfile.open('x')\n"
+                    "    threading.Lock()\n    threading.get_ident()\n",
+    }, "python://demo/module/pkg.s.func.go()", oracle_kind)
+    assert {"extern://python/tarfile::open", "extern://python/threading::Lock",
+            "extern://python/threading::get_ident"} <= targets, targets
+    assert not any("_thread" in t or "__get__" in t for t in targets), targets
+
+
+@pytest.mark.parametrize("oracle_kind", ["inline", "precomputed"])
+def test_an_alias_of_a_classmethod_gets_no_descriptor_edge(tmp_path, oracle_kind):
+    targets = _call_targets(tmp_path, {
+        "pkg/__init__.py": "",
+        "pkg/b.py": "class Box:\n    @classmethod\n    def make(cls):\n        return cls()\n\n\nmake = Box.make\n",
+        "pkg/u.py": "from pkg import b\n\n\ndef go():\n    b.make()\n",
+    }, "python://demo/module/pkg.u.func.go()", oracle_kind)
+    assert {t for t in targets if t.startswith("python://demo/")} == {
+        "python://demo/module/pkg.b.class.box.method.make(cls)"}, targets
+    assert not any("builtins.classmethod" in t for t in targets), targets
+
+
+@pytest.mark.parametrize("oracle_kind", ["inline", "precomputed"])
+def test_an_alias_reaches_the_function_a_direct_call_would(tmp_path, oracle_kind):
+    """Calling through `name = mod.func` binds where calling `mod.func` directly does: a decorated
+    function (wrapper, cache, context manager) is the def itself, not what its decorator returns,
+    and a project alias of a stdlib name keeps the public name."""
+    deco = "import functools\n\n\ndef logged(fn):\n    @functools.wraps(fn)\n    def wrapper(*a, **k):\n" \
+           "        return fn(*a, **k)\n    return wrapper\n\n\ndef disabled(fn):\n    return _stub\n\n\n" \
+           "def _stub(*a, **k):\n    pass\n"
+    lib = "import contextlib\nimport functools\n\nfrom pkg.deco import disabled, logged\n\n\n@logged\n" \
+          "def execute(cmd):\n    return cmd\n\n\n@functools.lru_cache\ndef cached():\n    pass\n\n\n" \
+          "@contextlib.contextmanager\ndef cm():\n    yield\n\n\n@disabled\ndef work():\n    pass\n"
+    common = "import tarfile\nimport threading\n\nfrom pkg import lib\n\nexecute = lib.execute\n" \
+             "cached = lib.cached\ncm = lib.cm\nwork = lib.work\nLock = threading.Lock\nopen_tar = tarfile.open\n"
+    use = "from pkg import common\n\n\ndef go():\n    common.execute('ls')\n    common.cached()\n" \
+          "    common.cm()\n    common.work()\n    common.Lock()\n    common.open_tar('x')\n"
+    targets = _call_targets(tmp_path, {"pkg/__init__.py": "", "pkg/deco.py": deco, "pkg/lib.py": lib,
+                                       "pkg/common.py": common, "pkg/use.py": use},
+                            "python://demo/module/pkg.use.func.go()", oracle_kind)
+    assert {"python://demo/module/pkg.lib.func.execute(cmd)", "python://demo/module/pkg.lib.func.cached()",
+            "python://demo/module/pkg.lib.func.cm()", "python://demo/module/pkg.lib.func.work()",
+            "extern://python/threading::Lock", "extern://python/tarfile::open"} <= targets, targets
+    assert not any("_stub" in t or "_thread" in t for t in targets), targets
+
+
+@pytest.mark.parametrize("oracle_kind", ["inline", "precomputed"])
+def test_an_alias_is_followed_under_a_symlinked_root(tmp_path, oracle_kind):
+    """A git ingest on macOS works in a temp dir under /var -> /private/var. Following an alias
+    must stay inside the project as Jedi sees it, not jump to the resolved path."""
+    real = tmp_path / "real"
+    real.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(real, target_is_directory=True)
+    files = {
+        "pkg/__init__.py": "",
+        "pkg/linux/__init__.py": "",
+        "pkg/linux/utils.py": "def execute(cmd):\n    return cmd\n",
+        "pkg/common/__init__.py": "",
+        "pkg/common/utils.py": "from pkg.linux import utils\n\n\ndef _local():\n    pass\n\n\n"
+                               "execute = utils.execute\nlocal = _local\n",
+        "pkg/agent.py": "from pkg.common import utils\n\n\ndef run():\n    utils.execute('ls')\n    utils.local()\n",
+    }
+    _materialize(real, files)
+    modules = [parse_module((link / rel).read_bytes(), rel) for rel in sorted(files)]
+    if oracle_kind == "inline":
+        oracle = JediOracle(str(link), modules)
+    else:
+        oracle = build_precomputed_oracle(str(link), modules, workers=1)
+    items = list(resolution.resolve(modules, _PROJ, oracle=oracle))
+    targets = {str(e.to_key["id"]) for e in _edges_of(items, "CALLS")
+               if e.from_key["id"] == "python://demo/module/pkg.agent.func.run()"}
+    assert targets == {"python://demo/module/pkg.linux.utils.func.execute(cmd)",
+                       "python://demo/module/pkg.common.utils.func._local()"}, targets
+
+
+@pytest.mark.parametrize("oracle_kind", ["inline", "precomputed"])
+def test_an_alias_of_a_property_is_not_followed(tmp_path, oracle_kind):
+    """`_ = _translators.primary` (oslo_i18n's idiom): the call runs what the getter returned at
+    import time, not the getter, so no edge to the property."""
+    targets = _call_targets(tmp_path, {
+        "pkg/__init__.py": "",
+        "pkg/fac.py": "def _impl(msg):\n    return msg\n\n\nclass Factory:\n    @property\n    def primary(self):\n"
+                      "        return _impl\n\n\n_translators = Factory()\n",
+        "pkg/i18n.py": "from pkg.fac import _translators\n\n_ = _translators.primary\n",
+        "pkg/use.py": "from pkg.i18n import _\n\n\ndef go():\n    _('hi')\n",
+    }, "python://demo/module/pkg.use.func.go()", oracle_kind)
+    assert not {t for t in targets if t.startswith("python://demo/")}, targets
+
+
+_CHAIN_OF_FOUR = {
+    "pkg/__init__.py": "",
+    "pkg/a0.py": "def real():\n    pass\n",
+    "pkg/a1.py": "from pkg import a0\n\nf1 = a0.real\n",
+    "pkg/a2.py": "from pkg import a1\n\nf2 = a1.f1\n",
+    "pkg/a3.py": "from pkg import a2\n\nf3 = a2.f2\n",
+    "pkg/a4.py": "from pkg import a3\n\nf4 = a3.f3\n",
+    "pkg/m.py": "from pkg import a4\n\n\ndef go():\n    a4.f4()\n",
+}
+
+
+@pytest.mark.parametrize("oracle_kind", ["inline", "precomputed"])
+def test_a_chain_of_four_aliases_reaches_the_function(tmp_path, oracle_kind):
+    targets = _call_targets(tmp_path, _CHAIN_OF_FOUR, "python://demo/module/pkg.m.func.go()", oracle_kind)
+    assert {t for t in targets if t.startswith("python://demo/")} == {
+        "python://demo/module/pkg.a0.func.real()"}, targets
+
+
+@pytest.mark.parametrize("oracle_kind", ["inline", "precomputed"])
+def test_an_alias_is_followed_in_a_checkout_under_a_site_packages_folder(tmp_path, oracle_kind):
+    """Only a site-packages folder inside the project marks dependency code, not one above it."""
+    root = tmp_path / "site-packages" / "repo"
+    root.mkdir(parents=True)
+    targets = _call_targets(root, {
+        "pkg/__init__.py": "",
+        "pkg/a.py": "def real():\n    pass\n",
+        "pkg/b.py": "from pkg import a\n\nf = a.real\n",
+        "pkg/m.py": "from pkg import b\n\n\ndef go():\n    b.f()\n",
+    }, "python://demo/module/pkg.m.func.go()", oracle_kind)
+    assert {t for t in targets if t.startswith("python://demo/")} == {
+        "python://demo/module/pkg.a.func.real()"}, targets
+
+
+def test_an_alias_of_a_property_that_rebinds_a_def_gives_no_answer(tmp_path):
+    """`def f(): ...` then `f = factory.primary`: Jedi must not answer with the stale `pkg.i18n.f`,
+    which names the def the alias replaced."""
+    modules = _materialize(tmp_path, {
+        "pkg/__init__.py": "",
+        "pkg/fac.py": "def _impl(msg):\n    return msg\n\n\nclass Factory:\n    @property\n    def primary(self):\n"
+                      "        return _impl\n\n\n_translators = Factory()\n",
+        "pkg/i18n.py": "from pkg.fac import _translators\n\n\ndef f(msg):\n    return msg\n\n\nf = _translators.primary\n",
+        "pkg/use.py": "from pkg.i18n import f\n\n\ndef go():\n    f('hi')\n",
+    })
+    oracle = JediOracle(str(tmp_path), modules)
+    assert oracle.resolve_call(str(tmp_path / "pkg/use.py"), 5, 4) is None
+
+
+def test_an_alias_chain_past_the_hop_limit_gives_no_answer(tmp_path):
+    """Five aliases, the last rebinding a def of its own name: when the hops run out, Jedi must
+    not answer with the alias statement, whose name is the def it replaced."""
+    files = dict(_CHAIN_OF_FOUR)
+    files["pkg/a5.py"] = "from pkg import a4\n\n\ndef f5():\n    pass\n\n\nf5 = a4.f4\n"
+    files["pkg/m.py"] = "from pkg import a5\n\n\ndef go():\n    a5.f5()\n"
+    oracle = JediOracle(str(tmp_path), _materialize(tmp_path, files))
+    assert oracle.resolve_call(str(tmp_path / "pkg/m.py"), 5, 7) is None
+
+
+@pytest.mark.parametrize("oracle_kind", ["inline", "precomputed"])
+def test_an_undotted_alias_reaches_the_function_it_names(tmp_path, oracle_kind):
+    """`run = _run` (or an imported name, `run = real`) is the same re-export as `run = mod.real`:
+    one certain value at module scope, so the call reaches the function, not the assignment."""
+    modules = {
+        "pkg/__init__.py": "",
+        "pkg/a.py": "def real():\n    return 1\n",
+        "pkg/b.py": "from pkg.a import real\n\n\ndef _impl():\n    return 2\n\n\nrun = real\nstart = _impl\n",
+        "pkg/m.py": "from pkg import b\n\n\ndef go():\n    b.run()\n    b.start()\n",
+    }
+    targets = _call_targets(tmp_path, modules, "python://demo/module/pkg.m.func.go()", oracle_kind)
+    assert {t for t in targets if t.startswith("python://demo/")} == {
+        "python://demo/module/pkg.a.func.real()", "python://demo/module/pkg.b.func._impl()"}, targets
+
+
+def test_a_branch_dependent_alias_that_rebinds_a_def_gives_no_answer(tmp_path):
+    """`def f(): ...` then `f = a.x` or `f = a.y` by branch: the alias has no single target, and
+    Jedi must not fall back to the stale `brpkg.mod.f`, which names the def the alias replaced."""
+    modules = _materialize(tmp_path, {
+        "brpkg/__init__.py": "",
+        "brpkg/a.py": "def x():\n    return 1\n\n\ndef y():\n    return 2\n",
+        "brpkg/mod.py": "import os\n\nfrom brpkg import a\n\n\ndef f():\n    return 0\n\n\n"
+                      "if os.environ.get('W'):\n    f = a.x\nelse:\n    f = a.y\n",
+        "brpkg/m.py": "from brpkg import mod\n\n\ndef go():\n    mod.f()\n",
+    })
+    oracle = JediOracle(str(tmp_path), modules)
+    assert oracle.resolve_call(str(tmp_path / "brpkg/m.py"), 5, 8) is None
+
+
+def test_an_alias_whose_right_hand_side_resolves_to_nothing_gives_no_answer(tmp_path):
+    """`def f(): ...` then `f = gone.f` (a module Jedi can't find): once an alias is being
+    followed, a dead end must not fall back to the alias statement, whose name is the stale def."""
+    modules = _materialize(tmp_path, {
+        "pkg/__init__.py": "",
+        "pkg/b.py": "from pkg import mod\n\n\nrun = mod.f\n",
+        "pkg/mod.py": "import gone_module_xyz as gone\n\n\ndef f():\n    return 0\n\n\nf = gone.f\n",
+        "pkg/m.py": "from pkg import b\n\n\ndef go():\n    b.run()\n",
+    })
+    oracle = JediOracle(str(tmp_path), modules)
+    assert oracle.resolve_call(str(tmp_path / "pkg/m.py"), 5, 6) is None
+
+
+@pytest.mark.parametrize("oracle_kind", ["inline", "precomputed"])
+def test_a_torn_parso_cache_file_is_a_cache_miss_not_a_lost_edge(tmp_path, monkeypatch, oracle_kind):
+    """parso writes its pickle cache in place, so a process can read a stub's cache file (here
+    typeshed's builtins.pyi, for `classmethod`) while another Jedi process is still writing it.
+    That read raised EOFError, the call lost its edge, and which edges went missing depended on
+    timing: a cold cache under parallel workers (CI, a first ingest) dropped some. A torn file is
+    now a cache miss, so parso parses the source again."""
+    import parso.cache
+
+    import jedi
+
+    files = {
+        "pkg/__init__.py": "",
+        "pkg/b.py": "class Box:\n    @classmethod\n    def make(cls):\n        return cls()\n\n\nmake = Box.make\n",
+        "pkg/u.py": "from pkg import b\n\n\ndef go():\n    b.make()\n",
+    }
+    want = {"python://demo/module/pkg.b.class.box.method.make(cls)"}
+    cache = tmp_path / "jedi-cache"
+    monkeypatch.setattr(jedi.settings, "cache_directory", str(cache))
+    # parso's in-memory cache would answer before the files are read; Jedi holds the dict itself,
+    # so it is emptied in place and refilled afterwards rather than replaced
+    saved = {grammar: dict(items) for grammar, items in parso.cache.parser_cache.items()}
+    try:
+        parso.cache.parser_cache.clear()
+        targets = _call_targets(tmp_path / "warm", files, "python://demo/module/pkg.u.func.go()", oracle_kind)
+        assert {t for t in targets if t.startswith("python://demo/")} == want, targets
+
+        pickles = list(cache.rglob("*.pkl"))
+        assert pickles, "jedi wrote no parso cache files"
+        for p in pickles:  # what a reader sees mid-write: the first half of the pickle
+            p.write_bytes(p.read_bytes()[: p.stat().st_size // 2])
+        parso.cache.parser_cache.clear()  # so the next parse reads the torn files
+        targets = _call_targets(tmp_path / "torn", files, "python://demo/module/pkg.u.func.go()", oracle_kind)
+        assert {t for t in targets if t.startswith("python://demo/")} == want, targets
+    finally:
+        parso.cache.parser_cache.clear()
+        parso.cache.parser_cache.update(saved)
+
+
+def test_a_parso_without_the_private_cache_loader_leaves_the_ingestor_importable():
+    """The torn-cache patch wraps a private parso function and runs when jedi_engine is imported.
+    A parso release without that function must cost only the patch, not the import of the Python
+    ingestor. A fresh interpreter, so the import really runs (here it already happened)."""
+    import os
+    import subprocess
+    import sys
+
+    code = (
+        "import parso.cache\n"
+        "if hasattr(parso.cache, '_load_from_file_system'):\n"
+        "    del parso.cache._load_from_file_system\n"
+        "import auryn.ingestors.python.jedi_engine\n"
+        "assert not hasattr(parso.cache, '_load_from_file_system')\n"
+    )
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)}
+    done = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0, done.stderr
