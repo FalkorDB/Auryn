@@ -182,7 +182,48 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
 
     # -- call / construction extraction -----------------------------------------------------
 
-    def callee_site(fn):
+    def declaration_names(node) -> set[str]:
+        return {txt(c) for c in node.children_by_field_name("name") if c.type == "identifier"}
+
+    def without_parens(node):
+        while node is not None and node.type == "parenthesized_expression":
+            node = next((c for c in node.named_children if c.type != "comment"), None)
+        return node
+
+    def indexed_callee(node, type_names: set[str], value_names: set[str]):
+        """Treat ambiguous single brackets as type arguments only with evidence.
+
+        Tree-sitter uses the same node for F[T]() and callbacks[i](). In the
+        parser-only pass, a known type and an unshadowed name (or imported
+        qualifier) distinguish a named call from invoking an indexed value.
+        Ambiguous forms are left unresolved rather than inventing a CALLS edge.
+        """
+        operand = without_parens(fieldn(node, "operand"))
+        if operand is None:
+            return None
+        if operand.type == "identifier":
+            if txt(operand) in value_names:
+                return None
+        elif operand.type == "selector_expression":
+            qualifier = fieldn(operand, "operand")
+            if qualifier is None or qualifier.type != "identifier":
+                return None
+            if txt(qualifier) not in import_names or txt(qualifier) in value_names:
+                return None
+        else:
+            return None
+        if node.type == "index_list_expression":  # multiple indices cannot index a Go value
+            return operand
+        arg = without_parens(fieldn(node, "index"))
+        while arg is not None and arg.type == "unary_expression" and txt(fieldn(arg, "operator")) == "*":
+            arg = without_parens(fieldn(arg, "operand"))
+        if arg is not None and arg.type in ("identifier", "type_identifier"):
+            name = txt(arg)
+            if name in type_names and name not in value_names:
+                return operand
+        return None
+
+    def callee_site(fn, type_names, value_names):
         """(callee simple name, 1-based callee-identifier line) for the deep call-site gate -- unwrapping
         parentheses and generic instantiation so `(helper)()`, `(s.store.Put)()` and the callee of a generic
         call all yield a site. None when the callee isn't a plain named identifier/selector (an IIFE,
@@ -201,9 +242,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             elif t == "generic_type":                     # `F[T]` / `x.M[T]` -- descend to the base name
                 fn = fieldn(fn, "type")
             elif t in ("index_expression", "index_list_expression"):
-                # `F[T]()` / `sets.New[string]()` / `fetch[K, V](a, b)` parse as a call_expression
-                # whose function is an index_expression or index_list_expression (#970).
-                fn = fieldn(fn, "operand")
+                fn = indexed_callee(fn, type_names, value_names)
             elif t == "qualified_type":                   # `pkg.F` / `x.M` -- the final component is the callee
                 fn = fn.named_children[-1] if fn.named_children else None
             else:
@@ -410,7 +449,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             return simple_type_name(fieldn(rhs, "type"))
         return None
 
-    def collect_calls(body, param_names):
+    def collect_calls(body, param_names, type_names, value_names):
         """(calls, construct_refs, call_sites, routes, local_vars, subrouters, router_forwards) from a function/method
         body (`param_names` = this body's parameter names, for router-forward capture). A selector call keeps its
         operand identifier as the receiver; construction (`T{}`, `&T{}`, `new(T)`) yields type refs, not
@@ -439,17 +478,34 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 if a.type == "identifier":
                     forward_cands.append((cname, crecv, j, txt(a)))
 
+        # Include lexical value bindings before classifying any ambiguous brackets.
+        # Using a function-wide set is conservative across sibling blocks and literals.
+        stack = [body]
+        while stack:
+            binding = stack.pop()
+            if binding.type in ("var_spec", "const_spec", "parameter_declaration", "variadic_parameter_declaration"):
+                value_names.update(declaration_names(binding))
+            elif binding.type in ("short_var_declaration", "range_clause") and any(
+                c.type == ":=" for c in binding.children
+            ):
+                lhs = fieldn(binding, "left")
+                value_names.update(txt(c) for c in (lhs.named_children if lhs else ()) if c.type == "identifier")
+            elif binding.type in ("type_spec", "type_alias"):
+                type_names.add(txt(fieldn(binding, "name")))
+            stack.extend(binding.named_children)
+
         stack = [body]
         while stack:
             n = stack.pop()
             if n.type == "call_expression":
                 fn = fieldn(n, "function")
-                site = callee_site(fn)  # deep gate: unwraps parens, covers new()/chained/complex receivers
+                site = callee_site(fn, type_names, value_names)  # deep gate: unwraps parens, covers new()/chained/complex receivers
                 if site is not None:
                     call_sites.append(site)
                 call_line = site[1] if site is not None else n.start_point[0] + 1
-                while fn is not None and fn.type in ("index_expression", "index_list_expression"):
-                    fn = fieldn(fn, "operand")
+                base = without_parens(fn)
+                if base is not None and base.type in ("index_expression", "index_list_expression"):
+                    fn = indexed_callee(base, type_names, value_names)
                 if fn is not None and fn.type == "identifier":
                     name = txt(fn)
                     if name == "new":
@@ -494,7 +550,9 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 # decides function-vs-type: a real generic type conversion resolves to a non-callable symbol).
                 gt = n.named_children[0] if n.named_children else None
                 if gt is not None and gt.type == "generic_type":
-                    site = callee_site(gt)
+                    base = fieldn(gt, "type")
+                    site = (None if txt(base) in value_names else
+                            callee_site(gt, type_names, value_names))
                     if site is not None:
                         call_sites.append(site)
             elif n.type == "composite_literal":
@@ -580,8 +638,13 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
     def build_function(node, receiver) -> RawFunction:
         params = parameters(fieldn(node, "parameters"))
         result = fieldn(node, "result")
+        param_names = [p.name for p in params if p.name]
+        value_names = package_values | set(param_names)
+        value_names.update(p.name for p in parameters(result) if p.name)
+        if receiver is not None:
+            value_names.add(receiver.name)
         calls, construct_refs, call_sites, routes, local_vars, subrouters, router_forwards = collect_calls(
-            fieldn(node, "body"), [p.name for p in params if p.name])
+            fieldn(node, "body"), param_names, package_types | set(type_parameters(node)), value_names)
         ls, le = lines(node)
         refs = signature_refs(fieldn(node, "parameters"), result)
         refs.extend(construct_refs)
@@ -730,6 +793,26 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         return out
 
     # -- top level --------------------------------------------------------------------------
+
+    package_types = set(_BUILTIN_TYPES - {"true", "false", "nil", "iota"})
+    package_values: set[str] = set()
+    import_names: set[str] = set()
+    for node in tree.root_node.named_children:
+        if node.type == "type_declaration":
+            package_types.update(txt(fieldn(c, "name")) for c in node.named_children
+                                 if c.type in ("type_spec", "type_alias"))
+        if node.type in ("import_declaration", "var_declaration", "const_declaration"):
+            stack = list(node.named_children)
+            while stack:
+                spec = stack.pop()
+                if spec.type == "import_spec":
+                    imp = build_import(spec)
+                    package_name = imp.alias or imp.path.rsplit("/", 1)[-1]
+                    import_names.add(package_name)
+                elif spec.type in ("var_spec", "const_spec"):
+                    package_values.update(declaration_names(spec))
+                else:
+                    stack.extend(spec.named_children)
 
     for child in tree.root_node.children:
         t = child.type

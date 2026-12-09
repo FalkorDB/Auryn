@@ -264,3 +264,30 @@ def test_blank_line_between_comment_and_decl_is_not_doc():
         """
     )
     assert next(f for f in rf.functions if f.name == "Loose").doc == ""
+
+
+def test_bracketed_generic_calls_are_not_confused_with_indexed_values():
+    rf = _parse("""
+        package p
+        import sets "example.com/acme/sets"
+        func fetch[K, V any](ctx K, value V) {}
+        func Empty[T any]() {}
+        func handlers() {}
+        func handler() {}
+        func run[T any](i int, handlers []func(), r *Router, callbacks *Callbacks) {
+            Empty[T]()
+            sets.New[string]()
+            fetch[string, int]("key", i)
+            handlers[0]()
+            handlers[i]()
+            callbacks.GET[0]("/fake", handler)
+            r.GET("/real", handler)
+        }
+    """)
+    run = rf.functions[-1]
+    assert {(c.receiver, c.name) for c in run.calls} == {
+        (None, "Empty"), ("sets", "New"), (None, "fetch"), ("r", "GET"),
+    }
+    assert {name for name, _ in run.call_sites} == {"Empty", "New", "fetch", "GET"}
+    assert sum(name == "GET" for name, _ in run.call_sites) == 1
+    assert [route.route for route in run.routes] == ["/real"]
