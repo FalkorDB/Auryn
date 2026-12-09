@@ -280,6 +280,7 @@ def path_answer(graph, a: cx.Hit, b: cx.Hit, budget: int | None) -> str:
     hits = cx.make_hits(graph, [(n, {}) for n in res["nodes"]])
     lines = [f"{kind}, {res['hops']} hop(s):"]
     for i, h in enumerate(hits):
+        cx.record_rendered_node(h)
         lines.append(f"  {h.display()}  {h.location()}")
         if i < len(res["edges"]):
             e = res["edges"][i]

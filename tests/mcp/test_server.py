@@ -738,3 +738,50 @@ def test_reachable_cves_with_only_unreadable_manifests_is_incomplete(falkordb_co
     server = create_server(falkordb_connection, graph.name, tools="all")
     out = _call_tool(server, "reachable_cves", {"path": str(tmp_path), "graph": graph.name}).structured_content
     assert out["incomplete"] is True and "invalid JSON" in out["warning"]
+
+
+def test_deepening_scopes_compact_answers_and_solution_qualified_ids(falkordb_connection, graph):
+    graph.query(
+        "CREATE (:Project {id:'go://demo', name:'Go', depth:'deep'}), "
+        "(:Project {id:'ts://demo', name:'TS', depth:'fast'}), "
+        "(:Project {id:'csharp://Solution/Library', name:'CSharp', depth:'fast'}), "
+        "(:Function {id:'go://demo/pkg/run', name:'runGo'}), "
+        "(:Function {id:'csharp://Solution/Library/file/Run.cs', name:'runCs'})"
+    )
+    server = create_server(falkordb_connection, graph.name, tools="all")
+    assert "'fast' depth" not in _call_tool(server, "locate", {"name": "runGo"}).content[0].text
+    assert "'fast' depth" not in _call_tool(server, "ask", {"query": "runGo"}).content[0].text
+
+    compact = _call_tool(server, "locate", {"name": "runCs"}).content[0].text
+    assert "CSharp still at 'fast' depth" in compact
+    assert "TS still at" not in compact
+    note = _call_tool(server, "related", {"node_id": "runCs"}).structured_content["deepening"]
+    assert note["projects"] == ["CSharp"]
+    assert note["project_ids"] == ["csharp://Solution/Library"]
+
+
+def test_deepening_keeps_shallow_projects_observed_during_traversal(
+    falkordb_connection, graph, monkeypatch,
+):
+    from auryn.core import graph_queries as gq
+
+    graph.query(
+        "CREATE (:Project {id:'go://demo', name:'Go', depth:'fast'}), "
+        "(:Project {id:'ts://demo', name:'TS', depth:'fast'}), "
+        "(:Project {id:'rust://demo', name:'Rust', depth:'fast'}), "
+        "(a:Function {id:'go://demo/pkg/run', name:'runGo'}), "
+        "(b:Function {id:'ts://demo/pkg/call', name:'callTs'}) "
+        "CREATE (a)-[:CALLS]->(b)"
+    )
+    original = gq.related
+
+    def related(*args, **kwargs):
+        out = original(*args, **kwargs)
+        graph.query("MATCH (p:Project {id:'go://demo'}) SET p.depth = 'deep'")
+        return out
+
+    monkeypatch.setattr(gq, "related", related)
+    server = create_server(falkordb_connection, graph.name)
+    note = _call_tool(server, "related", {"node_id": "runGo", "direction": "out"}).structured_content["deepening"]
+    assert note["projects"] == ["Go", "TS"]
+    assert note["project_ids"] == ["go://demo", "ts://demo"]
