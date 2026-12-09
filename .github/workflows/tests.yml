@@ -50,6 +50,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # tests/test_claude_plugin.py compares the plugin's skill with the skill of the release the
+      # plugin pins, so fetch that one tag (the checkout above is shallow and has no tags).
+      - name: Fetch the release tag the Claude Code plugin pins
+        run: |
+          pin=$(grep -o 'falkordb-auryn\[embedded\]==[0-9.]*' claude-plugin/.mcp.json | cut -d= -f3)
+          git fetch --depth=1 origin "refs/tags/v${pin}:refs/tags/v${pin}"
+
       - name: Install uv (with cache)
         uses: astral-sh/setup-uv@v6
         with:

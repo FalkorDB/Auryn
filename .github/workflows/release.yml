@@ -10,10 +10,14 @@ name: release
 #   * Cut a GitHub Release (tag `vX.Y.Z`)  -> builds that version and publishes to PyPI.
 #   * Manually (workflow_dispatch)         -> pick TestPyPI (dry run) or PyPI, and a version.
 #
-# AFTER A PyPI RELEASE: point the Claude Code plugin at it. In claude-plugin/, set `version` in
-# .claude-plugin/plugin.json and the `falkordb-auryn[embedded]==` pin in .mcp.json to the new
-# version, in one PR (tests/test_claude_plugin.py checks they match). Users get a plugin update
-# only when `version` changes, and the pin must already exist on PyPI.
+# AFTER A PyPI RELEASE: point the Claude Code plugin at it, in one PR. In claude-plugin/, set
+# `version` in .claude-plugin/plugin.json, the `falkordb-auryn[embedded]==` pin in .mcp.json and the
+# pins in README.md to the new version, and copy the skill from the release tag
+# (`git show vX.Y.Z:packages/core/src/auryn/assets/skills/auryn/SKILL.md`) into skills/auryn/.
+# tests/test_claude_plugin.py checks all of it. Users get a plugin update only when `version`
+# changes, and the pin must already exist on PyPI. Check the plugin with
+# `claude plugin validate --strict claude-plugin` on Claude Code 2.1.328 or later; older versions
+# reject plugin.json's `network` field as unknown (they still install and load the plugin).
 #
 # ONE-TIME SETUP:
 #   1. On each existing PyPI project, add a GitHub trusted publisher: owner `FalkorDB`,

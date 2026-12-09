@@ -31,11 +31,17 @@ If you set Auryn up with `auryn install`, also remove what it added to Claude Co
 
 ```bash
 claude mcp remove -s user auryn
-rm -f ~/.claude/skills/auryn/SKILL.md
-rmdir ~/.claude/skills/auryn 2>/dev/null || true
+if [ ! -L ~/.claude/skills/auryn ]; then
+  rm -f ~/.claude/skills/auryn/SKILL.md
+  rmdir ~/.claude/skills/auryn 2>/dev/null || true
+fi
 ```
 
+The `if` skips the skill folder when it is a link to a folder of your own, as `auryn uninstall` does.
+
 Then open `~/.claude/settings.json` (`$CLAUDE_CONFIG_DIR/settings.json` if you set `CLAUDE_CONFIG_DIR`) and delete Auryn's two hooks: the `SessionStart` and `PreToolUse` entries whose command runs `auryn hook session-start` or `auryn hook pre-tool-use`. Leave other hooks as they are.
+
+The plugin doesn't add these hooks. With `auryn install`, the first one tells Claude at the start of a session that the repository has a graph, and the second nudges Claude once toward the graph on its first text search for a symbol. With the plugin, Claude has the skill, which tells it when to use the graph, but no reminder from these hooks.
 
 This keeps your settings and Auryn's registrations with other agents. `auryn uninstall` would deregister every agent it set up, not only Claude Code.
 
@@ -50,7 +56,7 @@ This keeps your settings and Auryn's registrations with other agents. `auryn uni
   - If you index C# code and the .NET SDK is installed, Auryn builds its bundled Roslyn extractor once with `dotnet publish`, which downloads `Microsoft.CodeAnalysis.CSharp` from NuGet, and keeps the build in `~/.auryn`.
 
   All of these run in the background "deep" pass. To index a repository you don't trust without them, ask Claude to index it with `deep="off"`. Resyncs after a commit or save don't run the deep pass.
-- **When you index a repository**, Auryn writes the graph to your FalkorDB backend. With the local backend it starts a FalkorDB server bound to 127.0.0.1 and keeps graphs and config in `~/.auryn`. With the default resync trigger (`commit`), it installs git hooks (`post-commit`, `post-checkout`, `post-merge`, `post-rewrite`) in that repository so the graph resyncs after each commit; the `save` trigger runs a folder watcher instead, and `manual` sets up nothing. The hooks and the watcher call the Python that `uvx` cached for this plugin version. After a plugin update, or after `uv cache clean`, ask Claude to index each repository once more to point the hooks at the current version. With the `save` trigger, first stop the running watcher (`uvx --python 3.12 --from "falkordb-auryn[embedded]" auryn watch --stop`) so the new index starts a new one. To remove a repository's graph and its hooks, run `uvx --python 3.12 --from "falkordb-auryn[embedded]" auryn forget <path>`.
+- **When you index a repository**, Auryn writes the graph to your FalkorDB backend. With the local backend it starts a FalkorDB server bound to 127.0.0.1 and keeps graphs and config in `~/.auryn`. With the default resync trigger (`commit`), it installs git hooks (`post-commit`, `post-checkout`, `post-merge`, `post-rewrite`) in that repository so the graph resyncs after each commit; the `save` trigger runs a folder watcher instead, and `manual` sets up nothing. The hooks and the watcher call the Python that `uvx` cached for this plugin version. After a plugin update, or after `uv cache clean`, ask Claude to index each repository once more to point the hooks at the current version. With the `save` trigger, first stop the running watcher (`uvx --python 3.12 --from "falkordb-auryn[embedded]==0.8.21" auryn watch --stop`) so the new index starts a new one. To remove a repository's graph and its hooks, run `uvx --python 3.12 --from "falkordb-auryn[embedded]==0.8.21" auryn forget <path>`.
 
 Parsing runs on your machine. With the local backend, your code and the graph stay on your machine; with a remote backend, the graph is stored on that FalkorDB server. If you turned on GitHub metadata collection, indexing also calls the GitHub API for the repository's public metadata. The `reachable_cves` tool, which the plugin shows only with `AURYN_MCP_TOOLS=all`, sends your dependencies' names and versions to the OSV vulnerability database (api.osv.dev). Auryn has no hosted service and sends no telemetry.
 
