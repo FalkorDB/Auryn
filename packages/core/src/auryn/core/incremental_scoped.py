@@ -1489,17 +1489,24 @@ def _worktree_changeset(source, raw: dict, prev_dirty: set[str]) -> ChangeSet:
     return ChangeSet(modified=modified, deleted=deleted)
 
 
-def stamp_worktree(writer: GraphWriter, proj_id: str, source, suffixes: tuple[str, ...]) -> None:
-    """Store base_commit (= current HEAD) and dirty_paths (files uncommitted now) on the
-    Project node, so the next save-triggered resync can diff against them (dirty set makes a
-    revert-to-committed re-emit)."""
+def worktree_record(source, suffixes: tuple[str, ...]) -> dict[str, str]:
+    """The Project properties the next save-triggered resync diffs against: base_commit (= current
+    HEAD) and dirty_paths (files uncommitted now, as JSON; the dirty set makes a revert-to-committed
+    re-emit)."""
     head = source.head()
     paths: set[str] = set()
     for suffix in suffixes:
         d = source.changed_since(head, suffix)
         paths |= set(d["modified"]) | set(d["added"]) | set(d["deleted"])
         paths |= {p for pair in d["renamed"] for p in pair}
+    return {"base_commit": head, "dirty_paths": json.dumps(sorted(paths))}
+
+
+def stamp_worktree(writer: GraphWriter, proj_id: str, source, suffixes: tuple[str, ...]) -> None:
+    """Store the worktree_record on the Project node, so the next save-triggered resync can diff
+    against it."""
+    record = worktree_record(source, suffixes)
     writer.query(
         "MATCH (p:Project {id: $id}) SET p.base_commit = $base, p.dirty_paths = $dirty",
-        {"id": proj_id, "base": head, "dirty": json.dumps(sorted(paths))},
+        {"id": proj_id, "base": record["base_commit"], "dirty": record["dirty_paths"]},
     )

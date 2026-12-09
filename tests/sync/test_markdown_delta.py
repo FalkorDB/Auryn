@@ -119,33 +119,69 @@ def test_a_docs_write_that_fails_leaves_no_commit_stamp(falkordb_connection, tmp
         drop(g)
 
 
-def test_a_failed_save_record_clears_the_stamp_so_a_revert_is_seen(falkordb_connection, tmp_path, monkeypatch):
-    """The docs sync stamps the commit, then records which files are saved but not committed. If that
-    record fails, the stamp goes too: a later revert of the file is then not taken for no change."""
-    from auryn.core import incremental_scoped
+def test_the_stamp_and_the_saved_files_record_land_in_one_write(falkordb_connection, tmp_path, monkeypatch):
+    """The docs sync records which files are saved but not committed in the same write as its commit
+    stamp. Here the database goes down right after the stamp: nothing is left to write, so a later
+    revert of the file is still seen (with a second write, the stamp would stand on the old record)."""
+    from auryn.ingestors.markdown import git_sync
 
     repo, _refs = _repo(tmp_path)
     g = fresh_graph(falkordb_connection, "md_record")
     full = fresh_graph(falkordb_connection, "md_record_full")
     try:
         ingest_dir(GraphWriter(g), repo.root, "demo")
-        real = incremental_scoped.stamp_worktree
+        state = {"docs": False, "down": False}
+        real_sync = git_sync.sync_at
 
-        def failing(writer, proj_id, source, suffixes):
-            if ".md" in suffixes:
-                raise RuntimeError("record failed")
-            return real(writer, proj_id, source, suffixes)
+        def docs_sync(*args, **kwargs):
+            state["docs"] = True
+            try:
+                return real_sync(*args, **kwargs)
+            finally:
+                state["docs"] = False
 
-        monkeypatch.setattr(incremental_scoped, "stamp_worktree", failing)
+        def failing(name):
+            real = getattr(GraphWriter, name)
+
+            def call(self, *args, **kwargs):
+                if state["docs"] and state["down"]:
+                    raise RuntimeError("database down")
+                out = real(self, *args, **kwargs)
+                if name == "merge_nodes" and state["docs"] and any(
+                        n.label == "Project" and n.properties.get("commit_sha") for n in args[0]):
+                    state["down"] = True  # the stamp is written: the database goes down now
+                return out
+            return call
+
+        for name in ("query", "ro_query", "merge_nodes", "merge_edges", "node_exists", "get_property"):
+            monkeypatch.setattr(GraphWriter, name, failing(name))
+        monkeypatch.setattr(git_sync, "sync_at", docs_sync)
         original = (repo.root / "docs" / "guide.md").read_text()
         repo.write({"docs/guide.md": "# Guide\n## Renamed\nText.\n"})  # saved, not committed
-        report = ingest_dir(GraphWriter(g), repo.root, "demo")
-        assert lang_report(report, "markdown").error == "RuntimeError: record failed"
-        monkeypatch.setattr(incremental_scoped, "stamp_worktree", real)
+        ingest_dir(GraphWriter(g), repo.root, "demo")
+        assert state["down"]  # the stamp was written, then the database went down
+        monkeypatch.undo()
         repo.write({"docs/guide.md": original})  # reverted: the committed text again
         ingest_dir(GraphWriter(g), repo.root, "demo")
         ingest_dir(GraphWriter(full), repo.root, "demo")
-        assert_graphs_equal(dump(full), dump(g), "revert after a failed save record")
+        assert_graphs_equal(dump(full), dump(g), "revert after the database went down")
     finally:
         drop(g, full)
+
+
+def test_a_repository_with_no_commit_yet_still_gets_its_documents(falkordb_connection, tmp_path):
+    """No HEAD means no base to diff against: the documents are still written and the next sync
+    recomputes in full."""
+    repo = GitRepo.init(tmp_path / "fresh")
+    repo.write({"docs/guide.md": "# Guide\n## Setup\nText.\n"})
+    g = fresh_graph(falkordb_connection, "md_no_commit")
+    try:
+        report = ingest_dir(GraphWriter(g), repo.root, "demo")
+        assert lang_report(report, "markdown").error is None
+        assert g.query("MATCH (s:Section {name: 'Setup'}) RETURN count(s)").result_set[0][0] == 1
+        rows = g.query("MATCH (p:Project) WHERE p.id STARTS WITH 'markdown://' "
+                       "RETURN p.commit_sha, p.base_commit").result_set
+        assert rows[0][0] and rows[0][1] is None
+    finally:
+        drop(g)
 

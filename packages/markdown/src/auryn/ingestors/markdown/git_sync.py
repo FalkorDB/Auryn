@@ -16,7 +16,6 @@ is imported only when a source actually contains Markdown files."""
 
 from __future__ import annotations
 
-import contextlib
 import dataclasses
 import itertools
 import logging
@@ -27,7 +26,7 @@ from dataclasses import dataclass
 
 from auryn.core.graph_client import SHARED_NODE_LABEL
 from auryn.core.graph_model import GraphEdge, GraphNode
-from auryn.core.graph_sync import SYNC_MARKER, unstamped
+from auryn.core.graph_sync import unstamped
 from auryn.core.graph_sync import stream_apply
 from auryn.core.incremental_scoped import ChangeSet
 from auryn.core.registry import LanguageIngestResult
@@ -84,12 +83,12 @@ def sync_at(writer, source, target_sha: str, *, project_name: str, repo_uri: str
         return SyncStats(commit_sha=target_sha, elapsed_seconds=time.monotonic() - started)
     project_node = GraphNode(
         "Project", {"id": proj_id},
-        {"name": project_name, "repo_uri": repo_uri, "commit_sha": target_sha, "ref": ref, "doc_copies": mode},
+        {"name": project_name, "repo_uri": repo_uri, "commit_sha": target_sha, "ref": ref, "doc_copies": mode,
+         **_worktree_record(source)},
     )
     if current_sha and current_sha != target_sha:
         stats = _incremental(writer, source, target_sha, current_sha, proj_id, project_node, started)
         if stats is not None:
-            _stamp_worktree(writer, proj_id, source)
             return stats
 
     listed = sorted(dict(source.list_files_glob(target_sha, _MATCH_PATTERNS, set(_EXCLUDED_DIR_NAMES))).items())
@@ -130,7 +129,6 @@ def sync_at(writer, source, target_sha: str, *, project_name: str, repo_uri: str
         return itertools.chain(build_graph(files, proj_id), tail)
 
     stats, _reals, _placeholders = stream_apply(writer, proj_id, OWNED_LABELS, make_target)
-    _stamp_worktree(writer, proj_id, source)
     elapsed = time.monotonic() - started
     logger.info("markdown: %d document(s), +%dn/%de in %.2fs", len(files), stats.nodes_added, stats.edges_added, elapsed)
     return SyncStats(
@@ -285,21 +283,21 @@ def _incremental(writer, source, target_sha: str, current_sha: str, proj_id: str
     )
 
 
-def _stamp_worktree(writer, proj_id: str, source) -> None:
-    """Record the working tree's base for the next save-triggered incremental sync (no-op otherwise); if
-    that fails, the commit stamp goes too."""
-    from auryn.core.incremental_scoped import stamp_worktree
+def _worktree_record(source) -> dict:
+    """A working tree's base commit and saved-but-uncommitted files, for the next save-triggered sync
+    to diff against. They go on the Project node with its commit stamp, in the same write: a stamp
+    without them would take a later revert for no change. When they can't be read (a repository with
+    no commit yet), the old ones are removed, so the next sync recomputes in full."""
+    from auryn.core.incremental_scoped import worktree_record
     from auryn.core.local_source import WorkingTreeSource
 
-    if isinstance(source, WorkingTreeSource) and writer.node_exists("Project", proj_id):
-        try:
-            stamp_worktree(writer, proj_id, source, _DIFF_SUFFIXES)
-        except Exception:
-            # The commit stamp is already on: without the saved files' record, a revert could later be
-            # taken for no change. Clear it, so the next sync recomputes in full.
-            with contextlib.suppress(Exception):
-                writer.query(f"MATCH (p:Project {{id: $id}}) SET p.{SYNC_MARKER} = NULL", {"id": proj_id})
-            raise
+    if not isinstance(source, WorkingTreeSource):
+        return {}
+    try:
+        return worktree_record(source, _DIFF_SUFFIXES)
+    except Exception as e:  # noqa: BLE001
+        logger.info("markdown: working-tree base unavailable (%s); the next sync recomputes in full", e)
+        return {"base_commit": None, "dirty_paths": None}
 
 
 def _sphinx_roots(source, target_sha: str) -> list[str]:
