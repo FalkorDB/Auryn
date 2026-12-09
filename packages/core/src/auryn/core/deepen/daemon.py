@@ -154,7 +154,7 @@ def ensure_deepen_daemon() -> bool:
     # detached child keeps its own dup'd fd for stdout/stderr.
     with open(deepen_log_path(), "ab") as log:
         subprocess.Popen(
-            [sys.executable, "-m", "auryn", "deepen-daemon"],
+            [sys.executable, "-P", "-m", "auryn", "deepen-daemon"],
             stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True, close_fds=True,
         )
     logger.info("Spawned background deepen daemon")

@@ -166,8 +166,10 @@ slot in without changing the flow.
 Register manually if you prefer:
 
 ```bash
-claude mcp add -s user auryn -- python -m auryn mcp
+claude mcp add -s user auryn -- python -P -m auryn mcp
 ```
+
+Keep the `-P`: the agent starts the server in your project folder, and without it a project with its own top-level `pydantic/` or `click.py` would be imported in place of Auryn's dependencies.
 
 ---
 
