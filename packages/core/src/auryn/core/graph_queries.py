@@ -13,11 +13,13 @@ maintained copies of "how to serialize a node" or "what counts as read-only."
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+import time
+from collections.abc import Iterator, Sequence
 
 from falkordb import FalkorDB, Graph
 from falkordb.edge import Edge
 from falkordb.node import Node
+from redis.exceptions import ResponseError
 
 try:  # Path may be absent in older client versions; degrade gracefully
     from falkordb.path import Path
@@ -1278,6 +1280,185 @@ def callees(graph: Graph, node_id: str, max_depth: int = DEFAULT_CALL_DEPTH, lim
 DEFAULT_PATH_DEPTH = 6
 
 
+# Frontier ids sent per one-hop expansion query in the undirected path search.
+_PATH_EXPAND_BATCH = 500
+_PATH_EXPAND_PAGE = 5000  # rows per expansion reply: well under FalkorDB's default RESULTSET_SIZE (10,000)
+_PATH_SEARCH_ATTEMPTS = 3  # searches to try when a concurrent sync removes the found route
+# Budget for one whole undirected search (every query and retry, not each one): undirected
+# search crosses hubs (a Project's HAS_* edges, shared extern:// placeholders), so a search with
+# no path within the depth can reach most of a big graph in 3-4 levels.
+_PATH_SEARCH_BUDGET_S = DEFAULT_QUERY_TIMEOUT_MS / 1000
+_PATH_MAX_VISITED = 200_000  # node ids held in memory across both sides of the search
+
+
+class _PathSearchStopped(Exception):
+    """The undirected search hit its time or visited-node budget before it could finish."""
+
+
+def _search_query(graph: Graph, cypher: str, params: dict, deadline: float) -> list:
+    """One query of the undirected search, given only the time left of the search's budget (a
+    query started near the deadline gets no fresh full timeout). Running out of that time, before
+    or during the query, stops the search instead of raising a database error."""
+    remaining_ms = int((deadline - time.monotonic()) * 1000)
+    if remaining_ms <= 0:
+        raise _PathSearchStopped
+    try:
+        return graph.ro_query(cypher, params, timeout=remaining_ms).result_set
+    except ResponseError as exc:
+        if "timed out" in str(exc).lower():
+            raise _PathSearchStopped from exc
+        raise
+
+
+def _undirected_shortest_path(
+    graph: Graph, from_id: str, to_id: str, max_depth: int, inner: str
+) -> tuple[list[Node], list[dict]] | None:
+    """Shortest undirected path from `from_id` to `to_id` within `max_depth` hops, as
+    (ordered nodes, edges in their real stored direction), or None if there is none.
+
+    Why not Cypher: FalkorDB has no undirected `shortestPath()`, and the obvious stand-in --
+    `MATCH p = (a {id: $from})-[*d..d]-(b {id: $to}) RETURN p LIMIT 1` per depth d --
+    segfaults FalkorDB 4.22 (#891). So this is a bidirectional BFS in Python: each step
+    expands the smaller frontier by one hop with plain one-hop queries (`inner` keeps the
+    edge-type filter), recording each newly reached node's parent. A full level is expanded
+    before checking for a meet, so the first meet is a shortest path.
+
+    Bounded, complete replies: the frontier is sent in batches of `_PATH_EXPAND_BATCH` ids, each
+    query aggregates to ONE row per distinct neighbour (`RETURN m.id, min(n.id)`), and that reply
+    is paged (`_PATH_EXPAND_PAGE` rows, ordered by id) below FalkorDB's result-set cap, which
+    truncates silently -- so every level is expanded completely. Only ids travel during the
+    search; one final query fetches the path's nodes and edges. If a concurrent sync removes an
+    edge of the route between the search and that fetch, the search runs again (on the graph as
+    it now is), so a route that stays in the graph is never reported missing.
+
+    Bounded work: the whole search (every query, level and retry, the final fetch too) has one
+    deadline, `_PATH_SEARCH_BUDGET_S`, each query gets only the time left of it, and the search
+    holds at most `_PATH_MAX_VISITED` node ids. Past either limit, or when every retry lost its
+    route to a concurrent sync, it raises `_PathSearchStopped`: the caller then says the search
+    stopped rather than claim there is no path."""
+    deadline = time.monotonic() + _PATH_SEARCH_BUDGET_S
+    if from_id == to_id:
+        return _self_loop(graph, from_id, inner, deadline)
+    for _ in range(_PATH_SEARCH_ATTEMPTS):
+        ids = _bfs_route(graph, from_id, to_id, max_depth, inner, deadline)
+        if ids is None:
+            return None
+        found = _fetch_route(graph, ids, inner, deadline)
+        if found is not None:
+            return found
+    raise _PathSearchStopped  # the graph kept changing under every attempt: not "no path"
+
+
+def _self_loop(
+    graph: Graph, node_id: str, inner: str, deadline: float
+) -> tuple[list[Node], list[dict]] | None:
+    """The one-hop path from a node to itself: a self-relationship that passes the type filter."""
+    rows = _search_query(
+        graph,
+        f"MATCH (a:Entity {{id: $id}})-[r{inner}]->(a) "
+        "RETURN a, startNode(r).id, endNode(r).id, type(r), properties(r) LIMIT 1",
+        {"id": node_id},
+        deadline,
+    )
+    if not rows:
+        return None
+    node, src, dst, rel_type, props = rows[0]
+    return [node, node], [{"from": src, "to": dst, "type": rel_type,
+                           "properties": _visible_properties(dict(props or {}))}]
+
+
+def _check_budget(deadline: float, visited: int) -> None:
+    if time.monotonic() >= deadline or visited > _PATH_MAX_VISITED:
+        raise _PathSearchStopped
+
+
+def _expand(graph: Graph, ids: list[str], inner: str, deadline: float) -> Iterator[tuple[str, str]]:
+    """(neighbour id, the lowest frontier id it was reached from) for every distinct neighbour of
+    `ids`, paged so no reply reaches FalkorDB's (silently truncating) result-set cap. Keyset paging
+    (`mid > $after`, not SKIP): a neighbour added or removed by a concurrent sync between pages
+    can't shift the offset and make a page skip a neighbour that is still there."""
+    after = ""
+    while True:
+        rows = _search_query(
+            graph,
+            f"UNWIND $ids AS fid MATCH (n:Entity {{id: fid}})-[{inner}]-(m:Entity) WHERE m.id > $after "
+            "WITH m.id AS mid, min(n.id) AS nid RETURN mid, nid ORDER BY mid LIMIT $page",
+            {"ids": ids, "after": after, "page": _PATH_EXPAND_PAGE},
+            deadline,
+        )
+        yield from rows
+        if len(rows) < _PATH_EXPAND_PAGE:
+            return
+        after = rows[-1][0]
+
+
+def _bfs_route(
+    graph: Graph, from_id: str, to_id: str, max_depth: int, inner: str, deadline: float
+) -> list[str] | None:
+    """The ids along a shortest undirected route (from_id ... to_id), or None."""
+    # node id -> (parent id, depth from that side's root)
+    sides: list[dict[str, tuple[str | None, int]]] = [{from_id: (None, 0)}, {to_id: (None, 0)}]
+    frontiers = [[from_id], [to_id]]
+    depths = [0, 0]
+    meet = None
+    while meet is None and frontiers[0] and frontiers[1] and depths[0] + depths[1] < max_depth:
+        side = 0 if len(frontiers[0]) <= len(frontiers[1]) else 1
+        seen, other = sides[side], sides[1 - side]
+        depths[side] += 1
+        frontier = frontiers[side]
+        next_frontier: list[str] = []
+        best = None
+        for i in range(0, len(frontier), _PATH_EXPAND_BATCH):
+            for mid, nid in _expand(graph, frontier[i:i + _PATH_EXPAND_BATCH], inner, deadline):
+                if mid is None or mid in seen:
+                    continue
+                seen[mid] = (nid, depths[side])
+                _check_budget(deadline, len(sides[0]) + len(sides[1]))
+                next_frontier.append(mid)
+                if mid in other and (best is None or other[mid][1] < other[best][1]):
+                    best = mid
+        frontiers[side] = next_frontier
+        meet = best
+    if meet is None:
+        return None
+
+    # Stitch the two half-paths together at `meet`: from_id ... meet ... to_id.
+    ids = [meet]
+    cur = meet
+    while (parent := sides[0][cur][0]) is not None:
+        ids.insert(0, parent)
+        cur = parent
+    cur = meet
+    while (parent := sides[1][cur][0]) is not None:
+        ids.append(parent)
+        cur = parent
+    return ids
+
+
+def _fetch_route(
+    graph: Graph, ids: list[str], inner: str, deadline: float
+) -> tuple[list[Node], list[dict]] | None:
+    """The nodes and one edge per hop of a found route (any of the parallel edges between the
+    pair that passes the type filter); None if a hop no longer exists."""
+    rows = _search_query(
+        graph,
+        "UNWIND range(0, size($ids) - 2) AS i "
+        f"MATCH (x:Entity {{id: $ids[i]}})-[r{inner}]-(y:Entity {{id: $ids[i + 1]}}) "
+        "WITH i, x, y, collect(r)[0] AS r "
+        "RETURN i, x, y, startNode(r).id, endNode(r).id, type(r), properties(r) ORDER BY i",
+        {"ids": ids},
+        deadline,
+    )
+    if len(rows) != len(ids) - 1:  # graph changed under us between the search and the fetch
+        return None
+    nodes = [row[1] for row in rows] + [rows[-1][2]]
+    edges = [
+        {"from": src, "to": dst, "type": rel_type, "properties": _visible_properties(dict(props or {}))}
+        for _, _, _, src, dst, rel_type, props in rows
+    ]
+    return nodes, edges
+
+
 def shortest_path(
     graph: Graph,
     from_id: str,
@@ -1299,7 +1480,9 @@ def shortest_path(
     Returns both the ordered node list AND the connecting edges (each with its
     real src->dest direction and type) so the viewer can highlight the whole path
     with its relationship labels. `found` is False when no path exists within the
-    depth bound; None if either endpoint doesn't exist.
+    depth bound; None if either endpoint doesn't exist. `stopped_at_limit` is True when an
+    undirected search ran out of its overall time or visited-node budget first: then
+    `found` False means "not found before the limit", not "no path".
 
     Deliberately avoids the `... RETURN p ORDER BY length(p) LIMIT 1` idiom:
     `ORDER BY length(p)` forces FalkorDB to materialise *every* path up to
@@ -1307,12 +1490,10 @@ def shortest_path(
     on a dense hub. Two short-circuiting strategies instead:
       - directed: FalkorDB's native `shortestPath()` -- a BFS that stops at the
         first (shortest) path. It is only valid in a WITH/RETURN clause, not MATCH.
-      - undirected: FalkorDB has no undirected `shortestPath()`, so iterate the
-        depth d = 1, 2, ... and take the first *exactly-d* match with `LIMIT 1`
-        (no ORDER BY, so the engine returns the first path it finds and stops).
-        The first d that yields anything is by construction the shortest, and the
-        common case -- a short path -- is found without ever exploring the deep
-        frontier. The query timeout still backstops a pathological deep search."""
+      - undirected: FalkorDB has no undirected `shortestPath()`, and an undirected
+        variable-length MATCH between two bound endpoints crashes FalkorDB 4.22
+        (#891), so run a bidirectional BFS here with one-hop queries -- see
+        `_undirected_shortest_path`."""
     if not 1 <= max_depth <= MAX_ALLOWED_DEPTH:
         raise ValueError(f"max_depth must be between 1 and {MAX_ALLOWED_DEPTH}, got {max_depth!r}")
     start = node_summary(graph, from_id)
@@ -1324,7 +1505,8 @@ def shortest_path(
     inner = f":{type_pattern}" if type_pattern else ""  # "" or ":CALLS|WRITES"
     echo_types = list(edge_types) if edge_types else None
 
-    path = None
+    found: tuple[list[Node], list[dict]] | None = None
+    stopped = False
     if directed:
         rows = graph.ro_query(
             f"MATCH (a:Entity {{id: $from}}), (b:Entity {{id: $to}}) "
@@ -1334,48 +1516,42 @@ def shortest_path(
         ).result_set
         if rows and Path is not None and isinstance(rows[0][0], Path):
             path = rows[0][0]
+            # A relationship carries only its endpoints' *internal* ids; map them back to
+            # the real string ids via the path's own nodes.
+            internal_to_real = {n.id: n.properties.get("id") for n in path.nodes()}
+            found = path.nodes(), [
+                {
+                    "from": internal_to_real.get(e.src_node),
+                    "to": internal_to_real.get(e.dest_node),
+                    "type": e.relation,
+                    "properties": _visible_properties(dict(e.properties)),
+                }
+                for e in path.edges()
+            ]
     else:
-        for depth in range(1, max_depth + 1):
-            rows = graph.ro_query(
-                f"MATCH p = (a:Entity {{id: $from}})-[{inner}*{depth}..{depth}]-(b:Entity {{id: $to}}) "
-                "RETURN p LIMIT 1",
-                {"from": from_id, "to": to_id},
-                timeout=DEFAULT_QUERY_TIMEOUT_MS,
-            ).result_set
-            if rows and Path is not None and isinstance(rows[0][0], Path):
-                path = rows[0][0]
-                break
+        try:
+            found = _undirected_shortest_path(graph, from_id, to_id, max_depth, inner)
+        except _PathSearchStopped:
+            stopped = True
 
-    if path is None:
+    if found is None:
         return {
             "from": start, "to": end, "directed": directed, "edge_types": echo_types,
-            "found": False, "hops": 0, "nodes": [], "edges": [],
+            "found": False, "stopped_at_limit": stopped, "hops": 0, "nodes": [], "edges": [],
         }
 
+    nodes, edges = found
     # NB: serialize_node_LEAN (not _min) here -- shortest_path also backs the viewer's /path endpoint,
     # whose nodes replace cached data the inspector reads from node.properties; min would strip the
     # id/qualified_name/signature the viewer shows. Paths are short, so the token cost is negligible.
-    path_nodes = _attach_file_paths(graph, [serialize_node_lean(n) for n in path.nodes()])
-    # A relationship carries only its endpoints' *internal* ids; map them back to
-    # the real string ids via the path's own nodes so each edge renders with its
-    # true direction (which, for an undirected match, may run opposite to the way
-    # the path was walked).
-    internal_to_real = {n.id: n.properties.get("id") for n in path.nodes()}
-    edges = [
-        {
-            "from": internal_to_real.get(e.src_node),
-            "to": internal_to_real.get(e.dest_node),
-            "type": e.relation,
-            "properties": _visible_properties(dict(e.properties)),
-        }
-        for e in path.edges()
-    ]
+    path_nodes = _attach_file_paths(graph, [serialize_node_lean(n) for n in nodes])
     return {
         "from": start,
         "to": end,
         "directed": directed,
         "edge_types": echo_types,
         "found": True,
+        "stopped_at_limit": False,
         "hops": len(path_nodes) - 1,
         "nodes": path_nodes,
         "edges": edges,

@@ -187,6 +187,12 @@ All notable changes to Auryn are documented here. The format is based on
   cross the dispatch to the concrete body with no new parameters. On gh CLI this bridges 2,627 edges
   (2,305 into vendored deps); the govulncheck chain `grpc.DialContext → golang.org/x/net
   http2.Framer.ReadFrame` now resolves end-to-end.
+- **Claude Code plugin (#825).** `/plugin marketplace add FalkorDB/Auryn` then
+  `/plugin install auryn@auryn` installs Auryn in Claude Code with no `pip install` and no
+  `auryn install`. The plugin in `claude-plugin/` runs the MCP server with `uvx`, pinned to an
+  exact `falkordb-auryn` release, and ships the packaged skill. It reads the same
+  `~/.auryn/config.toml` as `auryn install`. The packaged skill now names both tool prefixes:
+  `mcp__auryn__*` after `auryn install` and `mcp__plugin_auryn_auryn__*` from the plugin.
 
 ### Fixed
 - **Python: `@mock.patch(...)` test decorators are no longer read as HTTP PATCH endpoints.** The route parser took any verb-named attribute call as a route, so `@mock.patch("nova.utils.execute")` became an `APIEndpoint` `PATCH nova.utils.execute`, and an OpenStack graph got hundreds of them. A verb decorator called directly on a test double (`mock`, `unittest.mock`, `mocker`, `respx`, `respx_mock`, `requests_mock`, `httpx_mock`, or a `self.` or `cls.` attribute with one of those names) is skipped, and a dotted Python name like `"pkg.mod.func"` is not taken as a `PATCH` route path. Names match whole, and only the immediate receiver counts, so `mock_app.get`, `api_mock.get`, `mock.router.get` and `api.mock.get` keep their routes, as does a path without a leading slash (`"{item_id}"`, `"items.json"` on a non-PATCH verb) that a router prefix completes.
@@ -210,11 +216,21 @@ All notable changes to Auryn are documented here. The format is based on
   `| ctor`s on one line used to give no members, so `T.ctor` didn't bind (#974). A `|` inside a
   structure's field default (a `match`) is not a constructor, and a guillemet name (`«field name»`)
   stays one member.
+- **Python: a stalled Jedi worker pool no longer hangs the deep pass.** With several workers the deep pass could sit at 0% CPU forever, waiting on a pool whose workers had stopped making progress. If no batch finishes for `AURYN_POOL_STALL_SECONDS` (default 900), the pool's workers are killed and the unfinished batches run one after another in the calling process, so a stalled pool no longer stops the pass (inference that itself hangs on some file would still hang there: the inline rerun has no timeout). If the pool still can't hear that its workers died (a wedged forkserver) and no other process pool or forkserver-started child process is running, the forkserver is killed as a last resort so the process can exit; multiprocessing restarts it on next use. Otherwise the shared forkserver is left alone and a warning says the process may not exit on its own. The check is a snapshot taken just before the kill, so a pool or process started in that moment is not seen. A forkserver that is already wedged before the pool starts its workers is not covered.
 - **Type embeddings list the members stored on the type node.** A type's embedding document now also
   includes the `members` its node stores, so semantic search can tell variants apart: Lean inductives,
   and C, C++ and TypeScript enums.
 - **Swift: a call on the right of a binary operator is no longer dropped.** tree-sitter-swift parses
   `return a + helper()` as a call whose callee is `a + helper`, so `helper` got no CALLS edge.
+- **`path_between` with `directed=false` no longer crashes FalkorDB (#891).** The undirected search
+  used a variable-length pattern between two bound endpoints, which segfaults FalkorDB 4.22. It is
+  now a bidirectional breadth-first search of one-hop queries. Each reply has one row per distinct
+  neighbour and is paged below FalkorDB's result-set cap, so a hub can't truncate a level. A
+  node's self-relationship counts as a one-hop path. If a concurrent sync removes the found route
+  before it is fetched, the search runs again. The whole search has one time budget (15 s), and
+  each query gets only the time left of it; it also caps the nodes it visits. Running out of time,
+  reaching the cap, a query timing out, or every retry losing its route makes the result carry
+  `stopped_at_limit: true`, and `ask` then says the search stopped instead of reporting no path.
 - **Java: a call on a local variable or parameter resolves on its declared type.** `Store s = …;
   s.put(x)` used to edge to whichever project method was named `put`, or to nothing when the project
   had none. The fast pass now types an identifier receiver the way Java looks it up: a local or
