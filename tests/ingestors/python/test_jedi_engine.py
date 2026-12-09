@@ -9,6 +9,7 @@ out-of-process type checker.
 
 from __future__ import annotations
 
+import signal
 from pathlib import Path
 
 import pytest
@@ -346,6 +347,420 @@ def test_fallback_steps_aside_for_a_name_the_module_binds_twice(tmp_path):
 
     assert not [e for e in _edges_of(items, "CALLS")
                 if e.from_key["id"] == "python://demo/module/tests.test_core.func.test_it()"]
+
+
+def test_a_stalled_pool_falls_back_to_inline_instead_of_hanging(tmp_path, monkeypatch):
+    """A worker pool that never finishes a batch (workers that never start, or wedge) must not hang
+    the deep pass forever: after the stall timeout it is abandoned and the batches run inline."""
+    from concurrent.futures import Future
+
+    from auryn.ingestors.python import jedi_engine
+
+    class _StuckPool:
+        def __init__(self, *a, **k):
+            self.shut = False
+
+        def submit(self, fn, *args):
+            return Future()  # never completes
+
+        def shutdown(self, wait=True, cancel_futures=False):
+            self.shut = True
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.shutdown()
+
+    files = {f"pkg/m{i}.py": f"def f{i}():\n    return {i}\n\n\ndef g{i}():\n    return f{i}()\n" for i in range(12)}
+    files["pkg/__init__.py"] = ""
+    modules = _materialize(tmp_path, files)
+    expected = build_precomputed_oracle(str(tmp_path), modules, workers=1)
+
+    monkeypatch.setattr(jedi_engine, "make_process_pool", _StuckPool)
+    monkeypatch.setenv("AURYN_POOL_STALL_SECONDS", "0.2")
+    got = build_precomputed_oracle(str(tmp_path), modules, workers=3)
+
+    assert got._calls == expected._calls and got._calls
+
+
+class _Proc:
+    def __init__(self):
+        self.killed = False
+
+    def is_alive(self):
+        return True
+
+    def kill(self):
+        self.killed = True
+
+
+def test_abandoning_a_stalled_pool_kills_its_workers(tmp_path, monkeypatch):
+    """CPython's shutdown() drops the pool's process table, so the workers must be read before it,
+    or a wedged worker outlives the pass and keeps the interpreter from exiting."""
+    from concurrent.futures import Future
+
+    from auryn.ingestors.python import jedi_engine
+
+    procs = [_Proc(), _Proc()]
+
+    class _StuckPoolWithWorkers:
+        def __init__(self, *a, **k):
+            self._processes = {i: p for i, p in enumerate(procs)}
+
+        def submit(self, fn, *args):
+            return Future()
+
+        def shutdown(self, wait=True, cancel_futures=False):
+            self._processes = None  # what ProcessPoolExecutor.shutdown does
+
+    files = {f"pkg/m{i}.py": f"def f{i}():\n    return {i}\n" for i in range(12)}
+    files["pkg/__init__.py"] = ""
+    modules = _materialize(tmp_path, files)
+    monkeypatch.setattr(jedi_engine, "make_process_pool", _StuckPoolWithWorkers)
+    monkeypatch.setenv("AURYN_POOL_STALL_SECONDS", "0.2")
+    build_precomputed_oracle(str(tmp_path), modules, workers=2)
+
+    assert all(p.killed for p in procs)
+
+
+def test_a_stall_after_partial_progress_runs_only_the_unfinished_batches_inline(tmp_path, monkeypatch):
+    from concurrent.futures import Future
+
+    from auryn.ingestors.python import jedi_engine
+
+    class _HalfStuckPool:
+        def __init__(self, *a, **k):
+            self.n = 0
+
+        def submit(self, fn, *args):
+            f = Future()
+            self.n += 1
+            if self.n == 1:  # the first batch finishes, the rest never do
+                f.set_result(fn(*args))
+            return f
+
+        def shutdown(self, wait=True, cancel_futures=False):
+            pass
+
+    files = {f"pkg/m{i}.py": f"def f{i}():\n    return {i}\n\n\ndef g{i}():\n    return f{i}()\n" for i in range(20)}
+    files["pkg/__init__.py"] = ""
+    modules = _materialize(tmp_path, files)
+    expected = build_precomputed_oracle(str(tmp_path), modules, workers=1)
+
+    seen: list[str] = []
+    real = jedi_engine._infer_worker
+
+    def counting(payload):
+        seen.extend(path for path, *_ in payload[1])
+        return real(payload)
+
+    monkeypatch.setattr(jedi_engine, "_infer_worker", counting)
+    monkeypatch.setattr(jedi_engine, "make_process_pool", _HalfStuckPool)
+    monkeypatch.setenv("AURYN_POOL_STALL_SECONDS", "0.2")
+    got = build_precomputed_oracle(str(tmp_path), modules, workers=3)
+
+    assert got._calls == expected._calls and got._calls
+    assert sorted(seen) == sorted(m.path for m in modules)  # each file inferred exactly once
+
+
+@pytest.mark.parametrize("value", ["inf", "nan", "-1", "0", "abc", "", "1e100"])
+def test_a_stall_timeout_that_is_not_a_positive_finite_number_uses_the_default(monkeypatch, value):
+    from auryn.ingestors.python import jedi_engine
+
+    monkeypatch.setenv("AURYN_POOL_STALL_SECONDS", value)
+    assert jedi_engine._stall_seconds() == jedi_engine._STALL_SECONDS
+
+
+def test_a_stall_timeout_can_be_set(monkeypatch):
+    from auryn.ingestors.python import jedi_engine
+
+    monkeypatch.setenv("AURYN_POOL_STALL_SECONDS", "42")
+    assert jedi_engine._stall_seconds() == 42.0
+
+
+_WEDGED_FORKSERVER_SCRIPT = '''
+import os, pathlib, signal, sys, threading, time
+from multiprocessing import forkserver
+
+from auryn.ingestors.python import jedi_engine
+from auryn.ingestors.python.file_parser import parse_module
+
+if __name__ == "__main__":
+    src = pathlib.Path(sys.argv[1])
+    (src / "pkg").mkdir()
+    (src / "pkg/__init__.py").write_text("")
+    mods = []
+    for i in range(24):
+        text = f"def f{i}():\\n    return {i}\\n\\n\\ndef g{i}():\\n    return f{i}()\\n"
+        (src / f"pkg/m{i}.py").write_text(text)
+        mods.append(parse_module(text.encode(), f"pkg/m{i}.py"))
+    real, holder = jedi_engine.make_process_pool, {}
+
+    def capture(*a, **k):
+        holder["pool"] = real(*a, **k)
+        return holder["pool"]
+
+    def wedge():
+        # Freeze each worker as it starts so no batch finishes; once all three exist, freeze the
+        # forkserver and kill the workers: the pool never hears they died.
+        stopped = set()
+        while len(stopped) < 3:
+            pool = holder.get("pool")
+            for pid in list((getattr(pool, "_processes", None) or {})):
+                if pid not in stopped:
+                    os.kill(pid, signal.SIGSTOP)
+                    stopped.add(pid)
+            time.sleep(0.005)
+        fs_pid = forkserver._forkserver._forkserver_pid
+        print("wedged", fs_pid, flush=True)
+        os.kill(fs_pid, signal.SIGSTOP)
+        for pid in stopped:
+            os.kill(pid, signal.SIGKILL)
+
+    jedi_engine.make_process_pool = capture
+    threading.Thread(target=wedge, daemon=True).start()
+    oracle = jedi_engine.build_precomputed_oracle(str(src), mods, workers=3)
+    print("calls", len(oracle._calls), flush=True)
+'''
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGSTOP"), reason="POSIX only")
+def test_a_pool_whose_forkserver_is_wedged_still_lets_the_process_exit(tmp_path):
+    """The field state: no live workers, the pool still waiting. The pass must finish inline and
+    the interpreter must exit, not join the pool's manager thread forever."""
+    import contextlib
+    import os
+    import subprocess
+    import sys
+
+    script = tmp_path / "wedge.py"
+    script.write_text(_WEDGED_FORKSERVER_SCRIPT)
+    (tmp_path / "src").mkdir()
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(sys.path), "AURYN_POOL_STALL_SECONDS": "1"}
+    proc = subprocess.Popen([sys.executable, str(script), str(tmp_path / "src")], env=env, text=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+    try:
+        out, err = proc.communicate(timeout=60)
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+        out, err = proc.communicate()
+        for word in out.split("wedged ", 1)[1:]:  # a frozen forkserver can survive the group kill
+            with contextlib.suppress(ProcessLookupError, ValueError):
+                os.kill(int(word.split()[0]), signal.SIGKILL)
+        pytest.fail(f"the process did not exit: {out!r} {err[-2000:]!r}")
+    assert proc.returncode == 0, err[-2000:]
+    assert "wedged" in out and "calls 24" in out, out
+
+
+def test_the_forkserver_is_left_alone_while_another_pool_uses_it(monkeypatch):
+    """Killing the shared forkserver would break every other pool in the process (a server running
+    another ingest), so the last resort is skipped while another executor is alive."""
+    import concurrent.futures.process as cfp
+    import threading
+
+    from auryn.ingestors.python import jedi_engine
+
+    class _Wakeup:
+        def wakeup(self):
+            pass
+
+    stuck = threading.Event()
+    ours = threading.Thread(target=stuck.wait, daemon=True)
+    other = threading.Thread(target=stuck.wait, daemon=True)
+    ours.start()
+    other.start()
+    monkeypatch.setattr(cfp, "_threads_wakeups", {ours: _Wakeup(), other: _Wakeup()})
+    monkeypatch.setattr(jedi_engine, "_ABANDON_GRACE_SECONDS", 0.05)
+    killed = []
+    monkeypatch.setattr(jedi_engine, "_kill_forkserver", lambda: killed.append(True))
+
+    class _Pool:
+        _processes = {}
+        _executor_manager_thread = ours
+
+        def shutdown(self, wait=True, cancel_futures=False):
+            pass
+
+    try:
+        jedi_engine._abandon(_Pool())
+        assert killed == []
+        monkeypatch.setattr(cfp, "_threads_wakeups", {ours: _Wakeup()})
+        monkeypatch.setattr(jedi_engine.multiprocessing, "active_children", lambda: [])
+        jedi_engine._abandon(_Pool())
+        assert killed == [True]
+    finally:
+        stuck.set()
+
+
+def test_the_forkserver_is_left_alone_while_another_child_process_lives(monkeypatch):
+    """A multiprocessing.Pool or a forkserver-context Process elsewhere in the process may share the
+    forkserver without any executor thread: a live child that isn't one of our workers keeps it."""
+    import concurrent.futures.process as cfp
+    import threading
+
+    from auryn.ingestors.python import jedi_engine
+
+    class _Wakeup:
+        def wakeup(self):
+            pass
+
+    def _popen(module):  # stands in for the Popen a Process of that start method carries
+        return type("Popen", (), {"__module__": module})()
+
+    _ForkserverPopen = lambda: _popen("multiprocessing.popen_forkserver")  # noqa: E731
+
+    class _Proc:
+        def __init__(self, pid, popen=None):
+            self.pid = pid
+            self._popen = popen if popen is not None else _ForkserverPopen()
+
+        def kill(self):
+            pass
+
+    stuck = threading.Event()
+    ours = threading.Thread(target=stuck.wait, daemon=True)
+    ours.start()
+    monkeypatch.setattr(cfp, "_threads_wakeups", {ours: _Wakeup()})
+    monkeypatch.setattr(jedi_engine, "_ABANDON_GRACE_SECONDS", 0.05)
+    killed = []
+    monkeypatch.setattr(jedi_engine, "_kill_forkserver", lambda: killed.append(True))
+
+    worker = _Proc(1001)
+
+    class _Pool:
+        _processes = {1: worker}
+        _executor_manager_thread = ours
+
+        def shutdown(self, wait=True, cancel_futures=False):
+            pass
+
+    def run(children):
+        killed.clear()
+        monkeypatch.setattr(jedi_engine.multiprocessing, "active_children", lambda: children)
+        jedi_engine._abandon(_Pool())
+        return killed == [True]
+
+    try:
+        assert not run([worker, _Proc(2002)])  # another forkserver child: leave the server alone
+        # a different child that reuses our killed worker's pid is still someone else's
+        assert not run([_Proc(1001)])
+        # only our own (killed, not yet reaped) worker left: the forkserver is ours to stop
+        assert run([worker])
+        # a fork-context child doesn't use the forkserver, so it doesn't hold the kill back
+        assert run([worker, _Proc(3003, _popen("multiprocessing.popen_fork"))])
+    finally:
+        stuck.set()
+
+
+def test_a_real_pool_gives_the_same_answers_as_inline(tmp_path):
+    """The normal path through a real ProcessPoolExecutor: every batch's results are collected (in
+    order) and the pool shuts down, matching the inline run exactly."""
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg/__init__.py").write_text("")
+    modules = []
+    for i in range(20):  # > 2 batches of _BATCH_SIZE, so several futures complete
+        text = f"from pkg import m{(i + 1) % 20}\n\n\ndef f{i}():\n    return m{(i + 1) % 20}.f{(i + 1) % 20}()\n"
+        (tmp_path / f"pkg/m{i}.py").write_text(text)
+        modules.append(parse_module(text.encode(), f"pkg/m{i}.py"))
+    inline = build_precomputed_oracle(str(tmp_path), modules, workers=1)
+    pooled = build_precomputed_oracle(str(tmp_path), modules, workers=2)
+    assert len(inline._calls) == 20
+    assert (pooled._calls, pooled._types) == (inline._calls, inline._types)
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGKILL"), reason="POSIX only (no forkserver or SIGKILL on Windows)")
+def test_the_forkserver_is_killed_only_while_its_reaping_lock_is_held(monkeypatch):
+    """multiprocessing reaps the forkserver (freeing its pid for reuse) only in ensure_running(),
+    under its lock: holding that lock across reading the pid and killing it means the pid can't
+    belong to another process. If the lock can't be had, nothing is killed."""
+    import threading
+    from multiprocessing import forkserver
+
+    from auryn.ingestors.python import jedi_engine
+
+    class _FakeServer:
+        _forkserver_pid = 4242
+
+        def __init__(self):
+            self._lock = threading.Lock()
+
+    fake = _FakeServer()
+    monkeypatch.setattr(forkserver, "_forkserver", fake)
+    monkeypatch.setattr(jedi_engine, "_ABANDON_GRACE_SECONDS", 0.05)
+    sent = []
+    monkeypatch.setattr(jedi_engine.os, "kill", lambda pid, sig: sent.append((pid, sig, fake._lock.locked())))
+
+    jedi_engine._kill_forkserver()
+    assert sent == [(4242, signal.SIGKILL, True)]
+
+    sent.clear()
+    with fake._lock:  # another thread is inside ensure_running()
+        jedi_engine._kill_forkserver()
+    assert sent == []
+
+
+def test_abandoning_a_pool_signals_only_workers_still_alive():
+    """A forkserver worker is the forkserver's child: once it exits, its pid is reaped (and may be
+    reused) before our Process object learns of it. Only a worker is_alive() still reports is
+    signalled, so abandoning a pool can't kill an unrelated process holding a recycled pid."""
+    from auryn.ingestors.python import jedi_engine
+
+    signalled = []
+
+    class _Proc:
+        def __init__(self, pid, alive):
+            self.pid, self._alive = pid, alive
+
+        def is_alive(self):
+            return self._alive
+
+        def kill(self):
+            signalled.append(self.pid)
+
+    class _Pool:
+        _processes = {1: _Proc(1, alive=False), 2: _Proc(2, alive=True)}
+        _executor_manager_thread = None
+
+        def shutdown(self, wait=True, cancel_futures=False):
+            pass
+
+    jedi_engine._abandon(_Pool())
+    assert signalled == [2]
+
+
+def test_abandoning_a_pool_logs_each_workers_exit_code(caplog):
+    """The log says why the pool stopped: None is a worker alive but stuck, a negative code a
+    worker killed by a signal, and an empty table a pool whose workers never started."""
+    import logging
+
+    from auryn.ingestors.python import jedi_engine
+
+    class _Proc:
+        def __init__(self, pid, exitcode):
+            self.pid, self.exitcode = pid, exitcode
+
+        def is_alive(self):
+            return self.exitcode is None
+
+        def kill(self):
+            pass
+
+    def _pool(procs):
+        class _Pool:
+            _processes = dict(enumerate(procs))
+            _executor_manager_thread = None
+
+            def shutdown(self, wait=True, cancel_futures=False):
+                pass
+
+        return _Pool()
+
+    with caplog.at_level(logging.WARNING, logger=jedi_engine.logger.name):
+        jedi_engine._abandon(_pool([_Proc(101, None), _Proc(102, -9)]))
+        jedi_engine._abandon(_pool([]))
+    assert "worker exit codes: pid 101: None, pid 102: -9" in caplog.text
+    assert "worker exit codes: no workers" in caplog.text
 
 
 def test_collect_queries_includes_module_scope_calls():
