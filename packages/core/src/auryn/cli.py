@@ -442,8 +442,18 @@ def _query_graph(graph_name: str | None):
         raise click.ClickException(
             "no Auryn graph for this folder or any folder above it -- index it with "
             "`auryn ingest dir .`, or pass --graph NAME")
-    client = connect_client(_resolve_connection(None, None, None, None, False))
-    graphs = client.list_graphs()
+    try:
+        client = connect_client(_resolve_connection(None, None, None, None, False))
+        graphs = client.list_graphs()
+    except click.ClickException:
+        raise
+    except Exception as e:  # noqa: BLE001 -- any failure to reach the backend gets the same advice
+        reason = (str(e).strip().splitlines() or [type(e).__name__])[0]
+        raise click.ClickException(
+            f"can't reach the Auryn graph database from this shell ({reason}). If this runs in a "
+            "sandbox (e.g. Claude Code's), it may block local network connections: use the "
+            "auryn MCP tools (mcp__auryn__*) instead, or allow local connections "
+            "(Claude Code: sandbox.network.allowLocalBinding).") from None
     if graph_name not in graphs:
         raise click.ClickException(f"graph {graph_name!r} doesn't exist on the configured backend")
     return client.select_graph(graph_name), graph_name

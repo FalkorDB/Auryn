@@ -478,6 +478,9 @@ All notable changes to Auryn are documented here. The format is based on
   (no tool loading, no three-call chain). The graph is the one indexed for the current folder or
   any folder above it, so `cd repo && auryn callers X` works in a folder of several repos. A name
   several symbols share gets the answer for its 3 most-called symbols instead of a "pick one" list.
+  When the shell can't reach the database (Claude Code's sandbox blocks local connections unless
+  `sandbox.network.allowLocalBinding` is on), they exit with that reason and point at the MCP tools
+  instead of printing a traceback.
 - **Third-party notices for the viewer's VivaGraphJS bundle.** The full licenses of the libraries
   bundled into `vivagraph.min.js` (ngraph.*, w-gl, amator) now ship next to it in `auryn-core`, a new
   `THIRD_PARTY_NOTICES.md` lists the vendored code, and the README credits VivaGraphJS by Andrei Kashcha.

@@ -127,3 +127,14 @@ def test_path_tries_the_symbols_of_an_ambiguous_name(overloaded, monkeypatch):
     assert out.startswith("call path")
     assert "'matches' names several symbols" in out and "tried the most called" in out
 
+
+def test_an_unreachable_database_is_a_clean_error_that_points_at_mcp(indexed, monkeypatch):
+    class _Refused:
+        def list_graphs(self):
+            raise ConnectionError("Error 1 connecting to 127.0.0.1:6379. Operation not permitted.")
+
+    monkeypatch.setattr(cli_mod, "connect_client", lambda cfg: _Refused())
+    res = _run(indexed, monkeypatch, "callers", "save")
+    assert res.exit_code != 0 and "Traceback" not in res.output
+    assert "can't reach the Auryn graph database" in res.output and "Operation not permitted" in res.output
+    assert "mcp__auryn__" in res.output and "allowLocalBinding" in res.output

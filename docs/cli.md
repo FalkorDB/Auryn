@@ -225,6 +225,12 @@ A name several symbols share (14 methods called `matches`, say) still gets an an
 `callees` answer for the 3 most-called of them and list the rest, and `path` gives the first chain
 found among them. Pass `Class.method` (or a full qualified name) for just one.
 
+**In a sandboxed shell.** These commands reach the graph database over a local connection, which
+a sandbox may block -- Claude Code's sandbox does unless `sandbox.network.allowLocalBinding` is
+`true`. There they exit with a "can't reach the Auryn graph database" message instead of answering;
+the MCP tools and the hooks, which run outside the sandbox, keep working, and the rule `auryn
+install` writes tells the agent to use them in that case.
+
 ### `mcp`
 Serve an MCP server exposing curated, read-only-by-default tools over one graph (stdio transport) —
 the agent access layer. `--graph-name` (default: one per repo, from `CLAUDE_PROJECT_DIR`/cwd) +
