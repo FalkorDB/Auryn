@@ -595,3 +595,15 @@ def test_a_file_map_lists_only_that_files_symbols_not_its_packages(graph, repo):
                 "(p)-[:HAS_FUNCTION]->(r), (p)-[:HAS_FUNCTION]->(o)")
     text = explore.explore(graph, "pkg/run.go", roots=[repo])
     assert "file pkg/run.go: 1 symbol(s) in the graph" in text and "Other" not in text
+
+
+def test_a_path_two_projects_share_is_not_read_as_one_file(graph, repo):
+    # a shared graph: two repos both have src/main.py; the checkout found first is not taken for both
+    (repo / "src").mkdir()
+    (repo / "src" / "main.py").write_text("def start():\n    return 1\n")
+    graph.query("CREATE (:Module:Entity {id:'python://a/module/main', name:'main', file_path:'src/main.py'}), "
+                "(:Module:Entity {id:'python://b/module/main', name:'main', file_path:'src/main.py'})")
+    assert explore._named_file(graph, "src/main.py") is None
+    graph.query("MATCH (m {id:'python://b/module/main'}) DETACH DELETE m")
+    assert explore._named_file(graph, "src/main.py") == "src/main.py"
+

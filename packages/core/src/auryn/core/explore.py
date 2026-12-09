@@ -736,16 +736,20 @@ def _is_path(tok: str) -> bool:
 
 def _named_file(graph, query: str) -> str | None:
     """The indexed file a question names (`pkg/core/tables.py`, or a unique `tables.py`) when it
-    names no code-like symbol besides -- "who calls save in svc.py" is about `save`."""
+    names no code-like symbol besides -- "who calls save in svc.py" is about `save`. A path two
+    projects of a shared graph both have (`src/main.py`) names no one file: the question is then
+    answered by symbol, each piece checked against the disk."""
     for m in re.finditer(r"[\w./-]+", query):
         tok = m.group(0).strip("./")
         if not _is_path(tok):
             continue
         try:
-            # A symbol's `file_path`, or the `path` of a File node (Java, Go and Rust keep it there).
+            # A symbol's `file_path`, or the `path` of a File node (Java, Go and Rust keep it there), with
+            # its project: the segment after the id's scheme (`python://<project>/...`).
             rows = graph.ro_query(
-                "MATCH (n:Entity) WITH coalesce(n.file_path, CASE WHEN n:File THEN n.path END) AS fp "
-                "WHERE fp = $p OR fp ENDS WITH $tail RETURN DISTINCT fp LIMIT 2",
+                "MATCH (n:Entity) WITH n, coalesce(n.file_path, CASE WHEN n:File THEN n.path END) AS fp "
+                "WHERE fp = $p OR fp ENDS WITH $tail "
+                "RETURN DISTINCT fp, split(split(n.id, '://')[1], '/')[0] LIMIT 2",
                 {"p": tok, "tail": "/" + tok}, timeout=gq.DEFAULT_QUERY_TIMEOUT_MS,
             ).result_set
         except Exception:
