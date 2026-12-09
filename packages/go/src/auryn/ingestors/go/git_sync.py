@@ -171,16 +171,20 @@ def _deep_resolve_modules(workdir: str, modules, locations, module_errors: list[
     None only when NO module produced an index. A single-module repo (one dir, "") behaves exactly as before.
 
     DIRECT cross-module calls within one repo (a Go workspace where module A imports module B's package):
-    B's def isn't in A's index, so scip-go marks the call external for A. Each module's references are
-    therefore resolved a second time against the OTHER modules' definitions (`foreign_defs`), which turns
-    such a call into a deep edge to B's callable -- including the method calls the fast pass can't see at all
-    (`pod.ObjectMeta.SetAnnotations()`, `f().M()`). A call that still doesn't resolve must NOT let that
+    B's def isn't in A's index, so scip-go marks the call external for A. So with more than one module each
+    module also keeps its unresolved calls to project callable names (`pending_names`), and `link_indexes`
+    resolves them against the OTHER modules' definitions once all modules are in -- a deep edge to B's
+    callable, including the method calls the fast pass can't see at all (`pod.ObjectMeta.SetAnnotations()`,
+    `f().M()`). No index is held or parsed twice for it. A call that still doesn't resolve must NOT let that
     external mark drop the fast edge -- the callee may be a real project callable in B. So a
     module's `seen_by_caller` is propagated for a name only when that module either resolved it IN-SOURCE (a
     deep edge replaces the fast one) or the name is a genuine external (no project definition in any OTHER
     module). A name whose project definition lives in a different module is a cross-module false-external and
     is withheld, so `should_drop_name_edge` keeps the fast edge (CodeRabbit/Copilot #895). Single-module repos
     are unchanged: with one module, no name is ever "defined in another module", so nothing is withheld."""
+    import inspect
+
+    from auryn.core import scip_resolve
     from auryn.core.scip_resolve import DeepCalls, resolve_calls
     from auryn.ingestors.go import scip_go
 
@@ -238,9 +242,16 @@ def _deep_resolve_modules(workdir: str, modules, locations, module_errors: list[
     metrics: dict[str, int] = defaultdict(int)
     any_index = False
 
+    # Calls between modules (see the docstring): an older auryn-core without `link_indexes` keeps the
+    # per-module behaviour. One module -> nothing pending -> the same path as before.
+    cross_module = (len(mod_dirs) > 1 and hasattr(scip_resolve, "link_indexes")
+                    and "pending_names" in inspect.signature(resolve_calls).parameters)
+    extra = {"pending_names": frozenset(loc.name for loc in locations)} if cross_module else {}
+
     def _index_module(mdir: str):
-        """Per-module SCIP acquire -- PURE (a subprocess; no shared state), so it is safe to run concurrently.
-        Returns (mdir, index bytes|None); None = this module didn't index (skipped)."""
+        """Per-module SCIP acquire + parse -- PURE (reads shared read-only `locations`, returns a fresh
+        DeepCalls), so it is safe to run concurrently; the merge of its result into the shared dicts stays
+        sequential below. Returns (mdir, DeepCalls|None); None = this module didn't index (skipped)."""
         mod_root = os.path.join(workdir, mdir) if mdir else workdir
         try:
             scip_bytes = scip_go.run_scip(mod_root, containment_root=workdir,
@@ -250,7 +261,8 @@ def _deep_resolve_modules(workdir: str, modules, locations, module_errors: list[
             if module_errors is not None:
                 module_errors.append(f"module {mdir or '.'}: {exc}")  # list.append is atomic across threads
             return mdir, None
-        return mdir, scip_bytes
+        return mdir, resolve_calls(scip_bytes, locations, require_call_site=True, path_prefix=mdir,
+                                   emit_implements=True, **extra)
 
     # scip-go is a per-module whole-module `go build`+index -- the dominant cost of the deep pass -- and the
     # runs are independent blocking SUBPROCESSES (the GIL is released), so a multi-module repo indexes its
@@ -260,38 +272,11 @@ def _deep_resolve_modules(workdir: str, modules, locations, module_errors: list[
     workers = min(len(mod_dirs), _scip_concurrency())
     if workers > 1:
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="scip-go") as ex:
-            indexes = list(ex.map(_index_module, mod_dirs))
+            results = list(ex.map(_index_module, mod_dirs))
     else:
-        indexes = [_index_module(m) for m in mod_dirs]
-
-    # A call from one module into a SIBLING module of this repo (a go.work workspace; Kubernetes' main module
-    # calling staging/src/k8s.io/*) is "external" in the caller's index: the callee is defined in the other
-    # module's index. So with more than one module, first collect what every index DEFINES (a cheap
-    # definition-only pass), then resolve each module's references with the other modules' definitions as
-    # `foreign_defs`. A symbol two modules both claim (with different callables) is left out -- ambiguous.
-    # One module -> no foreign definitions -> byte-identical to the single-index path.
-    # (An older auryn-core whose resolve_calls lacks `foreign_defs`/`defs_only` keeps the per-module behaviour.)
-    import inspect
-    _params = inspect.signature(resolve_calls).parameters
-    cross_module = "foreign_defs" in _params and "defs_only" in _params
-    foreign: dict[str, object] = {}
-    if cross_module and sum(1 for _, b in indexes if b is not None) > 1:
-        claimed: dict[str, set[str]] = defaultdict(set)
-        for mdir, scip_bytes in indexes:
-            if scip_bytes is None:
-                continue
-            for sym, loc in resolve_calls(scip_bytes, locations, require_call_site=True, path_prefix=mdir,
-                                          defs_only=True).defs.items():
-                claimed[sym].add(loc.id)
-                foreign.setdefault(sym, loc)
-        for sym, ids in claimed.items():
-            if len(ids) > 1:
-                foreign.pop(sym, None)
-    extra = {"foreign_defs": foreign} if foreign else {}
-    results = [(mdir, None if scip_bytes is None else
-                resolve_calls(scip_bytes, locations, require_call_site=True, path_prefix=mdir,
-                              emit_implements=True, **extra))
-               for mdir, scip_bytes in indexes]
+        results = [_index_module(m) for m in mod_dirs]
+    if cross_module:
+        scip_resolve.link_indexes([dc for _, dc in results if dc is not None], locations)
 
     skipped = 0
     for mdir, dc in results:
