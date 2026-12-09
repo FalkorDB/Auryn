@@ -119,6 +119,28 @@ class DeepCalls:
     # `edges` because those are CALLS that drive the overlay's fast-edge drop logic; an IMPLEMENTS edge must
     # not. Lets reachability cross an interface-dispatched call: the call resolves to the interface-method spec
     # (a bodiless dead-end), and this edge bridges to the concrete impls that carry the reaching body.
+    # Filled only when resolve_calls(pending_names=...): what `link_indexes` needs to resolve calls BETWEEN
+    # indexes of one project (Go: one scip-go run per module) without parsing any index a second time.
+    defs: dict[str, CallableLocation] = field(default_factory=dict)  # version-free symbol -> the callable
+    # this index DEFINES (pinned ones only)
+    ambiguous: set[str] = field(default_factory=set)  # version-free symbols this index defines but couldn't pin
+    pending: list[PendingRef] = field(default_factory=list)  # calls to symbols this index doesn't define
+    pending_impls: list[tuple] = field(default_factory=list)  # (implementer, implemented): each a
+    # CallableLocation this index pinned, or the version-free symbol of one it doesn't define
+
+
+@dataclass(frozen=True)
+class PendingRef:
+    """A call this index saw but could not resolve because the callee is defined in no symbol of this index:
+    an external call, or a call into another index of the same project. Kept so `link_indexes` can resolve it
+    against the other indexes' definitions."""
+
+    caller_id: str
+    caller_label: str
+    symbol: str      # version-free (`unversioned_symbol`)
+    line: int        # 1-based call-site line
+    seen_name: str   # the name `seen_by_caller` carries for this call
+    iface_term: bool  # an interface-method term reference: no side effect at all unless it resolves
 
 
 # A method/function descriptor in SCIP is `<name> '(' <disambiguator>? ')' '.'` -- it always ends `).`.
@@ -126,6 +148,16 @@ class DeepCalls:
 # overload hash into it (`name(9b79fb6aee4c0440).`). Params end `)` (no dot), terms/arrow-consts `.`,
 # types `#`, locals `local N` -- all correctly excluded by the `).` test / stripped by the regex.
 _METHOD_SUFFIX = re.compile(r"\([^()]*\)\.$")
+
+
+def unversioned_symbol(symbol: str) -> str:
+    """`symbol` without its version field (`<scheme> <manager> <package> <version> <descriptor>` ->
+    `<scheme> <manager> <package> <descriptor>`), so one index's reference matches another index's definition
+    of the same callable. scip-go writes the referencing module's view of the version (from its go.mod, or `.`)
+    while the defining module writes its own (git short-sha or `.`). Symbols with fewer fields (`local N`)
+    are returned unchanged."""
+    parts = symbol.split(" ", 4)
+    return " ".join(parts[:3] + parts[4:]) if len(parts) == 5 else symbol
 
 
 def _is_callable_symbol(symbol: str) -> bool:
@@ -240,7 +272,8 @@ def _merge_ranges(ranges: list[ScipRange]) -> list[ScipRange]:
 def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
                   *, require_syntactic_call: bool = False, require_call_site: bool = False,
                   emit_self_calls: bool = False, path_prefix: str = "",
-                  emit_implements: bool = False) -> DeepCalls:
+                  emit_implements: bool = False,
+                  pending_names: "frozenset[str] | None" = None) -> DeepCalls:
     """Derive precise intra-project CALLS from a SCIP index + the fast pass's callable locations.
 
     A reference occurrence of a callable symbol is attributed to a containing callable (preferring one
@@ -285,7 +318,13 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
     interface-method spec, across to the concrete implementations that carry the reaching body -- so
     reachability (CALLS u IMPLEMENTS) can cross the dispatch. Opt-in and scoped by construction to languages
     that flag interface-method locations (only Go today): the interface side of a pair maps to a location only
-    when that location set `is_interface_method`, so a language that doesn't flag them emits nothing here."""
+    when that location set `is_interface_method`, so a language that doesn't flag them emits nothing here.
+
+    `pending_names`: for a project indexed in several parts (Go: one scip-go run per module). Also return what
+    `link_indexes` needs to resolve calls BETWEEN the parts: this index's `defs` and `ambiguous` symbols, and
+    as `pending` every call whose callee this index doesn't define and whose name is in `pending_names` (the
+    project's callable names -- a stdlib call never names one, so it isn't kept). The edges, `seen_by_caller`
+    and metrics returned are exactly those without it. None = a single index: nothing extra."""
     documents = scip.parse_index(scip_bytes)
     # `path_prefix` re-bases a SCIP index produced for a SUB-DIRECTORY (e.g. scip-go run per Go module with
     # `--module-root=<dir>`, whose document paths are module-relative) back onto the repo-relative paths the
@@ -384,6 +423,8 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
         symbol_to_loc.pop(symbol, None)
         ambiguous_defs.add(symbol)
     covered_ids = {loc.id for loc in symbol_to_loc.values()}
+    pending: list[PendingRef] = []
+    pending_impls: list[tuple] = []
 
     edges: dict[tuple[str, str], GraphEdge] = {}
     seen_by_caller: dict[str, set[str]] = defaultdict(set)
@@ -404,9 +445,12 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
             # name to `seen_by_caller`, dropping a fast edge with no deep replacement -- a behavior change this
             # flag is meant to isolate to Go (Copilot #896). Strip the term's trailing `.` so the require_call_site
             # gate's (name, line) compare and `seen_by_caller` use the plain method name the fast parse recorded.
-            is_iface_term = ((not is_callable) and _is_interface_term_symbol(occ.symbol)
-                             and (occ.symbol in symbol_to_loc or occ.symbol in ambiguous_defs))
-            if not (is_callable or is_iface_term):
+            iface_like = (not is_callable) and _is_interface_term_symbol(occ.symbol)
+            is_iface_term = iface_like and (occ.symbol in symbol_to_loc or occ.symbol in ambiguous_defs)
+            # An interface term this index doesn't define may be another index's interface method: with
+            # `pending_names` it is gated like a call and kept as pending, still with no side effect here.
+            foreign_iface = iface_like and not is_iface_term and pending_names is not None
+            if not (is_callable or is_iface_term or foreign_iface):
                 continue
             if excluded:
                 position = (occ.start_line, occ.start_char)
@@ -414,13 +458,14 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
                 if index >= 0 and position < excluded[index][1]:
                     continue
             callee_name = _simple_name(occ.symbol)
-            if is_iface_term and callee_name.endswith("."):
+            if (is_iface_term or foreign_iface) and callee_name.endswith("."):
                 callee_name = callee_name[:-1]
             ref_line = occ.start_line + 1
             ref_col = occ.start_char
             caller = attribute(locs, ref_line, ref_col, callee_name)
             if caller is None:
-                metrics["unattributed"] += 1
+                if not foreign_iface:
+                    metrics["unattributed"] += 1
                 continue
             # Gate value references out BEFORE any side effect. `seen_by_caller` drives which fast name-edges
             # the overlay DROPS, so a value use (`return helper`) that reached it would delete a real fast
@@ -447,7 +492,11 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
             if target is None:
                 if occ.symbol in ambiguous_defs:
                     metrics["ambiguous"] += 1  # NOT identified: counts as unresolved, fast edge kept
-                else:
+                    continue
+                if pending_names is not None and callee_name in pending_names:
+                    pending.append(PendingRef(caller.id, caller.label, unversioned_symbol(occ.symbol), ref_line,
+                                              seen_name, foreign_iface))
+                if not foreign_iface:
                     seen_by_caller[caller.id].add(seen_name)  # identified external (stdlib / other package)
                     metrics["external"] += 1
                 continue
@@ -475,6 +524,10 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
             for implementer_sym, implemented_sym in doc.implementations:
                 src = symbol_to_loc.get(implementer_sym)
                 dst = symbol_to_loc.get(implemented_sym)
+                if (pending_names is not None and (src is None or dst is None)
+                        and implementer_sym not in ambiguous_defs and implemented_sym not in ambiguous_defs):
+                    pending_impls.append((src or unversioned_symbol(implementer_sym),
+                                          dst or unversioned_symbol(implemented_sym)))
                 if src is None or dst is None or src.id == dst.id:
                     continue
                 k = (src.id, dst.id)
@@ -486,10 +539,21 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
                     {"resolution": "resolved"},
                 ))
 
-    # A caller id several files define (two `fn main`, a Go `init` per file, or one location flagged
-    # `multi_file`) is one node, and a line means nothing without its file: such edges carry `lines: None`,
-    # as the fast passes give them -- an explicit null, so this deep write clears rather than keeps a value
-    # on the merged edge.
+    _finish_lines(edges, locations)
+    result = DeepCalls(list(edges.values()), dict(seen_by_caller), covered_ids, metrics, impl_edges)
+    if pending_names is not None:
+        result.defs = {unversioned_symbol(sym): loc for sym, loc in symbol_to_loc.items()}
+        result.ambiguous = {unversioned_symbol(sym) for sym in ambiguous_defs}
+        result.pending = pending
+        result.pending_impls = pending_impls
+    return result
+
+
+def _finish_lines(edges: dict[tuple[str, str], GraphEdge], locations) -> None:
+    """Sort, de-dup and cap each edge's call-site `lines`. A caller id several files define (two `fn main`, a
+    Go `init` per file, or one location flagged `multi_file`) is one node, and a line means nothing without
+    its file: such edges carry `lines: None`, as the fast passes give them -- an explicit null, so this deep
+    write clears rather than keeps a value on the merged edge."""
     caller_files: dict[str, set[str]] = defaultdict(set)
     # getattr: a language may pass its own duck-typed location class (Rust does) without this field.
     multi_file = {loc.id for loc in locations if getattr(loc, "multi_file", False)}
@@ -499,4 +563,51 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
         lines = sorted(set(edge.properties["lines"]))[:MAX_CALL_LINES]
         single = len(caller_files[caller_id]) == 1 and caller_id not in multi_file
         edge.properties["lines"] = lines if single else None
-    return DeepCalls(list(edges.values()), dict(seen_by_caller), covered_ids, metrics, impl_edges)
+
+
+def link_indexes(results: "list[DeepCalls]", locations, *, emit_self_calls: bool = False) -> None:
+    """Resolve the calls BETWEEN several indexes of one project, in place. Each result came from
+    resolve_calls(pending_names=...) on one index; a pending call whose version-free symbol exactly one
+    other index defines becomes a deep CALLS edge of the result that saw it (and stops counting as
+    external), and a pending implements pair becomes an IMPLEMENTS edge. A symbol two indexes define with
+    different callables, or that any index defines but couldn't pin, resolves nowhere -- as within one index.
+    No index is parsed again."""
+    claimed: dict[str, set[str]] = defaultdict(set)
+    loc_of: dict[str, CallableLocation] = {}
+    unpinned: set[str] = set()
+    for dc in results:
+        unpinned |= dc.ambiguous
+        for sym, loc in dc.defs.items():
+            claimed[sym].add(loc.id)
+            loc_of[sym] = loc
+    defined = {sym: loc_of[sym] for sym, ids in claimed.items() if len(ids) == 1 and sym not in unpinned}
+    if not defined:
+        return
+    for dc in results:
+        edges: dict[tuple[str, str], GraphEdge] = {}
+        for ref in dc.pending:
+            target = defined.get(ref.symbol)
+            if target is None:
+                continue
+            dc.seen_by_caller.setdefault(ref.caller_id, set()).add(ref.seen_name)
+            if not ref.iface_term:
+                dc.metrics["external"] -= 1  # counted external by its own index; it is a project callee
+            if target.id == ref.caller_id and not emit_self_calls:
+                continue
+            key = (ref.caller_id, target.id)
+            if key not in edges:
+                edges[key] = GraphEdge("CALLS", ref.caller_label, {"id": ref.caller_id}, target.label,
+                                       {"id": target.id}, {"resolution": "resolved", "lines": []})
+                dc.metrics["resolved"] += 1
+            edges[key].properties["lines"].append(ref.line)
+        _finish_lines(edges, locations)
+        dc.edges.extend(edges.values())
+        impl_seen = {(str(e.from_key.get("id")), str(e.to_key.get("id"))) for e in dc.impl_edges}
+        for a, b in dc.pending_impls:
+            src = defined.get(a) if isinstance(a, str) else a
+            dst = defined.get(b) if isinstance(b, str) else b
+            if src is None or dst is None or src.id == dst.id or (src.id, dst.id) in impl_seen:
+                continue
+            impl_seen.add((src.id, dst.id))
+            dc.impl_edges.append(GraphEdge("IMPLEMENTS", src.label, {"id": src.id}, dst.label, {"id": dst.id},
+                                           {"resolution": "resolved"}))

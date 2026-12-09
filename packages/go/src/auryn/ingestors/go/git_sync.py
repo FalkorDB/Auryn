@@ -170,14 +170,21 @@ def _deep_resolve_modules(workdir: str, modules, locations, module_errors: list[
     `path_prefix=<module dir>`. A module that won't index is SKIPPED (its calls keep the fast edges); returns
     None only when NO module produced an index. A single-module repo (one dir, "") behaves exactly as before.
 
-    DIRECT cross-module calls within one repo (a Go workspace where module A imports module B's package)
-    stay on the FAST edge: B's def isn't in A's index, so scip-go marks the call external for A. Crucially
-    we must NOT let that external mark drop the fast edge -- the callee is a real project callable in B. So a
+    DIRECT cross-module calls within one repo (a Go workspace where module A imports module B's package):
+    B's def isn't in A's index, so scip-go marks the call external for A. So with more than one module each
+    module also keeps its unresolved calls to project callable names (`pending_names`), and `link_indexes`
+    resolves them against the OTHER modules' definitions once all modules are in -- a deep edge to B's
+    callable, including the method calls the fast pass can't see at all (`pod.ObjectMeta.SetAnnotations()`,
+    `f().M()`). No index is held or parsed twice for it. A call that still doesn't resolve must NOT let that
+    external mark drop the fast edge -- the callee may be a real project callable in B. So a
     module's `seen_by_caller` is propagated for a name only when that module either resolved it IN-SOURCE (a
     deep edge replaces the fast one) or the name is a genuine external (no project definition in any OTHER
     module). A name whose project definition lives in a different module is a cross-module false-external and
     is withheld, so `should_drop_name_edge` keeps the fast edge (CodeRabbit/Copilot #895). Single-module repos
     are unchanged: with one module, no name is ever "defined in another module", so nothing is withheld."""
+    import inspect
+
+    from auryn.core import scip_resolve
     from auryn.core.scip_resolve import DeepCalls, resolve_calls
     from auryn.ingestors.go import scip_go
 
@@ -235,6 +242,12 @@ def _deep_resolve_modules(workdir: str, modules, locations, module_errors: list[
     metrics: dict[str, int] = defaultdict(int)
     any_index = False
 
+    # Calls between modules (see the docstring): an older auryn-core without `link_indexes` keeps the
+    # per-module behaviour. One module -> nothing pending -> the same path as before.
+    cross_module = (len(mod_dirs) > 1 and hasattr(scip_resolve, "link_indexes")
+                    and "pending_names" in inspect.signature(resolve_calls).parameters)
+    extra = {"pending_names": frozenset(loc.name for loc in locations)} if cross_module else {}
+
     def _index_module(mdir: str):
         """Per-module SCIP acquire + parse -- PURE (reads shared read-only `locations`, returns a fresh
         DeepCalls), so it is safe to run concurrently; the merge of its result into the shared dicts stays
@@ -249,7 +262,7 @@ def _deep_resolve_modules(workdir: str, modules, locations, module_errors: list[
                 module_errors.append(f"module {mdir or '.'}: {exc}")  # list.append is atomic across threads
             return mdir, None
         return mdir, resolve_calls(scip_bytes, locations, require_call_site=True, path_prefix=mdir,
-                                   emit_implements=True)
+                                   emit_implements=True, **extra)
 
     # scip-go is a per-module whole-module `go build`+index -- the dominant cost of the deep pass -- and the
     # runs are independent blocking SUBPROCESSES (the GIL is released), so a multi-module repo indexes its
@@ -262,6 +275,8 @@ def _deep_resolve_modules(workdir: str, modules, locations, module_errors: list[
             results = list(ex.map(_index_module, mod_dirs))
     else:
         results = [_index_module(m) for m in mod_dirs]
+    if cross_module:
+        scip_resolve.link_indexes([dc for _, dc in results if dc is not None], locations)
 
     skipped = 0
     for mdir, dc in results:

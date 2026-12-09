@@ -701,3 +701,147 @@ def test_emit_implements_bridges_interface_dispatch_to_the_concrete_impl():
         seen2.add(n)
         stack2.extend(adj_calls.get(n, ()))
     assert sink.id not in seen2
+
+
+# -- calls between modules of one repo (go.work / Kubernetes staging/ modules) ----------------------------
+# scip-go runs once per module, so module A's call into module B is "external" in A's index. Each module keeps
+# those calls as `pending`, and `link_indexes` resolves them against the other modules' definitions, matching
+# symbols without their version field (A writes its go.mod's view of B's version, B writes its own).
+
+_LIB_SRC = b"""package meta
+
+type ObjectMeta struct{ Annotations map[string]string }
+
+func (m *ObjectMeta) SetAnnotations(a map[string]string) { m.Annotations = a }
+
+type Annotated interface {
+\tSetAnnotations(a map[string]string)
+}
+"""
+
+_APP_SRC = b"""package main
+
+import "example.com/lib/meta"
+
+type Pod struct{ ObjectMeta meta.ObjectMeta }
+
+func run(p *Pod) {
+\tp.ObjectMeta.SetAnnotations(nil)
+}
+
+type Job struct{}
+
+func (j *Job) SetAnnotations(a map[string]string) {}
+"""
+
+_SET_DEF = "scip-go gomod example.com/lib 1a2b3c4d `example.com/lib/meta`/ObjectMeta#SetAnnotations()."
+_SET_REF = "scip-go gomod example.com/lib v0.0.0 `example.com/lib/meta`/ObjectMeta#SetAnnotations()."
+_SPEC_DEF = "scip-go gomod example.com/lib 1a2b3c4d `example.com/lib/meta`/Annotated#SetAnnotations."
+_SPEC_REF = "scip-go gomod example.com/lib v0.0.0 `example.com/lib/meta`/Annotated#SetAnnotations."
+_JOB_SET = "scip-go gomod example.com/app . `example.com/app`/Job#SetAnnotations()."
+
+
+def _occ_at(symbol, src, line0, name, is_def=False):
+    col = src.split(b"\n")[line0].index(name.encode())
+    body = _lf(1, _vi(line0) + _vi(col) + _vi(col + len(name))) + _lf(2, symbol.encode())
+    if is_def:
+        body += _vi((3 << 3) | 0) + _vi(0x1)
+    return body
+
+
+def _two_module_locations():
+    files = [parse_source(_LIB_SRC, "lib/meta/meta.go"), parse_source(_APP_SRC, "app/main.go")]
+    locs = resolution.callable_locations(files, _PROJ)
+    return locs, next(loc for loc in locs if loc.name == "run"), \
+        next(loc for loc in locs if loc.name == "SetAnnotations" and loc.rel_path.startswith("lib/")
+             and not loc.is_interface_method)
+
+
+def _lib_index():  # module-relative paths, as scip-go writes them with --module-root=lib
+    return _scip_index("meta/meta.go", [_occ_at(_SET_DEF, _LIB_SRC, 4, "SetAnnotations", is_def=True),
+                                        _occ_at(_SPEC_DEF, _LIB_SRC, 7, "SetAnnotations", is_def=True)])
+
+
+def _app_index():
+    return _scip_index("main.go", [_occ_at(_SET_REF, _APP_SRC, 7, "SetAnnotations"),
+                                   _occ_at(_JOB_SET, _APP_SRC, 12, "SetAnnotations", is_def=True)],
+                       [_scip_sym_info(_JOB_SET, implements=[_SPEC_REF])])
+
+
+def _per_module(monkeypatch, by_root):
+    monkeypatch.setattr("auryn.ingestors.go.scip_go.run_scip",
+                        lambda root, containment_root=None, patterns=(): by_root[os.path.basename(root)])
+
+
+def test_unversioned_symbol_drops_only_the_version():
+    from auryn.core.scip_resolve import unversioned_symbol
+    assert unversioned_symbol(_SET_DEF) == unversioned_symbol(_SET_REF) == \
+        "scip-go gomod example.com/lib `example.com/lib/meta`/ObjectMeta#SetAnnotations()."
+    assert unversioned_symbol("local 3") == "local 3"
+
+
+def test_link_indexes_resolves_a_call_into_another_index():
+    from auryn.core.scip_resolve import link_indexes
+    locs, run, set_ann = _two_module_locations()
+    names = frozenset(loc.name for loc in locs)
+    lib = resolve_calls(_lib_index(), locs, require_call_site=True, path_prefix="lib", pending_names=names)
+    app = resolve_calls(_app_index(), locs, require_call_site=True, path_prefix="app", pending_names=names)
+    # each index alone: the call is external, and kept as pending
+    assert app.edges == [] and app.metrics["external"] == 1 and len(app.pending) == 1
+    link_indexes([lib, app], locs)
+    assert {(e.from_key["id"], e.to_key["id"]) for e in app.edges} == {(run.id, set_ann.id)}
+    assert app.metrics["external"] == 0 and app.metrics["resolved"] == 1
+    assert app.seen_by_caller[run.id] == {"SetAnnotations"}
+    # without `pending_names` nothing extra is kept: a single index is unchanged
+    alone = resolve_calls(_app_index(), locs, require_call_site=True, path_prefix="app")
+    assert alone.pending == [] and alone.defs == {} and alone.metrics["external"] == 1
+
+
+def test_deep_resolve_modules_links_calls_between_modules(monkeypatch):
+    from auryn.core import scip
+    locs, run, set_ann = _two_module_locations()
+    _per_module(monkeypatch, {"app": _app_index(), "lib": _lib_index()})
+    parses = []
+    real_parse = scip.parse_index
+    monkeypatch.setattr(scip, "parse_index", lambda data: parses.append(1) or real_parse(data))
+    deep = _gs._deep_resolve_modules("/repo", [_Mod("app"), _Mod("lib")], locs)
+    assert (run.id, set_ann.id) in {(e.from_key["id"], e.to_key["id"]) for e in deep.edges}
+    assert len(parses) == 2  # each module's index is parsed once
+
+
+def test_an_implements_pair_across_modules_is_linked(monkeypatch):
+    # app's Job.SetAnnotations satisfies lib's Annotated interface: the IMPLEMENTS edge crosses modules too.
+    locs, _, _ = _two_module_locations()
+    spec = next(loc for loc in locs if loc.name == "SetAnnotations" and loc.is_interface_method)
+    job = next(loc for loc in locs if loc.name == "SetAnnotations" and loc.rel_path.startswith("app/"))
+    _per_module(monkeypatch, {"app": _app_index(), "lib": _lib_index()})
+    deep = _gs._deep_resolve_modules("/repo", [_Mod("app"), _Mod("lib")], locs)
+    assert ("IMPLEMENTS", job.id, spec.id) in {(e.rel_type, e.from_key["id"], e.to_key["id"])
+                                               for e in deep.impl_edges}
+
+
+def test_a_symbol_two_modules_define_stays_unresolved(monkeypatch):
+    # the same version-free symbol defined by two modules (e.g. a copied package) is ambiguous: no edge
+    locs, run, set_ann = _two_module_locations()
+    other = parse_source(_LIB_SRC, "lib2/meta/meta.go")
+    locs = locs + resolution.callable_locations([other], _PROJ)
+    lib2 = _scip_index("meta/meta.go", [_occ_at(_SET_DEF, _LIB_SRC, 4, "SetAnnotations", is_def=True)])
+    _per_module(monkeypatch, {"app": _app_index(), "lib": _lib_index(), "lib2": lib2})
+    deep = _gs._deep_resolve_modules("/repo", [_Mod("app"), _Mod("lib"), _Mod("lib2")], locs)
+    assert not any(e.from_key["id"] == run.id for e in deep.edges)
+
+
+def test_a_symbol_one_module_could_not_pin_resolves_nowhere():
+    # Module X defines the symbol but couldn't pin which callable it is; module Y pins one. A call from a
+    # third module must not go to Y's callable -- X's definition may be the real one.
+    from auryn.core.scip_resolve import DeepCalls, PendingRef, link_indexes
+    locs, run, set_ann = _two_module_locations()
+    sym = "scip-go gomod example.com/lib `example.com/lib/meta`/ObjectMeta#SetAnnotations()."
+    x = DeepCalls([], {}, set(), {}, ambiguous={sym})
+    y = DeepCalls([], {}, set(), {}, defs={sym: set_ann})
+    z = DeepCalls([], {}, set(), {"external": 1, "resolved": 0},
+                  pending=[PendingRef(run.id, run.label, sym, 8, "SetAnnotations", False)])
+    link_indexes([x, y, z], locs)
+    assert z.edges == [] and z.metrics["external"] == 1
+    link_indexes([y, z], locs)  # without X's unpinned definition it resolves
+    assert [(e.from_key["id"], e.to_key["id"]) for e in z.edges] == [(run.id, set_ann.id)]
