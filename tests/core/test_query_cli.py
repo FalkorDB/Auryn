@@ -89,3 +89,41 @@ def test_outside_an_indexed_folder_it_says_how_to_fix_it(tmp_path, monkeypatch):
     res = _run(elsewhere, monkeypatch, "def", "x")
     assert res.exit_code != 0 and "auryn ingest dir ." in res.output
 
+
+@pytest.fixture
+def overloaded(indexed, graph):
+    """Three methods named `matches`: one called twice, one once, one never."""
+    graph.query(
+        """
+        CREATE (k1:Class {id:'k1', name:'Glob', qualified_name:'lib.util.Glob'}),
+               (x1:Method {id:'x1', name:'matches', qualified_name:'lib.util.Glob.matches', line_start:50}),
+               (x2:Method {id:'x2', name:'matches', qualified_name:'lib.util.Rule.matches', line_start:60}),
+               (x3:Method {id:'x3', name:'matches', qualified_name:'lib.util.Path.matches', line_start:70})
+        WITH x1, x2, x3
+        MATCH (m:Module {id:'m'}), (a:Function {id:'a'}), (b:Function {id:'b'})
+        CREATE (m)-[:HAS_METHOD]->(x1), (m)-[:HAS_METHOD]->(x2), (m)-[:HAS_METHOD]->(x3),
+               (a)-[:CALLS {lines:[23]}]->(x2), (b)-[:CALLS {lines:[42]}]->(x2), (b)-[:CALLS {lines:[43]}]->(x1)
+        """
+    )
+    return indexed
+
+
+def test_an_ambiguous_name_is_answered_for_its_most_called_symbols(overloaded, monkeypatch):
+    monkeypatch.setattr(cli_mod, "_EACH_MAX", 2)
+    out = _run(overloaded, monkeypatch, "callers", "matches").output
+    assert out.startswith("'matches' names 3 symbols; answering for the 2 most called")
+    assert out.index("callers of lib.util.Rule.matches") < out.index("callers of lib.util.Glob.matches")
+    assert "call L42" in out and "call L43" in out
+    assert "the other 1:" in out and "lib.util.Path.matches" in out
+
+
+def test_a_qualified_name_picks_one(overloaded, monkeypatch):
+    out = _run(overloaded, monkeypatch, "callers", "Glob.matches").output
+    assert out.startswith("callers of lib.util.Glob.matches") and "names 3 symbols" not in out
+
+
+def test_path_tries_the_symbols_of_an_ambiguous_name(overloaded, monkeypatch):
+    out = _run(overloaded, monkeypatch, "path", "handler", "matches").output
+    assert out.startswith("call path")
+    assert "'matches' names several symbols" in out and "tried the most called" in out
+

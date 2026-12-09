@@ -476,7 +476,8 @@ All notable changes to Auryn are documented here. The format is based on
 - **Query the graph from the shell: `auryn def`, `auryn callers`, `auryn callees`, `auryn path`.**
   The compact answers the MCP tools give, as one-step commands an agent runs from Bash like grep
   (no tool loading, no three-call chain). The graph is the one indexed for the current folder or
-  any folder above it, so `cd repo && auryn callers X` works in a folder of several repos.
+  any folder above it, so `cd repo && auryn callers X` works in a folder of several repos. A name
+  several symbols share gets the answer for its 3 most-called symbols instead of a "pick one" list.
 - **Third-party notices for the viewer's VivaGraphJS bundle.** The full licenses of the libraries
   bundled into `vivagraph.min.js` (ngraph.*, w-gl, amator) now ship next to it in `auryn-core`, a new
   `THIRD_PARTY_NOTICES.md` lists the vendored code, and the README credits VivaGraphJS by Andrei Kashcha.

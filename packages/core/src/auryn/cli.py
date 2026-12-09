@@ -481,6 +481,50 @@ def def_cmd(name, kind, graph_name, include_tests, budget) -> None:
     _query_out(lambda: compact.locate(graph, name, kind, include_tests=include_tests, budget=budget))
 
 
+_EACH_MAX = 3  # an ambiguous name: answer for this many of its symbols, most-called first
+
+
+def _ranked_matches(graph, name: str, *, prefer_callable: bool = True):
+    """The symbols `name` refers to (after compact's narrowing: callables, project code, non-test),
+    most-called first, and the total match count. Raises SymbolNotFound."""
+    from auryn.core import compact
+
+    pool, total = compact.resolve_hits(graph, name, prefer_callable=prefer_callable)
+    if len(pool) == 1:
+        return pool, total
+    rows = graph.ro_query(
+        "UNWIND $ids AS i MATCH (n:Entity {id: i}) OPTIONAL MATCH (c)-[:CALLS]->(n) "
+        "RETURN i, count(DISTINCT c)", {"ids": [h.id for h in pool]}, timeout=2000).result_set
+    callers = {r[0]: r[1] for r in rows}
+    pool = sorted(pool, key=lambda h: (-callers.get(h.id, 0), h.path or "~", h.line or 0))
+    return pool, total
+
+
+def _each_match(graph, name: str, budget: int, answer, *, prefer_callable: bool = True) -> str:
+    """`answer(ref, budget)` for `name`; when the name is ambiguous (e.g. 14 methods called
+    `matches`), the answers for its most-called symbols, each under the shared budget, then the
+    others' locations -- so one command still answers instead of asking which one."""
+    pool, total = _ranked_matches(graph, name, prefer_callable=prefer_callable)
+    if len(pool) == 1:
+        return answer(pool[0].id, budget)
+    shown = pool[:_EACH_MAX]
+    out = [(f"{name!r} names {len(pool)} symbols; answering for the {len(shown)} most called "
+            "(pass a qualified name such as Class.method for just one):")]
+    for h in shown:
+        out.append("")
+        out.append(answer(h.id, max(200, budget // len(shown))))
+    rest = pool[_EACH_MAX:]
+    if rest:
+        out.append("")
+        out.append(f"the other {len(rest)}:")
+        out.extend(f"  {h.qualified}  {h.location()}" for h in rest[:12])
+        if len(rest) > 12:
+            out.append(f"  +{len(rest) - 12} more")
+    if total > len(pool):
+        out.append(f"({total - len(pool)} weaker matches hidden: tests, external or non-callable)")
+    return "\n".join(out)
+
+
 def _calls_cmd(direction: str):
     @click.argument("name")
     @click.option("--depth", default=1, type=int, show_default=True,
@@ -492,8 +536,8 @@ def _calls_cmd(direction: str):
         from auryn.core import compact
 
         graph, _ = _query_graph(graph_name)
-        _query_out(lambda: compact.calls(graph, name, direction, max_depth=max(1, depth),
-                                         include_tests=include_tests, budget=budget))
+        _query_out(lambda: _each_match(graph, name, budget, lambda ref, b: compact.calls(
+            graph, ref, direction, max_depth=max(1, depth), include_tests=include_tests, budget=b)))
 
     return cmd
 
@@ -506,6 +550,16 @@ cli.command("callees", help=(
     "--depth 3 to follow further."))(_calls_cmd("callees"))
 
 
+def _has_call_path(graph, a, b) -> bool:
+    from auryn.core import graph_queries as gq
+
+    try:
+        res = gq.shortest_path(graph, a.id, b.id, 8, True, ["CALLS"])
+    except Exception:  # noqa: BLE001 -- a timeout counts as "not found" here
+        return False
+    return bool(res and res["found"])
+
+
 @cli.command("path")
 @click.argument("source")
 @click.argument("target")
@@ -513,18 +567,27 @@ cli.command("callees", help=(
 def path_cmd(source, target, graph_name) -> None:
     """How SOURCE reaches TARGET: the shortest call chain (else any-edge, else undirected path),
     each step with its file:line."""
-    from auryn.core import ask, compact
+    from auryn.core import ask
 
     graph, _ = _query_graph(graph_name)
 
     def run() -> str:
-        ends = []
-        for ref in (source, target):
-            hit, ambiguous = compact.resolve(graph, ref, prefer_callable=False)
-            if ambiguous:
-                return ambiguous
-            ends.append(hit)
-        return ask.path_answer(graph, ends[0], ends[1], None)
+        sources = _ranked_matches(graph, source, prefer_callable=False)[0][:_EACH_MAX]
+        targets = _ranked_matches(graph, target, prefer_callable=False)[0][:_EACH_MAX]
+        if len(sources) * len(targets) == 1:
+            return ask.path_answer(graph, sources[0], targets[0], None)
+        # An ambiguous end: look for a call chain between its most-called symbols and the other
+        # end's (directed CALLS is a cheap native BFS) and give the first one found, rather than
+        # asking which one. The any-edge / undirected tries are skipped: across several pairs
+        # they can take many seconds on a large graph.
+        many = "; ".join(f"{n!r} names several symbols" for n, pool in
+                         ((source, sources), (target, targets)) if len(pool) > 1)
+        for a in sources:
+            for b in targets:
+                if _has_call_path(graph, a, b):
+                    return ask.path_answer(graph, a, b, None) + f"\n({many}: tried the most called of each)"
+        return (f"no call path within 8 hops between the most called symbols named {source!r} and "
+                f"{target!r} ({many}); pass qualified names for a wider any-edge search")
 
     _query_out(run)
 

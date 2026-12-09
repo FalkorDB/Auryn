@@ -221,6 +221,10 @@ nearest indexed folder above it (`--graph NAME` to pick another).
 
 `--tests` includes test code (hidden by default); `--budget` sets the answer size in tokens.
 
+A name several symbols share (14 methods called `matches`, say) still gets an answer: `callers` and
+`callees` answer for the 3 most-called of them and list the rest, and `path` gives the first chain
+found among them. Pass `Class.method` (or a full qualified name) for just one.
+
 ### `mcp`
 Serve an MCP server exposing curated, read-only-by-default tools over one graph (stdio transport) —
 the agent access layer. `--graph-name` (default: one per repo, from `CLAUDE_PROJECT_DIR`/cwd) +
