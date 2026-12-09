@@ -11,7 +11,7 @@
     {
       "name": "auryn",
       "source": "./claude-plugin",
-      "description": "Code graph for Claude Code: where is X, who calls it, what breaks if it changes, in one tool call.",
+      "description": "Code graph for Claude Code: where is X, who calls it, what breaks if it changes, in a few tool calls.",
       "category": "development",
       "homepage": "https://github.com/FalkorDB/Auryn"
     }
