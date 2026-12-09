@@ -454,6 +454,9 @@ All notable changes to Auryn are documented here. The format is based on
   unchanged.
 
 ### Changed
+- **The embedder honours a CPU cap.** fastembed/onnxruntime used every core even when indexing
+  was capped (`auryn ingest --workers`), so the background embedding pass could take the whole
+  machine. It now uses `AURYN_EMBED_THREADS`, else the ingest's worker count.
 - **Third-party notices for the viewer's VivaGraphJS bundle.** The full licenses of the libraries
   bundled into `vivagraph.min.js` (ngraph.*, w-gl, amator) now ship next to it in `auryn-core`, a new
   `THIRD_PARTY_NOTICES.md` lists the vendored code, and the README credits VivaGraphJS by Andrei Kashcha.

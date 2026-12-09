@@ -44,6 +44,17 @@ def _optout_third_party_telemetry() -> None:
     os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
 
 
+def embed_threads() -> int | None:
+    """The embedder's CPU threads: AURYN_EMBED_THREADS, else AURYN_PARSE_WORKERS (the one knob
+    `auryn ingest --workers` sets), else None -- onnxruntime's default, every core. Without a cap
+    a background embedding pass could take the whole machine even when indexing was capped."""
+    for var in ("AURYN_EMBED_THREADS", "AURYN_PARSE_WORKERS"):
+        raw = os.environ.get(var, "").strip()
+        if raw.isdigit() and int(raw) > 0:
+            return int(raw)
+    return None
+
+
 def _disable_onnxruntime_telemetry_events() -> None:
     """Belt to the env var's suspenders, for Windows. ``ORT_DISABLE_TELEMETRY`` disables onnxruntime's
     1DS SDK path (Linux/macOS) but NOT its legacy Windows TraceLogging/ETW backend -- only the C API
@@ -195,7 +206,7 @@ class FastEmbedEmbedder:
             _optout_third_party_telemetry()  # before fastembed/onnxruntime import (co-located; #864)
             fastembed = ensure_importable("fastembed", "fastembed>=0.4", auto_install=self._auto_install)
             _disable_onnxruntime_telemetry_events()  # Windows TraceLogging path, before the session (#864)
-            self._model = fastembed.TextEmbedding(model_name=self.model_id)
+            self._model = fastembed.TextEmbedding(model_name=self.model_id, threads=embed_threads())
         return self._model
 
     def embed(self, texts: list[str]) -> list[list[float]]:
