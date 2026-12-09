@@ -24,7 +24,8 @@ X", "what does this endpoint/handler do end to end", "list the public API / entr
 1. **FIND a node → its id.** **`locate(name=...)`** by name (a line has the file, `L<line>` and
    the signature; `format="json"` adds `line_end` and the `id`), or **`search_code(query=...)`**
    by meaning when you don't know the name (a hit has the `id`, `qualified_name` and a `snippet`).
-   Names work wherever an id is asked for.
+   `related` and `path_between` also take a name in place of an id; `get_entities` takes ids only
+   (from `locate(format="json")`, `search_code`, `related` or `path_between`).
 2. **EXPLORE from an id.**
    - **`related(node_id, direction, edge_types?, max_depth?)`** — the SET of nodes connected to one
      node. `direction="in"` = nodes pointing AT it (callers over `CALLS`, subtypes over
@@ -33,7 +34,9 @@ X", "what does this endpoint/handler do end to end", "list the public API / entr
      `["EXTENDS","IMPLEMENTS"]`. Raise `max_depth` for transitive (e.g. all subtypes). One call,
      not many hops; returns minimal records (ids) — hydrate the ones you want with `get_entities`.
    - **`path_between(from_id, to_id)`** — how two specific nodes connect (does X reach Y, and how;
-     `edge_types=["CALLS"]` for a pure call chain).
+     `edge_types=["CALLS"]` for a pure call chain). It searches up to `max_depth` hops (default 8,
+     limit 10): raise it for a long chain, and report `found: false` as "no path within N hops",
+     not "no path".
 3. **HYDRATE ids.** **`get_entities([ids], fields?)`** — the full records (or just the `fields`
    you name) for a list of ids. Omit `fields` for the whole node incl. source.
 4. **AGGREGATE or anything bespoke.** **`run_cypher(query)`** — call **`get_schema()`** first for
