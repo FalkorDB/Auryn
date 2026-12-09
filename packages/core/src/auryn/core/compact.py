@@ -241,7 +241,11 @@ def resolve(graph, ref: str, *, prefer_callable: bool = True) -> tuple[Hit | Non
 
 def ambiguous_text(ref: str, pool: list[Hit], total: int, show: int = 12) -> str:
     qn_counts = Counter(h.qualified for h in pool)
-    lines = [f"{ref!r} matches {len(pool)} symbols; call again with one qualified name (or id):"]
+    if total >= gq.SYMBOL_LOOKUP_LIMIT:  # the lookup stopped at its cap: there may be more
+        count = f"at least {total}"
+    else:
+        count = str(len(pool))
+    lines = [f"{ref!r} matches {count} symbols; call again with one qualified name (or id):"]
     for h in sorted(pool, key=lambda h: (h.test, h.external, h.path or "~", h.line or 0))[:show]:
         tail = f"  id={h.id}" if qn_counts[h.qualified] > 1 else ""
         lines.append(f"  {h.qualified}  {h.label}  {h.location()}{tail}")

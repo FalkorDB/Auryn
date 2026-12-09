@@ -160,38 +160,197 @@ def _candidates(query: str) -> list[str]:
     return list(dict.fromkeys(out + strong + weak + last))
 
 
-def _resolve_first(graph, cands: list[str], n: int = 1, *, prefer_callable: bool = True,
+# Words that exclude a place or offer several ("excluding nova", "not in nova", "oslo.utils or
+# nova"): a place named right after one of them, past only place/article words, must not narrow
+# an ambiguous subject to one symbol.
+_NO_NARROWING = re.compile(r"\b(?:not|no|excluding|exclude|except|outside|besides|without|ignoring|ignore|skip"
+                           r"|skipping|apart from|other than|instead of|rather than|and|or|vs|versus|nor)"
+                           r"(?:\W+(?:in|under|inside|within|from|of|the|a|an|any|anything))*\W*$", re.I)
+# A plain word qualifies only where the question says it is a place: "in images", "(fileutils)".
+# ("from" is left out: "who calls X from nova" asks for callers *in* nova.)
+_PLACE_CUE = r"\b(?:in|under|inside|within)\s+"
+# The end of a whole name: `images` in "in images." but not in "in images.py".
+_WORD_END = r"(?!\w|\.\w)"
+_OPEN_QUOTE = r"[`'\"(\[]?"  # "in `oslo_utils.fileutils`", "in (nova)"
+
+
+def _without_ids(query: str) -> str:
+    """The question with written-out node ids blanked (same length): an id's words are not places."""
+    for start, end in reversed(_node_ids(query)):
+        query = query[:start] + " " * (end - start) + query[end:]
+    return query
+
+
+def _cued(word: str, query: str, *, every: bool = False) -> bool:
+    """True when the question writes `word` as a place: after "in/under/inside/within" (quoted or
+    not) or inside parentheses -- at any mention, or with `every`, at all of them."""
+    query = _without_ids(query)
+    spans = [(m.start(), m.end()) for m in re.finditer(r"\([^)]*\)", query)]
+    hits = list(re.finditer(r"(?<![\w.])" + re.escape(word) + _WORD_END, query))
+
+    def placed(m) -> bool:
+        return bool(re.search(_PLACE_CUE + _OPEN_QUOTE + r"$", query[: m.start()], re.I)
+                    or any(a < m.start() < b for a, b in spans))
+
+    return bool(hits) and (all if every else any)(placed(m) for m in hits)
+
+
+# Containers: named in passing they say where a symbol lives, they are not its subject. None of
+# them has CALLS edges: C# `Solution` holds Projects, Oracle `Schema` holds procedures and tables,
+# an Oracle `Database` holds Schemas, and a type holds its methods (calls go to the methods; an
+# instantiation goes to the constructor).
+_CONTAINER_LABELS = frozenset({"Solution", "Project", "Module", "Package", "File", "Namespace", "Crate",
+                               "Schema", "Database",
+                               "Class", "Interface", "Struct", "Trait", "Enum", "Record", "Protocol", "Object",
+                               "Union"})
+
+
+def _is_strong(c: str, query: str) -> bool:
+    """A candidate that is unmistakably a code name: an id, `backticked`, dotted, snake_case, CamelCase."""
+    return ("://" in c or f"`{c}`" in query or bool(re.search(r"[_.:]|[a-z][A-Z]", c))
+            or (c[:1].isupper() and c.lower() not in _GRAMMAR and c.lower() not in _DOMAIN))
+
+
+def _negated(q: str, query: str) -> bool:
+    """True when `q` comes right after an excluding or alternative word (within three words)."""
+    query = _without_ids(query)
+    for m in re.finditer(r"(?<![\w.])" + re.escape(q) + r"(?![\w.])", query):
+        before = " ".join(re.findall(r"[\w']+", query[: m.start()])[-3:])
+        if _NO_NARROWING.search(before):
+            return True
+    return False
+
+
+def _caller_place(q: str, query: str) -> bool:
+    """True when every mention of `q` follows "from" (bare, quoted, backticked or in brackets):
+    "who calls f from nova.utils" says where the callers sit, not which `f` is meant."""
+    query = _without_ids(query)
+    hits = list(re.finditer(r"(?<![\w.])" + re.escape(q) + _WORD_END, query))
+    return bool(hits) and all(re.search(r"\bfrom\s+[`'\"(\[]*$", query[: m.start()], re.I) for m in hits)
+
+
+def _qualifiers(c: str, cands: list[str], query: str) -> list[str]:
+    """The other candidates that can say where `c` lives: code-like names, or plain words placed by
+    "in/under ..." or inside parentheses. Domain words (`method`, `request`) never qualify."""
+    out = []
+    for q in cands:
+        if q == c or q.lower() in _DOMAIN or "://" in q:  # an id names a node, not a place
+            continue
+        if _caller_place(q, query):
+            continue
+        if _is_strong(q, query) or _cued(q, query):
+            out.append(q)
+    return out
+
+
+def _places(q: str, h: cx.Hit) -> bool:
+    """True when `q` names whole segments of the hit's qualified name or file path: `oslo.utils` and
+    `fileutils` match `oslo_utils.fileutils.delete_if_exists`, but `file` does not. Ids are not
+    searched: they hold parameter names and kind words, not locations."""
+    q = q.lower().strip("()")
+    hay = " ".join(filter(None, (str(h.props.get("qualified_name") or ""), h.path or ""))).lower()
+    # segment separators: . / (Python, paths), :: : (C++, Rust, file-local C), # (Java), \ (PHP)
+    return any(re.search(r"(?:^|[\s./:#\\])" + re.escape(f) + r"(?:$|[\s./:#\\])", hay)
+               for f in {q, q.replace(".", "_"), q.replace(".", "/"), q.replace("-", "_")})
+
+
+def _narrow(pool: list[cx.Hit], c: str, cands: list[str], query: str) -> list[cx.Hit] | None:
+    """The one hit (as a list) the question's places point at, or None. It doesn't narrow when a
+    place is excluded or one of several ("excluding nova", "oslo.utils or nova"), when a place
+    matches none of the hits ("(oslo utils)": `oslo` alone names nothing), or when two places
+    point at different hits. A code-like name the question doesn't write as a place and that
+    places none of the hits is no location at all (the other end of a path), so it is skipped --
+    unless it is excluded or offered as an alternative ("in oslo.utils or other.module")."""
+    if any(_negated(o, query) for o in cands if o != c and any(_places(o, h) for h in pool)):
+        return None
+    narrowed = pool
+    for q in _qualifiers(c, cands, query):
+        keep = [h for h in pool if _places(q, h)]
+        if not keep and not _cued(q, query) and not _negated(q, query):
+            continue  # a code name that is no location here (another path end), not an alternative
+        if not keep or not any(h in narrowed for h in keep):
+            return None
+        narrowed = [h for h in narrowed if h in keep]
+    return narrowed if len(narrowed) == 1 else None
+
+
+def _resolve_first(graph, cands: list[str], n: int = 1, *, prefer_callable: bool = True, query: str = "",
                    skip_external: bool = False, accept=None, stop_on=frozenset()):
     """The first `n` candidates that resolve to exactly one symbol, as (hit, the text that named
-    it), plus the first ambiguity seen. `skip_external` passes over names that resolve only to a
+    it), plus the first ambiguity seen. Other names in the question may narrow an ambiguous
+    candidate. A container (Project/Module/Namespace/Crate/...) that resolves uniquely is passed over
+    when it is really a hint about a callable the question names (and doesn't exclude): in a
+    one-subject question when the question writes it as a place ("in X", "(X)") or it places a
+    callable written as code; in a path question only when it is written as a place and places
+    the callable, since it may be an end. `skip_external` passes over names that resolve only to a
     symbol outside the graph (`SQL` -> psycopg2.sql.SQL); `accept(hit, text)` passes over others.
     A name in `stop_on` (one the question `ticked`) that is ambiguous ends the search before any
-    weaker word is tried: the question is about that name. So does a ticked code name that isn't
-    in the graph (`Gson.toJson`): a plain word later in the question ("object") is not what it asks."""
+    weaker word is tried: the question is about that name. After a ticked code name that isn't in
+    the graph (`Gson.toJson`), plain words are passed over: one later in the question ("object") is
+    not what it asks, while another code name (`delete_if_exists`) still is."""
+    cache: dict[str, tuple[list[cx.Hit], int] | None] = {}
+
+    def lookup(c: str):
+        if c not in cache:
+            try:
+                cache[c] = cx.resolve_hits(graph, c, prefer_callable=prefer_callable)
+            except cx.SymbolNotFound:
+                cache[c] = None
+        return cache[c]
+
+    def is_hint(container: str) -> bool:
+        for o in cands:
+            if o == container or _negated(o, query) or (r := lookup(o)) is None:
+                continue
+            callables = [h for h in r[0] if h.label in gq.CALLABLE_LABELS]
+            if not callables:
+                continue
+            # One subject: X is a hint when the question writes it as a place ("who calls f in
+            # images", even if images holds neither f), or when it places a callable named as code.
+            # A plain word placed by X ("show usage of oslo_utils.fileutils", where fileutils has a
+            # usage()) may just be the question's verb, so X stays the subject.
+            if n == 1 and (_cued(container, query)
+                           or (_is_strong(o, query) and any(_places(container, h) for h in callables))):
+                return True
+            # A path question names two ends, and the other end may well hold the callable
+            # ("path from fetch_image to images"): X is a hint there only when every mention of it
+            # is a place ("in X" / "(X)"), so "from f in images to images" keeps images as an end.
+            if n > 1 and _cued(container, query, every=True) and any(_places(container, h) for h in callables):
+                return True
+        return False
+
     found: list[tuple[cx.Hit, str]] = []
     ambiguous = None
     missed = False
     for c in cands:
-        if missed and not found and c not in stop_on:
-            break
-        try:
-            hit, amb = cx.resolve(graph, c, prefer_callable=prefer_callable)
-        except cx.SymbolNotFound:
+        if missed and not found and c not in stop_on and not _CODE_NAME.search(c):
+            continue
+        r = lookup(c)
+        if r is None:
             missed = missed or (c in stop_on and bool(_CODE_NAME.search(c)))
+            continue
+        pool, total = r
+        # A lookup that filled its row cap may have left a same-named symbol out: then neither
+        # one match for the place, nor the one callable among the rows returned, is the only one.
+        capped = total >= gq.SYMBOL_LOOKUP_LIMIT
+        if len(pool) > 1 and not capped:  # "in oslo.utils", "(oslo.utils fileutils)" may pick one
+            pool = _narrow(pool, c, cands, query) or pool
+        hit = pool[0] if len(pool) == 1 and not capped else None
+        if hit is not None and hit.label in _CONTAINER_LABELS and is_hint(c):
             continue
         if hit is not None and skip_external and hit.external:
             continue
         if hit is not None and accept is not None and not accept(hit, c):
             continue
         if hit is None and c in stop_on and not found:
-            return found, amb
+            return found, cx.ambiguous_text(c, pool, total=total)
         if hit is not None:
             if all(h.id != hit.id for h, _ in found):
                 found.append((hit, c))
             if len(found) >= n:
                 break
         elif ambiguous is None:
-            ambiguous = amb
+            ambiguous = cx.ambiguous_text(c, pool, total=total)
     return found, ambiguous
 
 
@@ -241,13 +400,13 @@ def route(graph, query: str, *, explore: bool = False) -> Plan:
         if plan is not None:
             return plan
     if _PATH.search(low) or (_DOES_REACH.search(low) and not _IMPACT.search(low)):
-        found, _ = _resolve_first(graph, cands, 2, skip_external=explore,
+        found, _ = _resolve_first(graph, cands, 2, query=q, skip_external=explore,
                                   accept=lambda hit, named: _path_end(hit, named, ticked, low))
         if len(found) == 2:  # "from A to B": order by where each name appears in the question
             found.sort(key=lambda pair: low.find(pair[1].lower()))
             return Plan("path", q, cands, sym=found[0][0], other=found[1][0])
 
-    found, ambiguous = _resolve_first(graph, cands, 1, skip_external=explore, stop_on=ticked)
+    found, ambiguous = _resolve_first(graph, cands, 1, query=q, skip_external=explore, stop_on=ticked)
     if not found:
         if ambiguous:
             return Plan("ambiguous", q, cands, text=ambiguous)
@@ -282,8 +441,9 @@ def route(graph, query: str, *, explore: bool = False) -> Plan:
 
 
 _PATH_SLOTS = (
-    re.compile(r"\bfrom\s+(\S+)\s+to\s+(\S+)"),
-    re.compile(r"\bbetween\s+(\S+)\s+and\s+(\S+)"),
+    # an end may be placed ("from fetch_image in images to images")
+    re.compile(r"\bfrom\s+(\S+)(?:\s+in\s+\S+)?\s+to\s+(\S+)"),
+    re.compile(r"\bbetween\s+(\S+)(?:\s+in\s+\S+)?\s+and\s+(\S+)"),
     re.compile(r"(\S+)\s*->\s*(\S+)"),
     re.compile(r"\b(?:does|do|can)\s+(\S+)\s+(?:reach|call|get to|lead to)\s+(\S+)"),
 )
