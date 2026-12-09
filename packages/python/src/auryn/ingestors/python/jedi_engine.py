@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 import os
 from collections.abc import Sequence
+from concurrent.futures import FIRST_COMPLETED, wait
 from pathlib import Path
 
 import jedi
@@ -47,6 +48,41 @@ def _callee_name(full_name: str, module_name: str, module_path: str, dotted_by_f
     return dotted + full_name[len(module_name):]
 
 
+def _import_roots(source_dir: str, modules: Sequence[RawModule]) -> list[str]:
+    """The folders the project's modules are imported from, other than the root itself -- for a
+    folder of several repos, `pydantic/` (holding `pydantic/type_adapter.py`) next to `fastapi/`
+    -- most modules first. Jedi only searches the project root and its environment's
+    site-packages, so without these a call into a sibling repo (`from pydantic import TypeAdapter`
+    in fastapi) binds only if that library happens to be installed where the ingest runs, and
+    then to the installed copy (whose version may differ), never to the project's own source."""
+    root = Path(source_dir).absolute()
+    counts: dict[Path, int] = {}
+    for m in modules:
+        parts = [p for p in m.dotted.split(".") if p]
+        rel = Path(m.path)
+        rel = rel.parent if m.is_package else rel.with_suffix("")
+        if not parts or list(rel.parts[-len(parts):]) != parts:
+            continue
+        base = root.joinpath(*rel.parts[: len(rel.parts) - len(parts)])
+        if base != root:
+            counts[base] = counts.get(base, 0) + 1
+    return [str(d) for d in sorted(counts, key=lambda d: (-counts[d], str(d)))]
+
+
+def _jedi_project(source_dir: str, roots: Sequence[str]) -> jedi.Project:
+    """A Jedi project that searches the project's own import roots BEFORE the environment's
+    site-packages, so a library that is both in the project and installed resolves to the
+    project's source (and to the index's nodes)."""
+    if not roots:
+        return jedi.Project(path=source_dir)
+    try:
+        env_path = list(jedi.get_default_environment().get_sys_path())
+    except Exception as e:  # noqa: BLE001 -- no usable environment: the roots alone still cover the project
+        logger.debug("jedi environment sys.path unavailable (%s)", e)
+        env_path = []
+    return jedi.Project(path=source_dir, sys_path=[*roots, *(p for p in env_path if p not in roots)])
+
+
 class JediOracle:
     """Implements resolution.SemanticOracle over a materialized source directory. `modules` are
     the parsed modules of the same ingest: callee names are re-anchored at the dotted names the
@@ -54,7 +90,7 @@ class JediOracle:
 
     def __init__(self, source_dir: str, modules: Sequence[RawModule] = ()):
         self._root = Path(source_dir)
-        self._project = jedi.Project(path=str(self._root))
+        self._project = _jedi_project(str(self._root), _import_roots(source_dir, modules))
         self._scripts: dict[str, jedi.Script] = {}
         self._dotted_by_file = _dotted_by_file(source_dir, modules)
 
@@ -86,9 +122,9 @@ class JediOracle:
         if not line:
             return None
         try:
-            for d in self._script(module_path).goto(line, col, follow_imports=True):
-                if d.full_name:
-                    return _callee_name(d.full_name, d.module_name, str(d.module_path), self._dotted_by_file)
+            hit = _goto_callee(self._script(module_path), line, col)
+            if hit:
+                return _callee_name(hit[0], hit[1], hit[2], self._dotted_by_file)
         except Exception as e:
             logger.debug("jedi.goto failed at %s:%d:%d (%s)", module_path, line, col, e)
         return None
@@ -155,6 +191,21 @@ def _collect_queries(module: RawModule) -> tuple[list[tuple[int, int]], list[tup
     return type_positions, call_positions
 
 
+def _goto_callee(script: "jedi.Script", line: int, col: int) -> tuple[str, str, str] | None:
+    """(full_name, module_name, module_path) of the callable a call at (line, col) binds to.
+    goto stops at a module-level alias (`execute = utils.execute`), which is no callable node,
+    so for an assignment we follow the value with infer to the function/class it names."""
+    for d in script.goto(line, col, follow_imports=True):
+        if not d.full_name:
+            continue
+        if d.type == "statement":
+            for v in script.infer(line, col):
+                if v.type in ("function", "class") and v.full_name:
+                    return (v.full_name, v.module_name, str(v.module_path))
+        return (d.full_name, d.module_name, str(d.module_path))
+    return None
+
+
 def _infer_one(script: "jedi.Script", type_positions, call_positions):
     types: dict[tuple[int, int], str] = {}
     for line, col in type_positions:
@@ -172,10 +223,9 @@ def _infer_one(script: "jedi.Script", type_positions, call_positions):
         if not line:
             continue
         try:
-            for d in script.goto(line, col, follow_imports=True):
-                if d.full_name:
-                    calls[(line, col)] = (d.full_name, d.module_name, str(d.module_path))
-                    break
+            hit = _goto_callee(script, line, col)
+            if hit:
+                calls[(line, col)] = hit
         except Exception:
             pass
     return types, calls
@@ -185,8 +235,8 @@ def _infer_worker(payload):
     """Runs in a pool worker: answer the queries for a *batch* of files against ONE Jedi
     project, so its in-memory cross-module analysis is reused across the batch (files in a
     batch are same-package neighbours). Takes/returns only picklable primitives."""
-    source_dir, batch = payload
-    project = jedi.Project(path=source_dir)
+    source_dir, batch, roots = payload
+    project = _jedi_project(source_dir, roots)
     out = []
     for module_path, type_positions, call_positions in batch:
         script = jedi.Script(path=str(Path(source_dir) / module_path), project=project)
@@ -206,22 +256,63 @@ def _batches(items: list, size: int) -> list[list]:
     return [items[i : i + size] for i in range(0, len(items), size)]
 
 
+_STALL_SECONDS = 900.0  # no batch finished for this long -> the pool is wedged, not slow
+
+
+def _stall_seconds() -> float:
+    try:
+        return float(os.environ.get("AURYN_POOL_STALL_SECONDS", "")) or _STALL_SECONDS
+    except ValueError:
+        return _STALL_SECONDS
+
+
+def _run_pool(source_dir: str, payloads: list, workers: int) -> list:
+    """Run the batches on a process pool, in input order. If no batch finishes for
+    `_stall_seconds()` (workers that never started or wedged: the pass used to sit at 0% CPU
+    forever), abandon the pool and run the batches inline -- slower, but it finishes."""
+    stall = _stall_seconds()
+    # Preload this module (it imports jedi) into the forkserver control process so workers
+    # inherit the heavy import via COW instead of re-importing it each -- see core.parallel.
+    pool = make_process_pool(workers, preload=[__name__])
+    try:
+        futures = [pool.submit(_infer_worker, p) for p in payloads]
+        pending = set(futures)
+        while pending:
+            done, pending = wait(pending, timeout=stall, return_when=FIRST_COMPLETED)
+            if not done:
+                logger.warning("Jedi worker pool made no progress for %.0fs; finishing the deep pass "
+                               "inline on one worker instead", stall)
+                _abandon(pool)
+                return _infer_worker((source_dir, [f for _, batch, _ in payloads for f in batch],
+                                      payloads[0][2]))
+        return [r for f in futures for r in f.result()]
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
+def _abandon(pool) -> None:
+    """Stop a wedged pool without waiting on it: cancel queued work, kill its workers."""
+    pool.shutdown(wait=False, cancel_futures=True)
+    for proc in list((getattr(pool, "_processes", None) or {}).values()):
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
 def build_precomputed_oracle(source_dir: str, modules: list[RawModule], workers: int | None = None) -> PrecomputedOracle:
     """Fan per-file Jedi inference across a process pool, then return a lookup-only oracle.
     `workers=1` (or a single file) runs inline, skipping pool overhead."""
     workers = resolve_workers(workers)
     per_file = [(m.path, *_collect_queries(m)) for m in modules]
+    roots = _import_roots(source_dir, modules)
 
     results: list = []
     if workers <= 1 or len(per_file) <= 1:
-        results = _infer_worker((source_dir, per_file))
+        results = _infer_worker((source_dir, per_file, roots))
     else:
-        payloads = [(source_dir, batch) for batch in _batches(per_file, _BATCH_SIZE)]
-        # Preload this module (it imports jedi) into the forkserver control process so workers
-        # inherit the heavy import via COW instead of re-importing it each -- see core.parallel.
-        with make_process_pool(workers, preload=[__name__]) as pool:
-            for batch_result in pool.map(_infer_worker, payloads):
-                results.extend(batch_result)
+        payloads = [(source_dir, batch, roots) for batch in _batches(per_file, _BATCH_SIZE)]
+        results = _run_pool(source_dir, payloads, workers)
 
     types: dict[tuple[str, int, int], str] = {}
     calls: dict[tuple[str, int, int], str] = {}

@@ -457,6 +457,11 @@ All notable changes to Auryn are documented here. The format is based on
 - **The embedder honours a CPU cap.** fastembed/onnxruntime used every core even when indexing
   was capped (`auryn ingest --workers`), so the background embedding pass could take the whole
   machine. It now uses `AURYN_EMBED_THREADS`, else the ingest's worker count.
+- **Python: calls into a sibling repo in the same folder now resolve to that repo's source.** Jedi
+  searched only the folder root and the ingesting environment's site-packages, so in a folder of
+  repos `from pydantic import TypeAdapter` in fastapi bound only if pydantic happened to be
+  installed (and then to the installed copy) -- in the benchmark folder every fastapi -> pydantic
+  call was missing. The project's own import roots now come first on Jedi's search path.
 - **Third-party notices for the viewer's VivaGraphJS bundle.** The full licenses of the libraries
   bundled into `vivagraph.min.js` (ngraph.*, w-gl, amator) now ship next to it in `auryn-core`, a new
   `THIRD_PARTY_NOTICES.md` lists the vendored code, and the README credits VivaGraphJS by Andrei Kashcha.

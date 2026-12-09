@@ -344,8 +344,12 @@ def test_fallback_steps_aside_for_a_name_the_module_binds_twice(tmp_path):
     })
     items = list(resolution.resolve(modules, _PROJ, oracle=JediOracle(str(tmp_path), modules)))
 
-    assert not [e for e in _edges_of(items, "CALLS")
-                if e.from_key["id"] == "python://demo/module/tests.test_core.func.test_it()"]
+    # `helper()`: Jedi finds nothing (missing_lib), and the fallback steps aside -> no edge.
+    # `core.helper()`: with the project's import roots (src/) on its path Jedi itself now
+    # follows `from pkg import core` -- its own inference, not the order-blind ast rules.
+    edges = [e for e in _edges_of(items, "CALLS")
+             if e.from_key["id"] == "python://demo/module/tests.test_core.func.test_it()"]
+    assert [(e.properties["lines"], e.properties["resolution"]) for e in edges] == [([17], "inferred")]
 
 
 def test_collect_queries_includes_module_scope_calls():
@@ -357,3 +361,110 @@ def test_collect_queries_includes_module_scope_calls():
     assert m.calls  # the parser captured the module-scope call
     _types, call_positions = _collect_queries(m)
     assert (m.calls[0].line, m.calls[0].col) in call_positions
+
+
+@pytest.mark.parametrize("oracle_kind", ["inline", "precomputed"])
+def test_call_through_a_module_level_alias_reaches_the_aliased_function(tmp_path, oracle_kind):
+    """neutron's `agent/common/utils.py` re-exports helpers by assignment (`execute = utils.execute`)
+    and callers go through that module (`utils.execute(...)`). Jedi's goto stops at the assignment,
+    which is no callable node -- the call must follow the alias to the real function, not vanish."""
+    modules = _materialize(tmp_path, {
+        "pkg/__init__.py": "",
+        "pkg/linux/__init__.py": "",
+        "pkg/linux/utils.py": "def execute(cmd):\n    return cmd\n",
+        "pkg/common/__init__.py": "",
+        "pkg/common/utils.py": "from pkg.linux import utils\n\nexecute = utils.execute\n",
+        "pkg/agent.py": "from pkg.common import utils\n\n\ndef run():\n    return utils.execute('ls')\n",
+    })
+    if oracle_kind == "inline":
+        oracle = JediOracle(str(tmp_path), modules)
+    else:
+        oracle = build_precomputed_oracle(str(tmp_path), modules, workers=1)
+    items = list(resolution.resolve(modules, _PROJ, oracle=oracle))
+
+    targets = {str(e.to_key["id"]) for e in _edges_of(items, "CALLS")
+               if e.from_key["id"] == "python://demo/module/pkg.agent.func.run()"}
+    assert targets == {"python://demo/module/pkg.linux.utils.func.execute(cmd)"}
+
+
+def test_a_stalled_pool_falls_back_to_inline_instead_of_hanging(tmp_path, monkeypatch):
+    """A worker pool that never finishes a batch (workers that never start, or wedge) must not hang
+    the deep pass forever: after the stall timeout it is abandoned and the batches run inline."""
+    from concurrent.futures import Future
+
+    from auryn.ingestors.python import jedi_engine
+
+    class _StuckPool:
+        def __init__(self, *a, **k):
+            self.shut = False
+
+        def submit(self, fn, *args):
+            return Future()  # never completes
+
+
+        def shutdown(self, wait=True, cancel_futures=False):
+            self.shut = True
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.shutdown()
+
+    files = {f"pkg/m{i}.py": f"def f{i}():\n    return {i}\n\n\ndef g{i}():\n    return f{i}()\n" for i in range(12)}
+    files["pkg/__init__.py"] = ""
+    modules = _materialize(tmp_path, files)
+    expected = build_precomputed_oracle(str(tmp_path), modules, workers=1)
+
+    monkeypatch.setattr(jedi_engine, "make_process_pool", _StuckPool)
+    monkeypatch.setenv("AURYN_POOL_STALL_SECONDS", "0.2")
+    got = build_precomputed_oracle(str(tmp_path), modules, workers=3)
+
+    assert got._calls == expected._calls and got._calls
+
+
+@pytest.mark.parametrize("oracle_kind", ["inline", "precomputed"])
+def test_a_call_into_a_sibling_repo_binds_through_its_package_reexport(tmp_path, oracle_kind):
+    """A folder of two repos: `app` does `from zlibx import Adapter` where zlibx's `__init__`
+    re-exports it from a submodule. Jedi searches only the project root and site-packages, so
+    without the repos' import roots it can't follow `zlibx` (or follows an installed copy); with
+    them the constructor and the attribute-typed method call both land on the project's nodes."""
+    from auryn.ingestors.python.jedi_engine import _import_roots
+
+    modules = _materialize(tmp_path, {
+        "zlibx-repo/zlibx/__init__.py": (
+            "from typing import TYPE_CHECKING\n"
+            "if TYPE_CHECKING:\n"
+            "    from .adapter import Adapter\n"
+            "_dynamic_imports = {'Adapter': (__spec__.parent, '.adapter')}\n"
+        ),
+        "zlibx-repo/zlibx/adapter.py": (
+            "class Adapter:\n"
+            "    def __init__(self, t):\n"
+            "        self.t = t\n"
+            "\n"
+            "    def validate_python(self, v):\n"
+            "        return v\n"
+        ),
+        "app-repo/app/field.py": (
+            "from zlibx import Adapter\n"
+            "\n"
+            "\n"
+            "class Field:\n"
+            "    def setup(self):\n"
+            "        self._adapter: Adapter = Adapter(int)\n"
+            "\n"
+            "    def validate(self, v):\n"
+            "        return self._adapter.validate_python(v)\n"
+        ),
+    })
+    assert set(_import_roots(str(tmp_path), modules)) == {str(tmp_path / "app-repo"), str(tmp_path / "zlibx-repo")}
+    if oracle_kind == "inline":
+        oracle = JediOracle(str(tmp_path), modules)
+    else:
+        oracle = build_precomputed_oracle(str(tmp_path), modules, workers=1)
+    items = list(resolution.resolve(modules, _PROJ, oracle=oracle))
+    targets = {str(e.to_key["id"]) for e in _edges_of(items, "CALLS")
+               if str(e.from_key["id"]).startswith("python://demo/module/app.field.")}
+    assert "python://demo/module/zlibx.adapter.class.adapter.method.validate_python(self,v)" in targets
+    assert "python://demo/module/zlibx.adapter.class.adapter.method.__init__(self,t)" in targets
