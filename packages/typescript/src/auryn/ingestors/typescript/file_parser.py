@@ -21,7 +21,8 @@ Every node type / field name below was confirmed empirically against tree-sitter
   type_arguments so [value] is already the bare base) + `implements_clause` (type_identifier
   / generic_type children); interfaces use `extends_type_clause` ([type] children).
 - calls: `call_expression` [function] (identifier | member_expression [object]/[property]) and
-  `new_expression` [constructor]; `super(...)` is a `super` node and is ignored.
+  `new_expression` [constructor]; `super(...)` (a `super` callee) is recorded as a call of `constructor` with
+  receiver "super", and `super.m()` as `m` with receiver "super" -- resolution maps "super" to the base class.
 - JSX (tsx grammar): `jsx_opening_element` / `jsx_self_closing_element` [name] is an `identifier`
   (`<Card>`, `<div>`), a `member_expression` (`<Tabs.Panel>`, `<this.Slot>`), or a
   `jsx_namespace_name` (`<svg:rect>`); a fragment `<>` has no [name]. `jsx_closing_element` repeats
@@ -243,12 +244,14 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             return None, None
         if fn.type == "identifier":
             return txt(fn), None
+        if fn.type == "super":  # `super(...)`: the base class's constructor (resolution maps "super" to it)
+            return "constructor", "super"
         if fn.type == "member_expression":
             prop = field(fn, "property")
             obj = field(fn, "object")
             recv = None
-            if obj is not None and obj.type == "this":
-                recv = "this"
+            if obj is not None and obj.type in ("this", "super"):
+                recv = obj.type
             elif obj is not None and obj.type == "identifier":
                 recv = txt(obj)
             return (txt(prop) if prop is not None else None), recv

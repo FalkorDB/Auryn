@@ -334,8 +334,10 @@ def _emit_classes(files, scope: _Scope, items: list) -> None:
             items.append(GraphEdge("HAS_TYPE", "Module", {"id": mid}, "Class", {"id": cid}))
             _emit_heritage(c, cid, "Class", rf, mid, scope, items)
             _emit_properties(c.properties, cid, "Class", rf, scope, items)
+            base = _resolve_type(c.extends[0], rf, mid, scope) if c.extends else None
+            base_id = base[1] if base is not None and base[0] == "Class" and base[1] != cid else None
             for m in c.methods:
-                _emit_method(m, cid, c.name, rf, scope, items)
+                _emit_method(m, cid, c.name, rf, scope, items, base_id=base_id)
 
 
 def _emit_interfaces(files, scope: _Scope, items: list) -> None:
@@ -599,7 +601,7 @@ def _emit_properties(properties, owner_id: str, owner_label: str, rf, scope: _Sc
 
 
 def _emit_method(m: RawMethod, owner_id: str, owner_name: str, rf, scope: _Scope, items: list,
-                 owner_is_interface: bool = False) -> None:
+                 owner_is_interface: bool = False, base_id: str | None = None) -> None:
     meth_id = ids.method_id(owner_id, m.name, _param_names(m))
     props = {
         "name": m.name, "qualified_name": f"{owner_name}.{m.name}",
@@ -615,7 +617,7 @@ def _emit_method(m: RawMethod, owner_id: str, owner_name: str, rf, scope: _Scope
     _emit_parameters(m, meth_id, "Method", items)
     _emit_type_edges(m, meth_id, "Method", scope, items)
     if not owner_is_interface:  # interface methods have no body -> no calls
-        scope.callables.append(_Callable("Method", meth_id, m.calls, _receiver_types(m, owner_name)))
+        scope.callables.append(_Callable("Method", meth_id, m.calls, _receiver_types(m, owner_name, base_id)))
 
 
 def _emit_parameters(callable_obj, owner_id: str, owner_label: str, items: list) -> None:
@@ -663,6 +665,15 @@ def _resolve_call(call, receiver_types: dict[str, str], scope: _Scope, module_sc
         return _resolve_jsx(call, scope)
     if module_scope and (call.member_callee or call.receiver is not None):
         return None
+    if call.receiver == "super":
+        # `super(...)` -> the base class's constructor, `super.m()` -> its `m`. scip-typescript records no
+        # occurrence for a `super(...)` call, so the deep pass never replaces that edge: it is the only one.
+        cid = receiver_types.get("super")
+        hit = scope.methods_of_class.get(cid, {}).get(call.name) if cid else None
+        if hit is not None:
+            return ("Method", hit, {})
+        if call.name == "constructor":
+            return None  # no explicit base constructor (or an unknown base): never a by-name guess
     if call.is_new:
         cid = scope.class_by_name.get(call.name)
         if cid is not None:
@@ -714,12 +725,15 @@ def _resolve_jsx(call, scope: _Scope):
     return None
 
 
-def _receiver_types(callable_obj, enclosing_class: str | None) -> dict[str, str]:
+def _receiver_types(callable_obj, enclosing_class: str | None, base_id: str | None = None) -> dict[str, str]:
     """Map a receiver simple name to its bare declared type: each parameter by its first type
-    ref, plus `this` -> the enclosing class (methods only)."""
+    ref, plus `this` -> the enclosing class (methods only). `super` maps to the base Class's ID, not a
+    name: _resolve_type already found it through the file's imports."""
     out: dict[str, str] = {}
     if enclosing_class is not None:
         out["this"] = enclosing_class
+    if base_id is not None:
+        out["super"] = base_id
     for p in callable_obj.params:
         if p.name and p.type_refs:
             out[p.name] = p.type_refs[0]
