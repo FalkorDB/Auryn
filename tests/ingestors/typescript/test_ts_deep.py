@@ -73,6 +73,20 @@ def test_symbol_helpers_handle_overload_disambiguators():
     assert not _is_callable_symbol("rust-analyzer cargo c 1.0 via_dyn().(x)")        # a parameter
 
 
+def test_new_expression_resolves_to_the_constructor():
+    # scip-typescript names a constructor `<constructor>` and points `new Foo(1)` at it; the fast pass names
+    # the method `constructor`. The two must match, else the call counts as external (and its fast edge is
+    # dropped). Fixture: fixtures/tsctor_src, indexed with `scip-typescript index` into fixtures/tsctor.scip.
+    src = _FIX / "tsctor_src" / "src"
+    files = [parse_source((src / f).read_bytes(), f"src/{f}") for f in ("a.ts", "b.ts")]
+    locs = resolution.callable_locations(files, project_id("p"))
+    deep = resolve_calls((_FIX / "tsctor.scip").read_bytes(), locs, require_call_site=True, emit_self_calls=True)
+    pairs = {(e.from_key["id"].rsplit("/", 1)[-1], e.to_key["id"].rsplit("/", 1)[-1]) for e in deep.edges}
+    assert ("b.ts.func.make()", "a.ts.class.Foo.method.constructor(x)") in pairs
+    assert ("b.ts.func.make()", "a.ts.class.Foo.method.m()") in pairs
+    assert deep.metrics["external"] == 0  # `new Bar()` has no constructor: a type reference, not counted
+
+
 # -- callable_locations parity (deep edges must land on the fast pass's node ids) ----------------
 
 def test_callable_locations_match_resolution_node_ids():
