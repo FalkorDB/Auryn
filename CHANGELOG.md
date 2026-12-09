@@ -469,6 +469,10 @@ All notable changes to Auryn are documented here. The format is based on
   `self.matches(...)` in a base class (or `route.matches(...)` over a list of routes) resolves to
   the base method, so `Route.matches` used to show no callers at all. `callers` (CLI, MCP, hook)
   now adds the base method's callers, tagged `[via BaseRoute.matches]`.
+- **Compact answers say how far the callers they leave out are.** With `--depth`, the overflow line
+  read `+3 more (0 direct; starlette/requests.py x2)`, and agents took it as two callers in that
+  file. It now reads `+3 more (none direct, all 2+ hops away; ...)`. A caller's extra call lines read
+  `(+1 more call at L178)` rather than `(+1: L178)`, since the code shown is only the first call's.
 - **Third-party notices for the viewer's VivaGraphJS bundle.** The full licenses of the libraries
   bundled into `vivagraph.min.js` (ngraph.*, w-gl, amator) now ship next to it in `auryn-core`, a new
   `THIRD_PARTY_NOTICES.md` lists the vendored code, and the README credits VivaGraphJS by Andrei Kashcha.

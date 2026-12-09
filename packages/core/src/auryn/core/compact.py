@@ -268,7 +268,9 @@ def _node_text(h: Hit, *, show_depth: bool, show_label: bool, show_test: bool) -
             site += ": " + (code if len(code) <= _SITE_CODE_MAX else code[: _SITE_CODE_MAX - 1] + "…")
         if rest:
             shown = ", ".join(f"L{n}" for n in rest[:_SITE_MORE_MAX])
-            site += f"  (+{len(rest)}: {shown}{', …' if len(rest) > _SITE_MORE_MAX else ''})"
+            # "more calls at", not "+N: L24": the code shown is the first call's, not every line's
+            plural = "s" if len(rest) > 1 else ""
+            site += f"  (+{len(rest)} more call{plural} at {shown}{', …' if len(rest) > _SITE_MORE_MAX else ''})"
         if h.call_flag:
             site += f"  [!] {h.call_flag}"
         text += "\n" + site
@@ -497,7 +499,13 @@ def render(
         where = Counter(h.path or "(no file)" for h in dropped).most_common(3)
         where_txt = ", ".join(f"{p} x{c}" for p, c in where)
         direct = sum(1 for h in dropped if h.depth <= 1)
-        detail = f"{direct} direct; " if show_depth else ""
+        # say plainly how far they are: a bare "0 direct; requests.py x2" was read as two callers
+        if not show_depth:
+            detail = ""
+        elif direct == 0:
+            detail = "none direct, all 2+ hops away; "
+        else:
+            detail = f"{direct} direct, {n_dropped - direct} 2+ hops away; "
         out.append(f"+{n_dropped} more ({detail}{where_txt}) -- narrow with {narrow}")
     return "\n".join(out)
 

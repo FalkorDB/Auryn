@@ -133,7 +133,7 @@ def test_budget_cuts_the_answer_and_says_what_was_left_out(graph):
     # ranked: direct callers come before anything two hops away, so a cut answer holds only
     # direct callers and the tail counts the direct ones it had to leave out
     assert all("(hop 2)" not in line for line in cut.splitlines() if line.startswith("  L"))
-    assert f"({5 - shown} direct;" in tail
+    assert f"({5 - shown} direct, " in tail
 
 
 def test_default_budget_is_about_2000_tokens(graph):
@@ -310,18 +310,18 @@ def test_who_calls_shows_each_call_site_with_its_code(graph):
     _seed_sites(graph)
     lines = compact.calls(graph, "sanitize", "callers", 1).splitlines()
     # the caller's own source gives the code; the other call lines follow
-    assert "      call L22: return sanitize(x)  (+1: L24)" in lines
+    assert "      call L22: return sanitize(x)  (+1 more call at L24)" in lines
     # a module-level caller has no source: the code comes from the edge's site_code
     assert "      call L3: sanitize(DEFAULT)" in lines
     # each site line sits right under its caller's line
-    assert lines[lines.index("      call L22: return sanitize(x)  (+1: L24)") - 1].startswith("  L20  save(x)")
+    assert lines[lines.index("      call L22: return sanitize(x)  (+1 more call at L24)") - 1].startswith("  L20  save(x)")
 
 
 def test_callees_show_call_lines_in_the_center_file(graph):
     _seed_sites(graph)
     text = compact.calls(graph, "save", "callees", 1)
     assert "call lines are in pkg/svc.py" in text.splitlines()
-    assert "      call L22: return sanitize(x)  (+1: L24)" in text.splitlines()
+    assert "      call L22: return sanitize(x)  (+1 more call at L24)" in text.splitlines()
 
 
 def test_edges_without_lines_render_as_before(graph):
@@ -486,3 +486,15 @@ def test_test_callers_dont_use_up_the_walk_limit(graph, monkeypatch):
     assert "prod" in out and "1 callers in 1 file" in out
     assert "20 in tests hidden" in out and "walk stopped" not in out
 
+
+def test_the_overflow_line_says_how_far_the_dropped_callers_are():
+    """A bare `0 direct; requests.py x2` was read as two callers in requests.py (benchmark)."""
+    def hit(i, path, depth):
+        return compact.Hit(id=i, label="Function", props={"name": i}, path=path, line=1, depth=depth)
+
+    far = [hit(f"f{i}", "starlette/requests.py", 2) for i in range(40)]
+    text = compact.render(["callers of x"], far, budget=200, show_depth=True)
+    assert "none direct, all 2+ hops away; starlette/requests.py x" in text
+    mixed = [hit(f"d{i}", "a.py", 1) for i in range(30)] + far
+    text = compact.render(["callers of x"], mixed, budget=200, show_depth=True)
+    assert " direct, " in text and " 2+ hops away; " in text
