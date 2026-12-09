@@ -1,8 +1,8 @@
 """The Claude Code plugin in claude-plugin/ and the marketplace that lists it.
 
 - The plugin's version and the falkordb-auryn version its server runs are the same release.
-- The server is pinned to an exact version (the directory blocks an unpinned uvx launcher), and so
-  is every `uvx` command the plugin's README gives.
+- The server is pinned to an exact version (the directory blocks an unpinned uvx launcher), and every
+  `uvx` command the plugin's README gives runs that same falkordb-auryn version.
 - The plugin's skill is the skill of that pinned release (git tag `v<version>`), file for file, so
   the skill only changes with a version bump, which is when users get it.
 - The marketplace entry points at the plugin folder, by the same name.
@@ -52,13 +52,25 @@ def test_server_runs_the_auryn_mcp_command():
     assert server["args"][-2:] == ["auryn", "mcp"]
 
 
-def test_readme_commands_run_the_pinned_release():
-    specs = re.findall(r"--from\s+[\"']?(falkordb-auryn[^\"'\s`]*)", (PLUGIN / "README.md").read_text())
-    assert specs, "the plugin README gives no uvx command to check"
-    for spec in specs:
-        match = PIN.match(spec)
-        assert match and match["version"] == _pinned_version(), (
-            f"pin {spec!r} in claude-plugin/README.md to =={_pinned_version()}")
+def _readme_uvx_commands() -> list[str]:
+    """Every `uvx ...` command in the plugin README: inline code spans and lines of fenced blocks."""
+    text = (PLUGIN / "README.md").read_text()
+    commands = re.findall(r"`(uvx\s[^`]+)`", text)
+    for block in re.findall(r"```[^\n]*\n(.*?)```", text, flags=re.S):
+        commands += [line.strip() for line in block.splitlines() if re.match(r"\s*uvx\s", line)]
+    return commands
+
+
+def test_readme_uvx_commands_run_the_pinned_release():
+    commands = _readme_uvx_commands()
+    assert commands, "the plugin README gives no uvx command to check"
+    for command in commands:
+        specs = re.findall(r"falkordb-auryn(?:\[[a-z,-]+\])?(?:==[\w.]+)?", command)
+        assert specs, f"this uvx command doesn't run falkordb-auryn: {command!r}"
+        for spec in specs:
+            match = PIN.match(spec)
+            assert match and match["version"] == _pinned_version(), (
+                f"pin {spec!r} in claude-plugin/README.md to =={_pinned_version()}: {command!r}")
 
 
 def test_plugin_skill_is_the_pinned_release_skill():
