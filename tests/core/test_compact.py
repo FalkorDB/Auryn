@@ -229,6 +229,15 @@ def test_ask_path_between_two_symbols(graph):
     assert "Store.save(x: int) -> None  pkg/svc.py:20" in text
 
 
+def test_ask_path_says_when_the_search_stopped_at_its_limit(graph, monkeypatch):
+    # "no path" would claim the route is known to be absent; a search cut short can't know that.
+    _seed(graph)
+    monkeypatch.setattr(ask_mod.gq, "_PATH_MAX_VISITED", 1)
+    text = ask_mod.ask(graph, "path from sanitize to route")
+    assert "stopped at its limit" in text and not text.startswith("no path")
+    assert "path_between(" in text and "directed=false" in text and "find_path" not in text
+
+
 def test_ask_with_just_a_symbol_gives_its_neighbourhood(graph):
     _seed(graph)
     text = ask_mod.ask(graph, "sanitize")
@@ -430,3 +439,341 @@ def test_flag_edges_and_clean_reach_keep_a_valid_site():
                                          "line_start": 1}, "load": _ASYNC_GEN})
     assert allfail.get("flag") and allfail.get("flag_breaks_reach")
     assert "load" not in compact.clean_reach("u", [allfail], "downstream")
+
+
+def _seed_two_delete_if_exists(graph) -> None:
+    """Two same-named functions plus a Project whose name the question also mentions."""
+    graph.query(
+        """
+        CREATE (pr:Project {id:'proj', name:'oslo.utils'}),
+               (fu:Module {id:'fu', name:'fileutils', file_path:'oslo_utils/fileutils.py'}),
+               (nu:Module {id:'nu', name:'utils', file_path:'nova/utils.py'}),
+               (cm:Module {id:'cm', name:'images', file_path:'nova/images.py'}),
+               (d1:Function {id:'d1', name:'delete_if_exists', qualified_name:'oslo_utils.fileutils.delete_if_exists',
+                             signature:'delete_if_exists(path)', line_start:30}),
+               (d2:Function {id:'d2', name:'delete_if_exists', qualified_name:'nova.utils.delete_if_exists',
+                             signature:'delete_if_exists(path)', line_start:90}),
+               (c1:Function {id:'c1', name:'fetch_image', qualified_name:'nova.images.fetch_image',
+                             signature:'fetch_image()', line_start:5})
+        CREATE (fu)-[:HAS_FUNCTION]->(d1), (nu)-[:HAS_FUNCTION]->(d2), (cm)-[:HAS_FUNCTION]->(c1),
+               (c1)-[:CALLS {resolution:'resolved'}]->(d1)
+        """
+    )
+
+
+def test_ask_uses_a_qualifier_in_the_question_to_pick_the_symbol(graph):
+    # The question names the function and, in passing, where it lives. The hint narrows the
+    # ambiguous function -- it isn't the subject itself (a Project has no callers).
+    _seed_two_delete_if_exists(graph)
+    text = ask_mod.ask(graph, "who calls delete_if_exists (oslo.utils fileutils), up to 3 hops")
+    assert text.startswith("callers of oslo_utils.fileutils.delete_if_exists"), text
+    assert "fetch_image" in text
+
+
+def test_ask_never_answers_for_a_project_when_the_named_function_is_ambiguous(graph):
+    _seed_two_delete_if_exists(graph)
+    text = ask_mod.ask(graph, "who calls delete_if_exists in oslo.utils or nova")
+    assert "callers of oslo.utils" not in text
+    assert "delete_if_exists" in text
+
+
+@pytest.mark.parametrize("question", [
+    "in oslo.utils, who calls delete_if_exists",
+    "oslo.utils: who calls delete_if_exists",
+    "who calls delete_if_exists in `oslo.utils`",
+])
+def test_ask_picks_the_function_wherever_the_project_hint_sits(graph, question):
+    # The hint narrows the function whether it comes before, after or in backticks; the Project
+    # itself is never the subject while the question names a function.
+    _seed_two_delete_if_exists(graph)
+    text = ask_mod.ask(graph, question)
+    assert text.startswith("callers of oslo_utils.fileutils.delete_if_exists"), text
+
+
+@pytest.mark.parametrize("question", [
+    "who calls delete_if_exists, excluding nova",
+    "who calls delete_if_exists outside nova",
+    "who calls delete_if_exists, apart from nova",
+    "who calls delete_if_exists, ignoring nova",
+    "who calls delete_if_exists in oslo.utils or nova",
+    "who calls delete_if_exists in oslo.utils and nova",
+    "who calls delete_if_exists on a file",  # `file` is part of `fileutils`, not a place
+    "who calls delete_if_exists in file",  # placed, but still only part of a segment
+    "who calls delete_if_exists the way nova does",  # a plain word that isn't placed
+    "who calls delete_if_exists (oslo utils)",  # `oslo` places nothing, so `utils` alone can't decide
+    "who calls delete_if_exists (oslo-utils)",
+    "who calls delete_if_exists from nova",  # callers *in* nova, not the nova function
+])
+def test_ask_does_not_narrow_on_a_negated_or_alternative_qualifier(graph, question):
+    _seed_two_delete_if_exists(graph)
+    text = ask_mod.ask(graph, question)
+    assert "matches 2 symbols" in text, text
+
+
+def test_ask_asks_which_function_when_the_hint_is_a_module_that_matches_neither(graph):
+    # `images` resolves to one Module but narrows neither function: ask, don't answer for the Module.
+    _seed_two_delete_if_exists(graph)
+    text = ask_mod.ask(graph, "who calls delete_if_exists in images")
+    assert "matches 2 symbols" in text, text
+
+
+def test_ask_does_not_narrow_on_parameter_names_or_kind_words(graph):
+    graph.query(
+        """
+        CREATE (:Method {id:'python://p/module/web.views.class.View.method.dispatch(self,request)', name:'dispatch',
+                         qualified_name:'web.views.View.dispatch', signature:'dispatch(self, request)', line_start:3}),
+               (:Function {id:'python://p/module/bus.events.func.dispatch(event)', name:'dispatch',
+                           qualified_name:'bus.events.dispatch', signature:'dispatch(event)', line_start:8})
+        """
+    )
+    for question in ("who calls dispatch when handling a request", "who calls the dispatch method",
+                     "who calls dispatch in func"):  # `.func.` is only in one id
+        text = ask_mod.ask(graph, question)
+        assert "matches 2 symbols" in text, (question, text)
+
+
+def test_ask_answers_for_a_module_even_when_another_word_names_a_function(graph):
+    # `usage` and `compute` happen to be function names; the module is still the subject.
+    graph.query(
+        """
+        CREATE (:Module {id:'m', name:'oslo_utils.fileutils', file_path:'oslo_utils/fileutils.py'}),
+               (:Function {id:'u', name:'usage', qualified_name:'nova.cmd.usage', signature:'usage()', line_start:3}),
+               (:Function {id:'c', name:'compute', qualified_name:'nova.compute', signature:'compute()', line_start:9})
+        """
+    )
+    for question in ("show usage of oslo_utils.fileutils", "what breaks if oslo_utils.fileutils changes for compute"):
+        first = ask_mod.ask(graph, question).splitlines()[0]
+        assert "oslo_utils.fileutils" in first and "nova." not in first, (question, first)
+
+
+def test_ask_narrows_when_a_negation_is_about_something_else(graph):
+    _seed_two_delete_if_exists(graph)
+    text = ask_mod.ask(graph, "who calls delete_if_exists in oslo.utils, not counting tests")
+    assert text.startswith("callers of oslo_utils.fileutils.delete_if_exists"), text
+
+
+def test_ask_uses_a_module_hint_for_a_plain_word_function(graph):
+    # `save` is a plain word, so only the module saying where it lives makes it the subject.
+    graph.query(
+        """
+        CREATE (:Module {id:'mi', name:'nova.objects.instance', file_path:'nova/objects/instance.py'}),
+               (:Method {id:'s1', name:'save', qualified_name:'nova.objects.instance.Instance.save',
+                         signature:'save(self)', line_start:10}),
+               (:Method {id:'s2', name:'save', qualified_name:'nova.objects.flavor.Flavor.save',
+                         signature:'save(self)', line_start:20})
+        """
+    )
+    text = ask_mod.ask(graph, "who calls save in nova.objects.instance")
+    assert text.startswith("callers of nova.objects.instance.Instance.save"), text
+
+
+def test_a_path_question_keeps_a_module_endpoint(graph):
+    # fetch_image is code-like and callable, but here the module is the other end, not a hint.
+    _seed_two_delete_if_exists(graph)
+    graph.query("MATCH (d:Function {id:'d1'}) CREATE (m:Module {id:'ofu', name:'oslo_utils.fileutils', "
+                "file_path:'oslo_utils/fileutils.py'})-[:HAS_FUNCTION]->(d)")
+    text = ask_mod.ask(graph, "path from fetch_image to oslo_utils.fileutils")
+    assert "path" in text.splitlines()[0], text
+
+
+@pytest.mark.parametrize("phrase", ["not in nova", "except in nova", "excluding anything in nova"])
+def test_ask_does_not_narrow_on_a_place_excluded_a_few_words_back(graph, phrase):
+    _seed_two_delete_if_exists(graph)
+    text = ask_mod.ask(graph, f"who calls delete_if_exists {phrase}")
+    assert "matches 2 symbols" in text, text
+
+
+def test_a_path_question_keeps_the_module_the_other_end_lives_in(graph):
+    # fetch_image lives in images, yet "images" is the path's other end, not a hint about it
+    _seed_two_delete_if_exists(graph)
+    text = ask_mod.ask(graph, "path from fetch_image to images")
+    assert "path" in text.splitlines()[0] and not text.startswith("no path"), text
+    assert "fetch_image" in text and "images" in text, text
+
+
+@pytest.mark.parametrize("q1, q2, place", [
+    ("geo::detail::area", "geo::util::area", "detail"),
+    ("com.geo.Detail#area", "com.geo.Util#area", "com.geo.Detail"),
+    ("Geo\\Detail\\area", "Geo\\Util\\area", "Detail"),
+])
+def test_ask_narrows_on_a_place_in_any_language_s_qualified_names(graph, q1, q2, place):
+    graph.query("CREATE (:Function {id:'a1', name:'area', qualified_name:$q1, signature:'area()', line_start:1}), "
+                "(:Function {id:'a2', name:'area', qualified_name:$q2, signature:'area()', line_start:2})",
+                {"q1": q1, "q2": q2})
+    text = ask_mod.ask(graph, f"who calls area in {place}")
+    assert text.startswith(f"callers of {q1}"), text
+
+
+@pytest.mark.parametrize("label", ["Namespace", "Crate"])
+def test_ask_never_answers_for_a_namespace_or_crate_named_in_passing(graph, label):
+    graph.query(f"CREATE (:{label} {{id:'ns', name:'geo', qualified_name:'geo'}}), "
+                "(:Function {id:'a1', name:'area', qualified_name:'geo::detail::area', signature:'area()', line_start:1}), "
+                "(:Function {id:'a2', name:'area', qualified_name:'geo::util::area', signature:'area()', line_start:2})")
+    text = ask_mod.ask(graph, "who calls area in geo")
+    assert "geo::detail::area" in text and "geo::util::area" in text, text
+
+
+def test_ask_narrows_when_the_question_also_holds_a_node_id(graph):
+    # an id names a node, not a place: it must not block narrowing on "in oslo.utils"
+    _seed_two_delete_if_exists(graph)
+    text = ask_mod.ask(graph, "who calls delete_if_exists in oslo.utils, was python://stale/node")
+    assert text.startswith("callers of oslo_utils.fileutils.delete_if_exists"), text
+
+
+def test_ask_answers_for_a_namespace_asked_about_while_a_function_is_excluded(graph):
+    graph.query("CREATE (:Namespace {id:'ns', name:'geo', qualified_name:'geo'}), "
+                "(:Function {id:'a1', name:'area', qualified_name:'geo::detail::area', signature:'area()', line_start:1}), "
+                "(:Function {id:'a2', name:'area', qualified_name:'geo::util::area', signature:'area()', line_start:2})")
+    text = ask_mod.ask(graph, "what does `geo` call, not `area`?")
+    assert text.splitlines()[0].startswith("callees of geo  Namespace"), text
+
+
+@pytest.mark.parametrize("place", ["nova.utils", "`nova.utils`", "(nova.utils)", "'nova.utils'"])
+def test_ask_does_not_narrow_on_where_the_callers_are(graph, place):
+    # "from nova.utils" says where the callers sit, not which delete_if_exists is meant
+    _seed_two_delete_if_exists(graph)
+    text = ask_mod.ask(graph, f"who calls delete_if_exists from {place}")
+    assert "matches 2 symbols" in text, text
+
+
+def test_ask_answers_for_a_module_named_as_code_next_to_an_unrelated_function(graph):
+    # fetch_image lives in nova.images, so the module is the subject, not a hint about it
+    _seed_two_delete_if_exists(graph)
+    graph.query("CREATE (:Module {id:'ofu', name:'oslo_utils.fileutils', file_path:'oslo_utils/fileutils.py'})")
+    first = ask_mod.ask(graph, "show usage of `oslo_utils.fileutils` for fetch_image").splitlines()[0]
+    assert "oslo_utils.fileutils" in first and "fetch_image" not in first, first
+
+
+def test_a_path_question_does_not_take_a_file_name_as_a_place_for_its_stem(graph):
+    _seed_two_delete_if_exists(graph)
+    text = ask_mod.ask(graph, "path from fetch_image in images.py to images")
+    assert "path" in text.splitlines()[0] and not text.startswith("no path"), text
+
+
+def test_ask_answers_for_a_module_whose_function_shares_the_question_s_verb(graph):
+    # `usage` is the question's verb and also a function inside the module: the module, named
+    # without a place cue, is still the subject; "in <module>" still makes it a place.
+    graph.query("CREATE (m:Module {id:'m', name:'oslo_utils.fileutils', file_path:'oslo_utils/fileutils.py'}), "
+                "(u:Function {id:'u', name:'usage', qualified_name:'oslo_utils.fileutils.usage', "
+                "signature:'usage()', line_start:3}), (m)-[:HAS_FUNCTION]->(u)")
+    first = ask_mod.ask(graph, "show usage of oslo_utils.fileutils").splitlines()[0]
+    assert "oslo_utils.fileutils" in first and "usage()" not in first, first
+    text = ask_mod.ask(graph, "who calls usage in oslo_utils.fileutils")
+    assert text.startswith("callers of oslo_utils.fileutils.usage"), text
+
+
+def test_ask_ignores_place_words_inside_a_node_id(graph):
+    _seed_two_delete_if_exists(graph)
+    text = ask_mod.ask(graph, "who calls delete_if_exists from nova.utils, see python://nova.utils/module/utils.func.other()")
+    assert "matches 2 symbols" in text, text
+
+
+def test_ask_takes_a_backticked_module_after_in_as_a_place(graph):
+    graph.query("CREATE (m:Module {id:'m', name:'oslo_utils.fileutils', file_path:'oslo_utils/fileutils.py'}), "
+                "(u:Function {id:'u', name:'usage', qualified_name:'oslo_utils.fileutils.usage', "
+                "signature:'usage()', line_start:3}), (m)-[:HAS_FUNCTION]->(u)")
+    text = ask_mod.ask(graph, "who calls usage in `oslo_utils.fileutils`")
+    assert text.startswith("callers of oslo_utils.fileutils.usage"), text
+
+
+def test_a_path_question_keeps_an_end_also_named_as_a_place(graph):
+    _seed_two_delete_if_exists(graph)
+    text = ask_mod.ask(graph, "path from fetch_image in images to images")
+    assert "path" in text.splitlines()[0] and not text.startswith("no path"), text
+
+
+def test_ask_ignores_an_exclusion_word_inside_a_node_id(graph):
+    _seed_two_delete_if_exists(graph)
+    text = ask_mod.ask(graph, "who calls delete_if_exists in oslo.utils; see python://not/oslo.utils/module/other()")
+    assert text.startswith("callers of oslo_utils.fileutils.delete_if_exists"), text
+
+
+def test_a_path_question_narrows_one_end_by_its_place(graph):
+    # the other end (fetch_image) is code-like but no location: it must not block "in oslo.utils"
+    _seed_two_delete_if_exists(graph)
+    text = ask_mod.ask(graph, "path from fetch_image to delete_if_exists in oslo.utils")
+    assert "path" in text.splitlines()[0] and not text.startswith("no path"), text
+    assert "oslo_utils/fileutils.py" in text, text
+
+
+@pytest.mark.parametrize("tail", ["in oslo.utils or fetch_image", "in oslo.utils or other.module",
+                                  "in oslo.utils, excluding other.module"])
+def test_ask_does_not_narrow_past_an_alternative_or_excluded_name_that_matches_nothing(graph, tail):
+    _seed_two_delete_if_exists(graph)
+    text = ask_mod.ask(graph, f"who calls delete_if_exists {tail}")
+    # "or fetch_image" may make fetch_image (a real, unique symbol) the subject; what must not
+    # happen is narrowing delete_if_exists to the oslo.utils one.
+    assert not text.startswith("callers of oslo_utils.fileutils.delete_if_exists"), text
+    if "fetch_image" not in tail:
+        assert "matches 2 symbols" in text, text
+
+
+@pytest.mark.parametrize(("container", "callee", "question"), [
+    # C++: a union holds methods; the calls go to them
+    ("(:Union {id:'cpp://U', name:'MyUnion'})", "Method", "who calls Save in MyUnion"),
+    # C#: an optional root Solution holds Projects, never calls anything
+    ("(:Solution {id:'csharp://MySolution', name:'MySolution'})", "Method", "who calls Save in MySolution"),
+    # Oracle: a Schema holds procedures, never calls anything
+    ("(:Schema {id:'oracle://HR', name:'HR'})", "Procedure", "who calls Save in HR"),
+    # Oracle: a Database holds Schemas
+    ("(:Database {id:'oracle://db/PROD', name:'PROD'})", "Procedure", "who calls Save in PROD"),
+])
+def test_ask_never_answers_for_a_solution_or_schema_when_the_named_callable_is_ambiguous(
+        graph, container, callee, question):
+    graph.query(
+        f"""
+        CREATE {container},
+               (:{callee} {{id:'s1', name:'Save', qualified_name:'Shop.Orders.Save', signature:'Save()', line_start:3}}),
+               (:{callee} {{id:'s2', name:'Save', qualified_name:'Shop.Users.Save', signature:'Save()', line_start:9}})
+        """
+    )
+    text = ask_mod.ask(graph, question)
+    assert "matches 2 symbols" in text, text
+
+
+def test_ask_does_not_narrow_a_symbol_lookup_that_hit_its_row_cap(graph):
+    # The name lookup returns at most SYMBOL_LOOKUP_LIMIT rows. When it is full, one match for the
+    # place among them proves nothing: another `save` in pkg7 may be past the cap.
+    cap = ask_mod.gq.SYMBOL_LOOKUP_LIMIT
+    graph.query(
+        "UNWIND range(0, $n - 1) AS i "
+        "CREATE (:Function {id: 'f' + toString(i), name: 'save', qualified_name: 'pkg' + toString(i) + '.save', "
+        "signature: 'save()', line_start: 1})",
+        {"n": cap},
+    )
+    text = ask_mod.ask(graph, "who calls save in pkg7")
+    assert not text.startswith("callers of pkg7.save"), text
+    assert f"matches at least {cap} symbols" in text, text
+
+
+def test_ask_does_not_answer_for_the_one_callable_a_capped_lookup_happened_to_return(graph):
+    # The lookup filled its cap with non-callables and one callable: preferring callables leaves
+    # one hit, but another `save` function may be past the cap, so that one proves nothing.
+    cap = ask_mod.gq.SYMBOL_LOOKUP_LIMIT
+    graph.query("CREATE (:Function {id: 'fn', name: 'save', qualified_name: 'pkg.a.save', "
+                "signature: 'save()', line_start: 1})")
+    graph.query(
+        "UNWIND range(1, $n) AS i "
+        "CREATE (:Module {id: 'm' + toString(i), name: 'save', qualified_name: 'pkg' + toString(i) + '.save'})",
+        {"n": cap},
+    )
+    # the case under test: the function is among the capped rows (LIMIT has no ORDER BY)
+    assert "fn" in {n.properties["id"] for n in ask_mod.gq.find_symbol(graph, "save")}
+    text = ask_mod.ask(graph, "who calls save")
+    assert not text.startswith("callers of"), text
+    assert f"matches at least {cap} symbols" in text, text
+
+
+def test_ask_uses_a_class_named_as_a_place_to_pick_the_method(graph):
+    # `in Store` says where save lives: a Class holds methods and has no CALLS edges of its own,
+    # so it is a place here, not the subject ("callers of Store": none).
+    graph.query(
+        """
+        CREATE (:Class {id:'c1', name:'Store', qualified_name:'pkg.svc.Store', line_start:1}),
+               (:Class {id:'c2', name:'Cache', qualified_name:'pkg.svc.Cache', line_start:20}),
+               (:Method {id:'s1', name:'save', qualified_name:'pkg.svc.Store.save', signature:'save()', line_start:3}),
+               (:Method {id:'s2', name:'save', qualified_name:'pkg.svc.Cache.save', signature:'save()', line_start:22})
+        """
+    )
+    text = ask_mod.ask(graph, "who calls save in Store")
+    assert text.startswith("callers of pkg.svc.Store.save"), text
