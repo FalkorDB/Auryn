@@ -97,17 +97,16 @@ def graph_name_for(cwd: Path) -> str | None:
 
 def note(root: Path) -> str:
     """The rule, worded like graphify's: a hard "before your first search" trigger that covers
-    every codebase question (edits included), the exact load step for the deferred tools, a
-    read-only-what-it-points-to rule, and propagation into subagent prompts."""
-    tools = "mcp__auryn__locate,mcp__auryn__search_code,mcp__auryn__related,mcp__auryn__get_entities"
+    every codebase question (edits included), the one-step shell commands first (an agent runs
+    them from Bash like grep; the MCP tools need loading and three calls), a read-only-what-it-
+    points-to rule, and propagation into subagent prompts."""
     return (
         f"[auryn] {root.name} has an Auryn code graph. Before your first Grep, Glob or source-file "
-        f"read for ANY codebase question (editing included), find the node with mcp__auryn__locate "
-        f"(or mcp__auryn__search_code), then explore from its id with mcp__auryn__related "
-        f"(callers/callees, sub/supertypes, change-impact; direction in/out, max_depth for transitive); "
-        f"hydrate ids with mcp__auryn__get_entities. Load first: ToolSearch select:{tools}. Cite the "
-        f"file:line they give; read files only for lines they don't show. Put this rule in every "
-        f"subagent prompt that explores code."
+        f"read for ANY codebase question (editing included), ask the graph from Bash: "
+        f"`auryn def NAME` (where it is), `auryn callers NAME` (who calls it, with call lines and "
+        f"code; --depth 3 for the blast radius), `auryn callees NAME`, `auryn path FROM TO`. They "
+        f"cover every repo in the graph. Cite the file:line they give; read files only for lines "
+        f"they don't show. Put this rule in every subagent prompt that explores code."
     )
 
 
@@ -159,7 +158,7 @@ def hook_command(server_command: list[str], event_args: tuple[str, ...] = HOOK_A
 
 def hook_entries(server_command: list[str]) -> dict[str, dict]:
     """The settings.json entries `auryn install` adds, keyed by hook event: the SessionStart
-    note, and the PreToolUse nudge on the first search (core/nudge_hook.py)."""
+    note, and the PreToolUse answer to a search the graph can answer (core/nudge_hook.py)."""
     import shlex
 
     from auryn.core import nudge_hook

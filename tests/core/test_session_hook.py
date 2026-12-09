@@ -79,7 +79,7 @@ def test_never_fails_on_a_corrupt_config(tmp_path):
     assert proc.returncode == 0 and proc.stdout == ""
 
 
-def test_prints_a_short_note_naming_related_for_an_indexed_repo(tmp_path):
+def test_prints_a_short_note_naming_the_cli_for_an_indexed_repo(tmp_path):
     repo = _repo(tmp_path / "indexed")
     register_repo(RepoRegistration(local_dir=str(repo.resolve())))
 
@@ -88,7 +88,7 @@ def test_prints_a_short_note_naming_related_for_an_indexed_repo(tmp_path):
     # worded as a rule with a trigger, the load step, and subagent propagation
     assert "Before your first Grep, Glob or source-file read for ANY codebase question" in note
     assert "editing included" in note
-    assert "ToolSearch select:mcp__auryn__locate,mcp__auryn__search_code,mcp__auryn__related,mcp__auryn__get_entities" in note
+    assert "`auryn callers NAME`" in note and "`auryn def NAME`" in note and "`auryn path FROM TO`" in note
     assert "every subagent prompt" in note
 
     proc = _run_hook(json.dumps({"cwd": str(repo)}), tmp_path / "auryn-home")
@@ -102,7 +102,7 @@ def test_a_linked_worktree_finds_its_main_checkouts_graph(tmp_path):
     sub = tmp_path / "wt" / "deep"
     sub.mkdir()
 
-    assert "mcp__auryn__related" in session_hook.session_start(json.dumps({"cwd": str(sub)}))
+    assert "auryn callers" in session_hook.session_start(json.dumps({"cwd": str(sub)}))
     # the MCP server resolves the same graph (instead of an empty per-worktree one)
     assert session_hook.graph_name_for(sub) == "custom-graph"
     assert session_hook.graph_name_for(_repo(tmp_path / "other")) is None

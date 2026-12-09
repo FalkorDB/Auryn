@@ -881,10 +881,10 @@ def test_session_note_survives_a_reinstall(tmp_path, monkeypatch):
     do_install(Backend(mode="local"), adapters=[], server_command=["x"])
     register_repo(RepoRegistration(local_dir=str(repo.resolve())))
     event = json.dumps({"cwd": str(repo)})
-    assert "mcp__auryn__related" in session_hook.session_start(event)
+    assert "auryn callers" in session_hook.session_start(event)
 
     do_install(Backend(mode="local"), adapters=[_FakeAgent()], server_command=["x"])
-    assert "mcp__auryn__related" in session_hook.session_start(event)
+    assert "auryn callers" in session_hook.session_start(event)
 
 
 def test_claude_code_register_adds_both_session_hooks_and_deregister_removes_them(tmp_path):
