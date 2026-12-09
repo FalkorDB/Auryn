@@ -27,17 +27,30 @@ Then ask Claude a structural question, for example "What breaks if I change the 
 
 The plugin runs the same Auryn as `auryn install` and reads the same settings file, `~/.auryn/config.toml`. Where Auryn was never set up, that means the defaults: a local FalkorDB that ships with the plugin, a resync after each commit, and no GitHub metadata. If you set Auryn up earlier with `auryn install`, the plugin uses what you chose then, including a remote FalkorDB server and GitHub metadata collection if you picked them.
 
-If you set Auryn up with `auryn install`, also remove what it added to Claude Code. Otherwise Claude Code loads two copies of the server, and Auryn's hooks point Claude at tool names the plugin doesn't use. If you edited `~/.claude/skills/auryn/SKILL.md`, back it up first: the plugin brings its own copy, and these commands delete that one.
+If you set Auryn up with `auryn install`, also remove what it added to Claude Code. Otherwise Claude Code loads two copies of the server, and Auryn's hooks point Claude at tool names the plugin doesn't use. First the server:
 
 ```bash
 claude mcp remove -s user auryn
-if [ ! -L ~/.claude/skills/auryn ]; then
-  rm -f ~/.claude/skills/auryn/SKILL.md
-  rmdir ~/.claude/skills/auryn 2>/dev/null || true
-fi
 ```
 
-The `if` skips the skill folder when it is a link to a folder of your own, as `auryn uninstall` does.
+Then the skill. `auryn install` copied it to a folder and recorded that folder in `~/.auryn/config.toml`. This command removes it the way `auryn uninstall` does: it reads the recorded folder, deletes the skill's `SKILL.md` there and then the folder if that leaves it empty. It keeps any other file in the folder, and leaves the folder alone if it is a link to a folder of your own. If Auryn recorded no skill, it deletes nothing. If you edited that `SKILL.md`, back it up first; the plugin brings its own copy.
+
+```bash
+uvx --python 3.12 --from "falkordb-auryn[embedded]==0.8.21" python -P - <<'EOF'
+from pathlib import Path
+from auryn.core.agents import _remove_skill
+from auryn.core.app_config import load_config
+folders = [Path(a.skill_path) for a in load_config().agents if a.name == "claude-code" and a.skill_path]
+for folder in folders:
+    if folder.is_symlink():
+        print(f"Kept {folder}: it links to a folder of your own")
+    else:
+        _remove_skill(folder)
+        print(f"Removed Auryn's skill from {folder}")
+if not folders:
+    print("auryn install recorded no Claude Code skill: nothing to remove")
+EOF
+```
 
 Then open `~/.claude/settings.json` (`$CLAUDE_CONFIG_DIR/settings.json` if you set `CLAUDE_CONFIG_DIR`) and delete Auryn's two hooks: the `SessionStart` and `PreToolUse` entries whose command runs `auryn hook session-start` or `auryn hook pre-tool-use`. Leave other hooks as they are.
 
