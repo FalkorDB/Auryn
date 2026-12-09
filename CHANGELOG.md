@@ -187,6 +187,12 @@ All notable changes to Auryn are documented here. The format is based on
   cross the dispatch to the concrete body with no new parameters. On gh CLI this bridges 2,627 edges
   (2,305 into vendored deps); the govulncheck chain `grpc.DialContext → golang.org/x/net
   http2.Framer.ReadFrame` now resolves end-to-end.
+- **Claude Code plugin (#825).** `/plugin marketplace add FalkorDB/Auryn` then
+  `/plugin install auryn@auryn` installs Auryn in Claude Code with no `pip install` and no
+  `auryn install`. The plugin in `claude-plugin/` runs the MCP server with `uvx`, pinned to an
+  exact `falkordb-auryn` release, and ships the packaged skill. It reads the same
+  `~/.auryn/config.toml` as `auryn install`. The packaged skill now names both tool prefixes:
+  `mcp__auryn__*` after `auryn install` and `mcp__plugin_auryn_auryn__*` from the plugin.
 
 ### Fixed
 - **Python: `@mock.patch(...)` test decorators are no longer read as HTTP PATCH endpoints.** The route parser took any verb-named attribute call as a route, so `@mock.patch("nova.utils.execute")` became an `APIEndpoint` `PATCH nova.utils.execute`, and an OpenStack graph got hundreds of them. A verb decorator called directly on a test double (`mock`, `unittest.mock`, `mocker`, `respx`, `respx_mock`, `requests_mock`, `httpx_mock`, or a `self.` or `cls.` attribute with one of those names) is skipped, and a dotted Python name like `"pkg.mod.func"` is not taken as a `PATCH` route path. Names match whole, and only the immediate receiver counts, so `mock_app.get`, `api_mock.get`, `mock.router.get` and `api.mock.get` keep their routes, as does a path without a leading slash (`"{item_id}"`, `"items.json"` on a non-PATCH verb) that a router prefix completes.
