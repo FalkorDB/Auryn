@@ -26,7 +26,9 @@ started on demand); the default graph is one per repository/directory.
 
 ### `install`
 Set up Auryn on this machine: choose a FalkorDB backend and register the MCP server with
-every detected agent (e.g. Claude Code).
+every detected agent (e.g. Claude Code). For Claude Code it also installs the skill, the
+SessionStart/PreToolUse hooks and a rule block in the user's `CLAUDE.md` pointing at
+`auryn def/callers/callees/path` (all removed by `uninstall`).
 - `--backend local|remote` — bundled falkordb-lite vs. an existing server (prompted if omitted).
 - `--host/--port/--username/--password/--ssl` — the remote server (with `--backend remote`).
 - `--trigger manual|commit|save` — how the graph is kept fresh after an edit (prompted if omitted).

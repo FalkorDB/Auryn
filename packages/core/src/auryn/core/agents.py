@@ -78,10 +78,11 @@ def _remove_skill(dest: Path) -> None:
 # ── Claude Code (CLI-based) ───────────────────────────────────────────────────
 class ClaudeCode:
     """Claude Code integration via its `claude mcp` CLI, plus two user-level hooks in
-    ~/.claude/settings.json, both silent outside indexed repos: SessionStart
+    ~/.claude/settings.json, both silent outside indexed repos, and a rule block in ~/.claude/CLAUDE.md
+    pointing at the `auryn def/callers/callees/path` commands (core/claude_rules.py): SessionStart
     (`auryn hook session-start`, core/session_hook.py) states the use-`ask`-first rule, and
-    PreToolUse (`auryn hook pre-tool-use`, core/nudge_hook.py) nudges once on the first search
-    that names a symbol or file in the graph."""
+    PreToolUse (`auryn hook pre-tool-use`, core/nudge_hook.py) answers a search that names a
+    symbol or file in the graph with the graph's own answer (location, callers, call lines)."""
 
     name = "claude-code"
 
@@ -120,6 +121,27 @@ class ClaudeCode:
             _write_config(path, session_hook.add_to_settings(data, session_hook.hook_entries(server_command)))
         except Exception as e:  # noqa: BLE001
             logger.warning("Skipped the Claude Code session hooks (%s): %s", path, e)
+
+    def _rules_path(self) -> Path:
+        """The user-level CLAUDE.md of the same profile the hooks go to (see _settings)."""
+        return self._settings().parent / "CLAUDE.md"
+
+    def _install_rules(self) -> None:
+        """Add the Auryn rule block to the user's CLAUDE.md (core/claude_rules.py). Best-effort."""
+        from auryn.core import claude_rules
+
+        try:
+            claude_rules.install(self._rules_path())
+        except (OSError, UnicodeDecodeError) as e:
+            logger.warning("Skipped the Claude Code rule block (%s): %s", self._rules_path(), e)
+
+    def _remove_rules(self) -> None:
+        from auryn.core import claude_rules
+
+        try:
+            claude_rules.uninstall(self._rules_path())
+        except (OSError, UnicodeDecodeError) as e:
+            logger.warning("Skipped removing the Claude Code rule block (%s): %s", self._rules_path(), e)
 
     def _remove_hook(self) -> None:
         from auryn.core import session_hook
@@ -209,10 +231,12 @@ class ClaudeCode:
             # and the hooks still install -- they're independent of the skill (install on both paths).
             logger.warning("Kept your own skill at %s (a symlink); the bundled one was not copied", dest)
             self._install_hook(server_command)
+            self._install_rules()
             return AgentRegistration(name=self.name, scope="user", server_name=_SERVER_NAME)
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copytree(_skill_source(), dest, dirs_exist_ok=True)
         self._install_hook(server_command)
+        self._install_rules()
         return AgentRegistration(name=self.name, scope="user", server_name=_SERVER_NAME, skill_path=str(dest))
 
     def deregister(self, reg: AgentRegistration) -> None:
@@ -222,6 +246,7 @@ class ClaudeCode:
         if reg.skill_path:
             _remove_skill(Path(reg.skill_path))
         self._remove_hook()
+        self._remove_rules()
 
 
 # ── OpenAI Codex (CLI-based) ──────────────────────────────────────────────────

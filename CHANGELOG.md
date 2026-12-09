@@ -480,7 +480,7 @@ All notable changes to Auryn are documented here. The format is based on
   several symbols share gets the answer for its 3 most-called symbols instead of a "pick one" list.
   When the shell can't reach the database (Claude Code's sandbox blocks local connections unless
   `sandbox.network.allowLocalBinding` is on), they exit with that reason and point at the MCP tools
-  instead of printing a traceback.
+  instead of printing a traceback; the CLAUDE.md rule says the same.
 - **The PreToolUse hook now answers the search instead of pointing at the graph.** When an agent
   greps for a symbol the graph knows, the hook adds where it is and its callers (else callees),
   grouped by file with each call line and its code -- across every repo in the graph, which a grep
@@ -488,6 +488,10 @@ All notable changes to Auryn are documented here. The format is based on
   keep coming after the agent has used an auryn tool; the lookup budget is 1.5 s (was 0.8 s, which
   a cold start could miss). In benchmark runs agents read the old one-line pointer, often loaded
   the auryn tools, and grepped anyway.
+- **`auryn install` adds a rule block to the user's Claude Code `CLAUDE.md`** (fenced by markers,
+  refreshed on re-install, removed on uninstall): for a structural question in an indexed folder,
+  run the `auryn` commands before grepping. The SessionStart note and the hook's answers now point
+  at the same commands. Claude Code follows CLAUDE.md as instructions; a hook note reads as a hint.
 - **Third-party notices for the viewer's VivaGraphJS bundle.** The full licenses of the libraries
   bundled into `vivagraph.min.js` (ngraph.*, w-gl, amator) now ship next to it in `auryn-core`, a new
   `THIRD_PARTY_NOTICES.md` lists the vendored code, and the README credits VivaGraphJS by Andrei Kashcha.
