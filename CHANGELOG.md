@@ -473,6 +473,10 @@ All notable changes to Auryn are documented here. The format is based on
   read `+3 more (0 direct; starlette/requests.py x2)`, and agents took it as two callers in that
   file. It now reads `+3 more (none direct, all 2+ hops away; ...)`. A caller's extra call lines read
   `(+1 more call at L178)` rather than `(+1: L178)`, since the code shown is only the first call's.
+- **Query the graph from the shell: `auryn def`, `auryn callers`, `auryn callees`, `auryn path`.**
+  The compact answers the MCP tools give, as one-step commands an agent runs from Bash like grep
+  (no tool loading, no three-call chain). The graph is the one indexed for the current folder or
+  any folder above it, so `cd repo && auryn callers X` works in a folder of several repos.
 - **Third-party notices for the viewer's VivaGraphJS bundle.** The full licenses of the libraries
   bundled into `vivagraph.min.js` (ngraph.*, w-gl, amator) now ship next to it in `auryn-core`, a new
   `THIRD_PARTY_NOTICES.md` lists the vendored code, and the README credits VivaGraphJS by Andrei Kashcha.

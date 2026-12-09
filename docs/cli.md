@@ -207,6 +207,20 @@ sizes — visibility into how well the graph is being used. Reads the local usag
 
 ## Use the graph
 
+### `def <name>` / `callers <name>` / `callees <name>` / `path <from> <to>`
+
+Ask the graph from the shell -- the same compact answers the MCP tools give, in one step, so an
+agent can run them from Bash like grep. The graph is the one indexed for the current folder or the
+nearest indexed folder above it (`--graph NAME` to pick another).
+
+- `auryn def NAME` -- where symbols named like NAME are defined (file:line, signature).
+- `auryn callers NAME [--depth N]` -- each caller under its file, with the call line and its code;
+  `--depth 3` for callers of callers (blast radius). Across every repo the graph holds.
+- `auryn callees NAME [--depth N]` -- what NAME calls, with the call lines.
+- `auryn path FROM TO` -- the shortest call chain (else any-edge, else undirected path).
+
+`--tests` includes test code (hidden by default); `--budget` sets the answer size in tokens.
+
 ### `mcp`
 Serve an MCP server exposing curated, read-only-by-default tools over one graph (stdio transport) —
 the agent access layer. `--graph-name` (default: one per repo, from `CLAUDE_PROJECT_DIR`/cwd) +

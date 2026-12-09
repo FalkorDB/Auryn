@@ -406,6 +406,129 @@ def _graph_of(folder) -> str:
     return reg.graph_name if reg and reg.graph_name else default_graph_name(folder)
 
 
+# -- graph queries from the shell --------------------------------------------------------------
+# The same compact answers the MCP tools give, as plain commands an agent runs from Bash like grep:
+# no tool loading, one step, file:line in the output. The graph is the one indexed for the current
+# folder or the nearest indexed folder above it (a session in a folder of several repos runs
+# `cd repo && auryn callers X`), else --graph.
+
+_QUERY_BUDGET = 1200  # tokens: about a screen, the size of a useful grep
+
+
+def _query_graph(graph_name: str | None):
+    """(graph, name) for --graph, else the indexed folder containing the current directory."""
+    from pathlib import Path
+
+    from auryn.core.app_config import load_config
+    from auryn.core.session_hook import graph_name_for
+
+    if not graph_name:
+        here = Path.cwd().resolve()
+        graph_name = graph_name_for(here)
+        if not graph_name:
+            registered = {}
+            for r in load_config().repos:
+                try:
+                    registered[Path(r.local_dir).resolve()] = r
+                except OSError:
+                    continue
+            for d in (here, *here.parents):
+                if d in registered:
+                    from auryn.core.project import default_graph_name
+
+                    graph_name = registered[d].graph_name or default_graph_name(d)
+                    break
+    if not graph_name:
+        raise click.ClickException(
+            "no Auryn graph for this folder or any folder above it -- index it with "
+            "`auryn ingest dir .`, or pass --graph NAME")
+    client = connect_client(_resolve_connection(None, None, None, None, False))
+    graphs = client.list_graphs()
+    if graph_name not in graphs:
+        raise click.ClickException(f"graph {graph_name!r} doesn't exist on the configured backend")
+    return client.select_graph(graph_name), graph_name
+
+
+def _query_out(fn) -> None:
+    from auryn.core.compact import SymbolNotFound
+
+    try:
+        click.echo(fn())
+    except SymbolNotFound as e:
+        raise click.ClickException(str(e)) from None
+
+
+_graph_opt = click.option("--graph", "graph_name", default=None,
+                          help="Graph to query. Default: the graph of the indexed folder you're in.")
+_tests_opt = click.option("--tests", "include_tests", is_flag=True, default=False,
+                          help="Include callers/callees in test code (hidden by default).")
+_budget_opt = click.option("--budget", default=_QUERY_BUDGET, type=int, show_default=True,
+                           help="Answer size in tokens; raise it to see more.")
+
+
+@cli.command("def")
+@click.argument("name")
+@click.option("--kind", default=None, help="Only this node label, e.g. Function, Class, Method.")
+@_graph_opt
+@_tests_opt
+@_budget_opt
+def def_cmd(name, kind, graph_name, include_tests, budget) -> None:
+    """Where NAME is defined: file:line and signature of each symbol named like it (from the code
+    graph, across every repo it holds)."""
+    from auryn.core import compact
+
+    graph, _ = _query_graph(graph_name)
+    _query_out(lambda: compact.locate(graph, name, kind, include_tests=include_tests, budget=budget))
+
+
+def _calls_cmd(direction: str):
+    @click.argument("name")
+    @click.option("--depth", default=1, type=int, show_default=True,
+                  help="Hops to follow: 2 = callers of callers (or callees of callees), and so on.")
+    @_graph_opt
+    @_tests_opt
+    @_budget_opt
+    def cmd(name, depth, graph_name, include_tests, budget) -> None:
+        from auryn.core import compact
+
+        graph, _ = _query_graph(graph_name)
+        _query_out(lambda: compact.calls(graph, name, direction, max_depth=max(1, depth),
+                                         include_tests=include_tests, budget=budget))
+
+    return cmd
+
+
+cli.command("callers", help=(
+    "Who calls NAME: each caller under its file with the call line and its code (static call graph, "
+    "across every repo the graph holds). --depth 3 for the transitive blast radius."))(_calls_cmd("callers"))
+cli.command("callees", help=(
+    "What NAME calls: each callee with its file:line, and the call lines in NAME's own file. "
+    "--depth 3 to follow further."))(_calls_cmd("callees"))
+
+
+@cli.command("path")
+@click.argument("source")
+@click.argument("target")
+@_graph_opt
+def path_cmd(source, target, graph_name) -> None:
+    """How SOURCE reaches TARGET: the shortest call chain (else any-edge, else undirected path),
+    each step with its file:line."""
+    from auryn.core import ask, compact
+
+    graph, _ = _query_graph(graph_name)
+
+    def run() -> str:
+        ends = []
+        for ref in (source, target):
+            hit, ambiguous = compact.resolve(graph, ref, prefer_callable=False)
+            if ambiguous:
+                return ambiguous
+            ends.append(hit)
+        return ask.path_answer(graph, ends[0], ends[1], None)
+
+    _query_out(run)
+
+
 @cli.command("impact")
 @click.option("--base", default=None, help="Base git ref (e.g. origin/main). With --head, diffs base..head; alone, base vs the working tree.")
 @click.option("--head", default=None, help="Head git ref (use with --base).")
