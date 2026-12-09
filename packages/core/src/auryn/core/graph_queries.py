@@ -849,7 +849,11 @@ def related(
     subtypes over EXTENDS/IMPLEMENTS, upstream/what-breaks-if-it-changes), "out" (nodes
     node_id points at -- callees, supertypes, downstream), or "both". Minimal node
     records (serialize_node_min); hydrate ids with get_entities. None if node_id is
-    unknown; `truncated` set if either direction hit `limit`."""
+    unknown; `truncated` set if either direction hit `limit`.
+
+    Callers (`direction="in"`, `edge_types=["CALLS"]`) also cross interface / base-class
+    dispatch: a call written against `IFileService.readFile` runs `FileService.readFile`,
+    so its caller counts (marked `via_dispatch`). See `_callers_across_dispatch`."""
     center = node_summary(graph, node_id)
     if center is None:
         return None
@@ -857,6 +861,9 @@ def related(
         raise ValueError(f"direction must be 'in', 'out', or 'both', got {direction!r}")
     if not 1 <= max_depth <= MAX_ALLOWED_DEPTH:
         raise ValueError(f"max_depth must be between 1 and {MAX_ALLOWED_DEPTH}, got {max_depth!r}")
+
+    if direction == "in" and edge_types and {str(t).upper() for t in edge_types} == {"CALLS"}:
+        return _callers_across_dispatch(graph, center, node_id, max_depth, limit)
 
     tp = (":" + _validated_rel_type_pattern(edge_types)) if edge_types else ""
     specs: list[tuple[str, str]] = []
@@ -892,6 +899,82 @@ def related(
         "center": center,
         "direction": direction,
         "edge_types": list(edge_types) if edge_types else "any",
+        "max_depth": max_depth,
+        "related": related_nodes,
+        "total": len(related_nodes),
+        "truncated": truncated,
+    }
+
+
+_DISPATCH_CHUNK = 2000
+# The method(s) a call may have been written against when it runs `n`: the interface or base-class
+# method of the same name on a type n's owner IMPLEMENTS/EXTENDS (TS/Java/C#/Rust type-level edges),
+# plus a method-level IMPLEMENTS edge where the deep pass writes one (Go). A call through an
+# interface-typed receiver resolves to that method, not to `n`, so its callers are callers of `n` too.
+# A constructor is never dispatched: a caller of the base constructor (every subclass's `super()`) does
+# not reach a subclass constructor. Ancestors are collected (DISTINCT) before their methods are scanned --
+# matching the whole ancestor path and methods in one pattern is ~200x slower on a large class graph.
+_NOT_DISPATCHED = ["constructor", "__init__", "<init>"]
+_DISPATCH_SOURCES = (
+    "MATCH (n:Entity) WHERE n.id IN $ids AND NOT n.name IN $ctors "
+    "MATCH (o)-[:HAS_METHOD]->(n) WITH DISTINCT o, n "
+    "MATCH (o)-[:IMPLEMENTS|EXTENDS*1..4]->(t) WITH DISTINCT t, n "
+    "MATCH (t)-[:HAS_METHOD]->(s) WHERE s.name = n.name AND s <> n RETURN DISTINCT s.id "
+    "UNION MATCH (n:Entity) WHERE n.id IN $ids MATCH (n)-[:IMPLEMENTS]->(s) RETURN DISTINCT s.id"
+)
+_CALLERS_OF = "MATCH (n:Entity) WHERE n.id IN $ids MATCH (m)-[:CALLS]->(n) RETURN DISTINCT m, n.id"
+
+
+def _callers_across_dispatch(graph: Graph, center: dict, node_id: str, max_depth: int, limit: int) -> dict:
+    """`related(direction="in", edge_types=["CALLS"])`: callers up to `max_depth` levels, where each
+    level also takes the callers of the interface/base methods a reached method implements (see
+    `_DISPATCH_SOURCES`). Crossing to the interface method does not use up a level. A caller found
+    only that way carries `via_dispatch: true`."""
+
+    def _rows(cypher: str, ids: list[str]) -> list:
+        out: list = []
+        for i in range(0, len(ids), _DISPATCH_CHUNK):
+            out.extend(graph.ro_query(cypher, {"ids": ids[i:i + _DISPATCH_CHUNK], "ctors": _NOT_DISPATCHED},
+                                      timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set)
+        return out
+
+    seen: dict[str, dict] = {}
+    visited = {node_id}
+    frontier = [node_id]
+    truncated = False
+    for _ in range(max_depth):
+        if not frontier:
+            break
+        dispatch = {sid for (sid,) in _rows(_DISPATCH_SOURCES, frontier)} - set(frontier)
+        direct_targets = set(frontier)
+        nxt: list[str] = []
+        this_level: set[str] = set()
+        for node, target in _rows(_CALLERS_OF, frontier + sorted(dispatch)):
+            rec = serialize_node_min(node)
+            if rec["id"] in visited:
+                prev = seen.get(rec["id"])
+                if rec["id"] in this_level and prev.get("via_dispatch") and target in direct_targets:
+                    prev.pop("via_dispatch")
+                continue
+            if len(seen) >= limit:
+                truncated = True
+                break
+            rec["direction"] = "in"
+            if target not in direct_targets:
+                rec["via_dispatch"] = True
+            seen[rec["id"]] = rec
+            visited.add(rec["id"])
+            this_level.add(rec["id"])
+            nxt.append(rec["id"])
+        if truncated:
+            break
+        frontier = nxt
+
+    related_nodes = _attach_file_paths(graph, sorted(seen.values(), key=lambda r: (r.get("name") or "")))
+    return {
+        "center": center,
+        "direction": "in",
+        "edge_types": ["CALLS"],
         "max_depth": max_depth,
         "related": related_nodes,
         "total": len(related_nodes),
