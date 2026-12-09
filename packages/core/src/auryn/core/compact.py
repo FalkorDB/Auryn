@@ -532,6 +532,21 @@ def _is_test_node(node) -> bool:
     return is_test(gq.node_file(props), props.get("qualified_name"))
 
 
+def _base_methods(graph, center: Hit, limit: int = 4) -> list[Hit]:
+    """The methods `center` overrides: same-named methods of the classes its class extends or
+    implements (up to 4 levels up), nearest first."""
+    if center.label != "Method" or not center.props.get("name"):
+        return []
+    rows = graph.ro_query(
+        "MATCH (c)-[:HAS_METHOD]->(m:Entity {id: $id}) "
+        "MATCH p = (c)-[:EXTENDS|IMPLEMENTS*1..4]->(a)-[:HAS_METHOD]->(b) "
+        "WHERE b.name = m.name AND b.id <> m.id "
+        "RETURN b, min(length(p)) AS d ORDER BY d LIMIT $limit",
+        {"id": center.id, "limit": limit}, timeout=gq.DEFAULT_QUERY_TIMEOUT_MS,
+    ).result_set
+    return make_hits(graph, [(r[0], {}) for r in rows])
+
+
 def calls(graph, ref: str, direction: str, max_depth: int = 1, *, include_tests: bool = False,
           budget: int | None = None) -> str:
     """Callers (direction="callers") / callees (direction="callees") as compact text (for `ask`)."""
@@ -545,8 +560,32 @@ def calls(graph, ref: str, direction: str, max_depth: int = 1, *, include_tests:
     hits, hidden = _split_tests(hits_from_walk(graph, walk), include_tests)
     flagged = _mark_broken(hits, center, walk["edges"], way)
     with_sites = _attach_call_sites(hits, center, walk["edges"], direction)
+    via_base = []
+    if direction == "callers":
+        # A call through the base class (`self.matches(...)` in BaseRoute, `route.matches(...)`
+        # over a list of routes) resolves to the base method, yet dispatch runs this override:
+        # its callers are this method's callers too, tagged with the base they go through.
+        known = {center.id} | {h.id for h in hits}
+        for base in _base_methods(graph, center):
+            bwalk = gq.walk_levels(graph, base.id, way, max_depth, ("CALLS",),
+                                   limit=gq.DEFAULT_TRAVERSAL_LIMIT, hidden=test_node)
+            bhits, bhidden = _split_tests(hits_from_walk(graph, bwalk), include_tests)
+            bhits = [h for h in bhits if h.id not in known]
+            if not bhits:
+                continue
+            flagged += _mark_broken(bhits, base, bwalk["edges"], way)
+            with_sites += _attach_call_sites(bhits, base, bwalk["edges"], direction)
+            for h in bhits:
+                h.via = f"via {base.short()}"
+                known.add(h.id)
+            hits += bhits
+            hidden += bhidden
+            walk["edges"] += bwalk["edges"]
+            walk["truncated"] = walk["truncated"] or bwalk["truncated"]
+            via_base.append(f"{sum(1 for h in bhits if h.depth == 1)} call it through the base method "
+                            f"{base.qualified} ({base.location()}), which dispatches here [via {base.short()}]")
     noun = "callers" if direction == "callers" else "callees"
-    head = [f"{noun} of {center_line(center)}", _count_line(noun, hits, hidden, max_depth)]
+    head = [f"{noun} of {center_line(center)}", _count_line(noun, hits, hidden, max_depth), *via_base]
     if flagged or max_depth > 1:
         head.append(STATIC_NOTE)
     if with_sites and direction == "callees" and center.path:

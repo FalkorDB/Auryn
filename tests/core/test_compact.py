@@ -435,6 +435,33 @@ def test_flag_edges_and_clean_reach_keep_a_valid_site():
 
 
 
+def test_callers_of_an_override_include_calls_through_its_base_method(graph):
+    """`self.matches(...)` in the base class resolves to BaseRoute.matches, but dispatch runs the
+    override: Route.matches's callers include it, tagged with the base it goes through."""
+    graph.query(
+        """
+        CREATE (m:Module {id:'m', name:'routing', file_path:'pkg/routing.py'}),
+               (base:Class {id:'base', name:'BaseRoute', qualified_name:'pkg.routing.BaseRoute'}),
+               (sub:Class {id:'sub', name:'Route', qualified_name:'pkg.routing.Route'}),
+               (bm:Method {id:'bm', name:'matches', qualified_name:'pkg.routing.BaseRoute.matches', line_start:10}),
+               (sm:Method {id:'sm', name:'matches', qualified_name:'pkg.routing.Route.matches', line_start:30}),
+               (call:Method {id:'call', name:'__call__', qualified_name:'pkg.routing.BaseRoute.__call__',
+                             line_start:12, source:'def __call__(self, s):\\n    m = self.matches(s)'}),
+               (direct:Function {id:'direct', name:'use', qualified_name:'pkg.routing.use', line_start:50})
+        CREATE (m)-[:DEFINES]->(base), (m)-[:DEFINES]->(sub), (m)-[:HAS_FUNCTION]->(direct),
+               (base)-[:HAS_METHOD]->(bm), (base)-[:HAS_METHOD]->(call), (sub)-[:HAS_METHOD]->(sm),
+               (sub)-[:EXTENDS]->(base),
+               (call)-[:CALLS {lines:[13]}]->(bm), (direct)-[:CALLS {lines:[51]}]->(sm)
+        """
+    )
+    out = compact.calls(graph, "Route.matches", "callers")
+    assert "2 callers" in out
+    assert "1 call it through the base method pkg.routing.BaseRoute.matches" in out
+    assert "BaseRoute.__call__" in out and "[via BaseRoute.matches]" in out
+    assert "call L13: m = self.matches(s)" in out
+    # the base method's own callers are unchanged (no reverse fan-out to overrides)
+    assert "via" not in compact.calls(graph, "BaseRoute.matches", "callers")
+
 
 def test_test_callers_dont_use_up_the_walk_limit(graph, monkeypatch):
     """A function with more test callers than the walk limit still shows its project callers."""

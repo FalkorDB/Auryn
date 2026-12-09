@@ -465,6 +465,10 @@ All notable changes to Auryn are documented here. The format is based on
 - **Test callers no longer use up the caller walk's node limit.** A function with 400+ test
   callers showed "0 callers, walk stopped at 400" even when project code called it; tests are now
   counted but not walked past, and don't count toward the limit.
+- **Callers of an overriding method include calls made through its base method.** A call like
+  `self.matches(...)` in a base class (or `route.matches(...)` over a list of routes) resolves to
+  the base method, so `Route.matches` used to show no callers at all. `callers` (CLI, MCP, hook)
+  now adds the base method's callers, tagged `[via BaseRoute.matches]`.
 - **Third-party notices for the viewer's VivaGraphJS bundle.** The full licenses of the libraries
   bundled into `vivagraph.min.js` (ngraph.*, w-gl, amator) now ship next to it in `auryn-core`, a new
   `THIRD_PARTY_NOTICES.md` lists the vendored code, and the README credits VivaGraphJS by Andrei Kashcha.
