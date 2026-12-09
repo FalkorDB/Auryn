@@ -1795,7 +1795,10 @@ def file_paths(graph: Graph, ids: Sequence[str]) -> dict[str, str]:
     return out
 
 
-def _symbol_rows(graph: Graph, where: str, params: dict, limit: int = 50) -> list[Node]:
+SYMBOL_LOOKUP_LIMIT = 50  # rows find_symbol returns per name: a full reply may be truncated
+
+
+def _symbol_rows(graph: Graph, where: str, params: dict, limit: int = SYMBOL_LOOKUP_LIMIT) -> list[Node]:
     return [
         row[0]
         for row in graph.ro_query(
@@ -1806,7 +1809,7 @@ def _symbol_rows(graph: Graph, where: str, params: dict, limit: int = 50) -> lis
     ]
 
 
-def find_symbol(graph: Graph, ref: str, limit: int = 50) -> list[Node]:
+def find_symbol(graph: Graph, ref: str, limit: int = SYMBOL_LOOKUP_LIMIT) -> list[Node]:
     """Nodes a caller-supplied reference names, best tier first: an exact `id`, else an exact
     `qualified_name`, else an exact `name`, else a qualified name ending in `.ref`/`:ref`/`::ref`
     (so "GraphRAG.completion" finds `graphrag_sdk.api.main.GraphRAG.completion`), else a
