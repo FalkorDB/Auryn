@@ -8,7 +8,7 @@ plain assignments / consts are NOT mistaken for function definitions."""
 
 from __future__ import annotations
 
-from auryn.ingestors.julia.file_parser import parse_source
+from auryn.ingestors.julia.file_parser import parse_file, parse_source
 
 
 def _parse(src: str, path: str = "T.jl"):
@@ -222,3 +222,9 @@ def test_assignment_and_const_are_not_functions():
     )
     assert rf.functions == []  # none of these define a generic-function method
     assert rf.types == []
+
+
+def test_parse_file_reads_the_file_it_is_given(tmp_path):
+    path = tmp_path / "add.jl"
+    path.write_text("function add(a, b)\n    return a + b\nend\n")
+    assert [f.name for f in parse_file(str(path)).functions] == ["add"]

@@ -60,6 +60,13 @@ def test_front_matter_title_and_preamble():
     assert doc.sections[0].line_start == 7  # line numbers count the front matter
 
 
+def test_a_leading_thematic_break_is_not_front_matter():
+    doc = parse_source("---\n# Intro\nText naming `charge()`.\n\n---\n\n# Billing\n")
+    assert [s.title for s in doc.sections] == ["Intro", "Billing"]
+    assert doc.sections[0].code_spans == ("charge()",)
+    assert parse_source("---\n---\n# One\n").sections[0].line_start == 3  # empty front matter is still one
+
+
 def test_title_falls_back_to_first_h1():
     assert parse_source("intro\n\n## Two\n# One\n").title == "One"
 
@@ -197,5 +204,6 @@ def test_a_js_import_from_a_package_names_none_of_the_projects_code():
         "```\n"
     )
     (s,) = doc.sections
-    # not `buildRouter` or `Card`: another package's code; `@/` and `~/` are the project's path aliases
-    assert s.imports == ("Local", "helper", "up", "Button", "tool")
+    # not `buildRouter` or `Card`: another package's code; `@/` and `~/` are the project's path aliases.
+    # Not `Local`: a default import's name is a local alias, not the name the module exports.
+    assert s.imports == ("helper", "up", "Button", "tool")

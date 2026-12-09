@@ -84,6 +84,7 @@ def _julia_dedent(text: str) -> str:
     return "\n".join(lines).rstrip()
 
 
+def parse_file(path: str) -> RawFile:
     return parse_source(Path(path).read_bytes(), path)
 
 

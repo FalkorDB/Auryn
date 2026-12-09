@@ -112,10 +112,8 @@ def test_a_docs_write_that_fails_leaves_no_commit_stamp(falkordb_connection, tmp
 
         monkeypatch.setattr(GraphWriter, "merge_edges", failing)
         repo.write({"docs/guide.md": "# Guide\n## Renamed\nText.\n"})  # saved: the incremental path
-        try:
-            ingest_dir(GraphWriter(g), repo.root, "demo")
-        except RuntimeError:
-            pass
+        report = ingest_dir(GraphWriter(g), repo.root, "demo")  # a failing language is reported, not raised
+        assert lang_report(report, "markdown").error == "RuntimeError: write failed"
         assert g.query(stamp).result_set[0][0] is None
     finally:
         drop(g)

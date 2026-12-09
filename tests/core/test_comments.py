@@ -92,3 +92,9 @@ def test_a_triple_quote_inside_a_trailing_comment_opens_no_string():
     src = ('def f():\n    x = 1  # a """ in a comment\n'
            "    # Retry once: the first call can race the cache warm-up after a deploy.\n    return x\n")
     assert [b.offset for b in comments.blocks(src, "pkg/m.py")] == [2]
+
+
+def test_a_hash_inside_a_python_string_starts_no_comment():
+    src = ('def f():\n    """Return the #1 item."""\n    x = "a # b"\n'
+           "    # NOTE: retry once\n    return x\n")
+    assert [b.text for b in comments.blocks(src, "pkg/m.py")] == ["NOTE: retry once"]

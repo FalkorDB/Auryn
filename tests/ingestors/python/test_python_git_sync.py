@@ -304,3 +304,12 @@ def test_incremental_seeds_class_init_for_constructor_resolution(graph, tmp_path
         GraphWriter(graph), "python://demo", exclude_keys={"app"}, names={"Service", "boot"}
     )
     assert "svc.Service.__init__" in idx.callable_by_qname
+
+
+def test_an_escaped_lone_surrogate_in_a_docstring_keeps_the_function(graph, tmp_path):
+    # `ast` decodes `\\ud800` to a lone surrogate, which UTF-8 cannot carry: the doc keeps the escape
+    (tmp_path / "m.py").write_text('def f():\n    """Odd \\ud800, see [`g`][]."""\n\n\ndef g():\n    pass\n')
+    ingest.ingest_directory(GraphWriter(graph), str(tmp_path), project_name="demo", deep="off", auto_install=False)
+    rows = graph.query("MATCH (f:Function {name: 'f'}) RETURN f.doc, f.doc_links").result_set
+    assert rows == [["Odd \\ud800, see [`g`][].", ["g"]]]
+

@@ -570,3 +570,28 @@ def test_a_file_the_graph_keeps_by_path_is_found_by_its_name(graph, repo):
                 "line_start:3, source:'func Run() {\n}'})")
     text = explore.explore(graph, "pkg/run.go", roots=[repo])
     assert "file pkg/run.go: 1 symbol(s) in the graph" in text and "3\tfunc Run() {" in text
+
+
+def test_a_stale_piece_after_a_checked_one_says_which_lines_still_match(graph, repo):
+    (repo / "pkg" / "svc.py").write_text(SVC.replace('sanitize("a")', 'sanitize("b")'))
+    save, helper = cx.hits_by_id(graph, ["a", "b"])
+    text = explore.render_source([explore.Piece(save, ""), explore.Piece(helper, "")], explore.Disk([repo]),
+                                 room=4000)
+    assert "7\t    def save(self, x: int) -> None:" in text and 'sanitize("a")' not in text
+    assert "⚠ pkg/svc.py changed since the last sync: only the lines shown above still match it" in text
+
+
+def test_a_file_map_lists_only_that_files_symbols_not_its_packages(graph, repo):
+    # Go: each File DEFINES its own symbols, and both files DEFINE the package that HAS_FUNCTION all of them
+    (repo / "pkg" / "run.go").write_text("package pkg\n\nfunc Run() {\n}\n")
+    graph.query("CREATE (fr:File:Entity {id:'fr', name:'run.go', path:'pkg/run.go'}), "
+                "(fo:File:Entity {id:'fo', name:'other.go', path:'pkg/other.go'}), "
+                "(p:Package:Entity {id:'gp', name:'pkg'}), "
+                "(r:Function:Entity {id:'gr', name:'Run', qualified_name:'pkg.Run', signature:'Run()', line_start:3, "
+                "source:'func Run() {\n}'}), "
+                "(o:Function:Entity {id:'go', name:'Other', qualified_name:'pkg.Other', signature:'Other()', "
+                "line_start:3, source:'func Other() {\n}'}) "
+                "CREATE (fr)-[:DEFINES]->(r), (fo)-[:DEFINES]->(o), (fr)-[:DEFINES]->(p), (fo)-[:DEFINES]->(p), "
+                "(p)-[:HAS_FUNCTION]->(r), (p)-[:HAS_FUNCTION]->(o)")
+    text = explore.explore(graph, "pkg/run.go", roots=[repo])
+    assert "file pkg/run.go: 1 symbol(s) in the graph" in text and "Other" not in text

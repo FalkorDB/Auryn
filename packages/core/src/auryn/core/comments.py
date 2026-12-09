@@ -123,12 +123,25 @@ def _close(run: list[tuple[int, str]], out: list[Block]) -> None:
 
 def _opens_string(line: str) -> tuple[bool, str]:
     """Whether a Python line leaves a triple-quoted string open, and its quote: a `#` line inside a
-    docstring or a multi-line string is text, not a comment. Quotes are counted in the code before a
-    trailing `#` comment, which can hold a triple quote of its own."""
-    code = line.split("#", 1)[0]
-    for q in _TRIPLE:
-        if code.count(q) % 2:
-            return True, q
+    docstring or a multi-line string is text, not a comment. The line is read left to right as Python
+    reads it: each string is skipped whole, so a `#` inside one (a docstring `The #1 item.`) starts no
+    comment, and a quote inside a trailing `#` comment opens no string."""
+    i, n = 0, len(line)
+    while i < n:
+        c = line[i]
+        if c == "#":
+            break
+        if c in "\"'":
+            if line[i:i + 3] in _TRIPLE:
+                end = line.find(line[i:i + 3], i + 3)
+                if end < 0:
+                    return True, line[i:i + 3]
+                i = end + 3
+                continue
+            i += 1
+            while i < n and line[i] != c:  # a one-line string, to its closing quote
+                i += 2 if line[i] == "\\" else 1
+        i += 1
     return False, ""
 
 

@@ -29,6 +29,9 @@ from auryn.core.doclinks import dedent_mkdocs
 from auryn.ingestors.markdown.model import ParsedDoc, between, build_sections
 
 _TITLE = re.compile(r"^title:[ \t]*(.*?)[ \t]*$")
+# A line of YAML front matter: a `key:`, a list item, an indented continuation or a comment.
+_YAML_KEY = re.compile(r"""^["']?[\w$][\w .$-]*["']?[ \t]*:(\s|$)""")
+_YAML_LINE = re.compile(r"""^([ \t]|-(\s|$)|#)""")
 _INLINE_LINK_TEXT = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
 _HTML_TAG = re.compile(r"<[^>]+>")
 _SLUG_DROP = re.compile(r"[^\w\- ]")
@@ -133,11 +136,17 @@ def _slug(text: str) -> str:
 
 
 def _front_matter(lines: list[str]) -> tuple[int, str]:
-    """The index of the first line after the front matter, and its `title:`; 0 and "" when there is none."""
+    """The index of the first line after the front matter, and its `title:`; 0 and "" when there is none.
+    A block is front matter only when it reads as YAML keys: a document may open with a `---` thematic
+    break and a section, which the Markdown parser reads."""
     if not lines or lines[0].strip() != "---":
         return 0, ""
     for j in range(1, len(lines)):
         if lines[j].strip() in ("---", "..."):
+            body = [line for line in lines[1:j] if line.strip()]
+            if body and not (any(_YAML_KEY.match(line) for line in body)
+                             and all(_YAML_KEY.match(line) or _YAML_LINE.match(line) for line in body)):
+                return 0, ""
             title = ""
             for line in lines[1:j]:
                 m = _TITLE.match(line)
@@ -202,9 +211,11 @@ def _imports(blocks: list[tuple[int, str, list[str]]], first: int, nxt: int) -> 
             m = _JS_IMPORT.match(line) if script else None
             if m:
                 clause = m.group(1).strip()
-                if clause.startswith("* as") or not m.group(2).startswith(_JS_OWN_PATHS):
+                if "{" not in clause or not m.group(2).startswith(_JS_OWN_PATHS):
                     continue
-                for part in clause.replace("{", ",").replace("}", ",").split(","):
+                # Only `{ name }` is the name the module exports; a default (`Button`) or namespace
+                # (`* as ui`) import names a local alias of whatever the module exports.
+                for part in clause[clause.index("{") + 1:].split("}", 1)[0].split(","):
                     name = part.strip().split(" as ")[0].strip()
                     if name.startswith("type "):
                         name = name[5:].strip()

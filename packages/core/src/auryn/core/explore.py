@@ -769,7 +769,11 @@ def _file_map(graph, path: str, budget: int) -> str:
     if types:
         rows = graph.ro_query(
             "MATCH (f:Entity) WHERE f.file_path = $p OR (f:File AND f.path = $p) "
-            f"MATCH (f)-[:{types}*1..2]->(n) RETURN DISTINCT n LIMIT $limit",
+            f"MATCH walk = (f)-[:{types}*1..2]->(n) "
+            # A File reaches its own symbols directly; through a package or module it shares with other
+            # files (Go, Java, Rust, C++) it would reach theirs too.
+            "WHERE NOT f:File OR none(x IN nodes(walk)[1..] WHERE x:Package OR x:Module OR x:Crate OR x:Namespace) "
+            "RETURN DISTINCT n LIMIT $limit",
             {"p": path, "limit": _FILE_SYMBOLS}, timeout=gq.DEFAULT_QUERY_TIMEOUT_MS,
         ).result_set
         nodes = [r[0] for r in rows]
@@ -993,7 +997,11 @@ def render_source(pieces: list[Piece], disk: Disk, room: int) -> str:
         out.append(f"== {path}")
         out.extend(text for _p, text in sorted(group, key=lambda pt: pt[0].hit.line or 0))
     for path in stale:
-        out.append(f"⚠ {path} changed since the last sync: its source is left out -- Read it for the current code")
+        if path in files:  # pieces checked before the stale one: those lines still match the file
+            out.append(f"⚠ {path} changed since the last sync: only the lines shown above still match it, "
+                       "the rest of its source is left out -- Read it for the current code")
+        else:
+            out.append(f"⚠ {path} changed since the last sync: its source is left out -- Read it for the current code")
     if dropped:
         names = ", ".join(f"{p.hit.short()} {p.hit.location()}" for p in dropped[:_DROPPED_NAMED])
         out.append(f"+{len(dropped)} more not shown ({names}{', ...' if len(dropped) > _DROPPED_NAMED else ''}) "
