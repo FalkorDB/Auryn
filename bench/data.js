@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796811050339,
+  "lastUpdate": 1796811927003,
   "repoUrl": "https://github.com/FalkorDB/Auryn",
   "entries": {
     "Auryn benchmarks": [
@@ -8574,6 +8574,255 @@ window.BENCHMARK_DATA = {
           {
             "name": "Hook startup — Wall time (not gated)",
             "value": 0.2577,
+            "unit": "s"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "34807727+Naseem77@users.noreply.github.com",
+            "name": "Naseem Ali",
+            "username": "Naseem77"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a023d7c99e452f84af6b3b5513e165e40c6acd35",
+          "message": "fix(python): a stalled Jedi worker pool no longer hangs the deep pass (#958)\n\n* Don't let a stalled Jedi worker pool hang the deep pass\n\nWith several workers the deep pass could sit at 0% CPU forever. If no batch\nfinishes for 15 minutes (AURYN_POOL_STALL_SECONDS), drop the pool and finish\ninline on one worker.\n\n* Kill a stalled pool's workers, and keep the batches it finished\n\nReview found that _abandon read pool._processes after shutdown(), which sets\nit to None on CPython 3.12, so no worker was ever killed. With wedged workers\nthe deep pass now finished, but the process still hung at exit waiting on them.\nThe workers are now read before shutdown and killed.\n\nAlso:\n- AURYN_POOL_STALL_SECONDS must be a positive finite number; inf overflowed\n  wait(), and 0/negative/nan abandoned every pool at once.\n- On a stall, only the unfinished batches run inline; finished ones are kept.\n- A pool that completes normally is shut down with wait=True again, as before.\n\n* Add a CHANGELOG entry\n\n* Let the process exit when the pool's forkserver is wedged\n\nRe-review reproduced the field state: no live workers and a pool that never\nhears they died, because a worker's death reaches the pool through the\nforkserver. The pass finished inline, but interpreter exit joined the pool's\nmanager thread forever.\n\nAfter killing the workers, _abandon now waits a few seconds for the manager\nthread. If it is still alive, the forkserver is killed: the pool then sees\nevery worker gone, marks itself broken and exits, and multiprocessing starts a\nnew forkserver on next use. A real-process test (subprocess, forkserver\nSIGSTOPped, workers killed) asserts the interpreter exits; it fails on the\nprevious commit after a 60 s timeout.\n\n* Spare the shared forkserver while another pool is using it\n\nSecond re-review found that killing the forkserver breaks every other\nforkserver-backed pool in the process (e.g. a long-lived MCP server running\nanother ingest): their futures raised BrokenProcessPool. The last resort now\nruns only when no other ProcessPoolExecutor has a live manager thread;\notherwise it logs and leaves the forkserver alone.\n\nThe CHANGELOG now also says what is not covered: a forkserver already wedged\nbefore the pool starts its workers blocks inside submit(), outside the stall\ntimer.\n\n* Bound the stall timeout to what wait() takes, log what kill() hit\n\nReview follow-up.\n\n- AURYN_POOL_STALL_SECONDS=1e100 passed the positive-finite check but\n  made wait() raise OverflowError, stopping the pass. Values above\n  threading.TIMEOUT_MAX now fall back to the default, like inf does.\n- The stall warning printed a 0.2 s timeout as 0s; it keeps fractions.\n- A worker that can't be killed is now logged at debug level instead of\n  being silently ignored.\n- The changelog says the unfinished batches run one after another in\n  the calling process, and that a shared forkserver is left alone (with\n  a warning) while another pool runs.\n\n* Spare the forkserver while any other child process lives, not just pools\n\nReview follow-up. The last-resort forkserver kill checked only other\nProcessPoolExecutors, so a multiprocessing.Pool or a forkserver-context\nProcess in the same process would have been broken. It now also stays\naway while any live child process other than this pool's own workers\nexists. The docstring says what the snapshot can't rule out: a pool\nstarted in the moment between check and kill.\n\n* CHANGELOG: say the inline rerun has no timeout of its own\n\nReview follow-up: the fallback gets past a stalled pool, but inference\nthat itself hangs on a file would hang again in the inline rerun.\n\n* CHANGELOG: state the forkserver kill condition once, and its limit\n\nReview follow-up: the kill condition now names other child processes\nas well as other pools, and the entry says the check is a snapshot\ntaken just before the kill.\n\n* Test the normal path through a real worker pool\n\nReview follow-up: the pool tests used stub pools or a wedged one. This\nruns build_precomputed_oracle on a real ProcessPoolExecutor over three\nbatches and checks its answers equal the inline run's.\n\n* Kill the forkserver only while holding its reaping lock\n\nReview follow-up: guard the last-resort SIGKILL against a recycled pid.\nThe forkserver is this process's child, so its pid stays taken until it\nis reaped, and multiprocessing reaps it only in ensure_running(), under\nForkServer._lock, clearing the pid in the same step. Reading the pid and\nsignalling it while holding that lock means the pid can't belong to\nanother process by then. If the lock can't be had within the grace\nperiod, nothing is killed.\n\n* Fix the Windows run; count only forkserver children, matched by object\n\nReview and CI follow-up.\n\n- The reaping-lock test used signal.SIGKILL, which Windows lacks, so the\n  windows job failed. It is now POSIX-only like the other kill tests.\n- The 'other child process' guard matched our workers by pid, so a child\n  that reused a killed worker's pid passed for ours. It now matches the\n  Process objects themselves.\n- Children started with fork or spawn don't use the forkserver, so they\n  no longer hold the kill back; a child whose start method can't be told\n  still does.\n- multiprocessing.forkserver is now reached through the module import,\n  not a second 'from multiprocessing import' form.\n\n* Don't import multiprocessing.popen_fork in a test (fails on Windows)\n\npopen_fork reads os.WNOHANG at import, which Windows lacks, so the\nwindows job failed in the child-process test. The test now stands in a\nsmall class with the start method's module name instead.\n\n* Signal only workers is_alive() still reports, so a recycled pid is never killed\n\n* Log each Jedi worker's exit code when a stalled pool is abandoned\n\n* Move the CHANGELOG entry to its own spot in Fixed\n\nEvery open PR added its entry at the top of the Fixed list, so merging any one of them made\nthe others conflict there. A separate insertion point merges cleanly in any order.\n\n* Place imports and tests where #956's changes don't touch them\n\n#956 adds re/Callable after `import os` and appends tests at the end of test_jedi_engine.py,\nexactly where this PR added its own, so whichever merged second conflicted. The imports now sit in\nslots of their own (import concurrent.futures, from threading import TIMEOUT_MAX; signal is\nimported where SIGKILL is used, POSIX only), and the pool tests sit before the last test.\n\n* Import concurrent.futures one way: import concurrent.futures.process locally\n\nThe module was imported both as `import concurrent.futures` (top) and `from concurrent.futures\nimport process` (inside _other_pools_alive); code-quality flags the mix.\n\n---------\n\nCo-authored-by: Gal Shubeli <galshubeli93@gmail.com>",
+          "timestamp": "2026-12-09T12:22:45+02:00",
+          "tree_id": "175878837d996528e985e919c29616f86c34078e",
+          "url": "https://github.com/FalkorDB/Auryn/commit/a023d7c99e452f84af6b3b5513e165e40c6acd35"
+        },
+        "date": 1796811926048,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Deep pass (SCIP) — DB read queries",
+            "value": 164,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB records read",
+            "value": 16229,
+            "unit": "records"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB items written",
+            "value": 713,
+            "unit": "items"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB write queries",
+            "value": 70,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — CPU instructions",
+            "value": 2236612055,
+            "unit": "instr"
+          },
+          {
+            "name": "Deep pass (SCIP) — Python peak memory",
+            "value": 3749160,
+            "unit": "bytes"
+          },
+          {
+            "name": "Deep pass (SCIP) — Wall time (not gated)",
+            "value": 1.5144,
+            "unit": "s"
+          },
+          {
+            "name": "Embeddings — DB read queries",
+            "value": 36,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — DB records read",
+            "value": 7448,
+            "unit": "records"
+          },
+          {
+            "name": "Embeddings — DB items written",
+            "value": 1069,
+            "unit": "items"
+          },
+          {
+            "name": "Embeddings — DB write queries",
+            "value": 109,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — CPU instructions",
+            "value": 331461528,
+            "unit": "instr"
+          },
+          {
+            "name": "Embeddings — Python peak memory",
+            "value": 3000431,
+            "unit": "bytes"
+          },
+          {
+            "name": "Embeddings — Wall time (not gated)",
+            "value": 0.394,
+            "unit": "s"
+          },
+          {
+            "name": "Cold ingest — DB read queries",
+            "value": 284,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — DB records read",
+            "value": 24292,
+            "unit": "records"
+          },
+          {
+            "name": "Cold ingest — DB items written",
+            "value": 51116,
+            "unit": "items"
+          },
+          {
+            "name": "Cold ingest — DB write queries",
+            "value": 307,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — CPU instructions",
+            "value": 6598090880,
+            "unit": "instr"
+          },
+          {
+            "name": "Cold ingest — Python peak memory",
+            "value": 23381647,
+            "unit": "bytes"
+          },
+          {
+            "name": "Cold ingest — Wall time (not gated)",
+            "value": 4.5769,
+            "unit": "s"
+          },
+          {
+            "name": "Agent queries (MCP) — Answer size",
+            "value": 116783,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — DB read queries",
+            "value": 172,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — DB records read",
+            "value": 48554,
+            "unit": "records"
+          },
+          {
+            "name": "Agent queries (MCP) — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "Agent queries (MCP) — DB write queries",
+            "value": 0,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — CPU instructions",
+            "value": 499608260,
+            "unit": "instr"
+          },
+          {
+            "name": "Agent queries (MCP) — Python peak memory",
+            "value": 4160614,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — Wall time (not gated)",
+            "value": 0.5688,
+            "unit": "s"
+          },
+          {
+            "name": "One-commit resync — DB read queries",
+            "value": 191,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — DB records read",
+            "value": 28242,
+            "unit": "records"
+          },
+          {
+            "name": "One-commit resync — DB items written",
+            "value": 72,
+            "unit": "items"
+          },
+          {
+            "name": "One-commit resync — DB write queries",
+            "value": 80,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — CPU instructions",
+            "value": 1697322479,
+            "unit": "instr"
+          },
+          {
+            "name": "One-commit resync — Python peak memory",
+            "value": 3411915,
+            "unit": "bytes"
+          },
+          {
+            "name": "One-commit resync — Wall time (not gated)",
+            "value": 1.118,
+            "unit": "s"
+          },
+          {
+            "name": "No-op resync — DB read queries",
+            "value": 29,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — DB records read",
+            "value": 47,
+            "unit": "records"
+          },
+          {
+            "name": "No-op resync — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "No-op resync — DB write queries",
+            "value": 0,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — CPU instructions",
+            "value": 735739251,
+            "unit": "instr"
+          },
+          {
+            "name": "No-op resync — Python peak memory",
+            "value": 219189,
+            "unit": "bytes"
+          },
+          {
+            "name": "No-op resync — Wall time (not gated)",
+            "value": 0.118,
+            "unit": "s"
+          },
+          {
+            "name": "Hook startup — CPU instructions",
+            "value": 981765138,
+            "unit": "instr"
+          },
+          {
+            "name": "Hook startup — Wall time (not gated)",
+            "value": 0.2367,
             "unit": "s"
           }
         ]
