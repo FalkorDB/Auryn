@@ -124,3 +124,19 @@ def test_the_module_the_hooks_read_imports_no_graph_stack():
             "if m in sys.modules))")
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True).stdout
     assert out.strip() == "[]"
+
+
+def test_each_of_the_agents_directories_is_judged_on_its_own(tmp_path, monkeypatch):
+    """The project directory is registered to the graph; the cwd is another checkout with the same paths.
+    Only the first is the graph's: the cwd's `src/main.py` is never read as the graph's own."""
+    project, elsewhere = tmp_path / "project", tmp_path / "elsewhere"
+    project.mkdir()
+    elsewhere.mkdir()
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(project))
+    monkeypatch.chdir(elsewhere)
+    register_repo(RepoRegistration(local_dir=str(project)))
+    graph = default_graph_name(project.resolve())
+    assert server_mod._source_roots(graph) == [str(project)]
+    assert server_mod._source_roots(graph, own_graph=graph) == [str(project)]
+    # The session's own graph, registered nowhere: named from CLAUDE_PROJECT_DIR, so that directory only.
+    assert server_mod._source_roots("own-graph", own_graph="own-graph") == [str(project)]

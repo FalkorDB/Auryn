@@ -745,11 +745,14 @@ def _named_file(graph, query: str) -> str | None:
             continue
         try:
             # A symbol's `file_path`, or the `path` of a File node (Java, Go and Rust keep it there), with
-            # its project: the segment after the id's scheme (`python://<project>/...`).
+            # its project: the longest Project id its own id starts with (`python://demo`, and for C#
+            # `csharp://<solution>/<project>`, whose file paths are each relative to their project).
             rows = graph.ro_query(
-                "MATCH (n:Entity) WITH n, coalesce(n.file_path, CASE WHEN n:File THEN n.path END) AS fp "
+                "MATCH (p:Project) WITH collect(p.id) AS projects "
+                "MATCH (n:Entity) WITH projects, n, coalesce(n.file_path, CASE WHEN n:File THEN n.path END) AS fp "
                 "WHERE fp = $p OR fp ENDS WITH $tail "
-                "RETURN DISTINCT fp, split(split(n.id, '://')[1], '/')[0] LIMIT 2",
+                "RETURN DISTINCT fp, reduce(own = '', x IN projects | "
+                "CASE WHEN n.id STARTS WITH x + '/' AND size(x) > size(own) THEN x ELSE own END) LIMIT 2",
                 {"p": tok, "tail": "/" + tok}, timeout=gq.DEFAULT_QUERY_TIMEOUT_MS,
             ).result_set
         except Exception:
@@ -775,8 +778,10 @@ def _file_map(graph, path: str, budget: int) -> str:
             "MATCH (f:Entity) WHERE f.file_path = $p OR (f:File AND f.path = $p) "
             f"MATCH walk = (f)-[:{types}*1..2]->(n) "
             # A File reaches its own symbols directly; through a package or module it shares with other
-            # files (Go, Java, Rust, C++) it would reach theirs too.
-            "WHERE NOT f:File OR none(x IN nodes(walk)[1..] WHERE x:Package OR x:Module OR x:Crate OR x:Namespace) "
+            # files (Go, Java, Rust, C++) it would reach theirs too, and through a type the methods
+            # another file declares on it (Go): a symbol another File DEFINES is that file's.
+            "WHERE NOT f:File OR (none(x IN nodes(walk)[1..] WHERE x:Package OR x:Module OR x:Crate OR x:Namespace) "
+            "AND ((f)-[:DEFINES]->(n) OR NOT (:File)-[:DEFINES]->(n))) "
             "RETURN DISTINCT n LIMIT $limit",
             {"p": path, "limit": _FILE_SYMBOLS}, timeout=gq.DEFAULT_QUERY_TIMEOUT_MS,
         ).result_set
@@ -958,15 +963,14 @@ def render_source(pieces: list[Piece], disk: Disk, room: int) -> str:
         if h.id in seen or not h.path:
             continue
         seen.add(h.id)
-        if h.path in stale:
-            continue
         shown = _render_piece(piece, disk, piece.cap)
         if piece.grow and shown.status is None and shown.cut:
             whole = _render_piece(piece, disk, _WHOLE)
             if whole.status is None and used + len(whole.text) <= room // 2:
                 shown = whole
-        if shown.status == "stale":
-            stale.append(h.path)
+        if shown.status == "stale":  # this piece only: another piece of the file is checked on its own
+            if h.path not in stale:
+                stale.append(h.path)
             continue
         if not shown.text:
             continue

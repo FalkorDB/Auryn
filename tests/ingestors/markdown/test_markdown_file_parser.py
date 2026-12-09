@@ -67,6 +67,13 @@ def test_a_leading_thematic_break_is_not_front_matter():
     assert parse_source("---\n---\n# One\n").sections[0].line_start == 3  # empty front matter is still one
 
 
+def test_front_matter_in_the_yaml_forms_a_parser_accepts():
+    doc = parse_source('---\ntitle: Guide\n"og:image": yes\ntags: [\n  a, b\n]\n---\n# Body\n')
+    assert doc.title == "Guide" and [s.title for s in doc.sections] == ["Body"]
+    # A comment and a key read as YAML: front matter, as GitHub, Jekyll and Hugo read it too.
+    assert [s.title for s in parse_source("---\n# Intro\nStatus: stable\n---\n# Body\n").sections] == ["Body"]
+
+
 def test_title_falls_back_to_first_h1():
     assert parse_source("intro\n\n## Two\n# One\n").title == "One"
 

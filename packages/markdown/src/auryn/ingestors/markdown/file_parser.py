@@ -29,9 +29,10 @@ from auryn.core.doclinks import dedent_mkdocs
 from auryn.ingestors.markdown.model import ParsedDoc, between, build_sections
 
 _TITLE = re.compile(r"^title:[ \t]*(.*?)[ \t]*$")
-# A line of YAML front matter: a `key:`, a list item, an indented continuation or a comment.
-_YAML_KEY = re.compile(r"""^["']?[\w$][\w .$-]*["']?[ \t]*:(\s|$)""")
-_YAML_LINE = re.compile(r"""^([ \t]|-(\s|$)|#)""")
+# A line of YAML front matter: a `key:` (plain or quoted, `"og:image":`), a list item, an indented
+# continuation, the closing bracket of a flow list or map, or a comment.
+_YAML_KEY = re.compile(r"""^("[^"]*"|'[^']*'|[\w$][\w .$-]*)[ \t]*:(\s|$)""")
+_YAML_LINE = re.compile(r"""^([ \t]|-(\s|$)|#|[\]}])""")
 _INLINE_LINK_TEXT = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
 _HTML_TAG = re.compile(r"<[^>]+>")
 _SLUG_DROP = re.compile(r"[^\w\- ]")

@@ -142,11 +142,12 @@ def tool_profile(name: str | None = None) -> frozenset[str]:
 
 def _source_roots(graph_name: str, own_graph: str | None = None) -> list[str]:
     """Where a graph's repo-relative paths live on disk, for explore's source check: the repo the
-    agent runs in, when `graph_name` is the session's own graph (`own_graph`) or the one that repo is
-    registered to, then every registered checkout of `graph_name`. Another graph's paths are never
-    tried under the agent's repo: its `setup.py` is not that graph's. A registered directory is
-    resolved (`~` expanded, symlinks followed) before its default graph name is derived, as cli.py's
-    `_graph_for` does."""
+    agent runs in, when `graph_name` is the one that directory is registered to or the session's own
+    graph (`own_graph`, named from CLAUDE_PROJECT_DIR, else the cwd, as resolve_project_root picks),
+    then every registered checkout of `graph_name`. Each of the agent's two directories is judged on
+    its own, and another graph's paths are never tried under them: its `setup.py` is not that graph's.
+    A registered directory is resolved (`~` expanded, symlinks followed) before its default graph name
+    is derived, as cli.py's `_graph_for` does."""
     here = [d for d in (os.environ.get("CLAUDE_PROJECT_DIR"), os.getcwd()) if d]
     registered: list[tuple[Path, str]] = []
     try:
@@ -157,9 +158,10 @@ def _source_roots(graph_name: str, own_graph: str | None = None) -> list[str]:
             registered.append((root, reg.graph_name or default_graph_name(root)))
     except Exception:
         pass  # no config: only the session's own graph has a checkout, the agent's repo
-    own = graph_name == own_graph or any(
-        name == graph_name and root == resolve_project_root(d) for d in here for root, name in registered)
-    return (here if own else []) + [str(root) for root, name in registered if name == graph_name]
+    mine = [d for d in here if any(name == graph_name and root == resolve_project_root(d) for root, name in registered)]
+    if graph_name == own_graph and not mine:
+        mine = here[:1]
+    return list(dict.fromkeys(mine + [str(root) for root, name in registered if name == graph_name]))
 
 
 def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *, embed: str | None = None) -> MCPServer:

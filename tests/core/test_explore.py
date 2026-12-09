@@ -593,17 +593,41 @@ def test_a_file_map_lists_only_that_files_symbols_not_its_packages(graph, repo):
                 "line_start:3, source:'func Other() {\n}'}) "
                 "CREATE (fr)-[:DEFINES]->(r), (fo)-[:DEFINES]->(o), (fr)-[:DEFINES]->(p), (fo)-[:DEFINES]->(p), "
                 "(p)-[:HAS_FUNCTION]->(r), (p)-[:HAS_FUNCTION]->(o)")
+    # ... and a type declared in run.go with one method here and one in other.go (Go allows either)
+    graph.query("MATCH (fr {id:'fr'}), (fo {id:'fo'}) "
+                "CREATE (fr)-[:DEFINES]->(t:Struct:Entity {id:'gt', name:'Task', qualified_name:'pkg.Task', line_start:6}), "
+                "(fr)-[:DEFINES]->(m1:Method:Entity {id:'gm1', name:'Start', qualified_name:'pkg.Task.Start', line_start:8}), "
+                "(fo)-[:DEFINES]->(m2:Method:Entity {id:'gm2', name:'Stop', qualified_name:'pkg.Task.Stop', line_start:9}), "
+                "(t)-[:HAS_METHOD]->(m1), (t)-[:HAS_METHOD]->(m2)")
     text = explore.explore(graph, "pkg/run.go", roots=[repo])
-    assert "file pkg/run.go: 1 symbol(s) in the graph" in text and "Other" not in text
+    assert "file pkg/run.go: 3 symbol(s) in the graph" in text and "Start" in text
+    assert "Other" not in text and "Stop" not in text
 
 
 def test_a_path_two_projects_share_is_not_read_as_one_file(graph, repo):
     # a shared graph: two repos both have src/main.py; the checkout found first is not taken for both
     (repo / "src").mkdir()
     (repo / "src" / "main.py").write_text("def start():\n    return 1\n")
-    graph.query("CREATE (:Module:Entity {id:'python://a/module/main', name:'main', file_path:'src/main.py'}), "
+    graph.query("CREATE (:Project {id:'python://a'}), (:Project {id:'python://b'}), "
+                "(:Module:Entity {id:'python://a/module/main', name:'main', file_path:'src/main.py'}), "
                 "(:Module:Entity {id:'python://b/module/main', name:'main', file_path:'src/main.py'})")
     assert explore._named_file(graph, "src/main.py") is None
     graph.query("MATCH (m {id:'python://b/module/main'}) DETACH DELETE m")
     assert explore._named_file(graph, "src/main.py") == "src/main.py"
 
+
+def test_two_csharp_projects_of_one_solution_are_two_owners_of_a_path(graph, repo):
+    # C# ids are `csharp://<solution>/<project>/...` and file paths are relative to each project
+    graph.query("CREATE (:Project {id:'csharp://Sol/Core'}), (:Project {id:'csharp://Sol/Web'}), "
+                "(:File:Entity {id:'csharp://Sol/Core/file/Program.cs', name:'Program.cs', path:'Program.cs'}), "
+                "(:File:Entity {id:'csharp://Sol/Web/file/Program.cs', name:'Program.cs', path:'Program.cs'})")
+    assert explore._named_file(graph, "Program.cs") is None
+
+
+def test_a_checked_piece_after_a_stale_one_is_still_shown(graph, repo):
+    (repo / "pkg" / "svc.py").write_text(SVC.replace('sanitize("a")', 'sanitize("b")'))
+    save, helper = cx.hits_by_id(graph, ["a", "b"])
+    text = explore.render_source([explore.Piece(helper, ""), explore.Piece(save, "")], explore.Disk([repo]),
+                                 room=4000)
+    assert "7\t    def save(self, x: int) -> None:" in text and 'sanitize("a")' not in text
+    assert "only the lines shown above still match it" in text

@@ -117,3 +117,35 @@ def test_a_docs_write_that_fails_leaves_no_commit_stamp(falkordb_connection, tmp
         assert g.query(stamp).result_set[0][0] is None
     finally:
         drop(g)
+
+
+def test_a_failed_save_record_clears_the_stamp_so_a_revert_is_seen(falkordb_connection, tmp_path, monkeypatch):
+    """The docs sync stamps the commit, then records which files are saved but not committed. If that
+    record fails, the stamp goes too: a later revert of the file is then not taken for no change."""
+    from auryn.core import incremental_scoped
+
+    repo, _refs = _repo(tmp_path)
+    g = fresh_graph(falkordb_connection, "md_record")
+    full = fresh_graph(falkordb_connection, "md_record_full")
+    try:
+        ingest_dir(GraphWriter(g), repo.root, "demo")
+        real = incremental_scoped.stamp_worktree
+
+        def failing(writer, proj_id, source, suffixes):
+            if ".md" in suffixes:
+                raise RuntimeError("record failed")
+            return real(writer, proj_id, source, suffixes)
+
+        monkeypatch.setattr(incremental_scoped, "stamp_worktree", failing)
+        original = (repo.root / "docs" / "guide.md").read_text()
+        repo.write({"docs/guide.md": "# Guide\n## Renamed\nText.\n"})  # saved, not committed
+        report = ingest_dir(GraphWriter(g), repo.root, "demo")
+        assert lang_report(report, "markdown").error == "RuntimeError: record failed"
+        monkeypatch.setattr(incremental_scoped, "stamp_worktree", real)
+        repo.write({"docs/guide.md": original})  # reverted: the committed text again
+        ingest_dir(GraphWriter(g), repo.root, "demo")
+        ingest_dir(GraphWriter(full), repo.root, "demo")
+        assert_graphs_equal(dump(full), dump(g), "revert after a failed save record")
+    finally:
+        drop(g, full)
+

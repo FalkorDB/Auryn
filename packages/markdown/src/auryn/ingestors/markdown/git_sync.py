@@ -16,6 +16,7 @@ is imported only when a source actually contains Markdown files."""
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import itertools
 import logging
@@ -26,7 +27,7 @@ from dataclasses import dataclass
 
 from auryn.core.graph_client import SHARED_NODE_LABEL
 from auryn.core.graph_model import GraphEdge, GraphNode
-from auryn.core.graph_sync import unstamped
+from auryn.core.graph_sync import SYNC_MARKER, unstamped
 from auryn.core.graph_sync import stream_apply
 from auryn.core.incremental_scoped import ChangeSet
 from auryn.core.registry import LanguageIngestResult
@@ -285,12 +286,20 @@ def _incremental(writer, source, target_sha: str, current_sha: str, proj_id: str
 
 
 def _stamp_worktree(writer, proj_id: str, source) -> None:
-    """Record the working tree's base for the next save-triggered incremental sync (no-op otherwise)."""
+    """Record the working tree's base for the next save-triggered incremental sync (no-op otherwise); if
+    that fails, the commit stamp goes too."""
     from auryn.core.incremental_scoped import stamp_worktree
     from auryn.core.local_source import WorkingTreeSource
 
     if isinstance(source, WorkingTreeSource) and writer.node_exists("Project", proj_id):
-        stamp_worktree(writer, proj_id, source, _DIFF_SUFFIXES)
+        try:
+            stamp_worktree(writer, proj_id, source, _DIFF_SUFFIXES)
+        except Exception:
+            # The commit stamp is already on: without the saved files' record, a revert could later be
+            # taken for no change. Clear it, so the next sync recomputes in full.
+            with contextlib.suppress(Exception):
+                writer.query(f"MATCH (p:Project {{id: $id}}) SET p.{SYNC_MARKER} = NULL", {"id": proj_id})
+            raise
 
 
 def _sphinx_roots(source, target_sha: str) -> list[str]:
