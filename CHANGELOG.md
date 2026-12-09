@@ -462,6 +462,9 @@ All notable changes to Auryn are documented here. The format is based on
   repos `from pydantic import TypeAdapter` in fastapi bound only if pydantic happened to be
   installed (and then to the installed copy) -- in the benchmark folder every fastapi -> pydantic
   call was missing. The project's own import roots now come first on Jedi's search path.
+- **Test callers no longer use up the caller walk's node limit.** A function with 400+ test
+  callers showed "0 callers, walk stopped at 400" even when project code called it; tests are now
+  counted but not walked past, and don't count toward the limit.
 - **Third-party notices for the viewer's VivaGraphJS bundle.** The full licenses of the libraries
   bundled into `vivagraph.min.js` (ngraph.*, w-gl, amator) now ship next to it in `auryn-core`, a new
   `THIRD_PARTY_NOTICES.md` lists the vendored code, and the README credits VivaGraphJS by Andrei Kashcha.

@@ -13,7 +13,7 @@ maintained copies of "how to serialize a node" or "what counts as read-only."
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 from falkordb import FalkorDB, Graph
 from falkordb.edge import Edge
@@ -1693,6 +1693,7 @@ def walk_levels(
     max_depth: int,
     edge_types: Sequence[str] = DEFAULT_CLOSURE_CALL_EDGE_TYPES,
     limit: int = DEFAULT_TRAVERSAL_LIMIT,
+    hidden: Callable[[Node], bool] | None = None,
 ) -> dict:
     """Breadth-first walk from `node_id` over `edge_types`, one hop per query, so each reached
     node comes back with the hop it was FIRST reached at and the edges that reached it.
@@ -1700,7 +1701,9 @@ def walk_levels(
 
     Returns {"hits": [{node, depth, resolutions, edge_types}], "edges": [{from, to, type, props}],
     "truncated"}; every edge is in its real direction (caller -> callee). `limit` caps the
-    number of distinct nodes reached."""
+    number of distinct nodes reached. A node `hidden` says yes to (test code the caller won't
+    show) is still returned, so it can be counted, but isn't walked past and doesn't use up
+    `limit` -- 400 test callers can't crowd out the project's own."""
     if direction not in ("upstream", "downstream"):
         raise ValueError(f"direction must be 'upstream' or 'downstream', got {direction!r}")
     if not 1 <= max_depth <= MAX_ALLOWED_DEPTH:
@@ -1713,6 +1716,7 @@ def walk_levels(
     edge_seen: set[tuple] = set()
     frontier = [node_id]
     truncated = False
+    n_hidden = 0
     row_cap = max(limit * 20, 2000)
     for depth in range(1, max_depth + 1):
         if not frontier:
@@ -1744,7 +1748,14 @@ def walk_levels(
                 continue
             if mid in seen:
                 continue
-            if len(hits) >= limit:
+            if hidden is not None and hidden(m):
+                if n_hidden < limit * 10:  # a count, not a walk: bounded, but well past `limit`
+                    n_hidden += 1
+                    seen.add(mid)
+                    hits[mid] = {"node": m, "depth": depth, "resolutions": {props.get("resolution")},
+                                 "edge_types": {rel_type}}
+                continue
+            if len(hits) - n_hidden >= limit:
                 truncated = True
                 continue
             seen.add(mid)

@@ -527,16 +527,23 @@ def _split_tests(hits: list[Hit], include_tests: bool) -> tuple[list[Hit], int]:
 # -- the tools ---------------------------------------------------------------------------------
 
 
+def _is_test_node(node) -> bool:
+    props = node.properties if isinstance(node, Node) else (node or {})
+    return is_test(gq.node_file(props), props.get("qualified_name"))
+
+
 def calls(graph, ref: str, direction: str, max_depth: int = 1, *, include_tests: bool = False,
           budget: int | None = None) -> str:
     """Callers (direction="callers") / callees (direction="callees") as compact text (for `ask`)."""
     center, ambiguous = resolve(graph, ref)
     if ambiguous:
         return ambiguous
-    walk = gq.walk_levels(graph, center.id, "upstream" if direction == "callers" else "downstream",
-                          max_depth, ("CALLS",), limit=gq.DEFAULT_TRAVERSAL_LIMIT * 2)
+    way = "upstream" if direction == "callers" else "downstream"
+    test_node = None if include_tests else _is_test_node
+    walk = gq.walk_levels(graph, center.id, way, max_depth, ("CALLS",),
+                          limit=gq.DEFAULT_TRAVERSAL_LIMIT * 2, hidden=test_node)
     hits, hidden = _split_tests(hits_from_walk(graph, walk), include_tests)
-    flagged = _mark_broken(hits, center, walk["edges"], "upstream" if direction == "callers" else "downstream")
+    flagged = _mark_broken(hits, center, walk["edges"], way)
     with_sites = _attach_call_sites(hits, center, walk["edges"], direction)
     noun = "callers" if direction == "callers" else "callees"
     head = [f"{noun} of {center_line(center)}", _count_line(noun, hits, hidden, max_depth)]

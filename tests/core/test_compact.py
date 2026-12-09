@@ -430,3 +430,32 @@ def test_flag_edges_and_clean_reach_keep_a_valid_site():
                                          "line_start": 1}, "load": _ASYNC_GEN})
     assert allfail.get("flag") and allfail.get("flag_breaks_reach")
     assert "load" not in compact.clean_reach("u", [allfail], "downstream")
+
+
+
+
+
+
+def test_test_callers_dont_use_up_the_walk_limit(graph, monkeypatch):
+    """A function with more test callers than the walk limit still shows its project callers."""
+    from auryn.core import graph_queries as gq
+
+    monkeypatch.setattr(gq, "DEFAULT_TRAVERSAL_LIMIT", 3)  # calls() walks 2x this: 6 nodes
+    graph.query(
+        """
+        CREATE (m:Module {id:'m', name:'lib', file_path:'pkg/lib.py'}),
+               (mt:Module {id:'mt', name:'test_lib', file_path:'tests/test_lib.py'}),
+               (f:Function {id:'f', name:'target', qualified_name:'pkg.lib.target', line_start:1}),
+               (p:Function {id:'p', name:'prod', qualified_name:'pkg.lib.prod', line_start:9})
+        CREATE (m)-[:HAS_FUNCTION]->(f), (m)-[:HAS_FUNCTION]->(p), (p)-[:CALLS]->(f)
+        WITH mt, f
+        UNWIND range(1, 20) AS i
+        CREATE (t:Function {id:'t' + toString(i), name:'test_' + toString(i),
+                            qualified_name:'tests.test_lib.test_' + toString(i), line_start:i})
+        CREATE (mt)-[:HAS_FUNCTION]->(t), (t)-[:CALLS]->(f)
+        """
+    )
+    out = compact.calls(graph, "target", "callers")
+    assert "prod" in out and "1 callers in 1 file" in out
+    assert "20 in tests hidden" in out and "walk stopped" not in out
+
