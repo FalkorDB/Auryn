@@ -194,13 +194,11 @@ No new tool. With main's tool set:
 | The agent has | It calls | It gets back |
 |---|---|---|
 | a name | `locate` | the code, and doc sections whose heading matches |
-| a symbol | `get_context` | its doc, plus `docs`: what its doc links to and the sections and doc comments that name it, each with file and line, surest first (10 each) |
-| a symbol | `related` (in) | the doc sections that mention it (heading, file, line) |
+| a symbol | `related` (in) | the doc sections and doc comments that mention it (heading, file, line) |
+| a symbol | `related` (out) | what its doc links to; a name nothing defines comes back as a placeholder with its reason |
 | a doc section | `related` (out) | the code it names, its sub-sections, the docs it links to |
 | ids | `get_entities` | the section text |
 | a question in its own words | `ask` (`AURYN_MCP_TOOLS=explore`) | the code that answers it, the explaining comment inside that code when the question's words match one, and the doc sections that share the question's words or name that code, quoted with file and line |
-
-MENTIONS leave `get_context`'s generic neighbour list: they are served in its `docs` block.
 
 ## Consequences
 

@@ -20,10 +20,6 @@ NODE_SCHEMAS = [
 # Every label this producer writes lives under its `markdown://<project>` prefix and is diffed on resync.
 OWNED_LABELS = ["Project", "Document", "Section"]
 
-# The full-text (keyword) index over section headings and text that `search_code` finds docs through.
-DOC_SEARCH_LABEL = "Section"
-DOC_SEARCH_PROPERTIES = ("name", "doc")
-
 EDGE_SCHEMAS = [
     EdgeSchema(rel_type="HAS_DOCUMENT"),  # Project -> Document
     EdgeSchema(rel_type="HAS_SECTION"),   # Document -> Section, Section -> Section (nesting)

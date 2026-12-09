@@ -14,7 +14,6 @@ import pytest
 from auryn.core import ask as ask_mod
 from auryn.core import compact as cx
 from auryn.core import explore
-from auryn.core.graph_client import GraphWriter
 
 UTIL = '''"""util"""
 
@@ -473,9 +472,6 @@ def documented(repo, graph):
         graph.query("CREATE (:Section {id:$id, name:$name, path:'docs/storage.md', line_start:$line, doc:$doc})",
                     {"id": sid, "name": name, "line": line, "doc": doc})
     graph.query("MATCH (s:Section {id:'s1'}), (t:Function {id:'t'}) CREATE (s)-[:MENTIONS {resolution:'name'}]->(t)")
-    writer = GraphWriter(graph)
-    writer.create_fulltext_index("Section", "name", "doc")
-    assert writer.await_indexes("Section")
     return repo
 
 

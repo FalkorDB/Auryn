@@ -375,25 +375,21 @@ def test_a_removed_link_drops_its_edge(graph, tmp_path):
     assert _links(graph, open_id) == []
 
 
-def test_get_context_shows_doc_links_both_ways(graph, tmp_path):
+def test_related_over_mentions_finds_doc_links_both_ways(graph, tmp_path):
+    """What agents call for a symbol's docs: `related` over MENTIONS lists the code its doc names (and
+    the names nothing defines, with why), and the doc sections and doc comments that name it."""
     files = dict(_SCOPE)
     files["README.md"] = "# Helpers\nStart with `a.Helper`.\n"
     _ingest(graph, tmp_path, files)
     (user_run,) = [r[0] for r in _documented(graph, "run", "class.user")]
-    ctx = gq.context_view(graph, user_run)
-    links = ctx["docs"]["links"]
-    # Exact links first, with where the target is; unresolved names last, with why.
-    assert links[0] == {"name": "Helper", "label": "Class", "id": links[0]["id"],
-                        "file_path": "src/main/java/a/Helper.java", "line": 3, "via": "doc_link"}
-    assert {(e["name"], e.get("unresolved")) for e in links[1:]} == {("java.util.Map", "not_found"),
-                                                                     ("Number", "not_found")}
-    # MENTIONS live in `docs`, not again among the generic neighbours.
-    assert not [n for n in ctx["neighbors"] if n["rel"] == "MENTIONS"]
-
+    links = gq.related(graph, user_run, "out", ["MENTIONS"])["related"]
+    assert sorted((e["label"], e["name"], e["properties"].get("file_path") or e["properties"].get("reason"))
+                  for e in links) == [("Class", "Helper", "src/main/java/a/Helper.java"),
+                                      ("CodeRef", "Number", "not_found"), ("CodeRef", "java.util.Map", "not_found")]
     (helper_a,) = graph.query(
         "MATCH (c:Class {name: 'Helper'}) WHERE c.id CONTAINS 'package/a.' RETURN c.id").result_set[0]
-    mentioned = gq.context_view(graph, helper_a)["docs"]["mentioned_in"]
-    assert [(e["label"], e["name"], e["via"]) for e in mentioned] == [
-        ("Section", "Helpers", "code_span"), ("Method", "run", "doc_link"), ("Method", "run", "doc_link")]
-    assert [e.get("candidates") for e in mentioned] == [None, None, 2]
-    assert mentioned[0]["file_path"] == "README.md" and mentioned[0]["line"] == 1
+    mentioned = gq.related(graph, helper_a, "in", ["MENTIONS"])["related"]
+    assert sorted((e["label"], e["properties"].get("file_path") or e["properties"].get("path"),
+                   e["properties"]["line_start"]) for e in mentioned) == [
+        ("Method", "src/main/java/a/User.java", 5), ("Method", "src/main/java/c/Other.java", 5),
+        ("Section", "README.md", 1)]

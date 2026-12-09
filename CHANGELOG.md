@@ -32,8 +32,8 @@ All notable changes to Auryn are documented here. The format is based on
   - Incremental: a commit re-reads the docs it changed and the docs that link into them, and the
     stitch writes only the edges and placeholders that changed. Walking commits forward, back and
     repeated gives the same graph as a full ingest.
-  - `get_context` returns a `docs` block: what the symbol's doc links to, and the sections and doc
-    comments that name it, each with file and line, surest first.
+  - Agents reach the docs with `related` over `MENTIONS`: the sections and doc comments that name a
+    symbol (`in`), and what its doc links to (`out`).
 - **Doc-comment links.** A link inside a doc comment, in its language's own syntax
   (`{@link Foo#bar(int)}`, `[Foo::bar]`, `[pkg.Name]`, `<see cref="Foo.Bar"/>`, `:meth:` roles), is
   read with that language's standard doc parser (`core.doclinks`) into the symbol's `doc_links`.

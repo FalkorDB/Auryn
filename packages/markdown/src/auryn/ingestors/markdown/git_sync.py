@@ -41,8 +41,6 @@ from auryn.ingestors.markdown.plugin import FILE_SUFFIXES as _FILE_SUFFIXES
 from auryn.ingestors.markdown.plugin import MATCH_PATTERNS as _MATCH_PATTERNS
 from auryn.ingestors.markdown.rst_parser import parse_rst_labels
 from auryn.ingestors.markdown.schema import (
-    DOC_SEARCH_LABEL,
-    DOC_SEARCH_PROPERTIES,
     MENTIONS_SCHEMAS,
     NODE_SCHEMAS,
     OWNED_LABELS,
@@ -131,12 +129,6 @@ def sync_at(writer, source, target_sha: str, *, project_name: str, repo_uri: str
         return itertools.chain(build_graph(files, proj_id), tail)
 
     stats, _reals, _placeholders = stream_apply(writer, proj_id, OWNED_LABELS, make_target)
-    if files:
-        # The keyword index `search_code` reads docs through (core.docs) -- built after the data is
-        # written (cheaper than indexing through the load) and awaited, so a search right after an
-        # ingest isn't served by an index still under construction. Needs no embedding pass.
-        writer.create_fulltext_index(DOC_SEARCH_LABEL, *DOC_SEARCH_PROPERTIES)
-        writer.await_indexes(DOC_SEARCH_LABEL)
     _stamp_worktree(writer, proj_id, source)
     elapsed = time.monotonic() - started
     logger.info("markdown: %d document(s), +%dn/%de in %.2fs", len(files), stats.nodes_added, stats.edges_added, elapsed)
@@ -280,8 +272,6 @@ def _incremental(writer, source, target_sha: str, current_sha: str, proj_id: str
     writer.merge_edges(edges)
     if keys:
         writer.merge_nodes([project_node])  # commit_sha last: never stamped on a partial graph
-        writer.create_fulltext_index(DOC_SEARCH_LABEL, *DOC_SEARCH_PROPERTIES)
-        writer.await_indexes(DOC_SEARCH_LABEL)
     else:  # the last document went: no phantom Project
         writer.query("MATCH (p:Project {id: $id}) DETACH DELETE p", {"id": proj_id})
     elapsed = time.monotonic() - started

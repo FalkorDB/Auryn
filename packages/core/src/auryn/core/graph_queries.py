@@ -1086,7 +1086,6 @@ _DOC_CHARS = 300
 _CONTEXT_CALLS = 10
 _CONTEXT_NEIGHBORS = 25
 _PER_TYPE_NEIGHBORS = 10  # per edge type within a direction, so one hot type can't fill the budget
-_CONTEXT_DOC_LINKS = 10  # per direction of the `docs` block: what the doc names, what names this
 _RANGE_RE = re.compile(r"^\s*(\d+)\s*-\s*(\d+)\s*$")
 
 
@@ -1105,11 +1104,10 @@ def _numbered(source: str, line_start: int, first: int, last: int) -> list[dict]
 def context_view(graph: Graph, node_id: str, lines: str | None = None) -> dict | None:
     """get_context's answer (agent-evidence design §2): a COMPACT package for one node instead of
     its full source -- location (file_path, line_start/line_end), signature, a short doc, a
-    numbered `preview` of the first lines, its callers/callees WITH call sites, lean 1-hop
-    neighbours, and `docs` (the code its doc links to, the docs that name it). `lines="a-b"`
-    returns exactly those numbered source lines (absolute line numbers, capped at
-    _MAX_RANGE_LINES) so an agent never needs to open the file for a range the graph holds. None if
-    the node doesn't exist."""
+    numbered `preview` of the first lines, its callers/callees WITH call sites, and lean 1-hop
+    neighbours. `lines="a-b"` returns exactly those numbered source lines (absolute line
+    numbers, capped at _MAX_RANGE_LINES) so an agent never needs to open the file for a range the
+    graph holds. None if the node doesn't exist."""
     rng = None
     rng_requested_end = None  # the end the caller asked for, when the cap shortened it
     if lines is not None:
@@ -1184,85 +1182,22 @@ def context_view(graph: Graph, node_id: str, lines: str | None = None) -> dict |
     # CALLS/INVOKES are filtered in the query, before the limit, since callers/callees cover them.
     hood = _context_neighbors(graph, node_id, _CONTEXT_NEIGHBORS)
     out["neighbors"] = hood["neighbors"]
-    docs = _context_docs(graph, node_id, _CONTEXT_DOC_LINKS)
-    if docs:
-        out["docs"] = docs
-    out["truncated"] = bool(hood["truncated"] or (docs or {}).get("truncated")
+    out["truncated"] = bool(hood["truncated"]
                             or any(c.get("truncated") or c.get("edges_truncated") for c in (calls_in, calls_out)))
-    return out
-
-
-# How sure a MENTIONS edge is, surest first -- exact, then a name several symbols share, then a name
-# nothing in the graph defines: the order the `docs` block lists them in (see _context_docs).
-_MENTION_ORDER = "CASE r.resolution WHEN 'several' THEN 1 WHEN 'placeholder' THEN 2 ELSE 0 END"
-
-
-def _context_docs(graph: Graph, node_id: str, limit: int) -> dict | None:
-    """The `docs` block of get_context: the MENTIONS edges of the docs layer (ADR 0009), with what makes them
-    usable -- where each end is (file_path, line) and how sure the link is -- which a generic neighbour entry
-    drops. `links`: the code this node's doc names (a symbol's doc-comment links, the names a doc section
-    marks as code). `mentioned_in`: the doc sections and doc comments that name this node. Exact links first,
-    then names several symbols share (`candidates` = how many), then names nothing in the graph defines
-    (`unresolved`: external / not_found / ambiguous / kind_off). Each list is capped at `limit`; the totals say how many there are
-    (related(id, edge_types=["MENTIONS"]) lists them all). None when there are none."""
-    out: dict = {}
-    truncated = False
-    for key, pattern in (("links", "-[r:MENTIONS]->"), ("mentioned_in", "<-[r:MENTIONS]-")):
-        # Surest first, then by file (none last), line and name; only the first `limit` come back.
-        ((shown, total),) = graph.ro_query(
-            f"MATCH (n:Entity {{id: $id}}){pattern}(m) "
-            "WITH m, r, coalesce(m.name, m.title, m.id) AS name, coalesce(m.file_path, m.file, m.path) AS path, "
-            "coalesce(m.line_start, m.doc_line) AS line "
-            f"ORDER BY {_MENTION_ORDER}, CASE WHEN path IS NULL OR path = '' THEN '~' ELSE path END, "
-            "coalesce(line, 0), coalesce(name, '') "
-            "WITH collect([m.id, labels(m), name, path, line, coalesce(m.reason, ''), r.via, r.resolution, r.text, "
-            "r.candidates]) AS rows RETURN rows[0..$cap], size(rows)",
-            {"id": node_id, "cap": limit},
-            timeout=DEFAULT_QUERY_TIMEOUT_MS,
-        ).result_set
-        if not total:
-            continue
-        paths = _file_paths(graph, [r[0] for r in shown if not r[3] and r[7] != "placeholder"])
-        entries = []
-        for mid, labels, name, path, line, reason, via, how, text, candidates in shown:
-            entry: dict = {"name": name, "label": first_semantic_label(labels)}
-            if how == "placeholder":
-                entry["unresolved"] = reason or "not_found"
-            else:
-                entry["id"] = mid
-                if path or paths.get(mid):
-                    entry["file_path"] = path or paths[mid]
-                if line is not None:
-                    entry["line"] = line
-                if how == "several":
-                    entry["candidates"] = candidates
-            if text and text != name:
-                entry["text"] = text
-            entry["via"] = via
-            entries.append(entry)
-        out[key] = entries
-        if total > limit:
-            out[f"{key}_total"] = total
-            truncated = True
-    if not out:
-        return None
-    if truncated:
-        out["truncated"] = True
     return out
 
 
 def _context_neighbors(graph: Graph, node_id: str, limit: int) -> dict:
     """Non-call 1-hop neighbours of `node_id` for get_context: `{neighbors, truncated}`, each entry
     `{id, label, name, rel, dir, properties}` -- one per relationship and direction, each direction
-    bounded at `limit` AFTER CALLS/INVOKES (the callers/callees lists) and MENTIONS (the `docs` block)
-    are excluded. Within a direction each edge TYPE is capped at `_PER_TYPE_NEIGHBORS` first, so one
-    hot relationship (a File's thousands of CHANGED commits) can't crowd every structural neighbour
-    out of the window."""
+    bounded at `limit` AFTER CALLS/INVOKES are excluded. Within a direction each edge TYPE is capped
+    at `_PER_TYPE_NEIGHBORS` first, so one hot relationship (a File's thousands of CHANGED commits)
+    can't crowd every structural neighbour out of the window."""
     entries: list[dict] = []
     truncated = False
     for direction, pattern in (("out", "-[r]->"), ("in", "<-[r]-")):
         grouped = graph.ro_query(
-            f"MATCH (n:Entity {{id: $id}}){pattern}(m) WHERE NOT type(r) IN ['CALLS', 'INVOKES', 'MENTIONS'] "
+            f"MATCH (n:Entity {{id: $id}}){pattern}(m) WHERE NOT type(r) IN ['CALLS', 'INVOKES'] "
             "WITH type(r) AS rel, collect(m) AS ms RETURN rel, ms[0..$cap], size(ms) ORDER BY rel",
             {"id": node_id, "cap": _PER_TYPE_NEIGHBORS},
             timeout=DEFAULT_QUERY_TIMEOUT_MS,
