@@ -285,3 +285,35 @@ def test_http_client_call_emits_route_keyed_apiendpoint_placeholder():
     calls_api = {e.to_key["id"] for e in edges if e.rel_type == "CALLS_API"}
     assert calls_api == set(endpoints)
     assert all(e.properties.get("provenance") == "http-derived" for e in edges if e.rel_type == "CALLS_API")
+
+
+def test_base_class_resolves_through_the_import_when_its_name_is_not_unique():
+    # Two modules declare `Disposable`; `extends Disposable` follows the file's import, or the same file.
+    _, edges = _resolve({
+        "src/lifecycle.ts": "export class Disposable { dispose() {} }\nexport interface IDisposable {}",
+        "src/other.ts": "export class Disposable {}\nexport interface IDisposable {}",
+        "src/w.ts": 'import { Disposable, IDisposable } from "./lifecycle";\n'
+                    "export class W extends Disposable implements IDisposable {}",
+        "src/local.ts": "class Disposable {}\nexport class L extends Disposable {}",
+    })
+    ext = _edges(edges, "EXTENDS")
+    assert ("src/w.ts.class.W", "src/lifecycle.ts.class.Disposable") in ext
+    assert ("src/local.ts.class.L", "src/local.ts.class.Disposable") in ext  # same-file base first
+    assert ("src/w.ts.class.W", "src/lifecycle.ts.iface.IDisposable") in _edges(edges, "IMPLEMENTS")
+    assert not any(b.startswith("src/other.ts") for _, b in ext)
+
+
+def test_super_follows_the_imported_base_class():
+    # Two modules declare `Disposable`; `super()` / `super.dispose()` reach the one the file imports.
+    _, edges = _resolve({
+        "src/lifecycle.ts": "export class Disposable { constructor() {} dispose() {} }",
+        "src/other.ts": "export class Disposable { constructor() {} dispose() {} }",
+        "src/w.ts": 'import { Disposable } from "./lifecycle";\n'
+                    "export class W extends Disposable { constructor() { super(); } dispose() { super.dispose(); } }",
+        "src/local.ts": "class Disposable { constructor() {} }\nexport class L extends Disposable { constructor() { super(); } }",
+    })
+    calls = _edges(edges, "CALLS")
+    assert ("src/w.ts.class.W.method.constructor()", "src/lifecycle.ts.class.Disposable.method.constructor()") in calls
+    assert ("src/w.ts.class.W.method.dispose()", "src/lifecycle.ts.class.Disposable.method.dispose()") in calls
+    assert ("src/local.ts.class.L.method.constructor()", "src/local.ts.class.Disposable.method.constructor()") in calls
+    assert not any(b.startswith("src/other.ts") for _, b in calls)

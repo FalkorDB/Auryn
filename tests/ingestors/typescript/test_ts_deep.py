@@ -73,6 +73,43 @@ def test_symbol_helpers_handle_overload_disambiguators():
     assert not _is_callable_symbol("rust-analyzer cargo c 1.0 via_dyn().(x)")        # a parameter
 
 
+# Fixture fixtures/tsns_src (indexed with `scip-typescript index` into fixtures/tsns.scip).
+def _tsns():
+    src = _FIX / "tsns_src" / "src"
+    return [parse_source((src / f).read_bytes(), f"src/{f}") for f in ("a.ts", "b.ts")]
+
+
+def _short(i):
+    return i.rsplit("/", 1)[-1]
+
+
+def test_super_calls_reach_the_base_class():
+    # `super(2)` -> Base's constructor; `super.m()` -> Base.m (not Child.m itself).
+    calls = {(_short(e.from_key["id"]), _short(e.to_key["id"]))
+             for e in resolution.resolve(_tsns(), project_id("p"))
+             if type(e).__name__ == "GraphEdge" and e.rel_type == "CALLS"}
+    assert ("a.ts.class.Child.method.constructor()", "a.ts.class.Base.method.constructor(n)") in calls
+    assert ("a.ts.class.Child.method.m()", "a.ts.class.Base.method.m()") in calls
+    assert ("a.ts.class.Child.method.m()", "a.ts.class.Child.method.m()") not in calls
+
+
+def test_deep_pass_keeps_the_super_edge():
+    # scip-typescript records no occurrence for `super(...)`, so the fast edge is the only one the call gets:
+    # the overlay must keep it, even though Child's constructor also makes a deep-resolved constructor call
+    # (`new Other()`).
+    from auryn.core.deep_sync import should_drop_name_edge
+
+    files = _tsns()
+    locs = resolution.callable_locations(files, project_id("p"))
+    deep = resolve_calls((_FIX / "tsns.scip").read_bytes(), locs, require_call_site=True, emit_self_calls=True)
+    loc_by_id = {loc.id: loc for loc in locs}
+    edge = next((e for e in resolution.resolve(files, project_id("p"))
+                 if type(e).__name__ == "GraphEdge" and e.rel_type == "CALLS"
+                 and _short(e.to_key["id"]) == "a.ts.class.Base.method.constructor(n)"), None)
+    assert edge is not None and _short(edge.from_key["id"]) == "a.ts.class.Child.method.constructor()"
+    assert not should_drop_name_edge(edge, deep, loc_by_id)
+
+
 # -- callable_locations parity (deep edges must land on the fast pass's node ids) ----------------
 
 def test_callable_locations_match_resolution_node_ids():
