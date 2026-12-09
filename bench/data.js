@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796814653225,
+  "lastUpdate": 1796816603822,
   "repoUrl": "https://github.com/FalkorDB/Auryn",
   "entries": {
     "Auryn benchmarks": [
@@ -9072,6 +9072,255 @@ window.BENCHMARK_DATA = {
           {
             "name": "Hook startup — Wall time (not gated)",
             "value": 0.2475,
+            "unit": "s"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "34807727+Naseem77@users.noreply.github.com",
+            "name": "Naseem Ali",
+            "username": "Naseem77"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5a2ddc7206c27321c774a5a3bdf254ee75c8bdb8",
+          "message": "fix(python): a call through a module-level alias reaches the real function (#956)\n\n* Follow module-level aliases when resolving Python calls\n\nA call through a re-export like `execute = utils.execute` stopped at the\nassignment, so the call got no edge. Follow the alias to the real function.\n\n* Follow an alias only when it is a single-valued module alias in the project\n\nReview found the alias-following ran for every Jedi statement and took the\nfirst inferred value. A self.x callback, a local rebound on a branch or a\nlocal copied from a parameter got one confident edge (labelled resolved) to\nwhichever value inference saw, and the others were dropped. Stdlib aliases\nrenamed externs (threading.Lock -> _thread::LockType) and a classmethod alias\nbecame builtins.classmethod::__get__.\n\nNow only `name = dotted.name` at module scope, in a project file, with exactly\none inferred function/class (not a builtins descriptor) is followed. Anything\nelse falls back to the previous behaviour.\n\n* Add a CHANGELOG entry\n\n* Bind an alias where a direct call to its right-hand side would\n\nRe-review found that following the alias with infer took the value after\ndecorators ran: an alias of a functools.wraps wrapper, an lru_cache or a\ncontextmanager got no edge, and a decorator returning another function sent\nthe edge there. A project alias of a stdlib name also got a private extern\n(threading.Lock -> _thread::LockType).\n\nNow the alias is resolved with goto on the last name of its right-hand side,\nso `common.execute()` binds exactly like `lib.execute()`. infer is only used\nto check the alias has a single value. Short re-export chains are followed.\nThe callback guard case is dropped: it passed before the fix too; the\nmodule-scope check excludes callbacks by construction.\n\n* CHANGELOG: describe how the alias is resolved\n\n* Alias following: keep Jedi's paths, cache scripts, skip property aliases\n\nSecond re-review found:\n- The alias file's Script was built from the resolved path. Under a symlinked\n  root (a git ingest's temp dir on macOS, /var -> /private/var) Jedi then saw\n  it outside the project: a same-file alias became extern://python/__main__::\n  and a src-layout alias got no edge. Jedi's own path is used now; resolve()\n  is only for the in-project check.\n- A new Script per followed call made heavy aliases slow (an i18n-style alias\n  went from 0.4 s to 22 s for 1000 calls). Scripts are cached: the inline\n  oracle's cache, and a per-batch dict in the worker. 1000 calls through one\n  alias: 0.41 s (main: 0.24 s, with none of them resolved).\n- `_ = _translators.primary` (oslo_i18n) bound every _() call to the property\n  getter. A property on the right-hand side is not followed.\n\n* Follow a full chain of four aliases, ignore site-packages above the checkout\n\nReview follow-up. The hop budget counted the call site's own goto, so a\nchain of four module-level aliases stopped one short and the call lost\nits edge. It now allows the call site's goto plus four alias hops.\n\nThe site-packages check looked at the absolute path, so a checkout under\na folder named site-packages followed no aliases at all. It now checks\nonly the part of the path inside the project.\n\nThe classmethod and property tests now assert the exact project targets,\nso an empty result can't pass them. A comment explains why the\nsingle-value check infers at the reference rather than at the alias's\nright-hand side (that would miss a branch-dependent alias).\n\n* Don't follow an alias assigned on several branches or a property rebind\n\nReview follow-up.\n\n- 'if win: f = lib.x else: f = lib.y' with x and y wrapped by the same\n  decorator infers to one shared value, so the single-value check passed\n  and the call bound to lib.y alone. An alias whose name goto finds\n  assigned in more than one place is now not followed.\n- 'def f(): ...' then 'f = factory.primary': on reaching the property\n  the oracle answered with the alias statement pkg.i18n.f, which names\n  the def it replaced. It now gives no answer.\n\n* Give no Jedi answer when an alias chain runs past the hop limit\n\nReview follow-up. Past four hops the oracle answered with the call\nsite's alias statement, whose name can be a project def the alias\nrebinds ('def f5(): ...' then 'f5 = a4.f4'), so it named the wrong\nfunction. It now gives no answer, as it does for a property or a\nbranch-dependent alias.\n\n* Don't follow an alias whose right-hand side names several definitions\n\nReview follow-up. 'execute = impl.execute', with impl imported from a or\nb in try/except and both execute functions wrapped by one decorator,\npassed the single-value check (both infer to the shared wrapper), and\nthe call bound to a.execute. A followed hop whose goto finds more than\none definition now gives no answer; the call site's own lookup is\nunchanged.\n\n* Document and test that an undotted module-level alias is followed too\n\n* Docs: name plain aliases in the changelog, give the project-root reason for stdlib aliases\n\n* No answer for an uncertain alias or a dead end mid-chain, whatever order goto lists them in\n\n* Drop the loop's else: with no break, its body just follows the loop\n\n* Treat an unreadable parso cache file as a miss, so a torn read can't drop a CALLS edge\n\n* Skip the torn-cache patch when parso lacks its private loader\n\n_load_from_file_system is private to parso and jedi is pinned only from below. A release\nwithout it raised AttributeError while importing jedi_engine, disabling the Python ingestor.\nNow the patch is skipped (a torn cache file fails as it did before) and the import succeeds.\n\n* Test the parso-without-loader case through a fresh import\n\nThe patch runs when jedi_engine is imported, which had already happened when the test ran, so\nit only called the helper again. It now deletes the loader in a fresh interpreter before the\nimport (and only if parso has it, so it also runs on a parso that never did).\n\n---------\n\nCo-authored-by: Gal Shubeli <galshubeli93@gmail.com>",
+          "timestamp": "2026-12-09T13:41:29+02:00",
+          "tree_id": "4ec70870fe12a6492d9adbc5cf4bbc7f6989c02e",
+          "url": "https://github.com/FalkorDB/Auryn/commit/5a2ddc7206c27321c774a5a3bdf254ee75c8bdb8"
+        },
+        "date": 1796816603163,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Deep pass (SCIP) — DB read queries",
+            "value": 164,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB records read",
+            "value": 16229,
+            "unit": "records"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB items written",
+            "value": 713,
+            "unit": "items"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB write queries",
+            "value": 70,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — CPU instructions",
+            "value": 2238383250,
+            "unit": "instr"
+          },
+          {
+            "name": "Deep pass (SCIP) — Python peak memory",
+            "value": 3758497,
+            "unit": "bytes"
+          },
+          {
+            "name": "Deep pass (SCIP) — Wall time (not gated)",
+            "value": 1.2673,
+            "unit": "s"
+          },
+          {
+            "name": "Embeddings — DB read queries",
+            "value": 36,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — DB records read",
+            "value": 7448,
+            "unit": "records"
+          },
+          {
+            "name": "Embeddings — DB items written",
+            "value": 1069,
+            "unit": "items"
+          },
+          {
+            "name": "Embeddings — DB write queries",
+            "value": 109,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — CPU instructions",
+            "value": 331356429,
+            "unit": "instr"
+          },
+          {
+            "name": "Embeddings — Python peak memory",
+            "value": 3000431,
+            "unit": "bytes"
+          },
+          {
+            "name": "Embeddings — Wall time (not gated)",
+            "value": 0.3013,
+            "unit": "s"
+          },
+          {
+            "name": "Cold ingest — DB read queries",
+            "value": 284,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — DB records read",
+            "value": 24292,
+            "unit": "records"
+          },
+          {
+            "name": "Cold ingest — DB items written",
+            "value": 51116,
+            "unit": "items"
+          },
+          {
+            "name": "Cold ingest — DB write queries",
+            "value": 307,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — CPU instructions",
+            "value": 6598561543,
+            "unit": "instr"
+          },
+          {
+            "name": "Cold ingest — Python peak memory",
+            "value": 23462756,
+            "unit": "bytes"
+          },
+          {
+            "name": "Cold ingest — Wall time (not gated)",
+            "value": 3.7572,
+            "unit": "s"
+          },
+          {
+            "name": "Agent queries (MCP) — Answer size",
+            "value": 116783,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — DB read queries",
+            "value": 172,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — DB records read",
+            "value": 48554,
+            "unit": "records"
+          },
+          {
+            "name": "Agent queries (MCP) — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "Agent queries (MCP) — DB write queries",
+            "value": 0,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — CPU instructions",
+            "value": 499625243,
+            "unit": "instr"
+          },
+          {
+            "name": "Agent queries (MCP) — Python peak memory",
+            "value": 4159999,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — Wall time (not gated)",
+            "value": 0.4439,
+            "unit": "s"
+          },
+          {
+            "name": "One-commit resync — DB read queries",
+            "value": 191,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — DB records read",
+            "value": 28242,
+            "unit": "records"
+          },
+          {
+            "name": "One-commit resync — DB items written",
+            "value": 72,
+            "unit": "items"
+          },
+          {
+            "name": "One-commit resync — DB write queries",
+            "value": 80,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — CPU instructions",
+            "value": 1696123331,
+            "unit": "instr"
+          },
+          {
+            "name": "One-commit resync — Python peak memory",
+            "value": 3411710,
+            "unit": "bytes"
+          },
+          {
+            "name": "One-commit resync — Wall time (not gated)",
+            "value": 0.9209,
+            "unit": "s"
+          },
+          {
+            "name": "No-op resync — DB read queries",
+            "value": 29,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — DB records read",
+            "value": 47,
+            "unit": "records"
+          },
+          {
+            "name": "No-op resync — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "No-op resync — DB write queries",
+            "value": 0,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — CPU instructions",
+            "value": 735704105,
+            "unit": "instr"
+          },
+          {
+            "name": "No-op resync — Python peak memory",
+            "value": 218953,
+            "unit": "bytes"
+          },
+          {
+            "name": "No-op resync — Wall time (not gated)",
+            "value": 0.0987,
+            "unit": "s"
+          },
+          {
+            "name": "Hook startup — CPU instructions",
+            "value": 981765740,
+            "unit": "instr"
+          },
+          {
+            "name": "Hook startup — Wall time (not gated)",
+            "value": 0.2029,
             "unit": "s"
           }
         ]
