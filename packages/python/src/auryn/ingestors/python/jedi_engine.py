@@ -12,11 +12,14 @@ _jedi_sync_at) and hands this oracle that directory; module paths are repo-relat
 
 from __future__ import annotations
 
+import concurrent.futures
 import logging
+import multiprocessing
 import os
 import re
 from collections.abc import Callable, Sequence
 from pathlib import Path
+from threading import TIMEOUT_MAX
 
 import jedi
 import parso.cache
@@ -324,6 +327,162 @@ def _batches(items: list, size: int) -> list[list]:
     return [items[i : i + size] for i in range(0, len(items), size)]
 
 
+_STALL_SECONDS = 900.0  # no batch finished for this long -> the pool is wedged, not slow
+
+
+def _stall_seconds() -> float:
+    """AURYN_POOL_STALL_SECONDS when it is a positive number wait() can take, else the default
+    (`inf` or anything past threading.TIMEOUT_MAX overflows wait(), and 0/negative/nan would
+    abandon every pool at once)."""
+    try:
+        value = float(os.environ.get("AURYN_POOL_STALL_SECONDS", ""))
+    except ValueError:
+        return _STALL_SECONDS
+    return value if 0 < value <= TIMEOUT_MAX else _STALL_SECONDS
+
+
+def _run_pool(source_dir: str, payloads: list, workers: int) -> list:
+    """Run the batches on a process pool, in input order. If no batch finishes for
+    `_stall_seconds()` (workers that never started or wedged: the pass used to sit at 0% CPU
+    forever), abandon the pool and run the unfinished batches inline -- slower, but it finishes."""
+    stall = _stall_seconds()
+    # Preload this module (it imports jedi) into the forkserver control process so workers
+    # inherit the heavy import via COW instead of re-importing it each -- see core.parallel.
+    pool = make_process_pool(workers, preload=[__name__])
+    abandoned = False
+    try:
+        futures = [pool.submit(_infer_worker, p) for p in payloads]
+        finished = [True] * len(futures)
+        pending = set(futures)
+        while pending:
+            done, pending = concurrent.futures.wait(
+                pending, timeout=stall, return_when=concurrent.futures.FIRST_COMPLETED)
+            if not done:
+                finished = [f.done() for f in futures]
+                logger.warning("Jedi worker pool (%d workers) made no progress for %.3gs; running its %d "
+                               "unfinished batch(es) inline on one worker instead",
+                               workers, stall, finished.count(False))
+                abandoned = True
+                _abandon(pool)
+                break
+        out: list = []
+        for f, ok, payload in zip(futures, finished, payloads):
+            out.extend(f.result() if ok else _infer_worker(payload))
+        return out
+    finally:
+        if not abandoned:
+            pool.shutdown(wait=True, cancel_futures=True)
+
+
+_ABANDON_GRACE_SECONDS = 5.0
+
+
+def _abandon(pool) -> None:
+    """Stop a wedged pool without waiting on it, so neither the pass nor interpreter exit blocks.
+
+    Cancel queued work and kill the workers (read first: shutdown() drops the pool's process
+    table). A worker's death normally reaches the pool through the forkserver, and its manager
+    thread then marks the pool broken and exits. If the forkserver itself is wedged -- the state
+    seen in the field: no workers, pool still waiting -- the manager thread never hears of it and
+    interpreter exit would join it forever, so the forkserver is killed as a last resort, unless
+    another pool still uses it; the pool then sees every worker gone and tears down, and
+    multiprocessing restarts the forkserver on its next use."""
+    procs = list((getattr(pool, "_processes", None) or {}).values())
+    manager = getattr(pool, "_executor_manager_thread", None)
+    # Why the pool stopped, read before anything is killed: an exit code of None is a worker alive
+    # but stuck, a negative one a worker killed by that signal (-9: the OOM killer, say), and no
+    # workers at all is a pool whose workers never started.
+    logger.warning("Jedi worker pool stalled; worker exit codes: %s", _exit_codes(procs))
+    pool.shutdown(wait=False, cancel_futures=True)
+    for proc in procs:
+        try:
+            # is_alive() polls first: a forkserver worker is reaped by the forkserver, so its pid
+            # can be free (and reused) while our Process object still has no exit code
+            if proc.is_alive():
+                proc.kill()
+        except Exception as exc:  # already gone, or not ours to signal: nothing left to stop
+            logger.debug("could not kill Jedi worker %s: %s", getattr(proc, "pid", "?"), exc)
+    if manager is None:
+        return
+    manager.join(_ABANDON_GRACE_SECONDS)
+    if manager.is_alive():
+        if _forkserver_in_use_elsewhere(manager, procs):
+            # the forkserver is shared: killing it would break every other user in the process
+            logger.warning("Jedi worker pool did not shut down and other process pools or child "
+                           "processes are running; "
+                           "leaving the forkserver alone, so the process may not exit on its own")
+            return
+        _kill_forkserver()
+        manager.join(_ABANDON_GRACE_SECONDS)
+        if manager.is_alive():
+            logger.warning("Jedi worker pool did not shut down; the process may not exit on its own")
+
+
+def _exit_codes(procs) -> str:
+    """`pid 101: None, pid 102: -9` for the log line `_abandon` writes, or `no workers`."""
+    parts = []
+    for proc in procs:
+        try:
+            code = proc.exitcode
+        except Exception as exc:  # a Process we can no longer poll
+            code = f"unknown ({exc})"
+        parts.append(f"pid {getattr(proc, 'pid', '?')}: {code}")
+    return ", ".join(parts) or "no workers"
+
+
+def _forkserver_in_use_elsewhere(manager, procs) -> bool:
+    """True when anything else in this process may be using the forkserver: another
+    ProcessPoolExecutor with a live manager thread, or a live forkserver-started child process that
+    is not one of this pool's workers (a multiprocessing.Pool's workers, a Process from a forkserver
+    context). Workers are matched by object, not pid, since a killed worker's pid can be reused; a
+    child whose start method can't be told is counted, to stay on the safe side.
+
+    This is a snapshot taken right before the kill. A pool that starts in the moment between the
+    two can't be ruled out without a lock every forkserver user in the process would have to take,
+    which code outside Auryn never would; the kill runs only after a full stall timeout plus the
+    grace period, when the alternative is a process that never exits."""
+    try:
+        import concurrent.futures.process
+
+        wakeups = concurrent.futures.process._threads_wakeups
+        if any(t is not manager and t.is_alive() for t in list(wakeups)):
+            return True
+        ours = {id(p) for p in procs}
+        return any(id(c) not in ours and _started_by_forkserver(c) for c in multiprocessing.active_children())
+    except Exception:
+        return True  # can't tell: don't risk breaking another user
+
+
+def _started_by_forkserver(child) -> bool:
+    """True unless the child is known to have been started without the forkserver (fork, spawn)."""
+    popen = getattr(child, "_popen", None)
+    return popen is None or type(popen).__module__ == "multiprocessing.popen_forkserver"
+
+
+def _kill_forkserver() -> None:
+    """SIGKILL this process's forkserver without risking a recycled pid. The forkserver is our own
+    child, so its pid stays taken until it is reaped, and multiprocessing reaps it only inside
+    ensure_running(), under the lock held here while the pid is read and signalled (it clears the
+    pid in the same step). If that lock can't be had, nothing is killed."""
+    try:
+        import multiprocessing.forkserver
+        import signal  # here, not at the top: only POSIX has SIGKILL
+
+        server = multiprocessing.forkserver._forkserver
+        if not server._lock.acquire(timeout=_ABANDON_GRACE_SECONDS):
+            logger.warning("the multiprocessing forkserver is busy; not killing it")
+            return
+        try:
+            pid = getattr(server, "_forkserver_pid", None)
+            if pid:
+                logger.warning("killing the wedged multiprocessing forkserver (pid %d)", pid)
+                os.kill(pid, signal.SIGKILL)
+        finally:
+            server._lock.release()
+    except Exception as e:  # best effort: an exotic platform or Python without the attributes
+        logger.debug("could not kill the forkserver (%s)", e)
+
+
 def build_precomputed_oracle(source_dir: str, modules: list[RawModule], workers: int | None = None) -> PrecomputedOracle:
     """Fan per-file Jedi inference across a process pool, then return a lookup-only oracle.
     `workers=1` (or a single file) runs inline, skipping pool overhead."""
@@ -335,11 +494,7 @@ def build_precomputed_oracle(source_dir: str, modules: list[RawModule], workers:
         results = _infer_worker((source_dir, per_file))
     else:
         payloads = [(source_dir, batch) for batch in _batches(per_file, _BATCH_SIZE)]
-        # Preload this module (it imports jedi) into the forkserver control process so workers
-        # inherit the heavy import via COW instead of re-importing it each -- see core.parallel.
-        with make_process_pool(workers, preload=[__name__]) as pool:
-            for batch_result in pool.map(_infer_worker, payloads):
-                results.extend(batch_result)
+        results = _run_pool(source_dir, payloads, workers)
 
     types: dict[tuple[str, int, int], str] = {}
     calls: dict[tuple[str, int, int], str] = {}
