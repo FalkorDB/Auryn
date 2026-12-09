@@ -141,6 +141,11 @@ def test_godoc_brackets_inside_code_words_are_not_links():
     assert targets(doc, "godoc") == ["Account.Close", "Ledger"]
 
 
+def test_godoc_an_import_path_is_a_package_link():
+    doc = "Decodes with [encoding/json] and [encoding/json.Decoder], not m[a/b].\n"
+    assert targets(doc, "godoc") == ["encoding/json", "encoding/json.Decoder"]
+
+
 def test_docc_symbol_links():
     doc = "Opens it; see ``close()``, ``Account/balance-swift.property`` and ``init(_:)``.\nNot `single` backticks."
     assert targets(doc, "docc") == ["close", "Account/balance", "init"]

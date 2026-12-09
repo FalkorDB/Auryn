@@ -545,6 +545,14 @@ def test_a_path_outside_the_checkout_is_never_read(tmp_path_factory, repo):
     assert disk.lines("pkg/link.py") is None  # a tracked symlink that leads out
 
 
+def test_a_symlink_loop_reads_as_no_file(repo):
+    try:
+        (repo / "pkg" / "loop.py").symlink_to(repo / "pkg" / "loop.py")
+    except OSError:  # Windows without the symlink privilege
+        pytest.skip("can't make a symlink here")
+    assert explore.Disk([repo]).lines("pkg/loop.py") is None
+
+
 def test_a_line_too_long_to_show_whole_is_marked_as_cut(graph, repo):
     body = "def long_line():\n    return '" + "x" * 530 + "'"
     (repo / "pkg" / "longline.py").write_text(body + "\n")

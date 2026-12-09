@@ -386,14 +386,16 @@ def _broken_links(raw: bytes, broken: list[dict], standard: str) -> list[DocLink
 def _go_doc_link(raw: bytes, start: int, end: int, target: str) -> bool:
     """Whether go/doc reads the brackets at `raw[start:end]` as a doc link. They must be set off by a
     space, punctuation or the start or end of the text on both sides, so `s[i]` and `map[ast.Expr]T` are
-    code. A name with no dot must be exported (`[Name]`): go/doc also links `[pkg]` to an imported
-    package, which a lower-case word in brackets can't be told from here."""
+    code. An import path (`[encoding/json]`) names a package. A name with no dot must be exported
+    (`[Name]`): go/doc also links `[pkg]` to an imported package, which a lower-case word in brackets
+    can't be told from here."""
     before = raw[:start].decode("utf-8", "replace")[-1:]
     after = raw[end:end + 4].decode("utf-8", "ignore")[:1]
     if any(c.isalnum() or c == "_" for c in (before, after)):
         return False
-    name = target.lstrip("*").rsplit("/", 1)[-1]
-    return "." in name or name[:1].isupper()
+    path = target.lstrip("*")
+    name = path.rsplit("/", 1)[-1]
+    return "/" in path or "." in name or name[:1].isupper()
 
 
 def _rustdoc(doc: str) -> list[DocLink]:

@@ -154,6 +154,9 @@ _PY_FROM = re.compile(r"^\s*from\s+([A-Za-z_][\w.]*)\s+import\s+(.+)$")
 _PY_IMPORT = re.compile(r"^\s*import\s+([A-Za-z_][\w.]*(?:\s+as\s+\w+)?(?:\s*,\s*[A-Za-z_][\w.]*(?:\s+as\s+\w+)?)*)\s*$")
 _JS_IMPORT = re.compile(r"""^\s*import\s+(?:type\s+)?(.+?)\s+from\s+['"]([^'"]+)['"]""")
 _IDENT = re.compile(r"^[A-Za-z_$][\w$]*$")
+# A JS import from one of these is the project's own code: a relative path, or a path alias (`@/lib`,
+# `~/lib`), which no npm package name can start with.
+_JS_OWN_PATHS = (".", "/", "@/", "~/")
 
 
 def _imports(blocks: list[tuple[int, str, list[str]]], first: int, nxt: int) -> tuple[str, ...]:
@@ -161,8 +164,8 @@ def _imports(blocks: list[tuple[int, str, list[str]]], first: int, nxt: int) -> 
     Python `from pkg.mod import A, B as C` -> `pkg.mod.A`, `pkg.mod.B`; `import pkg.mod` -> `pkg.mod` (a
     single `import json` names a module, not this project's code, and is skipped); JavaScript/TypeScript
     `import X, { A, B as C } from "./mod"` -> `X`, `A`, `B` (a JS module path is a file, not a name).
-    A JS import from a package (`from "react"`, not `./` or `../`) names that package's code, not this
-    project's, and is skipped. A block with no info string is read as either. Relative
+    A JS import from a package (`from "react"`, not `./`, `../` or an alias like `@/`) names that package's
+    code, not this project's, and is skipped. A block with no info string is read as either. Relative
     (`from . import x`) and star imports name nothing resolvable."""
     out: dict[str, None] = {}
     for fence_line, info, code in blocks:
@@ -199,7 +202,7 @@ def _imports(blocks: list[tuple[int, str, list[str]]], first: int, nxt: int) -> 
             m = _JS_IMPORT.match(line) if script else None
             if m:
                 clause = m.group(1).strip()
-                if clause.startswith("* as") or not m.group(2).startswith((".", "/")):
+                if clause.startswith("* as") or not m.group(2).startswith(_JS_OWN_PATHS):
                     continue
                 for part in clause.replace("{", ",").replace("}", ",").split(","):
                     name = part.strip().split(" as ")[0].strip()

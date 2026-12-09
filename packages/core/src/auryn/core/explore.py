@@ -143,7 +143,7 @@ class Disk:
                 cand = (root / path).resolve()  # an absolute path stays itself, and must be under the root
                 if cand.is_relative_to(root.resolve()) and cand.is_file():
                     return _split_lines(cand.read_text(encoding="utf-8", errors="replace"))
-            except OSError:
+            except (OSError, RuntimeError):  # a symlink loop is a RuntimeError before Python 3.13
                 continue
         return None
 

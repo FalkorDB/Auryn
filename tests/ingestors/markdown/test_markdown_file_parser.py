@@ -191,7 +191,11 @@ def test_a_js_import_from_a_package_names_none_of_the_projects_code():
         'import { buildRouter } from "external-router";\n'
         "import Local, { helper as h } from './local';\n"
         "import { up } from '../up';\n"
+        'import { Button } from "@/components/Button";\n'
+        "import { tool } from '~/lib/tool';\n"
+        'import { Card } from "@acme/ui";\n'
         "```\n"
     )
     (s,) = doc.sections
-    assert s.imports == ("Local", "helper", "up")  # not `buildRouter`: another package's code
+    # not `buildRouter` or `Card`: another package's code; `@/` and `~/` are the project's path aliases
+    assert s.imports == ("Local", "helper", "up", "Button", "tool")
