@@ -481,14 +481,17 @@ _PATH_HOPS = 8  # the longest path between two symbols `ask` looks for
 _PATH_TRIES = ((True, ["CALLS"]), (True, None), (False, None))
 
 
-def _find_path(graph, a: cx.Hit, b: cx.Hit) -> tuple[dict, bool, list[str] | None] | None:
+def _find_path(graph, a: cx.Hit, b: cx.Hit) -> tuple[tuple[dict, bool, list[str] | None] | None, bool]:
     """The shortest path from `a` to `b` (at most _PATH_HOPS) over the first of _PATH_TRIES that has
-    one, with whether it is directed and the edge types it kept to; None when none has a path."""
+    one, with whether it is directed and the edge types it kept to (None when none has a path), and
+    whether a search stopped at its limit before finishing (then no path found does not mean none)."""
+    stopped = False
     for directed, types in _PATH_TRIES:
         res = gq.shortest_path(graph, a.id, b.id, _PATH_HOPS, directed, types)
         if res and res["found"]:
-            return res, directed, types
-    return None
+            return (res, directed, types), stopped
+        stopped = stopped or bool(res and res.get("stopped_at_limit"))
+    return None, stopped
 
 
 def path_answer(graph, a: cx.Hit, b: cx.Hit, budget: int | None,
@@ -504,8 +507,13 @@ def path_answer(graph, a: cx.Hit, b: cx.Hit, budget: int | None,
                     f"up to {gq.MAX_ALLOWED_DEPTH} hops){tail}")
         kind = "inheritance chain (subtype first)"
     else:
-        found = _find_path(graph, a, b)
+        found, stopped = _find_path(graph, a, b)
         if found is None:
+            if stopped:  # not "no path": a search cut short doesn't know the route is absent
+                return (f"path from {cx.center_line(a)}\n  to {cx.center_line(b)} not found: no directed "
+                        f"path within {_PATH_HOPS} hops, and the undirected search stopped at its limit before "
+                        "finishing (a route may still exist; try path_between(..., directed=false) with "
+                        "edge_types or fewer hops)")
             return (f"no path from {cx.center_line(a)}\n  to {cx.center_line(b)} within {_PATH_HOPS} hops "
                     "(tried CALLS, any edge, and undirected)")
         res, directed, types = found

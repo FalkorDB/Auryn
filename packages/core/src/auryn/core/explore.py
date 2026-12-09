@@ -323,7 +323,7 @@ def _trace_pieces(graph, entry_id: str) -> list[Piece]:
 
 
 def _path_pieces(graph, a: cx.Hit, b: cx.Hit) -> list[Piece]:
-    found = ask_mod._find_path(graph, a, b)
+    found, _stopped = ask_mod._find_path(graph, a, b)
     if found is None:
         return [Piece(a, _span_note(a)), Piece(b, _span_note(b))]
     res = found[0]
