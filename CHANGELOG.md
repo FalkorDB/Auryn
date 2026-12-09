@@ -215,6 +215,15 @@ All notable changes to Auryn are documented here. The format is based on
   and C, C++ and TypeScript enums.
 - **Swift: a call on the right of a binary operator is no longer dropped.** tree-sitter-swift parses
   `return a + helper()` as a call whose callee is `a + helper`, so `helper` got no CALLS edge.
+- **`path_between` with `directed=false` no longer crashes FalkorDB (#891).** The undirected search
+  used a variable-length pattern between two bound endpoints, which segfaults FalkorDB 4.22. It is
+  now a bidirectional breadth-first search of one-hop queries. Each reply has one row per distinct
+  neighbour and is paged below FalkorDB's result-set cap, so a hub can't truncate a level. A
+  node's self-relationship counts as a one-hop path. If a concurrent sync removes the found route
+  before it is fetched, the search runs again. The whole search has one time budget (15 s), and
+  each query gets only the time left of it; it also caps the nodes it visits. Running out of time,
+  reaching the cap, a query timing out, or every retry losing its route makes the result carry
+  `stopped_at_limit: true`, and `ask` then says the search stopped instead of reporting no path.
 - **Java: a call on a local variable or parameter resolves on its declared type.** `Store s = …;
   s.put(x)` used to edge to whichever project method was named `put`, or to nothing when the project
   had none. The fast pass now types an identifier receiver the way Java looks it up: a local or
