@@ -10,6 +10,7 @@ import pytest
 
 from auryn.core import ask as ask_mod
 from auryn.core import compact
+from auryn.core import graph_queries as gq
 
 
 def _seed(graph) -> None:
@@ -185,6 +186,46 @@ def test_ambiguous_name_returns_a_short_candidate_list(graph):
     assert compact.calls(graph, "helper", "callers", 1) == text
     # ...and a qualified name settles it
     assert compact.calls(graph, "pkg.svc.helper", "callers", 1).startswith("callers of pkg.svc.helper()")
+
+
+def _seed_capped_name(graph) -> int:
+    """One `save` function plus cap-1 non-callable `save` rows: the lookup fills its row cap and
+    callable preference leaves exactly the function. A full reply is indistinguishable from a
+    truncated one, so another `save` function may be past the cap."""
+    cap = gq.SYMBOL_LOOKUP_LIMIT
+    graph.query(
+        "CREATE (:Function {id:'fn', name:'save', qualified_name:'pkg.a.save', "
+        "signature:'save()', line_start:1})"
+    )
+    graph.query(
+        "UNWIND range(1, $n) AS i "
+        "CREATE (:Module {id:'m' + toString(i), name:'save', qualified_name:'pkg' + toString(i) + '.save'})",
+        {"n": cap - 1},
+    )
+    # the case under test: the function is among the capped rows (LIMIT has no ORDER BY)
+    assert "fn" in {n.properties["id"] for n in gq.find_symbol(graph, "save")}
+    return cap
+
+
+def test_a_lookup_that_hit_its_cap_with_one_survivor_is_not_unique(graph):
+    cap = _seed_capped_name(graph)
+    pool, total = compact.resolve_hits(graph, "save")
+    assert total >= cap
+    assert [h.id for h in pool] == ["fn"]  # preferring callables leaves one, but the search was cut
+    hit, text = compact.resolve(graph, "save")
+    assert hit is None, "one row out of a capped fifty is not the only candidate"
+    assert f"'save' matches at least {cap} symbols" in text
+
+
+def test_a_lookup_below_the_cap_with_one_survivor_is_unique(graph):
+    graph.query(
+        "CREATE (:Function {id:'fn', name:'save', qualified_name:'pkg.a.save', "
+        "signature:'save()', line_start:1}), "
+        "(:Module {id:'m1', name:'save', qualified_name:'pkg.b.save'})"
+    )
+    hit, text = compact.resolve(graph, "save")
+    assert text is None
+    assert hit is not None and hit.id == "fn"  # the search was not truncated: one hit is unique
 
 
 def test_locate_ranks_exact_callables_first_and_hides_parameters_last(graph):
