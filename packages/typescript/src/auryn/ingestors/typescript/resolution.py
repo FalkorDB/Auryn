@@ -727,6 +727,10 @@ def _receiver_types(callable_obj, enclosing_class: str | None) -> dict[str, str]
 # TS/Node resolution order for an extensionless relative specifier: try the path with each
 # source extension, then as a directory with an index file. `.d.ts` sits alongside `.ts`.
 _RESOLVE_EXTS = (".ts", ".tsx", ".d.ts", ".js", ".jsx", ".mjs", ".cjs")
+# ESM-style TS imports name the EMITTED file (`import { X } from './x.js'` for x.ts) -- TS maps the JS
+# extension back to its source extensions, so must we.
+_JS_TO_TS = {".js": (".ts", ".tsx", ".d.ts"), ".jsx": (".tsx",), ".mjs": (".mts", ".d.mts"),
+             ".cjs": (".cts", ".d.cts")}
 
 
 def _resolve_import(specifier: str, from_path: str, module_by_key: dict[str, str]) -> str | None:
@@ -739,7 +743,8 @@ def _resolve_import(specifier: str, from_path: str, module_by_key: dict[str, str
     base_dir = posixpath.dirname(_np(from_path))
     target = _np(posixpath.join(base_dir, specifier))
     # exact (specifier already carried an extension), then extension probes, then index files
-    for cand in (target, *(target + e for e in _RESOLVE_EXTS),
+    stem, ext = posixpath.splitext(target)
+    for cand in (target, *(stem + e for e in _JS_TO_TS.get(ext, ())), *(target + e for e in _RESOLVE_EXTS),
                  *(_np(posixpath.join(target, "index" + e)) for e in _RESOLVE_EXTS)):
         hit = module_by_key.get(cand)
         if hit is not None:

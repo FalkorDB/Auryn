@@ -285,3 +285,15 @@ def test_http_client_call_emits_route_keyed_apiendpoint_placeholder():
     calls_api = {e.to_key["id"] for e in edges if e.rel_type == "CALLS_API"}
     assert calls_api == set(endpoints)
     assert all(e.properties.get("provenance") == "http-derived" for e in edges if e.rel_type == "CALLS_API")
+
+
+def test_esm_js_specifier_resolves_to_the_ts_source():
+    # ESM-style TS names the emitted file: `from "./util.js"` for util.ts (VS Code, NodeNext projects).
+    _, edges = _resolve({
+        "src/index.ts": 'import { y } from "./util.js";\nimport { C } from "./c.jsx";',
+        "src/util.ts": "export function y() {}",
+        "src/c.tsx": "export class C {}",
+    })
+    imports = _edges(edges, "IMPORTS")
+    assert ("src/index.ts", "src/util.ts") in imports
+    assert ("src/index.ts", "src/c.tsx") in imports
