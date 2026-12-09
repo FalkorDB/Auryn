@@ -87,6 +87,12 @@ def test_callable_document_leaves_out_a_doc_its_source_holds():
     assert doc == "app.db.connect\n" + src
 
 
+def test_a_doc_is_left_out_only_when_the_source_holds_it_as_whole_words():
+    src = "def parse():\n    return ParseConfig()"
+    doc = build_document("Function", {"qualified_name": "app.parse", "doc": "Parse", "source": src})
+    assert doc == "app.parse\nParse\n" + src  # `ParseConfig` does not hold the doc `Parse`
+
+
 def test_callable_document_without_doc():
     doc = build_document("Method", {"name": "run", "source": "void run() {}"})
     assert doc == "run\nvoid run() {}"

@@ -74,7 +74,7 @@ def copies(paths: Iterable[str]) -> dict[str, str]:
         telling = [twins for path, twins in pages
                    if posixpath.splitext(posixpath.basename(path))[0].lower() not in _INDEX_PAGES]
         found = sum(1 for twins in telling if any(t in have or t in have_english for t in twins))
-        if found >= 2 and 2 * found >= len(telling):
+        if found >= 2 and 2 * found > len(telling):  # most of its pages, not half
             for path, _twins in pages:
                 out.setdefault(path, f"{kind} folder {folder}/ ({found} of {len(telling)} pages also in the main docs)")
     for path in paths:

@@ -304,9 +304,10 @@ def _doc(node: ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef, src: _Sour
     """The declaration's docstring (PEP 257: the first statement of its body, a string literal),
     indentation cleaned as `inspect.cleandoc` does, else the `#` comment block above it -- the same
     order as Julia's string docstring then `#` comment. The docstring is the documentation Python tools
-    read (help(), Sphinx, mkdocstrings) and where its cross-references live."""
-    doc = (ast.get_docstring(node) or "").strip()
-    return doc or src.leading_comment(_decl_top_line(node))
+    read (help(), Sphinx, mkdocstrings) and where its cross-references live. An empty docstring is still
+    the docstring: the comment above is read only when there is none."""
+    doc = ast.get_docstring(node)
+    return doc.strip() if doc is not None else src.leading_comment(_decl_top_line(node))
 
 
 def _class(node: ast.ClassDef, src: _Source, http_imports: frozenset[str] = frozenset()) -> RawClass:

@@ -48,8 +48,10 @@ _TYPE_DECL_KINDS = {
     "record_declaration": "Record",
     "annotation_type_declaration": "Interface",  # `@interface`; marked RawType.is_annotation
 }
-# An interface's (and `@interface`'s) constants are implicitly `public static final` (JLS 9.3).
+# An interface's (and `@interface`'s) constants are implicitly `public static final` (JLS 9.3), and an
+# `@interface`'s elements `public abstract` (JLS 9.6.1).
 _CONSTANT_MODIFIERS = ("public", "static", "final")
+_ELEMENT_MODIFIERS = ("public", "abstract")
 _ACCESS_KEYWORDS = ("public", "private", "protected")
 # Nodes that open a new lexical scope for local variables (collect_calls' receiver typing). A plain
 # `switch_block_statement_group` is deliberately absent: an old-style `case` group's locals are scoped
@@ -506,6 +508,8 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         """`generics` = the enclosing types' type variables; `scope_params` = extra names in scope in the
         body that aren't the method's own parameters (a record compact constructor's components)."""
         keywords, annotations = modifiers_of(node)
+        if node.type == "annotation_type_element_declaration":
+            keywords = list(dict.fromkeys((*keywords, *_ELEMENT_MODIFIERS)))
         throws_node = next((c for c in node.children if c.type == "throws"), None)
         throws = [first_type_name(c) for c in throws_node.named_children] if throws_node is not None else []
         body = field(node, "body")

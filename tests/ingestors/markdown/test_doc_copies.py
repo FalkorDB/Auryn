@@ -48,6 +48,11 @@ def test_version_folders_of_two_live_apis_stay():
     assert copies(paths) == {}
 
 
+def test_a_language_folder_with_only_half_its_pages_in_english_stays():
+    paths = [*_site("docs/en"), *_site("docs/zh")[:3], "docs/zh/tasks/only-here.md", "docs/zh/tasks/also.md"]
+    assert copies(paths) == {}  # 2 of its 4 pages have a twin: not most of them
+
+
 def test_a_language_folder_with_no_english_twin_stays():
     paths = ["docs/zh/guide.md", "docs/zh/setup.md", "docs/zh/faq.md"]
     assert copies(paths) == {}
@@ -79,7 +84,7 @@ def _ingest(graph, tmp_path):
     for rel, text in _FILES.items():
         p = tmp_path / rel
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(text)
+        p.write_text(text, encoding="utf-8")
     src = LocalDirectorySource(str(tmp_path))
     sync_at(GraphWriter(graph), src, src.tree_sha(), project_name="demo", repo_uri="test://markdown", ref=None)
     return sorted(r[0] for r in graph.query("MATCH (d:Document) RETURN d.path").result_set)

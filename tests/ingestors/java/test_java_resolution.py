@@ -763,6 +763,8 @@ def test_annotation_type_is_an_interface_node_with_its_elements():
     assert ann.properties["doc_links"] == ["Store"]
     assert by_name["value"].label == "Method" and by_name["value"].properties["return_type"] == "String"
     assert by_name["value"].properties["doc_links"] == ["Store#put(String)"]
+    value = by_name["value"].properties  # an element is implicitly `public abstract` (JLS 9.6.1)
+    assert value["accessibility"] == "public" and value["is_abstract"] is True
     none = by_name["NONE"]
     assert none.properties["doc"] == "Unset." and none.properties["accessibility"] == "public"
     assert none.properties["is_static"] and none.properties["is_final"]
@@ -792,6 +794,20 @@ def test_field_and_enum_constant_docs_and_lines():
     for name in ("DEFAULT", "OTHER"):  # one comment documents every declarator of the declaration
         f = by_name[name].properties
         assert (f["doc_links"], f["line_start"], f["line_end"]) == (["#STRICT"], 7, 7)
+
+
+def test_a_comment_trailing_the_line_above_documents_nothing_below():
+    nodes, _ = _resolve({"p/Box.java": (
+        "package p;\n"
+        "public class Box {\n"
+        "  int count; // number of items\n"
+        "  String name;\n"
+        "  /** The size. */\n"
+        "  int size;\n"
+        "}\n"
+    )})
+    docs = {n.properties["name"]: n.properties["doc"] for n in nodes if n.label == "Field"}
+    assert docs == {"count": "", "name": "", "size": "The size."}
 
 
 def test_file_imports_property():

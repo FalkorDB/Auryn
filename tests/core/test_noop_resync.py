@@ -80,6 +80,7 @@ def test_a_pure_hook_reruns_when_a_setting_it_reads_changes(graph, tmp_path, mon
     registry.register_graph_enrichment(GraphEnrichment(
         "zz-env-probe", lambda writer, repo, sha: runs.append(1), order=998, pure=True, env=("ZZ_PROBE_MODE",)))
     try:
+        monkeypatch.delenv("ZZ_PROBE_MODE", raising=False)
         writer, repo = GraphWriter(graph), _repo(tmp_path)
         _ingest(writer, repo)
         _ingest(writer, repo)

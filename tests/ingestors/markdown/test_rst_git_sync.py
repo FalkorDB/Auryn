@@ -82,3 +82,12 @@ def test_a_ref_resolves_within_its_own_sphinx_project(graph, tmp_path):
         ("markdown://demo/doc/alpha/index.rst#index", "markdown://demo/doc/alpha/guide.rst#install"),
         ("markdown://demo/doc/beta/index.rst#index", "markdown://demo/doc/beta/guide.rst#install"),
     ]
+
+
+def test_a_conf_py_at_the_repo_root_roots_the_leading_slash_links(graph, tmp_path):
+    q = _ingest(graph, tmp_path, {
+        "conf.py": "project = 'x'\n",
+        "index.rst": "Index\n=====\n\n.. toctree::\n\n   /guide/intro\n",
+        "guide/intro.rst": "Intro\n=====\n\nText.\n",
+    })
+    assert q("MATCH (a {name: 'Index'})-[:LINKS_TO]->(b) RETURN b.id") == [["markdown://demo/doc/guide/intro.rst"]]

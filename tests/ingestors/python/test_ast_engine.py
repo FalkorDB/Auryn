@@ -240,6 +240,11 @@ def test_docstring_wins_over_a_leading_comment():
     assert cls.methods[0].doc == ""  # a blank docstring, no comment
 
 
+def test_an_empty_docstring_is_the_doc_not_the_comment_above():
+    m = _module('# A note for maintainers.\ndef connect():\n    """"""\n    return 0\n')
+    assert m.functions[0].doc == ""
+
+
 def test_no_leading_comment_is_empty():
     m = _module("def bare():\n    return 0\n")
     assert m.functions[0].doc == ""

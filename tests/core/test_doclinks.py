@@ -98,6 +98,12 @@ def test_kdoc_brackets_and_tags():
                                     "samples.openSample"]
 
 
+def test_kdoc_a_tag_inside_an_indented_example_is_code():
+    doc = "Example, é:\n\n    @throws Ignored in the example\n\n```\n@see AlsoIgnored\n```\n\n@see Ledger"
+    links = doc_links(doc, "kdoc")
+    assert [(link.target, link.line) for link in links] == [("Ledger", 8)]
+
+
 def test_kdoc_backticks_only_quote_a_name():
     """Dokka reads [`when`] as the name `when`: the backticks are not part of the target."""
     doc = "See [`when`] and [Account.`open`].\n\n@see `close`"
@@ -197,6 +203,9 @@ def test_pydoc_roles_leave_docutils_tables_alone():
 
     before = (dict(roles._roles), dict(directives._directives))
     assert targets("The :property:`Acct.balance`, a :py:type:`Money`.", "pydoc") == ["Acct.balance", "Money"]
+    assert (dict(roles._roles), dict(directives._directives)) == before
+    # a docstring's own `.. role::` and `.. default-role::` register a role: put back after the parse
+    assert targets(".. role:: custom\n.. default-role:: literal\n\nSee :class:`Acct`.", "pydoc") == ["Acct"]
     assert (dict(roles._roles), dict(directives._directives)) == before
     assert "property" not in roles._roles and "py:type" not in roles._roles
 

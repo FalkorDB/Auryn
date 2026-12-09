@@ -76,7 +76,7 @@ def test_preamble_links_start_at_the_file(graph, tmp_path):
 
 
 def test_resync_removes_a_deleted_document_and_its_sections(graph, tmp_path):
-    q = _ingest(graph, tmp_path, _FILES)
+    _ingest(graph, tmp_path, _FILES)
     (tmp_path / "docs" / "usage.md").unlink()
     q = _ingest(graph, tmp_path)
     assert sorted(r[0] for r in q("MATCH (f:Document) RETURN f.path")) == ["README.md", "docs/guide.md"]

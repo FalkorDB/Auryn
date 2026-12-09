@@ -339,8 +339,9 @@ def test_a_go_package_doc_resolves_in_its_package(graph, tmp_path):
 
 def test_a_qualified_link_is_read_through_its_own_files_imports_only(graph, tmp_path):
     """A link reads through the imports of its own file only: `{@link Other.Helper}` is a `Helper` nested in
-    `Other`, and that `c/Other.java` imports `b.Helper` does not make it `b.Helper`."""
-    files = {**_IMPORTS, "src/main/java/d/User.java": """package d;
+    `Other`, and that `c/Other.java` imports `b.Helper` does not make it `b.Helper`. `User` shares
+    `Other`'s package, so it sees `Other`."""
+    files = {**_IMPORTS, "src/main/java/c/User.java": """package c;
 
 public class User {
     /** See {@link Other.Helper}. */

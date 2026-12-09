@@ -26,6 +26,7 @@ from dataclasses import dataclass
 
 from auryn.core.graph_client import SHARED_NODE_LABEL
 from auryn.core.graph_model import GraphEdge, GraphNode
+from auryn.core.graph_sync import unstamped
 from auryn.core.graph_sync import stream_apply
 from auryn.core.incremental_scoped import ChangeSet
 from auryn.core.registry import LanguageIngestResult
@@ -48,6 +49,11 @@ from auryn.ingestors.markdown.schema import (
 )
 
 logger = logging.getLogger(__name__)
+
+# A Sphinx `conf.py` marks the root a leading-slash `:doc:` or toctree target is read from, so a change to
+# one is diffed with the documents: it can move where an unchanged document's links point.
+_SPHINX_CONF = "conf.py"
+_DIFF_SUFFIXES = (*_FILE_SUFFIXES, _SPHINX_CONF)
 
 
 @dataclass
@@ -153,12 +159,12 @@ def _changes(writer, source, target_sha: str, current_sha: str, proj_id: str) ->
             base = writer.get_property("Project", {"id": proj_id}, "base_commit")
             if not base:
                 return None
-            raw = _multi_suffix_diff(source.changed_since, base, _FILE_SUFFIXES)
+            raw = _multi_suffix_diff(source.changed_since, base, _DIFF_SUFFIXES)
             return _worktree_changeset(source, raw, _prev_dirty(writer, proj_id))
         if not hasattr(source, "diff_changed_files"):
             return None
         raw = _multi_suffix_diff(lambda _base, suf: source.diff_changed_files(current_sha, target_sha, suf),
-                                 None, _FILE_SUFFIXES)
+                                 None, _DIFF_SUFFIXES)
     except Exception as e:  # noqa: BLE001 -- an unreachable base (shallow clone) means: full recompute
         logger.info("markdown: incremental resync unavailable (%s); full recompute", e)
         return None
@@ -194,10 +200,13 @@ def _incremental(writer, source, target_sha: str, current_sha: str, proj_id: str
     changes = _changes(writer, source, target_sha, current_sha, proj_id)
     if changes is None:
         return None
+    if any(posixpath.basename(p) == _SPHINX_CONF for p in changes.present_paths() + changes.removed_paths()):
+        return None  # a Sphinx root appeared, went or moved: any reST link may now point elsewhere
     listed = dict(source.list_files_glob(target_sha, _MATCH_PATTERNS, set(_EXCLUDED_DIR_NAMES)))
     skipped = _copies(listed)
-    changed = {p for p in changes.present_paths() if not _excluded(p) and p not in skipped}
-    removed = {p for p in changes.removed_paths() if not _excluded(p)} - changed
+    changed = {p for p in changes.present_paths()
+               if p.endswith(_FILE_SUFFIXES) and not _excluded(p) and p not in skipped}
+    removed = {p for p in changes.removed_paths() if p.endswith(_FILE_SUFFIXES) and not _excluded(p)} - changed
     if any(p.endswith(RST_SUFFIX) for p in changed | removed):
         return None  # a `:ref:` label may name a section of any file: rebuild them all
 
@@ -257,6 +266,10 @@ def _incremental(writer, source, target_sha: str, current_sha: str, proj_id: str
     stale = sorted(current - wanted)
     kept = sorted(current & wanted)
 
+    if stale or kept or nodes or edges:
+        # Cleared before the first write and stamped after the last, as a full sync does: a write that
+        # fails between leaves no stamp, so the next sync, to any commit, recomputes in full.
+        writer.merge_nodes([unstamped(project_node)])
     if stale:
         writer.query(f"UNWIND $ids AS i MATCH (n:{SHARED_NODE_LABEL} {{id: i}}) WHERE n:Document OR n:Section "
                      "DETACH DELETE n", {"ids": stale})
@@ -287,7 +300,7 @@ def _stamp_worktree(writer, proj_id: str, source) -> None:
     from auryn.core.local_source import WorkingTreeSource
 
     if isinstance(source, WorkingTreeSource) and writer.node_exists("Project", proj_id):
-        stamp_worktree(writer, proj_id, source, _FILE_SUFFIXES)
+        stamp_worktree(writer, proj_id, source, _DIFF_SUFFIXES)
 
 
 def _sphinx_roots(source, target_sha: str) -> list[str]:
@@ -298,10 +311,11 @@ def _sphinx_roots(source, target_sha: str) -> list[str]:
 
 
 def _root_of(path: str, roots: list[str]) -> str:
-    """The Sphinx root of a document: the deepest `conf.py` folder above it, else its own folder."""
+    """The Sphinx root of a document: the deepest `conf.py` folder above it (`.` for one at the repo
+    root), else its own folder."""
     for root in roots:
         if not root or path.startswith(root + "/"):
-            return root
+            return root or "."
     return posixpath.dirname(path)
 
 

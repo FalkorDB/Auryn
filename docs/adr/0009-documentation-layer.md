@@ -43,7 +43,7 @@ No LLM builds any of it: the same input gives the same graph, at no cost per run
 The same shape as the HTTP and ORM seams:
 
 1. **Docs ingestor** (`auryn-markdown`, an `auryn.languages` plugin). Standard parsers read `.md`,
-   `.mdx` and `.rst` the way their renderers do: pulldown-cmark (through pyromark, the CommonMark parser
+   `.markdown`, `.mdx` and `.rst` the way their renderers do: pulldown-cmark (through pyromark, the CommonMark parser
    rustdoc uses) for Markdown and docutils (the reST parser Sphinx builds on) for reStructuredText. A
    small pre-pass turns MkDocs notes and tabs (`!!! note`, `=== "Tab"`) into the prose MkDocs renders.
    It emits Documents, Sections, `HAS_SECTION` and `LINKS_TO`, and stores on each Section the names it
@@ -73,7 +73,7 @@ Matching rules:
   with it; fields, properties and enum members match only this way.
 - A lower-case owner is read as a variable of that type: `request.form` → `Request.form`.
 - Exported constants (Go feature gates, `MAX_RETRIES`) match bare names; so do C and C++ macros
-  (`` `MAX_PATH` ``, `:c:macro:`).
+  (`` `MAX_PATH` ``, `` :c:macro:`MAX_PATH` ``).
 - An import matches by its full path. When that names nothing and its top module is one of the
   project's own packages, it falls back to its last name, but only to a symbol inside the module it
   is imported from: `from pkg import Name` finds a re-exported `pkg.sub.Name`, never a `Name`
@@ -103,7 +103,7 @@ is within 0.05 of the exact links':
 | link or path to a code file | 100 of 100 | on |
 | qualified name (`Ledger.post`) | 96 of 100 | on |
 | variable member (`request.form`) | 95 of 99 | on |
-| import in a code example | 121 of 121 on six repos not used to design the import rule | on |
+| import in a code example | 74 of 78; after the import fix, 121 of 121 on six repos not used to design it | on |
 | bare name | 88 of 100 | off |
 | name several symbols share | 26 of 100 | off |
 

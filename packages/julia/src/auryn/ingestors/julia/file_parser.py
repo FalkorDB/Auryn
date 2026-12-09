@@ -40,7 +40,6 @@ C-family grammars:
 
 from __future__ import annotations
 
-import inspect
 from pathlib import Path
 
 from auryn.core.docstrings import leading_comment
@@ -71,7 +70,20 @@ _PARAM_NODE_TYPES = (
 )
 
 
-def parse_file(path: str) -> RawFile:
+def _julia_dedent(text: str) -> str:
+    """A docstring's text as Julia reads a triple-quoted string: the line break right after the opening
+    quotes dropped, and the indent its lines share removed. The text on the opening line and lines of
+    only spaces do not count toward that indent; the closing-quote line always does. So a signature
+    line keeps its indent above a closing quote placed further left, as Documenter's code block."""
+    first, *rest = text.split("\n")
+    counted = [line for line in rest[:-1] if line.strip()] + rest[-1:]
+    margin = min((len(line) - len(line.lstrip(" \t")) for line in counted), default=0)
+    lines = ([first] if first.strip() else []) + [line[margin:] if line.strip() else "" for line in rest]
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    return "\n".join(lines).rstrip()
+
+
     return parse_source(Path(path).read_bytes(), path)
 
 
@@ -113,9 +125,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         prev = node.prev_named_sibling
         if (prev is not None and "string" in prev.type
                 and node.start_point[0] - prev.end_point[0] <= 1):
-            # cleandoc already drops the blank first and last lines; a further strip would cut the
-            # indent of an opening signature line, which Documenter renders as a code block.
-            return inspect.cleandoc(string_doc_text(prev))
+            return _julia_dedent(string_doc_text(prev))
         return leading_comment(node, source)
 
     def simple_name(node) -> str:

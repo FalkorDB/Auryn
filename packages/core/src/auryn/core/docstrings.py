@@ -115,7 +115,7 @@ def leading_comment(node, source: bytes) -> str:
     cur = node
     while True:
         prev = cur.prev_named_sibling
-        if prev is None or "comment" not in prev.type:
+        if prev is None or "comment" not in prev.type or _trails_code(prev):
             break
         text = source[prev.start_byte : prev.end_byte].decode("utf-8", "replace").rstrip("\n")
         content_end_row = prev.start_point[0] + text.count("\n")
@@ -128,6 +128,16 @@ def leading_comment(node, source: bytes) -> str:
         return ""
     texts.reverse()
     return clean_comment("\n".join(texts))
+
+
+def _trails_code(comment) -> bool:
+    """Whether a comment starts on the line where the code before it ends (`int count; // items`): it
+    belongs to that code, not to the declaration below it."""
+    before = comment.prev_named_sibling
+    if before is None or "comment" in before.type:
+        return False
+    end_row, end_col = before.end_point
+    return (end_row - 1 if end_col == 0 else end_row) == comment.start_point[0]  # a span that ends in "\n"
 
 
 def leading_comment_from_source(

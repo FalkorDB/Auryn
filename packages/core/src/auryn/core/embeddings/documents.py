@@ -87,14 +87,15 @@ def build_document(label: str, properties: dict, *, members: list[str] | None = 
 
 
 def _contains(source: str, doc: str) -> bool:
-    """Whether `source` holds `doc`, whitespace aside: a docstring's continuation lines keep their
-    indentation in the source, not in the cleaned `doc`. A source that holds the doc holds each of its
-    words, so the doc's longest word is looked for first: most docs are comments above the code, not
-    in it, and that test spares normalizing their whole source."""
+    """Whether `source` holds `doc` as whole words, whitespace aside: a docstring's continuation lines
+    keep their indentation in the source, not in the cleaned `doc`, and a doc `Parse` is not held by a
+    body that only has `ParseConfig`. A source that holds the doc holds each of its words, so the doc's
+    longest word is looked for first: most docs are comments above the code, not in it, and that test
+    spares normalizing their whole source."""
     words = doc.split()
     if not words or max(words, key=len) not in source:
         return False
-    return " ".join(words) in " ".join(source.split())
+    return re.search(rf"(?<!\w){re.escape(' '.join(words))}(?!\w)", " ".join(source.split())) is not None
 
 
 def _assemble(name: str, doc: str, body: str, budget: int = MAX_CHARS) -> str:

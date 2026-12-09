@@ -8,7 +8,7 @@ All notable changes to Auryn are documented here. The format is based on
 
 ### Added
 - **Docs in the graph (`auryn-markdown`, [ADR 0009](docs/adr/0009-documentation-layer.md)).** Each
-  Markdown (`.md`, `.mdx`) and reST file is a `Document`, each heading a `Section` (`HAS_SECTION`,
+  Markdown (`.md`, `.markdown`, `.mdx`) and reST file is a `Document`, each heading a `Section` (`HAS_SECTION`,
   nested by level) with its text, and a relative link to another doc or heading is `LINKS_TO`. They
   are read with the parsers their renderers use: pulldown-cmark (through pyromark) and docutils, plus
   MkDocs notes and tabs.
@@ -21,7 +21,8 @@ All notable changes to Auryn are documented here. The format is based on
   - Two kinds of mention stay placeholders by default (`reason: kind_off`; `AURYN_DOC_LINKS=all`
     links them): a bare name and a name several symbols share. Blind judges checked 580 links from
     six repos: links to code files 100 of 100 right, qualified names 96 of 100, a variable's member
-    95 of 99, bare names 88 of 100, shared names 26 of 100.
+    95 of 99, imports in examples 74 of 78 (121 of 121 on six more repos after a fix), bare names 88
+    of 100, shared names 26 of 100.
   - An import whose full path names nothing falls back to a symbol inside the module it is imported
     from, never to a same-named one elsewhere (`from typing import get_origin` is not the project's
     own `get_origin`). On six repos not used to build this rule, 121 of 121 import links were right.

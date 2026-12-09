@@ -603,21 +603,26 @@ def _rust_target(target: str) -> str:
 
 
 def _kdoc(doc: str) -> list[DocLink]:
-    _, broken = _markdown_events(doc)
+    events, broken = _markdown_events(doc)
     out = _broken_links(doc.encode(), broken, "kdoc")
     # Block tags name their target without brackets; Dokka links them (`@throws IOException`).
-    for m in _KDOC_TAG.finditer(_without_code_blocks(doc)):
+    prose = _without_code_blocks(doc, events)
+    for m in _KDOC_TAG.finditer(prose):
         kind = {"exception": "throws"}.get(m.group(1), m.group(1))
-        out.append(DocLink(m.group(2).replace("`", ""), kind, doc.count("\n", 0, m.start(2))))
+        out.append(DocLink(m.group(2).replace("`", ""), kind, prose.count("\n", 0, m.start(2))))
     out.sort(key=lambda link: link.line)
     return out
 
 
-def _without_code_blocks(doc: str) -> str:
-    """`doc` with fenced code blocks blanked (same length, same lines), so a tag inside an example is
-    not read as a tag."""
-    return re.sub(r"(?ms)^[ \t]*(```|~~~).*?^[ \t]*\1[^\n]*$",
-                  lambda m: re.sub(r"[^\n]", " ", m.group(0)), doc)
+def _without_code_blocks(doc: str, events: list) -> str:
+    """`doc` with its code blocks, fenced or indented, blanked (same lines), so a tag inside an example
+    is not read as a tag. `events` is the Markdown parse of `doc`."""
+    raw = bytearray(doc.encode())
+    for ev, rng in events:
+        start = ev.get("Start") if isinstance(ev, dict) else None
+        if isinstance(start, dict) and "CodeBlock" in start:
+            raw[rng["start"]:rng["end"]] = bytes(b if b == 0x0A else 0x20 for b in raw[rng["start"]:rng["end"]])
+    return raw.decode("utf-8", "replace")
 
 
 def _docc(doc: str) -> list[DocLink]:
@@ -705,7 +710,7 @@ def _docutils() -> SimpleNamespace:
     """docutils' reST parser, its inliner, the settings a docstring is parsed with and the directive table
     the parse swaps in: docutils' own plus `_PROSE_DIRECTIVES` (docutils is imported on first use)."""
     from docutils import frontend, nodes
-    from docutils.parsers.rst import Directive, Parser, directives, states
+    from docutils.parsers.rst import Directive, Parser, directives, roles, states
     from docutils.utils import new_document, unescape
 
     class Prose(Directive):
@@ -730,7 +735,7 @@ def _docutils() -> SimpleNamespace:
     table = dict(directives._directives)
     table.update(dict.fromkeys(_PROSE_DIRECTIVES, Prose))
     return SimpleNamespace(nodes=nodes, Parser=Parser, Inliner=states.Inliner, new_document=new_document,
-                           unescape=unescape, settings=settings, directives=directives, table=table)
+                           unescape=unescape, settings=settings, directives=directives, roles=roles, table=table)
 
 
 def _sphinx_roles(doc: str) -> list[DocLink]:
@@ -741,7 +746,8 @@ def _sphinx_roles(doc: str) -> list[DocLink]:
     docutils does not know Sphinx's roles. This parse's own inliner reads them (set on the instance:
     docutils builds its patterns from the class), so nothing is registered in docutils' role table. The
     Sphinx directives that hold prose come from a directive table swapped in for the parse and put back
-    after, under DOCUTILS_LOCK."""
+    after, and the role table a `.. role::` or `.. default-role::` in the docstring writes to is put back
+    as it was, both under DOCUTILS_LOCK."""
     d = _docutils()
     out: list[DocLink] = []
     inliner = d.Inliner()
@@ -770,12 +776,14 @@ def _sphinx_roles(doc: str) -> list[DocLink]:
     inliner.interpreted = interpreted
     document = d.new_document("<docstring>", copy.copy(d.settings))
     with DOCUTILS_LOCK:
-        saved = d.directives._directives
+        saved, saved_roles = d.directives._directives, dict(d.roles._roles)
         d.directives._directives = d.table
         try:
             d.Parser(inliner=inliner).parse(doc, document)
         finally:
             d.directives._directives = saved
+            d.roles._roles.clear()
+            d.roles._roles.update(saved_roles)
     return out
 
 

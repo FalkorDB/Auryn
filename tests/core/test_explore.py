@@ -564,3 +564,13 @@ def test_a_line_too_long_to_show_whole_is_marked_as_cut(graph, repo):
     for question in ("long_line", "pkg/longline.py"):  # a symbol's source, and a file's
         text = explore.explore(graph, question, roots=[repo])
         assert cut in text and line not in text
+
+
+def test_a_file_the_graph_keeps_by_path_is_found_by_its_name(graph, repo):
+    # Java, Go and Rust keep a file's location on its File node's `path`, not on each symbol's `file_path`
+    (repo / "pkg" / "run.go").write_text("package pkg\n\nfunc Run() {\n}\n")
+    graph.query("CREATE (:File:Entity {id:'fg', name:'run.go', path:'pkg/run.go'})-[:DEFINES]->"
+                "(:Function:Entity {id:'gf', name:'Run', qualified_name:'pkg.Run', signature:'Run()', "
+                "line_start:3, source:'func Run() {\n}'})")
+    text = explore.explore(graph, "pkg/run.go", roots=[repo])
+    assert "file pkg/run.go: 1 symbol(s) in the graph" in text and "3\tfunc Run() {" in text

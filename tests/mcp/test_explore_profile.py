@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import asyncio
 
+import pytest
+
 from mcp.client import Client
 
 from auryn.core import agents, explore_profile
@@ -83,7 +85,10 @@ def test_source_roots_find_a_checkout_registered_by_a_symlink_or_a_home_path(tmp
     # The graph name comes from the resolved directory, as indexing derives it.
     real = tmp_path / "home" / "real"
     real.mkdir(parents=True)
-    (tmp_path / "link").symlink_to(real)
+    try:
+        (tmp_path / "link").symlink_to(real)
+    except OSError:  # Windows without the symlink privilege
+        pytest.skip("can't make a symlink here")
     register_repo(RepoRegistration(local_dir=str(tmp_path / "link")))
     assert str(real.resolve()) in server_mod._source_roots(default_graph_name(real.resolve()))
     other = tmp_path / "home" / "other"

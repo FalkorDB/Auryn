@@ -742,9 +742,10 @@ def _named_file(graph, query: str) -> str | None:
         if not _is_path(tok):
             continue
         try:
+            # A symbol's `file_path`, or the `path` of a File node (Java, Go and Rust keep it there).
             rows = graph.ro_query(
-                "MATCH (n:Entity) WHERE n.file_path = $p OR n.file_path ENDS WITH $tail "
-                "RETURN DISTINCT n.file_path LIMIT 2",
+                "MATCH (n:Entity) WITH coalesce(n.file_path, CASE WHEN n:File THEN n.path END) AS fp "
+                "WHERE fp = $p OR fp ENDS WITH $tail RETURN DISTINCT fp LIMIT 2",
                 {"p": tok, "tail": "/" + tok}, timeout=gq.DEFAULT_QUERY_TIMEOUT_MS,
             ).result_set
         except Exception:
@@ -767,7 +768,8 @@ def _file_map(graph, path: str, budget: int) -> str:
     nodes = []
     if types:
         rows = graph.ro_query(
-            f"MATCH (f:Entity {{file_path: $p}})-[:{types}*1..2]->(n) RETURN DISTINCT n LIMIT $limit",
+            "MATCH (f:Entity) WHERE f.file_path = $p OR (f:File AND f.path = $p) "
+            f"MATCH (f)-[:{types}*1..2]->(n) RETURN DISTINCT n LIMIT $limit",
             {"p": path, "limit": _FILE_SYMBOLS}, timeout=gq.DEFAULT_QUERY_TIMEOUT_MS,
         ).result_set
         nodes = [r[0] for r in rows]

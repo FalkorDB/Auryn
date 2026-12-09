@@ -1203,7 +1203,7 @@ def _context_docs(graph: Graph, node_id: str, limit: int) -> dict | None:
     drops. `links`: the code this node's doc names (a symbol's doc-comment links, the names a doc section
     marks as code). `mentioned_in`: the doc sections and doc comments that name this node. Exact links first,
     then names several symbols share (`candidates` = how many), then names nothing in the graph defines
-    (`unresolved`: external / not_found). Each list is capped at `limit`; the totals say how many there are
+    (`unresolved`: external / not_found / ambiguous / kind_off). Each list is capped at `limit`; the totals say how many there are
     (related(id, edge_types=["MENTIONS"]) lists them all). None when there are none."""
     out: dict = {}
     truncated = False

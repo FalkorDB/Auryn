@@ -153,12 +153,32 @@ def test_doc_string_docstring_above_function():
     )
     (m,) = rf.functions
     assert m.name == "add"
-    # Quote-stripped and dedented as Julia's own docstrings are (`inspect.cleandoc`'s rule): the
-    # signature line keeps its indent -- in Documenter's Markdown it is a code block, not prose.
+    # Quote-stripped and dedented as Julia's own docstrings are: the signature line keeps its indent --
+    # in Documenter's Markdown it is a code block, not prose.
     assert m.doc == "    add(a, b)\n\nAdds two numbers."
 
 
-def test_doc_hash_comment_above_struct():
+def test_a_julia_docstring_is_dedented_as_julia_reads_it():
+    # Julia counts the closing-quote line toward the shared indent and leaves out the opening line's
+    # text: a lone signature stays a code block, and so does code under a summary on the opening line.
+    rf = _parse(
+        '"""\n'
+        "    add(a, b)\n"
+        '"""\n'
+        "function add(a, b)\n"
+        "    return a + b\n"
+        "end\n"
+        "\n"
+        '"""Subtracts.\n'
+        "    sub(a, b)\n"
+        '"""\n'
+        "function sub(a, b)\n"
+        "    return a - b\n"
+        "end\n"
+    )
+    assert [(m.name, m.doc) for m in rf.functions] == [("add", "    add(a, b)"), ("sub", "Subtracts.\n    sub(a, b)")]
+
+
     # The other case: a leading `#` comment block (handled by the shared leading_comment helper).
     rf = _parse(
         "# A point in 2D space.\n"

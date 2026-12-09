@@ -86,3 +86,9 @@ def test_quote_gives_the_file_line_and_cuts_long_text_at_a_word():
     assert comments.quote(b, 517) == ("comment L524: Facilitate relative 'Location' headers, as allowed by RFC "
                                       "7231. (e.g. '/path' instead of …")
     assert comments.quote(b, None).startswith("comment in the body: Facilitate")
+
+
+def test_a_triple_quote_inside_a_trailing_comment_opens_no_string():
+    src = ('def f():\n    x = 1  # a """ in a comment\n'
+           "    # Retry once: the first call can race the cache warm-up after a deploy.\n    return x\n")
+    assert [b.offset for b in comments.blocks(src, "pkg/m.py")] == [2]

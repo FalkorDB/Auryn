@@ -70,29 +70,52 @@ def test_an_rst_document_that_includes_a_changed_one_syncs_like_a_full_recompute
     refs = [repo.write({
         "docs/index.rst": "Index\n=====\n\nCall :func:`settle`.\n\n.. include:: notes.md\n",
         "docs/notes.md": "# Notes\nFirst.\n",
+        "docs/other.md": "# Other\nUntouched.\n",
     }).commit("base")]
     refs.append(repo.write({"docs/notes.md": "# Notes\n## Later\nSecond.\n"}).commit("edit"))
-    walk_and_assert(falkordb_connection, repo, tmp_path / "cache", refs, project="demo", label="rst includes md")
+    reports = walk_and_assert(falkordb_connection, repo, tmp_path / "cache", refs, project="demo",
+                              label="rst includes md")
+    # The full path re-reads every document, the untouched other.md too; the delta would read two.
+    assert lang_report(reports[1], "markdown").result.files_parsed == 3
 
 
-def test_turning_every_kind_of_link_on_and_off_restitches_at_the_same_commit(tmp_path, falkordb_connection,
-                                                                             monkeypatch):
+def test_a_sphinx_root_added_by_itself_relinks_the_unchanged_documents(falkordb_connection, tmp_path):
+    """A leading-slash `:doc:` reads from the nearest `conf.py` folder: a commit that only adds a nested
+    `conf.py` moves where an unchanged document's link points, and the graph still equals a full recompute."""
     repo = GitRepo.init(tmp_path / "repo")
-    repo.write({"app/core.py": "def settle_all():\n    return 1\n",
-                "README.md": "# Readme\nCall `settle_all` here.\n"}).commit("base")
-    g = fresh_graph(falkordb_connection, "links_env")
+    refs = [repo.write({
+        "conf.py": "project = 'top'\n",
+        "guide.rst": "Top guide\n=========\n\nText.\n",
+        "docs/index.rst": "Index\n=====\n\nSee :doc:`/guide`.\n",
+        "docs/guide.rst": "Docs guide\n==========\n\nText.\n",
+    }).commit("base")]
+    refs.append(repo.write({"docs/conf.py": "project = 'docs'\n"}).commit("nested root"))
+    walk_and_assert(falkordb_connection, repo, tmp_path / "cache", [*refs, refs[0]], project="demo",
+                    label="sphinx root")
 
-    def linked():
-        return [r[0] for r in g.query("MATCH (d)-[:MENTIONS]->(f:Function) RETURN f.name").result_set]
 
+def test_a_docs_write_that_fails_leaves_no_commit_stamp(falkordb_connection, tmp_path, monkeypatch):
+    """The stamp is cleared before the first write and set after the last, so a sync that fails between
+    is never taken for done: the next one recomputes in full."""
+    repo, _refs = _repo(tmp_path)
+    g = fresh_graph(falkordb_connection, "md_stamp")
     try:
-        ingest_dir(GraphWriter(g), repo.root, project="repo")
-        assert linked() == []  # a bare name links only with AURYN_DOC_LINKS=all
-        monkeypatch.setenv("AURYN_DOC_LINKS", "all")
-        ingest_dir(GraphWriter(g), repo.root, project="repo")
-        assert linked() == ["settle_all"]
-        monkeypatch.delenv("AURYN_DOC_LINKS")
-        ingest_dir(GraphWriter(g), repo.root, project="repo")
-        assert linked() == []
+        ingest_dir(GraphWriter(g), repo.root, "demo")
+        stamp = "MATCH (p:Project) WHERE p.id STARTS WITH 'markdown://' RETURN p.commit_sha"
+        assert g.query(stamp).result_set[0][0]
+        merge_edges = GraphWriter.merge_edges
+
+        def failing(self, edges, *args, **kwargs):
+            if any(e.rel_type in ("HAS_SECTION", "LINKS_TO") for e in edges):
+                raise RuntimeError("write failed")
+            return merge_edges(self, edges, *args, **kwargs)
+
+        monkeypatch.setattr(GraphWriter, "merge_edges", failing)
+        repo.write({"docs/guide.md": "# Guide\n## Renamed\nText.\n"})  # saved: the incremental path
+        try:
+            ingest_dir(GraphWriter(g), repo.root, "demo")
+        except RuntimeError:
+            pass
+        assert g.query(stamp).result_set[0][0] is None
     finally:
         drop(g)

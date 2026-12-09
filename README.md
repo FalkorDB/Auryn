@@ -168,7 +168,7 @@ Blast radius: the two callers on the left. Closure: everything it reaches on the
 
 ## What it can read
 
-Seventeen languages plus live SQL and Oracle schemas, all **auto-detected** by `auryn ingest` in a single pass. Live databases are read with `auryn run <name>`. With a custom install (see [Choose your plugins](#choose-your-plugins)), only the installed plugins run. A missing plugin for one of the 16 programming languages is installed the first time its files are found (unless `AURYN_AUTO_INSTALL=0`). The others are never installed automatically: name them on the core, e.g. `auryn-core[oracle]` for PL/SQL files (`.pks`, `.pkb`, `.sql`, …), `auryn-core[sql]` for live SQL databases, and `auryn-core[http,orm,grpc,graphql,events]` for the cross-language links.
+Seventeen languages plus live SQL and Oracle schemas, all **auto-detected** by `auryn ingest` in a single pass. Live databases are read with `auryn run <name>`. With a custom install (see [Choose your plugins](#choose-your-plugins)), only the installed plugins run. A missing plugin for one of the 16 programming languages is installed the first time its files are found (unless `AURYN_AUTO_INSTALL=0`). The others are never installed automatically: name them on the core, e.g. `auryn-core[oracle]` for PL/SQL files (`.pks`, `.pkb`, `.sql`, …), `auryn-core[sql]` for live SQL databases, `auryn-core[http,orm,grpc,graphql,events]` for the cross-language links, and `auryn-core[markdown]` for the docs.
 
 <details>
 <summary><b>All sources and engines</b></summary>
@@ -190,7 +190,7 @@ Seventeen languages plus live SQL and Oracle schemas, all **auto-detected** by `
 | Cross-language links | `http` `orm` `grpc` `graphql` `events` | HTTP call → endpoint, ORM model → table, gRPC call → handler, GraphQL operation → resolver, publisher → subscriber |
 | Docs: Markdown · reST | `markdown` | pulldown-cmark (pyromark) · docutils; doc section → the code it names |
 
-The `markdown` plugin puts a repo's docs in the graph: a section per heading, linked to the code it names (a code span, an import in an example, a link to a source file), and doc-comment links (`{@link Foo}`, `[Foo::bar]`) become links too. `get_context` lists the docs that name a symbol. Translated and old-version copies of the docs are left out (`AURYN_DOC_COPIES=keep` reads them), and so are the two kinds of link that are wrong too often: a bare name and a name several symbols share (`AURYN_DOC_LINKS=all` links them). See [ADR 0009](docs/adr/0009-documentation-layer.md).
+The `markdown` plugin (`auryn-core[markdown]` on a custom install) puts a repo's docs in the graph: a section per heading, linked to the code it names (a code span, an import in an example, a link to a source file), and doc-comment links (`{@link Foo}`, `[Foo::bar]`) become links too. `get_context` lists the docs that name a symbol. Translated and old-version copies of the docs are left out (`AURYN_DOC_COPIES=keep` reads them), and so are the two kinds of link that are wrong too often: a bare name and a name several symbols share (`AURYN_DOC_LINKS=all` links them). See [ADR 0009](docs/adr/0009-documentation-layer.md).
 
 The deep C# engine needs the [.NET SDK](https://dotnet.microsoft.com/) on `PATH`. Without it, C# falls back to tree-sitter automatically.
 
