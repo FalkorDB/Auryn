@@ -1,23 +1,30 @@
-"""Claude Code PreToolUse hook: a one-time nudge toward the code graph at the moment an agent
-starts searching the code by hand.
+"""Claude Code PreToolUse hook: when an agent searches the code by hand for a symbol the graph
+knows, hand it the graph's answer -- where the symbol is and who calls it, with file:line call sites
+-- at the moment it searches.
 
 `auryn install` registers `python -m auryn hook pre-tool-use` in ~/.claude/settings.json with the
 matcher `Grep|Glob|Bash|mcp__auryn__.*`. For a Grep or Glob call, or a Bash call that runs
 grep/rg/find (or ag/ack/fd/git grep), it looks the pattern and path up in the repo's graph. When
 they name a symbol or an indexed file, it answers with `hookSpecificOutput.additionalContext`:
-one or two lines saying where that symbol is, how many callers it has, and that
-`mcp__auryn__related` answers callers/callees/impact in one call (with the ToolSearch load step).
+where that symbol is, its callers (else its callees) grouped by file with each call line and its
+code -- across every repo the graph holds, which a grep of one folder misses -- and that
+`auryn callers NAME --depth 3` (from Bash) goes further.
 
-Limits, so it helps without nagging:
-* one nudge per agent -- the main session and each subagent (`agent_id`) get their own -- and at
-  most 2 per session; an agent that already called an auryn tool is never nudged;
-* only the first 3 search calls of an agent are looked up, so a session that keeps grepping for
+Why the answer and not just a pointer: in benchmark runs agents read the pointer, often loaded
+the auryn tools, and grepped anyway (grep returns lines in one step; the graph took three calls).
+An answer in the search's own context helps whichever tool the agent picks next.
+
+Limits, so it helps without flooding the context:
+* at most 3 answers per agent -- the main session and each subagent (`agent_id`) count apart --
+  and 6 per session, each for a symbol or file not answered before in that agent;
+* only the first 6 search calls of an agent are looked up, so a session that keeps grepping for
   things the graph doesn't hold isn't slowed down;
 * per-session state lives in ~/.auryn/run/nudges/<session_id>.json.
 
 It never blocks or rewrites a tool call (no permission decision, exit 0), it fails open on any
 error, it never starts the local FalkorDB (it only talks to one that's already running, with
-sub-second socket timeouts), and the lookup is abandoned after ~0.8 s. A repo without a graph
+sub-second socket timeouts), and the lookup is abandoned after ~1.5 s (the hook's own timeout is
+5 s; a cold interpreter plus two queries could miss a tighter budget). A repo without a graph
 gets nothing.
 """
 
@@ -36,11 +43,11 @@ from pathlib import Path
 HOOK_EVENT = "PreToolUse"
 HOOK_ARGS = ("hook", "pre-tool-use")
 MATCHER = "Grep|Glob|Bash|mcp__auryn__.*"
-# The default tool surface: find a node, then explore its connections, then hydrate ids.
-_TOOLS_LOAD = "mcp__auryn__locate,mcp__auryn__related,mcp__auryn__get_entities"
-MAX_NUDGES_PER_SESSION = 2
-MAX_TRIES_PER_AGENT = 3
-TIME_BUDGET_S = 0.8
+MAX_ANSWERS_PER_AGENT = 3
+MAX_NUDGES_PER_SESSION = 6
+MAX_TRIES_PER_AGENT = 6
+TIME_BUDGET_S = 1.5
+_ANSWER_BUDGET = 250  # tokens for the callers/callees listing (compact's floor is 200)
 _STATE_TTL_S = 3 * 24 * 3600
 
 _SEARCH_TOOLS = ("rg", "grep", "egrep", "fgrep", "ag", "ack", "find", "fd")
@@ -219,7 +226,45 @@ def _relative(path: str, roots: list[Path]) -> str:
 
 
 def nudge_text(graph, symbols: list[str], paths: list[str], roots: list[Path]) -> str:
-    """One or two lines for the first symbol (else file/dir) the graph knows; '' if none."""
+    """The answer for the first symbol (else file/dir) the graph knows; '' if none."""
+    return answer(graph, symbols, paths, roots)[0]
+
+
+def _listing(graph, node_id: str, callers: int, callees: int) -> str:
+    """Its callers (else callees) as compact's grouped `file / L<n> name / call L<n>: code` lines,
+    minus compact's own head line (the lead already names the symbol and its file)."""
+    from auryn.core import compact
+
+    if not (callers or callees):
+        return ""
+    text = compact.calls(graph, node_id, "callers" if callers else "callees", budget=_ANSWER_BUDGET)
+    lines = text.splitlines()
+    if not lines or not lines[0].startswith(("callers of ", "callees of ")):
+        return ""  # e.g. compact's "matches N symbols; call again with..." -- advice for a tool call
+    return "\n".join(lines[1:])
+
+
+_CTOR_NAMES = ["__init__", "__new__", "constructor", "new", "init", "initialize"]
+
+
+def _constructor(graph, class_id: str) -> tuple[str, int] | None:
+    """(id, caller count) of the class's constructor that has callers, else None."""
+    rows = graph.ro_query(
+        "MATCH (c:Entity {id: $id})-[:HAS_METHOD|HAS_FUNCTION]->(m) "
+        "WHERE m.name IN $names OR m.name = c.name OR 'Constructor' IN labels(m) "
+        "OPTIONAL MATCH (x)-[:CALLS]->(m) WITH m, count(DISTINCT x) AS n WHERE n > 0 "
+        "RETURN m.id, n ORDER BY n DESC LIMIT 1",
+        {"id": class_id, "names": _CTOR_NAMES}, timeout=500,
+    ).result_set
+    return (rows[0][0], rows[0][1]) if rows else None
+
+
+def answer(graph, symbols: list[str], paths: list[str], roots: list[Path],
+           seen: frozenset[str] | set[str] = frozenset(), deadline: float | None = None) -> tuple[str, str]:
+    """(text, key) for the first symbol (else file/dir) the graph knows and `seen` doesn't hold;
+    ('', '') if none. `key` -- the node id, else the path -- is what a later search must not repeat.
+    `deadline` (time.monotonic()) bounds the caller listing: past it the lead goes out alone, so a
+    slow walk over a hot symbol never costs the whole answer."""
     from auryn.core import compact
     from auryn.core import graph_queries as gq
 
@@ -231,15 +276,19 @@ def nudge_text(graph, symbols: list[str], paths: list[str], roots: list[Path]) -
         ).result_set
         hits = [h for h in compact.make_hits(graph, [(r[0], {}) for r in rows])
                 if h.label not in _NOT_SYMBOLS]
-        if hits:
+        # a name already answered is done: its same-name siblings (another class's `__setitem__`, a
+        # test double) are not what a repeat of that search is after
+        done = {h.props.get("name") for h in hits if h.id in seen}
+        fresh = [h for h in hits if h.id not in seen and h.props.get("name") not in done]
+        if fresh:
             def rank(h):
                 bare, qn = h.props.get("name"), h.qualified
                 first = min((i for i, s in enumerate(symbols)
                              if s in (bare, qn) or qn.endswith("." + s)), default=len(symbols))
                 return (first, h.label not in gq.CALLABLE_LABELS, h.test, h.path or "~")
 
-            hits.sort(key=rank)
-            best = hits[0]
+            fresh.sort(key=rank)
+            best = fresh[0]
             name = best.short()  # `GraphRAG.completion`, not a bare `completion`
             same = sum(1 for h in hits if h.props.get("name") == best.props.get("name")) - 1
             counts = graph.ro_query(
@@ -251,17 +300,34 @@ def nudge_text(graph, symbols: list[str], paths: list[str], roots: list[Path]) -
             ).result_set
             callers, callees = (counts[0] if counts else (0, 0))
             more = f"; {same} more symbol(s) share the name" if same > 0 else ""
-            lead = f"[auryn] `{name}` is at {best.location()} ({callers} callers, {callees} callees{more}). "
+            lead = f"[auryn] `{name}` is at {best.location()} ({callers} callers, {callees} callees{more})."
+            ctor = None
+            with contextlib.suppress(Exception):
+                ctor = None if callers or best.label in gq.CALLABLE_LABELS else _constructor(graph, best.id)
+            if ctor:  # a class is "called" through its constructor: who builds it is who uses it
+                lead = (f"[auryn] `{name}` is at {best.location()} (constructed in {ctor[1]} "
+                        f"place(s), tests included{more}).")
+            target, n_in, n_out = (ctor[0], ctor[1], 0) if ctor else (best.id, callers, callees)
+
+            def listing_now() -> str:
+                return _listing(graph, target, n_in, n_out)
+
+            if deadline is None:
+                listing = ""
+                with contextlib.suppress(Exception):  # the lead alone still helps
+                    listing = listing_now()
+            else:
+                listing = _with_deadline(listing_now, max(0.0, deadline - time.monotonic()))
+            body = f"{lead} From the code graph:\n{listing}\n" if listing else lead + " "
             return (
-                lead + f'mcp__auryn__related("{name}", direction="in") gives its callers (direction="out" '
-                f"its callees; edge_types/max_depth for subtypes or transitive impact), then hydrate ids "
-                f"with mcp__auryn__get_entities; load them with ToolSearch select:{_TOOLS_LOAD}, then read "
-                "only the lines they point to."
-            )
+                body + f"More from Bash: `auryn callers {name} --depth 3` (callers of callers / blast "
+                f"radius), `auryn callees {name}`, `auryn path {name} OTHER`; read only the lines the "
+                "graph points to."
+            ), best.id
 
     for raw in paths:
         rel = _relative(raw, roots).rstrip("/")
-        if not rel or rel == ".":
+        if not rel or rel == "." or rel in seen:
             continue
         rows = graph.ro_query(
             "MATCH (n:Entity) WHERE n.file_path = $p OR n.path = $p "
@@ -271,10 +337,10 @@ def nudge_text(graph, symbols: list[str], paths: list[str], roots: list[Path]) -
         ).result_set
         if rows:
             return (
-                f"[auryn] {rows[0][0]} is in the code graph. Find a node with mcp__auryn__locate, then "
-                f"mcp__auryn__related for its callers / callees / blast radius (file:line); load them "
-                f"with ToolSearch select:{_TOOLS_LOAD}, then read only the lines they point to."
-            )
+                f"[auryn] {rows[0][0]} is in the code graph. From Bash: `auryn def NAME` for where a "
+                "symbol is, `auryn callers NAME` / `auryn callees NAME` for its calls (file:line, call "
+                "code), then read only the lines they point to."
+            ), rel
         if not _SOURCE_EXT.search(rel):  # a directory
             n = graph.ro_query(
                 "MATCH (n:Entity) WHERE n.file_path STARTS WITH $d OR n.path STARTS WITH $d "
@@ -283,15 +349,14 @@ def nudge_text(graph, symbols: list[str], paths: list[str], roots: list[Path]) -
             ).result_set
             if n and n[0][0]:
                 return (
-                    f"[auryn] {rel}/ has {n[0][0]} indexed files in the code graph. "
-                    f"Find a node with mcp__auryn__locate, then explore with mcp__auryn__related "
-                    f"(file:line); load them with ToolSearch select:{_TOOLS_LOAD}."
-                )
-    return ""
+                    f"[auryn] {rel}/ has {n[0][0]} indexed files in the code graph. From Bash: "
+                    "`auryn def NAME`, `auryn callers NAME`, `auryn callees NAME` (file:line, call code)."
+                ), rel
+    return "", ""
 
 
-def _with_deadline(fn, seconds: float) -> str:
-    box: list[str] = []
+def _with_deadline(fn, seconds: float, default=""):
+    box: list = []
 
     def run():
         with contextlib.suppress(Exception):
@@ -300,7 +365,7 @@ def _with_deadline(fn, seconds: float) -> str:
     t = threading.Thread(target=run, daemon=True)
     t.start()
     t.join(seconds)
-    return box[0] if box else ""
+    return box[0] if box else default
 
 
 # -- the hook -----------------------------------------------------------------------------------
@@ -331,11 +396,11 @@ def _pre_tool_use(payload, graph_provider, budget_s: float) -> str:
     agent = str(payload.get("agent_id") or "main")
     cwd = Path(str(payload.get("cwd") or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()))
     with _session_state(session) as state:
-        me = state["agents"].setdefault(agent, {"nudged": False, "tries": 0, "used": False})
+        me = _agent_state(state, agent)
         if used_auryn:
-            me["used"] = True
+            me["used"] = True  # recorded for the record; answers keep coming (they're information)
             return ""
-        if (me["used"] or me["nudged"] or me["tries"] >= MAX_TRIES_PER_AGENT
+        if (me["answers"] >= MAX_ANSWERS_PER_AGENT or me["tries"] >= MAX_TRIES_PER_AGENT
                 or state["nudges"] >= MAX_NUDGES_PER_SESSION or state.get("graph") == ""):
             return ""
         if "graph" not in state:
@@ -347,25 +412,42 @@ def _pre_tool_use(payload, graph_provider, budget_s: float) -> str:
             return ""
         me["tries"] += 1
         graph_name = state["graph"]
+        seen = frozenset(me["seen"])
 
     from auryn.core.session_hook import repo_roots
 
-    def lookup() -> str:
+    deadline = time.monotonic() + budget_s * 0.8  # the listing's share; the rest is the lead's margin
+
+    def lookup() -> tuple[str, str]:
         graph = graph_provider(graph_name)
         if graph is None:
-            return ""
-        return nudge_text(graph, terms[0], terms[1], repo_roots(cwd))
+            return "", ""
+        return answer(graph, terms[0], terms[1], repo_roots(cwd), seen, deadline)
 
-    text = _with_deadline(lookup, budget_s)
+    text, key = _with_deadline(lookup, budget_s, default=("", ""))
     if not text:
         return ""
     with _session_state(session) as state:  # re-check: a parallel subagent may have used the cap
-        me = state["agents"].setdefault(agent, {"nudged": False, "tries": 0, "used": False})
-        if me["nudged"] or me["used"] or state["nudges"] >= MAX_NUDGES_PER_SESSION:
+        me = _agent_state(state, agent)
+        if (me["answers"] >= MAX_ANSWERS_PER_AGENT or key in me["seen"]
+                or state["nudges"] >= MAX_NUDGES_PER_SESSION):
             return ""
-        me["nudged"] = True
+        me["answers"] += 1
+        me["seen"].append(key)
         state["nudges"] += 1
     return json.dumps({"hookSpecificOutput": {"hookEventName": HOOK_EVENT, "additionalContext": text}})
+
+
+def _agent_state(state: dict, agent: str) -> dict:
+    """The agent's slot in the session state, with every field present (a state file written by an
+    earlier version carries `nudged` instead of `answers` and no `seen`)."""
+    me = state["agents"].setdefault(agent, {})
+    me.setdefault("answers", 1 if me.get("nudged") else 0)
+    me.setdefault("tries", 0)
+    me.setdefault("used", False)
+    if not isinstance(me.get("seen"), list):
+        me["seen"] = []
+    return me
 
 
 def main() -> int:

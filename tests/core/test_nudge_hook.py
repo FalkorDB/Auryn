@@ -1,6 +1,7 @@
-"""The Claude Code PreToolUse nudge (core/nudge_hook.py): on an agent's first search that names a
-symbol or file in the repo's graph, one `additionalContext` pointer to `related` -- once per agent, at
-most twice per session, never blocking, silent without a graph, and robust to any payload."""
+"""The Claude Code PreToolUse hook (core/nudge_hook.py): a search that names a symbol or file in the
+repo's graph gets the graph's answer as `additionalContext` -- the location, its callers with their
+call lines, and the `related` pointer -- up to 3 new symbols per agent and 6 per session, never
+blocking, silent without a graph, and robust to any payload."""
 
 from __future__ import annotations
 
@@ -44,11 +45,18 @@ def _seed(graph) -> None:
                (m2:Module {id:'m2', name:'svc', file_path:'pkg/svc.py'}),
                (t:Function {id:'t', name:'sanitize_label', qualified_name:'pkg.util.sanitize_label',
                             signature:'sanitize_label(label: str) -> str', line_start:7}),
-               (a:Function {id:'a', name:'save', qualified_name:'pkg.svc.save', line_start:20}),
+               (a:Function {id:'a', name:'save', qualified_name:'pkg.svc.save', line_start:20,
+                            source:'def save(x):\n    y = 1\n    return sanitize_label(x)'}),
                (b:Function {id:'b', name:'load', qualified_name:'pkg.svc.load', line_start:40}),
+               (c:Function {id:'c', name:'parse_header', qualified_name:'pkg.svc.parse_header', line_start:60}),
+               (d:Function {id:'d', name:'read_body', qualified_name:'pkg.svc.read_body', line_start:80}),
                (p:Parameter {id:'p', name:'label'})
         CREATE (m)-[:HAS_FUNCTION]->(t), (m2)-[:HAS_FUNCTION]->(a), (m2)-[:HAS_FUNCTION]->(b),
-               (a)-[:CALLS]->(t), (b)-[:CALLS]->(t)
+               (m2)-[:HAS_FUNCTION]->(c), (m2)-[:HAS_FUNCTION]->(d),
+               (k:Class {id:'k', name:'Parser', qualified_name:'pkg.svc.Parser', line_start:100}),
+               (ki:Method {id:'ki', name:'__init__', qualified_name:'pkg.svc.Parser.__init__', line_start:101}),
+               (m2)-[:HAS_TYPE]->(k), (k)-[:HAS_METHOD]->(ki), (d)-[:CALLS {lines:[82]}]->(ki),
+               (a)-[:CALLS {lines:[22]}]->(t), (b)-[:CALLS]->(t)
         """
     )
 
@@ -129,18 +137,65 @@ def test_non_search_calls_are_ignored_without_touching_state(indexed):
 # -- the nudge ---------------------------------------------------------------------------------
 
 
-def test_first_search_naming_a_graph_symbol_gets_one_nudge(indexed):
+def test_a_search_naming_a_graph_symbol_gets_its_callers_with_call_lines(indexed):
     repo, provider = indexed
     text = _context(nudge_hook.pre_tool_use(
         _event(repo, "Grep", {"pattern": r"def sanitize_label\("}), graph_provider=provider))
     assert text.startswith("[auryn] `sanitize_label` is at pkg/util.py:7 (2 callers, 0 callees)")
-    assert 'mcp__auryn__related("sanitize_label"' in text
-    assert "ToolSearch select:mcp__auryn__locate,mcp__auryn__related,mcp__auryn__get_entities" in text
-    assert len(text) <= 550
+    # the answer itself: each caller under its file, with the call line and its code
+    assert "pkg/svc.py" in text
+    assert "L20  save(x)" in text or "L20  save" in text
+    assert "call L22: return sanitize_label(x)" in text
+    assert "L40  load" in text
+    assert "`auryn callers sanitize_label --depth 3`" in text
+    assert len(text) <= 1600
 
-    # once per session for the main agent, however many more searches follow
-    for tin in ({"pattern": "sanitize_label"}, {"pattern": "save"}):
-        assert nudge_hook.pre_tool_use(_event(repo, "Grep", tin), graph_provider=provider) == ""
+    # the same symbol again is not repeated...
+    assert nudge_hook.pre_tool_use(
+        _event(repo, "Grep", {"pattern": "sanitize_label"}), graph_provider=provider) == ""
+    # ...but a new one is answered (no callers here, so its callees)
+    text = _context(nudge_hook.pre_tool_use(
+        _event(repo, "Grep", {"pattern": "save"}), graph_provider=provider))
+    assert text.startswith("[auryn] `save` is at pkg/svc.py:20 (0 callers, 1 callees)")
+    assert "sanitize_label" in text
+
+
+def test_a_class_is_answered_with_who_constructs_it(indexed):
+    repo, provider = indexed
+    text = _context(nudge_hook.pre_tool_use(
+        _event(repo, "Grep", {"pattern": "class Parser"}), graph_provider=provider))
+    assert text.startswith("[auryn] `Parser` is at pkg/svc.py:100 (constructed in 1 place(s), tests included).")
+    assert "L80  read_body" in text and "call L82" in text
+
+
+def test_a_repeat_search_does_not_fall_through_to_a_same_name_sibling(graph, indexed):
+    repo, provider = indexed
+    graph.query("MATCH (m:Module {id:'m'}) CREATE (m)-[:HAS_FUNCTION]->(:Function {id:'t2', "
+                "name:'sanitize_label', qualified_name:'pkg.other.sanitize_label', line_start:3})")
+    assert nudge_hook.pre_tool_use(_event(repo, "Grep", {"pattern": "sanitize_label"}), graph_provider=provider)
+    assert nudge_hook.pre_tool_use(_event(repo, "Grep", {"pattern": "sanitize_label"}), graph_provider=provider) == ""
+
+
+def test_a_slow_listing_still_sends_the_lead(indexed, monkeypatch):
+    repo, provider = indexed
+
+    def slow_listing(*a, **k):
+        time.sleep(3)
+        return "never"
+
+    monkeypatch.setattr(nudge_hook, "_listing", slow_listing)
+    t0 = time.monotonic()
+    text = _context(nudge_hook.pre_tool_use(
+        _event(repo, "Grep", {"pattern": "sanitize_label"}), graph_provider=provider, budget_s=0.6))
+    assert time.monotonic() - t0 < 1.5
+    assert text.startswith("[auryn] `sanitize_label` is at pkg/util.py:7 (2 callers, 0 callees). More from Bash")
+
+
+def test_a_symbol_with_no_calls_gets_the_location_only(indexed):
+    repo, provider = indexed
+    text = _context(nudge_hook.pre_tool_use(
+        _event(repo, "Grep", {"pattern": "parse_header"}), graph_provider=provider))
+    assert text.startswith("[auryn] `parse_header` is at pkg/svc.py:60 (0 callers, 0 callees). More from Bash")
 
 
 def test_bash_grep_and_find_and_glob_files_are_nudged(indexed):
@@ -159,33 +214,50 @@ def test_bash_grep_and_find_and_glob_files_are_nudged(indexed):
     assert _context(out).startswith("[auryn] pkg/util.py is in the code graph.")
 
 
-def test_each_subagent_gets_its_own_nudge_up_to_two_per_session(indexed):
+def test_each_agent_gets_up_to_three_answers_and_a_session_six(indexed):
     repo, provider = indexed
-    grep = {"pattern": "sanitize_label"}
-    assert nudge_hook.pre_tool_use(_event(repo, "Grep", grep), graph_provider=provider)
-    assert nudge_hook.pre_tool_use(_event(repo, "Grep", grep, agent="sub-1"), graph_provider=provider)
-    assert nudge_hook.pre_tool_use(_event(repo, "Grep", grep, agent="sub-1"), graph_provider=provider) == ""
-    # the session cap (2) applies across agents
-    assert nudge_hook.pre_tool_use(_event(repo, "Grep", grep, agent="sub-2"), graph_provider=provider) == ""
+    symbols = ("sanitize_label", "save", "load", "parse_header")
+    got = [nudge_hook.pre_tool_use(_event(repo, "Grep", {"pattern": s}), graph_provider=provider)
+           for s in symbols]
+    assert [bool(o) for o in got] == [True, True, True, False]  # the per-agent cap (3)
+    # a subagent has its own three...
+    got = [nudge_hook.pre_tool_use(_event(repo, "Grep", {"pattern": s}, agent="sub-1"), graph_provider=provider)
+           for s in symbols]
+    assert [bool(o) for o in got] == [True, True, True, False]
+    # ...and the session cap (6) applies across agents
+    assert nudge_hook.pre_tool_use(
+        _event(repo, "Grep", {"pattern": "read_body"}, agent="sub-2"), graph_provider=provider) == ""
     # a different session starts over
-    assert nudge_hook.pre_tool_use(_event(repo, "Grep", grep, session="s2"), graph_provider=provider)
+    assert nudge_hook.pre_tool_use(_event(repo, "Grep", {"pattern": "save"}, session="s2"), graph_provider=provider)
 
 
-def test_an_agent_that_already_used_auryn_is_not_nudged(indexed):
+def test_an_agent_that_already_used_auryn_still_gets_answers(indexed):
     repo, provider = indexed
     assert nudge_hook.pre_tool_use(
         _event(repo, "mcp__auryn__related", {"node_id": "save"}), graph_provider=provider) == ""
     assert nudge_hook.pre_tool_use(
-        _event(repo, "Grep", {"pattern": "sanitize_label"}), graph_provider=provider) == ""
-    # ...but a subagent that hasn't is
-    assert nudge_hook.pre_tool_use(
-        _event(repo, "Grep", {"pattern": "sanitize_label"}, agent="sub"), graph_provider=provider)
+        _event(repo, "Grep", {"pattern": "sanitize_label"}), graph_provider=provider)
+    state = json.loads((nudge_hook._state_dir() / "s1.json").read_text())
+    assert state["agents"]["main"]["used"] is True
+
+
+def test_a_state_file_from_the_old_one_shot_hook_still_works(indexed):
+    repo, provider = indexed
+    d = nudge_hook._state_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "s1.json").write_text(json.dumps(
+        {"nudges": 1, "agents": {"main": {"nudged": True, "tries": 1, "used": False}}}))
+    # the old nudge counts as one answer: two more come
+    assert nudge_hook.pre_tool_use(_event(repo, "Grep", {"pattern": "sanitize_label"}), graph_provider=provider)
+    assert nudge_hook.pre_tool_use(_event(repo, "Grep", {"pattern": "save"}), graph_provider=provider)
+    assert nudge_hook.pre_tool_use(_event(repo, "Grep", {"pattern": "load"}), graph_provider=provider) == ""
 
 
 def test_only_the_first_few_searches_are_looked_up(indexed):
     repo, provider = indexed
-    for word in ("frobnicate", "quuxify", "zorblat"):  # searches the graph can't answer
-        assert nudge_hook.pre_tool_use(_event(repo, "Grep", {"pattern": word}), graph_provider=provider) == ""
+    for i in range(nudge_hook.MAX_TRIES_PER_AGENT):  # searches the graph can't answer
+        assert nudge_hook.pre_tool_use(
+            _event(repo, "Grep", {"pattern": f"frobnicate{i}x"}), graph_provider=provider) == ""
     assert nudge_hook.pre_tool_use(
         _event(repo, "Grep", {"pattern": "sanitize_label"}), graph_provider=provider) == ""
 

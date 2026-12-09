@@ -481,6 +481,13 @@ All notable changes to Auryn are documented here. The format is based on
   When the shell can't reach the database (Claude Code's sandbox blocks local connections unless
   `sandbox.network.allowLocalBinding` is on), they exit with that reason and point at the MCP tools
   instead of printing a traceback.
+- **The PreToolUse hook now answers the search instead of pointing at the graph.** When an agent
+  greps for a symbol the graph knows, the hook adds where it is and its callers (else callees),
+  grouped by file with each call line and its code -- across every repo in the graph, which a grep
+  of one folder misses. Up to 3 answers per agent (6 per session), each for a new symbol, and they
+  keep coming after the agent has used an auryn tool; the lookup budget is 1.5 s (was 0.8 s, which
+  a cold start could miss). In benchmark runs agents read the old one-line pointer, often loaded
+  the auryn tools, and grepped anyway.
 - **Third-party notices for the viewer's VivaGraphJS bundle.** The full licenses of the libraries
   bundled into `vivagraph.min.js` (ngraph.*, w-gl, amator) now ship next to it in `auryn-core`, a new
   `THIRD_PARTY_NOTICES.md` lists the vendored code, and the README credits VivaGraphJS by Andrei Kashcha.
