@@ -1836,3 +1836,96 @@ def test_inline_module_inside_file_module_nests_under_file_module():
     submods = _edges(edges, "HAS_SUBMODULE")
     assert ("a", "a.tests") in submods and ("b", "b.tests") in submods
 
+
+# -- lexical resolution across file modules (#860 review) --------------------------------------
+# Once sibling file modules key their items apart, a same-named item in another module must not win a
+# name tie by id order. Every case puts the wrong candidate in `a` (it sorts first).
+
+def test_type_path_and_typed_receiver_bind_the_callers_own_module_type():
+    _nodes_, edges = _resolve({
+        "src/lib.rs": "pub mod a; pub mod b;\n",
+        "src/a.rs": "pub struct Cfg; impl Cfg { pub fn load(&self) -> i32 { 1 } pub fn new() -> Cfg { Cfg } }\n",
+        "src/b.rs": (
+            "pub struct Cfg; impl Cfg { pub fn load(&self) -> i32 { 2 } pub fn new() -> Cfg { Cfg } }\n"
+            "pub fn by_path() { Cfg::new(); }\n"
+            "pub fn by_receiver(c: Cfg) { c.load(); }\n"
+        ),
+    })
+    calls = _edges(edges, "CALLS")
+    assert ("b.fn.by_path()", "b.struct.cfg.method.new()") in calls
+    assert ("b.fn.by_receiver(cfg)", "b.struct.cfg.method.load()") in calls
+    assert not any(dst.startswith("a.") for (_src, dst) in calls)
+    assert ("b.fn.by_receiver(cfg)", "b.struct.cfg") in _edges(edges, "DEPENDS_ON")
+
+
+def test_use_bound_and_qualified_names_bind_the_module_they_name():
+    _nodes_, edges = _resolve({
+        "src/lib.rs": "pub mod a; pub mod b; pub mod c;\n",
+        "src/a.rs": "pub struct Cfg; impl Cfg { pub fn new() -> Cfg { Cfg } } pub fn helper() {}\n",
+        "src/b.rs": "pub struct Cfg; impl Cfg { pub fn new() -> Cfg { Cfg } } pub fn helper() {}\n",
+        "src/c.rs": (
+            "use crate::b::{helper, Cfg};\n"
+            "pub fn imported() { helper(); Cfg::new(); }\n"
+            "pub fn qualified() { crate::b::Cfg::new(); super::b::helper(); }\n"
+        ),
+    })
+    calls = _edges(edges, "CALLS")
+    assert {("c.fn.imported()", "b.fn.helper()"), ("c.fn.imported()", "b.struct.cfg.method.new()"),
+            ("c.fn.qualified()", "b.struct.cfg.method.new()"), ("c.fn.qualified()", "b.fn.helper()")} <= set(calls)
+    assert not any(src.startswith("c.") and dst.startswith("a.") for (src, dst) in calls)
+
+
+def test_relative_module_path_call_reads_from_the_callers_module():
+    # `child::f()` in `b` is `b::child::f`, never the same-named `a::child::f`; `self::`/`super::` likewise.
+    _nodes_, edges = _resolve({
+        "src/lib.rs": "pub mod a; pub mod b; pub fn f() {}\n",
+        "src/a.rs": "pub mod child; pub fn f() {}\n",
+        "src/a/child.rs": "pub fn f() {}\n",
+        "src/b.rs": "pub mod child; pub fn f() {} pub fn go() { child::f(); self::f(); super::f(); }\n",
+        "src/b/child.rs": "pub fn f() {} pub fn up() { super::f(); super::super::a::f(); }\n",
+    })
+    calls = _edges(edges, "CALLS")
+    assert {("b.fn.go()", "b.child.fn.f()"), ("b.fn.go()", "b.fn.f()"), ("b.fn.go()", "~.fn.f()"),
+            ("b.child.fn.up()", "b.fn.f()"), ("b.child.fn.up()", "a.fn.f()")} == {
+        c for c in calls if c[0] in ("b.fn.go()", "b.child.fn.up()")}
+
+
+def test_impl_method_body_reads_names_from_the_impl_blocks_module():
+    # `impl A` lives in `b` while `A` is `a`'s: the method stays `a::A`'s, its body's `helper()` is `b`'s.
+    files = {
+        "src/lib.rs": "pub mod a; pub mod b;\n",
+        "src/a.rs": "pub struct A; pub fn helper() {}\n",
+        "src/b.rs": "use crate::a::A; pub fn helper() {} impl A { pub fn run(&self) { helper(); } }\n",
+    }
+    nodes, edges = _resolve(files)
+    assert ("a.struct.a", "a.struct.a.method.run()") in _edges(edges, "HAS_METHOD")
+    assert ("a.struct.a.method.run()", "b.fn.helper()") in _edges(edges, "CALLS")
+    raw = [parse_source(src.encode(), path) for path, src in files.items()]
+    assert f"{_ROOT_CRATE}/module/a.struct.a.method.run()" in {
+        loc.id for loc in resolution.callable_locations(raw, _PROJ)}
+
+
+def test_qualified_impl_target_beats_a_same_named_local_type():
+    # `impl crate::a::Cfg` in `b` (which has its own `Cfg`) extends `a`'s; a bare `impl Cfg` stays `b`'s.
+    files = {
+        "src/lib.rs": "pub mod a; pub mod b;\n",
+        "src/a.rs": "pub struct Cfg;\n",
+        "src/b.rs": "pub struct Cfg; impl crate::a::Cfg { pub fn ext(&self) {} } impl Cfg { pub fn own(&self) {} }\n",
+    }
+    nodes, edges = _resolve(files)
+    has = _edges(edges, "HAS_METHOD")
+    assert ("a.struct.cfg", "a.struct.cfg.method.ext()") in has
+    assert ("b.struct.cfg", "b.struct.cfg.method.own()") in has
+    raw = [parse_source(src.encode(), path) for path, src in files.items()]
+    locs = {loc.id for loc in resolution.callable_locations(raw, _PROJ)}
+    assert {f"{_ROOT_CRATE}/module/a.struct.cfg.method.ext()", f"{_ROOT_CRATE}/module/b.struct.cfg.method.own()"} <= locs
+
+
+def test_glob_import_of_the_parent_reaches_its_items():
+    # `mod tests { use super::*; }` sees its parent's `helper`, not a sibling module's.
+    _nodes_, edges = _resolve({
+        "src/lib.rs": "pub mod a; pub mod b;\n",
+        "src/a.rs": "pub fn helper() {}\n",
+        "src/b.rs": "pub fn helper() {} mod tests { use super::*; fn t() { helper(); } }\n",
+    })
+    assert ("b.tests.fn.t()", "b.fn.helper()") in _edges(edges, "CALLS")

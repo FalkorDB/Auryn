@@ -444,6 +444,49 @@ def _unknown_receiver_caller_files(writer: GraphWriter, proj_id: str, emit_raws,
     return out
 
 
+def _same_name_rebind_files(writer: GraphWriter, proj_id: str, emit_raws) -> set[str]:
+    """Files whose name-bound edges a NEW definition can re-decide while it shares its name with an
+    existing one (#860). A reference resolves by name and, among same-named candidates, by the module the
+    referrer reads (resolution `_lexical_scopes`) -- else by id order. So a new `helper` / `Cfg` in another
+    module can take an untouched referrer from the same-named item it is bound to: one that imports the new
+    module, reads it through a glob, or knew no better than id order. No id it pointed at goes away, so
+    the reverse-dependency closure misses it. Pull every file bound to a same-named item: the callers of
+    a same-named free function; the referrers (DEPENDS_ON -- a field's through its type), implementers,
+    sub-traits and IMPLEMENTS authors of a same-named type, the impl files that attach methods to it, and
+    its methods' callers. The graph is still the pre-edit one here."""
+    lo, hi = proj_id + "/", proj_id + "/" + chr(0xFFFF)
+    type_defs = {tid: name for raw in emit_raws for tid, _, name in _rust_type_defs(raw, proj_id)}
+    fn_defs = {fid: name for raw in emit_raws for fid, name, _ in _rust_function_defs(raw, proj_id)}
+    if not type_defs and not fn_defs:
+        return set()
+    existing = {str(i) for (i,) in writer.ro_query(
+        f"MATCH (n:{SHARED_NODE_LABEL}) WHERE n.id IN $ids RETURN n.id",
+        {"ids": sorted(type_defs.keys() | fn_defs.keys())}).result_set}
+    new_ids = sorted((type_defs.keys() | fn_defs.keys()) - existing)
+    type_names = sorted({n for i, n in type_defs.items() if i not in existing})
+    fn_names = sorted({n for i, n in fn_defs.items() if i not in existing})
+    out: set[str] = set()
+    args = {"lo": lo, "hi": hi, "new": new_ids}
+    if fn_names:
+        out |= {str(f) for (f,) in writer.ro_query(
+            "MATCH (fn:Function) WHERE fn.id >= $lo AND fn.id < $hi AND fn.name IN $names AND NOT fn.id IN $new "
+            "MATCH (x)-[:CALLS]->(fn) MATCH (f:File)-[:DEFINES]->(x) RETURN DISTINCT f.id",
+            {**args, "names": fn_names}).result_set}
+    if type_names:
+        same = ("MATCH (t) WHERE (t:Struct OR t:Enum OR t:Interface OR t:TypeAlias) AND t.id >= $lo "
+                "AND t.id < $hi AND t.name IN $names AND NOT t.id IN $new ")
+        targs = {**args, "names": type_names}
+        for tail in (
+            "MATCH (x)-[:DEPENDS_ON|EXTENDS]->(t) MATCH (f:File)-[:DEFINES]->(x) RETURN DISTINCT f.id",
+            "MATCH (o)-[:HAS_FIELD]->(:Field)-[:DEPENDS_ON]->(t) MATCH (f:File)-[:DEFINES]->(o) RETURN DISTINCT f.id",
+            "MATCH (t)-[:HAS_METHOD]->(m) MATCH (f:File)-[:DEFINES]->(m) RETURN DISTINCT f.id",
+            "MATCH (t)-[:HAS_METHOD]->(m)<-[:CALLS]-(x) MATCH (f:File)-[:DEFINES]->(x) RETURN DISTINCT f.id",
+            "MATCH (t)-[r:IMPLEMENTS]-() WHERE r._src_file IS NOT NULL RETURN DISTINCT r._src_file",
+        ):
+            out |= {str(f) for (f,) in writer.ro_query(same + tail, targs).result_set}
+    return out
+
+
 def _rust_displaced_caller_files(writer: GraphWriter, proj_id: str, emit_raws, removed_file_ids=()) -> set[str]:
     """Files whose alias-bound edges an edit can change WITHOUT removing any symbol id -- the two cases
     the reverse-dependency closure can't see:
@@ -468,6 +511,8 @@ def _rust_displaced_caller_files(writer: GraphWriter, proj_id: str, emit_raws, r
       `slot.read()`; removing it binds the call again.
     - a method call on a receiver of unknown type, decided by every project method of its name
       (`_unknown_receiver_caller_files`): adding, removing or reshaping one re-decides it.
+    - a reference bound to a free function or type that a NEW same-named definition in another module
+      can take over (`_same_name_rebind_files`, #860).
 
     The aliases considered are those the emit files define after the edit AND those they defined before
     it (a renamed or removed alias's methodless impl must lose its edge too).
@@ -509,6 +554,7 @@ def _rust_displaced_caller_files(writer: GraphWriter, proj_id: str, emit_raws, r
                                   module_names, added_modules)
     out |= _specialized_caller_files(writer, proj_id, emit_raws, [*emit_file_ids, *removed_file_ids])
     out |= _unknown_receiver_caller_files(writer, proj_id, emit_raws, [*emit_file_ids, *removed_file_ids])
+    out |= _same_name_rebind_files(writer, proj_id, emit_raws)
     if not alias_ids:
         return out
     # Follow each alias's (old) chain to the concrete types it named; collect their impl files.

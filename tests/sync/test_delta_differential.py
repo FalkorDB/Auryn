@@ -1124,6 +1124,44 @@ def _build_rust(repo: GitRepo) -> list[str]:
     })
     shas.append(repo.commit("c28 delete algo.rs -> algo Module + register GC'd, runtime.functions survives"))
 
+    # -- same-named items across file modules (#860 review) ---------------------------------------------
+    # Once sibling file modules key their items apart, a reference picks among same-named candidates by
+    # the module it reads (own, `use`d, glob-imported), else by id order. A NEW same-named definition can
+    # take an untouched referrer over without removing any id it points at: it must still re-resolve.
+    lxq = "pub fn lxhelp() {}\npub struct LxCfg;\nimpl LxCfg {\n    pub fn new() -> LxCfg {\n        LxCfg\n    }\n}\n"
+    lx_user = "pub fn lone() {\n    lxhelp();\n    LxCfg::new();\n}\n"
+    repo.write({"src/lex/mod.rs": "pub mod p;\npub mod q;\npub mod user;\n", "src/lex/q.rs": lxq,
+                "src/lex/user.rs": lx_user})
+    shas.append(repo.commit("c29 lex::user names lxhelp/LxCfg unqualified -> bound to the only (q) ones"))
+
+    repo.write({"src/lex/p.rs": lxq})
+    shas.append(repo.commit("c30 add same-named lex::p items -> untouched user rebinds to p by id order"))
+
+    repo.write({"src/lex/user.rs": "use super::q::{lxhelp, LxCfg};\n" + lx_user})
+    shas.append(repo.commit("c31 user imports q's items -> bound to q although p sorts first"))
+
+    repo.rm("src/lex/p.rs")
+    repo.write({"src/lex/user.rs": "use super::p::{lxhelp, LxCfg};\n" + lx_user})
+    shas.append(repo.commit("c32 user imports p's items while p is absent -> the only (q) ones"))
+
+    repo.write({"src/lex/p.rs": lxq})
+    shas.append(repo.commit("c33 p comes back -> untouched user binds the p items it imports"))
+
+    lx_impl = ("impl LxCfg {\n    pub fn zz(&self) {\n        lxhelp();\n    }\n}\n"
+               "pub struct LxH {\n    c: LxCfg,\n}\npub trait LxTr {}\nimpl LxTr for LxH {}\n"
+               "pub fn mk(c: LxCfg) {\n    c.zz();\n}\n")
+    repo.write({"src/lex/r.rs": lx_impl})
+    shas.append(repo.commit("c34 lex::r: impl, field, param and trait bound to p's LxCfg by id order"))
+
+    repo.write({"src/lex/a.rs": lxq + "pub trait LxTr {}\n"})
+    shas.append(repo.commit("c35 add lex::a (sorts first) -> r's impl methods, field, param, trait move to a"))
+
+    repo.write({"src/lex/r.rs": "use super::q::LxCfg;\n" + lx_impl})
+    shas.append(repo.commit("c36 r imports q's LxCfg -> its impl methods re-key under q"))
+
+    repo.rm("src/lex/a.rs")
+    shas.append(repo.commit("c37 drop lex::a -> r's trait and body calls fall back to p"))
+
     return shas
 
 
