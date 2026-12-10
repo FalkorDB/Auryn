@@ -44,3 +44,18 @@ def test_embedded_persists_across_reconnect(tmp_path, monkeypatch):
     # A fresh client on the same file (same process) still sees the node.
     rows = connect_client(config).select_graph(config.graph_name).ro_query("MATCH (n:Widget) RETURN n.id").result_set
     assert rows == [["w1"]]
+
+
+def test_embedded_client_waits_out_a_server_that_is_silent_for_seconds(tmp_path, monkeypatch):
+    """A large store keeps redis-server silent while FalkorDB decodes one graph (~18s for a
+    400 MB store). redis-py 8's default 5s socket timeout made the startup ping fail and the
+    daemon exit. DEBUG SLEEP reproduces the silence without a large store."""
+    monkeypatch.setenv("AURYN_AUTO_INSTALL", "0")
+    from auryn.core.graph_client import open_embedded
+
+    client = open_embedded(str(tmp_path / "slow.db"), serverconfig={"enable-debug-command": "local"})
+    try:
+        assert client.client.execute_command("DEBUG", "SLEEP", "6") in ("OK", b"OK", True)
+        assert client.client.ping()
+    finally:
+        client.client.shutdown(nosave=True)
