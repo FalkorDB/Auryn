@@ -230,23 +230,26 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
 
     def _scoped_note(g, entity_ids, projects_before):
         """The deepening note for a result made of `entity_ids`, closing the TOCTOU in BOTH directions
-        around the read: `projects_before` (_fast_projects snapshotted BEFORE it) keeps a project that
-        was shallow when the read saw it even if its deep pass has since landed, and a re-check AFTER
-        catches one a concurrent resync downgraded to "fast" mid-read. The union is then scoped to the
-        projects that own a result id (issue #967: a fast ts://repo must not annotate a go://repo
+        around the read: `projects_before` (_fast_projects snapshotted BEFORE it, or None) keeps a
+        project that was shallow when the read saw it even if its deep pass has since landed. Only when
+        that snapshot leaves the result clean do we re-check AFTER, to catch a project a concurrent
+        resync downgraded to "fast" mid-read -- so the extra Project read is paid only in the steady
+        all-deep state, as before #967. Each snapshot is scoped to the projects that own a result id (issue #967: a fast ts://repo must not annotate a go://repo
         answer). A project owns its own id and every id under it -- `/`, `::` or `.` follows the
         Project id (csharp://Sln/Lib/..., cpp://p.func.main() in the global namespace); a dotted sibling
         name (csharp://Sln/Foo.Tests) can over-match csharp://Sln/Foo, which only errs toward warning,
         the pre-#967 behaviour. A result with no language-qualified ids can't be scoped, so it keeps
         every fast project."""
         ids = {node_id for node_id in entity_ids if "://" in node_id}
-        projects = projects_before | _fast_projects(g)
-        if ids:
-            projects = {
-                pid: row for pid, row in projects.items()
-                if any(key == pid or key.startswith((pid + "/", pid + "::", pid + ".")) for key in ids)
-            }
-        return _deepening_note(projects)
+
+        def owning(projects: dict) -> dict:
+            if not ids:
+                return projects
+            return {pid: row for pid, row in projects.items()
+                    if any(key == pid or key.startswith((pid + "/", pid + "::", pid + ".")) for key in ids)}
+
+        scoped = owning(projects_before) if projects_before else {}
+        return _deepening_note(scoped or owning(_fast_projects(g)))
 
     def _attach_deepening(g, out: dict, projects_before) -> dict:
         """Attach the scoped deepening note (see _scoped_note) to a call-resolution-dependent result."""
@@ -430,7 +433,7 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         g, gname = _read_graph(graph)
         if _check_format(format):
             return _json({"graph": gname, "name": name, "kind": kind, "results": gq.locate_nodes(g, kind, name, limit)})
-        return _text(g, _fast_projects(g), compact.locate, g, name, kind, limit, include_tests=include_tests, budget=budget)
+        return _text(g, None, compact.locate, g, name, kind, limit, include_tests=include_tests, budget=budget)
 
     @tool(read_only, "read")
     def search_code(query: str, k: int = 10, mode: str = "hybrid", graph: str | None = None) -> dict[str, Any]:
