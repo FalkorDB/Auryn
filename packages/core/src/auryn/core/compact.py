@@ -34,6 +34,8 @@ from __future__ import annotations
 
 import re
 from collections import Counter
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 
 from falkordb.node import Node
@@ -147,6 +149,22 @@ def _with_signature(name: str, props: dict) -> str:
     return name
 
 
+_hit_ids: ContextVar[set[str] | None] = ContextVar("hit_ids", default=None)
+
+
+@contextmanager
+def collect_hit_ids():
+    """Collect the id of every node a compact answer read into a Hit -- shown, or summarised in a
+    count / "+N more" tail -- so a caller can tell which projects the answer touched without
+    scraping its text."""
+    ids: set[str] = set()
+    token = _hit_ids.set(ids)
+    try:
+        yield ids
+    finally:
+        _hit_ids.reset(token)
+
+
 def make_hits(graph, nodes: list[tuple[Node | dict, dict]]) -> list[Hit]:
     """Hits from (node, extra) pairs; `node` is a FalkorDB Node or a serialized node dict.
     Fills in each node's file from its container when the node doesn't carry one."""
@@ -171,6 +189,8 @@ def make_hits(graph, nodes: list[tuple[Node | dict, dict]]) -> list[Hit]:
     for h in hits:
         h.external = gq.is_external(h.props)
         h.test = is_test(h.path, h.props.get("qualified_name"))
+    if (collected := _hit_ids.get()) is not None:
+        collected.update(h.id for h in hits)
     return hits
 
 

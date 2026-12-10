@@ -765,3 +765,122 @@ def test_reachable_cves_with_only_unreadable_manifests_is_incomplete(falkordb_co
     server = create_server(falkordb_connection, graph.name, tools="all")
     out = _call_tool(server, "reachable_cves", {"path": str(tmp_path), "graph": graph.name}).structured_content
     assert out["incomplete"] is True and "invalid JSON" in out["warning"]
+
+
+def test_deepening_scopes_compact_answers_and_solution_qualified_ids(falkordb_connection, graph):
+    graph.query(
+        "CREATE (:Project {id:'go://demo', name:'Go', depth:'deep'}), "
+        "(:Project {id:'ts://demo', name:'TS', depth:'fast'}), "
+        "(:Project {id:'csharp://Solution/Library', name:'CSharp', depth:'fast'}), "
+        "(:Function {id:'go://demo/pkg/run', name:'runGo'}), "
+        "(:Function {id:'csharp://Solution/Library/file/Run.cs', name:'runCs'})"
+    )
+    server = create_server(falkordb_connection, graph.name, tools="all")
+    assert "'fast' depth" not in _call_tool(server, "locate", {"name": "runGo"}).content[0].text
+    assert "'fast' depth" not in _call_tool(server, "ask", {"query": "runGo"}).content[0].text
+
+    compact = _call_tool(server, "locate", {"name": "runCs"}).content[0].text
+    assert "CSharp still at 'fast' depth" in compact
+    assert "TS still at" not in compact
+    note = _call_tool(server, "related", {"node_id": "runCs"}).structured_content["deepening"]
+    assert note["projects"] == ["CSharp"]
+    assert note["project_ids"] == ["csharp://Solution/Library"]
+
+
+def test_deepening_keeps_shallow_projects_observed_during_traversal(
+    falkordb_connection, graph, monkeypatch,
+):
+    from auryn.core import graph_queries as gq
+
+    graph.query(
+        "CREATE (:Project {id:'go://demo', name:'Go', depth:'fast'}), "
+        "(:Project {id:'ts://demo', name:'TS', depth:'fast'}), "
+        "(:Project {id:'rust://demo', name:'Rust', depth:'fast'}), "
+        "(a:Function {id:'go://demo/pkg/run', name:'runGo'}), "
+        "(b:Function {id:'ts://demo/pkg/call', name:'callTs'}) "
+        "CREATE (a)-[:CALLS]->(b)"
+    )
+    original = gq.related
+
+    def related(*args, **kwargs):
+        out = original(*args, **kwargs)
+        graph.query("MATCH (p:Project {id:'go://demo'}) SET p.depth = 'deep'")
+        return out
+
+    monkeypatch.setattr(gq, "related", related)
+    server = create_server(falkordb_connection, graph.name)
+    note = _call_tool(server, "related", {"node_id": "runGo", "direction": "out"}).structured_content["deepening"]
+    assert note["projects"] == ["Go", "TS"]
+    assert note["project_ids"] == ["go://demo", "ts://demo"]
+
+
+def test_deepening_owns_ids_that_extend_the_project_id_with_a_dot(falkordb_connection, graph):
+    # Global-namespace C++ / C# symbols hang directly off the Project id with a '.', no '/'.
+    graph.query(
+        "CREATE (:Project {id:'go://demo', name:'Go', depth:'deep'}), "
+        "(:Project {id:'cpp://demo', name:'Cpp', depth:'fast'}), "
+        "(:Function {id:'cpp://demo.func.main()', name:'main'})"
+    )
+    server = create_server(falkordb_connection, graph.name, tools="all")
+    note = _call_tool(server, "related", {"node_id": "main"}).structured_content["deepening"]
+    assert note["project_ids"] == ["cpp://demo"]
+    assert "Cpp still at 'fast' depth" in _call_tool(server, "ask", {"query": "main"}).content[0].text
+
+
+def test_deepening_counts_compact_rows_the_budget_summarised(falkordb_connection, graph):
+    # Go callers fill the budget; the TS caller ranks last and is only counted in the "+N more"
+    # tail -- the answer still rests on it, so its fast project warns.
+    graph.query(
+        "CREATE (:Project {id:'go://demo', name:'Go', depth:'deep'}), "
+        "(:Project {id:'ts://demo', name:'TS', depth:'fast'}), "
+        "(a:Function {id:'go://demo/pkg/run', name:'runGo', path:'pkg/run.go', line:1}), "
+        "(t:Function {id:'ts://demo/web/call', name:'callTs', path:'zz/call.ts', line:1}) "
+        "CREATE (t)-[:CALLS]->(a) "
+        "WITH a UNWIND range(1, 40) AS i "
+        "CREATE (:Function {id:'go://demo/pkg/c' + toString(i), name:'caller' + toString(i), "
+        "path:'pkg/callers.go', line:i})-[:CALLS]->(a)"
+    )
+    server = create_server(falkordb_connection, graph.name, tools="all")
+    text = _call_tool(server, "ask", {"query": "who calls runGo", "budget": 1}).content[0].text
+    assert "callTs" not in text and "more" in text
+    assert "TS still at 'fast' depth" in text
+
+
+def test_deepening_unscoped_when_an_answer_names_no_node(falkordb_connection, graph):
+    graph.query("CREATE (:Project {id:'ts://demo', name:'TS', depth:'fast'})")
+    server = create_server(falkordb_connection, graph.name, tools="all")
+    assert "TS still at 'fast' depth" in _call_tool(server, "ask", {"query": "zzz_nothing_here"}).content[0].text
+
+
+def test_deepening_catches_a_project_downgraded_during_traversal(falkordb_connection, graph, monkeypatch):
+    from auryn.core import graph_queries as gq
+
+    graph.query(
+        "CREATE (:Project {id:'go://demo', name:'Go', depth:'deep'}), "
+        "(:Project {id:'ts://demo', name:'TS', depth:'deep'}), "
+        "(:Function {id:'go://demo/pkg/run', name:'runGo'})"
+    )
+    original = gq.related
+
+    def related(*args, **kwargs):  # a concurrent fast resync lands mid-read
+        out = original(*args, **kwargs)
+        graph.query("MATCH (p:Project) SET p.depth = 'fast'")
+        return out
+
+    monkeypatch.setattr(gq, "related", related)
+    server = create_server(falkordb_connection, graph.name)
+    note = _call_tool(server, "related", {"node_id": "runGo"}).structured_content["deepening"]
+    assert note["project_ids"] == ["go://demo"]
+
+
+def test_deepening_owns_ids_embedded_in_a_synthesized_id(falkordb_connection, graph):
+    # A route endpoint's id embeds its handler's (`pyapi://python://demo/...#GET:/items`): the
+    # handler's fast project still owns it, while a fast sibling project stays out of the note.
+    graph.query(
+        "CREATE (:Project {id:'python://demo', name:'Py', depth:'fast'}), "
+        "(:Project {id:'ts://demo', name:'TS', depth:'fast'}), "
+        "(:APIEndpoint {id:'pyapi://python://demo/m/app.func.items()#GET:/items', name:'GET /items'})"
+    )
+    server = create_server(falkordb_connection, graph.name, tools="all")
+    note = _call_tool(server, "related", {"node_id": "GET /items"}).structured_content["deepening"]
+    assert note["project_ids"] == ["python://demo"]
