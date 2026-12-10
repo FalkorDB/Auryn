@@ -16,7 +16,6 @@ import re
 
 from auryn.core import compact as cx
 from auryn.core import graph_queries as gq
-from auryn.core import surface
 
 # Words that are never a symbol name in a question ...
 _GRAMMAR = frozenset("""
@@ -39,6 +38,40 @@ methods class classes symbol symbols code reference references referenced reques
 
 _ROUTE = re.compile(r"\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(/[^\s,;?]*)", re.I)
 _TICK = re.compile(r"`([^`]+)`")
+_SCHEME = re.compile(r"(?<![\w/])[a-z][a-z0-9+-]*://")
+_OPEN, _CLOSE = "([<", ")]>"
+
+
+def _node_ids(text: str) -> list[tuple[int, int]]:
+    """Spans of node ids written out in a question (`rust://p/..method.fetch(nodeid,&dyn sink)`):
+    from the scheme to the first whitespace outside brackets, so a parameter list -- which can hold
+    spaces -- stays part of the id. `->` inside a fn-pointer type is not a closing bracket. These are
+    the ids `locate`/`ask` themselves print, and they must resolve as a whole: split on `(`, the
+    tokenizer would hand `ask` a word from the parameter list (`nodeid` -> struct `NodeId`). A quote
+    or backtick just before the scheme also trims a matching one from the end of the id."""
+    spans = []
+    for m in _SCHEME.finditer(text):
+        if spans and m.start() < spans[-1][1]:
+            continue  # a scheme inside the previous id
+        depth, i = 0, m.end()
+        while i < len(text):
+            ch = text[i]
+            if ch in _OPEN:
+                depth += 1
+            elif ch in _CLOSE and not (ch == ">" and text[i - 1] == "-"):
+                if depth == 0:
+                    break  # an unmatched closer ends the id -- a valid id's brackets balance, so this
+                    # is a wrapper like `(rust://...method.use_a())` and the `)` isn't part of it
+                depth -= 1
+            elif depth == 0 and ch.isspace():
+                break
+            i += 1
+        end = i
+        quote = text[m.start() - 1] if m.start() and text[m.start() - 1] in "`'\"" else ""
+        while end > m.end() and depth == 0 and text[end - 1] in ".,;:?!" + quote:
+            end -= 1  # sentence punctuation, or the quote the id was wrapped in
+        spans.append((m.start(), end))
+    return spans
 _TOKEN = re.compile(r"[A-Za-z_][\w.:/]*\w|[A-Za-z_]")
 
 _PATH = re.compile(r"\bpath\b|\bchain\b|->|\bbetween\b|\bfrom\b.+\bto\b|\bhow (does|do|can)\b.+\b(reach|get to|call)\b"
@@ -61,8 +94,15 @@ def _candidates(query: str) -> list[str]:
     """Symbol-like strings in the question, most likely first: `backticked`, then identifiers
     that look like code (snake_case, dotted, CamelCase), then other words, then words that
     usually describe the question but may also be a name (`route`, `trace`)."""
-    out: list[str] = [m.group(1).strip() for m in _TICK.finditer(query)]
-    text = _TICK.sub(" ", query)
+    # Node ids first: a generic type's id holds a backtick (`pagetree`1`), which the backtick
+    # pass below would otherwise split on.
+    text = query
+    spans = _node_ids(text)
+    ids = [text[a:b] for a, b in spans]
+    for a, b in reversed(spans):
+        text = text[:a] + " " + text[b:]
+    out: list[str] = ids + [m.group(1).strip() for m in _TICK.finditer(text)]
+    text = _TICK.sub(" ", text)
     strong, weak, last = [], [], []
     for m in _TOKEN.finditer(text):
         tok = m.group(0).rstrip(".:/")
@@ -84,15 +124,173 @@ def _candidates(query: str) -> list[str]:
     return list(dict.fromkeys(out + strong + weak + last))
 
 
-def _resolve_first(graph, cands: list[str], n: int = 1, *, prefer_callable: bool = True):
+# Words that exclude a place or offer several ("excluding nova", "not in nova", "oslo.utils or
+# nova"): a place named right after one of them, past only place/article words, must not narrow
+# an ambiguous subject to one symbol.
+_NO_NARROWING = re.compile(r"\b(?:not|no|excluding|exclude|except|outside|besides|without|ignoring|ignore|skip"
+                           r"|skipping|apart from|other than|instead of|rather than|and|or|vs|versus|nor)"
+                           r"(?:\W+(?:in|under|inside|within|from|of|the|a|an|any|anything))*\W*$", re.I)
+# A plain word qualifies only where the question says it is a place: "in images", "(fileutils)".
+# ("from" is left out: "who calls X from nova" asks for callers *in* nova.)
+_PLACE_CUE = r"\b(?:in|under|inside|within)\s+"
+# The end of a whole name: `images` in "in images." but not in "in images.py".
+_WORD_END = r"(?!\w|\.\w)"
+_OPEN_QUOTE = r"[`'\"(\[]?"  # "in `oslo_utils.fileutils`", "in (nova)"
+
+
+def _without_ids(query: str) -> str:
+    """The question with written-out node ids blanked (same length): an id's words are not places."""
+    for start, end in reversed(_node_ids(query)):
+        query = query[:start] + " " * (end - start) + query[end:]
+    return query
+
+
+def _cued(word: str, query: str, *, every: bool = False) -> bool:
+    """True when the question writes `word` as a place: after "in/under/inside/within" (quoted or
+    not) or inside parentheses -- at any mention, or with `every`, at all of them."""
+    query = _without_ids(query)
+    spans = [(m.start(), m.end()) for m in re.finditer(r"\([^)]*\)", query)]
+    hits = list(re.finditer(r"(?<![\w.])" + re.escape(word) + _WORD_END, query))
+
+    def placed(m) -> bool:
+        return bool(re.search(_PLACE_CUE + _OPEN_QUOTE + r"$", query[: m.start()], re.I)
+                    or any(a < m.start() < b for a, b in spans))
+
+    return bool(hits) and (all if every else any)(placed(m) for m in hits)
+
+
+# Containers: named in passing they say where a symbol lives, they are not its subject. None of
+# them has CALLS edges: C# `Solution` holds Projects, Oracle `Schema` holds procedures and tables,
+# an Oracle `Database` holds Schemas, and a type holds its methods (calls go to the methods; an
+# instantiation goes to the constructor).
+_CONTAINER_LABELS = frozenset({"Solution", "Project", "Module", "Package", "File", "Namespace", "Crate",
+                               "Schema", "Database",
+                               "Class", "Interface", "Struct", "Trait", "Enum", "Record", "Protocol", "Object",
+                               "Union"})
+
+
+def _is_strong(c: str, query: str) -> bool:
+    """A candidate that is unmistakably a code name: an id, `backticked`, dotted, snake_case, CamelCase."""
+    return ("://" in c or f"`{c}`" in query or bool(re.search(r"[_.:]|[a-z][A-Z]", c))
+            or (c[:1].isupper() and c.lower() not in _GRAMMAR and c.lower() not in _DOMAIN))
+
+
+def _negated(q: str, query: str) -> bool:
+    """True when `q` comes right after an excluding or alternative word (within three words)."""
+    query = _without_ids(query)
+    for m in re.finditer(r"(?<![\w.])" + re.escape(q) + r"(?![\w.])", query):
+        before = " ".join(re.findall(r"[\w']+", query[: m.start()])[-3:])
+        if _NO_NARROWING.search(before):
+            return True
+    return False
+
+
+def _caller_place(q: str, query: str) -> bool:
+    """True when every mention of `q` follows "from" (bare, quoted, backticked or in brackets):
+    "who calls f from nova.utils" says where the callers sit, not which `f` is meant."""
+    query = _without_ids(query)
+    hits = list(re.finditer(r"(?<![\w.])" + re.escape(q) + _WORD_END, query))
+    return bool(hits) and all(re.search(r"\bfrom\s+[`'\"(\[]*$", query[: m.start()], re.I) for m in hits)
+
+
+def _qualifiers(c: str, cands: list[str], query: str) -> list[str]:
+    """The other candidates that can say where `c` lives: code-like names, or plain words placed by
+    "in/under ..." or inside parentheses. Domain words (`method`, `request`) never qualify."""
+    out = []
+    for q in cands:
+        if q == c or q.lower() in _DOMAIN or "://" in q:  # an id names a node, not a place
+            continue
+        if _caller_place(q, query):
+            continue
+        if _is_strong(q, query) or _cued(q, query):
+            out.append(q)
+    return out
+
+
+def _places(q: str, h: cx.Hit) -> bool:
+    """True when `q` names whole segments of the hit's qualified name or file path: `oslo.utils` and
+    `fileutils` match `oslo_utils.fileutils.delete_if_exists`, but `file` does not. Ids are not
+    searched: they hold parameter names and kind words, not locations."""
+    q = q.lower().strip("()")
+    hay = " ".join(filter(None, (str(h.props.get("qualified_name") or ""), h.path or ""))).lower()
+    # segment separators: . / (Python, paths), :: : (C++, Rust, file-local C), # (Java), \ (PHP)
+    return any(re.search(r"(?:^|[\s./:#\\])" + re.escape(f) + r"(?:$|[\s./:#\\])", hay)
+               for f in {q, q.replace(".", "_"), q.replace(".", "/"), q.replace("-", "_")})
+
+
+def _narrow(pool: list[cx.Hit], c: str, cands: list[str], query: str) -> list[cx.Hit] | None:
+    """The one hit (as a list) the question's places point at, or None. It doesn't narrow when a
+    place is excluded or one of several ("excluding nova", "oslo.utils or nova"), when a place
+    matches none of the hits ("(oslo utils)": `oslo` alone names nothing), or when two places
+    point at different hits. A code-like name the question doesn't write as a place and that
+    places none of the hits is no location at all (the other end of a path), so it is skipped --
+    unless it is excluded or offered as an alternative ("in oslo.utils or other.module")."""
+    if any(_negated(o, query) for o in cands if o != c and any(_places(o, h) for h in pool)):
+        return None
+    narrowed = pool
+    for q in _qualifiers(c, cands, query):
+        keep = [h for h in pool if _places(q, h)]
+        if not keep and not _cued(q, query) and not _negated(q, query):
+            continue  # a code name that is no location here (another path end), not an alternative
+        if not keep or not any(h in narrowed for h in keep):
+            return None
+        narrowed = [h for h in narrowed if h in keep]
+    return narrowed if len(narrowed) == 1 else None
+
+
+def _resolve_first(graph, cands: list[str], n: int = 1, *, prefer_callable: bool = True, query: str = ""):
     """The first `n` candidates that resolve to exactly one symbol, as (hit, the text that named
-    it), plus the first ambiguity seen."""
+    it), plus the first ambiguity seen. Other names in the question may narrow an ambiguous
+    candidate. A container (Project/Module/Namespace/Crate/...) that resolves uniquely is passed over
+    when it is really a hint about a callable the question names (and doesn't exclude): in a
+    one-subject question when the question writes it as a place ("in X", "(X)") or it places a
+    callable written as code; in a path question only when it is written as a place and places
+    the callable, since it may be an end."""
+    cache: dict[str, tuple[list[cx.Hit], int] | None] = {}
+
+    def lookup(c: str):
+        if c not in cache:
+            try:
+                cache[c] = cx.resolve_hits(graph, c, prefer_callable=prefer_callable)
+            except cx.SymbolNotFound:
+                cache[c] = None
+        return cache[c]
+
+    def is_hint(container: str) -> bool:
+        for o in cands:
+            if o == container or _negated(o, query) or (r := lookup(o)) is None:
+                continue
+            callables = [h for h in r[0] if h.label in gq.CALLABLE_LABELS]
+            if not callables:
+                continue
+            # One subject: X is a hint when the question writes it as a place ("who calls f in
+            # images", even if images holds neither f), or when it places a callable named as code.
+            # A plain word placed by X ("show usage of oslo_utils.fileutils", where fileutils has a
+            # usage()) may just be the question's verb, so X stays the subject.
+            if n == 1 and (_cued(container, query)
+                           or (_is_strong(o, query) and any(_places(container, h) for h in callables))):
+                return True
+            # A path question names two ends, and the other end may well hold the callable
+            # ("path from fetch_image to images"): X is a hint there only when every mention of it
+            # is a place ("in X" / "(X)"), so "from f in images to images" keeps images as an end.
+            if n > 1 and _cued(container, query, every=True) and any(_places(container, h) for h in callables):
+                return True
+        return False
+
     found: list[tuple[cx.Hit, str]] = []
     ambiguous = None
     for c in cands:
-        try:
-            hit, amb = cx.resolve(graph, c, prefer_callable=prefer_callable)
-        except cx.SymbolNotFound:
+        r = lookup(c)
+        if r is None:
+            continue
+        pool, total = r
+        # A lookup that filled its row cap may have left a same-named symbol out: then neither
+        # one match for the place, nor the one callable among the rows returned, is the only one.
+        capped = gq.lookup_truncated(total)
+        if len(pool) > 1 and not capped:  # "in oslo.utils", "(oslo.utils fileutils)" may pick one
+            pool = _narrow(pool, c, cands, query) or pool
+        hit = pool[0] if len(pool) == 1 and not capped else None
+        if hit is not None and hit.label in _CONTAINER_LABELS and is_hint(c):
             continue
         if hit is not None:
             if all(h.id != hit.id for h, _ in found):
@@ -100,7 +298,7 @@ def _resolve_first(graph, cands: list[str], n: int = 1, *, prefer_callable: bool
             if len(found) >= n:
                 break
         elif ambiguous is None:
-            ambiguous = amb
+            ambiguous = cx.ambiguous_text(c, pool, total=total)
     return found, ambiguous
 
 
@@ -118,12 +316,12 @@ def ask(graph, query: str, budget: int | None = None) -> str:
 
     cands = _candidates(q)
     if _PATH.search(low):
-        found, _ = _resolve_first(graph, cands, 2)
+        found, _ = _resolve_first(graph, cands, 2, query=q)
         if len(found) == 2:  # "from A to B": order by where each name appears in the question
             found.sort(key=lambda pair: low.find(pair[1].lower()))
             return path_answer(graph, found[0][0], found[1][0], budget)
 
-    found, ambiguous = _resolve_first(graph, cands, 1)
+    found, ambiguous = _resolve_first(graph, cands, 1, query=q)
     if not found:
         if ambiguous:
             return ambiguous
@@ -197,7 +395,7 @@ def endpoints_answer(graph, sym: cx.Hit, budget: int | None, max_depth: int = 8)
         return " -> ".join(names + [sym.short()]), broken
 
     eps = gq.exposed_endpoints(graph, [sym.id, *by_id])
-    head = [f"endpoints reaching {cx.center_line(sym)}"] + ([cx.STATIC_NOTE] if surface.runtime_flag() else [])
+    head = [f"endpoints reaching {cx.center_line(sym)}", cx.STATIC_NOTE]
     lines, dead = [], 0
     for hid, ep in sorted(eps, key=lambda p: (depth.get(p[0], 0), str(p[1].properties.get("name")))):
         name = ep.properties.get("name") or ep.properties.get("route") or ep.properties.get("id")
@@ -224,16 +422,23 @@ def endpoints_answer(graph, sym: cx.Hit, budget: int | None, max_depth: int = 8)
     rest, hidden = cx._split_tests(hits, False)
     head.append("all callers: " + cx._count_line("nodes", rest, hidden, max_depth))
     return cx.render(head, rest, budget=budget, edges=None, show_depth=True,
-                     narrow='impact_of(..., direction="upstream", max_depth=3) or budget=<more>')
+                     narrow='related(id, direction="in", edge_types=["CALLS"], max_depth=3) or budget=<more>')
 
 
 def path_answer(graph, a: cx.Hit, b: cx.Hit, budget: int | None) -> str:
     attempts = ((True, ["CALLS"]), (True, None), (False, None))
+    stopped = False
     for directed, types in attempts:
         res = gq.shortest_path(graph, a.id, b.id, 8, directed, types)
         if res and res["found"]:
             break
+        stopped = stopped or bool(res and res.get("stopped_at_limit"))
     else:
+        if stopped:  # not "no path": a search cut short doesn't know the route is absent
+            return (f"path from {cx.center_line(a)}\n  to {cx.center_line(b)} not found: no directed "
+                    "path within 8 hops, and the undirected search stopped at its limit before "
+                    "finishing (a route may still exist; try path_between(..., directed=false) with "
+                    "edge_types or fewer hops)")
         return (f"no path from {cx.center_line(a)}\n  to {cx.center_line(b)} within 8 hops "
                 "(tried CALLS, any edge, and undirected)")
     kind = "call path" if types else ("path (any edge)" if directed else "undirected path")

@@ -12,17 +12,55 @@ _jedi_sync_at) and hands this oracle that directory; module paths are repo-relat
 
 from __future__ import annotations
 
+import concurrent.futures
 import logging
+import multiprocessing
 import os
-from collections.abc import Sequence
+import re
+from collections.abc import Callable, Sequence
 from pathlib import Path
+from threading import TIMEOUT_MAX
 
 import jedi
+import parso.cache
 
 from auryn.core.parallel import make_process_pool, resolve_workers
 from auryn.ingestors.python.raw_model import RawFunction, RawModule
 
 logger = logging.getLogger(__name__)
+
+
+def _tolerate_torn_parso_cache() -> None:
+    """Make an unreadable parso cache file a cache miss, as a missing one already is.
+
+    parso writes its on-disk pickle cache in place (open 'wb', then dump), and every Jedi process
+    on the machine shares it -- our pool workers, and an editor's language server. A process can
+    so read a file another is still writing, typically a typeshed stub (builtins.pyi, functools.pyi)
+    on a cold cache. parso lets that EOFError / UnpicklingError escape, Jedi passes it up, and the
+    call being resolved silently lost its edge: which edges went missing depended on timing. On a
+    miss parso parses the source again, so the answer no longer depends on the cache.
+    Installed on import, so the forkserver and every worker started from it carry it. The function
+    is private to parso: a release without it skips the patch (a torn file then fails as before)
+    rather than breaking the import of this module."""
+    load = getattr(parso.cache, "_load_from_file_system", None)
+    if load is None:
+        logger.debug("parso.cache._load_from_file_system is gone; torn cache files aren't tolerated")
+        return
+    if getattr(load, "_auryn_tolerant", False):
+        return
+
+    def load_or_miss(hashed_grammar, path, p_time, cache_path=None):
+        try:
+            return load(hashed_grammar, path, p_time, cache_path=cache_path)
+        except Exception as exc:  # a torn or foreign file: any failure to read a cache is a miss
+            logger.debug("unreadable parso cache file for %s (%r); parsing the source", path, exc)
+            return None
+
+    load_or_miss._auryn_tolerant = True
+    parso.cache._load_from_file_system = load_or_miss
+
+
+_tolerate_torn_parso_cache()
 
 
 def _dotted_by_file(source_dir: str, modules: Sequence[RawModule]) -> dict[str, str]:
@@ -66,15 +104,13 @@ class JediOracle:
         return script
 
     def infer_type(self, module_path: str, line: int, col: int) -> str | None:
-        """The inferred type name at (line, col), e.g. 'str' / 'list' / 'Widget'. Jedi
-        returns nothing for an un-inferrable name (unannotated param with no usable info),
+        """The inferred type name at (line, col), e.g. 'str' / 'list' / 'Widget' (or
+        'NoneType | Widget' when it may be several -- see _inferred_type). Jedi returns nothing for an un-inferrable name (unannotated param with no usable info),
         which becomes an honest `unresolved` in the graph."""
         if not line:
             return None
         try:
-            for d in self._script(module_path).infer(line, col):
-                if d.name:
-                    return d.name
+            return _inferred_type(self._script(module_path).infer(line, col))
         except Exception as e:  # jedi can raise on odd positions; degrade to unresolved
             logger.debug("jedi.infer failed at %s:%d:%d (%s)", module_path, line, col, e)
         return None
@@ -86,12 +122,36 @@ class JediOracle:
         if not line:
             return None
         try:
-            for d in self._script(module_path).goto(line, col, follow_imports=True):
-                if d.full_name:
-                    return _callee_name(d.full_name, d.module_name, str(d.module_path), self._dotted_by_file)
+            hit = _goto_callee(self._script(module_path), line, col, self._project, self._script)
+            if hit:
+                return _callee_name(hit[0], hit[1], hit[2], self._dotted_by_file)
         except Exception as e:
             logger.debug("jedi.goto failed at %s:%d:%d (%s)", module_path, line, col, e)
         return None
+
+
+# -- several candidates ------------------------------------------------------------
+#
+# Jedi may answer a position with several definitions (a receiver typed `A | B`, a name bound
+# in try/except), and lists them in an order its per-process caches decide: what a pool worker
+# inferred earlier in its batch can reorder them, so "take the first" made the deep pass differ
+# run to run and full ingest differ from a resync (#933). Every choice below is a function of
+# the candidate SET, never of its order.
+
+
+def _inferred_type(defs) -> str | None:
+    """The inferred type name: `str`, or every candidate sorted (`NoneType | str`) when Jedi
+    infers several, rather than one of them picked by Jedi's order."""
+    names = sorted({d.name for d in defs if d.name})
+    return " | ".join(names) or None
+
+
+def _is_project_file(module_path, root: Path) -> bool:
+    """`module_path` lies under the (resolved) project root and not in a vendored site-packages."""
+    if not module_path:
+        return False
+    path = Path(module_path).resolve()
+    return path.is_relative_to(root) and "site-packages" not in path.relative_to(root).parts
 
 
 # -- parallel precompute -----------------------------------------------------------
@@ -155,16 +215,99 @@ def _collect_queries(module: RawModule) -> tuple[list[tuple[int, int]], list[tup
     return type_positions, call_positions
 
 
-def _infer_one(script: "jedi.Script", type_positions, call_positions):
+def _goto_callee(script: "jedi.Script", line: int, col: int, project: "jedi.Project",
+                 script_for: Callable[[str], "jedi.Script"]) -> tuple[str, str, str] | None:
+    """(full_name, module_name, module_path) of the callable a call at (line, col) binds to.
+    goto stops at a module-level alias (`execute = utils.execute`), which is no callable node,
+    so for such an alias we bind where calling its right-hand side directly would. `script_for`
+    gives the (cached) Script of the alias's file."""
+    first = None
+    root = Path(project.path).resolve()
+    for _ in range(_ALIAS_HOPS + 1):  # the call site's own goto, then one per alias followed
+        named = [d for d in script.goto(line, col, follow_imports=True) if d.full_name]
+        if not named:
+            # nothing at the call site, or an alias whose right-hand side leads nowhere: never
+            # answer with the alias statement, whose name may be a project def it rebinds
+            return None
+        if len({d.full_name for d in named}) > 1:
+            # several callees (`x.run()` with x an `A | B`, `f` imported in try/except): any one
+            # of them would be a guess, so bind nothing and leave the call to the ast rules
+            return None
+        # one callee defined in several places (`def f` on both branches of an `if`, or a
+        # project module that is also installed): the project's copy, then a fixed order
+        target = min(named, key=lambda d: (not _is_project_file(d.module_path, root),
+                                           str(d.module_path), d.line or 0, d.column or 0))
+        if first is None:
+            first = target
+        elif target.type == "property":
+            # `_ = factory.primary`: the call runs what the getter returned, not the getter. Bind
+            # nothing: the alias's own name may also be a project def it rebinds (`f = x.prop`).
+            return None
+        several = len({(str(d.module_path), d.line) for d in named}) > 1
+        if several and target is not first:
+            # an alias's right-hand side names several definitions (its module imported two ways
+            # in try/except): picking one would be a guess, even when they infer to one value
+            return None
+        if several and any(_project_module_alias_rhs(d, script, line, col, project) is not None
+                           for d in named):
+            # the name is (re)bound by a project alias on some path (`def f` then `f = a.x` on
+            # one branch): goto lists the def and the assignments in no fixed order, and
+            # answering with any one of them would be a guess
+            return None
+        rhs = _project_module_alias_rhs(target, script, line, col, project)
+        if rhs is _UNCERTAIN:
+            # an alias with no single value (assigned on several branches, or to something Jedi
+            # can't infer): goto's answer would be the alias's own name, maybe a def it rebinds
+            return None
+        if rhs is None:
+            return (target.full_name, target.module_name, str(target.module_path))
+        path, line, col = rhs
+        script = script_for(path)
+    # out of hops on a longer chain (or a cycle): bind nothing rather than the alias statement,
+    # whose name may be a project def it rebinds (`def f5(): ...` then `f5 = a4.f4`)
+    return None
+
+
+_ALIAS_HOPS = 4  # `a = b.f` re-exported again as `c = a.f`: follow a short chain, never a cycle
+_PLAIN_ALIAS = re.compile(r"\s*[A-Za-z_]\w*\s*=\s*(?P<rhs>[A-Za-z_][\w.]*)\s*(#.*)?")
+
+
+_UNCERTAIN = object()  # an alias statement in a project module with no single value to follow
+
+
+def _project_module_alias_rhs(d, script, line: int, col: int, project) -> tuple[str, int, int] | object | None:
+    """(path, line, col) of the last name on the right of `name = some.dotted.name` (or a plain
+    `name = other`, the same re-export of a function defined in or imported into that module) when
+    `d` is such a statement at module scope in a project file and has one value; _UNCERTAIN when
+    it is such a statement without one value (a branch-dependent alias); else None. An assignment
+    inside a function or a `self.x` callback is no such statement, and the stdlib's own aliases
+    (`Lock = _allocate_lock`) lie outside the project root, so they keep goto's answer. The path is Jedi's own (unresolved):
+    under a symlinked root (macOS temp dirs) a resolved path would fall outside the project."""
+    if d.type != "statement" or d.parent().type != "module" or not d.module_path:
+        return None
+    if not _is_project_file(d.module_path, Path(project.path).resolve()):
+        return None
+    m = _PLAIN_ALIAS.fullmatch(d.get_line_code().rstrip("\n"))
+    # (line, col) in `script` is the reference whose goto gave `d`, so this infers every value
+    # the alias's name can hold. Inferring at d's own right-hand side would see one value per
+    # branch and follow `if win: f = a.x else: f = a.y` as if it were certain.
+    if not m:
+        return None
+    if len(script.infer(line, col)) != 1:
+        return _UNCERTAIN
+    return str(d.module_path), d.line, m.start("rhs") + m.group("rhs").rfind(".") + 1
+
+
+def _infer_one(script: "jedi.Script", type_positions, call_positions, project: "jedi.Project",
+                script_for: Callable[[str], "jedi.Script"]):
     types: dict[tuple[int, int], str] = {}
     for line, col in type_positions:
         if not line:
             continue
         try:
-            for d in script.infer(line, col):
-                if d.name:
-                    types[(line, col)] = d.name
-                    break
+            inferred = _inferred_type(script.infer(line, col))
+            if inferred is not None:
+                types[(line, col)] = inferred
         except Exception:
             pass
     calls: dict[tuple[int, int], tuple[str, str, str]] = {}
@@ -172,10 +315,9 @@ def _infer_one(script: "jedi.Script", type_positions, call_positions):
         if not line:
             continue
         try:
-            for d in script.goto(line, col, follow_imports=True):
-                if d.full_name:
-                    calls[(line, col)] = (d.full_name, d.module_name, str(d.module_path))
-                    break
+            hit = _goto_callee(script, line, col, project, script_for)
+            if hit:
+                calls[(line, col)] = hit
         except Exception:
             pass
     return types, calls
@@ -187,10 +329,17 @@ def _infer_worker(payload):
     batch are same-package neighbours). Takes/returns only picklable primitives."""
     source_dir, batch = payload
     project = jedi.Project(path=source_dir)
+    scripts: dict[str, jedi.Script] = {}  # alias files, shared across the batch
+
+    def script_for(path: str) -> jedi.Script:
+        if path not in scripts:
+            scripts[path] = jedi.Script(path=path, project=project)
+        return scripts[path]
+
     out = []
     for module_path, type_positions, call_positions in batch:
         script = jedi.Script(path=str(Path(source_dir) / module_path), project=project)
-        types, calls = _infer_one(script, type_positions, call_positions)
+        types, calls = _infer_one(script, type_positions, call_positions, project, script_for)
         out.append((module_path, types, calls))
     return out
 
@@ -206,6 +355,162 @@ def _batches(items: list, size: int) -> list[list]:
     return [items[i : i + size] for i in range(0, len(items), size)]
 
 
+_STALL_SECONDS = 900.0  # no batch finished for this long -> the pool is wedged, not slow
+
+
+def _stall_seconds() -> float:
+    """AURYN_POOL_STALL_SECONDS when it is a positive number wait() can take, else the default
+    (`inf` or anything past threading.TIMEOUT_MAX overflows wait(), and 0/negative/nan would
+    abandon every pool at once)."""
+    try:
+        value = float(os.environ.get("AURYN_POOL_STALL_SECONDS", ""))
+    except ValueError:
+        return _STALL_SECONDS
+    return value if 0 < value <= TIMEOUT_MAX else _STALL_SECONDS
+
+
+def _run_pool(source_dir: str, payloads: list, workers: int) -> list:
+    """Run the batches on a process pool, in input order. If no batch finishes for
+    `_stall_seconds()` (workers that never started or wedged: the pass used to sit at 0% CPU
+    forever), abandon the pool and run the unfinished batches inline -- slower, but it finishes."""
+    stall = _stall_seconds()
+    # Preload this module (it imports jedi) into the forkserver control process so workers
+    # inherit the heavy import via COW instead of re-importing it each -- see core.parallel.
+    pool = make_process_pool(workers, preload=[__name__])
+    abandoned = False
+    try:
+        futures = [pool.submit(_infer_worker, p) for p in payloads]
+        finished = [True] * len(futures)
+        pending = set(futures)
+        while pending:
+            done, pending = concurrent.futures.wait(
+                pending, timeout=stall, return_when=concurrent.futures.FIRST_COMPLETED)
+            if not done:
+                finished = [f.done() for f in futures]
+                logger.warning("Jedi worker pool (%d workers) made no progress for %.3gs; running its %d "
+                               "unfinished batch(es) inline on one worker instead",
+                               workers, stall, finished.count(False))
+                abandoned = True
+                _abandon(pool)
+                break
+        out: list = []
+        for f, ok, payload in zip(futures, finished, payloads):
+            out.extend(f.result() if ok else _infer_worker(payload))
+        return out
+    finally:
+        if not abandoned:
+            pool.shutdown(wait=True, cancel_futures=True)
+
+
+_ABANDON_GRACE_SECONDS = 5.0
+
+
+def _abandon(pool) -> None:
+    """Stop a wedged pool without waiting on it, so neither the pass nor interpreter exit blocks.
+
+    Cancel queued work and kill the workers (read first: shutdown() drops the pool's process
+    table). A worker's death normally reaches the pool through the forkserver, and its manager
+    thread then marks the pool broken and exits. If the forkserver itself is wedged -- the state
+    seen in the field: no workers, pool still waiting -- the manager thread never hears of it and
+    interpreter exit would join it forever, so the forkserver is killed as a last resort, unless
+    another pool still uses it; the pool then sees every worker gone and tears down, and
+    multiprocessing restarts the forkserver on its next use."""
+    procs = list((getattr(pool, "_processes", None) or {}).values())
+    manager = getattr(pool, "_executor_manager_thread", None)
+    # Why the pool stopped, read before anything is killed: an exit code of None is a worker alive
+    # but stuck, a negative one a worker killed by that signal (-9: the OOM killer, say), and no
+    # workers at all is a pool whose workers never started.
+    logger.warning("Jedi worker pool stalled; worker exit codes: %s", _exit_codes(procs))
+    pool.shutdown(wait=False, cancel_futures=True)
+    for proc in procs:
+        try:
+            # is_alive() polls first: a forkserver worker is reaped by the forkserver, so its pid
+            # can be free (and reused) while our Process object still has no exit code
+            if proc.is_alive():
+                proc.kill()
+        except Exception as exc:  # already gone, or not ours to signal: nothing left to stop
+            logger.debug("could not kill Jedi worker %s: %s", getattr(proc, "pid", "?"), exc)
+    if manager is None:
+        return
+    manager.join(_ABANDON_GRACE_SECONDS)
+    if manager.is_alive():
+        if _forkserver_in_use_elsewhere(manager, procs):
+            # the forkserver is shared: killing it would break every other user in the process
+            logger.warning("Jedi worker pool did not shut down and other process pools or child "
+                           "processes are running; "
+                           "leaving the forkserver alone, so the process may not exit on its own")
+            return
+        _kill_forkserver()
+        manager.join(_ABANDON_GRACE_SECONDS)
+        if manager.is_alive():
+            logger.warning("Jedi worker pool did not shut down; the process may not exit on its own")
+
+
+def _exit_codes(procs) -> str:
+    """`pid 101: None, pid 102: -9` for the log line `_abandon` writes, or `no workers`."""
+    parts = []
+    for proc in procs:
+        try:
+            code = proc.exitcode
+        except Exception as exc:  # a Process we can no longer poll
+            code = f"unknown ({exc})"
+        parts.append(f"pid {getattr(proc, 'pid', '?')}: {code}")
+    return ", ".join(parts) or "no workers"
+
+
+def _forkserver_in_use_elsewhere(manager, procs) -> bool:
+    """True when anything else in this process may be using the forkserver: another
+    ProcessPoolExecutor with a live manager thread, or a live forkserver-started child process that
+    is not one of this pool's workers (a multiprocessing.Pool's workers, a Process from a forkserver
+    context). Workers are matched by object, not pid, since a killed worker's pid can be reused; a
+    child whose start method can't be told is counted, to stay on the safe side.
+
+    This is a snapshot taken right before the kill. A pool that starts in the moment between the
+    two can't be ruled out without a lock every forkserver user in the process would have to take,
+    which code outside Auryn never would; the kill runs only after a full stall timeout plus the
+    grace period, when the alternative is a process that never exits."""
+    try:
+        import concurrent.futures.process
+
+        wakeups = concurrent.futures.process._threads_wakeups
+        if any(t is not manager and t.is_alive() for t in list(wakeups)):
+            return True
+        ours = {id(p) for p in procs}
+        return any(id(c) not in ours and _started_by_forkserver(c) for c in multiprocessing.active_children())
+    except Exception:
+        return True  # can't tell: don't risk breaking another user
+
+
+def _started_by_forkserver(child) -> bool:
+    """True unless the child is known to have been started without the forkserver (fork, spawn)."""
+    popen = getattr(child, "_popen", None)
+    return popen is None or type(popen).__module__ == "multiprocessing.popen_forkserver"
+
+
+def _kill_forkserver() -> None:
+    """SIGKILL this process's forkserver without risking a recycled pid. The forkserver is our own
+    child, so its pid stays taken until it is reaped, and multiprocessing reaps it only inside
+    ensure_running(), under the lock held here while the pid is read and signalled (it clears the
+    pid in the same step). If that lock can't be had, nothing is killed."""
+    try:
+        import multiprocessing.forkserver
+        import signal  # here, not at the top: only POSIX has SIGKILL
+
+        server = multiprocessing.forkserver._forkserver
+        if not server._lock.acquire(timeout=_ABANDON_GRACE_SECONDS):
+            logger.warning("the multiprocessing forkserver is busy; not killing it")
+            return
+        try:
+            pid = getattr(server, "_forkserver_pid", None)
+            if pid:
+                logger.warning("killing the wedged multiprocessing forkserver (pid %d)", pid)
+                os.kill(pid, signal.SIGKILL)
+        finally:
+            server._lock.release()
+    except Exception as e:  # best effort: an exotic platform or Python without the attributes
+        logger.debug("could not kill the forkserver (%s)", e)
+
+
 def build_precomputed_oracle(source_dir: str, modules: list[RawModule], workers: int | None = None) -> PrecomputedOracle:
     """Fan per-file Jedi inference across a process pool, then return a lookup-only oracle.
     `workers=1` (or a single file) runs inline, skipping pool overhead."""
@@ -217,11 +522,7 @@ def build_precomputed_oracle(source_dir: str, modules: list[RawModule], workers:
         results = _infer_worker((source_dir, per_file))
     else:
         payloads = [(source_dir, batch) for batch in _batches(per_file, _BATCH_SIZE)]
-        # Preload this module (it imports jedi) into the forkserver control process so workers
-        # inherit the heavy import via COW instead of re-importing it each -- see core.parallel.
-        with make_process_pool(workers, preload=[__name__]) as pool:
-            for batch_result in pool.map(_infer_worker, payloads):
-                results.extend(batch_result)
+        results = _run_pool(source_dir, payloads, workers)
 
     types: dict[tuple[str, int, int], str] = {}
     calls: dict[tuple[str, int, int], str] = {}

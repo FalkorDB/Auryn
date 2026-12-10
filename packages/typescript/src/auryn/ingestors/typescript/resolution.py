@@ -52,6 +52,8 @@ class _Scope:
     # "one function + one class" (ambiguous -> no edge) from "one function, no class")
     callables: list = field(default_factory=list)  # _Callable, filled during emission
     emitted_externs: set = field(default_factory=set)  # placeholder ids emitted this pass (ADR 0004)
+    registrations: dict = field(default_factory=dict)  # registrar Module id -> [encoded handler_registrations
+    # entries] (handlers that module WIRES via `addService(desc, {m: fn})`); stamped on the Module node
 
 
 @dataclass
@@ -70,8 +72,8 @@ class GraphIndex:
 
 def resolve(files: list[RawFile], proj_id: str) -> list[GraphNode | GraphEdge]:
     module_ids = {rf.path: ids.module_id(proj_id, rf.path) for rf in files}
-    items = _emit_modules(files, module_ids, proj_id)
-    scope = _build_scope(files, module_ids, proj_id)
+    scope = _build_scope(files, module_ids, proj_id)  # before _emit_modules: it resolves the registrations
+    items = _emit_modules(files, module_ids, proj_id, scope.registrations)
     _emit_all(files, scope, items)
     return items
 
@@ -82,13 +84,14 @@ def resolve_incremental(emit_files: list[RawFile], proj_id: str, seed: GraphInde
     symbols, read back from the graph). Output is identical to `resolve`'s for these files --
     verified by the equivalence oracle (tests/ingestors/test_typescript_incremental_equivalence)."""
     module_ids = {rf.path: ids.module_id(proj_id, rf.path) for rf in emit_files}
-    items = _emit_modules(emit_files, module_ids, proj_id)
-    scope = _build_scope(emit_files, module_ids, proj_id, seed)
+    scope = _build_scope(emit_files, module_ids, proj_id, seed)  # before _emit_modules (resolves registrations)
+    items = _emit_modules(emit_files, module_ids, proj_id, scope.registrations)
     _emit_all(emit_files, scope, items)
     return items
 
 
-def _emit_modules(files, module_ids, proj_id) -> list:
+def _emit_modules(files, module_ids, proj_id, registrations=None) -> list:
+    regs = registrations or {}
     items: list[GraphNode | GraphEdge] = []
     for rf in files:
         mid = module_ids[rf.path]
@@ -96,6 +99,12 @@ def _emit_modules(files, module_ids, proj_id) -> list:
         items.append(GraphNode("Module", {"id": mid}, {
             "path": norm, "name": posixpath.basename(norm),
             "dialect": rf.dialect, "is_declaration": rf.is_declaration,
+            # Handlers this module WIRES via a registration call (`addService(desc, {m: fn})`), each resolved
+            # to the handler's id: `["<label>\x1f<id>\x1f<binding>\x1f<descriptor>"]`. Lives on the registrar
+            # (re-emitted) side so an incremental resync re-derives it; a gRPC/HTTP/event seam reads it with
+            # NO new edge type. Emitted every time (None when none) so a removed wiring CLEARS -- `SET n +=`
+            # is additive, so a dropped key would otherwise linger (see grpc _stitch_registrations).
+            "handler_registrations": regs.get(mid) or None,
         }))
         items.append(GraphEdge("HAS_MODULE", "Project", {"id": proj_id}, "Module", {"id": mid}))
     return items
@@ -137,6 +146,9 @@ def _build_scope(files, module_ids, proj_id, seed: GraphIndex | None = None) -> 
     for rf in files:
         _index_file(rf, module_ids[rf.path], type_index, func_index, method_index, class_by_name, methods_of_class)
     module_by_key.update({_np(rf.path): module_ids[rf.path] for rf in files})
+    registrations = _resolve_registrations(
+        [reg for rf in files for reg in _collect_raw_registrations(rf, module_ids[rf.path])],
+        method_index, func_index)
 
     return _Scope(
         proj_id=proj_id,
@@ -149,6 +161,7 @@ def _build_scope(files, module_ids, proj_id, seed: GraphIndex | None = None) -> 
         class_by_name={n: v[0] for n, v in class_by_name.items() if len(v) == 1},
         methods_of_class=methods_of_class,
         class_counts={n: len(v) for n, v in class_by_name.items()},
+        registrations=registrations,
     )
 
 
@@ -206,12 +219,14 @@ def build_plan(file_refs, load_fn, proj_id: str) -> StreamPlan:
     class_by_name: dict[str, list[str]] = defaultdict(list)
     methods_of_class: dict[str, dict[str, str]] = {}
     broken: list[str] = []
+    raw_regs: list[tuple[str, str, str]] = []
     for path, sha in file_refs:
         rf = load_fn(sha)
         rf.path = path
         if rf.has_error:
             broken.append(path)
         _index_file(rf, module_ids[path], type_index, func_index, method_index, class_by_name, methods_of_class)
+        raw_regs.extend(_collect_raw_registrations(rf, module_ids[path]))
         del rf
     scope = _Scope(
         proj_id=proj_id,
@@ -223,6 +238,7 @@ def build_plan(file_refs, load_fn, proj_id: str) -> StreamPlan:
         class_by_name={n: v[0] for n, v in class_by_name.items() if len(v) == 1},
         methods_of_class=methods_of_class,
         class_counts={n: len(v) for n, v in class_by_name.items()},
+        registrations=_resolve_registrations(raw_regs, method_index, func_index),
     )
     return StreamPlan(scope=scope, file_refs=file_refs, broken=sorted(broken))
 
@@ -244,7 +260,7 @@ def emit_streaming(plan: StreamPlan, load_fn, proj_id: str):
         rf = load_fn(sha)
         rf.path = path
         scope.callables = []
-        buf = _emit_modules([rf], scope.module_ids, proj_id)
+        buf = _emit_modules([rf], scope.module_ids, proj_id, scope.registrations)
         _emit_classes([rf], scope, buf)
         _emit_interfaces([rf], scope, buf)
         _emit_enums([rf], scope, buf)
@@ -376,13 +392,14 @@ def _emit_functions(files, scope: _Scope, items: list) -> None:
         mid = scope.module_ids[rf.path]
         for fn in rf.functions:
             fid = ids.function_id(mid, fn.name, _param_names(fn))
-            items.append(GraphNode("Function", {"id": fid}, {
+            props = {
                 "name": fn.name, "qualified_name": f"{_norm(rf.path)}:{fn.name}",
                 "linkage_key": ids.extern_symbol_key(_norm(rf.path), fn.name),  # ADR 0004
                 "kind": fn.kind, "is_async": fn.is_async, "is_exported": fn.is_exported,
                 "return_type": fn.return_type, "signature": _signature(fn.name, fn),
                 "source": fn.source, "doc": fn.doc, **_loc(rf.path, fn.line_start, fn.line_end),
-            }))
+            }
+            items.append(GraphNode("Function", {"id": fid}, props))
             items.append(GraphEdge("HAS_FUNCTION", "Module", {"id": mid}, "Function", {"id": fid}))
             _emit_parameters(fn, fid, "Function", items)
             _emit_type_edges(fn, fid, "Function", scope, items)
@@ -461,8 +478,62 @@ def _emit_http_call(call_owner, call, http_seen: set, items: list) -> None:
                            "APIEndpoint", {"id": endpoint_id}, {"resolution": "name", "provenance": "http-derived"}))
 
 
+def _collect_raw_registrations(rf, module_id: str) -> "list[tuple[str, str, str, str]]":
+    """Per-file (registrar module id, handler_name, binding, register_target) for handlers wired by a
+    registration call (`server.addService(desc, {method: fn})`, or any object-literal of callables) --
+    NAMES only, resolved to the handler's node id once the whole-project index is built, then recorded on
+    the registrar's Module node (see _resolve_registrations). No gRPC knowledge lives in the ingestor."""
+    out: list[tuple[str, str, str, str]] = []
+    calls = list(rf.module_calls)
+    for fn in rf.functions:
+        calls += fn.calls
+    for cl in rf.classes:
+        for m in cl.methods:
+            calls += m.calls
+    for call in calls:
+        for binding, handler_name in call.handler_args:
+            if binding and handler_name:
+                out.append((module_id, handler_name, binding, call.register_target or ""))
+    return out
+
+
+# Field separator inside a `handler_registrations` entry string (a list property holds primitives, so each
+# wiring is one delimited string). U+001F never appears in an id, name, binding or descriptor. See
+# grpc.stitch._stitch_registrations, which splits on it.
+_REG_SEP = "\x1f"
+
+
+def _resolve_registrations(raw, method_index, func_index) -> "dict[str, list[str]]":
+    """{registrar Module id -> ["<handler label>\\x1f<handler id>\\x1f<binding>\\x1f<register target>"]}.
+    Resolve each handler REFERENCE to a node id and record the wiring on the REGISTRAR's Module node (the
+    side an incremental resync re-emits -- so a changed/removed wiring stays correct, the same reason
+    CALLS/CALLS_API live on the caller). A name resolves only when UNIQUE across the COMBINED method and
+    function candidates (a registration is a weak signal -- never guess when a method AND a function, or two
+    of either, share the name). A handler reused in several wirings yields several entries (a list drops
+    nothing)."""
+    out: dict[str, list[str]] = {}
+    for module_id, handler_name, binding, target in raw:
+        mids = method_index.get(handler_name, ())
+        fids = func_index.get(handler_name, ())
+        if len(mids) + len(fids) != 1:
+            continue  # ambiguous (or unknown) across methods AND functions -> never guess
+        hid, hlabel = (mids[0], "Method") if mids else (fids[0], "Function")
+        out.setdefault(module_id, []).append(_REG_SEP.join((hlabel, hid, binding, target)))
+    return out
+
+
+# Cap on call-site lines stored per CALLS edge (as the Python ingestor caps them): enough to cite every site of
+# a normal call relationship, bounded so a generated/huge function can't bloat one edge.
+_MAX_CALL_LINES = 20
+
+
 def _emit_calls(scope: _Scope, items: list) -> None:
     http_seen: set = set()
+    # (caller id, target label, target id) -> the line of every call site that reached it (`lines`, #950).
+    # Keyed across ALL callables sharing a caller id: overloads / redeclarations in one file share an id and
+    # their edges merge on it, so each must carry the same union rather than whichever wrote last.
+    edge_lines: dict[tuple, set[int]] = {}
+    edges: list[tuple[tuple, GraphEdge]] = []
     for call_owner in scope.callables:
         emitted: set[tuple] = set()
         for call in call_owner.calls:
@@ -474,11 +545,21 @@ def _emit_calls(scope: _Scope, items: list) -> None:
                 continue
             label, target, extra = hit
             key = (label, target)
+            lines_key = (call_owner.node_id, label, target)
+            if call.line:
+                edge_lines.setdefault(lines_key, set()).add(call.line)
             if key in emitted:
                 continue
             emitted.add(key)
-            items.append(GraphEdge("CALLS", call_owner.label, {"id": call_owner.node_id},
-                                   label, {"id": target}, {**_NAME, **extra}))
+            edge = GraphEdge("CALLS", call_owner.label, {"id": call_owner.node_id},
+                             label, {"id": target}, {**_NAME, **extra})
+            items.append(edge)
+            edges.append((lines_key, edge))
+    for lines_key, edge in edges:
+        # None (not an omitted key) when no site was recorded, so a resync clears a stale `lines`
+        # (edges merge with `SET r += props`, which never removes an absent key).
+        recorded = edge_lines.get(lines_key)
+        edge.properties["lines"] = sorted(recorded)[:_MAX_CALL_LINES] if recorded else None
 
 
 # -- shared member emission ---------------------------------------------------------------
@@ -516,14 +597,15 @@ def _emit_properties(properties, owner_id: str, owner_label: str, rf, scope: _Sc
 def _emit_method(m: RawMethod, owner_id: str, owner_name: str, rf, scope: _Scope, items: list,
                  owner_is_interface: bool = False) -> None:
     meth_id = ids.method_id(owner_id, m.name, _param_names(m))
-    items.append(GraphNode("Method", {"id": meth_id}, {
+    props = {
         "name": m.name, "qualified_name": f"{owner_name}.{m.name}",
         "linkage_key": ids.extern_symbol_key(_norm(rf.path), f"{owner_name}.{m.name}"),  # ADR 0004
         "kind": m.kind,
         "accessibility": m.accessibility, "is_static": m.is_static, "is_abstract": m.is_abstract,
         "is_async": m.is_async, "return_type": m.return_type, "signature": _signature(m.name, m),
         "source": m.source, "doc": m.doc, **_loc(rf.path, m.line_start, m.line_end),
-    }))
+    }
+    items.append(GraphNode("Method", {"id": meth_id}, props))
     items.append(GraphEdge("HAS_METHOD", "Class" if not owner_is_interface else "Interface",
                            {"id": owner_id}, "Method", {"id": meth_id}))
     _emit_parameters(m, meth_id, "Method", items)

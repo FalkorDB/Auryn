@@ -9,13 +9,12 @@ an optional `graph` argument naming the graph to act on, so one session can quer
 index across ALL graphs on the instance without restarting. `use_graph` changes the
 default so you don't have to repeat the argument.
 
-The tool set is deliberately shaped for an agent working inside a repository: `ask` answers a
-structural question (who calls X, what does Y call, what breaks if X changes, which endpoints
-reach X, the path between two symbols) in one call from plain words; the narrower traversal
-tools take a symbol name or an id. Traversal answers are compact, budgeted text by default
-(core/compact.py) -- one `L<line>  name(signature)` line per node under its file, with the
-call-site lines and code that make it citable -- and `format="json"` returns the full records;
-`run_cypher` and `get_schema` are the escape hatch for anything else (AURYN_MCP_TOOLS=all).
+The default tool set is deliberately small and general, shaped around three question shapes:
+find a node (`locate` by name, `search_code` by meaning), explore from its id (`related` -- the
+one point->set traversal over any edge type, covering callers/callees, sub/supertypes and
+change-impact; `path_between` for how two specific nodes connect), and hydrate ids
+(`get_entities`). `get_schema` + `run_cypher` cover aggregates and anything bespoke. The
+natural-language `ask` and the graph-admin tools remain under AURYN_MCP_TOOLS=all.
 """
 
 from __future__ import annotations
@@ -35,7 +34,6 @@ from mcp_types import CallToolResult, TextContent, ToolAnnotations
 
 from auryn.core import ask as ask_mod
 from auryn.core import compact
-from auryn.core import surface
 from auryn.core import graph_queries as gq
 from auryn.core import hooks
 from auryn.core import ingest
@@ -47,54 +45,14 @@ from auryn.core.project import resolve_project_root
 from auryn.core.sync_lock import sync_lock
 
 INSTRUCTIONS = """\
-Code graph of this repository. For structural questions (who calls X, what X calls, what
-breaks if X changes, which endpoints reach X, the path from A to B) call `ask` with the
-question or a symbol name: one call, a compact answer of at most ~2K tokens. Lines read
-`L<line>  name(signature)` under their file, with `call L<n>: <code>` for call sites: cite
-them, and open a file only for lines not shown. Names work wherever an id is asked for.
-Also: who_calls, callees, impact_of, trace_entrypoint, locate, find_path, get_context.
+Code graph of this repo -- query it, don't grep, for structural questions. Four moves: \
+(1) FIND a node id: locate(name) or search_code(query). (2) EXPLORE an id with \
+related(node_id, direction, edge_types?, max_depth?) -> the SET of connected nodes (direction \
+"in"=points at it: callers, subtypes; "out"=it points at: callees, supertypes; edge_types \
+blank=any edge; raise max_depth for transitive), or path_between(a, b). (3) HYDRATE ids: \
+get_entities([ids], fields?). (4) AGGREGATE: run_cypher (get_schema first). \
 Empty graph? index_repository(path=".").
 """
-
-# The other agent surfaces (core/surface.py; AURYN_SURFACE, for ablation benchmarks).
-PROTOTYPE_INSTRUCTIONS = """\
-Code graph of this repository. For structural questions -- who calls X, what X calls, what \
-breaks if X changes, which endpoints reach X, the path from A to B, trace a route -- call \
-`ask` with the question in plain words or a symbol name: one call, a compact answer capped \
-at ~2K tokens, cheaper than grepping and reading files. Names work wherever an id is asked \
-for. Narrower tools: who_calls, callees, impact_of, trace_entrypoint, locate, find_path; \
-format="json" gives full records. Empty graph? index_repository(path=".").
-"""
-EVIDENCE_INSTRUCTIONS = """\
-Code-graph tools over FalkorDB (C, C++, C#, Python, Java, Go, Rust, TS/JS, Ruby, PHP, Kotlin,
-Swift, Julia, Bash, PL/SQL). Use them instead of grepping for structural questions: where is X,
-who calls X, what does X call, what breaks if X changes, what does this endpoint do.
-
-How to use:
-  1. Start with `locate(name=...)` (or `search_code(query=...)` if you don't know the name).
-     `locate` results give `file_path`, `line_start`/`line_end` and `signature`; a `search_code`
-     hit gives `id`, `qualified_name` and a `snippet` -- call `get_context` on its `id` before
-     citing a location.
-  2. Pivot on the returned `id`: `who_calls` / `callees` (each edge carries call `lines` and
-     `sites` = {line, code}), `get_context` (compact view; `lines='a-b'` for exact source lines),
-     `find_path`, `impact_of`, `trace_entrypoint`.
-  3. Cite the file:line evidence these answers give directly. Open a file only for lines the
-     answer doesn't show.
-If a query returns nothing, `auryn_status` tells you whether the graph has data (and
-`index_repository(path=".")` builds it). Check `truncated` before treating a list as complete.
-A `deepening` note means the background deep pass is still landing: re-query before relying on
-precise call edges.
-"""
-_EVIDENCE_DOCS = {
-    "locate": "Find symbols by name (case-insensitive substring), optionally by `kind` (Function, Method, Class, ...). Each result has its `id`, `file_path`, `line_start`/`line_end` and `signature` -- cite them directly, and pass the `id` to the other tools. `graph` picks the graph (default: the session default).",
-    "who_calls": "Who calls this function/method, within `max_depth` hops (1 = direct). Each edge gives the caller's `file`, every call `lines` and up to 3 `sites` ({line, code}) -- cite these as file:line evidence. `graph` picks the graph (default: the session default).",
-    "callees": "What this function/method calls, within `max_depth` hops (1 = direct). Each edge gives the `file`, call `lines` and up to 3 `sites` ({line, code}) in the caller. `graph` picks the graph (default: the session default).",
-    "find_path": "Shortest path from `from_id` to `to_id` (<= `max_depth` hops) -- does X reach Y, and how. `edge_types=['CALLS']` for a pure call chain; `directed=false` to ignore arrow direction. `graph` picks the graph (default: the session default).",
-    "impact_of": "Blast radius of changing one node over CALLS/DEPENDS_ON/READS/WRITES/REFERENCES. `direction`: 'downstream' (what it could break), 'upstream', or 'both'. `graph` picks the graph (default: the session default).",
-    "trace_entrypoint": "Everything an entry point (function, method or APIEndpoint) reaches via CALLS, plus tables read/written. Check `truncated`. `graph` picks the graph (default: the session default).",
-    "get_context": "One node, compactly: `file_path`, `line_start`/`line_end`, `signature`, short `doc`, a numbered `preview` of its first lines, and its callers/callees with call sites (file:line + code). Pass `lines='120-160'` to get exactly those numbered source lines instead of opening the file. `graph` picks the graph (default: the session default)."
-}
-_SURFACE_INSTRUCTIONS = {"combined": INSTRUCTIONS, "prototype": PROTOTYPE_INSTRUCTIONS, "evidence": EVIDENCE_INSTRUCTIONS}
 
 _NOT_FOUND = "no node with id {node_id!r} in graph {graph_name!r} -- call locate() first to find a valid id"
 
@@ -122,11 +80,21 @@ def _snippet(hit: dict) -> str:
 # Tool profiles (AURYN_MCP_TOOLS). Every advertised tool's definition is sent to the agent on EVERY
 # request, so the default exposes only what agents use to answer code questions; the graph-admin
 # and escape-hatch tools come back with AURYN_MCP_TOOLS=all.
+# The default surface is deliberately SMALL and general (9 tools, each a distinct purpose): find a
+# node (locate/search_code), explore its connections (related = the one point->set traversal that
+# subsumes callers/callees/impact/sub+supertypes; path_between = point->point), hydrate ids
+# (get_entities), aggregate/escape (run_cypher), and the vocabulary (get_schema). The
+# natural-language `ask` and the graph-admin/escape tools stay available under AURYN_MCP_TOOLS=all
+# but aren't advertised. (The old call-graph verbs -- who_calls/callees/impact_of/trace_entrypoint/
+# get_context -- were removed: each was a strict special case of `related`/`path_between`.)
 AGENT_TOOLS = frozenset({
-    "ask", "auryn_status", "index_repository", "locate", "search_code", "get_context", "who_calls",
-    "callees", "find_path", "impact_of", "trace_entrypoint",
+    "auryn_status", "index_repository", "locate", "search_code",
+    "related", "path_between", "get_entities", "get_schema", "run_cypher",
 })
-EXTRA_TOOLS = frozenset({"list_graphs", "use_graph", "ingest_repository", "get_schema", "impact_of_diff", "run_cypher"})
+EXTRA_TOOLS = frozenset({
+    "list_graphs", "use_graph", "ingest_repository", "impact_of_diff", "ask",
+    "reachable_cves",
+})
 TOOL_PROFILES = {"agent": AGENT_TOOLS, "all": AGENT_TOOLS | EXTRA_TOOLS}
 TOOLS_ENV = "AURYN_MCP_TOOLS"
 
@@ -157,16 +125,9 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
     graphs: dict[str, Any] = {default_name: client.select_graph(default_name)}
     state = {"name": default_name}  # the session default; use_graph mutates it
 
-    surface.validate()
-    mode = surface.current()
-    server = MCPServer(name="auryn", instructions=_SURFACE_INSTRUCTIONS[mode], version="0.2.0")
+    server = MCPServer(name="auryn", instructions=INSTRUCTIONS, version="0.2.0")
     exposed = tool_profile(tools)
-    if not surface.has_ask():
-        exposed = exposed - {"ask"}
 
-    def _doc(name: str) -> str | None:
-        """#791's own description for `name` on the evidence surface; else the docstring."""
-        return _EVIDENCE_DOCS.get(name) if mode == "evidence" else None
     graph_listing_hint = ("call list_graphs() to see what's available" if "list_graphs" in exposed
                           else "check the graph name (AURYN_MCP_TOOLS=all adds list_graphs)")
     empty_hint = _EMPTY_HINT if "list_graphs" in exposed else _EMPTY_HINT_AGENT
@@ -212,18 +173,36 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         depth, so they never trip this). This is what tells an agent a who_calls/impact result might be
         incomplete."""
         try:
-            rows = g.ro_query("MATCH (p:Project) WHERE p.depth = 'fast' RETURN DISTINCT p.name").result_set
+            rows = g.ro_query(
+                "MATCH (p:Project) WHERE p.depth = 'fast' "
+                "RETURN p.id, p.name, p.deep_unavailable, p.deep_unavailable_sha = p.commit_sha").result_set
         except Exception:
             return None  # a malformed/empty graph must never break a read
-        pending = sorted({str(r[0]) for r in rows if r and r[0] is not None})
+        rows = [r for r in rows if r and r[1] is not None]
+        pending = sorted({str(r[1]) for r in rows})
         if not pending:
             return None
-        return {"depth": "fast", "projects": pending,
-                "note": "these projects are at 'fast' depth: call resolution is name-based, so deep-only "
-                        "edges (trait/generic dispatch, untyped-receiver and cross-module/crate calls) may "
-                        "be missing. With deep analysis async by default this usually means a deep pass is "
-                        "still landing -- poll auryn_status until depth is 'deep'. If deep is disabled or "
-                        "unavailable here, 'fast' is the final depth."}
+        edges = ("these projects are at 'fast' depth: call resolution is name-based, so deep-only edges "
+                 "(trait/generic dispatch, untyped-receiver and cross-module/crate calls) may be missing. ")
+        # A deep pass whose tool couldn't run records why on its Project (`deep_unavailable`), stamped
+        # with the commit it was tried at. Only a reason for the project's CURRENT commit means its pass
+        # isn't coming: one left from an earlier commit says nothing about the pass a re-index may have
+        # started since (it could be landing now), so it's ignored and the agent keeps polling.
+        unavailable = {str(r[0]): str(r[2]) for r in rows if r[2] and r[3] is True}
+        note = {"depth": "fast", "projects": pending}
+        if unavailable:
+            note["deep_unavailable"] = unavailable
+        if unavailable and len(unavailable) == len(rows):
+            note["note"] = (edges + "Deep analysis could not run for them (see deep_unavailable for why), so "
+                            "'fast' is their final depth until that is fixed and they are re-indexed -- "
+                            "don't poll for 'deep'.")
+        else:
+            note["note"] = (edges + "With deep analysis async by default this usually means a deep pass is "
+                            "still landing -- poll auryn_status until depth is 'deep'. If deep is disabled "
+                            "or unavailable here, 'fast' is the final depth"
+                            + (" (deep_unavailable lists the projects whose deep tool couldn't run)."
+                               if unavailable else "."))
+        return note
 
     def _attach_deepening(g, out: dict, note_before: dict | None) -> dict:
         """Attach the deepening note to a call-resolution-dependent result, closing the TOCTOU in BOTH
@@ -247,8 +226,8 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
 
     def _check_format(fmt: str | None) -> bool:
         """True for the JSON view, False for compact text; anything else is an error. No value
-        means the surface's default (JSON on the evidence surface)."""
-        fmt = fmt or surface.default_format()
+        means compact text (the default)."""
+        fmt = fmt or "text"
         if fmt not in ("text", "json"):
             raise ValueError(f'format must be "text" or "json", got {fmt!r}')
         return fmt == "json"
@@ -260,7 +239,7 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
             pool, total = compact.resolve_hits(g, ref, prefer_callable=prefer_callable)
         except compact.SymbolNotFound as e:
             raise ValueError(f"{e} (graph {gname!r})") from None
-        if len(pool) == 1:
+        if len(pool) == 1 and not gq.lookup_truncated(total):
             return pool[0].id, None
         return None, {
             "graph": gname, "ambiguous": ref, "matches": total,
@@ -305,6 +284,14 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
                     return result
                 except Exception as e:
                     status, error = "error", f"{type(e).__name__}: {e}"
+                    if op == "read" and "operation on empty key" in str(e):
+                        # A never-written graph key (a fresh install, or a FLUSHALL that wiped it):
+                        # FalkorDB rejects every read of it with "Invalid graph operation on empty key".
+                        # Match that full phrase, not a bare "empty key" -- a user-supplied symbol named
+                        # "empty key" must still surface its real "no symbol" error, not this hint.
+                        # Answer with the hint auryn_status gives, which names the recovery step.
+                        gname = kwargs.get("graph") or state["name"]
+                        raise ValueError(f"{empty_hint} (graph {gname!r} holds no data)") from None
                     raise
                 finally:
                     payload = result.structured_content if isinstance(result, CallToolResult) else result
@@ -397,7 +384,7 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
 
     # -- lookup --------------------------------------------------------------------
 
-    @tool(read_only, "read", structured_output=False, description=_doc("locate"))
+    @tool(read_only, "read", structured_output=False)
     def locate(
         name: str, kind: str | None = None, limit: int = 20, include_tests: bool = False,
         budget: int = compact.DEFAULT_BUDGET, format: str | None = None, graph: str | None = None,
@@ -448,24 +435,6 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
             )
         return out
 
-    @tool(read_only, "read", description=_doc("get_context"))
-    def get_context(node_id: str, lines: str | None = None, graph: str | None = None) -> dict[str, Any]:
-        """One symbol (id or name), compactly: location, signature, short doc, a numbered preview, and callers/callees with call sites. `lines='120-160'` returns exactly those numbered source lines."""
-        g, gname = _read_graph(graph)
-        node_id, ambiguous = _node_ref(g, gname, node_id, prefer_callable=False)
-        if ambiguous:
-            return ambiguous
-        # context_view's non-call neighbours are per-edge-type capped (graph_queries._context_neighbors):
-        # a hot File can have thousands of CHANGED commits (and Git nodes carry big text), which would
-        # otherwise flood the window and crowd out structural neighbors.
-        deepening = _deepening(g)  # snapshot before the read (see _attach_deepening)
-        result = gq.context_view(g, node_id, lines)
-        if result is None:
-            raise ValueError(_NOT_FOUND.format(node_id=node_id, graph_name=gname))
-        # get_context's callers/callees can be incomplete at `fast` depth exactly like who_calls/
-        # callees, so it must carry the same deepening warning -- else an empty list reads as complete.
-        return _attach_deepening(g, {"graph": gname, **result}, deepening)
-
     @tool(read_only, "read")
     def get_schema(graph: str | None = None) -> dict[str, Any]:
         """The graph's labels, edge types, `(From)-[TYPE]->(To)` patterns and property keys -- read before writing `run_cypher`."""
@@ -480,46 +449,8 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         g, _gname = _read_graph(graph)
         return _text(g, _deepening(g), ask_mod.ask, g, query, budget)
 
-    @tool(read_only, "read", structured_output=False, description=_doc("who_calls"))
-    def who_calls(
-        node_id: str, max_depth: int = gq.DEFAULT_CALL_DEPTH, include_tests: bool = False,
-        budget: int = compact.DEFAULT_BUDGET, format: str | None = None, graph: str | None = None,
-    ) -> Any:
-        """Callers of a function/method (id or name), up to `max_depth` hops. Text lists each caller under its file with call-site lines and code: cite them. `format="json"` for full records."""
-        g, gname = _read_graph(graph)
-        deepening = _deepening(g)  # snapshot before the traversal (see _attach_deepening)
-        if not _check_format(format):
-            return _text(g, deepening, compact.calls, g, node_id, "callers", max_depth,
-                         include_tests=include_tests, budget=budget)
-        node_id, ambiguous = _node_ref(g, gname, node_id)
-        if ambiguous:
-            return _json(ambiguous)
-        result = gq.callers(g, node_id, max_depth)
-        if result is None:
-            raise ValueError(_NOT_FOUND.format(node_id=node_id, graph_name=gname))
-        return _json(_attach_deepening(g, {"graph": gname, **result}, deepening))
-
-    @tool(read_only, "read", structured_output=False, description=_doc("callees"))
-    def callees(
-        node_id: str, max_depth: int = gq.DEFAULT_CALL_DEPTH, include_tests: bool = False,
-        budget: int = compact.DEFAULT_BUDGET, format: str | None = None, graph: str | None = None,
-    ) -> Any:
-        """What a function/method (id or name) calls, up to `max_depth` hops, with the line and code of each call. `format="json"` for full records."""
-        g, gname = _read_graph(graph)
-        deepening = _deepening(g)  # snapshot before the traversal (see _attach_deepening)
-        if not _check_format(format):
-            return _text(g, deepening, compact.calls, g, node_id, "callees", max_depth,
-                         include_tests=include_tests, budget=budget)
-        node_id, ambiguous = _node_ref(g, gname, node_id)
-        if ambiguous:
-            return _json(ambiguous)
-        result = gq.callees(g, node_id, max_depth)
-        if result is None:
-            raise ValueError(_NOT_FOUND.format(node_id=node_id, graph_name=gname))
-        return _json(_attach_deepening(g, {"graph": gname, **result}, deepening))
-
-    @tool(read_only, "read", description=_doc("find_path"))
-    def find_path(
+    @tool(read_only, "read")
+    def path_between(
         from_id: str,
         to_id: str,
         max_depth: int = 8,
@@ -527,7 +458,7 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         edge_types: list[str] | None = None,
         graph: str | None = None,
     ) -> dict[str, Any]:
-        """Shortest path between two symbols (ids or names), up to `max_depth` hops: does X reach Y, and how. `edge_types=['CALLS']` for a call chain; `directed=false` ignores direction."""
+        """The connecting path between TWO specific nodes (ids or names): does X reach Y, and how. Edge-agnostic by default; `edge_types=['CALLS']` restricts to a call chain, `directed=false` ignores direction. For the SET of things connected to ONE node, use related."""
         g, gname = _read_graph(graph)
         deepening = _deepening(g)  # snapshot before the traversal (see _attach_deepening)
         ids = []
@@ -542,31 +473,31 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
             raise ValueError("one of the endpoint ids doesn't exist -- call locate() first")
         return _attach_deepening(g, {"graph": gname, **result}, deepening)
 
-    @tool(read_only, "read", structured_output=False, description=_doc("impact_of"))
-    def impact_of(
+    @tool(read_only, "read")
+    def related(
         node_id: str,
-        direction: str = "downstream",
-        max_depth: int = gq.DEFAULT_MAX_DEPTH,
+        direction: str = "in",
         edge_types: list[str] | None = None,
+        max_depth: int = 1,
         limit: int = gq.DEFAULT_TRAVERSAL_LIMIT,
-        include_tests: bool = False,
-        budget: int = compact.DEFAULT_BUDGET,
-        format: str | None = None,
         graph: str | None = None,
-    ) -> Any:
-        """Change impact over CALLS/DEPENDS_ON/READS/WRITES/REFERENCES, up to `max_depth` hops. `direction`: "upstream" (what reaches X: what breaks if X changes), "downstream" (what X reaches) or "both". `node_id`: id or name."""
+    ) -> dict[str, Any]:
+        """The SET of nodes connected to ONE node (id or name) -- the general traversal that covers callers/callees, subtypes/supertypes and change-impact. `direction`: "in" = nodes pointing AT it (callers, subtypes, what-breaks-if-it-changes); "out" = nodes it points at (callees, supertypes). `edge_types` blank = ANY edge; ["CALLS"] = calls, ["EXTENDS","IMPLEMENTS"] = type hierarchy. Raise `max_depth` for TRANSITIVE (e.g. all subtypes). Returns minimal records -- hydrate ids with get_entities."""
         g, gname = _read_graph(graph)
         deepening = _deepening(g)  # snapshot before the traversal (see _attach_deepening)
-        if not _check_format(format):
-            return _text(g, deepening, compact.impact, g, node_id, direction, max_depth, edge_types,
-                         include_tests=include_tests, budget=budget, limit=limit)
-        node_id, ambiguous = _node_ref(g, gname, node_id)
+        node_id, ambiguous = _node_ref(g, gname, node_id, prefer_callable=False)
         if ambiguous:
-            return _json(ambiguous)
-        result = gq.impact_of(g, node_id, direction, max_depth, edge_types, limit)
+            return ambiguous
+        result = gq.related(g, node_id, direction, edge_types, max_depth, limit)
         if result is None:
             raise ValueError(_NOT_FOUND.format(node_id=node_id, graph_name=gname))
-        return _json(_attach_deepening(g, {"graph": gname, **result}, deepening))
+        return _attach_deepening(g, {"graph": gname, **result}, deepening)
+
+    @tool(read_only, "read")
+    def get_entities(ids: list[str], fields: list[str] | None = None, graph: str | None = None) -> dict[str, Any]:
+        """Full records (or just the `fields` you name) for a LIST of node ids -- the hydrate step after related / locate / search_code / path_between hand back ids. Omit `fields` for the whole node incl. source; pass e.g. ["signature","file_path","doc"] for a lean subset. Unknown ids come back in `missing`."""
+        g, gname = _read_graph(graph)
+        return {"graph": gname, **gq.get_entities(g, ids, fields)}
 
     @tool(read_only, "read", title="What will this change break?")
     def impact_of_diff(
@@ -594,26 +525,70 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         report = impact_mod.impact_of_diff(g, changed, max_depth=max_depth)
         return {"graph": gname, "base": base, "head": head, **report}
 
-    @tool(read_only, "read", title="Trace an entry point end-to-end", structured_output=False,
-          description=_doc("trace_entrypoint"))
-    def trace_entrypoint(
-        entry_id: str, max_depth: int | None = None, limit: int = gq.DEFAULT_TRAVERSAL_LIMIT,
-        include_tests: bool = False, budget: int = compact.DEFAULT_BUDGET, format: str | None = None,
-        graph: str | None = None,
-    ) -> Any:
-        """Everything an entry point (function, method or APIEndpoint; id or name) reaches via CALLS, across HTTP seams, plus the tables read or written."""
+    @tool(read_only, "read", title="Which dependency CVEs can my code reach?")
+    def reachable_cves(path: str = ".", graph: str | None = None) -> dict[str, Any]:
+        """Dependency CVEs your code can actually REACH -- the ones worth acting on. Reads the tree's
+        dependency manifests (`path`, default '.'), looks each up in the public OSV database, and keeps
+        only the CVEs whose package is reachable from an entrypoint (HTTP/gRPC handler or `main`) in the
+        graph -- cutting the lockfile noise a plain scanner floods you with. CVEs the analysis can't decide
+        (an ecosystem without call mapping, or no entrypoint in the graph) come back in `unknown` with a
+        reason: treat them as POSSIBLY AFFECTED, not clean. Only `filtered_unreachable` is noise, and it
+        means no path was found from a detected entrypoint, not proven safe. The SBOM and the graph must
+        describe the SAME tree: when `graph` is omitted it is resolved from `path` (not the session
+        default), so scanning another repo's `path` can't silently match it against this repo's graph.
+        Network + disk read; nothing is written to the graph."""
+        from auryn.core.app_config import get_repo
+        from auryn.core.osv import query_vulns
+        from auryn.core.project import default_graph_name
+        from auryn.core.reachable_cves import reachable_cves as _reachable
+        from auryn.core.sbom import read_sbom
+
+        root = str(resolve_project_root(path))
+        if graph is None:  # derive the graph from the SBOM's tree, as the CLI does -- never the session default
+            reg = get_repo(root)
+            graph = reg.graph_name if reg and reg.graph_name else default_graph_name(root)
         g, gname = _read_graph(graph)
-        deepening = _deepening(g)  # snapshot before the traversal (see _attach_deepening)
-        if not _check_format(format):
-            return _text(g, deepening, compact.trace, g, entry_id, max_depth, limit,
-                         include_tests=include_tests, budget=budget)
-        entry_id, ambiguous = _node_ref(g, gname, entry_id, prefer_callable=False)
-        if ambiguous:
-            return _json(ambiguous)
-        result = gq.trace_entrypoint(g, entry_id, max_depth, limit)
-        if result is None:
-            raise ValueError(_NOT_FOUND.format(node_id=entry_id, graph_name=gname))
-        return _json(_attach_deepening(g, {"graph": gname, **result}, deepening))
+        errors: list[str] = []  # anything that makes the scan INCOMPLETE: bad manifests, OSV failures
+        deps = read_sbom(root, errors=errors)
+        if not deps:
+            empty = {"graph": gname, "root": root, "dependencies": 0, "known_cves": 0, "reachable_count": 0,
+                     "unknown_count": 0, "filtered_unreachable": 0, "reachable": [], "unknown": [],
+                     "hint": f"no dependencies found in readable manifests under {root}"}
+            if errors:  # every manifest failed to parse -> incomplete, never a clean empty result
+                empty["incomplete"] = True
+                empty["warning"] = (f"{len(errors)} manifest(s) could not be read, so nothing was checked. "
+                                    "First: " + errors[0])
+            return empty
+        deepening = _deepening(g)  # a fast-depth graph may under-report reachability (name-based resolution)
+        rows = _reachable(GraphWriter(g), query_vulns(deps, errors=errors))
+        reachable = [r for r in rows if r.status == "reachable"]
+        unknown = [r for r in rows if r.status == "unknown"]
+        out = {
+            "graph": gname, "root": root, "dependencies": len(deps),
+            "known_cves": len(rows), "reachable_count": len(reachable),
+            "unknown_count": len(unknown),
+            "filtered_unreachable": len(rows) - len(reachable) - len(unknown),
+            "reachable": [{
+                "package": r.vuln.dep.name, "version": r.vuln.dep.version, "ecosystem": r.vuln.dep.ecosystem,
+                "cve": r.vuln.id, "severity": r.vuln.severity, "summary": r.vuln.summary, "via": r.via,
+                "symbol_confirmed": r.symbol_confirmed,
+            } for r in reachable],
+            "unknown": [{
+                "package": r.vuln.dep.name, "version": r.vuln.dep.version, "ecosystem": r.vuln.dep.ecosystem,
+                "cve": r.vuln.id, "severity": r.vuln.severity, "reason": r.unknown_reason,
+            } for r in unknown],
+            "note": "reachable = a function reachable from an entrypoint calls into the package (judged at "
+                    "the extern:// package boundary); symbol_confirmed = the exact vulnerable symbol was on "
+                    "a reached call (higher confidence, Go advisories). unknown = the analysis could not "
+                    "decide (see each reason) -- treat as possibly affected, never as 'not affected'.",
+        }
+        if errors:  # a dropped manifest/OSV lookup -> partial; never present a partial scan as clean
+            out["incomplete"] = True
+            out["warning"] = (f"{len(errors)} manifest/OSV lookup(s) failed — some dependencies were not "
+                              "checked, so this is NOT a clean bill of health. First: " + errors[0])
+        if deepening is not None:  # reachability was computed over a not-yet-deep graph
+            out["deepening"] = deepening
+        return out
 
     # -- escape hatch --------------------------------------------------------------
 

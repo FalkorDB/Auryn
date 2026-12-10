@@ -67,6 +67,17 @@ def _ts_referenced_names(rf) -> set[str]:
                 names.add("constructor")
             if getattr(call, "is_jsx", False):
                 names.add("render")
+            # Registered handler refs (`addService(desc, {m: handler})`) resolve cross-file: seeding the
+            # handler's simple name lets read_index load its id, so a re-emitted registrar binds a handler
+            # defined in another file (its Module's handler_registrations stores the resolved id). This
+            # seeds the symbol INDEX, not the affected-file closure (that walks edges, and the registration
+            # is a property, not an edge): a handler ADDED elsewhere that newly collides with this name does
+            # not re-emit an untouched registrar -- the standard "adding a symbol pulls no callers"
+            # limitation (ADR 0002-v2), shared by edge-based seams. A rename/move edits the registrar's own
+            # reference, so it is re-emitted; a delete leaves a dead id the stitch simply no-ops.
+            for _binding, hname in getattr(call, "handler_args", ()):
+                if hname:
+                    names.add(hname)
 
     def callable_(c) -> None:
         calls_(c.calls)

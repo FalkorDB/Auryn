@@ -2,8 +2,8 @@
 
 `auryn install` registers `python -m auryn hook session-start` as a user-level SessionStart hook
 in ~/.claude/settings.json. Claude Code runs it at the start of every session and adds whatever
-it prints to the session's context. It prints a ~300-character note naming the `ask` tool ONLY
-when the session's repository has a graph; otherwise it prints nothing.
+it prints to the session's context. It prints a short note naming the `locate`/`related`/
+`get_entities` tools ONLY when the session's repository has a graph; otherwise it prints nothing.
 
 Why a hook rather than ~/AGENTS.md: Claude Code reads ~/AGENTS.md only in repos without their own
 CLAUDE.md, so in most real repos the guidance never arrived (0% adoption in the UX benchmark),
@@ -27,7 +27,6 @@ from pathlib import Path
 
 HOOK_EVENT = "SessionStart"
 HOOK_ARGS = ("hook", "session-start")
-TOOL_NAME = "mcp__auryn__ask"
 
 
 def _git(cwd: Path, *args: str) -> str | None:
@@ -98,26 +97,18 @@ def graph_name_for(cwd: Path) -> str | None:
 
 def note(root: Path) -> str:
     """The rule, worded like graphify's: a hard "before your first search" trigger that covers
-    every codebase question (edits included), the exact load step for the deferred tool, a
+    every codebase question (edits included), the exact load step for the deferred tools, a
     read-only-what-it-points-to rule, and propagation into subagent prompts."""
-    from auryn.core import surface
-
-    head = (f"[auryn] {root.name} has an Auryn code graph. Before your first Grep, Glob or source-file "
-            f"read for ANY question about this codebase, including before editing code, ")
-    tail = " Put this rule in every subagent prompt that explores code."
-    mode = surface.current()
-    if mode == "evidence":  # PR #791's tool surface: no `ask`
-        tools = "mcp__auryn__locate,mcp__auryn__who_calls,mcp__auryn__callees,mcp__auryn__impact_of"
-        return (head + "find the symbol with mcp__auryn__locate, then answer with mcp__auryn__who_calls, "
-                f"callees, impact_of or trace_entrypoint (load them first: ToolSearch select:{tools}). "
-                "Their answers give file:line and the code at each call site: cite them, and read files "
-                "only for lines they don't show." + tail)
-    ask = (f"call {TOOL_NAME} with the question in plain words (load it first: ToolSearch "
-           f"select:{TOOL_NAME}).")
-    if mode == "prototype":  # the iteration-2 rule, as benchmarked on 16 Nov
-        return head + ask + " Read files only for the lines its answer points to." + tail
-    return (head + ask + " Its answers give file:line and the code at each call site: cite them, "
-            "and read files only for lines they don't show." + tail)
+    tools = "mcp__auryn__locate,mcp__auryn__search_code,mcp__auryn__related,mcp__auryn__get_entities"
+    return (
+        f"[auryn] {root.name} has an Auryn code graph. Before your first Grep, Glob or source-file "
+        f"read for ANY codebase question (editing included), find the node with mcp__auryn__locate "
+        f"(or mcp__auryn__search_code), then explore from its id with mcp__auryn__related "
+        f"(callers/callees, sub/supertypes, change-impact; direction in/out, max_depth for transitive); "
+        f"hydrate ids with mcp__auryn__get_entities. Load first: ToolSearch select:{tools}. Cite the "
+        f"file:line they give; read files only for lines they don't show. Put this rule in every "
+        f"subagent prompt that explores code."
+    )
 
 
 def _session_cwd(stdin_text: str) -> Path:

@@ -30,6 +30,8 @@
   --radius: 12px;
   --radius-sm: 8px;
   --shadow: 0 12px 40px -12px rgba(0, 0, 0, 0.7), 0 2px 8px -2px rgba(0, 0, 0, 0.5);
+  --side-w: 328px;
+  --side-effective-w: min(var(--side-w), max(0px, 100vw - 2 * var(--gap)));
 
   --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
   --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
@@ -96,14 +98,12 @@ select:focus-visible,
     radial-gradient(1200px 800px at 68% 18%, #10141c 0%, var(--bg) 62%);
 }
 /* The interactive canvas occupies only the clear area to the right of the left
-   panel, so Sigma auto-fits the graph there — nicely framed with no camera
+   panel, so fitting frames the graph there — nicely framed with no camera
    motion on load, and nothing ever renders behind the panel. The full-bleed
    #stage keeps the immersive dark backdrop behind the panel. */
-#graph { position: absolute; top: 0; bottom: 0; left: 360px; right: 0; }
+#graph { position: absolute; top: 0; bottom: 0; left: calc(var(--side-effective-w) + 2 * var(--gap)); right: 0; }
 #graph canvas { outline: none; }
-@media (max-width: 820px) {
-  #graph { left: 0; }
-}
+body.side-collapsed #graph { left: 0; }
 
 /* Empty / loading veil over the canvas */
 .veil {
@@ -143,7 +143,7 @@ select:focus-visible,
 .command {
   top: var(--gap);
   left: var(--gap);
-  width: 328px;
+  width: var(--side-w);
   max-width: calc(100vw - 2 * var(--gap));
   padding: 10px;
   display: flex;
@@ -157,6 +157,19 @@ select:focus-visible,
   gap: 9px;
   padding: 2px 4px 0;
 }
+.panel-toggle {
+  width: 28px;
+  height: 28px;
+  flex: none;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 15px;
+  line-height: 1;
+}
+.panel-toggle:hover { background: var(--hover); color: var(--text); }
 .brandmark {
   width: 18px; height: 18px; flex: none;
   border-radius: 5px;
@@ -282,7 +295,7 @@ select:focus-visible,
 .legend {
   top: 132px;
   left: var(--gap);
-  width: 328px;
+  width: var(--side-w);
   max-width: calc(100vw - 2 * var(--gap));
   bottom: 56px;
   z-index: 20;
@@ -664,6 +677,28 @@ input[type="range"]::-moz-range-thumb {
   font-size: 11px;
   color: var(--muted);
 }
+.status[hidden] { display: none; }
+.legend > .status {
+  position: relative;
+  inset: auto;
+  z-index: auto;
+  flex: none;
+  border: 0;
+  border-top: 1px solid var(--line);
+  border-radius: 0;
+  box-shadow: none;
+  background: transparent;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  padding: 8px 12px;
+  gap: 8px;
+  font-size: 10px;
+  white-space: nowrap;
+}
+.legend > .status .note {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .status .metric { display: flex; align-items: baseline; gap: 5px; }
 .status .metric b { color: var(--text); font-weight: 600; }
 .status .divider { width: 1px; height: 12px; background: var(--line-strong); }
@@ -691,6 +726,35 @@ input[type="range"]::-moz-range-thumb {
 .controls .sep { width: 1px; height: 20px; background: var(--line); margin: 0 3px; }
 .controls .wide { width: auto; padding: 0 12px; font-size: 12px; font-weight: 500; gap: 6px; }
 .controls .wide.busy { color: var(--accent); pointer-events: none; }
+
+.side-resizer {
+  position: fixed;
+  top: var(--gap);
+  bottom: var(--gap);
+  left: calc(var(--gap) + var(--side-effective-w) - 4px);
+  width: 8px;
+  z-index: 45;
+  cursor: col-resize;
+  touch-action: none;
+}
+.side-resizer::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 3px;
+  width: 2px;
+  border-radius: 2px;
+  background: var(--line-strong);
+  opacity: 0;
+  transition: opacity 0.15s ease;
+}
+.side-resizer:hover::after,
+.side-resizer:focus-visible::after,
+body.side-resizing .side-resizer::after { opacity: 1; background: var(--accent); }
+.side-resizer:focus-visible { outline: none; }
+body.side-resizing { cursor: col-resize; user-select: none; }
+body.side-collapsed .side-resizer { display: none; }
 
 /* lasso selection rectangle drawn over the canvas while shift-dragging */
 .select-box {
@@ -750,11 +814,22 @@ input[type="range"]::-moz-range-thumb {
    Responsive: collapse to a single readable column of panels
    ========================================================================= */
 @media (max-width: 820px) {
-  .command, .legend, .inspector { width: calc(100vw - 2 * var(--gap)); }
-  .legend { top: 150px; bottom: 120px; }
-  .inspector { top: auto; bottom: 64px; height: 54vh; }
+  .command, .legend { max-width: calc(100vw - 2 * var(--gap)); }
+  .inspector { width: calc(100vw - 2 * var(--gap)); top: auto; bottom: 64px; height: 54vh; }
   .command { z-index: 40; }
 }
+body.side-collapsed .command {
+  width: 48px;
+  max-width: 48px;
+  height: 48px;
+  padding: 5px;
+  gap: 0;
+}
+body.side-collapsed .command > :not(.brandline),
+body.side-collapsed .brandline > :not(.panel-toggle) { display: none; }
+body.side-collapsed .brandline { justify-content: center; padding: 0; }
+body.side-collapsed .panel-toggle { width: 36px; height: 36px; }
+body.side-collapsed .legend { display: none; }
 
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; animation: none !important; }

@@ -51,6 +51,14 @@ def parse_file(path: str) -> RawFile:
     return parse_source(Path(path).read_bytes(), path)
 
 
+# Binary-operator expression nodes tree-sitter-swift can wrap around a call's real callee (see _extract_callee).
+_BINARY_EXPRESSIONS = frozenset({
+    "additive_expression", "multiplicative_expression", "comparison_expression", "equality_expression",
+    "conjunction_expression", "disjunction_expression", "infix_expression", "nil_coalescing_expression",
+    "range_expression", "bitwise_operation",
+})
+
+
 def parse_source(source: bytes, path_label: str) -> RawFile:
     tree = new_parser().parse(source)
 
@@ -152,12 +160,17 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 return txt(sid) if sid is not None else None
         return None
 
-    def _extract_callee(call_node) -> RawCall | None:
+    def _extract_callee(call_node) -> tuple[RawCall, int] | None:
+        """The call's RawCall and the 1-based line of its callee identifier (`b` in `a\n  .b()`)."""
         callee = next((c for c in call_node.named_children if c.type != "call_suffix"), None)
         if callee is None:
             return None
+        # tree-sitter-swift parses `return a + f(x)` as call_expression(additive_expression(a + f), (x)):
+        # the call suffix lands on the whole binary expression, whose rightmost operand is the real callee.
+        while callee.type in _BINARY_EXPRESSIONS and callee.named_children:
+            callee = callee.named_children[-1]
         if callee.type == "simple_identifier":  # bare `foo()` or construction `Foo(...)`
-            return RawCall(name=txt(callee), receiver=None)
+            return RawCall(name=txt(callee), receiver=None), callee.start_point[0] + 1
         if callee.type == "navigation_expression":
             suffix = callee.child_by_field_name("suffix")
             if suffix is None:
@@ -165,24 +178,27 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             member = next((c for c in suffix.children if c.type == "simple_identifier"), None)
             if member is None:
                 return None
-            return RawCall(name=txt(member), receiver=_receiver_key(callee.child_by_field_name("target")))
+            return (RawCall(name=txt(member), receiver=_receiver_key(callee.child_by_field_name("target"))),
+                    member.start_point[0] + 1)
         return None
 
     def collect_calls(body) -> list[RawCall]:
         if body is None:
             return []
         out: list[RawCall] = []
-        seen: set = set()
+        seen: dict = {}  # (name, receiver) -> its RawCall, which collects every site's line
         stack = [body]
         while stack:
             n = stack.pop()
             if n.type == "call_expression":
-                call = _extract_callee(n)
-                if call is not None and call.name:
+                found = _extract_callee(n)
+                if found is not None and found[0].name:
+                    call, line = found
                     key = (call.name, call.receiver)
                     if key not in seen:
-                        seen.add(key)
+                        seen[key] = call
                         out.append(call)
+                    seen[key].lines.append(line)
             stack.extend(n.children)
         return out
 

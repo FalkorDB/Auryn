@@ -127,3 +127,34 @@ def test_launch_from_method_carries_method_from_label():
     )
     edges = _launches(items)
     assert len(edges) == 1 and edges[0].from_label == "Method"
+
+
+def test_host_member_calls_typed_by_receiver_through_shared_cpp_resolver():
+    # CUDA host code gets C++'s receiver typing unchanged: a local of a project type reaches its method,
+    # a thrust/std object is named by its class, and neither disturbs the launch edge.
+    items = _resolve(
+        b"struct Grid { void sync(); };\n"
+        b"__global__ void k() {}\n"
+        b"void run() { Grid g; g.sync(); thrust::device_vector<int> v(8); v.size(); k<<<1, 1>>>(); }\n"
+    )
+    calls = {i.to_key["id"]: i.properties for i in items if isinstance(i, GraphEdge) and i.rel_type == "CALLS"}
+    assert calls[f"{_PROJ}.struct.grid.method.sync()"]["receiver_type"] == "Grid"
+    assert calls["extern://cpp/thrust::device_vector::size"]["resolution"] == "external"
+    assert "extern://cpp/thrust::device_vector::device_vector" in calls
+    assert len(_launches(items)) == 1
+
+def test_kernel_launch_and_device_call_lines_anchor_at_the_callee_identifier():
+    """A `k<<<..>>>(..)` launch and a plain device call each put their callee identifier's line on the
+    CALLS edge (the launch is also a call_expression); a multi-line launch is reported at `k` (#950)."""
+    items = _resolve(
+        b"__device__ int d() { return 0; }\n"            # 1
+        b"__global__ void k(int *o) { o[0] = d(); }\n"   # 2
+        b"void host(int *o) {\n"                          # 3
+        b"  k<<<1,\n"                                     # 4
+        b"      1>>>(o);\n"                               # 5
+        b"  k<<<1, 1>>>(o);\n"                            # 6
+        b"}\n"
+    )
+    calls = {i.from_key["id"].split(".func.")[1].split("(")[0]: i.properties.get("lines")
+             for i in items if isinstance(i, GraphEdge) and i.rel_type == "CALLS"}
+    assert calls["k"] == [2] and calls["host"] == [4, 6], calls

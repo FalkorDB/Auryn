@@ -6,6 +6,6 @@ core.ingest.ingest_repository/ingest_directory) and synthesizes Python route end
 from auryn.core.registry import GraphEnrichment, register_graph_enrichment
 from auryn.ingestors.pyframework.synthesize import run as _run
 
-register_graph_enrichment(GraphEnrichment(name="python-routes", run=_run))
+register_graph_enrichment(GraphEnrichment(name="python-routes", run=_run, pure=True))
 
 __all__ = ["_run"]

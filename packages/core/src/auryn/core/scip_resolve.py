@@ -3,8 +3,8 @@ scip-typescript, and future scip-java/scip-go/...). The fast tree-sitter passes 
 name*, so a method on an untyped/`dyn`/generic receiver, or a cross-module/crate callee, is dropped or
 guessed. A SCIP indexer resolves them precisely; this module turns a SCIP index + the fast pass's
 callable locations into resolved CALLS edges by **occurrence containment**: a *reference* occurrence of
-a callable symbol that falls inside a callable's line span is a call from that callable to the referenced
-one. Node ids come from the fast pass (`CallableLocation`) -- ids embed only syntactic signatures, so a
+a callable symbol inside an enclosing callable's source span is attributed to that caller.
+Node ids come from the fast pass (`CallableLocation`) -- ids embed only syntactic signatures, so a
 deep edge lands on the exact Function/Method node the fast pass authored, with no type inference here.
 
 Language-agnostic by construction: it reads only the standardized SCIP symbol grammar (scip-code.org) --
@@ -12,8 +12,11 @@ the 5-part `<scheme> <manager> <package> <version> <descriptor>` string, callabl
 `().` -- which every SCIP indexer emits. The per-language runner (producing the `index.scip` bytes) and
 the `CallableLocation` bridge live in each language's ingestor; everything here is shared.
 
-The containment join is (file, line)-granular -- the first range element is a plain line number, encoding-
-independent. A language that records each call site's name+line (`CallableLocation.called_sites`) tells a
+Containment matches the file and line span. A language that supplies `CallableLocation.source_range`
+also bounds definition and caller attribution by a half-open span with 0-based rows and columns.
+Columns must use the indexer's encoding (UTF-8 byte offsets for rust-analyzer).
+
+A language that records each call site's name+line (`CallableLocation.called_sites`) tells a
 real call from a value reference via `resolve_calls(require_call_site=True)` -- a reference to a callable on
 a line with no syntactic call of that name (`return helper`) is a value use, not a call. A line alone cannot
 recognize an ALIASED call (`import {helper as h}; h()` -- SCIP names the occurrence `helper`, the fast parse
@@ -28,20 +31,26 @@ is a direct integer compare against `Occurrence.start_char`, no conversion here 
 from __future__ import annotations
 
 import re
+from bisect import bisect_right
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from operator import itemgetter
 
 from auryn.core import scip
 from auryn.core.graph_model import GraphEdge
+
+ScipRange = tuple[tuple[int, int], tuple[int, int]]
+# Cap on the call-site lines a deep CALLS edge carries (`lines`), the same cap the fast passes use (#950).
+MAX_CALL_LINES = 20
+_RANGE_START = itemgetter(0)
 
 
 @dataclass(frozen=True)
 class CallableLocation:
     """Where a project callable lives, keyed by its graph node id -- the join the deep (SCIP) pass needs:
-    SCIP reports a resolved call by (file, line); this maps that back to the fast pass's Function/Method
-    node, and its [line_start, line_end] span attributes a call site to the enclosing callable by
-    containment. A language may subclass this to carry extra per-callable signal it needs when recomputing
-    its own honesty metrics (e.g. Rust's macro call count) -- `resolve_calls` reads only the fields here."""
+    The inclusive line span and optional source range map SCIP occurrences to the fast pass's
+    Function/Method node in the same file. A language may also carry per-callable data for its own
+    metrics (e.g. Rust's macro call count). `resolve_calls` uses the fields documented here."""
 
     id: str
     label: str  # "Function" | "Method" -- the node label the deep CALLS edge must point at
@@ -75,6 +84,23 @@ class CallableLocation:
     (scip-ts = UTF-16 code units, rust-analyzer = UTF-8 bytes) so it compares directly to
     `Occurrence.start_char` with no conversion. Line is 1-based (matching `called_sites`); column is 0-based (as
     SCIP emits). Empty when a language records only lines -- then the (name, line) `called_sites` gate applies."""
+    is_interface_method: bool = False
+    """True for an interface method SPEC (a signature, no body). SCIP encodes these as *term* descriptors
+    (`Type#Method.`, not `Method().`), so the normal callable gate rejects them; when a location sets this,
+    `resolve_calls` additionally maps that term form to this node -- so a call through an interface-typed
+    receiver (gRPC `stub.Method()`, any `iface.Method()`) resolves to the interface method. Scoped: only
+    flagged locations accept the term form, so languages that don't set it are unchanged."""
+    excluded_reference_ranges: tuple[ScipRange, ...] = ()
+    """Half-open spans of unindexed nested callables: a reference in one cannot belong to an indexed
+    caller, even if it overlaps that caller's line span. Rows and columns are 0-based, in the indexer's
+    position encoding (e.g. UTF-8 byte columns for rust-analyzer). Applies only to this file."""
+    source_range: ScipRange | None = None
+    """Optional half-open declaration span with 0-based rows and columns in the indexer's encoding.
+    When supplied, a definition or call reference must lie inside the span to match this callable."""
+    multi_file: bool = False
+    """True when this id has bodies in more than one file even though the producer reports a single location
+    for it (C++ keeps one location per free-function id; Java one per repeated type). Its deep CALLS then
+    carry `lines: None`, as the fast pass gives them -- the same as when two locations name two files."""
 
 
 @dataclass
@@ -88,6 +114,11 @@ class DeepCalls:
     # (drop it) -- while a NON-identified call (ambiguous same-line def / fn-pointer) keeps its fast edge.
     covered_ids: set[str]                # callable ids SCIP defined (analyzed) -- the overlay scope
     metrics: dict
+    impl_edges: list[GraphEdge] = field(default_factory=list)  # method-level IMPLEMENTS (a concrete method ->
+    # the interface method it satisfies), emitted only when resolve_calls(emit_implements=True). Kept OUT of
+    # `edges` because those are CALLS that drive the overlay's fast-edge drop logic; an IMPLEMENTS edge must
+    # not. Lets reachability cross an interface-dispatched call: the call resolves to the interface-method spec
+    # (a bodiless dead-end), and this edge bridges to the concrete impls that carry the reaching body.
 
 
 # A method/function descriptor in SCIP is `<name> '(' <disambiguator>? ')' '.'` -- it always ends `).`.
@@ -104,6 +135,18 @@ def _is_callable_symbol(symbol: str) -> bool:
     consts emit a term descriptor, so they're conservatively not deep-upgraded -- their fast name-edges are
     kept.)"""
     return symbol.endswith(").")
+
+
+def _is_interface_term_symbol(symbol: str) -> bool:
+    """A SCIP *term* descriptor that can name an interface method: `<owner>#<name>.` -- ends `.` (not `).`,
+    which is a concrete method, nor `#`, a type, nor `)`, a parameter), with a `#` owner in the descriptor.
+    This shape is shared with a struct FIELD (`Type#field.`), so it is only ACTED ON when a flagged
+    interface-method location at the same line/name exists -- the guard lives at the call site in
+    resolve_calls, keeping this a cheap pre-filter."""
+    if symbol.endswith(").") or not symbol.endswith("."):
+        return False
+    descriptor = symbol.split(" ", 4)[-1]
+    return "#" in descriptor
 
 
 def _simple_name(symbol: str) -> str:
@@ -177,18 +220,35 @@ def _span(loc: CallableLocation) -> int:
     return loc.line_end - loc.line_start
 
 
+def _in_source_range(loc: CallableLocation, position: tuple[int, int]) -> bool:
+    span = getattr(loc, "source_range", None)
+    return span is None or span[0] <= position < span[1]
+
+
+def _merge_ranges(ranges: list[ScipRange]) -> list[ScipRange]:
+    """Return sorted, disjoint half-open ranges for predecessor lookup."""
+    merged: list[ScipRange] = []
+    for start, end in sorted(ranges):
+        if merged and start <= merged[-1][1]:
+            previous_start, previous_end = merged[-1]
+            merged[-1] = (previous_start, max(previous_end, end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
 def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
                   *, require_syntactic_call: bool = False, require_call_site: bool = False,
-                  emit_self_calls: bool = False) -> DeepCalls:
+                  emit_self_calls: bool = False, path_prefix: str = "",
+                  emit_implements: bool = False) -> DeepCalls:
     """Derive precise intra-project CALLS from a SCIP index + the fast pass's callable locations.
 
     A reference occurrence of a callable symbol is attributed to a containing callable (preferring one
     whose fast parse actually called that name, so same-line siblings disambiguate) and resolved to the
     in-source callable the symbol defines (`resolution:"resolved"`). A reference whose symbol isn't
     defined in this project (stdlib / other package) is counted but gets no edge -- the fast pass's
-    extern:// placeholder covers it. A symbol whose definition the line-only join can't disambiguate (2+
-    same-named callables on one line) is left UNRESOLVED -- no edge, not counted as identified, and the
-    caller's fast edge to it is kept. `covered_ids` are the callables SCIP analyzed, so the overlay
+    extern:// placeholder covers it. A symbol with ambiguous definitions leaves the caller's fast
+    edge in place and counts as unresolved. `covered_ids` are the callables SCIP analyzed, so the overlay
     touches only those; `seen_by_caller` drives both the unresolved recompute and which fast name-edges
     the overlay drops.
 
@@ -216,11 +276,34 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
     `emit_self_calls`: when True, a call resolved to the ENCLOSING callable yields a self-edge (recursion).
     Languages whose fast pass emits self-CALLS (TypeScript) pass True so the overlay can replace a fast
     recursive edge with a precise one AND so real recursion survives even when a duplicate-named fast guess
-    was dropped; languages whose fast pass omits self-CALLS (Rust) leave it False to stay consistent."""
+    was dropped; languages whose fast pass omits self-CALLS (Rust) leave it False to stay consistent.
+
+    `emit_implements`: when True, derive method-level IMPLEMENTS edges from the SCIP implementation
+    relationships (`DeepCalls.impl_edges`): for each (implementer, implemented) symbol pair where BOTH map to
+    a fast-pass callable (the concrete method and the interface method it satisfies), emit a concrete ->
+    interface IMPLEMENTS edge. This bridges an interface-dispatched call, which resolves only to the bodiless
+    interface-method spec, across to the concrete implementations that carry the reaching body -- so
+    reachability (CALLS u IMPLEMENTS) can cross the dispatch. Opt-in and scoped by construction to languages
+    that flag interface-method locations (only Go today): the interface side of a pair maps to a location only
+    when that location set `is_interface_method`, so a language that doesn't flag them emits nothing here."""
     documents = scip.parse_index(scip_bytes)
+    # `path_prefix` re-bases a SCIP index produced for a SUB-DIRECTORY (e.g. scip-go run per Go module with
+    # `--module-root=<dir>`, whose document paths are module-relative) back onto the repo-relative paths the
+    # `CallableLocation`s carry, so the containment join lines up. Default "" = the index is already
+    # repo-relative (every single-root caller: Rust/TS/Java/C++ and single-module Go) -- no change.
+    _prefix = _norm_path(path_prefix).rstrip("/")
+
+    def _doc_path(rel: str) -> str:
+        return _norm_path(f"{_prefix}/{rel}") if _prefix else _norm_path(rel)
+
     by_path: dict[str, list[CallableLocation]] = defaultdict(list)
+    excluded_by_path: dict[str, list[ScipRange]] = defaultdict(list)
     for loc in locations:
-        by_path[_norm_path(loc.rel_path)].append(loc)
+        path = _norm_path(loc.rel_path)
+        by_path[path].append(loc)
+        if ranges := getattr(loc, "excluded_reference_ranges", ()):
+            excluded_by_path[path].extend(ranges)
+    merged_exclusions = {path: _merge_ranges(ranges) for path, ranges in excluded_by_path.items()}
 
     # (caller id, call-site line, call-site column) -> the FAST callee name recorded there. Built from every
     # location's `call_cols`; drives the column-precise gate (position membership) and supplies the fast name
@@ -232,7 +315,9 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
             call_name_at[(loc.id, site_line, site_col)] = site_name
 
     def attribute(locs, line_1based, col, callee_name):  # a reference -> its enclosing CALLER
-        hits = [loc for loc in locs if loc.line_start <= line_1based <= loc.line_end]
+        position = (line_1based - 1, col)
+        hits = [loc for loc in locs if loc.line_start <= line_1based <= loc.line_end
+                and _in_source_range(loc, position)]
         # prefer a containing callable with a recorded call SITE at this exact position (column-precise and
         # name-agnostic, so an aliased call still attributes), else one the fast parse saw call this name,
         # else innermost -- so a call the fast parse missed still attributes to the tightest enclosing scope.
@@ -242,33 +327,95 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
 
     symbol_to_loc: dict[str, CallableLocation] = {}
     ambiguous_defs: set[str] = set()  # same-line same-name defs we couldn't pin -> leave to the fast pass
+    same_line_defs: dict[tuple[str, str, int], set[str | None]] = defaultdict(set)
+    # Every id a symbol's definitions uniquely selected, across ALL documents, and the symbols where one of
+    # those selections came from a column among same-line same-name candidates. A column-pinned symbol whose
+    # documents select different ids is a conflict the per-line sets above can't see; deciding it after the
+    # loop keeps the result independent of document order. (Plain line-only matches keep their old routing.)
+    unique_pins: dict[str, set[str]] = defaultdict(set)
+    column_pinned: set[str] = set()
     for doc in documents:
-        locs = by_path.get(_norm_path(doc.relative_path), [])
+        path = _doc_path(doc.relative_path)
+        locs = by_path.get(path, [])
         for occ in doc.occurrences:
-            if not (occ.is_definition and _is_callable_symbol(occ.symbol)):
+            if not occ.is_definition:
                 continue
-            hits = sorted((loc for loc in locs if loc.line_start <= occ.start_line + 1 <= loc.line_end
-                           and loc.name == _simple_name(occ.symbol)), key=_span)
+            is_callable = _is_callable_symbol(occ.symbol)
+            # An interface method's term descriptor is accepted ONLY for flagged interface-method locations
+            # (and a concrete callable only for non-interface ones), so a struct method and a same-named
+            # interface method on one line never cross-map, and non-Go languages (no flagged locations) are
+            # unchanged. The term's name carries a trailing `.` that `_simple_name` leaves on -- strip it.
+            is_iface_term = (not is_callable) and _is_interface_term_symbol(occ.symbol)
+            if not (is_callable or is_iface_term):
+                continue
+            nm = _simple_name(occ.symbol)
+            if is_iface_term:
+                nm = nm[:-1] if nm.endswith(".") else nm
+            hits = [loc for loc in locs if loc.line_start <= occ.start_line + 1 <= loc.line_end
+                    and loc.name == nm
+                    and bool(getattr(loc, "is_interface_method", False)) == is_iface_term]
             if not hits:
                 continue
-            if len(hits) >= 2:
-                # 2+ same-named callables span this definition line -- the line-only join can't tell which
-                # symbol defines which (whatever their body lengths), so leave them to the fast pass rather
-                # than risk mapping both symbols to the shortest-span location.
-                ambiguous_defs.add(occ.symbol)
+            position = (occ.start_line, occ.start_char)
+            exact = [loc for loc in hits if _in_source_range(loc, position)]
+            if len(hits) > 1 and any(getattr(loc, "source_range", None) for loc in hits):
+                candidates = same_line_defs[occ.symbol, path, occ.start_line]
+                positioned = {loc.id for loc in exact if getattr(loc, "source_range", None) is not None}
+                # Record what this occurrence pins: one id, or None when no single span holds it.
+                # Two positioned spans both holding it conflict outright. The veto below fires when
+                # one symbol's occurrences on this line pin different outcomes; a lone None does not.
+                if len(positioned) > 1:
+                    candidates.update(positioned)
+                else:
+                    candidates.add(exact[0].id if len(exact) == 1 else None)
+                if len(exact) == 1 and len(positioned) == 1:
+                    column_pinned.add(occ.symbol)
+            if len(exact) == 1:
+                symbol_to_loc[occ.symbol] = exact[0]
+                unique_pins[occ.symbol].add(exact[0].id)
             else:
-                symbol_to_loc[occ.symbol] = hits[0]
+                # A plausible in-source definition still hasn't been identified. Keep its fast
+                # edge rather than discarding it as external or guessing which location owns it.
+                ambiguous_defs.add(occ.symbol)
+    # A conflicting fit on one source line invalidates the symbol regardless of document order.
+    conflicting = {symbol for (symbol, _, _), candidates in same_line_defs.items() if len(candidates) > 1}
+    conflicting |= {symbol for symbol in column_pinned if len(unique_pins[symbol]) > 1}
+    for symbol in conflicting:
+        symbol_to_loc.pop(symbol, None)
+        ambiguous_defs.add(symbol)
     covered_ids = {loc.id for loc in symbol_to_loc.values()}
 
     edges: dict[tuple[str, str], GraphEdge] = {}
     seen_by_caller: dict[str, set[str]] = defaultdict(set)
     metrics = {"resolved": 0, "external": 0, "ambiguous": 0, "unattributed": 0}
     for doc in documents:
-        locs = by_path.get(_norm_path(doc.relative_path), [])
+        path = _doc_path(doc.relative_path)
+        locs = by_path.get(path, [])
+        excluded = merged_exclusions.get(path, ())
         for occ in doc.occurrences:
-            if occ.is_definition or not _is_callable_symbol(occ.symbol):
+            if occ.is_definition:
                 continue
+            is_callable = _is_callable_symbol(occ.symbol)
+            # Accept an interface-method term reference too (an `iface.Method()` dispatch) -- but ONLY when the
+            # def side actually tied this term to a flagged interface-method location (`symbol_to_loc` for a
+            # resolved one, `ambiguous_defs` for a same-line ambiguous one). A term with no flagged location
+            # (e.g. a TypeScript interface-method or field term -- no language but Go emits the flag) must be a
+            # COMPLETE no-op here: otherwise its reference would fall through to `target is None` and add the
+            # name to `seen_by_caller`, dropping a fast edge with no deep replacement -- a behavior change this
+            # flag is meant to isolate to Go (Copilot #896). Strip the term's trailing `.` so the require_call_site
+            # gate's (name, line) compare and `seen_by_caller` use the plain method name the fast parse recorded.
+            is_iface_term = ((not is_callable) and _is_interface_term_symbol(occ.symbol)
+                             and (occ.symbol in symbol_to_loc or occ.symbol in ambiguous_defs))
+            if not (is_callable or is_iface_term):
+                continue
+            if excluded:
+                position = (occ.start_line, occ.start_char)
+                index = bisect_right(excluded, position, key=_RANGE_START) - 1
+                if index >= 0 and position < excluded[index][1]:
+                    continue
             callee_name = _simple_name(occ.symbol)
+            if is_iface_term and callee_name.endswith("."):
+                callee_name = callee_name[:-1]
             ref_line = occ.start_line + 1
             ref_col = occ.start_char
             caller = attribute(locs, ref_line, ref_col, callee_name)
@@ -311,7 +458,45 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
             if key not in edges:
                 edges[key] = GraphEdge(
                     "CALLS", caller.label, {"id": caller.id}, target.label, {"id": target.id},
-                    {"resolution": "resolved"},
+                    {"resolution": "resolved", "lines": []},
                 )
                 metrics["resolved"] += 1
-    return DeepCalls(list(edges.values()), dict(seen_by_caller), covered_ids, metrics)
+            edges[key].properties["lines"].append(ref_line)  # call-site evidence, as the fast passes record it
+
+    impl_edges: list[GraphEdge] = []
+    if emit_implements:
+        # A concrete method's SymbolInformation carries an is_implementation relationship to each interface
+        # method it satisfies. Map both symbols through `symbol_to_loc` (the interface side resolves only for a
+        # flagged interface-method location, so this is a no-op for non-flagging languages) and emit a
+        # concrete -> interface IMPLEMENTS edge. De-dup across documents (scip-go can report the same pair in
+        # more than one document) and skip a method that "implements" itself.
+        impl_seen: set[tuple[str, str]] = set()
+        for doc in documents:
+            for implementer_sym, implemented_sym in doc.implementations:
+                src = symbol_to_loc.get(implementer_sym)
+                dst = symbol_to_loc.get(implemented_sym)
+                if src is None or dst is None or src.id == dst.id:
+                    continue
+                k = (src.id, dst.id)
+                if k in impl_seen:
+                    continue
+                impl_seen.add(k)
+                impl_edges.append(GraphEdge(
+                    "IMPLEMENTS", src.label, {"id": src.id}, dst.label, {"id": dst.id},
+                    {"resolution": "resolved"},
+                ))
+
+    # A caller id several files define (two `fn main`, a Go `init` per file, or one location flagged
+    # `multi_file`) is one node, and a line means nothing without its file: such edges carry `lines: None`,
+    # as the fast passes give them -- an explicit null, so this deep write clears rather than keeps a value
+    # on the merged edge.
+    caller_files: dict[str, set[str]] = defaultdict(set)
+    # getattr: a language may pass its own duck-typed location class (Rust does) without this field.
+    multi_file = {loc.id for loc in locations if getattr(loc, "multi_file", False)}
+    for loc in locations:
+        caller_files[loc.id].add(_norm_path(loc.rel_path))
+    for (caller_id, _), edge in edges.items():
+        lines = sorted(set(edge.properties["lines"]))[:MAX_CALL_LINES]
+        single = len(caller_files[caller_id]) == 1 and caller_id not in multi_file
+        edge.properties["lines"] = lines if single else None
+    return DeepCalls(list(edges.values()), dict(seen_by_caller), covered_ids, metrics, impl_edges)

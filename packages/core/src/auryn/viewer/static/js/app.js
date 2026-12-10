@@ -1,13 +1,132 @@
 // Bootstrap + wiring. Owns app state and the DOM element references; delegates
-// rendering to render.js (the WebGL view) and panels.js (the floating panels).
+// rendering to render.js (the WebGL view, on VivaGraph) and panels.js (the floating panels).
 
 import { Api } from "./api.js";
 import { Palette } from "./palette.js";
+
 import { GraphView } from "./render.js";
 import * as P from "./panels.js";
 
 const $ = (id) => document.getElementById(id);
 const LAST_GRAPH_KEY = "auryn.lastGraph";
+const SIDE_WIDTH_KEY = "auryn.sidePanelWidth";
+const SIDE_DEFAULT_W = 328;
+const SIDE_MIN_W = 300;
+const SIDE_MAX_W = 720;
+const SIDE_KEY_STEP = 16;
+const GRAPH_MIN_W = 48;
+let preferredSideWidth = SIDE_DEFAULT_W;
+
+function maxSidePanelWidth() {
+  const gap = parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--gap"));
+  return Math.max(0, Math.min(SIDE_MAX_W, window.innerWidth - 2 * gap - GRAPH_MIN_W));
+}
+
+function minSidePanelWidth() {
+  return Math.min(SIDE_MIN_W, maxSidePanelWidth());
+}
+
+function clampSideWidth(width) {
+  const value = Number.isFinite(width) ? width : SIDE_DEFAULT_W;
+  return Math.round(Math.min(maxSidePanelWidth(), Math.max(minSidePanelWidth(), value)));
+}
+
+function sidePanelWidth() {
+  const width = parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--side-w"));
+  return Number.isFinite(width) ? width : SIDE_DEFAULT_W;
+}
+
+function withStorage(action) {
+  try {
+    return action(localStorage);
+  } catch (error) {
+    if (!(error instanceof DOMException) || !["SecurityError", "QuotaExceededError"].includes(error.name)) throw error;
+    console.warn("Viewer preferences could not be saved or restored:", error);
+    return null;
+  }
+}
+
+function setSidePanelWidth(width, { persist = true } = {}) {
+  const clamped = clampSideWidth(width);
+  document.documentElement.style.setProperty("--side-w", `${clamped}px`);
+  const handle = $("side-resizer");
+  handle.setAttribute("aria-valuenow", String(clamped));
+  handle.setAttribute("aria-valuemin", String(minSidePanelWidth()));
+  handle.setAttribute("aria-valuemax", String(maxSidePanelWidth()));
+  if (persist) {
+    preferredSideWidth = Math.round(Math.min(SIDE_MAX_W, Math.max(SIDE_MIN_W, width)));
+    withStorage((storage) => storage.setItem(SIDE_WIDTH_KEY, String(preferredSideWidth)));
+  }
+}
+
+function setSidePanelOpen(open) {
+  document.body.classList.toggle("side-collapsed", !open);
+  const toggle = $("panel-toggle");
+  const label = open ? "Hide panel" : "Show panel";
+  toggle.setAttribute("aria-expanded", String(open));
+  toggle.setAttribute("aria-label", label);
+  toggle.title = label;
+}
+
+function initSidePanel() {
+  const storedWidth = Number(withStorage((storage) => storage.getItem(SIDE_WIDTH_KEY)));
+  preferredSideWidth = Number.isFinite(storedWidth) && storedWidth > 0 ? storedWidth : SIDE_DEFAULT_W;
+  setSidePanelWidth(preferredSideWidth, { persist: false });
+  setSidePanelOpen(window.innerWidth > 820);
+
+  $("panel-toggle").addEventListener("click", () => {
+    setSidePanelOpen(document.body.classList.contains("side-collapsed"));
+  });
+
+  const handle = $("side-resizer");
+  let pointerId = null;
+  let startX = 0;
+  let startWidth = 0;
+  let dragWidth = 0;  // the pointer-requested width, NOT viewport-clamped (the display clamps)
+  let dragMoved = false;
+  handle.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0) return;
+    pointerId = event.pointerId;
+    startX = event.clientX;
+    startWidth = sidePanelWidth();
+    dragWidth = startWidth;
+    dragMoved = false;
+    document.body.classList.add("side-resizing");
+    handle.setPointerCapture(pointerId);
+    event.preventDefault();
+  });
+  window.addEventListener("pointermove", (event) => {
+    if (event.pointerId !== pointerId) return;
+    dragWidth = startWidth + event.clientX - startX;
+    dragMoved = dragMoved || event.clientX !== startX;
+    setSidePanelWidth(dragWidth, { persist: false });
+  });
+  const finishResize = (event) => {
+    if (event.pointerId !== pointerId) return;
+    pointerId = null;
+    document.body.classList.remove("side-resizing");
+    // A click without a drag changes nothing: don't save the (possibly viewport-clamped) display width.
+    if (dragMoved) setSidePanelWidth(dragWidth);
+    else setSidePanelWidth(preferredSideWidth, { persist: false });  // the viewport may have changed mid-press
+  };
+  window.addEventListener("pointerup", finishResize);
+  window.addEventListener("pointercancel", finishResize);
+  handle.addEventListener("keydown", (event) => {
+    let width;
+    if (event.key === "ArrowLeft") width = sidePanelWidth() - SIDE_KEY_STEP;
+    else if (event.key === "ArrowRight") width = sidePanelWidth() + SIDE_KEY_STEP;
+    else if (event.key === "Home") width = minSidePanelWidth();
+    else if (event.key === "End") width = maxSidePanelWidth();
+    else return;
+    event.preventDefault();
+    // A step the viewport clamp blocks changes nothing on screen: don't let it overwrite the saved width.
+    if (clampSideWidth(width) === Math.round(sidePanelWidth())) return;
+    setSidePanelWidth(width);
+  });
+  window.addEventListener("resize", () => {
+    setSidePanelWidth(pointerId === null ? preferredSideWidth : dragWidth, { persist: false });
+  });
+}
 
 const state = { graphName: null, semantic: false };
 const prefs = { captions: true, edgeLabels: false };
@@ -128,7 +247,7 @@ async function loadGraphList() {
   refs.picker.innerHTML =
     `<option value="">No graph</option>` +
     graphs.map((g) => `<option value="${P.esc(g)}">${P.esc(g)}</option>`).join("");
-  const last = localStorage.getItem(LAST_GRAPH_KEY);
+  const last = withStorage((storage) => storage.getItem(LAST_GRAPH_KEY));
   const pick = graphs.includes(last) ? last : graphs.length === 1 ? graphs[0] : "";
   if (pick) { refs.picker.value = pick; selectGraph(pick); }
 }
@@ -144,7 +263,7 @@ async function selectGraph(name) {
   resetCommunityColoring();
 
   if (!name) {
-    localStorage.removeItem(LAST_GRAPH_KEY);
+    withStorage((storage) => storage.removeItem(LAST_GRAPH_KEY));
     refs.status.hidden = true; refs.controls.hidden = true;
     P.renderCategories(refs.cats, refs.catsEmpty, { nodes: [] }, palette, () => {});
     P.renderRelationships(refs.rels, refs.relsEmpty, { edges: [] });
@@ -152,7 +271,7 @@ async function selectGraph(name) {
     setVeil(true, "Select a graph to begin");
     return;
   }
-  localStorage.setItem(LAST_GRAPH_KEY, name);
+  withStorage((storage) => storage.setItem(LAST_GRAPH_KEY, name));
   refs.status.hidden = false; refs.controls.hidden = false;
   setVeil(true, "Loading…");
 
@@ -509,7 +628,9 @@ async function findPath() {
     if (!data.found) {
       view.clearPath();
       $("path-result").innerHTML = "";
-      setPathStatus(directed
+      setPathStatus(data.stopped_at_limit
+        ? `Search stopped at its limit before finding a path within ${depth} hops — try “Follow edge direction” or fewer hops.`
+        : directed
         ? `No directed path within ${depth} hops — try “Any direction” or more hops.`
         : `No path within ${depth} hops — try more hops.`, "err");
       return;
@@ -825,5 +946,6 @@ function reRenderCats() {
   view.repaint();
 }
 
+initSidePanel();
 wire();
 loadGraphList();

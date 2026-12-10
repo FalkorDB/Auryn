@@ -49,7 +49,7 @@ flowchart LR
     Y([You]) -- plain-language question --> A[Your coding agent]
     A -- MCP tools --> M[Auryn]
     M -- read-only queries --> F[(FalkorDB codegraph)]
-    R[[Your repo<br/>16 languages + SQL]] -- ingest / incremental resync --> F
+    R[[Your repo<br/>17 languages + SQL]] -- ingest / incremental resync --> F
 ```
 
 1. **Parse.** Auryn reads every file and builds a codegraph of functions, types, tables and endpoints, plus the edges between them (`CALLS`, `EXTENDS`, `READS`/`WRITES`, `DEPENDS_ON`).
@@ -58,7 +58,7 @@ flowchart LR
 
 ## Quickstart
 
-Two commands, zero infrastructure. You'll be looking at a real graph in about a second.
+Two commands, zero infrastructure. You'll be looking at a real graph in about a second. Requires **Python 3.12 or newer**.
 
 ```bash
 pip install falkordb-auryn
@@ -81,7 +81,7 @@ Find a path between any two symbols and the viewer shows every hop, with the edg
 
 The codegraph persists at `<path>/.auryn/graph.db`, so re-running reuses it.
 
-> **Requirements:** Python ≥ 3.12. `falkordb-auryn` includes every plugin out of the box; for a custom install, see [Choose your plugins](#choose-your-plugins). The in-process database is fetched automatically on first `auryn quickstart` on macOS and Linux (recent glibc). On native Windows or older-glibc Linux, point at a remote FalkorDB with `auryn install --backend remote`. Add live-DB drivers with `"falkordb-auryn[all]"`. For an isolated tool install, include the DB up front: `uv tool install "falkordb-auryn[embedded]"`. From a clone: `uv sync`, then `uv run auryn quickstart`.
+> **Requirements:** Python ≥ 3.12 (Ubuntu 22.04's system Python is 3.10). `falkordb-auryn` includes every plugin out of the box; for a custom install, see [Choose your plugins](#choose-your-plugins). The in-process database is fetched automatically on first `auryn quickstart` on Apple-silicon macOS and on Linux with glibc ≥ 2.34 (Ubuntu 22.04+, Debian 12+, RHEL 9+). On native Windows, Intel macOS or older Linux, point at a remote FalkorDB with `auryn install --backend remote`. Add live-DB drivers with `"falkordb-auryn[all]"`. For an isolated tool install, include the DB up front: `uv tool install "falkordb-auryn[embedded]"`. From a clone: `uv sync`, then `uv run auryn quickstart`.
 
 ## Connect your agent
 
@@ -93,6 +93,15 @@ auryn install
 
 This asks for a FalkorDB backend, **local** (bundled server, starts on demand) or **remote** (host, port, credentials), and how to keep the graph fresh (manual, on commit, or on save). It then registers the `auryn` MCP server and skill with every agent it detects. It writes only to `~/.auryn` and the agent's own config. Nothing is written to your repositories.
 
+On Claude Code you can install the plugin instead, with no `pip install` step. It needs [uv](https://docs.astral.sh/uv/) and reads the same settings as `auryn install`, so it uses a local FalkorDB unless you configured another backend. The local FalkorDB needs an Apple-silicon Mac or Linux with glibc 2.34 or newer. If you already ran `auryn install`, first remove what it added to Claude Code (the [plugin README](claude-plugin/README.md#your-auryn-settings) lists the steps), or Claude Code loads two servers:
+
+```text
+/plugin marketplace add FalkorDB/Auryn
+/plugin install auryn@auryn
+```
+
+See [claude-plugin/README.md](claude-plugin/README.md) for what it runs and downloads.
+
 Restart your agent and ask:
 
 > **You:** What breaks if I change the signature of `charge_card`?
@@ -101,14 +110,14 @@ Restart your agent and ask:
 ● auryn_status()          → no graph for this repo yet
 ● index_repository(path=".")   → indexed: functions, calls, endpoints, inheritance
 ● locate(name="charge_card")   → Function  app/billing.py:9  id: python://…charge_card(...)
-● impact_of(id="python://…charge_card(...)", edge_types=["CALLS"])
+● related(node_id="python://…charge_card(...)", direction="in")
     → create_charge (app/api.py) -[EXPOSES_ENDPOINT]->  POST /charges
 ```
 
 > **Agent:** One direct caller: `create_charge` in `app/api.py`, which handles **POST /charges**, so the endpoint's contract changes with it. `charge_card` itself calls `get_account`, `_guard_limit` and `Connection.execute`. None of them are affected by a signature change. Update `create_charge` and the `/charges` request shape together.
 > *(cites `app/api.py:15`, `app/billing.py:9`)*
 
-No raw Cypher, no file dumps, no guessing. One hop, id-backed. Each repo gets its own graph.
+No file dumps, no guessing — id-backed answers you can cite. Each repo gets its own graph.
 
 <details>
 <summary><b>The tools your agent gets</b></summary>
@@ -119,16 +128,14 @@ No raw Cypher, no file dumps, no guessing. One hop, id-backed. Each repo gets it
 |---|---|---|
 | `auryn_status` | read | Is there a graph yet, and what's in it? **Called first.** |
 | `index_repository` / `ingest_repository` | **write** | Build or update the graph for a local dir or git repo. |
-| `locate` | read | Find symbols by name. The entry point: other tools take the `id` it returns. |
-| `search_code` | read | Semantic (vector) search by meaning when you don't know the name. On by default — the vector index builds automatically in the background. |
-| `get_context` | read | One node's properties, source, and 1-hop neighbours. |
-| `who_calls` / `callees` | read | Inbound callers / outbound callees within N hops. |
-| `find_path` | read | Shortest path between two nodes: does X reach Y, and how. |
-| `impact_of` | read | Blast radius over `CALLS`/`DEPENDS_ON`/`READS`/`WRITES`. |
-| `trace_entrypoint` | read | Full call closure of an entry point, plus every table it touches. |
-| `get_schema` / `run_cypher` | read | The meta-model, and arbitrary **read-only** Cypher. |
+| `locate` | read | Find a node by name → its `id`. The entry point: other tools take the `id` it returns. |
+| `search_code` | read | Find a node by meaning (semantic/vector) when you don't know the name. On by default — the vector index builds automatically in the background. |
+| `related` | read | The **set** of nodes connected to one node — callers/callees (`CALLS`), sub/supertypes (`EXTENDS`/`IMPLEMENTS`), change-impact. `direction` in/out/both, `edge_types` (blank = any edge), `max_depth` for transitive. |
+| `path_between` | read | How two specific nodes connect: does X reach Y, and how. |
+| `get_entities` | read | Full records (or just the attributes you name) for a list of ids — the hydrate step after a traversal returns ids. |
+| `get_schema` / `run_cypher` | read | The meta-model, and arbitrary **read-only** Cypher for aggregates. |
 
-`list_graphs` / `use_graph` switch between multiple graphs on one instance.
+`list_graphs` / `use_graph` switch between multiple graphs on one instance. `AURYN_MCP_TOOLS=all` adds the natural-language `ask` tool plus graph-admin tools (`ingest_repository`, `impact_of_diff`).
 
 </details>
 
@@ -170,7 +177,7 @@ Blast radius: the two callers on the left. Closure: everything it reaches on the
 
 ## What it can read
 
-Sixteen languages plus live SQL and Oracle schemas, all **auto-detected** by `auryn ingest` in a single pass. Live databases are read with `auryn run <name>`. With a custom install (see [Choose your plugins](#choose-your-plugins)), only the installed plugins run. A missing plugin for one of the 15 programming languages is installed the first time its files are found (unless `AURYN_AUTO_INSTALL=0`). The others are never installed automatically: name them on the core, e.g. `auryn-core[oracle]` for PL/SQL files (`.pks`, `.pkb`, `.sql`, …), `auryn-core[sql]` for live SQL databases, and `auryn-core[http,orm,grpc,events]` for the cross-language links.
+Seventeen languages plus live SQL and Oracle schemas, all **auto-detected** by `auryn ingest` in a single pass. Live databases are read with `auryn run <name>`. With a custom install (see [Choose your plugins](#choose-your-plugins)), only the installed plugins run. A missing plugin for one of the 16 programming languages is installed the first time its files are found (unless `AURYN_AUTO_INSTALL=0`). The others are never installed automatically: name them on the core, e.g. `auryn-core[oracle]` for PL/SQL files (`.pks`, `.pkb`, `.sql`, …), `auryn-core[sql]` for live SQL databases, and `auryn-core[http,orm,grpc,graphql,events]` for the cross-language links.
 
 <details>
 <summary><b>All sources and engines</b></summary>
@@ -185,12 +192,15 @@ Sixteen languages plus live SQL and Oracle schemas, all **auto-detected** by `au
 | Java · C · C++ · CUDA | `java` `c` `cpp` `cuda` | tree-sitter |
 | Go · Rust · PHP · Julia | `go` `rust` `php` `julia` | tree-sitter |
 | Ruby · Kotlin · Swift · Bash | `ruby` `kotlin` `swift` `bash` | tree-sitter |
+| Lean 4 | `lean` | line scanner → Lean itself via `lake` (deep) |
 | PL/SQL files | `oracle` | vendored ANTLR |
 | Oracle (live DB) | `oracle-live` | oracledb + ANTLR |
 | SQL schema (live DB) | `sql` `sql-all` | SQLAlchemy, any dialect |
-| Cross-language links | `http` `orm` `grpc` `events` | HTTP call → endpoint, ORM model → table, gRPC call → handler, publisher → subscriber |
+| Cross-language links | `http` `orm` `grpc` `graphql` `events` | HTTP call → endpoint, ORM model → table, gRPC call → handler, GraphQL operation → resolver, publisher → subscriber |
 
 The deep C# engine needs the [.NET SDK](https://dotnet.microsoft.com/) on `PATH`. Without it, C# falls back to tree-sitter automatically.
+
+The deep Lean engine is **opt-in**, like deep Java and C++: `lake build` runs the project's lakefile and builds its code (for a git URL, code from that remote), so set `AURYN_LEAN_LAKE` to a `lake` binary from [elan](https://github.com/leanprover/elan) (e.g. `~/.elan/bin/lake`) to enable it; it is never auto-discovered on `PATH`. It runs `lake build` in each Lake project: a local directory **in place**, writing the project's own `.lake/`; a git URL in a checkout kept under the cache (`lean-builds/`), so the next commit rebuilds only what changed (`AURYN_LEAN_BUILD_CACHE=0` builds in a fresh temporary copy instead). Without the opt-in, Lean keeps the fast scanner and `auryn_status` says why.
 
 </details>
 
@@ -237,6 +247,12 @@ uv run pytest --cov=auryn --cov-report=term-missing
 ```
 
 Tests run against embedded FalkorDB by default, with no server and no Docker. Set `AURYN_TEST_BACKEND=server` for a real one. New language ingestors are very welcome: start at [CONTRIBUTING.md](CONTRIBUTING.md). Issues and pull requests are welcome too.
+
+## Acknowledgements
+
+The graph viewer is rendered with [VivaGraphJS](https://github.com/anvaka/VivaGraphJS) by
+[Andrei Kashcha](https://github.com/anvaka), used under the BSD-3-Clause license. Thank you. See
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for it and the libraries it bundles.
 
 <p align="center">If Auryn helps your agent, a ⭐ helps other developers find it.</p>
 

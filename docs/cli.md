@@ -12,7 +12,7 @@ The commands fall into six groups:
 | **Hooks** | `hooks list`, `hooks new`, `hooks enable`, `hooks disable` |
 | **Keep fresh** | `sync`, `watch` |
 | **Manage what's ingested** | `list`, `forget`, `stats` |
-| **Use the graph** | `mcp`, `view` |
+| **Use the graph** | `mcp`, `view`, `embed`, `impact` |
 
 **Shared FalkorDB connection options** (on the connecting commands): `--host`, `--port`,
 `--username`, `--password`, `--ssl`, and (where a single graph is targeted) `--graph-name` (the

@@ -7,6 +7,151 @@ All notable changes to Auryn are documented here. The format is based on
 ## [Unreleased]
 
 ### Added
+- **Lean 4 support (`auryn-lean`).** Each declaration is a node: `Theorem` (theorem, lemma,
+  axiom), `Function` (def, abbrev, instance, opaque), `Struct`, `Class` or `Inductive`, with its
+  full name, doc, source and line range. Each file is a `Module` with `IMPORTS`. A use of another
+  declaration is `CALLS` (to a theorem or function) or `DEPENDS_ON` (to a type), with the lines
+  it is written on, so `ask` and `locate` cite proof steps (`call L881: ... WFb_weaken hg`).
+  - The fast pass is a line scanner: no grammar and no toolchain. It reads Lean's column-0
+    commands and binds names the way Lean does (namespaces, `open`, a dotted declaration's own
+    prefix, private visibility, `T.ctor` as a use of `T`).
+  - The deep pass runs `lake build` in each Lake project **in place**, then a bundled exporter
+    (`Export.lean`, under the project's pinned toolchain) reports every constant each proof term
+    and type uses. A recursive or pattern-matching definition's auxiliaries (`f._f`, `f.match_1`)
+    are folded into `f`. The deep pass also adds the anonymous and `deriving` instances the
+    scanner can't name. A module that doesn't build keeps the fast pass. The deep pass is opt-in
+    (`AURYN_LEAN_LAKE`, never PATH auto-discovery), since `lake build` runs the project's code;
+    without it, the reason is recorded for `auryn_status`.
+  - Measured on FalkorDB's 35 proof projects (718 files, 21,843 declarations):
+    - The fast pass takes 10 s.
+    - The deep pass takes 5.7 min the first time (every `lake build`) and 63 s once built. All 35
+      projects built and exported.
+    - The scanner misses 2 of the declarations users wrote. The deep pass adds 865 more, mostly
+      `deriving` and anonymous instances (an instance's methods fold into it).
+    - Against Lean's own uses, the fast edges score precision 0.958 and recall 0.653.
+      - The misses are uses never written down: unfolding, elaborated types, lemmas `simp` finds
+        by itself.
+      - The false hits are names a `simp [..]` list mentions but the proof doesn't need, which
+        the deep pass drops.
+  - Every name prefix is a `Namespace` (`Tree.insert` is in `Tree`), chained from the Project by
+    `HAS_NAMESPACE` / `HAS_SUBNAMESPACE`. A declaration sits in its Module and its Namespace.
+  - The fast pass resyncs incrementally (the authored-shared engine). Lean binds names globally, so
+    a change can rebind a name in a file nobody touched: a new declaration shadowing an `open`ed
+    name or resolving a dangling one, a field added to a type, a def turned theorem, a module
+    appearing for an existing `import`. Each declaration records the names it writes
+    (`_resolution_refs`), and the resync re-parses the files that use those names. A lakefile added or removed
+    renames modules, so it falls back to a full recompute. The differential oracle has a Lean
+    corpus with one hop per case, and each mechanism's mutant fails it. On FalkorDB's proofs at
+    three real commits, the incremental graph equals a full ingest (0 diffs, 24k nodes and 149k
+    edges). End to end it takes 6.5 s and 8.7 s against 16.9 s and 18.1 s for a full ingest.
+  - For a git source (a URL), the deep pass builds in a checkout kept under the cache
+    (`lean-builds/`), not a fresh temp copy, so the next commit rebuilds only what changed. Core's
+    `GitRepoCache.checkout_into` brings that checkout to a commit and rewrites only the changed
+    files. On the same proofs, end to end: the first deep ingest took 641 s, and the next two commits
+    88 s and 120 s; the second commit alone, without the cache, took 382 s.
+    `AURYN_LEAN_BUILD_CACHE=0` turns the cache off.
+  - Core treats `Theorem` as a callable (locate, `ask`, embeddings) and `Inductive` as a type.
+- **C++: member and constructor calls resolve by the receiver's declared type.** The fast pass now
+  reads the static type of a call's receiver from the declarations in scope: locals (`Foo x;`,
+  `Foo x(..)`, `Foo* p = ..`, `auto p = new Foo`, `auto p = std::make_unique<Foo>(..)`,
+  `auto x = Foo{..}`), parameters (incl. `const Foo&`), lambda and `catch` parameters, range-for
+  variables, `static_cast<Foo*>(..)` and `this->field_`, with inner blocks shadowing outer ones.
+  `x.m()` / `p->m()` (through `*`, `unique_ptr`, `shared_ptr`, `optional`) reaches the project
+  class's method; on a class outside the project it is a `CALLS` to an `extern://cpp/<Type>::m`
+  placeholder (`extern://cpp/std::string::size`, `extern://cpp/lib::Client::send`), the same shape a
+  `Client::create()` call already named. `Foo x(..)` / `Foo x{..}` / `new Foo(..)` of an outside class
+  calls `extern://cpp/<Type>::<Type>`. A `Foo(..)` temporary of a project class calls its constructor
+  (or nothing, for an implicit one) instead of an `extern://cpp/Foo` placeholder. `Foo s();` declares
+  a function, so it constructs nothing. A using-declaration or namespace alias qualifies the name
+  (`using lib::Client;`, `fs::path`) from where it appears to the end of its block, survives a
+  reopened namespace, and also qualifies a bare call or the head of a qualified name
+  (`Client::create()` -> `extern://cpp/lib::Client::create`). A qualified call's placeholder keeps the
+  whole written qualifier (`a::b::f`, not `b::f`). A field's type is
+  read in the class's own context. A template parameter shadows an import. A `using namespace`
+  directive is not applied, since it can't say where a name comes from. A written qualifier must
+  match: `std::string` never lands on a project `string`, and `::Client` never lands on `app::Client`.
+  Names are looked up the way C++ does it: relative to the caller's enclosing namespaces and classes,
+  innermost first, then globally. A leading `::` is kept on calls and using-declarations, and a
+  namespace-scope alias or using-declaration resolves from the scope where it was declared. An
+  unqualified type found in no enclosing scope binds only when it is the project's single type of that
+  name. A qualified call never falls back to a same-named function in another namespace; a dependent
+  `T::m()`, a `this->m()` the class doesn't declare, and a `Q::m()` on a project class without `m` bind
+  nothing. `auto x = Widget(1)` types `x` only when the call constructs a `Widget`, not when a function
+  named `Widget` answers it, and `Widget make(Arg);` with a project type `Arg` declares a function.
+  When the type can't be read (`auto x = obj.get()`, `a.b.m()`, `get().m()`, a template parameter)
+  the call binds nothing: it no longer falls back to a same-named method of the calling class or a
+  project free function, or to a bare `extern://cpp/m` placeholder. A callable now records, in a
+  hidden `_resolution_refs` property (not an edge), every project class its calls go through, even when
+  that class lacks the member. Incremental resync uses it to re-resolve an untouched caller when that class gains a member, loses one, leaves
+  the project, or is displaced by a same-named class in the caller's namespace. It also re-resolves
+  the caller when a placeholder's class enters the project. On leveldb (a full fast-pass ingest,
+  counting `CALLS` edges out of C++ callables in the graph, main -> this change): `CALLS` 3,200 ->
+  3,750; calls reaching a project method 666 -> 939; calls to `extern://cpp/` placeholders 1,844 ->
+  2,187, of them to `std::` 167 -> 607; placeholder nodes 304 -> 380. An out-of-line definition now
+  belongs to the class its whole owner scope names (template arguments dropped), else to the namespace
+  it names when the project declares one (`void app::f() {}` is `app::f`), else it stays in the
+  namespace it is written in; never to a same-named class elsewhere. A `::f()` call binds only a
+  global `f`. Until export-macro classes (`class LEVELDB_EXPORT DB`) are parsed, which is a known gap,
+  `DB::Open(..)` calls name the placeholder `extern://cpp/DB::Open`, and calls through such a class
+  (`it->Next()` on a `leveldb::Iterator`) reach nothing. Other known gaps: calls do not reach inherited methods,
+  members through a typedef, default construction (`Foo x;`), or the right overload (the first by id
+  wins). C++ methods carry no `linkage_key`, so a member placeholder does not heal across
+  repositories.
+- **Call-site evidence for every language (#950).** A CALLS edge now carries `lines`, the sorted
+  1-based lines of the call sites that produced it (capped at 20), in Rust, Go, Java, Kotlin,
+  TypeScript, C#, PHP, C, C++, CUDA, Bash, Julia, Ruby, Swift and PL/SQL -- before, only Python
+  wrote them, so `ask` and compact `locate` could cite a call site
+  (`call L733: ...`) only for Python callers. The line is the callee identifier's (the method name
+  on a continuation line, the last segment of `a::b::f()`), and calls of one target merge into one
+  edge. The deep passes keep it too: the shared SCIP resolver (Rust, Go, Java, TypeScript, C++)
+  records each resolved reference's line, and the Roslyn extractor each invocation's. A caller id
+  defined in more than one file (Rust's collapsed `mod tests` functions, Go `init`, C# partial
+  methods, a C function defined twice) gets `lines: null` instead: a line means nothing without its
+  file. PL/SQL also stores `site_code`, as Python does for module-level callers, since its routines
+  have no `line_start`. On FalkorDB every C, Bash and Python edge and all but 109 of 13,771 Rust
+  fast edges carry lines; every sampled Rust and C line contains the callee's name, and 99.6% of
+  rust-analyzer deep-edge lines do (the rest are real `Index`/`Deref` operator calls and
+  `use ... as` aliases). Not covered: the optional PL/SQL C++ accelerator (`plsql_accel`) reports
+  no call positions, so with it installed PL/SQL edges carry none; and C++ template calls
+  (`f<int>()`) are still not captured at all. An existing graph gains `lines` as its files change;
+  to refresh it all at once, `auryn forget` the repo (this drops its graph, embeddings included)
+  and ingest it again.
+- **GraphQL seam — new `auryn-graphql` plugin (#951).** A client's GraphQL operation now links to
+  the resolver that serves it, across languages and repos. Each schema root field
+  (`Query`/`Mutation`/`Subscription`) is an `APIEndpoint` keyed by its coordinate (`route`
+  `Query.user`, `http_method` `QUERY`/`MUTATION`/`SUBSCRIPTION`, `protocol` `graphql`), so the seam
+  reuses the HTTP vocabulary with no new labels or edge types: `client -CALLS_API-> APIEndpoint
+  <-EXPOSES_ENDPOINT- resolver`, plus `INVOKES {via: graphql}`. Graph traversals (`related`, `path_between`,
+  `auryn impact`) cross the GraphQL boundary as they do HTTP. Reads the schema from `.graphql`/`.gql`/
+  `.graphqls` files and `gql` literals; clients from `gql` documents inline or as a module-level
+  constant (`useQuery(GET_USER)`); resolvers from methods on root types (Strawberry, graphql-ruby,
+  Graphene, gqlgen), Ariadne `@query.field` and graphql-js/Apollo resolver maps. Safe across repos
+  sharing one graph: ingesting one repo never drops another's links or schema. Root fields only in
+  this version. Install with `auryn-core[graphql]` (included in `falkordb-auryn`); toggle with
+  `auryn hooks disable graphql-schema`.
+- **Rust: type aliases are nodes, and calls and impls resolve through them.** `type CowBTree<..> =
+  PageTree<..>;` becomes a `TypeAlias` node (with the right-hand side as `aliased`) and a `DEPENDS_ON`
+  to the type it names. `CowBTree::from_sorted()`, a `t: Tree` receiver, and `impl Default for
+  CowBTree` now reach `PageTree`'s methods instead of a fake `extern://rust/CowBTree::..`
+  placeholder or a foreign-type stub. A qualified target (`crate::pool::Pool`) resolves by its last
+  segment. A call through an alias of an external type is named by that type (`Map::new()` with
+  `type Map = HashMap<..>` -> `HashMap::new`). An alias that is not a type path (`(Pool, u8)`,
+  `[Item; 2]`, `*mut Wrapper`) names no type, so nothing binds through it, never to its element type.
+  A real type wins a name tie over a same-named alias. Callers and impl methods bound through an
+  alias depend on every alias in the chain, so an incremental resync re-resolves them when any link
+  is retargeted, and also when a new real type takes the alias's name. On FalkorDB: 143 aliases.
+  Of the 221 CALLS that went to an alias-named placeholder, 139 now name the aliased external type,
+  20 reach the project method, and 62 are dropped (turbofish calls, raw-pointer aliases, enum-variant
+  constructors), so 96 placeholder nodes are gone. 43 calls newly reach a project method. An existing graph picks up aliases as their files
+  change; to index them all at once, `auryn forget` the repo (this drops its graph, embeddings
+  included) and ingest it again.
+- **Compact, budgeted agent answers + a one-call `ask` tool (#845).** `locate` and the
+  natural-language `ask` tool return compact text by default — one `L<line>  name(signature)` line
+  per node under its file, with the call-site lines and code that make each answer citable, tests
+  hidden, capped at a ~2K-token
+- **Viewer: collapsible, resizable side panel (#918).** Hide the left panel with a toggle, or drag
+  or arrow-key its edge to resize it; the width is remembered across sessions and clamped (not
+  overwritten) on narrow viewports. Node/edge counts move into the panel.
 - **Compact, budgeted agent answers + a one-call `ask` tool (#845).** The traversal tools
   (`who_calls`, `callees`, `impact_of`, `trace_entrypoint`, `locate`, `get_context`) now return
   compact text by default — one `L<line>  name(signature)` line per node under its file, with the
@@ -27,8 +172,280 @@ All notable changes to Auryn are documented here. The format is based on
   and resolves member tags for `function`-declared components; module-scope sites, arrow-const
   components and class components get no edge from either pass yet (known gaps). The TS parse cache
   moves to v6 (one-time reparse).
+- **Go: app→dependency reachability — vendored dependencies are deep-indexed (#909).** `scip-go`'s
+  default `./...` skips `vendor/`, so a call *into* a dependency used to dead-end at an `external`
+  marker. The deep pass now indexes each `go.mod` requirement's packages (forcing `-mod=vendor` so
+  Go reads the vendored tree, not the module cache), so an app→dependency call resolves to the real
+  vendored function. On the GitHub CLI (`cli/cli`), deep coverage went 18%→90% (3,465→17,298
+  callables) and resolved CALLS 10k→36k. Opt-in with `--include-deps` (the dependency source must be
+  in the graph). A partial multi-module deep (one module's `scip-go` failed) stays `depth="fast"`
+  and self-heals on the next deep run instead of applying an incomplete result.
+- **Go: interface dispatch is crossable for reachability (#915).** A dispatched call (`r.Render()`,
+  `sub.Connect()`) resolves only to the bodiless interface-method spec. The deep pass now emits a
+  method-level `IMPLEMENTS` edge (concrete method → the interface method it satisfies) from
+  `scip-go`'s implementation relationships, so the edge-agnostic `related` / `path_between` tools
+  cross the dispatch to the concrete body with no new parameters. On gh CLI this bridges 2,627 edges
+  (2,305 into vendored deps); the govulncheck chain `grpc.DialContext → golang.org/x/net
+  http2.Framer.ReadFrame` now resolves end-to-end.
+- **Claude Code plugin (#825).** `/plugin marketplace add FalkorDB/Auryn` then
+  `/plugin install auryn@auryn` installs Auryn in Claude Code with no `pip install` and no
+  `auryn install`. The plugin in `claude-plugin/` runs the MCP server with `uvx`, pinned to an
+  exact `falkordb-auryn` release, and ships the packaged skill. It reads the same
+  `~/.auryn/config.toml` as `auryn install`. The packaged skill now names both tool prefixes:
+  `mcp__auryn__*` after `auryn install` and `mcp__plugin_auryn_auryn__*` from the plugin.
 
 ### Fixed
+- **Go: calls with explicit type arguments get their `CALLS` edge (#970).** tree-sitter parses `sets.New[string]()`, `Empty[T]()` and `fetch[K, V](ctx, cc)` as a call over an index expression, so they recorded no call and no call site and lost both the name-pass and the deep (scip-go) edge. An indexed callee now counts as a generic call only with evidence: a known type or type parameter in the brackets (grouped `[K, V any]` and a generic receiver's parameters included), or several bracketed arguments, and a callee that is not a local value or an imported package's selector. Invoking an indexed value (`handlers[i]()`, `r.GET[0](...)`) still gets no edge and no route.
+- **Python: the deep pass no longer depends on the order Jedi lists candidates in (#933).** Jedi's per-process caches can reorder the definitions it returns, so taking the first one made `CALLS` edges and inferred types differ between runs and between process-pool batch layouts (10-40 edges on click and werkzeug), and a full ingest could differ from a resync. A call whose candidates name different callees (`text.endswith` on `str | bytes`, `x.run()` with `x` an `A | B`) now binds none of them and falls back to the ast rules, instead of guessing; one callee defined in several places binds the project's copy, then a fixed order. A position Jedi infers several types for records them all, sorted (`NoneType | str`). Single-process and parallel paths share the same rule.
+- **Symbol lookups that hit the 50-row cap are never answered as unique (#990).** `find_symbol` returns at most 50 rows per name, and a single survivor of narrowing (one callable among the rows) was taken as the only match, so `related`/`who_calls`-style tools and `compact` answers could confidently pick one `save` while another sat past the cap. A capped lookup now always returns the candidate list ("matches at least 50 symbols"), in `compact.resolve` and the MCP name resolution alike, as `ask` already did; calling again with a candidate's id resolves it.
+- **Python: a call through a module-level alias reaches the real function.** A re-export by assignment (`execute = utils.execute` in neutron's `agent/common/utils.py`) stopped Jedi's `goto` at the assignment, so `utils.execute(...)` got no `CALLS` edge. The deep pass now binds such a call where a direct call to the alias's right-hand side would (so a decorated function, or a project alias of a stdlib name, gets the same edge as calling it directly), only when the alias is `name = dotted.name` or a plain `name = other` (`run = real`, `start = _impl`) at module scope in a project file with a single value, through a chain of up to four such aliases. Locals, `self.x` callbacks, branch-dependent aliases and the stdlib's own aliases are left as before, so they never get a guessed edge.
+- **Python: the deep pass no longer drops edges when Jedi processes share a cold cache.** parso writes its on-disk parse cache in place, so one Jedi process (a pool worker, or an editor's language server) could read a typeshed stub's cache file while another was still writing it. The read raised `EOFError`, and the call being resolved silently lost its `CALLS` edge, so which edges went missing depended on timing (seen as a flaky CI test on a fresh runner). An unreadable cache file is now a cache miss and parso parses the source again.
+- **Python: `@mock.patch(...)` test decorators are no longer read as HTTP PATCH endpoints.** The route parser took any verb-named attribute call as a route, so `@mock.patch("nova.utils.execute")` became an `APIEndpoint` `PATCH nova.utils.execute`, and an OpenStack graph got hundreds of them. A verb decorator called directly on a test double (`mock`, `unittest.mock`, `mocker`, `respx`, `respx_mock`, `requests_mock`, `httpx_mock`, or a `self.` or `cls.` attribute with one of those names) is skipped, and a dotted Python name like `"pkg.mod.func"` is not taken as a `PATCH` route path. Names match whole, and only the immediate receiver counts, so `mock_app.get`, `api_mock.get`, `mock.router.get` and `api.mock.get` keep their routes, as does a path without a leading slash (`"{item_id}"`, `"items.json"` on a non-PATCH verb) that a router prefix completes.
+- **Lean: imports are per Lake project (#979).** Two Lake projects in one repository may each have a
+  module `Main`; binding used one import set for both, so one project's `Main` could see what only the other
+  imported. Visibility is now keyed by (Lake project, module), an `import` resolves within the importer's own
+  project first, and a resync reads each file's own imports. Also: a `srcDir` starting with a dot
+  (`.src`) keeps it, and a Lean type's embedding keeps its parameters and result type
+  (`inductive Box {α : Type} : Type`), not just its name.
+
+- **`ask` no longer answers for a project named in passing.** `who calls delete_if_exists (oslo.utils fileutils)` answered for the `oslo.utils` Project ("no callers") because the function name was ambiguous and the project name was the first unique hit. Names in the question that say where a symbol lives (code-like names, or words after `in`/`under` or in parentheses) now narrow an ambiguous subject, matched as whole segments of its qualified name or file path (split on `.`, `/`, `::`, `#` and `\`, so C++, Rust, Java and PHP names narrow too); a place that matches none of the candidates, or two places that disagree, leave the list of candidates. A uniquely resolved Project/Module/Package/File/Namespace/Crate (or a C# Solution, Oracle Schema or Database, or a type that holds the method: Class, Interface, Struct, Trait, Enum, Record, Protocol, Object, Union) is passed over when the question writes it as a place (`in X`, `(X)`) or it places a code-like callable the question names (and doesn't exclude), wherever it sits in the question, so `show usage of oslo_utils.fileutils` still answers for the module. A name after `from` says where the callers are, so it does not narrow (`who calls delete_if_exists from nova.utils`), and `in images.py` is not a place cue for `images`. A place named right after an excluding or alternative word (`excluding nova`, `not in nova`, `apart from nova`, `oslo.utils or nova`) is not used to narrow: the question gets the list of candidates. In a path question a module stays an endpoint, even one that holds the other end (`path from fetch_image to images`), unless the question marks it as a place (`in X`, `(X)`). A name whose lookup filled its 50-row cap is never answered for, narrowed or not: a same-named symbol may lie past the cap, and the candidate list says "at least 50".
+- **Incremental resync: a file pulled in late re-authors shared nodes with their other definers.**
+  The authored-shared engine re-closed the co-member closures over files that its displacement and
+  placeholder steps add, but not the co-definer closure. An untouched file pulled in that way, sharing
+  a node with another untouched file, re-authored that node alone, and the other file's half of it
+  was dropped (incremental != full). Lean hit it when two Lake projects each had a module `Main`.
+- **Lean: same-named modules in two Lake projects keep their private declarations apart.** Each one's
+  `private def helper` used to share one node; a private id now carries its Lake project (#974).
+- **Lean: constructors and fields written on a declaration's first line are members.** `structure P
+  where x :: (a : Nat)`, `inductive D | yes | no` (also with a `deriving` line after it) and several
+  `| ctor`s on one line used to give no members, so `T.ctor` didn't bind (#974). A `|` inside a
+  structure's field default (a `match`) is not a constructor, and a guillemet name (`«field name»`)
+  stays one member.
+- **Python: a stalled Jedi worker pool no longer hangs the deep pass.** With several workers the deep pass could sit at 0% CPU forever, waiting on a pool whose workers had stopped making progress. If no batch finishes for `AURYN_POOL_STALL_SECONDS` (default 900), the pool's workers are killed and the unfinished batches run one after another in the calling process, so a stalled pool no longer stops the pass (inference that itself hangs on some file would still hang there: the inline rerun has no timeout). If the pool still can't hear that its workers died (a wedged forkserver) and no other process pool or forkserver-started child process is running, the forkserver is killed as a last resort so the process can exit; multiprocessing restarts it on next use. Otherwise the shared forkserver is left alone and a warning says the process may not exit on its own. The check is a snapshot taken just before the kill, so a pool or process started in that moment is not seen. A forkserver that is already wedged before the pool starts its workers is not covered.
+- **Type embeddings list the members stored on the type node.** A type's embedding document now also
+  includes the `members` its node stores, so semantic search can tell variants apart: Lean inductives,
+  and C, C++ and TypeScript enums.
+- **Swift: a call on the right of a binary operator is no longer dropped.** tree-sitter-swift parses
+  `return a + helper()` as a call whose callee is `a + helper`, so `helper` got no CALLS edge.
+- **`path_between` with `directed=false` no longer crashes FalkorDB (#891).** The undirected search
+  used a variable-length pattern between two bound endpoints, which segfaults FalkorDB 4.22. It is
+  now a bidirectional breadth-first search of one-hop queries. Each reply has one row per distinct
+  neighbour and is paged below FalkorDB's result-set cap, so a hub can't truncate a level. A
+  node's self-relationship counts as a one-hop path. If a concurrent sync removes the found route
+  before it is fetched, the search runs again. The whole search has one time budget (15 s), and
+  each query gets only the time left of it; it also caps the nodes it visits. Running out of time,
+  reaching the cap, a query timing out, or every retry losing its route makes the result carry
+  `stopped_at_limit: true`, and `ask` then says the search stopped instead of reporting no path.
+- **Java: a call on a local variable or parameter resolves on its declared type.** `Store s = …;
+  s.put(x)` used to edge to whichever project method was named `put`, or to nothing when the project
+  had none. The fast pass now types an identifier receiver the way Java looks it up: a local or
+  parameter in scope (`Foo x`, `final Foo x`, `var x = new Foo()` / `(Foo) y`, for-each, catch,
+  try-with-resources, typed lambda parameters, `instanceof` / `case` patterns where the pattern
+  matched; inner blocks shadow outer names and fields), then a field declared on the calling class,
+  then a type name for a static `Type.m()`. The call binds to that type's method, or to the nearest
+  project supertype's (superclasses first, then interfaces; a supertype name shared by two project
+  types ends the search, since only imports could tell them apart; among interfaces, an interface overridden by another declaring
+  interface is skipped, and unrelated ones give no edge; a superclass's private method is not inherited:
+  only its visible overloads are candidates, and none gives no edge), or to an `extern://java/<fqcn>#<m>`
+  placeholder when the type isn't in the project (`Map<..> m; m.put(..)` -> `java.util.Map#put`). A
+  type pinned by an import or written qualified (`import a.Store`, `java.util.List<..>`) binds only
+  the project type of that fqcn, never a same-named one in another package; a nested `Outer.Inner`
+  binds only the `Inner` nested in the `Outer` that name means there (a member type, else a top-level
+  type), never another package's `Outer.Inner`; an unqualified name prefers a member type of the calling
+  class or its enclosing classes, even over an import; `new Outer.Inner()` creates that nested type (`new p.@A Foo()` is `p.Foo`); and a nested type's public method carries the
+  `linkage_key` a consumer's placeholder uses (`p.Outer.Inner#m`, was `p.Inner#m`). A receiver whose type
+  can't be read from its declaration (`var x = foo()`, an untyped lambda parameter, a type variable
+  `T`, the enclosing class's too) gets no edge instead of a guess. A field inherited from a superclass
+  is not typed yet and keeps the old name match, as does a `CONSTANT_CASE` receiver (`LOG.info()`). A
+  field typed `List<Store>` now resolves on `List`, not on `Store`. On gson's main sources: 544 wrong
+  project `CALLS` removed (e.g. `buffer.toString()` on a `StringBuilder` went to
+  `FieldAttributes.toString`), 307 correct ones added (`in.peek()` -> `JsonReader.peek`), and 434 more
+  calls reach a JDK/external placeholder. An incremental resync re-resolves such a caller when the
+  receiver's type, or a supertype it was looked up on, is added, removed or re-parented, or gains or
+  loses the called method or changes its accessibility; it also re-resolves a caller left on a placeholder (`extern://java/Store#put`
+  or `extern://java/com.lib.Client#send`) when that type is added to the project, which fixes the same
+  staleness for `new Store()` and `Store.m()`. A new overload of the called method counts as a change.
+  Two methods whose names differ only by case share one node, named by the first; a call spelled like
+  the other gets no edge. A method turned private loses its stale `linkage_key` on resync.
+  These callers are found through the resolution refs every callable now records (shared with Rust).
+  An existing graph picks up the new call resolution as its files change; to refresh it all at once,
+  `auryn forget` the repo (this drops its graph, embeddings included) and ingest it again.
+- **Incremental resync: a file that newly defines an existing symbol id re-reduces it as a full
+  build does.** The co-definer closure followed only DEFINES edges already in the graph, so a file
+  added (or edited) to define a second `fn main`, a same-id Rust function or a C function another
+  file already defines never pulled the existing definer in: the shared node took the new file's
+  props, where a full recompute keeps the first definer's. The closure now also seeks the existing
+  definers of every symbol id the changed files parse to. Found by a new Rust differential step.
+- **C#: a call on a local variable resolves through the variable's type, never its name.** The
+  tree-sitter pass made `var client = new HttpClient(); client.GetAsync(url)` a call of
+  `extern://csharp/client.GetAsync` (the variable name as the type), and bound an untyped
+  `x.Save()` to whichever project `Save` sorted first. Locals and parameters are now typed from
+  their declarations, with block scoping and shadowing of same-named fields: `Foo x`, `var x = new
+  Foo<T>()`, target-typed `Foo x = new()`, casts and `as`, `foreach (Foo f ...)`, `using var` /
+  `using (...)`, `catch (FooException e)`, `out Foo x`, `is Foo f`, typed lambda parameters. A call
+  on one resolves like a call on a typed field: to the one instance method of the type (or of its
+  nearest project base class, or nearest base interface when the receiver is an interface) that
+  can take the call's arguments, the type looked up through the
+  caller's namespace (nearest first) and `using`s, by full name when written qualified, and by
+  generic arity. A call on an external type becomes a placeholder; a project type that lacks a
+  fitting method, several fitting overloads, or a name that could mean two types, gets no edge. Project extension methods called as
+  `x.Ext()` are left to the Roslyn deep pass (no edge, and no placeholder for that name). Placeholder ids are namespace-qualified where
+  the file's `using`s (incl. aliases, `global using` and the SDK's implicit usings; a namespace block's
+  `using`s only inside that block) settle it for
+  well-known types, so they match the Roslyn deep pass: `extern://csharp/System.Net.Http.HttpClient.GetAsync`,
+  `System.Console.WriteLine`, `System.String.Trim`, `int.Parse` → `System.Int32.Parse`. Other external
+  types stay bare (`Widget.Spin`), as before. A receiver whose type isn't known (`var x = Make()`, `x =>`)
+  follows the Rust fast pass's rule (#884/#919): it binds only if the arity-fitting project methods
+  of that name are on one type and the name isn't a common BCL method (`Add`, `ToString`, `Where`,
+  ...); otherwise the call stays unresolved, with no placeholder. An undeclared capitalized receiver
+  (`Console`, an external base's `Response`) never binds a project method by name. Also: `AddScoped<IFoo, Foo>()` is a call of `AddScoped` (type arguments used to be
+  part of the name, so it never bound), and a receiver typed `List<Repo>` no longer binds to a
+  `Repo` method. On eShopOnWeb (254 files) / MediatR (160): variable-name placeholders 153 / 384 → 0;
+  fast placeholders whose id matches a Roslyn placeholder 0 of 55 / 0 of 160 → 32 / 82; external
+  CALLS 598 / 1242 → 428 / 695; project CALLS 254 / 675 → 242 / 490. The dropped project edges were
+  mostly arbitrary picks among same-named methods (`licenseValidator.Validate` → a test class's
+  `Validate`, `mediator.Send` → a test mediator), calls with several overloads of the right
+  arity (`mediator.Send(..)` on `ISender`'s three `Send`s), and extension-method calls (`services.AddMediatR()`,
+  `type.IsConcrete()`, `json.FromJson<T>()`), which the deep pass binds by type. Existing graphs pick up the new ids on the next
+  resync to a new commit: C# recomputes the whole project, removes the stale `CALLS` and deletes
+  placeholders left with no callers. Cross-repo healing (ADR 0004) is unaffected: real methods keep
+  their fully-qualified `linkage_key`, and the only placeholders that changed spelling are the
+  well-known types now qualified the way a real definition is keyed.
+- **Rust deep call attribution uses source columns.** Calls reported by rust-analyzer, including
+  calls inside macros, attach to the function that contains them when several functions share a
+  line. Declaration ranges distinguish same-named definitions with distinct SCIP symbols.
+  Conflicting definitions that reuse a SCIP symbol on the same line remain ambiguous.
+- **`ask` resolves a node id passed back to it.** When a name is ambiguous, `ask` lists candidates with `id=<id>` and says to "call again with one qualified name (or id)". Passing one of those ids back split it at the first `(`, so `ask` answered for a word from the parameter list instead: `who calls rust://..pending.method.get_node_attribute(nodeid,u16)` returned the callers of struct `NodeId`, and a Python `..func.dataset_dir(cache,sf)` answered for `cache`. `ask` now takes a written-out id whole, including parameter lists with spaces (`&dyn sink`), generic arity markers (``pagetree`1``), and an id wrapped in backticks or `(...)`. On the FalkorDB graph, 400 of 400 sampled callable ids now answer for the right node. Before the fix, the same sweep aborted on a query timeout.
+- **MCP: reading a graph that was never built returns the empty-graph hint, not a Redis error.** On a fresh install, or after a `FLUSHALL` wiped the graph (a dev server shared with test runs), the session's graph key does not exist. `locate` (its default text form), `related`, `get_entities`, `run_cypher` and the other read tools then failed with FalkorDB's `Invalid graph operation on empty key`, which gives an agent nothing to act on. They now answer with the hint `auryn_status` gives, which names the recovery step (`index_repository(path='.')`, or `list_graphs` when it is exposed). Only the JSON form of `locate` handled this before.
+- **Rust: a path call binds a project free function only when its leading segment names project code.** `fs::write(..)`, `env::var(..)` or `PH::make()` used to fall back to any project function with the same name (`tests::write`, `widgets::make`), whatever the path said. The path's leading segment now decides, as it already did for external placeholders. `crate::` or a project module (`util::sub::helper()`, `crate::util::helper()`) keeps functions whose module path fits the written one, or at a crate root, never ones inside differently named inline modules (`other::sub::helper`); `crate::f()` keeps crate-root functions only. `self::f()` and `super::f()` keep every same-named project function. All of these prefer the caller's own crate over another workspace crate's same-named function. A workspace crate (`native_deps::util::build()`) keeps that crate's functions whose module path fits the rest of the path; anything else, including `othercrate::util::helper()` when the project has a `util` module, goes to the external path, so `fs::write` becomes `extern://rust/fs::write`. A `use` alias of project code is spelled out first (`use crate::util as u; u::helper()`, `use crate as c; c::f()`, `use dep::util as u` for a workspace crate `dep`). A fully qualified `<T as Trait>::f()` no longer becomes a placeholder named after the whole `<..>` text. On FalkorDB this removes 98 wrong internal CALLS edges, and internal-edge precision against rust-analyzer goes from 0.941 to 0.950 with recall unchanged. On an incremental resync, each such call is re-resolved when the project gains or loses what decided it, even when it was dropped or bound to a fallback: each callable records the module and function names its path calls were decided by (an internal `_resolution_refs` property), and adding or removing a module, removing a type, adding or removing a workspace crate, or adding a free function, of one of those names pulls the caller; adding a module or type also re-resolves callers on an `extern://rust/<name>::..` placeholder, and adding a function to a workspace crate re-resolves callers of that crate's matching placeholders. Not followed: a function re-exported by `pub use` (`util::f()` for `pub use self::inner::f` in `util`) is not bound to it, and may stay unbound or fall back to a same-named crate-root function.
+- **Rust: a bare call routed through a local `let` binding no longer edges to a same-named project function (#934).** A `let callback = …; callback();` (and `if/while let`, `for`, `match` arms, let-chains, closures, block-local items) shadows a project function of the same name; the call now counts as unresolved instead of a false `CALLS` edge. A block-level `use crate::f` that provably names an authored crate-entry function restores a static edge. Extends #924 to local scopes.
+- **Rust: a foreign impl no longer attaches to a same-named project type through a nested `use` group (#936).** `use std::{collections::{BTreeMap as Map}}` was only partially expanded, so the alias failed to bind and `impl Trait for Map` picked up `IMPLEMENTS`/`HAS_METHOD` edges on an unrelated project struct named `Map`. The whole `use` tree is now flattened to qualified paths (aliases, absolute `::` prefixes, grouped `self`, globs), with malformed entries dropped so valid siblings still resolve.
+- **Rust and C#: a resync without rust-analyzer / Roslyn no longer rebuilds the fast graph.** When
+  the deep tool couldn't run, the deep phase fell back to a full tree-sitter recompute even when the
+  graph already was that fast pass at the same commit -- on every resync of a machine without the
+  tool. It re-parsed the project, rewrote every `extern://` placeholder (outside the project's id
+  prefix, so always counted new) and deleted and re-created the cargo `DEPENDS_ON` edges. It now
+  leaves the graph alone, as Go, Java, C++ and TypeScript already did. On FalkorDB an unchanged-tree
+  Rust deep phase drops from 39 write and 43 read queries to 0 writes and 4 reads (1.6 s → 0.6 s),
+  and the ingest log stops reporting `+892 nodes, +393/-4 edges` for a tree that didn't change.
+- **Rust: a turbofish path call no longer binds to the caller's own method.** `Vec::<u8>::new()`
+  parsed its owner (`Vec::<u8>`, a generic type) to no qualifier, which resolution reads as
+  `Self::`, so inside `impl Pool` it became a call of `Pool::new`. The owner's type arguments are
+  now dropped: the call resolves against `Vec` (a project type's method, or a `Vec::new`
+  placeholder with no `::<u8>` in its id). On FalkorDB this removes 24 wrong `CALLS` edges (e.g.
+  `Graph::get_label_id_mut -> Graph::new` for `VersionedMatrix::<bool>::new`), resolves ones such as
+  `Matrix::<bool>::new` to `Matrix::new`, and folds 15 turbofish placeholder ids into their plain form.
+- **Rust: the SCIP deep pass no longer attributes a nested `fn`'s calls to the enclosing function (#935).** The fast parse skips block-local named functions and the Rust deep pass is un-gated, so a rust-analyzer reference inside a nested `fn` resolved against the enclosing (or a same-line) indexed function, adding a false `CALLS` edge. The parser now records each nested function's byte span and the shared resolver drops references contained in one before caller attribution; outer macro and generic calls stay eligible. Completes #924 for SCIP-derived edges.
+- **Rust incremental: moving a methodless impl no longer leaves a stale `IMPLEMENTS` edge.** Editing
+  `impl Marker for Pool {}` into `impl Marker for Other {}` kept `Pool IMPLEMENTS Marker` when `Pool`'s
+  own file was not re-synced. The read-back now claims every impl edge the edited file authored.
+- **Rust method IDs distinguish specialized impls.** Written receiver reference qualifiers and
+  generic arguments distinguish impl methods with the same name and signature, so `Slot<u8>::read`
+  and `Slot<String>::read` are two nodes (`..method.read()#impl=%3Cu8%3E`) and each caller reaches
+  only the body for the arguments it spells. The arguments are keyed as written, so two different
+  types brought into scope under the same spelling (`a::Foo` and `b::Foo` in `Slot<Foo>`) still
+  share an id. Ambiguous specialized calls stay unresolved in fast mode. Rust-analyzer can recover
+  their edges during a deep ingest. An incremental resync re-decides an untouched caller when a
+  candidate is added, removed, re-identified or reshaped: a caller bound to a sibling is found by its
+  `CALLS` edge, one left unresolved records the tie (`Slot::read`) in its internal resolution refs
+  (`_resolution_refs`), and a method call on a receiver of unknown type records its name
+  (`*::read`), since every project method of that name decides it. An existing graph picks up the
+  new IDs as their files change; to refresh them all at once, `auryn forget` the repo (this drops its
+  graph, embeddings included) and ingest it again with its original options.
+- **Rust: a call to an external type's method no longer loses its edge when the type is named two
+  ways.** `Arc::clone(&a)` made its `extern://rust/Arc::clone` placeholder a `Function` and
+  `self.a.clone()` made the same id a `Method`; the node is written once, so the call site whose
+  label lost missed it in the writer's endpoint `MATCH` and its `CALLS` edge was skipped (the
+  "had a missing endpoint" warnings). A path call's placeholder is now a `Method` when the segment
+  before the name is a type (capitalized, or a primitive such as `u64`) and a `Function` only when
+  it is a module (`std::mem::swap`). On FalkorDB this restores 26 `CALLS` edges and clears every
+  missing-endpoint warning of the Rust pass.
+- **`auryn_status` says why a project is stuck at `fast` depth.** When a deep tool can't run
+  (rust-analyzer not installed as a rustup component, scip-go not on PATH, scip-clang not opted
+  in, no .NET SDK for Roslyn, ...) the project stays at `depth="fast"`, but the reason only went to
+  the ingest log -- or, for the default async deep pass, to `~/.auryn/run/deepen/daemon.log` -- and
+  the status note told agents a deep pass was "usually still landing -- poll auryn_status". Rust,
+  Go, Java, C++, TypeScript and C# now record the tool's message on the Project
+  (`deep_unavailable`), stamped with the commit the pass was tried at (`deep_unavailable_sha`). Go
+  also records the per-module scip-go errors when no module indexed, or when only some did (the
+  partial result also stays `fast`), and a standalone Roslyn sync records the reason on the Project
+  its fallback creates. While the project is `fast` and still at that commit, the note lists it under
+  `deep_unavailable`. When every shallow project has one, it says `fast` is final until the tool is
+  fixed, instead of asking to poll. A reason from an earlier commit is ignored, and each new deep
+  attempt (through `ingest`, or a standalone Roslyn `sync`) clears the reason its own language
+  recorded at that commit, so a re-index whose deep pass is still running -- at a new commit or the
+  same one -- keeps the poll wording. Other languages of the project keep theirs.
+- **A no-op resync is nearly free (#928).** Re-syncing an unchanged tree read about as many
+  records as a cold ingest and issued ~200 queries that changed nothing. With the built-in hooks it
+  now writes nothing and reads a few dozen records (on the benchmark corpus: 215 → 0 write queries,
+  ~23,000 → 47 records read), and a one-commit resync reads ~37% fewer records. Built-in post hooks
+  declare themselves `pure` and are skipped when nothing they read changed since they last fully
+  succeeded: the tree, the source filter, the hook set, versions and code, the graph's node/edge
+  totals and its indexes. A property-only edit by a writer other than Auryn isn't detected; use
+  `--force-hooks` (or `AURYN_FORCE_HOOKS=1`) to run the selected hooks anyway. Local and third-party
+  hooks still run every time unless they declare `pure=True`, and a pure hook ordered after one that
+  isn't runs too. The stale-language check is an index seek on this project's own Project node: it
+  no longer scans every node, and another repo's C/C++ nodes no longer trigger this repo's cleanup.
+  Schema setup creates only missing indexes, and the git-info purge skips its deletes when there's
+  nothing to purge. The docker, ORM and gRPC hooks now report a database or listing failure instead
+  of returning an empty result. No graph schema change.
+- **Embedded mode now works on Ubuntu 22.04, Debian 12, RHEL 9 and Amazon Linux 2023.** The
+  `embedded` extra now requires `falkordblite>=0.13.1`. It ships `manylinux_2_34` wheels and
+  bundles FalkorDB's RHEL 9 module, which needs glibc 2.34 instead of 2.39. Before that release,
+  pip fell back to building from source on these distros, and the embedded server then failed to
+  load (`GLIBCXX_3.4.31 not found`). An older falkordblite that is already installed is upgraded on
+  first use (same opt-out as auto-install, `AURYN_AUTO_INSTALL=0`), or kept with a warning naming the upgrade.
+- **Go functions are reachable by id again.** A Go function's id ends in `()` (`…/go.func.Handler()`),
+  and symbol lookup dropped a trailing `()` before matching ids, so `related`, `path_between` and
+  `ask` answered "no symbol" for the exact id `locate` had just returned. The id is now matched as
+  given first.
+- **One bad value or filename no longer takes down an ingest.** Follow-up to #921. A file whose
+  name isn't valid UTF-8 (possible on Linux, and in any git tree) crashed the *whole* ingest with
+  `UnicodeEncodeError` (every language, exit 1). Such a file is now skipped, with a warning naming
+  it, since no graph string can hold the name. This covers the full listing, incremental change sets
+  (`git diff` prints the name raw under `core.quotePath=false`) and the tree materialized for deep passes. Separately, a row-level bad value (NaN, +/-inf, a lone
+  surrogate) made FalkorDB reject the whole batched write, dropping a whole language. The batch is
+  now split to isolate the bad row, like the #857 timeout split, and only that row is skipped, with
+  a warning naming its id. Errors raised while a query runs (such as a map-valued property, which is
+  an ingestor bug) still fail loudly. No cost on the happy path.
+- **Incremental resync no longer misses files with non-ASCII names.** Under git's default
+  `core.quotePath`, `git diff` printed `café.ts` as `"caf\303\251.ts"`, which failed the suffix match,
+  so edits to such a file were silently never resynced (only a full re-ingest picked them up). Change
+  sets now come from `git diff -z` / `git ls-files -z`, which print names unquoted.
+- **Rust: a bare call through a parameter no longer resolves to a same-named function (#924).** In
+  `fn dispatch(callback: impl Fn()) { callback(); }` the fast pass used to emit a false `CALLS` edge to
+  a project `fn callback()`. Function and closure parameters (including destructured and `r#` raw
+  identifiers) now shadow project functions; the call counts toward `unresolved_calls` instead.
+  Qualified calls (`crate::callback()`) still resolve. Calls inside a nested `fn` are no longer
+  attributed to the enclosing function.
+- **A NUL character in source no longer drops a whole language from the graph (#921).** A
+  literal U+0000 in any string Auryn writes (for example a NUL byte inside a TypeScript template
+  literal) made FalkorDB reject the batch with `Failed to parse query parameter 'rows' value`, so
+  every node of that language went missing. `GraphWriter._write` now replaces U+0000 with U+FFFD
+  in every string parameter it writes (one character for one, so character offsets stay aligned).
+  Fingerprints are still computed from the raw properties, so a resync stays a no-op. Limits: a
+  node or edge whose key (id) holds a NUL is skipped with a warning rather than written, since the
+  replaced id could match a different node; and read-only queries (`ro_query`) are unchanged.
+- **Rust: an untyped receiver no longer sends std method calls to a same-named project method (#919).**
+  The fast pass took the only project method with a call's name and arity as its target when the
+  receiver's type was unknown (a `let` binding, or a chain like `xs.iter().map(f)`), so on a real
+  repo every `.map(` became a caller of the one project `map`, every `set.insert(x)` a caller of
+  the one project `insert`, and so on. A std method with the same name and arity (`Option::map`,
+  `Iterator::sum`, `HashSet::insert`, `Mutex::lock`, `RefCell::borrow`, ...) is now a second
+  candidate, so such a call is ambiguous: no edge, counted in `unresolved_calls`, left to the deep
+  pass. A project method whose arity no std method of that name takes (`t.iter(a, b, c)`) still
+  resolves. On FalkorDB this drops 1,066 of 14,960 `CALLS` edges; 39 of 40 sampled were wrong.
+- **`related`, `path_between` and `get_entities` name the file of Rust, Go, Java, C++ and C# symbols (#920).**
+  These ingestors store no `file_path` on a symbol (the `File` that `DEFINES` it is where it lives),
+  and only `locate`/`get_context` and call-site evidence looked it up, so a traversal answered with uncitable nodes and
+  `get_entities(ids, ["file_path"])` came back without the field the tool's own docs suggest. The
+  traversal center, every `related`/callers/callees node, every path node and `get_entities` (whole records, or a
+  field list naming `file_path`) now carry it, from the same lookup `locate` uses.
+- **The file lookup is ~1,000x faster on big graphs.** Its containment fallback ran as an `OPTIONAL
+  MATCH` over a variable-length pattern, which FalkorDB plans as an All Node Scan of the far end
+  per input node: 4.2 s for 242 symbols on FalkorDB's own repo, paid by every `locate` and call-site
+  evidence lookup. It now runs as a plain `MATCH`, only for symbols the `DEFINES` step didn't place:
+  3 ms, same answers.
 - **Rust: methods in `impl LocalTrait for other_crate::Type` blocks get nodes** (#861). They
   used to vanish — unsearchable bodies, diffs inside them mapping to no function, and (after
   #859) the deep pass retiring their call edges with nothing to re-point at. They now land on a
@@ -40,9 +457,11 @@ All notable changes to Auryn are documented here. The format is based on
   unchanged.
 
 ### Changed
-- **BREAKING (MCP output): the traversal tools return compact text by default**, not JSON. A
-  client that parses the old structured records must pass `format="json"` to `who_calls`,
-  `callees`, `impact_of`, `trace_entrypoint`, `locate` and `get_context` to get the full-record
+- **Third-party notices for the viewer's VivaGraphJS bundle.** The full licenses of the libraries
+  bundled into `vivagraph.min.js` (ngraph.*, w-gl, amator) now ship next to it in `auryn-core`, a new
+  `THIRD_PARTY_NOTICES.md` lists the vendored code, and the README credits VivaGraphJS by Andrei Kashcha.
+- **BREAKING (MCP output): `locate` returns compact text by default**, not JSON. A client that
+  parses the old structured records must pass `format="json"` to `locate` to get the full-record
   view back. Interactive agents get the cheaper compact text automatically.
 - Relicensed the project from the Server Side Public License (SSPL-1.0) to the
   **MIT License**. MIT covers Auryn's own code in the repository and all subsequent
@@ -54,6 +473,18 @@ All notable changes to Auryn are documented here. The format is based on
   every other command; they used to connect to `localhost:6379`. Pass
   `--host localhost --port 6379` for the old behaviour. A `--port`, `--username`, `--password`
   or `--ssl` given without `--host` is now an error instead of being applied to that default.
+
+### Removed
+- **BREAKING (MCP): the superseded call-graph verbs `who_calls`, `callees`, `impact_of`,
+  `trace_entrypoint` and `get_context` (#916).** Each was a strict special case of the
+  edge-agnostic `related` / `path_between`, which answer the same questions over any edge type
+  (including the new `IMPLEMENTS` bridge). `AURYN_MCP_TOOLS=all` now adds only the natural-language
+  `ask` tool plus the graph-admin tools. Migrate: `who_calls(x)` → `related(x, direction="in",
+  edge_types=["CALLS"])`, `callees(x)` → `related(x, direction="out", edge_types=["CALLS"])`,
+  `impact_of(x)` → `related(x, …, edge_types=["CALLS","DEPENDS_ON","READS","WRITES","REFERENCES"])`,
+  `trace_entrypoint` / `get_context` → `path_between` / `related` + `get_entities`.
+- The ablation-only `AURYN_SURFACE` surfaces (`evidence`, `prototype`) (#916). The default
+  `combined` behavior is now the only surface.
 
 ## [0.1.0] — Initial public release
 

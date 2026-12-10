@@ -25,6 +25,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Protocol
 
+from auryn.core import http_seam
 from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.ingestors.python import ids
 from auryn.ingestors.python.raw_model import RawAttribute, RawCall, RawClass, RawFunction, RawModule
@@ -489,6 +490,8 @@ def _resolve_scope_calls(
     external_nodes: list[GraphNode] = []
     unresolved_calls: list[str] = []
     for call in calls:
+        if call.http_url:
+            continue  # an HTTP call -> a CALLS_API edge below, not a plain CALLS to requests/httpx (mirror C#)
         res = _resolve_call(call, ctx, scope_locals)
         if res is None:
             if ctx.oracle is not None and call.is_simple_name:
@@ -519,6 +522,28 @@ def _resolve_scope_calls(
         if site_code:  # a Module/Package caller has no `source` to cut sites from: carry them here
             edge_props["site_code"] = [f"{ln}:{site_code[ln]}" for ln in kept if ln in site_code][:_MAX_SITE_CODES]
         call_edges.append(GraphEdge("CALLS", caller_label, {"id": caller_id}, to_label, {"id": to_id}, edge_props))
+    # HTTP-client calls (`requests.post(url)` ...) -> a route-keyed APIEndpoint placeholder the
+    # http-endpoints hook resolves to the handler (ADR 0006). Caller-side, like CALLS; the placeholder
+    # id (extern://http/...) is deduped through the same emitted_externs set as symbol externs.
+    seen_api: set[str] = set()
+    for call in calls:
+        if not call.http_url:
+            continue
+        route = http_seam.normalize_route(call.http_url)
+        if not route:
+            continue
+        method = (call.http_method or "GET").upper()
+        endpoint_id = http_seam.endpoint_placeholder_key(method, route)
+        if endpoint_id not in ctx.idx.emitted_externs:
+            ctx.idx.emitted_externs.add(endpoint_id)
+            external_nodes.append(GraphNode("APIEndpoint", {"id": endpoint_id}, {
+                "name": f"{method} {route}", "route": route, "http_method": method,
+                "resolved": False, "provenance": "http-derived"}))
+        if endpoint_id not in seen_api:
+            seen_api.add(endpoint_id)
+            call_edges.append(GraphEdge("CALLS_API", caller_label, {"id": caller_id},
+                                        "APIEndpoint", {"id": endpoint_id},
+                                        {"resolution": "name", "provenance": "http-derived"}))
     return call_edges, external_nodes, unresolved_calls
 
 
