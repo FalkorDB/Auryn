@@ -19,7 +19,8 @@ with coverage, keeps the map fresh.
     nearest callers in the graph -- a new call path (`f` now calls new `g`) is found the same way;
   * a change outside any function (module-level code, a Go `var` initializer): the tests that
     cover any function of that file;
-  * a changed file the graph does not index and that is not documentation (config, build, data):
+  * a changed file the graph does not index and that is not documentation, licensing, git or
+    lint/format configuration (so config, build, data):
     the tests under its folder, or every test (`run_all`) for one at the top of the repository.
 
 It also reports `uncovered`: changed functions no test runs, for a missing-tests alert.
@@ -47,6 +48,14 @@ _STATIC_DEPTH = 8  # CALLS hops searched back from a changed function no test co
 # Paths whose change cannot change a test's outcome.
 _DOC_SUFFIXES = (".md", ".rst", ".txt", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".pdf")
 _DOC_DIRS = ("doc/", "docs/")
+# Files read by git, licensing and linters/formatters, never by a test run.
+_NON_CODE_NAME = re.compile(
+    r"^(LICEN[CS]E|COPYING|NOTICE|AUTHORS|CODEOWNERS)([.-].*)?$"
+    r"|^\.git(ignore|attributes|-blame-ignore-revs)$|^\.mailmap$|^\.editorconfig$"
+    r"|^\.golangci\.(ya?ml|toml|json)$|^\.pre-commit-config\.ya?ml$|^\.flake8$|^\.?pylintrc$"
+    r"|^\.?ruff\.toml$|^\.(eslint|prettier|stylelint|markdownlint|yamllint)(rc)?(\..*)?$"
+    r"|^\.codespellrc$|^\.clang-(format|tidy)$|^\.rubocop\.ya?ml$|^\.swiftlint\.ya?ml$|^\.?rustfmt\.toml$|^clippy\.toml$",
+    re.IGNORECASE)
 
 # Every query that writes runs with this timeout (ms), like the ingest writes (#857).
 _WRITE_TIMEOUT_MS = 30_000
@@ -324,7 +333,9 @@ class Selection:
 
 
 def _is_doc(path: str) -> bool:
-    return path.lower().endswith(_DOC_SUFFIXES) or path.startswith(_DOC_DIRS)
+    """Documentation, licensing, git and lint/format configuration: no test can depend on it."""
+    return (path.lower().endswith(_DOC_SUFFIXES) or path.startswith(_DOC_DIRS)
+            or bool(_NON_CODE_NAME.match(path.rsplit("/", 1)[-1])))
 
 
 _NOT_CODE = re.compile(r"^\s*(//.*|#.*|/\*.*|\*.*|)$")

@@ -120,7 +120,11 @@ def test_selection_for_a_diff(graph, tmp_path):
     (root / "pkg" / "lib.py").write_text(LIB)
     # a file the graph does not index and that is not documentation: run everything
     assert picked({"setup.cfg": [(1, 1)]})[1].run_all == ["setup.cfg"]
-    assert picked({"README.md": [(1, 1)]})[1].run_all == []
+    for path in ("README.md", "LICENSE", "LICENSE.txt", ".gitignore", "sub/.gitignore", ".golangci.yml",
+                 ".pre-commit-config.yaml", ".flake8", ".eslintrc.json", "ruff.toml"):
+        assert picked({path: [(1, 1)]})[1].run_all == [] and not picked({path: [(1, 1)]})[0], path
+    for path in ("Makefile", "pyproject.toml", "go.mod", "tox.ini"):
+        assert picked({path: [(1, 1)]})[1].run_all == [path], path
     # one under a folder: the tests under that folder
     tests, sel = picked({"pkg/tests/data/graph.csv": [(1, 1)]})
     assert (len(tests), sel.run_all) == (2, [])

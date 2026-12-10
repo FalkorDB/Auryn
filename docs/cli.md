@@ -250,7 +250,9 @@ you ran; the other tests keep theirs. `COVERS` edges outlive a resync.
 The tests a diff needs (same `--base/--head/--staged` as `impact`): tests that `COVERS` a changed
 function, changed and new tests, the tests known to run the nearest callers of a changed function
 no coverage has seen, the tests of a file whose module-level code changed, and the tests under the
-folder of a changed config/data file (every test for one at the top of the repository). Prints one
+folder of a changed config/data file (every test for one at the top of the repository); docs,
+licence files, `.gitignore`/`.gitattributes` and lint/format configs (`.golangci.yml`,
+`.pre-commit-config.yaml`, `.flake8`, `ruff.toml`, `.eslintrc*`, ...) select nothing. Prints one
 test id per line, or `--json` with each test's reasons; `--fail-on-uncovered` exits 2 when the change
 touches a function no test runs.
 
