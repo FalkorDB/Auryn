@@ -52,6 +52,9 @@ _ID_BOUNDARY = frozenset("/.#:(")
 # documented type: that is `Self::close` / `#close`. (Dokka, DocC and C# crefs see members.)
 _MEMBER_NEEDS_PATH = frozenset({"rust", "java"})
 _MEMBER_LINK_LABELS = frozenset({"Method", "Field", "EnumMember", "Property"})
+# The languages whose doc links name one another's symbols: Kotlin and Java share the JVM; Rust links and
+# calls C (a `#define` macro, an FFI function), and C++ includes C.
+_SHARED_DOC_LANGUAGES = (frozenset({"java", "kotlin"}), frozenset({"c", "cpp", "rust"}))
 # The edges along which a type inherits its supertypes' members: javadoc resolves `#nullSafe()` in a
 # subclass to the superclass's method, rustdoc `Self::next` to a trait's provided method.
 _INHERITS = ("EXTENDS", "IMPLEMENTS", "EMBEDS")
@@ -127,7 +130,7 @@ class CommentLinks:
         member may be inherited from, and the files of the candidates the scope rule may have to rank."""
         _load_heirs(writer, schema, containers, _supertype_ids(self.tried, symbols, containers))
         wanted = [i for i in _file_ids(self.tried, symbols, containers) if i not in self.files]
-        self.files.update(_symbol_files(writer, schema, wanted))
+        self.files.update(symbol_files(writer, schema, wanted))
 
     def resolve(self, symbols, containers: Containers) -> Iterator[tuple[CommentLink, list[Candidate], str, int]]:
         """Yield each link with its targets, how they matched and how many distinct symbols that is."""
@@ -151,7 +154,7 @@ def read_links(writer: GraphWriter, schema: Schema, owners: Owners, commented, o
     imports = _file_imports(writer, schema, owners) if links else {}
     files: dict[str, str] = {}
     if imports:
-        files = _symbol_files(writer, schema, sorted({link.src for link in links if not link.own_member}))
+        files = symbol_files(writer, schema, sorted({link.src for link in links if not link.own_member}))
         links = _through_imports(links, files, imports)
     return CommentLinks(links, [v for link in links for v in _variants(link)], files)
 
@@ -257,9 +260,23 @@ def _through_imports(links: list[CommentLink], files: dict[str, str],
 def _named(link: CommentLink, symbols) -> list[Candidate]:
     """The symbols of the link's project with its name, in its exact case (every language with doc
     comments is case-sensitive: `{@link Number}` is not the constant `NUMBER`) -- the documented symbol
-    included: a type's doc often names the type itself, and that link resolves to it (no edge for it)."""
-    return [c for c in symbols.get(link.proj, {}).get(link.name.lower(), [])
-            if c.name == link.name and (not link.macro or c.label == "Macro")]
+    included: a type's doc often names the type itself, and that link resolves to it (no edge for it).
+    Only symbols of a language the link's language can name are candidates, and a written parameter list
+    narrows them to the overloads it names at every scope searched."""
+    found = [c for c in symbols.get(link.proj, {}).get(link.name.lower(), [])
+             if c.name == link.name and (not link.macro or c.label == "Macro") and _may_link(link.src, c.id)]
+    return _by_signature(found, link.params)
+
+
+def _language(node_id: str) -> str:
+    return node_id.split("://", 1)[0]
+
+
+def _may_link(src: str, candidate: str) -> bool:
+    """Whether a doc comment in `src` can name `candidate`: the same language, or one of the groups whose
+    doc links reach each other's symbols (Kotlin and Java; Rust, which calls and links C, and C/C++)."""
+    a, b = _language(src), _language(candidate)
+    return a == b or any(a in group and b in group for group in _SHARED_DOC_LANGUAGES)
 
 
 def _pool(link: CommentLink, symbols, containers: Containers,
@@ -384,7 +401,7 @@ def _file_ids(links: list[CommentLink], symbols, containers: Containers) -> list
     return sorted(ids)
 
 
-def _symbol_files(writer: GraphWriter, schema: Schema, ids: list[str]) -> dict[str, str]:
+def symbol_files(writer: GraphWriter, schema: Schema, ids: list[str]) -> dict[str, str]:
     """The source file of each symbol: its own `file_path` (or `file`), the File that DEFINES it -- the
     first path in order when several do, as core.graph_queries places a node -- or the nearest container
     with one."""
@@ -517,19 +534,16 @@ def _signature_start(node_id: str) -> int | None:
 
 
 def _by_signature(pool: list[Candidate], params: tuple[str, ...] | None) -> list[Candidate]:
-    """The overloads a link's parameter list names: those whose id ends in the same parameter types, else
-    those with as many parameters, else (no list, or ids that spell none) the whole pool. A link written
-    as a call (`expression()`) names a callable, not a same-named module or type."""
-    if params is None or len(pool) < 2:
+    """The overloads a link's parameter list names: those whose id ends in the same parameter types. None
+    when the link names no list or no candidate's id spells one, so the whole pool stays. A written list
+    that no candidate matches names nothing, even when it is the only overload in view. A link written as
+    a call (`expression()`) names a callable, not a same-named module or type."""
+    if params is None:
         return pool
-    pool = [c for c in pool if _signature_start(c.id) is not None] or pool
-    signatures = {c.id: signature_key(c.id[start + 1:-1]) for c in pool
-                  if (start := _signature_start(c.id)) is not None}
-    for same in (lambda sig: sig == params, lambda sig: len(sig) == len(params)):
-        chosen = [c for c in pool if c.id in signatures and same(signatures[c.id])]
-        if chosen:
-            return chosen
-    return pool
+    signed = [(c, start) for c in pool if (start := _signature_start(c.id)) is not None]
+    if not signed:
+        return pool
+    return [c for c, start in signed if signature_key(c.id[start + 1:-1]) == params]
 
 
 def _shared_scope(a: str, b: str) -> int:

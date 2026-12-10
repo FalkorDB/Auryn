@@ -153,7 +153,9 @@ def explore(graph, query: str, budget: int | None = None, roots=()) -> str:
     """The explore answer for `query`: the compact map, then the source of what it names."""
     try:
         empty = not graph.ro_query("MATCH (n:Entity) RETURN 1 LIMIT 1", timeout=gq.DEFAULT_QUERY_TIMEOUT_MS).result_set
-    except Exception:  # a graph that was never written has no key at all
+    except Exception as e:
+        if "empty key" not in str(e).lower():  # a graph never written has no key; a failed query is an error
+            raise
         empty = True
     if empty:
         return ("this graph is empty: the repo isn't indexed, so answer with Read/Grep here "
@@ -878,19 +880,28 @@ def _declaration_lines(lines: list[str], cap: int) -> int:
     return min(cap, len(lines))
 
 
+# A comment opening before a stored line on its disk line: `#` (not a Rust `#[attribute]`), `//`, `/*`, a
+# `--` that starts a word (SQL, Lua, Haskell; not a C decrement `i--`), `<!--`.
+_COMMENT_OPEN = re.compile(r"#(?!\[)|//|/\*|(^|\s)--|<!--")
+
+
 def _same_line(mine: str, theirs: str, first: bool, last: bool) -> bool:
     """Whether a stored source line is still the disk's line. An ingestor stores a definition from
     its first token to its last, so the stored first line can be the END of the disk's line
     (`({` of `const ChatInterface = ({`, an unindented `def`) and the last line its START (`}` of
-    `};`); what's shown is always the disk's whole line."""
+    `};`); what's shown is always the disk's whole line. What comes before the stored text must be
+    code: a definition commented out (`# def f(): 1`) is no longer the definition."""
     a, b = mine.strip(), theirs.strip()
     if a == b:
         return True
     if not a:
         return False
     if first and last:
-        return a in b
-    return (first and b.endswith(a)) or (last and b.startswith(a))
+        at = b.find(a)
+        return at >= 0 and _COMMENT_OPEN.search(b[:at]) is None
+    if first:
+        return b.endswith(a) and _COMMENT_OPEN.search(b[: -len(a)]) is None
+    return last and b.startswith(a)
 
 
 class _Rendered(NamedTuple):

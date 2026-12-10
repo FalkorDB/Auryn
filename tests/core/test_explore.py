@@ -219,8 +219,27 @@ def test_a_body_stored_from_its_start_column_matches_disk(graph, repo):
 def test_only_a_bodys_first_and_last_line_may_be_part_of_the_disk_line():
     assert explore._same_line("({", "const Panel = ({", True, False)
     assert explore._same_line("}", "};", False, True)
+    assert explore._same_line("def f(): return 1", "def f(): return 1  # note", True, True)
     assert not explore._same_line("return a;", "return b;", False, False)
     assert not explore._same_line("({", "const Panel = ({ x", True, False)
+
+
+def test_a_definition_commented_out_on_disk_is_stale_not_verified(graph, repo):
+    """`def total_cost(): return 42` is indexed, then commented out: the stored line is still inside the
+    disk's line, after the `# `, so it is not the definition any more."""
+    assert not explore._same_line("def total_cost(): return 42", "# def total_cost(): return 42", True, True)
+    assert not explore._same_line("({", "// const Panel = ({", True, False)
+    (repo / "pkg" / "cost.py").write_text("# def total_cost(): return 42\n")
+    graph.query("CREATE (:Function {id:'tc', name:'total_cost', qualified_name:'pkg.cost.total_cost', "
+                "file_path:'pkg/cost.py', line_start:1, source:$s})", {"s": "def total_cost(): return 42"})
+    text = explore.explore(graph, "total_cost", roots=[repo])
+    assert "⚠ pkg/cost.py changed since the last sync" in text
+    assert "def total_cost(): return 42" not in text
+
+
+def test_a_failing_query_is_an_error_not_an_empty_graph(graph):
+    with pytest.raises(RuntimeError, match="Query timed out"):
+        explore.explore(_Recording(graph, fail=True), "sanitize")
 
 
 def test_left_over_room_brings_cut_bodies_back_whole(graph, repo):

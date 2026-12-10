@@ -10,7 +10,8 @@ What the graph takes from the parse:
 - Link destinations, where the link is used: inline `[text](target)` and the reference forms (`[text][id]`,
   `[id][]`, `[id]`) through their `[id]: target` definition. Images are not links.
 - Imports in fenced code blocks (Python `from pkg.mod import Name`, `import pkg.mod`; JavaScript/TypeScript
-  `import { Name } from "..."`): an example that imports a symbol names exactly that symbol.
+  `import { Name } from "..."`): an example that imports a symbol names exactly that symbol, and a JS one
+  names it in the module it imports from.
 
 MkDocs syntax CommonMark does not know (Material's notes `!!! note`, collapsible `??? note` and content
 tabs `=== "Tab"`) holds Markdown indented four spaces under a marker line. A pre-pass dedents those bodies
@@ -175,8 +176,8 @@ def _imports(blocks: list[tuple[int, str, list[str]]], first: int, nxt: int) -> 
     """The names the fenced code blocks opening in lines `[first, nxt)` import, de-duplicated in order:
     Python `from pkg.mod import A, B as C` -> `pkg.mod.A`, `pkg.mod.B`; `import pkg.mod` -> `pkg.mod` (a
     single `import json` names a module, not this project's code, and is skipped); JavaScript/TypeScript
-    `import { A, B as C } from "./mod"` -> `A`, `B`, its list on one line or several (a JS module path is
-    a file, not a name).
+    `import { A, B as C } from "./mod"` -> `./mod::A`, `./mod::B`, its list on one line or several. The module
+    is kept as written, since a JS module path is a file (resolved against the document, by the stitch).
     A JS import from a package (`from "react"`, not `./`, `../` or an alias like `@/`) names that package's
     code, not this project's, and is skipped. A block with no info string is read as either. Relative
     (`from . import x`) and star imports name nothing resolvable."""
@@ -231,5 +232,5 @@ def _imports(blocks: list[tuple[int, str, list[str]]], first: int, nxt: int) -> 
                     if name.startswith("type "):
                         name = name[5:].strip()
                     if _IDENT.match(name):
-                        out.setdefault(name, None)
+                        out.setdefault(f"{m.group(2)}::{name}", None)
     return tuple(out)

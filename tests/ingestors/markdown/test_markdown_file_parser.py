@@ -216,7 +216,7 @@ def test_a_js_import_over_several_lines_names_each_of_its_names():
         "```\n"
     )
     (s,) = doc.sections
-    assert s.imports == ("Store", "save", "Row")
+    assert s.imports == ("./store::Store", "./store::save", "./rows::Row")
 
 
 def test_a_js_import_from_a_package_names_none_of_the_projects_code():
@@ -234,4 +234,4 @@ def test_a_js_import_from_a_package_names_none_of_the_projects_code():
     (s,) = doc.sections
     # not `buildRouter` or `Card`: another package's code; `@/` and `~/` are the project's path aliases.
     # Not `Local`: a default import's name is a local alias, not the name the module exports.
-    assert s.imports == ("helper", "up", "Button", "tool")
+    assert s.imports == ("./local::helper", "../up::up", "@/components/Button::Button", "~/lib/tool::tool")

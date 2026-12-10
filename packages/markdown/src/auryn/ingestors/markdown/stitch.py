@@ -13,7 +13,9 @@ the symbol's own project (a shared graph holds many repos), with the matching ru
   or a capital (`charge_card`, `placeOrder`, `Money`). Prose puts plain words in backticks (`kind`,
   `origin`, `build:`) for property and config keys. Modules and packages match by qualified name only.
 - An import in a code example (`from app.billing import Billing`): the symbol at its full path, else the
-  one with its last name inside the module it is imported from, when that is one of the project's own.
+  one with its last name inside the module it is imported from, when that is one of the project's own. A
+  JavaScript import (`import { Widget } from '../ui/widget'`) names the `Widget` of that module, resolved from
+  the document; a module the project lacks, or a path alias, names nothing.
 - A path: a relative link to a code file (`[billing](../src/billing.py)`) or a code span holding one
   (`src/billing.py`) MENTIONS that file; a link with a line fragment (`billing.py#L40`, `#L40-L52`)
   MENTIONS the innermost symbol holding all those lines instead, and the file when no one symbol does.
@@ -153,13 +155,16 @@ _LINE_QUERIES = _line_queries()
 @dataclass
 class _Ref:
     """One name the documents of a project write as code: the placeholder that stands for it until it
-    resolves, and every mention of it -- (order, document label, document id, text, via)."""
+    resolves, and every mention of it -- (order, document label, document id, text, via). A JavaScript
+    import names its symbol in one module: `module_files` are the project's files that module is (none
+    when it is not one of them), and the name is only that module's."""
 
     proj: str
     name: str
     call: bool
     imported: bool = False  # named by an import in a code block: explicit, so no shape filter
     mentions: list[tuple[int, str, str, str, str]] = field(default_factory=list)
+    module_files: frozenset[str] | None = None
 
 
 # A name that keeps its placeholder, by placeholder id: the name, how many distinct symbols matched it, and
@@ -207,7 +212,7 @@ def stitch(writer: GraphWriter) -> dict | None:
     # Each edge keeps its position in the documents: when two references reach one target, the first one
     # is recorded.
     order = itertools.count()
-    found, refs = _document_names(writer, docs, owners, order)
+    found, refs = _document_names(writer, schema, docs, owners, order)
     links = doc_links.read_links(writer, schema, owners, commented, order)
 
     # One batched lookup of every name, then the containers of the candidates whose match depends on them.
@@ -217,7 +222,8 @@ def stitch(writer: GraphWriter) -> dict | None:
     links.load(writer, schema, symbols, containers)
     outcome = {"resolved": 0, "linked_to_several": 0, "kind_off": 0, "ambiguous": 0, "external": 0,
                "not_found": 0}
-    unresolved = _reconcile(refs, symbols, containers, found, outcome)
+    unresolved = _reconcile(refs, symbols, containers, _module_symbol_files(writer, schema, symbols, refs),
+                            found, outcome)
     links_outcome = _doc_comment_links(links, symbols, containers, found, unresolved)
     placeholders = _placeholders(writer, schema, unresolved, found, outcome)
 
@@ -252,7 +258,7 @@ def _documents(writer: GraphWriter) -> list[tuple[str, str, str, list, list, lis
     return out
 
 
-def _document_names(writer: GraphWriter, docs, owners: Owners,
+def _document_names(writer: GraphWriter, schema: Schema, docs, owners: Owners,
                     order) -> tuple[list[tuple[int, GraphEdge]], dict[str, _Ref]]:
     """The edges the documents' links and paths make directly, each with its position, and every name
     they write as code, by placeholder id."""
@@ -264,7 +270,7 @@ def _document_names(writer: GraphWriter, docs, owners: Owners,
         # Links first: `[`billing.py`](../src/billing.py)` names one file twice, and the link is the
         # explicit reference, so it is the one recorded.
         for href in links:
-            for target, how in _resolve_link(writer, href, path, proj, paths, owners):
+            for target, how in _resolve_link(writer, schema, href, path, proj, paths, owners):
                 found.append((next(order), edge(label, did, target, "link", how, href)))
         for span in spans:
             file_hit = _match_path(span.strip(), proj, paths) if " " not in span.strip() else None
@@ -276,11 +282,39 @@ def _document_names(writer: GraphWriter, docs, owners: Owners,
                 continue
             ref = refs.setdefault(_placeholder_id(proj, token[0]), _Ref(proj, token[0], token[1]))
             ref.mentions.append((next(order), label, did, span, "code_span"))
-        for name in imports:  # an import in a code block names one symbol by its module path
-            ref = refs.setdefault(_placeholder_id(proj, name), _Ref(proj, name, False))
+        for entry in imports:  # an import in a code block names one symbol by its module path
+            module, sep, name = entry.rpartition("::")
+            if sep:  # a JavaScript import names the module it comes from, which the document resolves
+                key, files = _module_files(module, path, proj, paths)
+                ref = refs.setdefault(_placeholder_id(proj, f"{key}::{name}"),
+                                      _Ref(proj, name, False, module_files=files))
+            else:
+                ref = refs.setdefault(_placeholder_id(proj, entry), _Ref(proj, entry, False))
             ref.imported = True
             ref.mentions.append((next(order), label, did, name, "import"))
     return found, refs
+
+
+_MODULE_SUFFIXES = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
+# A JavaScript path alias (`@/lib`, `~/lib`) has no base the document can resolve it against.
+_ALIAS_PREFIXES = ("@/", "~/")
+
+
+def _module_files(module: str, from_path: str, proj: str, paths) -> tuple[str, frozenset[str]]:
+    """The module a JavaScript import names, as the repo-relative path it resolves to (its placeholder's key),
+    and the project's files it is: the file itself, or `<module>.<ext>` or `<module>/index.<ext>`. A module
+    that resolves to no file, or an alias or a path with no document to resolve it from, is no file."""
+    if not from_path or module.startswith(_ALIAS_PREFIXES):
+        return module, frozenset()
+    resolved = resolve_path(from_path, module)
+    if resolved is None:
+        return module, frozenset()
+    wanted = {resolved} | {f"{resolved}{ext}" for ext in _MODULE_SUFFIXES} | {
+        f"{resolved}/index{ext}" for ext in _MODULE_SUFFIXES}
+    # Only a JavaScript or TypeScript file exports a JavaScript import's name: `./other.py` is no module.
+    files = {p for want in wanted for p, _label, _nid in paths.get(proj, {}).get(posixpath.basename(want), [])
+             if p == want and posixpath.splitext(p)[1] in _MODULE_SUFFIXES}
+    return resolved, frozenset(files)
 
 
 def _code_paths(writer: GraphWriter, owners: Owners) -> dict[str, dict[str, list[tuple[str, str, str]]]]:
@@ -353,7 +387,7 @@ def _match_path(text: str, proj, paths) -> tuple[str, str] | None:
     return hits.pop() if len(hits) == 1 else None
 
 
-def _resolve_link(writer: GraphWriter, href: str, from_path: str, proj: str, paths,
+def _resolve_link(writer: GraphWriter, schema: Schema, href: str, from_path: str, proj: str, paths,
                   owners: Owners) -> list[tuple[tuple[str, str], str]]:
     """The code a relative link to a code file MENTIONS, each target with how it matched. Links to
     documents are the producer's LINKS_TO; URLs leave the repo."""
@@ -369,26 +403,32 @@ def _resolve_link(writer: GraphWriter, href: str, from_path: str, proj: str, pat
         return []
     lines = line_range(fragment)
     if lines:
-        symbol = _innermost_symbol(writer, resolved, lines, proj, owners)
+        symbol = _innermost_symbol(writer, schema, resolved, lines, proj, owners)
         if symbol:
             return [(symbol, "line")]
     return [(hits.pop(), "path")]
 
 
-def _innermost_symbol(writer: GraphWriter, path: str, lines: tuple[int, int], proj: str,
+def _innermost_symbol(writer: GraphWriter, schema: Schema, path: str, lines: tuple[int, int], proj: str,
                       owners: Owners) -> tuple[str, str] | None:
-    """The smallest symbol of `proj` in file `path` holding all of `lines`, or None: a range no one
-    symbol holds links the file."""
+    """The smallest symbol of `proj` whose own file is `path` and that holds all of `lines`, or None: a range
+    no one symbol holds links the file. A symbol the walk reaches through a containment edge but that is
+    defined in another file (a Go method of a type in `path`, written in `ops.go`) is not one of its symbols."""
     lo, hi = lines
-    best: tuple[int, str, str] | None = None
     params = {"p": path, "lo": lo, "hi": hi, "labels": list(SYMBOL_LABELS)}
+    holding: dict[str, tuple[int, str]] = {}
     for q in _LINE_QUERIES:
         for nid, label, start, end in writer.ro_query(q, params).result_set:
             if nid is None or proj not in owners.of(str(nid)) or start is None or end is None:
                 continue
-            size = int(end) - int(start)
-            if best is None or size < best[0]:
-                best = (size, str(label), str(nid))
+            holding.setdefault(str(nid), (int(end) - int(start), str(label)))
+    if not holding:
+        return None
+    files = doc_links.symbol_files(writer, schema, sorted(holding))
+    best: tuple[int, str, str] | None = None
+    for nid, (size, label) in holding.items():  # first seen wins a tie, as the walk orders them
+        if files.get(nid, path) == path and (best is None or size < best[0]):
+            best = (size, label, nid)
     return (best[1], best[2]) if best else None
 
 
@@ -434,14 +474,14 @@ def _container_ids(refs, symbols) -> list[str]:
     return sorted(ids)
 
 
-def _reconcile(refs: dict[str, _Ref], symbols, containers: Containers, found: list[tuple[int, GraphEdge]],
-               outcome: dict[str, int]) -> _Unresolved:
+def _reconcile(refs: dict[str, _Ref], symbols, containers: Containers, files: dict[str, str],
+               found: list[tuple[int, GraphEdge]], outcome: dict[str, int]) -> _Unresolved:
     """Link each name the documents write to the symbols it matches, adding the edges to `found` and the
     counts to `outcome`; return the names that keep their placeholder."""
     all_kinds = _all_kinds()
     unresolved: _Unresolved = {}
     for pid, ref in refs.items():
-        pool, how = _candidates(ref, symbols, containers)
+        pool, how = _candidates(ref, symbols, containers, files)
         symbols_of, keys = symbol_keys(pool, containers)
         distinct = len(keys)
         if not 1 <= distinct <= MAX_LINKED_CANDIDATES:
@@ -467,7 +507,21 @@ def _reconcile(refs: dict[str, _Ref], symbols, containers: Containers, found: li
     return unresolved
 
 
-def _candidates(ref: _Ref, symbols, containers: Containers) -> tuple[list[Candidate], str]:
+def _module_symbol_files(writer: GraphWriter, schema: Schema, symbols, refs) -> dict[str, str]:
+    """The file of each symbol a JavaScript import's name could mean: whether it is in the module the import
+    names is decided by its file. A symbol stored as not exported is no export of that module."""
+    ids = sorted({c.id for ref in refs.values() if ref.module_files is not None
+                  for c in _bare(_named(ref, symbols))})
+    if not ids:
+        return {}
+    files = doc_links.symbol_files(writer, schema, ids)
+    unexported = {str(row[0]) for i in range(0, len(ids), CHUNK) for row in writer.ro_query(
+        "MATCH (n) WHERE n.id IN $ids AND n.is_exported = false RETURN n.id", {"ids": ids[i:i + CHUNK]}
+    ).result_set}
+    return {nid: path for nid, path in files.items() if nid not in unexported}
+
+
+def _candidates(ref: _Ref, symbols, containers: Containers, files: dict[str, str]) -> tuple[list[Candidate], str]:
     """The symbols of the placeholder's project its name could mean, and how they matched:
 
     - `Ledger.post`: the symbol whose qualified name or container chain ends with it (`name`); a member
@@ -478,10 +532,14 @@ def _candidates(ref: _Ref, symbols, containers: Containers) -> tuple[list[Candid
     - An import whose module path matches nothing falls back to its last name, as a bare name would
       (`import`) -- only when its top module is the project's own (a re-export, `from pkg import Name`);
       an example's made-up module (`from example import app`) names nothing here.
+    - A JavaScript import names its symbol in the module it imports from, and no other (`import`): a
+      module that is not in the project, or an alias, names nothing.
     - A bare name: any symbol of that name that is not a container or a member (`name`)."""
     parts = tuple(ref.name.split("."))
     found = _named(ref, symbols)
     bare = _bare(found)
+    if ref.module_files is not None:
+        return [c for c in bare if files.get(c.id) in ref.module_files], "import"
     if len(parts) == 1:
         return bare, "name"
     exact = [c for c in found if qualified_match(c, parts, containers)]

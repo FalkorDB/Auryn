@@ -362,6 +362,51 @@ def test_imports_in_code_blocks_link(graph, tmp_path):
     ]
 
 
+def test_a_js_import_names_only_the_symbol_of_the_module_it_imports_from(graph, tmp_path):
+    """`import { Widget } from './missing'` names nothing, though `ui/unrelated.ts` defines a `Widget`: the
+    module the example imports from is the one that decides. A relative import of a module that exists
+    links the `Widget` it defines."""
+    _ingest(graph, tmp_path, {
+        "ui/unrelated.ts": "export class Widget {\n  draw(): void {}\n}\n",
+        "docs/missing.md": "# Missing\n```ts\nimport { Widget } from './missing';\n```\n",
+        "docs/present.md": "# Present\n```ts\nimport { Widget } from '../ui/unrelated';\n```\n",
+    })
+    assert _targets(graph, "Missing") == []
+    assert _placeholders(graph, "Missing") == [("Widget", "not_found", 0, "Widget")]
+    assert _targets(graph, "Present") == [("Class", "Widget", "import", "import")]
+
+
+def test_a_js_import_names_no_python_file_and_no_unexported_symbol(graph, tmp_path):
+    """`from './other.py'` is no JavaScript module, and a declaration the TypeScript file does not export is
+    no named export: both stay unresolved, while the exported class of the same file still links."""
+    _ingest(graph, tmp_path, {
+        "pkg/other.py": "class Gadget:\n    pass\n",
+        "ui/hidden.ts": "class Hidden {\n  draw(): void {}\n}\n\nexport class Shown {}\n",
+        "docs/py.md": "# Py\n```ts\nimport { Gadget } from '../pkg/other.py';\n```\n",
+        "docs/hidden.md": "# Hidden\n```ts\nimport { Hidden } from '../ui/hidden';\n```\n",
+        "docs/shown.md": "# Shown\n```ts\nimport { Shown } from '../ui/hidden';\n```\n",
+    })
+    assert _targets(graph, "Py") == []
+    assert _targets(graph, "Hidden") == []
+    assert _targets(graph, "Shown") == [("Class", "Shown", "import", "import")]
+
+
+def test_a_line_link_into_a_file_names_only_a_symbol_defined_there(graph, tmp_path):
+    """`types.go` L5 is a comment, but `Post`, a method of `Ledger` defined in `ops.go`, spans lines 3-5 by
+    its own numbers: the link is the file, not a method of another file."""
+    _ingest(graph, tmp_path, {
+        "shop/types.go": "package shop\n\n// Ledger keeps the books.\ntype Ledger struct{}\n// Notes follow.\n",
+        "shop/ops.go": "package shop\n\nfunc (l *Ledger) Post() int {\n\treturn 1\n}\n",
+        "docs/guide.md": "# Types\nSee [the notes](../shop/types.go#L5).\n",
+    })
+    rows = graph.query(
+        "MATCH ({name: 'Types'})-[r:MENTIONS]->(t) WHERE NOT t:CodeRef "
+        "RETURN t.id, [l IN labels(t) WHERE NOT l IN ['Entity', 'Embeddable']][0], r.via, r.resolution"
+    ).result_set
+    assert [(tid.rsplit("/", 1)[-1], label, via, how) for tid, label, via, how in rows] == [
+        ("types.go", "File", "link", "path")]
+
+
 def test_an_import_never_links_a_same_named_symbol_outside_its_module(graph, tmp_path):
     """`from typing import get_origin` is the standard library's, though the project has a `typing` module
     and a `get_origin` of its own; `from app.reports import Ledger` names no `Ledger` under `app.reports`.

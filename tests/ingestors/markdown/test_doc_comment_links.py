@@ -353,6 +353,54 @@ public class User {
     assert _links(graph, user_run) == [("Other.Helper", "CodeRef", "placeholder", "Other.Helper")]
 
 
+def test_a_java_link_never_names_a_python_symbol_of_the_same_name(graph, tmp_path):
+    """A polyglot repo: javadoc's `{@link PyOnly}` is no Python class of that name -- unresolved, while a
+    Java class of the name still links."""
+    _ingest(graph, tmp_path, {
+        "src/java/com/acme/Caller.java": "package com.acme;\n\npublic class Caller {\n"
+                                         "    /** Uses {@link PyOnly} and {@link JavaToo}. */\n"
+                                         "    public void run() {}\n}\n",
+        "src/java/com/acme/JavaToo.java": "package com.acme;\n\npublic class JavaToo {}\n",
+        "src/py/pyonly.py": "class PyOnly:\n    pass\n\n\nclass JavaToo:\n    pass\n",
+    })
+    ((run, _),) = _documented(graph, "run", "java")
+    assert _links(graph, run) == [
+        ("JavaToo", "Class", "scope", "JavaToo"),
+        ("PyOnly", "CodeRef", "placeholder", "PyOnly"),
+    ]
+
+
+def test_an_inherited_overload_is_chosen_by_the_signature_written(graph, tmp_path):
+    """`#close(int)` on `Child.open()` names the `int` overload `Base` declares, not the `String` overload
+    `Child` declares under the same name: a written signature decides at every scope it searches."""
+    _ingest(graph, tmp_path, {
+        "src/main/java/a/Base.java": "package a;\n\npublic class Base {\n    public void close(int id) {}\n}\n",
+        "src/main/java/a/Child.java": "package a;\n\npublic class Child extends Base {\n"
+                                      "    /** See {@link #close(int)}. */\n    public void open() {}\n\n"
+                                      "    public void close(String reason) {}\n}\n",
+    })
+    ((open_id, _),) = _documented(graph, "open", "child")
+    rows = graph.query("MATCH (s {id: $id})-[r:MENTIONS]->(t) WHERE r.via = 'doc_link' "
+                       "RETURN t.id, r.resolution", {"id": open_id}).result_set
+    assert len(rows) == 1 and rows[0][1] == "member"
+    assert rows[0][0].endswith("close(int)") and "class.base" in rows[0][0].lower()
+
+
+def test_an_explicit_signature_with_no_matching_overload_stays_unresolved(graph, tmp_path):
+    """`#close(int)` names an `int` overload, but the only `close` in view takes a `String`: the same arity
+    is no match, so the link names nothing."""
+    _ingest(graph, tmp_path, {
+        "src/main/java/a/Child.java": "package a;\n\npublic class Child {\n"
+                                      "    /** See {@link #close(int)}. */\n    public void open() {}\n\n"
+                                      "    public void close(String reason) {}\n}\n",
+    })
+    ((open_id, _),) = _documented(graph, "open", "child")
+    rows = graph.query("MATCH (s {id: $id})-[r:MENTIONS]->(t) WHERE r.via = 'doc_link' "
+                       "RETURN t.id, r.resolution", {"id": open_id}).result_set
+    assert not any(r[0].endswith("close(String)") for r in rows)
+    assert not any(r[1] == "member" for r in rows)
+
+
 def test_a_macro_link_names_only_a_macro(graph, tmp_path):
     """rustdoc reads `limit!` as a macro and `limit()` as a function: the first links the C `#define`, the
     second the Rust function of the same name."""
