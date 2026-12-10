@@ -435,3 +435,29 @@ def test_docs_link_to_csharp_code_indexed_under_a_solution(graph, tmp_path):
     assert graph.query("MATCH (m:Method {name: 'PostEntry'}) RETURN m.id").result_set[0][0].startswith("csharp://Shop/demo/")
     assert _targets(graph, "Ledger") == [("Method", "PostEntry", "code_span", "name")]
 
+
+def test_locate_shows_the_symbol_a_document_names_not_its_placeholder(graph, tmp_path, monkeypatch):
+    """A bare `charge_card()` keeps a placeholder by default (`kind_off`): locate lists the function only."""
+    from auryn.core.graph_queries import locate_nodes
+
+    monkeypatch.delenv(ALL_LINKS_ENV, raising=False)
+    _ingest(graph, tmp_path, {"pkg/billing.py": "def charge_card():\n    return 1\n",
+                              "docs/guide.md": "# Pay\nRun `charge_card()`.\n"})
+    assert graph.query("MATCH (p:CodeRef {name: 'charge_card'}) RETURN count(p)").result_set[0][0] == 1
+    assert [n["id"] for n in locate_nodes(graph, None, "charge_card")] == [
+        "python://demo/module/pkg.billing.func.charge_card()"]
+    assert [n["id"] for n in locate_nodes(graph, "CodeRef", "charge_card")] == ["extern://doc/demo/charge_card"]
+
+
+def test_a_file_name_or_an_abbreviation_that_names_nothing_gets_no_placeholder(graph, tmp_path):
+    """`package.json` and `i.e` are not missing code; `Ledger.missing` is, and keeps its placeholder. A file
+    name that is a symbol's name still links (`Ledger.py`, a member `py` of `Ledger`)."""
+    _ingest(graph, tmp_path, {
+        "pkg/ledger.py": "class Ledger:\n    py = 1\n",
+        "docs/guide.md": "# Setup\nEdit `package.json`, `config.yaml` and `utils.py`, i.e. `i.e`. "
+                         "Call `Ledger.missing()` or `Ledger.py`.\n",
+    })
+    names = [r[0] for r in graph.query("MATCH (p:CodeRef) RETURN p.name ORDER BY p.name").result_set]
+    assert names == ["Ledger.missing"]
+    assert _targets(graph, "Setup") == [("Field", "py", "code_span", "name")]
+

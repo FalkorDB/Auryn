@@ -110,6 +110,13 @@ _GENERIC = re.compile(r"<[^<>]*>")
 _NOT_SYMBOLS = frozenset({
     "None", "True", "False", "null", "true", "false", "nil", "self", "this", "super", "undefined", "NaN",
 })
+# File extensions: a name that matches no symbol and ends in one is a file name (`package.json`, a
+# `utils.py` several folders have), not code that is missing, and gets no placeholder.
+_FILE_EXTENSIONS = frozenset({
+    "json", "yaml", "yml", "toml", "ini", "cfg", "conf", "env", "lock", "xml", "html", "csv", "txt", "md",
+    "rst", "sh", "py", "pyi", "js", "jsx", "mjs", "cjs", "ts", "tsx", "go", "rs", "java", "kt", "cs", "rb",
+    "php", "c", "h", "cc", "cpp", "hpp", "swift", "jl", "sql", "css", "scss", "proto", "gradle",
+})
 
 _CONTAINS = "(type({r}) = 'DEFINES' OR type({r}) STARTS WITH 'HAS_')"
 _IN_LINES = (  # the symbol holds the whole range, not just a part of it
@@ -562,11 +569,20 @@ def _placeholders(writer: GraphWriter, schema: Schema, unresolved: _Unresolved,
     placeholders: dict[str, dict] = {}
     for pid, (ref, distinct, off) in unresolved.items():
         reason = _reason(ref, distinct, off, external)
+        if reason == "not_found" and _not_code(ref.name):
+            continue
         outcome[reason] += 1
         placeholders[pid] = {"name": ref.name, "resolved": False, "reason": reason, "candidates": distinct}
         for seq, label, did, text, via in ref.mentions:
             found.append((seq, edge(label, did, (PLACEHOLDER_LABEL, pid), via, "placeholder", text)))
     return placeholders
+
+
+def _not_code(name: str) -> bool:
+    """Whether a name that matches nothing is a file name (`config.yaml`) or a prose abbreviation whose
+    parts are single letters (`i.e`): no placeholder, as for a word."""
+    parts = name.split(".")
+    return len(parts) > 1 and (parts[-1].lower() in _FILE_EXTENSIONS or all(len(p) == 1 for p in parts))
 
 
 def _reason(ref: _Ref, distinct: int, off: bool, external: tuple[set[str], set[str]]) -> str:

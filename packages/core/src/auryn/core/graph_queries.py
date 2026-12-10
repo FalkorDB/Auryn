@@ -431,12 +431,15 @@ def locate_nodes(
 ) -> list[dict]:
     """search_nodes for the agent-facing `locate` tool: same matches, each in the compact shape
     (serialize_node_compact) with `file_path` filled from the defining module when the node lacks
-    it. search_nodes itself keeps its lean shape for the web viewer."""
+    it. search_nodes itself keeps its lean shape for the web viewer. A docs placeholder (`CodeRef`, a
+    name a document writes that links to no one symbol) is not code: it shows only when asked for by
+    its label."""
     try:
         rows = graph.ro_query(
             """
             MATCH (n)
             WHERE ($label IS NULL OR $label IN labels(n))
+              AND ($label = 'CodeRef' OR NOT n:CodeRef)
               AND ($q IS NULL OR (n.name IS NOT NULL AND toLower(n.name) CONTAINS toLower($q)))
             RETURN n
             LIMIT $limit
