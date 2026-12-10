@@ -12,7 +12,7 @@ The commands fall into six groups:
 | **Hooks** | `hooks list`, `hooks new`, `hooks enable`, `hooks disable` |
 | **Keep fresh** | `sync`, `watch` |
 | **Manage what's ingested** | `list`, `forget`, `stats` |
-| **Use the graph** | `mcp`, `view`, `embed`, `impact` |
+| **Use the graph** | `mcp`, `view`, `embed`, `impact`, `coverage`, `tests-for` |
 
 **Shared FalkorDB connection options** (on the connecting commands): `--host`, `--port`,
 `--username`, `--password`, `--ssl`, and (where a single graph is targeted) `--graph-name` (the
@@ -237,6 +237,22 @@ range via `--base/--head`, or `--staged`), maps changed lines to graph symbols, 
 reverse-dependency closure: direct + transitive callers, API endpoints reached, tests covering it,
 and cross-service consumers. `--json` for a PR bot; `--fail-on none|any|cross-service|endpoint`
 exits non-zero to gate a merge in CI. `--graph-name` + connection options.
+
+### `coverage ingest`
+Records which functions each test ran, from a per-test coverage run: `--pytest-json` takes
+`coverage json --show-contexts` output of `pytest --cov --cov-context=test`; `--go-profiles` takes
+a JSON map `{test id: coverprofile}` (each Go test run alone with `-coverpkg=<module>/...`). Marks
+each test's Function/Method node (`is_test`, `test_ids`: the ids the test runner uses) and replaces
+its `COVERS` edges, one to every function or method the test ran. Ingest the coverage of the tests
+you ran; the other tests keep theirs. `COVERS` edges outlive a resync.
+
+### `tests-for`
+The tests a diff needs (same `--base/--head/--staged` as `impact`): tests that `COVERS` a changed
+function, changed and new tests, the tests known to run the nearest callers of a changed function
+no coverage has seen, the tests of a file whose module-level code changed, and the tests under the
+folder of a changed config/data file (every test for one at the top of the repository). Prints one
+test id per line, or `--json` with each test's reasons; `--fail-on-uncovered` exits 2 when the change
+touches a function no test runs.
 
 ---
 

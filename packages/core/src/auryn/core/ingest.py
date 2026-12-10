@@ -419,6 +419,40 @@ def _ingest_from_source(
     enrichment_only: tuple[str, ...] = (),
     enrichment_skip: tuple[str, ...] = (),
 ) -> RepoIngestReport:
+    """Ingest, keeping the per-test coverage the graph holds (see core/test_impact.py): a resync
+    rebuilds a changed file's nodes, which drops the COVERS edges into and out of them; they are put
+    back on the rebuilt nodes, by id, once the ingest is done."""
+    from auryn.core import test_impact
+
+    coverage = test_impact.snapshot_coverage(writer)
+    try:
+        return _ingest_from_source_inner(
+            writer, source, target_sha, source_uri=source_uri, project_name=project_name,
+            solution_name=solution_name, ref=ref, cache_root=cache_root, started=started,
+            auto_install=auto_install, deep=deep, async_eligible=async_eligible, embed=embed,
+            enrichment_only=enrichment_only, enrichment_skip=enrichment_skip)
+    finally:
+        test_impact.restore_coverage(writer, coverage)
+
+
+def _ingest_from_source_inner(
+    writer: GraphWriter,
+    source: Source,
+    target_sha: str,
+    *,
+    source_uri: str,
+    project_name: str,
+    solution_name: str | None,
+    ref: str | None,
+    cache_root: Path | None,
+    started: float,
+    auto_install: bool | None = None,
+    deep: str = "async",
+    async_eligible: bool = True,
+    embed: str | None = None,
+    enrichment_only: tuple[str, ...] = (),
+    enrichment_skip: tuple[str, ...] = (),
+) -> RepoIngestReport:
     """The source-agnostic core shared by ingest_repository (git) and
     ingest_directory (local): dispatch every registered file-based language against an
     already-prepared `source`/`target_sha`, run the enrichment passes over the

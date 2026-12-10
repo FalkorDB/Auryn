@@ -1012,6 +1012,92 @@ def _conn_options(fn):
     return fn
 
 
+def _repo_graph(path, graph_name, host, port, username, password, ssl):
+    """(repo root, graph) for a repository folder, resolved like `impact` and `sync` do."""
+    from pathlib import Path
+
+    from auryn.core import impact as impact_mod
+    from auryn.core.project import resolve_project_root
+
+    target = resolve_project_root(path)
+    root = Path(impact_mod.git_toplevel(str(target))).resolve()
+    client = connect_client(_resolve_connection(host, port, username, password, ssl))
+    graph_name = graph_name or _graph_of(root)
+    if graph_name not in client.list_graphs():
+        raise click.ClickException(f"{root} isn't indexed (no graph {graph_name!r}). Index it first: auryn ingest dir {root}")
+    return root, client.select_graph(graph_name)
+
+
+@cli.group("coverage")
+def coverage_group() -> None:
+    """Per-test coverage in the graph: which functions each test runs (COVERS edges), for picking
+    the tests a change needs (`auryn tests-for`)."""
+
+
+@coverage_group.command("ingest")
+@click.option("--pytest-json", "pytest_json", default=None,
+              help="`coverage json --show-contexts` output of a `pytest --cov --cov-context=test` run.")
+@click.option("--go-profiles", "go_profiles", default=None,
+              help="JSON {test id: coverprofile}: one Go profile per test, each run alone with -coverpkg=<module>/...")
+@click.option("--path", default=None, help="Repository directory. Default: CLAUDE_PROJECT_DIR, else the current directory.")
+@click.option("--graph-name", default=None, help="Graph to write to. Default: the graph of that repository.")
+@_conn_options
+def coverage_ingest(pytest_json, go_profiles, path, graph_name, host, port, username, password, ssl) -> None:
+    """Record which functions each test ran: marks test functions (`is_test`, `test_ids`) and replaces
+    each test's COVERS edges. Ingest the coverage of the tests you ran; the rest keep theirs."""
+    from auryn.core import test_impact
+
+    if bool(pytest_json) == bool(go_profiles):
+        raise click.UsageError("give exactly one of --pytest-json / --go-profiles")
+    root, graph = _repo_graph(path, graph_name, host, port, username, password, ssl)
+    cov = (test_impact.read_pytest_json(pytest_json, str(root)) if pytest_json
+           else test_impact.read_go_profiles(go_profiles, str(root)))
+    rep = test_impact.ingest_coverage(graph, cov)
+    click.echo(f"{rep.tests} tests: {rep.nodes} test functions, {rep.edges} COVERS edges"
+               + (f"; {len(rep.unresolved)} not found in the graph (e.g. {rep.unresolved[0]})" if rep.unresolved else ""))
+
+
+@cli.command("tests-for")
+@click.option("--base", default=None, help="Base git ref. With --head, diffs base..head; alone, base vs the working tree.")
+@click.option("--head", default=None, help="Head git ref (use with --base).")
+@click.option("--staged", is_flag=True, default=False, help="Use staged changes instead of all uncommitted changes.")
+@click.option("--path", default=None, help="Repository directory to diff. Default: CLAUDE_PROJECT_DIR, else the current directory.")
+@click.option("--graph-name", default=None, help="Graph to resolve against. Default: the graph of that repository.")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Emit JSON: tests (with reasons), run_all, uncovered.")
+@click.option("--fail-on-uncovered", is_flag=True, default=False,
+              help="Exit 2 when the change touches a function no test runs (missing-tests alert).")
+@_conn_options
+def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, host, port, username, password, ssl) -> None:
+    """The tests a change needs, from the COVERS edges `auryn coverage ingest` recorded and the call
+    graph. Prints one test id per line (feed it to the test runner), or everything with --json."""
+    import json as _json
+    import subprocess
+
+    from auryn.core import impact as impact_mod
+    from auryn.core import test_impact
+
+    try:
+        root, graph = _repo_graph(path, graph_name, host, port, username, password, ssl)
+        diff = impact_mod.git_diff(str(root), base, head, staged=staged)
+    except subprocess.CalledProcessError as e:
+        reason = ((e.stderr or "").strip().splitlines() or [str(e)])[0]
+        raise click.ClickException(f"couldn't compute git diff: {reason}") from e
+    changed, _deleted = impact_mod.parse_unified_diff(diff)
+    sel = test_impact.select_tests(graph, changed, source_root=None if (head and base) else str(root))
+    if as_json:
+        click.echo(_json.dumps({"tests": sel.tests, "run_all": sel.run_all, "uncovered": sel.uncovered,
+                                "changed": sel.changed}, indent=2))
+    else:
+        if sel.run_all:
+            click.echo(f"# run every test: {', '.join(sel.run_all)} changed", err=True)
+        for rid in sorted(sel.tests):
+            click.echo(rid)
+        for fid in sel.uncovered:
+            click.echo(f"# no test runs {fid}", err=True)
+    if fail_on_uncovered and sel.uncovered:
+        raise SystemExit(2)
+
+
 @cli.command("list")
 @_conn_options
 def list_repos(host, port, username, password, ssl) -> None:
