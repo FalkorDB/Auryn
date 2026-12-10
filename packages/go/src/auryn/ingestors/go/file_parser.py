@@ -550,9 +550,9 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 # decides function-vs-type: a real generic type conversion resolves to a non-callable symbol).
                 gt = n.named_children[0] if n.named_children else None
                 if gt is not None and gt.type == "generic_type":
-                    base = fieldn(gt, "type")
-                    site = (None if txt(base) in value_names else
-                            callee_site(gt, type_names, value_names))
+                    # No value-name filter here: over-recording is safe (SCIP decides), and the
+                    # function-wide `value_names` would drop a real `G[int](x)` shadowed only later.
+                    site = callee_site(gt, type_names, value_names)
                     if site is not None:
                         call_sites.append(site)
             elif n.type == "composite_literal":
@@ -625,6 +625,27 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             type_arity=receiver_arity(type_node),
         )
 
+    def type_param_names(node) -> set[str]:
+        """Every type parameter a function body can name: each name of its own grouped list
+        (`[K, V any]` binds both) and, for a method, those its generic receiver binds
+        (`func (s *Set[T])`). Evidence that `F[T]()` is a generic call, not an index."""
+        names: set[str] = set()
+        tp = fieldn(node, "type_parameters")
+        for decl in tp.named_children if tp is not None else ():
+            if decl.type == "type_parameter_declaration":
+                names.update(txt(c) for c in decl.children_by_field_name("name"))
+        recv = fieldn(node, "receiver")
+        pd = next((c for c in recv.named_children if c.type == "parameter_declaration"), None) if recv else None
+        t = _param_type_node(pd) if pd is not None else None
+        while t is not None and t.type in ("pointer_type", "parenthesized_type"):
+            t = next((c for c in t.named_children if c.type != "comment"), None)
+        if t is not None and t.type == "generic_type":
+            args = fieldn(t, "type_arguments") or next(
+                (c for c in t.named_children if c.type == "type_arguments"), None)
+            for arg in args.named_children if args is not None else ():
+                names.update(txt(c) for c in arg.named_children if c.type == "type_identifier")
+        return names
+
     def receiver_arity(node) -> int:
         """How many generic args the receiver type carries (`*Stack[T, U]` -> 2; 0 when not generic)."""
         while node is not None and node.type in ("pointer_type", "parenthesized_type"):
@@ -644,7 +665,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         if receiver is not None:
             value_names.add(receiver.name)
         calls, construct_refs, call_sites, routes, local_vars, subrouters, router_forwards = collect_calls(
-            fieldn(node, "body"), param_names, package_types | set(type_parameters(node)), value_names)
+            fieldn(node, "body"), param_names, package_types | type_param_names(node), value_names)
         ls, le = lines(node)
         refs = signature_refs(fieldn(node, "parameters"), result)
         refs.extend(construct_refs)

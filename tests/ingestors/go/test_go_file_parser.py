@@ -291,3 +291,27 @@ def test_bracketed_generic_calls_are_not_confused_with_indexed_values():
     assert {name for name, _ in run.call_sites} == {"Empty", "New", "fetch", "GET"}
     assert sum(name == "GET" for name, _ in run.call_sites) == 1
     assert [route.route for route in run.routes] == ["/real"]
+
+
+def test_bracketed_generic_calls_see_grouped_and_receiver_type_parameters():
+    # `[A, B any]` binds both names and a generic receiver binds its own -- each is evidence that
+    # `G[B]()` / `G[V]()` instantiates a generic function rather than indexing a value.
+    rf = _parse("""
+        package p
+        func G[T any]() {}
+        type Set[K, V any] struct{}
+        func F[A, B any]() { G[B]() }
+        func (s *Set[K, V]) M() { G[V]() }
+    """)
+    for name in ("F", "M"):
+        fn = next(f for f in rf.functions if f.name == name)
+        assert [(c.receiver, c.name) for c in fn.calls] == [(None, "G")]
+        assert [site for site, _ in fn.call_sites] == ["G"]
+
+
+def test_generic_conversion_site_survives_a_later_nested_shadow():
+    # `H[int](1)` parses as a type conversion; a same-named binding declared only LATER in a nested
+    # block does not shadow it here, so its deep call site must still be recorded.
+    rf = _parse("package p\nfunc H[T any](x T) {}\nfunc run() {\n\tH[int](1)\n\t{ H := 0; _ = H }\n}\n")
+    run = next(f for f in rf.functions if f.name == "run")
+    assert ("H", 4) in run.call_sites
