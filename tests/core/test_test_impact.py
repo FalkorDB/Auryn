@@ -206,3 +206,24 @@ def test_coverage_survives_a_go_resync_that_deletes_and_rebuilds_the_file(graph,
     assert graph.query("MATCH (f {name: 'Helper'}) RETURN f.line_start").result_set == [[5]]
     assert _covers(graph) == [["TestArea", "Area"], ["TestArea", "Helper"]]
     assert sorted(test_impact.select_tests(graph, {"lib.go": [(6, 6)]}).tests) == [".::TestArea"]
+
+
+def test_hunks_that_touch_only_comments_or_docstrings_are_not_code():
+    old = {"m.py": 'def f(x):\n    """Old doc."""\n    return x  # old\n'}
+    new_doc = {"m.py": 'def f(x):\n    """New doc."""\n    return x  # old\n'}
+    commented_out = {"m.py": 'def f(x):\n    """Old doc."""\n    # return x  # old\n'}
+
+    def diff(before, after):
+        import difflib
+        lines = difflib.unified_diff(before["m.py"].splitlines(), after["m.py"].splitlines(),
+                                     "a/m.py", "b/m.py", n=0, lineterm="")
+        return "\n".join(lines)
+
+    def code(before, after):
+        return test_impact.code_changes(diff(before, after), before.get, after.get)
+
+    assert code(old, new_doc) == {}  # a docstring edit
+    assert code(old, commented_out) == {"m.py": [(3, 3)]}  # commenting code out is a code change
+    go_old = {"m.py": "x = 1\n# a\n"}
+    assert code(go_old, {"m.py": "x = 1\n# b\n"}) == {}
+    assert code(go_old, {"m.py": "x = 2\n# a\n"}) == {"m.py": [(1, 1)]}

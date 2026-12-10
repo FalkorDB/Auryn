@@ -1082,7 +1082,20 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
     except subprocess.CalledProcessError as e:
         reason = ((e.stderr or "").strip().splitlines() or [str(e)])[0]
         raise click.ClickException(f"couldn't compute git diff: {reason}") from e
-    changed, _deleted = impact_mod.parse_unified_diff(diff)
+    def read(rev):
+        def at(path):
+            if rev is None:  # the working tree
+                p = root / path
+                return p.read_text(errors="replace") if p.is_file() else None
+            r = subprocess.run(["git", "-C", str(root), "show", f"{rev}:{path}"], capture_output=True, text=True)
+            return r.stdout if r.returncode == 0 else None
+        return at
+
+    # The diff's two sides, as git_diff takes them: base..head, base or HEAD vs the index (`:path`,
+    # rev "") when staged, else vs the working tree (None).
+    old_rev = base or "HEAD"
+    new_rev = head if (base and head) else ("" if staged else None)
+    changed = test_impact.code_changes(diff, read(old_rev), read(new_rev))
     sel = test_impact.select_tests(graph, changed, source_root=None if (head and base) else str(root))
     if as_json:
         click.echo(_json.dumps({"tests": sel.tests, "run_all": sel.run_all, "uncovered": sel.uncovered,

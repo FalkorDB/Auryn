@@ -23,6 +23,9 @@ with coverage, keeps the map fresh.
     lint/format configuration (so config, build, data):
     the tests under its folder, or every test (`run_all`) for one at the top of the repository.
 
+A hunk that only touches comments, blank lines or docstrings changes no test's outcome:
+`code_changes` drops those hunks from a diff before selection.
+
 It also reports `uncovered`: changed functions no test runs, for a missing-tests alert.
 """
 
@@ -403,6 +406,78 @@ def _non_code_scope(path: str) -> str:
     while parts and parts[-1] in ("testdata", "data", "fixtures"):
         parts.pop()
     return "/".join(parts)
+
+
+_HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+def _docstring_lines(path: str, text: str | None) -> set[int]:
+    """Lines of a Python file's docstrings (module, class, function); empty for other languages."""
+    if not text or not path.endswith(".py"):
+        return set()
+    import ast
+
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError):
+        return set()
+    out: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and node.body:
+            first = node.body[0]
+            if (isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant)
+                    and isinstance(first.value.value, str)):
+                out.update(range(first.lineno, (first.end_lineno or first.lineno) + 1))
+    return out
+
+
+def code_changes(diff_text: str, read_old, read_new) -> dict[str, list[tuple[int, int]]]:
+    """parse_unified_diff's {path: new-side changed ranges}, without the hunks that only touch comments,
+    blank lines or docstrings -- judged on both sides, so commenting code out still counts as code.
+    `read_old(path)` / `read_new(path)` give a file's text before / after the change (None if absent);
+    they are read only for Python docstrings. Deleted files keep their full-span range."""
+    from auryn.core.impact import parse_unified_diff
+
+    changed, deleted = parse_unified_diff(diff_text)
+    keep: dict[str, list[tuple[int, int]]] = {p: list(r) for p, r in changed.items() if p in deleted}
+    old_path = new_path = None
+    hunk = None
+    docs: dict[tuple[str, str], set[int]] = {}
+
+    def doc_lines(side: str, path: str | None) -> set[int]:
+        if path is None:
+            return set()
+        if (side, path) not in docs:
+            docs[(side, path)] = _docstring_lines(path, (read_old if side == "old" else read_new)(path)) \
+                if path.endswith(".py") else set()
+        return docs[(side, path)]
+
+    def flush():
+        if hunk is None or new_path is None or new_path in deleted:
+            return
+        a, c, d, removed, added = hunk
+        old_doc, new_doc = doc_lines("old", old_path), doc_lines("new", new_path)
+        code = any(not _NOT_CODE.match(t) and a + k not in old_doc for k, t in enumerate(removed)) or \
+            any(not _NOT_CODE.match(t) and c + k not in new_doc for k, t in enumerate(added))
+        if code:
+            keep.setdefault(new_path, []).append((c, c if d == 0 else c + d - 1))
+
+    for line in diff_text.splitlines():
+        if line.startswith("--- "):
+            flush(); hunk = None
+            old_path = line[6:] if line.startswith("--- a/") else None
+        elif line.startswith("+++ "):
+            new_path = line[6:] if line.startswith("+++ b/") else None
+        elif line.startswith("@@"):
+            flush()
+            m = _HUNK.match(line)
+            hunk = (int(m.group(1)), int(m.group(3)), int(m.group(4) or 1), [], []) if m else None
+        elif hunk is not None and line[:1] == "-":
+            hunk[3].append(line[1:])
+        elif hunk is not None and line[:1] == "+":
+            hunk[4].append(line[1:])
+    flush()
+    return keep
 
 
 def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: str | None = None) -> Selection:
