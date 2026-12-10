@@ -11,7 +11,7 @@ Reuses the same edge set as graph_queries.impact_of and the graph's existing `li
 `line_end` + cross-repo id-prefix convention; only the diff->symbol mapping and report assembly
 are new. The symbol mapping handles the three ways ingestors attach a file to a symbol: a
 `file_path` on the symbol itself (C/C++/TS), a containing `Module`/`File` via `HAS_*` (Python,
-PL/SQL), or an incoming `DEFINED_IN` (Go/Java/Rust/PHP).
+PL/SQL), an outgoing `DEFINED_IN` (Go/Java/PHP), or an incoming `File -DEFINES->` (Rust).
 """
 
 from __future__ import annotations
@@ -131,6 +131,9 @@ def symbols_in_ranges(graph, changed: dict[str, list[tuple[int, int]]]) -> tuple
                 "RETURN n.id, n.name, " + semantic_label("n"),
                 # (c) symbol -> File via DEFINED_IN (Go/Java/Rust/PHP)
                 "MATCH (n)-[:DEFINED_IN]->(f) WHERE (f.path = $p OR f.file_path = $p) "
+                "AND n.line_start <= $hi AND n.line_end >= $lo RETURN n.id, n.name, " + semantic_label("n"),
+                # (d) File -DEFINES-> symbol (Rust functions and methods)
+                "MATCH (f:File)-[:DEFINES]->(n) WHERE (f.path = $p OR f.file_path = $p) "
                 "AND n.line_start <= $hi AND n.line_end >= $lo RETURN n.id, n.name, " + semantic_label("n"),
             ):
                 for nid, name, kind in graph.ro_query(q, params).result_set:
