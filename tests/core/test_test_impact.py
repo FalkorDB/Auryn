@@ -112,6 +112,12 @@ def test_selection_for_a_diff(graph, tmp_path):
     assert picked({"pkg/lib.py": [(13, 13)]}, source_root=str(root))[0] == []
     # ...and, without it, every test that runs code of that file
     assert len(picked({"pkg/lib.py": [(13, 13)]})[0]) == 2
+    # an import added for a change to a function of the file adds nothing; on its own it is code
+    lines = LIB.splitlines(keepends=True)
+    (root / "pkg" / "lib.py").write_text("".join(lines[:2] + ["import os\n"] + lines[3:]))  # same line numbers
+    assert picked({"pkg/lib.py": [(2, 2), (3, 3)]}, source_root=str(root))[0] == ["pkg/tests/test_lib.py::test_area"]
+    assert len(picked({"pkg/lib.py": [(3, 3)]}, source_root=str(root))[0]) == 2
+    (root / "pkg" / "lib.py").write_text(LIB)
     # a file the graph does not index and that is not documentation: run everything
     assert picked({"setup.cfg": [(1, 1)]})[1].run_all == ["setup.cfg"]
     assert picked({"README.md": [(1, 1)]})[1].run_all == []

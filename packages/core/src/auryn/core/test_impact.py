@@ -330,18 +330,32 @@ def _is_doc(path: str) -> bool:
 _NOT_CODE = re.compile(r"^\s*(//.*|#.*|/\*.*|\*.*|)$")
 
 
-def _only_comments(root: str | None, path: str, lo: int, hi: int) -> bool:
-    """Whether new-side lines lo..hi of `path` are all blank or comment lines (a doc comment above a
-    function): code outside every function that cannot change what a test does. Without the source
-    (or for a pure deletion, whose removed text is not in the new file) the change counts as code."""
+# An import line: Python `import x` / `from x import y`, Go `import "p"`, a Go import block's lines.
+_IMPORT = re.compile(r'^\s*(import\b.*|from\s+[\w.]+\s+import\b.*|[\w.]*\s*"[^"]*"|[()]|)\s*$')
+
+
+def _new_lines(root: str | None, path: str, lo: int, hi: int) -> list[str] | None:
+    """New-side lines lo..hi of `path`, or None without the source (or for a pure deletion, whose
+    removed text is not in the new file)."""
     if root is None or hi < lo:
-        return False
+        return None
     try:
         with open(os.path.join(root, path), encoding="utf-8", errors="replace") as fh:
-            lines = fh.read().splitlines()[lo - 1:hi]
+            return fh.read().splitlines()[lo - 1:hi] or None
     except OSError:
-        return False
-    return bool(lines) and all(_NOT_CODE.match(x) for x in lines)
+        return None
+
+
+def _only_comments(root: str | None, path: str, lo: int, hi: int) -> bool:
+    """Whether the lines are all blank or comments (a doc comment above a function): code outside
+    every function that cannot change what a test does."""
+    lines = _new_lines(root, path, lo, hi)
+    return lines is not None and all(_NOT_CODE.match(x) for x in lines)
+
+
+def _only_imports(root: str | None, path: str, lo: int, hi: int) -> bool:
+    lines = _new_lines(root, path, lo, hi)
+    return lines is not None and all(_NOT_CODE.match(x) or _IMPORT.match(x) for x in lines)
 
 
 def _tests_reaching(graph, fid: str) -> list[list[str]]:
@@ -400,11 +414,15 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                     sel.add([r for r in tids or () if r == scope or r.startswith(scope + "/")
                              or r.startswith(scope + "::")], f"{path} changed")
             continue
-        for lo, hi in ranges:
-            hit = [s for s in file_spans if s.lo <= hi and s.hi >= lo]
+        hits = {(lo, hi): [s for s in file_spans if s.lo <= hi and s.hi >= lo] for lo, hi in ranges}
+        file_changed = any(hits.values())
+        for (lo, hi), hit in hits.items():
             for s in hit:
                 changed_spans[s.id] = s
             if not hit and _only_comments(source_root, path, lo, hi):
+                continue
+            # imports a change to this file's functions needs: those functions' tests are selected
+            if not hit and file_changed and _only_imports(source_root, path, lo, hi):
                 continue
             if not hit:  # module-level code, a Go var initializer, an import
                 ids = [s.id for s in file_spans]
