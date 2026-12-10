@@ -485,10 +485,10 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             binding = stack.pop()
             if binding.type in ("var_spec", "const_spec", "parameter_declaration", "variadic_parameter_declaration"):
                 value_names.update(declaration_names(binding))
-            elif binding.type in ("short_var_declaration", "range_clause") and any(
-                c.type == ":=" for c in binding.children
-            ):
-                lhs = fieldn(binding, "left")
+            elif binding.type in ("short_var_declaration", "range_clause", "receive_statement",
+                                  "type_switch_statement") and any(c.type == ":=" for c in binding.children):
+                # `x := ...`, `for x := range`, `case x := <-ch`, `switch x := v.(type)`
+                lhs = fieldn(binding, "alias" if binding.type == "type_switch_statement" else "left")
                 value_names.update(txt(c) for c in (lhs.named_children if lhs else ()) if c.type == "identifier")
             elif binding.type in ("type_spec", "type_alias"):
                 type_names.add(txt(fieldn(binding, "name")))

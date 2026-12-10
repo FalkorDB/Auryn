@@ -315,3 +315,27 @@ def test_generic_conversion_site_survives_a_later_nested_shadow():
     rf = _parse("package p\nfunc H[T any](x T) {}\nfunc run() {\n\tH[int](1)\n\t{ H := 0; _ = H }\n}\n")
     run = next(f for f in rf.functions if f.name == "run")
     assert ("H", 4) in run.call_sites
+
+
+def test_receive_and_type_switch_bindings_shadow_a_generic_callee():
+    # `case F := <-ch` and `switch G := v.(type)` bind values: `F[i]()` / `G[i]()` index them, so
+    # they must not be read as generic calls to the package functions F / G.
+    rf = _parse("""
+        package p
+        func F[T any]() {}
+        func G[T any]() {}
+        type T int
+        func run(ch chan []func(), v any) {
+            select {
+            case F := <-ch:
+                F[T]()
+            }
+            switch G := v.(type) {
+            case []func():
+                G[T]()
+            }
+        }
+    """)
+    run = next(f for f in rf.functions if f.name == "run")
+    assert [c.name for c in run.calls] == []
+    assert run.call_sites == []
