@@ -22,6 +22,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import os
+import re
 import threading
 import time
 from typing import Any
@@ -70,6 +71,8 @@ _EMPTY_HINT_AGENT = (
 _SNIPPET_CHARS = 280
 # keys whose value is an entity id in a structured result (what scopes the deepening note)
 _ID_KEYS = frozenset({"id", "node_id", "project_id", "from_id", "to_id", "center"})
+# where an id (or an id embedded in a synthesized one) starts: `pyapi://python://demo/m/app.func.f()#GET:/x`
+_ID_START = re.compile(r"(?<![\w+.-])[A-Za-z][\w+.-]*://")
 
 
 def _snippet(hit: dict) -> str:
@@ -240,7 +243,9 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         name (csharp://Sln/Foo.Tests) can over-match csharp://Sln/Foo, which only errs toward warning,
         the pre-#967 behaviour. A result with no language-qualified ids can't be scoped, so it keeps
         every fast project."""
-        ids = {node_id for node_id in entity_ids if "://" in node_id}
+        # a synthesized id embeds the id it was built from (a route endpoint embeds its handler's),
+        # so every embedded id counts toward ownership too
+        ids = {node_id[m.start():] for node_id in entity_ids for m in _ID_START.finditer(node_id)}
 
         def owning(projects: dict) -> dict:
             if not ids:

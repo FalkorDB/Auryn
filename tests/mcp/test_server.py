@@ -871,3 +871,16 @@ def test_deepening_catches_a_project_downgraded_during_traversal(falkordb_connec
     server = create_server(falkordb_connection, graph.name)
     note = _call_tool(server, "related", {"node_id": "runGo"}).structured_content["deepening"]
     assert note["project_ids"] == ["go://demo"]
+
+
+def test_deepening_owns_ids_embedded_in_a_synthesized_id(falkordb_connection, graph):
+    # A route endpoint's id embeds its handler's (`pyapi://python://demo/...#GET:/items`): the
+    # handler's fast project still owns it, while a fast sibling project stays out of the note.
+    graph.query(
+        "CREATE (:Project {id:'python://demo', name:'Py', depth:'fast'}), "
+        "(:Project {id:'ts://demo', name:'TS', depth:'fast'}), "
+        "(:APIEndpoint {id:'pyapi://python://demo/m/app.func.items()#GET:/items', name:'GET /items'})"
+    )
+    server = create_server(falkordb_connection, graph.name, tools="all")
+    note = _call_tool(server, "related", {"node_id": "GET /items"}).structured_content["deepening"]
+    assert note["project_ids"] == ["python://demo"]
