@@ -1798,6 +1798,13 @@ def file_paths(graph: Graph, ids: Sequence[str]) -> dict[str, str]:
 SYMBOL_LOOKUP_LIMIT = 50  # rows find_symbol returns per name: a full reply may be truncated
 
 
+def lookup_truncated(total: int) -> bool:
+    """True when a symbol lookup returned its full row cap. A full reply is indistinguishable from
+    a truncated one, so another same-named symbol may be past the cut: no single surviving row can
+    be taken as the only candidate."""
+    return total >= SYMBOL_LOOKUP_LIMIT
+
+
 def _symbol_rows(graph: Graph, where: str, params: dict, limit: int = SYMBOL_LOOKUP_LIMIT) -> list[Node]:
     return [
         row[0]
