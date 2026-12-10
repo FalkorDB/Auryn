@@ -885,7 +885,48 @@ def _declaration_lines(lines: list[str], cap: int) -> int:
 _COMMENT_OPEN = re.compile(r"#(?!\[)|//|/\*|(^|\s)--|<!--")
 
 
-def _same_line(mine: str, theirs: str, first: bool, last: bool) -> bool:
+_WORD = re.compile(r"\w")
+_BARE_TRAILER = re.compile(r"[\s;]*$")
+
+
+def _opens_comment(text: str, path: str | None) -> bool:
+    """Whether `text` opens a comment in the file's language. A language whose syntax is not known is
+    judged by every common comment token, so `//` (floor division in Python) counts only where it is one."""
+    syntax = comments.comment_markers(path)
+    if syntax is None:
+        return _COMMENT_OPEN.search(text) is not None
+    markers, block = syntax
+    tokens = markers + (("/*",) if block else ())
+    return re.search("|".join(map(re.escape, tokens)), text) is not None
+
+
+def _trailer(path: str | None) -> re.Pattern[str]:
+    """What may follow a stored whole line on its disk line: spacing and an optional statement end `;`, then,
+    in a language with line comments, a comment after whitespace (`# note`). Anything else (a `,` that
+    makes a tuple, a `/* */` that may hide code after it, `42 // 2` division) is a change."""
+    syntax = comments.comment_markers(path)
+    if syntax is None:
+        return _BARE_TRAILER
+    markers, _block = syntax
+    return re.compile(r"(?:[\s;]*$)|(?:\s+(?:" + "|".join(map(re.escape, markers)) + r").*$)")
+
+
+def _whole_line_in(a: str, b: str, path: str | None) -> bool:
+    """Whether the stored line `a` is the disk line `b` bar its spacing, statement end or a trailing comment:
+    a stored `return 42` is no part of `return 420`, and no word part of `ax = 1` is `x = 1`."""
+    trailer = _trailer(path)
+    at = b.find(a)
+    while at >= 0:
+        end = at + len(a)
+        starts_word = at > 0 and _WORD.match(b[at - 1]) is not None
+        if (not _opens_comment(b[:at], path) and not (starts_word and _WORD.match(a[0]))
+                and trailer.match(b[end:])):
+            return True
+        at = b.find(a, at + 1)
+    return False
+
+
+def _same_line(mine: str, theirs: str, first: bool, last: bool, path: str | None = None) -> bool:
     """Whether a stored source line is still the disk's line. An ingestor stores a definition from
     its first token to its last, so the stored first line can be the END of the disk's line
     (`({` of `const ChatInterface = ({`, an unindented `def`) and the last line its START (`}` of
@@ -897,10 +938,9 @@ def _same_line(mine: str, theirs: str, first: bool, last: bool) -> bool:
     if not a:
         return False
     if first and last:
-        at = b.find(a)
-        return at >= 0 and _COMMENT_OPEN.search(b[:at]) is None
+        return _whole_line_in(a, b, path)
     if first:
-        return b.endswith(a) and _COMMENT_OPEN.search(b[: -len(a)]) is None
+        return b.endswith(a) and not _opens_comment(b[: -len(a)], path)
     return last and b.startswith(a)
 
 
@@ -937,7 +977,8 @@ def _render_piece(piece: Piece, disk: Disk, cap: int) -> _Rendered:
         i = n - start
         mine = lines[i] if 0 <= i < len(lines) else None
         theirs = on_disk[n - 1] if 0 <= n - 1 < len(on_disk) else None
-        return mine is not None and theirs is not None and _same_line(mine, theirs, i == 0, i == len(lines) - 1)
+        return mine is not None and theirs is not None and _same_line(
+            mine, theirs, i == 0, i == len(lines) - 1, h.path)
 
     partial = False
     if on_disk is not None:

@@ -31,6 +31,21 @@ _SLASH = frozenset({".java", ".kt", ".kts", ".scala", ".groovy", ".go", ".rs", "
 _DASH = frozenset({".lua", ".sql", ".pls", ".pks", ".pkb", ".pck", ".plsql", ".hs"})
 _BLOCK_COMMENTS = _SLASH - {".zig"} | {".sql", ".pls", ".pks", ".pkb", ".pck", ".plsql"}
 
+def comment_markers(path: str | None) -> tuple[tuple[str, ...], bool] | None:
+    """A file's line-comment openers and whether it has `/* */` block comments, or None when its comment
+    syntax is not known."""
+    ext = PurePosixPath(path).suffix.lower() if path else ""
+    if ext in _HASH:
+        return ("#",), False
+    if ext == ".php":
+        return ("//", "#"), True
+    if ext in _SLASH:
+        return ("//",), ext in _BLOCK_COMMENTS
+    if ext in _DASH:
+        return ("--",), ext in _BLOCK_COMMENTS
+    return None
+
+
 _MIN_LINES = 2
 """A comment block this many lines long explains, marker word or not."""
 _MIN_WORDS = 12
