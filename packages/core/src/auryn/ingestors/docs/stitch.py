@@ -58,9 +58,10 @@ from dataclasses import dataclass, field, replace
 from auryn.core.graph_client import SHARED_NODE_LABEL, GraphWriter, semantic_label
 from auryn.core.graph_model import GraphEdge, GraphNode, NodeSchema
 from auryn.core.graph_sync import fingerprint
-from auryn.ingestors.markdown import doc_links
-from auryn.ingestors.markdown.links import DOCUMENT_SUFFIXES, is_external, line_range, resolve_path, split_target
-from auryn.ingestors.markdown.matching import (
+from auryn.ingestors.docs import doc_links
+from auryn.ingestors.docs.ids import ID_PREFIX
+from auryn.ingestors.docs.links import DOCUMENT_SUFFIXES, is_external, line_range, resolve_path, split_target
+from auryn.ingestors.docs.matching import (
     CHUNK,
     CONST_LABELS,
     CONTAINER_LABELS,
@@ -84,7 +85,7 @@ from auryn.ingestors.markdown.matching import (
     same_name,
     symbol_keys,
 )
-from auryn.ingestors.markdown.schema import MENTIONS_SCHEMAS
+from auryn.ingestors.docs.schema import MENTIONS_SCHEMAS
 
 __all__ = ["ALL_LINKS_ENV", "MAX_LINKED_CANDIDATES", "PLACEHOLDER_LABEL", "PLACEHOLDER_SCHEME", "PROVENANCE",
            "run", "stitch"]
@@ -250,8 +251,9 @@ def _documents(writer: GraphWriter) -> list[tuple[str, str, str, list, list, lis
     out = []
     for label in ("Document", "Section"):
         rows = writer.ro_query(
-            f"MATCH (d:{label}) WHERE d.id STARTS WITH 'markdown://' "
-            "RETURN d.id, d.path, d.code_spans, d.links, d.imports"
+            f"MATCH (d:{label}) WHERE d.id STARTS WITH $docs_prefix "
+            "RETURN d.id, d.path, d.code_spans, d.links, d.imports",
+            {"docs_prefix": ID_PREFIX},
         ).result_set
         out.extend((label, str(did), str(path or ""), spans or [], links or [], imports or [])
                    for did, path, spans, links, imports in rows)
@@ -323,8 +325,9 @@ def _code_paths(writer: GraphWriter, owners: Owners) -> dict[str, dict[str, list
     found: dict[str, dict[str, set]] = {}
     for label, prop in _SOURCE_FILE_NODES:
         rows = writer.ro_query(
-            f"MATCH (n:{label}) WHERE n.{prop} IS NOT NULL AND NOT n.id STARTS WITH 'markdown://' "
-            f"RETURN n.id, n.{prop}"
+            f"MATCH (n:{label}) WHERE n.{prop} IS NOT NULL AND NOT n.id STARTS WITH $docs_prefix "
+            f"RETURN n.id, n.{prop}",
+            {"docs_prefix": ID_PREFIX},
         ).result_set
         for nid, path in rows:
             for proj in owners.of(str(nid)):

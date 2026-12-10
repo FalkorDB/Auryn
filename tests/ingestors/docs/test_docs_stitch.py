@@ -7,7 +7,7 @@ import pytest
 
 from auryn.core import ingest
 from auryn.core.graph_client import GraphWriter
-from auryn.ingestors.markdown.stitch import ALL_LINKS_ENV, MAX_LINKED_CANDIDATES, PROVENANCE, stitch
+from auryn.ingestors.docs.stitch import ALL_LINKS_ENV, MAX_LINKED_CANDIDATES, PROVENANCE, stitch
 
 
 @pytest.fixture(autouse=True)
@@ -274,7 +274,7 @@ def test_get_context_lists_the_sections_that_mention_a_symbol(graph, tmp_path):
     (fid,) = graph.query("MATCH (f:Function {name: 'charge_card'}) RETURN f.id").result_set[0]
     ctx = gq.neighbors(graph, fid)
     mentioned_by = sorted(e["from"] for e in ctx["edges"] if e["type"] == "MENTIONS")
-    assert mentioned_by == ["markdown://demo/doc/docs/guide.md", "markdown://demo/doc/docs/guide.md#billing"]
+    assert mentioned_by == ["docs://demo/doc/docs/guide.md", "docs://demo/doc/docs/guide.md#billing"]
 
 
 def test_a_global_cpp_function_is_in_the_project(graph, tmp_path):

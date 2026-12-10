@@ -91,6 +91,7 @@ jobs:
           - "falkordb-auryn"            # default: everything
           - "falkordb-auryn[all]"       # + the live-DB drivers
           - "auryn-core"                # core only
+          - "auryn-core[docs]"          # core + reStructuredText support
           - "auryn-core[python]"        # custom: one plugin
           - "auryn-core[http,sql]"      # custom: several plugins
           - "auryn-core[cuda]"          # a plugin that pulls another (auryn-cpp)
@@ -128,6 +129,8 @@ jobs:
           "$env_bin/python" - <<'PY'
           import os, pathlib, re
           from importlib.metadata import entry_points, requires
+          from importlib.util import find_spec
+          from auryn.core.registry import discover_git_languages, discover_graph_enrichments
           # The exact plugin set: every plugin in packages/ for the umbrella and auryn-core[all];
           # auryn-a and auryn-b for auryn-core[a,b], plus the plugins they need (auryn-cuda -> auryn-cpp).
           name, _, extras = os.environ["SPEC"].partition("[")
@@ -135,7 +138,7 @@ jobs:
           if name == "falkordb-auryn" or "all" in extras:
               expected = {f"auryn-{p.parent.name}" for p in pathlib.Path("packages").glob("*/pyproject.toml")}
           else:
-              expected = {f"auryn-{e}" for e in extras}
+              expected = {f"auryn-{e}" for e in extras if e != "docs"}
               needed = [r for plugin in expected for r in requires(plugin) or [] if "extra ==" not in r]
               expected |= {re.match(r"[\w.-]+", r).group() for r in needed if r.startswith("auryn-")}
           expected.discard("auryn-core")
@@ -144,7 +147,18 @@ jobs:
               for ep in entry_points(group=group):
                   ep.load()
                   loaded.add(ep.dist.name)
+          loaded.discard("auryn-core")  # built-in docs entry points are not a separate plugin distribution
           assert loaded == expected, f"expected plugins {sorted(expected)}, loaded {sorted(loaded)}"
+          has_docutils = find_spec("docutils") is not None
+          if name == "falkordb-auryn" or "docs" in extras or "all" in extras:
+              assert has_docutils, "reStructuredText support must install docutils"
+          if name == "auryn-core" and not extras:
+              assert not has_docutils, "bare core must not install docutils"
+          supported_docs = {".md", ".markdown", ".mdx"}
+          if has_docutils:
+              supported_docs.add(".rst")
+          assert set(discover_git_languages()["docs"].file_suffixes) == supported_docs
+          assert "docs" in discover_graph_enrichments()
           print(f"{len(loaded)} plugins loaded: {sorted(loaded)}")
           PY
 

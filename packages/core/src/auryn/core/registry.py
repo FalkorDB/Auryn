@@ -139,10 +139,8 @@ def _import_ingestor_subpackages() -> None:
     Shared by both discovery functions so neither has to know which registry a
     given import will populate.
 
-    Tolerates the namespace being absent: a lean core-only install (e.g. `uv tool install
-    ingestor` with no language plugins, and no bare source tree either) has no
-    `auryn.ingestors` at all. That's not an error -- there are simply no bundled ingestors
-    to load; language plugins are discovered via entry points (or auto-installed on demand)."""
+    Tolerates the namespace being absent in a partial source tree. Installed distributions
+    normally use entry points instead (or are auto-installed on demand)."""
     try:
         import auryn.ingestors as ingestors_pkg
     except ModuleNotFoundError:

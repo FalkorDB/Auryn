@@ -25,7 +25,7 @@ from dataclasses import dataclass, replace
 
 from auryn.core.doclinks import signature_key
 from auryn.core.graph_client import SHARED_NODE_LABEL, GraphWriter, semantic_label
-from auryn.ingestors.markdown.matching import (
+from auryn.ingestors.docs.matching import (
     CHUNK,
     Candidate,
     Containers,

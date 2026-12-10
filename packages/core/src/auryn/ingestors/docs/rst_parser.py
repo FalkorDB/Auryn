@@ -35,8 +35,8 @@ from functools import cache
 from types import SimpleNamespace
 
 from auryn.core.doclinks import DOCUTILS_LOCK
-from auryn.ingestors.markdown.links import is_external
-from auryn.ingestors.markdown.model import ParsedDoc, Section, between, build_sections
+from auryn.ingestors.docs.links import is_external
+from auryn.ingestors.docs.model import ParsedDoc, Section, between, build_sections
 
 _PUNCT = re.escape("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
 _ADORNMENT = re.compile(rf"^([{_PUNCT}])\1+[ \t]*$")
@@ -119,6 +119,8 @@ def _parse(data: bytes | str, path: str, doc_root: str) -> tuple[ParsedDoc, dict
     lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     try:
         tree = _doctree("\n".join(lines))
+    except ImportError:
+        raise
     except Exception:  # docutils halts on nothing at these settings; this guards a parser bug
         tree = None
     if tree is None:

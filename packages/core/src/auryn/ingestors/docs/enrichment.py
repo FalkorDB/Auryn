@@ -7,8 +7,8 @@ helpers, no parser, so enrichment discovery never imports the Markdown engine.""
 from __future__ import annotations
 
 from auryn.core.registry import GraphEnrichment, register_graph_enrichment
-from auryn.ingestors.markdown.stitch import ALL_LINKS_ENV
-from auryn.ingestors.markdown.stitch import run as _run
+from auryn.ingestors.docs.stitch import ALL_LINKS_ENV
+from auryn.ingestors.docs.stitch import run as _run
 
 register_graph_enrichment(GraphEnrichment(name="docs", run=_run, pure=True, env=(ALL_LINKS_ENV,)))
 

@@ -50,6 +50,7 @@ from auryn.core.registry import (
     discover_graph_enrichments,
     select_enrichments,
 )
+from auryn.ingestors.docs.ids import ID_PREFIX as DOCS_ID_PREFIX
 
 logger = logging.getLogger("auryn.ingest")
 
@@ -115,6 +116,7 @@ def _build_filter(include_dirs, exclude_dirs, include_suffixes, exclude_suffixes
 _KNOWN_UNSUPPORTED: dict[str, str] = {
     ".razor": "blazor",
     ".rb": "ruby",
+    ".rst": "reStructuredText",
 }
 _UNSUPPORTED_SCAN_EXCLUDES = {"node_modules", "bin", "obj", "dist", "build", "packages", "vendor"}
 
@@ -467,8 +469,8 @@ def _ingest_from_source(
             files_detected += cpp_header_n      # ...and the C++ ingestor claims them
         if files_detected <= 0:
             # A header that flips C<->C++ can drop its old language to zero files; removing the last
-            # `Chart.yaml`/`values.yaml` drops helm to zero, and removing the last `.md` file drops
-            # markdown to zero. Skipping would strand that language's prior nodes (incremental !=
+            # `Chart.yaml`/`values.yaml` drops helm to zero, and removing the last documentation file
+            # drops docs to zero. Skipping would strand that language's prior nodes (incremental !=
             # full). So if it has NO files now but THIS project already has that language's subgraph,
             # still run its sync -- it recomputes to empty and deletes the stale subgraph. A fresh or
             # genuinely-absent language has none, so it still skips (no wasted engine import). Checked
@@ -476,7 +478,7 @@ def _ingest_from_source(
             # scheme: that read every node -- other repos' too -- on every sync, and let another
             # repo's nodes trigger this one's cleanup (#928).
             scheme = {"c": "c://", "cpp": "cpp://", "helm": "helm://",
-                      "kustomize": "kustomize://", "ci": "ci://", "markdown": "markdown://"}.get(lang.language)
+                      "kustomize": "kustomize://", "ci": "ci://", "docs": DOCS_ID_PREFIX}.get(lang.language)
             has_stale = bool(scheme) and _project_exists(writer, f"{scheme}{project_name}")
             if not has_stale:
                 logger.info("No %s files in this source -- skipping", lang.language)

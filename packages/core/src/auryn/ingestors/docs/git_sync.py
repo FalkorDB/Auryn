@@ -1,4 +1,4 @@
-"""Git-tracked (and directory) Markdown ingestion.
+"""Git-tracked (and directory) documentation ingestion.
 
 - **Incremental** (a graph already at another commit, and a source that can diff -- a git clone or a git
   working tree, ADR 0002): only the documents a commit changed are re-read and rebuilt, plus the
@@ -11,8 +11,8 @@
 - **Full recompute** (first sync, plain directory, or any fallback): the whole documentation subgraph at
   `target_sha`, diffed onto the graph (graph_sync.stream_apply) -- the model every file-based ingestor uses.
 
-Registered as the `markdown` GitLanguage by the import-light plugin.py, so this module (the parser)
-is imported only when a source actually contains Markdown files."""
+Registered as the `docs` GitLanguage by the import-light plugin.py, so this module is imported
+only when a source has supported documentation or a prior documentation subgraph to clean up."""
 
 from __future__ import annotations
 
@@ -29,18 +29,17 @@ from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.core.graph_sync import unstamped
 from auryn.core.graph_sync import stream_apply
 from auryn.core.incremental_scoped import ChangeSet
-from auryn.core.registry import LanguageIngestResult
-from auryn.ingestors.markdown.build import build_graph
-from auryn.ingestors.markdown.copies import KEEP_COPIES_ENV, copies, keep_copies
-from auryn.ingestors.markdown.file_parser import parse_source
-from auryn.ingestors.markdown.ids import project_id
-from auryn.ingestors.markdown.links import RST_SUFFIX, is_external, resolve_path, split_target
-from auryn.ingestors.markdown.model import ParsedDoc
-from auryn.ingestors.markdown.plugin import EXCLUDED_DIR_NAMES as _EXCLUDED_DIR_NAMES
-from auryn.ingestors.markdown.plugin import FILE_SUFFIXES as _FILE_SUFFIXES
-from auryn.ingestors.markdown.plugin import MATCH_PATTERNS as _MATCH_PATTERNS
-from auryn.ingestors.markdown.rst_parser import parse_rst_labels
-from auryn.ingestors.markdown.schema import (
+from auryn.core.registry import LanguageIngestResult, match_patterns
+from auryn.ingestors.docs.build import build_graph
+from auryn.ingestors.docs.copies import KEEP_COPIES_ENV, copies, keep_copies
+from auryn.ingestors.docs.file_parser import parse_source
+from auryn.ingestors.docs.ids import project_id
+from auryn.ingestors.docs.links import RST_SUFFIX, is_external, resolve_path, split_target
+from auryn.ingestors.docs.model import ParsedDoc
+from auryn.ingestors.docs.plugin import EXCLUDED_DIR_NAMES as _EXCLUDED_DIR_NAMES
+from auryn.ingestors.docs.plugin import FILE_SUFFIXES as _FILE_SUFFIXES
+from auryn.ingestors.docs.rst_parser import parse_rst_labels
+from auryn.ingestors.docs.schema import (
     MENTIONS_SCHEMAS,
     NODE_SCHEMAS,
     OWNED_LABELS,
@@ -51,7 +50,6 @@ logger = logging.getLogger(__name__)
 # A Sphinx `conf.py` marks the root a leading-slash `:doc:` or toctree target is read from, so a change to
 # one is diffed with the documents: it can move where an unchanged document's links point.
 _SPHINX_CONF = "conf.py"
-_DIFF_SUFFIXES = (*_FILE_SUFFIXES, _SPHINX_CONF)
 
 
 @dataclass
@@ -69,7 +67,7 @@ class SyncStats:
 
 
 def sync_at(writer, source, target_sha: str, *, project_name: str, repo_uri: str, ref: str | None) -> SyncStats:
-    """Recompute the whole Markdown subgraph at `target_sha` and delta it. `source` is duck-typed
+    """Recompute the documentation subgraph at `target_sha` and delta it. `source` is duck-typed
     (GitRepoCache or LocalDirectorySource): only list_files_glob/read_blob are used."""
     started = time.monotonic()
     proj_id = project_id(project_name)
@@ -77,21 +75,26 @@ def sync_at(writer, source, target_sha: str, *, project_name: str, repo_uri: str
     writer.setup_schema(NODE_SCHEMAS, MENTIONS_SCHEMAS)
     # The copies setting the graph was read with: a sync at the same commit under another one re-reads.
     mode = "keep" if keep_copies() else "skip"
-    rows = writer.ro_query("MATCH (p:Project {id: $id}) RETURN p.commit_sha, p.doc_copies", {"id": proj_id}).result_set
-    current_sha, current_mode = rows[0] if rows else (None, None)
-    if current_sha == target_sha and current_mode == mode:
+    rst_enabled = RST_SUFFIX in _FILE_SUFFIXES
+    rows = writer.ro_query(
+        "MATCH (p:Project {id: $id}) RETURN p.commit_sha, p.doc_copies, p.doc_rst", {"id": proj_id},
+    ).result_set
+    current_sha, current_mode, current_rst = rows[0] if rows else (None, None, None)
+    # Installing or removing docutils changes the document set even without any source changes.
+    if current_sha == target_sha and current_mode == mode and current_rst == rst_enabled:
         return SyncStats(commit_sha=target_sha, elapsed_seconds=time.monotonic() - started)
     project_node = GraphNode(
         "Project", {"id": proj_id},
-        {"name": project_name, "repo_uri": repo_uri, "commit_sha": target_sha, "ref": ref, "doc_copies": mode,
+        {"name": project_name, "repo_uri": repo_uri, "commit_sha": target_sha, "ref": ref,
+         "doc_copies": mode, "doc_rst": rst_enabled,
          **_worktree_record(source)},
     )
-    if current_sha and current_sha != target_sha:
+    if current_sha and current_sha != target_sha and current_rst == rst_enabled:
         stats = _incremental(writer, source, target_sha, current_sha, proj_id, project_node, started)
         if stats is not None:
             return stats
 
-    listed = sorted(dict(source.list_files_glob(target_sha, _MATCH_PATTERNS, set(_EXCLUDED_DIR_NAMES))).items())
+    listed = sorted(_list_documents(source, target_sha).items())
     skipped = _copies([p for p, _ in listed])
     listed = [(p, b) for p, b in listed if p not in skipped]
     roots = _sphinx_roots(source, target_sha) if any(p.endswith(RST_SUFFIX) for p, _ in listed) else []
@@ -109,6 +112,8 @@ def sync_at(writer, source, target_sha: str, *, project_name: str, repo_uri: str
             else:
                 parsed = parse_source(data)
             files.append((path, parsed))
+        except ImportError:
+            raise
         except Exception:  # noqa: BLE001
             # KNOWN LIMITATION (as in the deployment tier): a failed read drops the document from the
             # target, so this sync REMOVES its prior nodes -- no keep-last-good.
@@ -117,7 +122,7 @@ def sync_at(writer, source, target_sha: str, *, project_name: str, repo_uri: str
     files = [(p, _resolve_refs(d, labels, _project_of(p, roots)) if p.endswith(RST_SUFFIX) else d)
              for p, d in files]
 
-    # Don't stamp a phantom `markdown://<project>` on a source with no documents. Still proceed when a
+    # Don't stamp a phantom `docs://<project>` on a source with no documents. Still proceed when a
     # prior subgraph exists, so removing the last document cleans it up (recompute-to-empty).
     if not files and not writer.node_exists("Project", proj_id):
         return SyncStats(commit_sha=target_sha, elapsed_seconds=time.monotonic() - started)
@@ -130,12 +135,20 @@ def sync_at(writer, source, target_sha: str, *, project_name: str, repo_uri: str
 
     stats, _reals, _placeholders = stream_apply(writer, proj_id, OWNED_LABELS, make_target)
     elapsed = time.monotonic() - started
-    logger.info("markdown: %d document(s), +%dn/%de in %.2fs", len(files), stats.nodes_added, stats.edges_added, elapsed)
+    logger.info("docs: %d document(s), +%dn/%de in %.2fs", len(files), stats.nodes_added, stats.edges_added, elapsed)
     return SyncStats(
         nodes_added=stats.nodes_added, nodes_updated=stats.nodes_updated, nodes_removed=stats.nodes_removed,
         edges_added=stats.edges_added, edges_updated=stats.edges_updated, edges_removed=stats.edges_removed,
         commit_sha=target_sha, elapsed_seconds=elapsed, files_parsed=len(files),
     )
+
+
+def _list_documents(source, target_sha: str):
+    return dict(source.list_files_glob(target_sha, match_patterns(_FILE_SUFFIXES), set(_EXCLUDED_DIR_NAMES)))
+
+
+def _diff_suffixes() -> tuple[str, ...]:
+    return (*_FILE_SUFFIXES, _SPHINX_CONF)
 
 
 def _changes(writer, source, target_sha: str, current_sha: str, proj_id: str) -> ChangeSet | None:
@@ -145,19 +158,20 @@ def _changes(writer, source, target_sha: str, current_sha: str, proj_id: str) ->
     from auryn.core.incremental_scoped import _multi_suffix_diff, _prev_dirty, _worktree_changeset
     from auryn.core.local_source import WorkingTreeSource
 
+    suffixes = _diff_suffixes()
     try:
         if isinstance(source, WorkingTreeSource):
             base = writer.get_property("Project", {"id": proj_id}, "base_commit")
             if not base:
                 return None
-            raw = _multi_suffix_diff(source.changed_since, base, _DIFF_SUFFIXES)
+            raw = _multi_suffix_diff(source.changed_since, base, suffixes)
             return _worktree_changeset(source, raw, _prev_dirty(writer, proj_id))
         if not hasattr(source, "diff_changed_files"):
             return None
         raw = _multi_suffix_diff(lambda _base, suf: source.diff_changed_files(current_sha, target_sha, suf),
-                                 None, _DIFF_SUFFIXES)
+                                 None, suffixes)
     except Exception as e:  # noqa: BLE001 -- an unreachable base (shallow clone) means: full recompute
-        logger.info("markdown: incremental resync unavailable (%s); full recompute", e)
+        logger.info("docs: incremental resync unavailable (%s); full recompute", e)
         return None
     return ChangeSet(modified=raw["modified"], added=raw["added"], deleted=raw["deleted"], renamed=raw["renamed"])
 
@@ -180,7 +194,7 @@ def _copies(paths) -> set[str]:
     found = copies(paths)
     if found:
         reasons = sorted({why.split(" (")[0] for why in found.values()})
-        logger.info("markdown: left out %d translated or old-version document(s) (%s=keep keeps them): %s",
+        logger.info("docs: left out %d translated or old-version document(s) (%s=keep keeps them): %s",
                     len(found), KEEP_COPIES_ENV, "; ".join(reasons[:5]) + (" ..." if len(reasons) > 5 else ""))
     return set(found)
 
@@ -191,7 +205,7 @@ def _incremental(writer, source, target_sha: str, current_sha: str, proj_id: str
     changes = _changes(writer, source, target_sha, current_sha, proj_id)
     if changes is None:
         return None
-    listed = dict(source.list_files_glob(target_sha, _MATCH_PATTERNS, set(_EXCLUDED_DIR_NAMES)))
+    listed = _list_documents(source, target_sha)
     if any(posixpath.basename(p) == _SPHINX_CONF for p in changes.present_paths() + changes.removed_paths()) \
             and any(p.endswith(RST_SUFFIX) for p in listed):
         return None  # a Sphinx root appeared, went or moved: any reST link may now point elsewhere
@@ -239,6 +253,8 @@ def _incremental(writer, source, target_sha: str, current_sha: str, proj_id: str
             continue
         try:
             files.append((path, parse_source(source.read_blob(listed[path]))))
+        except ImportError:
+            raise
         except Exception:  # noqa: BLE001 -- as in sync_at: an unreadable document is dropped
             logger.warning("failed to read document %s (its graph nodes are removed this sync)", path, exc_info=True)
     for path in removed | (rebuild - {p for p, _ in files}):
@@ -275,7 +291,7 @@ def _incremental(writer, source, target_sha: str, current_sha: str, proj_id: str
     else:  # the last document went: no phantom Project
         writer.query("MATCH (p:Project {id: $id}) DETACH DELETE p", {"id": proj_id})
     elapsed = time.monotonic() - started
-    logger.info("markdown: incremental from %s: %d changed, %d removed, %d rebuilt for links, in %.2fs",
+    logger.info("docs: incremental from %s: %d changed, %d removed, %d rebuilt for links, in %.2fs",
                 current_sha[:12], len(changed), len(removed), len(linked_to_change), elapsed)
     return SyncStats(
         nodes_added=len(wanted - current), nodes_updated=len(kept), nodes_removed=len(stale),
@@ -295,9 +311,9 @@ def _worktree_record(source) -> dict:
     if not isinstance(source, WorkingTreeSource):
         return {}
     try:
-        return worktree_record(source, _DIFF_SUFFIXES)
+        return worktree_record(source, _diff_suffixes())
     except Exception as e:  # noqa: BLE001
-        logger.info("markdown: working-tree base unavailable (%s); the next sync recomputes in full", e)
+        logger.info("docs: working-tree base unavailable (%s); the next sync recomputes in full", e)
         return {"base_commit": None, "dirty_paths": None}
 
 
@@ -359,7 +375,7 @@ def _git_language_sync(
     ref: str | None,
     cache_root=None,
 ) -> LanguageIngestResult:
-    """GitLanguage adapter for the multi-language endpoint (Markdown has no solution/cache knobs --
+    """GitLanguage adapter for the multi-language endpoint (docs have no solution/cache knobs --
     accepted for the shared interface and ignored)."""
     s = sync_at(writer, source, target_sha, project_name=project_name, repo_uri=repo_uri, ref=ref)
     return LanguageIngestResult(

@@ -5,8 +5,8 @@ from __future__ import annotations
 
 from auryn.core.graph_client import GraphWriter
 from auryn.core.local_source import LocalDirectorySource
-from auryn.ingestors.markdown.copies import KEEP_COPIES_ENV, copies
-from auryn.ingestors.markdown.git_sync import sync_at
+from auryn.ingestors.docs.copies import KEEP_COPIES_ENV, copies
+from auryn.ingestors.docs.git_sync import sync_at
 
 _PAGES = ("_index.md", "concepts/admission.md", "concepts/quota.md", "tasks/run.md")
 

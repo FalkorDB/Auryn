@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 
 from auryn.core.graph_client import GraphWriter, semantic_label
 from auryn.core.graph_model import GraphEdge
+from auryn.ingestors.docs.ids import ID_PREFIX
 
 PROVENANCE = "docs-stitch"
 # A name several symbols share links to each of them (`resolution: several`, with the count), up to this
@@ -148,10 +149,10 @@ def read_symbols(writer: GraphWriter, schema: Schema, owners: Owners,
         return out
     rows = writer.ro_query(
         by_label(labels, "MATCH (n:{label}) WHERE n.name IN $names AND NOT n.id STARTS WITH 'extern://' "
-                         "AND NOT n.id STARTS WITH 'markdown://' AND coalesce(n.resolved, true) <> false "
+                         "AND NOT n.id STARTS WITH $docs_prefix AND coalesce(n.resolved, true) <> false "
                          "RETURN '{label}' AS label, n.id AS id, n.name AS name, "
                          "coalesce(n.qualified_name, n.dotted_path) AS qualified"),
-        {"names": sorted(names)},
+        {"names": sorted(names), "docs_prefix": ID_PREFIX},
     ).result_set
     for label, nid, name, qname in rows:
         cand = Candidate(str(label), str(nid), str(name), normalize_qualified(str(qname or "")))

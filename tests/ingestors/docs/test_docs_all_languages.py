@@ -10,7 +10,7 @@ import pytest
 
 from auryn.core import ingest
 from auryn.core.graph_client import GraphWriter
-from auryn.ingestors.markdown.stitch import ALL_LINKS_ENV
+from auryn.ingestors.docs.stitch import ALL_LINKS_ENV
 
 
 @pytest.fixture(autouse=True)

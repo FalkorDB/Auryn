@@ -5,9 +5,9 @@ FalkorDB."""
 from __future__ import annotations
 
 from auryn.core.graph_model import GraphEdge
-from auryn.ingestors.markdown.build import build_graph
-from auryn.ingestors.markdown.file_parser import parse_source, slugify
-from auryn.ingestors.markdown.links import line_range, resolve_path, split_target
+from auryn.ingestors.docs.build import build_graph
+from auryn.ingestors.docs.file_parser import parse_source, slugify
+from auryn.ingestors.docs.links import line_range, resolve_path, split_target
 
 
 def _titles(doc):
@@ -144,9 +144,9 @@ def test_split_target_decodes_the_path_and_the_fragment():
 def test_an_escaped_fragment_links_its_heading():
     guide = parse_source("# Guide\n## Héllo\n")
     readme = parse_source("# Readme\nSee [it](guide.md#h%C3%A9llo).\n")
-    links = [e.to_key["id"] for e in build_graph([("README.md", readme), ("guide.md", guide)], "markdown://demo")
+    links = [e.to_key["id"] for e in build_graph([("README.md", readme), ("guide.md", guide)], "docs://demo")
              if isinstance(e, GraphEdge) and e.rel_type == "LINKS_TO"]
-    assert links == ["markdown://demo/doc/guide.md#héllo"]
+    assert links == ["docs://demo/doc/guide.md#héllo"]
 
 
 def test_line_range():

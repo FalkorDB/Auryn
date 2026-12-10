@@ -28,7 +28,7 @@ agent loses them.
 
 | Element | What it is |
 |---|---|
-| `Document` | One per doc file (`markdown://<project>/doc/<path>`) |
+| `Document` | One per doc file (`docs://<project>/doc/<path>`) |
 | `Section` | One per heading (`…/doc/<path>#<anchor>`), with its text in `doc` |
 | `HAS_DOCUMENT` | Project → Document |
 | `HAS_SECTION` | Document → Section, and Section → sub-Section by heading level |
@@ -42,9 +42,10 @@ No LLM builds any of it: the same input gives the same graph, at no cost per run
 
 The same shape as the HTTP and ORM seams:
 
-1. **Docs ingestor** (`auryn-markdown`, an `auryn.languages` plugin). Standard parsers read `.md`,
+1. **Docs ingestor** (`docs`, an `auryn.languages` entry point built into `auryn-core`). Standard parsers read `.md`,
    `.markdown`, `.mdx` and `.rst` the way their renderers do: pulldown-cmark (through pyromark, the CommonMark parser
-   rustdoc uses) for Markdown and docutils (the reST parser Sphinx builds on) for reStructuredText. A
+   rustdoc uses) for Markdown and docutils (the reST parser Sphinx builds on) for reStructuredText.
+   Core ships Markdown support; `auryn-core[docs]` adds docutils and is included in `falkordb-auryn`. A
    small pre-pass turns MkDocs notes and tabs (`!!! note`, `=== "Tab"`) into the prose MkDocs renders.
    It emits Documents, Sections, `HAS_SECTION` and `LINKS_TO`, and stores on each Section the names it
    marks as code: inline code spans, imports in fenced code examples (Python `from a.b import C`,
@@ -202,8 +203,8 @@ No new tool. With main's tool set:
 
 ## Consequences
 
-- New dependencies, each a standard parser: pyromark (`auryn-core` and `auryn-markdown`), docutils
-  (`auryn-markdown` and `auryn-python`), tree-sitter-javadoc (`auryn-java`) and tree-sitter-jsdoc
+- New dependencies, each a standard parser: pyromark (`auryn-core`), docutils
+  (`auryn-core[docs]` and `auryn-python`), tree-sitter-javadoc (`auryn-java`) and tree-sitter-jsdoc
   (`auryn-typescript`).
 - The stitch reads the whole docs layer on every run (it writes only what changed). Reconciling by
   name, only for the names a commit touched, is the next step if it shows in sync times.

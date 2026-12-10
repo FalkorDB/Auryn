@@ -17,7 +17,7 @@ NODE_SCHEMAS = [
     NodeSchema(label="Section", indexed_properties=("name", "path")),
 ]
 
-# Every label this producer writes lives under its `markdown://<project>` prefix and is diffed on resync.
+# Every label this producer writes lives under its `docs://<project>` prefix and is diffed on resync.
 OWNED_LABELS = ["Project", "Document", "Section"]
 
 EDGE_SCHEMAS = [

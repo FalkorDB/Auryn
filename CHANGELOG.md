@@ -7,11 +7,12 @@ All notable changes to Auryn are documented here. The format is based on
 ## [Unreleased]
 
 ### Added
-- **Docs in the graph (`auryn-markdown`, [ADR 0009](docs/adr/0009-documentation-layer.md)).** Each
+- **Docs in the graph ([ADR 0009](docs/adr/0009-documentation-layer.md)).** Each
   Markdown (`.md`, `.markdown`, `.mdx`) and reST file is a `Document`, each heading a `Section` (`HAS_SECTION`,
   nested by level) with its text, and a relative link to another doc or heading is `LINKS_TO`. They
   are read with the parsers their renderers use: pulldown-cmark (through pyromark) and docutils, plus
-  MkDocs notes and tabs.
+  MkDocs notes and tabs. Markdown support is built into `auryn-core`; `auryn-core[docs]` adds the
+  reST parser, which the full `falkordb-auryn` install includes.
   - A `docs` enrichment links what a section names to the code (`MENTIONS`): a code span
     (`Ledger.post`; `request.form` is `Request.form`), an import in a code example, a path, or a link
     to a source file (`billing.py#L40` names the symbol on that line). Each edge says how the name was

@@ -29,7 +29,6 @@ members = [
     "auryn-kotlin",
     "auryn-kustomize",
     "auryn-lean",
-    "auryn-markdown",
     "auryn-oracle",
     "auryn-orm",
     "auryn-php",
@@ -201,7 +200,6 @@ all = [
     { name = "auryn-kotlin" },
     { name = "auryn-kustomize" },
     { name = "auryn-lean" },
-    { name = "auryn-markdown" },
     { name = "auryn-oracle", extra = ["live"] },
     { name = "auryn-orm" },
     { name = "auryn-php" },
@@ -212,6 +210,7 @@ all = [
     { name = "auryn-swift" },
     { name = "auryn-terraform" },
     { name = "auryn-typescript" },
+    { name = "docutils" },
 ]
 bash = [
     { name = "auryn-bash" },
@@ -236,6 +235,9 @@ cuda = [
 ]
 docker = [
     { name = "auryn-docker" },
+]
+docs = [
+    { name = "docutils" },
 ]
 embedded = [
     { name = "falkordblite", marker = "(platform_machine == 'arm64' and sys_platform == 'darwin') or sys_platform == 'linux'" },
@@ -278,9 +280,6 @@ lean = [
 ]
 llm = [
     { name = "anthropic" },
-]
-markdown = [
-    { name = "auryn-markdown" },
 ]
 oracle = [
     { name = "auryn-oracle" },
@@ -362,8 +361,6 @@ requires-dist = [
     { name = "auryn-kustomize", marker = "extra == 'kustomize'", editable = "packages/kustomize" },
     { name = "auryn-lean", marker = "extra == 'all'", editable = "packages/lean" },
     { name = "auryn-lean", marker = "extra == 'lean'", editable = "packages/lean" },
-    { name = "auryn-markdown", marker = "extra == 'all'", editable = "packages/markdown" },
-    { name = "auryn-markdown", marker = "extra == 'markdown'", editable = "packages/markdown" },
     { name = "auryn-oracle", marker = "extra == 'oracle'", editable = "packages/oracle" },
     { name = "auryn-oracle", extras = ["live"], marker = "extra == 'all'", editable = "packages/oracle" },
     { name = "auryn-oracle", extras = ["live"], marker = "extra == 'oracle-live'", editable = "packages/oracle" },
@@ -387,6 +384,8 @@ requires-dist = [
     { name = "auryn-typescript", marker = "extra == 'all'", editable = "packages/typescript" },
     { name = "auryn-typescript", marker = "extra == 'typescript'", editable = "packages/typescript" },
     { name = "click", specifier = ">=8.1" },
+    { name = "docutils", marker = "extra == 'all'", specifier = ">=0.21" },
+    { name = "docutils", marker = "extra == 'docs'", specifier = ">=0.21" },
     { name = "falkordb", specifier = ">=1.5.0" },
     { name = "falkordblite", marker = "(platform_machine == 'arm64' and sys_platform == 'darwin' and extra == 'embedded') or (sys_platform == 'linux' and extra == 'embedded')", specifier = ">=0.13.1" },
     { name = "flask", specifier = ">=3.1.3" },
@@ -395,7 +394,7 @@ requires-dist = [
     { name = "pyromark", specifier = ">=0.10.9,<0.11" },
     { name = "tomli-w", specifier = ">=1.0" },
 ]
-provides-extras = ["llm", "embedded", "python", "typescript", "java", "go", "rust", "c", "cpp", "cuda", "csharp", "php", "ruby", "kotlin", "swift", "julia", "lean", "bash", "sql", "sql-all", "oracle", "oracle-live", "http", "orm", "grpc", "graphql", "events", "docker", "compose", "k8s", "terraform", "helm", "kustomize", "ci", "markdown", "all"]
+provides-extras = ["llm", "embedded", "docs", "python", "typescript", "java", "go", "rust", "c", "cpp", "cuda", "csharp", "php", "ruby", "kotlin", "swift", "julia", "lean", "bash", "sql", "sql-all", "oracle", "oracle-live", "http", "orm", "grpc", "graphql", "events", "docker", "compose", "k8s", "terraform", "helm", "kustomize", "ci", "all"]
 
 [[package]]
 name = "auryn-cpp"
@@ -632,23 +631,6 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [{ name = "auryn-core", editable = "packages/core" }]
-
-[[package]]
-name = "auryn-markdown"
-version = "0.1.0"
-source = { editable = "packages/markdown" }
-dependencies = [
-    { name = "auryn-core" },
-    { name = "docutils" },
-    { name = "pyromark" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "auryn-core", editable = "packages/core" },
-    { name = "docutils", specifier = ">=0.21" },
-    { name = "pyromark", specifier = ">=0.10.9,<0.11" },
-]
 
 [[package]]
 name = "auryn-oracle"
@@ -1317,7 +1299,7 @@ dependencies = [
     { name = "auryn-c" },
     { name = "auryn-ci" },
     { name = "auryn-compose" },
-    { name = "auryn-core" },
+    { name = "auryn-core", extra = ["docs"] },
     { name = "auryn-cpp" },
     { name = "auryn-csharp" },
     { name = "auryn-cuda" },
@@ -1334,7 +1316,6 @@ dependencies = [
     { name = "auryn-kotlin" },
     { name = "auryn-kustomize" },
     { name = "auryn-lean" },
-    { name = "auryn-markdown" },
     { name = "auryn-oracle" },
     { name = "auryn-orm" },
     { name = "auryn-php" },
@@ -1368,7 +1349,7 @@ dev = [
     { name = "auryn-c" },
     { name = "auryn-ci" },
     { name = "auryn-compose" },
-    { name = "auryn-core" },
+    { name = "auryn-core", extra = ["docs"] },
     { name = "auryn-cpp" },
     { name = "auryn-csharp" },
     { name = "auryn-cuda" },
@@ -1385,7 +1366,6 @@ dev = [
     { name = "auryn-kotlin" },
     { name = "auryn-kustomize" },
     { name = "auryn-lean" },
-    { name = "auryn-markdown" },
     { name = "auryn-oracle", extra = ["live"] },
     { name = "auryn-orm" },
     { name = "auryn-php" },
@@ -1410,7 +1390,7 @@ requires-dist = [
     { name = "auryn-c", editable = "packages/c" },
     { name = "auryn-ci", editable = "packages/ci" },
     { name = "auryn-compose", editable = "packages/compose" },
-    { name = "auryn-core", editable = "packages/core" },
+    { name = "auryn-core", extras = ["docs"], editable = "packages/core" },
     { name = "auryn-core", extras = ["embedded"], marker = "extra == 'embedded'", editable = "packages/core" },
     { name = "auryn-cpp", editable = "packages/cpp" },
     { name = "auryn-csharp", editable = "packages/csharp" },
@@ -1428,7 +1408,6 @@ requires-dist = [
     { name = "auryn-kotlin", editable = "packages/kotlin" },
     { name = "auryn-kustomize", editable = "packages/kustomize" },
     { name = "auryn-lean", editable = "packages/lean" },
-    { name = "auryn-markdown", editable = "packages/markdown" },
     { name = "auryn-oracle", editable = "packages/oracle" },
     { name = "auryn-oracle", extras = ["live"], marker = "extra == 'all'", editable = "packages/oracle" },
     { name = "auryn-oracle", extras = ["live"], marker = "extra == 'oracle-live'", editable = "packages/oracle" },
@@ -1452,7 +1431,7 @@ dev = [
     { name = "auryn-c", editable = "packages/c" },
     { name = "auryn-ci", editable = "packages/ci" },
     { name = "auryn-compose", editable = "packages/compose" },
-    { name = "auryn-core", editable = "packages/core" },
+    { name = "auryn-core", extras = ["docs"], editable = "packages/core" },
     { name = "auryn-cpp", editable = "packages/cpp" },
     { name = "auryn-csharp", editable = "packages/csharp" },
     { name = "auryn-cuda", editable = "packages/cuda" },
@@ -1469,7 +1448,6 @@ dev = [
     { name = "auryn-kotlin", editable = "packages/kotlin" },
     { name = "auryn-kustomize", editable = "packages/kustomize" },
     { name = "auryn-lean", editable = "packages/lean" },
-    { name = "auryn-markdown", editable = "packages/markdown" },
     { name = "auryn-oracle", extras = ["live"], editable = "packages/oracle" },
     { name = "auryn-orm", editable = "packages/orm" },
     { name = "auryn-php", editable = "packages/php" },

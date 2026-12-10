@@ -14,9 +14,9 @@ import posixpath
 from collections.abc import Iterator
 
 from auryn.core.graph_model import GraphEdge, GraphNode
-from auryn.ingestors.markdown import ids
-from auryn.ingestors.markdown.links import is_external, resolve_path, split_target
-from auryn.ingestors.markdown.model import ParsedDoc
+from auryn.ingestors.docs import ids
+from auryn.ingestors.docs.links import is_external, resolve_path, split_target
+from auryn.ingestors.docs.model import ParsedDoc
 
 
 def build_graph(files: list[tuple[str, ParsedDoc]], proj_id: str,

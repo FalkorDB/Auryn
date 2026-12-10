@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from auryn.core.graph_client import GraphWriter
 from auryn.core.local_source import LocalDirectorySource
-from auryn.ingestors.markdown.git_sync import sync_at
+from auryn.ingestors.docs.git_sync import sync_at
 
 _GUIDE = (
     "Intro to the guide.\n\n"
@@ -43,9 +43,9 @@ def test_documents_and_sections(graph, tmp_path):
         "README.md", "docs/guide.md", "docs/usage.md",  # node_modules is never this repo's docs
     ]
     row = q("MATCH (f:Document {path:'docs/guide.md'}) RETURN f.title, f.doc, f.id")
-    assert row == [["Guide", "Intro to the guide.", "markdown://demo/doc/docs/guide.md"]]
+    assert row == [["Guide", "Intro to the guide.", "docs://demo/doc/docs/guide.md"]]
     sec = q("MATCH (s:Section {name:'Install'}) RETURN s.id, s.level, s.anchor, s.path, s.line_start, s.line_end")
-    assert sec == [["markdown://demo/doc/docs/guide.md#install", 2, "install", "docs/guide.md", 5, 6]]
+    assert sec == [["docs://demo/doc/docs/guide.md#install", 2, "install", "docs/guide.md", 5, 6]]
 
 
 def test_sections_nest_by_level(graph, tmp_path):
@@ -62,11 +62,11 @@ def test_links_between_documents(graph, tmp_path):
         (a, b) for a, b in q("MATCH (a)-[:LINKS_TO]->(b) RETURN coalesce(a.name, a.path), b.id")
     )
     assert links == [
-        ("Demo", "markdown://demo/doc/docs/guide.md"),
-        ("From source", "markdown://demo/doc/README.md"),
-        ("Install", "markdown://demo/doc/docs/guide.md#guide"),   # a bare #fragment: the same document
-        ("Install", "markdown://demo/doc/docs/usage.md#flags"),   # a heading in another document
-        ("Usage", "markdown://demo/doc/docs/usage.md"),           # an unknown fragment: the document itself
+        ("Demo", "docs://demo/doc/docs/guide.md"),
+        ("From source", "docs://demo/doc/README.md"),
+        ("Install", "docs://demo/doc/docs/guide.md#guide"),   # a bare #fragment: the same document
+        ("Install", "docs://demo/doc/docs/usage.md#flags"),   # a heading in another document
+        ("Usage", "docs://demo/doc/docs/usage.md"),           # an unknown fragment: the document itself
     ]
 
 
@@ -87,12 +87,12 @@ def test_resync_removes_a_deleted_document_and_its_sections(graph, tmp_path):
 def test_renamed_heading_gets_a_new_id(graph, tmp_path):
     _ingest(graph, tmp_path, {"a.md": "# Old name\n"})
     q = _ingest(graph, tmp_path, {"a.md": "# New name\n"})
-    assert q("MATCH (s:Section) RETURN s.id") == [["markdown://demo/doc/a.md#new-name"]]
+    assert q("MATCH (s:Section) RETURN s.id") == [["docs://demo/doc/a.md#new-name"]]
 
 
 def test_no_documents_no_phantom_project(graph, tmp_path):
     q = _ingest(graph, tmp_path, {"main.py": "x = 1\n"})
-    assert q("MATCH (p:Project) WHERE p.id STARTS WITH 'markdown://' RETURN count(p)") == [[0]]
+    assert q("MATCH (p:Project) WHERE p.id STARTS WITH 'docs://' RETURN count(p)") == [[0]]
 
 
 def test_removing_the_last_document_cleans_up(graph, tmp_path):
@@ -100,7 +100,7 @@ def test_removing_the_last_document_cleans_up(graph, tmp_path):
     (tmp_path / "README.md").unlink()
     (tmp_path / "main.py").write_text("x = 1\n")
     q = _ingest(graph, tmp_path)
-    assert q("MATCH (n) WHERE n.id STARTS WITH 'markdown://' RETURN count(n)") == [[0]]
+    assert q("MATCH (n) WHERE n.id STARTS WITH 'docs://' RETURN count(n)") == [[0]]
 
 
 def test_idempotent_reingest(graph, tmp_path):

@@ -61,7 +61,7 @@ def test_ingests_every_supported_language_in_a_mixed_repo(graph, tmp_path):
     assert report.commit_sha == commit
     assert report.project_name == "MixedRepo"  # derived from the repo path
     ingested = {r.language: r for r in report.languages if r.result is not None}
-    assert set(ingested) == {"csharp", "plsql", "typescript", "go", "ruby", "markdown"}
+    assert set(ingested) == {"csharp", "plsql", "typescript", "go", "ruby", "docs"}
     assert ingested["csharp"].result.nodes_added > 0
     assert ingested["plsql"].result.nodes_added > 0
     assert ingested["typescript"].result.nodes_added > 0
@@ -109,7 +109,7 @@ def test_docs_only_repo_ingests_its_documents(graph, tmp_path):
 
     report = ingest.ingest_repository(GraphWriter(graph), str(root), cache_root=tmp_path / "cache")
 
-    assert report.to_dict()["languages_ingested"] == ["markdown"]
+    assert report.to_dict()["languages_ingested"] == ["docs"]
     assert graph.query("MATCH (s:Section) RETURN s.name").result_set == [["docs"]]
 
 
@@ -165,7 +165,7 @@ def test_ingest_directory_ingests_every_supported_language(graph, tmp_path):
     assert report.repo_uri == str(root.resolve())  # the abspath is recorded as the source
     assert report.commit_sha  # a tree hash stands in for a commit sha
     ingested = {r.language: r for r in report.languages if r.result is not None}
-    assert set(ingested) == {"csharp", "plsql", "typescript", "go", "ruby", "markdown"}
+    assert set(ingested) == {"csharp", "plsql", "typescript", "go", "ruby", "docs"}
     assert ingested["csharp"].result.nodes_added > 0
     assert ingested["plsql"].result.nodes_added > 0
     assert ingested["typescript"].result.nodes_added > 0

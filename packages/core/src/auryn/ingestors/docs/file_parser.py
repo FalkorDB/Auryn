@@ -27,7 +27,7 @@ import bisect
 import re
 
 from auryn.core.doclinks import dedent_mkdocs
-from auryn.ingestors.markdown.model import ParsedDoc, between, build_sections
+from auryn.ingestors.docs.model import ParsedDoc, between, build_sections
 
 _TITLE = re.compile(r"^title:[ \t]*(.*?)[ \t]*$")
 # A line of YAML front matter: a `key:` (plain or quoted, `"og:image":`), a list item, an indented

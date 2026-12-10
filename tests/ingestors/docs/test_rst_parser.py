@@ -4,7 +4,7 @@ and C-domain directives), links (:doc:, toctree, include, :ref:) and labels. Pur
 
 from __future__ import annotations
 
-from auryn.ingestors.markdown.rst_parser import make_id, parse_rst, parse_rst_labels
+from auryn.ingestors.docs.rst_parser import make_id, parse_rst, parse_rst_labels
 
 
 def _titles(doc):

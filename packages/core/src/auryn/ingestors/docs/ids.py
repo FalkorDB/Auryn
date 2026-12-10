@@ -1,20 +1,22 @@
-"""Canonical id scheme for the Markdown graph (ADR 0009), the same shape as the other ingestors
+"""Canonical id scheme for the documentation graph (ADR 0009), the same shape as the other ingestors
 (`<lang>://<project>/...`) so one graph holds code and docs with interchangeable ids.
 
-- A document is `markdown://<project>/doc/<path>`.
+- A document is `docs://<project>/doc/<path>`.
 - A section is keyed off its document plus its de-duplicated anchor --
-  `markdown://<project>/doc/<path>#<anchor>` -- so the id reads like the GitHub URL of the heading
+  `docs://<project>/doc/<path>#<anchor>` -- so the id reads like the GitHub URL of the heading
   and stays stable while the text around it moves. A heading whose anchor is empty (all
   punctuation) is keyed `_` (de-duplicated like any other anchor).
 """
 
 from __future__ import annotations
 
-__all__ = ["project_id", "file_id", "section_id"]
+__all__ = ["ID_PREFIX", "project_id", "file_id", "section_id"]
+
+ID_PREFIX = "docs://"
 
 
 def project_id(project_name: str) -> str:
-    return f"markdown://{project_name}"
+    return f"{ID_PREFIX}{project_name}"
 
 
 def file_id(proj_id: str, rel_path: str) -> str:

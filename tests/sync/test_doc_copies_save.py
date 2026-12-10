@@ -65,13 +65,13 @@ def test_an_edit_to_a_copy_changes_nothing_and_an_ordinary_edit_stays_incrementa
     try:
         ingest_dir(GraphWriter(g), repo.root, project="wt")
         repo.write({"docs/zh/guide.md": "# 指南\n重试最多五次。\n"})
-        result = lang_report(ingest_dir(GraphWriter(g), repo.root, project="wt"), "markdown").result
+        result = lang_report(ingest_dir(GraphWriter(g), repo.root, project="wt"), "docs").result
         assert _docs(g) == ["README.md", *sorted(ENGLISH)]
         assert (result.files_parsed, result.files_cached > 0) == (0, True)  # incremental, nothing to read
 
         repo.write({"docs/en/guide.md": "# Guide\nRetries are capped at five.\n"})
         report = ingest_dir(GraphWriter(g), repo.root, project="wt")
-        assert lang_report(report, "markdown").result.files_cached > 0, "expected the incremental path"
+        assert lang_report(report, "docs").result.files_cached > 0, "expected the incremental path"
         _same_as_full(falkordb_connection, g, repo.root, "en edit")
     finally:
         drop(g)

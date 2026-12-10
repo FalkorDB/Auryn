@@ -43,9 +43,9 @@ def test_markdown_delta_equals_full_recompute(falkordb_connection, tmp_path):
     walk = [*refs, refs[2], refs[0], refs[-1], refs[-1]]  # forward, backward, a leap, a repeat
     reports = walk_and_assert(falkordb_connection, repo, tmp_path / "cache", walk, project="demo", label="markdown")
     # base -> edit re-reads guide.md and README.md (its link points into guide.md), not other.md.
-    assert lang_report(reports[1], "markdown").result.files_parsed == 2
+    assert lang_report(reports[1], "docs").result.files_parsed == 2
     # A code-only commit re-reads no document.
-    assert lang_report(reports[3], "markdown").result.files_parsed == 0
+    assert lang_report(reports[3], "docs").result.files_parsed == 0
 
 
 def test_markdown_file_save_equals_full_recompute(falkordb_connection, tmp_path):
@@ -56,7 +56,7 @@ def test_markdown_file_save_equals_full_recompute(falkordb_connection, tmp_path)
         ingest_dir(GraphWriter(incr), repo.root, "demo")
         repo.write({"docs/guide.md": "# Guide\n## Renamed\nNow `refund()` only.\n"})  # saved, not committed
         report = ingest_dir(GraphWriter(incr), repo.root, "demo")
-        assert lang_report(report, "markdown").result.files_parsed == 2
+        assert lang_report(report, "docs").result.files_parsed == 2
         ingest_dir(GraphWriter(full), repo.root, "demo")
         assert_graphs_equal(dump(full), dump(incr), "markdown file save")
     finally:
@@ -76,7 +76,7 @@ def test_an_rst_document_that_includes_a_changed_one_syncs_like_a_full_recompute
     reports = walk_and_assert(falkordb_connection, repo, tmp_path / "cache", refs, project="demo",
                               label="rst includes md")
     # The full path re-reads every document, the untouched other.md too; the delta would read two.
-    assert lang_report(reports[1], "markdown").result.files_parsed == 3
+    assert lang_report(reports[1], "docs").result.files_parsed == 3
 
 
 def test_a_sphinx_root_added_by_itself_relinks_the_unchanged_documents(falkordb_connection, tmp_path):
@@ -99,7 +99,7 @@ def test_a_conf_py_in_a_repo_without_rest_docs_rereads_nothing(falkordb_connecti
     repo, refs = _repo(tmp_path)
     refs = [refs[-1], repo.write({"docs/conf.py": "project = 'docs'\n"}).commit("conf")]
     reports = walk_and_assert(falkordb_connection, repo, tmp_path / "cache", refs, project="demo", label="conf.py")
-    assert lang_report(reports[1], "markdown").result.files_parsed == 0
+    assert lang_report(reports[1], "docs").result.files_parsed == 0
 
 
 def test_a_docs_write_that_fails_leaves_no_commit_stamp(falkordb_connection, tmp_path, monkeypatch):
@@ -109,7 +109,7 @@ def test_a_docs_write_that_fails_leaves_no_commit_stamp(falkordb_connection, tmp
     g = fresh_graph(falkordb_connection, "md_stamp")
     try:
         ingest_dir(GraphWriter(g), repo.root, "demo")
-        stamp = "MATCH (p:Project) WHERE p.id STARTS WITH 'markdown://' RETURN p.commit_sha"
+        stamp = "MATCH (p:Project) WHERE p.id STARTS WITH 'docs://' RETURN p.commit_sha"
         assert g.query(stamp).result_set[0][0]
         merge_edges = GraphWriter.merge_edges
 
@@ -121,7 +121,7 @@ def test_a_docs_write_that_fails_leaves_no_commit_stamp(falkordb_connection, tmp
         monkeypatch.setattr(GraphWriter, "merge_edges", failing)
         repo.write({"docs/guide.md": "# Guide\n## Renamed\nText.\n"})  # saved: the incremental path
         report = ingest_dir(GraphWriter(g), repo.root, "demo")  # a failing language is reported, not raised
-        assert lang_report(report, "markdown").error == "RuntimeError: write failed"
+        assert lang_report(report, "docs").error == "RuntimeError: write failed"
         assert g.query(stamp).result_set[0][0] is None
     finally:
         drop(g)
@@ -131,7 +131,7 @@ def test_the_stamp_and_the_saved_files_record_land_in_one_write(falkordb_connect
     """The docs sync records which files are saved but not committed in the same write as its commit
     stamp. Here the database goes down right after the stamp: nothing is left to write, so a later
     revert of the file is still seen (with a second write, the stamp would stand on the old record)."""
-    from auryn.ingestors.markdown import git_sync
+    from auryn.ingestors.docs import git_sync
 
     repo, _refs = _repo(tmp_path)
     g = fresh_graph(falkordb_connection, "md_record")
@@ -185,9 +185,9 @@ def test_a_repository_with_no_commit_yet_still_gets_its_documents(falkordb_conne
     g = fresh_graph(falkordb_connection, "md_no_commit")
     try:
         report = ingest_dir(GraphWriter(g), repo.root, "demo")
-        assert lang_report(report, "markdown").error is None
+        assert lang_report(report, "docs").error is None
         assert g.query("MATCH (s:Section {name: 'Setup'}) RETURN count(s)").result_set[0][0] == 1
-        rows = g.query("MATCH (p:Project) WHERE p.id STARTS WITH 'markdown://' "
+        rows = g.query("MATCH (p:Project) WHERE p.id STARTS WITH 'docs://' "
                        "RETURN p.commit_sha, p.base_commit").result_set
         assert rows[0][0] and rows[0][1] is None
     finally:
