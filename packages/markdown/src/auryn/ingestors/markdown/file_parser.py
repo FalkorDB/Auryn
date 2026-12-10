@@ -163,6 +163,8 @@ _JS_INFO = frozenset({"js", "javascript", "jsx", "mjs", "cjs", "ts", "typescript
 _PY_FROM = re.compile(r"^\s*from\s+([A-Za-z_][\w.]*)\s+import\s+(.+)$")
 _PY_IMPORT = re.compile(r"^\s*import\s+([A-Za-z_][\w.]*(?:\s+as\s+\w+)?(?:\s*,\s*[A-Za-z_][\w.]*(?:\s+as\s+\w+)?)*)\s*$")
 _JS_IMPORT = re.compile(r"""^\s*import\s+(?:type\s+)?(.+?)\s+from\s+['"]([^'"]+)['"]""")
+# The start of a JS import whose `{ ... }` list may run over several lines (`import {`, `import X, {`).
+_JS_IMPORT_OPEN = re.compile(r"^\s*import\s+(?:type\s+)?(?:[\w$]+\s*,\s*)?\{")
 _IDENT = re.compile(r"^[A-Za-z_$][\w$]*$")
 # A JS import from one of these is the project's own code: a relative path, or a path alias (`@/lib`,
 # `~/lib`), which no npm package name can start with.
@@ -173,7 +175,8 @@ def _imports(blocks: list[tuple[int, str, list[str]]], first: int, nxt: int) -> 
     """The names the fenced code blocks opening in lines `[first, nxt)` import, de-duplicated in order:
     Python `from pkg.mod import A, B as C` -> `pkg.mod.A`, `pkg.mod.B`; `import pkg.mod` -> `pkg.mod` (a
     single `import json` names a module, not this project's code, and is skipped); JavaScript/TypeScript
-    `import X, { A, B as C } from "./mod"` -> `X`, `A`, `B` (a JS module path is a file, not a name).
+    `import { A, B as C } from "./mod"` -> `A`, `B`, its list on one line or several (a JS module path is
+    a file, not a name).
     A JS import from a package (`from "react"`, not `./`, `../` or an alias like `@/`) names that package's
     code, not this project's, and is skipped. A block with no info string is read as either. Relative
     (`from . import x`) and star imports name nothing resolvable."""
@@ -209,6 +212,13 @@ def _imports(blocks: list[tuple[int, str, list[str]]], first: int, nxt: int) -> 
                     if "." in module:
                         out.setdefault(module, None)
                 continue
+            if script and _JS_IMPORT_OPEN.match(line) and "}" not in line:  # a list over several lines
+                while k < len(body) and "}" not in line:
+                    line += " " + body[k]
+                    k += 1
+                if k < len(body) and "from" not in line.rsplit("}", 1)[1]:  # `} from "./x"` on the next line
+                    line += " " + body[k]
+                    k += 1
             m = _JS_IMPORT.match(line) if script else None
             if m:
                 clause = m.group(1).strip()

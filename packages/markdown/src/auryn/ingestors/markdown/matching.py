@@ -80,16 +80,23 @@ class Owners:
     `.` boundary, as in core.graph_client._owned_by (a C++ global function is `cpp://demo.func.f()`, not
     `cpp://demo/...`), and no project nested under that one owns it. `Acme.Core.Tests` continues
     `Acme.Core` at a `.`, and only its Project node tells the two apart -- the correction
-    core.graph_client.GraphWriter._nested_projects makes for a sync."""
+    core.graph_client.GraphWriter._nested_projects makes for a sync. A C# project indexed under a
+    solution is `csharp://<solution>/<project>/...`: its project is the part after the solution."""
 
     projects: frozenset[str]
     nested: dict[str, tuple[str, ...]]  # project -> the ids of the Project nodes nested under it
+    solutions: frozenset[str] = frozenset()  # the ids of the Solution nodes (`csharp://Acme`)
 
     def of(self, node_id: str) -> list[str]:
         """The projects that own `node_id`."""
         rest = node_id.split("://", 1)[1] if "://" in node_id else ""
+        heads = [rest]
+        first, _, under = rest.partition("/")
+        if under and f"{node_id.split('://', 1)[0]}://{first}" in self.solutions:
+            heads.append(under)
         return [p for p in self.projects
-                if _continues(rest, p) and not any(_continues(node_id, n) for n in self.nested.get(p, ()))]
+                if any(_continues(h, p) for h in heads)
+                and not any(_continues(node_id, n) for n in self.nested.get(p, ()))]
 
 
 def read_owners(writer: GraphWriter, schema: Schema, projects: set[str]) -> Owners:
@@ -99,7 +106,10 @@ def read_owners(writer: GraphWriter, schema: Schema, projects: set[str]) -> Owne
         ids = [str(r[0]) for r in writer.ro_query("MATCH (p:Project) RETURN p.id").result_set]
     nested = {p: tuple(i for i in ids if (rest := i.split("://", 1)[-1]) != p and _continues(rest, p))
               for p in projects}
-    return Owners(frozenset(projects), nested)
+    solutions: frozenset[str] = frozenset()
+    if "Solution" in schema.labels:
+        solutions = frozenset(str(r[0]) for r in writer.ro_query("MATCH (s:Solution) RETURN s.id").result_set)
+    return Owners(frozenset(projects), nested, solutions)
 
 
 @dataclass(frozen=True)

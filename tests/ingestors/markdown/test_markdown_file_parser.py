@@ -198,6 +198,27 @@ def test_fences_in_lists_spans_over_two_lines_and_html_blocks():
     assert s.code_spans == ("over two",)
 
 
+def test_a_js_import_over_several_lines_names_each_of_its_names():
+    doc = parse_source(
+        "# Usage\n"
+        "```ts\n"
+        "import {\n"
+        "  Store,\n"
+        "  save as persist,\n"
+        '} from "./store";\n'
+        "import type {\n"
+        "  Row\n"
+        "}\n"
+        "  from './rows';\n"
+        "import {\n"
+        "  createRouter,\n"
+        '} from "external-router";\n'
+        "```\n"
+    )
+    (s,) = doc.sections
+    assert s.imports == ("Store", "save", "Row")
+
+
 def test_a_js_import_from_a_package_names_none_of_the_projects_code():
     doc = parse_source(
         "# Usage\n"
