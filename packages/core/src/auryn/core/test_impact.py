@@ -399,6 +399,22 @@ def _tests_reaching(graph, fid: str) -> list[list[str]]:
     return found
 
 
+def _inherited_runner_ids(graph, method_id: str, name: str) -> list[str]:
+    """A test method also runs under every subclass of its class: pytest ids `path::Sub::name` for
+    the subclasses that do not define `name` themselves."""
+    out = []
+    for path, qn in graph.ro_query(
+            "MATCH (c:Class)-[:HAS_METHOD]->(:Entity {id: $id}) "
+            "MATCH (sub:Class)-[:EXTENDS*1..10]->(c) "
+            "WHERE NOT (sub)-[:HAS_METHOD]->({name: $name}) RETURN DISTINCT sub.file_path, sub.qualified_name",
+            {"id": method_id, "name": name}).result_set:
+        if path and qn and path.endswith(".py"):
+            module = path[:-3].replace("/", ".")
+            if qn.startswith(module + "."):
+                out.append("::".join([path, *qn[len(module) + 1:].split("."), name]))
+    return out
+
+
 def _non_code_scope(path: str) -> str:
     """The folder whose tests a changed non-code file (config, build, data) can affect: its own,
     or for test data (`testdata/`, `data/`, `fixtures/`) the folder holding that."""
@@ -541,6 +557,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         if looks_like_test(s):
             rid = runner_id_for(s)
             sel.add([rid] if rid else [], "new test")
+            sel.add(_inherited_runner_ids(graph, fid, s.name), "new test (inherited)")
             continue
         if fid in covered:
             continue

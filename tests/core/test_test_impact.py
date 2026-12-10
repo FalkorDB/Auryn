@@ -162,6 +162,25 @@ def test_coverage_survives_a_python_resync(graph, tmp_path):
     assert sel.tests == {"pkg/tests/test_lib.py::test_new": ["new test"]}
 
 
+def test_a_new_test_method_runs_under_every_subclass(graph, tmp_path):
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "tests" / "test_lib.py").write_text(
+        TESTS + "\n\nclass TestMore(TestShapes):\n    pass\n\n\nclass TestOwn(TestShapes):\n"
+        "    def test_new(self):\n        pass\n")
+    repo.git.add(A=True)
+    repo.index.commit("sub", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    tests = (root / "pkg" / "tests" / "test_lib.py").read_text().replace(
+        "        assert perimeter(1, 2) == 6\n", "        assert perimeter(1, 2) == 6\n\n    def test_new(self):\n        pass\n", 1)
+    (root / "pkg" / "tests" / "test_lib.py").write_text(tests)
+    repo.git.add(A=True)
+    repo.index.commit("new", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    sel = test_impact.select_tests(graph, {"pkg/tests/test_lib.py": [(12, 13)]})
+    assert sorted(sel.tests) == ["pkg/tests/test_lib.py::TestMore::test_new",
+                                 "pkg/tests/test_lib.py::TestShapes::test_new"]  # TestOwn overrides it
+
+
 def test_readers(tmp_path):
     cov = tmp_path / "cov.json"
     cov.write_text(json.dumps({"files": {str(tmp_path / "pkg/lib.py"): {"contexts": {
