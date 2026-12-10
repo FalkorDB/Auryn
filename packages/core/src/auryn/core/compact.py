@@ -34,6 +34,8 @@ from __future__ import annotations
 
 import re
 from collections import Counter
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 
 from falkordb.node import Node
@@ -147,6 +149,22 @@ def _with_signature(name: str, props: dict) -> str:
     return name
 
 
+_hit_ids: ContextVar[set[str] | None] = ContextVar("hit_ids", default=None)
+
+
+@contextmanager
+def collect_hit_ids():
+    """Collect the id of every node a compact answer read into a Hit -- shown, or summarised in a
+    count / "+N more" tail -- so a caller can tell which projects the answer touched without
+    scraping its text."""
+    ids: set[str] = set()
+    token = _hit_ids.set(ids)
+    try:
+        yield ids
+    finally:
+        _hit_ids.reset(token)
+
+
 def make_hits(graph, nodes: list[tuple[Node | dict, dict]]) -> list[Hit]:
     """Hits from (node, extra) pairs; `node` is a FalkorDB Node or a serialized node dict.
     Fills in each node's file from its container when the node doesn't carry one."""
@@ -171,6 +189,8 @@ def make_hits(graph, nodes: list[tuple[Node | dict, dict]]) -> list[Hit]:
     for h in hits:
         h.external = gq.is_external(h.props)
         h.test = is_test(h.path, h.props.get("qualified_name"))
+    if (collected := _hit_ids.get()) is not None:
+        collected.update(h.id for h in hits)
     return hits
 
 
@@ -208,8 +228,9 @@ def center_line(hit: Hit) -> str:
 
 def resolve_hits(graph, ref: str, *, prefer_callable: bool = True) -> tuple[list[Hit], int]:
     """The symbols an id OR a name refers to, narrowed by preferring callables, then project
-    code, then non-test code. Returns (pool, total matches before narrowing); a pool of one means
-    the reference is unambiguous. Raises SymbolNotFound when nothing matches."""
+    code, then non-test code. Returns (pool, total matches before narrowing). Raises SymbolNotFound
+    when nothing matches. A `total` at the lookup cap means the rows may be truncated (see
+    gq.lookup_truncated), so callers must not read a pool of one as the only candidate."""
     nodes = gq.find_symbol(graph, ref)
     if not nodes:
         raise SymbolNotFound(
@@ -234,14 +255,14 @@ def resolve(graph, ref: str, *, prefer_callable: bool = True) -> tuple[Hit | Non
     """(hit, None) when `ref` names exactly one symbol; (None, text) with a short candidate list
     when it's ambiguous. Raises SymbolNotFound when nothing matches."""
     pool, total = resolve_hits(graph, ref, prefer_callable=prefer_callable)
-    if len(pool) == 1:
+    if len(pool) == 1 and not gq.lookup_truncated(total):
         return pool[0], None
     return None, ambiguous_text(ref, pool, total=total)
 
 
 def ambiguous_text(ref: str, pool: list[Hit], total: int, show: int = 12) -> str:
     qn_counts = Counter(h.qualified for h in pool)
-    if total >= gq.SYMBOL_LOOKUP_LIMIT:  # the lookup stopped at its cap: there may be more
+    if gq.lookup_truncated(total):  # the lookup stopped at its cap: there may be more
         count = f"at least {total}"
     else:
         count = str(len(pool))

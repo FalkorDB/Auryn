@@ -1110,3 +1110,51 @@ def test_a_parso_without_the_private_cache_loader_leaves_the_ingestor_importable
     env = {**os.environ, "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)}
     done = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=120)
     assert done.returncode == 0, done.stderr
+
+
+# -- several candidates: no answer may depend on the order Jedi lists them in (#933) -----------
+
+_SEVERAL = {
+    "pkg/__init__.py": "",
+    "pkg/m.py": "class A:\n    def run(self):\n        pass\n\n\n"
+                "class B:\n    def run(self):\n        pass\n\n\n"
+                "class Holder:\n    def __init__(self, flag):\n        self.value = None\n"
+                "        if flag:\n            self.value = 'text'\n        self.target = A() if flag else B()\n\n"
+                "    def go(self):\n        self.target.run()\n",
+}
+
+
+def _resolved(tmp_path, oracle_kind):
+    modules = _materialize(tmp_path, _SEVERAL)
+    if oracle_kind == "inline":
+        oracle = JediOracle(str(tmp_path), modules)
+    else:
+        oracle = build_precomputed_oracle(str(tmp_path), modules, workers=1)
+    items = list(resolution.resolve(modules, _PROJ, oracle=oracle))
+    calls = {(str(e.from_key["id"]), str(e.to_key["id"])) for e in _edges_of(items, "CALLS")}
+    fields = {n.key["id"]: n.properties["type"] for n in _nodes(items) if n.label == "Field"}
+    return calls, fields
+
+
+@pytest.mark.parametrize("oracle_kind", ["inline", "precomputed"])
+def test_answers_do_not_depend_on_the_order_jedi_lists_candidates_in(tmp_path, monkeypatch, oracle_kind):
+    """A pool worker's Jedi caches can reorder the definitions it answers with, so whichever came
+    first used to win and the deep pass differed run to run. Reversing every answer changes nothing."""
+    import jedi
+
+    expected = _resolved(tmp_path, oracle_kind)
+    infer, goto = jedi.Script.infer, jedi.Script.goto
+    monkeypatch.setattr(jedi.Script, "infer", lambda self, *a, **k: list(reversed(infer(self, *a, **k))))
+    monkeypatch.setattr(jedi.Script, "goto", lambda self, *a, **k: list(reversed(goto(self, *a, **k))))
+    assert _resolved(tmp_path, oracle_kind) == expected
+
+
+@pytest.mark.parametrize("oracle_kind", ["inline", "precomputed"])
+def test_a_call_with_several_possible_callees_binds_none_of_them(tmp_path, oracle_kind):
+    """`self.target` is an A or a B: an edge to either `run` would be a guess, so there is none.
+    An attribute that may hold several types gets all of them, not one."""
+    calls, fields = _resolved(tmp_path, oracle_kind)
+    go = "python://demo/module/pkg.m.class.holder.method.go(self)"
+    assert not {dst for src, dst in calls if src == go}, calls
+    holder = "python://demo/module/pkg.m.class.holder"
+    assert fields[ids.attribute_id(holder, "value")] == "NoneType | str"

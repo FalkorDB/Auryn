@@ -332,7 +332,7 @@ def _resolve_first(graph, cands: list[str], n: int = 1, *, prefer_callable: bool
         pool, total = r
         # A lookup that filled its row cap may have left a same-named symbol out: then neither
         # one match for the place, nor the one callable among the rows returned, is the only one.
-        capped = total >= gq.SYMBOL_LOOKUP_LIMIT
+        capped = gq.lookup_truncated(total)
         if len(pool) > 1 and not capped:  # "in oslo.utils", "(oslo.utils fileutils)" may pick one
             pool = _narrow(pool, c, cands, query) or pool
         hit = pool[0] if len(pool) == 1 and not capped else None
