@@ -68,6 +68,8 @@ _EMPTY_HINT_AGENT = (
 )
 
 _SNIPPET_CHARS = 280
+# keys whose value is an entity id in a structured result (what scopes the deepening note)
+_ID_KEYS = frozenset({"id", "node_id", "project_id", "from_id", "to_id", "center"})
 
 
 def _snippet(hit: dict) -> str:
@@ -171,9 +173,8 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
             cur = stack.pop()
             if isinstance(cur, dict):
                 for key, value in cur.items():
-                    if key in ("id", "node_id", "project_id", "from_id", "to_id", "center"):
-                        if isinstance(value, str) and "://" in value:
-                            found.add(value)
+                    if key in _ID_KEYS and isinstance(value, str) and "://" in value:
+                        found.add(value)
                     if isinstance(value, (dict, list)):
                         stack.append(value)
             elif isinstance(cur, list):
@@ -181,7 +182,11 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         return found
 
     def _fast_projects(g) -> dict[str, tuple[str, str | None]]:
-        """Take a Project-only snapshot; ignore reasons recorded for earlier commits."""
+        """Project id -> (name, deep_unavailable reason) for every Project still at depth="fast" (one
+        cheap, Project-only read). A deep pass whose tool couldn't run records why on its Project
+        (`deep_unavailable`), stamped with the commit it was tried at. Only a reason for the project's
+        CURRENT commit means its pass isn't coming: one left from an earlier commit says nothing about
+        the pass a re-index may have started since, so it's dropped and the agent keeps polling."""
         try:
             rows = g.ro_query(
                 "MATCH (p:Project) WHERE p.depth = 'fast' "
@@ -193,6 +198,12 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
                 for pid, name, reason, current in rows if pid is not None and name is not None}
 
     def _deepening_note(projects: dict[str, tuple[str, str | None]]) -> dict | None:
+        """A note when any of `projects` (from _fast_projects) is at depth="fast": call resolution is
+        name-based, so deep-only edges (trait/generic dispatch, untyped-receiver and cross-module/crate
+        calls) may be missing. "fast" is usually a deep pass (jedi / Roslyn / rust-analyzer / scip-*)
+        still landing, but ALSO the final depth when deep is disabled or its tool is unavailable, so
+        the note names the state and lets the agent poll rather than promising a pass is inbound.
+        Single-phase projects set no depth, so they never trip this."""
         pending = sorted({name for name, _ in projects.values()})
         if not pending:
             return None
@@ -218,19 +229,27 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         return _deepening_note(_fast_projects(g))
 
     def _scoped_note(g, entity_ids, projects_before):
-        # Keep projects that were fast during the read, plus projects observed to have
-        # returned to fast after it. Use real Project IDs as prefixes, not a fixed number
-        # of path segments: C# can have csharp://solution/project IDs.
+        """The deepening note for a result made of `entity_ids`, closing the TOCTOU in BOTH directions
+        around the read: `projects_before` (_fast_projects snapshotted BEFORE it) keeps a project that
+        was shallow when the read saw it even if its deep pass has since landed, and a re-check AFTER
+        catches one a concurrent resync downgraded to "fast" mid-read. The union is then scoped to the
+        projects that own a result id (issue #967: a fast ts://repo must not annotate a go://repo
+        answer). A project owns its own id and every id under it -- `/`, `::` or `.` follows the
+        Project id (csharp://Sln/Lib/..., cpp://p.func.main() in the global namespace); a dotted sibling
+        name (csharp://Sln/Foo.Tests) can over-match csharp://Sln/Foo, which only errs toward warning,
+        the pre-#967 behaviour. A result with no language-qualified ids can't be scoped, so it keeps
+        every fast project."""
         ids = {node_id for node_id in entity_ids if "://" in node_id}
         projects = projects_before | _fast_projects(g)
         if ids:
             projects = {
                 pid: row for pid, row in projects.items()
-                if any(key == pid or key.startswith((pid + "/", pid + "::")) for key in ids)
+                if any(key == pid or key.startswith((pid + "/", pid + "::", pid + ".")) for key in ids)
             }
         return _deepening_note(projects)
 
     def _attach_deepening(g, out: dict, projects_before) -> dict:
+        """Attach the scoped deepening note (see _scoped_note) to a call-resolution-dependent result."""
         if (note := _scoped_note(g, _result_ids(out), projects_before)) is not None:
             out["deepening"] = note
         return out
@@ -270,11 +289,11 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
     def _text(g, projects_before, fn, *args, **kwargs) -> str:
         """A compact-text answer, with the deepening note (see _attach_deepening) as a last line."""
         try:
-            with compact.collect_rendered_node_ids() as rendered_ids:
+            with compact.collect_hit_ids() as hit_ids:
                 text = fn(*args, **kwargs)
         except compact.SymbolNotFound as e:
             raise ValueError(str(e)) from None
-        note = _scoped_note(g, rendered_ids, projects_before)
+        note = _scoped_note(g, hit_ids, projects_before)
         if note is not None:
             text += (f"\nnote: {', '.join(note['projects'])} still at 'fast' depth -- calls through dynamic "
                      "dispatch may be missing until the deep pass lands; re-query to confirm.")

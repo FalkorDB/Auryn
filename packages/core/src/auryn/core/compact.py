@@ -149,6 +149,22 @@ def _with_signature(name: str, props: dict) -> str:
     return name
 
 
+_hit_ids: ContextVar[set[str] | None] = ContextVar("hit_ids", default=None)
+
+
+@contextmanager
+def collect_hit_ids():
+    """Collect the id of every node a compact answer read into a Hit -- shown, or summarised in a
+    count / "+N more" tail -- so a caller can tell which projects the answer touched without
+    scraping its text."""
+    ids: set[str] = set()
+    token = _hit_ids.set(ids)
+    try:
+        yield ids
+    finally:
+        _hit_ids.reset(token)
+
+
 def make_hits(graph, nodes: list[tuple[Node | dict, dict]]) -> list[Hit]:
     """Hits from (node, extra) pairs; `node` is a FalkorDB Node or a serialized node dict.
     Fills in each node's file from its container when the node doesn't carry one."""
@@ -173,6 +189,8 @@ def make_hits(graph, nodes: list[tuple[Node | dict, dict]]) -> list[Hit]:
     for h in hits:
         h.external = gq.is_external(h.props)
         h.test = is_test(h.path, h.props.get("qualified_name"))
+    if (collected := _hit_ids.get()) is not None:
+        collected.update(h.id for h in hits)
     return hits
 
 
@@ -189,27 +207,7 @@ def hits_from_walk(graph, walk: dict) -> list[Hit]:
     return make_hits(graph, pairs)
 
 
-_rendered_node_ids: ContextVar[set[str] | None] = ContextVar("rendered_node_ids", default=None)
-
-
-@contextmanager
-def collect_rendered_node_ids():
-    """Read the IDs represented in a compact answer without scraping its displayed text."""
-    ids: set[str] = set()
-    token = _rendered_node_ids.set(ids)
-    try:
-        yield ids
-    finally:
-        _rendered_node_ids.reset(token)
-
-
-def record_rendered_node(hit: Hit) -> None:
-    if (ids := _rendered_node_ids.get()) is not None:
-        ids.add(hit.id)
-
-
 def center_line(hit: Hit) -> str:
-    record_rendered_node(hit)
     return f"{hit.display(full=True)}  {hit.location()}"
 
 
@@ -253,7 +251,6 @@ def ambiguous_text(ref: str, pool: list[Hit], total: int, show: int = 12) -> str
     qn_counts = Counter(h.qualified for h in pool)
     lines = [f"{ref!r} matches {len(pool)} symbols; call again with one qualified name (or id):"]
     for h in sorted(pool, key=lambda h: (h.test, h.external, h.path or "~", h.line or 0))[:show]:
-        record_rendered_node(h)
         tail = f"  id={h.id}" if qn_counts[h.qualified] > 1 else ""
         lines.append(f"  {h.qualified}  {h.label}  {h.location()}{tail}")
     if len(pool) > show:
@@ -459,7 +456,6 @@ def render(
             break
         used += cost
         kept.append(h)
-        record_rendered_node(h)
         if key not in groups:
             groups[key] = []
             file_order.append(key)
