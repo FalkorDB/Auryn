@@ -19,8 +19,9 @@ X", "what does this endpoint/handler do end to end", "list the public API / entr
 ## Workflow
 
 0. **Load the tools if needed.** If the `auryn_*` tools aren't in your tool list, they're
-   deferred — call the `ToolSearch` tool (`select:mcp__auryn__related`, or query "auryn") to load
-   them first.
+   deferred — call the `ToolSearch` tool (query "auryn", or `select:` with the exact name:
+   `mcp__auryn__related` after `auryn install`, `mcp__plugin_auryn_auryn__related` with the
+   Claude Code plugin) to load them first.
 1. **FIND a node → its id.** **`locate(name=...)`** by name (a line has the file, `L<line>` and
    the signature; `format="json"` adds `line_end` and the `id`), or **`search_code(query=...)`**
    by meaning when you don't know the name (a hit has the `id`, `qualified_name` and a `snippet`).

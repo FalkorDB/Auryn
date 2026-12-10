@@ -628,7 +628,9 @@ async function findPath() {
     if (!data.found) {
       view.clearPath();
       $("path-result").innerHTML = "";
-      setPathStatus(directed
+      setPathStatus(data.stopped_at_limit
+        ? `Search stopped at its limit before finding a path within ${depth} hops — try “Follow edge direction” or fewer hops.`
+        : directed
         ? `No directed path within ${depth} hops — try “Any direction” or more hops.`
         : `No path within ${depth} hops — try more hops.`, "err");
       return;
