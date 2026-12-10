@@ -199,6 +199,33 @@ def test_find_path_direction_matters(falkordb_connection, graph):
     assert undirected["hops"] == 2
 
 
+def test_related_does_not_answer_for_the_one_callable_a_capped_lookup_returned(falkordb_connection, graph):
+    # Same rule as compact.resolve: a name lookup that filled its row cap may have left another
+    # same-named symbol out, so the one project symbol among the rows is not the only candidate.
+    # related resolves with prefer_callable=False, so the narrowing here is the external filter.
+    from auryn.core import graph_queries as gq
+
+    cap = gq.SYMBOL_LOOKUP_LIMIT
+    graph.query(
+        "CREATE (:Function {id:'fn', name:'save', qualified_name:'pkg.a.save', "
+        "signature:'save()', line_start:1})"
+    )
+    graph.query(
+        "UNWIND range(1, $n) AS i "
+        "CREATE (:Function {id:'extern://python/pkg::save' + toString(i), name:'save', "
+        "qualified_name:'pkg.save' + toString(i), resolved:false})",
+        {"n": cap - 1},
+    )
+    # the case under test: the project function is among the capped rows (LIMIT has no ORDER BY)
+    assert "fn" in {n.properties["id"] for n in gq.find_symbol(graph, "save")}
+
+    server = create_server(falkordb_connection, graph.name, tools="all")
+    content = _call_tool(server, "related", {"node_id": "save", "direction": "in"}).structured_content
+    assert content["ambiguous"] == "save"
+    assert content["matches"] >= cap
+    assert [c["id"] for c in content["candidates"]] == ["fn"]
+
+
 def test_related_covers_callers_and_callees(falkordb_connection, graph):
     # `related` is the one general traversal: direction "in" + edge_types=["CALLS"] gives the callers
     # (what who_calls returned); "out" gives the callees (what callees returned). It's a default tool.

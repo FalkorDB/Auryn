@@ -275,7 +275,7 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
             pool, total = compact.resolve_hits(g, ref, prefer_callable=prefer_callable)
         except compact.SymbolNotFound as e:
             raise ValueError(f"{e} (graph {gname!r})") from None
-        if len(pool) == 1:
+        if len(pool) == 1 and not gq.lookup_truncated(total):
             return pool[0].id, None
         return None, {
             "graph": gname, "ambiguous": ref, "matches": total,

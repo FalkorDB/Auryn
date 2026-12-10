@@ -216,8 +216,9 @@ def center_line(hit: Hit) -> str:
 
 def resolve_hits(graph, ref: str, *, prefer_callable: bool = True) -> tuple[list[Hit], int]:
     """The symbols an id OR a name refers to, narrowed by preferring callables, then project
-    code, then non-test code. Returns (pool, total matches before narrowing); a pool of one means
-    the reference is unambiguous. Raises SymbolNotFound when nothing matches."""
+    code, then non-test code. Returns (pool, total matches before narrowing). Raises SymbolNotFound
+    when nothing matches. A `total` at the lookup cap means the rows may be truncated (see
+    gq.lookup_truncated), so callers must not read a pool of one as the only candidate."""
     nodes = gq.find_symbol(graph, ref)
     if not nodes:
         raise SymbolNotFound(
@@ -242,14 +243,18 @@ def resolve(graph, ref: str, *, prefer_callable: bool = True) -> tuple[Hit | Non
     """(hit, None) when `ref` names exactly one symbol; (None, text) with a short candidate list
     when it's ambiguous. Raises SymbolNotFound when nothing matches."""
     pool, total = resolve_hits(graph, ref, prefer_callable=prefer_callable)
-    if len(pool) == 1:
+    if len(pool) == 1 and not gq.lookup_truncated(total):
         return pool[0], None
     return None, ambiguous_text(ref, pool, total=total)
 
 
 def ambiguous_text(ref: str, pool: list[Hit], total: int, show: int = 12) -> str:
     qn_counts = Counter(h.qualified for h in pool)
-    lines = [f"{ref!r} matches {len(pool)} symbols; call again with one qualified name (or id):"]
+    if gq.lookup_truncated(total):  # the lookup stopped at its cap: there may be more
+        count = f"at least {total}"
+    else:
+        count = str(len(pool))
+    lines = [f"{ref!r} matches {count} symbols; call again with one qualified name (or id):"]
     for h in sorted(pool, key=lambda h: (h.test, h.external, h.path or "~", h.line or 0))[:show]:
         tail = f"  id={h.id}" if qn_counts[h.qualified] > 1 else ""
         lines.append(f"  {h.qualified}  {h.label}  {h.location()}{tail}")
