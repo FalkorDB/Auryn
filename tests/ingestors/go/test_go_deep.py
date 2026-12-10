@@ -137,6 +137,29 @@ func new() {}
     assert {("helper", 4), ("helper", 5), ("F", 6), ("new", 7), ("M", 8)} <= sites
 
 
+def test_call_sites_cover_bracketed_generic_calls():
+    """`F[T]()` / `pkg.F[T]()` / `F[K, V](a, b)` parse as a call over an index expression (#970): each needs
+    its exact call site or require_call_site drops scip-go's edge -- but indexing a func value is no site."""
+    src = b"""package app
+
+import sets "example.com/acme/proj/sets"
+
+func gen[T any](i int, fs []func()) {
+\tEmpty[T]()
+\tsets.New[string]()
+\tfetch[T, int](i, i)
+\tfs[i]()
+}
+
+func Empty[T any]() {}
+
+func fetch[K, V any](k K, v V) {}
+"""
+    locs = resolution.callable_locations([parse_source(src, "app/gen.go")], _PROJ)
+    sites = set(next(loc for loc in locs if loc.name == "gen").called_sites)
+    assert sites == {("Empty", 6), ("New", 7), ("fetch", 8)}
+
+
 # -- the resolver: receiver-typed method dispatch + cross-package resolution ----------------------
 
 def test_resolve_calls_resolves_what_the_name_pass_cannot():
@@ -247,6 +270,34 @@ def test_deep_inline_resolves_calls_end_to_end(graph, tmp_path):
         "WHERE f.id CONTAINS '.func.New' RETURN 1"
     ).result_set
     assert real == [[1]]
+
+
+@pytest.mark.skipif(not _scip_go_available(),
+                    reason="requires a working scip-go (go install github.com/scip-code/scip-go/cmd/scip-go@latest)")
+def test_deep_inline_resolves_bracketed_generic_calls(graph, tmp_path):
+    # #970: calls with explicit type arguments and 0 or 2+ args get a deep (scip-go) CALLS edge.
+    proj = tmp_path / "gengo"
+    (proj / "sets").mkdir(parents=True)
+    (proj / "app").mkdir()
+    (proj / "go.mod").write_text("module example.com/gen\n\ngo 1.22\n")
+    (proj / "sets" / "sets.go").write_text(
+        "package sets\n\nfunc New[T comparable]() map[T]struct{} { return map[T]struct{}{} }\n")
+    (proj / "app" / "app.go").write_text(
+        "package app\n\n"
+        'import "example.com/gen/sets"\n\n'
+        "func Empty[T any]() (t T) { return }\n\n"
+        "func fetch[K, V any](k K, v V) {}\n\n"
+        "func Run[T any]() {\n"
+        "\t_ = sets.New[string]()\n"
+        "\t_ = Empty[T]()\n"
+        "\tfetch[T, int](Empty[T](), 1)\n"
+        "}\n")
+    ingest.ingest_directory(GraphWriter(graph), str(proj), project_name="gengo", deep="inline")
+    assert _depth(graph, "gengo") == "deep"
+    hit = graph.query(
+        "MATCH (:Function {name:'Run'})-[:CALLS {resolution:'resolved'}]->(f:Function) RETURN f.name"
+    ).result_set
+    assert sorted(r[0] for r in hit) == ["Empty", "New", "fetch"]
 
 
 # -- multi-module deep pass (#895 review: containment, cross-module retention, path_prefix) --------------
