@@ -250,7 +250,8 @@ the coverage it had (a failed run stops early) and is selected again until it pa
 `--order-check FILE` takes the same coverage from a second run in another test order; code whose
 covering tests change with the order is flagged. Setup shared by a class's or module's tests (a
 `setup_class`, a module-scoped fixture) is credited to whichever of them ran first, in the same
-files in both runs: a change to it selects every test in those files. Code that runs once per
+files in both runs: a change to it selects every test in those files, also the ones the coverage run skipped
+or whose own body ran no project code (they still run the setup). Code that runs once per
 process (a lazy compile, a cache fill, a singleton's setup) is credited to tests in different files:
 a change to it selects every test.
 

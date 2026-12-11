@@ -19,6 +19,9 @@ with coverage, keeps the map fresh.
     nearest callers in the graph -- a new call path (`f` now calls new `g`) is found the same way;
   * a change outside any function (module-level code, a Go `var` initializer): the tests that
     cover any function of that file;
+  * a change to setup shared by a class's or module's tests (see `mark_order_dependent`): every
+    test of the files it is credited to, the ones no coverage run saw (skipped, or whose body ran
+    no project code) included;
   * a changed file the graph does not index and that is not documentation, licensing, git or
     lint/format configuration (so config, build, data):
     the tests under its folder, or every test (`run_all`) for one at the top of the repository.
@@ -208,6 +211,12 @@ class _TestResolver:
         elif len(names) > 1 and len(cands) > 1 and where in self.spans:
             # Rust `file.rs::tests::name`: the inline modules tell same-named functions apart
             cands = [s for s in cands if rust_test_id(where, _read(self.root, where), s.lo, s.name) == runner_id]
+        if len(cands) > 1 and not where.endswith(".rs"):
+            # `file::test_x` names the module-level test, not a same-named method of a test class
+            want = "::".join([where, *names])
+            exact = [s for s in cands if runner_id_for(s) == want]
+            if len(exact) == 1:
+                cands = exact
         if len(cands) == 1:
             return cands[0].id
         if not cands and where.endswith(".rs"):
@@ -837,6 +846,33 @@ def _inherited_runner_ids(graph, method_id: str, name: str) -> list[str]:
     return out
 
 
+def _tests_in_files(graph, spans: dict[str, list[Span]], files: Iterable[str]) -> list[str]:
+    """Runner ids of every test defined or run in `files`, whether or not a coverage run saw it: a
+    test skipped in that run, or one whose own body ran no project code (its class's shared setup
+    was credited to the test that ran first), has no node marked `is_test`, yet it runs that setup
+    -- and a skip guard that comes after the setup turns a broken setup into a failure. Inherited
+    test methods are named under each subclass in those files that does not override them."""
+    files = sorted(set(files))
+    out = [rid for f in files for s in spans.get(f, ()) if looks_like_test(s) for rid in [runner_id_for(s)] if rid]
+    py = [f for f in files if f.endswith(".py") and _TEST_FILE.search(f)]
+    if py:
+        own: dict[tuple[str, str], set[str]] = defaultdict(set)
+        rows = []
+        for chunk in _chunks(py, 500):
+            rows += graph.ro_query(
+                "MATCH (sub:Class)-[:EXTENDS*1..10]->(:Class)-[:HAS_METHOD]->(m) WHERE sub.file_path IN $files "
+                "RETURN DISTINCT sub.file_path, sub.qualified_name, m.name", {"files": chunk}).result_set
+            for path, qn, name in graph.ro_query(
+                    "MATCH (sub:Class)-[:HAS_METHOD]->(m) WHERE sub.file_path IN $files "
+                    "RETURN sub.file_path, sub.qualified_name, m.name", {"files": chunk}).result_set:
+                own[(path, qn)].add(name)
+        for path, qn, name in rows:
+            module = path[:-3].replace("/", ".")
+            if qn and qn.startswith(module + ".") and _PY_TEST_NAME.match(name or "") and name not in own[(path, qn)]:
+                out.append("::".join([path, *qn[len(module) + 1:].split("."), name]))
+    return out
+
+
 def _non_code_scope(path: str) -> str:
     """The folder whose tests a changed non-code file (config, build, data) can affect: its own,
     or for test data (`testdata/`, `data/`, `fixtures/`) the folder holding that."""
@@ -940,6 +976,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                         "MATCH (t:Entity) WHERE t.is_test = true RETURN t.test_ids").result_set:
                     sel.add([r for r in tids or () if r == scope or r.startswith(scope + "/")
                              or r.startswith(scope + "::")], f"{path} changed")
+                sel.add(_tests_in_files(graph, spans, [p for p in spans if p.startswith(scope + "/")]),
+                        f"{path} changed")
             continue
         hits = {(lo, hi): [s for s in file_spans if s.lo <= hi and s.hi >= lo] for lo, hi in ranges}
         file_changed = any(hits.values())
@@ -958,9 +996,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                             f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(f:Entity {{id: id}}) RETURN DISTINCT t.test_ids",
                             {"ids": rows}).result_set:
                         sel.add(tids[0], f"{path}:{lo} outside any function")
-                for s in file_spans:  # tests defined in a test file whose module-level code changed
-                    if looks_like_test(s):
-                        sel.add([runner_id_for(s)] if runner_id_for(s) else [], f"{path}:{lo} outside any function")
+                # tests defined in (or inherited into) a test file whose module-level code changed
+                sel.add(_tests_in_files(graph, spans, [path]), f"{path}:{lo} outside any function")
     # a test whose last run failed runs again until it passes
     for (tids,) in graph.ro_query("MATCH (t:Entity) WHERE t.is_test = true AND t.last_failed = true "
                                   "RETURN t.test_ids").result_set:
@@ -983,7 +1020,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             "MATCH (t:Entity) WHERE t.is_test = true RETURN t.test_ids").result_set for tid in tids or ()]
         for fid, files in scoped.items():
             prefixes = tuple(f + "::" for f in files)
-            sel.add([t for t in all_ids if t.startswith(prefixes)],
+            sel.add([t for t in all_ids if t.startswith(prefixes)] + _tests_in_files(graph, spans, files),
                     f"shares {changed_spans[fid].name}'s setup with the test that ran it first")
     covered: set[str] = set()
     for fid, tids in _rows(graph, f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(f:Entity {{id: id}}) "

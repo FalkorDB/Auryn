@@ -408,3 +408,35 @@ def test_order_dependent_coverage(graph, tmp_path):
     _ingest(graph, root)
     assert test_impact.select_tests(graph, {"pkg/lib.py": [(2, 2)]}).run_all == ["pkg/lib.py"]
     assert sorted(test_impact.select_tests(graph, {"pkg/lib.py": [(15, 15)]}).tests) == [perim, area]
+
+
+def test_a_module_test_and_a_same_named_method_resolve_apart(graph, tmp_path):
+    """`file::test_x` is the module-level test even when a test class in the file has a `test_x`."""
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "tests" / "test_lib.py").write_text(TESTS + "\n\ndef test_perimeter():\n    assert perimeter(2, 2) == 8\n")
+    repo.git.add(A=True)
+    repo.index.commit("dup", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    rep = test_impact.ingest_coverage(graph, {"pkg/tests/test_lib.py::test_perimeter": {"pkg/lib.py": {15}}})
+    assert rep.unresolved == []
+    assert graph.query("MATCH (t {is_test: true}) RETURN t.qualified_name").result_set == [
+        ["pkg.tests.test_lib.test_perimeter"]]
+
+
+def test_shared_setup_selects_the_tests_no_coverage_run_saw(graph, tmp_path):
+    """A change to setup shared by a file's tests selects every test of that file, also the ones the
+    coverage run skipped or whose own body ran no project code -- they still run the setup -- and
+    the methods a subclass in the file inherits."""
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "tests" / "test_lib.py").write_text(
+        TESTS + "\n\nclass TestSkipped(TestShapes):\n    def test_skipped(self):\n        pass\n")
+    repo.git.add(A=True)
+    repo.index.commit("more", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    area, perim = "pkg/tests/test_lib.py::test_area", "pkg/tests/test_lib.py::TestShapes::test_perimeter"
+    test_impact.mark_order_dependent(graph, {area: {"pkg/lib.py": {6}}, perim: {"pkg/lib.py": {15}}},
+                                     {area: {"pkg/lib.py": {6, 15}}, perim: {"pkg/lib.py": set()}})
+    sel = test_impact.select_tests(graph, {"pkg/lib.py": [(15, 15)]})
+    assert sorted(sel.tests) == [perim, "pkg/tests/test_lib.py::TestSkipped::test_perimeter",
+                                 "pkg/tests/test_lib.py::TestSkipped::test_skipped", area]
