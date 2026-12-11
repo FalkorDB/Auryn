@@ -421,10 +421,28 @@ def _connect_embedded(db_path: str | None) -> FalkorDB:
     exactly like the live-DB drivers -- a server-only deploy never pays for it. Its client
     class mirrors falkordb-py's, so the returned object is duck-compatible with the network
     client above (verified against the full GraphWriter/viewer surface)."""
+    return open_embedded(db_path)
+
+
+# How long redislite may wait for its redis-server to answer once started. Loading the store is
+# what takes the time, and it grows with the graphs in it (a 400 MB store loads in ~18s).
+_EMBEDDED_START_TIMEOUT_S = 600
+
+
+def open_embedded(db_path: str | None, serverconfig: dict | None = None) -> FalkorDB:
+    """Start falkordb-lite on `db_path` and return its client, waiting out a long store load.
+
+    redislite pings the new server until it answers, retrying only while redis replies LOADING.
+    While FalkorDB decodes one large graph the server does not answer at all, so a ping with a
+    socket timeout fails (redis-py 8 made that timeout 5s by default) and redislite gives up.
+    The embedded server is local and ours, so its client waits without a socket timeout; queries
+    still carry their own per-query timeout."""
     from auryn.core.plugins import ensure_importable
 
     module = ensure_importable("redislite.falkordb_client", "falkordblite>=0.13.1")
-    return module.FalkorDB(db_path)
+    # redislite reads the start timeout from a class attribute only; it is never lowered here.
+    module.Redis.start_timeout = max(module.Redis.start_timeout, _EMBEDDED_START_TIMEOUT_S)
+    return module.FalkorDB(db_path, serverconfig=serverconfig or {}, socket_timeout=None)
 
 
 def connect(config: FalkorDBConfig) -> Graph:
