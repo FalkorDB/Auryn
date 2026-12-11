@@ -1039,10 +1039,15 @@ def coverage_group() -> None:
               help="`coverage json --show-contexts` output of a `pytest --cov --cov-context=test` run.")
 @click.option("--go-profiles", "go_profiles", default=None,
               help="JSON {test id: coverprofile}: one Go profile per test, each run alone with -coverpkg=<module>/...")
+@click.option("--order-check", "order_check", default=None,
+              help="The same coverage from a second run in another test order (same format). Functions "
+                   "whose covering tests differ run once per process (a lazy compile, a cache fill); "
+                   "a change to one runs every test.")
 @click.option("--path", default=None, help="Repository directory. Default: CLAUDE_PROJECT_DIR, else the current directory.")
 @click.option("--graph-name", default=None, help="Graph to write to. Default: the graph of that repository.")
 @_conn_options
-def coverage_ingest(pytest_json, go_profiles, path, graph_name, host, port, username, password, ssl) -> None:
+def coverage_ingest(pytest_json, go_profiles, order_check, path, graph_name, host, port, username, password,
+                    ssl) -> None:
     """Record which functions each test ran: marks test functions (`is_test`, `test_ids`) and replaces
     each test's COVERS edges. Ingest the coverage of the tests you ran; the rest keep theirs."""
     from auryn.core import test_impact
@@ -1050,11 +1055,16 @@ def coverage_ingest(pytest_json, go_profiles, path, graph_name, host, port, user
     if bool(pytest_json) == bool(go_profiles):
         raise click.UsageError("give exactly one of --pytest-json / --go-profiles")
     root, graph = _repo_graph(path, graph_name, host, port, username, password, ssl)
-    cov = (test_impact.read_pytest_json(pytest_json, str(root)) if pytest_json
-           else test_impact.read_go_profiles(go_profiles, str(root)))
+    read = (lambda f: test_impact.read_pytest_json(f, str(root))) if pytest_json else (
+        lambda f: test_impact.read_go_profiles(f, str(root)))
+    cov = read(pytest_json or go_profiles)
     rep = test_impact.ingest_coverage(graph, cov)
     click.echo(f"{rep.tests} tests: {rep.nodes} test functions, {rep.edges} COVERS edges"
                + (f"; {len(rep.unresolved)} not found in the graph (e.g. {rep.unresolved[0]})" if rep.unresolved else ""))
+    if order_check:
+        flagged = test_impact.mark_order_dependent(graph, cov, read(order_check))
+        click.echo(f"{len(flagged['process'])} functions run once per process (a change runs every test); "
+                   f"{len(flagged['scope'])} are setup shared within test files (a change runs those files' tests)")
 
 
 @cli.command("tests-for")

@@ -131,19 +131,67 @@ def runner_id_for(span: Span) -> str | None:
     return None
 
 
+# A Rust test function: `#[test]`, `#[tokio::test]` and the like, `#[rstest]`, `#[test_case(..)]`.
+_RUST_TEST_ATTR = re.compile(r"\s*#\[\s*((\w+::)*test|rstest|test_case)\b")
+_RUST_MOD = re.compile(r"\s*(pub(\([^)]*\))?\s+)?mod\s+(\w+)\s*\{")
+
+
+def rust_test_id(path: str, text: str | None, lo: int, name: str) -> str | None:
+    """`path::mods::name` -- the file and the inline modules enclosing it, the way cargo names the
+    test after its file's module path -- if the function at line `lo` carries a test attribute."""
+    if text is None:
+        return None
+    lines = text.split("\n")
+    k = lo - 1
+    found = False
+    while k >= 0 and k < len(lines):   # the function's own line, then the attributes above it
+        ln = lines[k].strip()
+        if _RUST_TEST_ATTR.match(lines[k]):
+            found = True
+        elif k != lo - 1 and not (ln.startswith("#[") or ln.startswith("//") or ln.startswith("]") or not ln
+                                  or ln.endswith(")]") or ln.endswith(",")):
+            break
+        k -= 1
+    if not found:
+        return None
+    code = _code_lines(text, "slash", True)
+    stack: list[tuple[str, int]] = []
+    depth = 0
+    for i, ln in enumerate(lines[:lo - 1], start=1):
+        if i not in code:
+            continue
+        m = _RUST_MOD.match(ln)
+        bare = re.sub(r'"([^"\\]|\\.)*"|\'([^\'\\]|\\.)\'', "", ln.split("//")[0])
+        for ch in bare:
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                while stack and stack[-1][1] > depth:
+                    stack.pop()
+        if m:
+            stack.append((m.group(3), depth))
+    return "::".join([path, *[m for m, _ in stack], name])
+
+
 _TEST_NAME = re.compile(r"^(test_|Test[A-Z_0-9]|Example|Fuzz[A-Z_0-9]|test[A-Z])")
+# pytest, unittest and RLTest collect every function or method whose name starts with `test`
+# (`test25_long_list`, `testing_x`), not only `test_*`
+_PY_TEST_NAME = re.compile(r"^test")
 _TEST_FILE = re.compile(r"(^|/)(tests?|testing)/|(^|/)test_[^/]*\.py$|_test\.(py|go)$")
 
 
 def looks_like_test(span: Span) -> bool:
     """A test the coverage map has not seen yet: a test-named function in a test file."""
-    return bool(_TEST_NAME.match(span.name or "") and _TEST_FILE.search(span.path))
+    name = _PY_TEST_NAME if span.path.endswith(".py") else _TEST_NAME
+    return bool(name.match(span.name or "") and _TEST_FILE.search(span.path))
 
 
 class _TestResolver:
-    def __init__(self, graph, spans: dict[str, list[Span]]):
+    def __init__(self, graph, spans: dict[str, list[Span]], root: str | None = None):
         self.graph = graph
         self.spans = spans
+        self.root = root
         self.by_dir: dict[str, list[str]] = defaultdict(list)
         for path in spans:
             self.by_dir[os.path.dirname(path) or "."].append(path)
@@ -154,14 +202,35 @@ class _TestResolver:
             return None
         files = [where] if where in self.spans else self.by_dir.get(where, [])
         cands = [s for f in files for s in self.spans[f] if s.name == names[-1]]
-        if len(names) > 1:
+        if len(names) > 1 and not where.endswith(".rs"):
             tail = "." + ".".join(names)
             cands = [s for s in cands if (s.qualified_name or "").endswith(tail) or s.receiver == names[-2]]
+        elif len(names) > 1 and len(cands) > 1 and where in self.spans:
+            # Rust `file.rs::tests::name`: the inline modules tell same-named functions apart
+            cands = [s for s in cands if rust_test_id(where, _read(self.root, where), s.lo, s.name) == runner_id]
         if len(cands) == 1:
             return cands[0].id
+        if not cands and where.endswith(".rs"):
+            # two files' `mod tests` holding a same-named fn can share one node (ids not scoped to the
+            # file); that node stands for both tests -- selecting it runs both
+            suffix = "::" + "::".join(names)
+            ids = {s.id for path, spans in self.spans.items() for s in spans if s.name == names[-1]
+                   and (rust_test_id(path, _read(self.root, path), s.lo, s.name) or "").endswith(suffix)}
+            return ids.pop() if len(ids) == 1 else None
         if not cands and len(names) > 1:
             return self._inherited(files, names[-2], names[-1])
+        if not cands and len(names) == 1:
+            return self._class(files, names[0])
         return None
+
+    def _class(self, files: list[str], cls: str) -> str | None:
+        """A whole test class, for a runner that measures coverage per class (one server or fixture
+        per class): its coverage belongs to the class node, not spread over methods that may not
+        each have run all of it."""
+        rows = self.graph.ro_query(
+            "MATCH (c:Class {name: $cls}) WHERE c.file_path IN $files RETURN DISTINCT c.id",
+            {"cls": cls, "files": files}).result_set
+        return rows[0][0] if len(rows) == 1 else None
 
     def _inherited(self, files: list[str], cls: str, method: str) -> str | None:
         """A test method the class inherits: pytest runs it as `Sub::test_x`, its node is on a base."""
@@ -181,13 +250,14 @@ class IngestReport:
     edges: int = 0
 
 
-def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]]) -> IngestReport:
+def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
+                    source_root: str | None = None, failed: Iterable[str] = ()) -> IngestReport:
     """Record per-test coverage: {runner_id: {repo-relative path: executed lines}}. Each test node
     gets `is_test` and its runner ids, and its COVERS edges are replaced by what this coverage
     shows -- unless the node also stands for runner ids absent here (an inherited test method
     pytest runs once per subclass), whose edges are kept and added to."""
     spans = callable_spans(graph)
-    resolver = _TestResolver(graph, spans)
+    resolver = _TestResolver(graph, spans, source_root)
     report = IngestReport(tests=len(coverage))
     per_node: dict[str, set[str]] = defaultdict(set)
     ids_of: dict[str, set[str]] = defaultdict(set)
@@ -208,11 +278,16 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]]) -> Ing
     known = dict(graph.ro_query(
         "UNWIND $ids AS id MATCH (t:Entity {id: id}) RETURN t.id, t.test_ids",
         {"ids": list(ids_of)}).result_set)
-    replace = [n for n in ids_of if set(known.get(n) or ()) <= ids_of[n]]
-    rows = [{"id": n, "test_ids": sorted(ids_of[n] | set(known.get(n) or ()))} for n in ids_of]
+    # a failed run's coverage is partial (it stopped early): it adds to what the test covered and
+    # replaces nothing, and the test is marked so the next selection runs it again
+    failed_ids = {_PARAMS.sub("", r) for r in failed}
+    failing = {n for n, rids in ids_of.items() if rids & failed_ids}
+    replace = [n for n in ids_of if set(known.get(n) or ()) <= ids_of[n] and n not in failing]
+    rows = [{"id": n, "test_ids": sorted(ids_of[n] | set(known.get(n) or ())), "failed": n in failing}
+            for n in ids_of]
     for chunk in _chunks(rows):
-        _write(graph, "UNWIND $rows AS r MATCH (t:Entity {id: r.id}) SET t.is_test = true, t.test_ids = r.test_ids",
-               {"rows": chunk})
+        _write(graph, "UNWIND $rows AS r MATCH (t:Entity {id: r.id}) "
+                      "SET t.is_test = true, t.test_ids = r.test_ids, t.last_failed = r.failed", {"rows": chunk})
     for chunk in _chunks(replace):
         _write(graph, f"UNWIND $ids AS id MATCH (t:Entity {{id: id}})-[c:{COVERS}]->() DELETE c", {"ids": chunk})
     pairs = [[t, f] for t, fs in per_node.items() for f in sorted(fs)]
@@ -232,47 +307,144 @@ def _write(graph, cypher: str, params: dict) -> None:
 
 
 # -- surviving a resync ------------------------------------------------------------------------
+def mark_order_dependent(graph, first: dict[str, dict[str, Iterable[int]]],
+                         second: dict[str, dict[str, Iterable[int]]]) -> dict[str, list[str]]:
+    """Flag the functions whose coverage depends on the order the tests ran in, from two runs of the
+    suite in different orders (`first`, `second`: runner id -> {path: lines}). Setup shared by the
+    tests of a class or module (a `setup_class`, a module-scoped fixture) is credited to whichever of
+    them ran first: both runs credit it to the same test files, and a change to it selects every
+    test in those files (`_order_scope`). Code that runs once per process -- a lazy compile, a cache
+    fill, a singleton's setup -- is credited to whichever test anywhere reached it first: the runs
+    credit it to different files, and a change to it runs every test (`_order_dependent`). Returns
+    {"process": ids, "scope": ids}; a flag, once set, stays."""
+    spans = callable_spans(graph)
+    common = {_PARAMS.sub("", r) for r in first} & {_PARAMS.sub("", r) for r in second}
+
+    def covering(coverage) -> dict[str, set[str]]:
+        out: dict[str, set[str]] = defaultdict(set)
+        for runner_id, files in coverage.items():
+            rid = _PARAMS.sub("", runner_id)
+            if rid not in common:
+                continue
+            for path, lines in files.items():
+                file_spans = spans.get(path)
+                if not file_spans:
+                    continue
+                for line in lines:
+                    sp = _innermost(file_spans, line)
+                    if sp is not None:
+                        out[sp.id].add(rid)
+        return out
+
+    def files(rids: set[str]) -> set[str]:
+        return {r.split("::", 1)[0] for r in rids}
+
+    a, b = covering(first), covering(second)
+    process, scope = [], {}
+    for f in sorted(set(a) | set(b)):
+        ta, tb = a.get(f, set()), b.get(f, set())
+        if ta == tb:
+            continue
+        if files(ta) == files(tb):
+            scope[f] = sorted(files(ta))
+        else:
+            process.append(f)
+    for chunk in _chunks(process):
+        _write(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) SET n._order_dependent = true", {"ids": chunk})
+    for chunk in _chunks([{"id": f, "files": fs} for f, fs in scope.items()]):
+        _write(graph, "UNWIND $rows AS r MATCH (n:Entity {id: r.id}) "
+                      "SET n._order_scope = r.files", {"rows": chunk})
+    return {"process": process, "scope": sorted(scope)}
+
+
 @dataclass
 class CoverageSnapshot:
     tests: dict[str, list[str]] = field(default_factory=dict)  # test node id -> runner ids
     edges: set[tuple[str, str]] = field(default_factory=set)
+    failed: set[str] = field(default_factory=set)              # tests whose last run failed
+    where: dict[str, tuple[str, str]] = field(default_factory=dict)  # node id -> (file, name)
+    order_dependent: set[str] = field(default_factory=set)  # see mark_order_dependent
+    order_scope: dict[str, list[str]] = field(default_factory=dict)
 
 
 def snapshot_coverage(graph) -> CoverageSnapshot:
     """The coverage the graph holds now. A resync rebuilds a changed file's nodes, which drops their
-    COVERS edges and test marks; restore_coverage puts them back on the rebuilt nodes by id."""
+    COVERS edges and test marks; restore_coverage puts them back on the rebuilt nodes."""
     snap = CoverageSnapshot()
     try:
-        rows = graph.ro_query("MATCH (t:Entity) WHERE t.is_test = true RETURN t.id, t.test_ids").result_set
+        rows = graph.ro_query("MATCH (t:Entity) WHERE t.is_test = true RETURN t.id, t.test_ids, t.last_failed").result_set
     except ResponseError as e:
         if "empty key" in str(e):  # a first ingest: the graph does not exist yet
             return snap
         raise
-    snap.tests = {tid: list(ids or []) for tid, ids in rows}
+    snap.tests = {tid: list(ids or []) for tid, ids, _ in rows}
+    snap.failed = {tid for tid, _, failed in rows if failed}
     if snap.tests:
-        snap.edges = {(t, f) for t, f in graph.ro_query(
-            f"MATCH (t:Entity)-[:{COVERS}]->(f:Entity) RETURN t.id, f.id").result_set}
+        snap.edges = {(t, f) for t, f in _rows(graph, _COVERS_OF, list(snap.tests), 100)}
+        snap.where = {s.id: (path, s.name) for path, spans in callable_spans(graph).items() for s in spans}
+        snap.order_dependent = {r[0] for r in graph.ro_query(
+            "MATCH (n:Entity) WHERE n._order_dependent = true RETURN n.id").result_set}
+        snap.order_scope = dict(graph.ro_query(
+            "MATCH (n:Entity) WHERE n._order_scope IS NOT NULL RETURN n.id, n._order_scope").result_set)
     return snap
 
 
 def restore_coverage(graph, snap: CoverageSnapshot) -> None:
-    """Re-mark tests and re-add COVERS edges lost since `snap`, where both ends still exist (a
-    function the change removed or renamed keeps no coverage: its tests are found again on their
-    next coverage run)."""
+    """Re-mark tests and re-add COVERS edges lost since `snap`. A node the resync rebuilt under a
+    new id -- a signature is part of some languages' ids, so changing it renames the node -- is
+    the one function of the same name left in the same file; a function the change removed keeps
+    no coverage."""
     if not snap.tests:
         return
-    lost = [tid for tid, ids in graph.ro_query(
+    ids = sorted(set(snap.tests) | {f for _, f in snap.edges} | snap.order_dependent | set(snap.order_scope))
+    alive = set()
+    for chunk in _chunks(ids, 2000):
+        alive |= {r[0] for r in graph.ro_query("UNWIND $ids AS id MATCH (n:Entity {id: id}) RETURN n.id",
+                                               {"ids": chunk}).result_set}
+    gone = [i for i in ids if i not in alive and i in snap.where]
+    remap: dict[str, str] = {}
+    if gone:
+        by_place: dict[tuple[str, str], list[str]] = defaultdict(list)
+        for path, spans in callable_spans(graph).items():
+            for s in spans:
+                by_place[(path, s.name)].append(s.id)
+        for i in gone:
+            cands = [c for c in by_place.get(snap.where[i], []) if c not in alive]
+            if len(cands) == 1:
+                remap[i] = cands[0]
+    tests = {remap.get(t, t): r for t, r in snap.tests.items()}
+    failed = {remap.get(t, t) for t in snap.failed}
+    lost = [tid for tid, _ in graph.ro_query(
         "UNWIND $ids AS id MATCH (t:Entity {id: id}) WHERE t.is_test IS NULL RETURN t.id, 0",
-        {"ids": list(snap.tests)}).result_set]
-    for chunk in _chunks([{"id": t, "test_ids": snap.tests[t]} for t in lost]):
-        _write(graph, "UNWIND $rows AS r MATCH (t:Entity {id: r.id}) SET t.is_test = true, t.test_ids = r.test_ids",
-               {"rows": chunk})
-    now = {(t, f) for t, f in graph.ro_query(
-        f"MATCH (t:Entity)-[:{COVERS}]->(f:Entity) RETURN t.id, f.id").result_set}
-    missing = [list(e) for e in snap.edges - now]
+        {"ids": list(tests)}).result_set]
+    for chunk in _chunks([{"id": t, "test_ids": tests[t], "failed": t in failed} for t in lost]):
+        _write(graph, "UNWIND $rows AS r MATCH (t:Entity {id: r.id}) "
+                      "SET t.is_test = true, t.test_ids = r.test_ids, t.last_failed = r.failed", {"rows": chunk})
+    now = {(t, f) for t, f in _rows(graph, _COVERS_OF, list(tests), 100)}
+    flags = sorted({remap.get(n, n) for n in snap.order_dependent})
+    for chunk in _chunks(flags):
+        _write(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n._order_dependent IS NULL "
+                      "SET n._order_dependent = true", {"ids": chunk})
+    for chunk in _chunks([{"id": remap.get(n, n), "files": fs} for n, fs in snap.order_scope.items()]):
+        _write(graph, "UNWIND $rows AS r MATCH (n:Entity {id: r.id}) WHERE n._order_scope IS NULL "
+                      "SET n._order_scope = r.files", {"rows": chunk})
+    missing = [list(e) for e in {(remap.get(t, t), remap.get(f, f)) for t, f in snap.edges} - now]
     for chunk in _chunks(missing):
         _write(graph, f"UNWIND $pairs AS p MATCH (t:Entity {{id: p[0]}}), (f:Entity {{id: p[1]}}) "
                       f"MERGE (t)-[:{COVERS}]->(f)", {"pairs": chunk})
+
+
+def _rows(graph, query: str, ids: list, size: int = 500) -> list:
+    """`query` (over `UNWIND $ids AS id`) for every id, a chunk of ids at a time: one test covers
+    thousands of functions, and a chunk bounds each reply. Complete only because setup_schema
+    lifts FalkorDB's result-size cap (see graph_client._RESULTSET_SIZE)."""
+    out: list = []
+    for chunk in _chunks(ids, size):
+        out.extend(graph.ro_query(query, {"ids": chunk}).result_set)
+    return out
+
+
+_COVERS_OF = f"UNWIND $ids AS id MATCH (t:Entity {{id: id}})-[:{COVERS}]->(f:Entity) RETURN t.id, f.id"
 
 
 def _chunks(items: list, size: int = _WRITE_BATCH):
@@ -341,7 +513,182 @@ def _is_doc(path: str) -> bool:
             or bool(_NON_CODE_NAME.match(path.rsplit("/", 1)[-1])))
 
 
-_NOT_CODE = re.compile(r"^\s*(//.*|#.*|/\*.*|\*.*|)$")
+# -- lines that cannot change behaviour -------------------------------------------------------------
+# Comment syntax per language. A language not listed has none known: only its blank lines are inert.
+_HASH = (".py", ".pyi", ".pyx", ".sh", ".bash", ".zsh", ".rb", ".pl", ".pm", ".r", ".jl", ".toml", ".yaml",
+         ".yml", ".cmake", ".mk", ".ps1", ".nix", ".ex", ".exs", ".cr", ".nim", ".cfg", ".ini", ".conf")
+_HASH_NAMES = ("Makefile", "Dockerfile", "CMakeLists.txt", "Gemfile", "Rakefile", "Vagrantfile")
+_SLASH = (".rs", ".go", ".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".hh", ".hxx", ".cu", ".cuh", ".java",
+          ".kt", ".kts", ".scala", ".swift", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts",
+          ".cs", ".php", ".dart", ".proto", ".groovy", ".gradle", ".m", ".mm", ".zig", ".sol")
+_DASH = (".sql", ".lua", ".hs", ".elm", ".ada", ".adb", ".ads", ".pks", ".pkb")
+_RAW_STRING = re.compile(r'r(#*)"')
+_CHAR_LITERAL = re.compile(r"'(\\.[^'\n]{0,9}|[^'\\\n])'")
+
+
+def _syntax(path: str) -> str | None:
+    name = path.rsplit("/", 1)[-1]
+    low = name.lower()
+    if low.endswith(_HASH) or name.startswith(_HASH_NAMES):
+        return "hash"
+    if low.endswith(_SLASH):
+        return "slash"
+    if low.endswith(_DASH):
+        return "dash"
+    return None
+
+
+def _code_lines(text: str, syntax: str | None, rust: bool) -> set[int]:
+    """Lines holding something besides whitespace and comments (a string's contents are code). A
+    small scanner, not a parser: where it could be wrong it errs toward code."""
+    if syntax is None:
+        return {k + 1 for k, ln in enumerate(text.split("\n")) if ln.strip()}
+    code: set[int] = set()
+    line, i, n = 1, 0, len(text)
+    depth = 0                   # inside /* */ (Rust nests them)
+    quote, raw = None, False    # inside a string: its closing delimiter; a raw string has no escapes
+    while i < n:
+        ch = text[i]
+        if ch == "\n":
+            line, i = line + 1, i + 1
+            continue
+        if quote is not None:
+            code.add(line)
+            if ch == "\\" and not raw:
+                if text[i + 1:i + 2] == "\n":
+                    line += 1
+                i += 2
+            elif text.startswith(quote, i):
+                i, quote, raw = i + len(quote), None, False
+            else:
+                i += 1
+            continue
+        if depth:
+            if text.startswith("*/", i):
+                depth, i = depth - 1, i + 2
+            elif rust and text.startswith("/*", i):
+                depth, i = depth + 1, i + 2
+            else:
+                i += 1
+            continue
+        if ch in " \t\r":
+            i += 1
+            continue
+        if (syntax == "slash" and text.startswith("//", i) or syntax == "dash" and text.startswith("--", i)
+                or syntax == "hash" and ch == "#" and (i == 0 or text[i - 1] in " \t\n")):
+            j = text.find("\n", i)
+            i = n if j < 0 else j
+            continue
+        if syntax != "hash" and text.startswith("/*", i):
+            depth, i = 1, i + 2
+            continue
+        code.add(line)
+        prev = text[i - 1] if i else " "
+        m = _RAW_STRING.match(text, i) if rust and ch == "r" and not (prev.isalnum() or prev == "_") else None
+        if m:
+            quote, raw, i = '"' + m.group(1), True, m.end()
+        elif syntax == "hash" and text.startswith(('"""', "'''"), i):
+            quote, i = text[i:i + 3], i + 3
+        elif ch == '"' or ch == "`" and syntax == "slash":
+            quote, i = ch, i + 1
+        elif ch == "'":
+            lit = _CHAR_LITERAL.match(text, i)
+            if lit:
+                i = lit.end()
+            elif rust:          # a lifetime or label: 'a
+                i += 1
+            else:
+                quote, i = "'", i + 1
+        else:
+            i += 1
+    return code
+
+
+# Lint and format suppressions: they change what a linter reports, never what runs.
+_LINT_ATTR = {
+    "rust": (re.compile(r"\s*#!?\[\s*(allow|expect|warn|deny|forbid|rustfmt::skip|clippy::\w+)\b"), "[", "]"),
+    "jvm": (re.compile(r"\s*@(SuppressWarnings|Suppress)\b"), "(", ")"),
+}
+_LINT_LINE = re.compile(r"\s*#\s*pragma\s+(warning|GCC\s+diagnostic|clang\s+diagnostic)\b")
+_PRAGMA_LANGS = (".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".hh", ".hxx", ".cu", ".cuh", ".cs", ".m", ".mm")
+
+
+def _lint_lines(path: str, lines: list[str]) -> set[int]:
+    """Lines of whole lint-suppression attributes (Rust `#[allow(...)]`, also over several lines; JVM
+    `@SuppressWarnings(...)`) and C/C++/C# `#pragma warning` lines. An attribute sharing a line
+    with code is not one of them."""
+    low = path.lower()
+    out: set[int] = set()
+    if low.endswith(_PRAGMA_LANGS):
+        out |= {k + 1 for k, ln in enumerate(lines) if _LINT_LINE.match(ln)}
+    kind = "rust" if low.endswith(".rs") else "jvm" if low.endswith((".java", ".kt", ".kts", ".scala", ".groovy")) else None
+    if kind is None:
+        return out
+    pattern, opener, closer = _LINT_ATTR[kind]
+    k = 0
+    while k < len(lines):
+        m = pattern.match(lines[k])
+        if not m:
+            k += 1
+            continue
+        end, rest = _attr_end(lines, k, m.end(), opener, closer, kind == "jvm")
+        if end is not None and (not rest or rest.startswith("//")):
+            out.update(range(k + 1, end + 2))
+            k = end + 1
+        else:
+            k += 1
+    return out
+
+
+def _attr_end(lines: list[str], k: int, col: int, opener: str, closer: str, optional_args: bool):
+    """(index of the line an attribute ends on, what follows it there), from just past its name.
+    A Rust attribute's `[` comes before the name, so its depth starts at 1."""
+    bal = 0 if optional_args else 1
+    j, pos, quote = k, col, None
+    while j < len(lines):
+        text = lines[j]
+        if optional_args and j == k and bal == 0 and not text[pos:].lstrip().startswith(opener):
+            return j, text[pos:].strip()      # @SuppressWarnings with no argument list
+        for c_i in range(pos, len(text)):
+            c = text[c_i]
+            if quote:
+                quote = None if c == quote else quote
+            elif c == '"':
+                quote = c
+            elif c == opener:
+                bal += 1
+            elif c == closer:
+                bal -= 1
+                if bal == 0:
+                    return j, text[c_i + 1:].strip()
+        j, pos = j + 1, 0
+    return None, None
+
+
+def inert_lines(path: str, text: str | None) -> set[int] | None:
+    """Lines of a file that cannot change what a test does: blank lines, comments, Python
+    docstrings, lint suppressions. None without the text."""
+    if text is None:
+        return None
+    lines = text.split("\n")
+    code = _code_lines(text, _syntax(path), path.lower().endswith(".rs"))
+    out = {k for k in range(1, len(lines) + 1) if k not in code}
+    return out | _docstring_lines(path, text) | _lint_lines(path, lines)
+
+
+def _inert_line(path: str, line: str) -> bool:
+    """Per-line fallback when a file's text is not at hand: blank, or a whole-line comment in the
+    language's syntax. Deliberately narrow: no `*` continuation lines (a C/Go/Rust `*p = 0`)."""
+    s, syn = line.strip(), _syntax(path)
+    if not s:
+        return True
+    if syn == "slash":
+        return s.startswith("//") or s.startswith("/*") and s.endswith("*/")
+    if syn == "hash":
+        return s.startswith("#")
+    if syn == "dash":
+        return s.startswith("--")
+    return False
 
 
 # An import line: Python `import x` / `from x import y`, Go `import "p"`, a Go import block's lines.
@@ -360,11 +707,23 @@ def _new_lines(root: str | None, path: str, lo: int, hi: int) -> list[str] | Non
         return None
 
 
+def _read(root: str | None, path: str) -> str | None:
+    if root is None:
+        return None
+    try:
+        with open(os.path.join(root, path), encoding="utf-8", errors="replace") as fh:
+            return fh.read()
+    except OSError:
+        return None
+
+
 def _only_comments(root: str | None, path: str, lo: int, hi: int) -> bool:
-    """Whether the lines are all blank or comments (a doc comment above a function): code outside
-    every function that cannot change what a test does."""
-    lines = _new_lines(root, path, lo, hi)
-    return lines is not None and all(_NOT_CODE.match(x) for x in lines)
+    """Whether the lines are all inert (a doc comment above a function, a lint attribute): code
+    outside every function that cannot change what a test does."""
+    if _new_lines(root, path, lo, hi) is None:
+        return False
+    inert = inert_lines(path, _read(root, path)) or set()
+    return all(k in inert for k in range(lo, hi + 1))
 
 
 def _python_import_lines(text: str) -> set[int] | None:
@@ -383,13 +742,54 @@ def _only_imports(root: str | None, path: str, lo: int, hi: int) -> bool:
     lines = _new_lines(root, path, lo, hi)
     if lines is None:
         return False
+    text = _read(root, path)
+    inert = inert_lines(path, text) or set()
     if path.endswith(".py"):
-        with open(os.path.join(root, path), encoding="utf-8", errors="replace") as fh:
-            imports = _python_import_lines(fh.read())
+        imports = _python_import_lines(text or "")
         if imports is None:
             return False
-        return all(_NOT_CODE.match(x) or lo + k in imports for k, x in enumerate(lines))
-    return all(_NOT_CODE.match(x) or _IMPORT.match(x) for x in lines)
+        return all(lo + k in inert or lo + k in imports for k in range(len(lines)))
+    statements = _statement_import_lines(path, text, inert)
+    if statements is not None:
+        return all(lo + k in inert or lo + k in statements for k in range(len(lines)))
+    return all(lo + k in inert or _IMPORT.match(x) for k, x in enumerate(lines))
+
+
+# Import statements that end at a `;` and may span lines: Rust `use a::{b, c};`, Java `import`,
+# C# `using X;` (a using *statement*, `using (...)`/`using var`, lives in a function body).
+_STATEMENT_IMPORT = {
+    ".rs": re.compile(r"\s*(pub(\([^)]*\))?\s+)?(use\s|extern\s+crate\s)"),
+    ".java": re.compile(r"\s*import\s"),
+    ".cs": re.compile(r"\s*(global\s+)?using\s+(static\s+)?[\w.]+\s*(=\s*[\w.<>]+\s*)?;"),
+}
+
+
+def _statement_import_lines(path: str, text: str | None, inert: set[int]) -> set[int] | None:
+    """Lines of a file's import statements, for languages whose imports end at `;`; None for others."""
+    pattern = next((v for k, v in _STATEMENT_IMPORT.items() if path.endswith(k)), None)
+    if pattern is None or text is None:
+        return None
+    lines = text.split("\n")
+    out: set[int] = set()
+    k = 0
+    while k < len(lines):
+        if k + 1 not in inert and pattern.match(lines[k]):
+            j = k
+            while j < len(lines) and ";" not in lines[j].split("//")[0]:
+                j += 1
+            if j == len(lines):
+                break
+            out.update(range(k + 1, j + 2))
+            k = j + 1
+        else:
+            k += 1
+    return out
+
+
+def _is_new(span: Span, ranges: list[tuple[int, int]]) -> bool:
+    """Whether the change added the whole function (a new or moved function): every line of its
+    span is a changed line."""
+    return all(any(lo <= k <= hi for lo, hi in ranges) for k in range(span.lo, span.hi + 1))
 
 
 def _tests_reaching(graph, fid: str) -> list[list[str]]:
@@ -402,14 +802,16 @@ def _tests_reaching(graph, fid: str) -> list[list[str]]:
         if not frontier:
             break
         nxt = []
-        for cid, is_test, tids, covering in graph.ro_query(
+        for cid, is_test, tids, covering, in_test_class in graph.ro_query(
                 "UNWIND $ids AS id MATCH (c)-[:CALLS]->(:Entity {id: id}) WITH DISTINCT c "
-                f"OPTIONAL MATCH (t)-[:{COVERS}]->(c) RETURN c.id, c.is_test, c.test_ids, collect(t.test_ids)",
+                f"OPTIONAL MATCH (t)-[:{COVERS}]->(c) WITH c, collect(t.test_ids) AS covering "
+                "OPTIONAL MATCH (k:Entity)-[:HAS_METHOD]->(c) WHERE k.is_test = true "
+                "RETURN c.id, c.is_test, coalesce(c.test_ids, k.test_ids), covering, k IS NOT NULL",
                 {"ids": frontier}).result_set:
             if cid in seen:
                 continue
             seen.add(cid)
-            if is_test:
+            if is_test or in_test_class:
                 found.append(tids)
             elif covering:
                 found.extend(covering)
@@ -468,10 +870,10 @@ def _docstring_lines(path: str, text: str | None) -> set[int]:
 
 
 def code_changes(diff_text: str, read_old, read_new) -> dict[str, list[tuple[int, int]]]:
-    """parse_unified_diff's {path: new-side changed ranges}, without the hunks that only touch comments,
-    blank lines or docstrings -- judged on both sides, so commenting code out still counts as code.
-    `read_old(path)` / `read_new(path)` give a file's text before / after the change (None if absent);
-    they are read only for Python docstrings. Deleted files keep their full-span range."""
+    """parse_unified_diff's {path: new-side changed ranges}, without the hunks that only touch inert
+    lines (comments, blank lines, docstrings, lint suppressions; see inert_lines) -- judged on both
+    sides, so commenting code out still counts as code. `read_old(path)` / `read_new(path)` give a
+    file's text before / after the change (None if absent). Deleted files keep their full-span range."""
     from auryn.core.impact import parse_unified_diff
 
     changed, deleted = parse_unified_diff(diff_text)
@@ -480,21 +882,24 @@ def code_changes(diff_text: str, read_old, read_new) -> dict[str, list[tuple[int
     hunk = None
     docs: dict[tuple[str, str], set[int]] = {}
 
-    def doc_lines(side: str, path: str | None) -> set[int]:
+    def inert(side: str, path: str | None) -> set[int] | None:
         if path is None:
-            return set()
+            return None
         if (side, path) not in docs:
-            docs[(side, path)] = _docstring_lines(path, (read_old if side == "old" else read_new)(path)) \
-                if path.endswith(".py") else set()
+            docs[(side, path)] = inert_lines(path, (read_old if side == "old" else read_new)(path))
         return docs[(side, path)]
+
+    def is_code(side: str, path: str | None, first: int, texts: list[str]) -> bool:
+        lines = inert(side, path)
+        if lines is None:
+            return any(not _inert_line(path or "", t) for t in texts)
+        return any(first + k not in lines for k in range(len(texts)))
 
     def flush():
         if hunk is None or new_path is None or new_path in deleted:
             return
         a, c, d, removed, added = hunk
-        old_doc, new_doc = doc_lines("old", old_path), doc_lines("new", new_path)
-        code = any(not _NOT_CODE.match(t) and a + k not in old_doc for k, t in enumerate(removed)) or \
-            any(not _NOT_CODE.match(t) and c + k not in new_doc for k, t in enumerate(added))
+        code = is_code("old", old_path, a, removed) or is_code("new", new_path, c, added)
         if code:
             keep.setdefault(new_path, []).append((c, c if d == 0 else c + d - 1))
 
@@ -556,30 +961,68 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 for s in file_spans:  # tests defined in a test file whose module-level code changed
                     if looks_like_test(s):
                         sel.add([runner_id_for(s)] if runner_id_for(s) else [], f"{path}:{lo} outside any function")
+    # a test whose last run failed runs again until it passes
+    for (tids,) in graph.ro_query("MATCH (t:Entity) WHERE t.is_test = true AND t.last_failed = true "
+                                  "RETURN t.test_ids").result_set:
+        sel.add(tids, "failed last run")
     sel.changed = sorted(changed_spans)
     if not changed_spans:
         return sel
     ids = list(changed_spans)
     props = dict((r[0], (r[1], r[2])) for r in graph.ro_query(
         "UNWIND $ids AS id MATCH (n:Entity {id: id}) RETURN n.id, n.is_test, n.test_ids", {"ids": ids}).result_set)
+    # code that runs once per process: its coverage names only the first test to reach it
+    for (fid,) in _rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n._order_dependent = true "
+                               "RETURN n.id", ids):
+        sel.run_all.append(changed_spans[fid].path)
+    # setup shared by the tests of a class or module: every test in the files it is credited to
+    scoped = dict(_rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n._order_scope IS NOT NULL "
+                               "RETURN n.id, n._order_scope", ids))
+    if scoped:
+        all_ids = [tid for (tids,) in graph.ro_query(
+            "MATCH (t:Entity) WHERE t.is_test = true RETURN t.test_ids").result_set for tid in tids or ()]
+        for fid, files in scoped.items():
+            prefixes = tuple(f + "::" for f in files)
+            sel.add([t for t in all_ids if t.startswith(prefixes)],
+                    f"shares {changed_spans[fid].name}'s setup with the test that ran it first")
     covered: set[str] = set()
-    for rows in _chunks(ids, 500):
-        for fid, tids in graph.ro_query(
-                f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(f:Entity {{id: id}}) RETURN f.id, t.test_ids",
-                {"ids": rows}).result_set:
-            covered.add(fid)
-            sel.add(tids, f"covers {changed_spans[fid].name}")
+    for fid, tids in _rows(graph, f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(f:Entity {{id: id}}) "
+                                  "RETURN f.id, t.test_ids", ids):
+        covered.add(fid)
+        sel.add(tids, f"covers {changed_spans[fid].name}")
+    # a test whose coverage is taken per class (one server or fixture per class): an edit to any
+    # of its methods changes that test
+    in_test_class = dict(graph.ro_query(
+        "UNWIND $ids AS id MATCH (k:Entity)-[:HAS_METHOD]->(:Entity {id: id}) WHERE k.is_test = true "
+        "RETURN id, k.test_ids", {"ids": ids}).result_set)
     for fid, s in changed_spans.items():
         is_test, test_ids = props.get(fid, (None, None))
         if is_test:
             sel.add(test_ids, "changed test")
             continue
+        if fid in in_test_class:
+            sel.add(in_test_class[fid], "changed test (method of a test class)")
+            continue
+        if s.path.endswith(".rs"):
+            rid = rust_test_id(s.path, _read(source_root, s.path), s.lo, s.name)
+            if rid:
+                sel.add([rid], "new test")
+                continue
         if looks_like_test(s):
             rid = runner_id_for(s)
-            sel.add([rid] if rid else [], "new test")
+            if rid:
+                sel.add([rid], "new test")
+            else:  # a test with no runner id would be dropped without a word: flag it
+                sel.uncovered.append(fid)
             sel.add(_inherited_runner_ids(graph, fid, s.name), "new test (inherited)")
             continue
         if fid in covered:
+            continue
+        if not _is_new(s, changed.get(s.path, [])):
+            # existing code no test ran: the tests that ran its (unchanged) callers did not enter it
+            # before and do not now -- what could make them (an edited caller, a changed constant)
+            # is in the diff too and selects its own tests. Flagged, not walked.
+            sel.uncovered.append(fid)
             continue
         reached = _tests_reaching(graph, fid)
         for tids in reached:

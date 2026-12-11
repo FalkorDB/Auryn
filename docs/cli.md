@@ -244,13 +244,22 @@ Records which functions each test ran, from a per-test coverage run: `--pytest-j
 a JSON map `{test id: coverprofile}` (each Go test run alone with `-coverpkg=<module>/...`). Marks
 each test's Function/Method node (`is_test`, `test_ids`: the ids the test runner uses) and replaces
 its `COVERS` edges, one to every function or method the test ran. Ingest the coverage of the tests
-you ran; the other tests keep theirs. `COVERS` edges outlive a resync.
+you ran; the other tests keep theirs. `COVERS` edges outlive a resync. A test whose run failed keeps
+the coverage it had (a failed run stops early) and is selected again until it passes.
+
+`--order-check FILE` takes the same coverage from a second run in another test order; code whose
+covering tests change with the order is flagged. Setup shared by a class's or module's tests (a
+`setup_class`, a module-scoped fixture) is credited to whichever of them ran first, in the same
+files in both runs: a change to it selects every test in those files. Code that runs once per
+process (a lazy compile, a cache fill, a singleton's setup) is credited to tests in different files:
+a change to it selects every test.
 
 ### `tests-for`
 The tests a diff needs (same `--base/--head/--staged` as `impact`): tests that `COVERS` a changed
 function, changed and new tests, the tests known to run the nearest callers of a changed function
 no coverage has seen, the tests of a file whose module-level code changed, and the tests under the
-folder of a changed config/data file (every test for one at the top of the repository); docs,
+folder of a changed config/data file (every test for one at the top of the repository), and every
+test for a change to once-per-process code (see `coverage ingest --order-check`); docs,
 licence files, `.gitignore`/`.gitattributes` and lint/format configs (`.golangci.yml`,
 `.pre-commit-config.yaml`, `.flake8`, `ruff.toml`, `.eslintrc*`, ...) select nothing. Prints one
 test id per line, or `--json` with each test's reasons; `--fail-on-uncovered` exits 2 when the change

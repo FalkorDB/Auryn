@@ -126,7 +126,7 @@ def test_setup_schema_raises_resultset_size(graph):
     writer.merge_node(GraphNode("Project", {"id": "p"}, {}))  # establish the graph key so teardown can delete it
     writer.setup_schema([])
 
-    assert graph.execute_command("GRAPH.CONFIG", "GET", "RESULTSET_SIZE") == ["RESULTSET_SIZE", 1_000_000]
+    assert graph.execute_command("GRAPH.CONFIG", "GET", "RESULTSET_SIZE") == ["RESULTSET_SIZE", -1]
 
 
 def test_read_fingerprints_reads_past_falkordbs_default_resultset_size_cap(graph):
