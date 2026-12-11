@@ -325,3 +325,46 @@ def test_symbols_in_ranges_reports_mapped_paths(graph):
     syms, mapped = symbols_in_ranges(graph, {"orders/db.py": [(10, 12)], "config.yaml": [(1, 2)]})
     assert {s["name"] for s in syms} == {"get_connection"}
     assert mapped == {"orders/db.py"}  # config.yaml mapped nothing
+
+
+def test_impact_of_diff_maps_a_php_method_through_its_class(tmp_path):
+    """PHP methods carry no file link of their own: only their class is DEFINED_IN the File. A change
+    inside a method maps to that method (not just its class), so its callers are reported."""
+    cfg = FalkorDBConfig(embedded=True, db_path=str(tmp_path / "php.db"), graph_name="php")
+    g = connect_client(cfg).select_graph(cfg.graph_name)
+    g.query(
+        "CREATE "
+        "(f:File {id:'php://app/file/src/Connection.php', path:'src/Connection.php'}),"
+        "(c:Class {id:'php://app/class/App\\\\Connection', name:'Connection', line_start:5, line_end:60}),"
+        "(run:Method {id:'php://app/method/App\\\\Connection::run', name:'run', line_start:10, line_end:20}),"
+        "(log:Method {id:'php://app/method/App\\\\Connection::logQuery', name:'logQuery', line_start:30, line_end:40}),"
+        "(g2:File {id:'php://app/file/src/Builder.php', path:'src/Builder.php'}),"
+        "(b:Class {id:'php://app/class/App\\\\Builder', name:'Builder', line_start:3, line_end:50}),"
+        "(get:Method {id:'php://app/method/App\\\\Builder::get', name:'get', line_start:8, line_end:15}) "
+        "CREATE (c)-[:DEFINED_IN]->(f), (c)-[:HAS_METHOD]->(run), (c)-[:HAS_METHOD]->(log),"
+        "(b)-[:DEFINED_IN]->(g2), (b)-[:HAS_METHOD]->(get), (get)-[:CALLS]->(run)"
+    )
+    syms, mapped = symbols_in_ranges(g, {"src/Connection.php": [(12, 14)]})
+    assert {s["name"] for s in syms} == {"Connection", "run"}  # the class (c) and now the method (d)
+    assert mapped == {"src/Connection.php"}
+    report = impact_of_diff(g, {"src/Connection.php": [(12, 14)]})
+    assert "get" in report["impact"]["direct_callers"]
+
+
+def test_a_method_in_another_file_than_its_type_is_not_mapped_by_line_numbers(tmp_path):
+    """A Go method can live in another file than its type; it carries its own DEFINED_IN. A change in
+    the type's file must not map it just because its line numbers overlap."""
+    cfg = FalkorDBConfig(embedded=True, db_path=str(tmp_path / "go.db"), graph_name="go")
+    g = connect_client(cfg).select_graph(cfg.graph_name)
+    g.query(
+        "CREATE "
+        "(a:File {id:'go://m/file/pkg/types.go', path:'pkg/types.go'}),"
+        "(b:File {id:'go://m/file/pkg/ops.go', path:'pkg/ops.go'}),"
+        "(t:Struct {id:'go://m/package/pkg.struct.Store', name:'Store', line_start:5, line_end:9}),"
+        "(m:Method {id:'go://m/package/pkg.struct.Store.method.Put()', name:'Put', line_start:6, line_end:8}) "
+        "CREATE (t)-[:DEFINED_IN]->(a), (m)-[:DEFINED_IN]->(b), (t)-[:HAS_METHOD]->(m)"
+    )
+    syms, _ = symbols_in_ranges(g, {"pkg/types.go": [(6, 7)]})
+    assert {s["name"] for s in syms} == {"Store"}
+    syms, _ = symbols_in_ranges(g, {"pkg/ops.go": [(6, 7)]})
+    assert {s["name"] for s in syms} == {"Put"}
