@@ -1304,10 +1304,11 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
         cands = function_index.get(call.name)
         if not cands:
             return None  # a bare `foo()` -- no module/crate to name it by -> drop
-        for scope in _lexical_scopes(call.name, cal.scope_id, None, cal.uses):
-            seen = [c for c in cands if c[1] == scope]
-            if seen:
-                return sorted(seen)[0][0], "Function", {}
+        if len(cands) > 1:  # only a same-name tie needs the lexical read (as in `_resolve_target`)
+            for scope in _lexical_scopes(call.name, cal.scope_id, None, cal.uses):
+                seen = [c for c in cands if c[1] == scope]
+                if seen:
+                    return sorted(seen)[0][0], "Function", {}
         return sorted(cands)[0][0], "Function", {}
 
     if call.kind == "path":
