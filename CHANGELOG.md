@@ -195,6 +195,7 @@ All notable changes to Auryn are documented here. The format is based on
   `mcp__auryn__*` after `auryn install` and `mcp__plugin_auryn_auryn__*` from the plugin.
 
 ### Fixed
+- **Embedding no longer holds a repo's sync lock (#910).** `auryn sync`, `auryn ingest dir`, the MCP `index_repository` tool and the deepen daemon's replay ran the post-ingest vector pass while holding the per-repo sync lock. That pass runs inline on an explicit `--host` and can take minutes, so a commit hook's or the save watcher's resync, or a follow-up `--deep` pass, waited for the whole embed (once deadlocking a deep pass behind a 24k-node embed). The vector pass now runs right after the lock is released (`ingest_directory(defer_embed=True)` + `embed_after_ingest`); the lexical index is still built under the lock. Only the timing changes: the ingest keeps the caller's embed mode, so an explicit `--host` still keeps the git-info sync in-process and a queued deepen replay still embeds the nodes it changes.
 - **The local database starts again when its store is large.** A store that takes more than 5s to
   load (a 400 MB store takes ~18s) made every start fail: redis-py 8 lowered
   its default socket timeout to 5s, and the server is silent while FalkorDB decodes a graph. The

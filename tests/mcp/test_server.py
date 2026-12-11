@@ -519,6 +519,36 @@ def test_index_repository_takes_its_turn_with_the_repos_syncs(falkordb_connectio
     assert events == [("lock", resolve_project_root(str(root)), False), "ingest", "unlock"]
 
 
+def test_index_repository_embeds_after_releasing_the_lock(falkordb_connection, graph, tmp_path, monkeypatch):
+    """The vector pass is inline on an ad-hoc `--host` server and can be slow, so it runs only once
+    the per-repo lock is released (#910) -- with the server's embed mode, which the ingest itself
+    also still gets (it steers the git-info and deepen decisions)."""
+    import contextlib
+    from types import SimpleNamespace
+
+    from auryn.core import ingest
+
+    events = []
+
+    @contextlib.contextmanager
+    def recorded(local_dir, *, queue_one=True):
+        events.append("lock")
+        yield True
+        events.append("unlock")
+
+    monkeypatch.setattr("auryn.mcp.server.sync_lock", recorded)
+    monkeypatch.setattr(ingest, "ingest_directory", lambda *a, **k: events.append(
+        ("ingest", k["embed"], k.get("defer_embed"))) or SimpleNamespace(to_dict=dict))
+    monkeypatch.setattr(ingest, "embed_after_ingest", lambda w, deep, embed=None: events.append(("embed", deep, embed)))
+    monkeypatch.setattr("auryn.mcp.server.lifecycle.wire_trigger", lambda *a, **k: None)
+
+    server = create_server(falkordb_connection, graph.name, embed="inline")
+    result = _call_tool(server, "index_repository", {"path": str(tmp_path)})
+
+    assert result.is_error is False
+    assert events == ["lock", ("ingest", "inline", True), "unlock", ("embed", "inline", "inline")]
+
+
 def test_index_repository_keeps_the_lock_until_a_background_deep_pass_is_done(falkordb_connection, graph, tmp_path, monkeypatch):
     """With `deep="background"` the tool answers on the fast graph while a thread still deepens it.
     That thread writes the same project subgraph, so the lock outlives the call: it is released

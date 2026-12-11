@@ -394,7 +394,9 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
             # forced inline for the same reason) -> deepen inline rather than queue a job it can't reach.
             _deep = "inline" if deep == "async" and embed == "inline" else deep
             try:
-                report = ingest.ingest_directory(GraphWriter(g), path, project_name=project_name, deep=_deep, embed=embed)
+                writer = GraphWriter(g)
+                report = ingest.ingest_directory(writer, path, project_name=project_name, deep=_deep, embed=embed,
+                                                 defer_embed=True)
             finally:
                 if _deep == "background":
                     # That pass still writes the subgraph after this call has answered: a thread
@@ -404,6 +406,9 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
                         if thread not in others:
                             turn.callback(thread.join)
                     threading.Thread(target=turn.pop_all().close, name="unlock-after-deep", daemon=True).start()
+        # Lock released (or handed to the unlock-after-deep thread) -> the vector pass, which can be slow
+        # inline on an ad-hoc --host, no longer blocks this repo's queued resyncs.
+        ingest.embed_after_ingest(writer, _deep, embed)
         # Shared with the CLI (lifecycle.wire_trigger) so the MCP can't skip the registry/hook
         # setup the CLI does -- honours the install-time [resync].trigger choice.
         resync = lifecycle.wire_trigger(str(resolve_project_root(path)), gname, project_name)
