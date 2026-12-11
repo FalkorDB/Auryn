@@ -119,8 +119,9 @@ def _build_invokes_edges(writer: GraphWriter) -> list[GraphEdge]:
     viewer); INVOKES is the derived convenience edge, tagged so it's never confused with an in-process
     CALLS. 1-to-many preserved: a route served in two repos links the caller to each handler."""
     rows = writer.ro_query(
-        "MATCH (caller)-[:CALLS_API]->(:APIEndpoint)<-[:EXPOSES_ENDPOINT]-(handler) "
-        "WHERE (caller:Function OR caller:Method) AND (handler:Function OR handler:Method) "
+        "MATCH (caller)-[:CALLS_API]->(e:APIEndpoint)<-[:EXPOSES_ENDPOINT]-(handler) "
+        "WHERE e.protocol IS NULL "  # a protocol-tagged endpoint (GraphQL) is owned by its own stitch
+        "AND (caller:Function OR caller:Method) AND (handler:Function OR handler:Method) "
         "AND caller.id <> handler.id "
         f"RETURN DISTINCT caller.id, {semantic_label('caller')}, handler.id, {semantic_label('handler')}"
     ).result_set
@@ -208,7 +209,7 @@ def _real_endpoint_index(writer: GraphWriter) -> list[tuple[list[str], str, str,
     loop skip the exact-merge case (where the placeholder IS the declared node)."""
     rows = writer.ro_query(
         "MATCH (m)-[r:EXPOSES_ENDPOINT]->(real:APIEndpoint) "
-        "WHERE (m:Method OR m:Function) AND real.route IS NOT NULL "
+        "WHERE (m:Method OR m:Function) AND real.route IS NOT NULL AND real.protocol IS NULL "
         "AND coalesce(r.provenance, '') <> 'http-stitch' "
         f"RETURN real.route, coalesce(real.http_method, 'ANY'), m.id, real.id, {semantic_label('m')}"
     ).result_set

@@ -484,6 +484,115 @@ def impact(base, head, staged, path, graph_name, max_depth, as_json, fail_on,
         raise SystemExit(2)
 
 
+def _fast_depth_projects(graph) -> list[str]:
+    """Projects still at depth='fast' (deep pass pending/unavailable): their call resolution is name-based,
+    so reachability can under-report. Empty on any error (never break the report over a diagnostic)."""
+    try:
+        rows = graph.ro_query("MATCH (p:Project) WHERE p.depth = 'fast' RETURN DISTINCT p.name").result_set
+    except Exception:
+        return []
+    return sorted({str(r[0]) for r in rows if r and r[0] is not None})
+
+
+@cli.command("reachable-cves", hidden=True)  # works, but not advertised yet
+@click.argument("path", default=".")
+@click.option("--graph-name", default=None, help="Graph to resolve against. Default: the graph of that repository.")
+@click.option("--all", "show_all", is_flag=True, default=False, help="Also list the CVEs filtered as unreachable (no path found from an entrypoint).")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Emit the raw JSON report (for a PR bot).")
+@click.option("--host", default=None, help="FalkorDB host. Default: the configured backend (local starts on demand).")
+@click.option("--port", default=None, type=int, help="FalkorDB port (only with --host).")
+@click.option("--username", default=None, help="FalkorDB username, if auth is enabled.")
+@click.option("--password", default=None, help="FalkorDB password, if auth is enabled.")
+@click.option("--ssl", is_flag=True, default=False, help="Connect to FalkorDB over TLS.")
+def reachable_cves_cmd(path, graph_name, show_all, as_json, host, port, username, password, ssl) -> None:
+    """"Which dependency CVEs can my code actually REACH?" -- the vulnerabilities worth acting on.
+
+    Reads the dependency manifests in the tree (an SBOM), looks each up in the public OSV database,
+    and keeps only the CVEs whose package is reachable from an entrypoint (HTTP/gRPC handler or main)
+    in the ingested graph -- filtering the lockfile noise an ordinary scanner floods you with. CVEs the
+    analysis can't decide are listed as unknown (possibly affected), never dropped. "Unreachable" means
+    no path was found from a detected entrypoint, not proven safe. Report time only; nothing is written to the graph. See auryn/core/reachable_cves.py."""
+    import json as _json
+
+    from auryn.core.osv import query_vulns
+    from auryn.core.project import resolve_project_root
+    from auryn.core.reachable_cves import reachable_cves as _reachable
+    from auryn.core.sbom import read_sbom
+
+    target = resolve_project_root(path)
+    errors: list[str] = []  # anything that makes the scan INCOMPLETE: unreadable manifests, OSV failures
+    deps = read_sbom(str(target), errors=errors)
+    if not deps:
+        if errors:  # manifests exist but none could be read -> say so, never a clean empty result
+            click.echo(click.style(f"warning: {len(errors)} manifest(s) could not be read, so nothing was "
+                                   "checked. First: " + errors[0], fg="yellow"), err=True)
+        click.echo("[]" if as_json else f"No dependencies found in readable manifests under {target}.")
+        return
+    client = connect_client(_resolve_connection(host, port, username, password, ssl))
+    gname = graph_name or _graph_of(target)
+    if gname not in client.list_graphs():
+        raise click.ClickException(
+            f"{target} isn't indexed (no graph {gname!r}). Index it first: auryn ingest dir {target}")
+    g = client.select_graph(gname)
+    vulns = query_vulns(deps, errors=errors)
+    rows = _reachable(GraphWriter(g), vulns)
+    reachable = [r for r in rows if r.status == "reachable"]
+    unknown = [r for r in rows if r.status == "unknown"]
+    unreachable = [r for r in rows if r.status == "unreachable"]
+    fast = _fast_depth_projects(g)  # name-based call resolution may miss edges -> under-report reachability
+    # An incomplete scan (unreadable manifest, OSV failure, or a not-yet-deep graph) must never read as a
+    # clean result -- warn on stderr so --json stdout stays pure.
+    if errors:
+        click.echo(click.style(
+            f"warning: {len(errors)} lookup(s)/manifest(s) failed — results are INCOMPLETE, not a clean "
+            "bill of health. First: " + errors[0], fg="yellow"), err=True)
+    if fast:
+        click.echo(click.style(
+            f"warning: {', '.join(fast)} still at 'fast' depth — some calls (dynamic/cross-module dispatch) "
+            "may be unresolved, so reachability can under-report. Re-run after the deep pass.", fg="yellow"),
+            err=True)
+
+    if unknown:  # undecided is NOT "not affected" -- say why, once per reason (stderr, so --json stays pure)
+        reasons: dict[str, int] = {}
+        for r in unknown:
+            reasons[r.unknown_reason or "?"] = reasons.get(r.unknown_reason or "?", 0) + 1
+        for reason, n in reasons.items():
+            click.echo(click.style(f"warning: {n} CVE(s) not analysed — {reason}. Treat them as possibly "
+                                   "affected.", fg="yellow"), err=True)
+
+    if as_json:  # possibly-affected rows (reachable + unknown) always; --all adds the filtered ones
+        shown = rows if show_all else reachable + unknown
+        click.echo(_json.dumps([{
+            "package": r.vuln.dep.name, "version": r.vuln.dep.version, "ecosystem": r.vuln.dep.ecosystem,
+            "cve": r.vuln.id, "severity": r.vuln.severity, "status": r.status, "reachable": r.reachable,
+            "unknown_reason": r.unknown_reason, "via": r.via,
+            "symbol_confirmed": r.symbol_confirmed, "summary": r.vuln.summary, "manifest": r.vuln.dep.manifest,
+        } for r in shown], indent=2))
+        return
+
+    click.echo(f"{len(deps)} dependencies · {len(rows)} known CVEs · "
+               f"{click.style(str(len(reachable)), bold=True)} reachable from an entrypoint · "
+               f"{len(unknown)} unknown · {len(unreachable)} filtered as unreachable")
+    if not reachable:
+        msg = ("No CVEs were confirmed reachable; "
+               f"{len(unknown)} could not be analysed (see warning above)." if unknown
+               else "None of the known CVEs are reachable from an entrypoint.")
+        click.echo(msg if not errors else msg + " Some lookups also failed (see warning above).")
+    for r in reachable:
+        sev = (r.vuln.severity or "").upper()
+        tag = click.style(f"[{sev or '—'}]", fg={"CRITICAL": "red", "HIGH": "red", "MODERATE": "yellow"}.get(sev))
+        conf = click.style(" ✓symbol", fg="green") if r.symbol_confirmed else ""
+        click.echo(f"  {tag} {r.vuln.dep.name}=={r.vuln.dep.version or '?'}  {r.vuln.id}{conf}")
+        if r.vuln.summary:
+            click.echo(f"      {r.vuln.summary}")
+        click.echo(f"      reached via {r.via}")
+    for r in unknown:  # possibly affected -> always listed, like the reachable ones
+        click.echo(f"  [unknown] {r.vuln.dep.name} {r.vuln.id} [{r.vuln.severity or '—'}]  {r.unknown_reason}")
+    if show_all:
+        for r in unreachable:
+            click.echo(f"  [not reachable] {r.vuln.dep.name} {r.vuln.id} [{r.vuln.severity or '—'}]")
+
+
 @cli.command("serve")
 @click.option("--port", type=int, default=None, help="Port to bind. Default: a random free loopback port.")
 @click.option("--db-path", default=None, help="RDB store path. Default: ~/.auryn/store.db.")
@@ -512,24 +621,29 @@ def _prompt_backend(backend, host, port, username, password, ssl, assume_yes):
     remote connection detail falls back to a default (localhost:6379, no creds). Without it,
     the choice and any unspecified detail are asked interactively."""
     from auryn.core.app_config import Backend
-    from auryn.core.platform_support import LOCAL_UNSUPPORTED_MESSAGE, local_backend_supported
+    from auryn.core.platform_support import local_unsupported_message, unsupported_platform
 
-    if not local_backend_supported():
-        # Native Windows can't run the local backend -- remote is the only option here. An explicit
+    unsupported = unsupported_platform()
+    if unsupported:
+        # The local backend can't run here (native Windows, x86_64 macOS, old glibc) -- remote is the
+        # only option. An explicit
         # --backend local is an error; otherwise force remote (and, non-interactively with no
         # connection given, tell them what to pass since we can't guess a server).
         if backend == "local":
-            raise click.ClickException(LOCAL_UNSUPPORTED_MESSAGE)
+            raise click.ClickException(local_unsupported_message())
         if backend is None:
             if assume_yes:
+                where, alternative = unsupported
                 raise click.ClickException(
-                    "Native Windows can't run the local backend, so -y has nothing to auto-select. "
+                    f"The local backend can't run on {where}, so -y has nothing to auto-select. "
                     "Re-run with an explicit remote:\n"
-                    "  auryn install -y --backend remote --host HOST --port PORT\n"
-                    "or run auryn inside WSL2 (where the local backend works)."
+                    "  auryn install -y --backend remote --host HOST --port PORT"
+                    + (f"\nor {alternative}." if alternative else "")
                 )
-            click.echo("Native Windows detected — the local (falkordb-lite) backend isn't available here.")
-            click.echo("Using a remote FalkorDB instead (start one in Docker/WSL2, or point at an existing server).")
+            click.echo(f"{unsupported[0][0].upper()}{unsupported[0][1:]} detected — the local (falkordb-lite) "
+                       "backend isn't available here.")
+            click.echo("Using a remote FalkorDB instead (start one in Docker, or point at an existing server)."
+                       + (f" Alternatively, {unsupported[1]}." if unsupported[1] else ""))
             backend = "remote"
 
     if backend is None:
@@ -1368,8 +1482,8 @@ def _echo_ingest_report(report, background_failures: "set[str] | None" = None) -
     if deep_failed:
         click.secho(
             f"\nWARNING: the deep (semantic) pass FAILED for {', '.join(deep_failed)} -- the graph is "
-            "SHALLOW (depth=fast). Call resolution is name-based, so who_calls / callees / impact_of are "
-            "INCOMPLETE. See the error logged above.",
+            "SHALLOW (depth=fast). Call resolution is name-based, so any CALLS-based query (related / "
+            "path_between / impact_of_diff / ask over the call graph) is INCOMPLETE. See the error above.",
             fg="yellow", err=True,
         )
         click.secho(
@@ -1405,7 +1519,17 @@ def _hook_options(fn):
                       help="Run only these post hook(s) after ingest, repeatable (overrides disables).")(fn)
     fn = click.option("--skip-hook", "skip_hooks", multiple=True,
                       help="Skip these post hook(s) after ingest, repeatable.")(fn)
+    fn = click.option("--force-hooks", is_flag=True, default=False, expose_value=False, callback=_set_force_hooks,
+                      help="Run the selected post hooks even when nothing changed (a no-op resync "
+                           "skips the built-in ones).")(fn)
     return fn
+
+
+def _set_force_hooks(_ctx, _param, value: bool) -> None:
+    if value:
+        from auryn.core import ingest
+
+        ingest.FORCE_HOOKS = True  # this process only (see ingest.FORCE_HOOKS)
 
 
 def _validate_hook_names(names) -> None:
@@ -1615,13 +1739,16 @@ def quickstart(path: str | None, db_path: str | None, graph_name: str, project_n
     from pathlib import Path
 
     from auryn.core import ingest
-    from auryn.core.platform_support import local_backend_supported
+    from auryn.core.platform_support import unsupported_platform
     from auryn.viewer.app import create_app
 
-    if not local_backend_supported():  # embedded falkordb-lite is POSIX-only; no remote fallback here
+    unsupported = unsupported_platform()
+    if unsupported:  # no embedded falkordb-lite here; quickstart has no remote fallback
+        where, alternative = unsupported
         raise click.ClickException(
-            "quickstart needs the embedded falkordb-lite, which isn't supported on native Windows. "
-            "Run it inside WSL2, or use a remote FalkorDB with the split workflow:\n"
+            f"quickstart needs the embedded falkordb-lite, which isn't supported on {where}. "
+            + (f"Either {alternative}, or use" if alternative else "Use")
+            + " a remote FalkorDB with the split workflow:\n"
             "  auryn install --backend remote --host HOST --port PORT\n"
             "  auryn ingest PATH  &&  auryn view"
         )

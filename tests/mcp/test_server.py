@@ -18,6 +18,7 @@ import git
 import pytest
 from mcp.client import Client
 
+from auryn.core.graph_client import GraphWriter
 from auryn.mcp.server import create_server
 
 
@@ -67,18 +68,14 @@ def test_server_advertises_its_tools(falkordb_connection, graph):
         "ingest_repository",
         "locate",
         "search_code",
-        "get_context",
         "get_schema",
-        "who_calls",
-        "callees",
         "path_between",
         "related",
         "get_entities",
-        "impact_of",
         "impact_of_diff",
-        "trace_entrypoint",
         "run_cypher",
         "ask",
+        "reachable_cves",
     }
 
 
@@ -139,38 +136,28 @@ def test_list_graphs_reports_repositories_across_graphs(falkordb_connection, gra
         other.delete()
 
 
-def test_who_calls_and_callees(falkordb_connection, graph):
-    _seed(graph)
-    server = create_server(falkordb_connection, graph.name, tools="all")  # who_calls/callees are EXTRA now
-
-    callers = _call_tool(server, "who_calls", {"format": "json", "node_id": "b"}).structured_content
-    assert {n["name"] for n in callers["nodes"]} == {"TransferEmployee"}
-
-
 def test_tool_calls_are_recorded_as_usage(falkordb_connection, graph):
     # Every MCP tool call is an agent accessing the graph -> one usage event, tagged by operation
     # (core/usage.py), the data behind `auryn stats`.
     from auryn.core import usage
 
     _seed(graph)
-    server = create_server(falkordb_connection, graph.name, tools="all")  # exercises who_calls/callees/get_context (EXTRA)
+    server = create_server(falkordb_connection, graph.name)
 
-    _call_tool(server, "locate", {"format": "json", "name": "Transfer"})              # read, ok, has results
-    _call_tool(server, "who_calls", {"format": "json", "node_id": "b"})               # read, ok
-    _call_tool(server, "get_context", {"node_id": "nope"})          # read, errors (bad id)
+    # three DISTINCT tools so by_tool keeps each event: two ok + one error (bad id).
+    _call_tool(server, "locate", {"format": "json", "name": "Transfer"})           # read, ok, has results
+    _call_tool(server, "related", {"node_id": "b", "direction": "in"})             # read, ok
+    _call_tool(server, "path_between", {"from_id": "nope", "to_id": "alsonope"})   # read, errors (bad id)
 
     events = usage.read_events(graph=graph.name)
     by_tool = {e["tool"]: e for e in events}
     assert by_tool["locate"]["op"] == "read" and by_tool["locate"]["status"] == "ok"
     assert by_tool["locate"]["result_size"] >= 1
-    assert by_tool["who_calls"]["status"] == "ok"
-    assert by_tool["get_context"]["status"] == "error"             # the finally-block still records it
+    assert by_tool["related"]["status"] == "ok"
+    assert by_tool["path_between"]["status"] == "error"  # the finally-block still records the failed call
 
     summary = usage.summarize(events)
     assert summary["total"] >= 3 and summary["errors"] >= 1 and summary["by_op"]["read"] >= 3
-
-    downstream = _call_tool(server, "callees", {"format": "json", "node_id": "a"}).structured_content
-    assert {n["name"] for n in downstream["nodes"]} == {"LogChange"}
 
 
 def test_find_path_call_chain_via_edge_types(falkordb_connection, graph):
@@ -210,6 +197,33 @@ def test_find_path_direction_matters(falkordb_connection, graph):
     ).structured_content
     assert undirected["found"] is True
     assert undirected["hops"] == 2
+
+
+def test_related_does_not_answer_for_the_one_callable_a_capped_lookup_returned(falkordb_connection, graph):
+    # Same rule as compact.resolve: a name lookup that filled its row cap may have left another
+    # same-named symbol out, so the one project symbol among the rows is not the only candidate.
+    # related resolves with prefer_callable=False, so the narrowing here is the external filter.
+    from auryn.core import graph_queries as gq
+
+    cap = gq.SYMBOL_LOOKUP_LIMIT
+    graph.query(
+        "CREATE (:Function {id:'fn', name:'save', qualified_name:'pkg.a.save', "
+        "signature:'save()', line_start:1})"
+    )
+    graph.query(
+        "UNWIND range(1, $n) AS i "
+        "CREATE (:Function {id:'extern://python/pkg::save' + toString(i), name:'save', "
+        "qualified_name:'pkg.save' + toString(i), resolved:false})",
+        {"n": cap - 1},
+    )
+    # the case under test: the project function is among the capped rows (LIMIT has no ORDER BY)
+    assert "fn" in {n.properties["id"] for n in gq.find_symbol(graph, "save")}
+
+    server = create_server(falkordb_connection, graph.name, tools="all")
+    content = _call_tool(server, "related", {"node_id": "save", "direction": "in"}).structured_content
+    assert content["ambiguous"] == "save"
+    assert content["matches"] >= cap
+    assert [c["id"] for c in content["candidates"]] == ["fn"]
 
 
 def test_related_covers_callers_and_callees(falkordb_connection, graph):
@@ -260,46 +274,11 @@ def test_get_schema_and_run_cypher(falkordb_connection, graph):
     assert {n["name"] for n in cy["nodes"]} == {"AUDIT_LOG"}
 
 
-def test_get_context_returns_node_and_neighbors(falkordb_connection, graph):
-    _seed(graph)
-    server = create_server(falkordb_connection, graph.name, tools="all")  # get_context is EXTRA now
-
-    result = _call_tool(server, "get_context", {"node_id": "a"})
-
-    content = result.structured_content
-    assert content["center"]["name"] == "TransferEmployee"
-    # calls are reported once, under callees (with call sites when the graph has lines)
-    assert [e["to"] for e in content["callees"]] == ["b"]
-
-
-def test_impact_of_downstream_from_entry(falkordb_connection, graph):
-    _seed(graph)
-    server = create_server(falkordb_connection, graph.name, tools="all")  # impact_of is EXTRA now
-
-    result = _call_tool(server, "impact_of", {"format": "json", "node_id": "a", "direction": "downstream"})
-
-    names = {i["node"]["name"] for i in result.structured_content["impacted"]}
-    assert names == {"LogChange", "AUDIT_LOG"}
-
-
-def test_trace_entrypoint_crosses_into_table(falkordb_connection, graph):
-    _seed(graph)
-    server = create_server(falkordb_connection, graph.name, tools="all")  # trace_entrypoint is EXTRA now
-
-    result = _call_tool(server, "trace_entrypoint", {"format": "json", "entry_id": "a"})
-
-    content = result.structured_content
-    assert content["functions"][0]["name"] == "LogChange"
-    assert content["tables_written"][0]["name"] == "AUDIT_LOG"
-    assert content["validations"] is None
-    assert content["validations_note"]
-
-
 def test_missing_node_surfaces_as_a_tool_error_not_a_crash(falkordb_connection, graph):
     _seed(graph)
-    server = create_server(falkordb_connection, graph.name, tools="all")  # get_context is EXTRA now
+    server = create_server(falkordb_connection, graph.name)
 
-    result = _call_tool(server, "get_context", {"node_id": "does-not-exist"})
+    result = _call_tool(server, "related", {"node_id": "does-not-exist"})
 
     assert result.is_error is True
     assert "does-not-exist" in result.content[0].text
@@ -307,9 +286,9 @@ def test_missing_node_surfaces_as_a_tool_error_not_a_crash(falkordb_connection, 
 
 def test_invalid_direction_surfaces_as_a_tool_error(falkordb_connection, graph):
     _seed(graph)
-    server = create_server(falkordb_connection, graph.name, tools="all")  # impact_of is EXTRA now
+    server = create_server(falkordb_connection, graph.name)
 
-    result = _call_tool(server, "impact_of", {"format": "json", "node_id": "a", "direction": "sideways"})
+    result = _call_tool(server, "related", {"node_id": "a", "direction": "sideways"})
 
     assert result.is_error is True
 
@@ -386,6 +365,40 @@ def test_auryn_status_on_empty_graph_hints_to_switch(falkordb_connection, graph)
     content = _call_tool(server, "auryn_status", {}).structured_content
     assert content["has_data"] is False
     assert "list_graphs" in content["hint"]
+
+
+@pytest.mark.parametrize(("tool", "arguments"), [
+    ("locate", {"name": "Transfer"}),  # the default compact-text form
+    ("related", {"node_id": "Transfer"}),
+    ("get_entities", {"ids": ["Transfer"]}),
+    ("run_cypher", {"query": "MATCH (n) RETURN n"}),
+])
+def test_a_read_of_a_never_written_default_graph_says_how_to_build_it(falkordb_connection, graph, tool, arguments, monkeypatch):
+    # A fresh install (or a FLUSHALL) leaves the session's graph key unwritten; FalkorDB then rejects a
+    # read with "Invalid graph operation on empty key". The agent must get the empty-graph hint that
+    # names the recovery step, not a raw Redis error it can't act on.
+    monkeypatch.delenv("AURYN_MCP_TOOLS", raising=False)  # assert the agent-profile hint regardless of env
+    server = create_server(falkordb_connection, graph.name)  # graph seeded with nothing
+    result = _call_tool(server, tool, arguments)
+    text = result.content[0].text
+    assert result.is_error is True
+    assert "empty key" not in text
+    assert _call_tool(server, "auryn_status", {}).structured_content["hint"] in text
+    assert "index_repository" in text  # the default profile hides list_graphs: build it instead
+
+
+def test_a_symbol_named_empty_key_still_gets_its_real_not_found_error(falkordb_connection, graph, monkeypatch):
+    # The empty-graph hint fires on FalkorDB's "Invalid graph operation on empty key" -- NOT on any error
+    # whose text merely contains "empty key". On a POPULATED graph, looking up a symbol literally named
+    # "empty key" must surface the real "no symbol" error, not be masked as "this graph holds no data".
+    monkeypatch.delenv("AURYN_MCP_TOOLS", raising=False)
+    _seed(graph)
+    server = create_server(falkordb_connection, graph.name)
+    result = _call_tool(server, "related", {"node_id": "empty key"})
+    text = result.content[0].text
+    assert result.is_error is True
+    assert "holds no data" not in text  # not masked by the empty-graph hint
+    assert "empty key" in text          # the real "no symbol 'empty key'" error survives
 
 
 def test_index_into_a_new_graph_name_creates_it(falkordb_connection, graph, tmp_path):
@@ -583,17 +596,62 @@ def test_deepening_note_while_a_project_is_shallow(falkordb_connection, graph):
         "(a:Function {id:'a', name:'caller'}), (b:Function {id:'b', name:'helper'}) "
         "CREATE (a)-[:CALLS]->(b)"
     )
-    server = create_server(falkordb_connection, graph.name, tools="all")  # who_calls is EXTRA now
+    server = create_server(falkordb_connection, graph.name)
 
-    wc = _call_tool(server, "who_calls", {"format": "json", "node_id": "b"}).structured_content
+    wc = _call_tool(server, "related", {"node_id": "b", "direction": "in"}).structured_content
     assert wc["deepening"]["depth"] == "fast" and "demo" in wc["deepening"]["projects"]
-    text = _call_tool(server, "who_calls", {"node_id": "b"}).content[0].text
-    assert "'fast' depth" in text.splitlines()[-1] and "demo" in text.splitlines()[-1]
     assert "deepening" in _call_tool(server, "auryn_status", {}).structured_content
 
     graph.query("MATCH (p:Project {id:'py://demo'}) SET p.depth = 'deep'")
-    assert "deepening" not in _call_tool(server, "who_calls", {"format": "json", "node_id": "b"}).structured_content
+    assert "deepening" not in _call_tool(server, "related", {"node_id": "b", "direction": "in"}).structured_content
     assert "deepening" not in _call_tool(server, "auryn_status", {}).structured_content
+
+
+def test_deepening_note_says_why_a_deep_pass_cannot_run(falkordb_connection, graph):
+    # A deep pass whose tool is missing leaves the project at "fast" for good: the note must say why
+    # (so the agent can tell the user what to install) and must not send it polling for "deep".
+    graph.query(
+        "CREATE (:Project {id:'rust://demo', name:'demo', depth:'fast', commit_sha:'a1', "
+        "deep_unavailable:'rust-analyzer not found on PATH', deep_unavailable_sha:'a1'}), "
+        "(a:Function {id:'a', name:'caller'}), (b:Function {id:'b', name:'helper'}) "
+        "CREATE (a)-[:CALLS]->(b)"
+    )
+    server = create_server(falkordb_connection, graph.name)
+
+    note = _call_tool(server, "auryn_status", {}).structured_content["deepening"]
+    assert note["deep_unavailable"] == {"rust://demo": "rust-analyzer not found on PATH"}
+    assert "poll auryn_status" not in note["note"] and "final depth" in note["note"]
+
+    # A second shallow project with no recorded reason may still have a pass landing: poll again.
+    graph.query("CREATE (:Project {id:'py://demo', name:'demo', depth:'fast'})")
+    note = _call_tool(server, "auryn_status", {}).structured_content["deepening"]
+    assert "poll auryn_status" in note["note"] and note["deep_unavailable"] == {"rust://demo": "rust-analyzer not found on PATH"}
+
+    # Once deep lands the stale reason is ignored with the rest of the note.
+    graph.query("MATCH (p:Project) SET p.depth = 'deep'")
+    assert "deepening" not in _call_tool(server, "auryn_status", {}).structured_content
+
+
+def test_a_reason_from_an_earlier_commit_keeps_the_poll_wording(falkordb_connection, graph):
+    # The deep pass failed at commit A; the tool was then installed and the project re-indexed at B,
+    # whose fast pass landed while its deep pass runs async. A's reason says nothing about B's pass, so
+    # the note must keep asking to poll rather than declare 'fast' final.
+    graph.query(
+        "CREATE (:Project {id:'rust://demo', name:'demo', depth:'fast', commit_sha:'b2', "
+        "deep_unavailable:'rust-analyzer not found on PATH', deep_unavailable_sha:'a1'}), "
+        "(a:Function {id:'a', name:'caller'}), (b:Function {id:'b', name:'helper'}) "
+        "CREATE (a)-[:CALLS]->(b)"
+    )
+    server = create_server(falkordb_connection, graph.name)
+    note = _call_tool(server, "auryn_status", {}).structured_content["deepening"]
+    assert "poll auryn_status" in note["note"] and "final depth until" not in note["note"]
+    assert "deep_unavailable" not in note
+
+    # B's own deep pass fails too: now it's final, with B's reason.
+    GraphWriter(graph).record_deep_unavailable("rust://demo", "rust-analyzer component missing", "b2")
+    note = _call_tool(server, "auryn_status", {}).structured_content["deepening"]
+    assert note["deep_unavailable"] == {"rust://demo": "rust-analyzer component missing"}
+    assert "poll auryn_status" not in note["note"]
 
 
 # -- agent-evidence design §2/§4: tool profile, definition size, compact get_context ---------------
@@ -631,8 +689,8 @@ def test_env_all_exposes_every_tool(falkordb_connection, graph, monkeypatch):
     monkeypatch.setenv("AURYN_MCP_TOOLS", "all")
     _seed(graph)
     names = _list_tool_names(create_server(falkordb_connection, graph.name))
-    assert names == _AGENT_TOOLS | {"list_graphs", "use_graph", "ingest_repository", "impact_of_diff",
-                                    "ask", "who_calls", "callees", "impact_of", "trace_entrypoint", "get_context"}
+    assert names == _AGENT_TOOLS | {
+        "list_graphs", "use_graph", "ingest_repository", "impact_of_diff", "ask", "reachable_cves"}
 
 
 def test_unknown_profile_is_rejected(falkordb_connection, graph, monkeypatch):
@@ -644,8 +702,8 @@ def test_unknown_profile_is_rejected(falkordb_connection, graph, monkeypatch):
 def test_hidden_tool_cannot_be_called(falkordb_connection, graph, monkeypatch):
     monkeypatch.delenv("AURYN_MCP_TOOLS", raising=False)
     _seed(graph)
-    # who_calls is an EXTRA tool now (only under AURYN_MCP_TOOLS=all), so it isn't callable by default
-    result = _call_tool(create_server(falkordb_connection, graph.name), "who_calls", {"node_id": "a"})
+    # `ask` is an EXTRA tool (only under AURYN_MCP_TOOLS=all), so it isn't callable by default
+    result = _call_tool(create_server(falkordb_connection, graph.name), "ask", {"query": "who calls a"})
     assert result.is_error is True
 
 
@@ -664,18 +722,165 @@ def test_empty_graph_hint_never_points_at_a_hidden_tool(falkordb_connection, gra
     assert "list_graphs" not in hint and "use_graph" not in hint
 
 
-def test_get_context_is_compact_and_serves_line_ranges(falkordb_connection, graph):
-    src = "\\n".join(["def big():"] + [f"    x{i} = {i}" for i in range(1, 100)])
+
+
+def test_reachable_cves_separates_unknown_from_filtered_unreachable(falkordb_connection, graph, monkeypatch, tmp_path):
+    # One CVE with no call mapping (Maven -> unknown) and one whose package nothing calls (PyPI ->
+    # unreachable, since `main` is a real entrypoint): the two counts must not be swapped or merged.
+    import auryn.core.osv as osv_mod
+    import auryn.core.sbom as sbom_mod
+
+    graph.query("CREATE (:Function {id:'python://app.main', name:'main'})")
+    deps = [sbom_mod.Dependency("PyPI", "leftpad", "1.0", "m"), sbom_mod.Dependency("Maven", "org.x:y", "1.0", "m")]
+    vulns = [osv_mod.Vuln(d, f"OSV-{d.name}", f"CVE-{d.name}", "", "HIGH", None, []) for d in deps]
+    monkeypatch.setattr(sbom_mod, "read_sbom", lambda root, errors=None: deps)
+    monkeypatch.setattr(osv_mod, "query_vulns", lambda d, errors=None: vulns)
+    server = create_server(falkordb_connection, graph.name, tools="all")
+
+    out = _call_tool(server, "reachable_cves", {"path": str(tmp_path), "graph": graph.name}).structured_content
+    assert (out["reachable_count"], out["unknown_count"], out["filtered_unreachable"]) == (0, 1, 1)
+    assert [u["package"] for u in out["unknown"]] == ["org.x:y"]
+    assert out["unknown"][0]["reason"].startswith("no call mapping for the Maven ecosystem")
+
+
+def test_reachable_cves_with_no_manifests_keeps_the_response_shape(falkordb_connection, graph, monkeypatch, tmp_path):
+    import auryn.core.sbom as sbom_mod
+
+    graph.query("CREATE (:Function {id:'python://app.main', name:'main'})")
+    monkeypatch.setattr(sbom_mod, "read_sbom", lambda root, errors=None: [])
+    server = create_server(falkordb_connection, graph.name, tools="all")
+    out = _call_tool(server, "reachable_cves", {"path": str(tmp_path), "graph": graph.name}).structured_content
+    assert (out["unknown_count"], out["filtered_unreachable"], out["unknown"]) == (0, 0, [])
+
+
+def test_reachable_cves_with_only_unreadable_manifests_is_incomplete(falkordb_connection, graph, monkeypatch, tmp_path):
+    import auryn.core.sbom as sbom_mod
+
+    def _read(root, errors=None):
+        errors.append("package-lock.json: invalid JSON")
+        return []
+
+    graph.query("CREATE (:Function {id:'python://app.main', name:'main'})")
+    monkeypatch.setattr(sbom_mod, "read_sbom", _read)
+    server = create_server(falkordb_connection, graph.name, tools="all")
+    out = _call_tool(server, "reachable_cves", {"path": str(tmp_path), "graph": graph.name}).structured_content
+    assert out["incomplete"] is True and "invalid JSON" in out["warning"]
+
+
+def test_deepening_scopes_compact_answers_and_solution_qualified_ids(falkordb_connection, graph):
     graph.query(
-        f"CREATE (:Function {{id: 'big', name: 'big', line_start: 10, file_path: 'p/big.py', "
-        f"signature: 'big()', source: '{src}'}})"
+        "CREATE (:Project {id:'go://demo', name:'Go', depth:'deep'}), "
+        "(:Project {id:'ts://demo', name:'TS', depth:'fast'}), "
+        "(:Project {id:'csharp://Solution/Library', name:'CSharp', depth:'fast'}), "
+        "(:Function {id:'go://demo/pkg/run', name:'runGo'}), "
+        "(:Function {id:'csharp://Solution/Library/file/Run.cs', name:'runCs'})"
     )
-    server = create_server(falkordb_connection, graph.name, tools="all")  # get_context is EXTRA now
-    view = _call_tool(server, "get_context", {"node_id": "big"}).structured_content
-    assert "source" not in view["center"]["properties"]
-    assert view["center"]["properties"]["file_path"] == "p/big.py"
-    assert len(view["preview"]) == 40
-    rng = _call_tool(server, "get_context", {"node_id": "big", "lines": "20-21"}).structured_content
-    assert rng["lines"] == [{"line": 20, "code": "    x10 = 10"}, {"line": 21, "code": "    x11 = 11"}]
-    bad = _call_tool(server, "get_context", {"node_id": "big", "lines": "oops"})
-    assert bad.is_error is True
+    server = create_server(falkordb_connection, graph.name, tools="all")
+    assert "'fast' depth" not in _call_tool(server, "locate", {"name": "runGo"}).content[0].text
+    assert "'fast' depth" not in _call_tool(server, "ask", {"query": "runGo"}).content[0].text
+
+    compact = _call_tool(server, "locate", {"name": "runCs"}).content[0].text
+    assert "CSharp still at 'fast' depth" in compact
+    assert "TS still at" not in compact
+    note = _call_tool(server, "related", {"node_id": "runCs"}).structured_content["deepening"]
+    assert note["projects"] == ["CSharp"]
+    assert note["project_ids"] == ["csharp://Solution/Library"]
+
+
+def test_deepening_keeps_shallow_projects_observed_during_traversal(
+    falkordb_connection, graph, monkeypatch,
+):
+    from auryn.core import graph_queries as gq
+
+    graph.query(
+        "CREATE (:Project {id:'go://demo', name:'Go', depth:'fast'}), "
+        "(:Project {id:'ts://demo', name:'TS', depth:'fast'}), "
+        "(:Project {id:'rust://demo', name:'Rust', depth:'fast'}), "
+        "(a:Function {id:'go://demo/pkg/run', name:'runGo'}), "
+        "(b:Function {id:'ts://demo/pkg/call', name:'callTs'}) "
+        "CREATE (a)-[:CALLS]->(b)"
+    )
+    original = gq.related
+
+    def related(*args, **kwargs):
+        out = original(*args, **kwargs)
+        graph.query("MATCH (p:Project {id:'go://demo'}) SET p.depth = 'deep'")
+        return out
+
+    monkeypatch.setattr(gq, "related", related)
+    server = create_server(falkordb_connection, graph.name)
+    note = _call_tool(server, "related", {"node_id": "runGo", "direction": "out"}).structured_content["deepening"]
+    assert note["projects"] == ["Go", "TS"]
+    assert note["project_ids"] == ["go://demo", "ts://demo"]
+
+
+def test_deepening_owns_ids_that_extend_the_project_id_with_a_dot(falkordb_connection, graph):
+    # Global-namespace C++ / C# symbols hang directly off the Project id with a '.', no '/'.
+    graph.query(
+        "CREATE (:Project {id:'go://demo', name:'Go', depth:'deep'}), "
+        "(:Project {id:'cpp://demo', name:'Cpp', depth:'fast'}), "
+        "(:Function {id:'cpp://demo.func.main()', name:'main'})"
+    )
+    server = create_server(falkordb_connection, graph.name, tools="all")
+    note = _call_tool(server, "related", {"node_id": "main"}).structured_content["deepening"]
+    assert note["project_ids"] == ["cpp://demo"]
+    assert "Cpp still at 'fast' depth" in _call_tool(server, "ask", {"query": "main"}).content[0].text
+
+
+def test_deepening_counts_compact_rows_the_budget_summarised(falkordb_connection, graph):
+    # Go callers fill the budget; the TS caller ranks last and is only counted in the "+N more"
+    # tail -- the answer still rests on it, so its fast project warns.
+    graph.query(
+        "CREATE (:Project {id:'go://demo', name:'Go', depth:'deep'}), "
+        "(:Project {id:'ts://demo', name:'TS', depth:'fast'}), "
+        "(a:Function {id:'go://demo/pkg/run', name:'runGo', path:'pkg/run.go', line:1}), "
+        "(t:Function {id:'ts://demo/web/call', name:'callTs', path:'zz/call.ts', line:1}) "
+        "CREATE (t)-[:CALLS]->(a) "
+        "WITH a UNWIND range(1, 40) AS i "
+        "CREATE (:Function {id:'go://demo/pkg/c' + toString(i), name:'caller' + toString(i), "
+        "path:'pkg/callers.go', line:i})-[:CALLS]->(a)"
+    )
+    server = create_server(falkordb_connection, graph.name, tools="all")
+    text = _call_tool(server, "ask", {"query": "who calls runGo", "budget": 1}).content[0].text
+    assert "callTs" not in text and "more" in text
+    assert "TS still at 'fast' depth" in text
+
+
+def test_deepening_unscoped_when_an_answer_names_no_node(falkordb_connection, graph):
+    graph.query("CREATE (:Project {id:'ts://demo', name:'TS', depth:'fast'})")
+    server = create_server(falkordb_connection, graph.name, tools="all")
+    assert "TS still at 'fast' depth" in _call_tool(server, "ask", {"query": "zzz_nothing_here"}).content[0].text
+
+
+def test_deepening_catches_a_project_downgraded_during_traversal(falkordb_connection, graph, monkeypatch):
+    from auryn.core import graph_queries as gq
+
+    graph.query(
+        "CREATE (:Project {id:'go://demo', name:'Go', depth:'deep'}), "
+        "(:Project {id:'ts://demo', name:'TS', depth:'deep'}), "
+        "(:Function {id:'go://demo/pkg/run', name:'runGo'})"
+    )
+    original = gq.related
+
+    def related(*args, **kwargs):  # a concurrent fast resync lands mid-read
+        out = original(*args, **kwargs)
+        graph.query("MATCH (p:Project) SET p.depth = 'fast'")
+        return out
+
+    monkeypatch.setattr(gq, "related", related)
+    server = create_server(falkordb_connection, graph.name)
+    note = _call_tool(server, "related", {"node_id": "runGo"}).structured_content["deepening"]
+    assert note["project_ids"] == ["go://demo"]
+
+
+def test_deepening_owns_ids_embedded_in_a_synthesized_id(falkordb_connection, graph):
+    # A route endpoint's id embeds its handler's (`pyapi://python://demo/...#GET:/items`): the
+    # handler's fast project still owns it, while a fast sibling project stays out of the note.
+    graph.query(
+        "CREATE (:Project {id:'python://demo', name:'Py', depth:'fast'}), "
+        "(:Project {id:'ts://demo', name:'TS', depth:'fast'}), "
+        "(:APIEndpoint {id:'pyapi://python://demo/m/app.func.items()#GET:/items', name:'GET /items'})"
+    )
+    server = create_server(falkordb_connection, graph.name, tools="all")
+    note = _call_tool(server, "related", {"node_id": "GET /items"}).structured_content["deepening"]
+    assert note["project_ids"] == ["python://demo"]

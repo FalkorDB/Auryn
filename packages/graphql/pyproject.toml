@@ -1,0 +1,28 @@
+[project]
+name = "auryn-graphql"
+version = "0.1.0"
+description = "Language-agnostic GraphQL seam for Auryn: a post-ingestion hook that maps each GraphQL schema root field onto the HTTP seam's APIEndpoint and links a client's operation and a server's resolver to it across languages (client -CALLS_API-> APIEndpoint{protocol:graphql} <-EXPOSES_ENDPOINT- resolver, + INVOKES). No new node labels or edge types. Depends only on auryn-core."
+readme = "README.md"
+authors = [{ name = "Roi Lipman", email = "roi.lipman@falkordb.com" }]
+requires-python = ">=3.12"
+license = { text = "MIT" }
+dependencies = [
+    # Reads/writes the finished graph via GraphWriter; the GraphQL parsing lives in core/graphql_seam.py.
+    "auryn-core",
+]
+
+# A post-ingestion hook, registered in the `auryn.enrichments` group so the ingest endpoint
+# discovers and runs it after the language ingestors (full + incremental), opt-out via
+# `auryn hooks enable/disable graphql-schema`.
+[project.entry-points."auryn.enrichments"]
+graphql = "auryn.ingestors.graphql"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/auryn"]
+
+[tool.uv.sources]
+auryn-core = { workspace = true }

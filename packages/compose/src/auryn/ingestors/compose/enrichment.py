@@ -8,6 +8,6 @@ from auryn.ingestors.compose.stitch import run as _run
 
 # order 110 > the docker `deploy` hook's default 100, so BUILDS_IMAGE is emitted (and `resolved`
 # recomputed) AFTER docker's PACKAGES/GC pass -- the final `resolved` reflects the builder this adds.
-register_graph_enrichment(GraphEnrichment(name="deploy-compose", run=_run, order=110))
+register_graph_enrichment(GraphEnrichment(name="deploy-compose", run=_run, order=110, pure=True))
 
 __all__ = ["_run"]

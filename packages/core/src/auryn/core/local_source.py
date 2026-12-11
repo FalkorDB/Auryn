@@ -31,7 +31,7 @@ from pathlib import Path
 
 from auryn.core import generated
 from auryn.core.dep_policy import DEPENDENCY_DIR_NAMES, effective_excluded_dirs, ingest_deps_enabled
-from auryn.core.source_filter import SourceFilter
+from auryn.core.source_filter import SourceFilter, is_storable_path, log_skipped_unstorable
 
 logger = logging.getLogger(__name__)
 
@@ -71,9 +71,13 @@ class LocalDirectorySource:
         entries: list[tuple[str, str]] = []
         by_hash: dict[str, Path] = {}
         skipped: list[tuple[str, str]] = []
+        unstorable: list[str] = []
         for path in self._iter_candidate_files():
-            data = path.read_bytes()
             rel = path.relative_to(self._root).as_posix()
+            if not is_storable_path(rel):
+                unstorable.append(rel)
+                continue
+            data = path.read_bytes()
             # Drop generated/vendored files before hashing, so they're absent from the file set,
             # the content hash (tree_sha), AND every language's listing (core.generated). The
             # bytes are already in hand here, so detection costs no extra read.
@@ -92,6 +96,7 @@ class LocalDirectorySource:
         self._walked = True
         if skipped:
             log_skipped_generated(self._skipped_generated)
+        log_skipped_unstorable(sorted(unstorable))
 
     def _iter_candidate_files(self) -> Iterator[Path]:
         """Absolute paths of the files to consider, *before* the generated/vendored filter. The base
@@ -245,8 +250,9 @@ class WorkingTreeSource(LocalDirectorySource):
 
         repo = self._repo()
         refuse_option_like(base_commit)  # read back from the graph: never let it run as an option
-        changes = parse_name_status(repo.git.diff("-M", "--name-status", base_commit), suffix)
-        for rel in repo.git.ls_files("--others", "--exclude-standard").splitlines():
-            if rel.endswith(suffix):
+        changes = parse_name_status(repo.git.diff("-M", "--name-status", "-z", base_commit), suffix)
+        # -z: unquoted names (see parse_name_status), so `café.ts` matches its suffix.
+        for rel in repo.git.ls_files("--others", "--exclude-standard", "-z").split("\0"):
+            if rel and rel.endswith(suffix) and is_storable_path(rel):
                 changes["added"].append(rel)
         return changes

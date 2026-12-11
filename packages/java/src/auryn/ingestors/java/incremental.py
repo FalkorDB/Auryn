@@ -6,8 +6,9 @@ nodes are aggregation points many files feed. The per-file ownership
 handle is the `File-[:DEFINES]->entity` edge (added in
 resolution.py, uniform with C/Go), emitted for every type AND method (a Java method is always
 co-located with its type, so both source at the same File). No headers -> no declaration/definition
-split (definition_rels == provenance_rels == ("DEFINES",)); Java forbids duplicate FQNs so the
-multi-definer collision path is a no-op here.
+split (definition_rels == provenance_rels == ("DEFINES",)). Java forbids duplicate FQNs, but a source tree
+can still repeat one: the first file by path wins the node and every other definer keeps only its
+File-DEFINES->type edge, which is what the co-definer closure follows to re-reduce the type.
 
 Supplies the two language-specific pieces -- reconstructing Java's resolution tables from the graph
 (`read_java_index`) and emitting a subset against them (`resolution.resolve_incremental`) -- plus the
@@ -19,7 +20,12 @@ from __future__ import annotations
 
 from auryn.core.graph_client import SHARED_NODE_LABEL, GraphWriter, semantic_label
 from auryn.core.graph_model import GraphNode
-from auryn.core.incremental_scoped import ChangeSet, ScopedSpec, incremental_sync_authored
+from auryn.core.incremental_scoped import (
+    ChangeSet,
+    ScopedSpec,
+    incremental_sync_authored,
+    resolution_ref_caller_files,
+)
 from auryn.ingestors.java import ids, javamod, resolution
 from auryn.ingestors.java.file_parser import parse_source
 from auryn.ingestors.java.plugin import EXCLUDED_DIR_NAMES as _EXCLUDED_DIR_NAMES
@@ -78,6 +84,7 @@ def _java_referenced_names(rf) -> set[str]:
         names.update(rt.interfaces)
         for m in rt.methods:
             names.update(c.name for c in m.calls)
+            names.update(n for c in m.calls for n in resolution._referenced_names(c.receiver_type))
             names.update(resolution._referenced_names(m.return_type))
             for p in m.parameters:
                 names.update(resolution._referenced_names(p.type))
@@ -92,15 +99,66 @@ def _java_satisfied_linkage_keys(raws) -> set[str]:
     re-binds when an emit file adds that public/protected method. Mirrors _emit_method's key exactly."""
     out: set[str] = set()
     for rf in raws:
-        for rt in _walk_types(rf):
-            fqcn = f"{rt.package}.{rt.name}" if rt.package else rt.name
-            for m in rt.methods:
+        entries: list = []
+        for rt in rf.types:
+            resolution._flatten(rt, "", "", None, rf.package, entries, "")
+        for e in entries:
+            fqcn = resolution._type_fqcn(e)  # nested: `p.Outer.Inner`, as the emitted linkage_key
+            for m in e.raw_type.methods:
                 if m.accessibility in ("public", "protected"):
                     out.add(ids.extern_method_key(f"{fqcn}#{m.name}"))
     return out
 
 
-def _java_displaced_caller_files(writer: GraphWriter, proj_id: str, emit_raws) -> set[str]:
+def _recv_ref_caller_files(writer: GraphWriter, proj_id: str, emit_raws, after: list, removed_file_ids: list[str]) -> set[str]:
+    """Files defining a method whose typed-receiver calls an edit can re-decide without touching an edge
+    they have (the `Type#member` resolution refs resolution._emit_method records): `s.put()` on a `Store`
+    that lacks `put` has no edge; one bound to `Base.put` through `Child extends Base` has none to
+    `Child`. Pull those whose refs hold a key the edit changes:
+
+    - prefix `Name#` for a type of that name the edit adds or removes, or whose superclass / interfaces
+      change;
+    - `Name#m` for a method `m` a surviving type gains or loses -- by method id, so a new overload of an
+      existing name (which may now be the one a full resolve picks) counts too -- or whose accessibility
+      changes (a superclass's private method isn't inherited).
+
+    `after` = the `_Entry`s the emit files define; the graph is still the pre-edit one here."""
+    touched = sorted({ids.file_id(proj_id, raw.path) for raw in emit_raws} | set(removed_file_ids))
+    # type id -> (name, superclass, interfaces, {(method id, method name, accessibility)}) -- accessibility
+    # too: a superclass method turning private / visible changes what a typed receiver inherits
+    before: dict[str, tuple[str, str | None, tuple, set[tuple]]] = {}
+    if touched:
+        for tid, name, sup, ifaces, methods in writer.ro_query(
+            "MATCH (f:File)-[:DEFINES]->(t) WHERE f.id IN $fids AND (t:Class OR t:Interface OR t:Enum OR t:Record) "
+            "OPTIONAL MATCH (t)-[:HAS_METHOD]->(m:Method) "
+            "RETURN t.id, t.name, t.superclass, t.interfaces, collect([m.id, m.name, m.accessibility])",
+            {"fids": touched},
+        ).result_set:
+            before[str(tid)] = (str(name), sup or None, tuple(ifaces or ()),
+                                {(str(mid), str(mname), acc) for mid, mname, acc in methods if mid is not None})
+    now: dict[str, tuple[str, str | None, tuple, set[tuple]]] = {}
+    for e in after:  # `after` is in path order: keep-first == the definition _resolve keeps for a shared id
+        if e.type_id in now:
+            continue
+        methods: dict[str, tuple] = {}
+        for m in e.raw_type.methods:  # one per method id, the first declaration's -- the node's
+            mid = resolution._method_id(e.type_id, m)
+            methods.setdefault(mid, (mid, m.name, m.accessibility))
+        now[e.type_id] = (e.name, e.raw_type.superclass or None, tuple(e.raw_type.interfaces), set(methods.values()))
+    prefixes: set[str] = set()
+    keys: set[str] = set()
+    for tid in before.keys() | now.keys():
+        old, new = before.get(tid), now.get(tid)
+        if old is None or new is None or old[:3] != new[:3]:
+            # added / removed / re-parented -- or renamed by case only (`Foo` -> `FOO` keeps the lowercased
+            # id), which re-decides callers under either name
+            prefixes.update(f"{x[0]}#" for x in (old, new) if x is not None)
+        else:
+            keys.update(f"{new[0]}#{m[1]}" for m in old[3] ^ new[3])
+    return resolution_ref_caller_files(writer, proj_id, keys, prefixes, labels=("Method",))
+
+
+def _java_displaced_caller_files(writer: GraphWriter, proj_id: str, emit_raws, removed_file_ids=()) -> set[str]:
     """Finding-3 displacement (ADR 0005): a newly-ADDED type can out-bias a reference already bound to
     a DIFFERENT type of the same SIMPLE NAME. The resolver matches by simple name with a precedence --
     same-module+package, then same-package, then same-module, then any (by id) -- so adding `Helper`
@@ -114,19 +172,29 @@ def _java_displaced_caller_files(writer: GraphWriter, proj_id: str, emit_raws) -
     guess) makes it correct across every precedence tier at once -- a root-scoped caller, a same-module
     caller in another package, a cross-module caller -- and precise: only files that actually reference
     the name are pulled. A no-op when the edit adds no NEW type (a body edit keeps the same id, so it's
-    excluded) or when nothing references the added name."""
+    excluded) or when nothing references the added name.
+
+    Also pulls, for any edit, the callers whose typed-receiver calls it re-decides without an edge to
+    follow (_recv_ref_caller_files)."""
     lo, hi = proj_id + "/", proj_id + "/" + chr(0xFFFF)
-    # (type_id, simple name) of every type the emit set defines (nested included).
-    defined: list[tuple[str, str]] = []
-    for raw in emit_raws:
+    # Every type the emit set defines (nested included), and its qualified name as a source writes it
+    # (`p.Outer.Inner` for a nested type).
+    after: list = []
+    dotted: dict[str, str] = {}
+    # Path order, like _resolve: where two files define one type id, the first is the definition it keeps.
+    for raw in sorted(emit_raws, key=lambda rf: resolution._norm(rf.path)):
         module = javamod.module_for_path(raw.path)
         scope_root = resolution._scope_root(proj_id, module)
         entries: list = []
         for rt in raw.types:
             resolution._flatten(rt, "", scope_root, None, raw.package, entries, module)
-        defined.extend((e.type_id, e.name) for e in entries)
+        for e in entries:  # keep-first: the path-order winner's spelling, as _resolve keeps
+            dotted.setdefault(e.type_id, resolution._type_fqcn(e))
+        after.extend(entries)
+    defined = [(e.type_id, e.name) for e in after]
+    out = _recv_ref_caller_files(writer, proj_id, emit_raws, after, list(removed_file_ids))
     if not defined:
-        return set()
+        return out
     # Only a genuinely ADDED type (id not already in the graph) can change an existing reference's
     # preferred target; a body edit reuses the id, so it's skipped -- no needless reparse (PR #9 #3).
     # Match the shared :Entity label (every node carries it) so this is an id-INDEX seek over just the
@@ -135,7 +203,7 @@ def _java_displaced_caller_files(writer: GraphWriter, proj_id: str, emit_raws) -
         f"MATCH (t:{SHARED_NODE_LABEL}) WHERE t.id IN $ids RETURN t.id", {"ids": [t for t, _ in defined]}).result_set}
     added_names = {name for tid, name in defined if tid not in existing}
     if not added_names:
-        return set()
+        return out
     names = list(added_names)
     # (a) Files whose definitions reference a project type of that simple name via a TYPE edge. The
     # referencing source is a Type (EXTENDS/IMPLEMENTS -> its own DEFINED_IN file) or a Method/Field
@@ -149,7 +217,7 @@ def _java_displaced_caller_files(writer: GraphWriter, proj_id: str, emit_raws) -
         "RETURN f1.id, f2.id",
         {"names": names, "lo": lo, "hi": hi},
     ).result_set
-    out = {str(fid) for row in rows for fid in row if fid is not None}
+    out |= {str(fid) for row in rows for fid in row if fid is not None}
     # (b) Constructor-ONLY callers: `new X()` is a CALLS to X's constructor Method, NOT a DEPENDS_ON,
     # so a method that merely constructs X (no field/param/extends of it) is invisible to (a). Follow
     # the CALLS through the constructor's owning type to the caller's file (PR #9 follow-up #1).
@@ -160,7 +228,25 @@ def _java_displaced_caller_files(writer: GraphWriter, proj_id: str, emit_raws) -
         "AND t.id >= $lo AND t.id < $hi RETURN DISTINCT f.id",
         {"names": names, "lo": lo, "hi": hi},
     ).result_set
-    return out | {str(fid) for (fid,) in ctor_rows if fid is not None}
+    out |= {str(fid) for (fid,) in ctor_rows if fid is not None}
+    # (c) Callers of a placeholder under an added type: one the caller couldn't qualify (a same-package
+    # type with no import, or one reached only via a wildcard import) is keyed `extern://java/<Name>#<m>`,
+    # which no real definition's fqcn linkage key satisfies; one under the type's fqcn
+    # (`extern://java/p.Name#<m>`, an imported or qualified type) is satisfied only when the added type
+    # declares a public/protected `m`. Either way a full resolve now binds the call to the project type
+    # (or drops it: a missing member, an absent constructor) while the caller would stay on the stale
+    # placeholder. An id-range seek per added name and per added type's fqcn.
+    prefixes = set(names) | {dotted[tid] for tid, _ in defined if tid not in existing}
+    bare = [(ids.extern_method_key(f"{n}#"), ids.extern_method_key(f"{n}#") + chr(0xFFFF)) for n in sorted(prefixes)]
+    bare_rows = writer.ro_query(
+        # `WITH DISTINCT ph` is load-bearing: without it FalkorDB's planner drops the range filter's
+        # rows once the second MATCH is joined (returns nothing).
+        f"UNWIND $ranges AS r MATCH (ph:{SHARED_NODE_LABEL}) WHERE ph.id >= r[0] AND ph.id < r[1] "
+        "WITH DISTINCT ph MATCH (f:File)-[:DEFINES]->(:Method)-[:CALLS]->(ph) "
+        "WHERE f.id >= $lo AND f.id < $hi RETURN DISTINCT f.id",
+        {"ranges": [list(r) for r in bare], "lo": lo, "hi": hi},
+    ).result_set
+    return out | {str(fid) for (fid,) in bare_rows if fid is not None}
 
 
 def _java_defined_symbol_ids(raw, proj_id: str) -> list[tuple[str, str]]:
@@ -219,29 +305,32 @@ def read_java_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], n
     ).result_set:
         ctor_by_type.setdefault(str(tid), str(mid))
 
-    for tid, label, tname, qn, module in writer.ro_query(
+    for tid, label, tname, qn, module, sup, ifaces in writer.ro_query(
         f"MATCH (file:File)-[:DEFINES]->(t) WHERE file.id IN $fids "
         f"AND (t:Class OR t:Interface OR t:Enum OR t:Record) "
-        f"RETURN DISTINCT t.id, {semantic_label('t')}, t.name, t.qualified_name, t.module", {"fids": seed_file_ids},
+        f"RETURN DISTINCT t.id, {semantic_label('t')}, t.name, t.qualified_name, t.module, t.superclass, t.interfaces",
+        {"fids": seed_file_ids},
     ).result_set:
         tid, label, tname = str(tid), str(label), str(tname)
         qn = str(qn) if qn is not None else tname
         pkg = qn.rsplit(".", 1)[0] if "." in qn else ""
         idx.type_index.setdefault(tname, []).append(
-            resolution.make_type_stub(tid, label, tname, pkg, str(module) if module is not None else "", ctor_by_type.get(tid))
+            resolution.make_type_stub(tid, label, tname, pkg, str(module) if module is not None else "", ctor_by_type.get(tid),
+                                      superclass=str(sup) if sup else None, interfaces=[str(i) for i in ifaces or ()])
         )
 
     # method_index carries the owner type's module (via t.module) so an incremental resolve biases
     # same-module method binding exactly as the full resolve does (keeps two modules' same-package
     # methods from cross-binding).
-    for mname, owner_id, mid, qn, module in writer.ro_query(
+    for mname, owner_id, mid, qn, module, access in writer.ro_query(
         "MATCH (file:File)-[:DEFINES]->(m:Method), (t)-[:HAS_METHOD]->(m) "
-        "WHERE file.id IN $fids RETURN m.name, t.id, m.id, t.qualified_name, t.module", {"fids": seed_file_ids},
+        "WHERE file.id IN $fids RETURN m.name, t.id, m.id, t.qualified_name, t.module, m.accessibility",
+        {"fids": seed_file_ids},
     ).result_set:
         qn = str(qn) if qn is not None else ""
         pkg = qn.rsplit(".", 1)[0] if "." in qn else ""
         idx.method_index.setdefault(str(mname), []).append(
-            (str(owner_id), str(mid), pkg, str(module) if module is not None else ""))
+            (str(owner_id), str(mid), pkg, str(module) if module is not None else "", access == "private"))
     return idx
 
 

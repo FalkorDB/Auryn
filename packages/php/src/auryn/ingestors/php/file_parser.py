@@ -175,31 +175,34 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         if body is None:
             return []
         out: list[RawCall] = []
-        seen: set = set()
+        seen: dict = {}  # call shape -> its RawCall, which collects every site's line
 
-        def add(name, receiver, kind):
+        def add(name, receiver, kind, name_node):
             key = (name, receiver, kind)
-            if name and key not in seen:
-                seen.add(key)
-                out.append(RawCall(name=name, receiver=receiver, kind=kind))
+            if name:
+                if key not in seen:
+                    seen[key] = RawCall(name=name, receiver=receiver, kind=kind)
+                    out.append(seen[key])
+                # The line of the callee's LAST token (the name after any namespace or `->`), 1-based.
+                seen[key].lines.append(name_node.end_point[0] + 1)
 
         stack = [body]
         while stack:
             n = stack.pop()
             if n.type == "function_call_expression":
-                add(simple_name(field(n, "function")), None, "function")
+                add(simple_name(field(n, "function")), None, "function", field(n, "function"))
             elif n.type == "member_call_expression":
                 nm = field(n, "name")
                 if nm is not None and nm.type == "name":
-                    add(txt(nm), call_receiver(field(n, "object")), "method")
+                    add(txt(nm), call_receiver(field(n, "object")), "method", nm)
             elif n.type == "scoped_call_expression":
                 nm = field(n, "name")
                 if nm is not None and nm.type == "name":
-                    add(txt(nm), simple_name(field(n, "scope")), "static")
+                    add(txt(nm), simple_name(field(n, "scope")), "static", nm)
             elif n.type == "object_creation_expression":
                 nm = next((c for c in n.children if c.type in _NAME_NODES), None)
                 if nm is not None:
-                    add(simple_name(nm), None, "new")
+                    add(simple_name(nm), None, "new", nm)
             stack.extend(n.children)
         return out
 

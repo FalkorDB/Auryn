@@ -67,7 +67,21 @@ def stitch(writer: GraphWriter, source, target_sha: str) -> dict | None:
         if not present:
             return None  # no contract anywhere in the graph
 
-    link_edges = _stitch_servers(writer, rpc_by_key, rpcsets, present) + _stitch_clients(writer, rpc_by_key, present)
+    link_edges = (_stitch_servers(writer, rpc_by_key, rpcsets, present)
+                  + _stitch_clients(writer, rpc_by_key, present)
+                  + _stitch_registrations(writer, rpc_by_key, present))
+    # The three stitchers can each surface the SAME (handler, rpc) pair -- a handler matched by both its
+    # inheritance and its method-set, or by both a base and a registration. merge_edges would collapse the
+    # duplicates into one stored edge anyway, but dedup here so the report counts DISTINCT links (not the
+    # inflated pre-merge total) and we don't issue redundant writes.
+    seen_edges: set[tuple] = set()
+    deduped: list[GraphEdge] = []
+    for e in link_edges:
+        key = (e.rel_type, e.from_key.get("id"), e.to_key.get("id"))
+        if key not in seen_edges:
+            seen_edges.add(key)
+            deduped.append(e)
+    link_edges = deduped
     if link_edges:
         writer.merge_edges(link_edges)
 
@@ -80,12 +94,10 @@ def stitch(writer: GraphWriter, source, target_sha: str) -> dict | None:
 
 def _read_protos(source, target_sha: str):
     """[(path, ProtoFile)] parsed from every `.proto` the ingest source lists. Duck-typed on
-    list_files/read_blob (GitRepoCache or LocalDirectorySource), tolerant of read/parse failure."""
+    list_files/read_blob (GitRepoCache or LocalDirectorySource), tolerant of one file's read/parse failure."""
     out = []
-    try:
-        entries = list(source.list_files(target_sha, ".proto", set(_EXCLUDED_DIR_NAMES)))
-    except Exception:
-        return out
+    # A listing failure propagates: an empty contract layer would be recorded as a success.
+    entries = list(source.list_files(target_sha, ".proto", set(_EXCLUDED_DIR_NAMES)))
     for path, blob_sha in entries:
         try:
             text = source.read_blob(blob_sha).decode("utf-8", "replace")
@@ -147,6 +159,12 @@ def _service_candidates(base_name: str) -> list[str]:
     return [c for c in out if c]
 
 
+def _simple_name(name: str) -> str:
+    """Last identifier of a (possibly qualified) type name -- `a.b.Foo` / `A::Foo` -> `Foo` -- matching
+    how `_service_candidates` reads a base name, so the inheritance walk can index types by it."""
+    return str(name).replace("::", ".").strip(".").split(".")[-1]
+
+
 def _is_generated_grpc_type(name: str) -> bool:
     """True for an UNAMBIGUOUSLY generated gRPC type name -- a client stub (`*Stub`/`*Client`) or a
     generated server base that is NEVER a user class: `*Servicer` (Python), `*ImplBase` (Java),
@@ -200,22 +218,58 @@ def _stitch_servers(writer, rpc_by_key, rpcsets, present) -> list[GraphEdge]:
 
     impl: dict[str, set[str]] = {}  # type id -> {service_lower it implements}
 
-    def consider_base(tid: str, base_name) -> None:
-        if not base_name:
-            return
-        for cand in _service_candidates(str(base_name)):
-            if cand.lower() in present:
-                impl.setdefault(tid, set()).add(cand.lower())
-
-    for cid, bname in writer.ro_query(
-        f"MATCH (c)-[:EXTENDS|IMPLEMENTS|EMBEDS]->(b) WHERE {_TYPE_LABELS} AND b.name IS NOT NULL RETURN c.id, b.name"
+    # Base detection is TRANSITIVE and ID-EXACT for in-project inheritance: follow the actual
+    # EXTENDS/IMPLEMENTS/EMBEDS edge TARGETS (not a name), so a handler that reaches its generated server
+    # base through an intermediate project base -- `Impl -> ProjectBase -> <Svc>Servicer` -- resolves, while
+    # same-named bases in different packages can't cross-link (`p2.Impl -> p2.Base` never wanders into
+    # `p1.Base -> FooServicer`). An EXTERNAL supertype -- a build-generated `<Svc>ImplBase`/`<Svc>Servicer`
+    # not in the repo, carried only as a `bases`/`superclass`/`interfaces` NAME property -- is matched by
+    # name and continues the walk only when that name resolves to a UNIQUE in-project type (else it is a
+    # leaf: still matched against the service, never traversed).
+    name_of: dict[str, str] = {}            # every type id -> its simple name (a traversed base's own name)
+    for cid, cname in writer.ro_query(
+        f"MATCH (c) WHERE {_TYPE_LABELS} AND c.name IS NOT NULL RETURN c.id, c.name"
     ).result_set:
-        consider_base(str(cid), bname)
+        name_of[str(cid)] = _simple_name(str(cname))
+    super_ids: dict[str, set[str]] = {}     # type id -> IN-PROJECT base type ids (exact edge targets)
+    for cid, bid in writer.ro_query(
+        f"MATCH (c)-[:EXTENDS|IMPLEMENTS|EMBEDS]->(b) WHERE {_TYPE_LABELS} RETURN c.id, b.id"
+    ).result_set:
+        super_ids.setdefault(str(cid), set()).add(str(bid))
+    ext_supers: dict[str, set[str]] = {}    # type id -> EXTERNAL base NAMES (property-carried, no node)
     for cid, bases in writer.ro_query("MATCH (c) WHERE c.bases IS NOT NULL RETURN c.id, c.bases").result_set:
-        for b in (bases or []):
-            consider_base(str(cid), b)
+        ext_supers.setdefault(str(cid), set()).update(str(b) for b in (bases or []) if b)
     for cid, sup in writer.ro_query("MATCH (c) WHERE c.superclass IS NOT NULL RETURN c.id, c.superclass").result_set:
-        consider_base(str(cid), sup)
+        if sup:
+            ext_supers.setdefault(str(cid), set()).add(str(sup))
+    for cid, ifaces in writer.ro_query("MATCH (c) WHERE c.interfaces IS NOT NULL RETURN c.id, c.interfaces").result_set:
+        ext_supers.setdefault(str(cid), set()).update(str(i) for i in (ifaces or []) if i)
+
+    def ancestor_base_names(start: str) -> set[str]:
+        """Every base NAME reachable from `start`: in-project via exact edge-target ids, external via a
+        uniquely-resolving name. An ambiguous name is never traversed (avoids cross-package jumps)."""
+        seen, names, stack = {start}, set(), [start]
+        while stack:
+            cur = stack.pop()
+            for bid in super_ids.get(cur, ()):          # in-project: exact edge target
+                names.add(name_of.get(bid, ""))
+                if bid not in seen:
+                    seen.add(bid)
+                    stack.append(bid)
+            for bname in ext_supers.get(cur, ()):       # external: property-carried name -> LEAF only
+                names.add(bname)
+                # Deliberately do NOT resolve an external name into a same-named in-project type and walk
+                # on: a truly in-project base is already reached via its exact EXTENDS/IMPLEMENTS/EMBEDS edge
+                # (above), so a name here means the declaration is OUTSIDE the repo (a build-generated
+                # `<Svc>ImplBase`/`<Svc>Servicer`). Jumping into a coincidental lookalike in another package
+                # could inherit that package's unrelated gRPC ancestors -- a false IMPLEMENTS_RPC link.
+        return names
+
+    for cid in type_methods:  # candidate handler types only
+        for bname in ancestor_base_names(cid):
+            for cand in _service_candidates(bname):
+                if cand.lower() in present:
+                    impl.setdefault(cid, set()).add(cand.lower())
 
     # method-set fallback (skip generated stub/base types, and types a base signal already matched).
     for cid, methods in type_methods.items():
@@ -265,6 +319,57 @@ def _stitch_clients(writer, rpc_by_key, present) -> list[GraphEdge]:
                 edges.append(GraphEdge("CALLS_RPC", str(clabel), {"id": str(caller)},
                                        "RpcMethod", {"id": rpc}, {"provenance": "grpc-stitch"}))
     return edges
+
+
+def _stitch_registrations(writer, rpc_by_key, present) -> list[GraphEdge]:
+    """Link handlers wired by a REGISTRATION CALL rather than a class -- the Node/JS gRPC idiom
+    `server.addService(pkg.FooService.service, {bar: handler})`, where the handler is a bare function in an
+    object literal: no base to inherit, no class whose method-set matches. The TS/JS ingestor records each
+    wiring on the REGISTRAR's Module node as a `handler_registrations` list entry
+    `"<handler label>\\x1f<handler id>\\x1f<binding>\\x1f<descriptor>"` -- on the registrar (re-emitted)
+    side so an incremental resync re-derives it, and with NO new edge type. We read the service out of the
+    descriptor and link handler -> RpcMethod. Seam-agnostic: any language stamping the property participates."""
+    edges: list[GraphEdge] = []
+    seen: set[tuple[str, str]] = set()
+    for row in writer.ro_query(
+        "MATCH (m) WHERE m.handler_registrations IS NOT NULL RETURN m.handler_registrations"
+    ).result_set:
+        for entry in (row[0] or []):
+            parts = str(entry).split("\x1f")
+            if len(parts) != 4:
+                continue
+            hlabel, hid, binding, target = parts
+            svc = _service_in_descriptor(target, present)
+            if svc is None:
+                continue
+            for rpc in rpc_by_key.get((svc, _norm_method(binding)), ()):
+                key = (hid, rpc)
+                if key not in seen:
+                    seen.add(key)
+                    edges.append(GraphEdge("IMPLEMENTS_RPC", hlabel, {"id": hid},
+                                           "RpcMethod", {"id": rpc}, {"provenance": "grpc-stitch"}))
+    return edges
+
+
+def _service_in_descriptor(target: str, present: set[str]) -> str | None:
+    """The service a gRPC registration descriptor names: the segment immediately before a descriptor
+    MARKER (`.service` / `.getServiceDescriptor()`), e.g. `pkg.PaymentService.service` -> 'paymentservice'.
+    Node gRPC always names the service that way, so the marker is REQUIRED and AUTHORITATIVE:
+
+    - no marker -> None. The registration signal (an object-literal of callables) is generic, so a call
+      that isn't a gRPC registration -- `configure({charge: fn}, "PaymentService")` -- carries a bare
+      string, not an `X.service` descriptor, and must not be mistaken for one.
+    - marker present but its service isn't a known contract -> None, NOT a loose fallback to some other
+      segment (a package sharing a service's name must not win)."""
+    segs = target.replace("::", ".").split(".")
+    for i, seg in enumerate(segs):
+        if i > 0 and seg.lower().rstrip("()") in ("service", "getservicedescriptor"):
+            cand = segs[i - 1].lower()
+            if cand in present:  # a marker whose predecessor is a known service wins immediately
+                return cand
+            # otherwise keep scanning: a nested namespace can itself be `...service...`
+            # (`pkg.service.PaymentService.service`), so the TERMINAL marker is the real one.
+    return None  # no marker's preceding segment is a known service (authoritative: never a package fallback)
 
 
 def _service_from_stub(name: str) -> str | None:

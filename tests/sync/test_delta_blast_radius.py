@@ -111,6 +111,17 @@ def _cpp(repo: GitRepo) -> list[str]:
     return shas
 
 
+def _lean(repo: GitRepo) -> list[str]:
+    # every file declares into the one shared `Pkg` namespace (the aggregation node a cascade would pull)
+    base = {f"Pkg/M{i:02d}.lean": f"namespace Pkg\n\ndef f{i:02d} (x : Nat) : Nat := x + {i}\n\nend Pkg\n"
+            for i in range(N)}
+    shas = [repo.write(base).commit("base")]
+    shas.append(repo.write({"Pkg/M00.lean": "namespace Pkg\n\ndef f00 (x : Nat) : Nat := x + 100\n\nend Pkg\n"})
+                .commit("edit body of f0"))
+    shas.append(repo.rm("Pkg/M01.lean").commit("delete m1"))
+    return shas
+
+
 _BLAST = {
     "python": (_py, "blast_py"),
     "typescript": (_ts, "blast_ts"),
@@ -120,6 +131,7 @@ _BLAST = {
     "go": (_go, "blast_go"),
     "java": (_java, "blast_java"),
     "rust": (_rust, "blast_rust"),
+    "lean": (_lean, "blast_lean"),
 }
 
 

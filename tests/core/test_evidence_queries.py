@@ -270,3 +270,53 @@ def test_neighbors_keep_every_relationship_and_survive_many_calls(graph):
         graph.query(f"MATCH (p {{id: 'p'}}) CREATE (p)-[:CALLS]->(:Function {{id: 'c{i}', name: 'c{i}'}})")
     rels = {(n["name"], n["rel"]) for n in gq.context_view(graph, "p")["neighbors"]}
     assert {("orders", "READS"), ("orders", "WRITES"), ("arg", "HAS_PARAMETER")} <= rels
+
+
+def _seed_defined_only(graph) -> None:
+    # Rust/Go/Java/C++ shape: a callable carries no `file_path` of its own; the File that DEFINES it
+    # is where it lives. caller -> callee, each defined by its own file.
+    graph.query(
+        "CREATE (fa:File {id: 'fa', name: 'a.rs', path: 'src/a.rs'})-[:DEFINES]->"
+        "(a:Function {id: 'a', name: 'caller', line_start: 3}), "
+        "(fb:File {id: 'fb', name: 'b.rs', path: 'src/b.rs'})-[:DEFINES]->"
+        "(b:Method {id: 'b', name: 'callee', line_start: 7}), "
+        "(a)-[:CALLS]->(b)"
+    )
+
+
+def test_related_names_the_defining_file_of_every_node(graph):
+    _seed_defined_only(graph)
+    out = gq.related(graph, "b", "in", ["CALLS"])
+    assert out["center"]["properties"]["file_path"] == "src/b.rs"
+    assert out["related"][0]["properties"]["file_path"] == "src/a.rs"
+
+
+def test_shortest_path_names_the_defining_file_of_every_node(graph):
+    _seed_defined_only(graph)
+    out = gq.shortest_path(graph, "a", "b", edge_types=["CALLS"])
+    assert [n["properties"].get("file_path") for n in out["nodes"]] == ["src/a.rs", "src/b.rs"]
+    assert out["from"]["properties"]["file_path"] == "src/a.rs"
+
+
+def test_get_entities_returns_the_defining_file_when_asked(graph):
+    _seed_defined_only(graph)
+    whole = gq.get_entities(graph, ["a"])["entities"][0]
+    assert whole["properties"]["file_path"] == "src/a.rs"
+    asked = gq.get_entities(graph, ["a"], ["file_path"])["entities"][0]
+    assert asked["properties"] == {"file_path": "src/a.rs"}
+    # A field list that leaves `file_path` out still gets only what it named.
+    assert gq.get_entities(graph, ["a"], ["line_start"])["entities"][0]["properties"] == {"line_start": 3}
+
+
+def test_callers_and_callees_name_the_defining_file_of_every_node(graph):
+    _seed_defined_only(graph)
+    assert [n["properties"]["file_path"] for n in gq.callers(graph, "b")["nodes"]] == ["src/a.rs"]
+    assert [n["properties"]["file_path"] for n in gq.callees(graph, "a")["nodes"]] == ["src/b.rs"]
+
+
+def test_file_path_is_deterministic_when_several_files_define_a_symbol(graph):
+    graph.query(
+        "CREATE (:File {id: 'f2', path: 'src/z.rs'})-[:DEFINES]->(s:Function {id: 's', name: 's'}), "
+        "(:File {id: 'f1', path: 'src/a.rs'})-[:DEFINES]->(s)"
+    )
+    assert gq.get_entities(graph, ["s"], ["file_path"])["entities"][0]["properties"] == {"file_path": "src/a.rs"}
