@@ -440,3 +440,20 @@ def test_shared_setup_selects_the_tests_no_coverage_run_saw(graph, tmp_path):
     sel = test_impact.select_tests(graph, {"pkg/lib.py": [(15, 15)]})
     assert sorted(sel.tests) == [perim, "pkg/tests/test_lib.py::TestSkipped::test_perimeter",
                                  "pkg/tests/test_lib.py::TestSkipped::test_skipped", area]
+
+
+def test_an_inherited_test_resolves_by_the_classs_mro(graph, tmp_path):
+    """`Sub::test_x` with several bases defining `test_x` is the first one in the MRO."""
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "tests" / "test_mro.py").write_text(
+        "from pkg.lib import area\n\n\nclass Base:\n    def test_x(self):\n        assert area(1) == 1\n\n\n"
+        "class Mid(Base):\n    def test_x(self):\n        assert area(2) == 4\n\n\n"
+        "class Other:\n    def test_x(self):\n        pass\n\n\n"
+        "class TestSub(Mid, Other):\n    pass\n")
+    repo.git.add(A=True)
+    repo.index.commit("mro", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    rep = test_impact.ingest_coverage(graph, {"pkg/tests/test_mro.py::TestSub::test_x": {"pkg/lib.py": {6}}})
+    assert rep.unresolved == []
+    assert graph.query("MATCH (t {is_test: true}) RETURN t.qualified_name").result_set == [
+        ["pkg.tests.test_mro.Mid.test_x"]]

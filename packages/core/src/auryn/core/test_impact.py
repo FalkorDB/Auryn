@@ -242,12 +242,49 @@ class _TestResolver:
         return rows[0][0] if len(rows) == 1 else None
 
     def _inherited(self, files: list[str], cls: str, method: str) -> str | None:
-        """A test method the class inherits: pytest runs it as `Sub::test_x`, its node is on a base."""
+        """A test method the class inherits: pytest runs it as `Sub::test_x`, its node is on a base.
+        Several bases defining `test_x` (an override, a diamond) are told apart by the class's
+        method resolution order, the Python ingestor's `mro`: the first class in it that defines
+        the method is the one the runner ran."""
+        found = self._by_mro(files, cls, method)
+        if found:
+            return found
         rows = self.graph.ro_query(
             "MATCH (c:Class {name: $cls})-[:EXTENDS*1..10]->(b)-[:HAS_METHOD]->(m {name: $m}) "
             "WHERE c.file_path IN $files RETURN DISTINCT m.id",
             {"cls": cls, "m": method, "files": files}).result_set
         return rows[0][0] if len(rows) == 1 else None
+
+
+    def _by_mro(self, files: list[str], cls: str, method: str) -> str | None:
+        rows = self.graph.ro_query("MATCH (c:Class {name: $cls}) WHERE c.file_path IN $files RETURN c.mro",
+                                   {"cls": cls, "files": files}).result_set
+        if len(rows) != 1 or not rows[0][0]:
+            return None
+        order = self._mro(list(rows[0][0]))
+        hits = dict(self.graph.ro_query(
+            "MATCH (k:Class)-[:HAS_METHOD]->(m {name: $m}) WHERE k.qualified_name IN $order "
+            "RETURN k.qualified_name, m.id", {"m": method, "order": order}).result_set)
+        return next((hits[k] for k in order if k in hits), None)
+
+    def _mro(self, mro: list[str]) -> list[str]:
+        """A class's `mro`, followed past its end: a base resolved in another file may carry the rest
+        of the chain in its own `mro` only. Each class's own order is kept; classes already listed
+        are not repeated."""
+        out = list(dict.fromkeys(mro))
+        seen, frontier = set(out), out[1:]
+        while frontier:
+            more = []
+            for qn, sub in self.graph.ro_query(
+                    "MATCH (k:Class) WHERE k.qualified_name IN $qns RETURN k.qualified_name, k.mro",
+                    {"qns": frontier}).result_set:
+                for x in sub or ():
+                    if x not in seen:
+                        seen.add(x)
+                        out.append(x)
+                        more.append(x)
+            frontier = more
+        return out
 
 
 # -- ingest ------------------------------------------------------------------------------------
