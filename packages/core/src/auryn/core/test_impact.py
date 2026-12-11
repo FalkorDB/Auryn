@@ -367,9 +367,29 @@ def _only_comments(root: str | None, path: str, lo: int, hi: int) -> bool:
     return lines is not None and all(_NOT_CODE.match(x) for x in lines)
 
 
+def _python_import_lines(text: str) -> set[int] | None:
+    """Lines of a Python file's top-level import statements (a parenthesised import spans several)."""
+    import ast
+
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError):
+        return None
+    return {n for st in tree.body if isinstance(st, (ast.Import, ast.ImportFrom))
+            for n in range(st.lineno, (st.end_lineno or st.lineno) + 1)}
+
+
 def _only_imports(root: str | None, path: str, lo: int, hi: int) -> bool:
     lines = _new_lines(root, path, lo, hi)
-    return lines is not None and all(_NOT_CODE.match(x) or _IMPORT.match(x) for x in lines)
+    if lines is None:
+        return False
+    if path.endswith(".py"):
+        with open(os.path.join(root, path), encoding="utf-8", errors="replace") as fh:
+            imports = _python_import_lines(fh.read())
+        if imports is None:
+            return False
+        return all(_NOT_CODE.match(x) or lo + k in imports for k, x in enumerate(lines))
+    return all(_NOT_CODE.match(x) or _IMPORT.match(x) for x in lines)
 
 
 def _tests_reaching(graph, fid: str) -> list[list[str]]:
