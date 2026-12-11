@@ -20,10 +20,13 @@ from collections import Counter, defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 
+from auryn.core.doclinks import doc_properties
 from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.core.incremental_scoped import RESOLUTION_REFS, resolution_refs_value
 from auryn.ingestors.java import ids, javamod
 from auryn.ingestors.java.raw_model import RawCall, RawFile, RawMethod, RawType
+
+_DOC_STANDARD = "javadoc"  # how this language writes links in doc comments (core.doclinks)
 
 _IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 # Type tokens that are never a project type -- Java primitives/keywords appearing in type text.
@@ -173,7 +176,13 @@ def _resolve(raw_files: list[RawFile], project_id: str, seed: "JavaGraphIndex | 
         module = javamod.module_for_path(rf.path)
         modules_by_path[rf.path] = module
         file_modules.append((fid, module))
-        yield GraphNode("File", {"id": fid}, {"name": _basename(rf.path), "path": _norm(rf.path)})
+        # A package's doc sits on its package-info.java File, not on the Package node every file of the
+        # package co-authors. `doc` and `imports` are written as None when absent, so a removed comment or
+        # last import clears.
+        yield GraphNode("File", {"id": fid}, {
+            "name": _basename(rf.path), "path": _norm(rf.path),
+            **doc_properties(rf.doc or None, _DOC_STANDARD), "imports": _file_imports(rf),
+        })
         yield GraphEdge("HAS_FILE", "Project", {"id": project_id}, "File", {"id": fid})
         if rf.package:
             file_packages.append((fid, module, rf.package))
@@ -347,7 +356,7 @@ def _type_properties(rt: RawType) -> dict:
         "type_parameters": list(rt.type_parameters),
         "annotations": [a.name for a in rt.annotations],
         "source": rt.source,
-        "doc": rt.doc,
+        **doc_properties(rt.doc, _DOC_STANDARD),
         "line_start": rt.line_start,
         "line_end": rt.line_end,
     }
@@ -363,6 +372,9 @@ def _type_properties(rt: RawType) -> dict:
                      is_static="static" in rt.modifiers)
     elif rt.kind == "Record":
         props["components"] = [p.name for p in rt.record_components]
+    # None, not absent, when false: `@interface Name` and `interface Name` share an id, so turning one into
+    # the other must clear it.
+    props["is_annotation"] = rt.is_annotation or None
     return props
 
 
@@ -392,7 +404,11 @@ def _emit_type_and_members(e: _Entry, calls: dict | None = None) -> Iterator[Gra
         yield from _emit_field(e.type_id, e.kind, f)
     for member in e.raw_type.enum_members:
         mid = ids.enum_member_id(e.type_id, member.name)
-        yield GraphNode("EnumMember", {"id": mid}, {"name": member.name, "arguments": member.arguments})
+        yield GraphNode("EnumMember", {"id": mid}, {
+            "name": member.name, "arguments": member.arguments,
+            **doc_properties(member.doc, _DOC_STANDARD),
+            "line_start": member.line_start, "line_end": member.line_end,
+        })
         yield GraphEdge("HAS_ENUM_MEMBER", "Enum", {"id": e.type_id}, "EnumMember", {"id": mid})
     for i, comp in enumerate(e.raw_type.record_components):  # record components -> Parameters
         yield from _emit_parameter(e.type_id, e.kind, comp, i)
@@ -428,7 +444,7 @@ def _emit_method(type_id: str, type_label: str, m: RawMethod, owner_fqcn: str, f
         "throws": m.throws,
         "annotations": [a.name for a in m.annotations],
         "source": m.source,
-        "doc": m.doc,
+        **doc_properties(m.doc, _DOC_STANDARD),
         "line_start": m.line_start,
         "line_end": m.line_end,
         # `Type#member` for every type a typed receiver's call was looked up on (the declared type, the
@@ -471,6 +487,8 @@ def _emit_field(type_id: str, type_label: str, f) -> Iterator[GraphNode | GraphE
         "name": f.name, "type": f.type, "accessibility": f.accessibility,
         "is_static": "static" in f.modifiers, "is_final": "final" in f.modifiers,
         "annotations": [a.name for a in f.annotations],
+        **doc_properties(f.doc, _DOC_STANDARD),
+        "line_start": f.line_start, "line_end": f.line_end,
     })
     yield GraphEdge("HAS_FIELD", type_label, {"id": type_id}, "Field", {"id": fid})
 
@@ -959,6 +977,14 @@ def _import_index(rf: RawFile) -> dict[str, str]:
             continue
         idx.setdefault(imp.name.rsplit(".", 1)[-1], imp.name)
     return idx
+
+
+def _file_imports(rf: RawFile) -> list[str] | None:
+    """The File node's `imports`: `"<local name>=<path as written>"` per import, `*` for an on-demand
+    one (`import a.b.*;` -> `*=a.b`; `import static a.B.m;` -> `m=a.B.m`), or None when it has none.
+    The docs stitch resolves a doc link's simple name through them, as javadoc does."""
+    return [f"*={imp.name}" if imp.is_wildcard else f"{imp.name.rsplit('.', 1)[-1]}={imp.name}"
+            for imp in rf.imports] or None
 
 
 def _fqcn(simple: str, imports: dict[str, str]) -> str:

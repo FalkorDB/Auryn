@@ -95,6 +95,17 @@ def test_prints_a_short_note_naming_related_for_an_indexed_repo(tmp_path):
     assert proc.returncode == 0 and proc.stdout.strip() == note
 
 
+def test_the_rule_names_the_tools_of_the_profile(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    default = session_hook.note(repo)
+    assert "mcp__auryn__locate" in default and "mcp__auryn__ask" not in default
+    monkeypatch.setenv("AURYN_MCP_TOOLS", "explore")
+    note = session_hook.note(repo)
+    assert "It returns the code itself" in note and "mcp__auryn__ask" in note
+    # the explore tool is always loaded, so the rule has no load step
+    assert "mcp__auryn__locate" not in note and "ToolSearch" not in note
+
+
 def test_a_linked_worktree_finds_its_main_checkouts_graph(tmp_path):
     main = _repo(tmp_path / "main")
     register_repo(RepoRegistration(local_dir=str(main.resolve()), graph_name="custom-graph"))

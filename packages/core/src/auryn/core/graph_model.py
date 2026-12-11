@@ -25,9 +25,10 @@ class NodeSchema:
 
 @dataclass(frozen=True)
 class EdgeSchema:
-    """Declares an edge type an ingestor writes."""
+    """Declares an edge type an ingestor writes, so setup_schema() can index its properties."""
 
     rel_type: str
+    indexed_properties: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

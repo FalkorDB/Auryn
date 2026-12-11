@@ -20,9 +20,12 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 
 from auryn.core import http_seam
+from auryn.core.doclinks import doc_properties
 from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.ingestors.typescript import ids
 from auryn.ingestors.typescript.raw_model import RawFile, RawMethod
+
+_DOC_STANDARD = "jsdoc"  # how this language writes links in doc comments (core.doclinks)
 
 _NAME = {"resolution": "name"}
 
@@ -324,8 +327,8 @@ def _emit_classes(files, scope: _Scope, items: list) -> None:
                 "name": c.name, "qualified_name": f"{_norm(rf.path)}:{c.name}",
                 "linkage_key": ids.extern_symbol_key(_norm(rf.path), c.name),  # ADR 0004
                 "is_abstract": c.is_abstract, "is_exported": c.is_exported,
-                "type_parameters": c.type_parameters, "source": c.source, "doc": c.doc,
-                **_loc(rf.path, c.line_start, c.line_end),
+                "type_parameters": c.type_parameters, "source": c.source,
+                **doc_properties(c.doc, _DOC_STANDARD), **_loc(rf.path, c.line_start, c.line_end),
             }))
             items.append(GraphEdge("HAS_TYPE", "Module", {"id": mid}, "Class", {"id": cid}))
             _emit_heritage(c, cid, "Class", scope, items)
@@ -343,7 +346,8 @@ def _emit_interfaces(files, scope: _Scope, items: list) -> None:
                 "name": it.name, "qualified_name": f"{_norm(rf.path)}:{it.name}",
                 "linkage_key": ids.extern_symbol_key(_norm(rf.path), it.name),  # ADR 0004
                 "is_exported": it.is_exported, "type_parameters": it.type_parameters,
-                "source": it.source, "doc": it.doc, **_loc(rf.path, it.line_start, it.line_end),
+                "source": it.source, **doc_properties(it.doc, _DOC_STANDARD),
+                **_loc(rf.path, it.line_start, it.line_end),
             }))
             items.append(GraphEdge("HAS_TYPE", "Module", {"id": mid}, "Interface", {"id": iid}))
             _emit_heritage(it, iid, "Interface", scope, items)
@@ -360,7 +364,8 @@ def _emit_enums(files, scope: _Scope, items: list) -> None:
             items.append(GraphNode("Enum", {"id": eid}, {
                 "name": en.name, "qualified_name": f"{_norm(rf.path)}:{en.name}",
                 "is_const": en.is_const, "is_exported": en.is_exported, "members": en.members,
-                "source": en.source, "doc": en.doc, **_loc(rf.path, en.line_start, en.line_end),
+                "source": en.source, **doc_properties(en.doc, _DOC_STANDARD),
+                **_loc(rf.path, en.line_start, en.line_end),
             }))
             items.append(GraphEdge("HAS_TYPE", "Module", {"id": mid}, "Enum", {"id": eid}))
             for pos, member in enumerate(en.members):
@@ -376,8 +381,8 @@ def _emit_type_aliases(files, scope: _Scope, items: list) -> None:
             tid = ids.type_alias_id(mid, ta.name)
             items.append(GraphNode("TypeAlias", {"id": tid}, {
                 "name": ta.name, "qualified_name": f"{_norm(rf.path)}:{ta.name}",
-                "value": ta.value, "is_exported": ta.is_exported, "source": ta.source, "doc": ta.doc,
-                **_loc(rf.path, ta.line_start, ta.line_end),
+                "value": ta.value, "is_exported": ta.is_exported, "source": ta.source,
+                **doc_properties(ta.doc, _DOC_STANDARD), **_loc(rf.path, ta.line_start, ta.line_end),
             }))
             items.append(GraphEdge("HAS_TYPE", "Module", {"id": mid}, "TypeAlias", {"id": tid}))
             # a type alias referencing project types (`type X = A | B`)
@@ -397,7 +402,8 @@ def _emit_functions(files, scope: _Scope, items: list) -> None:
                 "linkage_key": ids.extern_symbol_key(_norm(rf.path), fn.name),  # ADR 0004
                 "kind": fn.kind, "is_async": fn.is_async, "is_exported": fn.is_exported,
                 "return_type": fn.return_type, "signature": _signature(fn.name, fn),
-                "source": fn.source, "doc": fn.doc, **_loc(rf.path, fn.line_start, fn.line_end),
+                "source": fn.source, **doc_properties(fn.doc, _DOC_STANDARD),
+                **_loc(rf.path, fn.line_start, fn.line_end),
             }
             items.append(GraphNode("Function", {"id": fid}, props))
             items.append(GraphEdge("HAS_FUNCTION", "Module", {"id": mid}, "Function", {"id": fid}))
@@ -603,7 +609,8 @@ def _emit_method(m: RawMethod, owner_id: str, owner_name: str, rf, scope: _Scope
         "kind": m.kind,
         "accessibility": m.accessibility, "is_static": m.is_static, "is_abstract": m.is_abstract,
         "is_async": m.is_async, "return_type": m.return_type, "signature": _signature(m.name, m),
-        "source": m.source, "doc": m.doc, **_loc(rf.path, m.line_start, m.line_end),
+        "source": m.source, **doc_properties(m.doc, _DOC_STANDARD),
+        **_loc(rf.path, m.line_start, m.line_end),
     }
     items.append(GraphNode("Method", {"id": meth_id}, props))
     items.append(GraphEdge("HAS_METHOD", "Class" if not owner_is_interface else "Interface",

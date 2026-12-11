@@ -8,7 +8,7 @@ from __future__ import annotations
 import pytest
 
 from auryn.core.graph_client import GraphWriter, _edge_fingerprint_query, _node_fingerprint_query
-from auryn.core.graph_model import GraphEdge, GraphNode, NodeSchema
+from auryn.core.graph_model import EdgeSchema, GraphEdge, GraphNode, NodeSchema
 from auryn.core.graph_sync import (
     GraphDelta,
     compute_delta,
@@ -229,6 +229,24 @@ def test_subgraph_fingerprint_queries_plan_as_a_label_scan_not_a_full_scan(graph
     edge_plan = str(graph.explain(_edge_fingerprint_query("Class"), {"own": "a", "sub": "a/", "dot": "a."}))
     assert "Node By Label Scan" in edge_plan
     assert "All Node Scan" not in edge_plan
+
+
+def test_setup_schema_indexes_an_edge_property_once(graph):
+    """An edge type's indexed property gets a range index, so a read that matches the type by that
+    property seeks the index instead of scanning every node; a second call creates nothing (#928)."""
+    writer = GraphWriter(graph)
+    graph.query("CREATE (:Bootstrap {id: 'b'})")  # a graph key, so the catalog can be read
+    edges = [EdgeSchema(rel_type="MENTIONS", indexed_properties=("provenance",))]
+    writer.setup_schema([], edges)
+
+    plan = str(graph.explain("MATCH (a)-[r:MENTIONS]->(b) WHERE r.provenance = $p RETURN a.id, b.id", {"p": "x"}))
+    assert "Edge By Index Scan" in plan
+    assert "All Node Scan" not in plan
+
+    calls = []
+    writer._create_edge_range_index = lambda *a: calls.append(a)
+    writer.setup_schema([], edges)
+    assert calls == []
 
 
 def test_merge_node_stores_a_fingerprint_that_changes_with_properties(graph):

@@ -24,14 +24,22 @@ Go resolution specifics:
 
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 
 from auryn.core import http_seam
+from auryn.core.doclinks import doc_properties
 from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.ingestors.go import gomod, ids
 from auryn.ingestors.go.raw_model import RawCall, RawFile, RawFunction, RawType
+
+_DOC_STANDARD = "godoc"  # how this language writes links in doc comments (core.doclinks)
+# An import path's major-version element (`/v5`) and the identifier a path element starts with: what
+# `_assumed_package_name` reads a package name from.
+_MAJOR_VERSION = re.compile(r"v\d+")
+_IDENTIFIER_PREFIX = re.compile(r"\w*")
 
 # ADR 0004: a best-effort Go standard-library root set. An unresolved call into an imported
 # package whose import path's FIRST segment is one of these is surfaced with origin="stdlib" (a
@@ -202,7 +210,13 @@ def _resolve(raw_files: list[RawFile], project_id: str, seed: "GoGraphIndex | No
     for rf in raw_files:
         fid = ids.file_id(project_id, rf.path)
         file_ids[rf.path] = fid
-        yield GraphNode("File", {"id": fid}, {"name": _basename(rf.path), "path": _norm(rf.path)})
+        # A package comment is per file (go/doc reads it from whichever file has one), so it lives on
+        # the File, not on the Package node every member file co-authors with id-derived props.
+        yield GraphNode("File", {"id": fid}, {
+            "name": _basename(rf.path), "path": _norm(rf.path),
+            **doc_properties(rf.doc or None, _DOC_STANDARD),
+            "imports": _file_imports(rf),
+        })
         yield GraphEdge("HAS_FILE", "Project", {"id": project_id}, "File", {"id": fid})
         if not rf.package:
             continue
@@ -482,7 +496,7 @@ def _emit_type(t: _Type, project_id: str) -> Iterator[GraphNode | GraphEdge]:
         mprops: dict = {
             "name": m.name, "kind": "INTERFACE_METHOD", "is_exported": _exported(m.name),
             "receiver": None, "return_type": m.return_type or None,
-            "source": "", "doc": m.doc, "line_start": m.line_start, "line_end": m.line_end,
+            "source": "", **doc_properties(m.doc, _DOC_STANDARD), "line_start": m.line_start, "line_end": m.line_end,
         }
         if _exported(m.name):  # cross-repo key (ADR 0004): `<import-path>.Type.Method`
             mprops["linkage_key"] = ids.extern_function_key(f"{t.import_path}.{t.name}.{m.name}")
@@ -500,7 +514,7 @@ def _type_props(t: _Type) -> dict:
         "is_exported": _exported(t.name),
         "type_parameters": list(t.raw.type_parameters),
         "source": t.raw.source,
-        "doc": t.raw.doc,
+        **doc_properties(t.raw.doc, _DOC_STANDARD),
         "line_start": t.raw.line_start,
         "line_end": t.raw.line_end,
     }
@@ -516,7 +530,7 @@ def _emit_func(f: _Func, project_id: str) -> Iterator[GraphNode | GraphEdge]:
         pid = ids.package_id(project_id, f.pkg_dir)
         props: dict = {
             "name": rfn.name, "kind": "FUNCTION", "is_exported": _exported(rfn.name),
-            "return_type": rfn.return_type or None, "source": rfn.source, "doc": rfn.doc,
+            "return_type": rfn.return_type or None, "source": rfn.source, **doc_properties(rfn.doc, _DOC_STANDARD),
             "line_start": rfn.line_start, "line_end": rfn.line_end,
         }
         if _exported(rfn.name):  # cross-repo key (ADR 0004): a consumer names it `<import-path>.Func`
@@ -529,7 +543,7 @@ def _emit_func(f: _Func, project_id: str) -> Iterator[GraphNode | GraphEdge]:
             "name": rfn.name, "kind": "METHOD", "is_exported": _exported(rfn.name),
             "receiver": recv.name or None, "receiver_type": recv.type_name,
             "is_pointer_receiver": recv.is_pointer, "return_type": rfn.return_type or None,
-            "source": rfn.source, "doc": rfn.doc,
+            "source": rfn.source, **doc_properties(rfn.doc, _DOC_STANDARD),
             "line_start": rfn.line_start, "line_end": rfn.line_end,
         }
         if _exported(rfn.name):  # cross-repo key (ADR 0004): `<import-path>.Type.Method`
@@ -908,6 +922,32 @@ def _import_paths(rf: RawFile) -> dict:
         seg = imp.path.rstrip("/").split("/")[-1]
         out[imp.alias or seg] = imp.path
     return out
+
+
+def _file_imports(rf: RawFile) -> list[str] | None:
+    """The file's imports as `<name>=<import path>` (`*=` for a dot import; blank imports bind no
+    name and are skipped): the names its doc comments use for other packages (`[json.Marshal]`),
+    so the docs stitch can resolve them the way go/doc does."""
+    out = []
+    for imp in rf.imports:
+        if imp.is_blank:
+            continue
+        name = "*" if imp.is_dot else imp.alias or _assumed_package_name(imp.path)
+        out.append(f"{name}={imp.path}")
+    return out or None
+
+
+def _assumed_package_name(import_path: str) -> str:
+    """The name a non-aliased import binds when the package itself isn't read: go/doc's
+    `assumedPackageName` (goimports' rule). The last path element, or the one before a `/vN` major
+    version; a `go-` prefix dropped; cut at the first non-identifier character
+    (`github.com/go-chi/chi/v5` -> `chi`, `gopkg.in/yaml.v3` -> `yaml`)."""
+    parts = import_path.rstrip("/").split("/")
+    base = parts[-1]
+    if _MAJOR_VERSION.fullmatch(base) and len(parts) > 1:
+        base = parts[-2]
+    base = base.removeprefix("go-")
+    return _IDENTIFIER_PREFIX.match(base).group(0)
 
 
 def _exported(name: str) -> bool:

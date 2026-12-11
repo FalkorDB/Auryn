@@ -168,12 +168,15 @@ class RawConst:
 class RawImport:
     path: str  # the import path with quotes stripped, e.g. "github.com/acme/proj/model"
     alias: str | None = None  # explicit alias (`m "..."`), else None (defaults to path's last seg)
+    is_dot: bool = False  # `. "..."`: its names are used unqualified (`alias` stays None)
+    is_blank: bool = False  # `_ "..."`: imported for its side effects, binds no name (`alias` stays None)
 
 
 @dataclass
 class RawFile:
     path: str
     package: str = ""  # the declared package name (`package store` -> "store")
+    doc: str = ""  # the package comment directly above the `package` clause (go/doc's rule), cleaned
     imports: list[RawImport] = field(default_factory=list)
     types: list[RawType] = field(default_factory=list)
     functions: list[RawFunction] = field(default_factory=list)  # free funcs AND methods

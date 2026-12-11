@@ -14,7 +14,7 @@ import os
 import re
 import time
 from collections import defaultdict
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
@@ -24,7 +24,7 @@ if TYPE_CHECKING:  # annotations only (module has `from __future__ import annota
     from falkordb import FalkorDB, Graph
 from redis.exceptions import RedisError, ResponseError
 
-from auryn.core.graph_model import GraphEdge, GraphNode, NodeSchema
+from auryn.core.graph_model import EdgeSchema, GraphEdge, GraphNode, NodeSchema
 from auryn.core.graph_sync import (
     SYNC_MARKER,
     EdgeKey,
@@ -469,8 +469,8 @@ class GraphWriter:
         Graph's own `client` back reproduces a fresh handle on either."""
         return GraphWriter(type(self._graph)(self._graph.client, self._graph._name))
 
-    def setup_schema(self, node_schemas: list[NodeSchema]) -> None:
-        """Ensure the indexes/constraints these node schemas need exist, and that
+    def setup_schema(self, node_schemas: list[NodeSchema], edge_schemas: Sequence[EdgeSchema] = ()) -> None:
+        """Ensure the indexes/constraints these node and edge schemas need exist, and that
         this FalkorDB instance's RESULTSET_SIZE is raised enough for
         read_fingerprints() to read back a large label/edge-group in one
         unpaginated query (see _RESULTSET_SIZE). Safe to call repeatedly --
@@ -480,7 +480,10 @@ class GraphWriter:
         What already exists is read first (one catalog read, which also serves the :Entity check
         below) and only the missing pieces are created: every ingest calls this once per language,
         and re-issuing every create was ~25 rejected "already exists" commands per language per
-        sync (#928)."""
+        sync (#928).
+
+        An edge range index serves a read that matches edges of one type by a property: with it, the
+        read seeks the index; without it, the read scans every node to reach the edges."""
         self._graph.execute_command("GRAPH.CONFIG", "SET", "RESULTSET_SIZE", _RESULTSET_SIZE)
         catalog = self._read_catalog()
         rows = catalog if isinstance(catalog, list) else []
@@ -494,6 +497,12 @@ class GraphWriter:
                     self._create_range_index(schema.label, prop)
             if (schema.label, schema.key_property) not in uniques:
                 self._create_unique_constraint(schema.label, schema.key_property)
+        edge_ranges = {(rel, prop) for kind, rel, detail in rows if kind == "edge index"
+                       for prop, kinds in (detail or {}).items() if "RANGE" in (kinds or ())}
+        for edge in edge_schemas:
+            for prop in edge.indexed_properties:
+                if (edge.rel_type, prop) not in edge_ranges:
+                    self._create_edge_range_index(edge.rel_type, prop)
         if catalog is _CATALOG_UNREADABLE:
             self._ensure_shared_node_index()  # reads the index list itself, as it always has
         else:
@@ -504,14 +513,16 @@ class GraphWriter:
                 None if catalog is None else [(label, "NODE") for kind, label, _ in rows if kind == "index"])
 
     def _read_catalog(self):
-        """The node range indexes and unique constraints that exist, as (kind, label, detail) rows
-        -- one query for both. None when the graph key doesn't exist yet (nothing does);
-        _CATALOG_UNREADABLE when the server can't answer (e.g. an older FalkorDB's catalog
-        procedures): the caller then issues every create, as before -- they're idempotent."""
+        """The range indexes and unique constraints that exist, as (kind, label, detail) rows -- one
+        query for all of them; an edge type's indexes are an "edge index" row with the type as its
+        label. None when the graph key doesn't exist yet (nothing does); _CATALOG_UNREADABLE when the
+        server can't answer (e.g. an older FalkorDB's catalog procedures): the caller then issues
+        every create, as before -- they're idempotent."""
         try:
             return self._graph.ro_query(
-                "CALL db.indexes() YIELD label, types, entitytype WHERE entitytype = 'NODE' "
-                "RETURN 'index' AS kind, label, types AS detail "
+                "CALL db.indexes() YIELD label, types, entitytype "
+                "RETURN CASE entitytype WHEN 'NODE' THEN 'index' ELSE 'edge index' END AS kind, "
+                "label, types AS detail "
                 "UNION ALL "
                 "CALL db.constraints() YIELD type, label, properties, entitytype, status "
                 "WHERE type = 'UNIQUE' AND entitytype = 'NODE' AND status <> 'FAILED' "
@@ -566,6 +577,13 @@ class GraphWriter:
             logger.debug("Created range index on :%s(%s)", label, prop)
         except ResponseError:
             logger.debug("Range index on :%s(%s) already exists", label, prop)
+
+    def _create_edge_range_index(self, rel_type: str, prop: str) -> None:
+        try:
+            self._graph.create_edge_range_index(rel_type, prop)
+            logger.debug("Created range index on [:%s](%s)", rel_type, prop)
+        except ResponseError:
+            logger.debug("Range index on [:%s](%s) already exists", rel_type, prop)
 
     def _create_unique_constraint(self, label: str, key_property: str) -> None:
         try:

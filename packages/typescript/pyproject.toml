@@ -11,6 +11,7 @@ dependencies = [
     "tree-sitter>=0.26.0",
     # ships language_typescript() + language_tsx(); the tsx grammar also parses plain JS/JSX.
     "tree-sitter-typescript>=0.23.2",
+    "tree-sitter-jsdoc>=0.25.0",  # doc-comment links: {@link}, @see
 ]
 
 # Import-light lazy GitLanguage (no tree-sitter import at discovery). See core/registry.py.

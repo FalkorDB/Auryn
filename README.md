@@ -135,7 +135,7 @@ No file dumps, no guessing — id-backed answers you can cite. Each repo gets it
 | `get_entities` | read | Full records (or just the attributes you name) for a list of ids — the hydrate step after a traversal returns ids. |
 | `get_schema` / `run_cypher` | read | The meta-model, and arbitrary **read-only** Cypher for aggregates. |
 
-`list_graphs` / `use_graph` switch between multiple graphs on one instance. `AURYN_MCP_TOOLS=all` adds the natural-language `ask` tool plus graph-admin tools (`ingest_repository`, `impact_of_diff`).
+`list_graphs` / `use_graph` switch between multiple graphs on one instance. `AURYN_MCP_TOOLS=all` adds the natural-language `ask` tool plus graph-admin tools (`ingest_repository`, `impact_of_diff`). `AURYN_MCP_TOOLS=explore` advertises `ask` alone and makes it answer with the code itself: the verbatim, line-numbered source of what the question needs, checked against the files on disk, under the map of callers and callees, with the comment inside that code and the doc sections that explain it when the question's words match them. Set it where both the MCP server and Claude Code's hooks see it (for example the `env` block of Claude Code's settings), and have it set when you run `auryn install`, so the session note, the nudges and the installed skill point at `ask` too.
 
 </details>
 
@@ -177,7 +177,7 @@ Blast radius: the two callers on the left. Closure: everything it reaches on the
 
 ## What it can read
 
-Seventeen languages plus live SQL and Oracle schemas, all **auto-detected** by `auryn ingest` in a single pass. Live databases are read with `auryn run <name>`. With a custom install (see [Choose your plugins](#choose-your-plugins)), only the installed plugins run. A missing plugin for one of the 16 programming languages is installed the first time its files are found (unless `AURYN_AUTO_INSTALL=0`). The others are never installed automatically: name them on the core, e.g. `auryn-core[oracle]` for PL/SQL files (`.pks`, `.pkb`, `.sql`, …), `auryn-core[sql]` for live SQL databases, and `auryn-core[http,orm,grpc,graphql,events]` for the cross-language links.
+Seventeen languages plus live SQL and Oracle schemas, all **auto-detected** by `auryn ingest` in a single pass. Live databases are read with `auryn run <name>`. With a custom install (see [Choose your plugins](#choose-your-plugins)), only the built-in ingestors and installed plugins run. A missing plugin for one of the 16 programming languages is installed the first time its files are found (unless `AURYN_AUTO_INSTALL=0`). The others are never installed automatically: name them on the core, e.g. `auryn-core[oracle]` for PL/SQL files (`.pks`, `.pkb`, `.sql`, …), `auryn-core[sql]` for live SQL databases, and `auryn-core[http,orm,grpc,graphql,events]` for the cross-language links.
 
 <details>
 <summary><b>All sources and engines</b></summary>
@@ -197,6 +197,9 @@ Seventeen languages plus live SQL and Oracle schemas, all **auto-detected** by `
 | Oracle (live DB) | `oracle-live` | oracledb + ANTLR |
 | SQL schema (live DB) | `sql` `sql-all` | SQLAlchemy, any dialect |
 | Cross-language links | `http` `orm` `grpc` `graphql` `events` | HTTP call → endpoint, ORM model → table, gRPC call → handler, GraphQL operation → resolver, publisher → subscriber |
+| Docs: Markdown · reST | `docs` | pulldown-cmark (pyromark) · docutils; doc section → the code it names |
+
+The built-in `docs` ingestor reads Markdown. It also reads reStructuredText when `docutils` is installed, as it is with `auryn-core[docs]` or the standard `falkordb-auryn` install. It puts a repo's docs in the graph: a section per heading, linked to the code it names (a code span, an import in an example, a link to a source file), and doc-comment links (`{@link Foo}`, `[Foo::bar]`) become links too. `related(id, edge_types=["MENTIONS"])` lists the docs that name a symbol (`in`) and what its doc links to (`out`). Translated and old-version copies of the docs are left out (`AURYN_DOC_COPIES=keep` reads them), and so are the two kinds of link that are wrong too often: a bare name and a name several symbols share (`AURYN_DOC_LINKS=all` links them). See [ADR 0009](docs/adr/0009-documentation-layer.md).
 
 The deep C# engine needs the [.NET SDK](https://dotnet.microsoft.com/) on `PATH`. Without it, C# falls back to tree-sitter automatically.
 

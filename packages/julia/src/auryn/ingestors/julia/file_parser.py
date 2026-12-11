@@ -42,7 +42,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from auryn.core.docstrings import clean_comment, leading_comment
+from auryn.core.docstrings import leading_comment
 from auryn.ingestors.julia.grammar import new_parser
 from auryn.ingestors.julia.raw_model import (
     RawCall,
@@ -68,6 +68,20 @@ _PARAM_NODE_TYPES = (
     "named_argument",
     "splat_expression",
 )
+
+
+def _julia_dedent(text: str) -> str:
+    """A docstring's text as Julia reads a triple-quoted string: the line break right after the opening
+    quotes dropped, and the indent its lines share removed. The text on the opening line and lines of
+    only spaces do not count toward that indent; the closing-quote line always does. So a signature
+    line keeps its indent above a closing quote placed further left, as Documenter's code block."""
+    first, *rest = text.split("\n")
+    counted = [line for line in rest[:-1] if line.strip()] + rest[-1:]
+    margin = min((len(line) - len(line.lstrip(" \t")) for line in counted), default=0)
+    lines = ([first] if first.strip() else []) + [line[margin:] if line.strip() else "" for line in rest]
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    return "\n".join(lines).rstrip()
 
 
 def parse_file(path: str) -> RawFile:
@@ -104,11 +118,15 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         `string_literal`, NOT a comment, so `leading_comment` (which only walks comment siblings)
         never sees it. Prefer that string docstring when the previous named sibling is a string
         literal vertically adjacent to the declaration (same blank-line-gap rule as comments);
-        otherwise fall back to a `#` comment block."""
+        otherwise fall back to a `#` comment block.
+
+        A string docstring is Markdown, not a comment: it is dedented the way Julia dedents a
+        triple-quoted string, and its `#` headings and `*` list markers stay (comment-marker
+        cleaning would strip them)."""
         prev = node.prev_named_sibling
         if (prev is not None and "string" in prev.type
                 and node.start_point[0] - prev.end_point[0] <= 1):
-            return clean_comment(string_doc_text(prev))
+            return _julia_dedent(string_doc_text(prev))
         return leading_comment(node, source)
 
     def simple_name(node) -> str:

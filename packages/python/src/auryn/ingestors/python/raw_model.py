@@ -92,7 +92,7 @@ class RawFunction:
     local_names: list[str] = field(default_factory=list)  # names the body binds itself (file_parser._local_names)
     self_attrs: list[RawAttribute] = field(default_factory=list)  # methods only: self.x = ... targets
     source: str = ""  # the def's source text (shared `source` property, as C/C#/PL-SQL store it)
-    doc: str = ""  # shared `doc` property: leading `#` comment block above the def, cleaned
+    doc: str = ""  # shared `doc` property: the docstring, else the `#` comment block above the def, cleaned
     nested: list["RawFunction"] = field(default_factory=list)  # defs declared inside this def's body
 
 
@@ -105,7 +105,7 @@ class RawClass:
     line_end: int = 0
     methods: list[RawFunction] = field(default_factory=list)
     source: str = ""  # the class's source text (shared `source` property)
-    doc: str = ""  # shared `doc` property: leading `#` comment block above the class, cleaned
+    doc: str = ""  # shared `doc` property: the docstring, else the `#` comment block above the class, cleaned
     class_attrs: list[RawAttribute] = field(default_factory=list)
     nested: list["RawClass"] = field(default_factory=list)
 

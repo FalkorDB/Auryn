@@ -130,7 +130,7 @@ def serialize_node_lean(node: Node) -> dict:
 # (not an allowlist) so an ingestor's location key -- file/path/line_* under any name -- always
 # survives. get_context(id) still returns the full node when the detail is actually wanted.
 _MIN_NODE_DROP_KEYS = frozenset({
-    "id", "name", "linkage_key", "qualified_name", "decorators", "unresolved_calls", "doc",
+    "id", "name", "linkage_key", "qualified_name", "decorators", "unresolved_calls", "doc", "doc_links",
     "return_type", "return_type_source", "is_async", "is_generator", "is_static", "is_abstract",
     "is_virtual", "is_override", "accessibility", "kind",
 })
@@ -431,12 +431,15 @@ def locate_nodes(
 ) -> list[dict]:
     """search_nodes for the agent-facing `locate` tool: same matches, each in the compact shape
     (serialize_node_compact) with `file_path` filled from the defining module when the node lacks
-    it. search_nodes itself keeps its lean shape for the web viewer."""
+    it. search_nodes itself keeps its lean shape for the web viewer. A docs placeholder (`CodeRef`, a
+    name a document writes that links to no one symbol) is not code: it shows only when asked for by
+    its label."""
     try:
         rows = graph.ro_query(
             """
             MATCH (n)
             WHERE ($label IS NULL OR $label IN labels(n))
+              AND ($label = 'CodeRef' OR NOT n:CodeRef)
               AND ($q IS NULL OR (n.name IS NOT NULL AND toLower(n.name) CONTAINS toLower($q)))
             RETURN n
             LIMIT $limit

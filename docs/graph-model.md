@@ -61,8 +61,9 @@ Every ingestor stamps these on each callable and named type (`Function`, `Method
 |---|---|
 | `name` / `qualified_name` | The symbol's short and fully-qualified name. |
 | **`source`** | The exact source text of the declaration (signature + body, including in-body comments) — the declaration's byte span. |
-| **`doc`** | The documentation comment **immediately preceding** the declaration, with comment markers stripped (`//`, `#`, `--`, `/* */`, leading `*`) — the natural-language description a human wrote. `""` when there is none. Captured uniformly by `core.docstrings` (a preceding-sibling walk for tree-sitter engines; a source-text scan above the declaration for the `ast`/Roslyn engines). |
+| **`doc`** | The documentation comment **immediately preceding** the declaration, with comment markers stripped (`//`, `#`, `--`, `/* */`, leading `*`) and indentation kept (less what every line shares, so a code example stays code) — the natural-language description a human wrote. Python reads the docstring (the first statement of the body, PEP 257) and Julia the string literal above the declaration, each falling back to the `#` block above. `""` when there is none. Captured uniformly by `core.docstrings` (a preceding-sibling walk for tree-sitter engines; a source-text scan above the declaration for the `ast` engine); a Roslyn-built C# node takes the doc the tree-sitter pass reads for the same id. |
 | `line_start` / `line_end` | 1-based inclusive line span (`0` when a source position isn't available). |
+| `doc_links` | The code the doc comment links to, in its language's own syntax (`{@link Foo#bar}`, `[Foo::bar]`, `<see cref="Foo"/>`), read by `core.doclinks`. The docs stitch resolves them to `MENTIONS {via: "doc_link"}` edges ([ADR 0009](adr/0009-documentation-layer.md)). Absent when the doc links nothing. |
 
 `source` + `doc` are the two halves of the text an embedding is built from: `doc` is the
 intent, `source` is the implementation. Together they make a symbol semantically searchable
@@ -80,6 +81,7 @@ without re-reading the file.
 | **`DEPENDS_ON`** | member → type | A type reference (parameter/return/field type, construction site). |
 | `READS` / `WRITES` | code → `Table` | Data access (`WRITES` carries an `operation`: `INSERT`/`UPDATE`/`DELETE`). |
 | `REFERENCES` | column → column | Foreign keys. |
+| `MENTIONS` | doc → code | What a doc section or a doc comment names (see "Documentation"). Never followed by call queries. |
 
 ### Git provenance labels (opt-in)
 
@@ -212,7 +214,8 @@ shape — but all use `Function`/`Method` for callables, `CALLS` with `resolutio
   which is what cross-repo linkage keys use (`extern://go/<import-path>.<Name>`), so healing matches
   the path a consumer actually imports. `Method` = func with a receiver (`HAS_METHOD`); `EMBEDS` for
   struct/interface embedding; `Module`-`[:DEPENDS_ON]`→`Module` from `require`. `IMPLEMENTS`
-  (structural) is deferred to a deep pass.
+  (structural) is deferred to a deep pass. A `File` carries its package comment (`doc`) and its `imports`, which the
+  docs stitch reads to resolve doc links (see "Documentation").
 - **Rust** — Cargo-aware: a `Package` tier (one per `Cargo.toml`) over a `Crate` tier (one per
   build target — lib/bin/test/example/bench), `Project`-`[:HAS_PACKAGE]`→`Package`-`[:HAS_TARGET]`→
   `Crate`. The **crate is the scope root** (crate-derived from the file's `src/` layout), so two
@@ -235,7 +238,10 @@ shape — but all use `Function`/`Method` for callables, `CALLS` with `resolutio
   Go/Rust/Swift, the module is NOT an import target (a consumer imports a Java/Kotlin type by its
   **FQCN**, never the Gradle module name), so the `Module` carries no linkage key and heals nothing —
   cross-repo linkage stays FQCN-based (`extern://java/<fqcn>#<member>`). Kotlin adds top-level
-  `Function`s/`Field`s (`HAS_FUNCTION`).
+  `Function`s/`Field`s (`HAS_FUNCTION`). In Java an `@interface` is an `Interface` with `is_annotation: true`
+  whose elements are `Method`s, and an interface's constants are `Field`s with the implicit `public static
+  final` modifiers. Fields and enum constants carry `doc`, `doc_links` and `line_start`/`line_end`; the File
+  of a `package-info.java` carries the package `doc`, and every File its `imports`.
 - **Lean 4** — one node per declaration, labelled by what it is: `Theorem` (theorem, lemma, axiom),
   `Function` (def, abbrev, instance, opaque), `Struct`, `Class`, `Inductive`; a `Module` per file
   (`IMPORTS` between project modules), and a `Namespace` per name prefix (`Tree.insert` is in `Tree`),
@@ -290,6 +296,34 @@ The live `sql`/`oracle` ingestors root at a real database (`<dialect>://` / `ora
 file-based `plsql` ingestor roots at a `Project` (`plsql://`) since source files carry no
 schema. Within a file project, PL/SQL code links to the *actual* DDL tables it parses (a
 name-only stub `Table` appears only for a table referenced by code but never defined by DDL).
+
+### Documentation (Markdown, reST)
+
+The docs layer ([ADR 0009](adr/0009-documentation-layer.md)): the `markdown` plugin reads each doc
+file, and the `docs` stitch links what it names to the code.
+
+```
+(Project)-[:HAS_DOCUMENT]->(Document)-[:HAS_SECTION]->(Section)-[:HAS_SECTION]->(Section)
+(Document|Section)-[:LINKS_TO]->(Document|Section)      # a relative link to another doc or heading
+(Document|Section)-[:MENTIONS]->(code)                   # what the text names
+(symbol)-[:MENTIONS {via: "doc_link"}]->(code)           # what its doc comment links to
+(Document|Section|symbol)-[:MENTIONS]->(CodeRef)         # a name not (yet) linked: a placeholder
+```
+
+`code` is a File, a named type, a callable, a member (`Field`, `Property`, `EnumMember`, `Const`), a
+module or package, or a C/C++ `Macro`. A Section keeps its text in `doc`. The docs `Project` keeps the
+`AURYN_DOC_COPIES` mode it read the docs with (`doc_copies`: `skip` or `keep`). Each `MENTIONS` says how
+the name was written (`via`: `link`, `code_span`, `import`, `doc_link`) and how it matched
+(`resolution`: `path`, `line`, `name`, `variable`, `import`, `member`, `scope`, `qualified`, or
+`several` with the number of `candidates`; `placeholder` on an edge to a `CodeRef`).
+A `CodeRef` (`extern://doc/<project>/<name>`, `resolved: false`) says why it is not linked
+(`reason`): `not_found`, `external` (a library's), `ambiguous` (more than 20 matches) or `kind_off`
+(a bare name or a name several symbols share, which link only with `AURYN_DOC_LINKS=all`). It links
+by itself when the code appears.
+
+A doc link is resolved the way its language's doc tool resolves it: from the symbol's own scope
+outward, then through the file's imports. Java and Go Files carry those imports as `imports`, one
+`<name>=<path>` entry each (`*` for an on-demand or dot import).
 
 ---
 

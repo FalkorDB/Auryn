@@ -8,7 +8,7 @@ plain assignments / consts are NOT mistaken for function definitions."""
 
 from __future__ import annotations
 
-from auryn.ingestors.julia.file_parser import parse_source
+from auryn.ingestors.julia.file_parser import parse_file, parse_source
 
 
 def _parse(src: str, path: str = "T.jl"):
@@ -153,10 +153,32 @@ def test_doc_string_docstring_above_function():
     )
     (m,) = rf.functions
     assert m.name == "add"
-    assert m.doc == "add(a, b)\n\nAdds two numbers."  # quote-stripped + dedented
+    # Quote-stripped and dedented as Julia's own docstrings are: the signature line keeps its indent --
+    # in Documenter's Markdown it is a code block, not prose.
+    assert m.doc == "    add(a, b)\n\nAdds two numbers."
 
 
-def test_doc_hash_comment_above_struct():
+def test_a_julia_docstring_is_dedented_as_julia_reads_it():
+    # Julia counts the closing-quote line toward the shared indent and leaves out the opening line's
+    # text: a lone signature stays a code block, and so does code under a summary on the opening line.
+    rf = _parse(
+        '"""\n'
+        "    add(a, b)\n"
+        '"""\n'
+        "function add(a, b)\n"
+        "    return a + b\n"
+        "end\n"
+        "\n"
+        '"""Subtracts.\n'
+        "    sub(a, b)\n"
+        '"""\n'
+        "function sub(a, b)\n"
+        "    return a - b\n"
+        "end\n"
+    )
+    assert [(m.name, m.doc) for m in rf.functions] == [("add", "    add(a, b)"), ("sub", "Subtracts.\n    sub(a, b)")]
+
+
     # The other case: a leading `#` comment block (handled by the shared leading_comment helper).
     rf = _parse(
         "# A point in 2D space.\n"
@@ -200,3 +222,9 @@ def test_assignment_and_const_are_not_functions():
     )
     assert rf.functions == []  # none of these define a generic-function method
     assert rf.types == []
+
+
+def test_parse_file_reads_the_file_it_is_given(tmp_path):
+    path = tmp_path / "add.jl"
+    path.write_text("function add(a, b)\n    return a + b\nend\n")
+    assert [f.name for f in parse_file(str(path)).functions] == ["add"]

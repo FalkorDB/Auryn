@@ -13,9 +13,14 @@ its budgeted neighbourhood (callers + callees), which answers most "what is X" q
 from __future__ import annotations
 
 import re
+from collections import Counter
+from dataclasses import dataclass, field
+from typing import NamedTuple
 
 from auryn.core import compact as cx
 from auryn.core import graph_queries as gq
+from auryn.core.embeddings.documents import TYPE_LABELS
+from auryn.core.graph_client import first_semantic_label
 
 # Words that are never a symbol name in a question ...
 _GRAMMAR = frozenset("""
@@ -74,20 +79,51 @@ def _node_ids(text: str) -> list[tuple[int, int]]:
     return spans
 _TOKEN = re.compile(r"[A-Za-z_][\w.:/]*\w|[A-Za-z_]")
 
-_PATH = re.compile(r"\bpath\b|\bchain\b|->|\bbetween\b|\bfrom\b.+\bto\b|\bhow (does|do|can)\b.+\b(reach|get to|call)\b"
-                   r"|\bdoes\b.+\b(reach|call|lead to)\b")
+_PATH = re.compile(r"\bpath\b|\bchain\b|->|\bbetween\b|\bfrom\b.+\bto\b|\bhow (does|do|can)\b.+\b(reach|get to|call)\b")
+# "does A reach B" asks for a path too, except in a question about a change ("if X changes, does
+# that reach the admin?"): there it asks how far the change spreads
+_DOES_REACH = re.compile(r"\bdoes\b.+\b(reach|call|lead to)\b")
+# "every function X reaches" / "what can reach X": callees or callers, by which side of the verb X is on
+_REACHES = re.compile(r"\b(reach(es)?|reachable from|reached (by|from))\b")
 _EP_WORDS = r"(endpoints?|routes?|entry[ -]?points?|handlers?|apis?|urls?|requests?)"
 _ENDPOINTS = re.compile(
     rf"\b{_EP_WORDS}\b[\w\s]*\b(reach|reaches|call|calls|hit|hits|use|uses|lead|leads|trigger|triggers"
     rf"|invoke|invokes|end up|get to|touch|touches|run|runs)\b|\b(which|what|list|all)\s+{_EP_WORDS}\b")
-_TRACE = re.compile(r"\b(trace|walk[- ]?through|end[- ]to[- ]end|what happens|step by step|flow)\b")
-_CALLEES = re.compile(r"\bwhat (does|do|is)\b.+\b(call|calls|use|uses|invoke|invokes|depend on|called by)\b"
+_TRACE = re.compile(r"\b(trace|walk[- ]?through|walk (me|us) through|end[- ]to[- ]end|what happens|step by step|flow)\b")
+# "call signature" is about the symbol's own parameters, not its calls
+_CALLEES = re.compile(r"\bwhat (does|do|is)\b.+\b(call|calls|use|uses|invoke|invokes|depend on|called by)\b(?![ -]?signatures?\b)"
                       r"|\bcallees\b|\bcalled (by|from) inside\b|\bdepends? on what\b")
-_CALLERS = re.compile(r"\b(who|what|which)\b[\w\s]*\b(calls?|uses?|invokes?|references?)\b|\bcallers?\b"
+_CALLERS = re.compile(r"\b(who|what|which)\b[\w\s]*\b(calls?|uses?|invokes?|references?)\b(?![ -]?signatures?\b)|\bcallers?\b"
                       r"|\bwhere\b.+\b(called|used|invoked|referenced)\b|\busages?\b|\buses of\b|\bcalled from\b")
 _IMPACT = re.compile(r"\b(impact|blast radius|breaks?|breaking|affect(s|ed)?|ripple|depends? on|dependents"
                      r"|safe to (change|modify|remove|delete)|if\b.+\b(changes?|changed|modified|removed))\b")
 _DEEP = re.compile(r"\b(transitive(ly)?|indirect(ly)?|recursive(ly)?|all the way|whole chain|full chain)\b")
+# ... and the whole of it, as deep as the graph goes ("its entire call closure", "the full call tree")
+_FULL = re.compile(r"\bclosure\b|\ball the way\b|\b(entire|full|whole|complete)\b[\w\s-]*\b(chain|tree|call graph)\b")
+_WALK_LIMIT = 3000  # nodes a callers/callees/impact walk may reach before it stops (the answer still fits `budget`)
+
+# Type-hierarchy questions: subtypes / supertypes of one type, how one type reaches another, the
+# closest supertype two types share, and which type has the most subtypes. "§" stands for the type
+# the question names, so the verb's side tells the direction ("which classes extend §" vs "what
+# does § extend"). A hierarchy question is about one of documents.TYPE_LABELS.
+_INHERIT = ("EXTENDS", "IMPLEMENTS")
+_ABSTRACT_LABELS = frozenset({"Interface", "Trait", "Protocol"})
+_HIER = re.compile(r"\b(sub|super)[ -]?(class|type)(es|s)?\b|\bbase[ -]?(class|type)(es|s)?\b|\bbases\b|\binherit"
+                   r"|\bextend(s|ed|ing)?\b|\bimplement(s|ed|ing|ers?|ations)?\b|\bderive[sd]?\b|\bdescendants?\b"
+                   r"|\bancest(or|ors|ry)\b|\bmro\b|\bmethod resolution order\b|\bparent (class|type)|\bhierarch")
+_UP = re.compile(r"\b(super[ -]?(class|type)|base[ -]?(class|type)|bases\b|parent (class|type)|ancest|mro\b"
+                 r"|method resolution order)|§\s+(inherits?|extends?|implements?|derives?|is derived)\b"
+                 r"|\b(does|do|did)\s+§\s+(\w+\s+)?(inherit|extend|implement|derive)")
+_DOWN = re.compile(r"\b(sub[ -]?(class|type)|implementers?\b|implementations\b|implementing (class|type)|descendants?"
+                   r"|derived (class|type)|child (class|type)|children)"
+                   r"|\b(inherits?|inheriting|extends?|extending|implements?|implementing|derives?|derive)\s+"
+                   r"(from\s+)?(the\s+)?§")
+_COMMON = re.compile(r"\b(common|shared?|both)\b.*\b(super[ -]?(class|type)|base|ancest\w*|parent|type|interface"
+                     r"|class)|\blowest common\b|\blca\b")
+_MOST = re.compile(r"\b(most|largest|biggest|widest)\b[\w\s-]*\b(implement\w*|subclass\w*|sub[ -]?types?|inherit\w*"
+                   r"|extend\w*|derived|descendants?)|\b(implement\w*|subclass\w*|extend\w*|inherit\w*)\b[\w\s-]*\bmost\b")
+# A code-like name: snake_case, dotted, `a::b` or camelCase -- not a plain word.
+_CODE_NAME = re.compile(r"[_.:]|[a-z][A-Z]")
 
 
 def _candidates(query: str) -> list[str]:
@@ -111,7 +147,7 @@ def _candidates(query: str) -> list[str]:
         low = tok.lower()
         if not tok:
             continue
-        if re.search(r"[_.:]|[a-z][A-Z]", tok) or (
+        if _CODE_NAME.search(tok) or (
             tok[0].isupper() and m.start() > 0 and low not in _GRAMMAR and low not in _DOMAIN
         ):
             strong.append(tok)
@@ -238,14 +274,20 @@ def _narrow(pool: list[cx.Hit], c: str, cands: list[str], query: str) -> list[cx
     return narrowed if len(narrowed) == 1 else None
 
 
-def _resolve_first(graph, cands: list[str], n: int = 1, *, prefer_callable: bool = True, query: str = ""):
+def _resolve_first(graph, cands: list[str], n: int = 1, *, prefer_callable: bool = True, query: str = "",
+                   skip_external: bool = False, accept=None, stop_on=frozenset()):
     """The first `n` candidates that resolve to exactly one symbol, as (hit, the text that named
     it), plus the first ambiguity seen. Other names in the question may narrow an ambiguous
     candidate. A container (Project/Module/Namespace/Crate/...) that resolves uniquely is passed over
     when it is really a hint about a callable the question names (and doesn't exclude): in a
     one-subject question when the question writes it as a place ("in X", "(X)") or it places a
     callable written as code; in a path question only when it is written as a place and places
-    the callable, since it may be an end."""
+    the callable, since it may be an end. `skip_external` passes over names that resolve only to a
+    symbol outside the graph (`SQL` -> psycopg2.sql.SQL); `accept(hit, text)` passes over others.
+    A name in `stop_on` (one the question `ticked`) that is ambiguous ends the search before any
+    weaker word is tried: the question is about that name. After a ticked code name that isn't in
+    the graph (`Gson.toJson`), plain words are passed over: one later in the question ("object") is
+    not what it asks, while another code name (`delete_if_exists`) still is."""
     cache: dict[str, tuple[list[cx.Hit], int] | None] = {}
 
     def lookup(c: str):
@@ -279,9 +321,13 @@ def _resolve_first(graph, cands: list[str], n: int = 1, *, prefer_callable: bool
 
     found: list[tuple[cx.Hit, str]] = []
     ambiguous = None
+    missed = False
     for c in cands:
+        if missed and not found and c not in stop_on and not _CODE_NAME.search(c):
+            continue
         r = lookup(c)
         if r is None:
+            missed = missed or (c in stop_on and bool(_CODE_NAME.search(c)))
             continue
         pool, total = r
         # A lookup that filled its row cap may have left a same-named symbol out: then neither
@@ -292,6 +338,12 @@ def _resolve_first(graph, cands: list[str], n: int = 1, *, prefer_callable: bool
         hit = pool[0] if len(pool) == 1 and not capped else None
         if hit is not None and hit.label in _CONTAINER_LABELS and is_hint(c):
             continue
+        if hit is not None and skip_external and hit.external:
+            continue
+        if hit is not None and accept is not None and not accept(hit, c):
+            continue
+        if hit is None and c in stop_on and not found:
+            return found, cx.ambiguous_text(c, pool, total=total)
         if hit is not None:
             if all(h.id != hit.id for h, _ in found):
                 found.append((hit, c))
@@ -302,48 +354,207 @@ def _resolve_first(graph, cands: list[str], n: int = 1, *, prefer_callable: bool
     return found, ambiguous
 
 
-def ask(graph, query: str, budget: int | None = None) -> str:
+@dataclass
+class Plan:
+    """What a question asks for, read from its wording: the traversal (`kind`) and the symbols it
+    names. `ask` renders it as the compact map; core/explore.py also returns the source of the
+    symbols it names. `kind` is one of route, path, ambiguous, none, endpoints, trace, callees,
+    callers, impact, neighbourhood, and for type hierarchies subtypes, supertypes, hierarchy (both),
+    common (the closest supertype of `sym` and `other`) and most (the types with the most subtypes)."""
+    kind: str
+    query: str
+    cands: list[str] = field(default_factory=list)
+    sym: cx.Hit | None = None
+    other: cx.Hit | None = None  # the second end of a path
+    endpoint_id: str | None = None  # an endpoint named by its route ("POST /graphs/{id}")
+    depth: int = 1
+    direction: str = "upstream"  # impact only
+    text: str | None = None  # the candidate list of an ambiguous name
+    named: str | None = None  # the text in the question that named `sym`
+    edge_types: tuple[str, ...] | None = None  # a path over these edges only (inheritance chains)
+    labels: frozenset[str] | None = None  # most: the kinds of type ranked
+    count_classes: bool = False  # most: rank by the classes below, not every subtype
+
+
+def route(graph, query: str, *, explore: bool = False) -> Plan:
+    """The traversal a question asks for and the symbol(s) it names (no rendering). `explore`
+    (core/explore.py) tries code-like names (`run_confirmed`, `Store.save`, `streamQuery`) before
+    capitalised words (`SQL`, `Flow`) and skips names found only outside the graph."""
     q = (query or "").strip()
     if not q:
         raise ValueError("ask needs a question or a symbol name")
     low = q.lower()
 
-    route = _ROUTE.search(q)
-    if route:
-        ep = _endpoint_by_route(graph, route.group(1).upper(), route.group(2))
+    route_m = _ROUTE.search(q)
+    if route_m:
+        ep = _endpoint_by_route(graph, route_m.group(1).upper(), route_m.group(2))
         if ep is not None:
-            return cx.trace(graph, ep, budget=budget)
+            return Plan("route", q, endpoint_id=ep)
 
     cands = _candidates(q)
-    if _PATH.search(low):
-        found, _ = _resolve_first(graph, cands, 2, query=q)
+    ticked = frozenset(m.group(1).strip() for m in _TICK.finditer(q))
+    if explore:
+        cands.sort(key=lambda c: 0 if c in ticked else 1 if _CODE_NAME.search(c) else 2)
+    if _HIER.search(low):
+        plan = _hierarchy_plan(graph, q, low, cands, ticked)
+        if plan is not None:
+            return plan
+    if _PATH.search(low) or (_DOES_REACH.search(low) and not _IMPACT.search(low)):
+        found, _ = _resolve_first(graph, cands, 2, query=q, skip_external=explore,
+                                  accept=lambda hit, named: _path_end(hit, named, ticked, low))
         if len(found) == 2:  # "from A to B": order by where each name appears in the question
             found.sort(key=lambda pair: low.find(pair[1].lower()))
-            return path_answer(graph, found[0][0], found[1][0], budget)
+            return Plan("path", q, cands, sym=found[0][0], other=found[1][0])
 
-    found, ambiguous = _resolve_first(graph, cands, 1, query=q)
+    found, ambiguous = _resolve_first(graph, cands, 1, query=q, skip_external=explore, stop_on=ticked)
     if not found:
         if ambiguous:
-            return ambiguous
-        return _no_symbol(graph, q, cands, budget)
+            return Plan("ambiguous", q, cands, text=ambiguous)
+        return Plan("none", q, cands)
     sym, named = found[0]
+    at = low.find(named.lower())
     # Read the intent from the question minus the symbol, so `who calls route` isn't taken as an
     # endpoint question and `trace_request` isn't a trace.
     low = re.sub(rf"(?<![\w.]){re.escape(named.lower())}(?![\w])", " ", low)
-    deep = bool(_DEEP.search(low))
+    # "directly or transitively" / "indirectly" asks for every level, as does "the whole closure"
+    deep = bool(_FULL.search(low) or _DEEP.search(low))
+    depth = gq.MAX_ALLOWED_DEPTH if deep else 1
 
     if _ENDPOINTS.search(low) and not _TRACE.search(low):
-        return endpoints_answer(graph, sym, budget)
+        return Plan("endpoints", q, cands, sym=sym, named=named)
     if _TRACE.search(low):
-        return cx.trace(graph, sym.id, budget=budget)
+        return Plan("trace", q, cands, sym=sym, named=named)
     if _CALLEES.search(low):
-        return cx.calls(graph, sym.id, "callees", 3 if deep else 1, budget=budget)
+        return Plan("callees", q, cands, sym=sym, depth=depth, named=named)
     if _CALLERS.search(low):
-        return cx.calls(graph, sym.id, "callers", 3 if deep else 1, budget=budget)
+        return Plan("callers", q, cands, sym=sym, depth=depth, named=named)
     if _IMPACT.search(low):
-        direction = "downstream" if "downstream" in low else "upstream"
-        return cx.impact(graph, sym.id, direction, budget=budget)
+        # an impact walk already goes a few hops; "transitively affected" asks for all of them
+        return Plan("impact", q, cands, sym=sym, named=named,
+                    depth=gq.MAX_ALLOWED_DEPTH if deep else gq.DEFAULT_MAX_DEPTH,
+                    direction="downstream" if "downstream" in low else "upstream")
+    reach = _REACHES.search(low)
+    if reach:  # X reaches / reachable from X -> what X calls; reaches X -> who calls X (both transitive)
+        down = (at < reach.start()) != (" " in reach.group(1))  # "reached by X": X is after the verb
+        return Plan("callees" if down else "callers", q, cands, sym=sym, depth=max(depth, 3), named=named)
+    return Plan("neighbourhood", q, cands, sym=sym, named=named)
+
+
+_PATH_SLOTS = (
+    # an end may be placed ("from fetch_image in images to images")
+    re.compile(r"\bfrom\s+(\S+)(?:\s+in\s+\S+)?\s+to\s+(\S+)"),
+    re.compile(r"\bbetween\s+(\S+)(?:\s+in\s+\S+)?\s+and\s+(\S+)"),
+    re.compile(r"(\S+)\s*->\s*(\S+)"),
+    re.compile(r"\b(?:does|do|can)\s+(\S+)\s+(?:reach|call|get to|lead to)\s+(\S+)"),
+)
+
+
+def _path_end(hit: cx.Hit, named: str, ticked: frozenset[str], low: str) -> bool:
+    """Whether `named` can be one end of a path: it is `ticked` or code-shaped (snake_case, dotted,
+    camelCase), or the symbol's exact name (same case) that is either Capitalised (`Store`) or sits
+    in the path phrase itself ("path from route to sanitize"). A word that matches a symbol only in
+    another case ("Django" -> a method `django`) or a plain word elsewhere in a long question ("they
+    call it", "the retrieval strategy") is prose, not the second end of a path."""
+    if named in ticked or _CODE_NAME.search(named):
+        return True
+    if str(hit.props.get("name") or "") != named:
+        return False
+    if named[:1].isupper():
+        return True
+    slots = {w.strip("`'\"()[],.;:?!") for p in _PATH_SLOTS for m in p.finditer(low) for w in m.groups()}
+    return named.lower() in slots
+
+
+def _resolve_types(graph, cands: list[str], n: int):
+    """The types the candidates name, resolved as _resolve_first does: a Java class and its
+    constructors share a name, and a hierarchy question is about the class."""
+    found: list[tuple[cx.Hit, str]] = []
+    ambiguous = None
+    for c in cands:
+        try:
+            pool, _total = cx.resolve_hits(graph, c, prefer_callable=False)
+        except cx.SymbolNotFound:
+            continue
+        types = [h for h in pool if h.label in TYPE_LABELS]
+        if len(types) == 1:
+            if all(h.id != types[0].id for h, _ in found):
+                found.append((types[0], c))
+            if len(found) >= n:
+                break
+        elif len(types) > 1 and ambiguous is None:
+            ambiguous = cx.ambiguous_text(c, types, total=len(types))
+    return found, ambiguous
+
+
+def _hierarchy_plan(graph, q: str, low: str, cands: list[str], ticked: frozenset[str]) -> Plan | None:
+    """The plan for a type-hierarchy question, or None when the question names no type, so it goes
+    on to the other routes ("the implementation of save" is about a function). `ticked`: the names
+    the question puts in backticks."""
+
+    def code_like(named: str) -> bool:
+        return named in ticked or bool(_CODE_NAME.search(named)) or named[:1].isupper()
+
+    found, ambiguous = _resolve_types(graph, cands, 2)
+    if _MOST.search(low) and not any(named in ticked or _CODE_NAME.search(named) for _h, named in found):
+        if re.search(r"\b(interface|trait|protocol)s?\b", low):
+            labels = _ABSTRACT_LABELS
+        elif re.search(r"\b(which|what)\s+(\w+\s+)?class\b|\b(base|super|parent)[ -]?class\b", low):
+            labels = frozenset({"Class"})
+        else:
+            labels = None
+        return Plan("most", q, cands, labels=labels,
+                    count_classes=labels == _ABSTRACT_LABELS and bool(re.search(r"\bclasses\b", low)))
+    named_types = [(h, named) for h, named in found if code_like(named)]
+    if len(named_types) == 2:
+        named_types.sort(key=lambda pair: low.find(pair[1].lower()))
+        (a, _), (b, _) = named_types
+        if _COMMON.search(low):
+            return Plan("common", q, cands, sym=a, other=b)
+        return Plan("path", q, cands, sym=a, other=b, edge_types=_INHERIT)
+    if not found:
+        return Plan("ambiguous", q, cands, text=ambiguous) if ambiguous else None
+    sym, named = found[0]
+    marked = re.sub(rf"(?<![\w.]){re.escape(named.lower())}(?![\w])", "§", low.replace("`", ""))
+    up, down = bool(_UP.search(marked)), bool(_DOWN.search(marked))
+    depth = 1 if re.search(r"\b(direct(ly)?|immediate)\b", marked) and not _DEEP.search(marked) else gq.MAX_ALLOWED_DEPTH
+    if up != down:
+        return Plan("supertypes" if up else "subtypes", q, cands, sym=sym, named=named, depth=depth)
+    if re.search(r"\bhierarch|\binheritance (tree|graph)", low):
+        return Plan("hierarchy", q, cands, sym=sym, named=named, depth=depth)
+    return None
+
+
+def answer(graph, plan: Plan, budget: int | None = None) -> str:
+    """The compact text answer for a plan (what `ask` returns)."""
+    kind, sym = plan.kind, plan.sym
+    if kind == "route":
+        return cx.trace(graph, plan.endpoint_id, budget=budget)
+    if kind == "path":
+        return path_answer(graph, sym, plan.other, budget, plan.edge_types)
+    if kind in ("subtypes", "supertypes", "hierarchy"):
+        return hierarchy_answer(graph, sym, kind, budget, plan.depth)
+    if kind == "common":
+        return common_answer(graph, sym, plan.other, budget)
+    if kind == "most":
+        return most_answer(graph, plan.labels, plan.count_classes, budget)
+    if kind == "ambiguous":
+        return plan.text
+    if kind == "none":
+        return _no_symbol(graph, plan.query, plan.cands, budget)
+    if kind == "endpoints":
+        return endpoints_answer(graph, sym, budget)
+    if kind == "trace":
+        return cx.trace(graph, sym.id, budget=budget)
+    if kind in ("callees", "callers"):
+        return cx.calls(graph, sym.id, kind, plan.depth, budget=budget, limit=_WALK_LIMIT)
+    if kind == "impact":
+        # walk past the default 200 nodes: tests count toward the cap, and "how many" needs the count
+        return cx.impact(graph, sym.id, plan.direction, max(plan.depth, 1), budget=budget, limit=_WALK_LIMIT)
     return neighbourhood(graph, sym, budget)
+
+
+def ask(graph, query: str, budget: int | None = None) -> str:
+    return answer(graph, route(graph, query), budget)
 
 
 # -- answers ------------------------------------------------------------------------------------
@@ -425,23 +636,48 @@ def endpoints_answer(graph, sym: cx.Hit, budget: int | None, max_depth: int = 8)
                      narrow='related(id, direction="in", edge_types=["CALLS"], max_depth=3) or budget=<more>')
 
 
-def path_answer(graph, a: cx.Hit, b: cx.Hit, budget: int | None) -> str:
-    attempts = ((True, ["CALLS"]), (True, None), (False, None))
+_PATH_HOPS = 8  # the longest path between two symbols `ask` looks for
+# The edges a path may take, tried in turn: calls, then any edge, then any edge in either direction.
+_PATH_TRIES = ((True, ["CALLS"]), (True, None), (False, None))
+
+
+def _find_path(graph, a: cx.Hit, b: cx.Hit) -> tuple[tuple[dict, bool, list[str] | None] | None, bool]:
+    """The shortest path from `a` to `b` (at most _PATH_HOPS) over the first of _PATH_TRIES that has
+    one, with whether it is directed and the edge types it kept to (None when none has a path), and
+    whether a search stopped at its limit before finishing (then no path found does not mean none)."""
     stopped = False
-    for directed, types in attempts:
-        res = gq.shortest_path(graph, a.id, b.id, 8, directed, types)
+    for directed, types in _PATH_TRIES:
+        res = gq.shortest_path(graph, a.id, b.id, _PATH_HOPS, directed, types)
         if res and res["found"]:
-            break
+            return (res, directed, types), stopped
         stopped = stopped or bool(res and res.get("stopped_at_limit"))
+    return None, stopped
+
+
+def path_answer(graph, a: cx.Hit, b: cx.Hit, budget: int | None,
+                edge_types: tuple[str, ...] | None = None) -> str:
+    if edge_types:  # an inheritance chain: either type may be the subtype
+        res = inheritance_path(graph, a, b, edge_types)
+        if res is None:
+            shared = _closest_common(graph, a, b, edge_types)
+            tail = (f"\nclosest common supertype: {', '.join(f'{h.display()}  {h.location()}' for h in shared)}"
+                    if shared else "\nthey share no supertype in the graph")
+            return (f"no inheritance chain between {cx.center_line(a)}\n  and {cx.center_line(b)}: neither "
+                    f"extends or implements the other, directly or transitively ({'/'.join(edge_types)}, "
+                    f"up to {gq.MAX_ALLOWED_DEPTH} hops){tail}")
+        kind = "inheritance chain (subtype first)"
     else:
-        if stopped:  # not "no path": a search cut short doesn't know the route is absent
-            return (f"path from {cx.center_line(a)}\n  to {cx.center_line(b)} not found: no directed "
-                    "path within 8 hops, and the undirected search stopped at its limit before "
-                    "finishing (a route may still exist; try path_between(..., directed=false) with "
-                    "edge_types or fewer hops)")
-        return (f"no path from {cx.center_line(a)}\n  to {cx.center_line(b)} within 8 hops "
-                "(tried CALLS, any edge, and undirected)")
-    kind = "call path" if types else ("path (any edge)" if directed else "undirected path")
+        found, stopped = _find_path(graph, a, b)
+        if found is None:
+            if stopped:  # not "no path": a search cut short doesn't know the route is absent
+                return (f"path from {cx.center_line(a)}\n  to {cx.center_line(b)} not found: no directed "
+                        f"path within {_PATH_HOPS} hops, and the undirected search stopped at its limit before "
+                        "finishing (a route may still exist; try path_between(..., directed=false) with "
+                        "edge_types or fewer hops)")
+            return (f"no path from {cx.center_line(a)}\n  to {cx.center_line(b)} within {_PATH_HOPS} hops "
+                    "(tried CALLS, any edge, and undirected)")
+        res, directed, types = found
+        kind = "call path" if types else ("path (any edge)" if directed else "undirected path")
     hits = cx.make_hits(graph, [(n, {}) for n in res["nodes"]])
     lines = [f"{kind}, {res['hops']} hop(s):"]
     for i, h in enumerate(hits):
@@ -451,6 +687,263 @@ def path_answer(graph, a: cx.Hit, b: cx.Hit, budget: int | None) -> str:
             arrow = "->" if e["from"] == hits[i].id else "<-"
             lines.append(f"    {arrow} {e['type']}")
     return "\n".join(lines)
+
+
+def inheritance_path(graph, a: cx.Hit, b: cx.Hit, edge_types=_INHERIT) -> dict | None:
+    """The shortest EXTENDS/IMPLEMENTS chain between two types, from the subtype up, whichever of
+    the two that is; None when neither inherits from the other."""
+    for x, y in ((a, b), (b, a)):
+        res = gq.shortest_path(graph, x.id, y.id, gq.MAX_ALLOWED_DEPTH, True, list(edge_types))
+        if res and res["found"]:
+            return res
+    return None
+
+
+# -- type hierarchies ---------------------------------------------------------------------------
+
+_HIER_LIMIT = 2000  # types walked per direction
+_MOST_EDGES = 200_000  # EXTENDS/IMPLEMENTS edges read to rank the types with the most subtypes
+
+
+def _hier_walk(graph, sym: cx.Hit, direction: str, depth: int, edge_types=_INHERIT) -> dict:
+    """The subtypes ("upstream": who extends/implements it) or supertypes ("downstream") of `sym`."""
+    return gq.walk_levels(graph, sym.id, direction, depth, edge_types, limit=_HIER_LIMIT)
+
+
+def _hier_part(graph, sym: cx.Hit, direction: str, depth: int, budget: int | None) -> str:
+    walk = _hier_walk(graph, sym, direction, depth)
+    hits = cx.hits_from_walk(graph, walk)
+    up = direction == "upstream"
+    noun = "subtypes" if up else "supertypes"
+    span = "direct only" if depth == 1 else f"transitive, up to {depth} hops"
+    head = [f"{noun} of {cx.center_line(sym)} ({'/'.join(_INHERIT)}, {span})"]
+    if not hits:
+        head.append(f"no {noun}: " + ("nothing in the graph extends or implements it" if up
+                                      else "it extends or implements nothing the graph knows"))
+        return "\n".join(head)
+    rest, hidden = cx._split_tests(hits, False)
+    count = cx._count_line(noun, rest, hidden, depth)
+    labels = Counter(h.label for h in rest if not h.external)
+    if len(labels) > 1:
+        count += " (" + ", ".join(f"{n} {lbl}" for lbl, n in labels.most_common()) + ")"
+    if walk["truncated"]:
+        count += f"; stopped at {_HIER_LIMIT} types"
+    head.append(count)
+    return cx.render(head, rest, budget=budget, edges=walk["edges"] if depth > 1 else None,
+                     show_depth=True, show_label=True, narrow="budget=<more>")
+
+
+def hierarchy_answer(graph, sym: cx.Hit, kind: str, budget: int | None,
+                     depth: int = gq.MAX_ALLOWED_DEPTH) -> str:
+    """The subtypes, supertypes, or both ("hierarchy"), each listed with its hop and edge type."""
+    if kind == "subtypes":
+        return _hier_part(graph, sym, "upstream", depth, budget)
+    if kind == "supertypes":
+        return _hier_part(graph, sym, "downstream", depth, budget)
+    half = ((budget or cx.DEFAULT_BUDGET) - 50) // 2
+    return "\n".join(_hier_part(graph, sym, d, depth, half) for d in ("downstream", "upstream"))
+
+
+def _ancestry(graph, sym: cx.Hit, edge_types):
+    """Every supertype of `sym` with its hop (itself at 0), a pointer one hop back toward `sym` with
+    the edge type, the nodes, and the walk's edges (subtype -> supertype)."""
+    walk = _hier_walk(graph, sym, "downstream", gq.MAX_ALLOWED_DEPTH, edge_types)
+    depth = {sym.id: 0, **{w["node"].properties.get("id"): w["depth"] for w in walk["hits"]}}
+    back: dict[str, tuple[str, str]] = {}
+    for e in walk["edges"]:
+        if e["to"] in depth and e["from"] in depth and depth[e["from"]] == depth[e["to"]] - 1:
+            back.setdefault(e["to"], (e["from"], e["type"]))
+    nodes = {w["node"].properties.get("id"): w["node"] for w in walk["hits"]}
+    return depth, back, nodes, walk["edges"]
+
+
+def _chain(back: dict, start: cx.Hit, end_id: str, names: dict[str, str]) -> str:
+    steps, cur = [], end_id
+    while cur in back and len(steps) <= gq.MAX_ALLOWED_DEPTH:
+        prev, etype = back[cur]
+        steps.append(f"-[{etype}]-> {names.get(cur, cur)}")
+        cur = prev
+    return " ".join([start.short(), *reversed(steps)])
+
+
+@dataclass
+class _Shared:
+    """The supertypes two types `a` and `b` share (see _common)."""
+
+    hits: dict[str, cx.Hit]  # every type on the two supertype walks, by id
+    order: list[str]  # the shared supertypes, nearest first
+    closest: list[str]  # ... those no other shared supertype inherits from
+    hops_a: dict[str, int]  # a supertype -> its hops up from `a`
+    back_a: dict[str, tuple[str, str]]  # a supertype -> the type one hop back toward `a`, and the edge type
+    hops_b: dict[str, int]
+    back_b: dict[str, tuple[str, str]]
+
+
+def _common(graph, a: cx.Hit, b: cx.Hit, edge_types) -> _Shared:
+    da, back_a, nodes_a, edges_a = _ancestry(graph, a, edge_types)
+    db, back_b, nodes_b, edges_b = _ancestry(graph, b, edge_types)
+    shared = set(da) & set(db)
+    # the closest: shared supertypes that no other shared supertype inherits from
+    supers: dict[str, set[str]] = {}
+    for e in (*edges_a, *edges_b):
+        supers.setdefault(e["from"], set()).add(e["to"])
+    above: set[str] = set()
+    for s in shared:
+        stack, seen = list(supers.get(s, ())), set()
+        while stack:
+            cur = stack.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            if cur in shared:
+                above.add(cur)
+            stack.extend(supers.get(cur, ()))
+    nodes = {**nodes_a, **nodes_b}
+    self_hits = {a.id: a, b.id: b}
+    # every type on the two walks, so a chain names the types between too
+    pairs = [(n, {}) for i, n in nodes.items() if i not in self_hits]
+    hits = {h.id: h for h in cx.make_hits(graph, pairs)} | self_hits
+    order = sorted(shared, key=lambda i: (hits[i].external, max(da[i], db[i]), da[i] + db[i], hits[i].qualified))
+    closest = [i for i in order if i not in above]
+    return _Shared(hits, order, closest, da, back_a, db, back_b)
+
+
+def _closest_common(graph, a: cx.Hit, b: cx.Hit, edge_types=_INHERIT) -> list[cx.Hit]:
+    shared = _common(graph, a, b, edge_types)
+    return [shared.hits[i] for i in shared.closest[:3]]
+
+
+def common_answer(graph, a: cx.Hit, b: cx.Hit, budget: int | None) -> str:
+    """The closest supertype(s) two types share, with the chain from each, then the others."""
+    shared = _common(graph, a, b, _INHERIT)
+    hits, closest = shared.hits, shared.closest
+    head = [f"common supertypes of {cx.center_line(a)}\n  and {cx.center_line(b)} "
+            f"({'/'.join(_INHERIT)}, up to {gq.MAX_ALLOWED_DEPTH} hops)"]
+    if not shared.order:
+        head.append("none: they share no supertype in the graph")
+        return "\n".join(head)
+    names = {i: h.short() for i, h in hits.items()}
+    head.append(f"closest ({len(closest)}):")
+    for i in closest[:5]:
+        h = hits[i]
+        head.append(f"  {h.display()}  {h.label}  {h.location()}  ({a.short()}: {shared.hops_a[i]} hop(s), "
+                    f"{b.short()}: {shared.hops_b[i]} hop(s))")
+        head.append(f"    {_chain(shared.back_a, a, i, names)}")
+        head.append(f"    {_chain(shared.back_b, b, i, names)}")
+    rest = [hits[i] for i in shared.order if i not in closest[:5]]
+    for h in rest:
+        h.depth = max(shared.hops_a[h.id], shared.hops_b[h.id])
+    if rest:
+        head.append(f"other common supertypes ({len(rest)}, further up):")
+    return cx.render(head, rest, budget=budget, show_depth=True, show_label=True, narrow="budget=<more>")
+
+
+class _Subtyped(NamedTuple):
+    """A type with subtypes (see _most_scores)."""
+
+    id: str
+    n_all: int  # its subtypes, counted transitively
+    n_direct: int  # its direct subtypes
+    external: bool  # the type is outside the graph
+
+
+def _most_scores(graph, labels: frozenset[str] | None, count_classes: bool) -> tuple[list[_Subtyped], bool]:
+    """The types with subtypes, most subtypes first (the graph's own before those outside it), and
+    whether the edge read stopped at _MOST_EDGES. Tests and types outside the graph are left out of
+    the counts; `count_classes` counts only non-interface types (implementing classes)."""
+    rows = graph.ro_query(
+        "MATCH (s:Entity)-[r:EXTENDS|IMPLEMENTS]->(t:Entity) RETURN s.id, t.id LIMIT $cap",
+        {"cap": _MOST_EDGES + 1}, timeout=gq.DEFAULT_QUERY_TIMEOUT_MS).result_set
+    truncated = len(rows) > _MOST_EDGES
+    rows = rows[:_MOST_EDGES]
+    children: dict[str, set[str]] = {}
+    for s, t in rows:
+        if s and t and s != t:
+            children.setdefault(t, set()).add(s)
+    ids = list({i for pair in rows for i in pair if i})
+    meta = {}
+    if ids:
+        found = graph.ro_query(
+            "UNWIND $ids AS i MATCH (n:Entity {id: i}) RETURN i, labels(n), "
+            "coalesce(n.file_path, n.path, n.file, n.source_file), n.qualified_name, n.resolved",
+            {"ids": ids}, timeout=gq.DEFAULT_QUERY_TIMEOUT_MS).result_set
+        # a nested type (a Java class) carries no file: take its container's, as compact does
+        paths = gq.file_paths(graph, [r[0] for r in found if not r[2] and not gq.is_external({"id": r[0]})])
+        for i, lbls, path, qn, resolved in found:
+            meta[i] = (first_semantic_label(lbls) or "", cx.is_test(path or paths.get(i), qn),
+                       gq.is_external({"id": i, "resolved": resolved}))
+
+    def counted(i: str) -> bool:
+        lbl, test, ext = meta.get(i, ("", False, False))
+        return not test and not ext and (not count_classes or lbl not in _ABSTRACT_LABELS)
+
+    scores = []
+    for t, kids in children.items():
+        lbl, test, ext = meta.get(t, ("", False, False))
+        if test or (labels and lbl not in labels):
+            continue
+        seen, stack = set(), list(kids)
+        while stack:
+            cur = stack.pop()
+            if cur in seen or cur == t:
+                continue
+            seen.add(cur)
+            stack.extend(children.get(cur, ()))
+        n_all = sum(1 for i in seen if counted(i))
+        n_direct = sum(1 for i in kids if counted(i))
+        if n_all:
+            scores.append(_Subtyped(t, n_all, n_direct, ext))
+    scores.sort(key=lambda s: (s.external, -s.n_all, -s.n_direct, s.id))
+    return scores, truncated
+
+
+def most_types(graph, labels: frozenset[str] | None, count_classes: bool) -> list[tuple[str, int, int]]:
+    """The graph's own types with subtypes, most first, as (id, subtypes in all, direct subtypes)."""
+    return [(s.id, s.n_all, s.n_direct) for s in _most_scores(graph, labels, count_classes)[0] if not s.external]
+
+
+def most_answer(graph, labels: frozenset[str] | None, count_classes: bool, budget: int | None,
+                top: int = 10) -> str:
+    """The types with the most subtypes, counted transitively (direct in brackets)."""
+    scores, truncated = _most_scores(graph, labels, count_classes)
+    what, one = (("interfaces", "interface") if labels and labels <= _ABSTRACT_LABELS
+                 else ("classes", "class") if labels == frozenset({"Class"}) else ("types", "type"))
+    noun = "implementing classes" if count_classes else "subtypes"
+    head = [f"{what} with the most {noun} ({'/'.join(_INHERIT)}, counted transitively; tests and types "
+            "outside the graph not counted)" + (f"; stopped at {_MOST_EDGES:,} edges" if truncated else "")]
+    project = [s for s in scores if not s.external]
+    if not project:
+        head.append(f"none: no {one} in the graph has {noun}")
+        return "\n".join(head)
+    shown = project[:top]
+    by_direct = sorted(project, key=lambda s: (-s.n_direct, s.id))[:3]
+    hits = {h.id: h for h in cx.hits_by_id(graph, [s.id for s in (*shown, *by_direct)])}
+    for rank, s in enumerate(shown, 1):
+        h = hits.get(s.id)
+        name = f"{h.display(full=True)}  {h.label}  {h.location()}" if h else s.id
+        head.append(f"  {rank}. {name}: {s.n_all} in all ({s.n_direct} direct)")
+    if by_direct[0].id != shown[0].id:
+        head.append("most direct: " + ", ".join(
+            f"{hits[s.id].short() if s.id in hits else s.id} ({s.n_direct})" for s in by_direct))
+    ext = [s for s in scores if s.external][:3]
+    if ext:
+        head.append("outside the graph: " + ", ".join(f"{s.id.rsplit('/', 1)[-1]} ({s.n_all})" for s in ext))
+    return _fit_lines(head, budget)
+
+
+def _fit_lines(lines: list[str], budget: int | None) -> str:
+    """The lines joined, cut at a whole line to fit `budget`, with a closing line saying how many were
+    left out."""
+    limit = cx.budget_chars(budget)
+    if sum(len(line) + 1 for line in lines) - 1 <= limit:
+        return "\n".join(lines)
+    kept, used = [], 0
+    for line in lines:
+        if used + len(line) + 1 > limit - cx._TAIL_RESERVE:
+            break
+        kept.append(line)
+        used += len(line) + 1
+    return "\n".join([*kept, f"+{len(lines) - len(kept)} more line(s) -- budget=<more>"])
 
 
 def _endpoint_by_route(graph, method: str, route: str) -> str | None:

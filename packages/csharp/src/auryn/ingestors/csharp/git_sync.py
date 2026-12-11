@@ -77,13 +77,14 @@ DEFAULT_ENGINE = "roslyn"
 # yet a genuine re-ingest of an unchanged, already-deep project stays a no-op.
 _DEPTH_RANK = {None: 0, "": 0, "fast": 1, "deep": 2}
 
-_PARSE_CACHE_VERSION = 6
+_PARSE_CACHE_VERSION = 7
 """Bump when what `parse_source` extracts into a `RawFile` changes shape, so a stale
 on-disk pickle cache (which bypasses dataclass defaults on unpickle) can't feed back
 `RawFile`s missing a newly added field. v2 = the `doc` property was added; v3 = local receiver
 typing (RawCall.receiver_local/receiver_type), method type_parameters, using aliases/global usings; v4 = namespace-block usings on RawType, global aliases; v5 = RawType.base_refs,
-RawCall.receiver_type_variable; v6 = RawCall.line (call-site evidence, #950). The version is
-part of the cache dir name, so bumping it simply starts a fresh cache."""
+RawCall.receiver_type_variable; v6 = RawCall.line (call-site evidence, #950); v7 = `doc` keeps its
+indentation (core.docstrings). The version is part of the cache dir name, so bumping it simply
+starts a fresh cache."""
 
 # DEFAULT_CACHE_ROOT and repos_cache_dir now live in core/git_source.py (shared infra,
 # so nothing in core has to import an ingestor to find them); re-exported here so the
@@ -182,7 +183,7 @@ def sync_at(
             # ingest from healing the cross-repo reference (PR #17 review). A standalone Roslyn resync is
             # authoritative instead, so it still diffs stale extern edges away.
             return _roslyn_sync_at(writer, config, repo, target_sha, ref, proj_id, started,
-                                   diff_extern_edges=not is_upgrade)
+                                   diff_extern_edges=not is_upgrade, cache_root=cache_root)
         except roslyn.RoslynUnavailable as e:
             logger.warning("Roslyn engine unavailable (%s); falling back to tree-sitter", e)
             # Why this project stays at depth "fast", for auryn_status (shown while depth is "fast").
@@ -310,9 +311,7 @@ def _treesitter_sync_at(
     proj_id: str,
     started: float,
 ) -> SyncStats:
-    workers = resolve_workers(config.workers)
-    parse_cache_dir = (cache_root or cache_home()) / f"parse_cache_csharp.v{_PARSE_CACHE_VERSION}"
-    raw_files, files_parsed, files_cached = _build_raw_files(repo, target_sha, parse_cache_dir, workers)
+    raw_files, files_parsed, files_cached = _parse_raw_files(config, repo, target_sha, cache_root)
 
     target_items = _project_items(config, proj_id, target_sha, ref, "fast")
     target_items.extend(resolution.resolve(raw_files, proj_id, config.dto_name_suffixes))
@@ -330,11 +329,13 @@ def _roslyn_sync_at(
     started: float,
     *,
     diff_extern_edges: bool = True,
+    cache_root: Path | None = None,
 ) -> SyncStats:
     """Get a real directory for the tree at `target_sha` and run the Roslyn extractor
     over it. The tool needs real files on disk (it builds a Compilation), unlike
-    tree-sitter's blob streaming, so there's no per-file blob cache here -- the whole
-    solution is re-analyzed each sync (see the plan's scale note). `working_tree`
+    tree-sitter's blob streaming, so its analysis has no per-file blob cache -- the whole
+    solution is re-analyzed each sync (see the plan's scale note); only the doc comments,
+    read by the tree-sitter parse (`_fast_pass_docs`), go through that cache. `working_tree`
     materializes a temp checkout for a git repo and yields the directory itself for a
     local source, so this path is identical either way."""
     with repo.working_tree(target_sha) as workdir:
@@ -350,6 +351,7 @@ def _roslyn_sync_at(
     # Swap the tool's root nodes for our canonical ones (full props: repo_uri, ref,
     # dto_name_suffixes) so the Project node matches the tree-sitter engine's exactly.
     body = [item for item in items if not _is_root_item(item)]
+    _add_fast_pass_docs(body, _fast_pass_docs(config, repo, target_sha, proj_id, cache_root))
     # Keep the project node at "fast" in the delta; depth is bumped to "deep" atomically AFTER the delta
     # lands (guarded on commit_sha), so a concurrent ingest that moved the commit can't be overwritten
     # with a stale deep claim.
@@ -359,6 +361,32 @@ def _roslyn_sync_at(
                     diff_extern_edges=diff_extern_edges)
     writer.set_if("Project", proj_id, "depth", "deep", "commit_sha", target_sha)  # atomic depth bump
     return result
+
+
+def _fast_pass_docs(config: GitCSharpProjectConfig, repo: GitRepoCache, target_sha: str, proj_id: str,
+                    cache_root: Path | None) -> dict[str, tuple[str, list[str] | None]]:
+    """id -> (`doc`, `doc_links`) as the tree-sitter engine authors them. The extractor reads no doc
+    comments, and a node is written with `+=`, so a Roslyn-only sync would otherwise leave no doc on a
+    node it creates and the last fast pass's doc (stale once the comment changes) on one it updates.
+    Parses through the same blob cache as the fast pass, so after one it costs only the resolve."""
+    raw_files, _, _ = _parse_raw_files(config, repo, target_sha, cache_root)
+    return {str(item.key["id"]): (item.properties["doc"], item.properties.get("doc_links"))
+            for item in resolution.resolve(raw_files, proj_id, config.dto_name_suffixes)
+            if isinstance(item, GraphNode) and "doc" in item.properties}
+
+
+def _add_fast_pass_docs(items: list[GraphNode | GraphEdge], docs: dict[str, tuple[str, list[str] | None]]) -> None:
+    """Give each Roslyn node the doc the fast pass authors for the same id (both engines share ids)."""
+    for item in items:
+        if isinstance(item, GraphNode) and str(item.key.get("id")) in docs:
+            item.properties["doc"], item.properties["doc_links"] = docs[str(item.key["id"])]
+
+
+def _parse_raw_files(config: GitCSharpProjectConfig, repo: GitRepoCache, target_sha: str,
+                     cache_root: Path | None) -> tuple[list[RawFile], int, int]:
+    """`_build_raw_files` through this engine's versioned parse cache under `cache_root`."""
+    parse_cache_dir = (cache_root or cache_home()) / f"parse_cache_csharp.v{_PARSE_CACHE_VERSION}"
+    return _build_raw_files(repo, target_sha, parse_cache_dir, resolve_workers(config.workers))
 
 
 def _is_root_item(item: GraphNode | GraphEdge) -> bool:
