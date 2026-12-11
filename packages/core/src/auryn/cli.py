@@ -1028,6 +1028,8 @@ def list_repos(host, port, username, password, ssl) -> None:
         for p in gi.projects:
             shas = ", ".join(f"{lang} {sha}" for lang, sha in p.commit_shas.items())
             click.echo(f"  - {p.name}  [{', '.join(p.languages)}]  {shas}")
+            for lang, why in sorted(p.deep_unavailable.items()):
+                click.secho(f"      {lang}: shallow (depth=fast) -- {why}", fg="yellow")
 
 
 @cli.command("stats")
@@ -1197,7 +1199,7 @@ def sync(path, host, port, username, password, ssl, deep) -> None:
             report = ingest_directory(GraphWriter(connect(config)), str(root), project_name=project,
                                       deep=deep, auto_install=False, embed=("inline" if host else None))
     if _echo_ingest_report(report, background_failures=bg["failed"]):
-        raise SystemExit(1)  # a deep pass failed -> the graph is shallow; signal it, don't exit 0 (#857)
+        raise SystemExit(1)  # a language or its deep pass failed -> signal it, don't exit 0 (#857, #975)
 
 
 @cli.command("watch")
@@ -1437,10 +1439,11 @@ def _echo_ingest_report(report, background_failures: "set[str] | None" = None) -
     already streamed to stderr via the `auryn.ingest` logger (setup_logging on the
     top-level group), so this is just the final tally.
 
-    Returns the languages whose DEEP (semantic) pass FAILED. A deep failure leaves a SHALLOW
-    graph (`depth=fast`) that otherwise looks fine in the summary, so it is surfaced loudly here
-    (and the caller exits non-zero) -- otherwise a timed-out/erroring deep pass is invisible and
-    an agent or user queries an incomplete graph without knowing (#857).
+    Returns the languages that FAILED: their whole pass errored (no or stale subgraph for that
+    language), or their DEEP (semantic) pass did, leaving a SHALLOW graph (`depth=fast`) that otherwise
+    looks fine in the summary. Both are surfaced loudly here and the caller exits non-zero -- otherwise a
+    timed-out pass is invisible and an agent or user queries an incomplete graph without knowing (#857,
+    #975: a read timeout that failed the whole Python pass still exited 0).
 
     `background_failures` are languages whose `--deep background` pass failed AFTER the report was
     built (collected by ingest.deep_failure_scope()); the report still records them as "background",
@@ -1449,8 +1452,10 @@ def _echo_ingest_report(report, background_failures: "set[str] | None" = None) -
     d = report.to_dict()
     click.echo(f"Ingested {report.project_name!r} ({report.commit_sha[:12]}) in {d['elapsed_seconds']:.2f}s")
     deep_failed: list[str] = []
+    errored: list[str] = []
     for lang in d["languages"]:
         if "error" in lang:
+            errored.append(lang["language"])
             click.echo(f"  {lang['language']}: ERROR {lang['error']}")
             continue
         line = (
@@ -1490,7 +1495,13 @@ def _echo_ingest_report(report, background_failures: "set[str] | None" = None) -
             "re-ingest.",
             fg="yellow", err=True,
         )
-    return deep_failed
+    if errored:
+        click.secho(
+            f"\nERROR: ingestion FAILED for {', '.join(errored)} -- the graph is missing or stale for "
+            "that language. See the error above, fix it, then re-ingest.",
+            fg="red", err=True,
+        )
+    return errored + deep_failed
 
 
 # Repeatable allow/deny filters (folders + file types), shared by `dir` and `repo`. Directory
@@ -1614,10 +1625,10 @@ def ingest_dir(ctx: click.Context, path: str, project_name: str | None, solution
             )
     except ValueError as e:  # missing path / not a directory -- a clean CLI error, not a traceback
         raise click.ClickException(str(e)) from e
-    deep_failed = _echo_ingest_report(report, background_failures=bg["failed"])
+    failed = _echo_ingest_report(report, background_failures=bg["failed"])
     _wire_trigger(str(resolve_project_root(path)), graph, project_name, trigger or load_config().resync_trigger)
-    if deep_failed:
-        raise SystemExit(1)  # deep pass failed -> shallow graph; signal it AFTER wiring the trigger (#857)
+    if failed:
+        raise SystemExit(1)  # a language or its deep pass failed; signal it AFTER wiring the trigger (#857)
 
 
 @ingest_group.command("repo")
@@ -1678,10 +1689,10 @@ def ingest_repo(
                                              solution_name=solution_name,
                                              deep=_effective_deep(deep, ctx.obj.get("host")),
                                              embed=("inline" if ctx.obj.get("host") else None), **_filters)
-        deep_failed = _echo_ingest_report(report, background_failures=bg["failed"])
+        failed = _echo_ingest_report(report, background_failures=bg["failed"])
         _wire_trigger(str(dest.resolve()), graph, project_name, trigger or load_config().resync_trigger)
-        if deep_failed:
-            raise SystemExit(1)  # deep pass failed -> shallow graph; signal it (#857)
+        if failed:
+            raise SystemExit(1)  # a language or its deep pass failed -> signal it (#857, #975)
         return
 
     # Local path: ingest at --ref (bare-clone cache), then wire the trigger onto the checkout.
@@ -1696,11 +1707,11 @@ def ingest_repo(
             )
     except (ValueError, git.GitCommandError) as e:  # bad ref / unreachable repo -> clean CLI error
         raise click.ClickException(str(e)) from e
-    deep_failed = _echo_ingest_report(report, background_failures=bg["failed"])
+    failed = _echo_ingest_report(report, background_failures=bg["failed"])
     local_dir = str(resolve_project_root(repo_uri)) if hooks.is_git_repo(repo_uri) else None
     _wire_trigger(local_dir, graph, project_name, trigger or load_config().resync_trigger)
-    if deep_failed:
-        raise SystemExit(1)  # deep pass failed -> shallow graph; signal it (#857)
+    if failed:
+        raise SystemExit(1)  # a language or its deep pass failed -> signal it (#857, #975)
 
 
 @cli.command("quickstart")

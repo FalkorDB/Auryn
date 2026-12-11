@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from auryn.core import progress
-from auryn.core.graph_client import SHARED_NODE_LABEL, GraphWriter, semantic_label
+from auryn.core.graph_client import SHARED_NODE_LABEL, GraphWriter, ro_rows_chunked, semantic_label, write_chunked
 from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.core.graph_sync import compute_delta, edge_key, node_key, unstamped
 from auryn.core.instrument import phase
@@ -268,9 +268,16 @@ def resolution_ref_caller_files(writer: GraphWriter, proj_id: str, keys: Iterabl
     if not labels or (not keys and not prefixes):
         return set()
     lo, hi = _range(proj_id + "/file/")
-    return {str(f) for (f,) in writer.ro_query(
-        _resolution_ref_query(labels, bool(prefixes)),
-        {"lo": lo, "hi": hi, "keys": keys, "prefixes": prefixes}).result_set}
+    # The match is `ref IN keys OR ref starts with a prefix`: one chunked query per list, unioned.
+    out: set[str] = set()
+    if keys:
+        out |= {str(f) for (f,) in ro_rows_chunked(
+            writer, _resolution_ref_query(labels, False), {"lo": lo, "hi": hi, "keys": keys}, "keys")}
+    if prefixes:
+        out |= {str(f) for (f,) in ro_rows_chunked(
+            writer, _resolution_ref_query(labels, True),
+            {"lo": lo, "hi": hi, "keys": [], "prefixes": prefixes}, "prefixes")}
+    return out
 
 
 def _claimed_files(source, target_sha: str, spec: "ScopedSpec") -> dict[str, str]:
@@ -808,11 +815,13 @@ def _defined_nodes(writer: GraphWriter, spec: ScopedSpec, file_ids: list[str], r
     if not rels or not file_ids:
         return []
     rel = "|".join(rels)
-    rows = writer.ro_query(
+    rows = ro_rows_chunked(
+        writer,
         f"MATCH (f:File)-[:{rel}]->(n) WHERE f.id IN $fids RETURN DISTINCT n.id, {semantic_label('n')}",
         {"fids": list(file_ids)},
-    ).result_set
-    return [(str(nid), str(lbl)) for nid, lbl in rows]
+        "fids",
+    )
+    return list(dict.fromkeys((str(nid), str(lbl)) for nid, lbl in rows))  # DISTINCT is per chunk
 
 
 def _cocontributor_file_ids(writer: GraphWriter, spec: ScopedSpec, node_ids: list[str]) -> set[str]:
@@ -822,10 +831,12 @@ def _cocontributor_file_ids(writer: GraphWriter, spec: ScopedSpec, node_ids: lis
     if not spec.provenance_rels or not node_ids:
         return set()
     rel = "|".join(spec.provenance_rels)
-    rows = writer.ro_query(
+    rows = ro_rows_chunked(
+        writer,
         f"MATCH (f:File)-[:{rel}]->(n:{SHARED_NODE_LABEL}) WHERE n.id IN $nids RETURN DISTINCT f.id",
         {"nids": list(node_ids)},
-    ).result_set
+        "nids",
+    )
     return {str(r[0]) for r in rows}
 
 
@@ -839,11 +850,13 @@ def _definer_file_ids(writer: GraphWriter, spec: ScopedSpec, node_ids) -> set[st
     params = {"ids": sorted(node_ids)}
     if spec.aggregation_labels:
         params["agg"] = list(spec.aggregation_labels)
-    rows = writer.ro_query(
+    rows = ro_rows_chunked(
+        writer,
         f"MATCH (s:{SHARED_NODE_LABEL}) WHERE s.id IN $ids{agg_filter} "
         f"MATCH (f:File)-[:{defn}]->(s) RETURN DISTINCT f.id",
         params,
-    ).result_set
+        "ids",
+    )
     return {str(r[0]) for r in rows}
 
 
@@ -863,12 +876,13 @@ def _codefiner_file_ids(writer: GraphWriter, spec: ScopedSpec, file_ids) -> set[
     params = {"ids": list(file_ids)}
     if spec.aggregation_labels:
         params["agg"] = list(spec.aggregation_labels)
-    rows = writer.ro_query(
-        f"MATCH (ef:File)-[:{defn}]->(s)<-[:{defn}]-(of:File) "
-        f"WHERE ef.id IN $ids AND NOT of.id IN $ids{agg_filter} RETURN DISTINCT of.id",
+    rows = ro_rows_chunked(
+        writer,
+        f"MATCH (ef:File)-[:{defn}]->(s)<-[:{defn}]-(of:File) WHERE ef.id IN $ids{agg_filter} RETURN DISTINCT of.id",
         params,
-    ).result_set
-    return {str(r[0]) for r in rows}
+        "ids",
+    )
+    return {str(r[0]) for r in rows} - set(file_ids)  # `NOT of.id IN $ids` can't be chunked: filter here
 
 
 def _comember_file_ids(writer: GraphWriter, spec: ScopedSpec, file_ids) -> set[str]:
@@ -883,12 +897,14 @@ def _comember_file_ids(writer: GraphWriter, spec: ScopedSpec, file_ids) -> set[s
         return set()
     defn = "|".join(spec.definition_rels)
     mem = "|".join(spec.type_member_rels)
-    rows = writer.ro_query(
+    rows = ro_rows_chunked(
+        writer,
         f"MATCH (ef:File)-[:{defn}]->(t)-[:{mem}]->(member)<-[:{defn}]-(mf:File) "
-        f"WHERE ef.id IN $ids AND NOT mf.id IN $ids RETURN DISTINCT mf.id",
+        f"WHERE ef.id IN $ids RETURN DISTINCT mf.id",
         {"ids": list(file_ids)},
-    ).result_set
-    return {str(r[0]) for r in rows}
+        "ids",
+    )
+    return {str(r[0]) for r in rows} - set(file_ids)  # `NOT mf.id IN $ids` can't be chunked: filter here
 
 
 def _comember_owner_file_ids(writer: GraphWriter, spec: ScopedSpec, file_ids) -> set[str]:
@@ -902,12 +918,14 @@ def _comember_owner_file_ids(writer: GraphWriter, spec: ScopedSpec, file_ids) ->
         return set()
     defn = "|".join(spec.definition_rels)
     mem = "|".join(spec.member_owner_rels)
-    rows = writer.ro_query(
+    rows = ro_rows_chunked(
+        writer,
         f"MATCH (ef:File)-[:{defn}]->(member)<-[:{mem}]-(t)<-[:{defn}]-(tf:File) "
-        f"WHERE ef.id IN $ids AND NOT tf.id IN $ids RETURN DISTINCT tf.id",
+        f"WHERE ef.id IN $ids RETURN DISTINCT tf.id",
         {"ids": list(file_ids)},
-    ).result_set
-    return {str(r[0]) for r in rows}
+        "ids",
+    )
+    return {str(r[0]) for r in rows} - set(file_ids)  # `NOT tf.id IN $ids` can't be chunked: filter here
 
 
 def _delete_authored_edges(writer: GraphWriter, spec: ScopedSpec, removed_file_ids) -> None:
@@ -919,10 +937,8 @@ def _delete_authored_edges(writer: GraphWriter, spec: ScopedSpec, removed_file_i
     if not spec.type_impl_rels or not removed_file_ids:
         return
     rels = "|".join(spec.type_impl_rels)
-    writer.query(
-        f"MATCH ()-[r:{rels}]->() WHERE r._src_file IN $fids DELETE r",
-        {"fids": list(removed_file_ids)},
-    )
+    write_chunked(writer, f"MATCH ()-[r:{rels}]->() WHERE r._src_file IN $fids DELETE r",
+                  {"fids": list(removed_file_ids)}, "fids")
 
 
 def _caller_files(writer: GraphWriter, spec: ScopedSpec, symbols_by_label: dict[str, list[str]]) -> set[str]:
@@ -937,11 +953,13 @@ def _caller_files(writer: GraphWriter, spec: ScopedSpec, symbols_by_label: dict[
     for label, sids in symbols_by_label.items():
         if not sids:
             continue
-        rows = writer.ro_query(
+        rows = ro_rows_chunked(
+            writer,
             f"MATCH (x)-[:{rel}]->(sym:{label}) WHERE sym.id IN $ids "
             f"MATCH (fr:File)-[:{prov}]->(x) RETURN DISTINCT fr.id",
             {"ids": sids},
-        ).result_set
+            "ids",
+        )
         out |= {str(r[0]) for r in rows}
     return out
 
@@ -957,11 +975,13 @@ def _placeholder_caller_files(writer: GraphWriter, spec: ScopedSpec, satisfied_k
     ks = list(satisfied_keys)
     out: set[str] = set()
     for label in spec.linkable_labels:  # placeholders wear a linkable label (linkage_key indexed)
-        rows = writer.ro_query(
+        rows = ro_rows_chunked(
+            writer,
             f"MATCH (x)-[:{rel}]->(p:{label}) WHERE p.linkage_key IN $ks AND p.resolved = false "
             f"MATCH (fr:File)-[:{prov}]->(x) RETURN DISTINCT fr.id",
             {"ks": ks},
-        ).result_set
+            "ks",
+        )
         out |= {str(r[0]) for r in rows}
     return out
 
@@ -979,10 +999,12 @@ def _foreign_defined(writer: GraphWriter, defn_rels, node_ids: list[str],
         return set()
     defn_pat = "|".join(defn_rels)
     foreign: set[str] = set()
-    for cid, files in writer.ro_query(
+    for cid, files in ro_rows_chunked(
+        writer,
         f"MATCH (f:File)-[:{defn_pat}]->(c) WHERE c.id IN $ids RETURN c.id, collect(DISTINCT f.id)",
         {"ids": node_ids},
-    ).result_set:
+        "ids",
+    ):
         if files and not (set(files) & emit_file_ids):
             foreign.add(str(cid))
     return foreign
@@ -1030,11 +1052,13 @@ def read_authored_fingerprints(writer: GraphWriter, spec: ScopedSpec, emit_file_
     #     a symbol merely DECLARED by an emit header is NOT read here -- its data lives with its def).
     if defn and emit_file_ids:
         defn_pat = "|".join(defn)
-        for nid, lbl, fp in writer.ro_query(
+        for nid, lbl, fp in ro_rows_chunked(
+            writer,
             f"MATCH (f:File)-[:{defn_pat}]->(n) WHERE f.id IN $fids "
             f"RETURN DISTINCT n.id, {semantic_label('n')}, n._fingerprint",
             {"fids": list(emit_file_ids)},
-        ).result_set:
+            "fids",
+        ):
             # Aggregation nodes (Package/Module) that an emit file DEFINES are NOT owned here: their
             # props are id-derived (never diffed) and their containment children span the WHOLE
             # package/module (every co-authoring file). Treating one as owned would pull all those
@@ -1050,11 +1074,13 @@ def read_authored_fingerprints(writer: GraphWriter, spec: ScopedSpec, emit_file_
     # (b2) touched program-global nodes named directly by id (a renamed file's defs, whose old
     #      provenance edge was already deleted -> unreachable via (b) but still carrying stale edges).
     if extra_node_ids:
-        for nid, lbl, fp in writer.ro_query(
+        for nid, lbl, fp in ro_rows_chunked(
+            writer,
             f"MATCH (n:{SHARED_NODE_LABEL}) WHERE n.id IN $ids "
             f"RETURN n.id, {semantic_label('n')}, n._fingerprint",
             {"ids": list(extra_node_ids)},
-        ).result_set:
+            "ids",
+        ):
             if str(lbl) in spec.aggregation_labels:
                 continue  # same reason as (b): an aggregation node must not own its package's children
             node_fps[node_key(GraphNode(str(lbl), {"id": nid}, {}))] = fp
@@ -1073,11 +1099,13 @@ def read_authored_fingerprints(writer: GraphWriter, spec: ScopedSpec, emit_file_
     # git's ~58k-node C graph, silently stranding the C resync).
     if con and prog_ids:
         con_pat = "|".join(con)
-        child_rows = writer.ro_query(
+        child_rows = ro_rows_chunked(
+            writer,
             f"MATCH (p:{SHARED_NODE_LABEL})-[:{con_pat}]->(child) WHERE p.id IN $pids "
             f"RETURN DISTINCT child.id, {semantic_label('child')}, child._fingerprint",
             {"pids": prog_ids},
-        ).result_set
+            "pids",
+        )
         foreign = (_foreign_defined(writer, defn, [str(c) for c, _, _ in child_rows], set(emit_file_ids))
                    if spec.type_member_rels else frozenset())
         for cid, lbl, fp in child_rows:
@@ -1091,11 +1119,13 @@ def read_authored_fingerprints(writer: GraphWriter, spec: ScopedSpec, emit_file_
     if lat and ids_list:
         impl_rels = set(spec.type_impl_rels)
         emit_set = set(emit_file_ids)
-        for rel, fl, fid, tl, tid, fp, src in writer.ro_query(
+        for rel, fl, fid, tl, tid, fp, src in ro_rows_chunked(
+            writer,
             f"MATCH (a:{SHARED_NODE_LABEL})-[r]->(b) WHERE a.id IN $ids AND type(r) IN $lat "
             f"RETURN type(r), {semantic_label('a')}, a.id, {semantic_label('b')}, b.id, r._fingerprint, r._src_file",
             {"ids": ids_list, "lat": lat},
-        ).result_set:
+            "ids",
+        ):
             # A `type_impl_rels` edge (Rust IMPLEMENTS) may be authored by a file OTHER than its source
             # type's -- `impl Trait for Type` can sit in the trait's file or any file in the crate (the
             # orphan rule), and a methodless impl leaves no node to pull that file in. Each such edge
@@ -1121,27 +1151,33 @@ def read_authored_fingerprints(writer: GraphWriter, spec: ScopedSpec, emit_file_
     # whose file isn't re-emitted -- without this read the stale `Pool IMPLEMENTS Marker` is never
     # diffed away (incremental != full). One scan of the impl rel types, matched by provenance stamp.
     if spec.type_impl_rels and emit_file_ids:
-        for rel, fl, fid, tl, tid, fp in writer.ro_query(
+        for rel, fl, fid, tl, tid, fp in ro_rows_chunked(
+            writer,
             f"MATCH (a)-[r:{'|'.join(spec.type_impl_rels)}]->(b) WHERE r._src_file IN $fids "
             f"RETURN type(r), {semantic_label('a')}, a.id, {semantic_label('b')}, b.id, r._fingerprint",
             {"fids": list(emit_file_ids)},
-        ).result_set:
+            "fids",
+        ):
             edge_fps[edge_key(GraphEdge(rel, fl, {"id": fid}, tl, {"id": tid}, {}))] = fp
     # provenance edges (source = a File in the emit set): DEFINES/DECLARES.
     if prov and emit_file_ids:
-        for rel, fid, tl, tid, fp in writer.ro_query(
+        for rel, fid, tl, tid, fp in ro_rows_chunked(
+            writer,
             f"MATCH (f:File)-[r]->(b) WHERE f.id IN $fids AND type(r) IN $prov "
             f"RETURN type(r), f.id, {semantic_label('b')}, b.id, r._fingerprint",
             {"fids": list(emit_file_ids), "prov": prov},
-        ).result_set:
+            "fids",
+        ):
             edge_fps[edge_key(GraphEdge(rel, "File", {"id": fid}, tl, {"id": tid}, {}))] = fp
     # containment edges (target owned): HAS_FIELD/HAS_PARAMETER. `b:Entity ... b.id IN` -> id index.
     if con and ids_list:
-        for rel, fl, fid, tl, tid, fp in writer.ro_query(
+        for rel, fl, fid, tl, tid, fp in ro_rows_chunked(
+            writer,
             f"MATCH (a)-[r]->(b:{SHARED_NODE_LABEL}) WHERE b.id IN $ids AND type(r) IN $con "
             f"RETURN type(r), {semantic_label('a')}, a.id, {semantic_label('b')}, b.id, r._fingerprint",
             {"ids": ids_list, "con": con},
-        ).result_set:
+            "ids",
+        ):
             edge_fps[edge_key(GraphEdge(rel, fl, {"id": fid}, tl, {"id": tid}, {}))] = fp
     return node_fps, edge_fps
 
@@ -1180,9 +1216,11 @@ def _affected_by_symbol_ref(writer, spec, symbols_by_label, scope_id_to_key) -> 
     rel_pattern = "|".join(spec.symbol_ref_rels)
     keys: set[str] = set()
     for label, ids in symbols_by_label.items():
-        rows = writer.ro_query(
-            f"MATCH (x)-[:{rel_pattern}]->(sym:{label}) WHERE sym.id IN $ids RETURN DISTINCT x.id", {"ids": ids}
-        ).result_set
+        rows = ro_rows_chunked(
+            writer,
+            f"MATCH (x)-[:{rel_pattern}]->(sym:{label}) WHERE sym.id IN $ids RETURN DISTINCT x.id", {"ids": ids},
+            "ids",
+        )
         keys |= _keys_of(rows, scope_id_to_key, spec.child_sep)
     return keys
 
@@ -1192,9 +1230,11 @@ def _affected_by_import(writer, spec, module_ids, scope_id_to_key) -> set[str]:
         return set()
     keys: set[str] = set()
     for label in spec.import_target_labels:  # labeled seek -> range index (not an all-node scan)
-        rows = writer.ro_query(
-            f"MATCH (x)-[:{spec.import_rel}]->(m:{label}) WHERE m.id IN $ids RETURN DISTINCT x.id", {"ids": module_ids}
-        ).result_set
+        rows = ro_rows_chunked(
+            writer,
+            f"MATCH (x)-[:{spec.import_rel}]->(m:{label}) WHERE m.id IN $ids RETURN DISTINCT x.id", {"ids": module_ids},
+            "ids",
+        )
         keys |= _keys_of(rows, scope_id_to_key, spec.child_sep)
     return keys
 
@@ -1210,11 +1250,13 @@ def _affected_by_placeholder_callers(writer, spec, satisfied_keys, scope_id_to_k
     ks = list(satisfied_keys)
     keys: set[str] = set()
     for label in spec.targetable_labels:  # placeholders wear a targetable label (e.g. Function)
-        rows = writer.ro_query(
+        rows = ro_rows_chunked(
+            writer,
             f"MATCH (x)-[:{rel_pattern}]->(p:{label}) "
             "WHERE p.linkage_key IN $ks AND p.resolved = false RETURN DISTINCT x.id",
             {"ks": ks},
-        ).result_set
+            "ks",
+        )
         keys |= _keys_of(rows, scope_id_to_key, spec.child_sep)
     return keys
 
@@ -1302,11 +1344,8 @@ def _delete_subgraph(writer: GraphWriter, spec: ScopedSpec, scope_id: str) -> in
             ).result_set
         ]
         owned = [i for i in ids if i == scope_id or i.startswith(scope_id + sep)]
-        if owned:
-            writer.query(
-                f"MATCH (n:{label}) WHERE n.id IN $ids DETACH DELETE n", {"ids": owned}
-            )
-            removed += len(owned)
+        write_chunked(writer, f"MATCH (n:{label}) WHERE n.id IN $ids DETACH DELETE n", {"ids": owned}, "ids")
+        removed += len(owned)
     return removed
 
 
@@ -1341,12 +1380,14 @@ def _reclaim_orphaned_aggregation(writer: GraphWriter, spec: ScopedSpec, agg_nod
         by_label.setdefault(lbl, []).append(nid)
     removed = 0
     for label, ids_ in by_label.items():
-        rows = writer.ro_query(
+        rows = ro_rows_chunked(
+            writer,
             f"MATCH (n:{label}) WHERE n.id IN $ids "
             f"OPTIONAL MATCH (f:File)-[:{rel}]->(n) "
             "WITH n.id AS nid, count(f) AS defs WHERE defs = 0 RETURN nid",
             {"ids": ids_},
-        ).result_set
+            "ids",
+        )
         for (nid,) in rows:
             # Point-delete by EXACT id -- NOT _delete_node_subtree. An aggregation node's real
             # children (its packages/types) are reclaimed independently this sync (types via the

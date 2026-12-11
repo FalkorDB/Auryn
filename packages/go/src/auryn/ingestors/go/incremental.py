@@ -20,7 +20,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 
-from auryn.core.graph_client import GraphWriter, semantic_label
+from auryn.core.graph_client import GraphWriter, ro_rows_chunked, semantic_label
 from auryn.core.graph_model import GraphNode
 from auryn.core.incremental_scoped import ChangeSet, ScopedSpec, incremental_sync_authored
 from auryn.ingestors.go import ids, resolution
@@ -161,27 +161,33 @@ def read_go_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], nam
         "AND t.id >= $lo AND t.id < $hi RETURN t.id, fld.name, fld.type", {"lo": lo, "hi": hi},
     ).result_set:
         fields_by_tid[str(tid)].append(RawField(name=str(fname), type=str(ftype) if ftype is not None else ""))
-    for tid, label, tname, pname, ip in writer.ro_query(
+    for tid, label, tname, pname, ip in ro_rows_chunked(  # cross-chunk duplicates: setdefault keeps one
+        writer,
         f"MATCH (file:File)-[:DEFINES]->(t), (pk:Package)-[:HAS_TYPE]->(t) "
         f"WHERE file.id IN $fids AND (t:Struct OR t:Interface OR t:TypeAlias) "
         f"RETURN DISTINCT t.id, {semantic_label('t')}, t.name, pk.name, pk.import_path", {"fids": seed_file_ids},
-    ).result_set:
+        "fids",
+    ):
         stub = resolution.make_type_stub(str(tid), str(label), str(tname), "", str(pname), str(ip),
                                          fields_by_tid.get(str(tid), []))
         idx.type_by_import_path.setdefault((str(ip), str(tname)), stub)
 
     # Free functions defined by the surviving files -> name -> [(func_id, import_path)].
-    for fname, fid, ip in writer.ro_query(
+    for fname, fid, ip in dict.fromkeys(tuple(r) for r in ro_rows_chunked(  # DISTINCT is per chunk
+        writer,
         "MATCH (file:File)-[:DEFINES]->(f:Function), (pk:Package)-[:HAS_FUNCTION]->(f) "
         "WHERE file.id IN $fids RETURN DISTINCT f.name, f.id, pk.import_path", {"fids": seed_file_ids},
-    ).result_set:
+        "fids",
+    )):
         idx.func_by_name.setdefault(str(fname), []).append((str(fid), str(ip)))
 
     # Methods (incl. interface specs) defined by the surviving files -> name -> [(owner_id, method_id)].
-    for mname, owner_id, mid in writer.ro_query(
+    for mname, owner_id, mid in dict.fromkeys(tuple(r) for r in ro_rows_chunked(  # DISTINCT is per chunk
+        writer,
         "MATCH (file:File)-[:DEFINES]->(m:Method), (owner)-[:HAS_METHOD]->(m) "
         "WHERE file.id IN $fids RETURN DISTINCT m.name, owner.id, m.id", {"fids": seed_file_ids},
-    ).result_set:
+        "fids",
+    )):
         idx.method_by_name.setdefault(str(mname), []).append((str(owner_id), str(mid)))
     return idx
 

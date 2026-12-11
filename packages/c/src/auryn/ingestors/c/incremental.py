@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import posixpath
 
-from auryn.core.graph_client import SHARED_NODE_LABEL, GraphWriter, semantic_label
+from auryn.core.graph_client import GraphWriter, ro_rows_chunked, semantic_label
 from auryn.core.graph_model import GraphNode
 from auryn.core.cpp_headers import HEADER_SUFFIX, is_cpp_header_blob
 from auryn.core.incremental_scoped import ChangeSet, ScopedSpec, incremental_sync_authored
@@ -144,19 +144,24 @@ def read_c_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], name
         return idx
 
     # External functions declared/defined by the surviving files (name -> program-global id).
-    for name, fnid in writer.ro_query(
+    # Chunked reads below (#975): cross-chunk duplicates are harmless -- setdefault / max / set add.
+    for name, fnid in ro_rows_chunked(
+        writer,
         "MATCH (file:File)-[:DEFINES|DECLARES]->(fn:Function) "
         "WHERE file.id IN $fids AND fn.linkage = 'external' RETURN DISTINCT fn.name, fn.id",
         {"fids": seed_file_ids},
-    ).result_set:
+        "fids",
+    ):
         idx.extern_funcs.setdefault(str(name), str(fnid))
 
     # Named types declared/defined by the surviving files (with C's tag/typedef precedence).
-    for name, label, tid in writer.ro_query(
+    for name, label, tid in ro_rows_chunked(
+        writer,
         f"MATCH (file:File)-[:DEFINES|DECLARES]->(t) WHERE file.id IN $fids "
         f"AND (t:Struct OR t:Union OR t:Enum OR t:TypeAlias) RETURN t.name, {semantic_label('t')}, t.id",
         {"fids": seed_file_ids},
-    ).result_set:
+        "fids",
+    ):
         cur = idx.type_index.get(str(name))
         if cur is None or resolution._TYPE_PRECEDENCE[str(label)] > resolution._TYPE_PRECEDENCE[cur[0]]:
             idx.type_index[str(name)] = (str(label), str(tid))
@@ -164,15 +169,19 @@ def read_c_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], name
     # Names DEFINED (not merely declared) by the surviving files: resolve_incremental emits only a
     # DECLARES edge (never a sparse node) for a prototype/forward-decl of one of these that appears
     # in the emit set, so the untouched definition's node is never overwritten (ADR 0005).
-    for (name,) in writer.ro_query(
+    for (name,) in ro_rows_chunked(
+        writer,
         "MATCH (file:File)-[:DEFINES]->(fn:Function) WHERE file.id IN $fids AND fn.linkage = 'external' "
         "RETURN DISTINCT fn.name", {"fids": seed_file_ids},
-    ).result_set:
+        "fids",
+    ):
         idx.defined_func_names.add(str(name))
-    for (name,) in writer.ro_query(
+    for (name,) in ro_rows_chunked(
+        writer,
         "MATCH (file:File)-[:DEFINES]->(t) WHERE file.id IN $fids "
         "AND (t:Struct OR t:Union OR t:Enum OR t:TypeAlias) RETURN DISTINCT t.name", {"fids": seed_file_ids},
-    ).result_set:
+        "fids",
+    ):
         idx.defined_type_names.add(str(name))
     return idx
 

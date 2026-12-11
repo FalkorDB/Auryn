@@ -293,7 +293,7 @@ def _process_request(req: Path, client, attempts: dict[str, int]):
         _deepen(client, graph_name, local_dir, project_name, embed, workers)
         inflight.unlink(missing_ok=True)
         attempts.pop(key, None)
-    except Exception:
+    except Exception as exc:
         attempts[key] = attempts.get(key, 0) + 1
         n = attempts[key]
         if n < _MAX_ATTEMPTS:
@@ -308,10 +308,51 @@ def _process_request(req: Path, client, attempts: dict[str, int]):
                     os.replace(inflight, req)
         else:
             logger.exception("Deepening %r failed %d times; dropping request", key, n)
+            # A newer request for this (graph, project) supersedes the drop: its pass will run (and clear or
+            # record for itself), so a "fast is final" stamp now would be wrong.
+            if isinstance(exc, DeepPassFailed) and not req.exists():
+                _record_dropped(graph_name, exc)
             inflight.unlink(missing_ok=True)
             attempts.pop(key, None)
         client = None  # a DB error may have poisoned the client -- re-resolve next time
     return client
+
+
+class DeepPassFailed(RuntimeError):
+    """A replayed ingest whose deep phase errored for some languages: carries what _record_dropped needs
+    to stamp each failed language's Project (the ids are commit-scoped, so the commit the attempt ran at)."""
+
+    def __init__(self, graph_name: str, report, errored: list) -> None:
+        super().__init__(f"deep pass errored for {graph_name!r}: "
+                         + ", ".join(f"{r.language} ({r.deep_error})" if r.deep_error else r.language for r in errored))
+        self.report = report
+        self.errored = errored
+
+
+def _record_dropped(graph_name: str, exc: DeepPassFailed) -> None:
+    """Put a dropped deep pass on record where `auryn_status` and `auryn list` read it: the same
+    commit-scoped `deep_unavailable` stamp a missing deep tool leaves (GraphWriter.record_deep_unavailable),
+    on each errored language's Project, at the commit the attempt ran at -- so a later commit never inherits
+    it, and the next deep attempt clears it. Without it the drop was only a daemon-log line and the project
+    silently stayed shallow (#975). On a fresh connection (a DB error may have poisoned the old one), and
+    best-effort: the graph may be what failed."""
+    from auryn.core.graph_client import GraphWriter
+    from auryn.core.ingest import _deep_project_id
+
+    report = exc.report
+    try:
+        writer = GraphWriter(_connect().select_graph(graph_name))
+        for r in exc.errored:
+            pid = _deep_project_id(r.language, report.project_name, report.solution_name)
+            if pid is None:
+                continue
+            why = (f"the background deep pass failed {_MAX_ATTEMPTS} times"
+                   + (f": {str(r.deep_error)[:300]}" if r.deep_error else ""))
+            # Only while the Project is still at the attempted commit: the lock was released after the
+            # attempt, and an ingest since may have moved it on (and recorded its own reason).
+            writer.record_deep_unavailable(pid, why, report.commit_sha, only_if_current=True)
+    except Exception:  # noqa: BLE001 -- a status hint; never let it mask the drop itself
+        logger.warning("Could not record the dropped deep pass on %r", graph_name, exc_info=True)
 
 
 def _deepen(client, graph_name: str, local_dir: str, project_name: str | None, embed: str | None = None,
@@ -360,9 +401,9 @@ def _deepen(client, graph_name: str, local_dir: str, project_name: str | None, e
                 os.environ.pop("AURYN_PARSE_WORKERS", None)
             else:
                 os.environ["AURYN_PARSE_WORKERS"] = _prev_workers
-    errored = [r.language for r in report.languages if r.deep_status == "error"]
+    errored = [r for r in report.languages if r.deep_status == "error"]
     if errored:  # surface as a failure so _process_request's bounded retry kicks in
-        raise RuntimeError(f"deep pass errored for {graph_name!r}: {', '.join(errored)}")
+        raise DeepPassFailed(graph_name, report, errored)
     deepened = sum(1 for r in report.languages if r.deep_status == "inline")
     logger.info("Deepened graph %r (%s): %d language(s) upgraded", graph_name, local_dir, deepened)
 

@@ -26,7 +26,12 @@ try:  # Path may be absent in older client versions; degrade gracefully
 except Exception:  # pragma: no cover - defensive
     Path = None
 
-from auryn.core.graph_client import SHARED_NODE_LABEL, first_semantic_label, semantic_label
+from auryn.core.graph_client import (
+    _LIST_WARN,
+    first_semantic_label,
+    ro_rows_chunked,
+    semantic_label,
+)
 
 DEFAULT_ROOT_LIMIT = 200
 DEFAULT_SEARCH_LIMIT = 50
@@ -455,6 +460,17 @@ def locate_nodes(
     return _attach_file_paths(graph, [serialize_node_compact(row[0]) for row in rows])
 
 
+class _TimedReader:
+    """A raw Graph whose `ro_query(cypher, params)` carries DEFAULT_QUERY_TIMEOUT_MS -- the shape
+    graph_client.ro_rows_chunked calls, so chunked reads keep this module's raised read timeout."""
+
+    def __init__(self, graph: Graph) -> None:
+        self._graph = graph
+
+    def ro_query(self, cypher: str, params: dict | None = None):
+        return self._graph.ro_query(cypher, params, timeout=DEFAULT_QUERY_TIMEOUT_MS)
+
+
 def all_nodes_and_edges(graph: Graph, limit: int = DEFAULT_ALL_LIMIT) -> dict:
     """Every node and edge in the graph, for "Expand All" -- capped at `limit`
     nodes so a huge graph can't hang the browser's layout; `truncated` tells the
@@ -473,18 +489,24 @@ def all_nodes_and_edges(graph: Graph, limit: int = DEFAULT_ALL_LIMIT) -> dict:
     nodes = [serialize_node(row[0]) for row in node_rows[:limit]]
     node_ids = [n["id"] for n in nodes]
 
-    edge_rows = graph.ro_query(
-        """
-        MATCH (a:Entity)-[r]->(b:Entity)
-        WHERE a.id IN $ids AND b.id IN $ids
-        RETURN type(r), properties(r), a.id, b.id
-        """,
-        {"ids": node_ids},
-        timeout=DEFAULT_QUERY_TIMEOUT_MS,
-    ).result_set
+    # Seek the page's nodes by id in bounded slices (a page-sized `a.id IN $ids` index seek costs ~keys x
+    # rows on newer engines, #975), then keep only edges whose far end is on the page. For a page up to
+    # one slice that test runs in Cypher (`b.id IN $page`), so off-page edges never cross the wire; a
+    # larger page (`?limit=`) would make it a list scan per traversed edge, so it moves to a Python set.
+    in_query = len(node_ids) <= _LIST_WARN
+    edge_rows = ro_rows_chunked(
+        _TimedReader(graph),
+        "MATCH (a:Entity) WHERE a.id IN $ids "
+        "MATCH (a)-[r]->(b:Entity) " + ("WHERE b.id IN $page " if in_query else "")
+        + "RETURN type(r), properties(r), a.id, b.id",
+        {"ids": node_ids, "page": node_ids if in_query else []},
+        "ids",
+    )
+    page = set(node_ids)
     edges = [
         {"from": from_id, "to": to_id, "type": rel_type, "properties": _visible_properties(dict(props))}
         for rel_type, props, from_id, to_id in edge_rows
+        if to_id in page
     ]
     return {"nodes": nodes, "edges": edges, "truncated": truncated}
 
@@ -571,8 +593,10 @@ def run_read_query(graph: Graph, cypher: str, limit: int = DEFAULT_ALL_LIMIT, *,
         if internal not in nodes_by_internal
     }
     if missing:
+        # UNWIND + `id(n) = i` plans as a NodeByIdSeek per id; `id(n) IN $ids` is an All Node Scan
+        # testing every node against the whole list (#975).
         rows = graph.ro_query(
-            "MATCH (n) WHERE id(n) IN $ids RETURN n",
+            "UNWIND $ids AS i MATCH (n) WHERE id(n) = i RETURN n",
             {"ids": list(missing)},
             timeout=DEFAULT_QUERY_TIMEOUT_MS,
         ).result_set

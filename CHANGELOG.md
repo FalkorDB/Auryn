@@ -214,6 +214,26 @@ All notable changes to Auryn are documented here. The format is based on
   (`.src`) keeps it, and a Lean type's embedding keeps its parameters and result type
   (`inductive Box {α : Type} : Type`), not just its name.
 
+- **Large ingests and resyncs no longer time out on a list lookup, and a failure is no longer silent
+  (#975).** On newer FalkorDB engines (`edge`, and the one falkordblite bundles, i.e. the default
+  local backend), `WHERE n.key IN $list` costs about keys × rows even on an indexed property. The
+  cross-repo linkage lookup sends one key per symbol the ingest touched. On 7 Python repos (about
+  7.6k files) one such query took 5 s and timed out the whole Python pass at the 1 s default; a
+  300-commit Django resync hit 2.4 s. The same query takes about 45 ms on FalkorDB 4.22.
+  - Every lookup whose list can grow with the repo now goes through one helper,
+    `ro_rows_chunked`, which splits the list into 2,000-key slices and runs them in parallel over
+    up to 8 pooled connections. On 80k keys: 7.2 s as one query, 81 ms chunked.
+  - Covered: the linkage lookups, the resync engine, every language's resync index reads (which
+    sent every file id in the project even for a one-file edit), the GraphQL, HTTP and gRPC
+    stitches, C# endpoint resync, impact, git tags and the viewer's Expand All.
+  - `NOT x IN $list` filters, which can't be split, now filter in Python instead.
+  - Reads now carry the same 30 s per-query timeout as writes (#857), instead of the server's 1 s
+    default.
+  - A read that still sends more than 2,000 items in one query is logged, so a new one is caught.
+  - `auryn ingest` and `auryn sync` exit non-zero when a language's pass fails, not only its deep
+    pass. Before, the summary printed `python: ERROR ...` and exited 0.
+  - When the background deep pass gives up after its retries, the reason is recorded on the
+    project. `auryn_status` and `auryn list` now report it, instead of a log line only.
 - **`ask` no longer answers for a project named in passing.** `who calls delete_if_exists (oslo.utils fileutils)` answered for the `oslo.utils` Project ("no callers") because the function name was ambiguous and the project name was the first unique hit. Names in the question that say where a symbol lives (code-like names, or words after `in`/`under` or in parentheses) now narrow an ambiguous subject, matched as whole segments of its qualified name or file path (split on `.`, `/`, `::`, `#` and `\`, so C++, Rust, Java and PHP names narrow too); a place that matches none of the candidates, or two places that disagree, leave the list of candidates. A uniquely resolved Project/Module/Package/File/Namespace/Crate (or a C# Solution, Oracle Schema or Database, or a type that holds the method: Class, Interface, Struct, Trait, Enum, Record, Protocol, Object, Union) is passed over when the question writes it as a place (`in X`, `(X)`) or it places a code-like callable the question names (and doesn't exclude), wherever it sits in the question, so `show usage of oslo_utils.fileutils` still answers for the module. A name after `from` says where the callers are, so it does not narrow (`who calls delete_if_exists from nova.utils`), and `in images.py` is not a place cue for `images`. A place named right after an excluding or alternative word (`excluding nova`, `not in nova`, `apart from nova`, `oslo.utils or nova`) is not used to narrow: the question gets the list of candidates. In a path question a module stays an endpoint, even one that holds the other end (`path from fetch_image to images`), unless the question marks it as a place (`in X`, `(X)`). A name whose lookup filled its 50-row cap is never answered for, narrowed or not: a same-named symbol may lie past the cap, and the candidate list says "at least 50".
 - **Incremental resync: a file pulled in late re-authors shared nodes with their other definers.**
   The authored-shared engine re-closed the co-member closures over files that its displacement and
