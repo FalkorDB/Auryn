@@ -1188,18 +1188,18 @@ def sync(path, host, port, username, password, ssl, deep) -> None:
         graph = reg.graph_name if reg and reg.graph_name else default_graph_name(root)
         project = reg.project_name if reg else None
         config = dataclasses.replace(_resolve_connection(host, port, username, password, ssl), graph_name=graph)
-        # Embedding is DEFERRED to after the lock (embed="off" here): the vector pass can be slow and is
-        # forced inline on an ad-hoc --host (the daemon reconnects via config, which --host may not match),
-        # so running it under the lock would block a concurrent/queued resync. It only adds vectors to
-        # settled nodes, so it needs no write lock. The context manager holds the lock for any `--deep
-        # background` writers (as a finally would) and collects which failed, so a failed background pass is
-        # surfaced like an inline one (#857).
+        # An explicit --host is an ad-hoc connection the background daemon (which reconnects via
+        # the configured backend) might not match, so embed inline there; otherwise let it resolve to
+        # the default (background). The vector pass is DEFERRED past the lock (defer_embed ->
+        # embed_after_ingest below) so a slow inline embed can't block a queued resync. The context
+        # manager holds the lock for any `--deep background` writers (as a finally would) and collects
+        # which failed, so a failed background pass is surfaced like an inline one (#857).
+        embed = "inline" if host else None
         writer = GraphWriter(connect(config))
         with _surfaced_background_deep() as bg:
-            report = ingest_directory(writer, str(root), project_name=project,
-                                      deep=deep, auto_install=False, embed="off")
-    # Lock released -> embed now (inline on --host; otherwise enqueued to the daemon), off the critical path.
-    embed_after_ingest(writer, deep, embed=("inline" if host else None))
+            report = ingest_directory(writer, str(root), project_name=project, deep=deep,
+                                      auto_install=False, embed=embed, defer_embed=True)
+    embed_after_ingest(writer, deep, embed)  # lock released -> the vector pass is off the critical path
     if _echo_ingest_report(report, background_failures=bg["failed"]):
         raise SystemExit(1)  # a deep pass failed -> the graph is shallow; signal it, don't exit 0 (#857)
 
@@ -1607,20 +1607,21 @@ def ingest_dir(ctx: click.Context, path: str, project_name: str | None, solution
         # The context manager holds the lock for `--deep background` writers, as `sync` does, and
         # collects any that failed so a failed background pass is surfaced like an inline one (#857).
         eff_deep = _effective_deep(deep, ctx.obj.get("host"))
+        embed = "inline" if ctx.obj.get("host") else None
         with sync_lock(resolve_project_root(path), queue_one=False), _surfaced_background_deep() as bg:
             report = ingest.ingest_directory(
                 writer, path, project_name=project_name, solution_name=solution_name,
                 deep=eff_deep,
-                embed="off",  # DEFERRED past the lock (see embed_after_ingest): the inline-on-host vector
-                # pass must not hold the per-repo sync lock and block a concurrent/queued resync.
+                # Explicit --host is an ad-hoc connection the background daemon may not match -> inline.
+                # The vector pass runs after the lock is released (embed_after_ingest below).
+                embed=embed, defer_embed=True,
                 include_dirs=include_dirs, exclude_dirs=exclude_dirs,
                 include_suffixes=include_suffixes, exclude_suffixes=exclude_suffixes,
                 enrichment_only=only_hooks, enrichment_skip=skip_hooks,
             )
     except ValueError as e:  # missing path / not a directory -- a clean CLI error, not a traceback
         raise click.ClickException(str(e)) from e
-    # Lock released -> embed now, off the critical path (inline on --host; else enqueued to the daemon).
-    ingest.embed_after_ingest(writer, eff_deep, embed=("inline" if ctx.obj.get("host") else None))
+    ingest.embed_after_ingest(writer, eff_deep, embed)  # lock released -> off the critical path
     deep_failed = _echo_ingest_report(report, background_failures=bg["failed"])
     _wire_trigger(str(resolve_project_root(path)), graph, project_name, trigger or load_config().resync_trigger)
     if deep_failed:
