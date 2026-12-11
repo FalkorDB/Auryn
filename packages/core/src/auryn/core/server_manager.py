@@ -46,7 +46,9 @@ from auryn.core.platform_support import local_backend_supported, local_unsupport
 
 logger = logging.getLogger("auryn.server")
 
-_STARTUP_TIMEOUT_S = 30.0  # generous; a cold falkordb-lite start is ~1s
+# A cold start on an empty store takes ~1s, but the server only answers once the whole store has
+# loaded, which grows with the graphs in it (~18s for 400 MB). The wait ends early if the daemon dies.
+_STARTUP_TIMEOUT_S = 600.0
 _CONNECT_TIMEOUT_S = 0.5
 _LOOPBACK = "127.0.0.1"
 
@@ -207,12 +209,11 @@ def run_server(port: int | None = None, db_path: str | None = None) -> None:
     db = Path(db_path) if db_path else store_db_path()
     db.parent.mkdir(parents=True, exist_ok=True)
 
-    # falkordb-lite is the optional `embedded` extra; auto-install on demand (opt-out), same
-    # policy as the live-DB drivers -- a remote-only machine never needs it.
-    from auryn.core.plugins import ensure_importable
+    # falkordb-lite is the optional `embedded` extra; open_embedded auto-installs it on demand
+    # (opt-out), same policy as the live-DB drivers -- a remote-only machine never needs it.
+    from auryn.core.graph_client import open_embedded
 
-    module = ensure_importable("redislite.falkordb_client", "falkordblite>=0.13.1")
-    server = module.FalkorDB(str(db), serverconfig={"port": str(port), "bind": _LOOPBACK})
+    server = open_embedded(str(db), serverconfig={"port": str(port), "bind": _LOOPBACK})
     server.list_graphs()  # force the round-trip that confirms the server is actually up
     server_pid = getattr(getattr(server, "connection", None), "pid", None)  # the redis-server pid
 
