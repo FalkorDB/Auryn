@@ -342,6 +342,22 @@ def _go(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
 
 
 # cargo: build the test binaries once with coverage, then each test alone, exported as LCOV
+def _rustc_errors(stdout: str, most: int = 3) -> str:
+    """The compiler's own error messages: with --message-format=json they are JSON on stdout, and
+    stderr has only cargo's summary."""
+    errs: list[str] = []
+    for line in stdout.splitlines():
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        m = msg.get("message") or {}
+        if msg.get("reason") == "compiler-message" and m.get("level") == "error" and m.get("rendered"):
+            if m["rendered"] not in errs:
+                errs.append(m["rendered"])
+    return "".join(errs[:most])
+
+
 def _llvm_tool(name: str, cargo: list[str], cwd: str, env: dict) -> str:
     rustc = ["rustc", *[a for a in cargo[1:] if a.startswith("+")]]  # `cargo +toolchain` -> `rustc +toolchain`
     sysroot = _sh([*rustc, "--print", "sysroot"], cwd, env, 60).stdout.strip()
@@ -379,7 +395,7 @@ def _cargo(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             pkg_dir = os.path.dirname(msg.get("manifest_path", "")) or cwd
             binaries.append((msg["executable"], src, pkg_dir))
     if res.returncode != 0:  # some binaries may have built: coverage from part of the suite is wrong
-        raise ValueError(f"building the test binaries failed: {_tail(res.stderr)}")
+        raise ValueError(f"building the test binaries failed: {_tail(_rustc_errors(res.stdout) + res.stderr)}")
     if not binaries:
         raise ValueError(f"cargo built no test binaries: {_tail(res.stderr)}")
     profdata, llvm_cov = _llvm_tool("llvm-profdata", cargo, cwd, env), _llvm_tool("llvm-cov", cargo, cwd, env)

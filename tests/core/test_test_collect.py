@@ -181,7 +181,9 @@ def test_cargo_failed_build_is_an_error_even_when_some_binaries_built(monkeypatc
     built = _json.dumps({"reason": "compiler-artifact", "executable": str(tmp_path / "fuzz-0123abcd"),
                          "profile": {"test": True}, "target": {"src_path": str(tmp_path / "fuzz" / "lib.rs")},
                          "manifest_path": str(tmp_path / "fuzz" / "Cargo.toml")})
+    diag = _json.dumps({"reason": "compiler-message", "message": {
+        "level": "error", "rendered": "error[E0425]: cannot find value `x` in this scope\n --> src/lib.rs:3:5\n"}})
     monkeypatch.setattr(tc, "_sh", lambda cmd, cwd, env, timeout=None: subprocess.CompletedProcess(
-        cmd, 101, built + "\n", "error[E0425]: cannot find value `x`\n"))
-    with pytest.raises(ValueError, match="(?s)building the test binaries failed:.*E0425"):
+        cmd, 101, built + "\n" + diag + "\n", "error: could not compile `x` due to 1 previous error\n"))
+    with pytest.raises(ValueError, match="(?s)building the test binaries failed:.*E0425.*src/lib.rs:3:5"):
         tc._cargo(str(tmp_path), tc.Runner(name="cargo", kind="cargo", root=""), tc.Collected(), False, lambda *_: None)
