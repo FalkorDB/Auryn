@@ -259,7 +259,12 @@ Records which functions each test ran, from a per-test coverage run. Two inputs:
 Marks
 each test's Function/Method node (`is_test`, `test_ids`: the ids the test runner uses) and replaces
 its `COVERS` edges, one to every function or method the test ran. Ingest the coverage of the tests
-you ran; the other tests keep theirs. `COVERS` edges outlive a resync. A test whose run failed keeps
+you ran; the other tests keep theirs. `COVERS` edges outlive a resync. They also follow the code when it is renamed,
+moved to another file or has its signature changed: each test and covered function keeps a 64-bit
+hash of its code with its own name masked out (`_body_hash`), and a resync that removes one
+re-attaches its marks and edges to the one new function with the same name (a signature change) or
+the same hash (a rename or move), renaming a test's runner ids to match. A rename together with an
+edit is a removed test and a new one. A test whose run failed keeps
 the coverage it had (a failed run stops early) and is selected again until it passes.
 
 `--order-check FILE` takes the same coverage from a second run in another test order; code whose

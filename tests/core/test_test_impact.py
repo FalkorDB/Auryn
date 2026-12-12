@@ -576,25 +576,34 @@ def test_the_runners_list_marks_tests_in_the_graph(graph, tmp_path):
 
 
 def test_a_renamed_or_deleted_test_is_reported_with_the_code_it_leaves_untested(graph, tmp_path):
-    """Add, change, rename, delete. A rename is the old test removed and a new one added: the new
+    """Add, change, rename, delete. A rename that keeps the code keeps the test's marks and coverage
+    under its new name; a rename with an edit is the old test removed and a new one added: the new
     name runs, the old id is never passed on, and the functions only the removed test ran are
     flagged until coverage is next ingested."""
     root, repo = _repo(tmp_path)
     _ingest(graph, root)
     test_impact.ingest_coverage(graph, COVERAGE)
     tests = root / "pkg" / "tests" / "test_lib.py"
+    # renamed, same code: still the same test, with its coverage
     tests.write_text(TESTS.replace("def test_area():", "def test_area_renamed():"))
     _commit(repo, "rename")
-    _ingest(graph, root)  # the resync to the change
-    listed = ["pkg/tests/test_lib.py::test_area_renamed", "pkg/tests/test_lib.py::TestShapes::test_perimeter"]
+    _ingest(graph, root)
+    sel = test_impact.select_tests(graph, {"pkg/lib.py": [(6, 6)]})
+    assert list(sel.tests) == ["pkg/tests/test_lib.py::test_area_renamed"] and sel.removed_tests == {}
+    # renamed and edited: removed + new
+    tests.write_text(TESTS.replace("def test_area():\n    assert area(1, 2) == 4",
+                                   "def test_area_v2():\n    assert area(2, 2) == 8"))
+    _commit(repo, "rename+edit")
+    _ingest(graph, root)
+    listed = ["pkg/tests/test_lib.py::test_area_v2", "pkg/tests/test_lib.py::TestShapes::test_perimeter"]
     sel = test_impact.select_tests(graph, {"pkg/tests/test_lib.py": [(4, 5)]}, test_list=listed)
-    assert list(sel.tests) == ["pkg/tests/test_lib.py::test_area_renamed"]
-    assert list(sel.removed_tests) == ["pkg/tests/test_lib.py::test_area"]
+    assert list(sel.tests) == ["pkg/tests/test_lib.py::test_area_v2"]
+    assert list(sel.removed_tests) == ["pkg/tests/test_lib.py::test_area_renamed"]
     assert sorted(i.rsplit(".", 1)[-1] for i in sel.uncovered) == ["area(w,h)", "helper(x)"]
     # the stamp outlives another resync, and goes once coverage is ingested again
     _ingest(graph, root)
-    assert list(test_impact.select_tests(graph, {}).removed_tests) == ["pkg/tests/test_lib.py::test_area"]
-    test_impact.ingest_coverage(graph, {"pkg/tests/test_lib.py::test_area_renamed": {"pkg/lib.py": {6}}})
+    assert list(test_impact.select_tests(graph, {}).removed_tests) == ["pkg/tests/test_lib.py::test_area_renamed"]
+    test_impact.ingest_coverage(graph, {"pkg/tests/test_lib.py::test_area_v2": {"pkg/lib.py": {6}}})
     assert test_impact.select_tests(graph, {}).removed_tests == {}
     # deleted: its id is gone from what runs, and reported
     tests.write_text(tests.read_text().split("class TestShapes")[0])
@@ -604,6 +613,41 @@ def test_a_renamed_or_deleted_test_is_reported_with_the_code_it_leaves_untested(
     assert list(sel.removed_tests) == ["pkg/tests/test_lib.py::TestShapes::test_perimeter"]
     assert "pkg/tests/test_lib.py::TestShapes::test_perimeter" not in sel.tests
     assert any(i.endswith("perimeter(w,h)") for i in sel.uncovered)
+
+
+def test_renamed_moved_and_resigned_code_keeps_its_coverage(graph, tmp_path):
+    """A covered function renamed (its recursive call too), its signature changed, or a test moved
+    to another file: the coverage follows the code."""
+    root, repo = _repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    lib = root / "pkg" / "lib.py"
+    lib.write_text(LIB.replace("def helper(x):", "def plus_one(x):").replace("helper(w)", "plus_one(w)"))
+    _commit(repo, "rename a covered function")
+    _ingest(graph, root)
+    assert _covers(graph) == [["test_area", "area"], ["test_area", "plus_one"], ["test_perimeter", "perimeter"]]
+    lib.write_text(lib.read_text().replace("def plus_one(x):\n    return x + 1", "def plus_one(y):\n    return y + 1"))
+    _commit(repo, "signature")
+    _ingest(graph, root)
+    assert ["test_area", "plus_one"] in _covers(graph)
+    # the test moves to a file of its own
+    (root / "pkg" / "tests" / "test_lib.py").write_text(TESTS.split("class TestShapes")[0])
+    (root / "pkg" / "tests" / "test_shapes.py").write_text("from pkg.lib import perimeter\n\n\nclass TestShapes" +
+                                                           TESTS.split("class TestShapes")[1])
+    _commit(repo, "move")
+    _ingest(graph, root)
+    assert ["test_perimeter", "perimeter"] in _covers(graph)
+    marks = dict(graph.query("MATCH (t) WHERE t.is_test = true RETURN t.name, t.test_ids").result_set)
+    assert marks["test_perimeter"] == ["pkg/tests/test_shapes.py::TestShapes::test_perimeter"]
+    assert test_impact.select_tests(graph, {}).removed_tests == {}
+
+
+def test_body_hash():
+    h = test_impact.body_hash
+    assert h("def f(n):\n    return f(n - 1)", "f") == h("def g(n):\n  return g(n - 1)", "g")
+    assert h("def f(n):\n    return n", "f") != h("def f(n):\n    return n + 1", "f")
+    assert h("def f(n): return fx(n)", "f") != h("def g(n): return gx(n)", "g")  # only whole names
+    assert -2**63 <= h("x", "x") < 2**63 and h("", "f") is None
 
 
 def test_ids_the_runner_does_not_list_are_left_out(graph, tmp_path):
@@ -624,3 +668,22 @@ def test_one_lcov_file_with_test_names(tmp_path):
     f.write_text("TN:\nSF:a.py\nDA:1,1\nend_of_record\n")
     with pytest.raises(ValueError):
         test_impact.read_lcov_tests(str(f), str(tmp_path))
+
+
+def test_a_go_test_and_function_renamed_keep_their_coverage(graph, tmp_path):
+    root = tmp_path / "m"
+    root.mkdir()
+    (root / "go.mod").write_text("module example.com/m\n\ngo 1.22\n")
+    (root / "lib.go").write_text(GO_LIB)
+    (root / "lib_test.go").write_text(GO_TEST)
+    repo = git.Repo.init(str(root), initial_branch="main")
+    _commit(repo, "init")
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, {".::TestArea": {"lib.go": {4, 8}}})
+    (root / "lib.go").write_text(GO_LIB.replace("Helper", "PlusOne"))
+    (root / "lib_test.go").write_text(GO_TEST.replace("TestArea", "TestAreaOfRect"))
+    _commit(repo, "rename")
+    _ingest(graph, root)
+    assert _covers(graph) == [["TestAreaOfRect", "Area"], ["TestAreaOfRect", "PlusOne"]]
+    sel = test_impact.select_tests(graph, {"lib.go": [(4, 4)]})
+    assert list(sel.tests) == [".::TestAreaOfRect"] and sel.removed_tests == {}

@@ -34,6 +34,7 @@ It also reports `uncovered`: changed functions no test runs, for a missing-tests
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -116,6 +117,32 @@ def _innermost(spans: list[Span], line: int) -> Span | None:
     body = [s for s in spans if s.lo < line <= s.hi]
     pool = body or [s for s in spans if s.lo <= line <= s.hi and (s.lo == s.hi or not s.path.endswith(".py"))]
     return min(pool, key=lambda s: s.hi - s.lo) if pool else None
+
+
+# -- body hash: the same code under another name -----------------------------------------------
+def body_hash(source: str | None, name: str | None) -> int | None:
+    """A signed 64-bit hash of a function's code with its own name masked out and whitespace
+    collapsed: a rename (recursive calls included), a move to another file or a re-indent leaves it
+    unchanged; any change to the code or the signature changes it."""
+    if not source:
+        return None
+    text = re.sub(rf"(?<![\w$]){re.escape(name)}(?![\w$])", "\x00", source) if name else source
+    text = " ".join(text.split())
+    return int.from_bytes(hashlib.blake2b(text.encode("utf-8", "replace"), digest_size=8).digest(),
+                          "big", signed=True)
+
+
+def _stamp_body_hashes(graph, ids: Iterable[str]) -> None:
+    """Store `_body_hash` on these nodes, from their current source: what a later resync that
+    removes them is matched by."""
+    ids = list(ids)
+    rows = []
+    for nid, src, name in _rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) RETURN n.id, n.source, n.name", ids):
+        h = body_hash(src, name)
+        if h is not None:
+            rows.append({"id": nid, "h": h})
+    for chunk in _chunks(rows):
+        _write(graph, "UNWIND $rows AS r MATCH (n:Entity {id: r.id}) SET n._body_hash = r.h", {"rows": chunk})
 
 
 # -- runner ids <-> test nodes -----------------------------------------------------------------
@@ -346,6 +373,7 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
         _write(graph, f"UNWIND $pairs AS p MATCH (t:Entity {{id: p[0]}}), (f:Entity {{id: p[1]}}) "
                       f"MERGE (t)-[:{COVERS}]->(f)", {"pairs": chunk})
     report.nodes, report.edges = len(rows), len(pairs)
+    _stamp_body_hashes(graph, set(ids_of) | {f for fs in per_node.values() for f in fs})
     _clear_lost(graph)
     return report
 
@@ -381,6 +409,7 @@ def mark_tests(graph, runner_ids: Iterable[str], source_root: str | None = None)
         _write(graph, f"UNWIND $ids AS id MATCH (t:Entity {{id: id}}) OPTIONAL MATCH (t)-[c:{COVERS}]->() "
                       "DELETE c REMOVE t.is_test, t.test_ids, t.last_failed", {"ids": chunk})
     rep.unmarked = sorted(r for _, tids in stale for r in tids or ())
+    _stamp_body_hashes(graph, listed.by_node)
     return rep
 
 
@@ -452,6 +481,7 @@ class CoverageSnapshot:
     order_dependent: set[str] = field(default_factory=set)  # see mark_order_dependent
     order_scope: dict[str, list[str]] = field(default_factory=dict)
     lost: dict[str, list[str]] = field(default_factory=dict)  # function id -> removed tests that ran it
+    hashes: dict[str, int] = field(default_factory=dict)  # node id -> _body_hash
 
 
 def snapshot_coverage(graph) -> CoverageSnapshot:
@@ -475,6 +505,8 @@ def snapshot_coverage(graph) -> CoverageSnapshot:
             "MATCH (n:Entity) WHERE n._order_scope IS NOT NULL RETURN n.id, n._order_scope").result_set)
         snap.lost = {i: list(v or []) for i, v in graph.ro_query(
             "MATCH (n:Entity) WHERE n._lost_tests IS NOT NULL RETURN n.id, n._lost_tests").result_set}
+        snap.hashes = dict(graph.ro_query(
+            "MATCH (n:Entity) WHERE n._body_hash IS NOT NULL RETURN n.id, n._body_hash").result_set)
     return snap
 
 
@@ -497,16 +529,42 @@ def restore_coverage(graph, snap: CoverageSnapshot) -> None:
                                                {"ids": chunk}).result_set}
     gone = [i for i in ids if i not in alive and i in snap.where]
     remap: dict[str, str] = {}
+    renamed: dict[str, tuple[tuple[str, str], tuple[str, str]]] = {}  # old id -> (old, new) (file, name)
     if gone:
+        now = callable_spans(graph)
+        new = {s.id: s for spans in now.values() for s in spans if s.id not in snap.where}
         by_place: dict[tuple[str, str], list[str]] = defaultdict(list)
-        for path, spans in callable_spans(graph).items():
-            for s in spans:
-                by_place[(path, s.name)].append(s.id)
+        for s in new.values():
+            by_place[(s.path, s.name)].append(s.id)
+        # a signature change: the one new function of the same name in the same file
         for i in gone:
-            cands = [c for c in by_place.get(snap.where[i], []) if c not in alive]
+            cands = by_place.get(snap.where[i], [])
             if len(cands) == 1:
                 remap[i] = cands[0]
-    tests = {remap.get(t, t): r for t, r in snap.tests.items()}
+        # a rename or a move: the one new function with the same code, in the same file, else anywhere
+        left = [i for i in gone if i not in remap and i in snap.hashes]
+        if left:
+            free = [s for s in new.values() if s.id not in set(remap.values())]
+            hashes = {nid: body_hash(src, name) for nid, src, name in _rows(
+                graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) RETURN n.id, n.source, n.name", [s.id for s in free])}
+            by_hash: dict[int, list[Span]] = defaultdict(list)
+            for s in free:
+                if hashes.get(s.id) is not None:
+                    by_hash[hashes[s.id]].append(s)
+            wanted = defaultdict(list)
+            for i in left:
+                wanted[snap.hashes[i]].append(i)
+            for h, olds in wanted.items():
+                cands = by_hash.get(h, [])
+                for i in olds:
+                    here = [s for s in cands if s.path == snap.where[i][0]]
+                    pick = here if len(here) == 1 else cands
+                    if len(pick) == 1 and len(olds) == 1:
+                        remap[i] = pick[0].id
+                        renamed[i] = (snap.where[i], (pick[0].path, pick[0].name))
+        if remap:
+            _stamp_body_hashes(graph, remap.values())
+    tests = {remap.get(t, t): (_rename_ids(r, *renamed[t]) if t in renamed else r) for t, r in snap.tests.items()}
     failed = {remap.get(t, t) for t in snap.failed}
     lost = [tid for tid, _ in graph.ro_query(
         "UNWIND $ids AS id MATCH (t:Entity {id: id}) WHERE t.is_test IS NULL RETURN t.id, 0",
@@ -535,6 +593,23 @@ def restore_coverage(graph, snap: CoverageSnapshot) -> None:
     for chunk in _chunks(missing):
         _write(graph, f"UNWIND $pairs AS p MATCH (t:Entity {{id: p[0]}}), (f:Entity {{id: p[1]}}) "
                       f"MERGE (t)-[:{COVERS}]->(f)", {"pairs": chunk})
+
+
+def _rename_ids(runner_ids: list[str], old: tuple[str, str], new: tuple[str, str]) -> list[str]:
+    """A renamed or moved test's runner ids: its name in the last part, its file (or, for Go, its
+    folder) in the first."""
+    (old_path, old_name), (new_path, new_name) = old, new
+    out = []
+    for rid in runner_ids:
+        where, *names = rid.split("::")
+        if where == old_path:
+            where = new_path
+        elif where == (os.path.dirname(old_path) or "."):
+            where = os.path.dirname(new_path) or "."
+        if names and names[-1] == old_name:
+            names[-1] = new_name
+        out.append("::".join([where, *names]))
+    return out
 
 
 def _rows(graph, query: str, ids: list, size: int = 500) -> list:
