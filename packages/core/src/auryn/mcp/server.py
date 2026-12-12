@@ -474,10 +474,13 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         ]
         out = {"graph": gname, "query": query, "mode": mode, "results": results}
         if not results:
-            out["hint"] = (
-                "no results -- build the index with `auryn embed` (hybrid/semantic need it), "
-                "or fall back to locate()."
-            )
+            if mode == "lexical":
+                out["hint"] = "No keyword matches. Try different keywords or use locate() for a known symbol."
+            else:
+                out["hint"] = (
+                    "no results -- build the index with `auryn embed` (hybrid/semantic need it), "
+                    "or fall back to locate()."
+                )
         return out
 
     @tool(read_only, "read")

@@ -11,7 +11,7 @@ import pytest
 from mcp.client import Client
 
 import auryn.mcp.server as server_mod
-from auryn.core.embeddings.worker import embed_graph
+from auryn.core.embeddings.worker import build_lexical_index, embed_graph
 from auryn.core.graph_client import GraphWriter
 from auryn.mcp.server import create_server
 
@@ -85,6 +85,21 @@ def test_search_code_lexical_mode_needs_no_model(falkordb_connection, graph, mon
     content = _call_tool(server, "search_code", {"query": "database connection", "mode": "lexical"}).structured_content
     assert content["mode"] == "lexical"
     assert "f1" in [r["id"] for r in content["results"]]
+
+
+def test_search_code_lexical_miss_suggests_keywords_and_locate(falkordb_connection, graph):
+    _seed(graph)
+    assert build_lexical_index(GraphWriter(graph))
+    server = create_server(falkordb_connection, graph.name)
+
+    result = _call_tool(server, "search_code", {"query": "missingkeyword", "mode": "lexical"})
+
+    assert result.is_error is False
+    content = result.structured_content
+    assert content["results"] == []
+    assert "auryn embed" not in content["hint"]
+    assert "keywords" in content["hint"]
+    assert "locate()" in content["hint"]
 
 
 def test_search_code_hybrid_degrades_to_lexical_when_model_unavailable(falkordb_connection, graph, monkeypatch):
