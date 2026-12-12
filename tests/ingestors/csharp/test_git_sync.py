@@ -268,3 +268,21 @@ class TestTwoPhaseDepth:
         # deep >= fast, so the fast re-run short-circuits to a no-op and leaves the deep graph intact
         assert stats == type(stats)(commit_sha=first_commit, elapsed_seconds=stats.elapsed_seconds)
         assert self._depth(graph) == "deep"
+
+
+def test_a_roslyn_method_takes_no_doc_when_several_fast_pass_methods_share_its_keys():
+    """`Add(List<int>)` and `Add(List<string>)` have the same keys (generics dropped): the Roslyn node
+    spelled `add(list<int?>)` matches neither of them alone, so it takes no doc rather than a wrong one."""
+    from auryn.core.graph_model import GraphNode
+    from auryn.ingestors.csharp.git_sync import _add_fast_pass_docs
+
+    base = "csharp://p/ns/acme.class.store.method."
+    docs = {base + "add(list<int>)": ("ints", None), base + "add(list<string>)": ("strings", None),
+            base + "find(int,string?)": ("find", ["Store"])}
+    items = [GraphNode("Method", {"id": base + "add(list<int?>)"}, {}),
+             GraphNode("Method", {"id": base + "add(list<string>)"}, {}),
+             GraphNode("Method", {"id": base + "find(int,string)"}, {})]
+    _add_fast_pass_docs(items, docs)
+    assert [n.properties.get("doc") for n in items] == [None, "strings", "find"]
+    assert items[2].properties["doc_links"] == ["Store"]
+

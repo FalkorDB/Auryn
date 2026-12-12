@@ -18,10 +18,12 @@ import logging
 import os
 import pickle
 import time
+from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
 from auryn.core import progress
+from auryn.core.doclinks import signature_key
 from auryn.core.git_source import DEFAULT_CACHE_ROOT, GitRepoCache, cache_home, repos_cache_dir
 from auryn.core.parallel import make_process_pool, resolve_workers
 from auryn.core.graph_client import GraphWriter
@@ -376,10 +378,36 @@ def _fast_pass_docs(config: GitCSharpProjectConfig, repo: GitRepoCache, target_s
 
 
 def _add_fast_pass_docs(items: list[GraphNode | GraphEdge], docs: dict[str, tuple[str, list[str] | None]]) -> None:
-    """Give each Roslyn node the doc the fast pass authors for the same id (both engines share ids)."""
+    """Give each Roslyn node the doc the fast pass authors for the same id. The engines spell some
+    parameter types differently (`string?` / `string`, `System.Func<T, U>` / `Func<T, U>`), so a method
+    with no twin of its id takes the doc of the one fast-pass method with its name and parameter keys
+    (core.doclinks.signature_key) -- none when several share them."""
+    by_signature: dict[tuple[str, tuple[str, ...]], list[str]] = defaultdict(list)
+    for nid in docs:
+        if (key := _signature_key(nid)) is not None:
+            by_signature[key].append(nid)
     for item in items:
-        if isinstance(item, GraphNode) and str(item.key.get("id")) in docs:
-            item.properties["doc"], item.properties["doc_links"] = docs[str(item.key["id"])]
+        if not isinstance(item, GraphNode):
+            continue
+        nid = str(item.key.get("id"))
+        twin = nid if nid in docs else None
+        if twin is None and (key := _signature_key(nid)) is not None and len(by_signature.get(key, ())) == 1:
+            twin = by_signature[key][0]
+        if twin is not None:
+            item.properties["doc"], item.properties["doc_links"] = docs[twin]
+
+
+def _signature_key(node_id: str) -> tuple[str, tuple[str, ...]] | None:
+    """A method id as its name and its parameter keys (`...method.find(int,string?)` ->
+    (`...method.find`, (`int`, `string`))), or None for an id that ends in no parameter list."""
+    if not node_id.endswith(")"):
+        return None
+    depth = 0
+    for i in range(len(node_id) - 1, -1, -1):
+        depth += {")": 1, "(": -1}.get(node_id[i], 0)
+        if depth == 0:
+            return node_id[:i], signature_key(node_id[i + 1:-1])
+    return None
 
 
 def _parse_raw_files(config: GitCSharpProjectConfig, repo: GitRepoCache, target_sha: str,
