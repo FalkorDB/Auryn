@@ -81,7 +81,17 @@ class Collected:
     commands: list[str] = field(default_factory=list)  # what ran (or, dry, would run)
 
 
+def _tail(text: str, lines: int = 25) -> str:
+    """A failed command's error output, short enough to log: its first error lines (the cause,
+    which a long build prints early) and its last lines."""
+    ls = [ln.rstrip() for ln in (text or "").strip().splitlines() if ln.strip()]
+    tail = ls[-lines:]
+    errs = [ln for ln in ls[:-lines] if re.search(r"\berror\b|panicked|fatal|not found", ln, re.I)][:10]
+    return "\n    " + "\n    ".join(errs + (["..."] if errs else []) + tail)
+
+
 # -- detection ---------------------------------------------------------------------------------
+
 def runners(repo_root: str) -> list[Runner]:
     """The repository's runners: `.auryn/tests.toml` if it has one, else detected."""
     cfg = os.path.join(repo_root, CONFIG)
@@ -246,7 +256,7 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         log(f"  {len(ids)} tests listed; running them once with per-test contexts")
         res = _sh(run, cwd, env, None)
         if not os.path.exists(data):
-            raise ValueError(f"pytest wrote no coverage (is pytest-cov installed?): {res.stderr.strip()[-300:]}")
+            raise ValueError(f"pytest wrote no coverage (is pytest-cov installed?): {_tail(res.stderr)}")
         _sh(py + ["-m", "coverage", "json", "-q", "--show-contexts", "-o", js], cwd, env, r.timeout)
         cov = _rebase(test_impact.read_pytest_json(js, cwd), r.root)
         failed = [_prefix(r.root, i) for i in _junit_failures(junit, cwd)]
@@ -301,7 +311,7 @@ def _go(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             res = _sh(go + ["test", "-c", "-cover", f"-coverpkg={module}/...", "-o", b, "./" + pkg if pkg != "." else "."],
                       cwd, env, r.timeout)
             if res.returncode != 0 or not os.path.exists(b):
-                out.errors.append(f"{r.name}: building {pkg} failed: {res.stderr.strip()[-300:]}")
+                out.errors.append(f"{r.name}: building {pkg} failed: {_tail(res.stderr)}")
                 continue
             bins[pkg] = b
         jobs = [(pkg, name) for pkg, names in by_pkg.items() if pkg in bins for name in names]
@@ -369,7 +379,7 @@ def _cargo(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             pkg_dir = os.path.dirname(msg.get("manifest_path", "")) or cwd
             binaries.append((msg["executable"], src, pkg_dir))
     if not binaries:
-        raise ValueError(f"cargo built no test binaries: {res.stderr.strip()[-400:]}")
+        raise ValueError(f"cargo built no test binaries: {_tail(res.stderr)}")
     profdata, llvm_cov = _llvm_tool("llvm-profdata", cargo, cwd, env), _llvm_tool("llvm-cov", cargo, cwd, env)
     jobs = []
     for exe, src, pkg_dir in binaries:
