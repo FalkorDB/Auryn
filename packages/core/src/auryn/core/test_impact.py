@@ -24,7 +24,8 @@ with coverage, keeps the map fresh.
     no project code) included;
   * a changed file the graph does not index and that is not documentation, licensing, git or
     lint/format configuration (so config, build, data):
-    the tests under its folder, or every test (`run_all`) for one at the top of the repository.
+    the tests under its folder, or every test (`run_all`) for one at the top of the repository;
+  * a submodule moved to another commit (a dependency): every test (`run_all`).
 
 A hunk that only touches comments, blank lines or docstrings changes no test's outcome:
 `code_changes` drops those hunks from a diff before selection.
@@ -1424,6 +1425,19 @@ def code_changes(diff_text: str, read_old, read_new) -> dict[str, list[tuple[int
     return keep
 
 
+def _is_submodule(source_root: str | None, path: str) -> bool:
+    """`path` is a git submodule of the checkout: a change to it is a new commit of a dependency,
+    which can change any test's outcome, like a build file."""
+    if not source_root:
+        return False
+    try:
+        with open(os.path.join(source_root, ".gitmodules"), encoding="utf-8", errors="replace") as f:
+            paths = re.findall(r"^\s*path\s*=\s*(.+?)\s*$", f.read(), re.M)
+    except OSError:
+        return False
+    return path.rstrip("/") in {p.rstrip("/") for p in paths}
+
+
 def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: str | None = None,
                  test_list: Iterable[str] | None = None) -> Selection:
     """See the module docstring. `source_root`, the checkout the diff's new side is in, lets a change
@@ -1447,7 +1461,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             symbols, _ = symbols_in_ranges(graph, {path: [_FULL]})
             if not symbols and not _is_doc(path):
                 scope = _non_code_scope(path)
-                if not scope:
+                if not scope or _is_submodule(source_root, path):  # a new submodule commit: a dependency
                     sel.run_all.append(path)
                     continue
                 for (tids,) in graph.ro_query(

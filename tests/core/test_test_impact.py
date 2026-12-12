@@ -133,6 +133,11 @@ def test_selection_for_a_diff(graph, tmp_path):
     tests, sel = picked({"pkg/tests/data/graph.csv": [(1, 1)]})
     assert (len(tests), sel.run_all) == (2, [])
     assert picked({"other/conf.toml": [(1, 1)]})[0] == []
+    # a submodule moved to another commit is a new dependency: everything, wherever it sits
+    (root / ".gitmodules").write_text('[submodule "deps/lib"]\n\tpath = deps/lib\n\turl = https://example.invalid/lib.git\n')
+    assert picked({"deps/lib": [(1, 1)]}, source_root=str(root))[1].run_all == ["deps/lib"]
+    assert picked({"deps/other.txt": [(1, 1)]}, source_root=str(root))[1].run_all == []
+    (root / ".gitmodules").unlink()
 
 
 def test_a_new_call_path_is_found_through_the_call_graph(graph, tmp_path):
