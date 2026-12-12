@@ -41,6 +41,42 @@ def _nodes(nodes, label):
     return {n.properties.get("name"): n for n in nodes if n.label == label}
 
 
+def test_field_receiver_and_same_named_parameter_keep_distinct_targets():
+    source = """
+        struct FieldRequest;
+        impl FieldRequest {
+            fn measure(&self) -> u8 { 1 }
+        }
+        struct InputRequest;
+        impl InputRequest {
+            fn measure(&self) -> u8 { 2 }
+        }
+        struct Host {
+            request: FieldRequest,
+        }
+        impl Host {
+            fn run(&self, request: &InputRequest) -> u8 {
+                let field = self.request.measure();
+                let parameter = request.measure();
+                field * 10 + parameter
+            }
+        }
+        #[test]
+        fn run_targets() {
+            assert_eq!(Host { request: FieldRequest }.run(&InputRequest), 12);
+        }
+    """
+    _, edges = _resolve({"lib.rs": source})
+    calls = _edges(edges, "CALLS")
+    caller = "~.struct.host.method.run(&inputrequest)"
+    lines = {text.strip(): line for line, text in enumerate(source.splitlines(), 1)}
+
+    assert {to: props["lines"] for (fr, to), props in calls.items() if fr == caller} == {
+        "~.struct.fieldrequest.method.measure()": [lines["let field = self.request.measure();"]],
+        "~.struct.inputrequest.method.measure()": [lines["let parameter = request.measure();"]],
+    }
+
+
 def test_bare_call_to_parameter_does_not_resolve_to_shadowed_function():
     nodes, edges = _resolve({
         "lib.rs": """

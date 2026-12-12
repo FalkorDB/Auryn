@@ -1386,9 +1386,8 @@ def _resolve_calls(cal: _Callable, type_fields, type_index, function_index, meth
     A plain stdlib/other-crate external (concrete receiver type, or a concrete path) is genuinely
     external and reconciles cross-repo, so it does NOT count. Generics in scope = the method's own +
     its enclosing impl block's + its owning type's (so `impl<T> Foo<T>` method params counted too)."""
-    member_types: dict[str, str] = {}
-    if cal.self_type_id:
-        member_types.update(type_fields.get(cal.self_type_id, {}))
+    field_types = type_fields.get(cal.self_type_id, {})
+    member_types = dict(field_types)
     member_types.update({p.name: p.type for p in cal.raw.parameters if p.type})
     generics = set(cal.raw.type_parameters) | set(cal.impl_generics)  # fn + enclosing-impl generics
     if cal.self_type_id:  # + the owning type's own generics (`struct Foo<T>` / `trait Bar<T>`)
@@ -1405,9 +1404,10 @@ def _resolve_calls(cal: _Callable, type_fields, type_index, function_index, meth
     unresolved = cal.raw.unresolved_macro_calls  # macro-internal calls never produce an edge
     path_refs: set[str] = set()
     for call in cal.raw.calls:
-        hit = _resolve_call(call, cal, member_types, type_index, function_index, method_index,
+        receiver_types = field_types if call.receiver_is_self_field else member_types
+        hit = _resolve_call(call, cal, receiver_types, type_index, function_index, method_index,
                             project_modules, caller_crate_id, path_refs, workspace_crates)
-        for alias_id in _call_alias_deps(call, member_types, type_index, project_modules):
+        for alias_id in _call_alias_deps(call, receiver_types, type_index, project_modules):
             if alias_id not in emitted:
                 emitted.add(alias_id)
                 items.append(GraphEdge("DEPENDS_ON", cal.label, {"id": cal.id}, "TypeAlias", {"id": alias_id}))
@@ -1417,7 +1417,7 @@ def _resolve_calls(cal: _Callable, type_fields, type_index, function_index, meth
         # An edge IS emitted below, but count the site as unresolved when it can't name the concrete
         # callee -- a generic/dyn/impl dispatch (even one resolved to a project trait decl, whose real
         # impls stay unknown). Per call site, before dedup.
-        if _is_incomplete_dispatch(call, member_types, generics, in_trait):
+        if _is_incomplete_dispatch(call, receiver_types, generics, in_trait):
             unresolved += 1
         if isinstance(hit, _External):
             # Unresolved but nameable (stdlib / other-crate / external type): a placeholder node

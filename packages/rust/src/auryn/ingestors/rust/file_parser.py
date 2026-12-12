@@ -310,6 +310,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 return None
             val = fieldn(fn, "value")
             recv = None
+            receiver_is_self_field = False
             if val is not None and val.type == "self":
                 recv = "self"
             elif val is not None and val.type == "identifier":
@@ -317,7 +318,10 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             elif val is not None and val.type == "field_expression":
                 inner = fieldn(val, "field")  # `self.store.m()` -> receiver key "store"
                 recv = txt(inner) if inner is not None else None
-            return RawCall(name=txt(method), kind="method", receiver=recv)
+                base = fieldn(val, "value")
+                receiver_is_self_field = base is not None and base.type == "self"
+            return RawCall(name=txt(method), kind="method", receiver=recv,
+                           receiver_is_self_field=receiver_is_self_field)
         if t == "scoped_identifier":
             name_node = fieldn(fn, "name")
             if name_node is None:
@@ -534,7 +538,8 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                     # arg_count is in the key: two unnameable-receiver calls of the same method name
                     # but different arity (`foo().check()` vs `bar().check("x")`) are distinct call
                     # shapes that may resolve to distinct methods (#872).
-                    key = (call.name, call.kind, call.receiver, call.qualifier, call.path, call.arg_count)
+                    key = (call.name, call.kind, call.receiver, call.qualifier, call.path, call.arg_count,
+                           call.receiver_is_self_field)
                     if key not in seen:
                         seen[key] = call
                         out.append(call)
