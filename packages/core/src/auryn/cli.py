@@ -1037,8 +1037,11 @@ def coverage_group() -> None:
 @coverage_group.command("ingest")
 @click.option("--pytest-json", "pytest_json", default=None,
               help="`coverage json --show-contexts` output of a `pytest --cov --cov-context=test` run.")
-@click.option("--go-profiles", "go_profiles", default=None,
-              help="JSON {test id: coverprofile}: one Go profile per test, each run alone with -coverpkg=<module>/...")
+@click.option("--manifest", "manifest", default=None,
+              help="JSON {test id: coverage file (or a list)}: one test's coverage per file, in LCOV, "
+                   "Cobertura XML or Go coverprofile format (told apart by content).")
+@click.option("--go-profiles", "go_profiles", default=None, hidden=True,
+              help="Same as --manifest (kept for older scripts).")
 @click.option("--order-check", "order_check", default=None,
               help="The same coverage from a second run in another test order (same format). Functions "
                    "whose covering tests differ run once per process (a lazy compile, a cache fill); "
@@ -1046,18 +1049,22 @@ def coverage_group() -> None:
 @click.option("--path", default=None, help="Repository directory. Default: CLAUDE_PROJECT_DIR, else the current directory.")
 @click.option("--graph-name", default=None, help="Graph to write to. Default: the graph of that repository.")
 @_conn_options
-def coverage_ingest(pytest_json, go_profiles, order_check, path, graph_name, host, port, username, password,
+def coverage_ingest(pytest_json, manifest, go_profiles, order_check, path, graph_name, host, port, username, password,
                     ssl) -> None:
     """Record which functions each test ran: marks test functions (`is_test`, `test_ids`) and replaces
     each test's COVERS edges. Ingest the coverage of the tests you ran; the rest keep theirs."""
     from auryn.core import test_impact
 
-    if bool(pytest_json) == bool(go_profiles):
-        raise click.UsageError("give exactly one of --pytest-json / --go-profiles")
+    manifest = manifest or go_profiles
+    if bool(pytest_json) == bool(manifest):
+        raise click.UsageError("give exactly one of --pytest-json / --manifest")
     root, graph = _repo_graph(path, graph_name, host, port, username, password, ssl)
     read = (lambda f: test_impact.read_pytest_json(f, str(root))) if pytest_json else (
-        lambda f: test_impact.read_go_profiles(f, str(root)))
-    cov = read(pytest_json or go_profiles)
+        lambda f: test_impact.read_coverage_manifest(f, str(root)))
+    try:
+        cov = read(pytest_json or manifest)
+    except (OSError, ValueError) as e:
+        raise click.ClickException(f"couldn't read coverage: {e}") from e
     rep = test_impact.ingest_coverage(graph, cov)
     click.echo(f"{rep.tests} tests: {rep.nodes} test functions, {rep.edges} COVERS edges"
                + (f"; {len(rep.unresolved)} not found in the graph (e.g. {rep.unresolved[0]})" if rep.unresolved else ""))
@@ -1076,8 +1083,16 @@ def coverage_ingest(pytest_json, go_profiles, order_check, path, graph_name, hos
 @click.option("--json", "as_json", is_flag=True, default=False, help="Emit JSON: tests (with reasons), run_all, uncovered.")
 @click.option("--fail-on-uncovered", is_flag=True, default=False,
               help="Exit 2 when the change touches a function no test runs (missing-tests alert).")
+@click.option("--test-list", "test_list", multiple=True,
+              help="The runner's own list of its tests, '-' for stdin: `pytest --collect-only -q`, "
+                   "`go test -list . ./...`, `cargo test -- --list 2>&1`, or one test id per line. "
+                   "Says which functions are tests instead of guessing from names. Repeat it for "
+                   "each runner; languages no list covers are still guessed from names.")
+@click.option("--test-list-format", type=click.Choice(["auto", "pytest", "go", "cargo", "ids"]), default="auto",
+              show_default=True, help="Format of --test-list.")
 @_conn_options
-def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, host, port, username, password, ssl) -> None:
+def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, test_list, test_list_format,
+              host, port, username, password, ssl) -> None:
     """The tests a change needs, from the COVERS edges `auryn coverage ingest` recorded and the call
     graph. Prints one test id per line (feed it to the test runner), or everything with --json."""
     import json as _json
@@ -1105,11 +1120,22 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
     # rev "") when staged, else vs the working tree (None).
     old_rev = base or "HEAD"
     new_rev = head if (base and head) else ("" if staged else None)
+    listed = None
+    for one in test_list:
+        listing = click.get_text_stream("stdin").read() if one == "-" else open(one).read()
+        ids = test_impact.read_test_list(listing, str(root), test_list_format)
+        if not ids:
+            raise click.ClickException(f"--test-list {one} names no tests (format {test_list_format})")
+        listed = (listed or []) + ids
     changed = test_impact.code_changes(diff, read(old_rev), read(new_rev))
-    sel = test_impact.select_tests(graph, changed, source_root=None if (head and base) else str(root))
+    sel = test_impact.select_tests(graph, changed, source_root=None if (head and base) else str(root),
+                                   test_list=listed)
+    if listed is not None and sel.unlisted_tests:
+        click.echo(f"# {len(sel.unlisted_tests)} listed tests have no function in the graph "
+                   f"(e.g. {sel.unlisted_tests[0]}): they run when their file changes", err=True)
     if as_json:
         click.echo(_json.dumps({"tests": sel.tests, "run_all": sel.run_all, "uncovered": sel.uncovered,
-                                "changed": sel.changed}, indent=2))
+                                "changed": sel.changed, "unlisted_tests": sel.unlisted_tests}, indent=2))
     else:
         if sel.run_all:
             click.echo(f"# run every test: {', '.join(sel.run_all)} changed", err=True)

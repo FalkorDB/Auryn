@@ -239,9 +239,18 @@ and cross-service consumers. `--json` for a PR bot; `--fail-on none|any|cross-se
 exits non-zero to gate a merge in CI. `--graph-name` + connection options.
 
 ### `coverage ingest`
-Records which functions each test ran, from a per-test coverage run: `--pytest-json` takes
-`coverage json --show-contexts` output of `pytest --cov --cov-context=test`; `--go-profiles` takes
-a JSON map `{test id: coverprofile}` (each Go test run alone with `-coverpkg=<module>/...`). Marks
+Records which functions each test ran, from a per-test coverage run. Two inputs:
+
+- `--manifest FILE`, any language: a JSON map `{test id: coverage file}` (or a list of files per
+  test), one test's coverage per file, in a standard format: **LCOV** (coverage.py `coverage lcov`,
+  `llvm-cov export -format=lcov`, c8/Istanbul, coverlet), **Cobertura XML**, or a Go coverprofile.
+  The format is read from each file's content, so formats can be mixed; relative file names are
+  taken from the manifest's folder. Each file must hold one test's run: run each test alone (they run
+  in parallel), or reset the counters between tests.
+- `--pytest-json FILE`: `coverage json --show-contexts` of `pytest --cov --cov-context=test`,
+  which records every test of a single run apart.
+
+Marks
 each test's Function/Method node (`is_test`, `test_ids`: the ids the test runner uses) and replaces
 its `COVERS` edges, one to every function or method the test ran. Ingest the coverage of the tests
 you ran; the other tests keep theirs. `COVERS` edges outlive a resync. A test whose run failed keeps
@@ -265,6 +274,15 @@ licence files, `.gitignore`/`.gitattributes` and lint/format configs (`.golangci
 `.pre-commit-config.yaml`, `.flake8`, `ruff.toml`, `.eslintrc*`, ...) select nothing. Prints one
 test id per line, or `--json` with each test's reasons; `--fail-on-uncovered` exits 2 when the change
 touches a function no test runs.
+
+`--test-list FILE` (`-` for stdin) is the runner's own list of its tests, taken in the environment
+that will run them: `pytest --collect-only -q`, `go test -list . ./...` (once per Go module),
+`cargo test -- --list 2>&1`, or one test id per line for any other runner (`--test-list-format`;
+`auto` reads it from the content). With it, a function is a test because the runner lists it, not
+because of its name: a new test is selected under every id the runner gives it (each subclass that
+inherits a test method), a test-named helper is ordinary code, and a listed test with no function in
+the graph (a framework whose tests are not named functions) runs when its file changes. Without it,
+tests are recognised by their names and files.
 
 ---
 

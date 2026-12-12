@@ -107,9 +107,14 @@ def callable_spans(graph) -> dict[str, list[Span]]:
 def _innermost(spans: list[Span], line: int) -> Span | None:
     """The innermost callable executing `line`. A def's own first line runs in its enclosing scope
     (Python defines a nested function there), so a span whose body holds the line wins over one
-    that merely starts on it; a Go function's first block starts on its declaration line."""
+    that merely starts on it; a Go function's first block starts on its declaration line.
+
+    In Python a top-level function's or method's `def` line runs when its module is imported, not
+    when it is called: alone it says nothing about a test (a coverage file from a test run on its
+    own holds every `def` its imports ran). A one-line function's body is on that line, so it keeps
+    it."""
     body = [s for s in spans if s.lo < line <= s.hi]
-    pool = body or [s for s in spans if s.lo <= line <= s.hi]
+    pool = body or [s for s in spans if s.lo <= line <= s.hi and (s.lo == s.hi or not s.path.endswith(".py"))]
     return min(pool, key=lambda s: s.hi - s.lo) if pool else None
 
 
@@ -520,24 +525,286 @@ def read_pytest_json(path: str, repo_root: str) -> dict[str, dict[str, set[int]]
 _GO_BLOCK = re.compile(r"^(.+?):(\d+)\.\d+,(\d+)\.\d+ \d+ (\d+)$")
 
 
-def read_go_profiles(manifest: str, repo_root: str) -> dict[str, dict[str, set[int]]]:
-    """Per-test Go coverage: `manifest` is JSON {runner_id: coverprofile path}, one profile per test
-    (each test run alone with -coverprofile and -coverpkg=<module>/...). A covered block counts its
-    first line; profile paths `<module>/<rel>` are made repo-relative with the module in go.mod."""
-    module = ""
+def _go_module(repo_root: str) -> str:
     gomod = os.path.join(repo_root, "go.mod")
     if os.path.exists(gomod):
         m = re.search(r"^module\s+(\S+)", open(gomod).read(), re.M)
-        module = m.group(1) if m else ""
-    out: dict[str, dict[str, set[int]]] = defaultdict(lambda: defaultdict(set))
-    for runner_id, profile in json.load(open(manifest)).items():
-        for line in open(profile).read().splitlines()[1:]:
+        return m.group(1) if m else ""
+    return ""
+
+
+class _RepoPaths:
+    """Coverage tools name files absolutely, relative to where they ran, or (Go) by import path:
+    each name becomes the repo-relative path the graph uses, or None for a file outside the repo
+    (a dependency, the standard library)."""
+
+    def __init__(self, repo_root: str):
+        self.root = os.path.realpath(repo_root)
+        self.module = _go_module(repo_root)
+        self._cache: dict[tuple[str, tuple[str, ...]], str | None] = {}
+
+    def rel(self, name: str, bases: tuple[str, ...] = ()) -> str | None:
+        key = (name, bases)
+        if key not in self._cache:
+            self._cache[key] = self._rel(name, bases)
+        return self._cache[key]
+
+    def _rel(self, name: str, bases: tuple[str, ...]) -> str | None:
+        if self.module and name.startswith(self.module + "/"):
+            return name[len(self.module) + 1:]
+        if os.path.isabs(name):
+            cands = [name]
+        else:  # relative: to one of the report's own source roots, else to the repo
+            cands = [os.path.join(b if os.path.isabs(b) else os.path.join(self.root, b), name) for b in bases]
+            cands.append(os.path.join(self.root, name))
+        for c in cands:
+            real = os.path.realpath(c)
+            if real.startswith(self.root + os.sep) and (os.path.exists(real) or c is cands[-1]):
+                return os.path.relpath(real, self.root).replace(os.sep, "/")
+        return None
+
+
+def _sniff(text: str) -> str:
+    head = text.lstrip()[:4096]
+    if head.startswith("mode:"):
+        return "go"
+    if head.startswith("<?xml") or "<coverage" in head:
+        return "cobertura"
+    if re.search(r"^(TN|SF):", head, re.M):
+        return "lcov"
+    raise ValueError("unrecognized coverage file (expected LCOV, Cobertura XML or a Go coverprofile)")
+
+
+def read_coverage_file(path: str, paths: _RepoPaths) -> dict[str, set[int]]:
+    """One test's coverage file -- LCOV (`DA:` lines), Cobertura XML (`<line hits>`) or a Go
+    coverprofile, told apart by content -- as {repo-relative path: executed lines}. Files outside
+    the repository are dropped; a Go block counts every line it spans."""
+    text = open(path, encoding="utf-8", errors="replace").read()
+    out: dict[str, set[int]] = defaultdict(set)
+    kind = _sniff(text)
+    if kind == "go":
+        for line in text.splitlines()[1:]:
             m = _GO_BLOCK.match(line)
-            if not m or m.group(4) == "0":
+            if m and m.group(4) != "0":
+                rel = paths.rel(m.group(1))
+                if rel:
+                    out[rel].update(range(int(m.group(2)), int(m.group(3)) + 1))
+    elif kind == "lcov":
+        rel = None
+        for line in text.splitlines():
+            if line.startswith("SF:"):
+                rel = paths.rel(line[3:].strip())
+            elif line.startswith("DA:") and rel:
+                parts = line[3:].split(",")
+                if len(parts) >= 2 and parts[1].strip() not in ("0", "-"):
+                    try:
+                        out[rel].add(int(parts[0]))
+                    except ValueError:
+                        pass
+            elif line.startswith("end_of_record"):
+                rel = None
+    else:
+        import xml.etree.ElementTree as ET
+
+        tree = ET.fromstring(text)
+        bases = tuple((s.text or "").strip() for s in tree.iter("source") if (s.text or "").strip())
+        for cls in tree.iter("class"):
+            rel = paths.rel(cls.get("filename") or "", bases)
+            if not rel:
                 continue
-            rel = m.group(1)[len(module) + 1:] if module and m.group(1).startswith(module + "/") else m.group(1)
-            out[runner_id][rel].update(range(int(m.group(2)), int(m.group(3)) + 1))
+            for ln in cls.iter("line"):
+                try:
+                    if int(ln.get("hits") or 0) > 0:
+                        out[rel].add(int(ln.get("number")))
+                except ValueError:
+                    pass
+    return {k: v for k, v in out.items() if v}
+
+
+def read_coverage_manifest(manifest: str, repo_root: str) -> dict[str, dict[str, set[int]]]:
+    """Per-test coverage from standard coverage files: `manifest` is JSON {test id: coverage file,
+    or a list of them}, one test's run per file (each test run alone, or its counters reset between
+    tests). Files are LCOV, Cobertura XML or Go coverprofiles, in any mix; relative file names are
+    taken from the manifest's own folder. Test ids are the ones the runner knows its tests by."""
+    base = os.path.dirname(os.path.abspath(manifest))
+    paths = _RepoPaths(repo_root)
+    out: dict[str, dict[str, set[int]]] = {}
+    for runner_id, files in json.load(open(manifest)).items():
+        acc: dict[str, set[int]] = defaultdict(set)
+        for f in [files] if isinstance(files, str) else files:
+            for rel, lines in read_coverage_file(os.path.join(base, f), paths).items():
+                acc[rel] |= lines
+        out[runner_id] = dict(acc)
     return out
+
+
+def read_go_profiles(manifest: str, repo_root: str) -> dict[str, dict[str, set[int]]]:
+    """Per-test Go coverage: `manifest` is JSON {runner_id: coverprofile path}, one profile per test
+    (each test run alone with -coverprofile and -coverpkg=<module>/...). Kept for its callers; the
+    same as `read_coverage_manifest`, which reads any standard format."""
+    return read_coverage_manifest(manifest, repo_root)
+
+
+# -- the runner's own test list ---------------------------------------------------------------
+# Asking the runner which tests exist replaces guessing from names: it knows parametrized and
+# inherited tests, skips nothing it would run, and names each test the way it accepts it back.
+_PYTEST_SUMMARY = re.compile(r"^(\d+ tests? collected|no tests (ran|collected))", re.M)
+_GO_PKG_LINE = re.compile(r"^(ok|\?|FAIL)\s+(\S+)(\s|$)")
+_CARGO_RUNNING = re.compile(r"^\s*Running (?:unittests )?(\S+\.rs)(?: \((\S+)\))?")
+_CARGO_TEST = re.compile(r"^(\S+): test$")
+
+
+def _list_format(text: str) -> str:
+    if _CARGO_RUNNING.search(text) or re.search(r"^\S+: test$", text, re.M):
+        return "cargo"
+    if re.search(_GO_PKG_LINE.pattern, text, re.M):
+        return "go"
+    if _PYTEST_SUMMARY.search(text):
+        return "pytest"
+    return "ids"
+
+
+def read_test_list(text: str, repo_root: str, fmt: str = "auto") -> list[str]:
+    """The tests a runner says exist, as runner ids. `text` is the runner's own listing:
+
+      * `pytest --collect-only -q` (`path::Class::test_x[param]` lines);
+      * `go test -list . ./...` (test names, then the `ok <import path>` line of their package):
+        `dir::TestX`;
+      * `cargo test -- --list 2>&1` (`Running <crate root>` lines, then `mod::path::name: test`):
+        `file.rs::inline_mods::name`, the module path followed to the file that defines it;
+      * `ids`: one runner id per line, for any other runner (blank lines and `#` comments skipped).
+
+    `fmt` "auto" tells them apart by content."""
+    fmt = _list_format(text) if fmt == "auto" else fmt
+    lines = text.splitlines()
+    if fmt == "pytest":
+        return [ln.strip() for ln in lines if "::" in ln and not ln.startswith((" ", "\t", "="))]
+    if fmt == "go":
+        module, out, names = _go_module(repo_root), [], []
+        for ln in lines:
+            m = _GO_PKG_LINE.match(ln)
+            if m:
+                pkg = m.group(2)
+                rel = pkg[len(module) + 1:] if module and pkg.startswith(module + "/") else (
+                    "." if pkg == module else pkg)
+                out += [f"{rel}::{n}" for n in names]
+                names = []
+            elif re.fullmatch(r"(Test|Example|Fuzz)\w*", ln.strip()):
+                names.append(ln.strip())
+        return out
+    if fmt == "cargo":
+        return _cargo_ids(lines, repo_root)
+    return [ln.strip() for ln in lines if ln.strip() and not ln.lstrip().startswith("#")]
+
+
+def _crate_dirs(repo_root: str) -> dict[str, list[str]]:
+    """Crate name (as rustc spells it, `-` -> `_`) -> repo-relative package folders."""
+    out: dict[str, list[str]] = defaultdict(list)
+    for dirpath, dirnames, filenames in os.walk(repo_root):
+        dirnames[:] = [d for d in dirnames if d not in ("target", ".git", "node_modules")]
+        if "Cargo.toml" in filenames:
+            m = re.search(r'^\[package\][^\[]*?^name\s*=\s*"([^"]+)"',
+                          open(os.path.join(dirpath, "Cargo.toml"), errors="replace").read(), re.M | re.S)
+            if m:
+                rel = os.path.relpath(dirpath, repo_root).replace(os.sep, "/")
+                out[m.group(1).replace("-", "_")].append("" if rel == "." else rel)
+    return out
+
+
+def _cargo_ids(lines: list[str], repo_root: str) -> list[str]:
+    crates: dict[str, list[str]] | None = None
+    roots: list[str] = []
+    out: list[str] = []
+    for ln in lines:
+        m = _CARGO_RUNNING.match(ln)
+        if m:
+            crate_root, binary = m.group(1), m.group(2) or ""
+            dirs: list[str] = []
+            b = re.match(r"(?:.*/)?([A-Za-z0-9_]+)-[0-9a-f]+$", binary)
+            if b:
+                if crates is None:
+                    crates = _crate_dirs(repo_root)
+                dirs = crates.get(b.group(1), [])
+            if not dirs:  # no crate name: every package with that root file
+                dirs = sorted({os.path.relpath(os.path.dirname(os.path.dirname(os.path.join(dp, f))),
+                                               repo_root).replace(os.sep, "/")
+                               for dp, _, fs in os.walk(repo_root) if "/target" not in dp
+                               for f in fs if os.path.join(dp, f).endswith("/" + crate_root)} or {"."})
+            roots = [os.path.normpath(os.path.join(d, crate_root)).replace(os.sep, "/") for d in dirs]
+            continue
+        t = _CARGO_TEST.match(ln.strip())
+        if t and " - " not in t.group(1) and roots:  # `file - item (line n)` is a doc test
+            *mods, name = t.group(1).split("::")
+            for root in roots:
+                rid = _rust_file_id(repo_root, root, mods, name)
+                if rid:
+                    out.append(rid)
+                    break
+            else:
+                out.append("::".join([roots[0], *mods, name]))
+    return out
+
+
+def _rust_file_id(repo_root: str, root: str, mods: list[str], name: str) -> str | None:
+    """`root::m1::m2::name` with the modules that live in their own file followed there: the id
+    `file.rs::inline_mods::name` the graph's tests are known by. A crate root and `mod.rs` keep
+    their child modules beside them; any other file `x.rs` keeps them in `x/`."""
+    def text(rel):
+        try:
+            return open(os.path.join(repo_root, rel), errors="replace").read()
+        except OSError:
+            return None
+    cur = root
+    if text(cur) is None:
+        return None
+    child_dir = os.path.dirname(cur)
+    inline: list[str] = []
+    for m in mods:
+        body = text(cur) or ""
+        if inline or re.search(rf"^\s*(pub(\([^)]*\))?\s+)?mod\s+{re.escape(m)}\s*\{{", body, re.M):
+            inline.append(m)
+            continue
+        for cand in (os.path.join(child_dir, m + ".rs"), os.path.join(child_dir, m, "mod.rs")):
+            cand = os.path.normpath(cand).replace(os.sep, "/")
+            if text(cand) is not None:
+                cur = cand
+                child_dir = os.path.dirname(cand) if cand.endswith("/mod.rs") else os.path.join(child_dir, m)
+                break
+        else:
+            return None
+    return "::".join([cur, *inline, name])
+
+
+class TestList:
+    """The runner's tests, matched to graph nodes: which tests a node is, and which tests run in a
+    file (by the file the runner names them under, or the file their node is in)."""
+
+    def __init__(self, ids: Iterable[str], resolver: "_TestResolver", spans: dict[str, list[Span]]):
+        self.ids = sorted({_PARAMS.sub("", r) for r in ids})
+        self.by_node: dict[str, set[str]] = defaultdict(set)
+        self.by_file: dict[str, set[str]] = defaultdict(set)
+        self.unresolved: list[str] = []
+        self.suffixes: set[str] = set()  # the languages the list speaks for, by file suffix
+        path_of = {s.id: s.path for ss in spans.values() for s in ss}
+        for rid in self.ids:
+            where = rid.split("::", 1)[0]
+            self.by_file[where].add(rid)
+            node = resolver.resolve(rid)
+            if node is None:
+                self.unresolved.append(rid)
+                continue
+            self.by_node[node].add(rid)
+            if node in path_of:
+                self.by_file[path_of[node]].add(rid)
+                self.suffixes.add(os.path.splitext(path_of[node])[1])
+
+    def covers(self, path: str) -> bool:
+        """Whether the list speaks for this file's language: a repository with several runners may
+        list the tests of only some; the others are still recognised by their names."""
+        return os.path.splitext(path)[1] in self.suffixes
+
+    def in_files(self, files: Iterable[str]) -> list[str]:
+        return sorted({rid for f in files for rid in self.by_file.get(f, ())})
 
 
 # -- selection ---------------------------------------------------------------------------------
@@ -547,6 +814,7 @@ class Selection:
     run_all: list[str] = field(default_factory=list)  # changed paths that force a full run
     uncovered: list[str] = field(default_factory=list)  # changed functions no test runs
     changed: list[str] = field(default_factory=list)  # changed function/method ids
+    unlisted_tests: list[str] = field(default_factory=list)  # runner-listed tests with no graph function
 
     def add(self, runner_ids: Iterable[str] | None, why: str) -> None:
         for rid in runner_ids or ():
@@ -883,13 +1151,18 @@ def _inherited_runner_ids(graph, method_id: str, name: str) -> list[str]:
     return out
 
 
-def _tests_in_files(graph, spans: dict[str, list[Span]], files: Iterable[str]) -> list[str]:
+def _tests_in_files(graph, spans: dict[str, list[Span]], files: Iterable[str],
+                    listed: TestList | None = None) -> list[str]:
     """Runner ids of every test defined or run in `files`, whether or not a coverage run saw it: a
     test skipped in that run, or one whose own body ran no project code (its class's shared setup
     was credited to the test that ran first), has no node marked `is_test`, yet it runs that setup
     -- and a skip guard that comes after the setup turns a broken setup into a failure. Inherited
-    test methods are named under each subclass in those files that does not override them."""
+    test methods are named under each subclass in those files that does not override them. With
+    the runner's own list, its tests in those files, and no guessing."""
     files = sorted(set(files))
+    if listed is not None:
+        rest = [f for f in files if not listed.covers(f)]
+        return listed.in_files(files) + (_tests_in_files(graph, spans, rest) if rest else [])
     out = [rid for f in files for s in spans.get(f, ()) if looks_like_test(s) for rid in [runner_id_for(s)] if rid]
     py = [f for f in files if f.endswith(".py") and _TEST_FILE.search(f)]
     if py:
@@ -994,11 +1267,22 @@ def code_changes(diff_text: str, read_old, read_new) -> dict[str, list[tuple[int
     return keep
 
 
-def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: str | None = None) -> Selection:
+def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: str | None = None,
+                 test_list: Iterable[str] | None = None) -> Selection:
     """See the module docstring. `source_root`, the checkout the diff's new side is in, lets a change
-    to comments outside any function select nothing."""
+    to comments outside any function select nothing. `test_list`, the runner's own list of its tests
+    (`read_test_list`), says which functions are tests instead of their names and files."""
     sel = Selection()
     spans = callable_spans(graph)
+    listed = TestList(test_list, _TestResolver(graph, spans, source_root), spans) if test_list is not None else None
+    if listed is not None:
+        sel.unlisted_tests = listed.unresolved
+        # a test the runner lists but the graph has no function for (a test framework whose tests
+        # are not named functions): it runs when its file changes
+        for path in changed:
+            for rid in listed.by_file.get(path, ()):
+                if rid in listed.unresolved:
+                    sel.add([rid], f"{path} changed")
     changed_spans: dict[str, Span] = {}
     for path, ranges in changed.items():
         file_spans = spans.get(path)
@@ -1013,7 +1297,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                         "MATCH (t:Entity) WHERE t.is_test = true RETURN t.test_ids").result_set:
                     sel.add([r for r in tids or () if r == scope or r.startswith(scope + "/")
                              or r.startswith(scope + "::")], f"{path} changed")
-                sel.add(_tests_in_files(graph, spans, [p for p in spans if p.startswith(scope + "/")]),
+                sel.add(_tests_in_files(graph, spans, [p for p in spans if p.startswith(scope + "/")], listed),
                         f"{path} changed")
             continue
         hits = {(lo, hi): [s for s in file_spans if s.lo <= hi and s.hi >= lo] for lo, hi in ranges}
@@ -1034,7 +1318,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                             {"ids": rows}).result_set:
                         sel.add(tids[0], f"{path}:{lo} outside any function")
                 # tests defined in (or inherited into) a test file whose module-level code changed
-                sel.add(_tests_in_files(graph, spans, [path]), f"{path}:{lo} outside any function")
+                sel.add(_tests_in_files(graph, spans, [path], listed), f"{path}:{lo} outside any function")
     # a test whose last run failed runs again until it passes
     for (tids,) in graph.ro_query("MATCH (t:Entity) WHERE t.is_test = true AND t.last_failed = true "
                                   "RETURN t.test_ids").result_set:
@@ -1057,7 +1341,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             "MATCH (t:Entity) WHERE t.is_test = true RETURN t.test_ids").result_set for tid in tids or ()]
         for fid, files in scoped.items():
             prefixes = tuple(f + "::" for f in files)
-            sel.add([t for t in all_ids if t.startswith(prefixes)] + _tests_in_files(graph, spans, files),
+            sel.add([t for t in all_ids if t.startswith(prefixes)] + _tests_in_files(graph, spans, files, listed),
                     f"shares {changed_spans[fid].name}'s setup with the test that ran it first")
     covered: set[str] = set()
     for fid, tids in _rows(graph, f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(f:Entity {{id: id}}) "
@@ -1073,16 +1357,22 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         is_test, test_ids = props.get(fid, (None, None))
         if is_test:
             sel.add(test_ids, "changed test")
+            if listed is not None:
+                sel.add(listed.by_node.get(fid), "changed test")
             continue
         if fid in in_test_class:
             sel.add(in_test_class[fid], "changed test (method of a test class)")
             continue
-        if s.path.endswith(".rs"):
+        if listed is not None and fid in listed.by_node:
+            sel.add(listed.by_node[fid], "new test")  # every id the runner runs it under
+            continue
+        guess = listed is None or not listed.covers(s.path)
+        if guess and s.path.endswith(".rs"):
             rid = rust_test_id(s.path, _read(source_root, s.path), s.lo, s.name)
             if rid:
                 sel.add([rid], "new test")
                 continue
-        if looks_like_test(s):
+        if guess and looks_like_test(s):
             rid = runner_id_for(s)
             if rid:
                 sel.add([rid], "new test")

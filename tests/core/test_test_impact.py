@@ -457,3 +457,96 @@ def test_an_inherited_test_resolves_by_the_classs_mro(graph, tmp_path):
     assert rep.unresolved == []
     assert graph.query("MATCH (t {is_test: true}) RETURN t.qualified_name").result_set == [
         ["pkg.tests.test_mro.Mid.test_x"]]
+
+
+def test_coverage_manifest_reads_lcov_cobertura_and_go_files(tmp_path):
+    """One test per coverage file, in whichever standard format its tool writes; files outside the
+    repository (dependencies, the standard library) are dropped."""
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "lib.py").write_text("x\n" * 20)
+    (tmp_path / "go.mod").write_text("module example.com/m\n")
+    lcov = tmp_path / "a.info"
+    lcov.write_text(f"TN:\nSF:{tmp_path}/pkg/lib.py\nDA:2,1\nDA:3,0\nDA:5,4\nend_of_record\n"
+                    "SF:/usr/lib/python3/os.py\nDA:1,1\nend_of_record\n")
+    cob = tmp_path / "b.xml"
+    cob.write_text(textwrap.dedent(f"""\
+        <?xml version="1.0" ?>
+        <coverage><sources><source>{tmp_path}/pkg</source></sources><packages><package><classes>
+          <class filename="lib.py"><lines><line number="6" hits="1"/><line number="7" hits="0"/></lines></class>
+        </classes></package></packages></coverage>
+        """))
+    gop = tmp_path / "c.cov"
+    gop.write_text("mode: set\nexample.com/m/a/a.go:3.10,5.2 1 1\n")
+    man = tmp_path / "m.json"
+    man.write_text(json.dumps({"t::a": "a.info", "t::b": str(cob), "t::c": ["c.cov", "a.info"]}))
+    assert test_impact.read_coverage_manifest(str(man), str(tmp_path)) == {
+        "t::a": {"pkg/lib.py": {2, 5}},
+        "t::b": {"pkg/lib.py": {6}},
+        "t::c": {"a/a.go": {3, 4, 5}, "pkg/lib.py": {2, 5}},
+    }
+
+
+def test_the_runners_test_list_in_each_format(tmp_path):
+    (tmp_path / "go.mod").write_text("module example.com/m\n")
+    pytest_out = ("pkg/tests/test_lib.py::test_area\npkg/tests/test_lib.py::TestShapes::test_perimeter[1]\n"
+                  "\n2 tests collected in 0.01s\n")
+    assert test_impact.read_test_list(pytest_out, str(tmp_path)) == [
+        "pkg/tests/test_lib.py::test_area", "pkg/tests/test_lib.py::TestShapes::test_perimeter[1]"]
+    go_out = "TestA\nExampleB\nok  \texample.com/m/a\t0.01s\n?   \texample.com/m/b\t[no test files]\nTestRoot\nok  \texample.com/m\t0.01s\n"
+    assert test_impact.read_test_list(go_out, str(tmp_path)) == ["a::TestA", "a::ExampleB", ".::TestRoot"]
+    # cargo: a module in its own file is followed there; an inline `mod tests {}` stays in the id
+    crate = tmp_path / "crates" / "my-lib"
+    (crate / "src" / "store").mkdir(parents=True)
+    (crate / "Cargo.toml").write_text('[package]\nname = "my-lib"\n')
+    (crate / "src" / "lib.rs").write_text("mod store;\n#[cfg(test)]\nmod tests {\n}\n")
+    (crate / "src" / "store.rs").write_text("mod btree;\n")
+    (crate / "src" / "store" / "btree.rs").write_text("#[cfg(test)]\nmod tests {\n}\n")
+    cargo_out = ("     Running unittests src/lib.rs (target/debug/deps/my_lib-0123abcd)\n"
+                 "tests::top: test\nstore::btree::tests::merge: test\nbench_x: bench\n\n"
+                 "   Doc-tests my_lib\nsrc/lib.rs - f (line 3): test\n")
+    assert test_impact.read_test_list(cargo_out, str(tmp_path)) == [
+        "crates/my-lib/src/lib.rs::tests::top", "crates/my-lib/src/store/btree.rs::tests::merge"]
+    assert test_impact.read_test_list("# a comment\nspec/a.test.js::adds\n\n", str(tmp_path), "ids") == [
+        "spec/a.test.js::adds"]
+
+
+def test_the_runners_list_says_which_functions_are_tests(graph, tmp_path):
+    """With the runner's list, a new test runs under every id the runner gives it (each subclass
+    that inherits it, without walking the class graph); a test-named helper the runner does not
+    collect is code, not a test; a listed test with no function in the graph runs when its file
+    changes."""
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "tests" / "test_lib.py").write_text(
+        TESTS + "\n\nclass TestMore(TestShapes):\n    pass\n\n\ndef test_helper_not_collected():\n    pass\n")
+    repo.git.add(A=True)
+    repo.index.commit("sub", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    listed = ["pkg/tests/test_lib.py::test_area", "pkg/tests/test_lib.py::TestShapes::test_perimeter",
+              "pkg/tests/test_lib.py::TestMore::test_perimeter", "spec/ui.test.js::renders"]
+    sel = test_impact.select_tests(graph, {"pkg/tests/test_lib.py": [(10, 10)]}, test_list=listed)
+    assert sorted(sel.tests) == ["pkg/tests/test_lib.py::TestMore::test_perimeter",
+                                 "pkg/tests/test_lib.py::TestShapes::test_perimeter"]
+    n = len(TESTS.splitlines())
+    helper = test_impact.select_tests(graph, {"pkg/tests/test_lib.py": [(n + 7, n + 8)]}, test_list=listed)
+    assert helper.tests == {} and len(helper.uncovered) == 1
+    assert "pkg/tests/test_lib.py::test_helper_not_collected" in test_impact.select_tests(
+        graph, {"pkg/tests/test_lib.py": [(n + 7, n + 8)]}).tests  # guessed from its name, without the list
+    js = test_impact.select_tests(graph, {"spec/ui.test.js": [(3, 3)]}, test_list=listed)
+    assert "spec/ui.test.js::renders" in js.tests and js.unlisted_tests == ["spec/ui.test.js::renders"]
+
+
+def test_a_list_speaks_only_for_its_own_languages(graph, tmp_path):
+    """A repository with two runners where only one lists its tests: the other language's new tests
+    are still recognised by their names."""
+    root, repo = _repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    (root / "pkg" / "tests" / "test_lib.py").write_text(TESTS + "\n\ndef test_new():\n    pass\n")
+    repo.git.add(A=True)
+    repo.index.commit("t", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    n = len(TESTS.splitlines())
+    sel = test_impact.select_tests(graph, {"pkg/tests/test_lib.py": [(n + 3, n + 4)]},
+                                   test_list=["lib/src/lib.rs::tests::adds"])  # cargo's list only
+    assert "pkg/tests/test_lib.py::test_new" in sel.tests
