@@ -143,6 +143,9 @@ exists (5000 individual MERGE queries: ~2.9s; one batched UNWIND MERGE: ~0.02s).
 Chunked (rather than one query for an arbitrarily large list) to keep any single
 request/response small regardless of how big a sync's delta is."""
 
+_MISSING_CALL_SAMPLE_SIZE = 5
+_MISSING_CALL_FIELD_LIMIT = 240
+
 _WRITE_QUERY_TIMEOUT_MS = 30_000
 """Per-query timeout every write aims for, overriding FalkorDB's server-wide default (the
 `falkordb/falkordb` image ships `TIMEOUT 1000`, i.e. 1s). A single large write batch -- the deep
@@ -235,6 +238,15 @@ def _row_label(row) -> str:
 def _key_label(key: dict) -> str:
     """`id` when the key has one (every node in practice), else the whole key."""
     return repr(key["id"]) if "id" in key else repr(key)
+
+
+def _bounded_call_detail(value: object) -> str | None:
+    """Include only short string ids or paths in diagnostics, never other node or edge data."""
+    if not isinstance(value, str):
+        return None
+    if len(value) > _MISSING_CALL_FIELD_LIMIT:
+        return value[:_MISSING_CALL_FIELD_LIMIT - 1] + "…"
+    return value
 
 
 def _key_has_nul(*keys: dict) -> bool:
@@ -845,10 +857,9 @@ class GraphWriter:
     def merge_edges(self, edges: list[GraphEdge]) -> None:
         """Batched equivalent of merge_edge -- groups by (rel_type, from_label,
         to_label) and issues one UNWIND-based MERGE per chunk instead of one query
-        per edge. Rows whose endpoints don't both exist are silently skipped by the
-        MATCH (same as merge_edge's per-edge no-op), but -- unlike merge_edge --
-        the mismatch is only detected in aggregate (a chunk-level count), so this
-        can't name which specific edge was missing an endpoint."""
+        per edge. Rows whose endpoints don't both exist are skipped by the MATCH.
+        A count mismatch logs the aggregate and, for CALLS, checks a bounded sample
+        of rows whose endpoints are missing after the write."""
         by_group: dict[tuple[str, str, str], list[GraphEdge]] = defaultdict(list)
         for edge in _skip_nul_keys(edges, lambda e: (e.from_key, e.to_key), "edges"):
             by_group[(edge.rel_type, edge.from_label, edge.to_label)].append(edge)
@@ -890,6 +901,43 @@ class GraphWriter:
                     from_label,
                     to_label,
                 )
+                if rel_type == "CALLS":
+                    self._report_missing_call_endpoints(from_label, to_label, from_clause, to_clause, rows, unmatched)
+
+    def _report_missing_call_endpoints(
+        self, from_label: str, to_label: str, from_clause: str, to_clause: str, rows: list[dict], unmatched: int,
+    ) -> None:
+        # Repeat the same labelled key lookups, passing only endpoint keys. A
+        # count mismatch cannot identify a row, and another writer may have
+        # changed the endpoints since the merge. Report only what this read sees.
+        endpoints = [{"i": i, "from_key": row["from_key"], "to_key": row["to_key"]} for i, row in enumerate(rows)]
+        query = (
+            "UNWIND $rows AS row "
+            f"OPTIONAL MATCH (a:{from_label} {{{from_clause}}}) "
+            f"OPTIONAL MATCH (b:{to_label} {{{to_clause}}}) "
+            "WITH row.i AS i, a, b WHERE a IS NULL OR b IS NULL "
+            "WITH i, a, a IS NULL AS source_missing, b IS NULL AS target_missing "
+            "ORDER BY i LIMIT $limit "
+            "OPTIONAL MATCH (a)-[:DEFINES|DEFINED_IN]-(f:File) "
+            "RETURN i, source_missing, target_missing, min(f.path) ORDER BY i"
+        )
+        try:
+            missing = self.ro_query(query, {"rows": endpoints, "limit": min(unmatched, _MISSING_CALL_SAMPLE_SIZE)})
+        except (RedisError, UnicodeEncodeError) as exc:
+            logger.debug("merge_edges: CALLS endpoint check failed (%s)", type(exc).__name__)
+            return
+        for i, source_missing, target_missing, path in missing.result_set:
+            row = endpoints[i]
+            side = "both" if source_missing and target_missing else "source" if source_missing else "target"
+            logger.warning(
+                "merge_edges: CALLS endpoint check (%s -> %s) missing=%s source=%r target=%r source_path=%r",
+                from_label,
+                to_label,
+                side,
+                _bounded_call_detail(row["from_key"].get("id")),
+                _bounded_call_detail(row["to_key"].get("id")),
+                _bounded_call_detail(path),
+            )
 
     def get_property(self, label: str, key: dict, prop_name: str) -> object | None:
         """Single-node, single-property lookup -- e.g. checking a Project node's
