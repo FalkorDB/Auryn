@@ -1306,7 +1306,8 @@ def graph_info(name, as_json, host, port, username, password, ssl) -> None:
     if name not in client.list_graphs():
         raise click.ClickException(f"no graph {name!r}")
     rows = client.select_graph(name).ro_query(
-        "MATCH (p:Project) RETURN p.name, p.commit_sha, p._copied_from, p._copied_from_sha").result_set
+        "MATCH (p:Project) RETURN DISTINCT p.name, p.commit_sha, p._copied_from, p._copied_from_sha "
+        "ORDER BY p.name").result_set  # one Project node per language: show each once
     ttl = client.connection.execute_command("TTL", name)
     info = {"graph": name, "expires_in": None if ttl < 0 else ttl,
             "projects": [{"name": n, "commit": c, "copied_from": f, "copied_from_commit": fc} for n, c, f, fc in rows]}
