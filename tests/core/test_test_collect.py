@@ -137,10 +137,34 @@ def test_cargo_each_test_alone_as_lcov(tmp_path):
     res = test_collect.collect(str(tmp_path))
     assert res.errors == []
     assert sorted(res.listed) == ["src/lib.rs::tests::calls_one", "src/store.rs::tests::calls_two"]
+    # the project's own rustflags survive the coverage build
+    (tmp_path / ".cargo").mkdir()
+    (tmp_path / ".cargo" / "config.toml").write_text("[target.'cfg(all())']\nrustflags = ['--cfg', 'proj']\n")
+    (tmp_path / "src" / "lib.rs").write_text(
+        (tmp_path / "src" / "lib.rs").read_text() + '\n#[cfg(not(proj))]\ncompile_error!("project rustflags lost");\n')
+    again = test_collect.collect(str(tmp_path))
+    assert again.errors == [] and sorted(again.listed) == sorted(res.listed)
     assert 4 in res.coverage["src/lib.rs::tests::calls_one"]["src/lib.rs"]
     assert "src/store.rs" not in res.coverage["src/lib.rs::tests::calls_one"]
     assert 2 in res.coverage["src/store.rs::tests::calls_two"]["src/store.rs"]
     assert res.failed == ["src/store.rs::tests::calls_two"]
+
+
+def test_coverage_flag_keeps_the_projects_own_rustflags(tmp_path):
+    """RUSTFLAGS would REPLACE a project's config rustflags (FalkorDB links only with its
+    --allow-multiple-definition): the coverage flag goes where cargo joins it with them."""
+    from auryn.core import test_collect as tc
+
+    (tmp_path / ".cargo").mkdir()
+    cfg = tmp_path / ".cargo" / "config.toml"
+    home = {"CARGO_HOME": str(tmp_path / "nohome")}
+    cfg.write_text("[target.'cfg(target_os = \"linux\")']\nrustflags = ['-C', 'link-arg=-Wl,--allow-multiple-definition']\n")
+    assert tc._coverage_rustflags(str(tmp_path), home) == (
+        {}, ["--config", "target.'cfg(all())'.rustflags=['-C', 'instrument-coverage']"])
+    cfg.write_text("[build]\nrustflags = ['--cfg', 'x']\n")
+    assert tc._coverage_rustflags(str(tmp_path), home) == ({}, ["--config", "build.rustflags=['-C', 'instrument-coverage']"])
+    assert tc._coverage_rustflags(str(tmp_path), {**home, "RUSTFLAGS": "-D warnings"}) == (
+        {"RUSTFLAGS": "-D warnings -C instrument-coverage"}, [])
 
 
 def test_cargo_binary_that_cannot_start_is_an_error(monkeypatch, tmp_path):

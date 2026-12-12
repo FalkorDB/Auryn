@@ -371,17 +371,62 @@ def _llvm_tool(name: str, cargo: list[str], cwd: str, env: dict) -> str:
     return found
 
 
+_COVERAGE_FLAGS = ["-C", "instrument-coverage"]
+
+
+def _cargo_configs(cwd: str, env: dict[str, str]) -> list[dict]:
+    """The cargo config files cargo reads from `cwd`: each folder up to the root, then CARGO_HOME."""
+    paths, d = [], os.path.abspath(cwd)
+    while True:
+        paths += [os.path.join(d, ".cargo", "config.toml"), os.path.join(d, ".cargo", "config")]
+        parent = os.path.dirname(d)
+        if parent == d:
+            break
+        d = parent
+    home = env.get("CARGO_HOME") or os.path.join(os.path.expanduser("~"), ".cargo")
+    paths += [os.path.join(home, "config.toml"), os.path.join(home, "config")]
+    out = []
+    for p in dict.fromkeys(paths):
+        try:
+            with open(p, "rb") as f:
+                out.append(tomllib.load(f))
+        except (OSError, tomllib.TOMLDecodeError):
+            continue
+    return out
+
+
+def _coverage_rustflags(cwd: str, env: dict[str, str]) -> tuple[dict[str, str], list[str]]:
+    """How to add `-C instrument-coverage` to a cargo build without dropping the project's own
+    rustflags: (environment to set, extra cargo arguments). RUSTFLAGS in the environment REPLACES
+    every config rustflags, so it is only extended when already set. Otherwise the flag goes into
+    the config layer cargo actually uses: rustflags of every matching [target.*] table are joined
+    (an always-true cfg joins them), and [build] rustflags are used only when no target table has
+    any -- there, config layers' arrays merge."""
+    if env.get("CARGO_ENCODED_RUSTFLAGS"):
+        return {"CARGO_ENCODED_RUSTFLAGS": env["CARGO_ENCODED_RUSTFLAGS"] + "\x1f" + "\x1f".join(_COVERAGE_FLAGS)}, []
+    if env.get("RUSTFLAGS"):
+        return {"RUSTFLAGS": f"{env['RUSTFLAGS']} {' '.join(_COVERAGE_FLAGS)}"}, []
+    flags = "[" + ", ".join(f"'{f}'" for f in _COVERAGE_FLAGS) + "]"
+    targeted = any(k.startswith("CARGO_TARGET_") and k.endswith("_RUSTFLAGS") for k in env) or any(
+        isinstance(t, dict) and "rustflags" in t
+        for cfg in _cargo_configs(cwd, env) for t in (cfg.get("target") or {}).values())
+    key = "target.'cfg(all())'.rustflags" if targeted else "build.rustflags"
+    return {}, ["--config", f"{key}={flags}"]
+
+
 def _cargo(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
     cwd = os.path.join(repo_root, r.root)
     cargo = _tool(r, "cargo")
     target = os.path.join(cwd, "target", "auryn-cov")
-    build = cargo + ["test", "--workspace", "--no-run", "--message-format=json", "--target-dir", target]
-    out.commands += ["RUSTFLAGS='-C instrument-coverage' " + shlex.join(build),
+    env = _env(r)
+    cov_env, cov_args = _coverage_rustflags(cwd, env)
+    build = cargo + ["test", "--workspace", "--no-run", "--message-format=json", "--target-dir", target, *cov_args]
+    out.commands += ["".join(f"{k}={shlex.quote(v)} " for k, v in cov_env.items()) + shlex.join(build),
                      "<test binary> --exact <name> --test-threads=1  # per test, LLVM_PROFILE_FILE per test",
                      "llvm-profdata merge -sparse; llvm-cov export -format=lcov  # per test"]
     if dry:
         return
-    env = _env(r, {"RUSTFLAGS": (os.environ.get("RUSTFLAGS", "") + " -C instrument-coverage").strip()})
+    env.update(cov_env)
     log("  building the test binaries with coverage")
     res = _sh(build, cwd, env, None)
     binaries: list[tuple[str, str, str]] = []  # (binary, crate root file (repo-relative), package folder)
