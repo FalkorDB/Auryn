@@ -353,9 +353,12 @@ def _rustc_errors(stdout: str, most: int = 3) -> str:
             continue
         m = msg.get("message") or {}
         if msg.get("reason") == "compiler-message" and m.get("level") == "error" and m.get("rendered"):
-            if m["rendered"] not in errs:
-                errs.append(m["rendered"])
-    return "".join(errs[:most])
+            # a link error renders the whole linker command line: keep its head, not the megabytes
+            lines = [ln if len(ln) < 300 else ln[:200] + " ..." for ln in m["rendered"].splitlines()]
+            text = "\n".join(lines[:40])
+            if text not in errs:
+                errs.append(text)
+    return "\n".join(errs[:most])
 
 
 def _llvm_tool(name: str, cargo: list[str], cwd: str, env: dict) -> str:
@@ -440,7 +443,9 @@ def _cargo(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             pkg_dir = os.path.dirname(msg.get("manifest_path", "")) or cwd
             binaries.append((msg["executable"], src, pkg_dir))
     if res.returncode != 0:  # some binaries may have built: coverage from part of the suite is wrong
-        raise ValueError(f"building the test binaries failed: {_tail(_rustc_errors(res.stdout) + res.stderr)}")
+        rustc = _rustc_errors(res.stdout)
+        raise ValueError("building the test binaries failed: "
+                         + ("\n    " + rustc.replace("\n", "\n    ") + _tail(res.stderr, 5) if rustc else _tail(res.stderr)))
     if not binaries:
         raise ValueError(f"cargo built no test binaries: {_tail(res.stderr)}")
     profdata, llvm_cov = _llvm_tool("llvm-profdata", cargo, cwd, env), _llvm_tool("llvm-cov", cargo, cwd, env)
