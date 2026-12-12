@@ -1042,6 +1042,11 @@ def coverage_group() -> None:
                    "Cobertura XML or Go coverprofile format (told apart by content).")
 @click.option("--go-profiles", "go_profiles", default=None, hidden=True,
               help="Same as --manifest (kept for older scripts).")
+@click.option("--lcov", "lcov", default=None,
+              help="One LCOV file holding every test's coverage, each record named by its test (TN:).")
+@click.option("--test-list", "test_list", multiple=True,
+              help="The runner's own list of its tests (as for `tests-for --test-list`; repeat per runner): "
+                   "marks them as tests, coverage or not, and unmarks tests it no longer lists.")
 @click.option("--order-check", "order_check", default=None,
               help="The same coverage from a second run in another test order (same format). Functions "
                    "whose covering tests differ run once per process (a lazy compile, a cache fill); "
@@ -1049,20 +1054,35 @@ def coverage_group() -> None:
 @click.option("--path", default=None, help="Repository directory. Default: CLAUDE_PROJECT_DIR, else the current directory.")
 @click.option("--graph-name", default=None, help="Graph to write to. Default: the graph of that repository.")
 @_conn_options
-def coverage_ingest(pytest_json, manifest, go_profiles, order_check, path, graph_name, host, port, username, password,
+def coverage_ingest(pytest_json, manifest, go_profiles, lcov, test_list, order_check, path, graph_name, host, port, username, password,
                     ssl) -> None:
     """Record which functions each test ran: marks test functions (`is_test`, `test_ids`) and replaces
     each test's COVERS edges. Ingest the coverage of the tests you ran; the rest keep theirs."""
     from auryn.core import test_impact
 
     manifest = manifest or go_profiles
-    if bool(pytest_json) == bool(manifest):
-        raise click.UsageError("give exactly one of --pytest-json / --manifest")
+    given = [x for x in (pytest_json, manifest, lcov) if x]
+    if len(given) > 1 or not (given or test_list):
+        raise click.UsageError("give one of --pytest-json / --manifest / --lcov, and/or --test-list")
+    if order_check and not given:
+        raise click.UsageError("--order-check needs the coverage it is compared with")
     root, graph = _repo_graph(path, graph_name, host, port, username, password, ssl)
-    read = (lambda f: test_impact.read_pytest_json(f, str(root))) if pytest_json else (
-        lambda f: test_impact.read_coverage_manifest(f, str(root)))
+    if test_list:
+        ids = []
+        for one in test_list:
+            ids += test_impact.read_test_list(click.get_text_stream("stdin").read() if one == "-" else open(one).read(),
+                                              str(root))
+        mrep = test_impact.mark_tests(graph, ids, str(root))
+        click.echo(f"{mrep.marked} test functions marked from the runner's list; {len(mrep.unmarked)} no longer "
+                   f"listed, unmarked" + (f"; {len(mrep.unresolved)} with no function in the graph "
+                                         f"(e.g. {mrep.unresolved[0]})" if mrep.unresolved else ""))
+        if not given:
+            return
+    read = {pytest_json: lambda f: test_impact.read_pytest_json(f, str(root)),
+            manifest: lambda f: test_impact.read_coverage_manifest(f, str(root)),
+            lcov: lambda f: test_impact.read_lcov_tests(f, str(root))}[given[0]]
     try:
-        cov = read(pytest_json or manifest)
+        cov = read(given[0])
     except (OSError, ValueError) as e:
         raise click.ClickException(f"couldn't read coverage: {e}") from e
     rep = test_impact.ingest_coverage(graph, cov)
@@ -1130,12 +1150,18 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
     changed = test_impact.code_changes(diff, read(old_rev), read(new_rev))
     sel = test_impact.select_tests(graph, changed, source_root=None if (head and base) else str(root),
                                    test_list=listed)
+    for rid, fns in sorted(sel.removed_tests.items()):
+        click.echo(f"# removed test {rid} (ran {len(fns)} functions)", err=True)
+    if sel.not_listed:
+        click.echo(f"# {len(sel.not_listed)} selected ids are not in the runner's list, left out "
+                   f"(e.g. {sel.not_listed[0]})", err=True)
     if listed is not None and sel.unlisted_tests:
         click.echo(f"# {len(sel.unlisted_tests)} listed tests have no function in the graph "
                    f"(e.g. {sel.unlisted_tests[0]}): they run when their file changes", err=True)
     if as_json:
         click.echo(_json.dumps({"tests": sel.tests, "run_all": sel.run_all, "uncovered": sel.uncovered,
-                                "changed": sel.changed, "unlisted_tests": sel.unlisted_tests}, indent=2))
+                                "changed": sel.changed, "unlisted_tests": sel.unlisted_tests,
+                                "removed_tests": sel.removed_tests, "not_listed": sel.not_listed}, indent=2))
     else:
         if sel.run_all:
             click.echo(f"# run every test: {', '.join(sel.run_all)} changed", err=True)

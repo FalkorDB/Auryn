@@ -8,6 +8,7 @@ import json
 import textwrap
 
 import git
+import pytest
 
 from auryn.core import ingest, test_impact
 from auryn.core.graph_client import GraphWriter
@@ -550,3 +551,76 @@ def test_a_list_speaks_only_for_its_own_languages(graph, tmp_path):
     sel = test_impact.select_tests(graph, {"pkg/tests/test_lib.py": [(n + 3, n + 4)]},
                                    test_list=["lib/src/lib.rs::tests::adds"])  # cargo's list only
     assert "pkg/tests/test_lib.py::test_new" in sel.tests
+
+
+def _commit(repo, msg):
+    repo.git.add(A=True)
+    repo.index.commit(msg, author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+
+
+def test_the_runners_list_marks_tests_in_the_graph(graph, tmp_path):
+    """Listed functions are marked as tests with no coverage at all; a function marked before that
+    the runner no longer lists stops being a test and loses its COVERS edges."""
+    root, _ = _repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    rep = test_impact.mark_tests(graph, ["pkg/tests/test_lib.py::test_area"], str(root))
+    assert (rep.marked, rep.unmarked) == (1, ["pkg/tests/test_lib.py::TestShapes::test_perimeter"])
+    assert sorted(graph.query("MATCH (t) WHERE t.is_test = true RETURN t.name").result_set) == [["test_area"]]
+    assert _covers(graph) == [["test_area", "area"], ["test_area", "helper"]]
+    # marked without coverage: an edit to it selects it
+    test_impact.mark_tests(graph, ["pkg/tests/test_lib.py::test_area",
+                                   "pkg/tests/test_lib.py::TestShapes::test_perimeter"], str(root))
+    sel = test_impact.select_tests(graph, {"pkg/tests/test_lib.py": [(10, 10)]})
+    assert list(sel.tests) == ["pkg/tests/test_lib.py::TestShapes::test_perimeter"]
+
+
+def test_a_renamed_or_deleted_test_is_reported_with_the_code_it_leaves_untested(graph, tmp_path):
+    """Add, change, rename, delete. A rename is the old test removed and a new one added: the new
+    name runs, the old id is never passed on, and the functions only the removed test ran are
+    flagged until coverage is next ingested."""
+    root, repo = _repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    tests = root / "pkg" / "tests" / "test_lib.py"
+    tests.write_text(TESTS.replace("def test_area():", "def test_area_renamed():"))
+    _commit(repo, "rename")
+    _ingest(graph, root)  # the resync to the change
+    listed = ["pkg/tests/test_lib.py::test_area_renamed", "pkg/tests/test_lib.py::TestShapes::test_perimeter"]
+    sel = test_impact.select_tests(graph, {"pkg/tests/test_lib.py": [(4, 5)]}, test_list=listed)
+    assert list(sel.tests) == ["pkg/tests/test_lib.py::test_area_renamed"]
+    assert list(sel.removed_tests) == ["pkg/tests/test_lib.py::test_area"]
+    assert sorted(i.rsplit(".", 1)[-1] for i in sel.uncovered) == ["area(w,h)", "helper(x)"]
+    # the stamp outlives another resync, and goes once coverage is ingested again
+    _ingest(graph, root)
+    assert list(test_impact.select_tests(graph, {}).removed_tests) == ["pkg/tests/test_lib.py::test_area"]
+    test_impact.ingest_coverage(graph, {"pkg/tests/test_lib.py::test_area_renamed": {"pkg/lib.py": {6}}})
+    assert test_impact.select_tests(graph, {}).removed_tests == {}
+    # deleted: its id is gone from what runs, and reported
+    tests.write_text(tests.read_text().split("class TestShapes")[0])
+    _commit(repo, "delete")
+    _ingest(graph, root)
+    sel = test_impact.select_tests(graph, {"pkg/tests/test_lib.py": [(6, 6)]})
+    assert list(sel.removed_tests) == ["pkg/tests/test_lib.py::TestShapes::test_perimeter"]
+    assert "pkg/tests/test_lib.py::TestShapes::test_perimeter" not in sel.tests
+    assert any(i.endswith("perimeter(w,h)") for i in sel.uncovered)
+
+
+def test_ids_the_runner_does_not_list_are_left_out(graph, tmp_path):
+    root, _ = _repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    sel = test_impact.select_tests(graph, {"pkg/lib.py": [(2, 2), (15, 15)]},
+                                   test_list=["pkg/tests/test_lib.py::test_area"])
+    assert (list(sel.tests), sel.not_listed) == (["pkg/tests/test_lib.py::test_area"],
+                                                 ["pkg/tests/test_lib.py::TestShapes::test_perimeter"])
+
+
+def test_one_lcov_file_with_test_names(tmp_path):
+    (tmp_path / "a.py").write_text("x\n" * 9)
+    f = tmp_path / "all.info"
+    f.write_text("TN:t::one\nSF:a.py\nDA:1,1\nDA:2,0\nend_of_record\nTN:t::two\nSF:a.py\nDA:3,2\nend_of_record\n")
+    assert test_impact.read_lcov_tests(str(f), str(tmp_path)) == {"t::one": {"a.py": {1}}, "t::two": {"a.py": {3}}}
+    f.write_text("TN:\nSF:a.py\nDA:1,1\nend_of_record\n")
+    with pytest.raises(ValueError):
+        test_impact.read_lcov_tests(str(f), str(tmp_path))

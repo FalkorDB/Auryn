@@ -346,7 +346,42 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
         _write(graph, f"UNWIND $pairs AS p MATCH (t:Entity {{id: p[0]}}), (f:Entity {{id: p[1]}}) "
                       f"MERGE (t)-[:{COVERS}]->(f)", {"pairs": chunk})
     report.nodes, report.edges = len(rows), len(pairs)
+    _clear_lost(graph)
     return report
+
+
+def _clear_lost(graph) -> None:
+    _write(graph, "MATCH (n:Entity) WHERE n._lost_tests IS NOT NULL REMOVE n._lost_tests", {})
+
+
+@dataclass
+class MarkReport:
+    marked: int = 0
+    unmarked: list[str] = field(default_factory=list)  # runner ids of nodes the list no longer names
+    unresolved: list[str] = field(default_factory=list)
+
+
+def mark_tests(graph, runner_ids: Iterable[str], source_root: str | None = None) -> MarkReport:
+    """Mark the functions the runner lists (`read_test_list`) as tests -- `is_test`, `test_ids` --
+    coverage or not. In the languages the list speaks for, a function marked before but no longer
+    listed (renamed, deleted, disabled, or a helper once taken for a test) stops being a test and
+    loses its COVERS edges; tests of other languages are left as they are."""
+    spans = callable_spans(graph)
+    listed = TestList(runner_ids, _TestResolver(graph, spans, source_root), spans)
+    rep = MarkReport(marked=len(listed.by_node), unresolved=listed.unresolved)
+    rows = [{"id": n, "test_ids": sorted(r)} for n, r in listed.by_node.items()]
+    for chunk in _chunks(rows):
+        _write(graph, "UNWIND $rows AS r MATCH (t:Entity {id: r.id}) SET t.is_test = true, t.test_ids = r.test_ids",
+               {"rows": chunk})
+    path_of = {sp.id: sp.path for ss in spans.values() for sp in ss}
+    stale = [(nid, tids) for nid, tids in graph.ro_query(
+        "MATCH (t:Entity) WHERE t.is_test = true RETURN t.id, t.test_ids").result_set
+        if nid not in listed.by_node and nid in path_of and listed.covers(path_of[nid])]
+    for chunk in _chunks([nid for nid, _ in stale]):
+        _write(graph, f"UNWIND $ids AS id MATCH (t:Entity {{id: id}}) OPTIONAL MATCH (t)-[c:{COVERS}]->() "
+                      "DELETE c REMOVE t.is_test, t.test_ids, t.last_failed", {"ids": chunk})
+    rep.unmarked = sorted(r for _, tids in stale for r in tids or ())
+    return rep
 
 
 def _write(graph, cypher: str, params: dict) -> None:
@@ -416,6 +451,7 @@ class CoverageSnapshot:
     where: dict[str, tuple[str, str]] = field(default_factory=dict)  # node id -> (file, name)
     order_dependent: set[str] = field(default_factory=set)  # see mark_order_dependent
     order_scope: dict[str, list[str]] = field(default_factory=dict)
+    lost: dict[str, list[str]] = field(default_factory=dict)  # function id -> removed tests that ran it
 
 
 def snapshot_coverage(graph) -> CoverageSnapshot:
@@ -437,6 +473,8 @@ def snapshot_coverage(graph) -> CoverageSnapshot:
             "MATCH (n:Entity) WHERE n._order_dependent = true RETURN n.id").result_set}
         snap.order_scope = dict(graph.ro_query(
             "MATCH (n:Entity) WHERE n._order_scope IS NOT NULL RETURN n.id, n._order_scope").result_set)
+        snap.lost = {i: list(v or []) for i, v in graph.ro_query(
+            "MATCH (n:Entity) WHERE n._lost_tests IS NOT NULL RETURN n.id, n._lost_tests").result_set}
     return snap
 
 
@@ -444,10 +482,15 @@ def restore_coverage(graph, snap: CoverageSnapshot) -> None:
     """Re-mark tests and re-add COVERS edges lost since `snap`. A node the resync rebuilt under a
     new id -- a signature is part of some languages' ids, so changing it renames the node -- is
     the one function of the same name left in the same file; a function the change removed keeps
-    no coverage."""
+    no coverage.
+
+    A test the resync removed (deleted, or renamed: the new name is a new test) leaves its runner ids
+    on the functions it ran, as `_lost_tests`, until coverage is next ingested: `select_tests`
+    reports them, and the functions no test runs any more."""
     if not snap.tests:
         return
-    ids = sorted(set(snap.tests) | {f for _, f in snap.edges} | snap.order_dependent | set(snap.order_scope))
+    ids = sorted(set(snap.tests) | {f for _, f in snap.edges} | snap.order_dependent | set(snap.order_scope)
+                 | set(snap.lost))
     alive = set()
     for chunk in _chunks(ids, 2000):
         alive |= {r[0] for r in graph.ro_query("UNWIND $ids AS id MATCH (n:Entity {id: id}) RETURN n.id",
@@ -479,6 +522,15 @@ def restore_coverage(graph, snap: CoverageSnapshot) -> None:
     for chunk in _chunks([{"id": remap.get(n, n), "files": fs} for n, fs in snap.order_scope.items()]):
         _write(graph, "UNWIND $rows AS r MATCH (n:Entity {id: r.id}) WHERE n._order_scope IS NULL "
                       "SET n._order_scope = r.files", {"rows": chunk})
+    removed = {t for t in snap.tests if t not in alive and t not in remap}
+    lost: dict[str, set[str]] = defaultdict(set)
+    for f, rids in snap.lost.items():
+        lost[remap.get(f, f)].update(rids)
+    for t, f in snap.edges:
+        if t in removed:
+            lost[remap.get(f, f)].update(snap.tests[t])
+    for chunk in _chunks([{"id": f, "lost": sorted(r)} for f, r in lost.items()]):
+        _write(graph, "UNWIND $rows AS r MATCH (n:Entity {id: r.id}) SET n._lost_tests = r.lost", {"rows": chunk})
     missing = [list(e) for e in {(remap.get(t, t), remap.get(f, f)) for t, f in snap.edges} - now]
     for chunk in _chunks(missing):
         _write(graph, f"UNWIND $pairs AS p MATCH (t:Entity {{id: p[0]}}), (f:Entity {{id: p[1]}}) "
@@ -619,6 +671,31 @@ def read_coverage_file(path: str, paths: _RepoPaths) -> dict[str, set[int]]:
                 except ValueError:
                     pass
     return {k: v for k, v in out.items() if v}
+
+
+def read_lcov_tests(path: str, repo_root: str) -> dict[str, dict[str, set[int]]]:
+    """Per-test coverage in one standard LCOV file: each record's `TN:` names the test it is from
+    (`lcov --test-name`, `genhtml`'s per-test view). Records without a test name are refused: they
+    say nothing about which test ran what."""
+    paths = _RepoPaths(repo_root)
+    out: dict[str, dict[str, set[int]]] = defaultdict(lambda: defaultdict(set))
+    tn, rel, unnamed = "", None, 0
+    for line in open(path, encoding="utf-8", errors="replace"):
+        line = line.rstrip("\n")
+        if line.startswith("TN:"):
+            tn = line[3:].strip()
+        elif line.startswith("SF:"):
+            rel = paths.rel(line[3:].strip())
+            unnamed += not tn
+        elif line.startswith("DA:") and rel and tn:
+            parts = line[3:].split(",")
+            if len(parts) >= 2 and parts[1].strip() not in ("0", "-") and parts[0].isdigit():
+                out[tn][rel].add(int(parts[0]))
+        elif line.startswith("end_of_record"):
+            rel = None
+    if unnamed and not out:
+        raise ValueError(f"{path}: LCOV records carry no test name (TN:); use a manifest instead")
+    return {t: dict(v) for t, v in out.items()}
 
 
 def read_coverage_manifest(manifest: str, repo_root: str) -> dict[str, dict[str, set[int]]]:
@@ -815,6 +892,8 @@ class Selection:
     uncovered: list[str] = field(default_factory=list)  # changed functions no test runs
     changed: list[str] = field(default_factory=list)  # changed function/method ids
     unlisted_tests: list[str] = field(default_factory=list)  # runner-listed tests with no graph function
+    removed_tests: dict[str, list[str]] = field(default_factory=dict)  # runner id -> functions it ran
+    not_listed: list[str] = field(default_factory=list)  # selected ids the runner's list does not have
 
     def add(self, runner_ids: Iterable[str] | None, why: str) -> None:
         for rid in runner_ids or ():
@@ -1163,7 +1242,10 @@ def _tests_in_files(graph, spans: dict[str, list[Span]], files: Iterable[str],
     if listed is not None:
         rest = [f for f in files if not listed.covers(f)]
         return listed.in_files(files) + (_tests_in_files(graph, spans, rest) if rest else [])
-    out = [rid for f in files for s in spans.get(f, ()) if looks_like_test(s) for rid in [runner_id_for(s)] if rid]
+    marked = [r for tids in _rows(graph, "UNWIND $ids AS id MATCH (t:Entity {id: id}) WHERE t.is_test = true "
+                                         "RETURN t.test_ids", [sp.id for f in files for sp in spans.get(f, ())])
+              for r in tids[0] or ()]
+    out = marked + [rid for f in files for s in spans.get(f, ()) if looks_like_test(s) for rid in [runner_id_for(s)] if rid]
     py = [f for f in files if f.endswith(".py") and _TEST_FILE.search(f)]
     if py:
         own: dict[tuple[str, str], set[str]] = defaultdict(set)
@@ -1319,13 +1401,23 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                         sel.add(tids[0], f"{path}:{lo} outside any function")
                 # tests defined in (or inherited into) a test file whose module-level code changed
                 sel.add(_tests_in_files(graph, spans, [path], listed), f"{path}:{lo} outside any function")
+    # tests the change removed (deleted or renamed), and the functions no test runs any more
+    lost_fns: dict[str, list[str]] = dict(graph.ro_query(
+        "MATCH (n:Entity) WHERE n._lost_tests IS NOT NULL RETURN n.id, n._lost_tests").result_set)
+    if lost_fns:
+        for fid, rids in lost_fns.items():
+            for r in rids or ():
+                sel.removed_tests.setdefault(r, []).append(fid)
+        still = {r[0] for r in _rows(graph, f"UNWIND $ids AS id MATCH ()-[:{COVERS}]->(f:Entity {{id: id}}) "
+                                            "RETURN DISTINCT f.id", list(lost_fns))}
+        sel.uncovered += sorted(f for f in lost_fns if f not in still)
     # a test whose last run failed runs again until it passes
     for (tids,) in graph.ro_query("MATCH (t:Entity) WHERE t.is_test = true AND t.last_failed = true "
                                   "RETURN t.test_ids").result_set:
         sel.add(tids, "failed last run")
     sel.changed = sorted(changed_spans)
     if not changed_spans:
-        return sel
+        return _drop_unlisted(sel, listed)
     ids = list(changed_spans)
     props = dict((r[0], (r[1], r[2])) for r in graph.ro_query(
         "UNWIND $ids AS id MATCH (n:Entity {id: id}) RETURN n.id, n.is_test, n.test_ids", {"ids": ids}).result_set)
@@ -1393,4 +1485,19 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             sel.add(tids, f"reaches {s.name} over CALLS")
         if not reached:
             sel.uncovered.append(fid)
+    return _drop_unlisted(sel, listed)
+
+
+def _drop_unlisted(sel: Selection, listed: TestList | None) -> Selection:
+    """An id the runner's own list does not have (a test since renamed or deleted, a class the
+    runner does not collect) is not passed on: the runner would refuse it. Only in the languages the
+    list speaks for; such ids are reported."""
+    if listed is None:
+        return sel
+    known = set(listed.ids)
+    for rid in list(sel.tests):
+        where = rid.split("::", 1)[0]
+        if rid not in known and _PARAMS.sub("", rid) not in known and listed.covers(where):
+            sel.not_listed.append(rid)
+            del sel.tests[rid]
     return sel

@@ -249,6 +249,12 @@ Records which functions each test ran, from a per-test coverage run. Two inputs:
   in parallel), or reset the counters between tests.
 - `--pytest-json FILE`: `coverage json --show-contexts` of `pytest --cov --cov-context=test`,
   which records every test of a single run apart.
+- `--lcov FILE`: one standard LCOV file holding every test, each record named by its test in
+  `TN:` (as `lcov --test-name` writes it): no manifest needed.
+- `--test-list FILE` (repeatable, one per runner; same formats as `tests-for --test-list`): marks
+  the functions the runner lists as tests, whether or not coverage saw them, and unmarks those it
+  no longer lists in its languages (renamed, deleted, disabled), dropping their COVERS edges. Can be
+  given alone.
 
 Marks
 each test's Function/Method node (`is_test`, `test_ids`: the ids the test runner uses) and replaces
@@ -282,7 +288,12 @@ that will run them: `pytest --collect-only -q`, `go test -list . ./...` (once pe
 because of its name: a new test is selected under every id the runner gives it (each subclass that
 inherits a test method), a test-named helper is ordinary code, and a listed test with no function in
 the graph (a framework whose tests are not named functions) runs when its file changes. Without it,
-tests are recognised by their names and files.
+tests are recognised by their names and files. An id the runner's list does not have is left out (`not_listed` in
+`--json`): the runner would refuse it.
+
+A test the change removes -- deleted, or renamed (the new name is a new test) -- is reported
+(`removed_tests`: its id and the functions it ran) once the graph is resynced to the change, and
+the functions no test runs any more join `uncovered`, until coverage is next ingested.
 
 ---
 
