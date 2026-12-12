@@ -275,7 +275,34 @@ or whose own body ran no project code (they still run the setup). Code that runs
 process (a lazy compile, a cache fill, a singleton's setup) is credited to tests in different files:
 a change to it selects every test.
 
-### `tests-for`
+### `coverage collect`
+Runs the whole test suite with each test's coverage recorded apart, then ingests it (tests marked,
+`COVERS` edges, which tests failed): no coverage files to produce or name. Run it where the suite
+normally runs (its dependencies installed), on the commit the graph is at. Runners come from
+`.auryn/tests.toml` when the repository has one, else are detected: **pytest** (a pytest
+configuration or a top-level `conftest.py`; one run with per-test contexts), **Go** (every
+`go.mod`; each package's test binary built once, each test run alone), **Cargo** (a workspace or
+package; test binaries built once with `-C instrument-coverage` in `target/auryn-cov`, each test run
+alone and exported as LCOV; needs `rustup component add llvm-tools`). Tests run in parallel
+(`--jobs`, default the CPU count). `--dry-run` shows the runners and commands and runs nothing;
+`--runner NAME` runs only that one. Nothing is ingested when a configured runner lists no tests or
+most of a runner's tests fail: that is the wrong environment, and wrong coverage is worse than none.
+
+`.auryn/tests.toml` names the runners itself, for harnesses no build file reveals:
+
+```toml
+[[runner]]
+name = "flow"
+kind = "command"                         # or pytest | go | cargo (then `command` replaces the tool)
+root = "tests/flow"
+list = "python -m RLTest --list"         # prints one test id per line
+run = "./run_one.sh {id} {coverage_out}" # runs one test, writes its coverage (lcov | cobertura | go)
+format = "lcov"
+jobs = 4
+timeout = 600
+```
+
+
 The tests a diff needs (same `--base/--head/--staged` as `impact`): tests that `COVERS` a changed
 function, changed and new tests, the tests known to run the nearest callers of a changed function
 no coverage has seen, the tests of a file whose module-level code changed, and the tests under the

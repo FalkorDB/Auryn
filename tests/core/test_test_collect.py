@@ -1,0 +1,143 @@
+"""`auryn coverage collect` (core/test_collect.py): runner detection and real per-test collection
+on tiny projects, one per runner kind (each skipped when its toolchain is missing)."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+import textwrap
+
+import pytest
+
+from auryn.core import test_collect
+
+
+def _write(root, files):
+    for rel, text in files.items():
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(textwrap.dedent(text))
+
+
+def test_detection_from_build_files(tmp_path):
+    _write(tmp_path, {
+        "pyproject.toml": "[tool.pytest.ini_options]\naddopts = '-q'\n",
+        "sub/pytest.ini": "[pytest]\n",                      # under the root config: same runner
+        "go.mod": "module example.com/m\n", "exp/go.mod": "module example.com/m/exp\n",
+        "Cargo.toml": "[workspace]\nmembers = ['a']\n", "a/Cargo.toml": "[package]\nname = 'a'\n",
+        "node_modules/x/go.mod": "module x\n",               # dependencies are not the project's
+    })
+    got = [(r.name, r.kind, r.root) for r in test_collect.detect(str(tmp_path))]
+    assert got == [("pytest", "pytest", ""), ("go", "go", ""), ("cargo", "cargo", ""), ("go:exp", "go", "exp")]
+
+
+def test_the_config_file_replaces_detection(tmp_path):
+    _write(tmp_path, {"go.mod": "module m\n", ".auryn/tests.toml": """\
+        [[runner]]
+        name = "flow"
+        root = "tests/flow"
+        list = "printf 'a\\\\nb\\\\n'"
+        run = "true"
+        jobs = 2
+    """})
+    (r,) = test_collect.runners(str(tmp_path))
+    assert (r.name, r.kind, r.root, r.jobs) == ("flow", "command", "tests/flow", 2)
+    _write(tmp_path, {".auryn/tests.toml": "[[runner]]\nkind = 'command'\n"})
+    with pytest.raises(ValueError):
+        test_collect.runners(str(tmp_path))
+
+
+def test_a_command_runner_runs_each_test_and_reads_its_coverage(tmp_path):
+    _write(tmp_path, {
+        "lib.py": "a = 1\nb = 2\n",
+        "run_one.sh": """\
+            #!/bin/sh
+            # writes LCOV saying test $1 ran line 1 (t1) or 2 (t2); t2 fails
+            n=$(echo "$1" | tr -dc 0-9)
+            printf 'SF:lib.py\\nDA:%s,1\\nend_of_record\\n' "$n" > "$2"
+            [ "$n" = 1 ]
+        """,
+        ".auryn/tests.toml": """\
+            [[runner]]
+            name = "custom"
+            list = "printf 't1\\\\nt2\\\\n'"
+            run = "sh run_one.sh {id} {coverage_out}"
+        """,
+    })
+    res = test_collect.collect(str(tmp_path))
+    assert (res.listed, res.failed, res.errors) == (["t1", "t2"], ["t2"], [])
+    assert res.coverage == {"t1": {"lib.py": {1}}, "t2": {"lib.py": {2}}}
+
+
+def test_pytest_one_run_with_every_test_apart(tmp_path):
+    pytest.importorskip("pytest_cov")
+    _write(tmp_path, {
+        "pytest.ini": "[pytest]\n",
+        "pkg/__init__.py": "", "pkg/lib.py": "def one():\n    return 1\n\n\ndef two():\n    return 2\n",
+        "tests/test_lib.py": """\
+            from pkg.lib import one, two
+
+
+            def test_one():
+                assert one() == 1
+
+
+            class TestTwo:
+                def test_two(self):
+                    assert two() == 3
+        """,
+    })
+    runner = test_collect.Runner(name="pytest", kind="pytest", root="", command=sys.executable)
+    out = test_collect.Collected()
+    test_collect._pytest(str(tmp_path), runner, out, False, lambda m: None)
+    assert sorted(out.listed) == ["tests/test_lib.py::TestTwo::test_two", "tests/test_lib.py::test_one"]
+    assert out.coverage["tests/test_lib.py::test_one"]["pkg/lib.py"] >= {2}
+    assert 6 in out.coverage["tests/test_lib.py::TestTwo::test_two"]["pkg/lib.py"]
+    assert 2 not in out.coverage["tests/test_lib.py::TestTwo::test_two"]["pkg/lib.py"]
+    assert out.failed == ["tests/test_lib.py::TestTwo::test_two"]
+
+
+@pytest.mark.skipif(not shutil.which("go"), reason="needs go")
+def test_go_each_test_alone_from_one_binary(tmp_path):
+    _write(tmp_path, {
+        "go.mod": "module example.com/m\n\ngo 1.21\n",
+        "lib.go": "package m\n\nfunc One() int {\n\treturn 1\n}\n\nfunc Two() int {\n\treturn 2\n}\n",
+        "lib_test.go": 'package m\n\nimport "testing"\n\nfunc TestOne(t *testing.T) {\n\tif One() != 1 {\n\t\tt.Fatal()\n\t}\n}\n\n'
+                       'func TestTwo(t *testing.T) {\n\tif Two() != 3 {\n\t\tt.Fatal()\n\t}\n}\n',
+        "sub/go.mod": "module example.com/m/sub\n\ngo 1.21\n",
+        "sub/s_test.go": 'package sub\n\nimport "testing"\n\nfunc TestSub(t *testing.T) {}\n',
+    })
+    res = test_collect.collect(str(tmp_path))
+    assert res.errors == []
+    assert sorted(res.listed) == [".::TestOne", ".::TestTwo", "sub::TestSub"]
+    assert res.coverage[".::TestOne"] == {"lib.go": {3, 4, 5}}
+    assert res.coverage[".::TestTwo"] == {"lib.go": {7, 8, 9}}
+    assert res.failed == [".::TestTwo"]
+
+
+def _llvm_tools():
+    if not shutil.which("cargo"):
+        return False
+    sysroot = subprocess.run(["rustc", "--print", "sysroot"], capture_output=True, text=True).stdout.strip()
+    return any(os.path.exists(os.path.join(d, "llvm-cov"))
+               for d in (os.path.join(sysroot, "lib", "rustlib", h, "bin") for h in os.listdir(os.path.join(sysroot, "lib", "rustlib"))))
+
+
+@pytest.mark.skipif(not _llvm_tools(), reason="needs cargo and llvm-tools")
+def test_cargo_each_test_alone_as_lcov(tmp_path):
+    _write(tmp_path, {
+        "Cargo.toml": '[package]\nname = "tiny"\nversion = "0.1.0"\nedition = "2021"\n',
+        "src/lib.rs": "mod store;\n\npub fn one() -> i32 {\n    1\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n"
+                      "    fn calls_one() {\n        assert_eq!(super::one(), 1);\n    }\n}\n",
+        "src/store.rs": "pub fn two() -> i32 {\n    2\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n"
+                        "    fn calls_two() {\n        assert_eq!(super::two(), 3);\n    }\n}\n",
+    })
+    res = test_collect.collect(str(tmp_path))
+    assert res.errors == []
+    assert sorted(res.listed) == ["src/lib.rs::tests::calls_one", "src/store.rs::tests::calls_two"]
+    assert 4 in res.coverage["src/lib.rs::tests::calls_one"]["src/lib.rs"]
+    assert "src/store.rs" not in res.coverage["src/lib.rs::tests::calls_one"]
+    assert 2 in res.coverage["src/store.rs::tests::calls_two"]["src/store.rs"]
+    assert res.failed == ["src/store.rs::tests::calls_two"]

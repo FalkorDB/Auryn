@@ -1,0 +1,449 @@
+"""Collect per-test coverage: run every test a repository's runners list, each test on its own (or,
+for pytest, one run that records every test apart), and return what each test executed and which
+tests failed -- the input of `test_impact.ingest_coverage`.
+
+Meant for the job that runs the full suite on the main branch, in the environment the tests
+normally run in. Runners come from `.auryn/tests.toml` when the repository has one, else they are
+detected from build files:
+
+  * pytest -- a pytest configuration (`pytest.ini`, `[tool.pytest.ini_options]`, `[tool:pytest]`,
+    tox's `[pytest]`) or a top-level `conftest.py`: one run with `--cov-context=test`;
+  * go -- every `go.mod` (a module): each package's test binary is built once with coverage, then
+    each test runs alone (`-test.run '^Name$'`), in parallel;
+  * cargo -- a `Cargo.toml` that is not part of an enclosing workspace: test binaries are built
+    once with `-C instrument-coverage` (in their own target folder), each test runs alone
+    (`--exact`), and its profile is exported as LCOV.
+
+`.auryn/tests.toml`, when present, lists the runners instead (detection is off):
+
+    [[runner]]
+    name = "flow"            # any name
+    kind = "command"         # pytest | go | cargo | command
+    root = "tests/flow"      # folder it runs in, from the repository root
+    list = "python -m RLTest --list"           # prints one test id per line (command only)
+    run = "./run_one.sh {id} {coverage_out}"   # runs one test, writes its coverage file
+    format = "lcov"          # what run writes: lcov | cobertura | go
+    jobs = 4                 # tests at a time (default: CPU count)
+    timeout = 600            # seconds per test
+    env = { FOO = "1" }
+
+`kind = "pytest" | "go" | "cargo"` entries take `root`, `jobs`, `timeout`, `env`, and `command`
+to replace the tool (`"uv run python"`, `"cargo +1.85"`).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import tempfile
+import tomllib
+import xml.etree.ElementTree as ET
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+
+from auryn.core import test_impact
+
+CONFIG = os.path.join(".auryn", "tests.toml")
+_SKIP_DIRS = {".git", "node_modules", "target", "vendor", ".venv", "venv", "__pycache__", "build", "dist", ".tox"}
+
+
+@dataclass
+class Runner:
+    name: str
+    kind: str                       # pytest | go | cargo | command
+    root: str                       # repository-relative folder ("" for the root)
+    command: str | None = None      # replaces the tool: python / go / cargo
+    list: str | None = None         # command runners: prints the test ids
+    run: str | None = None          # command runners: runs {id}, writes {coverage_out}
+    format: str = "lcov"
+    jobs: int = 0
+    timeout: int = 600
+    env: dict[str, str] = field(default_factory=dict)
+    why: str = ""                   # what detected it
+
+    def describe(self) -> str:
+        where = self.root or "."
+        return f"{self.name} ({self.kind}) in {where}" + (f" -- {self.why}" if self.why else "")
+
+
+@dataclass
+class Collected:
+    coverage: dict[str, dict[str, set[int]]] = field(default_factory=dict)  # runner id -> {path: lines}
+    failed: list[str] = field(default_factory=list)
+    listed: list[str] = field(default_factory=list)   # every test the runners list
+    errors: list[str] = field(default_factory=list)   # what went wrong, per runner
+    commands: list[str] = field(default_factory=list)  # what ran (or, dry, would run)
+
+
+# -- detection ---------------------------------------------------------------------------------
+def runners(repo_root: str) -> list[Runner]:
+    """The repository's runners: `.auryn/tests.toml` if it has one, else detected."""
+    cfg = os.path.join(repo_root, CONFIG)
+    if os.path.exists(cfg):
+        with open(cfg, "rb") as f:
+            data = tomllib.load(f)
+        out = []
+        for i, r in enumerate(data.get("runner", [])):
+            kind = r.get("kind", "command")
+            if kind not in ("pytest", "go", "cargo", "command"):
+                raise ValueError(f"{CONFIG}: runner {i}: unknown kind {kind!r}")
+            if kind == "command" and not (r.get("list") and r.get("run")):
+                raise ValueError(f"{CONFIG}: runner {i}: a command runner needs `list` and `run`")
+            out.append(Runner(name=r.get("name", f"{kind}{i}"), kind=kind, root=r.get("root", "").strip("/"),
+                              command=r.get("command"), list=r.get("list"), run=r.get("run"),
+                              format=r.get("format", "lcov"), jobs=int(r.get("jobs", 0)),
+                              timeout=int(r.get("timeout", 600)), env=dict(r.get("env", {})), why=CONFIG))
+        return out
+    return detect(repo_root)
+
+
+def _walk(repo_root: str):
+    for dirpath, dirnames, filenames in os.walk(repo_root):
+        dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS and not d.startswith("."))
+        rel = os.path.relpath(dirpath, repo_root).replace(os.sep, "/")
+        yield ("" if rel == "." else rel), set(filenames)
+
+
+def _read(path: str) -> str:
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def _pytest_config(dirpath: str, files: set[str]) -> str | None:
+    if "pytest.ini" in files:
+        return "pytest.ini"
+    for name, marker in (("pyproject.toml", "[tool.pytest.ini_options]"), ("setup.cfg", "[tool:pytest]"),
+                         ("tox.ini", "[pytest]")):
+        if name in files and marker in _read(os.path.join(dirpath, name)):
+            return f"{marker} in {name}"
+    return None
+
+
+def detect(repo_root: str) -> list[Runner]:
+    """Runners found from build files. A pytest configuration nested under another one belongs to
+    it (pytest's rootdir); a Cargo package inside a workspace belongs to the workspace."""
+    found: list[Runner] = []
+    py_roots: list[str] = []
+    cargo_roots: list[str] = []
+    for rel, files in _walk(repo_root):
+        here = os.path.join(repo_root, rel)
+        under = lambda roots: any(rel == r or rel.startswith(r + "/") or r == "" for r in roots)  # noqa: E731
+        why = _pytest_config(here, files) or ("conftest.py" if "conftest.py" in files and rel == "" else None)
+        if why and not under(py_roots):
+            py_roots.append(rel)
+            found.append(Runner(name="pytest" + (f":{rel}" if rel else ""), kind="pytest", root=rel, why=why))
+        if "go.mod" in files:
+            found.append(Runner(name="go" + (f":{rel}" if rel else ""), kind="go", root=rel, why="go.mod"))
+        if "Cargo.toml" in files and not under(cargo_roots):
+            cargo_roots.append(rel)
+            found.append(Runner(name="cargo" + (f":{rel}" if rel else ""), kind="cargo", root=rel,
+                                why="Cargo.toml" + (" (workspace)" if "[workspace]" in _read(
+                                    os.path.join(here, "Cargo.toml")) else "")))
+    return found
+
+
+# -- running -----------------------------------------------------------------------------------
+def _env(r: Runner, extra: dict[str, str] | None = None) -> dict[str, str]:
+    env = dict(os.environ)
+    env.update(r.env)
+    env.update(extra or {})
+    return env
+
+
+def _sh(cmd: list[str] | str, cwd: str, env: dict, timeout: int | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout,
+                          shell=isinstance(cmd, str), check=False)
+
+
+def _tool(r: Runner, default: str) -> list[str]:
+    return shlex.split(r.command) if r.command else [default]
+
+
+def _prefix(root: str, rid: str) -> str:
+    """A runner-folder-relative id or path -> repository-relative (`.::TestX`, a Go package at
+    the module's root, becomes `<root>::TestX`)."""
+    if not root:
+        return rid
+    if rid == "." or rid.startswith(".::"):
+        return root + rid[1:]
+    return f"{root}/{rid}"
+
+
+def _rebase(cov: dict[str, dict[str, set[int]]], root: str) -> dict[str, dict[str, set[int]]]:
+    """Coverage read relative to a runner's folder -> repository-relative ids and paths."""
+    if not root:
+        return cov
+    return {_prefix(root, t): {_prefix(root, p) if not p.startswith("../") else os.path.normpath(
+        os.path.join(root, p)).replace(os.sep, "/"): ls for p, ls in files.items()} for t, files in cov.items()}
+
+
+def _parallel(fn, items: list, jobs: int) -> list:
+    with ThreadPoolExecutor(max_workers=jobs or os.cpu_count() or 4) as pool:
+        return list(pool.map(fn, items))
+
+
+def collect(repo_root: str, only: list[str] | None = None, dry_run: bool = False, jobs: int = 0,
+            log=lambda msg: None) -> Collected:
+    """Run every runner (or the `only` ones, by name) and gather each test's coverage."""
+    repo_root = os.path.abspath(repo_root)
+    out = Collected()
+    for r in runners(repo_root):
+        if only and r.name not in only:
+            continue
+        if jobs:
+            r.jobs = jobs
+        log(f"{r.describe()}")
+        start = len(out.commands)
+        try:
+            {"pytest": _pytest, "go": _go, "cargo": _cargo, "command": _command}[r.kind](repo_root, r, out, dry_run, log)
+        except (OSError, subprocess.SubprocessError, ValueError) as e:
+            out.errors.append(f"{r.name}: {e}")
+        if dry_run:
+            for cmd in out.commands[start:]:
+                log(f"  $ {cmd}")
+    if not dry_run and not out.listed and not out.errors:
+        out.errors.append("no runner lists any test")
+    return out
+
+
+def _check_runs(r: Runner, listed: int, failed: int, out: Collected) -> None:
+    """A runner that listed nothing, or whose tests nearly all failed, ran in the wrong environment:
+    its coverage would be wrong, so it is an error, not a result."""
+    if listed == 0:
+        if r.why == CONFIG:  # a detected folder with no tests is normal; a configured runner is not
+            out.errors.append(f"{r.name}: the runner lists no tests")
+    elif failed > max(5, listed // 2):
+        out.errors.append(f"{r.name}: {failed} of {listed} tests failed -- is this the environment the tests run in?")
+
+
+# pytest: one run, every test recorded apart (coverage.py dynamic contexts)
+def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
+    cwd = os.path.join(repo_root, r.root)
+    py = _tool(r, "python")
+    listing = py + ["-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider"]
+    def run_cmd(junit):
+        return py + ["-m", "pytest", "-p", "no:cacheprovider", "--cov=.", "--cov-context=test",
+                     "--cov-report=", f"--junitxml={junit}", "-q"]
+    out.commands += [shlex.join(listing), shlex.join(run_cmd("<tmp>/junit.xml"))]
+    if dry:
+        return
+    with tempfile.TemporaryDirectory(prefix="auryn-cov-") as tmp:
+        data, junit, js = os.path.join(tmp, ".coverage"), os.path.join(tmp, "junit.xml"), os.path.join(tmp, "cov.json")
+        run = run_cmd(junit)
+        env = _env(r, {"COVERAGE_FILE": data})
+        lst = _sh(listing, cwd, env, r.timeout)
+        ids = test_impact.read_test_list(lst.stdout, cwd, "pytest")
+        out.listed += [_prefix(r.root, i) for i in ids]
+        log(f"  {len(ids)} tests listed; running them once with per-test contexts")
+        res = _sh(run, cwd, env, None)
+        if not os.path.exists(data):
+            raise ValueError(f"pytest wrote no coverage (is pytest-cov installed?): {res.stderr.strip()[-300:]}")
+        _sh(py + ["-m", "coverage", "json", "-q", "--show-contexts", "-o", js], cwd, env, r.timeout)
+        cov = _rebase(test_impact.read_pytest_json(js, cwd), r.root)
+        failed = [_prefix(r.root, i) for i in _junit_failures(junit, cwd)]
+        out.coverage.update(cov)
+        out.failed += failed
+        _check_runs(r, len(ids), len(failed), out)
+
+
+def _junit_failures(path: str, cwd: str) -> list[str]:
+    """pytest's junit report -> the ids of the tests that failed or errored: classname
+    `pkg.tests.test_x.TestC` + name -> `pkg/tests/test_x.py::TestC::name`, the module part being
+    the longest prefix that is a file."""
+    if not os.path.exists(path):
+        return []
+    out = []
+    for case in ET.parse(path).iter("testcase"):
+        if case.find("failure") is None and case.find("error") is None:
+            continue
+        parts, name = case.get("classname", "").split("."), case.get("name", "")
+        for k in range(len(parts), 0, -1):
+            mod = "/".join(parts[:k]) + ".py"
+            if os.path.exists(os.path.join(cwd, mod)):
+                out.append("::".join([mod, *parts[k:], name]))
+                break
+    return out
+
+
+# go: per package, build the test binary once, then each test alone
+def _go(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
+    cwd = os.path.join(repo_root, r.root)
+    go = _tool(r, "go")
+    module = test_impact._go_module(cwd)
+    listing = go + ["test", "-list", ".", "./..."]
+    out.commands.append(shlex.join(listing))
+    out.commands.append(shlex.join(go + ["test", "-c", "-cover", f"-coverpkg={module}/...", "-o", "<pkg>.test", "./<pkg>"])
+                        + "; <pkg>.test -test.run '^Name$' -test.coverprofile=<file>  # per test")
+    if dry:
+        return
+    env = _env(r)
+    lst = _sh(listing, cwd, env, r.timeout)
+    ids = test_impact.read_test_list(lst.stdout, cwd, "go")
+    out.listed += [_prefix(r.root, i) for i in ids]
+    by_pkg: dict[str, list[str]] = defaultdict(list)
+    for rid in ids:
+        pkg, name = rid.split("::", 1)
+        by_pkg[pkg].append(name)
+    log(f"  {len(ids)} tests in {len(by_pkg)} packages; building each package's test binary once")
+    with tempfile.TemporaryDirectory(prefix="auryn-cov-") as tmp:
+        bins = {}
+        for pkg in by_pkg:
+            b = os.path.join(tmp, re.sub(r"\W", "_", pkg) + ".test")
+            res = _sh(go + ["test", "-c", "-cover", f"-coverpkg={module}/...", "-o", b, "./" + pkg if pkg != "." else "."],
+                      cwd, env, r.timeout)
+            if res.returncode != 0 or not os.path.exists(b):
+                out.errors.append(f"{r.name}: building {pkg} failed: {res.stderr.strip()[-300:]}")
+                continue
+            bins[pkg] = b
+        jobs = [(pkg, name) for pkg, names in by_pkg.items() if pkg in bins for name in names]
+        log(f"  running {len(jobs)} tests, {r.jobs or os.cpu_count()} at a time")
+
+        def one(job):
+            pkg, name = job
+            prof = os.path.join(tmp, f"{re.sub(r'\W', '_', pkg)}.{name}.cov")
+            try:
+                res = _sh([bins[pkg], "-test.run", f"^{re.escape(name)}$", "-test.count=1",
+                           f"-test.coverprofile={prof}"], os.path.join(cwd, pkg), _env(r), r.timeout)
+                ok = res.returncode == 0
+            except subprocess.TimeoutExpired:
+                ok = False
+            return f"{pkg}::{name}", prof, ok
+
+        paths = test_impact._RepoPaths(cwd)
+        failed = 0
+        for rid, prof, ok in _parallel(one, jobs, r.jobs):
+            full = _prefix(r.root, rid)
+            if os.path.exists(prof):
+                cov = test_impact.read_coverage_file(prof, paths)
+                out.coverage[full] = {_prefix(r.root, p): ls for p, ls in cov.items()}
+            if not ok:
+                out.failed.append(full)
+                failed += 1
+        _check_runs(r, len(ids), failed, out)
+
+
+# cargo: build the test binaries once with coverage, then each test alone, exported as LCOV
+def _llvm_tool(name: str, cargo: list[str], cwd: str, env: dict) -> str:
+    rustc = ["rustc", *[a for a in cargo[1:] if a.startswith("+")]]  # `cargo +toolchain` -> `rustc +toolchain`
+    sysroot = _sh([*rustc, "--print", "sysroot"], cwd, env, 60).stdout.strip()
+    host = re.search(r"host: (\S+)", _sh([*rustc, "-vV"], cwd, env, 60).stdout)
+    cand = os.path.join(sysroot, "lib", "rustlib", host.group(1) if host else "", "bin", name)
+    if os.path.exists(cand):
+        return cand
+    found = shutil.which(name)
+    if not found:
+        raise ValueError(f"{name} not found: `rustup component add llvm-tools` (or put {name} on PATH)")
+    return found
+
+
+def _cargo(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
+    cwd = os.path.join(repo_root, r.root)
+    cargo = _tool(r, "cargo")
+    target = os.path.join(cwd, "target", "auryn-cov")
+    build = cargo + ["test", "--workspace", "--no-run", "--message-format=json", "--target-dir", target]
+    out.commands += ["RUSTFLAGS='-C instrument-coverage' " + shlex.join(build),
+                     "<test binary> --exact <name> --test-threads=1  # per test, LLVM_PROFILE_FILE per test",
+                     "llvm-profdata merge -sparse; llvm-cov export -format=lcov  # per test"]
+    if dry:
+        return
+    env = _env(r, {"RUSTFLAGS": (os.environ.get("RUSTFLAGS", "") + " -C instrument-coverage").strip()})
+    log("  building the test binaries with coverage")
+    res = _sh(build, cwd, env, None)
+    binaries: list[tuple[str, str, str]] = []  # (binary, crate root file (repo-relative), package folder)
+    for line in res.stdout.splitlines():
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        if msg.get("reason") == "compiler-artifact" and msg.get("executable") and msg.get("profile", {}).get("test"):
+            src = os.path.relpath(msg["target"]["src_path"], repo_root).replace(os.sep, "/")
+            pkg_dir = os.path.dirname(msg.get("manifest_path", "")) or cwd
+            binaries.append((msg["executable"], src, pkg_dir))
+    if not binaries:
+        raise ValueError(f"cargo built no test binaries: {res.stderr.strip()[-400:]}")
+    profdata, llvm_cov = _llvm_tool("llvm-profdata", cargo, cwd, env), _llvm_tool("llvm-cov", cargo, cwd, env)
+    jobs = []
+    for exe, src, pkg_dir in binaries:
+        lst = _sh([exe, "--list", "--format=terse"], pkg_dir, env, r.timeout)
+        for line in lst.stdout.splitlines():
+            m = re.match(r"^(\S+): test$", line.strip())
+            if m:
+                *mods, name = m.group(1).split("::")
+                rid = test_impact._rust_file_id(repo_root, src, mods, name) or "::".join([src, *mods, name])
+                jobs.append((rid, exe, m.group(1), pkg_dir))
+    out.listed += [j[0] for j in jobs]
+    log(f"  {len(jobs)} tests in {len(binaries)} binaries; running each alone, {r.jobs or os.cpu_count()} at a time")
+    paths = test_impact._RepoPaths(repo_root)
+    with tempfile.TemporaryDirectory(prefix="auryn-cov-") as tmp:
+        def one(k_job):
+            k, (rid, exe, name, pkg_dir) = k_job
+            d = os.path.join(tmp, str(k))
+            os.makedirs(d)
+            try:
+                res = _sh([exe, "--exact", name, "--test-threads=1"], pkg_dir,
+                          _env(r, {"LLVM_PROFILE_FILE": os.path.join(d, "%p-%m.profraw")}), r.timeout)
+                ok = res.returncode == 0
+            except subprocess.TimeoutExpired:
+                ok = False
+            raws = [os.path.join(d, f) for f in os.listdir(d) if f.endswith(".profraw")]
+            if not raws:
+                return rid, {}, ok
+            merged = os.path.join(d, "t.profdata")
+            _sh([profdata, "merge", "-sparse", *raws, "-o", merged], d, env, r.timeout)
+            lcov = _sh([llvm_cov, "export", "-format=lcov", f"-instr-profile={merged}", exe], d, env, r.timeout)
+            f = os.path.join(d, "t.info")
+            with open(f, "w") as fh:
+                fh.write(lcov.stdout)
+            cov = test_impact.read_coverage_file(f, paths) if lcov.stdout.strip() else {}
+            shutil.rmtree(d, ignore_errors=True)
+            return rid, cov, ok
+
+        failed = 0
+        for rid, cov, ok in _parallel(one, list(enumerate(jobs)), r.jobs):
+            out.coverage[rid] = cov
+            if not ok:
+                out.failed.append(rid)
+                failed += 1
+    _check_runs(r, len(jobs), failed, out)
+
+
+# command: the repository says how to list its tests and run one
+def _command(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
+    cwd = os.path.join(repo_root, r.root)
+    out.commands += [r.list, r.run]
+    if dry:
+        return
+    lst = _sh(r.list, cwd, _env(r), r.timeout)
+    ids = test_impact.read_test_list(lst.stdout, cwd, "ids")
+    out.listed += [_prefix(r.root, i) for i in ids]
+    log(f"  {len(ids)} tests listed; running each alone, {r.jobs or os.cpu_count()} at a time")
+    paths = test_impact._RepoPaths(cwd)
+    suffix = {"lcov": ".info", "cobertura": ".xml", "go": ".cov"}.get(r.format, ".out")
+    with tempfile.TemporaryDirectory(prefix="auryn-cov-") as tmp:
+        def one(k_id):
+            k, rid = k_id
+            f = os.path.join(tmp, f"{k}{suffix}")
+            cmd = r.run.replace("{id}", shlex.quote(rid)).replace("{coverage_out}", shlex.quote(f))
+            try:
+                ok = _sh(cmd, cwd, _env(r, {"TMPDIR": tmp}), r.timeout).returncode == 0
+            except subprocess.TimeoutExpired:
+                ok = False
+            cov = test_impact.read_coverage_file(f, paths) if os.path.exists(f) else {}
+            return rid, cov, ok
+
+        failed = 0
+        for rid, cov, ok in _parallel(one, list(enumerate(ids)), r.jobs):
+            full = _prefix(r.root, rid)
+            out.coverage[full] = {_prefix(r.root, p): ls for p, ls in cov.items()}
+            if not ok:
+                out.failed.append(full)
+                failed += 1
+    _check_runs(r, len(ids), failed, out)

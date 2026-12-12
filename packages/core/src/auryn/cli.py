@@ -1094,6 +1094,46 @@ def coverage_ingest(pytest_json, manifest, go_profiles, lcov, test_list, order_c
                    f"{len(flagged['scope'])} are setup shared within test files (a change runs those files' tests)")
 
 
+@coverage_group.command("collect")
+@click.option("--path", default=None, help="Repository directory. Default: CLAUDE_PROJECT_DIR, else the current directory.")
+@click.option("--graph-name", default=None, help="Graph to write to. Default: the graph of that repository.")
+@click.option("--dry-run", is_flag=True, default=False, help="Show the runners found and the commands, run nothing.")
+@click.option("--runner", "only", multiple=True, help="Only this runner (by name, as --dry-run shows it). Repeatable.")
+@click.option("--jobs", default=0, type=int, help="Tests run at a time. Default: the runner's setting, else the CPU count.")
+@_conn_options
+def coverage_collect(path, graph_name, dry_run, only, jobs, host, port, username, password, ssl) -> None:
+    """Run the whole test suite, each test's coverage recorded apart, and ingest it: for the job that
+    runs the suite on the main branch, in the environment the tests run in. Runners come from
+    `.auryn/tests.toml`, else are detected (pytest, Go modules, Cargo workspaces). Records which tests
+    failed (they run again on every change until they pass) and marks every listed test."""
+    import os
+    from pathlib import Path
+
+    from auryn.core import test_collect, test_impact
+
+    root = Path(path or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()).resolve()
+    try:
+        found = test_collect.runners(str(root))
+    except (OSError, ValueError) as e:
+        raise click.ClickException(str(e)) from e
+    if not found:
+        raise click.ClickException(f"no test runner found in {root}: add {test_collect.CONFIG} (see `auryn coverage collect --help`)")
+    log = lambda m: click.echo(m, err=True)  # noqa: E731
+    res = test_collect.collect(str(root), only=list(only) or None, dry_run=dry_run, jobs=jobs, log=log)
+    if dry_run:
+        return
+    if res.errors:
+        for e in res.errors:
+            click.echo(click.style(f"error: {e}", fg="red"), err=True)
+        raise click.ClickException("coverage not ingested: fix the errors above (wrong coverage is worse than none)")
+    _, graph = _repo_graph(str(root), graph_name, host, port, username, password, ssl)
+    mrep = test_impact.mark_tests(graph, res.listed, str(root))
+    rep = test_impact.ingest_coverage(graph, res.coverage, failed=res.failed)
+    click.echo(f"{len(res.listed)} tests listed, {len(res.coverage)} ran, {len(res.failed)} failed; "
+               f"{rep.nodes} test functions, {rep.edges} COVERS edges; {len(mrep.unmarked)} tests no longer listed"
+               + (f"; {len(rep.unresolved)} not found in the graph (e.g. {rep.unresolved[0]})" if rep.unresolved else ""))
+
+
 @cli.command("tests-for")
 @click.option("--base", default=None, help="Base git ref. With --head, diffs base..head; alone, base vs the working tree.")
 @click.option("--head", default=None, help="Head git ref (use with --base).")
