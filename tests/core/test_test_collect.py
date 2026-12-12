@@ -141,3 +141,30 @@ def test_cargo_each_test_alone_as_lcov(tmp_path):
     assert "src/store.rs" not in res.coverage["src/lib.rs::tests::calls_one"]
     assert 2 in res.coverage["src/store.rs::tests::calls_two"]["src/store.rs"]
     assert res.failed == ["src/store.rs::tests::calls_two"]
+
+
+def test_cargo_binary_that_cannot_start_is_an_error(monkeypatch, tmp_path):
+    """A test binary that fails to start lists nothing: that is an error, not zero tests."""
+    import json as _json
+    import subprocess
+
+    from auryn.core import test_collect as tc
+
+    exe = tmp_path / "lib-0123abcd"
+    exe.write_text("#!/bin/sh\necho 'error while loading shared libraries: libomp.so.5' >&2\nexit 127\n")
+    exe.chmod(0o755)
+    msg = {"reason": "compiler-artifact", "executable": str(exe), "profile": {"test": True},
+           "target": {"src_path": str(tmp_path / "src" / "lib.rs")}, "manifest_path": str(tmp_path / "Cargo.toml")}
+    real = tc._sh
+
+    def fake(cmd, cwd, env, timeout=None):
+        if cmd[:2] == ["cargo", "test"]:
+            return subprocess.CompletedProcess(cmd, 0, _json.dumps(msg) + "\n", "")
+        return real(cmd, cwd, env, timeout)
+
+    monkeypatch.setattr(tc, "_sh", fake)
+    monkeypatch.setattr(tc, "_llvm_tool", lambda *a: "true")
+    out = tc.Collected()
+    tc._cargo(str(tmp_path), tc.Runner(name="cargo", kind="cargo", root=""), out, False, lambda *_: None)
+    assert out.listed == []
+    assert len(out.errors) == 1 and "--list failed (exit 127)" in out.errors[0] and "libomp" in out.errors[0]

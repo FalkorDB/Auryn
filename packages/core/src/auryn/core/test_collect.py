@@ -384,6 +384,10 @@ def _cargo(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
     jobs = []
     for exe, src, pkg_dir in binaries:
         lst = _sh([exe, "--list", "--format=terse"], pkg_dir, env, r.timeout)
+        if lst.returncode != 0:  # a binary that can't start lists nothing: say so, don't count zero
+            out.errors.append(f"{r.name}: {os.path.relpath(exe, cwd)} --list failed "
+                              f"(exit {lst.returncode}): {_tail(lst.stderr or lst.stdout)}")
+            continue
         for line in lst.stdout.splitlines():
             m = re.match(r"^(\S+): test$", line.strip())
             if m:
