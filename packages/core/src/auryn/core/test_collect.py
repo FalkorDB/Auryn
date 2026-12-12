@@ -378,6 +378,8 @@ def _cargo(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             src = os.path.relpath(msg["target"]["src_path"], repo_root).replace(os.sep, "/")
             pkg_dir = os.path.dirname(msg.get("manifest_path", "")) or cwd
             binaries.append((msg["executable"], src, pkg_dir))
+    if res.returncode != 0:  # some binaries may have built: coverage from part of the suite is wrong
+        raise ValueError(f"building the test binaries failed: {_tail(res.stderr)}")
     if not binaries:
         raise ValueError(f"cargo built no test binaries: {_tail(res.stderr)}")
     profdata, llvm_cov = _llvm_tool("llvm-profdata", cargo, cwd, env), _llvm_tool("llvm-cov", cargo, cwd, env)
@@ -388,12 +390,16 @@ def _cargo(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             out.errors.append(f"{r.name}: {os.path.relpath(exe, cwd)} --list failed "
                               f"(exit {lst.returncode}): {_tail(lst.stderr or lst.stdout)}")
             continue
+        before = len(jobs)
         for line in lst.stdout.splitlines():
             m = re.match(r"^(\S+): test$", line.strip())
             if m:
                 *mods, name = m.group(1).split("::")
                 rid = test_impact._rust_file_id(repo_root, src, mods, name) or "::".join([src, *mods, name])
                 jobs.append((rid, exe, m.group(1), pkg_dir))
+        listed = len(jobs) - before
+        log(f"    {os.path.relpath(exe, cwd)} ({src}): {listed} tests"
+            + ("" if listed else f"; it printed: {_tail(lst.stdout + lst.stderr, 5)}"))
     out.listed += [j[0] for j in jobs]
     log(f"  {len(jobs)} tests in {len(binaries)} binaries; running each alone, {r.jobs or os.cpu_count()} at a time")
     paths = test_impact._RepoPaths(repo_root)

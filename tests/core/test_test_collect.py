@@ -168,3 +168,20 @@ def test_cargo_binary_that_cannot_start_is_an_error(monkeypatch, tmp_path):
     tc._cargo(str(tmp_path), tc.Runner(name="cargo", kind="cargo", root=""), out, False, lambda *_: None)
     assert out.listed == []
     assert len(out.errors) == 1 and "--list failed (exit 127)" in out.errors[0] and "libomp" in out.errors[0]
+
+
+def test_cargo_failed_build_is_an_error_even_when_some_binaries_built(monkeypatch, tmp_path):
+    """Coverage from the part of a suite that built would be wrong: a failed build is an error."""
+    import json as _json
+    import subprocess
+
+    import pytest
+    from auryn.core import test_collect as tc
+
+    built = _json.dumps({"reason": "compiler-artifact", "executable": str(tmp_path / "fuzz-0123abcd"),
+                         "profile": {"test": True}, "target": {"src_path": str(tmp_path / "fuzz" / "lib.rs")},
+                         "manifest_path": str(tmp_path / "fuzz" / "Cargo.toml")})
+    monkeypatch.setattr(tc, "_sh", lambda cmd, cwd, env, timeout=None: subprocess.CompletedProcess(
+        cmd, 101, built + "\n", "error[E0425]: cannot find value `x`\n"))
+    with pytest.raises(ValueError, match="(?s)building the test binaries failed:.*E0425"):
+        tc._cargo(str(tmp_path), tc.Runner(name="cargo", kind="cargo", root=""), tc.Collected(), False, lambda *_: None)
