@@ -39,6 +39,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import tomllib
 import xml.etree.ElementTree as ET
@@ -227,7 +228,7 @@ def _check_runs(r: Runner, listed: int, failed: int, out: Collected) -> None:
 # pytest: one run, every test recorded apart (coverage.py dynamic contexts)
 def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
     cwd = os.path.join(repo_root, r.root)
-    py = _tool(r, "python")
+    py = _tool(r, shutil.which("python") or shutil.which("python3") or sys.executable)
     listing = py + ["-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider"]
     def run_cmd(junit):
         return py + ["-m", "pytest", "-p", "no:cacheprovider", "--cov=.", "--cov-context=test",
@@ -238,7 +239,7 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
     with tempfile.TemporaryDirectory(prefix="auryn-cov-") as tmp:
         data, junit, js = os.path.join(tmp, ".coverage"), os.path.join(tmp, "junit.xml"), os.path.join(tmp, "cov.json")
         run = run_cmd(junit)
-        env = _env(r, {"COVERAGE_FILE": data})
+        env = _env(r, {"COVERAGE_FILE": data, "PYTHONDONTWRITEBYTECODE": "1"})  # leave the tree clean
         lst = _sh(listing, cwd, env, r.timeout)
         ids = test_impact.read_test_list(lst.stdout, cwd, "pytest")
         out.listed += [_prefix(r.root, i) for i in ids]

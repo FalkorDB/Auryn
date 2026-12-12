@@ -402,6 +402,10 @@ def _graph_of(folder) -> str:
     from auryn.core.app_config import get_repo
     from auryn.core.project import default_graph_name
 
+    import os
+
+    if os.environ.get("AURYN_GRAPH"):  # a CI job pinned to its own graph: never another one
+        return os.environ["AURYN_GRAPH"]
     reg = get_repo(str(folder))
     return reg.graph_name if reg and reg.graph_name else default_graph_name(folder)
 
@@ -1143,6 +1147,9 @@ def coverage_collect(path, graph_name, dry_run, only, jobs, host, port, username
 @click.option("--json", "as_json", is_flag=True, default=False, help="Emit JSON: tests (with reasons), run_all, uncovered.")
 @click.option("--fail-on-uncovered", is_flag=True, default=False,
               help="Exit 2 when the change touches a function no test runs (missing-tests alert).")
+@click.option("--merge-base", "merge_base", default=None,
+              help="Diff from where the branch left this ref (e.g. origin/main): only the branch's own changes, "
+                   "as a pull request shows them. Instead of --base.")
 @click.option("--test-list", "test_list", multiple=True,
               help="The runner's own list of its tests, '-' for stdin: `pytest --collect-only -q`, "
                    "`go test -list . ./...`, `cargo test -- --list 2>&1`, or one test id per line. "
@@ -1151,8 +1158,8 @@ def coverage_collect(path, graph_name, dry_run, only, jobs, host, port, username
 @click.option("--test-list-format", type=click.Choice(["auto", "pytest", "go", "cargo", "ids"]), default="auto",
               show_default=True, help="Format of --test-list.")
 @_conn_options
-def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, test_list, test_list_format,
-              host, port, username, password, ssl) -> None:
+def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, merge_base, test_list,
+              test_list_format, host, port, username, password, ssl) -> None:
     """The tests a change needs, from the COVERS edges `auryn coverage ingest` recorded and the call
     graph. Prints one test id per line (feed it to the test runner), or everything with --json."""
     import json as _json
@@ -1163,6 +1170,11 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
 
     try:
         root, graph = _repo_graph(path, graph_name, host, port, username, password, ssl)
+        if merge_base:
+            if base:
+                raise click.UsageError("give --base or --merge-base, not both")
+            base = subprocess.run(["git", "-C", str(root), "merge-base", merge_base, head or "HEAD"],
+                                  capture_output=True, text=True, check=True).stdout.strip()
         diff = impact_mod.git_diff(str(root), base, head, staged=staged)
     except subprocess.CalledProcessError as e:
         reason = ((e.stderr or "").strip().splitlines() or [str(e)])[0]
@@ -1211,6 +1223,100 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
             click.echo(f"# no test runs {fid}", err=True)
     if fail_on_uncovered and sel.uncovered:
         raise SystemExit(2)
+
+
+def _seconds(text: str) -> int:
+    m = __import__("re").fullmatch(r"(\d+)([smhd]?)", text.strip())
+    if not m:
+        raise click.BadParameter(f"{text!r}: a number of seconds, or with s/m/h/d (7d, 12h)")
+    return int(m.group(1)) * {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
+
+
+@cli.group("graph")
+def graph_group() -> None:
+    """Whole graphs on the backend: copy one for a branch or pull request, expire it, delete it."""
+
+
+@graph_group.command("copy")
+@click.argument("source")
+@click.argument("target")
+@click.option("--expire", "expire", default=None, help="Delete the copy after this long unless refreshed (7d, 12h, seconds).")
+@click.option("--replace", is_flag=True, default=False, help="Replace TARGET if it exists.")
+@_conn_options
+def graph_copy(source, target, expire, replace, host, port, username, password, ssl) -> None:
+    """Copy graph SOURCE to TARGET (GRAPH.COPY: atomic, a consistent snapshot), recording on the copy
+    where it came from and at which commit (`auryn graph info`). Then move the copy to the branch's
+    commit with `auryn sync` (delta sync)."""
+    client = connect_client(_resolve_connection(host, port, username, password, ssl))
+    names = client.list_graphs()
+    if source not in names:
+        raise click.ClickException(f"no graph {source!r}")
+    if target in names:
+        if not replace:
+            raise click.ClickException(f"graph {target!r} exists (--replace to overwrite it)")
+        client.select_graph(target).delete()
+    client.connection.execute_command("GRAPH.COPY", source, target)
+    g = client.select_graph(target)
+    rows = g.query("MATCH (p:Project) SET p._copied_from = $src, p._copied_from_sha = p.commit_sha "
+                   "RETURN p.commit_sha", {"src": source}).result_set
+    if expire:
+        client.connection.execute_command("EXPIRE", target, _seconds(expire))
+    click.echo(f"copied {source} -> {target} at {', '.join(sorted({str(r[0]) for r in rows})) or '?'}"
+               + (f"; expires in {expire}" if expire else ""))
+
+
+@graph_group.command("expire")
+@click.argument("name")
+@click.argument("after")
+@_conn_options
+def graph_expire(name, after, host, port, username, password, ssl) -> None:
+    """Delete graph NAME AFTER this long (7d, 12h, seconds) unless expired again later. Writes do
+    not extend it: refresh it on every run that uses the graph."""
+    client = connect_client(_resolve_connection(host, port, username, password, ssl))
+    if not client.connection.execute_command("EXPIRE", name, _seconds(after)):
+        raise click.ClickException(f"no graph {name!r}")
+    click.echo(f"{name} expires in {after}")
+
+
+@graph_group.command("delete")
+@click.argument("name")
+@click.option("--missing-ok", is_flag=True, default=False, help="No error when the graph does not exist.")
+@_conn_options
+def graph_delete(name, missing_ok, host, port, username, password, ssl) -> None:
+    """Delete graph NAME, all of it."""
+    client = connect_client(_resolve_connection(host, port, username, password, ssl))
+    if name not in client.list_graphs():
+        if missing_ok:
+            return
+        raise click.ClickException(f"no graph {name!r}")
+    client.select_graph(name).delete()
+    click.echo(f"deleted {name}")
+
+
+@graph_group.command("info")
+@click.argument("name")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Emit JSON.")
+@_conn_options
+def graph_info(name, as_json, host, port, username, password, ssl) -> None:
+    """Where graph NAME was copied from and at which commit, the commit it is at now, and when it
+    expires: what a CI job needs to decide whether to copy the default branch's graph again."""
+    import json as _json
+
+    client = connect_client(_resolve_connection(host, port, username, password, ssl))
+    if name not in client.list_graphs():
+        raise click.ClickException(f"no graph {name!r}")
+    rows = client.select_graph(name).ro_query(
+        "MATCH (p:Project) RETURN p.name, p.commit_sha, p._copied_from, p._copied_from_sha").result_set
+    ttl = client.connection.execute_command("TTL", name)
+    info = {"graph": name, "expires_in": None if ttl < 0 else ttl,
+            "projects": [{"name": n, "commit": c, "copied_from": f, "copied_from_commit": fc} for n, c, f, fc in rows]}
+    if as_json:
+        click.echo(_json.dumps(info, indent=2))
+        return
+    click.echo(f"{name}: " + ("no expiry" if ttl < 0 else f"expires in {ttl}s"))
+    for p in info["projects"]:
+        click.echo(f"  {p['name']} at {p['commit']}" + (f", copied from {p['copied_from']} at {p['copied_from_commit']}"
+                                                         if p["copied_from"] else ""))
 
 
 @cli.command("list")

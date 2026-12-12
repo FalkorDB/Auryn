@@ -313,6 +313,9 @@ licence files, `.gitignore`/`.gitattributes` and lint/format configs (`.golangci
 test id per line, or `--json` with each test's reasons; `--fail-on-uncovered` exits 2 when the change
 touches a function no test runs.
 
+`--merge-base REF` diffs from where the branch left `REF` (e.g. `origin/main`): the branch's own
+changes only, as a pull request shows them.
+
 `--test-list FILE` (`-` for stdin) is the runner's own list of its tests, taken in the environment
 that will run them: `pytest --collect-only -q`, `go test -list . ./...` (once per Go module),
 `cargo test -- --list 2>&1`, or one test id per line for any other runner (`--test-list-format`;
