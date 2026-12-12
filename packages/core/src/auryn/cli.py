@@ -1265,6 +1265,29 @@ def graph_copy(source, target, expire, replace, host, port, username, password, 
                + (f"; expires in {expire}" if expire else ""))
 
 
+@graph_group.command("rename")
+@click.argument("source")
+@click.argument("target")
+@click.option("--replace", is_flag=True, default=False, help="Replace TARGET if it exists, in the same atomic step.")
+@_conn_options
+def graph_rename(source, target, replace, host, port, username, password, ssl) -> None:
+    """Rename graph SOURCE to TARGET in one atomic step, dropping any expiry. The way to publish a
+    graph updated on the side: copy TARGET to a staging graph, update the staging graph, then
+    rename it over TARGET -- a reader (`graph copy`) never sees TARGET half-updated."""
+    client = connect_client(_resolve_connection(host, port, username, password, ssl))
+    names = client.list_graphs()
+    if source not in names:
+        raise click.ClickException(f"no graph {source!r}")
+    if target in names and not replace:
+        raise click.ClickException(f"graph {target!r} exists (--replace to overwrite it)")
+    # A staging copy of TARGET was stamped as copied from it; that stamp is meaningless once it IS target.
+    client.select_graph(source).query(
+        "MATCH (p:Project) WHERE p._copied_from = $t REMOVE p._copied_from, p._copied_from_sha", {"t": target})
+    client.connection.execute_command("PERSIST", source)  # RENAME keeps a TTL; the staging one must not survive
+    client.connection.execute_command("RENAME", source, target)
+    click.echo(f"renamed {source} -> {target}")
+
+
 @graph_group.command("expire")
 @click.argument("name")
 @click.argument("after")

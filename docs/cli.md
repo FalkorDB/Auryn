@@ -198,6 +198,19 @@ Delete an ingested repo from the graph — the counter to `ingest`. Give a `<pat
 would be deleted; `--yes` skips the prompt. (Cross-repo references into the removed repo demote to
 placeholders rather than vanish — ADR 0004.)
 
+### `graph copy|rename|expire|delete|info`
+Whole graphs on the backend, for a CI job that gives each branch or pull request a graph of its own.
+`AURYN_GRAPH=<name>` pins every other command to one graph, so a job never reaches another.
+- `graph copy SRC DST [--expire 7d] [--replace]` — an atomic snapshot of `SRC`, recording on the
+  copy where it came from and at which commit. Move it to the branch's commit afterwards
+  (`ingest repo . --ref SHA`: a delta sync).
+- `graph rename SRC DST [--replace]` — atomic; drops any expiry. Publish a graph updated on the side:
+  copy it to a staging graph, update that, then rename it over the original, so a reader never
+  copies it half-updated.
+- `graph expire NAME 7d` — delete it after this long. Writes don't extend it: refresh it each run.
+- `graph delete NAME [--missing-ok]` — when the pull request closes.
+- `graph info NAME [--json]` — its commit, where it was copied from and at which commit, its expiry.
+
 ### `stats`
 How an agent is using the code graph: MCP tool-call counts by operation, error rate, and result
 sizes — visibility into how well the graph is being used. Reads the local usage log only.

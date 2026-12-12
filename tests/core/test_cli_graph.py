@@ -47,6 +47,28 @@ def test_copy_expire_info_delete(monkeypatch, falkordb_connection):
                 falkordb_connection.select_graph(g).delete()
 
 
+def test_staged_update_published_by_rename(monkeypatch, falkordb_connection):
+    """Update main on the side and swap it in: the published graph is never half-updated, and the
+    staging graph's copy marks and expiry don't follow it."""
+    main, stage = f"g_main_{uuid4().hex[:8]}", f"g_stage_{uuid4().hex[:8]}"
+    falkordb_connection.select_graph(main).query("CREATE (:Project {id: 'p', name: 'repo', commit_sha: 'old'})")
+    try:
+        assert _run(monkeypatch, falkordb_connection, "graph", "copy", main, stage, "--expire", "1h").exit_code == 0
+        falkordb_connection.select_graph(stage).query("MATCH (p:Project) SET p.commit_sha = 'new'")
+        assert _run(monkeypatch, falkordb_connection, "graph", "rename", stage, main).exit_code != 0  # exists
+        res = _run(monkeypatch, falkordb_connection, "graph", "rename", stage, main, "--replace")
+        assert res.exit_code == 0, res.output
+        assert stage not in falkordb_connection.list_graphs()
+        info = json.loads(_run(monkeypatch, falkordb_connection, "graph", "info", main, "--json").output)
+        assert info == {"graph": main, "expires_in": None,
+                        "projects": [{"name": "repo", "commit": "new", "copied_from": None, "copied_from_commit": None}]}
+        assert _run(monkeypatch, falkordb_connection, "graph", "rename", stage, main).exit_code != 0  # no source
+    finally:
+        for g in (main, stage):
+            if g in falkordb_connection.list_graphs():
+                falkordb_connection.select_graph(g).delete()
+
+
 def test_auryn_graph_pins_every_default(monkeypatch, tmp_path):
     monkeypatch.setenv("AURYN_GRAPH", "pr-42")
     assert project.default_graph_name(tmp_path) == "pr-42"
