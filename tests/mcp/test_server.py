@@ -90,6 +90,34 @@ def test_locate_finds_seeded_node(falkordb_connection, graph):
     assert result.structured_content["results"][0]["name"] == "TransferEmployee"
 
 
+def test_json_locate_filters_tests_before_applying_limit(falkordb_connection, graph):
+    graph.query(
+        """
+        CREATE (f:File {id:'test-file', path:'tests/probe.rs'})
+        WITH f
+        UNWIND range(0, 104) AS i
+        CREATE (f)-[:DEFINES]->(:Function {id:'test-probe-' + toString(i), name:'probe'})
+        """
+    )
+    graph.query(
+        """
+        CREATE (f:File {id:'source-file', path:'src/probe.rs'})
+               -[:DEFINES]->(:Function {id:'source-probe', name:'probe'})
+        """
+    )
+    server = create_server(falkordb_connection, graph.name)
+    params = {"name": "probe", "kind": "Function", "format": "json", "limit": 1}
+
+    hidden = _call_tool(server, "locate", {**params, "include_tests": False})
+    assert not hidden.is_error
+    assert [n["id"] for n in hidden.structured_content["results"]] == ["source-probe"]
+
+    visible = _call_tool(server, "locate", {**params, "include_tests": True})
+    assert not visible.is_error
+    (result,) = visible.structured_content["results"]
+    assert result["properties"]["file_path"] == "tests/probe.rs"
+
+
 def test_auryn_status_reports_contents(falkordb_connection, graph):
     _seed(graph)
     server = create_server(falkordb_connection, graph.name)

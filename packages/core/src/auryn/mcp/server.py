@@ -437,7 +437,8 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         """Find symbols by name (substring; exact names first), optionally by `kind` (Function, Method, Class, ...). Text: `L<line>  name(signature)` under each file; `format="json"` adds ids and line ranges. For meaning, use search_code."""
         g, gname = _read_graph(graph)
         if _check_format(format):
-            return _json({"graph": gname, "name": name, "kind": kind, "results": gq.locate_nodes(g, kind, name, limit)})
+            results = gq.locate_nodes(g, kind, name, limit, include_tests=include_tests)
+            return _json({"graph": gname, "name": name, "kind": kind, "results": results})
         return _text(g, None, compact.locate, g, name, kind, limit, include_tests=include_tests, budget=budget)
 
     @tool(read_only, "read")

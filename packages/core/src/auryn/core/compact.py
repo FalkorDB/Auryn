@@ -42,6 +42,7 @@ from falkordb.node import Node
 
 from auryn.core import graph_queries as gq
 from auryn.core.graph_client import first_semantic_label
+from auryn.core.graph_queries import is_test
 
 CHARS_PER_TOKEN = 4  # the usual rough yardstick for English/code text
 DEFAULT_BUDGET = 2000  # tokens; about what graphify caps a query answer at
@@ -53,14 +54,6 @@ _TAIL_RESERVE = 220  # room kept for the "+N more" line
 _SITE_CODE_MAX = 90  # a call site's code, clipped
 _SITE_MORE_MAX = 4  # other call lines listed after the first
 
-_TEST_PATH = re.compile(
-    r"(^|/)(tests?|__tests__|testing|e2e|spec|specs)(/|$)"
-    r"|(^|/)test_[^/]*$|(^|/)[^/]*_tests?\.[A-Za-z0-9]+$"
-    r"|\.(test|spec)\.[A-Za-z0-9]+$|(^|/)conftest\.py$"
-    r"|(^|/)[A-Za-z0-9_]*Tests?\.(cs|java|kt|swift|scala)$"
-)
-_TEST_QNAME = re.compile(r"(^|[./:])(tests?|__tests__|conftest)([./:]|$)")
-
 
 class SymbolNotFound(LookupError):
     pass
@@ -69,12 +62,6 @@ class SymbolNotFound(LookupError):
 def budget_chars(budget: int | None) -> int:
     b = DEFAULT_BUDGET if budget is None else int(budget)
     return max(MIN_BUDGET, min(MAX_BUDGET, b)) * CHARS_PER_TOKEN
-
-
-def is_test(path: str | None, qualified_name: str | None) -> bool:
-    if path:
-        return bool(_TEST_PATH.search(path.replace("\\", "/")))
-    return bool(qualified_name and _TEST_QNAME.search(qualified_name))
 
 
 # -- one node -> one line ---------------------------------------------------------------------
