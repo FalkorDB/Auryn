@@ -104,10 +104,11 @@ def test_search_code_lexical_miss_suggests_keywords_and_locate(falkordb_connecti
     assert "locate()" in content["hint"]
 
 
-@pytest.mark.parametrize("vector_index", [False, True])
-def test_search_code_lexical_missing_index_suggests_reindexing(falkordb_connection, graph, vector_index):
-    _seed(graph)
-    if vector_index:
+@pytest.mark.parametrize("index_state", ["empty-graph", "no-index", "vector-only"])
+def test_search_code_lexical_missing_index_suggests_reindexing(falkordb_connection, graph, index_state):
+    if index_state != "empty-graph":
+        _seed(graph)
+    if index_state == "vector-only":
         writer = GraphWriter(graph)
         writer.create_vector_index(writer.SHARED_EMBEDDING_LABEL, writer.EMBEDDING_PROPERTY, 3)
         assert writer.await_indexes(writer.SHARED_EMBEDDING_LABEL)
@@ -145,21 +146,24 @@ def test_search_code_lexical_building_index_suggests_retry(falkordb_connection, 
     assert "re-index" not in content["hint"].lower()
 
 
-def test_search_code_lexical_query_error_is_not_a_keyword_miss(falkordb_connection, graph, monkeypatch):
+@pytest.mark.parametrize("failing_query", ["db.idx.fulltext.queryNodes", "CALL db.indexes()"])
+def test_search_code_lexical_query_error_is_not_a_keyword_miss(
+    falkordb_connection, graph, monkeypatch, failing_query,
+):
     _seed(graph)
     assert build_lexical_index(GraphWriter(graph))
     graph_type = type(falkordb_connection.select_graph(graph.name))
     original = graph_type.ro_query
 
     def ro_query(instance, query, *args, **kwargs):
-        if "db.idx.fulltext.queryNodes" in query:
+        if failing_query in query:
             raise ResponseError("test query error")
         return original(instance, query, *args, **kwargs)
 
     monkeypatch.setattr(graph_type, "ro_query", ro_query)
     server = create_server(falkordb_connection, graph.name)
 
-    content = _call_tool(server, "search_code", {"query": "connect", "mode": "lexical"}).structured_content
+    content = _call_tool(server, "search_code", {"query": "missingkeyword", "mode": "lexical"}).structured_content
 
     assert content["results"] == []
     assert "test query error" in content["hint"]

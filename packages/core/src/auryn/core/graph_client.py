@@ -1219,11 +1219,16 @@ class GraphWriter:
 
     def fulltext_index_status(self) -> str | None:
         """Read the lexical index status, or None if the graph has no lexical index."""
-        rows = self.ro_query(
-            "CALL db.indexes() YIELD label, types, entitytype, status "
-            "WHERE label = $label AND entitytype = 'NODE' RETURN types, status",
-            {"label": self.SHARED_EMBEDDING_LABEL},
-        ).result_set
+        try:
+            rows = self.ro_query(
+                "CALL db.indexes() YIELD label, types, entitytype, status "
+                "WHERE label = $label AND entitytype = 'NODE' RETURN types, status",
+                {"label": self.SHARED_EMBEDDING_LABEL},
+            ).result_set
+        except ResponseError as error:
+            if str(error) == "Invalid graph operation on empty key":
+                return None
+            raise
         for types, status in rows:
             if any("FULLTEXT" in types.get(prop, ()) for prop in self.FULLTEXT_PROPERTIES):
                 return status
