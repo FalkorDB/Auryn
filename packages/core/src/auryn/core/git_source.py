@@ -138,23 +138,45 @@ def clean_git_env() -> dict:
     return env
 
 
+def _local_repo_root(repo_uri: str) -> Path | None:
+    """The repository at local path `repo_uri` (its top folder, or a bare repository's own), or
+    None when `repo_uri` is a URL or a folder that isn't the top of a repository."""
+    if not os.path.isdir(repo_uri):
+        return None
+    try:
+        repo = git.Repo(repo_uri)  # no parent search: a subfolder is not the repository
+    except (git.InvalidGitRepositoryError, git.NoSuchPathError):
+        return None
+    return Path(os.path.realpath(repo.working_tree_dir or repo.git_dir))
+
+
 class GitRepoCache:
-    """Wraps a bare local clone of `repo_uri`, cached under a path derived from
-    the URI itself (so no separate uri-to-path mapping needs to be persisted
-    anywhere)."""
+    """Reads a repository's commits: a local repository in place, from its own object store (a CI
+    checkout, a developer's clone -- no copy to keep in step); anything else through a bare local
+    clone, cached under a path derived from the URI itself (so no separate uri-to-path mapping
+    needs to be persisted anywhere)."""
 
     def __init__(self, repo_uri: str, cache_root: Path, file_filter: SourceFilter | None = None) -> None:
-        # A local path keys the cache by where it really is: "." (or a relative path) names a
-        # different repository from each working directory, and two of them must not share a clone.
-        if os.path.isdir(repo_uri):
-            repo_uri = os.path.realpath(repo_uri)
-        self._repo_uri = repo_uri
-        self._path = Path(cache_root) / hashlib.sha256(repo_uri.encode()).hexdigest()
+        local = _local_repo_root(repo_uri)
+        self._local = local is not None
+        if local is not None:
+            self._repo_uri = str(local)
+            self._path = local
+        else:
+            # A local path keys the cache by where it really is: "." (or a relative path) names a
+            # different folder from each working directory, and two must not share a clone.
+            if os.path.isdir(repo_uri):
+                repo_uri = os.path.realpath(repo_uri)
+            self._repo_uri = repo_uri
+            self._path = Path(cache_root) / hashlib.sha256(repo_uri.encode()).hexdigest()
         self._filter = file_filter or SourceFilter()
         self._blob_cache: dict[str, list[tuple[str, str]]] = {}  # sha -> all allowed (path, blob_sha)
 
     def fetch(self) -> None:
-        """Clones (first time) or fetches (otherwise) into the local bare cache."""
+        """Clones (first time) or fetches (otherwise) into the local bare cache. A local repository
+        is read in place: nothing to fetch."""
+        if self._local:
+            return
         if self._path.exists():
             repo = git.Repo(str(self._path))
             repo.remotes.origin.fetch()
@@ -333,7 +355,8 @@ class GitRepoCache:
         dest = Path(dest_dir)
         dest.mkdir(parents=True, exist_ok=True)
         env = {**clean_git_env(), "GIT_INDEX_FILE": str(dest.parent / f"{dest.name}.index")}
-        cmd = ["git", f"--git-dir={self._path}", f"--work-tree={dest}", "read-tree", "--reset", "-u", sha]
+        git_dir = git.Repo(str(self._path)).git_dir  # the bare cache itself, or a local repository's .git
+        cmd = ["git", f"--git-dir={git_dir}", f"--work-tree={dest}", "read-tree", "--reset", "-u", sha]
         run = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
         if run.returncode != 0:
             raise git.GitCommandError(cmd, run.returncode, run.stderr, run.stdout)
