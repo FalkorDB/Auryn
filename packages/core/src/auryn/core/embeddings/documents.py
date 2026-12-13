@@ -30,6 +30,7 @@ TYPE_LABELS = frozenset(
         "AbstractType", "PrimitiveType", "TypeAlias", "Delegate", "DTO", "Inductive",
     }
 )
+TYPE_MEMBER_RELATIONS = ("HAS_METHOD", "HAS_FIELD", "HAS_PROPERTY")
 CONTAINER_LABELS = frozenset({"File", "Module", "Package", "Namespace"})
 
 EMBEDDABLE_LABELS = CALLABLE_LABELS | TYPE_LABELS | CONTAINER_LABELS

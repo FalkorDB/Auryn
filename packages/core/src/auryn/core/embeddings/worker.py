@@ -36,6 +36,7 @@ from auryn.core.embeddings.documents import (
     CONTAINER_LABELS,
     MAX_CHARS,
     TYPE_LABELS,
+    TYPE_MEMBER_RELATIONS,
     build_document,
 )
 from auryn.core.embeddings.embedder import Embedder, get_embedder
@@ -167,12 +168,13 @@ def _scan_pending(writer: GraphWriter, labels: tuple[str, ...]) -> list[tuple[st
         query = (
             f"MATCH (n:{label}) "
             "WHERE n.embedding IS NULL AND (coalesce(n.source, '') <> '' OR coalesce(n.doc, '') <> '') "
-            "RETURN n.id, n.name, n.qualified_name, n.doc, n.source, n._fingerprint"
+            "RETURN n.id, n.name, n.qualified_name, n.doc, n.source, n._fingerprint, coalesce(n._embedding_member_rev, 0)"
         )
-        for node_id, name, qname, doc, source, fp in writer.ro_query(query).result_set:
+        for node_id, name, qname, doc, source, fp, rev in writer.ro_query(query).result_set:
             pending.append(
                 (label, node_id,
-                 {"name": name, "qualified_name": qname, "doc": doc, "source": source, "_fingerprint": fp})
+                 {"name": name, "qualified_name": qname, "doc": doc, "source": source,
+                  "_fingerprint": fp, "_embedding_member_rev": rev})
             )
     return pending
 
@@ -205,7 +207,7 @@ def _gather_type_members(writer: GraphWriter, pending: list[tuple[str, str, dict
     for label, ids in ids_by_label.items():
         for chunk in _chunked(ids, _ID_CHUNK):
             rows = writer.ro_query(
-                f"MATCH (t:{label})-[:HAS_METHOD|HAS_FIELD|HAS_PROPERTY]->(m) WHERE t.id IN $ids "
+                f"MATCH (t:{label})-[:{'|'.join(TYPE_MEMBER_RELATIONS)}]->(m) WHERE t.id IN $ids "
                 "RETURN t.id, collect(coalesce(m.signature, m.name))",
                 {"ids": chunk},
             ).result_set
@@ -267,6 +269,10 @@ def embed_graph(
     containers = _scan_pending_containers(writer, _CONTAINER_SCAN_LABELS)
 
     # Enrich types (member signatures) and containers (symbol inventory) with graph context.
+    member_revisions = {
+        (label, node_id): props["_embedding_member_rev"]
+        for label, node_id, props in pending if label in TYPE_LABELS
+    }
     members = _gather_type_members(writer, pending)
     members.update(_gather_container_members(writer, containers))
 
@@ -296,7 +302,8 @@ def embed_graph(
         vectors = _embed_batch(embedder, chunk)
         writer.write_embeddings(
             [(kind_label, node_id, vec, fp)
-             for (kind_label, node_id, _, fp), vec in zip(chunk, vectors)]
+             for (kind_label, node_id, _, fp), vec in zip(chunk, vectors)],
+            member_revisions=member_revisions,
         )
         embedded += len(chunk)
         logger.debug("Embedded %d/%d", embedded, len(documents))
