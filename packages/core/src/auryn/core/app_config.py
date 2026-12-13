@@ -87,10 +87,9 @@ class RepoRegistration:
     project_name: str | None = None
     trigger: str | None = None  # None -> the install-wide [resync].trigger
     disabled_hooks: tuple[str, ...] = ()  # post hooks turned off for this repo (additive to install-wide)
-    # What the last ingest indexed, so a rebuild (the schema migration) covers the same files: its
+    # What the last ingest indexed, so a later re-ingest can cover the same files: its
     # `--include-dir/--exclude-dir/--include-ext/--exclude-ext` lists (only the non-empty ones) and
-    # whether dependency source was ingested. None = not recorded (registered before Auryn kept
-    # them): a rebuild can't tell what was left out, so it is not attempted.
+    # whether dependency source was ingested. None = not recorded (registered before Auryn kept them).
     filters: tuple[tuple[str, tuple[str, ...]], ...] | None = None
     include_deps: bool | None = None
 
@@ -124,17 +123,9 @@ class Config:
     # Per-ingest `--include-deps`/`--no-include-deps` (AURYN_INGEST_DEPS) overrides this (see dep_policy).
     # Graph-schema generation this machine last ingested under (graph_model.GRAPH_SCHEMA_VERSION).
     # 0 means "never stamped" (pre-#851, or a fresh install). When it trails the running Auryn's
-    # version, local graphs are schema-incompatible and get migrated (see schema_migration). Purely
-    # a version marker -- the graph itself is never inspected to decide this.
+    # version, the graphs holding a changed language are schema-incompatible, and the next ingest/sync
+    # warns about them once (see schema_migration).
     schema_version: int = 0
-    # Graphs a migration toward `schema_rebuilt_version` has already rebuilt while others were left
-    # behind (so the stamp stays): the next attempt skips them instead of rebuilding them again.
-    schema_rebuilt_version: int = 0
-    schema_rebuilt: tuple[str, ...] = ()
-    # The migration's journal: graphs it deleted and hasn't yet rebuilt cleanly -> the languages they
-    # held. A graph in it is rebuilt on the next attempt whatever is (or isn't) left of it, and the stamp
-    # doesn't advance while it's non-empty.
-    schema_rebuilding: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
 
 def _parse_backend(section: dict) -> Backend:
@@ -202,19 +193,10 @@ def load_config() -> Config:
         schema_version = int(data.get("schema_version", 0))
     except (TypeError, ValueError, OverflowError):
         schema_version = 0  # a stray value (text, inf, …) must never break an ingest
-    journal = data.get("schema_rebuilding", {})
-    journal = {str(g): tuple(str(x) for x in langs) for g, langs in journal.items()
-               if isinstance(langs, list)} if isinstance(journal, dict) else {}
-    rebuilt = data.get("schema_rebuilt", {})
-    rebuilt = rebuilt if isinstance(rebuilt, dict) else {}
-    rebuilt_version = rebuilt.get("version", 0)
     return Config(backend=backend, agents=agents, resync_trigger=trigger, repos=repos,
                   disabled_hooks=disabled_hooks, embed_mode=embed_mode,
                   git_info_enabled=git_info_enabled, ingest_deps=ingest_deps,
-                  schema_version=schema_version,
-                  schema_rebuilt_version=rebuilt_version if isinstance(rebuilt_version, int) else 0,
-                  schema_rebuilt=tuple(str(g) for g in rebuilt.get("graphs", []) if isinstance(g, str)),
-                  schema_rebuilding=journal)
+                  schema_version=schema_version)
 
 
 def load_backend() -> Backend:
@@ -265,10 +247,6 @@ def save_config(config: Config) -> None:
         doc["ingest"] = {"deps": True}  # only persist the non-default (opt-in)
     if config.schema_version:
         doc["schema_version"] = config.schema_version
-    if config.schema_rebuilt:
-        doc["schema_rebuilt"] = {"version": config.schema_rebuilt_version, "graphs": list(config.schema_rebuilt)}
-    if config.schema_rebuilding:
-        doc["schema_rebuilding"] = {g: list(langs) for g, langs in config.schema_rebuilding.items()}
     if config.repos:
         doc["repo"] = [
             {k: v for k, v in {
@@ -306,28 +284,7 @@ def set_schema_version(version: int) -> None:
     graph_model.GRAPH_SCHEMA_VERSION / schema_migration). Locked read-modify-write so it touches only
     that one field without clobbering a concurrently-written registry entry (and vice versa)."""
     with _config_lock():
-        save_config(replace(load_config(), schema_version=int(version), schema_rebuilt_version=0,
-                            schema_rebuilt=()))
-
-
-def begin_graph_rebuild(graph_name: str, languages) -> None:
-    """Journal `graph_name` (and the languages it holds) BEFORE the migration deletes it, so a rebuild
-    that fails part-way is redone on the next attempt (see Config.schema_rebuilding)."""
-    with _config_lock():
-        cfg = load_config()
-        langs = tuple(sorted(set(cfg.schema_rebuilding.get(graph_name, ())) | set(languages)))
-        save_config(replace(cfg, schema_rebuilding={**cfg.schema_rebuilding, graph_name: langs}))
-
-
-def mark_graph_rebuilt(graph_name: str, version: int) -> None:
-    """Record that the migration toward `version` rebuilt `graph_name` cleanly: out of the journal, into
-    Config.schema_rebuilt."""
-    with _config_lock():
-        cfg = load_config()
-        done = cfg.schema_rebuilt if cfg.schema_rebuilt_version == version else ()
-        journal = {g: v for g, v in cfg.schema_rebuilding.items() if g != graph_name}
-        save_config(replace(cfg, schema_rebuilt_version=int(version), schema_rebuilding=journal,
-                            schema_rebuilt=done + (() if graph_name in done else (graph_name,))))
+        save_config(replace(load_config(), schema_version=int(version)))
 
 
 def set_embed_mode(mode: str) -> None:

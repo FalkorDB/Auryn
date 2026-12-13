@@ -161,129 +161,21 @@ def _purge_git_info_backend() -> int:
 
 
 def _migrate_schema_if_stale(host, port, username, password, ssl) -> None:
-    """If this machine last ingested under a schema-incompatible older Auryn (#851), migrate before
-    the normal ingest/sync proceeds. Local DB (no --host + local backend): delete each registered
-    graph and re-ingest every registered repo from scratch -- a one-time clean rebuild that keeps the
-    disk hooks and registry. Remote/shared DB (any --host, or a remote backend): never destroyed,
-    only warned about. Detection is a pure version comparison (schema_migration); no graph is scanned."""
-    from pathlib import Path
-    from auryn.core.app_config import load_backend
-    from auryn.core.project import default_graph_name, resolve_project_root
-    from auryn.core.schema_migration import migrate_schema_if_stale
+    """If this machine last ingested under a schema-incompatible older Auryn (#851, #860), warn once per
+    graph on the target DB that holds a changed language, with the manual forget + ingest steps. No
+    graph is deleted or rebuilt (see schema_migration). The stamp advances when the command targets the
+    configured backend (no explicit --host)."""
+    from auryn.core import lifecycle
+    from auryn.core.schema_migration import warn_if_stale
 
-    is_local = host is None and load_backend().mode == "local"
-
-    def _graph_for(repo) -> str:
-        return repo.graph_name or default_graph_name(resolve_project_root(repo.local_dir))
-
-    def local_migrate(repos) -> bool:
-        """Delete + re-ingest each registered graph the schema change affects; return True iff every
-        graph it had to migrate rebuilt cleanly (only then does the caller advance the schema stamp). A
-        graph is touched only when it holds a changed language, and deleted only when its rebuild
-        restores exactly what it held (schema_migration.graph_plan): every repo targeting it has a live
-        source dir (else it's left untouched and warned about -- a dead registry entry doesn't hold the
-        stamp back), every project in it is one of those repos, and each repo's ingest filters are
-        recorded (else it's left untouched, warned about with the manual steps, and the stamp stays).
-        A real deletion failure propagates (aborting before more graphs are cleared); a per-language
-        fast/deep error or a language that doesn't come back (its ingestor was uninstalled) marks the
-        rebuild incomplete. A graph is journaled before it is deleted and leaves the journal only once
-        its rebuild verifiably restored every language it held; the next attempt rebuilds a journaled
-        graph whatever is left of it (absent, or holding only an unaffected language). A graph rebuilt
-        while another is left behind is recorded, so the next attempt doesn't rebuild it again. The
-        rebuild runs its deep pass inline: a queued one would run later in the deepen daemon, under the
-        daemon's dependency policy rather than the recorded one, after the graph was marked rebuilt."""
-        from auryn.core import dep_policy, ingest as ingest_mod
-        from auryn.core.app_config import begin_graph_rebuild, load_config, mark_graph_rebuilt
-        from auryn.core.graph_model import GRAPH_SCHEMA_VERSION, languages_changed
-        from auryn.core.schema_migration import MANUAL_STEPS, graph_plan
-
-        cfg = load_config()
-        changed = languages_changed(cfg.schema_version, GRAPH_SCHEMA_VERSION)
-        done = set(cfg.schema_rebuilt) if cfg.schema_rebuilt_version == GRAPH_SCHEMA_VERSION else set()
-        journal = cfg.schema_rebuilding
+    def read_graph_languages() -> dict[str, set[str]]:
         client = connect_client(_resolve_connection(host, port, username, password, ssl))
-        # is_dir (not exists): a registered path that's a regular file isn't ingestable either.
-        by_graph: dict[str, list] = {}
-        unrebuildable: dict[str, list[str]] = {}  # graph -> the missing sources that forbid destroying it
-        for r in repos:
-            g = _graph_for(r)
-            if Path(r.local_dir).is_dir():
-                by_graph.setdefault(g, []).append(r)
-            else:
-                unrebuildable.setdefault(g, []).append(r.local_dir)
+        return {name: {lang for proj in lifecycle._projects_in(client.select_graph(name)).values()
+                       for lang in proj["langs"]}
+                for name in client.list_graphs()}
 
-        existing = set(client.list_graphs())
-        all_ok = True
-        for gname in sorted(set(by_graph) | set(unrebuildable) | set(journal)):
-            pending = journal.get(gname)  # deleted by an earlier attempt that didn't finish its rebuild
-            if pending is None and gname in done:
-                continue  # rebuilt by an earlier attempt
-            if pending is not None and gname not in by_graph and gname not in unrebuildable:
-                mark_graph_rebuilt(gname, GRAPH_SCHEMA_VERSION)  # forgotten since: nothing left to rebuild
-                continue
-            if gname in unrebuildable:
-                # A repo targeting this graph has no live source -> rebuilding would drop its data.
-                all_ok = all_ok and pending is None  # an already-deleted graph holds the stamp back
-                click.secho(f"  schema migration: NOT rebuilding graph {gname!r} -- registered source(s) "
-                            f"{', '.join(unrebuildable[gname])} are gone/not a dir; left untouched "
-                            f"(`auryn forget` the dead one, or restore it and re-ingest)", fg="yellow", err=True)
-                continue
-            if pending is not None:
-                click.secho(f"  schema migration: resuming the interrupted rebuild of graph {gname!r}",
-                            fg="yellow", err=True)
-                old_langs = set(pending)
-            else:
-                if gname not in existing:
-                    continue  # never written -- nothing stale to replace
-                try:
-                    rows = client.select_graph(gname).ro_query(
-                        "MATCH (p:Project) RETURN p.id, p.name, p.repo_uri").result_set
-                except Exception as e:  # noqa: BLE001 -- unreadable: can't tell what it holds, so don't delete it
-                    all_ok = False
-                    click.secho(f"  schema migration: NOT rebuilding graph {gname!r} -- couldn't read its "
-                                f"projects ({e}); left untouched, will retry", fg="yellow", err=True)
-                    continue
-                projects = [(str(pid).split("://", 1)[0], name, uri) for pid, name, uri in rows]
-                action, why = graph_plan(projects, by_graph[gname], changed)
-                if action == "skip":
-                    continue  # no changed language in it: still valid as it is
-                if action == "leave":
-                    all_ok = False  # the graph stays stale, so the stamp stays behind
-                    click.secho(f"  schema migration: NOT rebuilding graph {gname!r} -- {why}; left untouched. "
-                                f"To migrate it, for each repo in it run {MANUAL_STEPS}.", fg="yellow", err=True)
-                    continue
-                # Its languages, so one that fails to come back (e.g. its ingestor was uninstalled since)
-                # is caught rather than silently dropped -- journaled before the delete, for a retry.
-                old_langs = {lang for lang, _, _ in projects}
-            begin_graph_rebuild(gname, old_langs)
-            if gname in existing:
-                client.select_graph(gname).delete()  # a transient failure propagates -> aborts the migration
-            built: set[str] = set()
-            graph_ok = True
-            for repo in by_graph[gname]:
-                with dep_policy.forced(repo.include_deps):
-                    report = ingest_mod.ingest_directory(
-                        GraphWriter(client.select_graph(gname)), str(Path(repo.local_dir)),
-                        project_name=repo.project_name, deep="inline", **repo.ingest_filters(),
-                    )
-                built |= {lr.language for lr in report.languages if lr.result is not None}
-                bad = [lr.language for lr in report.languages if lr.error or lr.deep_status == "error"]
-                if bad:
-                    graph_ok = False
-                    click.secho(f"  schema migration: {repo.local_dir} rebuilt with errors in {', '.join(bad)}",
-                                fg="yellow", err=True)
-            dropped = old_langs - built
-            if dropped:
-                graph_ok = False
-                click.secho(f"  schema migration: graph {gname!r} did not rebuild language(s) "
-                            f"{', '.join(sorted(dropped))} (ingestor unavailable?) -- not marking migrated",
-                            fg="yellow", err=True)
-            if graph_ok:
-                mark_graph_rebuilt(gname, GRAPH_SCHEMA_VERSION)
-            all_ok = all_ok and graph_ok
-        return all_ok
-
-    migrate_schema_if_stale(is_local=is_local, local_migrate=local_migrate)
+    warn_if_stale(read_graph_languages, target=f"{host}:{port or 6379}" if host else "the configured DB",
+                  stamps=host is None)
 
 
 @cli.command("view")
@@ -1222,7 +1114,7 @@ def sync(path, host, port, username, password, ssl, deep) -> None:
     from auryn.core.project import default_graph_name, resolve_project_root
     from auryn.core.sync_lock import sync_lock
 
-    _migrate_schema_if_stale(host, port, username, password, ssl)  # #851: one-time re-ingest across a schema upgrade
+    _migrate_schema_if_stale(host, port, username, password, ssl)  # #851: one-time notice across a schema upgrade
     root = resolve_project_root(path)
     # One sync per repo at a time: the git hooks fire a burst of these (a rebase starts one per
     # commit) and overlapping syncs of one project corrupt its subgraph. See core/sync_lock.py.
