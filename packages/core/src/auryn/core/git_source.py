@@ -144,6 +144,10 @@ class GitRepoCache:
     anywhere)."""
 
     def __init__(self, repo_uri: str, cache_root: Path, file_filter: SourceFilter | None = None) -> None:
+        # A local path keys the cache by where it really is: "." (or a relative path) names a
+        # different repository from each working directory, and two of them must not share a clone.
+        if os.path.isdir(repo_uri):
+            repo_uri = os.path.realpath(repo_uri)
         self._repo_uri = repo_uri
         self._path = Path(cache_root) / hashlib.sha256(repo_uri.encode()).hexdigest()
         self._filter = file_filter or SourceFilter()
