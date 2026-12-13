@@ -115,6 +115,19 @@ def test_a_file_changed_since_the_sync_gets_a_warning_not_stale_lines(graph, rep
     assert "15\t    return sanitize(\"a\")" in text  # unchanged files still come with source
 
 
+def test_a_path_two_repos_share_is_checked_against_the_copy_that_matches(graph, repo, tmp_path_factory):
+    # A graph holding two repos can hold one path twice: the first root to have it may be the other repo.
+    other = tmp_path_factory.mktemp("other")
+    (other / "pkg").mkdir()
+    (other / "pkg" / "util.py").write_text("def unrelated():\n    pass\n")
+    text = explore.explore(graph, "sanitize", roots=[other, repo])
+    assert "changed since the last sync" not in text
+    assert "8\t    cleaned = label.strip()" in text
+    (repo / "pkg" / "util.py").write_text(UTIL.replace("label.strip()", "label.strip().lower()"))
+    text = explore.explore(graph, "sanitize", roots=[other, repo])
+    assert "⚠ pkg/util.py changed since the last sync" in text  # no copy matches: still a warning
+
+
 def test_a_file_not_on_disk_is_shown_from_the_graph_and_labelled(graph, repo, tmp_path_factory):
     text = explore.explore(graph, "sanitize", roots=[tmp_path_factory.mktemp("elsewhere")])
     assert "(graph copy: file not on disk here)" in text

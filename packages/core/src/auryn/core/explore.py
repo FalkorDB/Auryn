@@ -127,26 +127,36 @@ def _split_lines(text: str) -> list[str]:
 class Disk:
     """The files a graph's paths point to, read once per answer. `roots` are the directories a
     repo-relative path is tried under, in order. A path is read only where it lands inside its root once
-    `..` and symlinks are followed, so a graph path never reads a file outside the checkout."""
+    `..` and symlinks are followed, so a graph path never reads a file outside the checkout. Each root
+    that has the path gives a copy: a graph of several repos can hold one path twice."""
 
     def __init__(self, roots):
         self.roots = [Path(r) for r in dict.fromkeys(str(r) for r in roots if r)]
-        self._files: dict[str, list[str] | None] = {}
+        self._files: dict[str, list[list[str]]] = {}
 
     def lines(self, path: str) -> list[str] | None:
+        """The first root's copy of `path`, or None when no root has it."""
+        found = self.copies(path)
+        return found[0] if found else None
+
+    def copies(self, path: str) -> list[list[str]]:
+        """Every root's copy of `path`, in root order."""
         if path not in self._files:
             self._files[path] = self._read(path)
         return self._files[path]
 
-    def _read(self, path: str) -> list[str] | None:
+    def _read(self, path: str) -> list[list[str]]:
+        found: list[list[str]] = []
+        seen: set[Path] = set()
         for root in self.roots:
             try:
                 cand = (root / path).resolve()  # an absolute path stays itself, and must be under the root
-                if cand.is_relative_to(root.resolve()) and cand.is_file():
-                    return _split_lines(cand.read_text(encoding="utf-8", errors="replace"))
+                if cand not in seen and cand.is_relative_to(root.resolve()) and cand.is_file():
+                    seen.add(cand)
+                    found.append(_split_lines(cand.read_text(encoding="utf-8", errors="replace")))
             except (OSError, RuntimeError):  # a symlink loop is a RuntimeError before Python 3.13
                 continue
-        return None
+        return found
 
 
 def explore(graph, query: str, budget: int | None = None, roots=()) -> str:
@@ -963,7 +973,7 @@ def _render_piece(piece: Piece, disk: Disk, cap: int) -> _Rendered:
     if stored is None:
         return _Rendered("", None)
     lines, start = stored
-    on_disk = disk.lines(h.path) if h.path else None
+    copies = disk.copies(h.path) if h.path else []
     outline = not piece.calls and not piece.head and h.label in _OUTLINED_LABELS and len(lines) > cap
     if piece.head:
         n = _declaration_lines(lines, cap)
@@ -973,20 +983,29 @@ def _render_piece(piece: Piece, disk: Disk, cap: int) -> _Rendered:
         left_out = 0 if outline else len(lines) - len(nums)  # no member found: a plain cut
     else:
         nums, left_out = _numbers(piece, len(lines), start, cap)
-    def matches(n: int) -> bool:
+    def matches(copy: list[str], n: int) -> bool:
         i = n - start
         mine = lines[i] if 0 <= i < len(lines) else None
-        theirs = on_disk[n - 1] if 0 <= n - 1 < len(on_disk) else None
+        theirs = copy[n - 1] if 0 <= n - 1 < len(copy) else None
         return mine is not None and theirs is not None and _same_line(
             mine, theirs, i == 0, i == len(lines) - 1, h.path)
 
+    shown = {x for x in nums if x is not None}
+    left = [n for n in range(start, start + len(lines)) if n not in shown]
+
+    def fit(copy: list[str]) -> tuple[bool, bool]:
+        verified = all(matches(copy, n) for n in shown)
+        # The lines left out are checked too: their change is the agent's to know (render_source warns).
+        return verified, verified and all(matches(copy, n) for n in left)
+
+    # Two repos in one graph can share the path: the first copy that matches best is this symbol's file.
+    on_disk = max(copies, key=fit, default=None)
     partial = False
     if on_disk is not None:
-        shown = {x for x in nums if x is not None}
-        if not all(map(matches, shown)):
+        verified, whole = fit(on_disk)
+        if not verified:
             return _Rendered(title, "stale")
-        # The lines left out are checked too: their change is the agent's to know (render_source warns).
-        partial = not all(matches(n) for n in range(start, start + len(lines)) if n not in shown)
+        partial = not whole
     status = None if on_disk is not None else "graph"
     out = [title + ("  (graph copy: file not on disk here)" if status else "")]
     for n in nums:
