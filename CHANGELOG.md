@@ -195,6 +195,14 @@ All notable changes to Auryn are documented here. The format is based on
   `mcp__auryn__*` after `auryn install` and `mcp__plugin_auryn_auryn__*` from the plugin.
 
 ### Fixed
+- **Git resync hooks keep working after the Python that installed them is gone (#874).** The hook
+  ran the interpreter recorded at ingest. Under the Claude Code plugin's uvx launcher that is a uv
+  cache path, so after a cache clean or a reinstall every commit's resync failed, and its output
+  went to /dev/null. The hook now falls back to `auryn` on PATH when the recorded interpreter is
+  missing, and a failed resync is appended to `resync.log` under Auryn's run directory. `auryn mcp`
+  also re-points the hooks of commit-triggered repos to its own interpreter on start, in the
+  background; the user's own hook lines are kept. Hooks are now written through a temp file
+  renamed over them, so two servers starting together can't drop those lines.
 - **The local database starts again when its store is large.** A store that takes more than 5s to
   load (a 400 MB store takes ~18s) made every start fail: redis-py 8 lowered
   its default socket timeout to 5s, and the server is silent while FalkorDB decodes a graph. The
