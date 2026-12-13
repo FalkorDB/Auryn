@@ -1,6 +1,7 @@
 """#851: on a schema-incompatible Auryn upgrade, a LOCAL machine re-ingests its registered repos from
-scratch (one-time), while a REMOTE/shared DB is never destroyed (only warned about). Detection is a
-pure version comparison (Config.schema_version vs GRAPH_SCHEMA_VERSION) -- the graph is never scanned.
+scratch (one-time), while a REMOTE/shared DB is never destroyed. Detection is a pure version
+comparison: Config.schema_version vs GRAPH_SCHEMA_VERSION for the local migration; a graph's own
+`_schema_version` (check_graph / stamp_graph) for the warning about a shared graph.
 
 Pure-unit over monkeypatched load_config/set_schema_version + an injected local_migrate."""
 
@@ -26,7 +27,6 @@ def harness(monkeypatch):
     monkeypatch.setattr(schema_migration, "set_schema_version", lambda v: state["bumped"].append(v))
     monkeypatch.setattr(schema_migration, "GRAPH_SCHEMA_VERSION", 2)  # pretend current is v2
     monkeypatch.setattr(schema_migration, "_migration_lock", contextlib.nullcontext)  # no real flock in unit tests
-    monkeypatch.setattr(schema_migration, "_remote_warned", False)
     # reset the module-level re-entry guard between tests
     schema_migration._state = type(schema_migration._state)()
 
@@ -64,14 +64,71 @@ def test_local_stale_with_repos_reingests_and_bumps(harness):
     assert st["bumped"] == [2]                    # ...and the version was bumped afterward
 
 
-def test_remote_stale_is_warned_not_destroyed(harness, caplog):
+def test_remote_stale_machine_is_not_destroyed_nor_warned(harness, caplog):
+    # A shared graph carries its own schema version (check_graph judges it at ingest time): this
+    # machine's stamp says nothing about it -- a fresh CI runner has none -- so no warning here.
     import logging
-    with caplog.at_level(logging.WARNING, logger="auryn.ingest"):
+    with caplog.at_level(logging.WARNING):
         migrated, st = harness(_cfg(version=0, mode="remote", repos=(_REPO,)))
     assert migrated is False
     assert st["migrated_repos"] is None           # a shared DB is NEVER auto-destroyed
     assert st["bumped"] == []                      # must NOT advance the local-graph stamp from a remote cmd
-    assert any("REMOTE/shared" in r.message or "remote" in r.message.lower() for r in caplog.records)
+    assert not caplog.records
+
+
+# -- the graph's own schema version (check_graph / stamp_graph) -----------------------------------------
+
+def _project(graph, name, version=None):
+    for lang in ("python", "go"):
+        graph.query("CREATE (p:Project {id: $id, name: $n})", {"id": f"{lang}://{name}", "n": name})
+    if version is not None:
+        graph.query("MATCH (p:Project {name: $n}) SET p._schema_version = $v", {"n": name, "v": version})
+
+
+def _check(graph, project, machine, monkeypatch):
+    from auryn.core.graph_client import GraphWriter
+    monkeypatch.setattr(schema_migration, "load_config", lambda: _cfg(version=machine, mode="remote"))
+    return schema_migration.check_graph(GraphWriter(graph), project, current_version=2)
+
+
+def test_a_graph_built_by_this_schema_is_current_on_a_fresh_machine(graph, monkeypatch, caplog):
+    import logging
+    _project(graph, "app", version=2)
+    with caplog.at_level(logging.WARNING):
+        assert _check(graph, "app", machine=0, monkeypatch=monkeypatch) is True   # a fresh CI runner
+    assert not caplog.records
+
+
+def test_a_graph_built_by_an_older_schema_is_named_in_the_warning(graph, monkeypatch, caplog):
+    import logging
+    _project(graph, "app", version=1)
+    with caplog.at_level(logging.WARNING):
+        assert _check(graph, "app", machine=2, monkeypatch=monkeypatch) is False  # whatever the machine says
+    (rec,) = caplog.records
+    assert graph.name in rec.getMessage() and "'app'" in rec.getMessage() and "v1" in rec.getMessage()
+
+
+def test_a_project_new_to_the_graph_is_current(graph, monkeypatch):
+    _project(graph, "other", version=1)                                  # another repo's staleness is its own
+    assert _check(graph, "app", machine=0, monkeypatch=monkeypatch) is True
+
+
+def test_an_unversioned_graph_falls_back_to_the_machine_stamp(graph, monkeypatch, caplog):
+    import logging
+    _project(graph, "app")                                               # built before graphs carried one
+    assert _check(graph, "app", machine=2, monkeypatch=monkeypatch) is True
+    with caplog.at_level(logging.WARNING):
+        assert _check(graph, "app", machine=0, monkeypatch=monkeypatch) is False
+    assert "carries no schema version" in caplog.records[0].getMessage()
+
+
+def test_stamp_graph_marks_only_that_project(graph):
+    from auryn.core.graph_client import GraphWriter
+    _project(graph, "app")
+    _project(graph, "other")
+    schema_migration.stamp_graph(GraphWriter(graph), "app", current_version=2)
+    rows = graph.ro_query("MATCH (p:Project) RETURN p.name, p._schema_version ORDER BY p.name, p.id").result_set
+    assert rows == [["app", 2], ["app", 2], ["other", None], ["other", None]]
 
 
 def test_local_stale_rebuild_failure_does_not_advance_version(harness):
@@ -240,3 +297,25 @@ def test_cli_shared_graph_with_a_missing_repo_is_not_destroyed(monkeypatch, tmp_
 
     assert deleted == []        # the shared graph is NOT destroyed...
     assert reingested == []      # ...and neither repo (even the live one) is rebuilt into it
+
+
+def test_an_ingest_stamps_the_graph_and_a_fresh_machine_then_sees_it_current(graph, tmp_path, monkeypatch, caplog):
+    # the CI case: one runner builds the graph, the next (no local stamp at all) syncs it, quietly
+    import logging
+
+    from auryn.core import app_config
+    from auryn.core.graph_client import GraphWriter
+    from auryn.core.graph_model import GRAPH_SCHEMA_VERSION
+    from auryn.core.ingest import ingest_directory
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "app.py").write_text("def f():\n    return 1\n")
+    monkeypatch.setattr(app_config, "config_path", lambda: tmp_path / "config.toml")
+    ingest_directory(GraphWriter(graph), str(tmp_path / "src"), project_name="app", deep="off")
+    rows = graph.ro_query("MATCH (p:Project {name: 'app'}) RETURN DISTINCT p._schema_version").result_set
+    assert rows == [[GRAPH_SCHEMA_VERSION]]
+
+    app_config.save_config(Config(backend=Backend(mode="remote"), schema_version=0))  # a fresh runner
+    with caplog.at_level(logging.WARNING):
+        ingest_directory(GraphWriter(graph), str(tmp_path / "src"), project_name="app", deep="off")
+    assert not [r for r in caplog.records if "schema" in r.getMessage()]

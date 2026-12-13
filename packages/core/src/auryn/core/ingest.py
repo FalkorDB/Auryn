@@ -422,17 +422,23 @@ def _ingest_from_source(
     """Ingest, keeping the per-test coverage the graph holds (see core/test_impact.py): a resync
     rebuilds a changed file's nodes, which drops the COVERS edges into and out of them; they are put
     back on the rebuilt nodes, by id, once the ingest is done."""
-    from auryn.core import test_impact
+    from auryn.core import schema_migration, test_impact
 
+    current = schema_migration.check_graph(writer, project_name)
     coverage = test_impact.snapshot_coverage(writer)
     try:
-        return _ingest_from_source_inner(
+        report = _ingest_from_source_inner(
             writer, source, target_sha, source_uri=source_uri, project_name=project_name,
             solution_name=solution_name, ref=ref, cache_root=cache_root, started=started,
             auto_install=auto_install, deep=deep, async_eligible=async_eligible, embed=embed,
             enrichment_only=enrichment_only, enrichment_skip=enrichment_skip)
     finally:
         test_impact.restore_coverage(writer, coverage)
+    # The graph records the schema it was built under -- only when it was current before and every
+    # language came through, so a stale or half-built graph is never marked current.
+    if current and not any(lr.error for lr in report.languages):
+        schema_migration.stamp_graph(writer, project_name)
+    return report
 
 
 def _ingest_from_source_inner(

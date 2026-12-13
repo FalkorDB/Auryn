@@ -42,7 +42,6 @@ logger = logging.getLogger("auryn.ingest")
 
 # Re-entry guard (in-process): the re-ingests a migration launches must not themselves trigger one.
 _state = threading.local()
-_remote_warned = False  # warn about an un-migratable remote graph once per process, not every command
 
 
 @contextlib.contextmanager
@@ -74,7 +73,6 @@ def migrate_schema_if_stale(*, is_local: bool, local_migrate, current_version: i
     `local_migrate(repos) -> bool` performs the destructive local rebuild and returns True iff EVERY
     graph was rebuilt cleanly; it is injected so this module stays connection-agnostic and testable.
     Returns True iff a full local migration completed (and the stamp advanced)."""
-    global _remote_warned
     if getattr(_state, "active", False):
         return False
     cfg = load_config()
@@ -84,15 +82,9 @@ def migrate_schema_if_stale(*, is_local: bool, local_migrate, current_version: i
     if not is_local:
         # A shared DB is never auto-destroyed; and we must NOT advance the (local-graph) stamp from a
         # remote-targeting command, or the next LOCAL command would skip its own needed migration.
-        if not _remote_warned:
-            _remote_warned = True
-            logger.warning(
-                "Auryn's graph schema changed (this machine is stamped v%d, Auryn is now v%d), but this "
-                "targets a REMOTE/shared DB -- NOT migrating it (a shared DB is never destroyed "
-                "automatically). Re-ingest your graph(s) to adopt the new schema; until then incremental "
-                "resyncs may leave stale nodes and queries can be incomplete.",
-                cfg.schema_version, current_version,
-            )
+        # Whether the graph being written is stale is the graph's own business: it carries its schema
+        # version (stamp_graph), and the ingest checks it (check_graph) -- this machine's stamp says
+        # nothing about a shared graph, and a fresh CI runner has none at all.
         return False
 
     if not cfg.repos:
@@ -121,3 +113,43 @@ def migrate_schema_if_stale(*, is_local: bool, local_migrate, current_version: i
             return fully_migrated
         finally:
             _state.active = False
+
+
+# -- the graph's own schema version ------------------------------------------------------------------
+# Each project's :Project nodes carry `_schema_version`, the GRAPH_SCHEMA_VERSION of the Auryn that
+# built them (a hidden `_` property, like the resync bookkeeping). A shared graph is written from many
+# machines and CI runners, so it -- not the machine -- is what knows whether it is current.
+
+def check_graph(writer, project_name: str, current_version: int = GRAPH_SCHEMA_VERSION) -> bool:
+    """Before an ingest of `project_name` into `writer`'s graph: True if the graph is current for it
+    (so the ingest may stamp it), False -- with a warning naming the graph -- if it was built under an
+    older schema, which an incremental resync can't fix. A project new to the graph is current. One
+    built before graphs carried a version is judged by this machine's stamp, as before."""
+    try:
+        rows = writer.ro_query("MATCH (p:Project) WHERE p.name = $n RETURN p._schema_version",
+                               {"n": project_name}).result_set
+    except Exception:  # noqa: BLE001 -- not an Auryn graph yet, or unreadable: nothing to judge
+        return True
+    if not rows:
+        return True
+    versions = [v for (v,) in rows]
+    if None in versions:
+        if load_config().schema_version >= current_version:
+            return True
+        built = "an Auryn older than this one (it carries no schema version)"
+    else:
+        if min(versions) >= current_version:
+            return True
+        built = f"graph schema v{min(versions)}"
+    graph = getattr(getattr(writer, "_graph", writer), "name", "?")
+    logger.warning(
+        "Graph %r holds project %r as built by %s; Auryn is now at schema v%d. An incremental resync "
+        "leaves the nodes the new schema renamed, so queries can be incomplete: delete the graph "
+        "(`auryn graph delete %s`) and ingest it again.", graph, project_name, built, current_version, graph)
+    return False
+
+
+def stamp_graph(writer, project_name: str, current_version: int = GRAPH_SCHEMA_VERSION) -> None:
+    """After a clean ingest of a current (check_graph) project: record the schema it was built under."""
+    writer.query("MATCH (p:Project) WHERE p.name = $n SET p._schema_version = $v",
+                 {"n": project_name, "v": current_version})
