@@ -131,6 +131,10 @@ class Config:
     # behind (so the stamp stays): the next attempt skips them instead of rebuilding them again.
     schema_rebuilt_version: int = 0
     schema_rebuilt: tuple[str, ...] = ()
+    # The migration's journal: graphs it deleted and hasn't yet rebuilt cleanly -> the languages they
+    # held. A graph in it is rebuilt on the next attempt whatever is (or isn't) left of it, and the stamp
+    # doesn't advance while it's non-empty.
+    schema_rebuilding: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
 
 def _parse_backend(section: dict) -> Backend:
@@ -198,6 +202,9 @@ def load_config() -> Config:
         schema_version = int(data.get("schema_version", 0))
     except (TypeError, ValueError, OverflowError):
         schema_version = 0  # a stray value (text, inf, …) must never break an ingest
+    journal = data.get("schema_rebuilding", {})
+    journal = {str(g): tuple(str(x) for x in langs) for g, langs in journal.items()
+               if isinstance(langs, list)} if isinstance(journal, dict) else {}
     rebuilt = data.get("schema_rebuilt", {})
     rebuilt = rebuilt if isinstance(rebuilt, dict) else {}
     rebuilt_version = rebuilt.get("version", 0)
@@ -206,7 +213,8 @@ def load_config() -> Config:
                   git_info_enabled=git_info_enabled, ingest_deps=ingest_deps,
                   schema_version=schema_version,
                   schema_rebuilt_version=rebuilt_version if isinstance(rebuilt_version, int) else 0,
-                  schema_rebuilt=tuple(str(g) for g in rebuilt.get("graphs", []) if isinstance(g, str)))
+                  schema_rebuilt=tuple(str(g) for g in rebuilt.get("graphs", []) if isinstance(g, str)),
+                  schema_rebuilding=journal)
 
 
 def load_backend() -> Backend:
@@ -259,6 +267,8 @@ def save_config(config: Config) -> None:
         doc["schema_version"] = config.schema_version
     if config.schema_rebuilt:
         doc["schema_rebuilt"] = {"version": config.schema_rebuilt_version, "graphs": list(config.schema_rebuilt)}
+    if config.schema_rebuilding:
+        doc["schema_rebuilding"] = {g: list(langs) for g, langs in config.schema_rebuilding.items()}
     if config.repos:
         doc["repo"] = [
             {k: v for k, v in {
@@ -300,13 +310,24 @@ def set_schema_version(version: int) -> None:
                             schema_rebuilt=()))
 
 
+def begin_graph_rebuild(graph_name: str, languages) -> None:
+    """Journal `graph_name` (and the languages it holds) BEFORE the migration deletes it, so a rebuild
+    that fails part-way is redone on the next attempt (see Config.schema_rebuilding)."""
+    with _config_lock():
+        cfg = load_config()
+        langs = tuple(sorted(set(cfg.schema_rebuilding.get(graph_name, ())) | set(languages)))
+        save_config(replace(cfg, schema_rebuilding={**cfg.schema_rebuilding, graph_name: langs}))
+
+
 def mark_graph_rebuilt(graph_name: str, version: int) -> None:
-    """Record that the migration toward `version` rebuilt `graph_name` (see Config.schema_rebuilt)."""
+    """Record that the migration toward `version` rebuilt `graph_name` cleanly: out of the journal, into
+    Config.schema_rebuilt."""
     with _config_lock():
         cfg = load_config()
         done = cfg.schema_rebuilt if cfg.schema_rebuilt_version == version else ()
-        if graph_name not in done:
-            save_config(replace(cfg, schema_rebuilt_version=int(version), schema_rebuilt=done + (graph_name,)))
+        journal = {g: v for g, v in cfg.schema_rebuilding.items() if g != graph_name}
+        save_config(replace(cfg, schema_rebuilt_version=int(version), schema_rebuilding=journal,
+                            schema_rebuilt=done + (() if graph_name in done else (graph_name,))))
 
 
 def set_embed_mode(mode: str) -> None:

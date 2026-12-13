@@ -134,7 +134,17 @@ class _Client:
         return _Graph(self, name)
 
 
-def _migration(monkeypatch, tmp_path, version, repos, projects, built=("rust",)):
+def _ingest_recording(calls, built):
+    """A fake ingest_directory that records (path, kwargs, dependency policy) and reports `built` languages."""
+    def _fake_ingest(writer, path, **k):
+        import os
+        calls.append((path, k, os.environ.get("AURYN_INGEST_DEPS")))
+        lang = type("L", (), {"error": None, "deep_status": None, "result": object()})
+        return type("Rep", (), {"languages": [type("LR", (lang,), {"language": b}) for b in built]})()
+    return _fake_ingest
+
+
+def _migration(monkeypatch, tmp_path, version, repos, projects, built=("rust",), ingest=None):
     """Run the CLI migration closure over a fake client holding `projects` ({graph: [(id, name, uri)]}),
     for a machine stamped `version` with `repos` registered. Returns (client, ingest calls, config)."""
     import auryn.cli as cli
@@ -145,17 +155,10 @@ def _migration(monkeypatch, tmp_path, version, repos, projects, built=("rust",))
     app_config.save_config(Config(backend=Backend(mode="local"), schema_version=version, repos=tuple(repos)))
     client = _Client(projects)
     calls = []
-
-    def _fake_ingest(writer, path, **k):
-        import os
-        calls.append((path, k, os.environ.get("AURYN_INGEST_DEPS")))
-        lang = type("L", (), {"error": None, "deep_status": None, "result": object()})
-        return type("Rep", (), {"languages": [type("LR", (lang,), {"language": b}) for b in built]})()
-
     monkeypatch.delenv("AURYN_INGEST_DEPS", raising=False)
     monkeypatch.setattr(cli, "_resolve_connection", lambda *a, **k: object())
     monkeypatch.setattr(cli, "connect_client", lambda config: client)
-    monkeypatch.setattr(ingest_mod, "ingest_directory", _fake_ingest)
+    monkeypatch.setattr(ingest_mod, "ingest_directory", ingest or _ingest_recording(calls, built))
     cli._migrate_schema_if_stale(None, None, None, None, False)
     return client, calls, app_config.load_config()
 
@@ -228,6 +231,8 @@ def test_cli_rebuild_reuses_the_recorded_filters_and_dependency_policy(monkeypat
     assert kwargs["exclude_dirs"] == ("private",) and kwargs["include_suffixes"] == (".rs",)
     assert kwargs["include_dirs"] == () and kwargs["exclude_suffixes"] == ()
     assert deps == "1"  # the dependency policy the original ingest ran under
+    # ...for the deep pass too: a queued (async) one would run later in the daemon, under its own policy
+    assert kwargs["deep"] == "inline"
     import os
     assert "AURYN_INGEST_DEPS" not in os.environ  # restored after the rebuild
 
@@ -271,6 +276,58 @@ def test_cli_a_graph_rebuilt_while_another_is_left_is_not_rebuilt_again(monkeypa
     assert app_config.load_config().schema_version == 1
 
 
+def test_cli_a_graph_whose_rebuild_raised_after_the_delete_is_rebuilt_next_time(monkeypatch, tmp_path):
+    # The ingest raises after the graph was deleted: the graph is now absent. The next attempt must
+    # rebuild it (not skip it as "never written") and only then advance the stamp.
+    import auryn.cli as cli
+    from auryn.core import app_config, ingest as ingest_mod
+    from auryn.core.graph_model import GRAPH_SCHEMA_VERSION
+
+    a = tmp_path / "a"
+    a.mkdir()
+
+    def _boom(*args, **k):
+        raise OSError("unreadable file")
+
+    with pytest.raises(OSError):
+        _migration(monkeypatch, tmp_path, 1, [_reg(a, "gA")], {"gA": [("rust://a", "a", str(a))]},
+                   ingest=_boom)
+    assert app_config.load_config().schema_version == 1
+
+    client = _Client({})  # gA is gone now
+    calls = []
+    monkeypatch.setattr(cli, "connect_client", lambda config: client)
+    monkeypatch.setattr(ingest_mod, "ingest_directory", _ingest_recording(calls, ("rust",)))
+    schema_migration._state = type(schema_migration._state)()
+    cli._migrate_schema_if_stale(None, None, None, None, False)
+    assert [c[0] for c in calls] == [str(a)]
+    assert app_config.load_config().schema_version == GRAPH_SCHEMA_VERSION
+
+
+def test_cli_a_rebuild_that_lost_a_language_is_retried_not_skipped(monkeypatch, tmp_path):
+    # A Rust+Go graph whose rebuild brought back only Go: the next attempt sees a Go-only graph, which
+    # alone would be "unaffected". It must be rebuilt again, and the stamp holds until Rust is back.
+    import auryn.cli as cli
+    from auryn.core import app_config, ingest as ingest_mod
+    from auryn.core.graph_model import GRAPH_SCHEMA_VERSION
+
+    a = tmp_path / "a"
+    a.mkdir()
+    client, _, cfg = _migration(monkeypatch, tmp_path, 1, [_reg(a, "gA")],
+                                {"gA": [("rust://a", "a", str(a)), ("go://a", "a", str(a))]}, built=("go",))
+    assert client.deleted == ["gA"] and cfg.schema_version == 1
+
+    for built, stamped in ((("go",), 1), (("go", "rust"), GRAPH_SCHEMA_VERSION)):
+        client = _Client({"gA": [("go://a", "a", str(a))]})  # what the partial rebuild left
+        calls = []
+        monkeypatch.setattr(cli, "connect_client", lambda config, c=client: c)
+        monkeypatch.setattr(ingest_mod, "ingest_directory", _ingest_recording(calls, built))
+        schema_migration._state = type(schema_migration._state)()
+        cli._migrate_schema_if_stale(None, None, None, None, False)
+        assert client.deleted == ["gA"] and [c[0] for c in calls] == [str(a)]
+        assert app_config.load_config().schema_version == stamped
+
+
 def test_graph_plan_rules():
     regs = [RepoRegistration(local_dir="/w/app", filters=())]
     rust = frozenset({"rust"})
@@ -278,7 +335,12 @@ def test_graph_plan_rules():
     assert schema_migration.graph_plan([("go", "app", "/w/app")], regs, rust) == ("skip", None)
     assert schema_migration.graph_plan([("go", "app", "/w/app")], regs, None)[0] == "rebuild"
     assert schema_migration.graph_plan([("rust", "app", "/w/app")], regs, rust)[0] == "rebuild"
+    # A recorded source that isn't the registered dir never maps -- whatever the OS spells a rootless
+    # POSIX path as (Windows resolves `/w/app` onto the current drive, for both sides alike).
     assert schema_migration.graph_plan([("rust", "app", "/elsewhere/app")], regs, rust)[0] == "leave"
+    assert schema_migration.graph_plan([("rust", "app", "/w/app/sub")], regs, rust)[0] == "leave"
+    assert schema_migration.graph_plan([("rust", "app", "app")], regs, rust)[0] == "leave"  # relative: unpinnable
+    assert schema_migration.graph_plan([("rust", "app", "/w/./app/")], regs, rust)[0] == "rebuild"
     assert schema_migration.graph_plan([("rust", "other", None)], regs, rust)[0] == "leave"
     legacy = [RepoRegistration(local_dir="/w/app")]
     assert schema_migration.graph_plan([("rust", "app", "/w/app")], legacy, rust)[0] == "leave"

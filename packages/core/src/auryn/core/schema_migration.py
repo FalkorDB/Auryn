@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import os
 import re
 import threading
 from pathlib import Path
@@ -59,6 +60,14 @@ MANUAL_STEPS = ("`auryn forget <repo dir>` with the same connection flags (add `
 _REMOTE_URI = re.compile(r"^[A-Za-z][\w+.-]*://|^[\w.-]+@[\w.-]+:")  # a URL, or scp-style git@host:org/repo
 
 
+def _local_key(path: str) -> str | None:
+    """A local path in one comparable spelling on every OS (resolved, case-folded where the OS folds
+    case); None for a remote URI or a relative path, which can't be pinned to a directory."""
+    if _REMOTE_URI.match(path) or not Path(path).anchor:  # anchor: a root ('/', '\\') or a drive
+        return None
+    return os.path.normcase(str(Path(path).resolve()))
+
+
 def graph_plan(projects, repos, changed_langs) -> tuple[str, str | None]:
     """How to migrate one existing graph: ("skip", None) when it holds no language changed since the
     stamp (`changed_langs`; None = every language) -- it is still valid; ("rebuild", None) when deleting
@@ -72,10 +81,9 @@ def graph_plan(projects, repos, changed_langs) -> tuple[str, str | None]:
     if not projects or (changed_langs is not None and not any(lang in changed_langs for lang, _, _ in projects)):
         return "skip", None
     names = {r.project_name or Path(r.local_dir).name for r in repos}
-    dirs = {str(Path(r.local_dir).resolve()) for r in repos}
+    dirs = {k for r in repos if (k := _local_key(r.local_dir))}
     foreign = sorted({name or "?" for _, name, uri in projects
-                      if name not in names or (uri and (_REMOTE_URI.match(str(uri)) or (
-                          Path(str(uri)).is_absolute() and str(Path(str(uri)).resolve()) not in dirs)))})
+                      if name not in names or (uri and _local_key(str(uri)) not in dirs)})
     if foreign:
         return "leave", (f"project(s) {', '.join(foreign)} were not ingested from a registered local "
                          "directory, so a rebuild can't restore them")
@@ -152,7 +160,8 @@ def migrate_schema_if_stale(*, is_local: bool, local_migrate, current_version: i
                 "their %d registered repo(s) (one-time migration; hooks and registry are kept).",
                 cfg.schema_version, current_version, len(cfg.repos),
             )
-            fully_migrated = bool(local_migrate(cfg.repos))
+            # Never past a journaled graph (deleted, not yet rebuilt cleanly): it must be redone first.
+            fully_migrated = bool(local_migrate(cfg.repos)) and not load_config().schema_rebuilding
             if fully_migrated:
                 set_schema_version(current_version)  # advance ONLY after a clean, complete rebuild
             else:

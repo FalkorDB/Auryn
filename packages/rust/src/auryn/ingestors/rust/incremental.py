@@ -529,10 +529,12 @@ def _path_module_caller_files(writer: GraphWriter, proj_id: str, emit_raws, touc
         names |= {str(n) for (n,) in writer.ro_query(
             "MATCH (fn:Function) WHERE fn.id >= $lo AND fn.id < $hi RETURN DISTINCT fn.name", bounds).result_set}
         # Its referrers: a definition's file through DEFINES; a field's through its owner (fields have no
-        # DEFINES edge); an impl's through the file stamped on IMPLEMENTS (a methodless impl defines nothing).
+        # DEFINES edge); an impl's through the file stamped on IMPLEMENTS (a methodless impl defines nothing)
+        # or, for an inherent impl, through the files defining its methods (`impl logical::X { fn f }`).
         for tail in (
             "MATCH (x)-[:CALLS|DEPENDS_ON|IMPLEMENTS|EXTENDS]->(t) MATCH (f:File)-[:DEFINES]->(x) RETURN DISTINCT f.id",
             "MATCH (o)-[:HAS_FIELD]->(:Field)-[:DEPENDS_ON]->(t) MATCH (f:File)-[:DEFINES]->(o) RETURN DISTINCT f.id",
+            "MATCH (t)-[:HAS_METHOD]->(m) MATCH (f:File)-[:DEFINES]->(m) RETURN DISTINCT f.id",
             "MATCH (t)-[r:IMPLEMENTS]-() WHERE r._src_file IS NOT NULL RETURN DISTINCT r._src_file",
         ):
             out |= {str(f) for (f,) in writer.ro_query(

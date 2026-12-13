@@ -186,16 +186,21 @@ def _migrate_schema_if_stale(host, port, username, password, ssl) -> None:
         recorded (else it's left untouched, warned about with the manual steps, and the stamp stays).
         A real deletion failure propagates (aborting before more graphs are cleared); a per-language
         fast/deep error or a language that doesn't come back (its ingestor was uninstalled) marks the
-        rebuild incomplete. A graph rebuilt while another is left behind is recorded, so the next
-        attempt doesn't rebuild it again."""
+        rebuild incomplete. A graph is journaled before it is deleted and leaves the journal only once
+        its rebuild verifiably restored every language it held; the next attempt rebuilds a journaled
+        graph whatever is left of it (absent, or holding only an unaffected language). A graph rebuilt
+        while another is left behind is recorded, so the next attempt doesn't rebuild it again. The
+        rebuild runs its deep pass inline: a queued one would run later in the deepen daemon, under the
+        daemon's dependency policy rather than the recorded one, after the graph was marked rebuilt."""
         from auryn.core import dep_policy, ingest as ingest_mod
-        from auryn.core.app_config import load_config, mark_graph_rebuilt
+        from auryn.core.app_config import begin_graph_rebuild, load_config, mark_graph_rebuilt
         from auryn.core.graph_model import GRAPH_SCHEMA_VERSION, languages_changed
         from auryn.core.schema_migration import MANUAL_STEPS, graph_plan
 
         cfg = load_config()
         changed = languages_changed(cfg.schema_version, GRAPH_SCHEMA_VERSION)
         done = set(cfg.schema_rebuilt) if cfg.schema_rebuilt_version == GRAPH_SCHEMA_VERSION else set()
+        journal = cfg.schema_rebuilding
         client = connect_client(_resolve_connection(host, port, username, password, ssl))
         # is_dir (not exists): a registered path that's a regular file isn't ingestable either.
         by_graph: dict[str, list] = {}
@@ -209,43 +214,57 @@ def _migrate_schema_if_stale(host, port, username, password, ssl) -> None:
 
         existing = set(client.list_graphs())
         all_ok = True
-        for gname in sorted(set(by_graph) | set(unrebuildable)):
-            if gname in done or gname not in existing:
-                continue  # rebuilt by an earlier attempt, or never written -- nothing stale to replace
+        for gname in sorted(set(by_graph) | set(unrebuildable) | set(journal)):
+            pending = journal.get(gname)  # deleted by an earlier attempt that didn't finish its rebuild
+            if pending is None and gname in done:
+                continue  # rebuilt by an earlier attempt
+            if pending is not None and gname not in by_graph and gname not in unrebuildable:
+                mark_graph_rebuilt(gname, GRAPH_SCHEMA_VERSION)  # forgotten since: nothing left to rebuild
+                continue
             if gname in unrebuildable:
                 # A repo targeting this graph has no live source -> rebuilding would drop its data.
+                all_ok = all_ok and pending is None  # an already-deleted graph holds the stamp back
                 click.secho(f"  schema migration: NOT rebuilding graph {gname!r} -- registered source(s) "
                             f"{', '.join(unrebuildable[gname])} are gone/not a dir; left untouched "
                             f"(`auryn forget` the dead one, or restore it and re-ingest)", fg="yellow", err=True)
                 continue
-            try:
-                rows = client.select_graph(gname).ro_query(
-                    "MATCH (p:Project) RETURN p.id, p.name, p.repo_uri").result_set
-            except Exception as e:  # noqa: BLE001 -- unreadable: can't tell what it holds, so don't delete it
-                all_ok = False
-                click.secho(f"  schema migration: NOT rebuilding graph {gname!r} -- couldn't read its projects "
-                            f"({e}); left untouched, will retry", fg="yellow", err=True)
-                continue
-            projects = [(str(pid).split("://", 1)[0], name, uri) for pid, name, uri in rows]
-            action, why = graph_plan(projects, by_graph[gname], changed)
-            if action == "skip":
-                continue  # no changed language in it: still valid as it is
-            if action == "leave":
-                all_ok = False  # the graph stays stale, so the stamp stays behind
-                click.secho(f"  schema migration: NOT rebuilding graph {gname!r} -- {why}; left untouched. "
-                            f"To migrate it, for each repo in it run {MANUAL_STEPS}.", fg="yellow", err=True)
-                continue
-            # Capture the graph's current languages BEFORE deleting, so a language that fails to come
-            # back (e.g. its ingestor was uninstalled since) is caught rather than silently dropped.
-            old_langs = {lang for lang, _, _ in projects}
-            client.select_graph(gname).delete()  # a transient failure propagates -> aborts the migration
+            if pending is not None:
+                click.secho(f"  schema migration: resuming the interrupted rebuild of graph {gname!r}",
+                            fg="yellow", err=True)
+                old_langs = set(pending)
+            else:
+                if gname not in existing:
+                    continue  # never written -- nothing stale to replace
+                try:
+                    rows = client.select_graph(gname).ro_query(
+                        "MATCH (p:Project) RETURN p.id, p.name, p.repo_uri").result_set
+                except Exception as e:  # noqa: BLE001 -- unreadable: can't tell what it holds, so don't delete it
+                    all_ok = False
+                    click.secho(f"  schema migration: NOT rebuilding graph {gname!r} -- couldn't read its "
+                                f"projects ({e}); left untouched, will retry", fg="yellow", err=True)
+                    continue
+                projects = [(str(pid).split("://", 1)[0], name, uri) for pid, name, uri in rows]
+                action, why = graph_plan(projects, by_graph[gname], changed)
+                if action == "skip":
+                    continue  # no changed language in it: still valid as it is
+                if action == "leave":
+                    all_ok = False  # the graph stays stale, so the stamp stays behind
+                    click.secho(f"  schema migration: NOT rebuilding graph {gname!r} -- {why}; left untouched. "
+                                f"To migrate it, for each repo in it run {MANUAL_STEPS}.", fg="yellow", err=True)
+                    continue
+                # Its languages, so one that fails to come back (e.g. its ingestor was uninstalled since)
+                # is caught rather than silently dropped -- journaled before the delete, for a retry.
+                old_langs = {lang for lang, _, _ in projects}
+            begin_graph_rebuild(gname, old_langs)
+            if gname in existing:
+                client.select_graph(gname).delete()  # a transient failure propagates -> aborts the migration
             built: set[str] = set()
             graph_ok = True
             for repo in by_graph[gname]:
                 with dep_policy.forced(repo.include_deps):
                     report = ingest_mod.ingest_directory(
                         GraphWriter(client.select_graph(gname)), str(Path(repo.local_dir)),
-                        project_name=repo.project_name, **repo.ingest_filters(),
+                        project_name=repo.project_name, deep="inline", **repo.ingest_filters(),
                     )
                 built |= {lr.language for lr in report.languages if lr.result is not None}
                 bad = [lr.language for lr in report.languages if lr.error or lr.deep_status == "error"]

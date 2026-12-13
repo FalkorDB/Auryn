@@ -1231,6 +1231,17 @@ def _build_rust(repo: GitRepo) -> list[str]:
     repo.write({"src/pq/mod.rs": pq_mod.format("m1.rs")})
     shas.append(repo.commit("c52 retarget logical back to m1.rs"))
 
+    pq_mod2 = pq_mod.replace("pub mod types;\n", "pub mod types;\npub mod inh;\n")
+    repo.write({"src/pq/mod.rs": pq_mod2.format("m1.rs"),
+                "src/pq/inh.rs": "impl crate::pq::logical::PqCfg {\n    pub fn pq_f(&self) {}\n}\n"})
+    shas.append(repo.commit("c53 inherent impl through #[path] logical -> method on m1's PqCfg"))
+
+    repo.write({"src/pq/mod.rs": pq_mod2.format("m2.rs")})
+    shas.append(repo.commit("c54 retarget logical to m2.rs only -> untouched inh's method moves to m2's PqCfg"))
+
+    repo.write({"src/pq/mod.rs": pq_mod2.format("m1.rs")})
+    shas.append(repo.commit("c55 retarget logical back to m1.rs"))
+
     return shas
 
 
