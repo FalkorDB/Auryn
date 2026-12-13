@@ -9,6 +9,7 @@ standard approach. All property *values* are passed as bound query parameters.
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
 import re
@@ -41,14 +42,45 @@ from auryn.core.instrument import phase
 logger = logging.getLogger(__name__)
 
 
-def _type_member_change(rel_type: str, from_label: str) -> str:
+@functools.cache
+def _type_members() -> tuple[frozenset[str], tuple[str, ...]]:
+    # Imported lazily: the embeddings package imports this module.
     from auryn.core.embeddings.documents import TYPE_LABELS, TYPE_MEMBER_RELATIONS
 
-    if rel_type not in TYPE_MEMBER_RELATIONS or from_label not in TYPE_LABELS:
+    return TYPE_LABELS, TYPE_MEMBER_RELATIONS
+
+
+def _invalidate_type_vector(var: str) -> str:
+    """SET items that send type `var` back to the embed worker after its member list changed: drop
+    the vector (its document lists the members) and bump the member revision write_embeddings checks,
+    so a vector computed from the old members can't land after this write. The marker label stays, so
+    lexical search still sees the type while it is pending."""
+    return f"{var}._embedding_member_rev = coalesce({var}._embedding_member_rev, 0) + 1, {var}.embedding = NULL"
+
+
+def _type_member_change(rel_type: str, from_label: str) -> str:
+    """`SET` clause invalidating the owner `a` when the edge being written or deleted is a type-member
+    edge, so the vector goes stale in the same write as the membership; "" for any other edge."""
+    type_labels, member_rels = _type_members()
+    if rel_type not in member_rels or from_label not in type_labels:
         return ""
-    # Mutate the edge and invalidate the parent's vector in the same graph write.
-    # Keep the marker label so lexical search still sees the type while it is pending.
-    return "SET a._embedding_member_rev = coalesce(a._embedding_member_rev, 0) + 1, a.embedding = NULL "
+    return f"SET {_invalidate_type_vector('a')} "
+
+
+def detach_delete(var: str = "n") -> str:
+    """`DETACH DELETE var`, first invalidating every type that lists `var` as a member. Deleting a
+    node drops its membership edges without going through delete_edges, so a surviving owner (a Go
+    struct whose method went away, a Rust type whose impl file was deleted) would keep a vector that
+    still lists the member. Every node delete that can remove a type member goes through this."""
+    type_labels, member_rels = _type_members()
+    labels = ", ".join(f"'{label}'" for label in sorted(type_labels))
+    return (
+        f"OPTIONAL MATCH (owner)-[:{'|'.join(member_rels)}]->({var}) "
+        f"WHERE any(l IN labels(owner) WHERE l IN [{labels}]) "
+        f"WITH {var}, collect(owner) AS owners "
+        f"FOREACH (owner IN owners | SET {_invalidate_type_vector('owner')}) "
+        f"DETACH DELETE {var}"
+    )
 
 
 # ── value-level string interning ──────────────────────────────────────────────────────
@@ -1076,7 +1108,7 @@ class GraphWriter:
         if not _skip_nul_keys([key], lambda k: (k,), "node delete"):
             return
         key_clause = ", ".join(f"{k}: ${k}" for k in key)
-        self._write(f"MATCH (n:{label} {{{key_clause}}}) DETACH DELETE n", dict(key))
+        self._write(f"MATCH (n:{label} {{{key_clause}}}) {detach_delete()}", dict(key))
 
     def delete_edge(self, rel_type: str, from_label: str, from_key: dict, to_label: str, to_key: dict) -> None:
         if not _skip_nul_keys([(from_key, to_key)], lambda fk_tk: fk_tk, "edge delete"):
@@ -1102,7 +1134,7 @@ class GraphWriter:
             key_cols = list(keys[0])
             key_clause = ", ".join(f"{k}: row.{k}" for k in key_cols)
             for chunk in _chunked(keys, _WRITE_BATCH_SIZE):
-                query = f"UNWIND $rows AS row MATCH (n:{label} {{{key_clause}}}) DETACH DELETE n"
+                query = f"UNWIND $rows AS row MATCH (n:{label} {{{key_clause}}}) {detach_delete()}"
                 self._write_rows(query, chunk)
 
     def delete_edges(self, items: list[tuple[str, str, dict, str, dict]]) -> None:
@@ -1278,7 +1310,7 @@ class GraphWriter:
         captured before gathering edges, so a vector computed during a membership change stays pending.
         Return the number of accepted writes."""
         written = 0
-        guarded_labels = {label for label, _ in member_revisions} if member_revisions else set()
+        member_revisions = member_revisions or {}
         by_label: dict[str, list[tuple[str, list[float], str | None]]] = defaultdict(list)
         for kind_label, node_id, vector, fingerprint in _skip_nul_keys(
             items, lambda item: ({"id": item[1]},), "embeddings"
@@ -1292,9 +1324,10 @@ class GraphWriter:
                     {"id": nid, "vec": list(vec), "fp": _replace_nul(fp or "")} for nid, vec, fp in chunk
                 ]
                 member_guard = ""
-                if member_revisions and kind_label in guarded_labels:
-                    for row, (node_id, _, _) in zip(rows, chunk):
-                        row["rev"] = member_revisions.get((kind_label, node_id), -1)
+                revs = [member_revisions.get((kind_label, row["id"])) for row in rows]
+                if any(rev is not None for rev in revs):  # type rows: -1 = no revision captured, skip the check
+                    for row, rev in zip(rows, revs):
+                        row["rev"] = -1 if rev is None else rev
                     member_guard = "AND (row.rev = -1 OR coalesce(n._embedding_member_rev, 0) = row.rev) "
                 query = (
                     f"UNWIND $rows AS row MATCH (n:{kind_label} {{id: row.id}}) "

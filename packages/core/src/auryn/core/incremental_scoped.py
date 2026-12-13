@@ -28,7 +28,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from auryn.core import progress
-from auryn.core.graph_client import SHARED_NODE_LABEL, GraphWriter, ro_rows_chunked, semantic_label, write_chunked
+from auryn.core.graph_client import (
+    SHARED_NODE_LABEL, GraphWriter, detach_delete, ro_rows_chunked, semantic_label, write_chunked,
+)
 from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.core.graph_sync import compute_delta, edge_key, node_key, unstamped
 from auryn.core.instrument import phase
@@ -1344,7 +1346,7 @@ def _delete_subgraph(writer: GraphWriter, spec: ScopedSpec, scope_id: str) -> in
             ).result_set
         ]
         owned = [i for i in ids if i == scope_id or i.startswith(scope_id + sep)]
-        write_chunked(writer, f"MATCH (n:{label}) WHERE n.id IN $ids DETACH DELETE n", {"ids": owned}, "ids")
+        write_chunked(writer, f"MATCH (n:{label}) WHERE n.id IN $ids {detach_delete()}", {"ids": owned}, "ids")
         removed += len(owned)
     return removed
 
@@ -1357,9 +1359,9 @@ def _delete_node_subtree(writer: GraphWriter, spec: ScopedSpec, node_id: str) ->
     clo, chi = node_id + spec.child_sep, node_id + spec.child_sep + chr(0xFFFF)
     for label in spec.node_labels:
         writer.query(
-            f"MATCH (n:{label}) WHERE n.id >= $lo AND n.id < $hi DETACH DELETE n", {"lo": clo, "hi": chi}
+            f"MATCH (n:{label}) WHERE n.id >= $lo AND n.id < $hi {detach_delete()}", {"lo": clo, "hi": chi}
         )
-    writer.query(f"MATCH (n:{SHARED_NODE_LABEL} {{id: $id}}) DETACH DELETE n", {"id": node_id})
+    writer.query(f"MATCH (n:{SHARED_NODE_LABEL} {{id: $id}}) {detach_delete()}", {"id": node_id})
     return 1
 
 

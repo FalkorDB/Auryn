@@ -195,7 +195,10 @@ All notable changes to Auryn are documented here. The format is based on
   `mcp__auryn__*` after `auryn install` and `mcp__plugin_auryn_auryn__*` from the plugin.
 
 ### Fixed
-- Refresh a type’s search embedding when a method, field, or property is linked or unlinked.
+- **A type's search vector follows its members.** Adding or removing a method, field or property
+  -- including deleting the member or the file that declares it (a Go method, a Rust `impl` file, a
+  Swift extension) -- now sends the owning type back to the embed worker, even when the type's own
+  text is unchanged. Other types keep their vectors (#1007).
 - **The local database starts again when its store is large.** A store that takes more than 5s to
   load (a 400 MB store takes ~18s) made every start fail: redis-py 8 lowered
   its default socket timeout to 5s, and the server is silent while FalkorDB decodes a graph. The
