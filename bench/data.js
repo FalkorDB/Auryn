@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797016566398,
+  "lastUpdate": 1797148713922,
   "repoUrl": "https://github.com/FalkorDB/Auryn",
   "entries": {
     "Auryn benchmarks": [
@@ -11064,6 +11064,255 @@ window.BENCHMARK_DATA = {
           {
             "name": "Hook startup — Wall time (not gated)",
             "value": 0.1834,
+            "unit": "s"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "swilly22@users.noreply.github.com",
+            "name": "Roi Lipman",
+            "username": "swilly22"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "82f8557146952de69d7f33340b8a468b75097826",
+          "message": "fix(core): bound every repo-sized IN-list query; read timeout; surface failures (#975) (#983)\n\n* fix(core): bound every repo-sized IN-list query, read timeout, surface failures (#975)\n\nOn newer FalkorDB engines (edge, and the one falkordblite bundles -- the default local\nbackend), `MATCH (n:L) WHERE n.k IN $list` plans as an index scan plus a Filter that\nre-tests every row against the whole list, so it costs ~keys x rows. The linkage lookup\nsent one key per touched symbol: on 7 Python repos one query took 5s and timed out the\nwhole Python pass at the 1s default, and the CLI still exited 0.\n\n- graph_client: ro_rows_chunked (2,000-key slices, run concurrently on a shared\n  8-worker pool) and write_chunked (serial slices for SET/DELETE); every read now\n  carries the 30s write timeout; a read sending >2,000 items in one query is logged.\n- Routed every repo-sized list through them: linkage, incremental_scoped, every\n  language's resync index reads (which sent every file id even for a 1-file edit),\n  rust/cpp/java/go/c/lean/python/ts/bash incremental, graphql/http/grpc stitches,\n  C# endpoint prune, impact, git tags, viewer Expand All / communities.\n- `NOT x IN $list` (can't be chunked) and per-row list filters over scans moved to\n  Python or restructured to start from the indexed side.\n- auryn ingest/sync exit non-zero when a language's whole pass fails; the deepen\n  daemon records a dropped deep pass as deep_unavailable (shown by auryn_status and\n  auryn list).\n- Tests: the suite runs every chunked read in slices of 3, so the incremental == full\n  oracle checks that split reads add up; helper, surfacing and daemon tests added.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(#975): address review round 1\n\n- deepen daemon: a dropped deep pass stamps only the errored languages'\n  Projects (record_deep_unavailable via _deep_project_id), at the commit the\n  attempt ran at, on a fresh connection; skipped when a newer request for the\n  project is pending. python/lean added to _DEEP_PROJECT_SCHEMES.\n- ro_rows_chunked: dedupe keys; chunk several list params (product of\n  slices). Rust owner/name queries and resolution_ref_caller_files'\n  keys+prefixes now chunk both lists.\n- Expand All: far-endpoint filter back in Cypher (`b.id IN $page`).\n- detect_communities: reverted to the server-side scope.\n- impact: reads carry the query timeout; LIMIT counts distinct dependent ids.\n- lifecycle test for deep_unavailable reporting; unused imports removed.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(#975): address review round 2\n\n- Two-list queries no longer slice each list independently (every\n  combination of slices): new ro_rows_each + pair_slices slice the\n  (owner, name) pairs of the Rust lookups; resolution_ref_caller_files runs\n  one chunked query per list of its OR and unions them.\n- Expand All: far-endpoint filter in Cypher for a page up to one slice,\n  in Python above it.\n- impact: DISTINCT dep.id LIMIT first, then the metadata lookup.\n- The inline deep pass's error reaches LanguageReport.deep_error; the\n  daemon's drop stamp uses it, and writes only while the Project is still\n  at the attempted commit (record_deep_unavailable only_if_current).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(#975): impact reports each dependent with its own name and kind\n\nThe reverse-dependency read returns distinct dependent nodes (not a re-lookup\nby id, which could take metadata from a same-id node that never depended on\nthe change); rows are tagged by slice, and a slice that fills its cap counts\nas truncated. graph_client gains list_slices.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(core): chunk the run_cypher edge-endpoint lookup; bound impact's per-slice cap (#975 review)\n\n- run_read_query: the endpoint ids come from every edge the query returned, before the row\n  cap, so they can be repo-sized; read them through ro_rows_chunked (same timeout).\n- impact_of_diff: room for dropped changed symbols in each slice's LIMIT is at most one\n  slice's worth, not the whole changed set; a slice that fills it reports truncated.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(deepen): a whole-language failure fails the deep replay (#975 review)\n\nA language whose whole pass failed has LanguageReport.error set and no deep_status, so the\ndaemon logged the replay as deepened and never retried or recorded it. It now counts as a\nfailed replay like an errored deep pass, and its error is the recorded reason.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-13T09:55:55+02:00",
+          "tree_id": "635a3caab76480cd7ff94206811424bb930f0e3b",
+          "url": "https://github.com/FalkorDB/Auryn/commit/82f8557146952de69d7f33340b8a468b75097826"
+        },
+        "date": 1797148713027,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Deep pass (SCIP) — DB read queries",
+            "value": 164,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB records read",
+            "value": 16229,
+            "unit": "records"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB items written",
+            "value": 713,
+            "unit": "items"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB write queries",
+            "value": 70,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — CPU instructions",
+            "value": 2272903389,
+            "unit": "instr"
+          },
+          {
+            "name": "Deep pass (SCIP) — Python peak memory",
+            "value": 3758795,
+            "unit": "bytes"
+          },
+          {
+            "name": "Deep pass (SCIP) — Wall time (not gated)",
+            "value": 1.629,
+            "unit": "s"
+          },
+          {
+            "name": "Embeddings — DB read queries",
+            "value": 36,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — DB records read",
+            "value": 7448,
+            "unit": "records"
+          },
+          {
+            "name": "Embeddings — DB items written",
+            "value": 1069,
+            "unit": "items"
+          },
+          {
+            "name": "Embeddings — DB write queries",
+            "value": 109,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — CPU instructions",
+            "value": 331375472,
+            "unit": "instr"
+          },
+          {
+            "name": "Embeddings — Python peak memory",
+            "value": 3003599,
+            "unit": "bytes"
+          },
+          {
+            "name": "Embeddings — Wall time (not gated)",
+            "value": 0.3926,
+            "unit": "s"
+          },
+          {
+            "name": "Cold ingest — DB read queries",
+            "value": 284,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — DB records read",
+            "value": 24292,
+            "unit": "records"
+          },
+          {
+            "name": "Cold ingest — DB items written",
+            "value": 51116,
+            "unit": "items"
+          },
+          {
+            "name": "Cold ingest — DB write queries",
+            "value": 307,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — CPU instructions",
+            "value": 6638124486,
+            "unit": "instr"
+          },
+          {
+            "name": "Cold ingest — Python peak memory",
+            "value": 23344161,
+            "unit": "bytes"
+          },
+          {
+            "name": "Cold ingest — Wall time (not gated)",
+            "value": 4.7787,
+            "unit": "s"
+          },
+          {
+            "name": "Agent queries (MCP) — Answer size",
+            "value": 108861,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — DB read queries",
+            "value": 189,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — DB records read",
+            "value": 48826,
+            "unit": "records"
+          },
+          {
+            "name": "Agent queries (MCP) — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "Agent queries (MCP) — DB write queries",
+            "value": 0,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — CPU instructions",
+            "value": 515139910,
+            "unit": "instr"
+          },
+          {
+            "name": "Agent queries (MCP) — Python peak memory",
+            "value": 4165682,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — Wall time (not gated)",
+            "value": 0.5893,
+            "unit": "s"
+          },
+          {
+            "name": "One-commit resync — DB read queries",
+            "value": 191,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — DB records read",
+            "value": 28217,
+            "unit": "records"
+          },
+          {
+            "name": "One-commit resync — DB items written",
+            "value": 72,
+            "unit": "items"
+          },
+          {
+            "name": "One-commit resync — DB write queries",
+            "value": 80,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — CPU instructions",
+            "value": 1745855181,
+            "unit": "instr"
+          },
+          {
+            "name": "One-commit resync — Python peak memory",
+            "value": 3422784,
+            "unit": "bytes"
+          },
+          {
+            "name": "One-commit resync — Wall time (not gated)",
+            "value": 1.1804,
+            "unit": "s"
+          },
+          {
+            "name": "No-op resync — DB read queries",
+            "value": 29,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — DB records read",
+            "value": 47,
+            "unit": "records"
+          },
+          {
+            "name": "No-op resync — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "No-op resync — DB write queries",
+            "value": 0,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — CPU instructions",
+            "value": 736688228,
+            "unit": "instr"
+          },
+          {
+            "name": "No-op resync — Python peak memory",
+            "value": 219429,
+            "unit": "bytes"
+          },
+          {
+            "name": "No-op resync — Wall time (not gated)",
+            "value": 0.1269,
+            "unit": "s"
+          },
+          {
+            "name": "Hook startup — CPU instructions",
+            "value": 982186597,
+            "unit": "instr"
+          },
+          {
+            "name": "Hook startup — Wall time (not gated)",
+            "value": 0.228,
             "unit": "s"
           }
         ]
