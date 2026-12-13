@@ -166,6 +166,27 @@ def test_pytest_progress_reaches_our_stderr(tmp_path, monkeypatch, capfd):
     assert "coverage: 1 of 2 tests (50%)" in capfd.readouterr().err
 
 
+def test_pytest_xdist_records_each_test_apart(tmp_path, monkeypatch, capfd):
+    """With pytest-xdist, the tests run in parallel processes and each keeps its own coverage."""
+    pytest.importorskip("pytest_cov")
+    pytest.importorskip("xdist")
+    monkeypatch.setenv("AURYN_PROGRESS_EVERY", "0")
+    _write(tmp_path, {
+        "pytest.ini": "[pytest]\n",
+        "pkg/__init__.py": "", "pkg/lib.py": "def one():\n    return 1\n\n\ndef two():\n    return 2\n",
+        "tests/test_lib.py": "from pkg.lib import one, two\n\n\ndef test_one():\n    assert one() == 1\n\n\n"
+                             "def test_two():\n    assert two() == 2\n\n\ndef test_three():\n    pass\n",
+    })
+    runner = test_collect.Runner(name="pytest", kind="pytest", root="", command=sys.executable, jobs=2)
+    out, lines = test_collect.Collected(), []
+    test_collect._pytest(str(tmp_path), runner, out, False, lines.append)
+    assert any("2 processes (pytest-xdist)" in ln for ln in lines)
+    assert 2 in out.coverage["tests/test_lib.py::test_one"]["pkg/lib.py"]
+    assert 6 not in out.coverage["tests/test_lib.py::test_one"]["pkg/lib.py"]
+    assert 6 in out.coverage["tests/test_lib.py::test_two"]["pkg/lib.py"]
+    assert "of 3 tests" in capfd.readouterr().err
+
+
 @pytest.mark.skipif(not shutil.which("go"), reason="needs go")
 def test_go_subset(tmp_path):
     _write(tmp_path, {

@@ -324,16 +324,25 @@ def pytest_collection_modifyitems(config, items):
 # line every $AURYN_PROGRESS_EVERY seconds straight to Auryn's stderr ($AURYN_PROGRESS_FD).
 _PROGRESS_PLUGIN = """\
 import os, time
+import pytest
 _fd = int(os.environ["AURYN_PROGRESS_FD"])
 _every = float(os.environ.get("AURYN_PROGRESS_EVERY", "30"))
 _s = {"total": 0, "done": 0, "start": time.monotonic(), "last": time.monotonic()}
 def _d(x):
     m, s = divmod(int(x), 60)
     return f"{m}m{s:02d}s" if m else f"{s}s"
+def pytest_configure(config):
+    _s["worker"] = hasattr(config, "workerinput")  # an xdist worker: the controller reports
 def pytest_collection_finish(session):
-    _s["total"] = len(session.items)
+    if session.items:
+        _s["total"] = len(session.items)
     _s["start"] = _s["last"] = time.monotonic()
+@pytest.hookimpl(optionalhook=True)
+def pytest_xdist_node_collection_finished(node, ids):  # the controller collects nothing itself
+    _s["total"] = len(ids)
 def pytest_runtest_logfinish(nodeid, location):
+    if _s.get("worker"):
+        return
     _s["done"] += 1
     now, done, total = time.monotonic(), _s["done"], _s["total"]
     if now - _s["last"] < _every or done >= total:
@@ -378,7 +387,17 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                 fh.write(_KEEP_PLUGIN)
             env["AURYN_KEEP_TESTS"] = keep
             run = run + ["-p", "auryn_keep"]
-        log(f"  {len(ids)} tests {'to run' if r.subset else 'listed'}; running them once with per-test contexts")
+        # pytest-xdist, if the project has it: the tests split across processes, one per CPU. Each
+        # test's coverage is still its own; a worker's first test also gets the one-time setup
+        # the process runs (more lines, never fewer: a little more selected, never less).
+        workers = r.jobs or os.cpu_count() or 1
+        if workers > 1 and len(ids) > 1 and _sh(py + ["-c", "import xdist"], cwd, env, 60).returncode == 0:
+            run = run + ["-n", str(min(workers, len(ids)))]
+            log(f"  {len(ids)} tests {'to run' if r.subset else 'listed'}; running them with per-test contexts, "
+                f"{min(workers, len(ids))} processes (pytest-xdist)")
+        else:
+            log(f"  {len(ids)} tests {'to run' if r.subset else 'listed'}; running them once with per-test contexts"
+                + ("" if workers <= 1 else " (install pytest-xdist to use every CPU)"))
         env["PYTHONPATH"] = os.pathsep.join(filter(None, [tmp, env.get("PYTHONPATH")]))
         try:  # progress goes past pytest's captured output, straight to our stderr
             fd = os.dup(sys.stderr.fileno())
