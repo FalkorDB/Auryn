@@ -197,7 +197,7 @@ def test_pydoc_role_line_is_its_own_line():
 
 
 def test_pydoc_roles_leave_docutils_tables_alone():
-    """docutils' role and directive tables are process-wide, and the markdown plugin's `.rst` parse reads
+    """docutils' role and directive tables are process-wide, and the docs ingestor's `.rst` parse reads
     them: reading a docstring's Sphinx roles must register none there."""
     from docutils.parsers.rst import directives, roles
 

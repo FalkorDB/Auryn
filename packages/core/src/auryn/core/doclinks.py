@@ -438,7 +438,7 @@ def _rust_path(target: str) -> str:
 # MkDocs notes and tabs (`!!! note "Title"`, `??? note`, `???+ note`, `=== "Tab"`, `===+ "Tab"`,
 # `===! "Tab"`; Python-Markdown's admonition and pymdownx's details and tabbed extensions): a marker line,
 # then a body indented four spaces, which MkDocs renders as prose, not as an indented code block. The
-# markdown plugin reads doc files through dedent_mkdocs too.
+# docs ingestor reads doc files through dedent_mkdocs too.
 _MKDOCS_MARKER = re.compile(r"^( *)(?:!!!|\?\?\?\+?|===[!+]?)[ \t]+\S")
 _MKDOCS_TITLE = re.compile(r"\"([^\"]*)\"\s*$")
 _FENCE = re.compile(r"^[ \t]*(`{3,}|~{3,})")
@@ -694,7 +694,7 @@ def _pydoc(doc: str) -> list[DocLink]:
 
 
 # docutils keeps its role and directive tables process-wide, and a parse that swaps one for its own (as
-# the markdown plugin's reST reader does) must not run beside another parse: every docutils parse holds it.
+# the docs ingestor's reST reader does) must not run beside another parse: every docutils parse holds it.
 DOCUTILS_LOCK = threading.Lock()
 # Sphinx directives whose argument and body are prose, so may hold roles (`.. seealso:: :class:`X``).
 # docutils does not know them and drops their text with an error; this parse reads them as a container.

@@ -22,8 +22,7 @@ All notable changes to Auryn are documented here. The format is based on
   - Two kinds of mention stay placeholders by default (`reason: kind_off`; `AURYN_DOC_LINKS=all`
     links them): a bare name and a name several symbols share. Blind judges checked 580 links from
     six repos: links to code files 100 of 100 right, qualified names 96 of 100, a variable's member
-    95 of 99, imports in examples 74 of 78 (121 of 121 on six more repos after a fix), bare names 88
-    of 100, shared names 26 of 100.
+    95 of 99, imports in examples 74 of 78, bare names 88 of 100, shared names 26 of 100.
   - An import whose full path names nothing falls back to a symbol inside the module it is imported
     from, never to a same-named one elsewhere (`from typing import get_origin` is not the project's
     own `get_origin`). On six repos not used to build this rule, 121 of 121 import links were right.
@@ -53,7 +52,8 @@ All notable changes to Auryn are documented here. The format is based on
   `ask`.
 - **`ask` reads type hierarchies and longer questions.** Subtypes and supertypes of a type (direct
   or transitive, over `EXTENDS` and `IMPLEMENTS`), the inheritance chain between two types, the
-  closest supertype two types share, and the types with the most subtypes. In longer questions:
+  closest supertype two types share, the types with the most subtypes, and the types that implement
+  or extend the most (ranked by their supertypes). In longer questions:
   the two ends of a path, an ambiguous name in backticks (answered with its candidates), "the whole
   closure" (as deep as the graph goes), and impact and transitive-caller counts past the usual node
   cap.

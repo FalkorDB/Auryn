@@ -299,8 +299,8 @@ name-only stub `Table` appears only for a table referenced by code but never def
 
 ### Documentation (Markdown, reST)
 
-The docs layer ([ADR 0009](adr/0009-documentation-layer.md)): the `markdown` plugin reads each doc
-file, and the `docs` stitch links what it names to the code.
+The docs layer ([ADR 0009](adr/0009-documentation-layer.md)): the `docs` ingestor built into `auryn-core`
+reads each doc file, and the `docs` stitch links what it names to the code.
 
 ```
 (Project)-[:HAS_DOCUMENT]->(Document)-[:HAS_SECTION]->(Section)-[:HAS_SECTION]->(Section)
