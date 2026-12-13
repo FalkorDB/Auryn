@@ -21,15 +21,15 @@ Then ask Claude a structural question, for example "What breaks if I change the 
 ## Requirements
 
 - [uv](https://docs.astral.sh/uv/getting-started/installation/) on your `PATH`. The plugin starts the server with `uv run`.
-- Python 3.12, 3.13 or 3.14 that uv can find. The plugin doesn't download Python. If you have none of these, install one with uv, as its [Python guide](https://docs.astral.sh/uv/guides/install-python/) shows.
+- Python 3.12 that uv can find. The plugin doesn't download Python; if you don't have 3.12, install it with `uv python install 3.12` (see uv's [Python guide](https://docs.astral.sh/uv/guides/install-python/)).
 - For the local backend, an Apple-silicon Mac or Linux with glibc 2.34 or newer (Ubuntu 22.04+, Debian 12+, RHEL 9+). On native Windows, an Intel Mac or an older Linux, Auryn needs a remote FalkorDB, which you set up with `auryn install --backend remote`. That command also registers Auryn with Claude Code, so you don't need the plugin there (see the [Auryn README](https://github.com/FalkorDB/Auryn#connect-your-agent)).
 
 ## The plugin's Python
 
-The plugin runs Auryn from the packages pinned in its `uv.lock`. To run an Auryn command yourself, such as `auryn forget`, use the plugin's `bin/auryn-python`, which runs Python from those same packages. Claude Code keeps the plugin under `~/.claude/plugins/cache/` (under `$CLAUDE_CONFIG_DIR/plugins/cache/` if you set `CLAUDE_CONFIG_DIR`):
+The plugin runs Auryn from the packages pinned in its `uv.lock`, in a Python environment it keeps in its data folder, `~/.claude/plugins/data/auryn-<marketplace>/` (under `$CLAUDE_CONFIG_DIR/plugins/data/` if you set `CLAUDE_CONFIG_DIR`). Claude Code keeps that folder when the plugin updates and deletes it when you uninstall the plugin; the git hooks Auryn installed then stop resyncing until you index the repository again. To run an Auryn command yourself, such as `auryn forget`, use that environment's Python once Claude Code has started the plugin:
 
 ```bash
-auryn_python=$(ls -d ~/.claude/plugins/cache/*/auryn/0.8.21/bin/auryn-python | head -n 1)
+auryn_python=$(ls -td ~/.claude/plugins/data/auryn-*/env-* | head -n 1)/bin/python
 "$auryn_python" -m auryn --help
 ```
 

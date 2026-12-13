@@ -20,14 +20,14 @@ The directory accepts a Python MCP server only when it runs from a lockfile, not
 - `plugin/pyproject.toml` names `falkordb-auryn[embedded]` at one version, plus `fastembed` and `watchdog`, which Auryn would otherwise install at runtime.
 - `plugin/uv.lock` pins every package to a PyPI wheel and its hash.
 - `plugin/.mcp.json` starts `plugin/server.py` with `uv run --frozen --isolated`, in the form the directory requires.
-- `plugin/server.py` moves to the user's project, turns off Auryn's runtime installs, and gives Auryn `plugin/bin/auryn-python` as its Python, so git hooks and background workers keep working after the server exits. Its docstring explains why.
+- `plugin/server.py` moves to the user's project, turns off Auryn's runtime installs, and gives Auryn the Python that `plugin/bin/auryn-python` keeps in the plugin's data folder (`CLAUDE_PLUGIN_DATA`), so git hooks and background workers keep working after the server exits. Its docstring explains why.
 - `plugin/skills/auryn/SKILL.md` is the skill from the same Auryn release, byte for byte.
 
 ## Release a new version
 
 After an Auryn release `X.Y.Z` is on PyPI:
 
-1. Set `X.Y.Z` in `plugin/.claude-plugin/plugin.json` (`version`), in `plugin/pyproject.toml` (`version` and the `falkordb-auryn` pin) and in the `plugin/README.md` paths.
+1. Set `X.Y.Z` in `plugin/.claude-plugin/plugin.json` (`version`), in `plugin/pyproject.toml` (`version` and the `falkordb-auryn` pin) and where `plugin/README.md` names the `falkordb-auryn` version.
 2. Run `uv lock` in `plugin/`.
 3. Copy the skill from the release tag: `curl -fsSL https://raw.githubusercontent.com/FalkorDB/Auryn/vX.Y.Z/packages/core/src/auryn/assets/skills/auryn/SKILL.md -o plugin/skills/auryn/SKILL.md`
 4. Run the tests and `claude plugin validate --strict plugin`.

@@ -2,7 +2,7 @@
 
 Run: uv run --no-project --python 3.12 --with pytest pytest -q tests
 
-- One Auryn version everywhere: plugin.json, pyproject.toml, uv.lock and the README paths.
+- One Auryn version everywhere: plugin.json, pyproject.toml, uv.lock and the README.
 - The packages come only from uv.lock, as the Claude plugin directory requires for Python: every
   locked package is a PyPI wheel, pyproject.toml has no [tool] or [build-system] table, and no
   other package file sits in the repository.
@@ -62,7 +62,7 @@ def test_one_version_everywhere():
     assert _pyproject()["project"]["version"] == pin
     locked = {p["name"]: p["version"] for p in _lock()["package"]}
     assert locked["falkordb-auryn"] == pin, "run `uv lock` in plugin/"
-    readme_versions = set(re.findall(r"plugins/cache/\*/auryn/([\d.]+)/", (PLUGIN / "README.md").read_text()))
+    readme_versions = set(re.findall(r"`falkordb-auryn` ([\d.]+)", (PLUGIN / "README.md").read_text()))
     assert readme_versions == {pin}, f"plugin/README.md names {readme_versions}"
 
 
@@ -186,7 +186,8 @@ def sandbox():
     # Like a terminal: no virtual environment of the test runner's own (it may run under `uv run`).
     env = {k: v for k, v in os.environ.items() if not k.startswith(("AURYN_", "CLAUDE_", "VIRTUAL_ENV", "UV_"))}
     env["PATH"] = os.pathsep.join(p for p in os.environ.get("PATH", "").split(os.pathsep) if "/.cache/uv/" not in p)
-    env.update(AURYN_HOME=str(root / "home"), AURYN_EMBED="0", CLAUDE_PROJECT_DIR=str(project))
+    env.update(AURYN_HOME=str(root / "home"), AURYN_EMBED="0", CLAUDE_PROJECT_DIR=str(project),
+               CLAUDE_PLUGIN_DATA=str(root / "plugin-data"))
     for command in (["git", "init", "-q"], ["git", "add", "-A"], [*GIT, "commit", "-q", "-m", "init"]):
         subprocess.run(command, cwd=project, env=env, check=True)
     yield project, env
@@ -228,7 +229,7 @@ def test_server_indexes_the_project_and_a_later_commit_resyncs(sandbox):
         mcp.close()  # uv deletes the server's environment now
 
     hook = (project / ".git" / "hooks" / "post-commit").read_text()
-    assert f"{env['AURYN_HOME']}/plugin-env/" in hook, hook  # the lasting environment, not the server's
+    assert f"{env['CLAUDE_PLUGIN_DATA']}/env-" in hook, hook  # the lasting environment, not the server's
 
     billing = project / "shop" / "billing.py"
     billing.write_text(billing.read_text() + "\n\ndef refund_card(amount):\n    return -charge_card(amount)\n")
@@ -255,11 +256,12 @@ def test_children_of_the_server_get_the_lasting_environment(tmp_path):
     try:
         argv = ["uv", *(a.replace("${CLAUDE_PLUGIN_ROOT}", str(PLUGIN)) for a in UV_RUN), str(probe)]
         env = {k: v for k, v in os.environ.items() if not k.startswith(("AURYN_", "CLAUDE_", "VIRTUAL_ENV"))}
-        env.update(AURYN_HOME=str(tmp_path / "home"), CLAUDE_PROJECT_DIR=str(tmp_path))
+        env.update(AURYN_HOME=str(tmp_path / "home"), CLAUDE_PROJECT_DIR=str(tmp_path),
+                   CLAUDE_PLUGIN_DATA=str(tmp_path / "plugin-data"))
         out = subprocess.run(argv, cwd=tmp_path, env=env, capture_output=True, text=True, timeout=300, check=True)
         seen = json.loads(out.stdout.strip().splitlines()[-1])
     finally:
         probe.unlink()
-    lasting = str(tmp_path / "home" / "plugin-env")
+    lasting = str(tmp_path / "plugin-data" / "env-")
     assert seen["exe"].startswith(lasting) and seen["venv"].startswith(lasting) and seen["path0"].startswith(lasting), seen
     assert Path(seen["cwd"]).resolve() == tmp_path.resolve()

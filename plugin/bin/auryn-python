@@ -2,8 +2,13 @@
 # Python from the Auryn plugin's locked packages (../uv.lock). server.py gives Auryn this Python
 # for what it starts that outlives the MCP server: git-hook resyncs, the folder watcher and its
 # background workers. They need a lasting environment, unlike the temporary one `uv run --isolated`
-# makes for the server, so this script keeps one per lock under ~/.auryn/plugin-env ($AURYN_HOME
-# if set), brings it in line with uv.lock, and then runs its Python in place of itself.
+# makes for the server, so this script keeps one per lock in the plugin's data folder, which
+# Claude Code passes in CLAUDE_PLUGIN_DATA and keeps across plugin updates. It brings that
+# environment in line with uv.lock and then runs its Python in place of itself.
+if [ -z "$CLAUDE_PLUGIN_DATA" ]; then
+  echo "auryn-python: CLAUDE_PLUGIN_DATA is not set; Claude Code sets it when it starts the plugin" >&2
+  exit 2
+fi
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P) || exit 1
 uv=$(command -v uv)
 if [ -z "$uv" ]; then
@@ -19,7 +24,7 @@ if [ -z "$uv" ]; then
   echo "auryn-python: uv not found" >&2
   exit 127
 fi
-env_dir="${AURYN_HOME:-$HOME/.auryn}/plugin-env/$(cksum < "$root/uv.lock" | cut -d ' ' -f 1)"
+env_dir="$CLAUDE_PLUGIN_DATA/env-$(cksum < "$root/uv.lock" | cut -d ' ' -f 1)"
 UV_PROJECT_ENVIRONMENT="$env_dir" "$uv" sync --quiet --directory "$root" --project "$root" --frozen --no-dev \
   --no-build --no-config --no-python-downloads || exit 1
 exec "$env_dir/bin/python" "$@"
