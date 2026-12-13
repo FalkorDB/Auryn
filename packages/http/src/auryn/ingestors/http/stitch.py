@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import logging
 
-from auryn.core.graph_client import GraphWriter, semantic_label
+from auryn.core.graph_client import GraphWriter, semantic_label, write_chunked
 from auryn.core.graph_model import GraphEdge
 from auryn.ingestors.http.schema import NODE_SCHEMAS
 
@@ -157,9 +157,8 @@ def _gc_orphan_endpoints(writer: GraphWriter) -> int:
         "AND NOT ()-[:EXPOSES_ENDPOINT]->(e) AND NOT ()-[:CALLS_API]->(e) AND NOT ()-[:SERVES]->(e) "
         "RETURN e.id"
     ).result_set
-    if orphans:
-        writer.query("MATCH (e:APIEndpoint) WHERE e.id IN $ids DETACH DELETE e",
-                     {"ids": [r[0] for r in orphans]})
+    ids = [r[0] for r in orphans]
+    write_chunked(writer, "MATCH (e:APIEndpoint) WHERE e.id IN $ids DETACH DELETE e", {"ids": ids}, "ids")
     return len(orphans)
 
 

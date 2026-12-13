@@ -33,7 +33,14 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 
-from auryn.core.graph_client import SHARED_NODE_LABEL, GraphWriter, semantic_label
+from auryn.core.graph_client import (
+    SHARED_NODE_LABEL,
+    GraphWriter,
+    pair_slices,
+    ro_rows_chunked,
+    ro_rows_each,
+    semantic_label,
+)
 from auryn.core.graph_model import GraphNode
 from auryn.core.incremental_scoped import (
     ChangeSet,
@@ -203,20 +210,24 @@ def _path_ref_caller_files(writer: GraphWriter, proj_id: str, emit_raws, touched
     The graph is still the pre-edit one here."""
     lo, hi = proj_id + "/", proj_id + "/" + chr(0xFFFF)
     touched = list(touched_fids)
-    before = {str(n) for (n,) in writer.ro_query(
-        "MATCH (f:File)-[:DEFINES]->(m:Module) WHERE f.id IN $fids RETURN DISTINCT m.name",
-        {"fids": touched}).result_set} - declared
+    before = {str(n) for (n,) in ro_rows_chunked(
+        writer, "MATCH (f:File)-[:DEFINES]->(m:Module) WHERE f.id IN $fids RETURN DISTINCT m.name",
+        {"fids": touched}, "fids")} - declared
     if before:
-        before -= {str(n) for (n,) in writer.ro_query(
+        touched_set = set(touched)
+        before -= {str(n) for n, f in ro_rows_chunked(
+            writer,
             "MATCH (f:File)-[:DEFINES]->(m:Module) WHERE m.name IN $names AND f.id >= $lo AND f.id < $hi "
-            "AND NOT f.id IN $fids RETURN DISTINCT m.name",
-            {"names": sorted(before), "lo": lo, "hi": hi, "fids": touched}).result_set}
+            "RETURN DISTINCT m.name, f.id",
+            {"names": sorted(before), "lo": lo, "hi": hi}, "names")
+            if str(f) not in touched_set}  # `NOT f.id IN $fids` can't be chunked: filter here
     # Every type a touched file defined that the emit files no longer do: even with a same-named
     # definition surviving, the one a name resolves to can change (a struct gone, an alias left).
     type_ids_after = {tid for raw in emit_raws for tid, _, _ in _rust_type_defs(raw, proj_id)}
-    types_before = {str(n) for tid, n in writer.ro_query(
+    types_before = {str(n) for tid, n in ro_rows_chunked(
+        writer,
         "MATCH (f:File)-[:DEFINES]->(t) WHERE f.id IN $fids AND (t:Struct OR t:Enum OR t:Interface OR t:TypeAlias) "
-        "AND NOT t.id CONTAINS '.externtype.' RETURN DISTINCT t.id, t.name", {"fids": touched}).result_set
+        "AND NOT t.id CONTAINS '.externtype.' RETURN DISTINCT t.id, t.name", {"fids": touched}, "fids")
         if str(tid) not in type_ids_after}
     all_fids = [str(fid) for (fid,) in writer.ro_query(
         "MATCH (f:File) WHERE f.id >= $lo AND f.id < $hi RETURN f.id", {"lo": lo, "hi": hi}).result_set]
@@ -226,9 +237,9 @@ def _path_ref_caller_files(writer: GraphWriter, proj_id: str, emit_raws, touched
         resolution._crate_names(p for fid, p in path_of.items() if fid not in gone_fids)
         | resolution._crate_names(raw.path for raw in emit_raws))
     fn_defs = [d for raw in emit_raws for d in _rust_function_defs(raw, proj_id)]
-    existing = {str(fid) for (fid,) in writer.ro_query(
-        "MATCH (f:Function) WHERE f.id IN $ids RETURN f.id", {"ids": [fid for fid, _, _ in fn_defs]}
-    ).result_set} if fn_defs else set()
+    existing = {str(fid) for (fid,) in ro_rows_chunked(
+        writer, "MATCH (f:Function) WHERE f.id IN $ids RETURN f.id", {"ids": [fid for fid, _, _ in fn_defs]}, "ids",
+    )} if fn_defs else set()
     added_fns = {(name, crate) for fid, name, crate in fn_defs if fid not in existing}
     names = sorted(before | added_modules | types_before | crates | {name for name, _ in added_fns})
     if not names:
@@ -239,10 +250,11 @@ def _path_ref_caller_files(writer: GraphWriter, proj_id: str, emit_raws, touched
         by_crate[crate].add(name)
     for crate, fns in sorted(by_crate.items()):
         prefix = f"extern://rust/{crate}::"
-        out |= {str(f) for (f,) in writer.ro_query(
+        out |= {str(f) for (f,) in ro_rows_chunked(
+            writer,
             f"MATCH (p:{SHARED_NODE_LABEL}) WHERE p.id >= $plo AND p.id < $phi AND p.resolved = false "
             "AND p.name IN $fns MATCH (x)-[:CALLS]->(p) MATCH (f:File)-[:DEFINES]->(x) RETURN DISTINCT f.id",
-            {"plo": prefix, "phi": prefix + chr(0xFFFF), "fns": sorted(fns)}).result_set}
+            {"plo": prefix, "phi": prefix + chr(0xFFFF), "fns": sorted(fns)}, "fns")}
     return out
 
 
@@ -280,10 +292,11 @@ def _specialized_caller_files(writer: GraphWriter, proj_id: str, emit_raws, touc
     marker = ids.IMPL_SPECIALIZATION_MARKER
     groups: set[tuple[str, str]] = set()  # (owner name or stub id, method name)
     specialized: set[tuple[str, str]] = set()
-    for owner, name, is_specialized in writer.ro_query(
+    for owner, name, is_specialized in ro_rows_chunked(
+        writer,
         "MATCH (f:File)-[:DEFINES]->(m:Method)<-[:HAS_METHOD]-(o) WHERE f.id IN $fids "
         "RETURN DISTINCT o.name, m.name, m.id CONTAINS $marker",
-        {"fids": list(touched_fids), "marker": marker}).result_set:
+        {"fids": list(touched_fids), "marker": marker}, "fids"):
         groups.add((str(owner), str(name)))
         if is_specialized:
             specialized.add((str(owner), str(name)))
@@ -312,11 +325,12 @@ def _specialized_caller_files(writer: GraphWriter, proj_id: str, emit_raws, touc
     # Canonicalize every group to its owner's NAME (what a tie records and what callers match on).
     owners = sorted({o for o, _ in groups})
     named: set[tuple[str, str]] = {g for g in groups if ".externtype." not in g[0]}
-    for oname, oid, n, spec in writer.ro_query(
+    for oname, oid, n, spec in ro_rows_each(
+        writer,
         "MATCH (o)-[:HAS_METHOD]->(m:Method) WHERE m.id >= $lo AND m.id < $hi AND m.name IN $names "
         "AND (o.name IN $owners OR o.id IN $owners) RETURN DISTINCT o.name, o.id, m.name, m.id CONTAINS $marker",
-        {"lo": lo, "hi": hi, "owners": owners, "names": sorted({n for _, n in groups}), "marker": marker},
-    ).result_set:
+        pair_slices(groups, "owners", "names", {"lo": lo, "hi": hi, "marker": marker}),
+    ):
         keys = [k for k in ((str(oname), str(n)), (str(oid), str(n))) if k in groups]
         if not keys:
             continue
@@ -326,20 +340,20 @@ def _specialized_caller_files(writer: GraphWriter, proj_id: str, emit_raws, touc
     specialized &= named
     out: set[str] = set()
     if specialized:
-        out |= {str(f) for o, n, f in writer.ro_query(
+        out |= {str(f) for o, n, f in ro_rows_each(
+            writer,
             "MATCH (o)-[:HAS_METHOD]->(m:Method)<-[:CALLS]-(x) WHERE m.id >= $lo AND m.id < $hi "
             "AND m.name IN $names AND o.name IN $owners "
             "MATCH (f:File)-[:DEFINES]->(x) RETURN DISTINCT o.name, m.name, f.id",
-            {"lo": lo, "hi": hi, "owners": sorted({o for o, _ in specialized}),
-             "names": sorted({n for _, n in specialized})}).result_set
+            pair_slices(specialized, "owners", "names", {"lo": lo, "hi": hi}))
             if (str(o), str(n)) in specialized}
     out |= resolution_ref_caller_files(writer, proj_id, {f"{o}::{n}" for o, n in named})
     # A new impl of an existing foreign-type stub co-authors it, and the stub takes the name of the
     # spelling a full pass meets first: re-author it with every file that defines it.
     stub_ids = sorted({o for o, _ in groups if ".externtype." in o})
     if stub_ids:
-        out |= {str(f) for (f,) in writer.ro_query(
-            "MATCH (f:File)-[:DEFINES]->(o) WHERE o.id IN $ids RETURN DISTINCT f.id", {"ids": stub_ids}).result_set}
+        out |= {str(f) for (f,) in ro_rows_chunked(
+            writer, "MATCH (f:File)-[:DEFINES]->(o) WHERE o.id IN $ids RETURN DISTINCT f.id", {"ids": stub_ids}, "ids")}
     return out
 
 
@@ -375,11 +389,12 @@ def _unknown_receiver_caller_files(writer: GraphWriter, proj_id: str, emit_raws,
     spelling) the edit over-pulls, never under-pulls. Also pulls the other definers of an id a
     touched file newly takes (see below)."""
     before: dict[str, Counter] = defaultdict(Counter)
-    for fid, oid, oname, mid, name, assoc, pcount in writer.ro_query(
+    for fid, oid, oname, mid, name, assoc, pcount in ro_rows_chunked(  # grouped by f.id: one slice per group
+        writer,
         "MATCH (f:File)-[:DEFINES]->(m:Method)<-[:HAS_METHOD]-(o) WHERE f.id IN $fids "
         "OPTIONAL MATCH (m)-[:HAS_PARAMETER]->(p:Parameter) "
         "RETURN f.id, o.id, o.name, m.id, m.name, m.is_associated, count(DISTINCT p.position)",
-        {"fids": list(touched_fids)}).result_set:
+        {"fids": list(touched_fids)}, "fids"):
         oid, mid = str(oid), str(mid)
         below = mid[len(oid):] if mid.startswith(oid) else mid
         before[str(fid)][(str(name), str(oname), below, not bool(assoc), int(pcount))] += 1
@@ -403,10 +418,11 @@ def _unknown_receiver_caller_files(writer: GraphWriter, proj_id: str, emit_raws,
                     if rt.kind == "TypeAlias":
                         aliases[rt.name].add((rt.aliased, rt.alias_specialization))
     if aliases:
-        real = {str(n) for fid, n in writer.ro_query(
+        real = {str(n) for fid, n in ro_rows_chunked(
+            writer,
             "MATCH (f:File)-[:DEFINES]->(t) WHERE (t:Struct OR t:Enum OR t:Interface) AND t.id >= $lo "
             "AND t.id < $hi AND t.name IN $names RETURN DISTINCT f.id, t.name",
-            {"lo": lo, "hi": hi, "names": sorted(aliases)}).result_set if str(fid) not in touched}
+            {"lo": lo, "hi": hi, "names": sorted(aliases)}, "names") if str(fid) not in touched}
         real |= {rt.name for raw in emit_raws for scope in _scopes(raw) for rt in scope.types
                  if rt.kind != "TypeAlias" and rt.name in aliases}
 
@@ -454,11 +470,13 @@ def _unknown_receiver_caller_files(writer: GraphWriter, proj_id: str, emit_raws,
              if not any(k[1] == owner and k[2] == below for k in before.get(fid, ()))}
     if taken:
         lo, hi = proj_id + "/", proj_id + "/" + chr(0xFFFF)
-        out |= {str(f) for f, oid, oname, mid in writer.ro_query(
+        # Only the owners go to the query; the (owner, id-suffix) pair test below is exact, and a name
+        # list on top would be a second repo-sized list to slice.
+        out |= {str(f) for f, oid, oname, mid in ro_rows_chunked(
+            writer,
             "MATCH (f:File)-[:DEFINES]->(m:Method)<-[:HAS_METHOD]-(o) WHERE m.id >= $lo AND m.id < $hi "
-            "AND o.name IN $owners AND m.name IN $names RETURN DISTINCT f.id, o.id, o.name, m.id",
-            {"lo": lo, "hi": hi, "owners": sorted({o for o, _ in taken}),
-             "names": sorted({k[0] for fid in after for k in after[fid]})}).result_set
+            "AND o.name IN $owners RETURN DISTINCT f.id, o.id, o.name, m.id",
+            {"lo": lo, "hi": hi, "owners": sorted({o for o, _ in taken})}, "owners")
             if (str(oname), str(mid)[len(str(oid)):]) in taken}
     return out
 
@@ -496,32 +514,33 @@ def _rust_displaced_caller_files(writer: GraphWriter, proj_id: str, emit_raws, r
     defs = [d for raw in emit_raws for d in _rust_type_defs(raw, proj_id)]
     alias_ids = {tid for tid, kind, _ in defs if kind == "TypeAlias"}
     emit_file_ids = [ids.file_id(proj_id, raw.path) for raw in emit_raws]
-    alias_ids |= {str(aid) for (aid,) in writer.ro_query(
-        "MATCH (f:File)-[:DEFINES]->(a:TypeAlias) WHERE f.id IN $fids RETURN a.id",
-        {"fids": emit_file_ids}).result_set}
+    alias_ids |= {str(aid) for (aid,) in ro_rows_chunked(
+        writer, "MATCH (f:File)-[:DEFINES]->(a:TypeAlias) WHERE f.id IN $fids RETURN a.id",
+        {"fids": emit_file_ids}, "fids")}
     out: set[str] = set()
     if defs:
-        existing = {str(tid) for (tid,) in writer.ro_query(
-            f"MATCH (t:{SHARED_NODE_LABEL}) WHERE t.id IN $ids RETURN t.id",
-            {"ids": [tid for tid, _, _ in defs]}).result_set}
+        existing = {str(tid) for (tid,) in ro_rows_chunked(
+            writer, f"MATCH (t:{SHARED_NODE_LABEL}) WHERE t.id IN $ids RETURN t.id",
+            {"ids": [tid for tid, _, _ in defs]}, "ids")}
         added_any = sorted({name for tid, _, name in defs if tid not in existing})
         added_names = sorted({name for tid, kind, name in defs if tid not in existing and kind != "TypeAlias"})
         out |= _placeholder_caller_files(writer, added_any)  # `extern://rust/PH::make` -> real type PH
         if added_names:
-            displaced = [str(aid) for (aid,) in writer.ro_query(
-                "MATCH (a:TypeAlias) WHERE a.name IN $names AND a.id >= $lo AND a.id < $hi RETURN a.id",
-                {"names": added_names, "lo": lo, "hi": hi}).result_set]
+            displaced = [str(aid) for (aid,) in ro_rows_chunked(
+                writer, "MATCH (a:TypeAlias) WHERE a.name IN $names AND a.id >= $lo AND a.id < $hi RETURN a.id",
+                {"names": added_names, "lo": lo, "hi": hi}, "names")]
             if displaced:
                 alias_ids.update(displaced)
-                out |= {str(f) for (f,) in writer.ro_query(
+                out |= {str(f) for (f,) in ro_rows_chunked(
+                    writer,
                     "MATCH (x)-[:DEPENDS_ON]->(a:TypeAlias) WHERE a.id IN $ids "
-                    "MATCH (f:File)-[:DEFINES]->(x) RETURN DISTINCT f.id", {"ids": displaced}).result_set}
+                    "MATCH (f:File)-[:DEFINES]->(x) RETURN DISTINCT f.id", {"ids": displaced}, "ids")}
     module_names = set().union(*(_rust_module_names(raw) for raw in emit_raws)) if emit_raws else set()
     added_modules: set[str] = set()
     if module_names:  # module names no file declared before the edit: `extern://rust/qf::write` -> mod qf
-        known = {str(n) for (n,) in writer.ro_query(
-            "MATCH (m:Module) WHERE m.name IN $names AND m.id >= $lo AND m.id < $hi RETURN DISTINCT m.name",
-            {"names": sorted(module_names), "lo": lo, "hi": hi}).result_set}
+        known = {str(n) for (n,) in ro_rows_chunked(
+            writer, "MATCH (m:Module) WHERE m.name IN $names AND m.id >= $lo AND m.id < $hi RETURN DISTINCT m.name",
+            {"names": sorted(module_names), "lo": lo, "hi": hi}, "names")}
         added_modules = module_names - known
         out |= _placeholder_caller_files(writer, added_modules)
     out |= _path_ref_caller_files(writer, proj_id, emit_raws, [*emit_file_ids, *removed_file_ids],
@@ -533,9 +552,9 @@ def _rust_displaced_caller_files(writer: GraphWriter, proj_id: str, emit_raws, r
     # Follow each alias's (old) chain to the concrete types it named; collect their impl files.
     frontier, seen, targets = set(alias_ids), set(alias_ids), set()
     while frontier:  # `seen` stops a cycle
-        rows = writer.ro_query(
-            "MATCH (a:TypeAlias)-[:DEPENDS_ON]->(t) WHERE a.id IN $ids RETURN t.id, t:TypeAlias",
-            {"ids": sorted(frontier)}).result_set
+        rows = ro_rows_chunked(
+            writer, "MATCH (a:TypeAlias)-[:DEPENDS_ON]->(t) WHERE a.id IN $ids RETURN t.id, t:TypeAlias",
+            {"ids": sorted(frontier)}, "ids")
         frontier = set()
         for tid, is_alias in rows:
             tid = str(tid)
@@ -545,9 +564,10 @@ def _rust_displaced_caller_files(writer: GraphWriter, proj_id: str, emit_raws, r
             elif not is_alias:
                 targets.add(tid)
     if targets:
-        out |= {str(f) for (f,) in writer.ro_query(
+        out |= {str(f) for (f,) in ro_rows_chunked(
+            writer,
             f"MATCH (t:{SHARED_NODE_LABEL})-[r:IMPLEMENTS]->() WHERE t.id IN $ids AND r._src_file IS NOT NULL "
-            "RETURN DISTINCT r._src_file", {"ids": sorted(targets)}).result_set}
+            "RETURN DISTINCT r._src_file", {"ids": sorted(targets)}, "ids")}
     return out
 
 
@@ -584,6 +604,15 @@ def _rust_defined_symbol_ids(raw, proj_id: str) -> list[tuple[str, str]]:
     return out
 
 
+def _distinct_rows(rows) -> list:
+    """`rows` deduped in first-seen order: DISTINCT over a chunked read only holds within a slice."""
+    return list(dict.fromkeys(tuple(_hashable(v) for v in row) for row in rows))
+
+
+def _hashable(v):
+    return tuple(v) if isinstance(v, list) else v
+
+
 def read_rust_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], names: set[str]) -> resolution.RustGraphIndex:
     """Reconstruct Rust's resolution tables from the graph for every file EXCEPT `exclude_keys` (the
     emit + removed set), so `resolve_incremental` resolves an emit file's cross-module/crate refs
@@ -609,12 +638,13 @@ def read_rust_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], n
         "AND t.id >= $lo AND t.id < $hi RETURN t.id, fld.name, fld.type", {"lo": lo, "hi": hi},
     ).result_set:
         fields_by_tid[str(tid)].append(RawField(name=str(fname), type=str(ftype) if ftype is not None else ""))
-    for tid, label, tname, tparams, aliased, alias_specialization in writer.ro_query(
+    for tid, label, tname, tparams, aliased, alias_specialization in _distinct_rows(ro_rows_chunked(
+        writer,
         f"MATCH (file:File)-[:DEFINES]->(t) WHERE file.id IN $fids "
         f"AND (t:Struct OR t:Enum OR t:Interface OR t:TypeAlias) "
         f"RETURN DISTINCT t.id, {semantic_label('t')}, t.name, t.type_parameters, t.aliased, t.alias_specialization",
-        {"fids": seed_file_ids},
-    ).result_set:
+        {"fids": seed_file_ids}, "fids",
+    )):
         if ".externtype." in str(tid):
             # A foreign-type stub (#861) is never in the full pass's type_index -- seeding it would
             # diverge resolution (incremental != full). Its METHODS still seed below: the unlabeled
@@ -632,10 +662,11 @@ def read_rust_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], n
 
     # Free functions defined by the surviving files -> name -> [(func_id, scope_id)] (scope = the
     # HAS_FUNCTION source: a Module or the Project).
-    for fname, fid, sid in writer.ro_query(
+    for fname, fid, sid in _distinct_rows(ro_rows_chunked(
+        writer,
         "MATCH (file:File)-[:DEFINES]->(f:Function), (scope)-[:HAS_FUNCTION]->(f) "
-        "WHERE file.id IN $fids RETURN DISTINCT f.name, f.id, scope.id", {"fids": seed_file_ids},
-    ).result_set:
+        "WHERE file.id IN $fids RETURN DISTINCT f.name, f.id, scope.id", {"fids": seed_file_ids}, "fids",
+    )):
         idx.func_by_name.setdefault(str(fname), []).append((str(fid), str(sid)))
 
     # Methods (incl. trait-declared) defined by the surviving files -> name ->
@@ -646,23 +677,26 @@ def read_rust_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], n
     # `not m.is_associated`, for incremental == full arity/receiver disambiguation (#872).
     # DISTINCT positions, not nodes: cfg-exclusive same-signature definitions can leave two
     # same-position Parameter nodes (different names) on the one shared method (#884 review).
-    for mname, owner_id, mid, owner_name, pcount, assoc in writer.ro_query(
+    # A method several files define can group in several slices; its count is per method (not per file),
+    # so the slices agree and _distinct_rows keeps one row, as the unchunked aggregate did.
+    for mname, owner_id, mid, owner_name, pcount, assoc in _distinct_rows(ro_rows_chunked(
+        writer,
         "MATCH (file:File)-[:DEFINES]->(m:Method), (owner)-[:HAS_METHOD]->(m) "
         "WHERE file.id IN $fids "
         "OPTIONAL MATCH (m)-[:HAS_PARAMETER]->(p:Parameter) "
         "RETURN m.name, owner.id, m.id, owner.name, count(DISTINCT p.position), m.is_associated",
-        {"fids": seed_file_ids},
-    ).result_set:
+        {"fids": seed_file_ids}, "fids",
+    )):
         idx.method_by_name.setdefault(str(mname), []).append(
             (str(owner_id), str(mid), str(owner_name), int(pcount), not bool(assoc)))
 
     # Project MODULE segments declared by surviving files, so the `_external_path` guard recognizes an
     # intra-project module declared outside the emit set (a `mod x` in a non-emit file) and drops `x::f()`
     # instead of materializing a stale extern placeholder the full path never creates (incremental != full).
-    for (mname,) in writer.ro_query(
-        "MATCH (file:File)-[:DEFINES]->(m:Module) WHERE file.id IN $fids RETURN DISTINCT m.name",
-        {"fids": seed_file_ids},
-    ).result_set:
+    for (mname,) in ro_rows_chunked(
+        writer, "MATCH (file:File)-[:DEFINES]->(m:Module) WHERE file.id IN $fids RETURN DISTINCT m.name",
+        {"fids": seed_file_ids}, "fids",
+    ):
         if mname is not None:
             idx.project_module_names.add(str(mname))
     idx.crate_names = resolution._crate_names(fid[len(proj_id) + len("/file/"):] for fid in seed_file_ids)

@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import logging
 
-from auryn.core.graph_client import GraphWriter, semantic_label
+from auryn.core.graph_client import SHARED_NODE_LABEL, GraphWriter, ro_rows_chunked, semantic_label
 from auryn.core.graph_model import EdgeSchema, GraphEdge, GraphNode, NodeSchema
 from auryn.ingestors.grpc.proto_parser import parse_proto
 
@@ -308,10 +308,14 @@ def _stitch_clients(writer, rpc_by_key, present) -> list[GraphEdge]:
         return []
     edges: list[GraphEdge] = []
     seen: set[tuple[str, str]] = set()
-    for caller, clabel, mid in writer.ro_query(
-        f"MATCH (caller)-[:CALLS]->(m) WHERE m.id IN $ids RETURN caller.id, {semantic_label('caller')}, m.id",
-        {"ids": list(stub_methods)},
-    ).result_set:
+    # `m` carries the shared id-indexed label so the id list is an index seek, not an all-node scan,
+    # and the list (every stub method in the graph) is chunked (#975); `seen` dedupes across chunks.
+    for caller, clabel, mid in ro_rows_chunked(
+        writer,
+        f"MATCH (caller)-[:CALLS]->(m:{SHARED_NODE_LABEL}) WHERE m.id IN $ids "
+        f"RETURN caller.id, {semantic_label('caller')}, m.id",
+        {"ids": list(stub_methods)}, "ids",
+    ):
         for rpc in stub_methods[str(mid)]:
             key = (str(caller), rpc)
             if key not in seen:
