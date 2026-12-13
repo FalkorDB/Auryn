@@ -253,7 +253,9 @@ def _pieces(graph, plan: ask_mod.Plan) -> list[Piece]:
     if kind == "ambiguous":
         return _ambiguous_pieces(graph, plan.cands)
     if kind in ("subtypes", "supertypes", "hierarchy"):
-        return [Piece(sym, _span_note(sym), cap=_OUTLINE_LINES), *_type_pieces(graph, sym, kind, plan.depth)]
+        types = [sym] if plan.other is None else [sym, plan.other]  # "the subclasses of A and B"
+        return [piece for t in types
+                for piece in (Piece(t, _span_note(t), cap=_OUTLINE_LINES), *_type_pieces(graph, t, kind, plan.depth))]
     if kind == "common":
         return _common_pieces(graph, sym, plan.other)
     if kind == "most":
@@ -387,12 +389,12 @@ def _common_pieces(graph, a: cx.Hit, b: cx.Hit) -> list[Piece]:
 
 def _most_pieces(graph, plan: ask_mod.Plan) -> list[Piece]:
     """The top type as an outline (what its subtypes implement), the next ones' declarations."""
-    top = ask_mod.most_types(graph, plan.labels, plan.count_classes)[:_MAX_MOST]
+    top = ask_mod.most_types(graph, plan.labels, plan.count_classes, up=plan.up, count_kinds=plan.count_kinds)[:_MAX_MOST]
     hits = {h.id: h for h in cx.hits_by_id(graph, [t for t, _all, _direct in top])}
     out = []
     for i, (t, n_all, n_direct) in enumerate(top):
         if t in hits:
-            note = f"subtypes: {n_all} in all, {n_direct} direct"
+            note = f"{'supertypes' if plan.up else 'subtypes'}: {n_all} in all, {n_direct} direct"
             out.append(Piece(hits[t], note, cap=_OUTLINE_LINES) if i == 0 else
                        Piece(hits[t], note, cap=_HEAD_LINES, head=True))
     return out

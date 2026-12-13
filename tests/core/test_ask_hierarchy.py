@@ -206,6 +206,36 @@ def test_most_subtypes_counts_transitively_without_tests(repo, graph):
     assert "BaseTransport" not in text
 
 
+def test_a_type_that_implements_the_most_is_ranked_by_its_supertypes(repo, graph):
+    # "which class implements the most interfaces" asks about the class above, not the interface below
+    text = ask_mod.ask(graph, "which class implements the most interfaces")
+    assert text.startswith("classes with the most interfaces")
+    assert "1. com.ex.Array  Class  src/Array.java:1: 1 in all (1 direct)" in text
+    assert "com.ex.Sink" not in text
+    text = ask_mod.ask(graph, "which class extends the most types")
+    assert text.startswith("classes with the most supertypes")
+    assert "pkg.transports.RetryTransport  Class  pkg/transports.py:16: 2 in all (1 direct)" in text
+    src = explore.explore(graph, "which class implements the most interfaces", explore.DEFAULT_BUDGET, [repo])
+    assert "-- com.ex.Array  supertypes: 1 in all, 1 direct" in src
+
+
+def test_a_most_question_about_one_named_type_is_about_that_type(repo, graph):
+    plan = ask_mod.route(graph, "which subclass of Element has the most methods")
+    assert (plan.kind, plan.sym.props["name"]) == ("subtypes", "Element")
+
+
+def test_the_subtypes_of_two_named_types_list_each(repo, graph):
+    plan = ask_mod.route(graph, "list the subclasses of BaseTransport and HTTPTransport")
+    assert (plan.kind, plan.sym.props["name"], plan.other.props["name"]) == ("subtypes", "BaseTransport", "HTTPTransport")
+    text = ask_mod.answer(graph, plan)
+    assert "subtypes of pkg.transports.BaseTransport" in text and "subtypes of pkg.transports.HTTPTransport" in text
+    src = explore.explore(graph, "list the subclasses of BaseTransport and Element", explore.DEFAULT_BUDGET, [repo])
+    assert "subtypes of com.ex.Element" in src and "-- com.ex.Array  subtype, hop 1 [EXTENDS]" in src  # the second type's too
+    # two types joined by "between" are still the two ends of a chain
+    plan = ask_mod.route(graph, "what is the inheritance chain between RetryTransport and BaseTransport")
+    assert plan.kind == "path" and plan.edge_types
+
+
 def test_with_no_subtypes_in_the_graph_the_most_question_answers_none(graph):
     graph.query("CREATE (:Class {id:'c', name:'Lonely', qualified_name:'pkg.Lonely', file_path:'pkg/a.py', "
                 "line_start:1})")

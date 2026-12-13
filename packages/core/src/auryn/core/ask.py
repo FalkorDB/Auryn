@@ -122,6 +122,10 @@ _COMMON = re.compile(r"\b(common|shared?|both)\b.*\b(super[ -]?(class|type)|base
                      r"|class)|\blowest common\b|\blca\b")
 _MOST = re.compile(r"\b(most|largest|biggest|widest)\b[\w\s-]*\b(implement\w*|subclass\w*|sub[ -]?types?|inherit\w*"
                    r"|extend\w*|derived|descendants?)|\b(implement\w*|subclass\w*|extend\w*|inherit\w*)\b[\w\s-]*\bmost\b")
+# "which class implements the most interfaces": the type asked about is the one implementing, so it is
+# ranked by the types above it, not below
+_MOST_UP = re.compile(r"\b(implements?|implementing|extends?|extending|inherits?|inheriting|derives?|deriving)"
+                      r"\s+(from\s+)?(the\s+)?most\b")
 # A code-like name: snake_case, dotted, `a::b` or camelCase -- not a plain word.
 _CODE_NAME = re.compile(r"[_.:]|[a-z][A-Z]")
 
@@ -374,6 +378,8 @@ class Plan:
     edge_types: tuple[str, ...] | None = None  # a path over these edges only (inheritance chains)
     labels: frozenset[str] | None = None  # most: the kinds of type ranked
     count_classes: bool = False  # most: rank by the classes below, not every subtype
+    up: bool = False  # most: rank by the types above (supertypes), not those below
+    count_kinds: frozenset[str] | None = None  # most, up: count only the supertypes of these kinds
 
 
 def route(graph, query: str, *, explore: bool = False) -> Plan:
@@ -495,7 +501,11 @@ def _hierarchy_plan(graph, q: str, low: str, cands: list[str], ticked: frozenset
         return named in ticked or bool(_CODE_NAME.search(named)) or named[:1].isupper()
 
     found, ambiguous = _resolve_types(graph, cands, 2)
-    if _MOST.search(low) and not any(named in ticked or _CODE_NAME.search(named) for _h, named in found):
+    if _MOST.search(low) and not any(code_like(named) for _h, named in found):
+        if _MOST_UP.search(low):
+            subject = re.search(r"\b(?:which|what)\s+(?:\w+\s+)?(class|interface|trait|protocol)(?:es|s)?\b", low)
+            counted = re.search(r"\bmost\s+(class|superclass|interface|trait|protocol)(?:es|s)?\b", low)
+            return Plan("most", q, cands, labels=_type_kinds(subject), up=True, count_kinds=_type_kinds(counted))
         if re.search(r"\b(interface|trait|protocol)s?\b", low):
             labels = _ABSTRACT_LABELS
         elif re.search(r"\b(which|what)\s+(\w+\s+)?class\b|\b(base|super|parent)[ -]?class\b", low):
@@ -507,21 +517,49 @@ def _hierarchy_plan(graph, q: str, low: str, cands: list[str], ticked: frozenset
     named_types = [(h, named) for h, named in found if code_like(named)]
     if len(named_types) == 2:
         named_types.sort(key=lambda pair: low.find(pair[1].lower()))
-        (a, _), (b, _) = named_types
+        (a, named_a), (b, named_b) = named_types
         if _COMMON.search(low):
             return Plan("common", q, cands, sym=a, other=b)
+        # "the subclasses of A and B" asks about each; "between A and B" asks for the chain joining them
+        marked = _marked(low, named_a, named_b)
+        hier = _hier_kind(marked, low)
+        if hier and re.search(r"§\s*(,|\band\b|\bor\b|&)\s*§", marked) and not re.search(r"\bbetween\b", marked):
+            return Plan(hier[0], q, cands, sym=a, other=b, named=named_a, depth=hier[1])
         return Plan("path", q, cands, sym=a, other=b, edge_types=_INHERIT)
     if not found:
         return Plan("ambiguous", q, cands, text=ambiguous) if ambiguous else None
     sym, named = found[0]
-    marked = re.sub(rf"(?<![\w.]){re.escape(named.lower())}(?![\w])", "§", low.replace("`", ""))
+    hier = _hier_kind(_marked(low, named), low)
+    if hier:
+        return Plan(hier[0], q, cands, sym=sym, named=named, depth=hier[1])
+    return None
+
+
+def _marked(low: str, *names: str) -> str:
+    """The question with each name written as "§", so the verb's side tells the direction."""
+    for named in names:
+        low = re.sub(rf"(?<![\w.]){re.escape(named.lower())}(?![\w])", "§", low.replace("`", ""))
+    return low
+
+
+def _hier_kind(marked: str, low: str) -> tuple[str, int] | None:
+    """Subtypes, supertypes or both ("hierarchy") of the type(s) a `_marked` question names, and how
+    deep; None when the wording asks for none of them."""
     up, down = bool(_UP.search(marked)), bool(_DOWN.search(marked))
     depth = 1 if re.search(r"\b(direct(ly)?|immediate)\b", marked) and not _DEEP.search(marked) else gq.MAX_ALLOWED_DEPTH
     if up != down:
-        return Plan("supertypes" if up else "subtypes", q, cands, sym=sym, named=named, depth=depth)
+        return ("supertypes" if up else "subtypes"), depth
     if re.search(r"\bhierarch|\binheritance (tree|graph)", low):
-        return Plan("hierarchy", q, cands, sym=sym, named=named, depth=depth)
+        return "hierarchy", depth
     return None
+
+
+def _type_kinds(m: re.Match | None) -> frozenset[str] | None:
+    """The type labels a matched noun names: an interface/trait/protocol the abstract ones, a class
+    Class; None (every kind) when there is no noun."""
+    if m is None:
+        return None
+    return _ABSTRACT_LABELS if m.group(1) in ("interface", "trait", "protocol") else frozenset({"Class"})
 
 
 def answer(graph, plan: Plan, budget: int | None = None) -> str:
@@ -532,11 +570,14 @@ def answer(graph, plan: Plan, budget: int | None = None) -> str:
     if kind == "path":
         return path_answer(graph, sym, plan.other, budget, plan.edge_types)
     if kind in ("subtypes", "supertypes", "hierarchy"):
-        return hierarchy_answer(graph, sym, kind, budget, plan.depth)
+        if plan.other is None:
+            return hierarchy_answer(graph, sym, kind, budget, plan.depth)
+        half = ((budget or cx.DEFAULT_BUDGET) - 50) // 2  # two types named: each gets half
+        return "\n".join(hierarchy_answer(graph, t, kind, half, plan.depth) for t in (sym, plan.other))
     if kind == "common":
         return common_answer(graph, sym, plan.other, budget)
     if kind == "most":
-        return most_answer(graph, plan.labels, plan.count_classes, budget)
+        return most_answer(graph, plan.labels, plan.count_classes, budget, up=plan.up, count_kinds=plan.count_kinds)
     if kind == "ambiguous":
         return plan.text
     if kind == "none":
@@ -839,27 +880,30 @@ def common_answer(graph, a: cx.Hit, b: cx.Hit, budget: int | None) -> str:
 
 
 class _Subtyped(NamedTuple):
-    """A type with subtypes (see _most_scores)."""
+    """A type with subtypes, or with supertypes when ranked up (see _most_scores)."""
 
     id: str
-    n_all: int  # its subtypes, counted transitively
-    n_direct: int  # its direct subtypes
+    n_all: int  # its subtypes (supertypes), counted transitively
+    n_direct: int  # its direct subtypes (supertypes)
     external: bool  # the type is outside the graph
 
 
-def _most_scores(graph, labels: frozenset[str] | None, count_classes: bool) -> tuple[list[_Subtyped], bool]:
+def _most_scores(graph, labels: frozenset[str] | None, count_classes: bool, *, up: bool = False,
+                 count_kinds: frozenset[str] | None = None) -> tuple[list[_Subtyped], bool]:
     """The types with subtypes, most subtypes first (the graph's own before those outside it), and
     whether the edge read stopped at _MOST_EDGES. Tests and types outside the graph are left out of
-    the counts; `count_classes` counts only non-interface types (implementing classes)."""
+    the counts; `count_classes` counts only non-interface types (implementing classes). `up` ranks by
+    supertypes instead, counting only `count_kinds` when given."""
     rows = graph.ro_query(
         "MATCH (s:Entity)-[r:EXTENDS|IMPLEMENTS]->(t:Entity) RETURN s.id, t.id LIMIT $cap",
         {"cap": _MOST_EDGES + 1}, timeout=gq.DEFAULT_QUERY_TIMEOUT_MS).result_set
     truncated = len(rows) > _MOST_EDGES
     rows = rows[:_MOST_EDGES]
-    children: dict[str, set[str]] = {}
+    children: dict[str, set[str]] = {}  # a type -> the types one hop away that it counts
     for s, t in rows:
         if s and t and s != t:
-            children.setdefault(t, set()).add(s)
+            ranked, other = (s, t) if up else (t, s)
+            children.setdefault(ranked, set()).add(other)
     ids = list({i for pair in rows for i in pair if i})
     meta = {}
     if ids:
@@ -875,6 +919,8 @@ def _most_scores(graph, labels: frozenset[str] | None, count_classes: bool) -> t
 
     def counted(i: str) -> bool:
         lbl, test, ext = meta.get(i, ("", False, False))
+        if up:
+            return not test and not ext and (count_kinds is None or lbl in count_kinds)
         return not test and not ext and (not count_classes or lbl not in _ABSTRACT_LABELS)
 
     scores = []
@@ -897,18 +943,24 @@ def _most_scores(graph, labels: frozenset[str] | None, count_classes: bool) -> t
     return scores, truncated
 
 
-def most_types(graph, labels: frozenset[str] | None, count_classes: bool) -> list[tuple[str, int, int]]:
-    """The graph's own types with subtypes, most first, as (id, subtypes in all, direct subtypes)."""
-    return [(s.id, s.n_all, s.n_direct) for s in _most_scores(graph, labels, count_classes)[0] if not s.external]
+def most_types(graph, labels: frozenset[str] | None, count_classes: bool, *, up: bool = False,
+               count_kinds: frozenset[str] | None = None) -> list[tuple[str, int, int]]:
+    """The graph's own types with subtypes (supertypes when `up`), most first, as (id, in all, direct)."""
+    scores = _most_scores(graph, labels, count_classes, up=up, count_kinds=count_kinds)[0]
+    return [(s.id, s.n_all, s.n_direct) for s in scores if not s.external]
 
 
 def most_answer(graph, labels: frozenset[str] | None, count_classes: bool, budget: int | None,
-                top: int = 10) -> str:
-    """The types with the most subtypes, counted transitively (direct in brackets)."""
-    scores, truncated = _most_scores(graph, labels, count_classes)
+                top: int = 10, *, up: bool = False, count_kinds: frozenset[str] | None = None) -> str:
+    """The types with the most subtypes (supertypes when `up`), counted transitively (direct in brackets)."""
+    scores, truncated = _most_scores(graph, labels, count_classes, up=up, count_kinds=count_kinds)
     what, one = (("interfaces", "interface") if labels and labels <= _ABSTRACT_LABELS
                  else ("classes", "class") if labels == frozenset({"Class"}) else ("types", "type"))
-    noun = "implementing classes" if count_classes else "subtypes"
+    if up:
+        noun = ("interfaces" if count_kinds == _ABSTRACT_LABELS else "superclasses" if count_kinds
+                else "supertypes")
+    else:
+        noun = "implementing classes" if count_classes else "subtypes"
     head = [f"{what} with the most {noun} ({'/'.join(_INHERIT)}, counted transitively; tests and types "
             "outside the graph not counted)" + (f"; stopped at {_MOST_EDGES:,} edges" if truncated else "")]
     project = [s for s in scores if not s.external]
