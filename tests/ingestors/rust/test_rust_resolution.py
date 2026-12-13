@@ -2090,3 +2090,35 @@ def test_a_path_written_into_std_names_no_project_type():
     assert not any(src in ("b.fn.direct()", "b.fn.imported()") for (src, _dst) in deps)
     assert ("b.fn.own()", "a.type.result`1") in deps
     assert ("b.fn.spawn()", "a.struct.builder.method.new()") not in calls
+
+
+def test_an_alias_target_reads_its_declaring_scopes_imports():
+    # `use crate::z::Cfg; type Pool = Cfg;` names z's Cfg, though `a`'s sorts first: the alias depends on
+    # it and a call through the alias reaches its method.
+    _nodes_, edges = _resolve({
+        "src/lib.rs": "pub mod a; pub mod p; pub mod z;\n",
+        "src/a.rs": "pub struct Cfg; impl Cfg { pub fn new() -> Cfg { Cfg } }\n",
+        "src/z.rs": "pub struct Cfg; impl Cfg { pub fn new() -> Cfg { Cfg } }\n",
+        "src/p.rs": "use crate::z::Cfg;\npub type Pool = Cfg;\npub fn make() { Pool::new(); }\n",
+    })
+    deps, calls = _edges(edges, "DEPENDS_ON"), _edges(edges, "CALLS")
+    assert ("p.type.pool", "z.struct.cfg") in deps
+    assert ("p.type.pool", "a.struct.cfg") not in deps
+    assert ("p.fn.make()", "z.struct.cfg.method.new()") in calls
+    assert ("p.fn.make()", "a.struct.cfg.method.new()") not in calls
+
+
+def test_a_call_through_a_path_attribute_module_reaches_its_file():
+    # `#[path = "actual.rs"] mod logical;`: the file's items keep their path-derived ids (`actual`), and
+    # `logical::f()` reaches them -- not a same-named `f` elsewhere, and not dropped.
+    files = {
+        "src/lib.rs": '#[path = "actual.rs"]\npub mod logical;\npub mod other;\npub fn go() { logical::f(); }\n',
+        "src/actual.rs": "pub fn f() {}\n",
+        "src/other.rs": "pub fn f() {}\n",
+    }
+    _nodes_, edges = _resolve(files)
+    calls = _edges(edges, "CALLS")
+    assert ("~.fn.go()", "actual.fn.f()") in calls
+    assert ("~.fn.go()", "other.fn.f()") not in calls
+    raw = [parse_source(src.encode(), path) for path, src in files.items()]
+    assert f"{_ROOT_CRATE}/module/actual.fn.f()" in {loc.id for loc in resolution.callable_locations(raw, _PROJ)}

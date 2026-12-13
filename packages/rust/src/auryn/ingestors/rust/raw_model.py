@@ -156,6 +156,8 @@ class RawConst:
 class RawModule:
     name: str
     is_declaration: bool = False  # `mod x;` (True, external-file) vs inline `mod x { ... }` (False)
+    path_attr: str | None = None  # `#[path = "actual.rs"] mod x;` -> "actual.rs": the file holding the
+    # module, relative to the declaring file's directory; None without the attribute (#860)
     visibility: str = "private"
     uses: list[str] = field(default_factory=list)  # module-local `use` paths (own lexical scope);
     # a nested `impl Trait for foreign::Type` is qualified against ITS module's uses, not the file's (#861)

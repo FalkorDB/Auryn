@@ -359,6 +359,22 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             for part in attr.named_children
         ) for attr in node.named_children)
 
+    def path_attribute(node) -> str | None:
+        """The file a `#[path = "x.rs"]` attribute on `node` names (`x.rs`), else None."""
+        prev = node.prev_named_sibling
+        while prev is not None and (prev.type == "attribute_item" or prev.type.endswith("_comment")):
+            for attr in prev.named_children:
+                if attr.type != "attribute" or not any(
+                        part.type == "identifier" and txt(part) == "path" for part in attr.named_children):
+                    continue
+                value = fieldn(attr, "value")
+                content = next((c for c in value.named_children if c.type == "string_content"), None) \
+                    if value is not None and value.type == "string_literal" else None
+                if content is not None:
+                    return txt(content)
+            prev = prev.prev_named_sibling
+        return None
+
     def conditionally_present(node):
         prev = node.prev_named_sibling
         while prev is not None:
@@ -774,6 +790,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         body = fieldn(node, "body")
         if body is None:
             rm.is_declaration = True  # `mod foo;` -- body lives in another file
+            rm.path_attr = path_attribute(node)
             return rm
         collect_scope(body, rm)
         return rm

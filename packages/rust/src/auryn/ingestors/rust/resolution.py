@@ -21,10 +21,11 @@ receiver may well be a std type; what stays ambiguous is dropped."""
 
 from __future__ import annotations
 
+import posixpath
 import re
 from collections import Counter, defaultdict
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 
 from auryn.core.graph_model import GraphEdge, GraphNode
@@ -133,7 +134,7 @@ class _TypeEntry:
     file_id: str
     raw: RawType
     uses: tuple[str, ...] = ()  # its scope's `use` paths: a trait default method's path calls read them
-    _field_uses: tuple[str, ...] | None = None  # `_field_uses(raw, uses)`, computed once (`field_uses_of`)
+    _type_uses: tuple[str, ...] | None = None  # `_type_uses(raw, uses)`, computed once (`_type_uses_of`)
 
 
 @dataclass
@@ -207,6 +208,9 @@ class RustGraphIndex:
     # Crate names of the surviving files' crates (path-derived, like `_crate_names`): a `use dep::util as u`
     # is spelled out only for a workspace crate `dep`, so this set too must span the whole project.
     crate_names: set = field(default_factory=set)
+    # `(declared module scope id, loaded file's scope id)` of the surviving files' `#[path]` modules
+    # (`path_module_aliases`), read back from their File nodes' hidden `_path_modules`.
+    path_modules: list = field(default_factory=list)
 
 
 def make_type_stub(type_id: str, kind: str, name: str, fields: list, type_parameters=(),
@@ -216,7 +220,7 @@ def make_type_stub(type_id: str, kind: str, name: str, fields: list, type_parame
     edge at it) + `fields` (name/type) so an emit method whose receiver is this type can still resolve
     field-typed calls + `type_parameters` so an emit method on this (generic) receiver still flags
     dynamic dispatch exactly as a full ingest would (incremental == full, #792) + `uses` (a struct's
-    `_field_uses`) so its field-typed receivers read their types where the struct declares them. Never emitted."""
+    `_type_uses`) so its field types and alias target read names where it is declared. Never emitted."""
     return _TypeEntry(type_id=type_id, kind=kind, name=name, scope_id=scope_id, scope_label="",
                       file_id="", uses=tuple(uses), raw=RawType(kind=kind, name=name, fields=fields,
                                               type_parameters=list(type_parameters), aliased=aliased,
@@ -344,7 +348,10 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
     for rf in raw_files:
         fid = ids.file_id(project_id, rf.path)
         file_ids[rf.path] = fid
-        yield GraphNode("File", {"id": fid}, {"name": _basename(rf.path), "path": _norm(rf.path)})
+        # `_path_modules`: the file's `#[path]` module declarations, for a resync's seed (hidden; None when
+        # there are none, so a resync clears a stale list).
+        yield GraphNode("File", {"id": fid}, {"name": _basename(rf.path), "path": _norm(rf.path), "_path_modules": [
+            f"{declared}\t{target}" for declared, target in path_module_aliases(rf, project_id)] or None})
         yield GraphEdge("HAS_FILE", "Project", {"id": project_id}, "File", {"id": fid})
 
         ct = cargo.crate_target_for_path(rf.path)
@@ -435,6 +442,12 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
             type_by_id[e.type_id] = e
             if e.kind == "Struct":
                 type_fields.setdefault(e.type_id, {f.name: f.type for f in e.raw.fields if f.type})
+    # A `#[path = "actual.rs"] mod logical;` module's items are keyed by their file's path (`actual`), but
+    # code names them through `logical`: index them under the declared module too.
+    module_aliases = [pair for rf in raw_files for pair in path_module_aliases(rf, project_id)]
+    if seed is not None:
+        module_aliases += seed.path_modules
+    _alias_scopes(type_index, module_aliases, lambda e, scope: replace(e, scope_id=scope), lambda e: e.scope_id)
 
     callables: list[_Callable] = []
     # name -> (owner_id, mid, owner_name, param_count, takes_self) -- param_count excludes `self`,
@@ -513,6 +526,7 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
             function_index[name].extend(entries)
         for name, entries in seed.method_by_name.items():
             method_index[name].extend(entries)
+    _alias_scopes(function_index, module_aliases, lambda c, scope: (c[0], scope), lambda c: c[1])
 
     # -- pass 1: nodes + structural edges (so pass 2's cross-refs have landing nodes) -------
     # Dedup NODES by id (keep first; files are sorted, so the winner is order-INDEPENDENT). A symbol
@@ -575,7 +589,7 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
                     yield GraphEdge("EXTENDS", "Interface", {"id": e.type_id}, "Interface", {"id": target.type_id})
         if e.kind == "TypeAlias":  # what the alias names (its right-hand side's project types)
             yield from _depends_on("TypeAlias", e.type_id, [e.raw.aliased], type_index, e.type_id,
-                                   scope_id=e.scope_id)
+                                   scope_id=e.scope_id, uses=_type_uses_of(e))
         # struct field type references.
         for f in e.raw.fields:
             fid = ids.field_id(e.type_id, f.name)
@@ -635,6 +649,46 @@ def file_scope(path: str, crate_id: str) -> tuple[str, str]:
     crate, so a full ingest, an incremental resync and the SCIP join all key a file's items alike."""
     dotted = ".".join(cargo.module_path_for_path(path))
     return (ids.module_id(crate_id, dotted) if dotted else crate_id), dotted
+
+
+def path_module_aliases(raw, project_id: str) -> list[tuple[str, str]]:
+    """`(declared module scope id, scope id of the file it loads)` for each `#[path = "x.rs"] mod m;` the
+    file declares at its top level (#860). Item ids stay path-derived (the loaded file's own module), so
+    a full ingest, a resync and the SCIP join key them alike; resolution reads the declared name through
+    this pair. A path is relative to the declaring file's directory. A file whose path names no module
+    (a crate root, an unconventional location) gets no pair: aliasing a crate root would put every
+    crate-root item under `m`."""
+    out = []
+    declarer = cargo.crate_target_for_path(raw.path)
+    crate_id = ids.crate_id(project_id, declarer.package_dir, declarer.kind, declarer.name)
+    _scope, dotted = file_scope(raw.path, crate_id)
+    for m in getattr(raw, "modules", ()):
+        if not (m.is_declaration and m.path_attr):
+            continue
+        declared = ids.module_id(crate_id, f"{dotted}.{m.name}" if dotted else m.name)
+        target = posixpath.normpath(posixpath.join(posixpath.dirname(_norm(raw.path)), m.path_attr.replace("\\", "/")))
+        loaded = cargo.crate_target_for_path(target)
+        target_scope, target_dotted = file_scope(
+            target, ids.crate_id(project_id, loaded.package_dir, loaded.kind, loaded.name))
+        if target_dotted and target_scope != declared:
+            out.append((declared, target_scope))
+    return out
+
+
+def _alias_scopes(index: dict, aliases, renamed, scope_of) -> None:
+    """Add to `index` (name -> entries) a copy of every entry inside an aliased module (or a module nested
+    in it) under the declared module's scope (`renamed(entry, scope)`), so a lookup by the declared path
+    (`logical::f()`) finds it the way it finds any module's items."""
+    if not aliases:
+        return
+    for entries in index.values():
+        extra = []
+        for e in entries:
+            scope = scope_of(e)
+            for declared, target in aliases:
+                if scope == target or scope.startswith(target + "."):
+                    extra.append(renamed(e, declared + scope[len(target):]))
+        entries.extend(extra)
 
 
 def iter_scopes(raw, crate_id: str):
@@ -714,10 +768,10 @@ def _emit_type(e: _TypeEntry) -> Iterator[GraphNode | GraphEdge]:
         "line_start": rt.line_start,
         "line_end": rt.line_end,
     }
-    if e.kind == "Struct":
-        # The imports its field types read (`_field_uses`), for a resync's seed stub; None, not absent,
-        # when empty, so a resync clears a stale list. Hidden (`_`) from query output.
-        props["_uses"] = list(_field_uses_of(e)) or None
+    if e.kind in ("Struct", "TypeAlias"):
+        # The imports its field types / alias target read (`_type_uses`), for a resync's seed stub; None,
+        # not absent, when empty, so a resync clears a stale list. Hidden (`_`) from query output.
+        props["_uses"] = list(_type_uses_of(e)) or None
     if e.kind == "Interface":
         props["supertraits"] = list(rt.supertraits)
     elif e.kind == "TypeAlias":
@@ -820,13 +874,17 @@ def _resolve_target(name: str | None, type_index: dict[str, list[_TypeEntry]], s
     """The project type `name` binds to. Read from a known lexical scope (`scope_id`, plus the written
     `path` and the scope's `uses`), the type that scope can see wins (`_lexical_scopes`); otherwise, or
     when no candidate sits in a scope it sees, resolution is name-global. A path written into the standard
-    library (`std::fmt::Result`, or `fmt::Result` under `use std::fmt`) names no project type at all."""
+    library (`std::fmt::Result`, `fmt::Result` under `use std::fmt`, a `Result` under `use std::fmt::Result`)
+    names no project type at all."""
     if not name:
         return None
     matches = type_index.get(name)
     if not matches:
         return None
-    if path and "::" in path and _std_rooted(path, uses):
+    if path and "::" in path:
+        if _std_rooted(path, uses):
+            return None
+    elif uses and name in _use_bindings(uses if isinstance(uses, tuple) else tuple(uses))[2]:
         return None
     if scope_id and len(matches) > 1:
         for scope in _lexical_scopes(name, scope_id, path, uses):
@@ -967,9 +1025,9 @@ def _walk_alias(e: _TypeEntry | None, type_index: dict[str, list[_TypeEntry]],
         if not segs or (len(segs) == 1 and segs[0] in e.raw.type_parameters):
             return _AliasWalk(tuple(via), names=tuple(names))  # not a type path / its own parameter (`= T`)
         project_rooted = len(segs) > 1 and (segs[0] in _PROJECT_PATH_ROOTS or segs[0] in project_modules)
-        # Read from the alias's own module and its written path -- never its `use`s, which a resync's seed
-        # stub doesn't carry (incremental == full).
-        nxt = (_resolve_target(segs[-1], type_index, e.scope_id, "::".join(segs))
+        # Read from the alias's own module, its written path and the imports it reads (`_type_uses`, which a
+        # resync's seed stub carries too).
+        nxt = (_resolve_target(segs[-1], type_index, e.scope_id, "::".join(segs), _type_uses_of(e))
                if len(segs) == 1 or project_rooted else None)
         if nxt is None:
             # a project-rooted miss is intra-project dangling: no owner, and nothing foreign to name
@@ -1049,9 +1107,10 @@ def _use_path_for(name: str, uses) -> str | None:
 
 
 @lru_cache(maxsize=4096)  # one entry per scope's `use` list, read for every name resolved in that scope
-def _use_bindings(uses: tuple[str, ...]) -> tuple[dict[str, str], dict[str, str]]:
-    """`(name -> path, alias -> root)`: what `_use_path_for` and `_root_import_for` read, indexed once per
-    `use` list (lexicographically-first path per name)."""
+def _use_bindings(uses: tuple[str, ...]) -> tuple[dict[str, str], dict[str, str], frozenset[str]]:
+    """`(name -> path, alias -> root, names bound into std)`: what `_use_path_for` and `_root_import_for`
+    read, indexed once per `use` list (lexicographically-first path per name), plus the names whose
+    binding leads into std/core/alloc (`_resolve_target` binds no project type to them)."""
     paths: dict[str, str] = {}
     roots: dict[str, str] = {}
     for u in uses:
@@ -1064,7 +1123,8 @@ def _use_bindings(uses: tuple[str, ...]) -> tuple[dict[str, str], dict[str, str]
                 paths[bound] = path
         elif alias and path and (alias not in roots or path < roots[alias]):
             roots[alias] = path
-    return paths, roots
+    std = frozenset(name for name, path in paths.items() if path.split("::", 1)[0] in _STDLIB_ROOTS)
+    return paths, roots, std
 
 
 def _foreign_type_qualified(impl, uses, type_index, project_modules) -> tuple[str | None, bool]:
@@ -1152,22 +1212,23 @@ def _type_refs(type_text: str | None) -> tuple[tuple[str, str | None], ...]:
     return tuple(out)
 
 
-def _field_uses_of(e: _TypeEntry) -> tuple[str, ...]:
-    """`_field_uses` of a type entry, computed once per type (every method of the type reads it)."""
-    if e._field_uses is None:
-        e._field_uses = _field_uses(e.raw, e.uses)
-    return e._field_uses
+def _type_uses_of(e: _TypeEntry) -> tuple[str, ...]:
+    """`_type_uses` of a type entry, computed once per type (every method of the type reads it)."""
+    if e._type_uses is None:
+        e._type_uses = _type_uses(e.raw, e.uses)
+    return e._type_uses
 
 
 def _referenced_names(type_text: str | None) -> list[str]:
     return [name for name, _path in _type_refs(type_text)]
 
 
-def _field_uses(rt: RawType, uses) -> tuple[str, ...]:
-    """The `use` paths a struct's field types read (the glob imports, and every `use` binding a name
-    they write): all a field-typed receiver needs to resolve its type where the struct declares it.
-    Stored on the Struct (hidden `_uses`), so a resync's seed stub reads it as a full ingest does."""
-    names = {n for f in rt.fields for n in _referenced_names(f.type)}
+def _type_uses(rt: RawType, uses) -> tuple[str, ...]:
+    """The `use` paths a struct's field types or an alias's target read (the glob imports, and every
+    `use` binding a name they write): all a field-typed receiver, or a binding through the alias, needs
+    to resolve where the type is declared. Stored on the node (hidden `_uses`), so a resync's seed stub
+    reads it as a full ingest does."""
+    names = {n for text in (*(f.type for f in rt.fields), rt.aliased) for n in _referenced_names(text)}
     out = []
     for u in uses:
         path, _, alias = u.partition(" as ")
@@ -1599,7 +1660,7 @@ def _resolve_calls(cal: _Callable, type_fields, type_index, function_index, meth
         field_types = type_fields.get(cal.self_type_id, {})
         owner = type_by_id.get(cal.self_type_id)
         if owner is not None and owner.scope_id:
-            field_scopes = dict.fromkeys(field_types, (owner.scope_id, _field_uses_of(owner)))
+            field_scopes = dict.fromkeys(field_types, (owner.scope_id, _type_uses_of(owner)))
     member_types = dict(field_types)
     member_scopes = dict(field_scopes)
     for p in cal.raw.parameters:

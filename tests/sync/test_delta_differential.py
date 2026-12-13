@@ -1178,18 +1178,82 @@ def _build_rust(repo: GitRepo) -> list[str]:
     repo.write({"src/fx/a.rs": "use super::b::FxChild;\npub struct FxCfg {\n    pub child: FxChild,\n}\n"})
     shas.append(repo.commit("c40 a imports b's FxChild -> untouched b's self.child.load() moves to b"))
 
+    # -- a file alone makes a module: `src/late.rs` is module `late` with no `mod late;` written anywhere --
+    repo.write({"src/late_user.rs": "pub fn lu() {\n    late::missing();\n}\n"})
+    shas.append(repo.commit("c41 a caller of late::missing() while no module late exists (extern placeholder)"))
+
+    repo.write({"src/late.rs": "pub fn other() {}\n"})
+    shas.append(repo.commit("c42 add src/late.rs only -> module late is the project's; untouched lu's call re-decides"))
+
+    # -- `#[path]` modules: items keep their file's path-derived ids, code reaches them by the declared name --
+    pm_fn = "pub fn pmf() {}\n"
+    repo.write({"src/pm/mod.rs": '#[path = "real.rs"]\npub mod logical;\npub mod other;\npub mod user;\n',
+                "src/pm/real.rs": pm_fn, "src/pm/other.rs": pm_fn,
+                "src/pm/user.rs": "pub fn use_it() {\n    super::logical::pmf();\n}\n"})
+    shas.append(repo.commit("c43 pm::user calls super::logical::pmf() -> real.rs's pmf via #[path]"))
+
+    repo.write({"src/pm/user.rs": "pub fn use_it() {\n    super::logical::pmf();\n}\n\n"})
+    shas.append(repo.commit("c44 edit user only -> the untouched mod.rs's #[path] still routes the call"))
+
+    repo.write({"src/pm/mod.rs": '#[path = "real2.rs"]\npub mod logical;\npub mod other;\npub mod user;\n',
+                "src/pm/real2.rs": pm_fn})
+    shas.append(repo.commit("c45 retarget #[path] to real2.rs -> untouched user's call moves to real2"))
+
+    repo.write({"src/pm/mod.rs": "pub mod other;\npub mod user;\n"})
+    shas.append(repo.commit("c46 drop the #[path] module -> untouched user's call has no logical module"))
+
+    # -- an alias target reads its own module's imports --
+    al_cfg = "pub struct AlCfg;\nimpl AlCfg {\n    pub fn new() -> AlCfg {\n        AlCfg\n    }\n}\n"
+    repo.write({"src/al/mod.rs": "pub mod a;\npub mod p;\npub mod user;\npub mod z;\n",
+                "src/al/a.rs": al_cfg, "src/al/z.rs": al_cfg,
+                "src/al/p.rs": "use super::z::AlCfg;\npub type AlPool = AlCfg;\n",
+                "src/al/user.rs": "pub fn mk() {\n    super::p::AlPool::new();\n}\n"})
+    shas.append(repo.commit("c47 AlPool = AlCfg under use z::AlCfg -> z's though a's sorts first"))
+
+    repo.write({"src/al/user.rs": "pub fn mk() {\n    super::p::AlPool::new();\n}\n\n"})
+    shas.append(repo.commit("c48 edit user only -> the untouched alias seed stub still reads p's import"))
+
+    repo.write({"src/al/p.rs": "use super::a::AlCfg;\npub type AlPool = AlCfg;\n"})
+    shas.append(repo.commit("c49 p imports a's AlCfg instead -> untouched user's call moves to a"))
+
+    # -- a retargeted `#[path]` module re-decides a methodless impl and a field typed through it --
+    pq_items = "pub trait PqMarker {}\npub struct PqCfg;\n"
+    pq_mod = '#[path = "{}"]\npub mod logical;\npub mod holder;\npub mod orphan;\npub mod types;\n'
+    repo.write({"src/pq/mod.rs": pq_mod.format("m1.rs"), "src/pq/m1.rs": pq_items, "src/pq/m2.rs": pq_items,
+                "src/pq/types.rs": "pub struct PqX;\n",
+                "src/pq/orphan.rs": "impl crate::pq::logical::PqMarker for crate::pq::types::PqX {}\n",
+                "src/pq/holder.rs": "pub struct PqHolder {\n    pub c: crate::pq::logical::PqCfg,\n}\n"})
+    shas.append(repo.commit("c50 orphan impl + field typed through #[path] logical -> m1's trait and struct"))
+
+    repo.write({"src/pq/mod.rs": pq_mod.format("m2.rs")})
+    shas.append(repo.commit("c51 retarget logical to m2.rs only -> untouched orphan's IMPLEMENTS and holder's field move"))
+
+    repo.write({"src/pq/mod.rs": pq_mod.format("m1.rs")})
+    shas.append(repo.commit("c52 retarget logical back to m1.rs"))
+
+    pq_mod2 = pq_mod.replace("pub mod types;\n", "pub mod types;\npub mod inh;\n")
+    repo.write({"src/pq/mod.rs": pq_mod2.format("m1.rs"),
+                "src/pq/inh.rs": "impl crate::pq::logical::PqCfg {\n    pub fn pq_f(&self) {}\n}\n"})
+    shas.append(repo.commit("c53 inherent impl through #[path] logical -> method on m1's PqCfg"))
+
+    repo.write({"src/pq/mod.rs": pq_mod2.format("m2.rs")})
+    shas.append(repo.commit("c54 retarget logical to m2.rs only -> untouched inh's method moves to m2's PqCfg"))
+
+    repo.write({"src/pq/mod.rs": pq_mod2.format("m1.rs")})
+    shas.append(repo.commit("c55 retarget logical back to m1.rs"))
+
     # A parameter named like the field: `self.child` keeps the field's type read where a::FxCfg declares
     # it, the bare `child` its own type read where the method does.
     fx_b2 = fx_b.replace("other: FxChild", "child: FxChild").replace("other.load()", "child.load()")
     repo.write({"src/fx/a.rs": "use super::c::FxChild;\npub struct FxCfg {\n    pub child: FxChild,\n}\n",
                 "src/fx/b.rs": fx_b2})
-    shas.append(repo.commit("c41 param `child` shadows the field: self.child.load() is c's, child.load() b's"))
+    shas.append(repo.commit("c56 param `child` shadows the field: self.child.load() is c's, child.load() b's"))
 
     repo.write({"src/fx/b.rs": fx_b2 + "\n"})
-    shas.append(repo.commit("c42 edit b only -> the seeded a::FxCfg stub still types self.child, not the param"))
+    shas.append(repo.commit("c57 edit b only -> the seeded a::FxCfg stub still types self.child, not the param"))
 
     repo.write({"src/fx/a.rs": "use super::b::FxChild;\npub struct FxCfg {\n    pub child: FxChild,\n}\n"})
-    shas.append(repo.commit("c43 a imports b's FxChild -> untouched b's self.child.load() moves to b"))
+    shas.append(repo.commit("c58 a imports b's FxChild -> untouched b's self.child.load() moves to b"))
 
     return shas
 

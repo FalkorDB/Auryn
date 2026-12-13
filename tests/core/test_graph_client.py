@@ -6,6 +6,7 @@ tests/conftest.py."""
 from __future__ import annotations
 
 import pytest
+from redis.exceptions import ResponseError
 
 from auryn.core.graph_client import GraphWriter, _edge_fingerprint_query, _node_fingerprint_query
 from auryn.core.graph_model import GraphEdge, GraphNode, NodeSchema
@@ -393,6 +394,116 @@ def test_merge_edges_skips_rows_with_a_missing_endpoint(graph, caplog):
 
     assert graph.query("MATCH ()-[r:EXTENDS]->() RETURN count(r)").result_set == [[1]]
     assert "missing endpoint" in caplog.text
+
+
+def test_merge_edges_samples_verified_missing_endpoints(graph, caplog):
+    writer = GraphWriter(graph)
+    writer.merge_nodes([
+        GraphNode("Method", {"id": "caller"}, {"source": "private body contents"}),
+        GraphNode("Method", {"id": "callee"}, {}),
+        GraphNode("Method", {"id": "valid-source"}, {}),
+        GraphNode("Function", {"id": "wrong-label"}, {}),
+        GraphNode("File", {"id": "file"}, {"path": "src/calls.rs"}),
+    ])
+    writer.merge_edge(GraphEdge("DEFINES", "File", {"id": "file"}, "Method", {"id": "caller"}))
+
+    def call(source, target):
+        return GraphEdge("CALLS", "Method", {"id": source}, "Method", {"id": target},
+                         {"source": "private edge contents"})
+
+    with caplog.at_level("WARNING"):
+        writer.merge_edges([
+            call("valid-source", "callee"),
+            call("caller", "wrong-label"),
+            call("missing-source", "callee"),
+            call("missing-both-source", "missing-both-target"),
+            call("caller", "long-target-" + "x" * 1000 + "private id tail"),
+            call("caller", "sampled-target"),
+            call("caller", "unsampled-target"),
+        ])
+
+    assert graph.query("MATCH ()-[r:CALLS]->() RETURN count(r)").result_set == [[1]]
+    assert "6 of 7 CALLS edges (Method -> Method)" in caplog.text
+    samples = [msg for msg in caplog.messages if "CALLS endpoint check" in msg]
+    assert len(samples) == 5
+    assert "missing=target source='caller' target='wrong-label' source_path='src/calls.rs'" in samples[0]
+    assert "missing=source source='missing-source' target='callee' source_path=None" in samples[1]
+    assert "missing=both source='missing-both-source' target='missing-both-target' source_path=None" in samples[2]
+    assert "long-target-" in samples[3]
+    assert "target='sampled-target'" in samples[4]
+    for excluded in ("valid-source", "unsampled-target", "private body contents", "private edge contents", "private id tail"):
+        assert excluded not in caplog.text
+
+
+def test_endpoint_lookup_is_best_effort_and_only_runs_after_a_skip(graph, caplog, monkeypatch):
+    writer = GraphWriter(graph)
+    writer.merge_nodes([GraphNode("Method", {"id": key}, {}) for key in ("caller", "callee")])
+    checked = []
+
+    def unavailable(cypher, params):
+        checked.append(params)
+        raise ResponseError("private driver details")
+
+    monkeypatch.setattr(writer, "ro_query", unavailable)
+    with caplog.at_level("WARNING"):
+        writer.merge_edges([GraphEdge("CALLS", "Method", {"id": "caller"}, "Method", {"id": "callee"})])
+        assert not checked
+        writer.merge_edges([GraphEdge("CALLS", "Method", {"id": "caller"}, "Method", {"id": "missing"})])
+
+    assert len(checked) == 1
+    assert "1 of 1 CALLS edges (Method -> Method)" in caplog.text
+    assert "private driver details" not in caplog.text
+    assert graph.query("MATCH ()-[r:CALLS]->() RETURN count(r)").result_set == [[1]]
+
+
+def test_endpoint_lookup_does_not_guess_from_a_short_write_count(graph, caplog, monkeypatch):
+    writer = GraphWriter(graph)
+    writer.merge_nodes([GraphNode("Method", {"id": key}, {}) for key in ("caller", "callee")])
+    # The count can describe an earlier graph state. A follow-up read with both
+    # endpoints present must leave it as an aggregate warning.
+    monkeypatch.setattr(writer, "_write_rows_counted", lambda *args: (0, 0))
+    with caplog.at_level("WARNING"):
+        writer.merge_edges([GraphEdge("CALLS", "Method", {"id": "caller"}, "Method", {"id": "callee"})])
+
+    assert "1 of 1 CALLS edges (Method -> Method)" in caplog.text
+    assert "endpoint check" not in caplog.text
+
+
+def test_endpoint_check_covers_every_edge_type_and_names_a_file_source(graph, caplog):
+    # Not CALLS-specific: any batched edge type with a skipped row gets the named check. A File
+    # source reports its own path (it has no DEFINES-parent of its own).
+    writer = GraphWriter(graph)
+    writer.merge_nodes([
+        GraphNode("File", {"id": "file"}, {"path": "src/mod.py"}),
+        GraphNode("Function", {"id": "defined"}, {}),
+    ])
+    with caplog.at_level("WARNING"):
+        writer.merge_edges([
+            GraphEdge("DEFINES", "File", {"id": "file"}, "Function", {"id": "defined"}),
+            GraphEdge("DEFINES", "File", {"id": "file"}, "Function", {"id": "never-written"}),
+        ])
+
+    assert "1 of 2 DEFINES edges (File -> Function)" in caplog.text
+    samples = [msg for msg in caplog.messages if "endpoint check" in msg]
+    assert samples == [
+        "merge_edges: DEFINES endpoint check (File -> Function) missing=target source='file' "
+        "target='never-written' source_path='src/mod.py'"
+    ]
+
+
+def test_endpoint_check_names_a_caller_that_carries_its_own_file(graph, caplog):
+    # Python callables record their file as a property (`file_path`) and hang off containment edges,
+    # not DEFINES: the check still names the caller's file.
+    writer = GraphWriter(graph)
+    writer.merge_nodes([GraphNode("Function", {"id": "py-caller"}, {"file_path": "pkg/mod.py"})])
+    with caplog.at_level("WARNING"):
+        writer.merge_edges([GraphEdge("CALLS", "Function", {"id": "py-caller"}, "Function", {"id": "gone"})])
+
+    samples = [msg for msg in caplog.messages if "endpoint check" in msg]
+    assert samples == [
+        "merge_edges: CALLS endpoint check (Function -> Function) missing=target source='py-caller' "
+        "target='gone' source_path='pkg/mod.py'"
+    ]
 
 
 def test_delete_nodes_batches_across_mixed_labels(graph):
