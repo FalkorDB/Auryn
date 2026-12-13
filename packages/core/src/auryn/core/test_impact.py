@@ -637,21 +637,52 @@ def _chunks(items: list, size: int = _WRITE_BATCH):
 
 
 # -- coverage readers --------------------------------------------------------------------------
-def read_pytest_json(path: str, repo_root: str) -> dict[str, dict[str, set[int]]]:
+def read_pytest_json(path: str, repo_root: str, imports: str | None = None,
+                     first_imports: dict[str, set[str]] | None = None) -> dict[str, dict[str, set[int]]]:
     """`coverage json --show-contexts` from a `pytest --cov --cov-context=test` run. Context
     `path::name|phase` -> runner id `path::name` (setup and teardown count as the test's own run).
-    Lines executed outside any test (imports while collecting) belong to no test."""
-    data = json.load(open(path))
+
+    What ran outside any test (the empty context: conftest, plugins, importing the test modules)
+    counts too: a test's outcome can hang on it (attrs' test modules build classes with
+    `@attrs.define` as they are imported). By default it belongs to every test. `imports`, the same
+    report from a `--collect-only` run under Auryn's import plugin, narrows it: a line that ran only
+    while importing given test modules (context `path|import`) belongs to their tests. Not when the
+    repository module holding it was first imported then (`first_imports[path]`): its import-time
+    code runs once, under whichever test module comes first, and every test depends on it."""
     root = os.path.realpath(repo_root) + os.sep
+
+    def files(report):
+        for fname, fdata in json.load(open(report)).get("files", {}).items():
+            real = os.path.realpath(fname if os.path.isabs(fname) else os.path.join(repo_root, fname))
+            yield (real[len(root):] if real.startswith(root) else fname), fdata.get("contexts") or {}
+
     out: dict[str, dict[str, set[int]]] = defaultdict(lambda: defaultdict(set))
-    for fname, fdata in data.get("files", {}).items():
-        real = os.path.realpath(fname if os.path.isabs(fname) else os.path.join(repo_root, fname))
-        rel = real[len(root):] if real.startswith(root) else fname
-        for line, contexts in (fdata.get("contexts") or {}).items():
-            for ctx in contexts:
+    outside: dict[str, set[int]] = defaultdict(set)
+    for rel, contexts in files(path):
+        for line, ctxs in contexts.items():
+            for ctx in ctxs:
                 test = ctx.rsplit("|", 1)[0]
                 if test:
                     out[test][rel].add(int(line))
+                else:
+                    outside[rel].add(int(line))
+    owners: dict[tuple[str, int], set[str] | None] = {}  # None: every test's
+    if imports:
+        first_imports = first_imports or {}
+        for rel, contexts in files(imports):
+            for line, ctxs in contexts.items():
+                mods: set[str] | None = set()
+                for ctx in ctxs:
+                    mod, _, phase = ctx.rpartition("|")
+                    if phase != "import" or rel in first_imports.get(mod, ()):
+                        mods = None
+                        break
+                    mods.add(mod)
+                owners[(rel, int(line))] = mods
+    for test, tfiles in out.items():
+        module = test.split("::", 1)[0]
+        for rel, lines in outside.items():
+            tfiles[rel] |= {ln for ln in lines if (o := owners.get((rel, ln))) is None or module in o}
     return out
 
 

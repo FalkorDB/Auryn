@@ -365,6 +365,70 @@ def pytest_runtest_logfinish(nodeid, location):
 """
 
 
+# Loaded with `-p auryn_imports` into a `--collect-only` run of its own: while pytest imports a test
+# module, coverage records under the context `<module>|import`, and the modules first imported then
+# are listed in $AURYN_IMPORTS_OUT.<pid>. test_impact.read_pytest_json uses it to give a test
+# module's import-time lines to its tests rather than to every test. Not in the test run itself:
+# switching contexts while an xdist worker collects corrupts the worker's coverage data.
+_IMPORTS_PLUGIN = """\
+import json, os, sys
+import pytest
+def _cov(config):  # pytest-cov's own Coverage, as its context plugin switches it (in xdist workers too)
+    ctl = getattr(config.pluginmanager.getplugin("_cov"), "cov_controller", None)
+    return ctl.cov if ctl is not None and getattr(ctl, "started", False) else None
+@pytest.hookimpl(hookwrapper=True)
+def pytest_make_collect_report(collector):
+    cov = _cov(collector.config) if isinstance(collector, pytest.Module) else None
+    if cov is None:
+        yield
+        return
+    before = set(sys.modules)
+    cov.switch_context(collector.nodeid + "|import")
+    try:
+        yield
+    finally:
+        cov.switch_context("")
+        new = [os.path.realpath(f) for f in (getattr(sys.modules.get(n), "__file__", None)
+                                             for n in set(sys.modules) - before) if f]
+        if new:
+            with open(os.environ["AURYN_IMPORTS_OUT"] + "." + str(os.getpid()), "a") as fh:
+                fh.write(json.dumps({"module": collector.nodeid, "new": new}) + "\\n")
+"""
+
+
+def _import_contexts(py, cwd, env, r, tmp, xdist: bool, log) -> tuple[str | None, dict[str, set[str]]]:
+    """A `--collect-only` run (seconds: it only imports the test modules) recording what each test
+    module's import ran: (its coverage report, the modules first imported by each). (None, {}) if
+    it fails: what ran outside the tests then counts for every test -- more selected, never less."""
+    with open(os.path.join(tmp, "auryn_imports.py"), "w") as fh:
+        fh.write(_IMPORTS_PLUGIN)
+    prefix, data, js = (os.path.join(tmp, n) for n in ("imports", ".coverage-imports", "import-coverage.json"))
+    ienv = dict(env, COVERAGE_FILE=data, AURYN_IMPORTS_OUT=prefix)
+    cmd = py + ["-m", "pytest", "-p", "no:cacheprovider", "--collect-only", "-q", "--cov=.", "--cov-context=test",
+                "--cov-report=", "-p", "auryn_imports", *(["-n", "0"] if xdist else [])]
+    res = _sh(cmd, cwd, ienv, r.timeout)
+    if res.returncode == 0 and os.path.exists(data):
+        rep = _sh(py + ["-m", "coverage", "json", "-q", "-i", "--show-contexts", "-o", js], cwd, ienv, r.timeout)
+        if rep.returncode == 0 and os.path.exists(js):
+            return js, _first_imports(prefix, cwd)
+    log("  couldn't tell which test module's import ran what; code run outside the tests counts for all of them")
+    return None, {}
+
+
+def _first_imports(prefix: str, cwd: str) -> dict[str, set[str]]:
+    """The plugin's files -> {test module: repo-relative files first imported while importing it}."""
+    root = os.path.realpath(cwd) + os.sep
+    out: dict[str, set[str]] = defaultdict(set)
+    folder, base = os.path.split(prefix)
+    for f in os.listdir(folder):
+        if not f.startswith(base + "."):
+            continue
+        for line in open(os.path.join(folder, f)):
+            rec = json.loads(line)
+            out[rec["module"]] |= {p[len(root):] for p in rec["new"] if p.startswith(root)}
+    return out
+
+
 # pytest: one run, every test recorded apart (coverage.py dynamic contexts)
 def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
     cwd = os.path.join(repo_root, r.root)
@@ -444,7 +508,8 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         rep = _sh(py + ["-m", "coverage", "json", "-q", "-i", "--show-contexts", "-o", js], cwd, env, r.timeout)
         if rep.returncode != 0 or not os.path.exists(js):
             raise ValueError(f"coverage json failed: {_tail(rep.stderr or rep.stdout)}")
-        cov = _rebase(test_impact.read_pytest_json(js, cwd), r.root)
+        imports, first = _import_contexts(py, cwd, env, r, tmp, bool(xdist), log)
+        cov = _rebase(test_impact.read_pytest_json(js, cwd, imports, first), r.root)
         if ids and not cov:  # pytest ran, but none of the tests it listed: an error, not "no coverage"
             raise ValueError(f"pytest listed {len(ids)} tests but recorded none running: {_tail(res.stdout + res.stderr)}")
         failed = [_prefix(r.root, i) for i in _junit_failures(junit, cwd)]

@@ -455,3 +455,42 @@ def test_progress_line_names_what_it_counts():
 
     assert progress_line(3, 10, 30.0).startswith("  coverage: 3 of 10 tests (30%)")
     assert progress_line(3, 10, 30.0, "test binaries").startswith("  building: 3 of 10 test binaries (30%)")
+
+
+@pytest.mark.parametrize("jobs", [1, 2])  # 2: through pytest-xdist, when installed
+def test_pytest_import_time_code_belongs_to_the_modules_tests(tmp_path, jobs):
+    """What runs while a test module is imported (attrs' tests build classes at module level) is
+    part of its tests' run; the repository's modules imported for the first time then run their
+    import-time code once, for every test."""
+    pytest.importorskip("pytest_cov")
+    _write(tmp_path, {
+        "pytest.ini": "[pytest]\n",
+        "pkg/__init__.py": "",
+        "pkg/lib.py": "def build():\n    return 1\n\n\ndef plain():\n    return 2\n",
+        "pkg/reg.py": "def register():\n    return 3\n\n\nREG = register()\n",
+        "conftest.py": "import pkg.lib\n",  # imported before collection, as most projects do
+        "tests/test_a.py": """\
+            from pkg.lib import build
+            import pkg.reg
+
+            BUILT = build()
+
+
+            def test_a():
+                assert BUILT == 1
+        """,
+        "tests/test_b.py": """\
+            from pkg.lib import plain
+
+
+            def test_b():
+                assert plain() == 2
+        """,
+    })
+    out = test_collect.collect(str(tmp_path), jobs=jobs)
+    assert out.errors == []
+    a, b = out.coverage["tests/test_a.py::test_a"], out.coverage["tests/test_b.py::test_b"]
+    assert 2 in a["pkg/lib.py"]                       # build() ran while test_a.py was imported
+    assert 2 not in b.get("pkg/lib.py", set())        # ... which isn't test_b's business
+    assert 2 in a["pkg/reg.py"] and 2 in b["pkg/reg.py"]  # pkg.reg's import-time code: everyone's
+    # (first imported under test_a.py, so all it ran then counts for every test: more, never less)
