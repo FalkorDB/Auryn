@@ -1,12 +1,11 @@
-"""#851: on a schema-incompatible Auryn upgrade, a LOCAL machine re-ingests its registered repos from
-scratch (one-time), while a REMOTE/shared DB is never destroyed (only warned about). Detection is a
-pure version comparison (Config.schema_version vs GRAPH_SCHEMA_VERSION) -- the graph is never scanned.
-
-Pure-unit over monkeypatched load_config/set_schema_version + an injected local_migrate."""
+"""#851/#860: on a schema-incompatible Auryn upgrade, the first ingest/sync warns once about each graph
+holding a language whose graph changed -- with the manual forget + ingest steps -- and advances the
+machine's stamp. No graph is ever deleted or rebuilt automatically."""
 
 from __future__ import annotations
 
 import dataclasses
+import logging
 
 import pytest
 
@@ -14,229 +13,156 @@ from auryn.core import schema_migration
 from auryn.core.app_config import Backend, Config, RepoRegistration
 
 
-@pytest.fixture
-def harness(monkeypatch):
-    """Drives schema_migration with an in-memory config: records set_schema_version calls and whether
-    local_migrate ran. `run(cfg)` returns (migrated, calls, bumped_to)."""
-    state = {"cfg": None, "bumped": [], "migrated_repos": None}
-
-    import contextlib
-
-    monkeypatch.setattr(schema_migration, "load_config", lambda: state["cfg"])
-    monkeypatch.setattr(schema_migration, "set_schema_version", lambda v: state["bumped"].append(v))
-    monkeypatch.setattr(schema_migration, "GRAPH_SCHEMA_VERSION", 2)  # pretend current is v2
-    monkeypatch.setattr(schema_migration, "_migration_lock", contextlib.nullcontext)  # no real flock in unit tests
-    monkeypatch.setattr(schema_migration, "_remote_warned", False)
-    # reset the module-level re-entry guard between tests
-    schema_migration._state = type(schema_migration._state)()
-
-    def run(cfg, migrate_ok=True):
-        state["cfg"] = cfg
-
-        def local_migrate(repos):
-            state["migrated_repos"] = list(repos)
-            return migrate_ok  # True iff every repo rebuilt cleanly
-
-        migrated = schema_migration.migrate_schema_if_stale(is_local=cfg.backend.mode == "local",
-                                                            local_migrate=local_migrate, current_version=2)
-        return migrated, state
-
-    return run
-
-
-def _cfg(version, mode="local", repos=()):
-    return Config(backend=Backend(mode=mode), schema_version=version, repos=repos)
-
-
-_REPO = RepoRegistration(local_dir="/x/repoA", graph_name="repoA")
-
-
-def test_up_to_date_is_a_noop(harness):
-    migrated, st = harness(_cfg(version=2, repos=(_REPO,)))
-    assert migrated is False
-    assert st["bumped"] == [] and st["migrated_repos"] is None  # nothing touched
-
-
-def test_local_stale_with_repos_reingests_and_bumps(harness):
-    migrated, st = harness(_cfg(version=1, mode="local", repos=(_REPO,)))
-    assert migrated is True
-    assert st["migrated_repos"] == [_REPO]        # the destructive local rebuild ran...
-    assert st["bumped"] == [2]                    # ...and the version was bumped afterward
-
-
-def test_remote_stale_is_warned_not_destroyed(harness, caplog):
-    import logging
-    with caplog.at_level(logging.WARNING, logger="auryn.ingest"):
-        migrated, st = harness(_cfg(version=0, mode="remote", repos=(_REPO,)))
-    assert migrated is False
-    assert st["migrated_repos"] is None           # a shared DB is NEVER auto-destroyed
-    assert st["bumped"] == []                      # must NOT advance the local-graph stamp from a remote cmd
-    assert any("REMOTE/shared" in r.message or "remote" in r.message.lower() for r in caplog.records)
-
-
-def test_local_stale_rebuild_failure_does_not_advance_version(harness):
-    # If a rebuild did not fully succeed, the stamp must stay put so the migration retries.
-    migrated, st = harness(_cfg(version=1, mode="local", repos=(_REPO,)), migrate_ok=False)
-    assert migrated is False
-    assert st["migrated_repos"] == [_REPO]  # it attempted...
-    assert st["bumped"] == []               # ...but did NOT advance the version
-
-
-def test_local_stale_no_repos_just_adopts_version(harness):
-    migrated, st = harness(_cfg(version=0, mode="local", repos=()))
-    assert migrated is False
-    assert st["migrated_repos"] is None           # nothing ingested here yet -> nothing to rebuild
-    assert st["bumped"] == [2]                     # just adopt the current version
-
-
-def test_reentry_guard_blocks_nested_migration(harness, monkeypatch):
-    # While a migration is running, a nested call (e.g. the re-ingest it launches) must not recurse.
-    schema_migration._state.active = True
-    try:
-        migrated, st = harness(_cfg(version=0, mode="local", repos=(_REPO,)))
-    finally:
-        schema_migration._state.active = False
-    assert migrated is False and st["migrated_repos"] is None and st["bumped"] == []
-
-
-def test_config_schema_version_round_trips(tmp_path, monkeypatch):
-    # schema_version persists through save/load (so detection survives across process runs).
+@pytest.fixture(autouse=True)
+def _fresh(monkeypatch, tmp_path):
     from auryn.core import app_config
+
     monkeypatch.setattr(app_config, "config_path", lambda: tmp_path / "config.toml")
+    monkeypatch.setattr(schema_migration, "_warned", set())
+
+
+def _stamp(version):
+    from auryn.core import app_config
+    app_config.save_config(Config(backend=Backend(mode="local"), schema_version=version))
+
+
+def _version():
+    from auryn.core import app_config
+    return app_config.load_config().schema_version
+
+
+class _Graph:
+    def __init__(self, client, name):
+        self.client, self.name = client, name
+
+    def ro_query(self, q, params=None):
+        rows = [[f"{lang}://{self.name}", self.name, None, None] for lang in self.client.graphs[self.name]]
+        return type("R", (), {"result_set": rows})()
+
+    def delete(self):
+        self.client.deleted.append(self.name)
+
+    def query(self, *a, **k):
+        self.client.written.append(self.name)
+
+
+class _Client:
+    """A fake DB: {graph: [languages of its projects]}; records any delete or write."""
+
+    def __init__(self, graphs):
+        self.graphs, self.deleted, self.written = graphs, [], []
+
+    def list_graphs(self):
+        return list(self.graphs)
+
+    def select_graph(self, name):
+        return _Graph(self, name)
+
+
+def _run_cli(monkeypatch, graphs, host=None):
+    import auryn.cli as cli
+    from auryn.core import ingest as ingest_mod
+
+    client = _Client(graphs)
+    monkeypatch.setattr(cli, "_resolve_connection", lambda *a, **k: object())
+    monkeypatch.setattr(cli, "connect_client", lambda config: client)
+    monkeypatch.setattr(ingest_mod, "ingest_directory", lambda *a, **k: pytest.fail("must not re-ingest"))
+    cli._migrate_schema_if_stale(host, None, None, None, False)
+    return client
+
+
+def test_an_affected_graph_is_warned_about_left_untouched_and_the_stamp_advances(monkeypatch, caplog):
+    from auryn.core.graph_model import GRAPH_SCHEMA_VERSION
+
+    _stamp(1)
+    with caplog.at_level(logging.WARNING, logger="auryn.ingest"):
+        client = _run_cli(monkeypatch, {"gRs": ["rust", "go"], "gGo": ["go"], "other": []})
+    assert client.deleted == [] and client.written == []
+    msgs = [r.getMessage() for r in caplog.records]
+    assert len(msgs) == 1 and "'gRs'" in msgs[0] and "holds rust," in msgs[0]  # Go-only graph: silent
+    assert _version() == GRAPH_SCHEMA_VERSION
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="auryn.ingest"):
+        _run_cli(monkeypatch, {"gRs": ["rust"]})
+    assert caplog.records == []  # shown once: the stamp is current now
+
+
+def test_the_warning_names_forget_then_ingest(monkeypatch, caplog):
+    # Ingesting an unchanged repo again is skipped (stored commit matches), so it keeps its old ids: the
+    # warning must give the forget-then-ingest procedure, not "re-ingest".
+    _stamp(1)
+    with caplog.at_level(logging.WARNING, logger="auryn.ingest"):
+        _run_cli(monkeypatch, {"g": ["rust"]})
+    (msg,) = [r.getMessage() for r in caplog.records]
+    assert "auryn forget" in msg and "same connection flags" in msg and "--project" in msg
+    assert "embeddings" in msg and "then ingest it again" in msg and "NOT rebuilt automatically" in msg
+
+
+def test_a_pre_851_machine_hears_about_every_graph(monkeypatch, caplog):
+    _stamp(0)  # never stamped: v1 changed every language
+    with caplog.at_level(logging.WARNING, logger="auryn.ingest"):
+        client = _run_cli(monkeypatch, {"gGo": ["go"], "gPy": ["python"]})
+    assert len(caplog.records) == 2 and client.deleted == []
+
+
+def test_an_explicit_host_warns_about_that_db_but_keeps_the_stamp(monkeypatch, caplog):
+    # The stamp records the configured backend: an ad-hoc --host target is warned about, but the
+    # configured backend's graphs must still get their notice later.
+    _stamp(1)
+    with caplog.at_level(logging.WARNING, logger="auryn.ingest"):
+        client = _run_cli(monkeypatch, {"g": ["rust"]}, host="remote.example.com")
+    (msg,) = [r.getMessage() for r in caplog.records]
+    assert "remote.example.com:6379" in msg and client.deleted == []
+    assert _version() == 1
+
+
+def test_an_unreadable_db_keeps_the_stamp_for_a_later_check(monkeypatch, caplog):
+    _stamp(1)
+
+    def _boom():
+        raise ConnectionError("down")
+
+    with caplog.at_level(logging.WARNING, logger="auryn.ingest"):
+        assert schema_migration.warn_if_stale(_boom, target="x", stamps=True) == []
+    assert _version() == 1 and "couldn't be listed" in caplog.records[0].getMessage()
+
+
+def test_up_to_date_reads_nothing():
+    from auryn.core.graph_model import GRAPH_SCHEMA_VERSION
+
+    _stamp(GRAPH_SCHEMA_VERSION)
+    assert schema_migration.warn_if_stale(lambda: pytest.fail("no read when current"), target="x",
+                                          stamps=True) == []
+
+
+def test_affected_graphs_follow_the_changed_languages():
+    graphs = {"a": {"rust"}, "b": {"go"}, "c": set(), "d": {"rust", "python"}}
+    assert schema_migration.affected_graphs(graphs, 1, 2) == ["a", "d"]
+    assert schema_migration.affected_graphs(graphs, 0, 2) == ["a", "b", "d"]
+    assert schema_migration.affected_graphs(graphs, 2, 2) == []
+
+
+def test_config_schema_version_round_trips(tmp_path):
+    from auryn.core import app_config
     app_config.save_config(dataclasses.replace(Config(), schema_version=3))
     assert app_config.load_config().schema_version == 3
-    # absent key -> 0 (pre-#851 / fresh)
     (tmp_path / "config.toml").write_text('[backend]\nmode = "local"\n')
-    assert app_config.load_config().schema_version == 0
+    assert app_config.load_config().schema_version == 0  # absent key -> 0 (pre-#851 / fresh)
 
 
-def test_cli_local_migrate_deletes_graphs_and_reingests(monkeypatch, tmp_path):
-    # The CLI closure: a stale LOCAL machine drops each registered graph and re-ingests each repo,
-    # then the stored version is current. (connect/ingest are faked; no DB.)
-    import auryn.cli as cli
-    from auryn.core import app_config, ingest as ingest_mod
-    from auryn.core.graph_model import GRAPH_SCHEMA_VERSION
+def test_registration_records_filters_and_round_trips(tmp_path, monkeypatch):
+    from auryn.core import app_config, lifecycle
 
-    schema_migration._state = type(schema_migration._state)()  # clear re-entry guard
-    repo_dir = tmp_path / "repoA"
-    repo_dir.mkdir()
-    monkeypatch.setattr(app_config, "config_path", lambda: tmp_path / "config.toml")
-    app_config.save_config(Config(backend=Backend(mode="local"), schema_version=0,
-                                  repos=(RepoRegistration(local_dir=str(repo_dir), graph_name="gA"),)))
-
-    deleted, reingested = [], []
-
-    class _FakeGraph:
-        def __init__(self, name):
-            self.name = name
-
-        def delete(self):
-            deleted.append(self.name)
-
-    class _FakeClient:
-        def list_graphs(self):
-            return ["gA"]  # graph exists -> eligible for deletion
-
-        def select_graph(self, name):
-            return _FakeGraph(name)
-
-    class _OkReport:
-        languages = []  # no per-language errors -> a clean rebuild
-
-    def _fake_ingest(writer, path, **k):
-        reingested.append(path)
-        return _OkReport()
-
-    monkeypatch.setattr(cli, "_resolve_connection", lambda *a, **k: object())
-    monkeypatch.setattr(cli, "connect_client", lambda config: _FakeClient())
-    monkeypatch.setattr(ingest_mod, "ingest_directory", _fake_ingest)
-
-    cli._migrate_schema_if_stale(None, None, None, None, False)
-
-    assert deleted == ["gA"]
-    assert reingested == [str(repo_dir)]
-    assert app_config.load_config().schema_version == GRAPH_SCHEMA_VERSION
-
-
-def test_cli_explicit_host_is_treated_as_remote_not_destroyed(monkeypatch, tmp_path):
-    # Any explicit --host => remote/shared => never delete, even if the configured backend is local.
-    import auryn.cli as cli
-    from auryn.core import app_config, ingest as ingest_mod
-
-    schema_migration._state = type(schema_migration._state)()
-    monkeypatch.setattr(app_config, "config_path", lambda: tmp_path / "config.toml")
-    app_config.save_config(Config(backend=Backend(mode="local"), schema_version=0,
-                                  repos=(RepoRegistration(local_dir=str(tmp_path), graph_name="gA"),)))
-    deleted = []
-    monkeypatch.setattr(cli, "connect_client", lambda config: type("C", (), {"select_graph": lambda s, n: None})())
-    monkeypatch.setattr(ingest_mod, "ingest_directory", lambda *a, **k: deleted.append("INGEST"))
-
-    cli._migrate_schema_if_stale("remote.example.com", 6379, None, None, False)
-
-    assert deleted == []  # a --host target is never auto-destroyed/re-ingested
-
-
-def test_cli_missing_source_dir_graph_is_preserved_not_destroyed(monkeypatch, tmp_path):
-    # A registered repo whose source dir is GONE must NOT have its graph deleted (we can't rebuild it) --
-    # it's left untouched and warned about. The stamp still advances (best-effort): a dead registry entry
-    # must not force every future ingest to re-destroy+rebuild the healthy graphs.
-    import auryn.cli as cli
-    from auryn.core import app_config, ingest as ingest_mod
-    from auryn.core.graph_model import GRAPH_SCHEMA_VERSION
-
-    schema_migration._state = type(schema_migration._state)()
-    monkeypatch.setattr(app_config, "config_path", lambda: tmp_path / "config.toml")
-    gone = tmp_path / "gone"  # never created
-    app_config.save_config(Config(backend=Backend(mode="local"), schema_version=0,
-                                  repos=(RepoRegistration(local_dir=str(gone), graph_name="gG"),)))
-    deleted = []
-
-    class _Client:
-        def list_graphs(self):
-            return ["gG"]
-
-        def select_graph(self, name):
-            return type("G", (), {"delete": lambda s: deleted.append(name)})()
-
-    monkeypatch.setattr(cli, "_resolve_connection", lambda *a, **k: object())
-    monkeypatch.setattr(cli, "connect_client", lambda config: _Client())
-    monkeypatch.setattr(ingest_mod, "ingest_directory", lambda *a, **k: pytest.fail("must not re-ingest a gone repo"))
-
-    cli._migrate_schema_if_stale(None, None, None, None, False)
-
-    assert deleted == []  # the un-rebuildable graph was NOT destroyed (its data is preserved)
-    assert app_config.load_config().schema_version == GRAPH_SCHEMA_VERSION  # advanced (no infinite re-migration)
-
-
-def test_cli_shared_graph_with_a_missing_repo_is_not_destroyed(monkeypatch, tmp_path):
-    # Two repos share one graph; one's source is gone. Rebuilding would delete the shared graph and lose
-    # the gone repo's subgraph, so the graph is left untouched entirely (the live repo isn't rebuilt either).
-    import auryn.cli as cli
-    from auryn.core import app_config, ingest as ingest_mod
-
-    schema_migration._state = type(schema_migration._state)()
-    monkeypatch.setattr(app_config, "config_path", lambda: tmp_path / "config.toml")
-    live = tmp_path / "live"
-    live.mkdir()
-    gone = tmp_path / "gone"
-    app_config.save_config(Config(backend=Backend(mode="local"), schema_version=0, repos=(
-        RepoRegistration(local_dir=str(live), graph_name="shared"),
-        RepoRegistration(local_dir=str(gone), graph_name="shared"),
-    )))
-    deleted, reingested = [], []
-
-    class _Client:
-        def list_graphs(self):
-            return ["shared"]
-
-        def select_graph(self, name):
-            return type("G", (), {"delete": lambda s: deleted.append(name)})()
-
-    monkeypatch.setattr(cli, "_resolve_connection", lambda *a, **k: object())
-    monkeypatch.setattr(cli, "connect_client", lambda config: _Client())
-    monkeypatch.setattr(ingest_mod, "ingest_directory", lambda w, p, **k: reingested.append(p))
-
-    cli._migrate_schema_if_stale(None, None, None, None, False)
-
-    assert deleted == []        # the shared graph is NOT destroyed...
-    assert reingested == []      # ...and neither repo (even the live one) is rebuilt into it
+    monkeypatch.setenv("AURYN_INGEST_DEPS", "1")
+    app_config.save_config(Config(resync_trigger="manual"))
+    lifecycle.wire_trigger(str(tmp_path / "a"), "gA", None, filters={"exclude_dirs": ("private",),
+                                                                      "include_dirs": ()})
+    lifecycle.wire_trigger(str(tmp_path / "b"), "gB", None)
+    a, b = (app_config.get_repo(str(tmp_path / n)) for n in "ab")
+    assert a.filters == (("exclude_dirs", ("private",)),) and a.include_deps is True
+    assert a.ingest_filters()["exclude_dirs"] == ("private",)
+    assert b.filters == () and b.ingest_filters() == {k: () for k in app_config.FILTER_KEYS}
+    # a registration from before filters were recorded reads back as unrecorded
+    app_config.save_config(Config(repos=(RepoRegistration(local_dir="/old"),)))
+    assert app_config.get_repo("/old").filters is None and app_config.get_repo("/old").ingest_filters() is None
