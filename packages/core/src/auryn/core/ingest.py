@@ -135,6 +135,7 @@ class LanguageReport:
     error: str | None = None
     deep_result: LanguageIngestResult | None = None
     deep_status: str | None = None
+    deep_error: str | None = None  # why an inline deep pass failed (deep_status "error")
 
     def to_dict(self) -> dict:
         out: dict[str, object] = {"language": self.language, "files_detected": self.files_detected}
@@ -156,6 +157,8 @@ class LanguageReport:
                 out["broken_files"] = self.result.broken_files
         if self.deep_status is not None:
             out["deep_status"] = self.deep_status
+            if self.deep_error is not None:
+                out["deep_error"] = self.deep_error
             if self.deep_result is not None:
                 out["deep"] = {
                     "nodes_updated": self.deep_result.nodes_updated,
@@ -496,8 +499,10 @@ def _ingest_from_source(
 
     # PHASE 2 (deep): upgrade two-phase languages whose fast pass succeeded, per `deep`.
     to_deepen = [lang for lang, _ in present if lang.is_two_phase() and fast[lang.language][1] is None]
+    deep_errors: dict[str, str] = {}
     deep_results, deep_status = _run_deep_phase(writer, source, target_sha, to_deepen, deep, *ctx,
-                                                async_eligible=async_eligible, embed=embed)
+                                                async_eligible=async_eligible, embed=embed,
+                                                deep_errors=deep_errors)
 
     # A C/C++ cleanup sync (above) deletes a now-fileless language's symbols but leaves its Project node,
     # which a full recompute of the same state never creates. Sweep a c:// / cpp:// Project that has NO
@@ -536,6 +541,7 @@ def _ingest_from_source(
                 error=fast_error,
                 deep_result=deep_results.get(lang.language),
                 deep_status=deep_status.get(lang.language),
+                deep_error=deep_errors.get(lang.language),
             )
         )
 
@@ -808,9 +814,11 @@ def _run_deep_phase(
     cache_root: Path | None,
     async_eligible: bool = True,
     embed: str | None = None,
+    deep_errors: dict[str, str] | None = None,
 ) -> tuple[dict[str, LanguageIngestResult], dict[str, str]]:
     """Second, deeper pass over the two-phase languages whose fast pass succeeded. Returns
-    (deep_results, deep_status) keyed by language. See DEEP_MODES for the `deep` values.
+    (deep_results, deep_status) keyed by language. See DEEP_MODES for the `deep` values. An inline
+    pass's error is put in `deep_errors` (by language) when the caller passes one.
 
     `async_eligible` is False when the daemon's replay (`ingest_directory(local_dir, deep="inline")`)
     couldn't faithfully reproduce THIS ingest -- a git ref-pinned source (replay would index the
@@ -877,6 +885,8 @@ def _run_deep_phase(
             deep_status[lang.language] = "inline"
         else:
             deep_status[lang.language] = "error"
+            if deep_errors is not None and error is not None:
+                deep_errors[lang.language] = error
     return deep_results, deep_status
 
 
@@ -1021,7 +1031,7 @@ def deep_failure_scope():
 # lazily loaded packages), so the schemes are mirrored here, like the cleanup schemes in
 # _ingest_from_source; a language missing here keeps its commit-scoped reason, just without the clear.
 _DEEP_PROJECT_SCHEMES = {"rust": "rust://", "go": "go://", "java": "java://", "cpp": "cpp://",
-                         "typescript": "ts://", "csharp": "csharp://"}
+                         "typescript": "ts://", "csharp": "csharp://", "python": "python://", "lean": "lean://"}
 
 
 def _deep_project_id(language: str, project_name: str, solution_name: str | None) -> str | None:
