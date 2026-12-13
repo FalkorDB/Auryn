@@ -132,6 +132,40 @@ def test_pytest_subset_runs_only_the_tests_asked_for(tmp_path):
     assert out.failed == []
 
 
+def test_progress_lines_while_tests_run(tmp_path, monkeypatch):
+    """A recording of the whole suite takes minutes: a line every AURYN_PROGRESS_EVERY seconds says
+    how far it is (here every test; none after the last, whose result follows anyway)."""
+    monkeypatch.setenv("AURYN_PROGRESS_EVERY", "0")
+    _write(tmp_path, {
+        "run_one.sh": "#!/bin/sh\nprintf 'SF:lib.py\\nDA:1,1\\nend_of_record\\n' > \"$2\"\n",
+        "lib.py": "a = 1\n",
+        ".auryn/tests.toml": """\
+            [[runner]]
+            name = "custom"
+            list = "printf 't1\\\\nt2\\\\nt3\\\\n'"
+            run = "sh run_one.sh {id} {coverage_out}"
+            jobs = 1
+        """,
+    })
+    lines = []
+    test_collect.collect(str(tmp_path), log=lines.append)
+    progress = [ln for ln in lines if "coverage:" in ln]
+    assert [ln.split(" tests")[0].strip() for ln in progress] == ["coverage: 1 of 3", "coverage: 2 of 3"]
+    assert "so far, about" in progress[0]
+
+
+def test_pytest_progress_reaches_our_stderr(tmp_path, monkeypatch, capfd):
+    pytest.importorskip("pytest_cov")
+    monkeypatch.setenv("AURYN_PROGRESS_EVERY", "0")
+    _write(tmp_path, {
+        "pytest.ini": "[pytest]\n",
+        "tests/test_a.py": "def test_1():\n    pass\n\n\ndef test_2():\n    pass\n",
+    })
+    runner = test_collect.Runner(name="pytest", kind="pytest", root="", command=sys.executable)
+    test_collect._pytest(str(tmp_path), runner, test_collect.Collected(), False, lambda m: None)
+    assert "coverage: 1 of 2 tests (50%)" in capfd.readouterr().err
+
+
 @pytest.mark.skipif(not shutil.which("go"), reason="needs go")
 def test_go_subset(tmp_path):
     _write(tmp_path, {

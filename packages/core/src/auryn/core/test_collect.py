@@ -41,6 +41,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import tomllib
 import xml.etree.ElementTree as ET
 from collections import defaultdict
@@ -171,9 +173,10 @@ def _env(r: Runner, extra: dict[str, str] | None = None) -> dict[str, str]:
     return env
 
 
-def _sh(cmd: list[str] | str, cwd: str, env: dict, timeout: int | None = None) -> subprocess.CompletedProcess:
+def _sh(cmd: list[str] | str, cwd: str, env: dict, timeout: int | None = None,
+        pass_fds: tuple[int, ...] = ()) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout,
-                          shell=isinstance(cmd, str), check=False)
+                          shell=isinstance(cmd, str), check=False, pass_fds=pass_fds)
 
 
 def _tool(r: Runner, default: str) -> list[str]:
@@ -198,9 +201,56 @@ def _rebase(cov: dict[str, dict[str, set[int]]], root: str) -> dict[str, dict[st
         os.path.join(root, p)).replace(os.sep, "/"): ls for p, ls in files.items()} for t, files in cov.items()}
 
 
-def _parallel(fn, items: list, jobs: int) -> list:
+def _every() -> float:
+    """Seconds between progress lines ($AURYN_PROGRESS_EVERY, default 30)."""
+    try:
+        return max(0.0, float(os.environ.get("AURYN_PROGRESS_EVERY", "30")))
+    except ValueError:
+        return 30.0
+
+
+def _duration(secs: float) -> str:
+    m, s = divmod(int(secs), 60)
+    return f"{m}m{s:02d}s" if m else f"{s}s"
+
+
+class _Progress:
+    """A line every _every() seconds while tests run: how many of how many, time so far, time left
+    at the rate so far. A recording of the whole suite takes minutes; CI logs stream these."""
+
+    def __init__(self, total: int, log):
+        self.total, self.log, self.done = total, log, 0
+        self.start = self.last = time.monotonic()
+        self.lock = threading.Lock()
+
+    def tick(self) -> None:
+        with self.lock:
+            self.done += 1
+            now = time.monotonic()
+            if now - self.last < _every() or self.done >= self.total:
+                return
+            self.last = now
+            self.log(progress_line(self.done, self.total, now - self.start))
+
+
+def progress_line(done: int, total: int, elapsed: float) -> str:
+    left = elapsed / done * (total - done) if done else 0
+    return (f"  coverage: {done:,} of {total:,} tests ({100 * done // max(total, 1)}%), "
+            f"{_duration(elapsed)} so far, about {_duration(left)} left")
+
+
+def _parallel(fn, items: list, jobs: int, log=None) -> list:
+    progress = _Progress(len(items), log) if log else None
+
+    def run(item):
+        try:
+            return fn(item)
+        finally:
+            if progress:
+                progress.tick()
+
     with ThreadPoolExecutor(max_workers=jobs or os.cpu_count() or 4) as pool:
-        return list(pool.map(fn, items))
+        return list(pool.map(run, items))
 
 
 def _wanted(tests: set[str] | None):
@@ -270,6 +320,32 @@ def pytest_collection_modifyitems(config, items):
 """
 
 
+# Loaded with `-p auryn_progress` into the pytest run, whose output is captured: writes a progress
+# line every $AURYN_PROGRESS_EVERY seconds straight to Auryn's stderr ($AURYN_PROGRESS_FD).
+_PROGRESS_PLUGIN = """\
+import os, time
+_fd = int(os.environ["AURYN_PROGRESS_FD"])
+_every = float(os.environ.get("AURYN_PROGRESS_EVERY", "30"))
+_s = {"total": 0, "done": 0, "start": time.monotonic(), "last": time.monotonic()}
+def _d(x):
+    m, s = divmod(int(x), 60)
+    return f"{m}m{s:02d}s" if m else f"{s}s"
+def pytest_collection_finish(session):
+    _s["total"] = len(session.items)
+    _s["start"] = _s["last"] = time.monotonic()
+def pytest_runtest_logfinish(nodeid, location):
+    _s["done"] += 1
+    now, done, total = time.monotonic(), _s["done"], _s["total"]
+    if now - _s["last"] < _every or done >= total:
+        return
+    _s["last"] = now
+    el = now - _s["start"]
+    left = el / done * (total - done)
+    os.write(_fd, (f"  coverage: {done:,} of {total:,} tests ({100 * done // max(total, 1)}%), "
+                   f"{_d(el)} so far, about {_d(left)} left\\n").encode())
+"""
+
+
 # pytest: one run, every test recorded apart (coverage.py dynamic contexts)
 def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
     cwd = os.path.join(repo_root, r.root)
@@ -301,10 +377,23 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             with open(os.path.join(tmp, "auryn_keep.py"), "w") as fh:
                 fh.write(_KEEP_PLUGIN)
             env["AURYN_KEEP_TESTS"] = keep
-            env["PYTHONPATH"] = os.pathsep.join(filter(None, [tmp, env.get("PYTHONPATH")]))
             run = run + ["-p", "auryn_keep"]
         log(f"  {len(ids)} tests {'to run' if r.subset else 'listed'}; running them once with per-test contexts")
-        res = _sh(run, cwd, env, None)
+        env["PYTHONPATH"] = os.pathsep.join(filter(None, [tmp, env.get("PYTHONPATH")]))
+        try:  # progress goes past pytest's captured output, straight to our stderr
+            fd = os.dup(sys.stderr.fileno())
+        except (AttributeError, OSError, ValueError):  # stderr isn't a file (an in-process test runner)
+            fd = None
+        if fd is not None:
+            with open(os.path.join(tmp, "auryn_progress.py"), "w") as fh:
+                fh.write(_PROGRESS_PLUGIN)
+            env["AURYN_PROGRESS_FD"] = str(fd)
+            run = run + ["-p", "auryn_progress"]
+        try:
+            res = _sh(run, cwd, env, None, pass_fds=(fd,) if fd is not None else ())
+        finally:
+            if fd is not None:
+                os.close(fd)
         if not os.path.exists(data):
             raise ValueError(f"pytest wrote no coverage (is pytest-cov installed?): {_tail(res.stderr)}")
         _sh(py + ["-m", "coverage", "json", "-q", "--show-contexts", "-o", js], cwd, env, r.timeout)
@@ -381,7 +470,7 @@ def _go(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
 
         paths = test_impact._RepoPaths(cwd)
         failed = 0
-        for rid, prof, ok in _parallel(one, jobs, r.jobs):
+        for rid, prof, ok in _parallel(one, jobs, r.jobs, log):
             full = _prefix(r.root, rid)
             if os.path.exists(prof):
                 cov = test_impact.read_coverage_file(prof, paths)
@@ -546,7 +635,7 @@ def _cargo(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             return rid, cov, ok
 
         failed = 0
-        for rid, cov, ok in _parallel(one, list(enumerate(jobs)), r.jobs):
+        for rid, cov, ok in _parallel(one, list(enumerate(jobs)), r.jobs, log):
             out.coverage[rid] = cov
             if not ok:
                 out.failed.append(rid)
@@ -580,7 +669,7 @@ def _command(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             return rid, cov, ok
 
         failed = 0
-        for rid, cov, ok in _parallel(one, list(enumerate(ids)), r.jobs):
+        for rid, cov, ok in _parallel(one, list(enumerate(ids)), r.jobs, log):
             full = _prefix(r.root, rid)
             out.coverage[full] = {_prefix(r.root, p): ls for p, ls in cov.items()}
             if not ok:
