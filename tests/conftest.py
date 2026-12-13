@@ -96,6 +96,17 @@ def _embeddings_off_by_default(monkeypatch):
     monkeypatch.setenv("AURYN_EMBED", "0")
 
 
+@pytest.fixture(autouse=True)
+def _tiny_list_chunks(monkeypatch):
+    """Split every `ro_rows_chunked` list into slices of 3 instead of 2,000 (#975). Test repos are far
+    smaller than one real chunk, so at the real size every chunked read would be a single query and the
+    suite -- the incremental == full oracle above all -- would never check that the slices of a split
+    read add up to the whole answer (a DISTINCT, an aggregate or a `NOT IN` that only holds per slice)."""
+    from auryn.core import graph_client
+
+    monkeypatch.setattr(graph_client, "_LIST_CHUNK", 3)
+
+
 # Container/SDK-backed fixtures are session/module-scoped and EXPENSIVE -- a database testcontainer
 # (Oracle/PostgreSQL/MySQL) or the published Roslyn extractor. Under the parallel default each xdist
 # worker instantiates session fixtures independently, so the same resource spread across workers spins

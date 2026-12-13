@@ -627,6 +627,54 @@ class TestDetectCommunities:
         self._seed(graph)
         assert gq.detect_communities(graph)["communities"] == gq.detect_communities(graph)["communities"]
 
+def test_all_nodes_and_edges_keeps_only_edges_between_returned_nodes(graph, monkeypatch):
+    # #975: edges are fetched from the page's nodes in id slices; the far endpoint is tested in Cypher for
+    # a page up to one slice and in Python above it. Either way an edge leaving the page is dropped.
+    import auryn.core.graph_client as gc
+
+    graph.query(
+        "CREATE (a:Function:Entity {id:'a'}), (b:Function:Entity {id:'b'}), (c:Function:Entity {id:'c'}) "
+        "CREATE (a)-[:CALLS {line: 3}]->(b), (b)-[:CALLS]->(c), (c)-[:CALLS]->(a)"
+    )
+
+    def edges(limit):
+        out = gq.all_nodes_and_edges(graph, limit=limit)
+        return {n["id"] for n in out["nodes"]}, {(e["from"], e["type"], e["to"]) for e in out["edges"]}, out
+
+    ids, full, _ = edges(10)
+    assert full == {("a", "CALLS", "b"), ("b", "CALLS", "c"), ("c", "CALLS", "a")}
+    monkeypatch.setattr(gc, "_LIST_CHUNK", 1)
+    assert edges(10)[1] == full
+    page, kept, out = edges(2)
+    assert out["truncated"] is True and len(page) == 2
+    assert kept == {e for e in full if e[0] in page and e[2] in page}
+    monkeypatch.setattr(gq, "_LIST_WARN", 1)                     # a "large" page: far end tested in Python
+    assert edges(2)[1] == kept and edges(10)[1] == full
+
+
+def test_run_read_query_resolves_edge_endpoints_it_did_not_return(graph):
+    # the follow-up lookup of edge endpoints by internal id (UNWIND + id seek, #975)
+    graph.query("CREATE (:Function:Entity {id:'x'})-[:CALLS]->(:Function:Entity {id:'y'})")
+    res = gq.run_read_query(graph, "MATCH ()-[r:CALLS]->() RETURN r")
+    assert {n["id"] for n in res["nodes"]} == {"x", "y"}
+    assert [(e["from"], e["to"]) for e in res["edges"]] == [("x", "y")]
+
+
+def test_edge_endpoint_lookup_is_chunked(graph, monkeypatch):
+    # the endpoints come from every returned edge, before the row cap: a repo-sized list, so it is
+    # read in slices like any other (#975)
+    from auryn.core import graph_client as gc
+    graph.query("CREATE (:Function:Entity {id:'x'})-[:CALLS]->(:Function:Entity {id:'y'})"
+                "-[:CALLS]->(:Function:Entity {id:'z'})")
+    monkeypatch.setattr(gc, "_LIST_CHUNK", 1)
+    sizes = []
+    real = gc.ro_rows_each
+    monkeypatch.setattr(gq, "ro_rows_chunked", lambda r, q, p, k: (sizes.extend(len(s[k]) for s in gc.list_slices(p, k)),
+                                                                   real(r, q, gc.list_slices(p, k)))[1])
+    res = gq.run_read_query(graph, "MATCH ()-[r:CALLS]->() RETURN r")
+    assert {n["id"] for n in res["nodes"]} == {"x", "y", "z"} and len(res["edges"]) == 2
+    assert sizes == [1, 1, 1]
+
 
 def test_returned_entities_never_include_embedding(graph):
     """The `embedding` vector is stored on nodes for semantic search but must never ride along

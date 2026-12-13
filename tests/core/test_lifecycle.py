@@ -112,6 +112,27 @@ def _git_repo(root: Path):
     return root
 
 
+def test_list_reports_deep_unavailable_only_at_the_current_commit_while_fast(falkordb_connection):
+    # `auryn list` shows why a project stayed shallow, but only while the stamp still holds: the Project
+    # is still `fast` and still at the commit the reason was recorded at.
+    client = falkordb_connection
+    gname = f"du_{uuid4().hex}"
+    client.select_graph(gname).query(
+        "CREATE (:Project {id: 'rust://p', name: 'p', commit_sha: 's1', depth: 'fast', "
+        "               deep_unavailable: 'no cargo', deep_unavailable_sha: 's1'}), "
+        "       (:Project {id: 'go://p', name: 'p', commit_sha: 's2', depth: 'fast', "
+        "               deep_unavailable: 'stale', deep_unavailable_sha: 's1'}), "
+        "       (:Project {id: 'java://p', name: 'p', commit_sha: 's1', depth: 'deep', "
+        "               deep_unavailable: 'deepened since', deep_unavailable_sha: 's1'}), "
+        "       (:Project {id: 'cpp://p', name: 'p', commit_sha: 's1', depth: 'fast'})")
+    try:
+        (info,) = [gi for gi in lifecycle.list_ingested(client) if gi.graph_name == gname]
+        (proj,) = info.projects
+        assert proj.deep_unavailable == {"rust": "no cargo"}
+    finally:
+        client.select_graph(gname).delete()
+
+
 def test_wire_trigger_commit_installs_git_hook(monkeypatch, tmp_path):
     monkeypatch.setenv("AURYN_HOME", str(tmp_path / "home"))
     from auryn.core import hooks
