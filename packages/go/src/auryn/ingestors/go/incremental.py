@@ -18,6 +18,7 @@ declarative spec. Correctness (incremental == full) is enforced by tests/sync/te
 
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 
 from auryn.core.graph_client import GraphWriter, semantic_label
@@ -186,6 +187,12 @@ def read_go_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], nam
     return idx
 
 
+# A parameter type that names a router (`*mux.Router`, `chi.Router`, `*gin.RouterGroup`, `*gin.Engine`,
+# `*echo.Echo`, `*echo.Group`, `*fiber.App`, `*http.ServeMux`, ...). A false hit (`*errgroup.Group`) only
+# costs a full recompute; a miss would leave a forwarded prefix stale.
+_ROUTER_TYPE = re.compile(r"(?:Router|RouterGroup|Mux|ServeMux|Group|Engine|Echo|App|Routes?)\b")
+
+
 def _routing_change_forces_full(changes: ChangeSet, source, target_sha: str) -> bool:
     """A changed Go file that participates in INTER-PROCEDURAL HTTP routing -> abandon the incremental
     resync for a full recompute, so cross-file subrouter prefixes stay full==incremental. A route's
@@ -209,10 +216,14 @@ def _routing_change_forces_full(changes: ChangeSet, source, target_sha: str) -> 
         except Exception:
             return True  # can't analyze the change -> be safe and recompute fully
         for fn in rf.functions:
-            if fn.router_forwards:
-                return True  # forwards a (sub)router into another function -> prefix flows across files
             local_subs = {v for (v, _b, _l) in fn.subrouters}
             params = {prm.name for prm in fn.parameters if prm.name}
+            router_params = {prm.name for prm in fn.parameters if prm.name and _ROUTER_TYPE.search(prm.type or "")}
+            # `router_forwards` lists every call passing along a local or a parameter (`ctx`,
+            # `*testing.B`, ...): only a forwarded ROUTER carries a prefix across files -- a
+            # mounted subrouter var, or a router-typed parameter passed down a chain.
+            if any(arg in local_subs or arg in router_params for (_c, _r, _i, arg) in fn.router_forwards):
+                return True  # forwards a (sub)router into another function -> prefix flows across files
             if any(rt.router_receiver and rt.router_receiver not in local_subs and rt.router_receiver in params
                    for rt in fn.routes):
                 return True  # registers routes on a router PARAMETER -> its prefix comes from a caller

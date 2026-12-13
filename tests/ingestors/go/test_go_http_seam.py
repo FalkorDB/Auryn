@@ -479,6 +479,24 @@ def test_non_routing_edit_stays_incremental():
     assert _forces_full(files, ["util.go"]) is False
 
 
+def test_forwarding_a_non_router_stays_incremental():
+    # Passing `ctx` or `b *testing.B` on to another function forwards no route prefix: it must not
+    # force a full recompute (it did for nearly every Go file: Prometheus re-parsed all 765 per commit).
+    files = {"engine.go": (
+        "package promql\nfunc (e *Engine) Exec(ctx context.Context, b *testing.B) {\n"
+        "  trace.SpanFromContext(ctx)\n  require.NoError(b, nil)\n}\n"
+    )}
+    assert _forces_full(files, ["engine.go"]) is False
+
+
+def test_forwarding_a_router_parameter_down_a_chain_forces_full_recompute():
+    # The middle of A -> B -> C: B passes its router parameter on; the prefix it carries comes from A.
+    files = {"mid.go": (
+        "package api\nfunc (a *API) mid(r *mux.Router) {\n  a.registerBoards(r)\n}\n"
+    )}
+    assert _forces_full(files, ["mid.go"]) is True
+
+
 def test_wrapper_with_leading_config_call_still_finds_the_handler():
     # `auth.Require(loadPolicy(), a.handleX)` -- first arg is a CALL that dead-ends; unwrap must keep
     # trying the remaining args and land on a.handleX rather than dropping the route (CodeRabbit #907).
