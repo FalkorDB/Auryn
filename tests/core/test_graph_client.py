@@ -491,6 +491,21 @@ def test_endpoint_check_covers_every_edge_type_and_names_a_file_source(graph, ca
     ]
 
 
+def test_endpoint_check_names_a_caller_that_carries_its_own_file(graph, caplog):
+    # Python callables record their file as a property (`file_path`) and hang off containment edges,
+    # not DEFINES: the check still names the caller's file.
+    writer = GraphWriter(graph)
+    writer.merge_nodes([GraphNode("Function", {"id": "py-caller"}, {"file_path": "pkg/mod.py"})])
+    with caplog.at_level("WARNING"):
+        writer.merge_edges([GraphEdge("CALLS", "Function", {"id": "py-caller"}, "Function", {"id": "gone"})])
+
+    samples = [msg for msg in caplog.messages if "endpoint check" in msg]
+    assert samples == [
+        "merge_edges: CALLS endpoint check (Function -> Function) missing=target source='py-caller' "
+        "target='gone' source_path='pkg/mod.py'"
+    ]
+
+
 def test_delete_nodes_batches_across_mixed_labels(graph):
     writer = GraphWriter(graph)
     writer.merge_nodes(

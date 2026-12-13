@@ -1044,8 +1044,8 @@ class GraphWriter:
         rows: list[dict], unmatched: int,
     ) -> None:
         """Name up to _MISSING_ENDPOINT_SAMPLE_SIZE rows of a batch whose endpoint is missing, which
-        side is missing, and the source's file (the source itself when it is a File, else the File
-        that DEFINES it). Best-effort: one read, only after a batch already came up short; a failed read leaves the
+        side is missing, and the source's file (the source itself when it is a File, else its own
+        `file_path`/`file`, else the File that DEFINES it). Best-effort: one read, only after a batch already came up short; a failed read leaves the
         aggregate warning alone."""
         # Repeat the same labelled key lookups, passing only endpoint keys. A
         # count mismatch cannot identify a row, and another writer may have
@@ -1060,7 +1060,8 @@ class GraphWriter:
             "ORDER BY i LIMIT $limit "
             "OPTIONAL MATCH (a)-[:DEFINES|DEFINED_IN]-(f:File) "
             "WITH i, a, source_missing, target_missing, min(f.path) AS defined_in "
-            "RETURN i, source_missing, target_missing, CASE WHEN a:File THEN a.path ELSE defined_in END ORDER BY i"
+            "RETURN i, source_missing, target_missing, "
+            "CASE WHEN a:File THEN a.path ELSE coalesce(a.file_path, a.file, defined_in) END ORDER BY i"
         )
         try:
             missing = self.ro_query(query, {"rows": endpoints, "limit": min(unmatched, _MISSING_ENDPOINT_SAMPLE_SIZE)})
