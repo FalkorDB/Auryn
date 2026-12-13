@@ -35,6 +35,7 @@ class _Lang:
     deep_status: str
     language: str = "python"  # _deepen reads r.language when building its error list
     deep_error: str | None = None
+    error: str | None = None  # the whole language pass failed (deep_status stays None)
 
 
 @dataclass
@@ -182,6 +183,23 @@ def test_a_dropped_request_is_recorded_on_the_project(monkeypatch, tmp_path):
     assert params["id"] == "python://proj" and params["sha"] == "abc123"  # its Project, at the tried commit
     assert "p.commit_sha = $sha" in cypher                     # ...and only while still at that commit
     assert "Query timed out" in params["why"] and str(daemon._MAX_ATTEMPTS) in params["why"]
+
+
+def test_a_whole_language_failure_fails_the_replay_and_is_recorded(monkeypatch, tmp_path):
+    # A language whose whole pass failed has `error` set and no deep_status: it must be retried and
+    # recorded like a failed deep pass, not logged as deepened.
+    writes = []
+    report = _ErrReport(languages=[_Lang(None, "python", error="ResponseError: Query timed out"),
+                                   _Lang("inline", "rust")])
+    monkeypatch.setattr(ingest_mod, "ingest_directory", lambda *a, **k: report)
+    monkeypatch.setattr(daemon, "_connect", _recording_client(writes))
+    req = _enqueue_raw("g-whole", str(tmp_path))
+    attempts: dict = {}
+    for _ in range(daemon._MAX_ATTEMPTS):
+        daemon._process_request(req, client=None, attempts=attempts)
+    assert not req.exists() and len(writes) == 1
+    _, _, params = writes[0]
+    assert params["id"] == "python://proj" and "Query timed out" in params["why"]
 
 
 def test_a_drop_superseded_by_a_newer_request_records_nothing(monkeypatch, tmp_path):

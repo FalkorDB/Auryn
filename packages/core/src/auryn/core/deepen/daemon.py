@@ -318,13 +318,18 @@ def _process_request(req: Path, client, attempts: dict[str, int]):
     return client
 
 
+def _why(r) -> str | None:
+    """Why a replayed language failed: its deep pass's error, else its whole pass's."""
+    return r.deep_error or r.error
+
+
 class DeepPassFailed(RuntimeError):
     """A replayed ingest whose deep phase errored for some languages: carries what _record_dropped needs
     to stamp each failed language's Project (the ids are commit-scoped, so the commit the attempt ran at)."""
 
     def __init__(self, graph_name: str, report, errored: list) -> None:
         super().__init__(f"deep pass errored for {graph_name!r}: "
-                         + ", ".join(f"{r.language} ({r.deep_error})" if r.deep_error else r.language for r in errored))
+                         + ", ".join(f"{r.language} ({_why(r)})" if _why(r) else r.language for r in errored))
         self.report = report
         self.errored = errored
 
@@ -347,7 +352,7 @@ def _record_dropped(graph_name: str, exc: DeepPassFailed) -> None:
             if pid is None:
                 continue
             why = (f"the background deep pass failed {_MAX_ATTEMPTS} times"
-                   + (f": {str(r.deep_error)[:300]}" if r.deep_error else ""))
+                   + (f": {str(_why(r))[:300]}" if _why(r) else ""))
             # Only while the Project is still at the attempted commit: the lock was released after the
             # attempt, and an ingest since may have moved it on (and recorded its own reason).
             writer.record_deep_unavailable(pid, why, report.commit_sha, only_if_current=True)
@@ -401,7 +406,9 @@ def _deepen(client, graph_name: str, local_dir: str, project_name: str | None, e
                 os.environ.pop("AURYN_PARSE_WORKERS", None)
             else:
                 os.environ["AURYN_PARSE_WORKERS"] = _prev_workers
-    errored = [r for r in report.languages if r.deep_status == "error"]
+    # A whole-language failure (`error`, the fast pass included) fails the replay as much as a deep
+    # pass that errored: both are retried, then recorded, never logged as deepened.
+    errored = [r for r in report.languages if r.deep_status == "error" or r.error]
     if errored:  # surface as a failure so _process_request's bounded retry kicks in
         raise DeepPassFailed(graph_name, report, errored)
     deepened = sum(1 for r in report.languages if r.deep_status == "inline")
