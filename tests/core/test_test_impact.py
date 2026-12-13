@@ -647,6 +647,16 @@ def test_renamed_moved_and_resigned_code_keeps_its_coverage(graph, tmp_path):
     assert test_impact.select_tests(graph, {}).removed_tests == {}
 
 
+def test_parameters_holding_double_colons_stay_with_their_test():
+    # marshmallow's test_invalid_ip_deserialization[ff::aa:1::2], click's ANSI-sequence params
+    split = test_impact._split_runner_id
+    assert split("tests/t.py::C::test_ip[ff::aa:1::2]") == ("tests/t.py", ["C", "test_ip"])
+    assert split("tests/t.py::test_ansi[\x1b[1;38:2::255:0:0m]") == ("tests/t.py", ["test_ansi"])
+    assert split("tests/t.py::test_x[a-b]") == ("tests/t.py", ["test_x"])
+    assert split("pkg/dir::TestX") == ("pkg/dir", ["TestX"])
+    assert split("src/lib.rs::tests::it_works") == ("src/lib.rs", ["tests", "it_works"])
+
+
 def test_body_hash():
     h = test_impact.body_hash
     assert h("def f(n):\n    return f(n - 1)", "f") == h("def g(n):\n  return g(n - 1)", "g")

@@ -151,7 +151,12 @@ _PARAMS = re.compile(r"\[.*\]$")
 
 
 def _split_runner_id(runner_id: str) -> tuple[str, list[str]]:
-    """`path::Class::test_x[param]` -> ("path", ["Class", "test_x"])."""
+    """`path::Class::test_x[param]` -> ("path", ["Class", "test_x"]). The parameters come off first:
+    they can hold `::` themselves (`test_ip[ff::aa:1::2]`, `test_ansi[\\x1b[1;38:2::255m]`)."""
+    if runner_id.endswith("]") and "::" in runner_id:
+        i = runner_id.find("[", runner_id.index("::") + 2)
+        if i > 0:
+            runner_id = runner_id[:i]
     where, *names = runner_id.split("::")
     return where, [_PARAMS.sub("", n) for n in names]
 
