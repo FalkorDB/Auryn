@@ -616,8 +616,11 @@ _LABEL_RANK = {label: 0 for label in (*gq.CALLABLE_LABELS, "Class", "Interface",
 
 def locate(graph, name: str, kind: str | None = None, limit: int = 20, *, include_tests: bool = False,
            budget: int | None = None) -> str:
-    nodes = gq.name_search(graph, name, kind, limit=gq.locate_candidates(limit))
-    hits, hidden = _split_tests(make_hits(graph, [(n, {}) for n in nodes]), include_tests)
+    hits, hidden = gq.read_past_tests(
+        lambda after, size: gq.name_search(graph, name, kind, size, after),
+        lambda nodes: [(h, h.test) for h in make_hits(graph, [(n, {}) for n in nodes])],
+        limit, gq.locate_candidates(limit), include_tests=include_tests,
+    )
     low = name.lower()
 
     def rank(h: Hit):

@@ -14,8 +14,9 @@ from __future__ import annotations
 
 import re
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from types import SimpleNamespace
+from typing import Any
 
 from falkordb import FalkorDB, Graph
 from falkordb.edge import Edge
@@ -432,11 +433,39 @@ def search_nodes(
     return _attach_file_paths(graph, [serialize_node_lean(row[0]) for row in rows])
 
 
+LOCATE_MAX_READS = 5  # name-match pages a locate that hides tests reads at most
+
+
 def locate_candidates(limit: int) -> int:
-    """How many name matches a `locate` reads to fill `limit` results once test symbols are hidden:
-    over-fetched, so tests don't use up the limit, and capped, so the read stays one bounded query.
-    The text and JSON answers share it, so both hide the same tests from the same matches."""
+    """How many name matches one `locate` read takes: over-fetched, so test symbols the answer hides
+    rarely use up `limit`. The text and JSON answers share it, so both read the same matches."""
     return max(limit * 5, 100)
+
+
+def read_past_tests(
+    read: Callable[[tuple | None, int], list[tuple[Any, tuple]]],
+    classify: Callable[[list[Any]], list[tuple[Any, bool]]],
+    limit: int, size: int, *, include_tests: bool,
+) -> tuple[list[Any], int]:
+    """The page loop both `locate` answers share. `read(cursor, size)` returns (node, key) rows in
+    ascending key order, after `cursor` (None: the first read, exactly the answer's usual query);
+    `classify(nodes)` turns them into (item, is_test) pairs. Returns the kept items and how many
+    tests were hidden. One read is the usual case. Another follows only when tests are hidden, the
+    read came back full, and fewer than `limit` items were kept -- a flood of test matches ahead of
+    the real symbol -- and at most LOCATE_MAX_READS reads are made in all, so the cost stays bounded."""
+    kept: list[Any] = []
+    hidden, cursor = 0, None
+    for _ in range(LOCATE_MAX_READS):
+        rows = read(cursor, size)
+        for item, test in classify([node for node, _key in rows]):
+            if test and not include_tests:
+                hidden += 1
+            else:
+                kept.append(item)
+        if include_tests or len(kept) >= limit or len(rows) < size:
+            break
+        cursor = max(key for _node, key in rows)
+    return kept, hidden
 
 
 def locate_nodes(
@@ -446,20 +475,39 @@ def locate_nodes(
     """search_nodes for the agent-facing `locate` tool: same matches, each in the compact shape
     (serialize_node_compact) with `file_path` filled from the defining module when the node lacks
     it. search_nodes itself keeps its lean shape for the web viewer. `include_tests=False` drops
-    test symbols (is_test, on each node's full path and name -- before the reply trims them) from
-    locate_candidates(limit) matches before the limit applies, as the text answer does."""
-    try:
+    test symbols (is_test, on each node's full path and name -- before the reply trims them) before
+    the limit applies, reading past them as the text answer does (read_past_tests)."""
+
+    def read(cursor: tuple | None, size: int) -> list[tuple[Node, tuple]]:
+        # The first read is unordered, so its LIMIT stops the scan early; a scan yields nodes in id
+        # order, so a later read continues after the highest id seen, in an explicit id order.
+        page = "" if cursor is None else "AND id(n) > $after"
+        order = "" if cursor is None else "ORDER BY id(n)"
         rows = graph.ro_query(
-            """
+            f"""
             MATCH (n)
             WHERE ($label IS NULL OR $label IN labels(n))
               AND ($q IS NULL OR (n.name IS NOT NULL AND toLower(n.name) CONTAINS toLower($q)))
+              {page}
             RETURN n
+            {order}
             LIMIT $limit
             """,
-            {"label": label, "q": q, "limit": limit if include_tests else locate_candidates(limit)},
+            {"label": label, "q": q, "limit": size, "after": cursor[0] if cursor else None},
             timeout=DEFAULT_QUERY_TIMEOUT_MS,
         ).result_set
+        return [(row[0], (row[0].id,)) for row in rows]
+
+    def classify(nodes: list[Node]) -> list[tuple[Node, bool]]:
+        if include_tests:  # nothing is hidden: skip the file lookups
+            return [(n, False) for n in nodes]
+        props = [n.properties for n in nodes]
+        files = node_files(graph, props)
+        return [(n, is_test(f, p.get("qualified_name"))) for n, p, f in zip(nodes, props, files)]
+
+    try:
+        size = limit if include_tests else locate_candidates(limit)
+        nodes, _hidden = read_past_tests(read, classify, limit, size, include_tests=include_tests)
     except Exception as exc:
         # A never-written graph key (fresh install) -- RO_QUERY rejects it ("empty key"); locate-first
         # must come back empty, not error, so the agent reaches auryn_status. ANY OTHER failure (a
@@ -468,14 +516,7 @@ def locate_nodes(
         if "empty key" in str(exc):
             return []
         raise
-    nodes = [row[0] for row in rows]
-    if not include_tests:
-        props = [n.properties for n in nodes]
-        nodes = [
-            n for n, p, path in zip(nodes, props, node_files(graph, props))
-            if not is_test(path, p.get("qualified_name"))
-        ][:limit]
-    return _attach_file_paths(graph, [serialize_node_compact(n) for n in nodes])
+    return _attach_file_paths(graph, [serialize_node_compact(n) for n in nodes[:limit]])
 
 
 class _TimedReader:
@@ -2007,18 +2048,27 @@ def get_node(graph: Graph, node_id: str) -> Node | None:
     return rows[0][0] if rows else None
 
 
-def name_search(graph: Graph, q: str, label: str | None = None, limit: int = 200) -> list[Node]:
-    """search_nodes' substring match, returning raw nodes (exact names first) for compact ranking."""
+def name_search(
+    graph: Graph, q: str, label: str | None = None, limit: int = 200, after: tuple | None = None,
+) -> list[tuple[Node, tuple]]:
+    """search_nodes' substring match for compact ranking: (node, key) rows, exact names first, then
+    by id; `key` is (0 for an exact name else 1, id), and `after` (a key) reads the next page."""
+    page = "" if after is None else (
+        "AND (CASE WHEN toLower(n.name) = toLower($q) THEN 0 ELSE 1 END > $rank"
+        " OR (CASE WHEN toLower(n.name) = toLower($q) THEN 0 ELSE 1 END = $rank AND id(n) > $after))"
+    )
     rows = graph.ro_query(
-        """
+        f"""
         MATCH (n:Entity)
         WHERE ($label IS NULL OR $label IN labels(n))
           AND n.name IS NOT NULL AND toLower(n.name) CONTAINS toLower($q)
+          {page}
         RETURN n, toLower(n.name) = toLower($q) AS exact
-        ORDER BY exact DESC
+        ORDER BY exact DESC, id(n)
         LIMIT $limit
         """,
-        {"label": label, "q": q, "limit": limit},
+        {"label": label, "q": q, "limit": limit,
+         "rank": after[0] if after else None, "after": after[1] if after else None},
         timeout=DEFAULT_QUERY_TIMEOUT_MS,
     ).result_set
-    return [row[0] for row in rows]
+    return [(node, (0 if exact else 1, node.id)) for node, exact in rows]

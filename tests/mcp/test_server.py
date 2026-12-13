@@ -18,6 +18,7 @@ import git
 import pytest
 from mcp.client import Client
 
+from auryn.core import graph_queries as gq
 from auryn.core.graph_client import GraphWriter
 from auryn.mcp.server import create_server
 
@@ -90,14 +91,16 @@ def test_locate_finds_seeded_node(falkordb_connection, graph):
     assert result.structured_content["results"][0]["name"] == "TransferEmployee"
 
 
-def test_json_locate_filters_tests_before_applying_limit(falkordb_connection, graph):
+def _seed_probe_flood(graph, tests: int) -> None:
+    """`tests` test Functions named `probe`, then one production `probe` (a later id)."""
     graph.query(
         """
         CREATE (f:File {id:'test-file', path:'tests/probe.rs'})
         WITH f
-        UNWIND range(0, 29) AS i
+        UNWIND range(1, $n) AS i
         CREATE (f)-[:DEFINES]->(:Function {id:'test-probe-' + toString(i), name:'probe'})
-        """
+        """,
+        {"n": tests},
     )
     graph.query(
         """
@@ -105,20 +108,41 @@ def test_json_locate_filters_tests_before_applying_limit(falkordb_connection, gr
                -[:DEFINES]->(:Function {id:'source-probe', name:'probe'})
         """
     )
-    server = create_server(falkordb_connection, graph.name)
-    params = {"name": "probe", "kind": "Function", "format": "json", "limit": 1}
 
-    hidden = _call_tool(server, "locate", {**params, "include_tests": False})
+
+@pytest.mark.parametrize("tests", [30, 105], ids=["within-one-read", "past-one-read"])
+def test_locate_filters_tests_before_applying_limit(falkordb_connection, graph, tests):
+    # 105 test matches fill the first read (locate_candidates(1) == 100), so the production symbol
+    # is only found by reading on -- on both the JSON and the text answer.
+    _seed_probe_flood(graph, tests)
+    server = create_server(falkordb_connection, graph.name)
+    params = {"name": "probe", "kind": "Function", "limit": 1}
+
+    hidden = _call_tool(server, "locate", {**params, "format": "json"})
     assert not hidden.is_error
     assert [n["id"] for n in hidden.structured_content["results"]] == ["source-probe"]
-    # The text answer hides the same tests from the same matches.
-    text = _call_tool(server, "locate", {"name": "probe", "kind": "Function", "limit": 1}).content[0].text
-    assert "30 in tests hidden" in text and "src/probe.rs" in text
 
-    visible = _call_tool(server, "locate", {**params, "include_tests": True})
+    text = _call_tool(server, "locate", params).content[0].text
+    assert f"{tests} in tests hidden" in text and "src/probe.rs" in text
+
+    visible = _call_tool(server, "locate", {**params, "format": "json", "include_tests": True})
     assert not visible.is_error
     (result,) = visible.structured_content["results"]
     assert result["properties"]["file_path"] == "tests/probe.rs"
+
+
+def test_locate_reads_past_tests_a_bounded_number_of_times(falkordb_connection, graph, monkeypatch):
+    # The read-on is capped (LOCATE_MAX_READS): past the cap the answer stays empty rather than
+    # scanning on, on both answers.
+    _seed_probe_flood(graph, 105)
+    monkeypatch.setattr(gq, "LOCATE_MAX_READS", 1)
+    server = create_server(falkordb_connection, graph.name)
+    params = {"name": "probe", "kind": "Function", "limit": 1}
+
+    hidden = _call_tool(server, "locate", {**params, "format": "json"})
+    assert hidden.structured_content["results"] == []
+    text = _call_tool(server, "locate", params).content[0].text
+    assert "src/probe.rs" not in text and "100 in tests hidden" in text
 
 
 def test_json_locate_uses_inherited_test_path_for_properties(falkordb_connection, graph):
