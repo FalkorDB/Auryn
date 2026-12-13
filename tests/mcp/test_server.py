@@ -118,6 +118,36 @@ def test_json_locate_filters_tests_before_applying_limit(falkordb_connection, gr
     assert result["properties"]["file_path"] == "tests/probe.rs"
 
 
+@pytest.mark.parametrize(("label", "property_name", "value"), [
+    pytest.param("File", "path", "tests/" + "x" * 201 + "/probe.rs", id="file-path"),
+    pytest.param("Function", "source_file", "tests/" + "x" * 201 + "/probe.rs", id="source-file"),
+    pytest.param("Function", "qualified_name", "crate.tests." + "x" * 201 + ".probe", id="qualified-name"),
+])
+def test_locate_classifies_tests_before_trimming_properties(
+    falkordb_connection, graph, label, property_name, value,
+):
+    graph.query(
+        f"CREATE (n:{label} {{id:'test-probe', name:'probe'}}) SET n.{property_name} = $value",
+        {"value": value},
+    )
+    server = create_server(falkordb_connection, graph.name)
+    params = {"name": "probe", "kind": label}
+
+    compact = _call_tool(server, "locate", params)
+    assert not compact.is_error
+    assert "1 in tests hidden" in compact.content[0].text
+
+    hidden = _call_tool(server, "locate", {**params, "format": "json"})
+    assert not hidden.is_error
+    assert hidden.structured_content["results"] == []
+
+    visible = _call_tool(server, "locate", {**params, "format": "json", "include_tests": True})
+    assert not visible.is_error
+    (result,) = visible.structured_content["results"]
+    assert result["id"] == "test-probe"
+    assert property_name not in result["properties"]
+
+
 def test_auryn_status_reports_contents(falkordb_connection, graph):
     _seed(graph)
     server = create_server(falkordb_connection, graph.name)

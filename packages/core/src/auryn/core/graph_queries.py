@@ -477,9 +477,11 @@ def locate_nodes(
         nodes = _attach_file_paths(graph, [serialize_node_compact(row[0]) for row in rows])
         if include_tests:
             return nodes
-        for node in nodes:
-            props = node["properties"]
-            if not is_test(node_file(props), props.get("qualified_name")):
+        for (raw_node, _), node in zip(rows, nodes):
+            # Classification needs complete paths and names, even when the reply trims them.
+            props = raw_node.properties
+            path = node_file(props) or node["properties"].get("file_path")
+            if not is_test(path, props.get("qualified_name")):
                 results.append(node)
         if len(rows) < batch_size:
             break
