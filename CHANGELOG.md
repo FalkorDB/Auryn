@@ -199,6 +199,10 @@ All notable changes to Auryn are documented here. The format is based on
   The parser knows only its own file's types, so it left this call without a call site and the deep
   pass dropped scip-go's edge. The site is now kept when the package declares the type. The fast pass
   is unchanged and still adds no edge for these calls.
+- **Skipped edges name their missing endpoints.** A batch that drops edges (of any type) for a
+  missing endpoint keeps its aggregate warning and samples up to five rows whose endpoints are
+  still missing on a follow-up check. The diagnostic names the endpoints, which side is missing,
+  and the source's file when available. The check runs only after a batch comes up short.
 - **MCP: a lexical `search_code` miss says why it came back empty (#1011).** An empty
   `mode="lexical"` answer told the agent to run `auryn embed`, which the lexical index doesn't
   need. A miss now reads the full-text index's status once and says which case it is: no keyword
