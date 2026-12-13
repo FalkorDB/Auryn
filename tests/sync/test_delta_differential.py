@@ -1185,6 +1185,37 @@ def _build_rust(repo: GitRepo) -> list[str]:
     repo.write({"src/late.rs": "pub fn other() {}\n"})
     shas.append(repo.commit("c42 add src/late.rs only -> module late is the project's; untouched lu's call re-decides"))
 
+    # -- `#[path]` modules: items keep their file's path-derived ids, code reaches them by the declared name --
+    pm_fn = "pub fn pmf() {}\n"
+    repo.write({"src/pm/mod.rs": '#[path = "real.rs"]\npub mod logical;\npub mod other;\npub mod user;\n',
+                "src/pm/real.rs": pm_fn, "src/pm/other.rs": pm_fn,
+                "src/pm/user.rs": "pub fn use_it() {\n    super::logical::pmf();\n}\n"})
+    shas.append(repo.commit("c43 pm::user calls super::logical::pmf() -> real.rs's pmf via #[path]"))
+
+    repo.write({"src/pm/user.rs": "pub fn use_it() {\n    super::logical::pmf();\n}\n\n"})
+    shas.append(repo.commit("c44 edit user only -> the untouched mod.rs's #[path] still routes the call"))
+
+    repo.write({"src/pm/mod.rs": '#[path = "real2.rs"]\npub mod logical;\npub mod other;\npub mod user;\n',
+                "src/pm/real2.rs": pm_fn})
+    shas.append(repo.commit("c45 retarget #[path] to real2.rs -> untouched user's call moves to real2"))
+
+    repo.write({"src/pm/mod.rs": "pub mod other;\npub mod user;\n"})
+    shas.append(repo.commit("c46 drop the #[path] module -> untouched user's call has no logical module"))
+
+    # -- an alias target reads its own module's imports --
+    al_cfg = "pub struct AlCfg;\nimpl AlCfg {\n    pub fn new() -> AlCfg {\n        AlCfg\n    }\n}\n"
+    repo.write({"src/al/mod.rs": "pub mod a;\npub mod p;\npub mod user;\npub mod z;\n",
+                "src/al/a.rs": al_cfg, "src/al/z.rs": al_cfg,
+                "src/al/p.rs": "use super::z::AlCfg;\npub type AlPool = AlCfg;\n",
+                "src/al/user.rs": "pub fn mk() {\n    super::p::AlPool::new();\n}\n"})
+    shas.append(repo.commit("c47 AlPool = AlCfg under use z::AlCfg -> z's though a's sorts first"))
+
+    repo.write({"src/al/user.rs": "pub fn mk() {\n    super::p::AlPool::new();\n}\n\n"})
+    shas.append(repo.commit("c48 edit user only -> the untouched alias seed stub still reads p's import"))
+
+    repo.write({"src/al/p.rs": "use super::a::AlCfg;\npub type AlPool = AlCfg;\n"})
+    shas.append(repo.commit("c49 p imports a's AlCfg instead -> untouched user's call moves to a"))
+
     return shas
 
 
