@@ -10,7 +10,6 @@ import sys
 import textwrap
 
 import pytest
-
 from auryn.core import test_collect
 
 

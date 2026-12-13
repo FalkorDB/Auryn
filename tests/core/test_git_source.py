@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import git
 import pytest
-
 from auryn.core.git_source import GitRepoCache
 
 
@@ -170,3 +169,15 @@ def test_two_repositories_ingested_as_dot_get_their_own_clone(tmp_path, monkeypa
         cache = GitRepoCache(".", tmp_path / "cache")
         cache.fetch()
         assert cache.resolve_ref(shas[name]) == shas[name]
+
+
+def test_blob_reads_reuse_one_repo_and_the_cache_still_pickles(cache, origin_repo):
+    import pickle
+
+    sha = cache.resolve_ref(None)
+    blob = next(b for _p, b in cache.list_files(sha, ".cs", set()))
+    first = cache._reader()
+    assert cache.read_blob(blob) == cache.read_blob(blob)
+    assert cache._reader() is first  # one cat-file process, not one per read
+    clone = pickle.loads(pickle.dumps(cache))
+    assert clone.read_blob(blob) == cache.read_blob(blob)

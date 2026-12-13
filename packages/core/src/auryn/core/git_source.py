@@ -26,6 +26,7 @@ import hashlib
 import logging
 import os
 import subprocess
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -299,8 +300,20 @@ class GitRepoCache:
         ]
 
     def read_blob(self, blob_sha: str) -> bytes:
-        repo = git.Repo(str(self._path))
-        return repo.odb.stream(bytes.fromhex(blob_sha)).read()
+        return self._reader().odb.stream(bytes.fromhex(blob_sha)).read()
+
+    def __getstate__(self) -> dict:  # a worker process gets the paths, not this process's readers
+        return {k: v for k, v in self.__dict__.items() if k != "_readers"}
+
+    def _reader(self) -> git.Repo:
+        """This thread's Repo, kept for the object reads. A new Repo per read starts a new
+        `git cat-file` process each time (~16 ms: 19.7 s of a 28 s Prometheus sync); one Repo per
+        thread, because its persistent cat-file process isn't safe to share."""
+        local = self.__dict__.setdefault("_readers", threading.local())
+        repo = getattr(local, "repo", None)
+        if repo is None:
+            repo = local.repo = git.Repo(str(self._path))
+        return repo
 
     def diff_changed_files(self, old_sha: str, new_sha: str, suffix: str) -> dict:
         """What changed between two commits, restricted to `suffix` files, as

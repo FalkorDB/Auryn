@@ -23,7 +23,11 @@ from collections import defaultdict
 
 from auryn.core.graph_client import GraphWriter, semantic_label
 from auryn.core.graph_model import GraphNode
-from auryn.core.incremental_scoped import ChangeSet, ScopedSpec, incremental_sync_authored
+from auryn.core.incremental_scoped import (
+    ChangeSet,
+    ScopedSpec,
+    incremental_sync_authored,
+)
 from auryn.ingestors.go import ids, resolution
 from auryn.ingestors.go.file_parser import parse_source
 from auryn.ingestors.go.plugin import EXCLUDED_DIR_NAMES as _EXCLUDED_DIR_NAMES
