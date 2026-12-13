@@ -40,6 +40,7 @@ import threading
 import time
 from pathlib import Path
 
+from auryn.core import dep_policy
 from auryn.core.home import (
     deepen_dir,
     deepen_lock_path,
@@ -136,6 +137,12 @@ def request_deepen(graph_name: str, local_dir: str, project_name: str | None = N
     workers = os.environ.get("AURYN_PARSE_WORKERS", "").strip()
     if workers:
         payload["workers"] = workers
+    # Same for the per-ingest dependency setting (`--include-deps` / `--no-include-deps` set it): the
+    # replay is a full ingest, so under the daemon's own env it would drop or keep dependency files
+    # against what this ingest asked for.
+    deps = os.environ.get(dep_policy.ENV, "").strip()
+    if deps:
+        payload["ingest_deps"] = deps
     tmp.write_text(json.dumps(payload))
     os.replace(tmp, target)  # atomic publish: the daemon never reads a half-written request
     ensure_deepen_daemon()
@@ -278,6 +285,7 @@ def _process_request(req: Path, client, attempts: dict[str, int]):
         project_name = data.get("project_name")
         embed = data.get("embed")  # the producer's embed mode (None -> the ingest's default)
         workers = data.get("workers")  # the producer's --workers (None -> the daemon's own default)
+        deps = data.get("ingest_deps")  # the producer's AURYN_INGEST_DEPS (None -> the daemon's own setting)
         if not isinstance(graph_name, str) or not graph_name or not isinstance(local_dir, str) or not local_dir:
             raise ValueError("request missing graph or local_dir")
     except (OSError, ValueError, KeyError, TypeError):
@@ -290,7 +298,7 @@ def _process_request(req: Path, client, attempts: dict[str, int]):
     key = req.name  # retry accounting per (graph, project) request, not per graph (repos share graphs)
     try:
         client = client or _connect()
-        _deepen(client, graph_name, local_dir, project_name, embed, workers)
+        _deepen(client, graph_name, local_dir, project_name, embed, workers, deps)
         inflight.unlink(missing_ok=True)
         attempts.pop(key, None)
     except Exception as exc:
@@ -361,7 +369,7 @@ def _record_dropped(graph_name: str, exc: DeepPassFailed) -> None:
 
 
 def _deepen(client, graph_name: str, local_dir: str, project_name: str | None, embed: str | None = None,
-            workers: str | None = None) -> None:
+            workers: str | None = None, deps: str | None = None) -> None:
     """Run the deep pass for one repo by re-running its ingest with deep="inline" against the already
     fast-built graph -- the fast phase short-circuits (same sha + depth=fast), so only the deep upgrade
     does work. Held under the per-repo `sync_lock` (as the CLI/MCP/hook syncs are), so a concurrent
@@ -392,6 +400,9 @@ def _deepen(client, graph_name: str, local_dir: str, project_name: str | None, e
     _prev_workers = os.environ.get("AURYN_PARSE_WORKERS")
     if workers:
         os.environ["AURYN_PARSE_WORKERS"] = str(workers)
+    _prev_deps = os.environ.get(dep_policy.ENV)  # the producer's dependency setting, the same way
+    if deps:
+        os.environ[dep_policy.ENV] = str(deps)
     try:
         with sync_lock(resolve_project_root(local_dir), queue_one=False):
             # Replay with the PRODUCER's embed mode (carried in the request): honors an original
@@ -406,6 +417,11 @@ def _deepen(client, graph_name: str, local_dir: str, project_name: str | None, e
                 os.environ.pop("AURYN_PARSE_WORKERS", None)
             else:
                 os.environ["AURYN_PARSE_WORKERS"] = _prev_workers
+        if deps:
+            if _prev_deps is None:
+                os.environ.pop(dep_policy.ENV, None)
+            else:
+                os.environ[dep_policy.ENV] = _prev_deps
     # A whole-language failure (`error`, the fast pass included) fails the replay as much as a deep
     # pass that errored: both are retried, then recorded, never logged as deepened.
     errored = [r for r in report.languages if r.deep_status == "error" or r.error]

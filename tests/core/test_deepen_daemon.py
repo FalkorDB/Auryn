@@ -6,6 +6,7 @@ thing the daemon does differently from the embed daemon: it re-runs the ingest w
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 from dataclasses import dataclass
@@ -348,3 +349,29 @@ def test_process_request_replays_with_the_carried_embed_mode(monkeypatch, tmp_pa
     req.write_text(json.dumps({"graph": "g-emb", "local_dir": str(tmp_path), "project_name": "proj", "embed": "off"}))
     daemon._process_request(req, client=_FakeClient(), attempts={})
     assert seen["embed"] == "off"
+
+
+@pytest.mark.parametrize("daemon_value", [None, "0"])
+def test_process_request_replays_with_the_carried_dep_setting(monkeypatch, tmp_path, daemon_value):
+    # `auryn ingest --include-deps` sets AURYN_INGEST_DEPS=1 in the producer. A daemon started earlier
+    # without it (or with the opposite setting) must still replay THIS request with deps on, then put its
+    # own value back so the next request isn't affected.
+    from auryn.core import dep_policy
+
+    seen = {}
+
+    def _fake_ingest(writer, path, **kw):
+        seen["deps"] = os.environ.get(dep_policy.ENV)
+        return _Report(languages=[_Lang("inline")])
+
+    monkeypatch.setattr(ingest_mod, "ingest_directory", _fake_ingest)
+    monkeypatch.setenv(dep_policy.ENV, "1")
+    daemon.request_deepen("g-deps", str(tmp_path), "proj")      # the producer's env has deps on
+    if daemon_value is None:
+        monkeypatch.delenv(dep_policy.ENV)                      # the daemon's env lacks it...
+    else:
+        monkeypatch.setenv(dep_policy.ENV, daemon_value)        # ...or has the other setting
+
+    daemon._process_request(daemon._request_path("g-deps", "proj"), client=_FakeClient(), attempts={})
+    assert seen["deps"] == "1"
+    assert os.environ.get(dep_policy.ENV) == daemon_value       # the daemon's own value is restored
