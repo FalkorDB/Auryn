@@ -37,7 +37,7 @@ from auryn.ingestors.docs.ids import project_id
 from auryn.ingestors.docs.links import RST_SUFFIX, is_external, resolve_path, split_target
 from auryn.ingestors.docs.model import ParsedDoc
 from auryn.ingestors.docs.plugin import EXCLUDED_DIR_NAMES as _EXCLUDED_DIR_NAMES
-from auryn.ingestors.docs.plugin import FILE_SUFFIXES as _FILE_SUFFIXES
+from auryn.ingestors.docs.plugin import file_suffixes
 from auryn.ingestors.docs.rst_parser import parse_rst_labels
 from auryn.ingestors.docs.schema import (
     MENTIONS_SCHEMAS,
@@ -75,7 +75,7 @@ def sync_at(writer, source, target_sha: str, *, project_name: str, repo_uri: str
     writer.setup_schema(NODE_SCHEMAS, MENTIONS_SCHEMAS)
     # The copies setting the graph was read with: a sync at the same commit under another one re-reads.
     mode = "keep" if keep_copies() else "skip"
-    rst_enabled = RST_SUFFIX in _FILE_SUFFIXES
+    rst_enabled = RST_SUFFIX in file_suffixes()
     rows = writer.ro_query(
         "MATCH (p:Project {id: $id}) RETURN p.commit_sha, p.doc_copies, p.doc_rst", {"id": proj_id},
     ).result_set
@@ -149,11 +149,11 @@ def sync_at(writer, source, target_sha: str, *, project_name: str, repo_uri: str
 
 
 def _list_documents(source, target_sha: str):
-    return dict(source.list_files_glob(target_sha, match_patterns(_FILE_SUFFIXES), set(_EXCLUDED_DIR_NAMES)))
+    return dict(source.list_files_glob(target_sha, match_patterns(file_suffixes()), set(_EXCLUDED_DIR_NAMES)))
 
 
 def _diff_suffixes() -> tuple[str, ...]:
-    return (*_FILE_SUFFIXES, _SPHINX_CONF)
+    return (*file_suffixes(), _SPHINX_CONF)
 
 
 def _changes(writer, source, target_sha: str, current_sha: str, proj_id: str) -> ChangeSet | None:
@@ -215,9 +215,10 @@ def _incremental(writer, source, target_sha: str, current_sha: str, proj_id: str
             and any(p.endswith(RST_SUFFIX) for p in listed):
         return None  # a Sphinx root appeared, went or moved: any reST link may now point elsewhere
     skipped = _copies(listed)
+    suffixes = file_suffixes()
     changed = {p for p in changes.present_paths()
-               if p.endswith(_FILE_SUFFIXES) and not _excluded(p) and p not in skipped}
-    removed = {p for p in changes.removed_paths() if p.endswith(_FILE_SUFFIXES) and not _excluded(p)} - changed
+               if p.endswith(suffixes) and not _excluded(p) and p not in skipped}
+    removed = {p for p in changes.removed_paths() if p.endswith(suffixes) and not _excluded(p)} - changed
     if any(p.endswith(RST_SUFFIX) for p in changed | removed):
         return None  # a `:ref:` label may name a section of any file: rebuild them all
 

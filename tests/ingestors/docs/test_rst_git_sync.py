@@ -52,10 +52,30 @@ def test_rst_documents_and_sections(graph, tmp_path):
 
 def test_enabling_rst_indexes_it_without_a_source_change(graph, tmp_path, monkeypatch):
     with monkeypatch.context() as patch:
-        patch.setattr(git_sync, "_FILE_SUFFIXES", (".md", ".markdown", ".mdx"))
+        patch.setattr(git_sync, "file_suffixes", lambda: (".md", ".markdown", ".mdx"))
         q = _ingest(graph, tmp_path, _FILES)
         assert q("MATCH (f:Document) RETURN f.path") == [["README.md"]]
 
+    q = _ingest(graph, tmp_path, {})
+    assert sorted(r[0] for r in q("MATCH (f:Document) RETURN f.path")) == [
+        "README.md", "docs/index.rst", "docs/net/guide.rst",
+    ]
+
+
+def test_docutils_installed_after_start_is_used_without_a_restart(graph, tmp_path, monkeypatch):
+    """docutils is missing when the docs plugin is imported and arrives later in the same process (an
+    auto-installed plugin pulls it in): the next discovery claims `.rst` and the next sync reads it."""
+    from auryn.core.registry import discover_git_languages
+    from auryn.ingestors.docs import plugin
+
+    real = plugin.find_spec
+    with monkeypatch.context() as patch:
+        patch.setattr(plugin, "find_spec", lambda name, *a: None if name == "docutils" else real(name, *a))
+        assert ".rst" not in discover_git_languages()["docs"].file_suffixes
+        q = _ingest(graph, tmp_path, _FILES)
+        assert q("MATCH (f:Document) RETURN f.path") == [["README.md"]]
+
+    assert ".rst" in discover_git_languages()["docs"].file_suffixes
     q = _ingest(graph, tmp_path, {})
     assert sorted(r[0] for r in q("MATCH (f:Document) RETURN f.path")) == [
         "README.md", "docs/index.rst", "docs/net/guide.rst",

@@ -376,6 +376,20 @@ def test_a_js_import_names_only_the_symbol_of_the_module_it_imports_from(graph, 
     assert _targets(graph, "Present") == [("Class", "Widget", "import", "import")]
 
 
+def test_a_js_import_picks_its_module_when_another_file_exports_the_same_name(graph, tmp_path):
+    """`a.ts` and `b.ts` both export `runTask`: `import { runTask } from "./a"` links the one in `a.ts`, not
+    both and not neither -- the module the example names breaks the tie."""
+    _ingest(graph, tmp_path, {
+        "src/a.ts": "export function runTask(): number {\n  return 1;\n}\n",
+        "src/b.ts": "export function runTask(): number {\n  return 2;\n}\n",
+        "src/guide.md": "# Guide\n```ts\nimport { runTask } from './a';\n```\n",
+    })
+    rows = graph.query(
+        "MATCH (:Section {name: 'Guide'})-[r:MENTIONS]->(t) WHERE NOT t:CodeRef RETURN t.id, r.resolution"
+    ).result_set
+    assert rows == [["ts://demo/module/src/a.ts.func.runTask()", "import"]]
+
+
 def test_a_js_import_names_no_python_file_and_no_unexported_symbol(graph, tmp_path):
     """`from './other.py'` is no JavaScript module, and a declaration the TypeScript file does not export is
     no named export: both stay unresolved, while the exported class of the same file still links."""

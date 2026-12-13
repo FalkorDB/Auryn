@@ -100,6 +100,10 @@ class GitLanguage:
     patterns across languages (Helm `Chart.yaml` vs k8s `*.yaml`) are NOT exclusive ownership -- each
     producer's `sync` still content-sniffs to decide what it actually owns (ADR 0007 §7). Declared LAST
     (after `deep_sync`) so it never shifts a positional `GitLanguage(...)` registration."""
+    refresh: Callable[[], "GitLanguage"] | None = None
+    """Optional: this registration as it stands now, for a language whose files depend on what is installed
+    (the docs language reads `.rst` only with docutils). `discover_git_languages()` calls it every time, so
+    a dependency installed after the plugin was imported is used without a restart."""
 
     def is_two_phase(self) -> bool:
         return self.deep_sync is not None
@@ -204,7 +208,7 @@ def discover_git_languages() -> dict[str, GitLanguage]:
     with a lazy `sync`, so no language's extraction engine is imported here -- only when its
     files are actually found in a source."""
     _load_group(_LANGUAGE_GROUP)
-    return dict(_GIT_REGISTRY)
+    return {name: lang.refresh() if lang.refresh else lang for name, lang in _GIT_REGISTRY.items()}
 
 
 @dataclass(frozen=True)
