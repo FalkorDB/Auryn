@@ -143,8 +143,10 @@ exists (5000 individual MERGE queries: ~2.9s; one batched UNWIND MERGE: ~0.02s).
 Chunked (rather than one query for an arbitrarily large list) to keep any single
 request/response small regardless of how big a sync's delta is."""
 
-_MISSING_CALL_SAMPLE_SIZE = 5
-_MISSING_CALL_FIELD_LIMIT = 240
+_MISSING_ENDPOINT_SAMPLE_SIZE = 5
+"""At most this many skipped rows per batch get a named endpoint check (see merge_edges)."""
+_MISSING_ENDPOINT_FIELD_LIMIT = 240
+"""Longest id/path an endpoint-check warning prints before truncating it."""
 
 _WRITE_QUERY_TIMEOUT_MS = 30_000
 """Per-query timeout every write aims for, overriding FalkorDB's server-wide default (the
@@ -240,12 +242,12 @@ def _key_label(key: dict) -> str:
     return repr(key["id"]) if "id" in key else repr(key)
 
 
-def _bounded_call_detail(value: object) -> str | None:
+def _bounded_detail(value: object) -> str | None:
     """Include only short string ids or paths in diagnostics, never other node or edge data."""
     if not isinstance(value, str):
         return None
-    if len(value) > _MISSING_CALL_FIELD_LIMIT:
-        return value[:_MISSING_CALL_FIELD_LIMIT - 1] + "…"
+    if len(value) > _MISSING_ENDPOINT_FIELD_LIMIT:
+        return value[:_MISSING_ENDPOINT_FIELD_LIMIT - 1] + "…"
     return value
 
 
@@ -858,8 +860,9 @@ class GraphWriter:
         """Batched equivalent of merge_edge -- groups by (rel_type, from_label,
         to_label) and issues one UNWIND-based MERGE per chunk instead of one query
         per edge. Rows whose endpoints don't both exist are skipped by the MATCH.
-        A count mismatch logs the aggregate and, for CALLS, checks a bounded sample
-        of rows whose endpoints are missing after the write."""
+        A count mismatch logs the aggregate and then checks a bounded sample of rows
+        whose endpoints are missing after the write, naming them (see
+        _report_missing_endpoints). Nothing extra runs when every row matched."""
         by_group: dict[tuple[str, str, str], list[GraphEdge]] = defaultdict(list)
         for edge in _skip_nul_keys(edges, lambda e: (e.from_key, e.to_key), "edges"):
             by_group[(edge.rel_type, edge.from_label, edge.to_label)].append(edge)
@@ -901,12 +904,16 @@ class GraphWriter:
                     from_label,
                     to_label,
                 )
-                if rel_type == "CALLS":
-                    self._report_missing_call_endpoints(from_label, to_label, from_clause, to_clause, rows, unmatched)
+                self._report_missing_endpoints(rel_type, from_label, to_label, from_clause, to_clause, rows, unmatched)
 
-    def _report_missing_call_endpoints(
-        self, from_label: str, to_label: str, from_clause: str, to_clause: str, rows: list[dict], unmatched: int,
+    def _report_missing_endpoints(
+        self, rel_type: str, from_label: str, to_label: str, from_clause: str, to_clause: str,
+        rows: list[dict], unmatched: int,
     ) -> None:
+        """Name up to _MISSING_ENDPOINT_SAMPLE_SIZE rows of a batch whose endpoint is missing, which
+        side is missing, and the source's file (the source itself when it is a File, else the File
+        that DEFINES it). Best-effort: one read, only after a batch already came up short; a failed read leaves the
+        aggregate warning alone."""
         # Repeat the same labelled key lookups, passing only endpoint keys. A
         # count mismatch cannot identify a row, and another writer may have
         # changed the endpoints since the merge. Report only what this read sees.
@@ -919,24 +926,26 @@ class GraphWriter:
             "WITH i, a, a IS NULL AS source_missing, b IS NULL AS target_missing "
             "ORDER BY i LIMIT $limit "
             "OPTIONAL MATCH (a)-[:DEFINES|DEFINED_IN]-(f:File) "
-            "RETURN i, source_missing, target_missing, min(f.path) ORDER BY i"
+            "WITH i, a, source_missing, target_missing, min(f.path) AS defined_in "
+            "RETURN i, source_missing, target_missing, CASE WHEN a:File THEN a.path ELSE defined_in END ORDER BY i"
         )
         try:
-            missing = self.ro_query(query, {"rows": endpoints, "limit": min(unmatched, _MISSING_CALL_SAMPLE_SIZE)})
+            missing = self.ro_query(query, {"rows": endpoints, "limit": min(unmatched, _MISSING_ENDPOINT_SAMPLE_SIZE)})
         except (RedisError, UnicodeEncodeError) as exc:
-            logger.debug("merge_edges: CALLS endpoint check failed (%s)", type(exc).__name__)
+            logger.debug("merge_edges: %s endpoint check failed (%s)", rel_type, type(exc).__name__)
             return
         for i, source_missing, target_missing, path in missing.result_set:
             row = endpoints[i]
             side = "both" if source_missing and target_missing else "source" if source_missing else "target"
             logger.warning(
-                "merge_edges: CALLS endpoint check (%s -> %s) missing=%s source=%r target=%r source_path=%r",
+                "merge_edges: %s endpoint check (%s -> %s) missing=%s source=%r target=%r source_path=%r",
+                rel_type,
                 from_label,
                 to_label,
                 side,
-                _bounded_call_detail(row["from_key"].get("id")),
-                _bounded_call_detail(row["to_key"].get("id")),
-                _bounded_call_detail(path),
+                _bounded_detail(row["from_key"].get("id")),
+                _bounded_detail(row["to_key"].get("id")),
+                _bounded_detail(path),
             )
 
     def get_property(self, label: str, key: dict, prop_name: str) -> object | None:

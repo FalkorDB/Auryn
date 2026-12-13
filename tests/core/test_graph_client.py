@@ -396,7 +396,7 @@ def test_merge_edges_skips_rows_with_a_missing_endpoint(graph, caplog):
     assert "missing endpoint" in caplog.text
 
 
-def test_merge_edges_samples_verified_missing_call_endpoints(graph, caplog):
+def test_merge_edges_samples_verified_missing_endpoints(graph, caplog):
     writer = GraphWriter(graph)
     writer.merge_nodes([
         GraphNode("Method", {"id": "caller"}, {"source": "private body contents"}),
@@ -435,7 +435,7 @@ def test_merge_edges_samples_verified_missing_call_endpoints(graph, caplog):
         assert excluded not in caplog.text
 
 
-def test_call_endpoint_lookup_is_best_effort_and_only_runs_after_a_skip(graph, caplog, monkeypatch):
+def test_endpoint_lookup_is_best_effort_and_only_runs_after_a_skip(graph, caplog, monkeypatch):
     writer = GraphWriter(graph)
     writer.merge_nodes([GraphNode("Method", {"id": key}, {}) for key in ("caller", "callee")])
     checked = []
@@ -456,7 +456,7 @@ def test_call_endpoint_lookup_is_best_effort_and_only_runs_after_a_skip(graph, c
     assert graph.query("MATCH ()-[r:CALLS]->() RETURN count(r)").result_set == [[1]]
 
 
-def test_call_endpoint_lookup_does_not_guess_from_a_short_write_count(graph, caplog, monkeypatch):
+def test_endpoint_lookup_does_not_guess_from_a_short_write_count(graph, caplog, monkeypatch):
     writer = GraphWriter(graph)
     writer.merge_nodes([GraphNode("Method", {"id": key}, {}) for key in ("caller", "callee")])
     # The count can describe an earlier graph state. A follow-up read with both
@@ -466,7 +466,29 @@ def test_call_endpoint_lookup_does_not_guess_from_a_short_write_count(graph, cap
         writer.merge_edges([GraphEdge("CALLS", "Method", {"id": "caller"}, "Method", {"id": "callee"})])
 
     assert "1 of 1 CALLS edges (Method -> Method)" in caplog.text
-    assert "CALLS endpoint check" not in caplog.text
+    assert "endpoint check" not in caplog.text
+
+
+def test_endpoint_check_covers_every_edge_type_and_names_a_file_source(graph, caplog):
+    # Not CALLS-specific: any batched edge type with a skipped row gets the named check. A File
+    # source reports its own path (it has no DEFINES-parent of its own).
+    writer = GraphWriter(graph)
+    writer.merge_nodes([
+        GraphNode("File", {"id": "file"}, {"path": "src/mod.py"}),
+        GraphNode("Function", {"id": "defined"}, {}),
+    ])
+    with caplog.at_level("WARNING"):
+        writer.merge_edges([
+            GraphEdge("DEFINES", "File", {"id": "file"}, "Function", {"id": "defined"}),
+            GraphEdge("DEFINES", "File", {"id": "file"}, "Function", {"id": "never-written"}),
+        ])
+
+    assert "1 of 2 DEFINES edges (File -> Function)" in caplog.text
+    samples = [msg for msg in caplog.messages if "endpoint check" in msg]
+    assert samples == [
+        "merge_edges: DEFINES endpoint check (File -> Function) missing=target source='file' "
+        "target='never-written' source_path='src/mod.py'"
+    ]
 
 
 def test_delete_nodes_batches_across_mixed_labels(graph):
