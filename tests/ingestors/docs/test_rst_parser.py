@@ -223,3 +223,17 @@ def test_parse_leaves_docutils_as_it_found_it():
     doc = parse_rst(".. default-role:: math\n.. role:: custom\n\nTitle\n=====\n\n`x_name` and :func:`f`.\n")
     assert (dict(directives._directives), dict(roles._roles)) == before
     assert doc.sections[0].code_spans == ("x_name", "f")
+
+
+def test_a_docutils_crash_keeps_the_text_and_logs_a_warning(monkeypatch, caplog):
+    from auryn.ingestors.docs import rst_parser
+
+    def crash(text):
+        raise RuntimeError("docutils bug")
+
+    monkeypatch.setattr(rst_parser, "_doctree", crash)
+    with caplog.at_level("WARNING", logger="auryn.ingestors.docs.rst_parser"):
+        doc = parse_rst("Title\n=====\n\nSome ``text``.\n", "docs/guide.rst")
+    assert (doc.title, doc.sections, doc.preamble) == ("", (), "Title\n=====\n\nSome ``text``.")
+    assert [(r.levelname, r.exc_info is not None) for r in caplog.records] == [("WARNING", True)]
+    assert "docs/guide.rst" in caplog.records[0].getMessage()

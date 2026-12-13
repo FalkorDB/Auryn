@@ -28,6 +28,7 @@ line numbers computed from it stay right.
 from __future__ import annotations
 
 import copy
+import logging
 import posixpath
 import re
 import unicodedata
@@ -37,6 +38,8 @@ from types import SimpleNamespace
 from auryn.core.doclinks import DOCUTILS_LOCK
 from auryn.ingestors.docs.links import is_external
 from auryn.ingestors.docs.model import ParsedDoc, Section, between, build_sections
+
+logger = logging.getLogger(__name__)
 
 _PUNCT = re.escape("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
 _ADORNMENT = re.compile(rf"^([{_PUNCT}])\1+[ \t]*$")
@@ -122,6 +125,10 @@ def _parse(data: bytes | str, path: str, doc_root: str) -> tuple[ParsedDoc, dict
     except ImportError:
         raise
     except Exception:  # docutils halts on nothing at these settings; this guards a parser bug
+        # The same text fails the same way on every read, so the document is kept as plain text (still
+        # searchable) rather than failing the sync, which would drop it and re-read every document each time.
+        logger.warning("could not parse %s as reStructuredText; kept as plain text with no sections or links",
+                       path or "<document>", exc_info=True)
         tree = None
     if tree is None:
         first = next((k for k, line in enumerate(lines) if line.strip()), None)
