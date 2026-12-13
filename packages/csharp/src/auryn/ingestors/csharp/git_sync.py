@@ -24,7 +24,7 @@ from pathlib import Path
 from auryn.core import progress
 from auryn.core.git_source import DEFAULT_CACHE_ROOT, GitRepoCache, cache_home, repos_cache_dir
 from auryn.core.parallel import make_process_pool, resolve_workers
-from auryn.core.graph_client import GraphWriter
+from auryn.core.graph_client import SHARED_NODE_LABEL, GraphWriter, write_chunked
 from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.core.graph_sync import stream_apply
 from auryn.core.registry import LanguageIngestResult
@@ -245,24 +245,40 @@ def _prune_stale_endpoint_edges(writer: GraphWriter, proj_id: str, target_items:
     Idempotent: on an unchanged resync the keep-set equals what the graph holds, so nothing is deleted.
     Only this project's edges are touched (Method / DTO scoped to `proj_id`), and never the stitch's own
     `http-stitch` EXPOSES (which it rebuilds every run)."""
-    keep_exposes = [[e.from_key["id"], e.to_key["id"]]
+    # The keep-sets are every such edge in the project, so they are Python sets: the graph returns the
+    # project's current seam edges (one scan of the labeled extern endpoints, no list parameter) and the
+    # membership test happens here. A per-row `NOT [m.id, e.id] IN $keep` would cost len(keep) per edge
+    # (#975). The stale ones are then deleted by id seeks, a bounded UNWIND per write.
+    keep_exposes = {(str(e.from_key["id"]), str(e.to_key["id"]))
                     for e in target_items if isinstance(e, GraphEdge)
-                    and e.rel_type == "EXPOSES_ENDPOINT" and str(e.to_key["id"]).startswith("extern://http/")]
-    keep_dto = [[e.rel_type, e.from_key["id"], e.to_key["id"]]
+                    and e.rel_type == "EXPOSES_ENDPOINT" and str(e.to_key["id"]).startswith("extern://http/")}
+    keep_dto = {(e.rel_type, str(e.from_key["id"]), str(e.to_key["id"]))
                 for e in target_items if isinstance(e, GraphEdge)
-                and e.rel_type in ("ACCEPTS", "RETURNS") and str(e.from_key["id"]).startswith("extern://http/")]
-    writer.query(
+                and e.rel_type in ("ACCEPTS", "RETURNS") and str(e.from_key["id"]).startswith("extern://http/")}
+    stale_exposes = [[m, e] for m, e in {(str(m), str(e)) for m, e in writer.ro_query(
         "MATCH (m)-[r:EXPOSES_ENDPOINT]->(e:APIEndpoint) "
         "WHERE m.id STARTS WITH $p AND e.id STARTS WITH 'extern://http/' "
-        "AND coalesce(r.provenance, '') <> 'http-stitch' "
-        "AND NOT [m.id, e.id] IN $keep DELETE r",
-        {"p": proj_id, "keep": keep_exposes},
+        "AND coalesce(r.provenance, '') <> 'http-stitch' RETURN m.id, e.id",
+        {"p": proj_id},
+    ).result_set} if (m, e) not in keep_exposes]
+    write_chunked(
+        writer,
+        f"UNWIND $pairs AS k MATCH (m:{SHARED_NODE_LABEL} {{id: k[0]}})"
+        "-[r:EXPOSES_ENDPOINT]->(e:APIEndpoint {id: k[1]}) "
+        "WHERE coalesce(r.provenance, '') <> 'http-stitch' DELETE r",
+        {"pairs": stale_exposes}, "pairs",
     )
-    writer.query(
+    stale_dto = [list(k) for k in {(str(t), str(e), str(d)) for t, e, d in writer.ro_query(
         "MATCH (e:APIEndpoint)-[r:ACCEPTS|RETURNS]->(d) "
-        "WHERE e.id STARTS WITH 'extern://http/' AND d.id STARTS WITH $p "
-        "AND NOT [type(r), e.id, d.id] IN $keep DELETE r",
-        {"p": proj_id, "keep": keep_dto},
+        "WHERE e.id STARTS WITH 'extern://http/' AND d.id STARTS WITH $p RETURN type(r), e.id, d.id",
+        {"p": proj_id},
+    ).result_set} if k not in keep_dto]
+    write_chunked(
+        writer,
+        "UNWIND $keys AS k MATCH (e:APIEndpoint {id: k[1]})"
+        f"-[r:ACCEPTS|RETURNS]->(d:{SHARED_NODE_LABEL} {{id: k[2]}}) "
+        "WHERE type(r) = k[0] DELETE r",
+        {"keys": stale_dto}, "keys",
     )
 
 
