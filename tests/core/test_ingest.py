@@ -281,3 +281,20 @@ def test_ingest_directory_file_path_raises_valueerror(graph, tmp_path):
 
     with pytest.raises(ValueError, match="not a directory"):
         ingest.ingest_directory(GraphWriter(graph), str(a_file))
+
+
+@pytest.mark.parametrize("ref", ["main", None])
+def test_two_repos_ingested_by_the_same_relative_path_each_index_their_own_code(graph, tmp_path, monkeypatch, ref):
+    """`auryn ingest repo ./svc` run in folder a, then in folder b: two different repos typed alike. Each run
+    reads its own repo -- the clone cache is keyed by the repo's full path, not by `./svc` -- and records
+    that repo's path. With no ref, the default branch is asked of that full path too (the cache's own
+    directory is not where `./svc` is)."""
+    _make_repo(tmp_path / "a" / "svc", {"svc.py": "def from_a():\n    return 1\n"})
+    _make_repo(tmp_path / "b" / "svc", {"svc.py": "def from_b():\n    return 2\n"})
+    for folder in ("a", "b"):
+        monkeypatch.chdir(tmp_path / folder)
+        ingest.ingest_repository(GraphWriter(graph), "./svc", ref=ref, cache_root=tmp_path / "cache", deep="off",
+                                 embed="off", auto_install=False)
+        functions = {r[0] for r in graph.query("MATCH (f:Function) RETURN f.name").result_set}
+        uris = {r[0] for r in graph.query("MATCH (p:Project) RETURN p.repo_uri").result_set}
+        assert (functions, uris) == ({f"from_{folder}"}, {str((tmp_path / folder / "svc").resolve())})
