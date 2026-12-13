@@ -34,8 +34,6 @@ _TITLE = re.compile(r"^title:[ \t]*(.*?)[ \t]*$")
 # continuation, the closing bracket of a flow list or map, or a comment.
 _YAML_KEY = re.compile(r"""^("[^"]*"|'[^']*'|[\w$][\w .$-]*)[ \t]*:(\s|$)""")
 _YAML_LINE = re.compile(r"""^([ \t]|-(\s|$)|#|[\]}])""")
-_INLINE_LINK_TEXT = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
-_HTML_TAG = re.compile(r"<[^>]+>")
 _SLUG_DROP = re.compile(r"[^\w\- ]")
 
 # The pulldown-cmark link kinds that come from `[...]` syntax (an `<https://...>` autolink names a URL).
@@ -121,14 +119,6 @@ def parse_source(data: bytes | str) -> ParsedDoc:
         preamble_links=between(links, start, pre_end),
         preamble_imports=_imports(blocks, start, pre_end),
     )
-
-
-def slugify(title: str) -> str:
-    """GitHub's anchor for a heading as written: its backticks, link syntax and HTML tags removed, then
-    the text slugged as `_slug` does (`## Setup & Run` -> `setup--run`)."""
-    out = _INLINE_LINK_TEXT.sub(r"\1", title)
-    out = _HTML_TAG.sub("", out)
-    return _slug(out.replace("`", ""))
 
 
 def _slug(text: str) -> str:

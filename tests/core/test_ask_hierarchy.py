@@ -219,6 +219,16 @@ def test_a_type_that_implements_the_most_is_ranked_by_its_supertypes(repo, graph
     assert "-- com.ex.Array  supertypes: 1 in all, 1 direct" in src
 
 
+def test_explore_ranks_the_most_types_once_per_answer(repo, graph, monkeypatch):
+    # the list and the source pieces come from one ranking: each pass reads every inheritance edge
+    calls = []
+    real = ask_mod._most_scores
+    monkeypatch.setattr(ask_mod, "_most_scores", lambda *a, **k: calls.append(1) or real(*a, **k))
+    text = explore.explore(graph, "which interface has the most implementations", explore.DEFAULT_BUDGET, [repo])
+    assert "1. com.ex.Sink" in text and "-- com.ex.Sink  subtypes: 2 in all, 2 direct" in text
+    assert len(calls) == 1
+
+
 def test_a_most_question_about_one_named_type_is_about_that_type(repo, graph):
     plan = ask_mod.route(graph, "which subclass of Element has the most methods")
     assert (plan.kind, plan.sym.props["name"]) == ("subtypes", "Element")

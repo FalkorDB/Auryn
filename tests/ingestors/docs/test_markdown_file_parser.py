@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from auryn.core.graph_model import GraphEdge
 from auryn.ingestors.docs.build import build_graph
-from auryn.ingestors.docs.file_parser import parse_source, slugify
+from auryn.ingestors.docs.file_parser import parse_source
 from auryn.ingestors.docs.links import line_range, resolve_path, split_target
 
 
@@ -85,9 +85,8 @@ def test_document_without_headings_is_all_preamble():
 
 
 def test_anchors_follow_github():
-    assert slugify("Setup & Run") == "setup--run"
-    assert slugify("`charge_card()` [link](x.md)") == "charge_card-link"
-    assert slugify("Héllo Wörld") == "héllo-wörld"
+    doc = parse_source("## Setup & Run\n## `charge_card()` [link](x.md)\n## Héllo Wörld\n## <em>Tagged</em> name\n")
+    assert [s.anchor for s in doc.sections] == ["setup--run", "charge_card-link", "héllo-wörld", "tagged-name"]
     doc = parse_source("## Setup\n## Setup\n## Setup\n## !!!\n## ???\n")
     assert [s.anchor for s in doc.sections] == ["setup", "setup-1", "setup-2", "", ""]
     assert [s.key for s in doc.sections] == ["setup", "setup-1", "setup-2", "_", "_-1"]

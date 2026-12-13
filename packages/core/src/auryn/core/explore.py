@@ -389,7 +389,7 @@ def _common_pieces(graph, a: cx.Hit, b: cx.Hit) -> list[Piece]:
 
 def _most_pieces(graph, plan: ask_mod.Plan) -> list[Piece]:
     """The top type as an outline (what its subtypes implement), the next ones' declarations."""
-    top = ask_mod.most_types(graph, plan.labels, plan.count_classes, up=plan.up, count_kinds=plan.count_kinds)[:_MAX_MOST]
+    top = ask_mod.most_types(graph, plan)[:_MAX_MOST]
     hits = {h.id: h for h in cx.hits_by_id(graph, [t for t, _all, _direct in top])}
     out = []
     for i, (t, n_all, n_direct) in enumerate(top):

@@ -380,6 +380,7 @@ class Plan:
     count_classes: bool = False  # most: rank by the classes below, not every subtype
     up: bool = False  # most: rank by the types above (supertypes), not those below
     count_kinds: frozenset[str] | None = None  # most, up: count only the supertypes of these kinds
+    scores: tuple | None = field(default=None, repr=False, compare=False)  # most: the ranking, once computed
 
 
 def route(graph, query: str, *, explore: bool = False) -> Plan:
@@ -577,7 +578,7 @@ def answer(graph, plan: Plan, budget: int | None = None) -> str:
     if kind == "common":
         return common_answer(graph, sym, plan.other, budget)
     if kind == "most":
-        return most_answer(graph, plan.labels, plan.count_classes, budget, up=plan.up, count_kinds=plan.count_kinds)
+        return most_answer(graph, plan, budget)
     if kind == "ambiguous":
         return plan.text
     if kind == "none":
@@ -943,17 +944,23 @@ def _most_scores(graph, labels: frozenset[str] | None, count_classes: bool, *, u
     return scores, truncated
 
 
-def most_types(graph, labels: frozenset[str] | None, count_classes: bool, *, up: bool = False,
-               count_kinds: frozenset[str] | None = None) -> list[tuple[str, int, int]]:
-    """The graph's own types with subtypes (supertypes when `up`), most first, as (id, in all, direct)."""
-    scores = _most_scores(graph, labels, count_classes, up=up, count_kinds=count_kinds)[0]
-    return [(s.id, s.n_all, s.n_direct) for s in scores if not s.external]
+def _plan_scores(graph, plan: Plan) -> tuple[list[_Subtyped], bool]:
+    """The ranking a "most" plan asks for, computed once per plan: explore's list and its source pieces
+    share it, and each computation reads every inheritance edge."""
+    if plan.scores is None:
+        plan.scores = _most_scores(graph, plan.labels, plan.count_classes, up=plan.up, count_kinds=plan.count_kinds)
+    return plan.scores
 
 
-def most_answer(graph, labels: frozenset[str] | None, count_classes: bool, budget: int | None,
-                top: int = 10, *, up: bool = False, count_kinds: frozenset[str] | None = None) -> str:
-    """The types with the most subtypes (supertypes when `up`), counted transitively (direct in brackets)."""
-    scores, truncated = _most_scores(graph, labels, count_classes, up=up, count_kinds=count_kinds)
+def most_types(graph, plan: Plan) -> list[tuple[str, int, int]]:
+    """The graph's own types with subtypes (supertypes when `plan.up`), most first, as (id, in all, direct)."""
+    return [(s.id, s.n_all, s.n_direct) for s in _plan_scores(graph, plan)[0] if not s.external]
+
+
+def most_answer(graph, plan: Plan, budget: int | None, top: int = 10) -> str:
+    """The types with the most subtypes (supertypes when `plan.up`), counted transitively (direct in brackets)."""
+    scores, truncated = _plan_scores(graph, plan)
+    labels, count_classes, up, count_kinds = plan.labels, plan.count_classes, plan.up, plan.count_kinds
     what, one = (("interfaces", "interface") if labels and labels <= _ABSTRACT_LABELS
                  else ("classes", "class") if labels == frozenset({"Class"}) else ("types", "type"))
     if up:
