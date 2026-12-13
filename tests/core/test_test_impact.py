@@ -416,6 +416,17 @@ def test_order_dependent_coverage(graph, tmp_path):
     assert sorted(test_impact.select_tests(graph, {"pkg/lib.py": [(15, 15)]}).tests) == [perim, area]
 
 
+def test_code_every_test_depends_on_runs_them_all(graph, tmp_path):
+    """Coverage's `everywhere` (code run at import, outside any test) flags its functions once,
+    rather than a COVERS edge from every test: a change to one runs every test."""
+    root, _repo_ = _repo(tmp_path)
+    _ingest(graph, root)
+    rep = test_impact.ingest_coverage(graph, COVERAGE, everywhere={"pkg/lib.py": {2}})
+    assert rep.everywhere == 1
+    assert test_impact.select_tests(graph, {"pkg/lib.py": [(2, 2)]}).run_all == ["pkg/lib.py"]
+    assert test_impact.select_tests(graph, {"pkg/lib.py": [(15, 15)]}).run_all == []
+
+
 def test_a_module_test_and_a_same_named_method_resolve_apart(graph, tmp_path):
     """`file::test_x` is the module-level test even when a test class in the file has a `test_x`."""
     root, repo = _repo(tmp_path)

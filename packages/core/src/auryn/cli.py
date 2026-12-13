@@ -1082,14 +1082,15 @@ def coverage_ingest(pytest_json, manifest, go_profiles, lcov, test_list, order_c
                                          f"(e.g. {mrep.unresolved[0]})" if mrep.unresolved else ""))
         if not given:
             return
-    read = {pytest_json: lambda f: test_impact.read_pytest_json(f, str(root)),
+    every: dict[str, set[int]] = {}
+    read = {pytest_json: lambda f: test_impact.read_pytest_json(f, str(root), everywhere=every),
             manifest: lambda f: test_impact.read_coverage_manifest(f, str(root)),
             lcov: lambda f: test_impact.read_lcov_tests(f, str(root))}[given[0]]
     try:
         cov = read(given[0])
     except (OSError, ValueError) as e:
         raise click.ClickException(f"couldn't read coverage: {e}") from e
-    rep = test_impact.ingest_coverage(graph, cov)
+    rep = test_impact.ingest_coverage(graph, cov, everywhere=every)
     click.echo(f"{rep.tests} tests: {rep.nodes} test functions, {rep.edges} COVERS edges"
                + (f"; {len(rep.unresolved)} not found in the graph (e.g. {rep.unresolved[0]})" if rep.unresolved else ""))
     if order_check:
@@ -1144,7 +1145,7 @@ def coverage_collect(path, graph_name, dry_run, only, jobs, tests_from, host, po
         raise click.ClickException("coverage not ingested: fix the errors above (wrong coverage is worse than none)")
     _, graph = _repo_graph(str(root), graph_name, host, port, username, password, ssl)
     mrep = test_impact.mark_tests(graph, res.listed, str(root))
-    rep = test_impact.ingest_coverage(graph, res.coverage, failed=res.failed)
+    rep = test_impact.ingest_coverage(graph, res.coverage, failed=res.failed, everywhere=res.everywhere)
     click.echo(f"{len(res.listed)} tests listed, {len(res.coverage)} ran, {len(res.failed)} failed; "
                f"{rep.nodes} test functions, {rep.edges} COVERS edges; {len(mrep.unmarked)} tests no longer listed"
                + (f"; {len(rep.unresolved)} not found in the graph (e.g. {rep.unresolved[0]})" if rep.unresolved else ""))
@@ -1212,7 +1213,8 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
             raise click.ClickException(f"--test-list {one} names no tests (format {test_list_format})")
         listed = (listed or []) + ids
     changed = test_impact.code_changes(diff, read(old_rev), read(new_rev))
-    sel = test_impact.select_tests(graph, changed, source_root=None if (head and base) else str(root),
+    # the new side's files: head's, through git, when it's a commit -- not whatever is checked out
+    sel = test_impact.select_tests(graph, changed, source_root=read(new_rev) if (head and base) else str(root),
                                    test_list=listed)
     for rid, fns in sorted(sel.removed_tests.items()):
         click.echo(f"# removed test {rid} (ran {len(fns)} functions)", err=True)

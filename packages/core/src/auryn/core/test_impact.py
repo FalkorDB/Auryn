@@ -332,15 +332,24 @@ class IngestReport:
     unresolved: list[str] = field(default_factory=list)
     nodes: int = 0
     edges: int = 0
+    everywhere: int = 0  # functions every test depends on, flagged to run them all when changed
 
 
 def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
-                    source_root: str | None = None, failed: Iterable[str] = ()) -> IngestReport:
+                    source_root: str | None = None, failed: Iterable[str] = (),
+                    everywhere: dict[str, Iterable[int]] | None = None) -> IngestReport:
     """Record per-test coverage: {runner_id: {repo-relative path: executed lines}}. Each test node
     gets `is_test` and its runner ids, and its COVERS edges are replaced by what this coverage
     shows -- unless the node also stands for runner ids absent here (an inherited test method
-    pytest runs once per subclass), whose edges are kept and added to."""
+    pytest runs once per subclass), whose edges are kept and added to.
+
+    `everywhere` ({path: lines}): code every test depends on (run at import, outside any test).
+    Its functions are flagged like code that runs once per process: a change to one runs every test."""
     spans = callable_spans(graph)
+    shared = sorted({sp.id for path, lines in (everywhere or {}).items() if spans.get(path)
+                     for line in lines if (sp := _innermost(spans[path], line)) is not None})
+    for chunk in _chunks(shared):
+        _write(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) SET n._order_dependent = true", {"ids": chunk})
     resolver = _TestResolver(graph, spans, source_root)
     report = IngestReport(tests=len(coverage))
     per_node: dict[str, set[str]] = defaultdict(set)
@@ -378,7 +387,7 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
     for chunk in _chunks(pairs):
         _write(graph, f"UNWIND $pairs AS p MATCH (t:Entity {{id: p[0]}}), (f:Entity {{id: p[1]}}) "
                       f"MERGE (t)-[:{COVERS}]->(f)", {"pairs": chunk})
-    report.nodes, report.edges = len(rows), len(pairs)
+    report.nodes, report.edges, report.everywhere = len(rows), len(pairs), len(shared)
     _stamp_body_hashes(graph, set(ids_of) | {f for fs in per_node.values() for f in fs})
     _clear_lost(graph)
     return report
@@ -638,7 +647,8 @@ def _chunks(items: list, size: int = _WRITE_BATCH):
 
 # -- coverage readers --------------------------------------------------------------------------
 def read_pytest_json(path: str, repo_root: str, imports: str | None = None,
-                     first_imports: dict[str, set[str]] | None = None) -> dict[str, dict[str, set[int]]]:
+                     first_imports: dict[str, set[str]] | None = None,
+                     everywhere: dict[str, set[int]] | None = None) -> dict[str, dict[str, set[int]]]:
     """`coverage json --show-contexts` from a `pytest --cov --cov-context=test` run. Context
     `path::name|phase` -> runner id `path::name` (setup and teardown count as the test's own run).
 
@@ -648,7 +658,10 @@ def read_pytest_json(path: str, repo_root: str, imports: str | None = None,
     report from a `--collect-only` run under Auryn's import plugin, narrows it: a line that ran only
     while importing given test modules (context `path|import`) belongs to their tests. Not when the
     repository module holding it was first imported then (`first_imports[path]`): its import-time
-    code runs once, under whichever test module comes first, and every test depends on it."""
+    code runs once, under whichever test module comes first, and every test depends on it.
+
+    What belongs to every test goes into `everywhere` ({path: lines}) when given, instead of into
+    each test: networkx's import-time machinery would be 23 functions x 10,000 tests of COVERS."""
     root = os.path.realpath(repo_root) + os.sep
 
     def files(report):
@@ -679,10 +692,17 @@ def read_pytest_json(path: str, repo_root: str, imports: str | None = None,
                         break
                     mods.add(mod)
                 owners[(rel, int(line))] = mods
-    for test, tfiles in out.items():
-        module = test.split("::", 1)[0]
-        for rel, lines in outside.items():
-            tfiles[rel] |= {ln for ln in lines if (o := owners.get((rel, ln))) is None or module in o}
+    for rel, lines in outside.items():
+        common = {ln for ln in lines if owners.get((rel, ln)) is None}
+        if everywhere is not None:
+            everywhere.setdefault(rel, set()).update(common)
+        for test, tfiles in out.items():
+            module = test.split("::", 1)[0]
+            mine = {ln for ln in lines - common if module in owners[(rel, ln)]}
+            if everywhere is None:
+                mine |= common
+            if mine:
+                tfiles[rel] |= mine
     return out
 
 
@@ -1203,18 +1223,20 @@ _IMPORT = re.compile(r'^\s*(import\b.*|from\s+[\w.]+\s+import\b.*|[\w.]*\s*"[^"]
 def _new_lines(root: str | None, path: str, lo: int, hi: int) -> list[str] | None:
     """New-side lines lo..hi of `path`, or None without the source (or for a pure deletion, whose
     removed text is not in the new file)."""
-    if root is None or hi < lo:
+    if hi < lo:
         return None
-    try:
-        with open(os.path.join(root, path), encoding="utf-8", errors="replace") as fh:
-            return fh.read().splitlines()[lo - 1:hi] or None
-    except OSError:
-        return None
+    text = _read(root, path)
+    return (text.splitlines()[lo - 1:hi] or None) if text is not None else None
 
 
-def _read(root: str | None, path: str) -> str | None:
+def _read(root, path: str) -> str | None:
+    """A file of the diff's new side. `root` is a checkout's folder, or a function from a
+    repo-relative path to its text (None: no such file), e.g. `git show <head>:<path>` when the new
+    side is a commit rather than the files on disk; None reads nothing."""
     if root is None:
         return None
+    if callable(root):
+        return root(path)
     try:
         with open(os.path.join(root, path), encoding="utf-8", errors="replace") as fh:
             return fh.read()
@@ -1464,19 +1486,17 @@ def code_changes(diff_text: str, read_old, read_new) -> dict[str, list[tuple[int
 def _is_submodule(source_root: str | None, path: str) -> bool:
     """`path` is a git submodule of the checkout: a change to it is a new commit of a dependency,
     which can change any test's outcome, like a build file."""
-    if not source_root:
+    text = _read(source_root, ".gitmodules")
+    if text is None:
         return False
-    try:
-        with open(os.path.join(source_root, ".gitmodules"), encoding="utf-8", errors="replace") as f:
-            paths = re.findall(r"^\s*path\s*=\s*(.+?)\s*$", f.read(), re.M)
-    except OSError:
-        return False
+    paths = re.findall(r"^\s*path\s*=\s*(.+?)\s*$", text, re.M)
     return path.rstrip("/") in {p.rstrip("/") for p in paths}
 
 
 def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: str | None = None,
                  test_list: Iterable[str] | None = None) -> Selection:
-    """See the module docstring. `source_root`, the checkout the diff's new side is in, lets a change
+    """See the module docstring. `source_root`, the checkout the diff's new side is in (or a reader
+    of it, see `_read`), lets a change
     to comments outside any function select nothing. `test_list`, the runner's own list of its tests
     (`read_test_list`), says which functions are tests instead of their names and files."""
     sel = Selection()

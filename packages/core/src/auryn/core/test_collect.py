@@ -84,6 +84,7 @@ class Collected:
     listed: list[str] = field(default_factory=list)   # every test the runners list
     errors: list[str] = field(default_factory=list)   # what went wrong, per runner
     commands: list[str] = field(default_factory=list)  # what ran (or, dry, would run)
+    everywhere: dict[str, set[int]] = field(default_factory=dict)  # {path: lines} every test depends on
 
 
 def _tail(text: str, lines: int = 25) -> str:
@@ -483,6 +484,8 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                 fh.write(_PROGRESS_PLUGIN)
             env["AURYN_PROGRESS_FD"] = str(fd)
             run = run + ["-p", "auryn_progress"]
+        # what each test module's import runs: a short collect-only pass, beside the test run
+        importing = ThreadPoolExecutor(1).submit(_import_contexts, py, cwd, dict(env), r, tmp, bool(xdist), log)
         try:
             res = _sh(run + xdist, cwd, env, None, pass_fds=(fd,) if fd is not None else ())
             if xdist and "Different tests were collected" in res.stdout + res.stderr:
@@ -508,8 +511,11 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         rep = _sh(py + ["-m", "coverage", "json", "-q", "-i", "--show-contexts", "-o", js], cwd, env, r.timeout)
         if rep.returncode != 0 or not os.path.exists(js):
             raise ValueError(f"coverage json failed: {_tail(rep.stderr or rep.stdout)}")
-        imports, first = _import_contexts(py, cwd, env, r, tmp, bool(xdist), log)
-        cov = _rebase(test_impact.read_pytest_json(js, cwd, imports, first), r.root)
+        imports, first = importing.result()
+        every: dict[str, set[int]] = {}
+        cov = _rebase(test_impact.read_pytest_json(js, cwd, imports, first, every), r.root)
+        for p, ls in _rebase({"": every}, r.root).get("", {}).items() if r.root else every.items():
+            out.everywhere.setdefault(p, set()).update(ls)
         if ids and not cov:  # pytest ran, but none of the tests it listed: an error, not "no coverage"
             raise ValueError(f"pytest listed {len(ids)} tests but recorded none running: {_tail(res.stdout + res.stderr)}")
         failed = [_prefix(r.root, i) for i in _junit_failures(junit, cwd)]

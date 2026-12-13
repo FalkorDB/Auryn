@@ -492,5 +492,6 @@ def test_pytest_import_time_code_belongs_to_the_modules_tests(tmp_path, jobs):
     a, b = out.coverage["tests/test_a.py::test_a"], out.coverage["tests/test_b.py::test_b"]
     assert 2 in a["pkg/lib.py"]                       # build() ran while test_a.py was imported
     assert 2 not in b.get("pkg/lib.py", set())        # ... which isn't test_b's business
-    assert 2 in a["pkg/reg.py"] and 2 in b["pkg/reg.py"]  # pkg.reg's import-time code: everyone's
-    # (first imported under test_a.py, so all it ran then counts for every test: more, never less)
+    # pkg.reg's import-time code is every test's, kept once rather than in each test (first
+    # imported under test_a.py, so all it ran then counts for every test: more, never less)
+    assert 2 in out.everywhere["pkg/reg.py"] and 2 not in b.get("pkg/reg.py", set())
