@@ -871,3 +871,21 @@ class TestRunReadQueryTabular:
         # tabular view carries both the (compacted) node and the scalar, keyed by column
         assert res["rows"][0]["name"] == "charge"
         assert res["rows"][0]["n"]["id"] == "f1"
+
+
+def test_run_read_query_pages_through_the_whole_result(graph):
+    # a capped answer says where the next page starts; the pages together are the whole result
+    graph.query("UNWIND range(1, 7) AS i CREATE (:Function:Entity {id: 'f' + toString(i), n: i})")
+    q = "MATCH (f:Function) RETURN f.n AS n ORDER BY n"
+    pages, offset = [], 0
+    while offset is not None:
+        res = gq.run_read_query(graph, q, 3, offset=offset)
+        assert res["row_count"] == 7
+        pages.append([r["n"] for r in res["rows"]])
+        offset = res["next_offset"]
+    assert pages == [[1, 2, 3], [4, 5, 6], [7]]
+    whole = gq.run_read_query(graph, q, 0)                     # 0: everything at once
+    assert [r["n"] for r in whole["rows"]] == list(range(1, 8))
+    assert whole["next_offset"] is None and whole["truncated"] is False
+    nodes = gq.run_read_query(graph, "MATCH (f:Function) RETURN f ORDER BY f.n", 5, offset=5)
+    assert [n["id"] for n in nodes["nodes"]] == ["f6", "f7"] and nodes["next_offset"] is None

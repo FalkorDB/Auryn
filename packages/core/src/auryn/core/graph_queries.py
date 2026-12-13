@@ -563,7 +563,8 @@ def _result_columns(result) -> list[str]:
     return columns
 
 
-def run_read_query(graph: Graph, cypher: str, limit: int = DEFAULT_ALL_LIMIT, *, lean: bool = False) -> dict:
+def run_read_query(graph: Graph, cypher: str, limit: int | None = DEFAULT_ALL_LIMIT, *, lean: bool = False,
+                   offset: int = 0) -> dict:
     """Run an arbitrary user-supplied Cypher query **read-only** (GRAPH.RO_QUERY,
     so any write clause is rejected by FalkorDB itself, not by us) and reshape the
     result two ways: the {nodes, edges} the viewer's canvas speaks, AND `columns`/`rows`
@@ -576,8 +577,11 @@ def run_read_query(graph: Graph, cypher: str, limit: int = DEFAULT_ALL_LIMIT, *,
     that way `MATCH ()-[r]->() RETURN r` still draws real edges instead of dropping them.
     `rows` mirrors the result set row-for-row (each row keyed by column name when the header
     is available, else a positional list), with graph objects compacted and scalars passed
-    through. `node_count`/`edge_count`/`row_count` are pre-cap; `truncated` says whether the
-    cap trimmed either the node list or the rows."""
+    through. `node_count`/`edge_count`/`row_count` count the whole result. `rows` and `nodes` are
+    one page of it: `limit` entries from `offset` (None or 0: all of them). `next_offset` is where
+    the next page starts, None on the last; `truncated` says this page is not the whole result.
+    The query runs again for each page, so a query paged across calls needs an ORDER BY to keep
+    its rows in the same order."""
     result = graph.ro_query(cypher, timeout=DEFAULT_QUERY_TIMEOUT_MS)
 
     nodes_by_internal: dict = {}
@@ -637,24 +641,29 @@ def run_read_query(graph: Graph, cypher: str, limit: int = DEFAULT_ALL_LIMIT, *,
     # Tabular view: the raw result set, so non-graph data (counts, aggregations, projected
     # properties) survives. Keyed by column name when the header lines up, else positional.
     columns = _result_columns(result)
+    start = max(0, offset or 0)
+    end = None if not limit else start + limit
     tabular_rows = []
-    for row in result.result_set[:limit]:
+    for row in result.result_set[start:end]:
         cells = [_serialize_cell(c) for c in row]
         if columns and len(columns) == len(cells):
             tabular_rows.append(dict(zip(columns, cells)))
         else:
             tabular_rows.append(cells)
 
-    truncated = len(renderable) > limit or len(result.result_set) > limit
+    longest = max(len(renderable), len(result.result_set))
+    next_offset = end if end is not None and end < longest else None
     return {
-        "nodes": renderable[:limit],
+        "nodes": renderable[start:end],
         "edges": edges,
         "columns": columns,
         "rows": tabular_rows,
         "node_count": len(renderable),
         "edge_count": len(edges),
         "row_count": len(result.result_set),
-        "truncated": truncated,
+        "offset": start,
+        "next_offset": next_offset,
+        "truncated": next_offset is not None,
     }
 
 

@@ -130,7 +130,7 @@ def _stub_the_graph(monkeypatch, indexed):
     monkeypatch.setattr("auryn.cli._resolve_connection", lambda *conn: None)
     monkeypatch.setattr("auryn.cli.connect_client", lambda config: _Client())
     monkeypatch.setattr("auryn.core.impact.impact_of_diff",
-                        lambda graph, changed, max_depth: analysed.append(sorted(changed)) or {"impact": {}})
+                        lambda graph, changed, max_depth, **kw: analysed.append(sorted(changed)) or {"impact": {}})
     return selected, analysed
 
 
@@ -345,18 +345,53 @@ def test_impact_of_diff_is_unchanged_when_the_changed_ids_are_chunked(graph, mon
     assert impact_of_diff(graph, diff, limit=1)["truncated"] is True
 
 
-def test_each_slice_cap_is_bounded_by_one_slice_not_the_whole_diff(graph, monkeypatch):
-    # room for the changed symbols the exclusion drops is at most one slice's worth: a cap that grew
-    # with the whole changed set would let every slice of a huge diff return a repo-sized result
-    changed = [{"id": f"p/c{i}", "name": f"c{i}", "kind": "Function"} for i in range(10)]
-    monkeypatch.setattr("auryn.core.impact.symbols_in_ranges", lambda g, ch: (changed, set(ch)))
-    monkeypatch.setattr(graph_client, "_LIST_CHUNK", 2)
-    caps = []
-    real = graph_client.ro_rows_each
-    monkeypatch.setattr("auryn.core.impact.ro_rows_each",
-                        lambda r, q, ps: (caps.extend(p["lim"] for p in ps), real(r, q, ps))[1])
-    impact_of_diff(graph, {"p/x.py": [(1, 2)]}, limit=5)
-    assert caps and set(caps) == {5 + 1 + 2}
+def _fan(graph, n):
+    # one changed function `p/c` with n callers, each exposing an endpoint, one of them in another service
+    graph.query("CREATE (:Function:Entity {id: 'p/c', name: 'c'})")
+    graph.query("UNWIND range(1, $n) AS i MATCH (c:Entity {id: 'p/c'}) "
+                "CREATE (:Function:Entity {id: 'p/f' + toString(i), name: 'f' + toString(i)})-[:CALLS]->(c)", {"n": n})
+    graph.query("MATCH (f:Entity {id: 'p/f1'}) CREATE (f)-[:EXPOSES_ENDPOINT]->(:APIEndpoint {name: 'GET /a'})")
+    graph.query("CREATE (:Function:Entity {id: 'other://svc/g', name: 'g'})-[:CALLS]->(:Function:Entity {id: 'p/f9'})")
+
+
+def test_a_paged_report_still_summarises_the_whole_blast_radius(graph, monkeypatch):
+    # The summaries -- total, endpoints, cross-service consumers, tests -- feed `--fail-on`, a merge
+    # gate: they must cover every affected node, not just the listed page.
+    _fan(graph, 12)
+    monkeypatch.setattr("auryn.core.impact.symbols_in_ranges",
+                        lambda g, changed: ([{"id": "p/c", "name": "c", "kind": "Function"}], set(changed)))
+    report = impact_of_diff(graph, {"p/x.py": [(1, 2)]}, limit=3)
+    imp = report["impact"]
+    assert len(imp["affected"]) == 3 and report["next_offset"] == 3 and report["truncated"] is True
+    assert imp["total_affected"] == 13                                   # 12 callers + g, two hops out
+    assert imp["api_endpoints_reached"] == ["GET /a"]
+    assert imp["cross_service_consumers"] == ["other://svc"]
+
+
+def test_pages_are_stable_and_together_are_the_whole_list(graph, monkeypatch):
+    _fan(graph, 12)
+    monkeypatch.setattr("auryn.core.impact.symbols_in_ranges",
+                        lambda g, changed: ([{"id": "p/c", "name": "c", "kind": "Function"}], set(changed)))
+    pages, offset = [], 0
+    while offset is not None:
+        r = impact_of_diff(graph, {"p/x.py": [(1, 2)]}, limit=5, offset=offset)
+        pages.append([a["id"] for a in r["impact"]["affected"]])
+        offset = r["next_offset"]
+    everything = impact_of_diff(graph, {"p/x.py": [(1, 2)]}, limit=0)
+    assert everything["next_offset"] is None and everything["truncated"] is False
+    whole = [a["id"] for a in everything["impact"]["affected"]]
+    assert [len(p) for p in pages] == [5, 5, 3] and sum(pages, []) == whole and len(set(whole)) == 13
+    assert whole[-1] == "other://svc/g"                                  # ordered by hop: two hops out comes last
+
+
+def test_the_closure_is_complete_however_the_changed_ids_are_sliced(graph, monkeypatch):
+    _fan(graph, 12)
+    monkeypatch.setattr("auryn.core.impact.symbols_in_ranges",
+                        lambda g, changed: ([{"id": "p/c", "name": "c", "kind": "Function"}], set(changed)))
+    whole = impact_of_diff(graph, {"p/x.py": [(1, 2)]}, limit=0)
+    monkeypatch.setattr(graph_client, "_LIST_CHUNK", 2)                   # every hop's frontier in slices of 2
+    sliced = impact_of_diff(graph, {"p/x.py": [(1, 2)]}, limit=0)
+    assert sliced["impact"] == whole["impact"]
 
 
 def test_truncation_counts_distinct_dependent_ids(graph, monkeypatch):

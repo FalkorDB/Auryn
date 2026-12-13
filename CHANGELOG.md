@@ -195,6 +195,13 @@ All notable changes to Auryn are documented here. The format is based on
   `mcp__auryn__*` after `auryn install` and `mcp__plugin_auryn_auryn__*` from the plugin.
 
 ### Fixed
+- **A capped answer no longer hides part of the result.**
+  - `impact` (CLI, MCP `impact_of_diff`) always walks the whole blast radius. Before, its totals,
+    endpoints, tests and cross-service consumers covered only the first 500 affected nodes, so
+    `--fail-on cross-service` could pass a change that reached another service.
+  - Only the `affected` list is paged: `--limit`/`--offset` (MCP `limit`/`offset`), with `0` for all.
+  - `run_cypher` (MCP and the viewer) takes `limit` and `offset` too; it was fixed at 1,000 rows.
+  - Every paged answer returns `next_offset`, where the next page starts.
 - **The local database starts again when its store is large.** A store that takes more than 5s to
   load (a 400 MB store takes ~18s) made every start fail: redis-py 8 lowered
   its default socket timeout to 5s, and the server is silent while FalkorDB decodes a graph. The

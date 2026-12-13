@@ -551,8 +551,10 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         diff: str | None = None,
         max_depth: int = 4,
         graph: str | None = None,
+        limit: int = 500,
+        offset: int = 0,
     ) -> dict[str, Any]:
-        """Blast radius of a whole diff: a git range (`base`/`head`), raw `diff` text, or (omit all) the uncommitted changes. Returns changed symbols, callers, endpoints and tests reached."""
+        """Blast radius of a whole diff: a git range (`base`/`head`), raw `diff` text, or (omit all) the uncommitted changes. Returns changed symbols, callers, endpoints and tests reached. The totals, endpoints, tests and cross-service consumers cover the whole blast radius; the `affected` list comes `limit` at a time (0 = all): when `next_offset` is set, call again with offset=next_offset."""
         from auryn.core import impact as impact_mod
 
         g, gname = _read_graph(graph)
@@ -567,7 +569,7 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
             return {"graph": gname, "base": base, "head": head,
                     "changed_symbols": [], "impact": {"total_affected": 0},
                     "hint": "empty diff -- nothing changed in the given range."}
-        report = impact_mod.impact_of_diff(g, changed, max_depth=max_depth)
+        report = impact_mod.impact_of_diff(g, changed, max_depth=max_depth, limit=limit, offset=offset)
         return {"graph": gname, "base": base, "head": head, **report}
 
     @tool(read_only, "read", title="Which dependency CVEs can my code reach?")
@@ -638,11 +640,12 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
     # -- escape hatch --------------------------------------------------------------
 
     @tool(read_only, "read")
-    def run_cypher(query: str, graph: str | None = None) -> dict[str, Any]:
-        """Run any READ-ONLY Cypher query; returns {nodes, edges} plus `columns`/`rows`. Call `get_schema` first."""
+    def run_cypher(query: str, graph: str | None = None, limit: int = gq.DEFAULT_ALL_LIMIT,
+                   offset: int = 0) -> dict[str, Any]:
+        """Run any READ-ONLY Cypher query; returns {nodes, edges} plus `columns`/`rows`. Call `get_schema` first. Results come `limit` rows at a time (0 = all); when `next_offset` is set, call again with offset=next_offset for the rest (add ORDER BY so the order holds between calls)."""
         g, gname = _read_graph(graph)
         # lean graph-view nodes so `MATCH (c:GitCommit) RETURN c` can't flood the window with
         # commit messages / changed_files; the tabular `rows` are already lean.
-        return {"graph": gname, **gq.run_read_query(g, query, lean=True)}
+        return {"graph": gname, **gq.run_read_query(g, query, limit, lean=True, offset=offset)}
 
     return server
