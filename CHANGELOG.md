@@ -196,6 +196,10 @@ All notable changes to Auryn are documented here. The format is based on
 
 ### Fixed
 - **MCP: `locate` with `format="json"` honors `include_tests` (#1013).** The JSON answer ignored the flag, so test symbols came back even when hidden, and a page of test matches could push the production definition past `limit`. Tests are now dropped before the limit applies, by the same classification as the text answer: one shared helper reads each symbol's file (its own, else its container's, so a TypeScript property in `foo.test.ts` counts) and classifies the full path and qualified name before the reply trims them. Both answers also share one read loop: when the first read of name matches is full and every match is a test, they read on (keyset pages, at most 5 reads) instead of answering empty; a partial answer stands, with its "N in tests hidden" note, so a production symbol behind 100+ test matches is found on the text answer too. The usual one-read case costs the same as before, and with `include_tests=true` the JSON query is unchanged.
+- **Go deep pass keeps `F[Widget]()` when `Widget` is declared in another file of the package (#1003).**
+  The parser knows only its own file's types, so it left this call without a call site and the deep
+  pass dropped scip-go's edge. The site is now kept when the package declares the type. The fast pass
+  is unchanged and still adds no edge for these calls.
 - **Skipped edges name their missing endpoints.** A batch that drops edges (of any type) for a
   missing endpoint keeps its aggregate warning and samples up to five rows whose endpoints are
   still missing on a follow-up check. The diagnostic names the endpoints, which side is missing,
@@ -208,7 +212,6 @@ All notable changes to Auryn are documented here. The format is based on
   error, not a miss. A hit costs nothing extra; a miss costs one `db.indexes()` read (~0.4 ms on a
   50k-node graph). Hybrid and semantic answers are unchanged.
 - Refresh a type’s search embedding when a method, field, or property is linked or unlinked.
-- **Go deep calls:** Retain calls with explicit type arguments declared in another file of the same package.
 - **The local database starts again when its store is large.** A store that takes more than 5s to
   load (a 400 MB store takes ~18s) made every start fail: redis-py 8 lowered
   its default socket timeout to 5s, and the server is silent while FalkorDB decodes a graph. The
