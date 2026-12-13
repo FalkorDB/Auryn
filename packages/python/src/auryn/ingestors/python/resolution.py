@@ -116,10 +116,12 @@ class _Index:
         (streaming) can feed modules one at a time as it loads them, dropping each after."""
         if m.dotted:
             self.module_dotteds.add(m.dotted)
-            if m.is_package:
-                self.packages.add(m.dotted)
+        if m.is_package:
+            # A root initializer has a local package id even when its import name is unknown.
+            self.packages.add(m.dotted)
+            self.package_paths[m.dotted] = m.path
+            if m.dotted:
                 self.add_reexports(m.dotted, getattr(m, "reexports", ()) or ())
-                self.package_paths[m.dotted] = m.path
         scope_id = _scope_id(self.proj_id, m)
         for fn in m.functions:
             self._index_function(fn, m.dotted, scope_id)
@@ -224,7 +226,7 @@ def resolve_incremental(
     for qname, bases in seed.parents.items():
         idx.parents.setdefault(qname, bases)
 
-    for dotted in sorted({m.dotted for m in emit_modules if m.is_package and m.dotted}):
+    for dotted in sorted({m.dotted for m in emit_modules if m.is_package}):
         yield from _emit_one_package(idx, dotted)
     for m in emit_modules:
         yield from _emit_module(m, idx, oracle)
@@ -292,8 +294,11 @@ def _emit_packages(idx: _Index) -> Iterator[GraphNode | GraphEdge]:
 
 def _emit_one_package(idx: _Index, dotted: str) -> Iterator[GraphNode | GraphEdge]:
     pkg_id = ids.package_id(idx.proj_id, dotted)
-    props: dict[str, object] = {"name": dotted.rsplit(".", 1)[-1], "dotted_path": dotted,
-                                "linkage_key": ids.extern_module_key(dotted)}
+    props: dict[str, object] = {
+        "name": dotted.rsplit(".", 1)[-1] if dotted else "__init__",
+        "dotted_path": dotted,
+        "linkage_key": ids.extern_module_key(dotted) if dotted else None,
+    }
     table = idx.reexports.get(dotted)
     # `Name=<target linkage key>` per re-exported name; reconcile resolves a consumer's
     # `extern://python/<pkg>::Name` placeholder through it (core/linkage.py). Always emitted -- None

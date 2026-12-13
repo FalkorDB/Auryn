@@ -195,6 +195,8 @@ All notable changes to Auryn are documented here. The format is based on
   `mcp__auryn__*` after `auryn install` and `mcp__plugin_auryn_auryn__*` from the plugin.
 
 ### Fixed
+- Python ingestion now writes the root package node for a checkout with a top-level
+  `__init__.py`, preserving its function, import, and call relationships.
 - **Go deep pass keeps `F[Widget]()` when `Widget` is declared in another file of the package (#1003).**
   The parser knows only its own file's types, so it left this call without a call site and the deep
   pass dropped scip-go's edge. The site is now kept when the package declares the type. The fast pass
