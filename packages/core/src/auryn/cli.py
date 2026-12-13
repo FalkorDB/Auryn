@@ -24,6 +24,7 @@ from __future__ import annotations
 import dataclasses
 import io
 import sys
+import weakref
 from collections.abc import Iterator, Mapping
 
 import click
@@ -1192,13 +1193,39 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
     except subprocess.CalledProcessError as e:
         reason = ((e.stderr or "").strip().splitlines() or [str(e)])[0]
         raise click.ClickException(f"couldn't compute git diff: {reason}") from e
+    def _close_batch(proc):
+        proc.stdin.close()
+        proc.wait()
+
     def read(rev):
+        """A path -> text reader of one side of the diff. Each file is read once (selection reads a
+        file per function in it), and a commit's files come from one `git cat-file --batch`."""
+        texts: dict[str, str | None] = {}
+        batch: list[subprocess.Popen] = []
+
         def at(path):
+            if path in texts:
+                return texts[path]
             if rev is None:  # the working tree
                 p = root / path
-                return p.read_text(errors="replace") if p.is_file() else None
-            r = subprocess.run(["git", "-C", str(root), "show", f"{rev}:{path}"], capture_output=True, text=True)
-            return r.stdout if r.returncode == 0 else None
+                text = p.read_text(errors="replace") if p.is_file() else None
+            else:
+                if not batch:
+                    batch.append(subprocess.Popen(["git", "-C", str(root), "cat-file", "--batch"],
+                                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE))
+                    weakref.finalize(at, _close_batch, batch[0])  # ends with the reader
+                proc = batch[0]
+                proc.stdin.write(f"{rev}:{path}\n".encode())
+                proc.stdin.flush()
+                header = proc.stdout.readline().split()
+                if len(header) == 3:  # "<sha> <type> <size>", else "<object> missing"
+                    data = proc.stdout.read(int(header[2]))
+                    proc.stdout.read(1)  # the newline after the object
+                    text = data.decode("utf-8", errors="replace") if header[1] == b"blob" else None
+                else:
+                    text = None
+            texts[path] = text
+            return text
         return at
 
     # The diff's two sides, as git_diff takes them: base..head, base or HEAD vs the index (`:path`,
