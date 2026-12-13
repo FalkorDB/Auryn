@@ -4,6 +4,8 @@ logs a failed run, and the MCP server re-points stale hooks at its own interpret
 
 from __future__ import annotations
 
+import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -11,13 +13,22 @@ import threading
 import time
 from pathlib import Path
 
+import pytest
 from click.testing import CliRunner
 
 from auryn.core import app_config, hooks, lifecycle
 from auryn.core.home import resync_log_path
 
 
+# The commit-driven tests run a generated #!/bin/sh hook: on native Windows git runs it through
+# git-for-windows' bundled sh, where the Windows paths in it don't round-trip.
+_RUNS_HOOKS = pytest.mark.skipif(os.name == "nt", reason="the hook's Windows paths don't round-trip "
+                                 "through git-for-windows' sh (as for test_hook_fires_on_commit)")
+
+
 def _git(root: Path, *args: str, env: dict | None = None) -> subprocess.CompletedProcess:
+    if env is None:  # a GIT_DIR inherited from an outer hook would point git at that repo instead
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     return subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True, env=env)
 
 
@@ -68,6 +79,7 @@ def _path_env(tmp_path: Path, bin_dir: Path) -> dict:
     return {"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(tmp_path)}
 
 
+@_RUNS_HOOKS
 def test_hook_runs_the_recorded_interpreter(monkeypatch, tmp_path):
     monkeypatch.setenv("AURYN_HOME", str(tmp_path / "home"))
     repo = _init_repo(tmp_path / "r")
@@ -82,6 +94,7 @@ def test_hook_runs_the_recorded_interpreter(monkeypatch, tmp_path):
     assert not resync_log_path().exists()  # a run that succeeds logs nothing
 
 
+@_RUNS_HOOKS
 def test_hook_falls_back_to_auryn_on_path_once_the_interpreter_is_gone(monkeypatch, tmp_path):
     """The uvx launcher's interpreter lives in the uv cache: `uv cache clean` deletes it, and the
     hook must still resync -- through whichever `auryn` the user's PATH has."""
@@ -98,6 +111,7 @@ def test_hook_falls_back_to_auryn_on_path_once_the_interpreter_is_gone(monkeypat
     assert seen.read_text().strip() == f"sync {repo}"
 
 
+@_RUNS_HOOKS
 def test_failed_resync_is_logged_with_its_output(monkeypatch, tmp_path):
     monkeypatch.setenv("AURYN_HOME", str(tmp_path / "home"))
     repo = _init_repo(tmp_path / "r")
@@ -113,6 +127,7 @@ def test_failed_resync_is_logged_with_its_output(monkeypatch, tmp_path):
     assert "no module named auryn" in text
 
 
+@_RUNS_HOOKS
 def test_missing_interpreter_and_no_auryn_on_path_is_logged(monkeypatch, tmp_path):
     monkeypatch.setenv("AURYN_HOME", str(tmp_path / "home"))
     repo = _init_repo(tmp_path / "r")
@@ -125,6 +140,7 @@ def test_missing_interpreter_and_no_auryn_on_path_is_logged(monkeypatch, tmp_pat
     assert ": exit 127" in log.read_text()
 
 
+@_RUNS_HOOKS
 def test_hook_does_not_hold_gits_output_open(monkeypatch, tmp_path):
     """Whoever reads git's output (an IDE, `subprocess.run(capture_output=True)`) waits for every
     writer to close it: the backgrounded sync must not keep the hook's stdio."""
@@ -216,8 +232,48 @@ def test_refresh_resync_hooks_settles_on_one_worktree_of_a_shared_hooks_dir(monk
         hooks.install(repo, _resync("/old/python", repo))
 
     assert lifecycle.refresh_resync_hooks() == [str(wt)]
-    assert f"sync {wt}" in (hooks.hooks_dir(main) / "post-commit").read_text()
+    assert f"sync {shlex.quote(str(wt))}" in (hooks.hooks_dir(main) / "post-commit").read_text()
     assert lifecycle.refresh_resync_hooks() == []
+
+
+@_RUNS_HOOKS
+def test_a_newline_in_the_home_path_cannot_add_a_line_to_the_hook(monkeypatch, tmp_path):
+    """The block names the resync log in a `#` comment. A newline in AURYN_HOME ended that comment,
+    and the rest of the path ran as a line of the hook."""
+    monkeypatch.setenv("AURYN_HOME", str(tmp_path / "home\ntouch INJECTED\n#"))
+    block = hooks._block(["true"])
+
+    subprocess.run(["sh", "-c", block], cwd=tmp_path, check=True)
+
+    assert not (tmp_path / "INJECTED").exists()
+
+
+def test_install_rewrites_a_hook_in_one_step(monkeypatch, tmp_path):
+    """Two `auryn mcp` that start together both refresh a stale hook. Rewritten in place, the hook
+    is empty for a moment, and the other process, reading it then, writes it back without the
+    user's lines. Until the new text lands, a reader must still see the whole old hook."""
+    monkeypatch.setenv("AURYN_HOME", str(tmp_path / "home"))
+    repo = _init_repo(tmp_path / "r")
+    hook = hooks.hooks_dir(repo) / "post-commit"
+    hook.write_text("#!/bin/sh\necho mine\n")
+    hook.chmod(0o750)
+    hooks.install(repo, _resync("/old/python", repo))
+    before = hook.read_text()
+    seen = {}
+    real_replace = os.replace
+
+    def replace(src, dst):
+        seen.setdefault(Path(dst).name, Path(dst).read_text())  # what a concurrent reader gets
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", replace)
+    hooks.install(repo, _resync("/new/python", repo))
+
+    assert seen["post-commit"] == before
+    assert "echo mine" in hook.read_text() and "/new/python" in hook.read_text()
+    if os.name != "nt":
+        assert hook.stat().st_mode & 0o777 == 0o750  # the mode the user gave it
+    assert not [p for p in hook.parent.iterdir() if p.name.endswith(".auryn")]  # no temp file left
 
 
 def test_mcp_server_refreshes_hooks_on_start_and_starts_when_that_fails(monkeypatch):
