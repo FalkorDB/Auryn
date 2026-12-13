@@ -432,74 +432,50 @@ def search_nodes(
     return _attach_file_paths(graph, [serialize_node_lean(row[0]) for row in rows])
 
 
-_TEST_PATH = re.compile(
-    r"(^|/)(tests?|__tests__|testing|e2e|spec|specs)(/|$)"
-    r"|(^|/)test_[^/]*$|(^|/)[^/]*_tests?\.[A-Za-z0-9]+$"
-    r"|\.(test|spec)\.[A-Za-z0-9]+$|(^|/)conftest\.py$"
-    r"|(^|/)[A-Za-z0-9_]*Tests?\.(cs|java|kt|swift|scala)$"
-)
-_TEST_QNAME = re.compile(r"(^|[./:])(tests?|__tests__|conftest)([./:]|$)")
-
-
-def is_test(path: str | None, qualified_name: str | None) -> bool:
-    if path:
-        return bool(_TEST_PATH.search(path.replace("\\", "/")))
-    return bool(qualified_name and _TEST_QNAME.search(qualified_name))
+def locate_candidates(limit: int) -> int:
+    """How many name matches a `locate` reads to fill `limit` results once test symbols are hidden:
+    over-fetched, so tests don't use up the limit, and capped, so the read stays one bounded query.
+    The text and JSON answers share it, so both hide the same tests from the same matches."""
+    return max(limit * 5, 100)
 
 
 def locate_nodes(
     graph: Graph, label: str | None, q: str | None, limit: int = DEFAULT_SEARCH_LIMIT,
     *, include_tests: bool = True,
 ) -> list[dict]:
-    """Return compact symbols with defining-file provenance for structured locate.
-
-    Page through the matches when filtering tests so hidden symbols do not consume the result limit.
-    """
-    results: list[dict] = []
-    after = -1
-    batch_size = limit if include_tests else max(limit, 100)
-    while len(results) < limit:
-        try:
-            rows = graph.ro_query(
-                """
-                MATCH (n)
-                WHERE ($label IS NULL OR $label IN labels(n))
-                  AND ($q IS NULL OR (n.name IS NOT NULL AND toLower(n.name) CONTAINS toLower($q)))
-                  AND id(n) > $after
-                RETURN n, id(n) AS cursor
-                ORDER BY cursor
-                LIMIT $limit
-                """,
-                {"label": label, "q": q, "after": after, "limit": batch_size},
-                timeout=DEFAULT_QUERY_TIMEOUT_MS,
-            ).result_set
-        except Exception as exc:
-            # A never-written graph key has no symbols. Propagate failures on existing graphs.
-            if "empty key" in str(exc):
-                return []
-            raise
-        if not rows:
-            break
-        nodes = _attach_file_paths(graph, [serialize_node_compact(row[0]) for row in rows])
-        if include_tests:
-            return nodes
-        candidates = []
-        for (raw_node, _), node in zip(rows, nodes):
-            # Classification needs complete paths and names, even when the reply trims them.
-            props = raw_node.properties
-            path = node_file(props) or node_file(node["properties"])
-            candidates.append((node, props, path))
-        # Use the same containment paths as text for members such as TypeScript properties.
-        inherited = file_paths(graph, [
-            node["id"] for node, props, path in candidates if path is None and not is_external(props)
-        ])
-        for node, props, path in candidates:
-            if not is_test(path or inherited.get(node["id"]), props.get("qualified_name")):
-                results.append(node)
-        if len(rows) < batch_size:
-            break
-        after = rows[-1][1]
-    return results[:limit]
+    """search_nodes for the agent-facing `locate` tool: same matches, each in the compact shape
+    (serialize_node_compact) with `file_path` filled from the defining module when the node lacks
+    it. search_nodes itself keeps its lean shape for the web viewer. `include_tests=False` drops
+    test symbols (is_test, on each node's full path and name -- before the reply trims them) from
+    locate_candidates(limit) matches before the limit applies, as the text answer does."""
+    try:
+        rows = graph.ro_query(
+            """
+            MATCH (n)
+            WHERE ($label IS NULL OR $label IN labels(n))
+              AND ($q IS NULL OR (n.name IS NOT NULL AND toLower(n.name) CONTAINS toLower($q)))
+            RETURN n
+            LIMIT $limit
+            """,
+            {"label": label, "q": q, "limit": limit if include_tests else locate_candidates(limit)},
+            timeout=DEFAULT_QUERY_TIMEOUT_MS,
+        ).result_set
+    except Exception as exc:
+        # A never-written graph key (fresh install) -- RO_QUERY rejects it ("empty key"); locate-first
+        # must come back empty, not error, so the agent reaches auryn_status. ANY OTHER failure (a
+        # connection drop, a query timeout against a real graph) must propagate -- swallowing it would
+        # tell the agent the symbol is absent and hide the real reason (Copilot #886-review).
+        if "empty key" in str(exc):
+            return []
+        raise
+    nodes = [row[0] for row in rows]
+    if not include_tests:
+        props = [n.properties for n in nodes]
+        nodes = [
+            n for n, p, path in zip(nodes, props, node_files(graph, props))
+            if not is_test(path, p.get("qualified_name"))
+        ][:limit]
+    return _attach_file_paths(graph, [serialize_node_compact(n) for n in nodes])
 
 
 class _TimedReader:
@@ -1821,6 +1797,34 @@ def is_external(props: dict) -> bool:
     not-yet-ingested repo)."""
     node_id = props.get("id") or ""
     return node_id.startswith("extern://") or props.get("resolved") is False
+
+
+_TEST_PATH = re.compile(
+    r"(^|/)(tests?|__tests__|testing|e2e|spec|specs)(/|$)"
+    r"|(^|/)test_[^/]*$|(^|/)[^/]*_tests?\.[A-Za-z0-9]+$"
+    r"|\.(test|spec)\.[A-Za-z0-9]+$|(^|/)conftest\.py$"
+    r"|(^|/)[A-Za-z0-9_]*Tests?\.(cs|java|kt|swift|scala)$"
+)
+_TEST_QNAME = re.compile(r"(^|[./:])(tests?|__tests__|conftest)([./:]|$)")
+
+
+def is_test(path: str | None, qualified_name: str | None) -> bool:
+    """A symbol in test code: by its file path, else (no file known) by its qualified name."""
+    if path:
+        return bool(_TEST_PATH.search(path.replace("\\", "/")))
+    return bool(qualified_name and _TEST_QNAME.search(qualified_name))
+
+
+def node_files(graph: Graph, props: Sequence[dict]) -> list[str | None]:
+    """Each node's source file, in order: its own file property, else its nearest container's (one
+    batched file_paths read for every node lacking one); None for an external placeholder or a node
+    nothing places. What the compact answers show and what is_test classifies on."""
+    files = [node_file(p) for p in props]
+    missing = [str(p.get("id")) for p, f in zip(props, files) if f is None and not is_external(p)]
+    if not missing:
+        return files
+    inherited = file_paths(graph, missing)
+    return [f or inherited.get(str(p.get("id"))) for p, f in zip(props, files)]
 
 
 def _containment_types(graph: Graph) -> str | None:

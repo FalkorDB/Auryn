@@ -95,7 +95,7 @@ def test_json_locate_filters_tests_before_applying_limit(falkordb_connection, gr
         """
         CREATE (f:File {id:'test-file', path:'tests/probe.rs'})
         WITH f
-        UNWIND range(0, 104) AS i
+        UNWIND range(0, 29) AS i
         CREATE (f)-[:DEFINES]->(:Function {id:'test-probe-' + toString(i), name:'probe'})
         """
     )
@@ -111,6 +111,9 @@ def test_json_locate_filters_tests_before_applying_limit(falkordb_connection, gr
     hidden = _call_tool(server, "locate", {**params, "include_tests": False})
     assert not hidden.is_error
     assert [n["id"] for n in hidden.structured_content["results"]] == ["source-probe"]
+    # The text answer hides the same tests from the same matches.
+    text = _call_tool(server, "locate", {"name": "probe", "kind": "Function", "limit": 1}).content[0].text
+    assert "30 in tests hidden" in text and "src/probe.rs" in text
 
     visible = _call_tool(server, "locate", {**params, "include_tests": True})
     assert not visible.is_error

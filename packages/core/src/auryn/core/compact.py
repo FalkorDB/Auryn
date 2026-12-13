@@ -42,7 +42,6 @@ from falkordb.node import Node
 
 from auryn.core import graph_queries as gq
 from auryn.core.graph_client import first_semantic_label
-from auryn.core.graph_queries import is_test
 
 CHARS_PER_TOKEN = 4  # the usual rough yardstick for English/code text
 DEFAULT_BUDGET = 2000  # tokens; about what graphify caps a query answer at
@@ -166,16 +165,11 @@ def make_hits(graph, nodes: list[tuple[Node | dict, dict]]) -> list[Hit]:
             props.setdefault("name", node.get("name"))
             label = node.get("label")
         hits.append(Hit(id=str(props.get("id")), label=label or "", props=props,
-                        path=gq.node_file(props), line=gq.node_line(props), **extra))
-    missing = [h.id for h in hits if h.path is None and not gq.is_external(h.props)]
-    if missing:
-        paths = gq.file_paths(graph, missing)
-        for h in hits:
-            if h.path is None:
-                h.path = paths.get(h.id)
-    for h in hits:
+                        line=gq.node_line(props), **extra))
+    for h, path in zip(hits, gq.node_files(graph, [h.props for h in hits])):
+        h.path = path
         h.external = gq.is_external(h.props)
-        h.test = is_test(h.path, h.props.get("qualified_name"))
+        h.test = gq.is_test(path, h.props.get("qualified_name"))
     if (collected := _hit_ids.get()) is not None:
         collected.update(h.id for h in hits)
     return hits
@@ -622,7 +616,7 @@ _LABEL_RANK = {label: 0 for label in (*gq.CALLABLE_LABELS, "Class", "Interface",
 
 def locate(graph, name: str, kind: str | None = None, limit: int = 20, *, include_tests: bool = False,
            budget: int | None = None) -> str:
-    nodes = gq.name_search(graph, name, kind, limit=max(limit * 5, 100))
+    nodes = gq.name_search(graph, name, kind, limit=gq.locate_candidates(limit))
     hits, hidden = _split_tests(make_hits(graph, [(n, {}) for n in nodes]), include_tests)
     low = name.lower()
 
