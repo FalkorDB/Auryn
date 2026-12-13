@@ -6,9 +6,11 @@ and that the tool degrades gracefully (empty + hint) when no embeddings exist ye
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 from mcp.client import Client
+from redis.exceptions import ResponseError
 
 import auryn.mcp.server as server_mod
 from auryn.core.embeddings.worker import build_lexical_index, embed_graph
@@ -100,6 +102,69 @@ def test_search_code_lexical_miss_suggests_keywords_and_locate(falkordb_connecti
     assert "auryn embed" not in content["hint"]
     assert "keywords" in content["hint"]
     assert "locate()" in content["hint"]
+
+
+@pytest.mark.parametrize("vector_index", [False, True])
+def test_search_code_lexical_missing_index_suggests_reindexing(falkordb_connection, graph, vector_index):
+    _seed(graph)
+    if vector_index:
+        writer = GraphWriter(graph)
+        writer.create_vector_index(writer.SHARED_EMBEDDING_LABEL, writer.EMBEDDING_PROPERTY, 3)
+        assert writer.await_indexes(writer.SHARED_EMBEDDING_LABEL)
+    server = create_server(falkordb_connection, graph.name)
+
+    result = _call_tool(server, "search_code", {"query": "connect", "mode": "lexical"})
+
+    assert result.is_error is False
+    content = result.structured_content
+    assert content["results"] == []
+    assert "lexical index" in content["hint"].lower()
+    assert "re-index" in content["hint"].lower()
+    assert "auryn embed" not in content["hint"]
+    assert "No keyword matches" not in content["hint"]
+
+
+def test_search_code_lexical_building_index_suggests_retry(falkordb_connection, graph, monkeypatch):
+    _seed(graph)
+    # A query can return zero rows while FalkorDB reports a full-text index is building.
+    original = GraphWriter.ro_query
+
+    def ro_query(writer, query, params=None):
+        if "CALL db.indexes()" in query:
+            return SimpleNamespace(result_set=[[{"name": ["FULLTEXT"], "doc": ["FULLTEXT"]}, "UNDER CONSTRUCTION"]])
+        return original(writer, query, params)
+
+    monkeypatch.setattr(GraphWriter, "ro_query", ro_query)
+    server = create_server(falkordb_connection, graph.name)
+
+    content = _call_tool(server, "search_code", {"query": "connect", "mode": "lexical"}).structured_content
+
+    assert content["results"] == []
+    assert "still building" in content["hint"]
+    assert "retry" in content["hint"].lower()
+    assert "re-index" not in content["hint"].lower()
+
+
+def test_search_code_lexical_query_error_is_not_a_keyword_miss(falkordb_connection, graph, monkeypatch):
+    _seed(graph)
+    assert build_lexical_index(GraphWriter(graph))
+    graph_type = type(falkordb_connection.select_graph(graph.name))
+    original = graph_type.ro_query
+
+    def ro_query(instance, query, *args, **kwargs):
+        if "db.idx.fulltext.queryNodes" in query:
+            raise ResponseError("test query error")
+        return original(instance, query, *args, **kwargs)
+
+    monkeypatch.setattr(graph_type, "ro_query", ro_query)
+    server = create_server(falkordb_connection, graph.name)
+
+    content = _call_tool(server, "search_code", {"query": "connect", "mode": "lexical"}).structured_content
+
+    assert content["results"] == []
+    assert "test query error" in content["hint"]
+    assert "No keyword matches" not in content["hint"]
+    assert "re-index" not in content["hint"].lower()
 
 
 def test_search_code_hybrid_degrades_to_lexical_when_model_unavailable(falkordb_connection, graph, monkeypatch):

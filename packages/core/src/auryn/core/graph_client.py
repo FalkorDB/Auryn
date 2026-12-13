@@ -1217,13 +1217,29 @@ class GraphWriter:
         columns = [name for _, name in result.header]
         return [dict(zip(columns, row)) for row in result.result_set]
 
-    def fulltext_search(self, query: str, k: int, *, return_properties: tuple[str, ...] = ()) -> list[dict]:
+    def fulltext_index_status(self) -> str | None:
+        """Read the lexical index status, or None if the graph has no lexical index."""
+        rows = self.ro_query(
+            "CALL db.indexes() YIELD label, types, entitytype, status "
+            "WHERE label = $label AND entitytype = 'NODE' RETURN types, status",
+            {"label": self.SHARED_EMBEDDING_LABEL},
+        ).result_set
+        for types, status in rows:
+            if any("FULLTEXT" in types.get(prop, ()) for prop in self.FULLTEXT_PROPERTIES):
+                return status
+        return None
+
+    def fulltext_search(
+        self, query: str, k: int, *, return_properties: tuple[str, ...] = (),
+        raise_on_error: bool = False,
+    ) -> list[dict]:
         """Top-k embedded nodes by lexical (BM25) relevance to `query` -- the keyword half of
         hybrid retrieval. The query is reduced to content tokens (see `_fulltext_tokens`) and
         OR-joined, so a natural-language phrase matches on any term (FalkorDB's default AND would
         over-filter). Same result shape as `knn_search` (`id`, `kind`, `score`, projected props),
         best-first (`score` is relevance -- higher is better, opposite of the vector distance).
-        Returns [] on an empty token set or when no full-text index exists yet."""
+        Returns [] on an empty token set. Errors are treated as empty results by default so
+        hybrid retrieval can fall back to the vector index."""
         tokens = _fulltext_tokens(query)
         if not tokens:
             return []
@@ -1237,6 +1253,8 @@ class GraphWriter:
         try:
             result = self._graph.ro_query(cypher, {"q": ft_query, "k": k})
         except ResponseError:
-            return []  # no full-text index yet -> lexical search unavailable, degrade to empty
+            if raise_on_error:
+                raise
+            return []
         columns = [name for _, name in result.header]
         return [dict(zip(columns, row)) for row in result.result_set]
