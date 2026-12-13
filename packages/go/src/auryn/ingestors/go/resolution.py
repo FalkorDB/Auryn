@@ -138,6 +138,8 @@ def callable_locations(raw_files: list[RawFile], project_id: str):
     pid_of_path: dict[str, str] = {}
     pkey_of_path: dict[str, str] = {}
     type_id_by_pkey_name: dict[tuple[str, str], str] = {}
+    # (package key, package clause, type name): the clause keeps a same-directory file of another package
+    # (`//go:build ignore` + `package main`) from vouching for a type argument of this one.
     package_type_names: set[tuple[str, str, str]] = set()
     for rf in raw_files:
         if not rf.package:
