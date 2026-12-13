@@ -456,14 +456,15 @@ def _junit_failures(path: str, cwd: str) -> list[str]:
 def _go_build_tests(go, module, pkgs, cwd, env, timeout, tmp, errors, runner) -> dict[str, str]:
     """Each package's test binary, built with coverage: {pkg: binary}. One `go test -c -o DIR`
     builds many packages at once, compiling a shared dependency once and linking side by side;
-    separate builds run together would each compile it again. A binary is named after its package,
-    so packages that share a name go in separate rounds. A package that fails to build is left
+    separate builds run together would each compile it again. A binary is named as go names it (the
+    import path's last element, a `/v2` suffix skipped), so packages sharing that name go in
+    separate rounds. A package that fails to build is left
     out, with its error; the rest still build."""
     names = {}
-    listing = _sh(go + ["list", "-f", "{{.Dir}}\t{{.Name}}", *[_go_arg(p) for p in pkgs]], cwd, env, timeout)
+    listing = _sh(go + ["list", "-f", "{{.Dir}}\t{{.ImportPath}}", *[_go_arg(p) for p in pkgs]], cwd, env, timeout)
     for line in listing.stdout.splitlines():
-        d, _, name = line.partition("\t")
-        names[os.path.relpath(d, cwd).replace(os.sep, "/")] = name
+        d, _, path = line.partition("\t")
+        names[os.path.relpath(d, cwd).replace(os.sep, "/")] = _go_exec_name(path)
     rounds: list[dict[str, str]] = []
     for pkg in pkgs:
         name = names.get(pkg, re.sub(r"\W", "_", pkg))
@@ -481,10 +482,19 @@ def _go_build_tests(go, module, pkgs, cwd, env, timeout, tmp, errors, runner) ->
             b = os.path.join(dest, name + ".test")
             if os.path.exists(b):
                 bins[pkg] = b
-            elif res.returncode != 0:  # its own error lines, or the whole tail when go named none
+            else:  # its own error lines, or the whole tail when go named none
                 own = "\n".join(ln for ln in res.stderr.splitlines() if pkg in ln or f"/{name}" in ln)
                 errors.append(f"{runner}: building {pkg} failed: {_tail(own or res.stderr)}")
     return bins
+
+
+def _go_exec_name(import_path: str) -> str:
+    """The name go gives a package's test binary: the import path's last element, or the one
+    before it when the last is a major version (`.../write/v2` -> write)."""
+    parts = import_path.rstrip("/").split("/")
+    if len(parts) > 1 and re.fullmatch(r"v[0-9]+", parts[-1]):
+        return parts[-2]
+    return parts[-1]
 
 
 def _go_arg(pkg: str) -> str:

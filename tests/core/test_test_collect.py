@@ -217,7 +217,7 @@ def test_go_subset(tmp_path):
 
 
 @pytest.mark.skipif(not shutil.which("go"), reason="needs go")
-def test_go_builds_same_named_packages_and_reports_a_broken_one(tmp_path):
+def test_go_builds_every_package_and_reports_a_broken_one(tmp_path):
     # Binaries are named after their package: two `util` packages are built in separate rounds.
     _write(tmp_path, {
         "go.mod": "module example.com/m\n\ngo 1.21\n",
@@ -225,12 +225,17 @@ def test_go_builds_same_named_packages_and_reports_a_broken_one(tmp_path):
         "a/util/u_test.go": 'package util\n\nimport "testing"\n\nfunc TestA(t *testing.T) { A() }\n',
         "b/util/u.go": "package util\n\nfunc B() int {\n\treturn 2\n}\n",
         "b/util/u_test.go": 'package util\n\nimport "testing"\n\nfunc TestB(t *testing.T) { B() }\n',
+        "cmd/tool/main.go": "package main\n\nfunc T() int {\n\treturn 4\n}\n\nfunc main() {}\n",
+        "cmd/tool/main_test.go": 'package main\n\nimport "testing"\n\nfunc TestT(t *testing.T) { T() }\n',
+        "w/v2/w.go": "package wire\n\nfunc W() int {\n\treturn 5\n}\n",
+        "w/v2/w_test.go": 'package wire\n\nimport "testing"\n\nfunc TestW(t *testing.T) { W() }\n',
         "c/c.go": "package c\n\nfunc C() int {\n\treturn 3\n}\n",
         "c/c_test.go": 'package c\n\nimport "testing"\n\nfunc TestC(t *testing.T) { C() }\n',
     })
     res = test_collect.collect(str(tmp_path))
     assert res.errors == []
-    assert sorted(res.coverage) == ["a/util::TestA", "b/util::TestB", "c::TestC"]
+    # binaries named by import path, not package name: a main package, and a /v2 one named "wire"
+    assert sorted(res.coverage) == ["a/util::TestA", "b/util::TestB", "c::TestC", "cmd/tool::TestT", "w/v2::TestW"]
     assert res.coverage["a/util::TestA"]["a/util/u.go"] and res.coverage["b/util::TestB"]["b/util/u.go"]
 
     (tmp_path / "c" / "c.go").write_text("package c\n\nfunc C() int {\n\treturn undefined\n}\n")
