@@ -425,7 +425,12 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                 os.close(fd)
         if not os.path.exists(data):
             raise ValueError(f"pytest wrote no coverage (is pytest-cov installed?): {_tail(res.stderr)}")
-        _sh(py + ["-m", "coverage", "json", "-q", "--show-contexts", "-o", js], cwd, env, r.timeout)
+        # -i: code coverage.py can't find the source of (attrs' tests exec generated code under a
+        # made-up file name, `__init__`) is skipped -- it can't be in the graph anyway -- instead
+        # of failing the whole report
+        rep = _sh(py + ["-m", "coverage", "json", "-q", "-i", "--show-contexts", "-o", js], cwd, env, r.timeout)
+        if rep.returncode != 0 or not os.path.exists(js):
+            raise ValueError(f"coverage json failed: {_tail(rep.stderr or rep.stdout)}")
         cov = _rebase(test_impact.read_pytest_json(js, cwd), r.root)
         failed = [_prefix(r.root, i) for i in _junit_failures(junit, cwd)]
         out.coverage.update(cov)

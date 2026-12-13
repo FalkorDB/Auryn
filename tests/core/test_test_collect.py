@@ -113,6 +113,30 @@ def test_pytest_one_run_with_every_test_apart(tmp_path):
     assert out.failed == ["tests/test_lib.py::TestTwo::test_two"]
 
 
+def test_pytest_code_without_a_source_file_is_skipped_not_fatal(tmp_path):
+    # attrs' tests exec generated code under a made-up file name inside the repository
+    pytest.importorskip("pytest_cov")
+    _write(tmp_path, {
+        "pytest.ini": "[pytest]\n",
+        "pkg/__init__.py": "", "pkg/lib.py": "def one():\n    return 1\n",
+        "tests/test_lib.py": """\
+            import os
+
+            from pkg.lib import one
+
+
+            def test_generated():
+                fake = os.path.join(os.path.dirname(__file__), "..", "__init__")
+                exec(compile("x = 1\\ny = 2\\n", os.path.abspath(fake), "exec"), {})
+                assert one() == 1
+        """,
+    })
+    runner = test_collect.Runner(name="pytest", kind="pytest", root="", command=sys.executable)
+    out = test_collect.Collected()
+    test_collect._pytest(str(tmp_path), runner, out, False, lambda m: None)
+    assert out.coverage["tests/test_lib.py::test_generated"]["pkg/lib.py"] >= {2}
+
+
 def test_pytest_subset_runs_only_the_tests_asked_for(tmp_path):
     """A push re-records only the tests it changed: the rest are listed (so marks stay right) but
     not run. Ids come in through a file and a plugin, never the command line; a parametrized test
