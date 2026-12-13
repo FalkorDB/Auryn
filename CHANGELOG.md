@@ -195,6 +195,11 @@ All notable changes to Auryn are documented here. The format is based on
   `mcp__auryn__*` after `auryn install` and `mcp__plugin_auryn_auryn__*` from the plugin.
 
 ### Fixed
+- **A type's search vector follows its members.** Adding or removing a method, field or property
+  -- including deleting the member or the file that declares it (a Go method, a Rust `impl` file, a
+  Swift extension) -- now sends the owning type back to the embed worker, even when the type's own
+  text is unchanged. Other types keep their vectors (#1007).
+- **Go deep calls:** Retain calls with explicit type arguments declared in another file of the same package.
 - **MCP: `locate` with `format="json"` honors `include_tests` (#1013).** The JSON answer ignored the flag, so test symbols came back even when hidden, and a page of test matches could push the production definition past `limit`. Tests are now dropped before the limit applies, by the same classification as the text answer: one shared helper reads each symbol's file (its own, else its container's, so a TypeScript property or a parameter in `foo.test.ts` counts; parameters now inherit their callable's file through `HAS_PARAMETER`, so the text answer also lists them under that file instead of "(no file)") and classifies the full path and qualified name before the reply trims them. Both answers also share one read loop: when the first read of name matches is full and every match is a test, they read on (keyset pages, at most 5 reads) instead of answering empty; a partial answer stands, with its "N in tests hidden" note. If that cap is reached with every match read a test, the answer says so (JSON `hint`, a note in the text header) rather than looking like an exhaustive miss, so a production symbol behind 100+ test matches is found on the text answer too. The usual one-read case costs the same as before, and with `include_tests=true` the JSON query is unchanged.
 - **Go deep pass keeps `F[Widget]()` when `Widget` is declared in another file of the package (#1003).**
   The parser knows only its own file's types, so it left this call without a call site and the deep
