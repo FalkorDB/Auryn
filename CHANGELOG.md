@@ -489,6 +489,16 @@ All notable changes to Auryn are documented here. The format is based on
 - **BREAKING (MCP output): `locate` returns compact text by default**, not JSON. A client that
   parses the old structured records must pass `format="json"` to `locate` to get the full-record
   view back. Interactive agents get the cheaper compact text automatically.
+- **BREAKING (MCP output): `related` follows calls and returns compact text by default.** A blank
+  `edge_types` used to walk ANY edge, so the callers of a function came back mixed with its file, the
+  file's package and every file importing that package -- often hundreds of nodes, or an answer too
+  big to read. A blank `edge_types` now means `["CALLS"]`; for a class, struct, interface, file or
+  module it means the calls of its methods and functions, tagged with the member each one reaches.
+  The text lists every node (nothing is cut), one line each under its file, direct callers and
+  callees with their call line, and names the link types it did not follow
+  (`other links here, not followed: IMPORTS 30 ...`). A walk that hits `limit` says so. Name the
+  edge types to follow any others (`["EXTENDS","IMPLEMENTS"]`, `["IMPORTS"]`), and pass
+  `format="json"` for the old records with ids.
 - Relicensed the project from the Server Side Public License (SSPL-1.0) to the
   **MIT License**. MIT covers Auryn's own code in the repository and all subsequent
   releases; vendored third-party components (e.g. the ANTLR-generated PL/SQL grammar
