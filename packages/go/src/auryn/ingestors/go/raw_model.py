@@ -123,6 +123,9 @@ class RawFunction:
     doc: str = ""  # shared `doc` property: the leading comment above the declaration, cleaned
     line_start: int = 0
     line_end: int = 0
+    deferred_generic_sites: list[tuple[str, int, str]] = field(default_factory=list)
+    """(callee, identifier line, possible type argument) awaiting a package-level type lookup.
+    These ambiguous brackets are not fast calls; only SCIP may resolve them into call edges."""
 
 
 @dataclass

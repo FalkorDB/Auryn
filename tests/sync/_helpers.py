@@ -103,13 +103,15 @@ def lang_report(report, lang: str):
 
 # ── graph dump + comparison ──────────────────────────────────────────────────────────
 def dump(graph, id_prefix: str = "") -> tuple[dict, dict]:
-    """(nodes, edges) as plain dicts, `_fingerprint` stripped, optionally scoped to ids under
+    """(nodes, edges) as plain dicts, cache bookkeeping stripped, optionally scoped to ids under
     `id_prefix` (for per-project isolation checks). Order-independent (keyed by label+id /
     type+endpoints). The label is the node's dedicated one (`semantic_label`): `labels(n)[0]`
     follows label-creation order, which differs between a graph built in one pass and one built
     hop by hop."""
+    # Membership revisions track write history, not the graph at the target commit.
+    node_cache_fields = {"_fingerprint", "_embedding_member_rev"}
     nodes = {
-        (label, nid): {k: v for k, v in props.items() if k != "_fingerprint"}
+        (label, nid): {k: v for k, v in props.items() if k not in node_cache_fields}
         for label, nid, props in graph.ro_query(
             f"MATCH (n) WHERE n.id STARTS WITH $p RETURN {semantic_label('n')}, n.id, properties(n)",
             {"p": id_prefix},

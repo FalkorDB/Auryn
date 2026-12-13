@@ -190,7 +190,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             node = next((c for c in node.named_children if c.type != "comment"), None)
         return node
 
-    def indexed_callee(node, type_names: set[str], value_names: set[str]):
+    def indexed_callee(node, type_names: set[str], value_names: set[str], *, defer=None):
         """Treat ambiguous single brackets as type arguments only with evidence.
 
         Tree-sitter uses the same node for F[T]() and callbacks[i](). In the
@@ -219,8 +219,11 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             arg = without_parens(fieldn(arg, "operand"))
         if arg is not None and arg.type in ("identifier", "type_identifier"):
             name = txt(arg)
-            if name in type_names and name not in value_names:
-                return operand
+            if name not in value_names:
+                if name in type_names:
+                    return operand
+                if defer is not None:
+                    defer(operand, name)
         return None
 
     def callee_site(fn, type_names, value_names):
@@ -449,7 +452,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             return simple_type_name(fieldn(rhs, "type"))
         return None
 
-    def collect_calls(body, param_names, type_names, value_names):
+    def collect_calls(body, param_names, type_names, value_names, deferred_generic_sites):
         """(calls, construct_refs, call_sites, routes, local_vars, subrouters, router_forwards) from a function/method
         body (`param_names` = this body's parameter names, for router-forward capture). A selector call keeps its
         operand identifier as the receiver; construction (`T{}`, `&T{}`, `new(T)`) yields type refs, not
@@ -478,6 +481,12 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 if a.type == "identifier":
                     forward_cands.append((cname, crecv, j, txt(a)))
 
+        def defer_generic_site(operand, type_name):
+            # Only the deep pass can corroborate this against sibling declarations and SCIP.
+            site = callee_site(operand, type_names, value_names)
+            if site is not None:
+                deferred_generic_sites.append((*site, type_name))
+
         # Include lexical value bindings before classifying any ambiguous brackets.
         # Using a function-wide set is conservative across sibling blocks and literals.
         stack = [body]
@@ -505,7 +514,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 call_line = site[1] if site is not None else n.start_point[0] + 1
                 base = without_parens(fn)
                 if base is not None and base.type in ("index_expression", "index_list_expression"):
-                    fn = indexed_callee(base, type_names, value_names)
+                    fn = indexed_callee(base, type_names, value_names, defer=defer_generic_site)
                 if fn is not None and fn.type == "identifier":
                     name = txt(fn)
                     if name == "new":
@@ -664,8 +673,10 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         value_names.update(p.name for p in parameters(result) if p.name)
         if receiver is not None:
             value_names.add(receiver.name)
+        deferred_generic_sites: list[tuple[str, int, str]] = []
         calls, construct_refs, call_sites, routes, local_vars, subrouters, router_forwards = collect_calls(
-            fieldn(node, "body"), param_names, package_types | type_param_names(node), value_names)
+            fieldn(node, "body"), param_names, package_types | type_param_names(node), value_names,
+            deferred_generic_sites)
         ls, le = lines(node)
         refs = signature_refs(fieldn(node, "parameters"), result)
         refs.extend(construct_refs)
@@ -681,6 +692,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             router_forwards=router_forwards,
             local_vars=local_vars,
             call_sites=call_sites,
+            deferred_generic_sites=deferred_generic_sites,
             source=txt(node),
             doc=leading_comment(node, source),
             line_start=ls,

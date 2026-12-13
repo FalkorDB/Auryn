@@ -41,6 +41,16 @@ from auryn.core.instrument import phase
 logger = logging.getLogger(__name__)
 
 
+def _type_member_change(rel_type: str, from_label: str) -> str:
+    from auryn.core.embeddings.documents import TYPE_LABELS, TYPE_MEMBER_RELATIONS
+
+    if rel_type not in TYPE_MEMBER_RELATIONS or from_label not in TYPE_LABELS:
+        return ""
+    # Mutate the edge and invalidate the parent's vector in the same graph write.
+    # Keep the marker label so lexical search still sees the type while it is pending.
+    return "SET a._embedding_member_rev = coalesce(a._embedding_member_rev, 0) + 1, a.embedding = NULL "
+
+
 # ── value-level string interning ──────────────────────────────────────────────────────
 # FalkorDB's intern() stores one shared copy of a repeated string value. Measured caveat: it
 # only dedupes when the value is assigned ONCE via intern() and never stored plain first --
@@ -927,9 +937,11 @@ class GraphWriter:
         set_clause = " SET " + ", ".join(f"r.{k} = ${k}" for k in extra)
         params.update(extra)
 
+        invalidate = _type_member_change(edge.rel_type, edge.from_label)
+        on_create = f" ON CREATE {invalidate.rstrip()}" if invalidate else ""
         query = (
             f"MATCH (a:{edge.from_label} {{{from_clause}}}), (b:{edge.to_label} {{{to_clause}}}) "
-            f"MERGE (a)-[r:{edge.rel_type}]->(b){set_clause} "
+            f"MERGE (a)-[r:{edge.rel_type}]->(b){on_create}{set_clause} "
             "RETURN count(a)"
         )
         result = self._write(query, params)
@@ -998,6 +1010,8 @@ class GraphWriter:
         from_clause = ", ".join(f"{k}: row.from_key.{k}" for k in from_cols)
         to_clause = ", ".join(f"{k}: row.to_key.{k}" for k in to_cols)
         intern = _INTERN_EDGE_PROPS if _interning_enabled() else frozenset()
+        invalidate = _type_member_change(rel_type, from_label)
+        on_create = f" ON CREATE {invalidate.rstrip()}" if invalidate else ""
         for chunk in _chunked(edges, _WRITE_BATCH_SIZE):
             rows = []
             for e in chunk:
@@ -1011,7 +1025,7 @@ class GraphWriter:
             query = (
                 f"UNWIND $rows AS row "
                 f"MATCH (a:{from_label} {{{from_clause}}}), (b:{to_label} {{{to_clause}}}) "
-                f"MERGE (a)-[r:{rel_type}]->(b) SET r += row.plain{_intern_clause('r', rows)} "
+                f"MERGE (a)-[r:{rel_type}]->(b){on_create} SET r += row.plain{_intern_clause('r', rows)} "
                 "RETURN count(r)"
             )
             # Rows skipped as unstorable already got their own warning: don't blame them on endpoints.
@@ -1089,7 +1103,11 @@ class GraphWriter:
         to_params = {f"to_{k}": v for k, v in to_key.items()}
         from_clause = ", ".join(f"{k}: $from_{k}" for k in from_key)
         to_clause = ", ".join(f"{k}: $to_{k}" for k in to_key)
-        query = f"MATCH (a:{from_label} {{{from_clause}}})-[r:{rel_type}]->(b:{to_label} {{{to_clause}}}) DELETE r"
+        invalidate = _type_member_change(rel_type, from_label)
+        query = (
+            f"MATCH (a:{from_label} {{{from_clause}}})-[r:{rel_type}]->(b:{to_label} {{{to_clause}}}) "
+            f"{invalidate}DELETE r"
+        )
         self._write(query, {**from_params, **to_params})
 
     def delete_nodes(self, items: list[tuple[str, dict]]) -> None:
@@ -1118,12 +1136,13 @@ class GraphWriter:
             to_cols = list(pairs[0][1])
             from_clause = ", ".join(f"{k}: row.from_key.{k}" for k in from_cols)
             to_clause = ", ".join(f"{k}: row.to_key.{k}" for k in to_cols)
+            invalidate = _type_member_change(rel_type, from_label)
             for chunk in _chunked(pairs, _WRITE_BATCH_SIZE):
                 rows = [{"from_key": dict(from_key), "to_key": dict(to_key)} for from_key, to_key in chunk]
                 query = (
                     f"UNWIND $rows AS row "
                     f"MATCH (a:{from_label} {{{from_clause}}})-[r:{rel_type}]->(b:{to_label} {{{to_clause}}}) "
-                    "DELETE r"
+                    f"{invalidate}DELETE r"
                 )
                 self._write_rows(query, rows)
 
@@ -1257,7 +1276,12 @@ class GraphWriter:
     EMBEDDING_PROPERTY = "embedding"
     FULLTEXT_PROPERTIES = ("name", "doc")  # fields the lexical (full-text) ranker indexes
 
-    def write_embeddings(self, items: list[tuple[str, str, list[float], str | None]]) -> None:
+    def write_embeddings(
+        self,
+        items: list[tuple[str, str, list[float], str | None]],
+        *,
+        member_revisions: dict[tuple[str, str], int] | None = None,
+    ) -> int:
         """Attach vectors to existing nodes. `items` is (kind_label, node_id, vector, fingerprint)
         tuples; each node is matched by its own kind label + id (index-backed) and gains the shared
         marker label + `embedding` property. Grouped by kind label and batched (Cypher can't
@@ -1268,7 +1292,11 @@ class GraphWriter:
         concurrent resync re-merged it (new `_fingerprint`) and cleared its embedding -- the match
         fails and the now-stale vector is dropped rather than marking the node done, so it stays
         pending for the next pass. (Nodes written without a fingerprint, e.g. in tests, compare
-        '' = '' and still take the vector.)"""
+        '' = '' and still take the vector.) For type documents, also check the membership revision
+        captured before gathering edges, so a vector computed during a membership change stays pending.
+        Return the number of accepted writes."""
+        written = 0
+        guarded_labels = {label for label, _ in member_revisions} if member_revisions else set()
         by_label: dict[str, list[tuple[str, list[float], str | None]]] = defaultdict(list)
         for kind_label, node_id, vector, fingerprint in _skip_nul_keys(
             items, lambda item: ({"id": item[1]},), "embeddings"
@@ -1281,14 +1309,21 @@ class GraphWriter:
                 rows = [
                     {"id": nid, "vec": list(vec), "fp": _replace_nul(fp or "")} for nid, vec, fp in chunk
                 ]
+                member_guard = ""
+                if member_revisions and kind_label in guarded_labels:
+                    for row, (node_id, _, _) in zip(rows, chunk):
+                        row["rev"] = member_revisions.get((kind_label, node_id), -1)
+                    member_guard = "AND (row.rev = -1 OR coalesce(n._embedding_member_rev, 0) = row.rev) "
                 query = (
                     f"UNWIND $rows AS row MATCH (n:{kind_label} {{id: row.id}}) "
                     "WHERE coalesce(n._fingerprint, '') = row.fp "
-                    f"SET n:{self.SHARED_EMBEDDING_LABEL}, n.{self.EMBEDDING_PROPERTY} = vecf32(row.vec)"
+                    f"{member_guard}SET n:{self.SHARED_EMBEDDING_LABEL}, n.{self.EMBEDDING_PROPERTY} = vecf32(row.vec) "
+                    "RETURN count(n)"
                 )
                 # No NUL can be left in these rows (NUL ids skipped above, fp replaced just above), so
                 # skip the walk over the vectors (~60ms per 500x768d batch otherwise).
-                self._write_rows(query, rows, replace_nul=False)
+                written += self._write_rows(query, rows, replace_nul=False)
+        return written
 
     def clear_embeddings(self, items: list[tuple[str, str]]) -> None:
         """Remove the vector + marker label from nodes so the embed worker re-embeds them -- used

@@ -146,6 +146,7 @@ def callable_locations(raw_files: list[RawFile], project_id: str):
     pid_of_path: dict[str, str] = {}
     pkey_of_path: dict[str, str] = {}
     type_id_by_pkey_name: dict[tuple[str, str], str] = {}
+    package_type_names: set[tuple[str, str, str]] = set()
     for rf in raw_files:
         if not rf.package:
             continue
@@ -155,6 +156,7 @@ def callable_locations(raw_files: list[RawFile], project_id: str):
         pkey_of_path[rf.path] = pkey
         for rt in rf.types:  # first-wins (setdefault), matching _resolve's type_by_import_path
             type_id_by_pkey_name.setdefault((pkey, rt.name), ids.type_id(pid, rt.kind, rt.name, rt.type_parameters))
+            package_type_names.add((pkey, rf.package, rt.name))
 
     out = []
     for rf in raw_files:
@@ -170,9 +172,11 @@ def callable_locations(raw_files: list[RawFile], project_id: str):
                 if owner_tid is None:  # receiver type not a project type (shouldn't happen in valid Go)
                     continue
                 cid, label = ids.method_id(owner_tid, rfn.name, ptypes), "Method"
+            sites = set(rfn.call_sites)
+            sites.update((name, line) for name, line, type_arg in rfn.deferred_generic_sites
+                         if (pkey, rf.package, type_arg) in package_type_names)
             out.append(CallableLocation(cid, label, rel, rfn.line_start, rfn.line_end, rfn.name,
-                                        frozenset(name for name, _ in rfn.call_sites),
-                                        frozenset(rfn.call_sites)))
+                                        frozenset(name for name, _ in sites), frozenset(sites)))
         # Interface method specs -> flagged locations, so a call through an interface-typed receiver
         # deep-resolves to the interface method (gRPC client dispatch). Id matches _emit_type's.
         for rt in rf.types:
