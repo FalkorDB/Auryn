@@ -111,12 +111,12 @@ def _method_source(graph, name: str) -> str:
 # -- snapshot: a canonical, order-independent representation of the WHOLE graph -------------
 
 def _canon_props(props: dict) -> tuple:
-    # Drop the write-time `_fingerprint` (a hash of the real props -- not part of the logical
-    # graph). Every remaining value the Ruby ingestor emits is a plain scalar (str/int/bool) or a
+    # Exclude write-time bookkeeping, including the embedding membership revision.
+    # Every remaining value the Ruby ingestor emits is a plain scalar (str/int/bool) or a
     # list of ints (a CALLS edge's `lines`), so a sorted tuple of (key, value) pairs -- lists as
     # tuples -- is hashable and fully determines the props.
     return tuple(sorted((k, tuple(v) if isinstance(v, list) else v) for k, v in props.items()
-                        if k != "_fingerprint"))
+                        if k not in {"_fingerprint", "_embedding_member_rev"}))
 
 
 def _snapshot(graph):
