@@ -451,8 +451,9 @@ def read_past_tests(
     ascending key order, after `cursor` (None: the first read, exactly the answer's usual query);
     `classify(nodes)` turns them into (item, is_test) pairs. Returns the kept items and how many
     tests were hidden. One read is the usual case. Another follows only when tests are hidden, the
-    read came back full, and fewer than `limit` items were kept -- a flood of test matches ahead of
-    the real symbol -- and at most LOCATE_MAX_READS reads are made in all, so the cost stays bounded."""
+    read came back full, and it kept NOTHING -- a flood of test matches ahead of the real symbol
+    would otherwise answer empty. A partial answer stands (its "N in tests hidden" note says why),
+    and at most LOCATE_MAX_READS reads are made in all, so the cost stays bounded."""
     kept: list[Any] = []
     hidden, cursor = 0, None
     for _ in range(LOCATE_MAX_READS):
@@ -462,7 +463,7 @@ def read_past_tests(
                 hidden += 1
             else:
                 kept.append(item)
-        if include_tests or len(kept) >= limit or len(rows) < size:
+        if include_tests or kept or len(rows) < size:
             break
         cursor = max(key for _node, key in rows)
     return kept, hidden

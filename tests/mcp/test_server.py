@@ -131,6 +131,34 @@ def test_locate_filters_tests_before_applying_limit(falkordb_connection, graph, 
     assert result["properties"]["file_path"] == "tests/probe.rs"
 
 
+def test_locate_partial_answer_is_one_read(falkordb_connection, graph, monkeypatch):
+    # The first read keeps one production `probe` among 100 tests: that partial answer stands (its
+    # note says tests were hidden) -- no second read for the production `probe` behind the flood.
+    import falkordb
+
+    graph.query("CREATE (:File {id:'early-file', path:'src/early.rs'})"
+                "-[:DEFINES]->(:Function {id:'early-probe', name:'probe'})")
+    _seed_probe_flood(graph, 105)
+    name_reads = []
+    ro_query = falkordb.Graph.ro_query
+
+    def counting(self, q, *a, **kw):
+        if "CONTAINS toLower($q)" in q:
+            name_reads.append(q)
+        return ro_query(self, q, *a, **kw)
+
+    monkeypatch.setattr(falkordb.Graph, "ro_query", counting)
+    server = create_server(falkordb_connection, graph.name)
+    params = {"name": "probe", "kind": "Function", "limit": 2}
+
+    hidden = _call_tool(server, "locate", {**params, "format": "json"})
+    assert [n["id"] for n in hidden.structured_content["results"]] == ["early-probe"]
+    assert len(name_reads) == 1
+    text = _call_tool(server, "locate", params).content[0].text
+    assert "src/early.rs" in text and "src/probe.rs" not in text and "99 in tests hidden" in text
+    assert len(name_reads) == 2
+
+
 def test_locate_reads_past_tests_a_bounded_number_of_times(falkordb_connection, graph, monkeypatch):
     # The read-on is capped (LOCATE_MAX_READS): past the cap the answer stays empty rather than
     # scanning on, on both answers.
