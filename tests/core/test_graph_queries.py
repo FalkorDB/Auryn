@@ -871,3 +871,32 @@ class TestRunReadQueryTabular:
         # tabular view carries both the (compacted) node and the scalar, keyed by column
         assert res["rows"][0]["name"] == "charge"
         assert res["rows"][0]["n"]["id"] == "f1"
+
+
+def test_read_past_tests_restarts_in_order_after_an_unordered_first_read():
+    # An unordered first read is an arbitrary subset: its highest key bounds nothing, so a production
+    # symbol with a LOWER id than every test it returned must still be found. Reading on restarts in key
+    # order (cursor ()) instead of continuing after the highest key seen (CodeRabbit, #1013).
+    from auryn.core import graph_queries as gq
+
+    nodes = {1: "prod", **{i: f"test{i}" for i in range(2, 12)}}
+    cursors = []
+
+    def read(cursor, size):
+        cursors.append(cursor)
+        if cursor is None:  # unordered: the engine happened to return the high-id tests
+            return [(nodes[i], (i,)) for i in range(11, 11 - size, -1)]
+        after = cursor[0] if cursor else 0
+        return [(nodes[i], (i,)) for i in sorted(nodes) if i > after][:size]
+
+    def classify(batch):
+        return [(n, n.startswith("test")) for n in batch]
+
+    kept, _ = gq.read_past_tests(read, classify, limit=1, size=3, include_tests=False, first_ordered=False)
+    assert kept == ["prod"]
+    assert cursors == [None, ()]
+
+    cursors.clear()  # an ordered first read continues after its highest key
+    kept, _ = gq.read_past_tests(lambda c, s: [(nodes[i], (i,)) for i in sorted(nodes) if i > (c[0] if c else 0)][:s],
+                                 classify, limit=1, size=3, include_tests=False)
+    assert kept == ["prod"]

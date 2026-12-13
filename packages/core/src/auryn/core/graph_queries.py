@@ -445,7 +445,7 @@ def locate_candidates(limit: int) -> int:
 def read_past_tests(
     read: Callable[[tuple | None, int], list[tuple[Any, tuple]]],
     classify: Callable[[list[Any]], list[tuple[Any, bool]]],
-    limit: int, size: int, *, include_tests: bool,
+    limit: int, size: int, *, include_tests: bool, first_ordered: bool = True,
 ) -> tuple[list[Any], int]:
     """The page loop both `locate` answers share. `read(cursor, size)` returns (node, key) rows in
     ascending key order, after `cursor` (None: the first read, exactly the answer's usual query);
@@ -465,7 +465,8 @@ def read_past_tests(
                 kept.append(item)
         if include_tests or kept or len(rows) < size:
             break
-        cursor = max(key for _node, key in rows)
+        # after an unordered first read its highest key bounds nothing: restart in key order (`()`)
+        cursor = max(key for _node, key in rows) if (cursor is not None or first_ordered) else ()
     return kept, hidden
 
 
@@ -480,9 +481,9 @@ def locate_nodes(
     the limit applies, reading past them as the text answer does (read_past_tests)."""
 
     def read(cursor: tuple | None, size: int) -> list[tuple[Node, tuple]]:
-        # The first read is unordered, so its LIMIT stops the scan early; a scan yields nodes in id
-        # order, so a later read continues after the highest id seen, in an explicit id order.
-        page = "" if cursor is None else "AND id(n) > $after"
+        # The first read is unordered, so its LIMIT stops the scan early. An unordered LIMIT is an
+        # arbitrary subset, so reading on restarts in id order (cursor `()`) and pages from there.
+        page = "AND id(n) > $after" if cursor else ""
         order = "" if cursor is None else "ORDER BY id(n)"
         rows = graph.ro_query(
             f"""
@@ -508,7 +509,8 @@ def locate_nodes(
 
     try:
         size = limit if include_tests else locate_candidates(limit)
-        nodes, _hidden = read_past_tests(read, classify, limit, size, include_tests=include_tests)
+        nodes, _hidden = read_past_tests(read, classify, limit, size, include_tests=include_tests,
+                                         first_ordered=False)
     except Exception as exc:
         # A never-written graph key (fresh install) -- RO_QUERY rejects it ("empty key"); locate-first
         # must come back empty, not error, so the agent reaches auryn_status. ANY OTHER failure (a
