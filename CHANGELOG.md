@@ -195,6 +195,7 @@ All notable changes to Auryn are documented here. The format is based on
   `mcp__auryn__*` after `auryn install` and `mcp__plugin_auryn_auryn__*` from the plugin.
 
 ### Fixed
+- **Go deep calls:** Retain calls with explicit type arguments declared in another file of the same package.
 - **The local database starts again when its store is large.** A store that takes more than 5s to
   load (a 400 MB store takes ~18s) made every start fail: redis-py 8 lowered
   its default socket timeout to 5s, and the server is silent while FalkorDB decodes a graph. The
