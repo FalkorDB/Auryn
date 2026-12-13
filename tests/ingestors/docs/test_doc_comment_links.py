@@ -5,6 +5,8 @@ Through the real ingest endpoint. Needs FalkorDB and every language plugin."""
 
 from __future__ import annotations
 
+import pytest
+
 from auryn.core import graph_queries as gq
 from auryn.core import ingest
 from auryn.core.graph_client import GraphWriter
@@ -402,6 +404,206 @@ def test_an_explicit_signature_with_no_matching_overload_stays_unresolved(graph,
                        "RETURN t.id, r.resolution", {"id": open_id}).result_set
     assert not any(r[0].endswith("close(String)") for r in rows)
     assert not any(r[1] == "member" for r in rows)
+
+
+def _link_targets(graph, src_id):
+    """Each doc link of one symbol as (text, resolution, target id after its package)."""
+    rows = graph.query("MATCH (s {id: $id})-[r:MENTIONS]->(t) WHERE r.via = 'doc_link' "
+                       "RETURN r.text, r.resolution, t.id", {"id": src_id}).result_set
+    return sorted((text, how, tid.split("://", 1)[-1].split("/package/")[-1]) for text, how, tid in rows)
+
+
+_SHADOWED_LIST = {
+    "src/main/java/util/List.java": "package util;\n\npublic class List {}\n",
+    "src/main/java/shadow/java/util/List.java": "package shadow.java.util;\n\npublic class List {}\n",
+    "src/main/java/c/Other.java": """package c;
+
+import java.util.List;
+
+public class Other {
+    /** The library's {@link List}. */
+    public void run() {}
+}
+""",
+}
+
+
+def test_a_single_type_import_names_its_exact_type_or_its_placeholder(graph, tmp_path):
+    """`import java.util.List` names the JDK's List: a project `util.List` and `shadow.java.util.List` end
+    the same way, but neither is it, so the link keeps the placeholder named by the full path."""
+    _ingest(graph, tmp_path, _SHADOWED_LIST)
+    ((run, _),) = _documented(graph, "run", "class.other")
+    assert _link_targets(graph, run) == [("List", "placeholder", "doc/acme/java.util.List")]
+
+
+def test_a_single_type_import_links_the_exact_type_when_it_is_indexed(graph, tmp_path):
+    _ingest(graph, tmp_path, {**_SHADOWED_LIST,
+                              "src/main/java/java/util/List.java": "package java.util;\n\npublic class List {}\n"})
+    ((run, _),) = _documented(graph, "run", "class.other")
+    assert _link_targets(graph, run) == [("List", "qualified", "java.util.class.list")]
+
+
+_IMPORTED_HELPER = {
+    "src/main/java/com/acme/tools/Helper.java": "package com.acme.tools;\n\npublic class Helper {\n"
+                                                "    public void close() {}\n}\n",
+    "src/main/java/com/acme/app/Use.java": "package com.acme.app;\n\nimport com.acme.tools.Helper;\n\n"
+                                           "public class Use {\n"
+                                           "    /** Uses {@link Helper} and {@link Helper#close()}. */\n"
+                                           "    public void run() {}\n}\n",
+}
+
+
+def test_an_imported_type_and_its_member_both_link_on_the_graph(graph, tmp_path):
+    _ingest(graph, tmp_path, _IMPORTED_HELPER)
+    ((run, _),) = _documented(graph, "run", "use")
+    assert _link_targets(graph, run) == [
+        ("Helper", "qualified", "com.acme.tools.class.helper"),
+        ("Helper#close()", "qualified", "com.acme.tools.class.helper.method.close()")]
+
+
+_OWN_CHILD = {
+    "src/main/java/own/Base.java": "package own;\n\npublic class Base {\n    public void close() {}\n}\n",
+    "src/main/java/own/Child.java": "package own;\n\npublic class Child extends Base {}\n",
+    "src/main/java/app/Use.java": "package app;\n\nimport other.Child;\n\npublic class Use {\n"
+                                  "    /** See {@link Child#close()}. */\n    public void run() {}\n}\n",
+}
+
+
+def test_a_member_of_an_imported_type_is_not_a_same_named_type_s_inherited_member(graph, tmp_path):
+    """`other.Child` is imported and not indexed: `own.Child extends Base` has the `close()` the link wants,
+    but it is not the imported type, so the link keeps its placeholder."""
+    _ingest(graph, tmp_path, _OWN_CHILD)
+    ((run, _),) = _documented(graph, "run", "use")
+    assert _link_targets(graph, run) == [("Child#close()", "placeholder", "doc/acme/other.Child.close")]
+
+
+def test_an_imported_type_s_inherited_overload_links_to_the_declaration(graph, tmp_path):
+    _ingest(graph, tmp_path, {
+        "src/main/java/other/Base.java": "package other;\n\npublic class Base {\n    public void close(int id) {}\n\n"
+                                         "    public void close(String reason) {}\n}\n",
+        "src/main/java/other/Child.java": "package other;\n\npublic class Child extends Base {}\n",
+        "src/main/java/app/Use.java": "package app;\n\nimport other.Child;\n\npublic class Use {\n"
+                                      "    /** See {@link Child#close(int)} and {@link Child#close(boolean)}. */\n"
+                                      "    public void run() {}\n}\n",
+    })
+    ((run, _),) = _documented(graph, "run", "use")
+    assert _link_targets(graph, run) == [
+        ("Child#close(boolean)", "placeholder", "doc/acme/other.Child.close"),
+        ("Child#close(int)", "qualified", "other.class.base.method.close(int)")]
+
+
+_NESTED = {
+    "src/main/java/com/acme/tools/Outer.java": "package com.acme.tools;\n\npublic class Outer {\n"
+                                               "    public static class Inner {\n"
+                                               "        public void close() {}\n    }\n}\n",
+}
+
+
+def test_a_nested_type_imported_by_its_outer_path_links_it_and_its_member(graph, tmp_path):
+    """`import com.acme.tools.Outer.Inner` names the nested Inner: stored as `com.acme.tools.Inner`, its
+    qualified name spells no Outer, yet its `close()` is what `Inner#close()` means."""
+    _ingest(graph, tmp_path, {**_NESTED, "src/main/java/com/acme/app/Use.java":
+                              "package com.acme.app;\n\nimport com.acme.tools.Outer.Inner;\n\npublic class Use {\n"
+                              "    /** Uses {@link Inner} and {@link Inner#close()}. */\n"
+                              "    public void run() {}\n}\n"})
+    ((run, _),) = _documented(graph, "run", "use")
+    assert _link_targets(graph, run) == [
+        ("Inner", "qualified", "com.acme.tools.class.outer.class.inner"),
+        ("Inner#close()", "qualified", "com.acme.tools.class.outer.class.inner.method.close()")]
+
+
+def test_a_nested_type_is_no_top_level_type_of_its_simple_import(graph, tmp_path):
+    """`import com.acme.tools.Inner` names a top-level Inner, and there is none: the nested Inner (whose
+    qualified name also reads `com.acme.tools.Inner`) and its `close()` are not what the link means."""
+    _ingest(graph, tmp_path, {**_NESTED, "src/main/java/com/acme/app/Use.java":
+                              "package com.acme.app;\n\nimport com.acme.tools.Inner;\n\npublic class Use {\n"
+                              "    /** Uses {@link Inner} and {@link Inner#close()}. */\n"
+                              "    public void run() {}\n}\n"})
+    ((run, _),) = _documented(graph, "run", "use")
+    assert _link_targets(graph, run) == [
+        ("Inner", "placeholder", "doc/acme/com.acme.tools.Inner"),
+        ("Inner#close()", "placeholder", "doc/acme/com.acme.tools.Inner.close")]
+
+
+_BUILDER_OPTIONS = {
+    "src/main/java/api/Builder.java": "package api;\n\npublic class Builder {\n    public static class Options {\n"
+                                      "        public void close() {}\n    }\n}\n",
+    "src/main/java/api/Legacy.java": "package api;\n\npublic class Legacy {\n    public static class Builder {\n"
+                                     "        public static class Options {\n            public void close() {}\n"
+                                     "        }\n    }\n}\n",
+    "src/main/java/app/Use.java": "package app;\n\nimport api.Builder.Options;\n\npublic class Use {\n"
+                                  "    /** Uses {@link Options} and {@link Options#close()}. */\n"
+                                  "    public void run() {}\n}\n",
+}
+
+
+def test_a_partial_enclosing_path_is_no_exact_nested_type(graph, tmp_path):
+    """`import api.Builder.Options` names Builder's Options. `Legacy.Builder.Options` is stored under the same
+    package and the same `Builder`, but its path is not the import's: only the intended type and its close()
+    link, and the decoy's ids never appear."""
+    _ingest(graph, tmp_path, _BUILDER_OPTIONS)
+    ((run, _),) = _documented(graph, "run", "use")
+    assert _link_targets(graph, run) == [
+        ("Options", "qualified", "api.class.builder.class.options"),
+        ("Options#close()", "qualified", "api.class.builder.class.options.method.close()")]
+
+
+def test_a_partial_enclosing_path_alone_stays_a_placeholder(graph, tmp_path):
+    """Only the decoy `Legacy.Builder.Options` is indexed: the import's `api.Builder.Options` is not it, so
+    both links keep their placeholders and name no decoy id."""
+    _ingest(graph, tmp_path, {k: v for k, v in _BUILDER_OPTIONS.items() if "Legacy" in k or "Use" in k})
+    ((run, _),) = _documented(graph, "run", "use")
+    assert _link_targets(graph, run) == [
+        ("Options", "placeholder", "doc/acme/api.Builder.Options"),
+        ("Options#close()", "placeholder", "doc/acme/api.Builder.Options.close")]
+
+
+def _package_files(pkg, decoy, imported):
+    """`pkg.Builder.Options` with a Use class importing `imported`; `decoy` adds a same-named top-level
+    `Options` in another package (`other_package`) or a partial `Legacy.Builder.Options` (`partial`)."""
+    path = pkg.replace(".", "/")
+    files = {
+        f"src/main/java/{path}/Builder.java": f"package {pkg};\n\npublic class Builder {{\n"
+                                              "    public static class Options {\n        public void close() {}\n"
+                                              "    }\n}\n",
+        "src/main/java/app/Use.java": f"package app;\n\nimport {imported};\n\npublic class Use {{\n"
+                                      "    /** Uses {@link Options} and {@link Options#close()}. */\n"
+                                      "    public void run() {}\n}\n",
+    }
+    if decoy == "other_package":
+        files[f"src/main/java/{path}/legacy/Options.java"] = (
+            f"package {pkg}.legacy;\n\npublic class Options {{\n    public void close() {{}}\n}}\n")
+    if decoy == "partial":
+        files[f"src/main/java/{path}/Legacy.java"] = (
+            f"package {pkg};\n\npublic class Legacy {{\n    public static class Builder {{\n"
+            "        public static class Options {\n            public void close() {}\n        }\n    }\n}\n")
+    return files
+
+
+_PACKAGES = ["api", "com.acme.platform.orders.api"]
+_DECOYS = [None, "other_package", "partial"]
+
+
+@pytest.mark.parametrize("decoy", _DECOYS)
+@pytest.mark.parametrize("pkg", _PACKAGES)
+def test_a_nested_type_imported_by_its_exact_path_links_it_and_its_member_in_any_package(graph, tmp_path, pkg, decoy):
+    _ingest(graph, tmp_path, _package_files(pkg, decoy, f"{pkg}.Builder.Options"))
+    ((run, _),) = _documented(graph, "run", "use")
+    assert _link_targets(graph, run) == [
+        ("Options", "qualified", f"{pkg}.class.builder.class.options"),
+        ("Options#close()", "qualified", f"{pkg}.class.builder.class.options.method.close()")]
+
+
+@pytest.mark.parametrize("decoy", _DECOYS)
+@pytest.mark.parametrize("pkg", _PACKAGES)
+def test_a_top_level_import_names_no_nested_type_in_any_package(graph, tmp_path, pkg, decoy):
+    """`import pkg.Options` names a top-level Options, and there is none: `Builder.Options` and its `close()`
+    are not what it means, with or without a same-named type elsewhere."""
+    _ingest(graph, tmp_path, _package_files(pkg, decoy, f"{pkg}.Options"))
+    ((run, _),) = _documented(graph, "run", "use")
+    assert _link_targets(graph, run) == [
+        ("Options", "placeholder", f"doc/acme/{pkg}.Options"),
+        ("Options#close()", "placeholder", f"doc/acme/{pkg}.Options.close")]
 
 
 def test_a_macro_link_names_only_a_macro(graph, tmp_path):

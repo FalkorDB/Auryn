@@ -46,6 +46,7 @@ from __future__ import annotations
 import functools
 import math
 import re
+from collections import defaultdict
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import NamedTuple
@@ -55,7 +56,7 @@ from auryn.core import comments
 from auryn.core import compact as cx
 from auryn.core import graph_queries as gq
 from auryn.core.embeddings.documents import CONTAINER_LABELS
-from auryn.core.graph_client import GraphWriter
+from auryn.core.graph_client import GraphWriter, _owned_by
 from auryn.core.registry import discover_git_languages
 
 DEFAULT_BUDGET = 4500  # tokens (~18K characters)
@@ -128,30 +129,46 @@ class Disk:
     """The files a graph's paths point to, read once per answer. `roots` are the directories a
     repo-relative path is tried under, in order. A path is read only where it lands inside its root once
     `..` and symlinks are followed, so a graph path never reads a file outside the checkout. With `owners`
-    (project name -> the root its checkout is under) and the graph's Project ids, a node's path is read
-    under its own project's root only: two repos of a graph can share a path, and another repo's file is
-    never this one's, however alike. A project with no root of its own reads from the roots no project
-    owns (the agent's own, unregistered), or from none. Without `owners`, each root that has the path gives
-    a copy."""
+    (Project id -> the root of the checkout that holds it, see owners_of) and the graph's Project ids, a
+    node's path is read under its own project's root only: two repos of a graph can share a path, and
+    another repo's file is never this one's, however alike. `claimed` are the roots of the checkouts
+    registered to the graph. A node whose project has no checkout here, or whose project is not known
+    (`projects` None: the lookup failed), reads from no root. The roots no checkout is registered to (the
+    agent's own, unregistered) serve only a graph with one Project -- or none, and one root -- never another
+    project of a graph with several: an unregistered checkout is not any project's unless its repo identity
+    says so (see owners_of). A lone Project with no repo identity stored (`identified` lacks it) may still be
+    the agent's own checkout; one whose stored repo_uri names another checkout is never served by it.
+    Without `owners`, each root that has the path gives a copy."""
 
-    def __init__(self, roots, owners=None, projects=()):
+    def __init__(self, roots, owners=None, projects=None, claimed=(), identified=()):
         self.roots = [Path(r) for r in dict.fromkeys(str(r) for r in roots if r)]
-        self.owners = {name: Path(r) for name, r in (owners or {}).items()}
-        self.projects = sorted(projects, key=len, reverse=True)  # Project ids, the longest (innermost) first
+        self.owners = None if owners is None else {pid: Path(r) for pid, r in owners.items()}
+        self.projects = None if projects is None else sorted(projects, key=len, reverse=True)  # innermost first
+        self.claimed = {Path(r) for r in claimed}
+        self.identified = set(identified)  # the Project ids whose repo_uri is stored
         self._files: dict[tuple[str, tuple[Path, ...]], list[list[str]]] = {}
 
+    def holds(self, owner: str | None) -> bool:
+        """Whether a checkout here is known to hold `owner`'s files (always, without ownership information)."""
+        return self.owners is None or (owner is not None and owner in self.owners)
+
+    def _unclaimed(self) -> list[Path]:
+        return [r for r in self.roots if r not in self.claimed]
+
     def roots_of(self, node_id: str | None = None) -> list[Path]:
-        """The roots `node_id`'s file is read under: its project's, when the graph says which project it is."""
-        if not self.owners or not node_id:
+        """The roots `node_id`'s file is read under: the checkout that holds its project, when the graph says
+        which project it is (the most specific one, at a `/` or `.` boundary) and one is known."""
+        if self.owners is None:
             return self.roots
-        project = next((p for p in self.projects if node_id == p or node_id.startswith(p + "/")), None)
-        if project is None:
-            return self.roots
-        own = self.owners.get(project.split("://", 1)[-1].rsplit("/", 1)[-1])  # `csharp://<solution>/<name>`
-        if own is not None:
-            return [own]
-        owned = set(self.owners.values())
-        return [r for r in self.roots if r not in owned]
+        if self.projects is None:  # the graph's Projects could not be read: no node's project is known
+            return []
+        if not self.projects:  # a graph with no Project node: its one checkout here, else the unregistered ones
+            return self.roots if len(self.roots) == 1 else self._unclaimed()
+        project = next((p for p in self.projects if node_id and _owned_by(node_id, (p,))), None)
+        if project is not None and project in self.owners:
+            return [self.owners[project]]
+        lone = len(self.projects) == 1 and self.projects[0] not in self.identified
+        return self._unclaimed() if lone else []
 
     def copies(self, path: str, node_id: str | None = None) -> list[list[str]]:
         """Each copy of `path` under the roots of `node_id` (see roots_of), in root order."""
@@ -175,17 +192,77 @@ class Disk:
         return found
 
 
-def _project_ids(graph) -> list[str]:
+@dataclass(frozen=True)
+class Checkout:
+    """A checkout of the graph here: its root, the project names it is registered as (the names its ingest
+    gave its projects; none for a checkout nobody registered), and the repo identities a Project's `repo_uri`
+    may name it by: its path, a linked worktree's and its main checkout's, and their origin remote."""
+
+    root: str
+    names: frozenset[str] = frozenset()
+    repo_ids: frozenset[str] = frozenset()
+
+
+def owners_of(projects: list[tuple[str, str, str | None]], checkouts: list[Checkout]) -> dict[str, str]:
+    """The root of the one checkout that holds each Project id, from (id, name, repo_uri) of each Project. A
+    checkout holds the Projects named as it is registered -- one per language, `python://a` and `docs://a` --
+    and a Project whose `repo_uri` names another checkout is none of its. A Project two checkouts could hold,
+    or two Projects of one language and name that one checkout could hold (C#: `csharp://One/Core` and
+    `csharp://Two/Core`), is held by neither: nothing is guessed from the files or the order of registration.
+    A checkout nobody registered holds only the Project whose `repo_uri` names it alone: its identity, not its
+    name, is what says so."""
+    by_name: dict[str, list[tuple[str, str | None]]] = defaultdict(list)
+    for pid, name, uri in projects:
+        by_name[name].append((pid, uri))
+    holders: dict[str, list[Checkout]] = defaultdict(list)
+    for checkout in checkouts:
+        for name in checkout.names:
+            holders[name].append(checkout)
+    held: dict[tuple[str, str], list[tuple[str, bool]]] = defaultdict(list)  # (root, language) -> (id, by repo_uri)
+    for name, found in holders.items():
+        for pid, uri in by_name.get(name, ()):
+            targets = (found if len(found) == 1 else []) if uri is None else [c for c in found if uri in c.repo_ids]
+            if len(targets) == 1:
+                held[(targets[0].root, pid.split("://", 1)[0])].append((pid, uri is not None))
+    for pid, _name, uri in projects:
+        targets = [c for c in checkouts if uri is not None and uri in c.repo_ids]
+        if len(targets) == 1 and not targets[0].names:
+            held[(targets[0].root, pid.split("://", 1)[0])].append((pid, True))
+    owners: dict[str, str] = {}
+    for (root, _language), ids in held.items():
+        exact = [pid for pid, by_uri in ids if by_uri] or [pid for pid, _by_uri in ids]
+        if len(exact) == 1:
+            owners[exact[0]] = root
+    return owners
+
+
+def _projects(graph) -> list[tuple[str, str, str | None]] | None:
+    """Each Project node as (id, name, repo_uri); the name is the id's last segment when it has none. None when
+    the graph could not be read: then no node's project is known."""
     try:
-        return [str(r[0]) for r in graph.ro_query("MATCH (p:Project) RETURN p.id",
-                                                  timeout=gq.DEFAULT_QUERY_TIMEOUT_MS).result_set]
+        rows = graph.ro_query("MATCH (p:Project) RETURN p.id, p.name, p.repo_uri",
+                              timeout=gq.DEFAULT_QUERY_TIMEOUT_MS).result_set
     except Exception:
-        return []  # each node's file is then read under every root, as without owners
+        return None
+    return [(str(pid), str(name or str(pid).split("://", 1)[-1].rsplit("/", 1)[-1]), str(uri) if uri else None)
+            for pid, name, uri in rows]
 
 
-def explore(graph, query: str, budget: int | None = None, roots=(), owners=None) -> str:
+def _disk(graph, roots, checkouts) -> Disk:
+    """The disk the graph's files are read from: each root a copy when `checkouts` is None (no ownership known),
+    else each Project's files from the one checkout that holds it (see owners_of and Disk)."""
+    if checkouts is None:
+        return Disk(roots)
+    projects = _projects(graph)
+    owners = owners_of(projects, checkouts) if projects is not None else {}
+    return Disk(roots, owners, None if projects is None else [pid for pid, _name, _uri in projects],
+                claimed=[c.root for c in checkouts if c.names],
+                identified=[] if projects is None else [pid for pid, _name, uri in projects if uri])
+
+
+def explore(graph, query: str, budget: int | None = None, roots=(), checkouts=None) -> str:
     """The explore answer for `query`: the compact map, then the source of what it names. `roots` and
-    `owners` say where the graph's files are on disk (see Disk)."""
+    `checkouts` say where the graph's files are on disk (see Checkout and Disk)."""
     try:
         empty = not graph.ro_query("MATCH (n:Entity) RETURN 1 LIMIT 1", timeout=gq.DEFAULT_QUERY_TIMEOUT_MS).result_set
     except Exception as e:
@@ -197,7 +274,7 @@ def explore(graph, query: str, budget: int | None = None, roots=(), owners=None)
                 "(the user can index it with `auryn ingest`)")
     total = min(_MAX_CHARS, cx.budget_chars(budget or DEFAULT_BUDGET))
     map_tokens = max(cx.MIN_BUDGET, min(_MAP_MAX_CHARS, total // 4) // cx.CHARS_PER_TOKEN)
-    disk = Disk(roots, owners, _project_ids(graph) if owners else ())
+    disk = _disk(graph, roots, checkouts)
     named = _named_file(graph, query)
     if named is not None:
         return _file_answer(graph, *named, disk, total, map_tokens)
@@ -793,14 +870,15 @@ def _named_file(graph, query: str) -> tuple[str, str | None] | None:
             continue
         try:
             # A symbol's `file_path`, or the `path` of a File node (Java, Go and Rust keep it there), with
-            # its project: the longest Project id its own id starts with (`python://demo`, and for C#
-            # `csharp://<solution>/<project>`, whose file paths are each relative to their project).
+            # its project: the longest Project id its own id continues at a `/` or `.` (`python://demo`, and for
+            # C# `csharp://<solution>/<project>`, whose file paths are each relative to their project).
             rows = graph.ro_query(
                 "MATCH (p:Project) WITH collect(p.id) AS projects "
                 "MATCH (n:Entity) WITH projects, n, coalesce(n.file_path, CASE WHEN n:File THEN n.path END) AS fp "
                 "WHERE fp = $p OR fp ENDS WITH $tail "
                 "RETURN DISTINCT fp, reduce(own = '', x IN projects | "
-                "CASE WHEN n.id STARTS WITH x + '/' AND size(x) > size(own) THEN x ELSE own END) LIMIT 2",
+                "CASE WHEN (n.id STARTS WITH x + '/' OR n.id STARTS WITH x + '.') AND size(x) > size(own) "
+                "THEN x ELSE own END) LIMIT 2",
                 {"p": tok, "tail": "/" + tok}, timeout=gq.DEFAULT_QUERY_TIMEOUT_MS,
             ).result_set
         except Exception:
@@ -870,6 +948,8 @@ def _file_source(path: str, owner: str | None, hits: list[cx.Hit], disk: Disk, r
     """The file's current source, numbered as Read numbers it, cut to the room."""
     copies = disk.copies(path, owner)
     if not copies:
+        if owner is not None and not disk.holds(owner):
+            return f"source: {path} is in {owner}, whose checkout is not known here -- Read it where it lives"
         return f"source: {path} is in the graph but not on disk here -- Read it where it lives"
     lines = _graph_copy(path, hits, copies, len(disk.roots_of(owner)) > 1)
     if lines is None:

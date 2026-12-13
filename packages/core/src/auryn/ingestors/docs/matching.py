@@ -132,6 +132,11 @@ class Containers:
     chains: dict[str, list[tuple[str, ...]]] = field(default_factory=lambda: defaultdict(list))
     # A type -> each type that inherits from it (filled by doc_links, any depth): its id -> (name, depth).
     heirs: dict[str, dict[str, tuple[str, int]]] = field(default_factory=lambda: defaultdict(dict))
+    # A type -> the names of the types enclosing it, outermost first, one tuple per containment path (filled
+    # by doc_links for the types a whole-path import names).
+    enclosing: dict[str, set[tuple[str, ...]]] = field(default_factory=lambda: defaultdict(set))
+    # The types whose enclosing chain stopped short of a package (another container, a cycle, the depth limit).
+    unproven: set[str] = field(default_factory=set)
     labels: dict[str, str] = field(default_factory=dict)  # each container's label
     # The chains that start at a code container, not at the project node: the project carries the repo's
     # name, which may be a package's too (a `pydantic` repo above its `pydantic_core` package).

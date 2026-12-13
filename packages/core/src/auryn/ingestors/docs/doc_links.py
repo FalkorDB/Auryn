@@ -59,6 +59,10 @@ _SHARED_DOC_LANGUAGES = (frozenset({"java", "kotlin"}), frozenset({"c", "cpp", "
 # subclass to the superclass's method, rustdoc `Self::next` to a trait's provided method.
 _INHERITS = ("EXTENDS", "IMPLEMENTS", "EMBEDS")
 _INHERIT_DEPTH = 6
+# How many enclosing types up a type is read before its chain counts as unproven (`Outer.Mid.Inner` is two).
+_ENCLOSING_DEPTH = 16
+# The containers a type's chain of enclosing types ends at: the package, module or project it is written under.
+_PACKAGE_LABELS = frozenset({"Solution", "Project", "Module", "Package", "File", "Namespace", "Crate"})
 # How far up a symbol with no file of its own looks for one (a field -> its struct -> its file).
 _CONTAINER_HOPS = 3
 
@@ -87,6 +91,7 @@ class CommentLink:
     macro: bool = False  # `seq!`: only a Macro node can be its target
     alts: tuple[tuple[str, ...], ...] = ()
     globs: tuple[tuple[str, ...], ...] = ()
+    exact: bool = False  # `parts` is a whole-path import's full name (see _exact_pool)
 
     @property
     def name(self) -> str:
@@ -110,7 +115,8 @@ class CommentLinks:
 
     def names(self) -> set[str]:
         """The names the stitch's one batched symbol lookup must include for these links."""
-        return {link.name for link in self.tried}
+        return {link.name for link in self.tried} | {
+            link.parts[-2] for link in self.tried if link.exact and len(link.parts) > 1}
 
     def container_ids(self, symbols) -> list[str]:
         """Ids whose containers resolution reads: the candidates of a qualified link or of a name several
@@ -126,8 +132,10 @@ class CommentLinks:
         return sorted(ids)
 
     def load(self, writer: GraphWriter, schema: Schema, symbols, containers: Containers) -> None:
-        """Read the rest of what resolution needs once the containers are known: the heirs of the types a
-        member may be inherited from, and the files of the candidates the scope rule may have to rank."""
+        """Read the rest of what resolution needs once the containers are known: the types enclosing the types
+        a whole-path import names, the heirs of the types a member may be inherited from, and the files of the
+        candidates the scope rule may have to rank."""
+        _load_enclosing(writer, schema, containers, _exact_type_ids(self.tried, symbols))
         _load_heirs(writer, schema, containers, _supertype_ids(self.tried, symbols, containers))
         wanted = [i for i in _file_ids(self.tried, symbols, containers) if i not in self.files]
         self.files.update(symbol_files(writer, schema, wanted))
@@ -252,10 +260,12 @@ def _through_imports(links: list[CommentLink], files: dict[str, str],
             continue
         own = imports.get((link.proj, files.get(link.src, "")))
         alts: list[tuple[str, ...]] = []
+        whole = False
         if own and not link.rooted and (imported := own.named.get(link.parts[0])):
             path = imported + link.parts[1:]
-            alts = [path] if _language(link.src) in _WHOLE_PATH_IMPORTS else (_suffixes(path) or [path])
-        out.append(replace(link, alts=tuple(alts), globs=own.globs if own else ()))
+            whole = _language(link.src) in _WHOLE_PATH_IMPORTS
+            alts = [path] if whole else (_suffixes(path) or [path])
+        out.append(replace(link, alts=tuple(alts), globs=own.globs if own else (), exact=whole))
     return out
 
 
@@ -295,6 +305,8 @@ def _pool(link: CommentLink, symbols, containers: Containers,
         pool = ([c for c in found if containers.parents.get(c.id, set()) & owners]
                 or _enclosing(found, owners, containers))
         return (pool or _inherited(found, lambda sub_id, _name: sub_id in owners, containers)), "member"
+    if link.exact:
+        return _exact_pool(link, symbols, containers), "qualified"
     if len(link.parts) == 1:
         if link.src.split("://", 1)[0] in _MEMBER_NEEDS_PATH:
             found = [c for c in found if c.label not in _MEMBER_LINK_LABELS]
@@ -324,6 +336,108 @@ def _pool(link: CommentLink, symbols, containers: Containers,
 def _member_owners(link: CommentLink, containers: Containers) -> set[str]:
     """The type a `#member` link's member belongs to: the documented symbol, or the type it is in."""
     return {link.src} if link.label in _TYPE_LABELS else containers.parents.get(link.src, set())
+
+
+def _canonical(c: Candidate, containers: Containers) -> set[tuple[str, ...]]:
+    """The whole path a type is written by, one per containment path: its package, each type enclosing it,
+    then its own name (`com.acme.tools.Outer.Inner`). The stored qualified name spells the package and the
+    own name only, so a nested type's enclosing types come from its containment. A type whose enclosing
+    chain is unproven has no whole path that is known to be exact."""
+    if c.id in containers.unproven:
+        return set()
+    stored = tuple(c.qualified.split(".")) if c.qualified else (c.name,)
+    out = set()
+    for enclosing in containers.enclosing.get(c.id) or {()}:
+        whole = (*enclosing, c.name)
+        out.add(stored if stored[-len(whole):] == whole else (*stored[:-1], *whole))
+    return out
+
+
+def _exact_type_ids(links: list[CommentLink], symbols) -> list[str]:
+    """The types an exact link's path may name: the type it names, and the type its member is in."""
+    ids: set[str] = set()
+    for link in links:
+        if link.exact:
+            for name in link.parts[-2:]:
+                ids.update(c.id for c in symbols.get(link.proj, {}).get(name.lower(), [])
+                           if c.name == name and c.label in _TYPE_LABELS)
+    return sorted(ids)
+
+
+def _load_enclosing(writer: GraphWriter, schema: Schema, containers: Containers, ids: list[str]) -> None:
+    """Fill `containers.enclosing` for these types: the types above each on a containment path, outermost first.
+    Each path climbs one containment hop at a time, batched across all paths, so its length is the nesting
+    depth and not the package depth. It ends at a package, module or project (the complete path), or at a
+    type with no container (the default package). Any other container, a cycle, or the nesting limit leaves
+    the type in `containers.unproven`: its tail (`Builder.Options` within `Legacy.Builder.Options`) names no
+    exact type."""
+    if not ids or not schema.has:
+        return
+    paths = [(tid, tid, (), frozenset({tid})) for tid in ids]  # (type, node reached, enclosing names inner-first, seen)
+    for _ in range(_ENCLOSING_DEPTH):
+        if not paths:
+            break
+        parents = _parents(writer, schema, sorted({node for _, node, _, _ in paths}))
+        grown = []
+        for tid, node, names, seen in paths:
+            rows = parents.get(node, [])
+            if not rows:
+                containers.enclosing[tid].add(tuple(reversed(names)))
+            for pid, name, labels in rows:
+                if _TYPE_LABELS.intersection(labels):
+                    if pid in seen:
+                        containers.unproven.add(tid)
+                    else:
+                        grown.append((tid, pid, (*names, name), seen | {pid}))
+                elif _PACKAGE_LABELS.intersection(labels):
+                    containers.enclosing[tid].add(tuple(reversed(names)))
+                else:
+                    containers.unproven.add(tid)
+        paths = grown
+    containers.unproven.update(tid for tid, *_ in paths)
+
+
+def _parents(writer: GraphWriter, schema: Schema, ids: list[str]) -> dict[str, list[tuple[str, str, set[str]]]]:
+    """Each node's containment parents as (id, name, labels), read in batches."""
+    out: dict[str, list[tuple[str, str, set[str]]]] = {}
+    for i in range(0, len(ids), CHUNK):
+        rows = writer.ro_query(
+            f"MATCH (c) WHERE c.id IN $ids MATCH (p)-[:{schema.has}]->(c) "
+            "RETURN c.id, p.id, coalesce(p.name, ''), labels(p)",
+            {"ids": ids[i:i + CHUNK]},
+        ).result_set
+        for cid, pid, name, labels in rows:
+            out.setdefault(str(cid), []).append((str(pid), str(name), set(labels)))
+    return out
+
+
+def _exact_owners(link: CommentLink, symbols, containers: Containers) -> list[Candidate]:
+    """The type an exact link's member is declared in: the type whose whole path is the link's path without
+    its last part."""
+    if len(link.parts) < 2:
+        return []
+    owner, name = tuple(link.parts[:-1]), link.parts[-2]
+    return [c for c in symbols.get(link.proj, {}).get(name.lower(), [])
+            if c.name == name and c.label in _TYPE_LABELS and owner in _canonical(c, containers)
+            and _may_link(link.src, c.id)]
+
+
+def _exact_pool(link: CommentLink, symbols, containers: Containers) -> list[Candidate]:
+    """A Java link through a single-type import names the imported type by its full name, or a member of
+    that type or of one of its supertypes. The type is the one whose whole path (package, then enclosing
+    types, then its name) is the link's path: a project's `util.List` or `shadow.java.util.List` is no
+    `java.util.List`, a same-named `own.Child` is no `other.Child` whatever it inherits, and a nested
+    `Outer.Inner` is no top-level `com.acme.tools.Inner`. Nothing else is searched: an empty pool keeps the
+    placeholder."""
+    found = _named(link, symbols)
+    typed = [c for c in found if tuple(link.parts) in _canonical(c, containers)]
+    if typed:
+        return outermost(typed, containers)
+    owners = {c.id for c in _exact_owners(link, symbols, containers)}
+    if not owners:
+        return []
+    direct = [c for c in found if containers.parents.get(c.id, set()) & owners]
+    return direct or _inherited(found, lambda sub_id, _name: sub_id in owners, containers)
 
 
 def _enclosing(found: list[Candidate], owners: set[str], containers: Containers) -> list[Candidate]:
@@ -357,6 +471,12 @@ def _supertype_ids(links: list[CommentLink], symbols, containers: Containers) ->
     link names declares none of that name (the member may be inherited)."""
     ids: set[str] = set()
     for link in links:
+        if link.exact:
+            owners = {c.id for c in _exact_owners(link, symbols, containers)}
+            found = _named(link, symbols)
+            if owners and not any(containers.parents.get(c.id, set()) & owners for c in found):
+                ids.update(p for c in found for p in containers.parents.get(c.id, ()))
+            continue
         if not (link.own_member or len(link.parts) > 1):
             continue
         found = _named(link, symbols)

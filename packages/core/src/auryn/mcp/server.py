@@ -160,12 +160,11 @@ def _source_roots(graph_name: str) -> list[str]:
     return _source_checkouts(graph_name)[0]
 
 
-def _source_checkouts(graph_name: str) -> tuple[list[str], dict[str, str]]:
-    """The roots of `_source_roots`, and the root each project of the graph is checked out under (project
-    name -> root), so explore reads a node's file from its own project's checkout only. A registered
-    checkout holds its registration's project (its directory's name unless named otherwise); the agent's
-    checkout holds the projects of the registered checkouts it stands in for. The agent's own directory,
-    unregistered, holds projects no one knows."""
+def _source_checkouts(graph_name: str) -> tuple[list[str], list[explore_mod.Checkout]]:
+    """The roots of `_source_roots`, and each as a Checkout: the project names it is registered as (the
+    agent's checkout holds the projects of the registered checkouts it stands in for; an unregistered one
+    holds none) and what a Project's repo_uri may name it by. explore finds the checkout that holds each
+    Project from these (explore.owners_of), so a node's file is read from its own project's checkout only."""
     from auryn.core.session_hook import repo_roots
 
     registered: list[tuple[Path, str, str]] = []  # (root, graph, project)
@@ -215,11 +214,23 @@ def _source_checkouts(graph_name: str) -> tuple[list[str], dict[str, str]]:
         if str(root) not in checkouts and claimed and repo_of(tops_of(root)) in claimed:
             continue  # another worktree of a repo the agent's directory already gave: its edits would hide
         checkouts.setdefault(str(root), set()).add(project)
-    owners: dict[str, str] = {}
-    for root, projects in checkouts.items():
-        for project in sorted(projects):
-            owners.setdefault(project, root)
-    return list(checkouts), owners
+    return list(checkouts), [
+        explore_mod.Checkout(root, frozenset(names), _repo_ids(Path(root))) for root, names in checkouts.items()]
+
+
+def _repo_ids(root: Path) -> frozenset[str]:
+    """What a Project's repo_uri may name a checkout by: its path, and for a git checkout the path and origin
+    remote of its worktree and of the main checkout it belongs to (a linked worktree's project was ingested
+    from its main checkout)."""
+    from auryn.core.session_hook import repo_roots
+
+    ids = {str(root)}
+    if (root / ".git").exists():
+        for top in repo_roots(root):
+            ids.add(str(top))
+            with contextlib.suppress(Exception):
+                ids.add(git.Repo(str(top)).remotes.origin.url)
+    return frozenset(ids)
 
 
 def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *, embed: str | None = None) -> MCPServer:

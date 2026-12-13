@@ -746,6 +746,13 @@ def test_two_csharp_projects_of_one_solution_are_two_owners_of_a_path(graph, rep
     assert explore._named_file(graph, "Program.cs") is None
 
 
+def test_a_cpp_symbol_id_continues_its_project_at_a_dot(graph, repo):
+    # C++ ids join a symbol to its project with `.` (`cpp://b.func.f()`): the file it names is project b's
+    graph.query("CREATE (:Project {id:'cpp://a'}), (:Project {id:'cpp://b'}), "
+                "(:Function:Entity {id:'cpp://b.func.current_price()', name:'current_price', file_path:'price.cpp'})")
+    assert explore._named_file(graph, "price.cpp") == ("price.cpp", "cpp://b")
+
+
 def test_a_checked_piece_after_a_stale_one_is_still_shown(graph, repo):
     (repo / "pkg" / "svc.py").write_text(SVC.replace('sanitize("a")', 'sanitize("b")'))
     save, helper = cx.hits_by_id(graph, ["a", "b"])

@@ -6,14 +6,17 @@ from __future__ import annotations
 
 import asyncio
 
+import git
 import pytest
 
 from mcp.client import Client
 
 from auryn.core import agents, explore_profile
 from auryn.core.app_config import RepoRegistration, register_repo
+from auryn.core.graph_client import GraphWriter
 from auryn.core.project import default_graph_name
 from auryn.core import explore as explore_mod
+from auryn.ingestors.csharp.git_sync import GitCSharpProjectConfig, sync
 from auryn.mcp import server as server_mod
 from auryn.mcp.server import EXPLORE_INSTRUCTIONS, INSTRUCTIONS, create_server
 
@@ -272,7 +275,286 @@ def test_explore_reads_a_file_from_its_own_projects_checkout(falkordb_connection
 def test_a_project_with_no_checkout_here_reads_no_other_projects_file(tmp_path):
     (tmp_path / "pkg").mkdir()
     (tmp_path / "pkg" / "svc.py").write_text("def save(x):\n    pass\n")
-    disk = explore_mod.Disk([tmp_path], owners={"a": str(tmp_path)}, projects=["python://a", "python://b"])
+    disk = explore_mod.Disk([tmp_path], owners={"python://a": str(tmp_path)}, projects=["python://a", "python://b"],
+                            claimed=[tmp_path])
     assert disk.copies("pkg/svc.py", "python://b/pkg.svc.save") == []
     assert disk.copies("pkg/svc.py", "python://a/pkg.svc.save") == [["def save(x):", "    pass"]]
-    assert disk.copies("pkg/svc.py") == [["def save(x):", "    pass"]]  # an owner unknown: every checkout
+    assert disk.copies("pkg/svc.py") == []  # an owner unknown: a registered checkout is not read as the graph's
+
+
+PRICE_OLD = "int current_price() { return 7; }"
+
+
+def _seed_priced(graph, *, projects: bool = True) -> None:
+    """`current_price` of project `b`, stored with the body `return 7`. A C++ id continues its project at a `.`
+    (`cpp://b.func.current_price()`), not a `/`. `projects` False: a graph with no Project node at all."""
+    head = ("CREATE (:Project {id:'cpp://a', name:'a'}), (:Project {id:'cpp://b', name:'b'}), " if projects
+            else "CREATE ")
+    graph.query(head + "(:Function:Entity {id:'cpp://b.func.current_price()', name:'current_price', "
+                       "qualified_name:'current_price', signature:'current_price()', line_start:1, "
+                       "file_path:'price.cpp', source:$s})", {"s": PRICE_OLD})
+
+
+def _register(graph, tmp_path, names, project_name=None) -> None:
+    for name in names:
+        register_repo(RepoRegistration(local_dir=str(tmp_path / name), graph_name=graph.name,
+                                       project_name=project_name))
+
+
+def _ask(falkordb_connection, graph, query: str) -> str:
+    server = create_server(falkordb_connection, graph.name)
+    return _client_call(server, lambda c: c.call_tool("ask", {"query": query})).content[0].text
+
+
+@pytest.fixture()
+def cpp_checkouts(graph, monkeypatch, tmp_path):
+    """Checkouts a and b of one graph: a's price.cpp has the stored body with a marker on the next line; b's
+    body is edited to 42."""
+    monkeypatch.setenv("AURYN_MCP_TOOLS", "explore")
+    monkeypatch.delenv("CLAUDE_PROJECT_DIR", raising=False)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a" / "price.cpp").write_text(PRICE_OLD + "\n// COPY FROM A\n")
+    (tmp_path / "b").mkdir()
+    (tmp_path / "b" / "price.cpp").write_text("int current_price() { return 42; }\n")
+    return tmp_path
+
+
+@pytest.mark.parametrize("order", [("a", "b"), ("b", "a")])
+def test_a_cpp_symbol_reads_its_own_projects_checkout_in_either_registration_order(
+        falkordb_connection, graph, cpp_checkouts, order):
+    _register(graph, cpp_checkouts, order)
+    _seed_priced(graph)
+    text = _ask(falkordb_connection, graph, "current_price")
+    assert "COPY FROM A" not in text
+    assert "⚠ price.cpp changed since the last sync" in text  # b's edit is flagged, not a's matching lines
+
+
+def test_a_cpp_file_named_reads_its_own_projects_checkout_only(falkordb_connection, graph, cpp_checkouts):
+    _register(graph, cpp_checkouts, ("a", "b"))
+    _seed_priced(graph)
+    text = _ask(falkordb_connection, graph, "price.cpp")
+    assert "COPY FROM A" not in text and "1\tint current_price() { return 42; }" in text
+
+
+def test_a_cpp_symbol_whose_project_has_no_file_here_never_takes_another_projects(
+        falkordb_connection, graph, cpp_checkouts):
+    (cpp_checkouts / "b" / "price.cpp").unlink()
+    _register(graph, cpp_checkouts, ("a", "b"))
+    _seed_priced(graph)
+    text = _ask(falkordb_connection, graph, "current_price")
+    assert "COPY FROM A" not in text
+    assert "(graph copy: file not on disk here)" in text
+
+
+def test_a_failed_ownership_lookup_reads_no_registered_checkout(falkordb_connection, graph, cpp_checkouts,
+                                                                monkeypatch):
+    from falkordb import Graph
+
+    _register(graph, cpp_checkouts, ("a", "b"))
+    _seed_priced(graph)
+    real = Graph.ro_query
+
+    def failing_project_lookup(self, query, *args, **kwargs):
+        if query.startswith("MATCH (p:Project) RETURN p.id"):  # explore's Project lookup, and only that
+            raise RuntimeError("lookup failed")
+        return real(self, query, *args, **kwargs)
+
+    monkeypatch.setattr(Graph, "ro_query", failing_project_lookup)
+    text = _ask(falkordb_connection, graph, "current_price")
+    assert "COPY FROM A" not in text and "current on disk" not in text
+    assert "(graph copy: file not on disk here)" in text
+
+
+def test_no_project_node_with_two_checkouts_reads_no_copy_as_the_graphs(falkordb_connection, graph,
+                                                                        cpp_checkouts):
+    _register(graph, cpp_checkouts, ("a", "b"))
+    _seed_priced(graph, projects=False)
+    text = _ask(falkordb_connection, graph, "current_price")
+    assert "(graph copy: file not on disk here)" in text  # the graph's own lines, no checkout's as current
+
+
+@pytest.fixture()
+def unregistered_a(falkordb_connection, graph, monkeypatch, tmp_path):
+    """The agent's own checkout `a`, unregistered, as its CLAUDE_PROJECT_DIR; the graph is named for it, as an
+    ingest from `a` would name it, and `b` may be ingested into it too."""
+    from redis.exceptions import ResponseError
+
+    monkeypatch.setenv("AURYN_MCP_TOOLS", "explore")
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(tmp_path / "a"))
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "a").mkdir()
+    named = falkordb_connection.select_graph(default_graph_name((tmp_path / "a").resolve()))
+    yield named
+    try:
+        named.delete()
+    except ResponseError:  # nothing was written
+        pass
+
+
+@pytest.mark.parametrize("b_checkout", ["registered_without_the_file", "not_registered"])
+def test_an_unregistered_checkout_is_never_another_projects_current_source(falkordb_connection, unregistered_a,
+                                                                           tmp_path, b_checkout):
+    """`a` is unregistered and is the graph's own name; `b` was ingested into the same graph and its
+    price.cpp is gone (or its checkout never registered here). a's copy, with its marker, is never b's."""
+    (tmp_path / "a" / "price.cpp").write_text(PRICE_OLD + "\n// A-ONLY, NOT B\n")
+    if b_checkout == "registered_without_the_file":
+        (tmp_path / "b").mkdir()
+        _register(unregistered_a, tmp_path, ("b",))
+    _seed_priced(unregistered_a)
+    for query in ("price.cpp", "current_price"):
+        text = _ask(falkordb_connection, unregistered_a, query)
+        assert "A-ONLY" not in text and "current on disk" not in text
+
+
+def test_a_single_project_graphs_unregistered_checkout_still_shows_its_current_file(falkordb_connection,
+                                                                                    unregistered_a, tmp_path):
+    (tmp_path / "a" / "price.cpp").write_text("int current_price() { return 42; }\n")
+    _seed_priced(unregistered_a, projects=False)
+    unregistered_a.query("CREATE (:Project {id:'cpp://b', name:'b'})")
+    text = _ask(falkordb_connection, unregistered_a, "price.cpp")
+    assert "source -- price.cpp, current on disk" in text and "1\tint current_price() { return 42; }" in text
+
+
+@pytest.mark.parametrize("query", ["price.cpp", "current_price"])
+def test_a_single_project_whose_repo_uri_names_another_checkout_never_reads_the_agents(falkordb_connection,
+                                                                                      unregistered_a, tmp_path,
+                                                                                      query):
+    """Only project `b` is indexed, into the graph named for the agent's checkout `a`. b's repo_uri names b's
+    own checkout, where price.cpp is missing: a known mismatching identity overrides the single-project fallback."""
+    (tmp_path / "a" / "price.cpp").write_text(PRICE_OLD + " // A-ONLY, NOT B\n")
+    (tmp_path / "b").mkdir()
+    _seed_priced(unregistered_a, projects=False)
+    unregistered_a.query("CREATE (:Project {id:'cpp://b', name:'b', repo_uri:$uri})",
+                         {"uri": str((tmp_path / "b").resolve())})
+    text = _ask(falkordb_connection, unregistered_a, query)
+    assert "A-ONLY" not in text and "current on disk" not in text
+
+
+def test_an_unregistered_checkout_serves_the_project_its_repo_uri_names(falkordb_connection, unregistered_a,
+                                                                        tmp_path):
+    (tmp_path / "a" / "only_a.cpp").write_text("int only_a() { return 1; }\n")
+    _seed_priced(unregistered_a)
+    unregistered_a.query("MATCH (p:Project {id:'cpp://a'}) SET p.repo_uri = $uri",
+                         {"uri": str((tmp_path / "a").resolve())})
+    unregistered_a.query("CREATE (:Function:Entity {id:'cpp://a.func.only_a()', name:'only_a', "
+                         "qualified_name:'only_a', signature:'only_a()', line_start:1, file_path:'only_a.cpp', "
+                         "source:'int only_a() { return 1; }'})")
+    text = _ask(falkordb_connection, unregistered_a, "only_a.cpp")
+    assert "source -- only_a.cpp, current on disk" in text and "1\tint only_a() { return 1; }" in text
+
+
+_CSHARP_ONE, _CSHARP_TWO = "csharp://OneSolution/Core", "csharp://TwoSolution/Core"
+
+
+@pytest.fixture()
+def csharp_checkouts(graph, monkeypatch, tmp_path):
+    """Two checkouts, registered as project `Core`: One and Two, each with its own Price.cs."""
+    monkeypatch.setenv("AURYN_MCP_TOOLS", "explore")
+    monkeypatch.delenv("CLAUDE_PROJECT_DIR", raising=False)
+    monkeypatch.chdir(tmp_path)
+    for name, line in (("one", "// ONE COPY"), ("two", "// TWO COPY")):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "Price.cs").write_text(line + "\n")
+    _register(graph, tmp_path, ("one", "two"), project_name="Core")
+    return tmp_path
+
+
+def _seed_csharp(graph, *, repo_uris: dict[str, str] | None = None, both: bool = False) -> None:
+    """Both C# projects of one name, `Price.cs` indexed under Two (and under One too when `both`)."""
+    uris = repo_uris or {}
+    one = f", repo_uri:'{uris[_CSHARP_ONE]}'" if _CSHARP_ONE in uris else ""
+    two = f", repo_uri:'{uris[_CSHARP_TWO]}'" if _CSHARP_TWO in uris else ""
+    graph.query(f"CREATE (:Project {{id:'{_CSHARP_ONE}', name:'Core'{one}}}), "
+                f"(:Project {{id:'{_CSHARP_TWO}', name:'Core'{two}}}), "
+                f"(:File:Entity {{id:'{_CSHARP_TWO}/file/Price.cs', name:'Price.cs', path:'Price.cs'}})")
+    if both:
+        graph.query(f"CREATE (:File:Entity {{id:'{_CSHARP_ONE}/file/Price.cs', name:'Price.cs', path:'Price.cs'}})")
+
+
+def test_two_csharp_projects_named_alike_never_show_the_other_checkouts_file(falkordb_connection, graph,
+                                                                             csharp_checkouts):
+    _seed_csharp(graph)
+    text = _ask(falkordb_connection, graph, "Price.cs")
+    assert "ONE COPY" not in text and "TWO COPY" not in text  # no checkout here is known to be Two
+    assert _CSHARP_TWO in text and "whose checkout is not known here" in text
+
+
+def test_a_csharp_project_with_its_repo_uri_shows_its_own_current_file(falkordb_connection, graph,
+                                                                       csharp_checkouts):
+    _seed_csharp(graph, repo_uris={_CSHARP_ONE: str((csharp_checkouts / "one").resolve()),
+                                   _CSHARP_TWO: str((csharp_checkouts / "two").resolve())})
+    text = _ask(falkordb_connection, graph, "Price.cs")
+    assert "1\t// TWO COPY" in text and "ONE COPY" not in text
+
+
+def test_a_bare_path_indexed_under_two_csharp_projects_is_ambiguous(falkordb_connection, graph, csharp_checkouts):
+    _seed_csharp(graph, both=True)
+    text = _ask(falkordb_connection, graph, "Price.cs")
+    assert "ONE COPY" not in text and "TWO COPY" not in text
+
+
+def _csharp_repo(path, files: dict[str, str]) -> str:
+    """A git repo at `path` with `files` committed; returns its HEAD commit."""
+    repo = git.Repo.init(str(path), initial_branch="main")
+    with repo.config_writer() as cw:
+        cw.set_value("user", "email", "test@example.com")
+        cw.set_value("user", "name", "Test")
+    for name, text in files.items():
+        (path / name).write_text(text)
+    repo.index.add(list(files))
+    return repo.index.commit("init").hexsha
+
+
+def _ingest_csharp(graph, tmp_path, repo_uri: str, solution: str, commit: str) -> None:
+    """A real C# ingest (tree-sitter engine) of one repo as project `Core` of `solution`."""
+    config = GitCSharpProjectConfig(repo_uri=repo_uri, project_name="Core", solution_name=solution, workers=1)
+    sync(GraphWriter(graph), config, ref=commit, cache_root=tmp_path / "cache", engine="treesitter")
+
+
+@pytest.fixture()
+def real_csharp(graph, monkeypatch, tmp_path):
+    """Two real ingests: TwoSolution indexes `Price.cs`, OneSolution indexes only `Other.cs`. Each checkout
+    is registered as project `Core`, and One's working tree then gets its own `Price.cs` on disk."""
+    monkeypatch.setenv("AURYN_MCP_TOOLS", "explore")
+    monkeypatch.delenv("CLAUDE_PROJECT_DIR", raising=False)
+    monkeypatch.chdir(tmp_path)
+    one_commit = _csharp_repo(tmp_path / "one", {"Other.cs": "class Other {}\n"})
+    two_commit = _csharp_repo(tmp_path / "two", {"Price.cs": "// TWO COPY\n"})
+    _ingest_csharp(graph, tmp_path, str(tmp_path / "one"), "OneSolution", one_commit)
+    _ingest_csharp(graph, tmp_path, str(tmp_path / "two"), "TwoSolution", two_commit)
+    (tmp_path / "one" / "Price.cs").write_text("// ONE COPY\n")
+    return tmp_path
+
+
+@pytest.mark.parametrize("order", [("one", "two"), ("two", "one")])
+def test_a_real_csharp_ingest_shows_its_own_checkouts_file_in_either_order(falkordb_connection, graph, real_csharp,
+                                                                           order):
+    _register(graph, real_csharp, order, project_name="Core")
+    text = _ask(falkordb_connection, graph, "Price.cs")
+    assert "1\t// TWO COPY" in text and "ONE COPY" not in text
+
+
+def test_a_real_csharp_ingest_with_its_checkout_missing_shows_no_other_copy(falkordb_connection, graph, real_csharp):
+    _register(graph, real_csharp, ("one",), project_name="Core")  # Two's checkout is not registered here
+    text = _ask(falkordb_connection, graph, "Price.cs")
+    assert "ONE COPY" not in text and "TWO COPY" not in text
+
+
+def test_a_real_csharp_ingest_is_identified_by_its_origin_url(falkordb_connection, graph, tmp_path, monkeypatch):
+    """Project.repo_uri is the origin URL of the checkout (a local bare remote here), not its path."""
+    monkeypatch.setenv("AURYN_MCP_TOOLS", "explore")
+    monkeypatch.delenv("CLAUDE_PROJECT_DIR", raising=False)
+    monkeypatch.chdir(tmp_path)
+    remote = tmp_path / "remote-two.git"
+    git.Repo.init(str(remote), bare=True)
+    commit = _csharp_repo(tmp_path / "two", {"Price.cs": "// TWO COPY\n"})
+    checkout = git.Repo(str(tmp_path / "two"))
+    checkout.create_remote("origin", str(remote)).push("main")
+    _ingest_csharp(graph, tmp_path, str(remote), "TwoSolution", commit)
+    other = _csharp_repo(tmp_path / "one", {"Other.cs": "class Other {}\n"})
+    _ingest_csharp(graph, tmp_path, str(tmp_path / "one"), "OneSolution", other)
+    (tmp_path / "one" / "Price.cs").write_text("// ONE COPY\n")
+    _register(graph, tmp_path, ("one", "two"), project_name="Core")
+    text = _ask(falkordb_connection, graph, "Price.cs")
+    assert "1\t// TWO COPY" in text and "ONE COPY" not in text
