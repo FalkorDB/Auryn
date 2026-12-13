@@ -195,6 +195,10 @@ All notable changes to Auryn are documented here. The format is based on
   `mcp__auryn__*` after `auryn install` and `mcp__plugin_auryn_auryn__*` from the plugin.
 
 ### Fixed
+- **Skipped edges name their missing endpoints.** A batch that drops edges (of any type) for a
+  missing endpoint keeps its aggregate warning and samples up to five rows whose endpoints are
+  still missing on a follow-up check. The diagnostic names the endpoints, which side is missing,
+  and the source's file when available. The check runs only after a batch comes up short.
 - **MCP: a lexical `search_code` miss says why it came back empty (#1011).** An empty
   `mode="lexical"` answer told the agent to run `auryn embed`, which the lexical index doesn't
   need. A miss now reads the full-text index's status once and says which case it is: no keyword
