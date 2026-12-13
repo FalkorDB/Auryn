@@ -369,7 +369,7 @@ def _roslyn_sync_at(
     # Swap the tool's root nodes for our canonical ones (full props: repo_uri, ref,
     # dto_name_suffixes) so the Project node matches the tree-sitter engine's exactly.
     body = [item for item in items if not _is_root_item(item)]
-    _add_fast_pass_docs(body, _fast_pass_docs(config, repo, target_sha, proj_id, cache_root))
+    _add_fast_pass_docs(body, *_fast_pass_docs(config, repo, target_sha, proj_id, cache_root))
     # Keep the project node at "fast" in the delta; depth is bumped to "deep" atomically AFTER the delta
     # lands (guarded on commit_sha), so a concurrent ingest that moved the commit can't be overwritten
     # with a stale deep claim.
@@ -382,22 +382,30 @@ def _roslyn_sync_at(
 
 
 def _fast_pass_docs(config: GitCSharpProjectConfig, repo: GitRepoCache, target_sha: str, proj_id: str,
-                    cache_root: Path | None) -> dict[str, tuple[str, list[str] | None]]:
-    """id -> (`doc`, `doc_links`) as the tree-sitter engine authors them. The extractor reads no doc
-    comments, and a node is written with `+=`, so a Roslyn-only sync would otherwise leave no doc on a
-    node it creates and the last fast pass's doc (stale once the comment changes) on one it updates.
-    Parses through the same blob cache as the fast pass, so after one it costs only the resolve."""
+                    cache_root: Path | None) -> tuple[dict[str, tuple[str, list[str] | None]], frozenset[str]]:
+    """id -> (`doc`, `doc_links`) as the tree-sitter engine authors them, and the labels it authors them on
+    (types and methods). The extractor reads no doc comments, and a node is written with `+=`, so a
+    Roslyn-only sync would otherwise leave no doc on a node it creates and the last fast pass's doc (stale
+    once the comment changes) on one it updates. Parses through the same blob cache as the fast pass, so
+    after one it costs only the resolve."""
     raw_files, _, _ = _parse_raw_files(config, repo, target_sha, cache_root)
-    return {str(item.key["id"]): (item.properties["doc"], item.properties.get("doc_links"))
-            for item in resolution.resolve(raw_files, proj_id, config.dto_name_suffixes)
-            if isinstance(item, GraphNode) and "doc" in item.properties}
+    docs: dict[str, tuple[str, list[str] | None]] = {}
+    labels: set[str] = set()
+    for item in resolution.resolve(raw_files, proj_id, config.dto_name_suffixes):
+        if isinstance(item, GraphNode) and "doc" in item.properties:
+            docs[str(item.key["id"])] = (item.properties["doc"], item.properties.get("doc_links"))
+            labels.add(item.label)
+    return docs, frozenset(labels)
 
 
-def _add_fast_pass_docs(items: list[GraphNode | GraphEdge], docs: dict[str, tuple[str, list[str] | None]]) -> None:
+def _add_fast_pass_docs(items: list[GraphNode | GraphEdge], docs: dict[str, tuple[str, list[str] | None]],
+                        doc_labels: frozenset[str]) -> None:
     """Give each Roslyn node the doc the fast pass authors for the same id. The engines spell some
     parameter types differently (`string?` / `string`, `System.Func<T, U>` / `Func<T, U>`), so a method
     with no twin of its id takes the doc of the one fast-pass method with its name and parameter keys
-    (core.doclinks.signature_key) -- none when several share them."""
+    (core.doclinks.signature_key) -- none when several share them. A node of a kind the fast pass
+    documents (`doc_labels`) with no twin writes its doc as none, so the doc an earlier sync gave it does
+    not stay."""
     by_signature: dict[tuple[str, tuple[str, ...]], list[str]] = defaultdict(list)
     for nid in docs:
         if (key := _signature_key(nid)) is not None:
@@ -411,6 +419,8 @@ def _add_fast_pass_docs(items: list[GraphNode | GraphEdge], docs: dict[str, tupl
             twin = by_signature[key][0]
         if twin is not None:
             item.properties["doc"], item.properties["doc_links"] = docs[twin]
+        elif item.label in doc_labels:
+            item.properties["doc"] = item.properties["doc_links"] = None
 
 
 def _signature_key(node_id: str) -> tuple[str, tuple[str, ...]] | None:

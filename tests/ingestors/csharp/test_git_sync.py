@@ -282,7 +282,23 @@ def test_a_roslyn_method_takes_no_doc_when_several_fast_pass_methods_share_its_k
     items = [GraphNode("Method", {"id": base + "add(list<int?>)"}, {}),
              GraphNode("Method", {"id": base + "add(list<string>)"}, {}),
              GraphNode("Method", {"id": base + "find(int,string)"}, {})]
-    _add_fast_pass_docs(items, docs)
+    _add_fast_pass_docs(items, docs, frozenset({"Method"}))
     assert [n.properties.get("doc") for n in items] == [None, "strings", "find"]
     assert items[2].properties["doc_links"] == ["Store"]
+
+
+def test_a_roslyn_node_with_no_fast_pass_twin_writes_its_doc_as_none():
+    """A node is written with `+=`: a Roslyn method with no twin must write its doc as none, or the doc an
+    earlier sync gave it (when its twin was still unique) stays after the comment is gone. A node the fast
+    pass gives no doc (a File) gets no doc property."""
+    from auryn.core.graph_model import GraphNode
+    from auryn.ingestors.csharp.git_sync import _add_fast_pass_docs
+
+    base = "csharp://p/ns/acme.class.store.method."
+    docs = {base + "add(list<int>)": ("ints", None), base + "add(list<string>)": ("strings", None)}
+    items = [GraphNode("Method", {"id": base + "add(list<int?>)"}, {}),
+             GraphNode("File", {"id": "csharp://p/file/Store.cs"}, {"path": "Store.cs"})]
+    _add_fast_pass_docs(items, docs, frozenset({"Method", "Class"}))
+    assert items[0].properties == {"doc": None, "doc_links": None}
+    assert items[1].properties == {"path": "Store.cs"}
 
