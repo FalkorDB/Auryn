@@ -1216,6 +1216,21 @@ def _build_rust(repo: GitRepo) -> list[str]:
     repo.write({"src/al/p.rs": "use super::a::AlCfg;\npub type AlPool = AlCfg;\n"})
     shas.append(repo.commit("c49 p imports a's AlCfg instead -> untouched user's call moves to a"))
 
+    # -- a retargeted `#[path]` module re-decides a methodless impl and a field typed through it --
+    pq_items = "pub trait PqMarker {}\npub struct PqCfg;\n"
+    pq_mod = '#[path = "{}"]\npub mod logical;\npub mod holder;\npub mod orphan;\npub mod types;\n'
+    repo.write({"src/pq/mod.rs": pq_mod.format("m1.rs"), "src/pq/m1.rs": pq_items, "src/pq/m2.rs": pq_items,
+                "src/pq/types.rs": "pub struct PqX;\n",
+                "src/pq/orphan.rs": "impl crate::pq::logical::PqMarker for crate::pq::types::PqX {}\n",
+                "src/pq/holder.rs": "pub struct PqHolder {\n    pub c: crate::pq::logical::PqCfg,\n}\n"})
+    shas.append(repo.commit("c50 orphan impl + field typed through #[path] logical -> m1's trait and struct"))
+
+    repo.write({"src/pq/mod.rs": pq_mod.format("m2.rs")})
+    shas.append(repo.commit("c51 retarget logical to m2.rs only -> untouched orphan's IMPLEMENTS and holder's field move"))
+
+    repo.write({"src/pq/mod.rs": pq_mod.format("m1.rs")})
+    shas.append(repo.commit("c52 retarget logical back to m1.rs"))
+
     return shas
 
 

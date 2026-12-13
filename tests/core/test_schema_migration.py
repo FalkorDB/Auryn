@@ -110,52 +110,208 @@ def test_config_schema_version_round_trips(tmp_path, monkeypatch):
     assert app_config.load_config().schema_version == 0
 
 
-def test_cli_local_migrate_deletes_graphs_and_reingests(monkeypatch, tmp_path):
-    # The CLI closure: a stale LOCAL machine drops each registered graph and re-ingests each repo,
-    # then the stored version is current. (connect/ingest are faked; no DB.)
+class _Graph:
+    """A fake graph: its Project rows (language://name, name, repo_uri), and a delete that records."""
+
+    def __init__(self, client, name):
+        self.client, self.name = client, name
+
+    def ro_query(self, q, params=None):
+        return type("R", (), {"result_set": [list(r) for r in self.client.projects.get(self.name, [])]})()
+
+    def delete(self):
+        self.client.deleted.append(self.name)
+
+
+class _Client:
+    def __init__(self, projects):
+        self.projects, self.deleted = projects, []
+
+    def list_graphs(self):
+        return list(self.projects)
+
+    def select_graph(self, name):
+        return _Graph(self, name)
+
+
+def _migration(monkeypatch, tmp_path, version, repos, projects, built=("rust",)):
+    """Run the CLI migration closure over a fake client holding `projects` ({graph: [(id, name, uri)]}),
+    for a machine stamped `version` with `repos` registered. Returns (client, ingest calls, config)."""
     import auryn.cli as cli
     from auryn.core import app_config, ingest as ingest_mod
-    from auryn.core.graph_model import GRAPH_SCHEMA_VERSION
 
     schema_migration._state = type(schema_migration._state)()  # clear re-entry guard
-    repo_dir = tmp_path / "repoA"
-    repo_dir.mkdir()
     monkeypatch.setattr(app_config, "config_path", lambda: tmp_path / "config.toml")
-    app_config.save_config(Config(backend=Backend(mode="local"), schema_version=0,
-                                  repos=(RepoRegistration(local_dir=str(repo_dir), graph_name="gA"),)))
-
-    deleted, reingested = [], []
-
-    class _FakeGraph:
-        def __init__(self, name):
-            self.name = name
-
-        def delete(self):
-            deleted.append(self.name)
-
-    class _FakeClient:
-        def list_graphs(self):
-            return ["gA"]  # graph exists -> eligible for deletion
-
-        def select_graph(self, name):
-            return _FakeGraph(name)
-
-    class _OkReport:
-        languages = []  # no per-language errors -> a clean rebuild
+    app_config.save_config(Config(backend=Backend(mode="local"), schema_version=version, repos=tuple(repos)))
+    client = _Client(projects)
+    calls = []
 
     def _fake_ingest(writer, path, **k):
-        reingested.append(path)
-        return _OkReport()
+        import os
+        calls.append((path, k, os.environ.get("AURYN_INGEST_DEPS")))
+        lang = type("L", (), {"error": None, "deep_status": None, "result": object()})
+        return type("Rep", (), {"languages": [type("LR", (lang,), {"language": b}) for b in built]})()
 
+    monkeypatch.delenv("AURYN_INGEST_DEPS", raising=False)
     monkeypatch.setattr(cli, "_resolve_connection", lambda *a, **k: object())
-    monkeypatch.setattr(cli, "connect_client", lambda config: _FakeClient())
+    monkeypatch.setattr(cli, "connect_client", lambda config: client)
     monkeypatch.setattr(ingest_mod, "ingest_directory", _fake_ingest)
-
     cli._migrate_schema_if_stale(None, None, None, None, False)
+    return client, calls, app_config.load_config()
 
-    assert deleted == ["gA"]
-    assert reingested == [str(repo_dir)]
-    assert app_config.load_config().schema_version == GRAPH_SCHEMA_VERSION
+
+def _reg(path, graph, **k):
+    return RepoRegistration(local_dir=str(path), graph_name=graph, **({"filters": ()} | k))
+
+
+def test_cli_local_migrate_deletes_graphs_and_reingests(monkeypatch, tmp_path):
+    # The CLI closure: a stale LOCAL machine drops each affected registered graph and re-ingests each
+    # repo, then the stored version is current. (connect/ingest are faked; no DB.)
+    from auryn.core.graph_model import GRAPH_SCHEMA_VERSION
+
+    repo_dir = tmp_path / "repoA"
+    repo_dir.mkdir()
+    client, calls, cfg = _migration(monkeypatch, tmp_path, 1, [_reg(repo_dir, "gA")],
+                                    {"gA": [("rust://repoA", "repoA", str(repo_dir))]})
+
+    assert client.deleted == ["gA"]
+    assert [c[0] for c in calls] == [str(repo_dir)]
+    assert cfg.schema_version == GRAPH_SCHEMA_VERSION
+
+
+def test_cli_graph_holding_a_remote_uri_project_is_left_intact(monkeypatch, tmp_path):
+    # A project ingested from a remote URI (MCP `ingest_repository`) has no registration to rebuild it
+    # from: deleting its graph would lose it. The graph is left as it is and the stamp stays behind.
+    repo_dir = tmp_path / "repoA"
+    repo_dir.mkdir()
+    client, calls, cfg = _migration(monkeypatch, tmp_path, 1, [_reg(repo_dir, "gA")], {"gA": [
+        ("rust://repoA", "repoA", str(repo_dir)),
+        ("rust://lib", "lib", "https://github.com/example/lib.git"),
+    ]})
+
+    assert client.deleted == [] and calls == []
+    assert cfg.schema_version == 1
+
+
+@pytest.mark.parametrize("uri", ["git@github.com:example/repoA.git", "https://example.com/repoA", None])
+def test_cli_project_matching_a_registration_only_by_name_is_not_rebuilt_from_a_url(monkeypatch, tmp_path, uri):
+    # Same name as the registered repo, but ingested from a URL: still not rebuildable. With no recorded
+    # source (an importer's Project), the name match is what there is.
+    repo_dir = tmp_path / "repoA"
+    repo_dir.mkdir()
+    client, _, _ = _migration(monkeypatch, tmp_path, 1, [_reg(repo_dir, "gA")],
+                              {"gA": [("rust://repoA", "repoA", uri)]})
+    assert client.deleted == ([] if uri else ["gA"])
+
+
+def test_cli_registration_without_recorded_filters_is_not_rebuilt(monkeypatch, tmp_path, caplog):
+    # A repo registered before Auryn recorded ingest filters may have been ingested with --exclude-dir:
+    # a default-filter rebuild could index what it left out. Left as it is, with the manual steps.
+    repo_dir = tmp_path / "repoA"
+    repo_dir.mkdir()
+    client, calls, cfg = _migration(monkeypatch, tmp_path, 1, [RepoRegistration(local_dir=str(repo_dir),
+                                                                                 graph_name="gA")],
+                                    {"gA": [("rust://repoA", "repoA", str(repo_dir))]})
+
+    assert client.deleted == [] and calls == []
+    assert cfg.schema_version == 1
+
+
+def test_cli_rebuild_reuses_the_recorded_filters_and_dependency_policy(monkeypatch, tmp_path):
+    repo_dir = tmp_path / "repoA"
+    repo_dir.mkdir()
+    reg = _reg(repo_dir, "gA", filters=(("exclude_dirs", ("private",)), ("include_suffixes", (".rs",))),
+               include_deps=True)
+    _, calls, _ = _migration(monkeypatch, tmp_path, 1, [reg], {"gA": [("rust://repoA", "repoA", str(repo_dir))]})
+
+    ((path, kwargs, deps),) = calls
+    assert kwargs["exclude_dirs"] == ("private",) and kwargs["include_suffixes"] == (".rs",)
+    assert kwargs["include_dirs"] == () and kwargs["exclude_suffixes"] == ()
+    assert deps == "1"  # the dependency policy the original ingest ran under
+    import os
+    assert "AURYN_INGEST_DEPS" not in os.environ  # restored after the rebuild
+
+
+def test_cli_graph_without_a_changed_language_is_untouched(monkeypatch, tmp_path):
+    # v1 -> v2 changed only Rust ids: a Go-only graph is still valid, so it's neither deleted nor rebuilt,
+    # and the stamp advances. A Rust graph beside it is rebuilt.
+    from auryn.core.graph_model import GRAPH_SCHEMA_VERSION
+
+    go_dir, rs_dir = tmp_path / "goapp", tmp_path / "rsapp"
+    go_dir.mkdir()
+    rs_dir.mkdir()
+    client, calls, cfg = _migration(monkeypatch, tmp_path, 1, [_reg(go_dir, "gGo"), _reg(rs_dir, "gRs")], {
+        "gGo": [("go://goapp", "goapp", str(go_dir))],
+        "gRs": [("rust://rsapp", "rsapp", str(rs_dir)), ("go://rsapp", "rsapp", str(rs_dir))],
+    }, built=("rust", "go"))
+
+    assert client.deleted == ["gRs"]
+    assert [c[0] for c in calls] == [str(rs_dir)]
+    assert cfg.schema_version == GRAPH_SCHEMA_VERSION
+
+
+def test_cli_a_graph_rebuilt_while_another_is_left_is_not_rebuilt_again(monkeypatch, tmp_path):
+    # One graph rebuilds, another is left behind (unrecorded filters): the stamp stays, and the next
+    # attempt must not delete + rebuild the first graph again.
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.mkdir()
+    b.mkdir()
+    regs = [_reg(a, "gA"), RepoRegistration(local_dir=str(b), graph_name="gB")]
+    projects = {"gA": [("rust://a", "a", str(a))], "gB": [("rust://b", "b", str(b))]}
+    client, calls, cfg = _migration(monkeypatch, tmp_path, 1, regs, projects)
+    assert client.deleted == ["gA"] and cfg.schema_version == 1 and cfg.schema_rebuilt == ("gA",)
+
+    from auryn.core import app_config
+    import auryn.cli as cli
+    client2 = _Client(projects)
+    monkeypatch.setattr(cli, "connect_client", lambda config: client2)
+    schema_migration._state = type(schema_migration._state)()
+    cli._migrate_schema_if_stale(None, None, None, None, False)
+    assert client2.deleted == []  # gA already rebuilt; gB still left
+    assert app_config.load_config().schema_version == 1
+
+
+def test_graph_plan_rules():
+    regs = [RepoRegistration(local_dir="/w/app", filters=())]
+    rust = frozenset({"rust"})
+    assert schema_migration.graph_plan([], regs, rust) == ("skip", None)
+    assert schema_migration.graph_plan([("go", "app", "/w/app")], regs, rust) == ("skip", None)
+    assert schema_migration.graph_plan([("go", "app", "/w/app")], regs, None)[0] == "rebuild"
+    assert schema_migration.graph_plan([("rust", "app", "/w/app")], regs, rust)[0] == "rebuild"
+    assert schema_migration.graph_plan([("rust", "app", "/elsewhere/app")], regs, rust)[0] == "leave"
+    assert schema_migration.graph_plan([("rust", "other", None)], regs, rust)[0] == "leave"
+    legacy = [RepoRegistration(local_dir="/w/app")]
+    assert schema_migration.graph_plan([("rust", "app", "/w/app")], legacy, rust)[0] == "leave"
+
+
+def test_remote_warning_names_forget_then_ingest(harness, caplog):
+    # Ingesting an unchanged repo again is skipped (stored commit matches), so it keeps its old ids: the
+    # warning must give the forget-then-ingest procedure, not "re-ingest".
+    import logging
+    with caplog.at_level(logging.WARNING, logger="auryn.ingest"):
+        harness(_cfg(version=1, mode="remote", repos=(_REPO,)))
+    (msg,) = [r.getMessage() for r in caplog.records]
+    assert "auryn forget" in msg and "same connection flags" in msg and "--project" in msg
+    assert "embeddings" in msg and "then ingest it again" in msg
+    assert "Re-ingest your graph" not in msg
+
+
+def test_registration_records_filters_and_round_trips(tmp_path, monkeypatch):
+    from auryn.core import app_config, lifecycle
+
+    monkeypatch.setattr(app_config, "config_path", lambda: tmp_path / "config.toml")
+    monkeypatch.setenv("AURYN_INGEST_DEPS", "1")
+    app_config.save_config(Config(resync_trigger="manual"))
+    lifecycle.wire_trigger(str(tmp_path / "a"), "gA", None, filters={"exclude_dirs": ("private",),
+                                                                      "include_dirs": ()})
+    lifecycle.wire_trigger(str(tmp_path / "b"), "gB", None)
+    a, b = (app_config.get_repo(str(tmp_path / n)) for n in "ab")
+    assert a.filters == (("exclude_dirs", ("private",)),) and a.include_deps is True
+    assert a.ingest_filters()["exclude_dirs"] == ("private",)
+    assert b.filters == () and b.ingest_filters() == {k: () for k in app_config.FILTER_KEYS}
+    # a registration from before filters were recorded reads back as unrecorded
+    app_config.save_config(Config(repos=(RepoRegistration(local_dir="/old"),)))
+    assert app_config.get_repo("/old").filters is None and app_config.get_repo("/old").ingest_filters() is None
 
 
 def test_cli_explicit_host_is_treated_as_remote_not_destroyed(monkeypatch, tmp_path):

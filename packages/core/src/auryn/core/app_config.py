@@ -87,6 +87,28 @@ class RepoRegistration:
     project_name: str | None = None
     trigger: str | None = None  # None -> the install-wide [resync].trigger
     disabled_hooks: tuple[str, ...] = ()  # post hooks turned off for this repo (additive to install-wide)
+    # What the last ingest indexed, so a rebuild (the schema migration) covers the same files: its
+    # `--include-dir/--exclude-dir/--include-ext/--exclude-ext` lists (only the non-empty ones) and
+    # whether dependency source was ingested. None = not recorded (registered before Auryn kept
+    # them): a rebuild can't tell what was left out, so it is not attempted.
+    filters: tuple[tuple[str, tuple[str, ...]], ...] | None = None
+    include_deps: bool | None = None
+
+    def ingest_filters(self) -> dict[str, tuple[str, ...]] | None:
+        """The recorded filters as `ingest_directory` keywords (every key present), or None if unrecorded."""
+        if self.filters is None:
+            return None
+        recorded = dict(self.filters)
+        return {k: tuple(recorded.get(k, ())) for k in FILTER_KEYS}
+
+
+# The ingest file filters a registration records (the `ingest_directory` keyword names).
+FILTER_KEYS = ("include_dirs", "exclude_dirs", "include_suffixes", "exclude_suffixes")
+
+
+def recorded_filters(filters: dict | None) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """A registration's `filters` value for an ingest run with `filters` (None = no filters)."""
+    return tuple((k, tuple(filters[k])) for k in FILTER_KEYS if filters and filters.get(k))
 
 
 @dataclass(frozen=True)
@@ -105,6 +127,10 @@ class Config:
     # version, local graphs are schema-incompatible and get migrated (see schema_migration). Purely
     # a version marker -- the graph itself is never inspected to decide this.
     schema_version: int = 0
+    # Graphs a migration toward `schema_rebuilt_version` has already rebuilt while others were left
+    # behind (so the stamp stays): the next attempt skips them instead of rebuilding them again.
+    schema_rebuilt_version: int = 0
+    schema_rebuilt: tuple[str, ...] = ()
 
 
 def _parse_backend(section: dict) -> Backend:
@@ -150,6 +176,9 @@ def load_config() -> Config:
             project_name=r.get("project_name"),
             trigger=r.get("trigger"),
             disabled_hooks=tuple(r.get("disabled_hooks", [])),
+            filters=(tuple((k, tuple(str(v) for v in r["filters"].get(k, ()))) for k in FILTER_KEYS
+                           if r["filters"].get(k)) if isinstance(r.get("filters"), dict) else None),
+            include_deps=r["include_deps"] if isinstance(r.get("include_deps"), bool) else None,
         )
         for r in data.get("repo", [])
         if r.get("local_dir") and isinstance(r["local_dir"], str)  # a folder: `local_dir = 123` names none
@@ -169,10 +198,15 @@ def load_config() -> Config:
         schema_version = int(data.get("schema_version", 0))
     except (TypeError, ValueError, OverflowError):
         schema_version = 0  # a stray value (text, inf, …) must never break an ingest
+    rebuilt = data.get("schema_rebuilt", {})
+    rebuilt = rebuilt if isinstance(rebuilt, dict) else {}
+    rebuilt_version = rebuilt.get("version", 0)
     return Config(backend=backend, agents=agents, resync_trigger=trigger, repos=repos,
                   disabled_hooks=disabled_hooks, embed_mode=embed_mode,
                   git_info_enabled=git_info_enabled, ingest_deps=ingest_deps,
-                  schema_version=schema_version)
+                  schema_version=schema_version,
+                  schema_rebuilt_version=rebuilt_version if isinstance(rebuilt_version, int) else 0,
+                  schema_rebuilt=tuple(str(g) for g in rebuilt.get("graphs", []) if isinstance(g, str)))
 
 
 def load_backend() -> Backend:
@@ -223,6 +257,8 @@ def save_config(config: Config) -> None:
         doc["ingest"] = {"deps": True}  # only persist the non-default (opt-in)
     if config.schema_version:
         doc["schema_version"] = config.schema_version
+    if config.schema_rebuilt:
+        doc["schema_rebuilt"] = {"version": config.schema_rebuilt_version, "graphs": list(config.schema_rebuilt)}
     if config.repos:
         doc["repo"] = [
             {k: v for k, v in {
@@ -231,6 +267,8 @@ def save_config(config: Config) -> None:
                 "project_name": r.project_name,
                 "trigger": r.trigger,
                 "disabled_hooks": list(r.disabled_hooks) if r.disabled_hooks else None,
+                "filters": {k: list(v) for k, v in r.filters} if r.filters is not None else None,
+                "include_deps": r.include_deps,
             }.items() if v is not None}
             for r in config.repos
         ]
@@ -258,7 +296,17 @@ def set_schema_version(version: int) -> None:
     graph_model.GRAPH_SCHEMA_VERSION / schema_migration). Locked read-modify-write so it touches only
     that one field without clobbering a concurrently-written registry entry (and vice versa)."""
     with _config_lock():
-        save_config(replace(load_config(), schema_version=int(version)))
+        save_config(replace(load_config(), schema_version=int(version), schema_rebuilt_version=0,
+                            schema_rebuilt=()))
+
+
+def mark_graph_rebuilt(graph_name: str, version: int) -> None:
+    """Record that the migration toward `version` rebuilt `graph_name` (see Config.schema_rebuilt)."""
+    with _config_lock():
+        cfg = load_config()
+        done = cfg.schema_rebuilt if cfg.schema_rebuilt_version == version else ()
+        if graph_name not in done:
+            save_config(replace(cfg, schema_rebuilt_version=int(version), schema_rebuilt=done + (graph_name,)))
 
 
 def set_embed_mode(mode: str) -> None:

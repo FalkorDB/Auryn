@@ -177,15 +177,25 @@ def _migrate_schema_if_stale(host, port, username, password, ssl) -> None:
         return repo.graph_name or default_graph_name(resolve_project_root(repo.local_dir))
 
     def local_migrate(repos) -> bool:
-        """Delete + re-ingest each registered repo; return True iff every graph it ATTEMPTED rebuilt
-        cleanly (only then does the caller advance the schema stamp). A graph is rebuilt only when
-        EVERY repo targeting it has a live source dir -- otherwise deleting it would lose the subgraph
-        of a repo it can't rebuild (so a shared graph with a missing source, or a path that's gone or
-        isn't a directory, is left untouched and warned about, never destroyed). A real deletion
-        failure propagates (aborting before more graphs are cleared); a per-language fast/deep error or
-        a language that doesn't come back (its ingestor was uninstalled) marks the rebuild incomplete."""
-        from auryn.core import ingest as ingest_mod, lifecycle
+        """Delete + re-ingest each registered graph the schema change affects; return True iff every
+        graph it had to migrate rebuilt cleanly (only then does the caller advance the schema stamp). A
+        graph is touched only when it holds a changed language, and deleted only when its rebuild
+        restores exactly what it held (schema_migration.graph_plan): every repo targeting it has a live
+        source dir (else it's left untouched and warned about -- a dead registry entry doesn't hold the
+        stamp back), every project in it is one of those repos, and each repo's ingest filters are
+        recorded (else it's left untouched, warned about with the manual steps, and the stamp stays).
+        A real deletion failure propagates (aborting before more graphs are cleared); a per-language
+        fast/deep error or a language that doesn't come back (its ingestor was uninstalled) marks the
+        rebuild incomplete. A graph rebuilt while another is left behind is recorded, so the next
+        attempt doesn't rebuild it again."""
+        from auryn.core import dep_policy, ingest as ingest_mod
+        from auryn.core.app_config import load_config, mark_graph_rebuilt
+        from auryn.core.graph_model import GRAPH_SCHEMA_VERSION, languages_changed
+        from auryn.core.schema_migration import MANUAL_STEPS, graph_plan
 
+        cfg = load_config()
+        changed = languages_changed(cfg.schema_version, GRAPH_SCHEMA_VERSION)
+        done = set(cfg.schema_rebuilt) if cfg.schema_rebuilt_version == GRAPH_SCHEMA_VERSION else set()
         client = connect_client(_resolve_connection(host, port, username, password, ssl))
         # is_dir (not exists): a registered path that's a regular file isn't ingestable either.
         by_graph: dict[str, list] = {}
@@ -200,40 +210,58 @@ def _migrate_schema_if_stale(host, port, username, password, ssl) -> None:
         existing = set(client.list_graphs())
         all_ok = True
         for gname in sorted(set(by_graph) | set(unrebuildable)):
+            if gname in done or gname not in existing:
+                continue  # rebuilt by an earlier attempt, or never written -- nothing stale to replace
             if gname in unrebuildable:
                 # A repo targeting this graph has no live source -> rebuilding would drop its data.
                 click.secho(f"  schema migration: NOT rebuilding graph {gname!r} -- registered source(s) "
                             f"{', '.join(unrebuildable[gname])} are gone/not a dir; left untouched "
                             f"(`auryn forget` the dead one, or restore it and re-ingest)", fg="yellow", err=True)
                 continue
+            try:
+                rows = client.select_graph(gname).ro_query(
+                    "MATCH (p:Project) RETURN p.id, p.name, p.repo_uri").result_set
+            except Exception as e:  # noqa: BLE001 -- unreadable: can't tell what it holds, so don't delete it
+                all_ok = False
+                click.secho(f"  schema migration: NOT rebuilding graph {gname!r} -- couldn't read its projects "
+                            f"({e}); left untouched, will retry", fg="yellow", err=True)
+                continue
+            projects = [(str(pid).split("://", 1)[0], name, uri) for pid, name, uri in rows]
+            action, why = graph_plan(projects, by_graph[gname], changed)
+            if action == "skip":
+                continue  # no changed language in it: still valid as it is
+            if action == "leave":
+                all_ok = False  # the graph stays stale, so the stamp stays behind
+                click.secho(f"  schema migration: NOT rebuilding graph {gname!r} -- {why}; left untouched. "
+                            f"To migrate it, for each repo in it run {MANUAL_STEPS}.", fg="yellow", err=True)
+                continue
             # Capture the graph's current languages BEFORE deleting, so a language that fails to come
             # back (e.g. its ingestor was uninstalled since) is caught rather than silently dropped.
-            old_langs: set[str] = set()
-            if gname in existing:
-                try:
-                    old_langs = {lang for proj in lifecycle._projects_in(client.select_graph(gname)).values()
-                                for lang in proj.get("langs", ())}
-                except Exception:  # noqa: BLE001 -- best-effort; a read failure just skips the language check
-                    old_langs = set()
-                client.select_graph(gname).delete()  # a transient failure propagates -> aborts the migration
+            old_langs = {lang for lang, _, _ in projects}
+            client.select_graph(gname).delete()  # a transient failure propagates -> aborts the migration
             built: set[str] = set()
+            graph_ok = True
             for repo in by_graph[gname]:
-                report = ingest_mod.ingest_directory(
-                    GraphWriter(client.select_graph(gname)), str(Path(repo.local_dir)),
-                    project_name=repo.project_name,
-                )
+                with dep_policy.forced(repo.include_deps):
+                    report = ingest_mod.ingest_directory(
+                        GraphWriter(client.select_graph(gname)), str(Path(repo.local_dir)),
+                        project_name=repo.project_name, **repo.ingest_filters(),
+                    )
                 built |= {lr.language for lr in report.languages if lr.result is not None}
                 bad = [lr.language for lr in report.languages if lr.error or lr.deep_status == "error"]
                 if bad:
-                    all_ok = False
+                    graph_ok = False
                     click.secho(f"  schema migration: {repo.local_dir} rebuilt with errors in {', '.join(bad)}",
                                 fg="yellow", err=True)
             dropped = old_langs - built
             if dropped:
-                all_ok = False
+                graph_ok = False
                 click.secho(f"  schema migration: graph {gname!r} did not rebuild language(s) "
                             f"{', '.join(sorted(dropped))} (ingestor unavailable?) -- not marking migrated",
                             fg="yellow", err=True)
+            if graph_ok:
+                mark_graph_rebuilt(gname, GRAPH_SCHEMA_VERSION)
+            all_ok = all_ok and graph_ok
         return all_ok
 
     migrate_schema_if_stale(is_local=is_local, local_migrate=local_migrate)
@@ -1233,13 +1261,14 @@ def _repo_basename(uri: str) -> str:
     return base[:-4] if base.endswith(".git") else (base or "repo")
 
 
-def _wire_trigger(local_dir, graph_name: str, project_name: str | None, trigger: str) -> None:
+def _wire_trigger(local_dir, graph_name: str, project_name: str | None, trigger: str,
+                  filters: dict | None = None) -> None:
     """Register the repo and install its resync trigger (ADR 0003), echoing what happened. Thin
     wrapper over `lifecycle.wire_trigger` so the CLI and the MCP index tools share ONE
     implementation -- the MCP can't drift from the CLI (e.g. silently skip hook installation)."""
     from auryn.core import lifecycle
 
-    status = lifecycle.wire_trigger(local_dir, graph_name, project_name, trigger)
+    status = lifecycle.wire_trigger(local_dir, graph_name, project_name, trigger, filters=filters)
     if not status["registered"]:
         click.echo(f"({status['note']})")
         return
@@ -1626,7 +1655,9 @@ def ingest_dir(ctx: click.Context, path: str, project_name: str | None, solution
     except ValueError as e:  # missing path / not a directory -- a clean CLI error, not a traceback
         raise click.ClickException(str(e)) from e
     failed = _echo_ingest_report(report, background_failures=bg["failed"])
-    _wire_trigger(str(resolve_project_root(path)), graph, project_name, trigger or load_config().resync_trigger)
+    _wire_trigger(str(resolve_project_root(path)), graph, project_name, trigger or load_config().resync_trigger,
+                  filters=dict(include_dirs=include_dirs, exclude_dirs=exclude_dirs,
+                               include_suffixes=include_suffixes, exclude_suffixes=exclude_suffixes))
     if failed:
         raise SystemExit(1)  # a language or its deep pass failed; signal it AFTER wiring the trigger (#857)
 
@@ -1690,7 +1721,8 @@ def ingest_repo(
                                              deep=_effective_deep(deep, ctx.obj.get("host")),
                                              embed=("inline" if ctx.obj.get("host") else None), **_filters)
         failed = _echo_ingest_report(report, background_failures=bg["failed"])
-        _wire_trigger(str(dest.resolve()), graph, project_name, trigger or load_config().resync_trigger)
+        _wire_trigger(str(dest.resolve()), graph, project_name, trigger or load_config().resync_trigger,
+                      filters=_filters)
         if failed:
             raise SystemExit(1)  # a language or its deep pass failed -> signal it (#857, #975)
         return
@@ -1709,7 +1741,7 @@ def ingest_repo(
         raise click.ClickException(str(e)) from e
     failed = _echo_ingest_report(report, background_failures=bg["failed"])
     local_dir = str(resolve_project_root(repo_uri)) if hooks.is_git_repo(repo_uri) else None
-    _wire_trigger(local_dir, graph, project_name, trigger or load_config().resync_trigger)
+    _wire_trigger(local_dir, graph, project_name, trigger or load_config().resync_trigger, filters=_filters)
     if failed:
         raise SystemExit(1)  # a language or its deep pass failed -> signal it (#857, #975)
 

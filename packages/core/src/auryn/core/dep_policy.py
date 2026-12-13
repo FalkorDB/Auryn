@@ -16,6 +16,7 @@ listers (git_source / local_source), and WorkingTreeSource additionally stops ho
 
 from __future__ import annotations
 
+import contextlib
 import os
 
 # Directory names that hold third-party DEPENDENCY SOURCE across the supported languages.
@@ -84,3 +85,21 @@ def effective_excluded_dirs(excluded_dir_names) -> frozenset[str]:
     if ingest_deps_enabled():
         return frozenset(excluded_dir_names) - DEPENDENCY_DIR_NAMES
     return frozenset(excluded_dir_names)
+
+
+@contextlib.contextmanager
+def forced(enabled: bool | None):
+    """Run a block under a per-ingest dependency policy (as `--include-deps`/`--no-include-deps` would set
+    it); None leaves the policy as it is. Restores the previous override on exit."""
+    if enabled is None:
+        yield
+        return
+    prior = os.environ.get(ENV)
+    os.environ[ENV] = "1" if enabled else "0"
+    try:
+        yield
+    finally:
+        if prior is None:
+            os.environ.pop(ENV, None)
+        else:
+            os.environ[ENV] = prior
