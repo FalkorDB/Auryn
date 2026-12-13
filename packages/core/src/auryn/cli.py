@@ -1110,6 +1110,7 @@ def sync(path, host, port, username, password, ssl, deep) -> None:
     import dataclasses
 
     from auryn.core.app_config import get_repo
+    from auryn.core.dep_policy import ingest_deps_override
     from auryn.core.ingest import ingest_directory
     from auryn.core.project import default_graph_name, resolve_project_root
     from auryn.core.sync_lock import sync_lock
@@ -1134,9 +1135,12 @@ def sync(path, host, port, username, password, ssl, deep) -> None:
         # resolve to the default (background). The context manager holds the lock for any `--deep
         # background` writers (as a finally would) and collects which failed, so a failed background
         # pass is surfaced like an inline one (#857).
-        with _surfaced_background_deep() as bg:
+        filters = (reg.ingest_filters() or {}) if reg else {}
+        # Keep the recorded dependency policy in effect until the deep threads have joined.
+        with ingest_deps_override(reg.include_deps if reg else None), _surfaced_background_deep() as bg:
             report = ingest_directory(GraphWriter(connect(config)), str(root), project_name=project,
-                                      deep=deep, auto_install=False, embed=("inline" if host else None))
+                                      deep=deep, auto_install=False, embed=("inline" if host else None),
+                                      **filters)
     if _echo_ingest_report(report, background_failures=bg["failed"]):
         raise SystemExit(1)  # a language or its deep pass failed -> signal it, don't exit 0 (#857, #975)
 
