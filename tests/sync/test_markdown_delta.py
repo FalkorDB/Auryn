@@ -127,6 +127,36 @@ def test_a_docs_write_that_fails_leaves_no_commit_stamp(falkordb_connection, tmp
         drop(g)
 
 
+def test_a_document_that_failed_to_read_is_read_again_by_the_next_sync(falkordb_connection, tmp_path, monkeypatch):
+    """A document that fails to read is left out of that sync, and so is the commit stamp: the next sync,
+    even with no file changed, reads it again (a stamp would have it skip the commit as done). Both the
+    full and the incremental path."""
+    from auryn.ingestors.docs import git_sync
+
+    repo, _refs = _repo(tmp_path)
+    g = fresh_graph(falkordb_connection, "md_retry")
+    real = git_sync.parse_source
+
+    def failing(data):
+        if b"# Guide" in data:
+            raise OSError("read failed")
+        return real(data)
+
+    docs = "MATCH (d:Document) RETURN d.path ORDER BY d.path"
+    try:
+        for edit in (None, {"docs/guide.md": "# Guide\n## Renamed\nText.\n"}):  # full path, then a saved edit
+            if edit:
+                repo.write(edit)
+            monkeypatch.setattr(git_sync, "parse_source", failing)
+            ingest_dir(GraphWriter(g), repo.root, "demo")
+            assert ["docs/guide.md"] not in g.query(docs).result_set
+            monkeypatch.setattr(git_sync, "parse_source", real)  # the failure is gone; no file changed
+            ingest_dir(GraphWriter(g), repo.root, "demo")
+            assert ["docs/guide.md"] in g.query(docs).result_set
+    finally:
+        drop(g)
+
+
 def test_the_stamp_and_the_saved_files_record_land_in_one_write(falkordb_connection, tmp_path, monkeypatch):
     """The docs sync records which files are saved but not committed in the same write as its commit
     stamp. Here the database goes down right after the stamp: nothing is left to write, so a later

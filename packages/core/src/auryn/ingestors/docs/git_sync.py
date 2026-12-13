@@ -99,6 +99,7 @@ def sync_at(writer, source, target_sha: str, *, project_name: str, repo_uri: str
     listed = [(p, b) for p, b in listed if p not in skipped]
     roots = _sphinx_roots(source, target_sha) if any(p.endswith(RST_SUFFIX) for p, _ in listed) else []
     files = []
+    failed = False
     # (Sphinx project, reStructuredText `.. _label:`) -> (path, section key): a label is its project's own.
     labels: dict[tuple[str | None, str], tuple[str, str]] = {}
     for path, blob_sha in listed:
@@ -116,7 +117,9 @@ def sync_at(writer, source, target_sha: str, *, project_name: str, repo_uri: str
             raise
         except Exception:  # noqa: BLE001
             # KNOWN LIMITATION (as in the deployment tier): a failed read drops the document from the
-            # target, so this sync REMOVES its prior nodes -- no keep-last-good.
+            # target, so this sync REMOVES its prior nodes -- no keep-last-good. The commit is left
+            # unstamped, so the next sync, even at this commit, reads every document again.
+            failed = True
             logger.warning("failed to read document %s (its graph nodes are removed this sync)", path, exc_info=True)
     # Every `:ref:` becomes a link to its label's section, or goes when no document defines the label.
     files = [(p, _resolve_refs(d, labels, _project_of(p, roots)) if p.endswith(RST_SUFFIX) else d)
@@ -127,10 +130,12 @@ def sync_at(writer, source, target_sha: str, *, project_name: str, repo_uri: str
     if not files and not writer.node_exists("Project", proj_id):
         return SyncStats(commit_sha=target_sha, elapsed_seconds=time.monotonic() - started)
 
+    stamp = unstamped(project_node) if failed else project_node
+
     def make_target():  # re-iterable: stream_apply runs it once for nodes, once for edges
         # Project node LAST, so commit_sha isn't stamped on a partial graph. With no documents left the
         # target is fully empty -- no Project either -- so the stale subgraph is removed in its entirety.
-        tail = [project_node] if files else []
+        tail = [stamp] if files else []
         return itertools.chain(build_graph(files, proj_id), tail)
 
     stats, _reals, _placeholders = stream_apply(writer, proj_id, OWNED_LABELS, make_target)
@@ -248,6 +253,7 @@ def _incremental(writer, source, target_sha: str, current_sha: str, proj_id: str
     if any(p.endswith(RST_SUFFIX) for p in rebuild):
         return None  # an `.rst` document that links or includes a changed one: only the full path reads reST
     files = []
+    failed = False
     for path in sorted(rebuild):
         if path not in listed:
             continue
@@ -255,7 +261,8 @@ def _incremental(writer, source, target_sha: str, current_sha: str, proj_id: str
             files.append((path, parse_source(source.read_blob(listed[path]))))
         except ImportError:
             raise
-        except Exception:  # noqa: BLE001 -- as in sync_at: an unreadable document is dropped
+        except Exception:  # noqa: BLE001 -- as in sync_at: an unreadable document is dropped, and not stamped
+            failed = True
             logger.warning("failed to read document %s (its graph nodes are removed this sync)", path, exc_info=True)
     for path in removed | (rebuild - {p for p, _ in files}):
         keys.pop(path, None)
@@ -286,8 +293,8 @@ def _incremental(writer, source, target_sha: str, current_sha: str, proj_id: str
                      {"ids": kept})
     writer.merge_nodes(nodes)
     writer.merge_edges(edges)
-    if keys:
-        writer.merge_nodes([project_node])  # commit_sha last: never stamped on a partial graph
+    if keys:  # commit_sha last: never stamped on a partial graph, nor when a document failed to read
+        writer.merge_nodes([unstamped(project_node) if failed else project_node])
     else:  # the last document went: no phantom Project
         writer.query("MATCH (p:Project {id: $id}) DETACH DELETE p", {"id": proj_id})
     elapsed = time.monotonic() - started
