@@ -127,23 +127,44 @@ def _split_lines(text: str) -> list[str]:
 class Disk:
     """The files a graph's paths point to, read once per answer. `roots` are the directories a
     repo-relative path is tried under, in order. A path is read only where it lands inside its root once
-    `..` and symlinks are followed, so a graph path never reads a file outside the checkout. Each root
-    that has the path gives a copy: a graph of several repos can hold one path twice."""
+    `..` and symlinks are followed, so a graph path never reads a file outside the checkout. With `owners`
+    (project name -> the root its checkout is under) and the graph's Project ids, a node's path is read
+    under its own project's root only: two repos of a graph can share a path, and another repo's file is
+    never this one's, however alike. A project with no root of its own reads from the roots no project
+    owns (the agent's own, unregistered), or from none. Without `owners`, each root that has the path gives
+    a copy."""
 
-    def __init__(self, roots):
+    def __init__(self, roots, owners=None, projects=()):
         self.roots = [Path(r) for r in dict.fromkeys(str(r) for r in roots if r)]
-        self._files: dict[str, list[list[str]]] = {}
+        self.owners = {name: Path(r) for name, r in (owners or {}).items()}
+        self.projects = sorted(projects, key=len, reverse=True)  # Project ids, the longest (innermost) first
+        self._files: dict[tuple[str, tuple[Path, ...]], list[list[str]]] = {}
 
-    def copies(self, path: str) -> list[list[str]]:
-        """Every root's copy of `path`, in root order."""
-        if path not in self._files:
-            self._files[path] = self._read(path)
-        return self._files[path]
+    def roots_of(self, node_id: str | None = None) -> list[Path]:
+        """The roots `node_id`'s file is read under: its project's, when the graph says which project it is."""
+        if not self.owners or not node_id:
+            return self.roots
+        project = next((p for p in self.projects if node_id == p or node_id.startswith(p + "/")), None)
+        if project is None:
+            return self.roots
+        own = self.owners.get(project.split("://", 1)[-1].rsplit("/", 1)[-1])  # `csharp://<solution>/<name>`
+        if own is not None:
+            return [own]
+        owned = set(self.owners.values())
+        return [r for r in self.roots if r not in owned]
 
-    def _read(self, path: str) -> list[list[str]]:
+    def copies(self, path: str, node_id: str | None = None) -> list[list[str]]:
+        """Each copy of `path` under the roots of `node_id` (see roots_of), in root order."""
+        roots = self.roots_of(node_id)
+        key = (path, tuple(roots))
+        if key not in self._files:
+            self._files[key] = self._read(path, roots)
+        return self._files[key]
+
+    def _read(self, path: str, roots: list[Path]) -> list[list[str]]:
         found: list[list[str]] = []
         seen: set[Path] = set()
-        for root in self.roots:
+        for root in roots:
             try:
                 cand = (root / path).resolve()  # an absolute path stays itself, and must be under the root
                 if cand not in seen and cand.is_relative_to(root.resolve()) and cand.is_file():
@@ -154,8 +175,17 @@ class Disk:
         return found
 
 
-def explore(graph, query: str, budget: int | None = None, roots=()) -> str:
-    """The explore answer for `query`: the compact map, then the source of what it names."""
+def _project_ids(graph) -> list[str]:
+    try:
+        return [str(r[0]) for r in graph.ro_query("MATCH (p:Project) RETURN p.id",
+                                                  timeout=gq.DEFAULT_QUERY_TIMEOUT_MS).result_set]
+    except Exception:
+        return []  # each node's file is then read under every root, as without owners
+
+
+def explore(graph, query: str, budget: int | None = None, roots=(), owners=None) -> str:
+    """The explore answer for `query`: the compact map, then the source of what it names. `roots` and
+    `owners` say where the graph's files are on disk (see Disk)."""
     try:
         empty = not graph.ro_query("MATCH (n:Entity) RETURN 1 LIMIT 1", timeout=gq.DEFAULT_QUERY_TIMEOUT_MS).result_set
     except Exception as e:
@@ -167,10 +197,10 @@ def explore(graph, query: str, budget: int | None = None, roots=()) -> str:
                 "(the user can index it with `auryn ingest`)")
     total = min(_MAX_CHARS, cx.budget_chars(budget or DEFAULT_BUDGET))
     map_tokens = max(cx.MIN_BUDGET, min(_MAP_MAX_CHARS, total // 4) // cx.CHARS_PER_TOKEN)
-    disk = Disk(roots)
-    path = _named_file(graph, query)
-    if path is not None:
-        return _file_answer(graph, path, disk, total, map_tokens)
+    disk = Disk(roots, owners, _project_ids(graph) if owners else ())
+    named = _named_file(graph, query)
+    if named is not None:
+        return _file_answer(graph, *named, disk, total, map_tokens)
     plan = ask_mod.route(graph, query, explore=True)
     doc_text = ""  # the doc sections that match the question's words best
     if _about_words(graph, plan):
@@ -210,7 +240,7 @@ def _plan_answer(graph, plan: ask_mod.Plan, doc_text: str, disk: Disk, total: in
     about it, then the source of what the map names (see _pieces). A file's module named alone gets
     the file."""
     if plan.kind == "neighbourhood" and plan.sym.label in _FILE_LABELS and plan.sym.path:
-        return _file_answer(graph, plan.sym.path, disk, total, map_tokens)
+        return _file_answer(graph, plan.sym.path, plan.sym.id, disk, total, map_tokens)
     if plan.kind in _LIST_KINDS:
         # Who calls X / what reaches X: the complete list IS the answer, so the map gets the room it
         # needs (up to _LIST_SHARE of the budget) before any source. At a quarter of the default
@@ -226,11 +256,12 @@ def _plan_answer(graph, plan: ask_mod.Plan, doc_text: str, disk: Disk, total: in
     return head + "\n\n" + body if body else head
 
 
-def _file_answer(graph, path: str, disk: Disk, total: int, map_tokens: int) -> str:
-    """The answer to a question naming a file: what the graph holds for it, then its current source."""
+def _file_answer(graph, path: str, owner: str | None, disk: Disk, total: int, map_tokens: int) -> str:
+    """The answer to a question naming a file: what the graph holds for it, then its current source, read
+    under the roots of `owner` (its project, or a node of it; see Disk.roots_of)."""
     hits = _file_hits(graph, path)
     head = _file_map(path, hits, map_tokens)
-    return head + "\n\n" + _file_source(path, hits, disk, total - len(head) - 2)
+    return head + "\n\n" + _file_source(path, owner, hits, disk, total - len(head) - 2)
 
 
 # -- what to show --------------------------------------------------------------------------------
@@ -751,11 +782,11 @@ def _is_path(tok: str) -> bool:
     return bool(_PATHISH.search(tok)) and ("/" in tok or tok.lower().endswith(_source_suffixes()))
 
 
-def _named_file(graph, query: str) -> str | None:
-    """The indexed file a question names (`pkg/core/tables.py`, or a unique `tables.py`) when it
-    names no code-like symbol besides -- "who calls save in svc.py" is about `save`. A path two
-    projects of a shared graph both have (`src/main.py`) names no one file: the question is then
-    answered by symbol, each piece checked against the disk."""
+def _named_file(graph, query: str) -> tuple[str, str | None] | None:
+    """The indexed file a question names (`pkg/core/tables.py`, or a unique `tables.py`), with its
+    project's id, when it names no code-like symbol besides -- "who calls save in svc.py" is about
+    `save`. A path two projects of a shared graph both have (`src/main.py`) names no one file: the
+    question is then answered by symbol, each piece checked against the disk."""
     for m in re.finditer(r"[\w./-]+", query):
         tok = m.group(0).strip("./")
         if not _is_path(tok):
@@ -782,7 +813,7 @@ def _named_file(graph, query: str) -> str | None:
             p.search(low) for p in (ask_mod._CALLERS, ask_mod._CALLEES, ask_mod._IMPACT, ask_mod._ENDPOINTS,
                                     ask_mod._TRACE, ask_mod._PATH)):
             return None
-        return rows[0][0]
+        return rows[0][0], rows[0][1] or None
     return None
 
 
@@ -816,11 +847,12 @@ def _file_map(path: str, hits: list[cx.Hit], budget: int) -> str:
 
 
 def _graph_copy(path: str, hits: list[cx.Hit], copies: list[list[str]], several: bool) -> list[str] | None:
-    """The copy of `path` on disk that is the graph's file. With one checkout here (`several` false) its copy
-    is, edited or not. With several, two repos of one graph can share a path whose file the graph holds
-    from one only, so a copy is the graph's only when it holds every symbol the graph keeps for the file,
-    line for line at its lines. None when no copy does, or two different copies do: another checkout's
-    file is never shown as this one."""
+    """The copy of `path` on disk that is the graph's file. With one root to read it under (`several`
+    false: one checkout here, or the file's own project's) its copy is, edited or not. With several whose
+    projects are unknown, two repos of one graph can share a path whose file the graph holds from one
+    only, so a copy is the graph's only when it holds every symbol the graph keeps for the file, line for
+    line at its lines. None when no copy does, or two different copies do: another checkout's file is
+    never shown as this one."""
     if not several:
         return copies[0] if copies else None
     stored = [s for s in map(_stored, hits) if s is not None]
@@ -834,12 +866,12 @@ def _graph_copy(path: str, hits: list[cx.Hit], copies: list[list[str]], several:
     return matching[0] if matching and all(c == matching[0] for c in matching) else None
 
 
-def _file_source(path: str, hits: list[cx.Hit], disk: Disk, room: int) -> str:
+def _file_source(path: str, owner: str | None, hits: list[cx.Hit], disk: Disk, room: int) -> str:
     """The file's current source, numbered as Read numbers it, cut to the room."""
-    copies = disk.copies(path)
+    copies = disk.copies(path, owner)
     if not copies:
         return f"source: {path} is in the graph but not on disk here -- Read it where it lives"
-    lines = _graph_copy(path, hits, copies, len(disk.roots) > 1)
+    lines = _graph_copy(path, hits, copies, len(disk.roots_of(owner)) > 1)
     if lines is None:
         return (f"source: {path} is not shown: no single copy on disk here holds its symbols as the graph has "
                 "them (another repo's file of that path, or one edited since the last sync) -- Read it where it lives")
@@ -1005,7 +1037,7 @@ def _render_piece(piece: Piece, disk: Disk, cap: int) -> _Rendered:
     if stored is None:
         return _Rendered("", None)
     lines, start = stored
-    copies = disk.copies(h.path) if h.path else []
+    copies = disk.copies(h.path, h.id) if h.path else []
     outline = not piece.calls and not piece.head and h.label in _OUTLINED_LABELS and len(lines) > cap
     if piece.head:
         n = _declaration_lines(lines, cap)
@@ -1030,7 +1062,8 @@ def _render_piece(piece: Piece, disk: Disk, cap: int) -> _Rendered:
         # The lines left out are checked too: their change is the agent's to know (render_source warns).
         return verified, verified and all(matches(copy, n) for n in left)
 
-    # Two repos in one graph can share the path: the first copy that matches best is this symbol's file.
+    # Two repos in one graph can share the path: with no owner to go by, the first copy that matches best
+    # is this symbol's file.
     on_disk = max(copies, key=fit, default=None)
     partial = False
     if on_disk is not None:

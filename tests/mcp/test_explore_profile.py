@@ -13,6 +13,7 @@ from mcp.client import Client
 from auryn.core import agents, explore_profile
 from auryn.core.app_config import RepoRegistration, register_repo
 from auryn.core.project import default_graph_name
+from auryn.core import explore as explore_mod
 from auryn.mcp import server as server_mod
 from auryn.mcp.server import EXPLORE_INSTRUCTIONS, INSTRUCTIONS, create_server
 
@@ -171,6 +172,10 @@ def test_a_subdirectory_reads_from_its_repos_top_and_a_worktree_from_itself(tmp_
     for cwd in (repo, repo / "sub"):
         monkeypatch.chdir(cwd)
         assert server_mod._source_roots(graph) == [str((tmp_path / "wt").resolve())]
+    # Another worktree of the repo, registered to the graph too: one repo gives one checkout, the agent's.
+    _git("worktree", "add", "-q", str(tmp_path / "wt2"), cwd=repo)
+    register_repo(RepoRegistration(local_dir=str(tmp_path / "wt2"), graph_name=graph))
+    assert server_mod._source_roots(graph) == [str((tmp_path / "wt").resolve())]
 
 
 def test_explore_in_a_subdirectory_reads_the_repos_file_not_a_same_path_one_below(
@@ -216,3 +221,58 @@ def test_an_edit_in_the_agents_worktree_is_not_hidden_by_the_main_checkouts_copy
         text = _client_call(server, lambda c: c.call_tool("ask", {"query": "who calls sanitize"})).content[0].text
         assert "y = 1" not in text
         assert "pkg/svc.py changed since the last sync" in text
+
+
+def _seed_owned(graph) -> None:
+    """`save` of project `b`, in a graph that holds project `a` too."""
+    graph.query(
+        """
+        CREATE (:Project {id:'python://a', name:'a'}), (:Project {id:'python://b', name:'b'}),
+               (m1:Module {id:'python://b/pkg.util', name:'util', file_path:'pkg/util.py'}),
+               (m2:Module {id:'python://b/pkg.svc', name:'svc', file_path:'pkg/svc.py'}),
+               (t:Function {id:'python://b/pkg.util.sanitize', name:'sanitize', qualified_name:'pkg.util.sanitize',
+                            signature:'sanitize(label: str) -> str', line_start:7,
+                            source:'def sanitize(label: str) -> str:\\n    return label.strip()'}),
+               (a:Function {id:'python://b/pkg.svc.save', name:'save', qualified_name:'pkg.svc.save',
+                            signature:'save(x)', line_start:20,
+                            source:'def save(x):\\n    y = 1\\n    return sanitize(x)'})
+        CREATE (m1)-[:HAS_FUNCTION]->(t), (m2)-[:HAS_FUNCTION]->(a),
+               (a)-[:CALLS {resolution:'resolved', lines:[22]}]->(t)
+        """
+    )
+
+
+def test_explore_reads_a_file_from_its_own_projects_checkout(falkordb_connection, graph, monkeypatch, tmp_path):
+    """Repos `a` and `b` share `pkg/svc.py`; the graph's `save` is b's. a's copy is what the graph stored, and
+    b's was edited since: b's copy is the one checked, so the edit is flagged, and a's is never shown -- for a
+    symbol or for the file. With b's file gone, still nothing of a's is shown as current."""
+    monkeypatch.setenv("AURYN_MCP_TOOLS", "explore")
+    monkeypatch.delenv("CLAUDE_PROJECT_DIR", raising=False)
+    monkeypatch.chdir(tmp_path)
+    for name, body in (("a", "    y = 1\n"), ("b", "    y = 2\n")):
+        (tmp_path / name / "pkg").mkdir(parents=True)
+        (tmp_path / name / "pkg" / "svc.py").write_text("\n" * 19 + "def save(x):\n" + body + "    return sanitize(x)\n")
+        register_repo(RepoRegistration(local_dir=str(tmp_path / name), graph_name=graph.name))
+    _seed_owned(graph)
+    server = create_server(falkordb_connection, graph.name)
+
+    def ask(query: str) -> str:
+        return _client_call(server, lambda c: c.call_tool("ask", {"query": query})).content[0].text
+
+    text = ask("who calls sanitize")
+    assert "y = 1" not in text and "pkg/svc.py changed since the last sync" in text
+    text = ask("pkg/svc.py")
+    assert "y = 1" not in text and "source -- pkg/svc.py, current on disk" in text and "21\t    y = 2" in text
+    (tmp_path / "b" / "pkg" / "svc.py").unlink()
+    text = ask("who calls sanitize")
+    assert "21\t    y = 1" in text and "(graph copy: file not on disk here)" in text  # the graph's own lines, labelled
+    assert "current on disk" not in ask("pkg/svc.py")
+
+
+def test_a_project_with_no_checkout_here_reads_no_other_projects_file(tmp_path):
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "svc.py").write_text("def save(x):\n    pass\n")
+    disk = explore_mod.Disk([tmp_path], owners={"a": str(tmp_path)}, projects=["python://a", "python://b"])
+    assert disk.copies("pkg/svc.py", "python://b/pkg.svc.save") == []
+    assert disk.copies("pkg/svc.py", "python://a/pkg.svc.save") == [["def save(x):", "    pass"]]
+    assert disk.copies("pkg/svc.py") == [["def save(x):", "    pass"]]  # an owner unknown: every checkout

@@ -223,6 +223,11 @@ def _file_imports(writer: GraphWriter, schema: Schema, owners: Owners) -> dict[t
     return out
 
 
+# Languages whose import names the whole path of what it imports (javadoc's single-type import): a link
+# through it is that path or a placeholder, never a shorter tail of it (`util.List` for `java.util.List`).
+_WHOLE_PATH_IMPORTS = frozenset({"java"})
+
+
 def _suffixes(parts: tuple[str, ...]) -> list[tuple[str, ...]]:
     """The tails of a path with two parts or more: `a.b.C` -> `a.b.C`, `b.C`."""
     return [parts[i:] for i in range(len(parts) - 1)]
@@ -234,11 +239,11 @@ def _through_imports(links: list[CommentLink], files: dict[str, str],
     on-demand imports, go/doc's import names):
 
     - Its first name is imported (`TypeToken`, `json.Marshal`): it is tried as the imported path, the
-      full path first and then shorter, down to two parts (`reflect.TypeToken`) -- a graph may spell less
-      of the path than the import does (a Go module prefix). Never as the bare name: the import says
-      which `List` it is, and a project's own `List` is not `java.util.List`. What matches nothing keeps a
-      placeholder named by the full path. A one-part path only renames: the scope rule then decides, as
-      without it.
+      full path first and then shorter, down to two parts -- a graph may spell less of a Go import path
+      than the import does (the module prefix). A Java import is the class's full name, so only that
+      (_WHOLE_PATH_IMPORTS). Never as the bare name: the import says which `List` it is, and a project's
+      own `List` is not `java.util.List`. What matches nothing keeps a placeholder named by the full path.
+      A one-part path only renames: the scope rule then decides, as without it.
     - The packages a file imports whole are kept on the link, to break a tie the scope rule leaves."""
     out = []
     for link in links:
@@ -249,7 +254,7 @@ def _through_imports(links: list[CommentLink], files: dict[str, str],
         alts: list[tuple[str, ...]] = []
         if own and not link.rooted and (imported := own.named.get(link.parts[0])):
             path = imported + link.parts[1:]
-            alts = _suffixes(path) or [path]
+            alts = [path] if _language(link.src) in _WHOLE_PATH_IMPORTS else (_suffixes(path) or [path])
         out.append(replace(link, alts=tuple(alts), globs=own.globs if own else ()))
     return out
 
@@ -306,9 +311,9 @@ def _pool(link: CommentLink, symbols, containers: Containers,
         return pool, "qualified"
     if files is None:
         return found, "qualified"
-    if link.src.startswith("rust://"):
-        # A Rust module is a node, and its chain decides: a file in `memmem/` is not therefore in the
-        # module `memmem`.
+    if _language(link.src) in ("rust", "java"):
+        # A Rust module or a Java package is a node, and its chain decides: a file in `memmem/` is not
+        # therefore in the module `memmem`, nor `src/main/java/util/List.java` the JDK's `java.util.List`.
         return [], "qualified"
     # A module that is not a node of its own (a Go package dir) is still the path of the file that holds
     # the symbol: `json.Marshal` is a `Marshal` in `.../json/encode.go`.

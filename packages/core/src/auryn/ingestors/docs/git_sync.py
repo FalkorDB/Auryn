@@ -22,8 +22,9 @@ import logging
 import posixpath
 import time
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
+from auryn.core import dep_policy
 from auryn.core.graph_client import SHARED_NODE_LABEL
 from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.core.graph_sync import unstamped
@@ -64,6 +65,7 @@ class SyncStats:
     elapsed_seconds: float = 0.0
     files_parsed: int = 0
     files_cached: int = 0
+    broken_files: list[str] = field(default_factory=list)  # documents that failed to read: dropped, not stamped
 
 
 def sync_at(writer, source, target_sha: str, *, project_name: str, repo_uri: str, ref: str | None) -> SyncStats:
@@ -76,20 +78,24 @@ def sync_at(writer, source, target_sha: str, *, project_name: str, repo_uri: str
     # The copies setting the graph was read with: a sync at the same commit under another one re-reads.
     mode = "keep" if keep_copies() else "skip"
     rst_enabled = RST_SUFFIX in file_suffixes()
+    # So does the dependency policy (`auryn ingest --include-deps`): `vendor/...` documents come or go.
+    deps = dep_policy.ingest_deps_enabled()
     rows = writer.ro_query(
-        "MATCH (p:Project {id: $id}) RETURN p.commit_sha, p.doc_copies, p.doc_rst", {"id": proj_id},
+        "MATCH (p:Project {id: $id}) RETURN p.commit_sha, p.doc_copies, p.doc_rst, p.ingest_deps", {"id": proj_id},
     ).result_set
-    current_sha, current_mode, current_rst = rows[0] if rows else (None, None, None)
+    current_sha, current_mode, current_rst, current_deps = rows[0] if rows else (None, None, None, None)
+    same_deps = bool(current_deps) == deps  # a graph from before this stamp was read without dependencies
     # Installing or removing docutils changes the document set even without any source changes.
-    if current_sha == target_sha and current_mode == mode and current_rst == rst_enabled:
+    if current_sha == target_sha and current_mode == mode and current_rst == rst_enabled and same_deps:
         return SyncStats(commit_sha=target_sha, elapsed_seconds=time.monotonic() - started)
     project_node = GraphNode(
         "Project", {"id": proj_id},
         {"name": project_name, "repo_uri": repo_uri, "commit_sha": target_sha, "ref": ref,
-         "doc_copies": mode, "doc_rst": rst_enabled,
+         "doc_copies": mode, "doc_rst": rst_enabled, "ingest_deps": deps,
          **_worktree_record(source)},
     )
-    if current_sha and current_sha != target_sha and current_rst == rst_enabled:
+    # A git diff never lists the dependency files a new policy adds or drops: the full path reads them.
+    if current_sha and current_sha != target_sha and current_rst == rst_enabled and same_deps:
         stats = _incremental(writer, source, target_sha, current_sha, proj_id, project_node, started)
         if stats is not None:
             return stats
@@ -99,7 +105,7 @@ def sync_at(writer, source, target_sha: str, *, project_name: str, repo_uri: str
     listed = [(p, b) for p, b in listed if p not in skipped]
     roots = _sphinx_roots(source, target_sha) if any(p.endswith(RST_SUFFIX) for p, _ in listed) else []
     files = []
-    failed = False
+    failed: list[str] = []  # documents that failed to read, reported to the caller
     # (Sphinx project, reStructuredText `.. _label:`) -> (path, section key): a label is its project's own.
     labels: dict[tuple[str | None, str], tuple[str, str]] = {}
     for path, blob_sha in listed:
@@ -119,7 +125,7 @@ def sync_at(writer, source, target_sha: str, *, project_name: str, repo_uri: str
             # KNOWN LIMITATION (as in the deployment tier): a failed read drops the document from the
             # target, so this sync REMOVES its prior nodes -- no keep-last-good. The commit is left
             # unstamped, so the next sync, even at this commit, reads every document again.
-            failed = True
+            failed.append(path)
             logger.warning("failed to read document %s (its graph nodes are removed this sync)", path, exc_info=True)
     # Every `:ref:` becomes a link to its label's section, or goes when no document defines the label.
     files = [(p, _resolve_refs(d, labels, _project_of(p, roots)) if p.endswith(RST_SUFFIX) else d)
@@ -128,7 +134,7 @@ def sync_at(writer, source, target_sha: str, *, project_name: str, repo_uri: str
     # Don't stamp a phantom `docs://<project>` on a source with no documents. Still proceed when a
     # prior subgraph exists, so removing the last document cleans it up (recompute-to-empty).
     if not files and not writer.node_exists("Project", proj_id):
-        return SyncStats(commit_sha=target_sha, elapsed_seconds=time.monotonic() - started)
+        return SyncStats(commit_sha=target_sha, elapsed_seconds=time.monotonic() - started, broken_files=failed)
 
     stamp = unstamped(project_node) if failed else project_node
 
@@ -144,7 +150,7 @@ def sync_at(writer, source, target_sha: str, *, project_name: str, repo_uri: str
     return SyncStats(
         nodes_added=stats.nodes_added, nodes_updated=stats.nodes_updated, nodes_removed=stats.nodes_removed,
         edges_added=stats.edges_added, edges_updated=stats.edges_updated, edges_removed=stats.edges_removed,
-        commit_sha=target_sha, elapsed_seconds=elapsed, files_parsed=len(files),
+        commit_sha=target_sha, elapsed_seconds=elapsed, files_parsed=len(files), broken_files=failed,
     )
 
 
@@ -254,7 +260,7 @@ def _incremental(writer, source, target_sha: str, current_sha: str, proj_id: str
     if any(p.endswith(RST_SUFFIX) for p in rebuild):
         return None  # an `.rst` document that links or includes a changed one: only the full path reads reST
     files = []
-    failed = False
+    failed: list[str] = []
     for path in sorted(rebuild):
         if path not in listed:
             continue
@@ -263,7 +269,7 @@ def _incremental(writer, source, target_sha: str, current_sha: str, proj_id: str
         except ImportError:
             raise
         except Exception:  # noqa: BLE001 -- as in sync_at: an unreadable document is dropped, and not stamped
-            failed = True
+            failed.append(path)
             logger.warning("failed to read document %s (its graph nodes are removed this sync)", path, exc_info=True)
     for path in removed | (rebuild - {p for p, _ in files}):
         keys.pop(path, None)
@@ -304,7 +310,7 @@ def _incremental(writer, source, target_sha: str, current_sha: str, proj_id: str
     return SyncStats(
         nodes_added=len(wanted - current), nodes_updated=len(kept), nodes_removed=len(stale),
         edges_added=len(edges), commit_sha=target_sha, elapsed_seconds=elapsed,
-        files_parsed=len(files), files_cached=max(len(keys) - len(files), 0),
+        files_parsed=len(files), files_cached=max(len(keys) - len(files), 0), broken_files=failed,
     )
 
 
@@ -390,5 +396,5 @@ def _git_language_sync(
         nodes_added=s.nodes_added, nodes_updated=s.nodes_updated, nodes_removed=s.nodes_removed,
         edges_added=s.edges_added, edges_updated=s.edges_updated, edges_removed=s.edges_removed,
         files_parsed=s.files_parsed, files_cached=s.files_cached,
-        commit_sha=s.commit_sha, elapsed_seconds=s.elapsed_seconds,
+        commit_sha=s.commit_sha, elapsed_seconds=s.elapsed_seconds, broken_files=s.broken_files,
     )

@@ -155,7 +155,7 @@ class LanguageReport:
                 files_cached=self.result.files_cached,
                 elapsed_seconds=round(self.result.elapsed_seconds, 3),
             )
-            if self.result.broken_files:  # files that failed to parse; their last-good graph was kept
+            if self.result.broken_files:  # files that failed to parse or read (see LanguageIngestResult)
                 out["broken_files"] = self.result.broken_files
         if self.deep_status is not None:
             out["deep_status"] = self.deep_status

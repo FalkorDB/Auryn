@@ -58,7 +58,8 @@ class LanguageIngestResult:
     files_cached: int = 0
     commit_sha: str = ""
     elapsed_seconds: float = 0.0
-    broken_files: list[str] = field(default_factory=list)  # changed files that failed to parse (last-good kept)
+    # changed files that failed to parse (last-good kept), or documents that failed to read (dropped, not stamped)
+    broken_files: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)

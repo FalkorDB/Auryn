@@ -385,7 +385,7 @@ def test_only_a_word_with_a_slash_or_a_source_suffix_is_looked_up_as_a_file(grap
     looked_up = _Recording(graph)
     assert explore._named_file(looked_up, "what does Store.save do, e.g. with os.path") is None
     assert looked_up.queries == []  # no scan of every file path for a dotted name or an abbreviation
-    assert explore._named_file(_Recording(graph), "svc.py") == "pkg/svc.py"
+    assert explore._named_file(_Recording(graph), "svc.py") == ("pkg/svc.py", None)  # no Project: owner unknown
 
 
 def test_a_failing_file_lookup_leaves_the_question_to_the_symbol_routes(graph, repo):
@@ -735,7 +735,7 @@ def test_a_path_two_projects_share_is_not_read_as_one_file(graph, repo):
                 "(:Module:Entity {id:'python://b/module/main', name:'main', file_path:'src/main.py'})")
     assert explore._named_file(graph, "src/main.py") is None
     graph.query("MATCH (m {id:'python://b/module/main'}) DETACH DELETE m")
-    assert explore._named_file(graph, "src/main.py") == "src/main.py"
+    assert explore._named_file(graph, "src/main.py") == ("src/main.py", "python://a")  # with its project
 
 
 def test_two_csharp_projects_of_one_solution_are_two_owners_of_a_path(graph, repo):

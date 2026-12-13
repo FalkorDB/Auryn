@@ -152,48 +152,74 @@ def _source_roots(graph_name: str) -> list[str]:
     default name (the graph was indexed from it), else as its repo's top level when that repo is
     registered to `graph_name`: a subdirectory never stands in for the repo. A linked worktree reads its
     own files only, not its main checkout's: an edit the agent made there must not be hidden by the main
-    checkout's copy matching the graph. One repo gives one checkout: CLAUDE_PROJECT_DIR's, so a server
-    started in the main checkout does not add it back. Another graph's paths are never tried under them:
-    its `setup.py` is not that graph's.
+    checkout's copy matching the graph. One repo gives one checkout, the agent's (CLAUDE_PROJECT_DIR's
+    first): a server started in the main checkout, or another registered worktree of the repo, adds no
+    second. Another graph's paths are never tried under them: its `setup.py` is not that graph's.
     A registered directory is resolved (`~` expanded, symlinks followed) before its default graph name
     is derived, as cli.py's `_graph_for` does."""
+    return _source_checkouts(graph_name)[0]
+
+
+def _source_checkouts(graph_name: str) -> tuple[list[str], dict[str, str]]:
+    """The roots of `_source_roots`, and the root each project of the graph is checked out under (project
+    name -> root), so explore reads a node's file from its own project's checkout only. A registered
+    checkout holds its registration's project (its directory's name unless named otherwise); the agent's
+    checkout holds the projects of the registered checkouts it stands in for. The agent's own directory,
+    unregistered, holds projects no one knows."""
     from auryn.core.session_hook import repo_roots
 
-    registered: list[tuple[Path, str]] = []
+    registered: list[tuple[Path, str, str]] = []  # (root, graph, project)
     try:
         from auryn.core.app_config import load_config
 
         for reg in load_config().repos:
             root = resolve_project_root(reg.local_dir)
-            registered.append((root, reg.graph_name or default_graph_name(root)))
+            registered.append((root, reg.graph_name or default_graph_name(root), reg.project_name or root.name))
     except Exception:
         pass  # no config: only a graph indexed from the agent's own directory has a checkout here
-    mine: list[str] = []
+
+    def tops_of(path: Path) -> list[Path]:  # the worktree's top level, then its main checkout
+        try:
+            return repo_roots(path)
+        except Exception:
+            return []
+
+    def repo_of(tops: list[Path]) -> Path | None:  # a git repo, by its main checkout
+        return tops[-1] if tops and (tops[0] / ".git").exists() else None
+
+    checkouts: dict[str, set[str]] = {}  # root -> the projects it holds, agent's first
     replaced: set[Path] = set()  # registered checkouts the agent's own checkout of that repo stands in for
     claimed: set[Path] = set()  # repos (by main checkout) one of the agent's directories already gave
     for d in (os.environ.get("CLAUDE_PROJECT_DIR"), os.getcwd()):
         if not d:
             continue
         path = resolve_project_root(d)
-        try:  # the worktree's top level, then its main checkout: the directories a registration names
-            tops = repo_roots(path)
-        except Exception:
-            tops = []
-        repo = tops[-1] if tops and (tops[0] / ".git").exists() else None  # a git repo, by its main checkout
+        tops = tops_of(path)
+        repo = repo_of(tops)
         if repo is not None and repo in claimed:
             continue
-        owned = [root for root, name in registered if name == graph_name and root in tops]
+        owned = [(root, project) for root, name, project in registered if name == graph_name and root in tops]
         if default_graph_name(path) == graph_name:
-            mine.append(str(path))
+            checkout = path
         elif repo is not None and owned:
-            mine.append(str(tops[0]))
+            checkout = tops[0]
         else:
             continue
-        replaced.update(root for root in owned if str(root) != mine[-1])
+        checkouts.setdefault(str(checkout), set()).update(project for _root, project in owned)
+        replaced.update(root for root, _project in owned if root != checkout)
         if repo is not None:
             claimed.add(repo)
-    return list(dict.fromkeys(
-        mine + [str(root) for root, name in registered if name == graph_name and root not in replaced]))
+    for root, name, project in registered:
+        if name != graph_name or root in replaced:
+            continue
+        if str(root) not in checkouts and claimed and repo_of(tops_of(root)) in claimed:
+            continue  # another worktree of a repo the agent's directory already gave: its edits would hide
+        checkouts.setdefault(str(root), set()).add(project)
+    owners: dict[str, str] = {}
+    for root, projects in checkouts.items():
+        for project in sorted(projects):
+            owners.setdefault(project, root)
+    return list(checkouts), owners
 
 
 def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *, embed: str | None = None) -> MCPServer:
@@ -579,7 +605,7 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         def ask(query: str, budget: int = explore_mod.DEFAULT_BUDGET, graph: str | None = None) -> str:
             g, gname = _read_graph(graph)
             return _text(g, _fast_projects(g), explore_mod.explore, g, query, budget,
-                         _source_roots(gname))
+                         *_source_checkouts(gname))
     else:
         @tool(read_only, "read", structured_output=False)
         def ask(query: str, budget: int = compact.DEFAULT_BUDGET, graph: str | None = None) -> str:

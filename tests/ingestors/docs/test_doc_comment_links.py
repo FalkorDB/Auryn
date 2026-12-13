@@ -222,6 +222,8 @@ _IMPORTS = {
     "src/main/java/a/Helper.java": "package a;\n\npublic class Helper {}\n",
     "src/main/java/b/Helper.java": "package b;\n\npublic class Helper {}\n",
     "src/main/java/e/List.java": "package e;\n\npublic class List {}\n",
+    # A project `util.List` is a tail of `java.util.List`: javadoc still reads the import as the JDK's.
+    "src/main/java/util/List.java": "package util;\n\npublic class List {}\n",
     "src/main/java/c/Other.java": """package c;
 
 import b.Helper;
@@ -246,7 +248,8 @@ public class Wild {
 
 def test_imports_decide_what_a_link_names(graph, tmp_path):
     """javadoc's order: a single-type import names one class; a package imported whole breaks a tie the
-    scope leaves; an imported library type keeps its full name, even when the project has its own."""
+    scope leaves; an imported library type keeps its full name, even when the project has its own, or one
+    whose path is a tail of the import's (`util.List` for `java.util.List`)."""
     _ingest(graph, tmp_path, _IMPORTS)
     (other_run,) = [r[0] for r in _documented(graph, "run", "class.other")]
     rows = graph.query("MATCH (s {id: $id})-[r:MENTIONS]->(t) WHERE r.via = 'doc_link' "
