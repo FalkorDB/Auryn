@@ -201,6 +201,28 @@ def test_go_subset(tmp_path):
     assert sorted(res.coverage) == [".::TestOne"]
 
 
+@pytest.mark.skipif(not shutil.which("go"), reason="needs go")
+def test_go_builds_same_named_packages_and_reports_a_broken_one(tmp_path):
+    # Binaries are named after their package: two `util` packages are built in separate rounds.
+    _write(tmp_path, {
+        "go.mod": "module example.com/m\n\ngo 1.21\n",
+        "a/util/u.go": "package util\n\nfunc A() int {\n\treturn 1\n}\n",
+        "a/util/u_test.go": 'package util\n\nimport "testing"\n\nfunc TestA(t *testing.T) { A() }\n',
+        "b/util/u.go": "package util\n\nfunc B() int {\n\treturn 2\n}\n",
+        "b/util/u_test.go": 'package util\n\nimport "testing"\n\nfunc TestB(t *testing.T) { B() }\n',
+        "c/c.go": "package c\n\nfunc C() int {\n\treturn 3\n}\n",
+        "c/c_test.go": 'package c\n\nimport "testing"\n\nfunc TestC(t *testing.T) { C() }\n',
+    })
+    res = test_collect.collect(str(tmp_path))
+    assert res.errors == []
+    assert sorted(res.coverage) == ["a/util::TestA", "b/util::TestB", "c::TestC"]
+    assert res.coverage["a/util::TestA"]["a/util/u.go"] and res.coverage["b/util::TestB"]["b/util/u.go"]
+
+    (tmp_path / "c" / "c.go").write_text("package c\n\nfunc C() int {\n\treturn undefined\n}\n")
+    res = test_collect.collect(str(tmp_path), tests={"a/util::TestA", "c::TestC"})
+    assert sorted(res.coverage) == ["a/util::TestA"]   # the broken package doesn't stop the others
+
+
 def test_command_runner_subset(tmp_path):
     _write(tmp_path, {
         "lib.py": "a = 1\nb = 2\n",

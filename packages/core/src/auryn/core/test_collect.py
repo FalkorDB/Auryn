@@ -444,6 +444,44 @@ def _junit_failures(path: str, cwd: str) -> list[str]:
 
 
 # go: per package, build the test binary once, then each test alone
+def _go_build_tests(go, module, pkgs, cwd, env, timeout, tmp, errors, runner) -> dict[str, str]:
+    """Each package's test binary, built with coverage: {pkg: binary}. One `go test -c -o DIR`
+    builds many packages at once, compiling a shared dependency once and linking side by side;
+    separate builds run together would each compile it again. A binary is named after its package,
+    so packages that share a name go in separate rounds. A package that fails to build is left
+    out, with its error; the rest still build."""
+    names = {}
+    listing = _sh(go + ["list", "-f", "{{.Dir}}\t{{.Name}}", *[_go_arg(p) for p in pkgs]], cwd, env, timeout)
+    for line in listing.stdout.splitlines():
+        d, _, name = line.partition("\t")
+        names[os.path.relpath(d, cwd).replace(os.sep, "/")] = name
+    rounds: list[dict[str, str]] = []
+    for pkg in pkgs:
+        name = names.get(pkg, re.sub(r"\W", "_", pkg))
+        free = next((rd for rd in rounds if name not in rd.values()), None)
+        if free is None:
+            rounds.append(free := {})
+        free[pkg] = name
+    bins: dict[str, str] = {}
+    for i, rd in enumerate(rounds):
+        dest = os.path.join(tmp, f"bin{i}")
+        os.makedirs(dest)
+        res = _sh(go + ["test", "-c", "-cover", f"-coverpkg={module}/...", "-o", dest + os.sep,
+                        *[_go_arg(p) for p in rd]], cwd, env, timeout)
+        for pkg, name in rd.items():
+            b = os.path.join(dest, name + ".test")
+            if os.path.exists(b):
+                bins[pkg] = b
+            elif res.returncode != 0:  # its own error lines, or the whole tail when go named none
+                own = "\n".join(ln for ln in res.stderr.splitlines() if pkg in ln or f"/{name}" in ln)
+                errors.append(f"{runner}: building {pkg} failed: {_tail(own or res.stderr)}")
+    return bins
+
+
+def _go_arg(pkg: str) -> str:
+    return "./" + pkg if pkg != "." else "."
+
+
 def _go(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
     cwd = os.path.join(repo_root, r.root)
     go = _tool(r, "go")
@@ -463,23 +501,9 @@ def _go(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
     for rid in ids:
         pkg, name = rid.split("::", 1)
         by_pkg[pkg].append(name)
-    log(f"  {len(ids)} tests in {len(by_pkg)} packages; building each package's test binary once, "
-        f"{r.jobs or os.cpu_count()} at a time")
+    log(f"  {len(ids)} tests in {len(by_pkg)} packages; building their test binaries")
     with tempfile.TemporaryDirectory(prefix="auryn-cov-") as tmp:
-        def build(pkg):
-            # The go build cache is safe to share between concurrent builds: packages two binaries
-            # both need are compiled once, and linking (most of a warm build) runs side by side.
-            b = os.path.join(tmp, re.sub(r"\W", "_", pkg) + ".test")
-            res = _sh(go + ["test", "-c", "-cover", f"-coverpkg={module}/...", "-o", b, "./" + pkg if pkg != "." else "."],
-                      cwd, env, r.timeout)
-            return pkg, b, res
-
-        bins = {}
-        for pkg, b, res in _parallel(build, list(by_pkg), r.jobs, log, "test binaries"):
-            if res.returncode != 0 or not os.path.exists(b):
-                out.errors.append(f"{r.name}: building {pkg} failed: {_tail(res.stderr)}")
-                continue
-            bins[pkg] = b
+        bins = _go_build_tests(go, module, list(by_pkg), cwd, env, r.timeout, tmp, out.errors, r.name)
         jobs = [(pkg, name) for pkg, names in by_pkg.items() if pkg in bins for name in names]
         log(f"  running {len(jobs)} tests, {r.jobs or os.cpu_count()} at a time")
 
