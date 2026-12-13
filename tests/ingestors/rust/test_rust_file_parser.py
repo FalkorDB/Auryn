@@ -35,6 +35,40 @@ def test_uses_consts_and_module_kinds():
     assert by_mod["other"].is_declaration is True  # `mod other;` -- external file
 
 
+def test_nested_use_groups_expand_to_full_paths():
+    rf = _parse(
+        """
+        use {
+            ::std::collections::{
+                /* map imports */ hash_map::{self as maps, Entry, *},
+                BTreeMap /* rename */ as
+                    Map,
+            },
+            core::fmt::{self},
+        };
+        use ::{core::iter::empty};
+        """
+    )
+    assert rf.uses == [
+        "::std::collections::hash_map as maps",
+        "::std::collections::hash_map::Entry",
+        "::std::collections::hash_map::*",
+        "::std::collections::BTreeMap as Map",
+        "core::fmt",
+        "::core::iter::empty",
+    ]
+
+
+def test_malformed_use_group_does_not_bind_recovered_names():
+    rf = _parse("use std::{collections::{BTreeMap as Map, BTreeSet as}, fmt::Debug};")
+    assert rf.uses == ["std::collections::BTreeMap as Map", "std::fmt::Debug"]
+
+
+def test_use_group_with_missing_closing_brace_keeps_complete_alias():
+    rf = _parse("use std::collections::{BTreeMap as Map;")
+    assert rf.uses == ["std::collections::BTreeMap as Map"]
+
+
 def test_struct_named_tuple_unit_and_field_visibility():
     rf = _parse(
         """
@@ -95,6 +129,36 @@ def test_impl_methods_self_kinds_and_associated():
     assert methods["modify"].self_kind == "mut_ref"
 
 
+def test_explicitly_typed_self_receiver_excluded_from_parameters():
+    # `self: Self` / `self: &Self` is a `parameter` in the grammar, not a `self_parameter` -- it
+    # must still set self_kind and stay out of the parameter list (#884 review).
+    rf = _parse(
+        """
+        struct C;
+        impl C {
+            fn by_value(self: Self) {}
+            fn by_ref(self: &Self, factor: f64) {}
+            fn by_mut(self: &mut Self) {}
+        }
+        """
+    )
+    (impl,) = rf.impls
+    methods = {m.name: m for m in impl.methods}
+    assert methods["by_value"].self_kind == "value" and methods["by_value"].parameters == []
+    assert methods["by_value"].is_associated is False
+    assert methods["by_ref"].self_kind == "ref"
+    assert [(p.name, p.position) for p in methods["by_ref"].parameters] == [("factor", 0)]
+    assert methods["by_mut"].self_kind == "mut_ref" and methods["by_mut"].parameters == []
+
+
+def test_typed_self_receiver_with_lifetime_is_mut_ref():
+    # a lifetime may sit between `&` and `mut`: `self: &'a mut Self` is still a mut_ref (#884 review)
+    rf = _parse("struct C; impl C { fn change<'a>(self: &'a mut Self) {} }")
+    (impl,) = rf.impls
+    (change,) = impl.methods
+    assert change.self_kind == "mut_ref" and change.parameters == []
+
+
 def test_trait_supertraits_and_required_vs_default_methods():
     rf = _parse(
         """
@@ -139,6 +203,35 @@ def test_call_extraction_free_method_path_and_turbofish():
     assert ("new", "path", None, "Store") in calls          # Type::assoc()
     assert ("helper", "path", None, "other") in calls        # mod::func()
     assert ("compute", "free", None, None) in calls          # foo::<T>() turbofish unwrapped
+
+
+def test_call_arg_count_captured():
+    # arg_count excludes the receiver (like parameters exclude `self`) and ignores comments; it is
+    # part of the dedup key, so same-name unnameable-receiver calls of different arity both survive (#872).
+    rf = _parse(
+        """
+        fn m(store: &Store) {
+            store.put(1, "x");
+            store.flush();
+            take(a /* two */, b);
+            chain().check();
+            chain().check("x");
+        }
+        """
+    )
+    (m,) = rf.functions
+    by_shape = {(c.name, c.arg_count) for c in m.calls}
+    assert ("put", 2) in by_shape
+    assert ("flush", 0) in by_shape
+    assert ("take", 2) in by_shape  # the comment between args is not an argument
+    assert ("check", 0) in by_shape and ("check", 1) in by_shape  # distinct shapes, both kept
+
+
+def test_call_arg_count_ignores_argument_attributes():
+    # an attribute on an argument is a named sibling of the expressions -- not an argument (#884 review)
+    rf = _parse("fn m(x: &X) { x.check(#[allow(unused)] 1); }")
+    (m,) = rf.functions
+    assert {(c.name, c.arg_count) for c in m.calls} == {("check", 1)}
 
 
 def test_nested_modules():
@@ -287,3 +380,18 @@ def test_macro_raw_string_does_not_hide_following_call():
 def test_macro_raw_string_with_embedded_quote_counts_zero_when_callfree():
     rf = _parse('fn f() { println!(r#"value "{}" done"#); }')
     assert {f.name: f for f in rf.functions}["f"].unresolved_macro_calls == 0
+
+
+def test_impl_type_path_captures_qualified_self_type():
+    # #861: the written path of the impl's Self type, generics stripped; None when unqualified.
+    rf = parse_source(
+        b"pub trait Tr { fn go(&self); }\n"
+        b"impl Tr for orx_tree::DynNode<'_, u32> { fn go(&self) {} }\n"
+        b"impl Tr for Plain { fn go(&self) {} }\n",
+        "a.rs",
+    )
+    by_name = {}
+    for impl in rf.impls:
+        by_name.setdefault(impl.type_name, impl)
+    assert by_name["DynNode"].type_path == "orx_tree::DynNode"
+    assert by_name["Plain"].type_path is None

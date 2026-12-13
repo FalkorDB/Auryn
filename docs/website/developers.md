@@ -66,7 +66,7 @@ Behind the scenes the agent runs:
 auryn_status()            # no graph for this repo yet
 index_repository(".")          # one-time build (local DB starts automatically)
 locate("chargeCard") → id
-who_calls(id) ; impact_of(id)  # precise answer, with node ids + file paths
+related(node_id, direction="in")    # precise answer, with node ids + file paths
 ```
 
 The graph is stored centrally (in `~/.auryn`, **not** in your repo). Each repository gets its own
@@ -126,15 +126,13 @@ tool goes through `GRAPH.RO_QUERY`, so it's structurally incapable of mutating t
 | `auryn_status` | Is a graph built for this repo, and what's in it? |
 | `index_repository(path=".")` | **(write)** Build the graph for a local directory |
 | `ingest_repository(uri, ref)` | **(write)** Build the graph from a git URL |
-| `locate(name, kind?)` | Find a symbol by name → its id (every other tool takes the id) |
-| `who_calls(id, max_depth?)` | Inward call graph |
-| `callees(id, max_depth?)` | Outward call graph |
-| `find_path(from_id, to_id, edge_types?)` | Shortest path between two symbols |
-| `impact_of(id, direction?)` | Change blast radius across "uses" edges |
-| `trace_entrypoint(id)` | Full call-closure of an entry point + tables it touches |
-| `get_context(id)` | One node + 1-hop neighbours + source text |
+| `locate(name, kind?)` | Find a node by name → its id (every other tool takes the id) |
+| `search_code(query)` | Find a node by meaning (semantic) when you don't know the name |
+| `related(node_id, direction, edge_types?, max_depth?)` | The **set** of connected nodes — callers/callees, sub/supertypes, change-impact; `edge_types` blank = any edge, `max_depth` for transitive |
+| `path_between(from_id, to_id, edge_types?)` | How two specific nodes connect — does X reach Y, and how |
+| `get_entities(ids, fields?)` | Full records (or chosen attributes) for a list of ids — the hydrate step |
 | `get_schema` | Labels, relationship types, counts |
-| `run_cypher(query)` | Arbitrary **read-only** Cypher — the escape hatch |
+| `run_cypher(query)` | Arbitrary **read-only** Cypher — aggregates and the escape hatch |
 
 Transport: stdio (the agent launches `auryn mcp` as a subprocess). One server instance = one graph.
 

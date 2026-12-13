@@ -132,8 +132,9 @@ any write clause on that path.
 ## Serving the graph
 
 - **MCP server** (`mcp/server.py`, stdio transport) — a curated tool set over one graph:
-  status, locate, who-calls/callees, find-path, impact, entry-point closure, one-node context,
-  schema, raw read-only Cypher, plus the write tools `index_repository`/`ingest_repository`.
+  status, locate, search_code, `related` (the one point->set traversal: callers/callees,
+  sub/supertypes, change-impact), path_between, get_entities (hydrate), schema, raw read-only
+  Cypher, plus the write tools `index_repository`/`ingest_repository`.
   The read tools share `graph_queries.py`, so they're structurally read-only; the two write
   tools are annotated destructive. One server instance binds one graph.
 - **Web viewer** (`viewer/app.py`) — a WebGL graph explorer over the same read layer: schema

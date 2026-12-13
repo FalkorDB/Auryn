@@ -91,9 +91,10 @@ def test_call_resolution(graph):
 def test_external_calls_surface_as_placeholders(graph):
     q = _ingest(graph)
     # Circle::new calls String::from -- an out-of-project path call -> a first-class placeholder
-    # Function node keyed by its cross-repo linkage, reached by an ordinary (external) CALLS edge.
+    # keyed by its cross-repo linkage, reached by an ordinary (external) CALLS edge. `String` is a
+    # type, so the placeholder is a Method, as `s.from()`-style calls on a String receiver make it.
     assert q(
-        "MATCH (:Method {name:'new'})-[c:CALLS {resolution:'external'}]->(p:Function {name:'from'}) "
+        "MATCH (:Method {name:'new'})-[c:CALLS {resolution:'external'}]->(p:Method {name:'from'}) "
         "RETURN p.id, p.resolved, p.origin, p.linkage_key"
     ) == [["extern://rust/String::from", False, "external", "extern://rust/String::from"]]
     # `self.label.clone()` -- a method call on a known external type (String) -> a Method placeholder.

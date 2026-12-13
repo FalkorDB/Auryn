@@ -20,7 +20,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 
-from auryn.core.graph_client import GraphWriter, semantic_label
+from auryn.core.graph_client import GraphWriter, ro_rows_chunked, semantic_label
 from auryn.core.graph_model import GraphNode
 from auryn.core.incremental_scoped import ChangeSet, ScopedSpec, incremental_sync_authored
 from auryn.ingestors.go import ids, resolution
@@ -80,7 +80,8 @@ def _go_defined_symbol_ids(raw, proj_id: str) -> list[tuple[str, str]]:
     Functions/types/consts are computed precisely (owner-independent). METHODS are omitted: a
     method's id depends on its receiver type's id, which may live in another (non-emit) file; omitting
     them just makes methods conservatively 'always changed' (their callers are pulled) -- correct,
-    only un-narrowed. A mismatch would at worst over-collect (safe), never miss a removal.
+    only un-narrowed. A guessed id here would hide a real removal. (Their co-definer seek uses the
+    over-approximating `_go_method_candidate_ids` instead.)
 
     The package id is keyed by the file's DIRECTORY (pure path, no go.mod needed) -- plus the
     external-test-package discriminator (`_pkg_key`) -- the same key the emitter uses, so these ids
@@ -94,6 +95,30 @@ def _go_defined_symbol_ids(raw, proj_id: str) -> list[tuple[str, str]]:
         out.append((ids.type_id(pid, t.kind, t.name, t.type_parameters), t.kind))
     for c in raw.consts:
         out.append((ids.const_id(pid, c.name), "Const"))
+    return out
+
+
+# Generic arities tried for a method's owner type beyond the receiver's own: a build-tagged twin may
+# declare the type with a different arity, and grouped `[K, V any]` records fewer names than the receiver.
+_CANDIDATE_MAX_ARITY = 4
+
+
+def _go_method_candidate_ids(raw, proj_id: str) -> list[str]:
+    """Every id each method in this file COULD have: its owner type's kind and declared arity live in the
+    type's declaration (often another file), so list one per kind and per arity. A package has one type
+    per name, so the extra candidates name no node and are inert. Lets a NEW file defining an existing
+    method id (a build-tagged twin `func (c *Conn) Fd()`) pull that method's other definers into the
+    emit set, as the shared node needs (its CALLS lose their lines, #950). Co-definer seek only."""
+    pid = ids.package_id(proj_id, resolution._pkg_key(resolution._dir_of(raw.path), raw.package))
+    out: list[str] = []
+    for fn in raw.functions:
+        if fn.receiver is None:
+            continue
+        ptypes = [p.type for p in fn.parameters]
+        for arity in range(max(fn.receiver.type_arity, _CANDIDATE_MAX_ARITY) + 1):
+            tparams = [""] * arity  # only the arity reaches the id
+            for kind in ids.TYPE_KINDS:
+                out.append(ids.method_id(ids.type_id(pid, kind, fn.receiver.type_name, tparams), fn.name, ptypes))
     return out
 
 
@@ -136,29 +161,68 @@ def read_go_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], nam
         "AND t.id >= $lo AND t.id < $hi RETURN t.id, fld.name, fld.type", {"lo": lo, "hi": hi},
     ).result_set:
         fields_by_tid[str(tid)].append(RawField(name=str(fname), type=str(ftype) if ftype is not None else ""))
-    for tid, label, tname, pname, ip in writer.ro_query(
+    for tid, label, tname, pname, ip in ro_rows_chunked(  # cross-chunk duplicates: setdefault keeps one
+        writer,
         f"MATCH (file:File)-[:DEFINES]->(t), (pk:Package)-[:HAS_TYPE]->(t) "
         f"WHERE file.id IN $fids AND (t:Struct OR t:Interface OR t:TypeAlias) "
         f"RETURN DISTINCT t.id, {semantic_label('t')}, t.name, pk.name, pk.import_path", {"fids": seed_file_ids},
-    ).result_set:
+        "fids",
+    ):
         stub = resolution.make_type_stub(str(tid), str(label), str(tname), "", str(pname), str(ip),
                                          fields_by_tid.get(str(tid), []))
         idx.type_by_import_path.setdefault((str(ip), str(tname)), stub)
 
     # Free functions defined by the surviving files -> name -> [(func_id, import_path)].
-    for fname, fid, ip in writer.ro_query(
+    for fname, fid, ip in dict.fromkeys(tuple(r) for r in ro_rows_chunked(  # DISTINCT is per chunk
+        writer,
         "MATCH (file:File)-[:DEFINES]->(f:Function), (pk:Package)-[:HAS_FUNCTION]->(f) "
         "WHERE file.id IN $fids RETURN DISTINCT f.name, f.id, pk.import_path", {"fids": seed_file_ids},
-    ).result_set:
+        "fids",
+    )):
         idx.func_by_name.setdefault(str(fname), []).append((str(fid), str(ip)))
 
     # Methods (incl. interface specs) defined by the surviving files -> name -> [(owner_id, method_id)].
-    for mname, owner_id, mid in writer.ro_query(
+    for mname, owner_id, mid in dict.fromkeys(tuple(r) for r in ro_rows_chunked(  # DISTINCT is per chunk
+        writer,
         "MATCH (file:File)-[:DEFINES]->(m:Method), (owner)-[:HAS_METHOD]->(m) "
         "WHERE file.id IN $fids RETURN DISTINCT m.name, owner.id, m.id", {"fids": seed_file_ids},
-    ).result_set:
+        "fids",
+    )):
         idx.method_by_name.setdefault(str(mname), []).append((str(owner_id), str(mid)))
     return idx
+
+
+def _routing_change_forces_full(changes: ChangeSet, source, target_sha: str) -> bool:
+    """A changed Go file that participates in INTER-PROCEDURAL HTTP routing -> abandon the incremental
+    resync for a full recompute, so cross-file subrouter prefixes stay full==incremental. A route's
+    `/api/v2` mount can be established in one function and FORWARDED as an argument into a handler-
+    registering helper in a DIFFERENT file (resolution._apply_route_prefixes); the scoped emit set of an
+    incremental resync wouldn't see the forwarding side, so a route registered on the forwarded router
+    parameter would be emitted bare. Only INTER-procedural routing files trip this -- a self-contained
+    intra-function mount (subrouter var defined AND used in one body) resolves correctly from the emit set
+    alone, so ordinary route files don't force a fallback. Routing files change rarely; the cost is a full
+    recompute on those edits only."""
+    present = [p for p in changes.present_paths() if p.endswith(tuple(_FILE_SUFFIXES))]
+    if not present:
+        return False
+    present_set = set(present)
+    blob_of = {path: blob for suf in _FILE_SUFFIXES
+               for path, blob in source.list_files(target_sha, suf, set(_EXCLUDED_DIR_NAMES))
+               if path in present_set}
+    for path, blob in blob_of.items():
+        try:
+            rf = parse_source(source.read_blob(blob), path)
+        except Exception:
+            return True  # can't analyze the change -> be safe and recompute fully
+        for fn in rf.functions:
+            if fn.router_forwards:
+                return True  # forwards a (sub)router into another function -> prefix flows across files
+            local_subs = {v for (v, _b, _l) in fn.subrouters}
+            params = {prm.name for prm in fn.parameters if prm.name}
+            if any(rt.router_receiver and rt.router_receiver not in local_subs and rt.router_receiver in params
+                   for rt in fn.routes):
+                return True  # registers routes on a router PARAMETER -> its prefix comes from a caller
+    return False
 
 
 GO_SPEC = ScopedSpec(
@@ -193,6 +257,7 @@ GO_SPEC = ScopedSpec(
     definition_rels=("DEFINES",),  # no headers -> no declaration/definition split
     linkable_labels=("Function", "Method"),
     defined_symbol_ids=_go_defined_symbol_ids,
+    co_definer_candidate_ids=_go_method_candidate_ids,
     # Module (go.mod) and Package (dir) are aggregation tiers co-authored by every member file; their
     # props are id-derived, so they're excluded from the co-DEFINER winner closure (editing one file
     # must not pull its siblings). Both stay provenance-owned (File-DEFINES-*) for refcount GC + in the
@@ -203,6 +268,10 @@ GO_SPEC = ScopedSpec(
     # resyncing a file that merely references T deletes T's methods defined in sibling files (the
     # authored-engine cross-file-member data loss -- same class as Rust `impl` blocks).
     type_member_rels=("HAS_METHOD",),
+    # Cross-file HTTP route prefixes can't be resolved from a scoped emit set (a mount is forwarded into
+    # a handler-registering helper in another file) -> fall back to a full recompute for such edits, so
+    # incremental == full always holds (mirrors the go.mod structural-change guard in sync_at).
+    force_full_on_changes=_routing_change_forces_full,
 )
 
 

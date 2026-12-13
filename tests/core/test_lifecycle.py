@@ -112,6 +112,27 @@ def _git_repo(root: Path):
     return root
 
 
+def test_list_reports_deep_unavailable_only_at_the_current_commit_while_fast(falkordb_connection):
+    # `auryn list` shows why a project stayed shallow, but only while the stamp still holds: the Project
+    # is still `fast` and still at the commit the reason was recorded at.
+    client = falkordb_connection
+    gname = f"du_{uuid4().hex}"
+    client.select_graph(gname).query(
+        "CREATE (:Project {id: 'rust://p', name: 'p', commit_sha: 's1', depth: 'fast', "
+        "               deep_unavailable: 'no cargo', deep_unavailable_sha: 's1'}), "
+        "       (:Project {id: 'go://p', name: 'p', commit_sha: 's2', depth: 'fast', "
+        "               deep_unavailable: 'stale', deep_unavailable_sha: 's1'}), "
+        "       (:Project {id: 'java://p', name: 'p', commit_sha: 's1', depth: 'deep', "
+        "               deep_unavailable: 'deepened since', deep_unavailable_sha: 's1'}), "
+        "       (:Project {id: 'cpp://p', name: 'p', commit_sha: 's1', depth: 'fast'})")
+    try:
+        (info,) = [gi for gi in lifecycle.list_ingested(client) if gi.graph_name == gname]
+        (proj,) = info.projects
+        assert proj.deep_unavailable == {"rust": "no cargo"}
+    finally:
+        client.select_graph(gname).delete()
+
+
 def test_wire_trigger_commit_installs_git_hook(monkeypatch, tmp_path):
     monkeypatch.setenv("AURYN_HOME", str(tmp_path / "home"))
     from auryn.core import hooks
@@ -125,6 +146,29 @@ def test_wire_trigger_commit_installs_git_hook(monkeypatch, tmp_path):
     assert status == {"registered": True, "trigger": "commit", "hooks_installed": True}
     assert hooks.is_installed(str(repo))
     assert get_repo(str(repo)).graph_name == "g"
+
+
+@pytest.mark.parametrize("skipped", [1, 4])
+def test_wire_trigger_commit_is_not_reported_when_post_commit_was_left_alone(monkeypatch, tmp_path, skipped):
+    """The repo's own post-commit hook is a Python script: it is skipped, so an ordinary commit
+    won't resync -- even though the other three hooks were wired. Say so instead of "installed",
+    and name the hook as the reason also when all four were skipped (not `core.hooksPath`)."""
+    monkeypatch.setenv("AURYN_HOME", str(tmp_path / "home"))
+    from auryn.core import hooks
+    from auryn.core.app_config import set_resync_trigger
+
+    repo = _git_repo(tmp_path / "r")
+    for name in hooks.HOOKS[:skipped]:  # post-commit first
+        hook = hooks.hooks_dir(repo) / name
+        hook.write_text("#!/usr/bin/env python3\nprint('mine')\n")
+        hook.chmod(0o755)
+    set_resync_trigger("commit")
+
+    status = lifecycle.wire_trigger(str(repo), "g", "proj")
+
+    assert status["hooks_installed"] is False
+    assert "post-commit" in status["note"] and "auryn sync" in status["note"]
+    assert "hooksPath" not in status["note"]
 
 
 def test_wire_trigger_save_starts_watcher_and_no_hook(monkeypatch, tmp_path):

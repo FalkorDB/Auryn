@@ -39,6 +39,9 @@ class RawCall:
     ("Foo") or one of "self"/"static"/"parent". None for a bare `foo()` or a receiver too
     complex to name. resolution.py uses it to prefer a receiver's declared type."""
     kind: str = "function"  # "function" | "method" | "static" | "new"
+    lines: list[int] = field(default_factory=list)
+    """1-based line of the callee identifier at every call site with this call's shape (one RawCall stands
+    for all of them, see collect_calls), in source order -- the CALLS edge's `lines` call-site evidence."""
 
 
 @dataclass

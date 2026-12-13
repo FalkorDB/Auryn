@@ -98,6 +98,8 @@ class Config:
     disabled_hooks: tuple[str, ...] = ()  # post hooks turned off machine-wide (see core/registry.py)
     embed_mode: str = "background"  # inline | background | off -- how the always-on embed runs (see embedder.embed_mode)
     git_info_enabled: bool = False  # collect local git history and public GitHub metadata on ingest
+    ingest_deps: bool = False  # machine-wide default: also ingest dependency source (vendor, node_modules, ...).
+    # Per-ingest `--include-deps`/`--no-include-deps` (AURYN_INGEST_DEPS) overrides this (see dep_policy).
     # Graph-schema generation this machine last ingested under (graph_model.GRAPH_SCHEMA_VERSION).
     # 0 means "never stamped" (pre-#851, or a fresh install). When it trails the running Auryn's
     # version, local graphs are schema-incompatible and get migrated (see schema_migration). Purely
@@ -161,13 +163,16 @@ def load_config() -> Config:
     # is truthy under bool() and would silently opt IN. Require a real TOML boolean `true` in a table.
     gi = data.get("git_info", {})
     git_info_enabled = isinstance(gi, dict) and gi.get("enabled") is True
+    ing = data.get("ingest", {})  # require a real TOML boolean `true` in a table, like git_info above
+    ingest_deps = isinstance(ing, dict) and ing.get("deps") is True
     try:
         schema_version = int(data.get("schema_version", 0))
     except (TypeError, ValueError, OverflowError):
         schema_version = 0  # a stray value (text, inf, …) must never break an ingest
     return Config(backend=backend, agents=agents, resync_trigger=trigger, repos=repos,
                   disabled_hooks=disabled_hooks, embed_mode=embed_mode,
-                  git_info_enabled=git_info_enabled, schema_version=schema_version)
+                  git_info_enabled=git_info_enabled, ingest_deps=ingest_deps,
+                  schema_version=schema_version)
 
 
 def load_backend() -> Backend:
@@ -214,6 +219,8 @@ def save_config(config: Config) -> None:
         doc["embeddings"] = {"mode": config.embed_mode}  # only persist a non-default mode
     if config.git_info_enabled:
         doc["git_info"] = {"enabled": True}
+    if config.ingest_deps:
+        doc["ingest"] = {"deps": True}  # only persist the non-default (opt-in)
     if config.schema_version:
         doc["schema_version"] = config.schema_version
     if config.repos:
@@ -268,6 +275,12 @@ def set_embed_mode(mode: str) -> None:
 def set_git_info_enabled(enabled: bool) -> None:
     """Enable or disable local Git and public GitHub metadata collection."""
     save_config(replace(load_config(), git_info_enabled=bool(enabled)))
+
+
+def set_ingest_deps(enabled: bool) -> None:
+    """Persist the machine-wide default for ingesting dependency source (vendor, node_modules, ...).
+    A per-ingest `--include-deps`/`--no-include-deps` overrides it for that run (see dep_policy)."""
+    save_config(replace(load_config(), ingest_deps=bool(enabled)))
 
 
 def register_repo(reg: RepoRegistration) -> None:

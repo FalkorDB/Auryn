@@ -112,9 +112,11 @@ def _method_source(graph, name: str) -> str:
 
 def _canon_props(props: dict) -> tuple:
     # Drop the write-time `_fingerprint` (a hash of the real props -- not part of the logical
-    # graph). Every remaining value the Ruby ingestor emits is a plain scalar (str/int/bool),
-    # so a sorted tuple of (key, value) pairs is hashable and fully determines the props.
-    return tuple(sorted((k, v) for k, v in props.items() if k != "_fingerprint"))
+    # graph). Every remaining value the Ruby ingestor emits is a plain scalar (str/int/bool) or a
+    # list of ints (a CALLS edge's `lines`), so a sorted tuple of (key, value) pairs -- lists as
+    # tuples -- is hashable and fully determines the props.
+    return tuple(sorted((k, tuple(v) if isinstance(v, list) else v) for k, v in props.items()
+                        if k != "_fingerprint"))
 
 
 def _snapshot(graph):
@@ -195,3 +197,29 @@ def test_resync_same_commit_is_zero_delta_noop(ruby_repo, graph, tmp_path):
     assert stats.commit_sha == c1
     assert (stats.nodes_added, stats.nodes_removed, stats.nodes_updated) == (0, 0, 0)
     assert (stats.edges_added, stats.edges_removed, stats.edges_updated) == (0, 0, 0)
+
+
+def test_caller_gaining_a_second_definer_loses_its_stale_lines(graph, tmp_path):
+    """A caller id with ONE definer carries `lines`; when a later commit adds a second file defining the
+    same id the edge must end up with NO `lines`, as a fresh build of that commit has (the writer's
+    `SET r += props` never removes an omitted key, so the emitter must send an explicit None)."""
+    origin = tmp_path / "origin"
+    repo = git.Repo.init(str(origin), initial_branch="main")
+    with repo.config_writer() as cw:
+        cw.set_value("user", "email", "t@e.com")
+        cw.set_value("user", "name", "T")
+    body = "class Foo\n  def helper; end\n  def run\n    helper\n  end\nend\n"
+    (origin / "a.rb").write_text(body)
+    repo.index.add(["a.rb"])
+    c1 = repo.index.commit("one definer").hexsha
+    (origin / "b.rb").write_text(body)
+    repo.index.add(["b.rb"])
+    c2 = repo.index.commit("second definer").hexsha
+
+    source = _source(origin, tmp_path)
+    writer = GraphWriter(graph)
+    q = "MATCH (:Method {name:'run'})-[r:CALLS]->(:Method {name:'helper'}) RETURN r.lines"
+    _sync(writer, source, origin, c1)
+    assert graph.query(q).result_set == [[[4]]]
+    _sync(writer, source, origin, c2)
+    assert graph.query(q).result_set == [[None]]
