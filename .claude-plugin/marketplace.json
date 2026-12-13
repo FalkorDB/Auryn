@@ -1,0 +1,15 @@
+{
+  "name": "auryn",
+  "owner": {
+    "name": "FalkorDB",
+    "url": "https://www.falkordb.com"
+  },
+  "description": "Auryn code graph for Claude Code: where a symbol is defined, who calls it, and what breaks if it changes, in a few tool calls.",
+  "plugins": [
+    {
+      "name": "auryn",
+      "source": "./plugin",
+      "description": "Index your repository into a code graph and answer structural questions in a few tool calls."
+    }
+  ]
+}

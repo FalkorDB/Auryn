@@ -1,0 +1,25 @@
+#!/bin/sh
+# Python from the Auryn plugin's locked packages (../uv.lock). server.py gives Auryn this Python
+# for what it starts that outlives the MCP server: git-hook resyncs, the folder watcher and its
+# background workers. They need a lasting environment, unlike the temporary one `uv run --isolated`
+# makes for the server, so this script keeps one per lock under ~/.auryn/plugin-env ($AURYN_HOME
+# if set), brings it in line with uv.lock, and then runs its Python in place of itself.
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P) || exit 1
+uv=$(command -v uv)
+if [ -z "$uv" ]; then
+  # A git hook run by a GUI client can have a shorter PATH than your shell.
+  for candidate in "$HOME/.local/bin/uv" "$HOME/.cargo/bin/uv" /opt/homebrew/bin/uv /usr/local/bin/uv; do
+    if [ -x "$candidate" ]; then
+      uv=$candidate
+      break
+    fi
+  done
+fi
+if [ -z "$uv" ]; then
+  echo "auryn-python: uv not found" >&2
+  exit 127
+fi
+env_dir="${AURYN_HOME:-$HOME/.auryn}/plugin-env/$(cksum < "$root/uv.lock" | cut -d ' ' -f 1)"
+UV_PROJECT_ENVIRONMENT="$env_dir" "$uv" sync --quiet --directory "$root" --project "$root" --frozen --no-dev \
+  --no-build --no-config --no-python-downloads || exit 1
+exec "$env_dir/bin/python" "$@"

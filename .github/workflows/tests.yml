@@ -1,0 +1,25 @@
+name: tests
+
+on:
+  push:
+    branches: [claude-plugin]
+  workflow_dispatch:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Install Python 3.12 (the plugin doesn't download Python)
+        run: uv python install 3.12
+      - name: Tests
+        run: uv run --no-project --python 3.12 --with pytest pytest -q tests

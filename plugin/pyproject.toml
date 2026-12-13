@@ -1,0 +1,10 @@
+[project]
+name = "auryn-claude-plugin"
+version = "0.8.21"
+description = "The packages the Auryn Claude Code plugin runs, pinned in uv.lock."
+requires-python = ">=3.12,<3.15"
+dependencies = [
+    "falkordb-auryn[embedded]==0.8.21",
+    "fastembed>=0.4",
+    "watchdog>=4",
+]
