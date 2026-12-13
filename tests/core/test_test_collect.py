@@ -32,6 +32,21 @@ def test_detection_from_build_files(tmp_path):
     assert got == [("pytest", "pytest", ""), ("go", "go", ""), ("cargo", "cargo", ""), ("go:exp", "go", "exp")]
 
 
+@pytest.mark.parametrize("files", [
+    {"pyproject.toml": "[project]\nname = 'x'\n\n[tool.pytest]\ntestpaths = ['tests']\n"},   # pytest 9 (attrs)
+    {"pytest.toml": "[pytest]\n"},
+    {".pytest.toml": "[pytest]\n"},
+])
+def test_detection_of_pytest_9_toml_configs(tmp_path, files):
+    _write(tmp_path, files)
+    assert [(r.kind, r.root) for r in test_collect.detect(str(tmp_path))] == [("pytest", "")]
+
+
+def test_a_pyproject_without_pytest_settings_is_no_runner(tmp_path):
+    _write(tmp_path, {"pyproject.toml": "[tool.pytest-foo]\nx = 1\n[tool.pytestx]\n"})
+    assert test_collect.detect(str(tmp_path)) == []
+
+
 def test_the_config_file_replaces_detection(tmp_path):
     _write(tmp_path, {"go.mod": "module m\n", ".auryn/tests.toml": """\
         [[runner]]

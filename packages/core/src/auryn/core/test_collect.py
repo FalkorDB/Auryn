@@ -6,8 +6,9 @@ Meant for the job that runs the full suite on the main branch, in the environmen
 normally run in. Runners come from `.auryn/tests.toml` when the repository has one, else they are
 detected from build files:
 
-  * pytest -- a pytest configuration (`pytest.ini`, `[tool.pytest.ini_options]`, `[tool:pytest]`,
-    tox's `[pytest]`) or a top-level `conftest.py`: one run with `--cov-context=test`;
+  * pytest -- a pytest configuration (`pytest.toml`, `pytest.ini`, `[tool.pytest]` or
+    `[tool.pytest.ini_options]` in pyproject.toml, `[tool:pytest]`, tox's `[pytest]`) or a top-level
+    `conftest.py`: one run with `--cov-context=test`;
   * go -- every `go.mod` (a module): each package's test binary is built once with coverage, then
     each test runs alone (`-test.run '^Name$'`), in parallel;
   * cargo -- a `Cargo.toml` that is not part of an enclosing workspace: test binaries are built
@@ -132,11 +133,19 @@ def _read(path: str) -> str:
         return ""
 
 
+# pytest 9 reads its native TOML table, [tool.pytest], as well as [tool.pytest.ini_options]
+_PYPROJECT_PYTEST = re.compile(r"^\[tool\.pytest(?:\.ini_options)?\][ \t]*(?:#.*)?$", re.M)
+
+
 def _pytest_config(dirpath: str, files: set[str]) -> str | None:
-    if "pytest.ini" in files:
-        return "pytest.ini"
-    for name, marker in (("pyproject.toml", "[tool.pytest.ini_options]"), ("setup.cfg", "[tool:pytest]"),
-                         ("tox.ini", "[pytest]")):
+    for name in ("pytest.toml", ".pytest.toml", "pytest.ini"):   # pytest 9 adds the .toml files
+        if name in files:
+            return name
+    if "pyproject.toml" in files:
+        m = _PYPROJECT_PYTEST.search(_read(os.path.join(dirpath, "pyproject.toml")))
+        if m:
+            return f"{m.group(0).split('#')[0].strip()} in pyproject.toml"
+    for name, marker in (("setup.cfg", "[tool:pytest]"), ("tox.ini", "[pytest]")):
         if name in files and marker in _read(os.path.join(dirpath, name)):
             return f"{marker} in {name}"
     return None
