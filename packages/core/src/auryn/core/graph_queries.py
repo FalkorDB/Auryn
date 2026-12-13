@@ -15,6 +15,7 @@ from __future__ import annotations
 import re
 import time
 from collections.abc import Iterator, Sequence
+from types import SimpleNamespace
 
 from falkordb import FalkorDB, Graph
 from falkordb.edge import Edge
@@ -594,12 +595,12 @@ def run_read_query(graph: Graph, cypher: str, limit: int = DEFAULT_ALL_LIMIT, *,
     }
     if missing:
         # UNWIND + `id(n) = i` plans as a NodeByIdSeek per id; `id(n) IN $ids` is an All Node Scan
-        # testing every node against the whole list (#975).
-        rows = graph.ro_query(
-            "UNWIND $ids AS i MATCH (n) WHERE id(n) = i RETURN n",
-            {"ids": list(missing)},
-            timeout=DEFAULT_QUERY_TIMEOUT_MS,
-        ).result_set
+        # testing every node against the whole list (#975). The list comes from every edge the query
+        # returned, before the row cap, so `MATCH ()-[r]->() RETURN r` can make it repo-sized: chunked.
+        timed = SimpleNamespace(
+            ro_query=lambda q, p=None: graph.ro_query(q, p or {}, timeout=DEFAULT_QUERY_TIMEOUT_MS))
+        rows = ro_rows_chunked(timed, "UNWIND $ids AS i MATCH (n) WHERE id(n) = i RETURN n",
+                               {"ids": list(missing)}, "ids")
         for (node,) in rows:
             nodes_by_internal[node.id] = node
 

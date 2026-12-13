@@ -19,6 +19,7 @@ from __future__ import annotations
 import re
 import subprocess
 
+from auryn.core import graph_client
 from auryn.core.graph_client import (
     SHARED_NODE_LABEL,
     GraphWriter,
@@ -183,11 +184,14 @@ def impact_of_diff(
     # their dependents; the `NOT dep.id IN $ids` exclusion and the cross-slice dedupe are applied here,
     # since a membership test per traversed row is list-sized. Rows are distinct dependent NODES, each
     # with its own name and label. Two nodes can share an id under different labels, so a slice's rows
-    # can hold fewer ids than rows: a slice that fills its cap (limit+1, plus len(changed) that the
-    # exclusion drops) may have stopped short, and counts as truncated.
+    # can hold fewer ids than rows: a slice that fills its cap may have stopped short, and counts as
+    # truncated. The cap is limit+1 plus room for changed symbols the exclusion drops, at most one
+    # slice's worth: room for every changed symbol would let each slice of a huge diff return a
+    # repo-sized result. A slice of mutually dependent changes may then fill its cap early; that is
+    # reported as truncated, never silently cut.
     changed_set = set(changed_ids)
     reader = graph if isinstance(graph, GraphWriter) else GraphWriter(graph)  # reads carry the query timeout
-    lim = limit + 1 + len(changed_ids)
+    lim = limit + 1 + min(len(changed_ids), graph_client._LIST_CHUNK)
     param_sets = [{**p, "slice": i} for i, p in enumerate(list_slices({"ids": changed_ids, "lim": lim}, "ids"))]
     rows = ro_rows_each(
         reader,

@@ -345,6 +345,20 @@ def test_impact_of_diff_is_unchanged_when_the_changed_ids_are_chunked(graph, mon
     assert impact_of_diff(graph, diff, limit=1)["truncated"] is True
 
 
+def test_each_slice_cap_is_bounded_by_one_slice_not_the_whole_diff(graph, monkeypatch):
+    # room for the changed symbols the exclusion drops is at most one slice's worth: a cap that grew
+    # with the whole changed set would let every slice of a huge diff return a repo-sized result
+    changed = [{"id": f"p/c{i}", "name": f"c{i}", "kind": "Function"} for i in range(10)]
+    monkeypatch.setattr("auryn.core.impact.symbols_in_ranges", lambda g, ch: (changed, set(ch)))
+    monkeypatch.setattr(graph_client, "_LIST_CHUNK", 2)
+    caps = []
+    real = graph_client.ro_rows_each
+    monkeypatch.setattr("auryn.core.impact.ro_rows_each",
+                        lambda r, q, ps: (caps.extend(p["lim"] for p in ps), real(r, q, ps))[1])
+    impact_of_diff(graph, {"p/x.py": [(1, 2)]}, limit=5)
+    assert caps and set(caps) == {5 + 1 + 2}
+
+
 def test_truncation_counts_distinct_dependent_ids(graph, monkeypatch):
     # Two nodes may share an id under different labels. The cap must count distinct ids, or same-id
     # rows (and the changed symbol calling itself) use it up and a real extra caller goes unreported.

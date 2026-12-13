@@ -660,6 +660,22 @@ def test_run_read_query_resolves_edge_endpoints_it_did_not_return(graph):
     assert [(e["from"], e["to"]) for e in res["edges"]] == [("x", "y")]
 
 
+def test_edge_endpoint_lookup_is_chunked(graph, monkeypatch):
+    # the endpoints come from every returned edge, before the row cap: a repo-sized list, so it is
+    # read in slices like any other (#975)
+    from auryn.core import graph_client as gc
+    graph.query("CREATE (:Function:Entity {id:'x'})-[:CALLS]->(:Function:Entity {id:'y'})"
+                "-[:CALLS]->(:Function:Entity {id:'z'})")
+    monkeypatch.setattr(gc, "_LIST_CHUNK", 1)
+    sizes = []
+    real = gc.ro_rows_each
+    monkeypatch.setattr(gq, "ro_rows_chunked", lambda r, q, p, k: (sizes.extend(len(s[k]) for s in gc.list_slices(p, k)),
+                                                                   real(r, q, gc.list_slices(p, k)))[1])
+    res = gq.run_read_query(graph, "MATCH ()-[r:CALLS]->() RETURN r")
+    assert {n["id"] for n in res["nodes"]} == {"x", "y", "z"} and len(res["edges"]) == 2
+    assert sizes == [1, 1, 1]
+
+
 def test_returned_entities_never_include_embedding(graph):
     """The `embedding` vector is stored on nodes for semantic search but must never ride along
     on a returned entity (any serialization path: lean list results + full/raw-cypher nodes)."""
