@@ -152,8 +152,9 @@ def _source_roots(graph_name: str) -> list[str]:
     default name (the graph was indexed from it), else as its repo's top level when that repo is
     registered to `graph_name`: a subdirectory never stands in for the repo. A linked worktree reads its
     own files only, not its main checkout's: an edit the agent made there must not be hidden by the main
-    checkout's copy matching the graph. Another graph's paths are never tried under them: its
-    `setup.py` is not that graph's.
+    checkout's copy matching the graph. One repo gives one checkout: CLAUDE_PROJECT_DIR's, so a server
+    started in the main checkout does not add it back. Another graph's paths are never tried under them:
+    its `setup.py` is not that graph's.
     A registered directory is resolved (`~` expanded, symlinks followed) before its default graph name
     is derived, as cli.py's `_graph_for` does."""
     from auryn.core.session_hook import repo_roots
@@ -168,22 +169,29 @@ def _source_roots(graph_name: str) -> list[str]:
     except Exception:
         pass  # no config: only a graph indexed from the agent's own directory has a checkout here
     mine: list[str] = []
-    replaced: set[Path] = set()  # registered checkouts the agent's worktree of them stands in for
+    replaced: set[Path] = set()  # registered checkouts the agent's own checkout of that repo stands in for
+    claimed: set[Path] = set()  # repos (by main checkout) one of the agent's directories already gave
     for d in (os.environ.get("CLAUDE_PROJECT_DIR"), os.getcwd()):
         if not d:
             continue
         path = resolve_project_root(d)
-        if default_graph_name(path) == graph_name:
-            mine.append(str(path))
-            continue
         try:  # the worktree's top level, then its main checkout: the directories a registration names
             tops = repo_roots(path)
         except Exception:
             tops = []
+        repo = tops[-1] if tops and (tops[0] / ".git").exists() else None  # a git repo, by its main checkout
+        if repo is not None and repo in claimed:
+            continue
         owned = [root for root, name in registered if name == graph_name and root in tops]
-        if tops and (tops[0] / ".git").exists() and owned:
+        if default_graph_name(path) == graph_name:
+            mine.append(str(path))
+        elif repo is not None and owned:
             mine.append(str(tops[0]))
-            replaced.update(owned)
+        else:
+            continue
+        replaced.update(root for root in owned if str(root) != mine[-1])
+        if repo is not None:
+            claimed.add(repo)
     return list(dict.fromkeys(
         mine + [str(root) for root, name in registered if name == graph_name and root not in replaced]))
 

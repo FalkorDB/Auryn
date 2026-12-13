@@ -636,8 +636,8 @@ def _docs(graph, words: list[str]) -> list[Doc]:
         return []
     enough, _need = _gates(words)
     rows = []
-    try:
-        for match in ("MATCH (s:Section)", "MATCH (s:Document) WHERE s.doc <> ''"):  # each by its label's index
+    for match in ("MATCH (s:Section)", "MATCH (s:Document) WHERE s.doc <> ''"):  # each by its label's index
+        try:
             rows += graph.ro_query(
                 match + " WITH s, toLower(coalesce(s.name, '') + ' ' + coalesce(s.path, '') + ' ' "
                 "+ coalesce(s.doc, '')) AS t WITH s, t, size([w IN $words WHERE t CONTAINS w]) AS k WHERE k >= $enough "
@@ -646,8 +646,8 @@ def _docs(graph, words: list[str]) -> list[Doc]:
                 "LIMIT $limit",
                 {"words": words, "enough": enough, "offset": float(_DOC_LENGTH_OFFSET), "limit": _DOC_SCAN},
                 timeout=gq.DEFAULT_QUERY_TIMEOUT_MS).result_set
-    except Exception:
-        return []  # no docs, or a timeout on a huge doc set: the code matches still stand
+        except Exception:
+            continue  # no docs, or a timeout on a huge doc set: the other query's matches and the code's still stand
     rows = sorted(rows, key=lambda r: -r[5])[:_DOC_SCAN]
     found: dict[str, Doc] = {}
     for sid, heading, path, line, text, _score in rows:
@@ -815,24 +815,23 @@ def _file_map(path: str, hits: list[cx.Hit], budget: int) -> str:
     return cx.render(head, hits, budget=budget, show_label=True, narrow="ask about one symbol")
 
 
-def _graph_copy(path: str, hits: list[cx.Hit], copies: list[list[str]]) -> list[str] | None:
-    """The copy of `path` on disk that is the graph's file. Two repos of one graph can share a path whose
-    file the graph holds from one only: with several copies it is the one holding most of the file's
-    symbols' first lines at their lines (the first of those on a tie), and none when no copy holds one."""
-    if len(copies) <= 1:
+def _graph_copy(path: str, hits: list[cx.Hit], copies: list[list[str]], several: bool) -> list[str] | None:
+    """The copy of `path` on disk that is the graph's file. With one checkout here (`several` false) its copy
+    is, edited or not. With several, two repos of one graph can share a path whose file the graph holds
+    from one only, so a copy is the graph's only when it holds every symbol the graph keeps for the file,
+    line for line at its lines. None when no copy does, or two different copies do: another checkout's
+    file is never shown as this one."""
+    if not several:
         return copies[0] if copies else None
+    stored = [s for s in map(_stored, hits) if s is not None]
 
-    def held(copy: list[str]) -> int:
-        count = 0
-        for h in hits:
-            stored = _stored(h)
-            if stored is not None:
-                lines, start = stored
-                count += 0 < start <= len(copy) and _same_line(lines[0], copy[start - 1], True, len(lines) == 1, path)
-        return count
+    def holds(copy: list[str]) -> bool:
+        return all(0 < start and start + len(lines) - 1 <= len(copy) and all(
+            _same_line(line, copy[start - 1 + i], i == 0, i == len(lines) - 1, path) for i, line in enumerate(lines))
+            for lines, start in stored)
 
-    best = max(copies, key=held)
-    return best if held(best) else None
+    matching = [c for c in copies if holds(c)] if stored else []
+    return matching[0] if matching and all(c == matching[0] for c in matching) else None
 
 
 def _file_source(path: str, hits: list[cx.Hit], disk: Disk, room: int) -> str:
@@ -840,10 +839,10 @@ def _file_source(path: str, hits: list[cx.Hit], disk: Disk, room: int) -> str:
     copies = disk.copies(path)
     if not copies:
         return f"source: {path} is in the graph but not on disk here -- Read it where it lives"
-    lines = _graph_copy(path, hits, copies)
+    lines = _graph_copy(path, hits, copies, len(disk.roots) > 1)
     if lines is None:
-        return (f"source: {path} is on disk in {len(copies)} checkouts and none holds the graph's symbols "
-                "-- Read it where it lives")
+        return (f"source: {path} is not shown: no single copy on disk here holds its symbols as the graph has "
+                "them (another repo's file of that path, or one edited since the last sync) -- Read it where it lives")
     out = [f"source -- {path}, current on disk, line-numbered like Read:"]
     used = len(out[0]) + 1
     for i, code in enumerate(lines, 1):

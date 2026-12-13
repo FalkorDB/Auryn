@@ -167,6 +167,10 @@ def test_a_subdirectory_reads_from_its_repos_top_and_a_worktree_from_itself(tmp_
     _git("worktree", "add", "-q", str(tmp_path / "wt"), cwd=repo)
     monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(tmp_path / "wt"))
     assert server_mod._source_roots(graph) == [str((tmp_path / "wt").resolve())]
+    # The server started in the main checkout: the project directory's worktree still stands in for it.
+    for cwd in (repo, repo / "sub"):
+        monkeypatch.chdir(cwd)
+        assert server_mod._source_roots(graph) == [str((tmp_path / "wt").resolve())]
 
 
 def test_explore_in_a_subdirectory_reads_the_repos_file_not_a_same_path_one_below(
@@ -207,6 +211,8 @@ def test_an_edit_in_the_agents_worktree_is_not_hidden_by_the_main_checkouts_copy
     monkeypatch.chdir(tmp_path)
     _seed(graph)
     server = create_server(falkordb_connection, graph.name)
-    text = _client_call(server, lambda c: c.call_tool("ask", {"query": "who calls sanitize"})).content[0].text
-    assert "y = 1" not in text
-    assert "pkg/svc.py changed since the last sync" in text
+    for cwd in (tmp_path, repo):  # the server's cwd: elsewhere, or the main checkout itself
+        monkeypatch.chdir(cwd)
+        text = _client_call(server, lambda c: c.call_tool("ask", {"query": "who calls sanitize"})).content[0].text
+        assert "y = 1" not in text
+        assert "pkg/svc.py changed since the last sync" in text

@@ -187,11 +187,22 @@ def test_a_named_file_two_repos_share_is_read_from_the_copy_the_graph_holds(grap
     text = explore.explore(graph, "pkg/svc.py", roots=[other, repo])
     assert "def unrelated" not in text
     assert "source -- pkg/svc.py, current on disk" in text and "18\tdef route():" in text
-    # Neither copy holds the graph's symbols any more: neither is shown as the graph's file.
-    (repo / "pkg" / "svc.py").write_text("def rewritten():\n    pass\n")
+    # The same first lines with another body: only a copy holding every symbol line for line is the graph's.
+    (other / "pkg" / "svc.py").write_text(SVC.replace("w = z - 3", "w = z - 4"))
     text = explore.explore(graph, "pkg/svc.py", roots=[other, repo])
-    assert "current on disk" not in text and "def unrelated" not in text and "def rewritten" not in text
-    assert "source: pkg/svc.py is on disk in 2 checkouts and none holds the graph's symbols" in text
+    assert "w = z - 4" not in text and "10\t        w = z - 3" in text
+    # Neither copy holds the graph's symbols any more, or this repo's file is gone: none is shown as the graph's.
+    (other / "pkg" / "svc.py").write_text("def unrelated():\n    pass\n")
+    (repo / "pkg" / "svc.py").write_text("def rewritten():\n    pass\n")
+    for _ in range(2):
+        text = explore.explore(graph, "pkg/svc.py", roots=[other, repo])
+        assert "current on disk" not in text and "def unrelated" not in text and "def rewritten" not in text
+        assert "source: pkg/svc.py is not shown: no single copy on disk here holds its symbols" in text
+        (repo / "pkg" / "svc.py").unlink(missing_ok=True)
+    # One checkout: its copy is the graph's file, edited or not.
+    (repo / "pkg" / "svc.py").write_text("def rewritten():\n    pass\n")
+    text = explore.explore(graph, "pkg/svc.py", roots=[repo])
+    assert "source -- pkg/svc.py, current on disk" in text and "1\tdef rewritten():" in text
 
 
 def test_a_question_about_a_symbol_in_a_file_is_about_the_symbol(graph, repo):
@@ -599,6 +610,18 @@ def test_text_before_the_first_heading_is_searched_like_a_section(graph, documen
                 "doc_line:0, doc:''})")
     docs = explore._docs(graph, explore._words("storage snapshots pruned"))
     assert docs and all(d.heading != "storage.md" for d in docs)
+
+
+def test_a_timeout_on_the_document_query_keeps_the_section_matches(graph, documented, monkeypatch):
+    real = graph.ro_query
+
+    def slow_documents(query, *args, **kwargs):
+        if query.startswith("MATCH (s:Document)"):
+            raise TimeoutError("Query timed out")
+        return real(query, *args, **kwargs)
+
+    monkeypatch.setattr(graph, "ro_query", slow_documents)
+    assert [d.heading for d in explore._docs(graph, explore._words("when are snapshots pruned"))][:1] == ["Restore"]
 
 
 def test_without_docs_in_the_graph_no_doc_section_matches(graph, commented):
