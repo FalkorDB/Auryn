@@ -713,3 +713,26 @@ def test_a_go_test_and_function_renamed_keep_their_coverage(graph, tmp_path):
     assert _covers(graph) == [["TestAreaOfRect", "Area"], ["TestAreaOfRect", "PlusOne"]]
     sel = test_impact.select_tests(graph, {"lib.go": [(4, 4)]})
     assert list(sel.tests) == [".::TestAreaOfRect"] and sel.removed_tests == {}
+
+
+def test_a_commit_resync_snapshots_only_the_changed_files_coverage(graph, tmp_path, monkeypatch):
+    """Resyncing a repository commit to commit reads back only the coverage of the files the commit
+    changed (re-reading every edge was most of a sync); coverage of a rebuilt file comes back."""
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "other.py").write_text("def other():\n    return 0\n")
+    repo.git.add(A=True)
+    repo.index.commit("other", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    writer, cache = GraphWriter(graph), tmp_path / "cache"
+    ingest.ingest_repository(writer, str(root), project_name="proj", deep="off", embed="off", cache_root=cache)
+    cov = dict(COVERAGE, **{"pkg/tests/test_lib.py::test_area": {**COVERAGE["pkg/tests/test_lib.py::test_area"],
+                                                               "pkg/other.py": {2}}})
+    test_impact.ingest_coverage(graph, cov)
+    before = _covers(graph)
+    (root / "pkg" / "lib.py").write_text(LIB + "\n\ndef extra():\n    return 3\n")
+    repo.git.commit("-am", "extra", author="T <t@example.com>")
+    seen = []
+    real = test_impact.snapshot_coverage
+    monkeypatch.setattr(test_impact, "snapshot_coverage", lambda g, paths=None: seen.append(paths) or real(g, paths))
+    ingest.ingest_repository(writer, str(root), project_name="proj", deep="off", embed="off", cache_root=cache)
+    assert seen == [{"pkg/lib.py"}]
+    assert _covers(graph) == before

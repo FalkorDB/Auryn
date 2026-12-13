@@ -425,7 +425,7 @@ def _ingest_from_source(
     from auryn.core import schema_migration, test_impact
 
     current = schema_migration.check_graph(writer, project_name)
-    coverage = test_impact.snapshot_coverage(writer)
+    coverage = test_impact.snapshot_coverage(writer, _changed_paths(writer, source, target_sha, project_name))
     try:
         report = _ingest_from_source_inner(
             writer, source, target_sha, source_uri=source_uri, project_name=project_name,
@@ -439,6 +439,29 @@ def _ingest_from_source(
     if current and not any(lr.error for lr in report.languages):
         schema_migration.stamp_graph(writer, project_name)
     return report
+
+
+def _changed_paths(writer, source, target_sha: str, project_name: str) -> set[str] | None:
+    """The files that differ between the commit(s) the project's graph is at and `target_sha`
+    (both sides of a rename), or None when that can't be told: a first ingest, a working tree, a
+    commit no longer there. None means "every file" to the coverage snapshot."""
+    if not hasattr(source, "diff_changed_files"):
+        return None
+    try:
+        shas = {r[0] for r in writer.ro_query("MATCH (p:Project) WHERE p.name = $n RETURN DISTINCT p.commit_sha",
+                                              {"n": project_name}).result_set}
+    except Exception:  # noqa: BLE001 -- a first ingest has no graph yet
+        return None
+    if not shas or None in shas:
+        return None
+    paths: set[str] = set()
+    for sha in shas - {target_sha}:
+        try:
+            d = source.diff_changed_files(sha, target_sha, "")
+        except Exception:  # noqa: BLE001 -- the old commit is gone (a force-push, a shallow clone)
+            return None
+        paths.update(d["modified"], d["added"], d["deleted"], *d["renamed"])
+    return paths
 
 
 def _ingest_from_source_inner(
