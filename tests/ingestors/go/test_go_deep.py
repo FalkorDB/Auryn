@@ -191,6 +191,42 @@ func index(Empty []func(), Widget int) {
     assert [(edge.from_key["id"], edge.to_key["id"]) for edge in result.edges] == [(run.id, empty.id)]
 
 
+def test_sibling_type_argument_sites_cover_every_callee_form_and_stay_deep_only():
+    """A sibling-declared type argument behind `*`, a qualified callee and a method body all get a deferred
+    site; a same-directory file of another package (`//go:build ignore` + `package main`) and the external
+    test package don't count as this package; a local value shadowing the type name is no site; and the fast pass gets no name-CALLS for any of them."""
+    src = b"""package app
+
+import sets "example.com/acme/proj/sets"
+
+type Box struct{}
+
+func (b Box) run() {
+    Empty[*Widget]()
+    sets.New[Widget]()
+    Empty[Tool]()
+}
+
+func Empty[T any]() {}
+
+func shadow(Widget []func()) { Empty[Widget]() }
+"""
+    calls = parse_source(src, "app/calls.go")
+    locs = resolution.callable_locations([
+        calls,
+        parse_source(b"package app\ntype Widget struct{}\n", "app/types.go"),
+        parse_source(b"//go:build ignore\n\npackage main\ntype Tool struct{}\n", "app/gen.go"),
+        parse_source(b"package app_test\n\nfunc ext() { Empty[Widget]() }\n", "app/ext_test.go"),
+    ], _PROJ)
+    run = next(loc for loc in locs if loc.name == "run")
+    assert run.label == "Method"
+    assert run.called_sites == frozenset({("Empty", 8), ("New", 9)})
+    assert not next(loc for loc in locs if loc.name == "ext").called_sites
+    assert not next(loc for loc in locs if loc.name == "shadow").called_sites  # a value, not the sibling type
+    # The ambiguity is settled only by the deep pass: no fast name-call is recorded for these brackets.
+    assert not next(fn for fn in calls.functions if fn.name == "run").calls
+
+
 # -- the resolver: receiver-typed method dispatch + cross-package resolution ----------------------
 
 def test_resolve_calls_resolves_what_the_name_pass_cannot():

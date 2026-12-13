@@ -195,7 +195,10 @@ All notable changes to Auryn are documented here. The format is based on
   `mcp__auryn__*` after `auryn install` and `mcp__plugin_auryn_auryn__*` from the plugin.
 
 ### Fixed
-- **Go deep calls:** Retain calls with explicit type arguments declared in another file of the same package.
+- **Go deep pass keeps `F[Widget]()` when `Widget` is declared in another file of the package (#1003).**
+  The parser knows only its own file's types, so it left this call without a call site and the deep
+  pass dropped scip-go's edge. The site is now kept when the package declares the type. The fast pass
+  is unchanged and still adds no edge for these calls.
 - **The local database starts again when its store is large.** A store that takes more than 5s to
   load (a 400 MB store takes ~18s) made every start fail: redis-py 8 lowered
   its default socket timeout to 5s, and the server is silent while FalkorDB decodes a graph. The
