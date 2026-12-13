@@ -209,7 +209,7 @@ def stitch(writer: GraphWriter) -> dict | None:
         changes = _apply(writer, schema, {}, {})  # the last document went: remove what the layer left behind
         return changes if any(changes.values()) else None
 
-    owners = read_owners(writer, schema, {project_of(d[1]) for d in docs} | {project_of(c[1]) for c in commented})
+    owners = read_owners(writer, schema, {project_of(d[1]) for d in docs}, [c[1] for c in commented])
     # Each edge keeps its position in the documents: when two references reach one target, the first one
     # is recorded.
     order = itertools.count()

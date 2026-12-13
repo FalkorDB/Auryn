@@ -32,7 +32,6 @@ from auryn.ingestors.docs.matching import (
     Owners,
     Schema,
     outermost,
-    project_of,
     qualified_match,
     same_name,
     symbol_keys,
@@ -158,7 +157,7 @@ def commented_symbols(writer: GraphWriter) -> list[tuple[str, str, list[str]]]:
 def read_links(writer: GraphWriter, schema: Schema, owners: Owners, commented, order) -> CommentLinks:
     """The links of every commented symbol, numbered from `order`, each tried through its file's imports
     where the ingestor stores them."""
-    links = [link for label, src, targets in commented for link in _parse(label, src, targets, order)]
+    links = [link for label, src, targets in commented for link in _parse(label, src, targets, order, owners)]
     imports = _file_imports(writer, schema, owners) if links else {}
     files: dict[str, str] = {}
     if imports:
@@ -167,8 +166,9 @@ def read_links(writer: GraphWriter, schema: Schema, owners: Owners, commented, o
     return CommentLinks(links, [v for link in links for v in _variants(link)], files)
 
 
-def _parse(label: str, src: str, targets: list[str], order) -> list[CommentLink]:
-    """The links of one symbol's `doc_links`, as rustdoc, javadoc and the other doc tools write them."""
+def _parse(label: str, src: str, targets: list[str], order, owners: Owners) -> list[CommentLink]:
+    """The links of one symbol's `doc_links`, as rustdoc, javadoc and the other doc tools write them, each
+    looked up in the project the symbol is written under (past a C# solution: see Owners.home)."""
     out = []
     for text in targets:
         own = text.startswith("#")
@@ -182,7 +182,7 @@ def _parse(label: str, src: str, targets: list[str], order) -> list[CommentLink]
         while len(parts) > 1 and parts[0] in _ROOTS:
             rooted, parts = rooted or parts[0], parts[1:]
         if parts:
-            out.append(CommentLink(next(order), label, src, project_of(src), text, tuple(parts), own, params,
+            out.append(CommentLink(next(order), label, src, owners.home(src), text, tuple(parts), own, params,
                                    rooted, macro))
     return out
 

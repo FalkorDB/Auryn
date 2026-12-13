@@ -482,16 +482,19 @@ def test_the_stitch_reads_its_edges_back_through_an_index(graph, tmp_path, files
     assert "Edge By Index Scan" in plan
 
 
-def test_docs_link_to_csharp_code_indexed_under_a_solution(graph, tmp_path):
-    """`--solution-name Shop` gives the C# code `csharp://Shop/demo/...` ids: it is still project demo's."""
+@pytest.mark.parametrize("project", ["demo", "Shop"])
+def test_docs_link_to_csharp_code_indexed_under_a_solution(graph, tmp_path, project):
+    """`--solution-name Shop` gives the C# code `csharp://Shop/demo/...` ids: it is still project demo's. A
+    project named as its solution (`csharp://Shop/Shop/...`) is that project, not one nested under it."""
     _write(tmp_path, {
         "src/Acme.csproj": '<Project Sdk="Microsoft.NET.Sdk"></Project>\n',
         "src/Ledger.cs": "namespace Acme\n{\n    public class Ledger\n    {\n"
                          "        public int PostEntry(int amount) { return amount; }\n    }\n}\n",
         "docs/guide.md": "# Ledger\nCall `Ledger.PostEntry` to post.\n",
     })
-    ingest.ingest_directory(GraphWriter(graph), str(tmp_path), project_name="demo", solution_name="Shop", deep="off")
-    assert graph.query("MATCH (m:Method {name: 'PostEntry'}) RETURN m.id").result_set[0][0].startswith("csharp://Shop/demo/")
+    ingest.ingest_directory(GraphWriter(graph), str(tmp_path), project_name=project, solution_name="Shop", deep="off")
+    assert graph.query("MATCH (m:Method {name: 'PostEntry'}) RETURN m.id").result_set[0][0].startswith(
+        f"csharp://Shop/{project}/")
     assert _targets(graph, "Ledger") == [("Method", "PostEntry", "code_span", "name")]
 
 

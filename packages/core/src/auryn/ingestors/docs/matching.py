@@ -90,26 +90,39 @@ class Owners:
 
     def of(self, node_id: str) -> list[str]:
         """The projects that own `node_id`."""
-        rest = node_id.split("://", 1)[1] if "://" in node_id else ""
-        heads = [rest]
-        first, _, under = rest.partition("/")
-        if under and f"{node_id.split('://', 1)[0]}://{first}" in self.solutions:
-            heads.append(under)
+        part = _past_solution(node_id, self.solutions)
         return [p for p in self.projects
-                if any(_continues(h, p) for h in heads)
-                and not any(_continues(node_id, n) for n in self.nested.get(p, ()))]
+                if _continues(part, p) and not any(_continues(node_id, n) for n in self.nested.get(p, ()))]
+
+    def home(self, node_id: str) -> str:
+        """The project a code id is written under, as project_of reads it, past its solution: `demo` for
+        `csharp://Shop/demo/...`."""
+        return _past_solution(node_id, self.solutions).split("/", 1)[0]
 
 
-def read_owners(writer: GraphWriter, schema: Schema, projects: set[str]) -> Owners:
-    """The owners of code ids among `projects`, with the Project nodes nested under each read once."""
-    ids: list[str] = []
-    if "Project" in schema.labels:
-        ids = [str(r[0]) for r in writer.ro_query("MATCH (p:Project) RETURN p.id").result_set]
-    nested = {p: tuple(i for i in ids if (rest := i.split("://", 1)[-1]) != p and _continues(rest, p))
-              for p in projects}
+def _past_solution(node_id: str, solutions: frozenset[str]) -> str:
+    """The id after its `<scheme>://`, and after its solution when it is under one (`csharp://Shop/demo/x`
+    -> `demo/x`)."""
+    scheme, sep, rest = node_id.partition("://")
+    if not sep:
+        return ""
+    first, _, under = rest.partition("/")
+    return under if under and f"{scheme}://{first}" in solutions else rest
+
+
+def read_owners(writer: GraphWriter, schema: Schema, projects: set[str], code_ids=()) -> Owners:
+    """The owners of code ids among `projects` and the projects `code_ids` are written under, with the
+    Project nodes nested under each read once. A project is nested under another by its name past its
+    solution: `csharp://Shop/Shop` is project Shop itself, `csharp://Shop/Shop.Tests` is nested under it."""
     solutions: frozenset[str] = frozenset()
     if "Solution" in schema.labels:
         solutions = frozenset(str(r[0]) for r in writer.ro_query("MATCH (s:Solution) RETURN s.id").result_set)
+    projects = set(projects) | {_past_solution(i, solutions).split("/", 1)[0] for i in code_ids}
+    ids: list[str] = []
+    if "Project" in schema.labels:
+        ids = [str(r[0]) for r in writer.ro_query("MATCH (p:Project) RETURN p.id").result_set]
+    nested = {p: tuple(i for i in ids if (part := _past_solution(i, solutions)) != p and _continues(part, p))
+              for p in projects}
     return Owners(frozenset(projects), nested, solutions)
 
 

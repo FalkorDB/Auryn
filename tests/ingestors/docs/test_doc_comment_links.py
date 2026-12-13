@@ -646,3 +646,16 @@ def test_related_over_mentions_finds_doc_links_both_ways(graph, tmp_path):
                    e["properties"]["line_start"]) for e in mentioned) == [
         ("Method", "src/main/java/a/User.java", 5), ("Method", "src/main/java/c/Other.java", 5),
         ("Section", "README.md", 1)]
+
+
+@pytest.mark.parametrize("project", ["acme", "Shop"])
+def test_a_csharp_cref_links_its_method_when_the_code_is_indexed_under_a_solution(graph, tmp_path, project):
+    """`--solution-name Shop` writes the C# ids as `csharp://Shop/<project>/...`: a doc comment's link is still
+    looked up in its project's symbols, not the solution's -- also when the project is named as the solution."""
+    _write(tmp_path, {LANGUAGES["csharp"][0]: LANGUAGES["csharp"][1]})
+    ingest.ingest_directory(GraphWriter(graph), str(tmp_path), project_name=project, solution_name="Shop",
+                            deep="off", embed="off")
+    rows = graph.query("MATCH (s:Method {name: 'Open'})-[r:MENTIONS]->(t) WHERE r.via = 'doc_link' "
+                       "RETURN r.text, r.resolution, t.id ORDER BY r.text").result_set
+    prefix = f"csharp://Shop/{project}/ns/acme.class.accountcs"
+    assert rows == [["AccountCs", "scope", prefix], ["Close(int)", "scope", prefix + ".method.close(int)"]]
