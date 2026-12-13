@@ -300,12 +300,11 @@ def embed_graph(
     embedded = 0
     for chunk in _memory_aware_batches(documents, _batch_char_budget(), batch_size):
         vectors = _embed_batch(embedder, chunk)
-        writer.write_embeddings(
+        embedded += writer.write_embeddings(
             [(kind_label, node_id, vec, fp)
              for (kind_label, node_id, _, fp), vec in zip(chunk, vectors)],
             member_revisions=member_revisions,
         )
-        embedded += len(chunk)
         logger.debug("Embedded %d/%d", embedded, len(documents))
 
     # Compute-then-index: create the vector index after the vectors are written (first run) or

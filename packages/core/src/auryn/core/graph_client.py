@@ -1139,7 +1139,7 @@ class GraphWriter:
         items: list[tuple[str, str, list[float], str | None]],
         *,
         member_revisions: dict[tuple[str, str], int] | None = None,
-    ) -> None:
+    ) -> int:
         """Attach vectors to existing nodes. `items` is (kind_label, node_id, vector, fingerprint)
         tuples; each node is matched by its own kind label + id (index-backed) and gains the shared
         marker label + `embedding` property. Grouped by kind label and batched (Cypher can't
@@ -1151,7 +1151,9 @@ class GraphWriter:
         fails and the now-stale vector is dropped rather than marking the node done, so it stays
         pending for the next pass. (Nodes written without a fingerprint, e.g. in tests, compare
         '' = '' and still take the vector.) For type documents, also check the membership revision
-        captured before gathering edges, so a vector computed during a membership change stays pending."""
+        captured before gathering edges, so a vector computed during a membership change stays pending.
+        Return the number of accepted writes."""
+        written = 0
         guarded_labels = {label for label, _ in member_revisions} if member_revisions else set()
         by_label: dict[str, list[tuple[str, list[float], str | None]]] = defaultdict(list)
         for kind_label, node_id, vector, fingerprint in _skip_nul_keys(
@@ -1173,11 +1175,13 @@ class GraphWriter:
                 query = (
                     f"UNWIND $rows AS row MATCH (n:{kind_label} {{id: row.id}}) "
                     "WHERE coalesce(n._fingerprint, '') = row.fp "
-                    f"{member_guard}SET n:{self.SHARED_EMBEDDING_LABEL}, n.{self.EMBEDDING_PROPERTY} = vecf32(row.vec)"
+                    f"{member_guard}SET n:{self.SHARED_EMBEDDING_LABEL}, n.{self.EMBEDDING_PROPERTY} = vecf32(row.vec) "
+                    "RETURN count(n)"
                 )
                 # No NUL can be left in these rows (NUL ids skipped above, fp replaced just above), so
                 # skip the walk over the vectors (~60ms per 500x768d batch otherwise).
-                self._write_rows(query, rows, replace_nul=False)
+                written += self._write_rows(query, rows, replace_nul=False)
+        return written
 
     def clear_embeddings(self, items: list[tuple[str, str]]) -> None:
         """Remove the vector + marker label from nodes so the embed worker re-embeds them -- used

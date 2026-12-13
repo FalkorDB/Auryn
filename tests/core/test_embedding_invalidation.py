@@ -135,7 +135,7 @@ def test_embedding_built_before_membership_changed_remains_pending(writer):
             writer.merge_edges([edge])
             return super().embed(texts)
 
-    embed_graph(writer, ChangeMembershipWhileEmbedding())
+    assert embed_graph(writer, ChangeMembershipWhileEmbedding()).embedded == 1
     assert _class_embedding(writer, "p/type") is None
     assert _class_embedding(writer, "p/untouched") is not None
     assert embed_graph(writer, FakeEmbedder()).embedded == 1
