@@ -195,6 +195,7 @@ All notable changes to Auryn are documented here. The format is based on
   `mcp__auryn__*` after `auryn install` and `mcp__plugin_auryn_auryn__*` from the plugin.
 
 ### Fixed
+- **MCP: `locate` with `format="json"` honors `include_tests` (#1013).** The JSON answer ignored the flag, so test symbols came back even when hidden, and a page of test matches could push the production definition past `limit`. Tests are now dropped before the limit applies, from the same over-fetched matches and by the same classification as the text answer: one shared helper reads each symbol's file (its own, else its container's, so a TypeScript property in `foo.test.ts` counts) and classifies the full path and qualified name before the reply trims them. With `include_tests=true` the query is unchanged.
 - **The local database starts again when its store is large.** A store that takes more than 5s to
   load (a 400 MB store takes ~18s) made every start fail: redis-py 8 lowered
   its default socket timeout to 5s, and the server is silent while FalkorDB decodes a graph. The
