@@ -218,8 +218,8 @@ class _Progress:
     """A line every _every() seconds while tests run: how many of how many, time so far, time left
     at the rate so far. A recording of the whole suite takes minutes; CI logs stream these."""
 
-    def __init__(self, total: int, log):
-        self.total, self.log, self.done = total, log, 0
+    def __init__(self, total: int, log, what: str = "tests"):
+        self.total, self.log, self.done, self.what = total, log, 0, what
         self.start = self.last = time.monotonic()
         self.lock = threading.Lock()
 
@@ -230,17 +230,18 @@ class _Progress:
             if now - self.last < _every() or self.done >= self.total:
                 return
             self.last = now
-            self.log(progress_line(self.done, self.total, now - self.start))
+            self.log(progress_line(self.done, self.total, now - self.start, self.what))
 
 
-def progress_line(done: int, total: int, elapsed: float) -> str:
+def progress_line(done: int, total: int, elapsed: float, what: str = "tests") -> str:
     left = elapsed / done * (total - done) if done else 0
-    return (f"  coverage: {done:,} of {total:,} tests ({100 * done // max(total, 1)}%), "
+    step = "coverage" if what == "tests" else "building"
+    return (f"  {step}: {done:,} of {total:,} {what} ({100 * done // max(total, 1)}%), "
             f"{_duration(elapsed)} so far, about {_duration(left)} left")
 
 
-def _parallel(fn, items: list, jobs: int, log=None) -> list:
-    progress = _Progress(len(items), log) if log else None
+def _parallel(fn, items: list, jobs: int, log=None, what: str = "tests") -> list:
+    progress = _Progress(len(items), log, what) if log else None
 
     def run(item):
         try:
@@ -462,13 +463,19 @@ def _go(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
     for rid in ids:
         pkg, name = rid.split("::", 1)
         by_pkg[pkg].append(name)
-    log(f"  {len(ids)} tests in {len(by_pkg)} packages; building each package's test binary once")
+    log(f"  {len(ids)} tests in {len(by_pkg)} packages; building each package's test binary once, "
+        f"{r.jobs or os.cpu_count()} at a time")
     with tempfile.TemporaryDirectory(prefix="auryn-cov-") as tmp:
-        bins = {}
-        for pkg in by_pkg:
+        def build(pkg):
+            # The go build cache is safe to share between concurrent builds: packages two binaries
+            # both need are compiled once, and linking (most of a warm build) runs side by side.
             b = os.path.join(tmp, re.sub(r"\W", "_", pkg) + ".test")
             res = _sh(go + ["test", "-c", "-cover", f"-coverpkg={module}/...", "-o", b, "./" + pkg if pkg != "." else "."],
                       cwd, env, r.timeout)
+            return pkg, b, res
+
+        bins = {}
+        for pkg, b, res in _parallel(build, list(by_pkg), r.jobs, log, "test binaries"):
             if res.returncode != 0 or not os.path.exists(b):
                 out.errors.append(f"{r.name}: building {pkg} failed: {_tail(res.stderr)}")
                 continue

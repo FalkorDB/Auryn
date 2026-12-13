@@ -333,3 +333,10 @@ def test_cargo_failed_build_is_an_error_even_when_some_binaries_built(monkeypatc
         cmd, 101, built + "\n" + diag + "\n", "error: could not compile `x` due to 1 previous error\n"))
     with pytest.raises(ValueError, match="(?s)building the test binaries failed:.*E0425.*src/lib.rs:3:5"):
         tc._cargo(str(tmp_path), tc.Runner(name="cargo", kind="cargo", root=""), tc.Collected(), False, lambda *_: None)
+
+
+def test_progress_line_names_what_it_counts():
+    from auryn.core.test_collect import progress_line
+
+    assert progress_line(3, 10, 30.0).startswith("  coverage: 3 of 10 tests (30%)")
+    assert progress_line(3, 10, 30.0, "test binaries").startswith("  building: 3 of 10 test binaries (30%)")
