@@ -109,6 +109,9 @@ class RawType:
     visibility: str = "private"
     type_parameters: list[str] = field(default_factory=list)
     supertraits: list[str] = field(default_factory=list)  # Interface only (`trait Foo: Bar + Baz`)
+    supertrait_paths: list[str | None] = field(default_factory=list)  # aligned with `supertraits`: each
+    # bound's written path when QUALIFIED (`crate::a::T` for `trait D: crate::a::T`), else None -- a written
+    # path resolves by that path, only a bare name prefers the trait's own module (#860)
     fields: list[RawField] = field(default_factory=list)  # Struct only
     variants: list[RawVariant] = field(default_factory=list)  # Enum only
     trait_methods: list[RawFunction] = field(default_factory=list)  # Interface only (sig + default)
@@ -127,6 +130,8 @@ class RawImpl:
     type_path: str | None = None  # the `Self` type's written path when QUALIFIED, generics stripped
     # (`orx_tree::DynNode` for `impl Tr for orx_tree::DynNode<'_, T>`); None for a bare `impl Tr for X`.
     # Lets resolution key an impl-for-foreign-type's method stub by the real crate path (#861).
+    trait_path: str | None = None  # the implemented trait's written path when QUALIFIED, generics stripped
+    # (`crate::a::T` for `impl crate::a::T for X`); None for a bare trait name -- resolved by that path (#860)
     self_specialization: str = ""
     trait_specialization: str = ""
     type_parameters: list[str] = field(default_factory=list)  # the impl block's own generics (`impl<T>
