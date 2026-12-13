@@ -1223,7 +1223,11 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
         click.echo(f"# {len(sel.unlisted_tests)} listed tests have no function in the graph "
                    f"(e.g. {sel.unlisted_tests[0]}): they run when their file changes", err=True)
     if as_json:
+        # every runner id the graph knows as a test: what `tests` is a part of
+        known = graph.ro_query("MATCH (t:Entity) WHERE t.is_test = true "
+                               "RETURN sum(size(coalesce(t.test_ids, [])))").result_set
         click.echo(_json.dumps({"tests": sel.tests, "run_all": sel.run_all, "uncovered": sel.uncovered,
+                                "known_tests": int((known[0][0] if known else 0) or 0),
                                 "changed": sel.changed, "unlisted_tests": sel.unlisted_tests,
                                 "removed_tests": sel.removed_tests, "not_listed": sel.not_listed}, indent=2))
     else:
