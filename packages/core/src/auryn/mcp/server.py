@@ -32,6 +32,7 @@ import pydantic_core
 from falkordb import FalkorDB
 from mcp.server.mcpserver import MCPServer
 from mcp_types import CallToolResult, TextContent, ToolAnnotations
+from redis.exceptions import ResponseError
 
 from auryn.core import ask as ask_mod
 from auryn.core import compact
@@ -447,9 +448,24 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         writer = GraphWriter(g)
         rp = ("name", "qualified_name", "doc", "source")
         mode = (mode or "hybrid").lower()
+        lexical_hint = None
         try:
             if mode == "lexical":
-                hits = writer.fulltext_search(query, k, return_properties=rp)
+                search_error = None
+                try:
+                    hits = writer.fulltext_search(query, k, return_properties=rp, raise_on_error=True)
+                except ResponseError as error:
+                    hits = []
+                    search_error = error
+                # Only a miss pays for the status read: no rows can mean no index or one still building.
+                if not hits:
+                    status = writer.fulltext_index_status()
+                    if status is None:
+                        lexical_hint = "no lexical index -- re-run index_repository(), or use locate()."
+                    elif status != "OPERATIONAL":
+                        lexical_hint = "lexical index still building -- retry shortly, or use locate()."
+                    elif search_error is not None:
+                        raise search_error
             elif mode == "semantic":
                 hits = writer.knn_search(_cached_embedder().embed_query(query), k, return_properties=rp)
             else:  # hybrid (default) -- degrades to lexical/vector internally if one ranker is down
@@ -460,9 +476,10 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
                     embedder = None
                 hits = hybrid_search(writer, embedder, query, k, return_properties=rp)
         except Exception as e:  # e.g. semantic mode with the model unavailable -> degrade, don't crash
+            fallback = "Try locate()." if mode == "lexical" else "Try mode='lexical', or locate()."
             return {
                 "graph": gname, "query": query, "mode": mode, "results": [],
-                "hint": f"search unavailable: {type(e).__name__}: {e}. Try mode='lexical', or locate().",
+                "hint": f"search unavailable: {type(e).__name__}: {e}. {fallback}",
             }
         results = [
             {
@@ -474,10 +491,13 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         ]
         out = {"graph": gname, "query": query, "mode": mode, "results": results}
         if not results:
-            out["hint"] = (
-                "no results -- build the index with `auryn embed` (hybrid/semantic need it), "
-                "or fall back to locate()."
-            )
+            if mode == "lexical":
+                out["hint"] = lexical_hint or "no keyword matches -- try other keywords, or locate() a known name."
+            else:
+                out["hint"] = (
+                    "no results -- build the index with `auryn embed` (hybrid/semantic need it), "
+                    "or fall back to locate()."
+                )
         return out
 
     @tool(read_only, "read")
