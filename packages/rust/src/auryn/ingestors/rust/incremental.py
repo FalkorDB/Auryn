@@ -562,12 +562,15 @@ def _rust_displaced_caller_files(writer: GraphWriter, proj_id: str, emit_raws, r
                     "MATCH (x)-[:DEPENDS_ON]->(a:TypeAlias) WHERE a.id IN $ids "
                     "MATCH (f:File)-[:DEFINES]->(x) RETURN DISTINCT f.id", {"ids": displaced}, "ids")}
     module_names = set().union(*(_rust_module_names(raw) for raw in emit_raws)) if emit_raws else set()
+    # a file is a module by its path alone (`src/late.rs` is `late`, no `mod late;` needed): new ones count too
+    path_modules = {seg for raw in emit_raws for seg in cargo.module_path_for_path(raw.path)}
     added_modules: set[str] = set()
-    if module_names:  # module names no file declared before the edit: `extern://rust/qf::write` -> mod qf
+    if module_names or path_modules:  # module names no file declared before the edit: `extern://rust/qf::write` -> mod qf
+        candidates = module_names | path_modules
         known = {str(n) for (n,) in ro_rows_chunked(
             writer, "MATCH (m:Module) WHERE m.name IN $names AND m.id >= $lo AND m.id < $hi RETURN DISTINCT m.name",
-            {"names": sorted(module_names), "lo": lo, "hi": hi}, "names")}
-        added_modules = module_names - known
+            {"names": sorted(candidates), "lo": lo, "hi": hi}, "names")}
+        added_modules = candidates - known
         out |= _placeholder_caller_files(writer, added_modules)
     out |= _path_ref_caller_files(writer, proj_id, emit_raws, [*emit_file_ids, *removed_file_ids],
                                   module_names, added_modules)

@@ -1178,6 +1178,13 @@ def _build_rust(repo: GitRepo) -> list[str]:
     repo.write({"src/fx/a.rs": "use super::b::FxChild;\npub struct FxCfg {\n    pub child: FxChild,\n}\n"})
     shas.append(repo.commit("c40 a imports b's FxChild -> untouched b's self.child.load() moves to b"))
 
+    # -- a file alone makes a module: `src/late.rs` is module `late` with no `mod late;` written anywhere --
+    repo.write({"src/late_user.rs": "pub fn lu() {\n    late::missing();\n}\n"})
+    shas.append(repo.commit("c41 a caller of late::missing() while no module late exists (extern placeholder)"))
+
+    repo.write({"src/late.rs": "pub fn other() {}\n"})
+    shas.append(repo.commit("c42 add src/late.rs only -> module late is the project's; untouched lu's call re-decides"))
+
     return shas
 
 
