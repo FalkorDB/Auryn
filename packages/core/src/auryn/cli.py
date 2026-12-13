@@ -1104,8 +1104,12 @@ def coverage_ingest(pytest_json, manifest, go_profiles, lcov, test_list, order_c
 @click.option("--dry-run", is_flag=True, default=False, help="Show the runners found and the commands, run nothing.")
 @click.option("--runner", "only", multiple=True, help="Only this runner (by name, as --dry-run shows it). Repeatable.")
 @click.option("--jobs", default=0, type=int, help="Tests run at a time. Default: the runner's setting, else the CPU count.")
+@click.option("--tests", "tests_from", default=None,
+              help="Only these tests: a file of test ids, one per line ('-' for stdin), as `tests-for` "
+                   "prints them. Every other test keeps the coverage it has. For the main branch: "
+                   "re-record what a push changed.")
 @_conn_options
-def coverage_collect(path, graph_name, dry_run, only, jobs, host, port, username, password, ssl) -> None:
+def coverage_collect(path, graph_name, dry_run, only, jobs, tests_from, host, port, username, password, ssl) -> None:
     """Run the whole test suite, each test's coverage recorded apart, and ingest it: for the job that
     runs the suite on the main branch, in the environment the tests run in. Runners come from
     `.auryn/tests.toml`, else are detected (pytest, Go modules, Cargo workspaces). Records which tests
@@ -1123,7 +1127,15 @@ def coverage_collect(path, graph_name, dry_run, only, jobs, host, port, username
     if not found:
         raise click.ClickException(f"no test runner found in {root}: add {test_collect.CONFIG} (see `auryn coverage collect --help`)")
     log = lambda m: click.echo(m, err=True)  # noqa: E731
-    res = test_collect.collect(str(root), only=list(only) or None, dry_run=dry_run, jobs=jobs, log=log)
+    tests = None
+    if tests_from is not None:
+        with click.open_file(tests_from) as fh:
+            tests = {line.strip() for line in fh if line.strip()}
+        if not tests:
+            click.echo("No tests to run: nothing to record.")
+            return
+    res = test_collect.collect(str(root), only=list(only) or None, dry_run=dry_run, jobs=jobs, log=log,
+                               tests=tests)
     if dry_run:
         return
     if res.errors:

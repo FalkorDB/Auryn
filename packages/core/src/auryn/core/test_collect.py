@@ -66,6 +66,8 @@ class Runner:
     timeout: int = 600
     env: dict[str, str] = field(default_factory=dict)
     why: str = ""                   # what detected it
+    want: object = field(default=lambda rid: True, repr=False)  # which listed tests to run
+    subset: bool = False            # only some tests run (`want`): listing none of them is fine
 
     def describe(self) -> str:
         where = self.root or "."
@@ -201,14 +203,27 @@ def _parallel(fn, items: list, jobs: int) -> list:
         return list(pool.map(fn, items))
 
 
+def _wanted(tests: set[str] | None):
+    """A filter on repository-relative runner ids: all of them (tests None), or those in `tests`,
+    a parametrized id (`f.py::test_x[1]`) matching its bare form (`f.py::test_x`)."""
+    if tests is None:
+        return lambda rid: True
+    bare = {test_impact._PARAMS.sub("", t) for t in tests}
+    return lambda rid: rid in tests or test_impact._PARAMS.sub("", rid) in bare
+
+
 def collect(repo_root: str, only: list[str] | None = None, dry_run: bool = False, jobs: int = 0,
-            log=lambda msg: None) -> Collected:
-    """Run every runner (or the `only` ones, by name) and gather each test's coverage."""
+            log=lambda msg: None, tests: set[str] | None = None) -> Collected:
+    """Run every runner (or the `only` ones, by name) and gather each test's coverage. With `tests`
+    (repository-relative runner ids), each runner still lists all its tests but runs only those:
+    the coverage of every other test stays as recorded."""
     repo_root = os.path.abspath(repo_root)
     out = Collected()
     for r in runners(repo_root):
         if only and r.name not in only:
             continue
+        r.want = _wanted(tests)
+        r.subset = tests is not None
         if jobs:
             r.jobs = jobs
         log(f"{r.describe()}")
@@ -228,11 +243,31 @@ def collect(repo_root: str, only: list[str] | None = None, dry_run: bool = False
 def _check_runs(r: Runner, listed: int, failed: int, out: Collected) -> None:
     """A runner that listed nothing, or whose tests nearly all failed, ran in the wrong environment:
     its coverage would be wrong, so it is an error, not a result."""
+    if listed == 0 and r.subset:
+        return  # none of the tests asked for is this runner's
     if listed == 0:
         if r.why == CONFIG:  # a detected folder with no tests is normal; a configured runner is not
             out.errors.append(f"{r.name}: the runner lists no tests")
     elif failed > max(5, listed // 2):
         out.errors.append(f"{r.name}: {failed} of {listed} tests failed -- is this the environment the tests run in?")
+
+
+# Loaded with `-p auryn_keep` for a subset run: keeps the collected tests whose id is in the file
+# $AURYN_KEEP_TESTS (exactly, or the test without its parameters).
+_KEEP_PLUGIN = """\
+import os, re
+_P = re.compile(r"\\[.*\\]$")
+def pytest_collection_modifyitems(config, items):
+    with open(os.environ["AURYN_KEEP_TESTS"]) as fh:
+        keep = {l.strip() for l in fh if l.strip()}
+    bare = {_P.sub("", k) for k in keep}
+    kept, dropped = [], []
+    for i in items:
+        (kept if i.nodeid in keep or _P.sub("", i.nodeid) in bare else dropped).append(i)
+    if dropped:
+        config.hook.pytest_deselected(items=dropped)
+    items[:] = kept
+"""
 
 
 # pytest: one run, every test recorded apart (coverage.py dynamic contexts)
@@ -253,7 +288,22 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         lst = _sh(listing, cwd, env, r.timeout)
         ids = test_impact.read_test_list(lst.stdout, cwd, "pytest")
         out.listed += [_prefix(r.root, i) for i in ids]
-        log(f"  {len(ids)} tests listed; running them once with per-test contexts")
+        if r.subset:  # the asked-for tests that pytest lists
+            ids = [i for i in ids if r.want(_prefix(r.root, i))]
+            if not ids:
+                log("  none of the tests asked for is listed here")
+                return
+            # A plugin keeps them, read from a file: thousands of ids on the command line would
+            # pass the system's limit on arguments.
+            keep = os.path.join(tmp, "tests.txt")
+            with open(keep, "w") as fh:
+                fh.write("\n".join(ids))
+            with open(os.path.join(tmp, "auryn_keep.py"), "w") as fh:
+                fh.write(_KEEP_PLUGIN)
+            env["AURYN_KEEP_TESTS"] = keep
+            env["PYTHONPATH"] = os.pathsep.join(filter(None, [tmp, env.get("PYTHONPATH")]))
+            run = run + ["-p", "auryn_keep"]
+        log(f"  {len(ids)} tests {'to run' if r.subset else 'listed'}; running them once with per-test contexts")
         res = _sh(run, cwd, env, None)
         if not os.path.exists(data):
             raise ValueError(f"pytest wrote no coverage (is pytest-cov installed?): {_tail(res.stderr)}")
@@ -299,6 +349,7 @@ def _go(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
     lst = _sh(listing, cwd, env, r.timeout)
     ids = test_impact.read_test_list(lst.stdout, cwd, "go")
     out.listed += [_prefix(r.root, i) for i in ids]
+    ids = [i for i in ids if r.want(_prefix(r.root, i))]
     by_pkg: dict[str, list[str]] = defaultdict(list)
     for rid in ids:
         pkg, name = rid.split("::", 1)
@@ -467,6 +518,7 @@ def _cargo(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         log(f"    {os.path.relpath(exe, cwd)} ({src}): {listed} tests"
             + ("" if listed else f"; it printed: {_tail(lst.stdout + lst.stderr, 5)}"))
     out.listed += [j[0] for j in jobs]
+    jobs = [j for j in jobs if r.want(j[0])]
     log(f"  {len(jobs)} tests in {len(binaries)} binaries; running each alone, {r.jobs or os.cpu_count()} at a time")
     paths = test_impact._RepoPaths(repo_root)
     with tempfile.TemporaryDirectory(prefix="auryn-cov-") as tmp:
@@ -511,6 +563,7 @@ def _command(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
     lst = _sh(r.list, cwd, _env(r), r.timeout)
     ids = test_impact.read_test_list(lst.stdout, cwd, "ids")
     out.listed += [_prefix(r.root, i) for i in ids]
+    ids = [i for i in ids if r.want(_prefix(r.root, i))]
     log(f"  {len(ids)} tests listed; running each alone, {r.jobs or os.cpu_count()} at a time")
     paths = test_impact._RepoPaths(cwd)
     suffix = {"lcov": ".info", "cobertura": ".xml", "go": ".cov"}.get(r.format, ".out")

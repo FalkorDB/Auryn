@@ -99,6 +99,74 @@ def test_pytest_one_run_with_every_test_apart(tmp_path):
     assert out.failed == ["tests/test_lib.py::TestTwo::test_two"]
 
 
+def test_pytest_subset_runs_only_the_tests_asked_for(tmp_path):
+    """A push re-records only the tests it changed: the rest are listed (so marks stay right) but
+    not run. Ids come in through a file and a plugin, never the command line; a parametrized test
+    matches its bare id."""
+    pytest.importorskip("pytest_cov")
+    _write(tmp_path, {
+        "pytest.ini": "[pytest]\n",
+        "pkg/__init__.py": "", "pkg/lib.py": "def one():\n    return 1\n\n\ndef two():\n    return 2\n",
+        "tests/test_lib.py": """\
+            import pytest
+            from pkg.lib import one, two
+
+
+            def test_one():
+                assert one() == 1
+
+
+            @pytest.mark.parametrize("x", [1, 2])
+            def test_two(x):
+                assert two() == 2
+        """,
+    })
+    os.environ.pop("AURYN_KEEP_TESTS", None)
+    sel = {"tests/test_lib.py::test_two", "tests/test_lib.py::gone"}
+    runner = test_collect.Runner(name="pytest", kind="pytest", root="", command=sys.executable,
+                                 want=test_collect._wanted(sel), subset=True)
+    out = test_collect.Collected()
+    test_collect._pytest(str(tmp_path), runner, out, False, lambda m: None)
+    assert len(out.listed) == 3                                   # all listed
+    assert sorted(out.coverage) == ["tests/test_lib.py::test_two[1]", "tests/test_lib.py::test_two[2]"]
+    assert out.failed == []
+
+
+@pytest.mark.skipif(not shutil.which("go"), reason="needs go")
+def test_go_subset(tmp_path):
+    _write(tmp_path, {
+        "go.mod": "module example.com/m\n\ngo 1.21\n",
+        "lib.go": "package m\n\nfunc One() int {\n\treturn 1\n}\n",
+        "lib_test.go": 'package m\n\nimport "testing"\n\nfunc TestOne(t *testing.T) { One() }\n\nfunc TestTwo(t *testing.T) {}\n',
+        "sub/go.mod": "module example.com/m/sub\n\ngo 1.21\n",
+        "sub/s_test.go": 'package sub\n\nimport "testing"\n\nfunc TestSub(t *testing.T) {}\n',
+    })
+    res = test_collect.collect(str(tmp_path), tests={".::TestOne"})
+    assert res.errors == []                                       # sub lists none of them: fine
+    assert sorted(res.listed) == [".::TestOne", ".::TestTwo", "sub::TestSub"]
+    assert sorted(res.coverage) == [".::TestOne"]
+
+
+def test_command_runner_subset(tmp_path):
+    _write(tmp_path, {
+        "lib.py": "a = 1\nb = 2\n",
+        "run_one.sh": """\
+            #!/bin/sh
+            n=$(echo "$1" | tr -dc 0-9)
+            printf 'SF:lib.py\\nDA:%s,1\\nend_of_record\\n' "$n" > "$2"
+        """,
+        ".auryn/tests.toml": """\
+            [[runner]]
+            name = "custom"
+            list = "printf 't1\\\\nt2\\\\n'"
+            run = "sh run_one.sh {id} {coverage_out}"
+        """,
+    })
+    res = test_collect.collect(str(tmp_path), tests={"t2"})
+    assert (res.listed, res.errors) == (["t1", "t2"], [])
+    assert res.coverage == {"t2": {"lib.py": {2}}}
+
+
 @pytest.mark.skipif(not shutil.which("go"), reason="needs go")
 def test_go_each_test_alone_from_one_binary(tmp_path):
     _write(tmp_path, {

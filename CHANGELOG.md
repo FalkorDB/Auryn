@@ -7,6 +7,7 @@ All notable changes to Auryn are documented here. The format is based on
 ## [Unreleased]
 
 ### Added
+- `auryn coverage collect --tests FILE` re-records only the tests listed in FILE (one id per line, `-` for stdin; what `tests-for` prints). Every runner still lists all its tests, so test marks stay right, and every other test keeps its coverage. A push to the main branch can re-record just what it changed instead of running the whole suite. pytest gets the ids through a file and a plugin, so a large subset doesn't hit the command-line limit.
 - **Lean 4 support (`auryn-lean`).** Each declaration is a node: `Theorem` (theorem, lemma,
   axiom), `Function` (def, abbrev, instance, opaque), `Struct`, `Class` or `Inductive`, with its
   full name, doc, source and line range. Each file is a `Module` with `IMPORTS`. A use of another
