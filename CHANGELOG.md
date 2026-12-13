@@ -199,6 +199,13 @@ All notable changes to Auryn are documented here. The format is based on
   The parser knows only its own file's types, so it left this call without a call site and the deep
   pass dropped scip-go's edge. The site is now kept when the package declares the type. The fast pass
   is unchanged and still adds no edge for these calls.
+- **MCP: a lexical `search_code` miss says why it came back empty (#1011).** An empty
+  `mode="lexical"` answer told the agent to run `auryn embed`, which the lexical index doesn't
+  need. A miss now reads the full-text index's status once and says which case it is: no keyword
+  matches (try other keywords, or `locate()`), no lexical index (re-run `index_repository()`), or
+  the index is still building (retry shortly). A query error on a ready index is reported as an
+  error, not a miss. A hit costs nothing extra; a miss costs one `db.indexes()` read (~0.4 ms on a
+  50k-node graph). Hybrid and semantic answers are unchanged.
 - Refresh a type’s search embedding when a method, field, or property is linked or unlinked.
 - **The local database starts again when its store is large.** A store that takes more than 5s to
   load (a 400 MB store takes ~18s) made every start fail: redis-py 8 lowered
