@@ -401,8 +401,9 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         # test's coverage is still its own; a worker's first test also gets the one-time setup
         # the process runs (more lines, never fewer: a little more selected, never less).
         workers = r.jobs or os.cpu_count() or 1
+        xdist: list[str] = []
         if workers > 1 and len(ids) > 1 and _sh(py + ["-c", "import xdist"], cwd, env, 60).returncode == 0:
-            run = run + ["-n", str(min(workers, len(ids)))]
+            xdist = ["-n", str(min(workers, len(ids)))]
             log(f"  {len(ids)} tests {'to run' if r.subset else 'listed'}; running them with per-test contexts, "
                 f"{min(workers, len(ids))} processes (pytest-xdist)")
         else:
@@ -419,10 +420,22 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             env["AURYN_PROGRESS_FD"] = str(fd)
             run = run + ["-p", "auryn_progress"]
         try:
-            res = _sh(run, cwd, env, None, pass_fds=(fd,) if fd is not None else ())
+            res = _sh(run + xdist, cwd, env, None, pass_fds=(fd,) if fd is not None else ())
+            if xdist and "Different tests were collected" in res.stdout + res.stderr:
+                # tests collected differently, or in another order, from one process to the next
+                # (parameters built from sets, object reprs): xdist refuses to run any, so run them
+                # all in one process
+                log("  pytest-xdist's workers collected different tests (or in a different order); "
+                    "running them in one process")
+                for f in os.listdir(tmp):
+                    if f.startswith(".coverage"):
+                        os.remove(os.path.join(tmp, f))
+                res = _sh(run, cwd, env, None, pass_fds=(fd,) if fd is not None else ())
         finally:
             if fd is not None:
                 os.close(fd)
+        if res.returncode not in (0, 1):  # 0: all passed, 1: some failed; else no real run happened
+            raise ValueError(f"pytest exited with code {res.returncode}: {_tail(res.stdout + res.stderr)}")
         if not os.path.exists(data):
             raise ValueError(f"pytest wrote no coverage (is pytest-cov installed?): {_tail(res.stderr)}")
         # -i: code coverage.py can't find the source of (attrs' tests exec generated code under a
@@ -432,6 +445,8 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         if rep.returncode != 0 or not os.path.exists(js):
             raise ValueError(f"coverage json failed: {_tail(rep.stderr or rep.stdout)}")
         cov = _rebase(test_impact.read_pytest_json(js, cwd), r.root)
+        if ids and not cov:  # pytest ran, but none of the tests it listed: an error, not "no coverage"
+            raise ValueError(f"pytest listed {len(ids)} tests but recorded none running: {_tail(res.stdout + res.stderr)}")
         failed = [_prefix(r.root, i) for i in _junit_failures(junit, cwd)]
         out.coverage.update(cov)
         out.failed += failed

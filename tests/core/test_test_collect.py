@@ -225,6 +225,52 @@ def test_pytest_xdist_records_each_test_apart(tmp_path, monkeypatch, capfd):
     assert "of 3 tests" in capfd.readouterr().err
 
 
+def test_pytest_xdist_refusing_changing_test_ids_falls_back_to_one_process(tmp_path, monkeypatch):
+    """marshmallow: parameter ids that differ between processes make xdist's workers refuse to run
+    ("Different tests were collected"); every test then runs in one process."""
+    pytest.importorskip("pytest_cov")
+    pytest.importorskip("xdist")
+    monkeypatch.setenv("AURYN_PROGRESS_EVERY", "0")
+    _write(tmp_path, {
+        "pytest.ini": "[pytest]\n",
+        "pkg/__init__.py": "", "pkg/lib.py": "def one():\n    return 1\n",
+        "tests/test_lib.py": """\
+            import os
+
+            import pytest
+
+            from pkg.lib import one
+
+
+            @pytest.mark.parametrize("x", [1, 2], ids=lambda x: f"{x}-{os.getpid()}")
+            def test_one(x):
+                assert one() == 1
+        """,
+    })
+    runner = test_collect.Runner(name="pytest", kind="pytest", root="", command=sys.executable, jobs=2)
+    out, lines = test_collect.Collected(), []
+    test_collect._pytest(str(tmp_path), runner, out, False, lines.append)
+    assert any("running them in one process" in ln for ln in lines)
+    assert out.coverage and all(2 in c["pkg/lib.py"] for c in out.coverage.values())
+
+
+def test_pytest_a_run_that_breaks_down_is_an_error_not_empty_coverage(tmp_path, monkeypatch):
+    pytest.importorskip("pytest_cov")
+    monkeypatch.setenv("AURYN_PROGRESS_EVERY", "0")
+    _write(tmp_path, {
+        "pytest.ini": "[pytest]\n",
+        "conftest.py": """\
+            def pytest_runtestloop(session):
+                if not session.config.option.collectonly:
+                    raise RuntimeError("broken")
+        """,
+        "tests/test_lib.py": "def test_one():\n    pass\n",
+    })
+    runner = test_collect.Runner(name="pytest", kind="pytest", root="", command=sys.executable, jobs=1)
+    with pytest.raises(ValueError, match="pytest exited with code 3"):
+        test_collect._pytest(str(tmp_path), runner, test_collect.Collected(), False, lambda m: None)
+
+
 @pytest.mark.skipif(not shutil.which("go"), reason="needs go")
 def test_go_subset(tmp_path):
     _write(tmp_path, {
