@@ -160,6 +160,37 @@ func fetch[K, V any](k K, v V) {}
     assert sites == {("Empty", 6), ("New", 7), ("fetch", 8)}
 
 
+def test_callable_locations_pick_up_type_arguments_declared_in_sibling_files():
+    src = b"""package app
+
+func Empty[T any]() {}
+
+func run() {
+    Empty[Widget]()
+    Empty[Foreign]()
+}
+
+func index(Empty []func(), Widget int) {
+    Empty[Widget]()
+}
+"""
+    locs = resolution.callable_locations([
+        parse_source(src, "app/calls.go"),
+        parse_source(b"package app\ntype Widget struct{}\n", "app/types.go"),
+        parse_source(b"package app\ntype Foreign struct{}\n", "other/types.go"),
+        parse_source(b"package app_test\ntype Foreign struct{}\n", "app/types_test.go"),
+    ], _PROJ)
+    run = next(loc for loc in locs if loc.name == "run")
+    assert run.called_sites == frozenset({("Empty", 6)})
+    assert not next(loc for loc in locs if loc.name == "index").called_sites
+
+    empty = next(loc for loc in locs if loc.name == "Empty")
+    symbol = "scip-go gomod ex 0 `ex/app`/Empty()."
+    index = _scip_index("app/calls.go", [_scip_occ(symbol, 2, is_def=True), _scip_occ(symbol, 5)])
+    result = resolve_calls(index, locs, require_call_site=True)
+    assert [(edge.from_key["id"], edge.to_key["id"]) for edge in result.edges] == [(run.id, empty.id)]
+
+
 # -- the resolver: receiver-typed method dispatch + cross-package resolution ----------------------
 
 def test_resolve_calls_resolves_what_the_name_pass_cannot():
@@ -282,11 +313,13 @@ def test_deep_inline_resolves_bracketed_generic_calls(graph, tmp_path):
     (proj / "go.mod").write_text("module example.com/gen\n\ngo 1.22\n")
     (proj / "sets" / "sets.go").write_text(
         "package sets\n\nfunc New[T comparable]() map[T]struct{} { return map[T]struct{}{} }\n")
+    (proj / "app" / "types.go").write_text("package app\n\ntype Widget struct{}\n")
     (proj / "app" / "app.go").write_text(
         "package app\n\n"
         'import "example.com/gen/sets"\n\n'
         "func Empty[T any]() (t T) { return }\n\n"
         "func fetch[K, V any](k K, v V) {}\n\n"
+        "func Sibling() { _ = Empty[Widget]() }\n\n"
         "func Run[T any]() {\n"
         "\t_ = sets.New[string]()\n"
         "\t_ = Empty[T]()\n"
@@ -298,6 +331,10 @@ def test_deep_inline_resolves_bracketed_generic_calls(graph, tmp_path):
         "MATCH (:Function {name:'Run'})-[:CALLS {resolution:'resolved'}]->(f:Function) RETURN f.name"
     ).result_set
     assert sorted(r[0] for r in hit) == ["Empty", "New", "fetch"]
+    sibling = graph.query(
+        "MATCH (:Function {name:'Sibling'})-[:CALLS {resolution:'resolved'}]->(f:Function) RETURN f.name"
+    ).result_set
+    assert sibling == [["Empty"]]
 
 
 # -- multi-module deep pass (#895 review: containment, cross-module retention, path_prefix) --------------
