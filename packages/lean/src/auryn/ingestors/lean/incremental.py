@@ -20,7 +20,7 @@ import dataclasses
 import json
 from dataclasses import dataclass, field
 
-from auryn.core.graph_client import SHARED_NODE_LABEL, GraphWriter, semantic_label
+from auryn.core.graph_client import SHARED_NODE_LABEL, GraphWriter, ro_rows_chunked, semantic_label
 from auryn.core.graph_model import GraphNode
 from auryn.core.incremental_scoped import (
     RESOLUTION_REFS,
@@ -89,11 +89,13 @@ def read_lean_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], n
         return idx
     roots = roots or []
     # each FILE's own imports (`_imports`), keyed by its (Lake root, module): two roots' same-named modules
-    # share one Module node, whose refs would merge their imports
-    for path, name, own_imports, refs in writer.ro_query(
+    # share one Module node, whose refs would merge their imports. One row per file, so chunk slices add up.
+    for path, name, own_imports, refs in ro_rows_chunked(
+        writer,
         f"MATCH (f:File)-[:DEFINES]->(m:Module) WHERE f.id IN $fids "
-        f"RETURN f.path, m.name, f._imports, m.{RESOLUTION_REFS}", {"fids": fids}
-    ).result_set:
+        f"RETURN f.path, m.name, f._imports, m.{RESOLUTION_REFS}",
+        {"fids": fids}, "fids",
+    ):
         idx.modules.add(str(name))
         key = (root_of(str(path), roots), str(name))
         found = {str(i) for i in own_imports} if own_imports is not None else _module_imports(refs)
@@ -103,11 +105,12 @@ def read_lean_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], n
     # as a full ingest does, whichever file the resync re-emits
     # A shared public name's node stores only its WINNER's module, so each declarer's module is read from
     # its own file (the Module it DEFINES): a non-winning declarer must stay visible to its importers.
-    rows = writer.ro_query(
+    rows = ro_rows_chunked(
+        writer,
         f"MATCH (f:File)-[:DEFINES]->(d) WHERE f.id IN $fids AND ({label_pred}) "
         f"OPTIONAL MATCH (f)-[:DEFINES]->(fm:Module) "
         f"RETURN f.path, d.qualified_name, coalesce(fm.name, d.module), d.private, {semantic_label('d')}, "
-        f"d.members, d._declarer_members, d.id", {"fids": fids}).result_set
+        f"d.members, d._declarer_members, d.id", {"fids": fids}, "fids")
     for path, name, module, private, label, members, per_declarer, did in sorted(rows, key=lambda r: str(r[0])):
         own = _members_of(per_declarer, str(path))  # this declarer's own members, not the winner's
         root = ids.root_of_decl_id(str(did)) if private else ""
@@ -157,9 +160,10 @@ def _displaced_caller_files(writer: GraphWriter, proj_id: str, raws: list, remov
         return removed_importers
     existing = {}
     old_module_members: dict[tuple[str, str], set[str]] = {}
-    for i, lbl, m, refs, per_declarer in writer.ro_query(
+    for i, lbl, m, refs, per_declarer in ro_rows_chunked(
+            writer,
             f"MATCH (n:{SHARED_NODE_LABEL}) WHERE n.id IN $ids RETURN n.id, {semantic_label('n')}, n.members, "
-            f"n.{RESOLUTION_REFS}, n._declarer_members", {"ids": list(decls) + list(modules)}).result_set:
+            f"n.{RESOLUTION_REFS}, n._declarer_members", {"ids": list(decls) + list(modules)}, "ids"):
         existing[str(i)] = (str(lbl), set(m or []), _module_imports(refs))
         for e in map(str, per_declarer or []):
             mod, _, member = e.partition("\t")
@@ -170,9 +174,10 @@ def _displaced_caller_files(writer: GraphWriter, proj_id: str, raws: list, remov
     prior: dict[str, set[str]] = {}
     shared_ids = [i for i in decls if i in existing]
     if shared_ids:
-        for i, m in writer.ro_query(
+        for i, m in ro_rows_chunked(
+                writer,
                 f"MATCH (f:File)-[:DEFINES]->(n:{SHARED_NODE_LABEL}) WHERE n.id IN $ids "
-                "MATCH (f)-[:DEFINES]->(m:Module) RETURN n.id, m.name", {"ids": shared_ids}).result_set:
+                "MATCH (f)-[:DEFINES]->(m:Module) RETURN n.id, m.name", {"ids": shared_ids}, "ids"):
             prior.setdefault(str(i), set()).add(str(m))
     declaring: dict[str, set[str]] = {}
     for rf in raws:
@@ -203,9 +208,10 @@ def _displaced_caller_files(writer: GraphWriter, proj_id: str, raws: list, remov
                for fid, rf in reemitted.items()}  # once per file, not per row
     if reemitted:
         label_pred = " OR ".join(f"d:{x}" for x in DECL_LABELS)
-        for fid, did, qname in writer.ro_query(
+        for fid, did, qname in ro_rows_chunked(
+                writer,
                 f"MATCH (f:File)-[:DEFINES]->(d) WHERE f.id IN $fids AND ({label_pred}) RETURN f.id, d.id, "
-                "d.qualified_name", {"fids": list(reemitted)}).result_set:
+                "d.qualified_name", {"fids": list(reemitted)}, "fids"):
             if str(fid) in now_ids and str(did) not in now_ids[str(fid)]:
                 keys.add(str(qname).rsplit(".", 1)[-1])
     out = removed_importers | resolution_ref_caller_files(writer, proj_id, keys, labels=DECL_LABELS)
@@ -213,24 +219,26 @@ def _displaced_caller_files(writer: GraphWriter, proj_id: str, raws: list, remov
     importers = resolution_ref_caller_files(writer, proj_id, added_modules, labels=("Module",))
     out |= importers | _transitive_importer_files(writer, importers)  # they now see what the new module imports
     if relabeled:
-        out |= {str(f) for (f,) in writer.ro_query(
+        out |= {str(f) for (f,) in ro_rows_chunked(
+            writer,
             f"MATCH (x)-[:{'|'.join(_SYMBOL_REF_RELS)}]->(n:{SHARED_NODE_LABEL}) WHERE n.id IN $ids "
-            "MATCH (f:File)-[:DEFINES]->(x) RETURN DISTINCT f.id", {"ids": relabeled}).result_set}
+            "MATCH (f:File)-[:DEFINES]->(x) RETURN DISTINCT f.id", {"ids": relabeled}, "ids")}
     # A module whose imports changed changes what every module importing it (transitively) can see.
     changed = [i for i, m in modules.items() if i in existing and existing[i][2] != new_imports.get(m, set())]
     # ... and per FILE: same-named modules in two Lake roots share one Module node, so compare each re-emitted
     # file's imports with what THAT file recorded (`_imports`); a change pulls its module's importers too
     fids = {ids.file_id(proj_id, rf.path): rf for rf in raws}
     if fids:
-        for fid, old in writer.ro_query("MATCH (f:File) WHERE f.id IN $ids RETURN f.id, f._imports",
-                                        {"ids": list(fids)}).result_set:
+        for fid, old in ro_rows_chunked(writer, "MATCH (f:File) WHERE f.id IN $ids RETURN f.id, f._imports",
+                                        {"ids": list(fids)}, "ids"):
             rf = fids.get(str(fid))
             if rf is not None and old is not None and {str(x) for x in old} != set(rf.imports):
                 changed.append(ids.module_id(proj_id, rf.module))
     if changed:
-        out |= {str(f) for (f,) in writer.ro_query(
+        out |= {str(f) for (f,) in ro_rows_chunked(
+            writer,
             f"MATCH (x:Module)-[:IMPORTS*1..]->(m:{SHARED_NODE_LABEL}) WHERE m.id IN $ids "
-            "MATCH (f:File)-[:DEFINES]->(x) RETURN DISTINCT f.id", {"ids": changed}).result_set}
+            "MATCH (f:File)-[:DEFINES]->(x) RETURN DISTINCT f.id", {"ids": changed}, "ids")}
     return out
 
 
@@ -239,10 +247,11 @@ def _transitive_importer_files(writer: GraphWriter, file_ids) -> set[str]:
     file_ids = sorted(set(file_ids))
     if not file_ids:
         return set()
-    return {str(f) for (f,) in writer.ro_query(
+    return {str(f) for (f,) in ro_rows_chunked(
+        writer,
         "MATCH (g:File)-[:DEFINES]->(m:Module) WHERE g.id IN $fids "
         "MATCH (x:Module)-[:IMPORTS*1..]->(m) MATCH (f:File)-[:DEFINES]->(x) RETURN DISTINCT f.id",
-        {"fids": file_ids}).result_set}
+        {"fids": file_ids}, "fids")}
 
 
 def _resolve_incremental(raws: list, proj_id: str, index: LeanIndex):
