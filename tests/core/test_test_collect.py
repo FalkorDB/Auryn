@@ -229,13 +229,16 @@ def test_go_builds_every_package_and_reports_a_broken_one(tmp_path):
         "cmd/tool/main_test.go": 'package main\n\nimport "testing"\n\nfunc TestT(t *testing.T) { T() }\n',
         "w/v2/w.go": "package wire\n\nfunc W() int {\n\treturn 5\n}\n",
         "w/v2/w_test.go": 'package wire\n\nimport "testing"\n\nfunc TestW(t *testing.T) { W() }\n',
+        "api/v1/a.go": "package v1\n\nfunc V() int {\n\treturn 6\n}\n",
+        "api/v1/a_test.go": 'package v1\n\nimport "testing"\n\nfunc TestV(t *testing.T) { V() }\n',
         "c/c.go": "package c\n\nfunc C() int {\n\treturn 3\n}\n",
         "c/c_test.go": 'package c\n\nimport "testing"\n\nfunc TestC(t *testing.T) { C() }\n',
     })
     res = test_collect.collect(str(tmp_path))
     assert res.errors == []
     # binaries named by import path, not package name: a main package, and a /v2 one named "wire"
-    assert sorted(res.coverage) == ["a/util::TestA", "b/util::TestB", "c::TestC", "cmd/tool::TestT", "w/v2::TestW"]
+    assert sorted(res.coverage) == ["a/util::TestA", "api/v1::TestV", "b/util::TestB", "c::TestC",
+                                    "cmd/tool::TestT", "w/v2::TestW"]  # v1 is no major version
     assert res.coverage["a/util::TestA"]["a/util/u.go"] and res.coverage["b/util::TestB"]["b/util/u.go"]
 
     (tmp_path / "c" / "c.go").write_text("package c\n\nfunc C() int {\n\treturn undefined\n}\n")

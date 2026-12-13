@@ -490,9 +490,10 @@ def _go_build_tests(go, module, pkgs, cwd, env, timeout, tmp, errors, runner) ->
 
 def _go_exec_name(import_path: str) -> str:
     """The name go gives a package's test binary: the import path's last element, or the one
-    before it when the last is a major version (`.../write/v2` -> write)."""
+    before it when the last is a major version, v2 or later, as go's isVersionElement has it
+    (`.../write/v2` -> write; `.../api/v1` stays v1)."""
     parts = import_path.rstrip("/").split("/")
-    if len(parts) > 1 and re.fullmatch(r"v[0-9]+", parts[-1]):
+    if len(parts) > 1 and re.fullmatch(r"v([2-9]|[1-9][0-9]+)", parts[-1]):
         return parts[-2]
     return parts[-1]
 
