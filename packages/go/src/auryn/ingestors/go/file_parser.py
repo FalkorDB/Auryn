@@ -197,6 +197,8 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         parser-only pass, a known type and an unshadowed name (or imported
         qualifier) distinguish a named call from invoking an indexed value.
         Ambiguous forms are left unresolved rather than inventing a CALLS edge.
+        `defer(operand, name)` receives an unshadowed single type argument this file doesn't declare,
+        so the deep pass can keep the call site if a sibling file of the package declares it (#1003).
         """
         operand = without_parens(fieldn(node, "operand"))
         if operand is None:
