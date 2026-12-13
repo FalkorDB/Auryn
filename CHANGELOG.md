@@ -195,6 +195,13 @@ All notable changes to Auryn are documented here. The format is based on
   `mcp__auryn__*` after `auryn install` and `mcp__plugin_auryn_auryn__*` from the plugin.
 
 ### Fixed
+- **MCP: a lexical `search_code` miss says why it came back empty (#1011).** An empty
+  `mode="lexical"` answer told the agent to run `auryn embed`, which the lexical index doesn't
+  need. A miss now reads the full-text index's status once and says which case it is: no keyword
+  matches (try other keywords, or `locate()`), no lexical index (re-run `index_repository()`), or
+  the index is still building (retry shortly). A query error on a ready index is reported as an
+  error, not a miss. A hit costs nothing extra; a miss costs one `db.indexes()` read (~0.4 ms on a
+  50k-node graph). Hybrid and semantic answers are unchanged.
 - Refresh a type’s search embedding when a method, field, or property is linked or unlinked.
 - **Go deep calls:** Retain calls with explicit type arguments declared in another file of the same package.
 - **The local database starts again when its store is large.** A store that takes more than 5s to
