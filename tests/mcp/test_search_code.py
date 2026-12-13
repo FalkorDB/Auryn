@@ -89,6 +89,19 @@ def test_search_code_lexical_mode_needs_no_model(falkordb_connection, graph, mon
     assert "f1" in [r["id"] for r in content["results"]]
 
 
+def test_search_code_lexical_hit_skips_the_index_status_read(falkordb_connection, graph, monkeypatch):
+    # The miss diagnosis is a second query; a hit must not pay for it.
+    _seed(graph)
+    assert build_lexical_index(GraphWriter(graph))
+    monkeypatch.setattr(GraphWriter, "fulltext_index_status", lambda self: pytest.fail("status read on a hit"))
+    server = create_server(falkordb_connection, graph.name)
+
+    content = _call_tool(server, "search_code", {"query": "connect", "mode": "lexical"}).structured_content
+
+    assert [r["id"] for r in content["results"]] == ["f1"]
+    assert "hint" not in content
+
+
 def test_search_code_lexical_miss_suggests_keywords_and_locate(falkordb_connection, graph):
     _seed(graph)
     assert build_lexical_index(GraphWriter(graph))
@@ -120,9 +133,9 @@ def test_search_code_lexical_missing_index_suggests_reindexing(falkordb_connecti
     content = result.structured_content
     assert content["results"] == []
     assert "lexical index" in content["hint"].lower()
-    assert "re-index" in content["hint"].lower()
+    assert "index_repository()" in content["hint"]
     assert "auryn embed" not in content["hint"]
-    assert "No keyword matches" not in content["hint"]
+    assert "no keyword matches" not in content["hint"]
 
 
 def test_search_code_lexical_building_index_suggests_retry(falkordb_connection, graph, monkeypatch):
@@ -143,7 +156,7 @@ def test_search_code_lexical_building_index_suggests_retry(falkordb_connection, 
     assert content["results"] == []
     assert "still building" in content["hint"]
     assert "retry" in content["hint"].lower()
-    assert "re-index" not in content["hint"].lower()
+    assert "index_repository" not in content["hint"]
 
 
 @pytest.mark.parametrize("failing_query", ["db.idx.fulltext.queryNodes", "CALL db.indexes()"])
@@ -167,8 +180,8 @@ def test_search_code_lexical_query_error_is_not_a_keyword_miss(
 
     assert content["results"] == []
     assert "test query error" in content["hint"]
-    assert "No keyword matches" not in content["hint"]
-    assert "re-index" not in content["hint"].lower()
+    assert "no keyword matches" not in content["hint"]
+    assert "index_repository" not in content["hint"]
 
 
 def test_search_code_hybrid_degrades_to_lexical_when_model_unavailable(falkordb_connection, graph, monkeypatch):

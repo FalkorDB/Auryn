@@ -1342,15 +1342,16 @@ class GraphWriter:
         return [dict(zip(columns, row)) for row in result.result_set]
 
     def fulltext_index_status(self) -> str | None:
-        """Read the lexical index status, or None if the graph has no lexical index."""
+        """The full-text (lexical) index's `db.indexes()` status (e.g. OPERATIONAL), or None when
+        the graph has no full-text index -- or no graph key at all yet."""
         try:
             rows = self.ro_query(
                 "CALL db.indexes() YIELD label, types, entitytype, status "
                 "WHERE label = $label AND entitytype = 'NODE' RETURN types, status",
                 {"label": self.SHARED_EMBEDDING_LABEL},
             ).result_set
-        except ResponseError as error:
-            if str(error) == "Invalid graph operation on empty key":
+        except ResponseError as e:
+            if "empty" in str(e).lower():  # no graph key yet (same test as _read_catalog)
                 return None
             raise
         for types, status in rows:

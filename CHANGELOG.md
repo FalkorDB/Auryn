@@ -195,6 +195,13 @@ All notable changes to Auryn are documented here. The format is based on
   `mcp__auryn__*` after `auryn install` and `mcp__plugin_auryn_auryn__*` from the plugin.
 
 ### Fixed
+- **MCP: a lexical `search_code` miss says why it came back empty (#1011).** An empty
+  `mode="lexical"` answer told the agent to run `auryn embed`, which the lexical index doesn't
+  need. A miss now reads the full-text index's status once and says which case it is: no keyword
+  matches (try other keywords, or `locate()`), no lexical index (re-run `index_repository()`), or
+  the index is still building (retry shortly). A query error on a ready index is reported as an
+  error, not a miss. A hit costs nothing extra; a miss costs one `db.indexes()` read (~0.4 ms on a
+  50k-node graph). Hybrid and semantic answers are unchanged.
 - **The local database starts again when its store is large.** A store that takes more than 5s to
   load (a 400 MB store takes ~18s) made every start fail: redis-py 8 lowered
   its default socket timeout to 5s, and the server is silent while FalkorDB decodes a graph. The

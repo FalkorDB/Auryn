@@ -457,13 +457,13 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
                 except ResponseError as error:
                     hits = []
                     search_error = error
-                # FalkorDB can return no rows before the full-text index exists or is ready.
+                # Only a miss pays for the status read: no rows can mean no index or one still building.
                 if not hits:
                     status = writer.fulltext_index_status()
                     if status is None:
-                        lexical_hint = "The lexical index is missing. Re-index the repository or use locate()."
+                        lexical_hint = "no lexical index -- re-run index_repository(), or use locate()."
                     elif status != "OPERATIONAL":
-                        lexical_hint = "The lexical index is still building. Retry when it is ready or use locate()."
+                        lexical_hint = "lexical index still building -- retry shortly, or use locate()."
                     elif search_error is not None:
                         raise search_error
             elif mode == "semantic":
@@ -492,9 +492,7 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         out = {"graph": gname, "query": query, "mode": mode, "results": results}
         if not results:
             if mode == "lexical":
-                out["hint"] = lexical_hint or (
-                    "No keyword matches. Try different keywords or use locate() for a known symbol."
-                )
+                out["hint"] = lexical_hint or "no keyword matches -- try other keywords, or locate() a known name."
             else:
                 out["hint"] = (
                     "no results -- build the index with `auryn embed` (hybrid/semantic need it), "
