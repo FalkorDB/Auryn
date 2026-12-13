@@ -196,6 +196,13 @@ All notable changes to Auryn are documented here. The format is based on
 
 ### Fixed
 - **MCP: `locate` with `format="json"` honors `include_tests` (#1013).** The JSON answer ignored the flag, so test symbols came back even when hidden, and a page of test matches could push the production definition past `limit`. Tests are now dropped before the limit applies, by the same classification as the text answer: one shared helper reads each symbol's file (its own, else its container's, so a TypeScript property in `foo.test.ts` counts) and classifies the full path and qualified name before the reply trims them. Both answers also share one read loop: when the first read of name matches is full and every match is a test, they read on (keyset pages, at most 5 reads) instead of answering empty; a partial answer stands, with its "N in tests hidden" note, so a production symbol behind 100+ test matches is found on the text answer too. The usual one-read case costs the same as before, and with `include_tests=true` the JSON query is unchanged.
+- **MCP: a lexical `search_code` miss says why it came back empty (#1011).** An empty
+  `mode="lexical"` answer told the agent to run `auryn embed`, which the lexical index doesn't
+  need. A miss now reads the full-text index's status once and says which case it is: no keyword
+  matches (try other keywords, or `locate()`), no lexical index (re-run `index_repository()`), or
+  the index is still building (retry shortly). A query error on a ready index is reported as an
+  error, not a miss. A hit costs nothing extra; a miss costs one `db.indexes()` read (~0.4 ms on a
+  50k-node graph). Hybrid and semantic answers are unchanged.
 - Refresh a type’s search embedding when a method, field, or property is linked or unlinked.
 - **Go deep calls:** Retain calls with explicit type arguments declared in another file of the same package.
 - **The local database starts again when its store is large.** A store that takes more than 5s to
