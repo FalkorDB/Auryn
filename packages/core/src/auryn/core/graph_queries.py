@@ -477,11 +477,18 @@ def locate_nodes(
         nodes = _attach_file_paths(graph, [serialize_node_compact(row[0]) for row in rows])
         if include_tests:
             return nodes
+        candidates = []
         for (raw_node, _), node in zip(rows, nodes):
             # Classification needs complete paths and names, even when the reply trims them.
             props = raw_node.properties
-            path = node_file(props) or node["properties"].get("file_path")
-            if not is_test(path, props.get("qualified_name")):
+            path = node_file(props) or node_file(node["properties"])
+            candidates.append((node, props, path))
+        # Use the same containment paths as text for members such as TypeScript properties.
+        inherited = file_paths(graph, [
+            node["id"] for node, props, path in candidates if path is None and not is_external(props)
+        ])
+        for node, props, path in candidates:
+            if not is_test(path or inherited.get(node["id"]), props.get("qualified_name")):
                 results.append(node)
         if len(rows) < batch_size:
             break

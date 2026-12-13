@@ -118,6 +118,32 @@ def test_json_locate_filters_tests_before_applying_limit(falkordb_connection, gr
     assert result["properties"]["file_path"] == "tests/probe.rs"
 
 
+def test_json_locate_uses_inherited_test_path_for_properties(falkordb_connection, graph):
+    graph.query(
+        """
+        CREATE (:Class {id:'test-suite', file_path:'tests/probe.test.ts'})
+               -[:HAS_PROPERTY]->(:Property {id:'test-probe', name:'Probe'}),
+               (:Class {id:'source-class', file_path:'src/probe.ts'})
+               -[:HAS_PROPERTY]->(:Property {id:'source-probe', name:'Probe'})
+        """
+    )
+    server = create_server(falkordb_connection, graph.name)
+    params = {"name": "Probe", "kind": "Property", "limit": 1}
+
+    compact = _call_tool(server, "locate", params)
+    assert not compact.is_error
+    assert "1 in tests hidden" in compact.content[0].text
+    assert "src/probe.ts" in compact.content[0].text
+
+    hidden = _call_tool(server, "locate", {**params, "format": "json"})
+    assert not hidden.is_error
+    assert [node["id"] for node in hidden.structured_content["results"]] == ["source-probe"]
+
+    visible = _call_tool(server, "locate", {**params, "format": "json", "include_tests": True})
+    assert not visible.is_error
+    assert [node["id"] for node in visible.structured_content["results"]] == ["test-probe"]
+
+
 @pytest.mark.parametrize(("label", "property_name", "value"), [
     pytest.param("File", "path", "tests/" + "x" * 201 + "/probe.rs", id="file-path"),
     pytest.param("Function", "source_file", "tests/" + "x" * 201 + "/probe.rs", id="source-file"),
