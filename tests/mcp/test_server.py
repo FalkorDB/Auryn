@@ -125,20 +125,32 @@ def test_locate_filters_tests_before_applying_limit(falkordb_connection, graph, 
     text = _call_tool(server, "locate", params).content[0].text
     assert f"{tests} in tests hidden" in text and "src/probe.rs" in text
 
-    visible = _call_tool(server, "locate", {**params, "format": "json", "include_tests": True})
+    # Tests shown: every match comes back (no row-order assumption: the limit covers them all).
+    visible = _call_tool(server, "locate", {**params, "format": "json", "include_tests": True,
+                                            "limit": tests + 1})
     assert not visible.is_error
-    (result,) = visible.structured_content["results"]
-    assert result["properties"]["file_path"] == "tests/probe.rs"
+    files = [n["properties"]["file_path"] for n in visible.structured_content["results"]]
+    assert sorted(files) == ["src/probe.rs"] + ["tests/probe.rs"] * tests
 
 
 def test_locate_partial_answer_is_one_read(falkordb_connection, graph, monkeypatch):
-    # The first read keeps one production `probe` among 100 tests: that partial answer stands (its
-    # note says tests were hidden) -- no second read for the production `probe` behind the flood.
+    # 95 test + 6 production `probe`s: whichever 100 matches the first (unordered) read returns, it
+    # keeps 5 or 6 -- fewer than limit=20, but not none -- so that partial answer stands (its note
+    # says tests were hidden): exactly one name-match read, on each answer.
     import falkordb
 
-    graph.query("CREATE (:File {id:'early-file', path:'src/early.rs'})"
-                "-[:DEFINES]->(:Function {id:'early-probe', name:'probe'})")
-    _seed_probe_flood(graph, 105)
+    graph.query(
+        """
+        CREATE (t:File {id:'test-file', path:'tests/probe.rs'}),
+               (s:File {id:'source-file', path:'src/probe.rs'})
+        WITH t, s
+        UNWIND range(1, 95) AS i
+        CREATE (t)-[:DEFINES]->(:Function {id:'test-probe-' + toString(i), name:'probe'})
+        WITH DISTINCT s
+        UNWIND range(1, 6) AS i
+        CREATE (s)-[:DEFINES]->(:Function {id:'source-probe-' + toString(i), name:'probe'})
+        """
+    )
     name_reads = []
     ro_query = falkordb.Graph.ro_query
 
@@ -149,28 +161,55 @@ def test_locate_partial_answer_is_one_read(falkordb_connection, graph, monkeypat
 
     monkeypatch.setattr(falkordb.Graph, "ro_query", counting)
     server = create_server(falkordb_connection, graph.name)
-    params = {"name": "probe", "kind": "Function", "limit": 2}
+    params = {"name": "probe", "kind": "Function", "limit": 20}
 
     hidden = _call_tool(server, "locate", {**params, "format": "json"})
-    assert [n["id"] for n in hidden.structured_content["results"]] == ["early-probe"]
+    ids = [n["id"] for n in hidden.structured_content["results"]]
+    assert len(ids) in (5, 6) and all(i.startswith("source-probe-") for i in ids)
+    assert "hint" not in hidden.structured_content
     assert len(name_reads) == 1
-    text = _call_tool(server, "locate", params).content[0].text
-    assert "src/early.rs" in text and "src/probe.rs" not in text and "99 in tests hidden" in text
+    text = _call_tool(server, "locate", params).content[0].text  # ordered: exact, then id
+    assert "5 symbol(s)" in text and "95 in tests hidden" in text
     assert len(name_reads) == 2
 
 
-def test_locate_reads_past_tests_a_bounded_number_of_times(falkordb_connection, graph, monkeypatch):
-    # The read-on is capped (LOCATE_MAX_READS): past the cap the answer stays empty rather than
-    # scanning on, on both answers.
-    _seed_probe_flood(graph, 105)
+def test_locate_reports_a_search_stopped_at_the_read_cap(falkordb_connection, graph, monkeypatch):
+    # Every match read is a test and the read cap stops the search: the empty answer says it is
+    # not exhaustive (JSON `hint`, text note), on both answers. Every match is a test here, so
+    # which rows the unordered first read returns doesn't matter.
+    graph.query(
+        """
+        CREATE (f:File {id:'test-file', path:'tests/probe.rs'})
+        WITH f
+        UNWIND range(1, 150) AS i
+        CREATE (f)-[:DEFINES]->(:Function {id:'test-probe-' + toString(i), name:'probe'})
+        """
+    )
     monkeypatch.setattr(gq, "LOCATE_MAX_READS", 1)
     server = create_server(falkordb_connection, graph.name)
     params = {"name": "probe", "kind": "Function", "limit": 1}
 
-    hidden = _call_tool(server, "locate", {**params, "format": "json"})
-    assert hidden.structured_content["results"] == []
+    capped = _call_tool(server, "locate", {**params, "format": "json"}).structured_content
+    assert capped["results"] == [] and capped["hint"] == gq.LOCATE_CAPPED_HINT
     text = _call_tool(server, "locate", params).content[0].text
-    assert "src/probe.rs" not in text and "100 in tests hidden" in text
+    assert "100 in tests hidden" in text and gq.LOCATE_CAPPED_HINT in text
+
+
+def test_locate_exhaustive_miss_has_no_cap_hint(falkordb_connection, graph):
+    graph.query(  # 30 test matches only: one read, not full -- the search saw every match
+        """
+        CREATE (f:File {id:'test-file', path:'tests/probe.rs'})
+        WITH f
+        UNWIND range(1, 30) AS i
+        CREATE (f)-[:DEFINES]->(:Function {id:'test-probe-' + toString(i), name:'probe'})
+        """
+    )
+    server = create_server(falkordb_connection, graph.name)
+    params = {"name": "probe", "kind": "Function", "limit": 1}
+
+    missed = _call_tool(server, "locate", {**params, "format": "json"}).structured_content
+    assert missed["results"] == [] and "hint" not in missed
+    assert gq.LOCATE_CAPPED_HINT not in _call_tool(server, "locate", params).content[0].text
 
 
 def test_json_locate_uses_inherited_test_path_for_properties(falkordb_connection, graph):
@@ -194,9 +233,29 @@ def test_json_locate_uses_inherited_test_path_for_properties(falkordb_connection
     assert not hidden.is_error
     assert [node["id"] for node in hidden.structured_content["results"]] == ["source-probe"]
 
-    visible = _call_tool(server, "locate", {**params, "format": "json", "include_tests": True})
+    visible = _call_tool(server, "locate", {**params, "format": "json", "include_tests": True, "limit": 2})
     assert not visible.is_error
-    assert [node["id"] for node in visible.structured_content["results"]] == ["test-probe"]
+    assert sorted(node["id"] for node in visible.structured_content["results"]) == ["source-probe", "test-probe"]
+
+
+def test_locate_uses_the_owning_callable_file_for_parameters(falkordb_connection, graph):
+    # A Parameter carries no file or qualified name (TypeScript's); it is in tests when the callable
+    # it belongs to (HAS_PARAMETER, the shared schema) is.
+    graph.query(
+        """
+        CREATE (:File {id:'test-file', path:'tests/probe.test.ts'})-[:DEFINES]->(:Function {id:'test-run', name:'run'})
+               -[:HAS_PARAMETER]->(:Parameter {id:'test-param', name:'probe'}),
+               (:File {id:'source-file', path:'src/probe.ts'})-[:DEFINES]->(:Function {id:'source-run', name:'run'})
+               -[:HAS_PARAMETER]->(:Parameter {id:'source-param', name:'probe'})
+        """
+    )
+    server = create_server(falkordb_connection, graph.name)
+    params = {"name": "probe", "kind": "Parameter"}
+
+    hidden = _call_tool(server, "locate", {**params, "format": "json"})
+    assert [node["id"] for node in hidden.structured_content["results"]] == ["source-param"]
+    text = _call_tool(server, "locate", params).content[0].text
+    assert "1 in tests hidden" in text and "src/probe.ts" in text
 
 
 @pytest.mark.parametrize(("label", "property_name", "value"), [

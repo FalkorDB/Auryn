@@ -892,11 +892,24 @@ def test_read_past_tests_restarts_in_order_after_an_unordered_first_read():
     def classify(batch):
         return [(n, n.startswith("test")) for n in batch]
 
-    kept, _ = gq.read_past_tests(read, classify, limit=1, size=3, include_tests=False, first_ordered=False)
-    assert kept == ["prod"]
+    kept, hidden, capped = gq.read_past_tests(read, classify, limit=1, size=3, include_tests=False,
+                                              first_ordered=False)
+    assert (kept, hidden, capped) == (["prod"], 2, False)  # the restart recounts: tests 2, 3 only
     assert cursors == [None, ()]
 
+    # Every match a test: the cap stops a full read short of the end -- reported, not exhaustive.
+    everything_tests = [(f"test{i}", (i,)) for i in range(1, 100)]
+    kept, hidden, capped = gq.read_past_tests(
+        lambda c, s: [r for r in everything_tests if r[1] > (c or (0,))][:s],
+        classify, limit=1, size=3, include_tests=False)
+    assert (kept, hidden, capped) == ([], 3 * gq.LOCATE_MAX_READS, True)
+    kept, hidden, capped = gq.read_past_tests(  # a short read is the end: exhaustive, not capped
+        lambda c, s: [r for r in everything_tests[:4] if r[1] > (c or (0,))][:s],
+        classify, limit=1, size=3, include_tests=False)
+    assert (kept, hidden, capped) == ([], 4, False)
+
     cursors.clear()  # an ordered first read continues after its highest key
-    kept, _ = gq.read_past_tests(lambda c, s: [(nodes[i], (i,)) for i in sorted(nodes) if i > (c[0] if c else 0)][:s],
-                                 classify, limit=1, size=3, include_tests=False)
+    kept, _hidden, _capped = gq.read_past_tests(
+        lambda c, s: [(nodes[i], (i,)) for i in sorted(nodes) if i > (c[0] if c else 0)][:s],
+        classify, limit=1, size=3, include_tests=False)
     assert kept == ["prod"]

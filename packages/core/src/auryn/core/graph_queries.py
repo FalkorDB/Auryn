@@ -434,6 +434,8 @@ def search_nodes(
 
 
 LOCATE_MAX_READS = 5  # name-match pages a locate that hides tests reads at most
+# Said when every match those reads saw was a test: an empty answer that is NOT an exhaustive miss.
+LOCATE_CAPPED_HINT = "search stopped at its read cap, every match read was a test: narrow name/kind= or include_tests=true"
 
 
 def locate_candidates(limit: int) -> int:
@@ -446,11 +448,12 @@ def read_past_tests(
     read: Callable[[tuple | None, int], list[tuple[Any, tuple]]],
     classify: Callable[[list[Any]], list[tuple[Any, bool]]],
     limit: int, size: int, *, include_tests: bool, first_ordered: bool = True,
-) -> tuple[list[Any], int]:
+) -> tuple[list[Any], int, bool]:
     """The page loop both `locate` answers share. `read(cursor, size)` returns (node, key) rows in
     ascending key order, after `cursor` (None: the first read, exactly the answer's usual query);
     `classify(nodes)` turns them into (item, is_test) pairs. Returns the kept items and how many
-    tests were hidden. One read is the usual case. Another follows only when tests are hidden, the
+    tests were hidden, and whether the read cap stopped a search that kept nothing (`capped`: the
+    empty answer is not exhaustive -- LOCATE_CAPPED_HINT). One read is the usual case. Another follows only when tests are hidden, the
     read came back full, and it kept NOTHING -- a flood of test matches ahead of the real symbol
     would otherwise answer empty. A partial answer stands (its "N in tests hidden" note says why),
     and at most LOCATE_MAX_READS reads are made in all, so the cost stays bounded."""
@@ -464,21 +467,26 @@ def read_past_tests(
             else:
                 kept.append(item)
         if include_tests or kept or len(rows) < size:
-            break
-        # after an unordered first read its highest key bounds nothing: restart in key order (`()`)
-        cursor = max(key for _node, key in rows) if (cursor is not None or first_ordered) else ()
-    return kept, hidden
+            return kept, hidden, False
+        if cursor is None and not first_ordered:
+            # an unordered first read's highest key bounds nothing: restart in key order (`()`),
+            # recounting the tests from there
+            cursor, hidden = (), 0
+        else:
+            cursor = max(key for _node, key in rows)
+    return kept, hidden, True
 
 
 def locate_nodes(
     graph: Graph, label: str | None, q: str | None, limit: int = DEFAULT_SEARCH_LIMIT,
     *, include_tests: bool = True,
-) -> list[dict]:
+) -> tuple[list[dict], bool]:
     """search_nodes for the agent-facing `locate` tool: same matches, each in the compact shape
     (serialize_node_compact) with `file_path` filled from the defining module when the node lacks
     it. search_nodes itself keeps its lean shape for the web viewer. `include_tests=False` drops
     test symbols (is_test, on each node's full path and name -- before the reply trims them) before
-    the limit applies, reading past them as the text answer does (read_past_tests)."""
+    the limit applies, reading past them as the text answer does (read_past_tests). Returns the
+    nodes and whether the read cap stopped the search with nothing kept."""
 
     def read(cursor: tuple | None, size: int) -> list[tuple[Node, tuple]]:
         # The first read is unordered, so its LIMIT stops the scan early. An unordered LIMIT is an
@@ -509,17 +517,17 @@ def locate_nodes(
 
     try:
         size = limit if include_tests else locate_candidates(limit)
-        nodes, _hidden = read_past_tests(read, classify, limit, size, include_tests=include_tests,
-                                         first_ordered=False)
+        nodes, _hidden, capped = read_past_tests(read, classify, limit, size, include_tests=include_tests,
+                                                 first_ordered=False)
     except Exception as exc:
         # A never-written graph key (fresh install) -- RO_QUERY rejects it ("empty key"); locate-first
         # must come back empty, not error, so the agent reaches auryn_status. ANY OTHER failure (a
         # connection drop, a query timeout against a real graph) must propagate -- swallowing it would
         # tell the agent the symbol is absent and hide the real reason (Copilot #886-review).
         if "empty key" in str(exc):
-            return []
+            return [], False
         raise
-    return _attach_file_paths(graph, [serialize_node_compact(n) for n in nodes[:limit]])
+    return _attach_file_paths(graph, [serialize_node_compact(n) for n in nodes[:limit]]), capped
 
 
 class _TimedReader:
@@ -1873,7 +1881,8 @@ def node_files(graph: Graph, props: Sequence[dict]) -> list[str | None]:
 
 def _containment_types(graph: Graph) -> str | None:
     """The `HAS_*`/`CONTAINS`/`DEFINES` edge types present, as a Cypher type pattern -- how a
-    nested symbol (a Python method) reaches the node that carries its file path (the Module)."""
+    nested symbol (a Python method, a callable's Parameter) reaches the node that carries its file
+    path (the Module)."""
     try:
         rows = graph.ro_query("CALL db.relationshipTypes()", timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set
     except Exception:
@@ -1882,7 +1891,7 @@ def _containment_types(graph: Graph) -> str | None:
         r[0] for r in rows
         if isinstance(r[0], str) and _SAFE_REL_TYPE.match(r[0])
         and (r[0].startswith("HAS_") or r[0] in ("CONTAINS", "DEFINES", "DECLARES"))
-        and r[0] not in ("HAS_PARAMETER", "HAS_ATTRIBUTE")
+        and r[0] != "HAS_ATTRIBUTE"
     ]
     return "|".join(types) or None
 

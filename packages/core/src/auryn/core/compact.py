@@ -616,7 +616,7 @@ _LABEL_RANK = {label: 0 for label in (*gq.CALLABLE_LABELS, "Class", "Interface",
 
 def locate(graph, name: str, kind: str | None = None, limit: int = 20, *, include_tests: bool = False,
            budget: int | None = None) -> str:
-    hits, hidden = gq.read_past_tests(
+    hits, hidden, capped = gq.read_past_tests(
         lambda after, size: gq.name_search(graph, name, kind, size, after),
         lambda nodes: [(h, h.test) for h in make_hits(graph, [(n, {}) for n in nodes])],
         limit, gq.locate_candidates(limit), include_tests=include_tests,
@@ -636,6 +636,7 @@ def locate(graph, name: str, kind: str | None = None, limit: int = 20, *, includ
     head = [f"{len(hits)} symbol(s) named like {name!r}" + (f" (kind={kind})" if kind else "")
             + (f"; {exact} exact" if exact else "")
             + (f"; {hidden} in tests hidden" if hidden else "")
+            + (f"; {gq.LOCATE_CAPPED_HINT}" if capped else "")
             + ("; pass an id below to related / path_between / get_entities" if hits else "")]
     for i, h in enumerate(shown):
         h.depth = i  # keep the relevance order through render()'s ranking
