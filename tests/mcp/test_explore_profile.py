@@ -558,3 +558,65 @@ def test_a_real_csharp_ingest_is_identified_by_its_origin_url(falkordb_connectio
     _register(graph, tmp_path, ("one", "two"), project_name="Core")
     text = _ask(falkordb_connection, graph, "Price.cs")
     assert "1\t// TWO COPY" in text and "ONE COPY" not in text
+
+
+def _py_repo(path) -> str:
+    """A git repo at `path` with one committed Python file; returns its HEAD commit."""
+    path.mkdir(parents=True)
+    repo = git.Repo.init(str(path), initial_branch="main")
+    with repo.config_writer() as cw:
+        cw.set_value("user", "email", "test@example.com")
+        cw.set_value("user", "name", "Test")
+    (path / "pkg").mkdir()
+    (path / "pkg" / "svc.py").write_text("def save(x):\n    return x\n")
+    repo.index.add(["pkg/svc.py"])
+    return repo.index.commit("init").hexsha
+
+
+def _ingest_ref(graph, repo_uri: str, commit: str, cache) -> None:
+    from auryn.core.ingest import ingest_repository
+
+    ingest_repository(GraphWriter(graph), repo_uri, ref=commit, cache_root=cache, deep="off", embed="off",
+                      auto_install=False)
+
+
+@pytest.mark.parametrize("typed", ["./svc", "link"])
+def test_a_repo_ingested_by_another_spelling_of_its_path_shows_its_own_file(falkordb_connection, graph, tmp_path,
+                                                                            monkeypatch, typed):
+    """`auryn ingest repo ./svc --ref <sha>` (or through a symlink): the Project stores the checkout's full
+    path, so explore finds the registered checkout and shows its file, not "checkout is not known here"."""
+    monkeypatch.setenv("AURYN_MCP_TOOLS", "explore")
+    monkeypatch.delenv("CLAUDE_PROJECT_DIR", raising=False)
+    code = tmp_path / "code"
+    commit = _py_repo(code / "svc")
+    (code / "link").symlink_to(code / "svc")
+    monkeypatch.chdir(code)
+    _ingest_ref(graph, typed, commit, tmp_path / "cache")
+    # what `auryn ingest repo` registers: the resolved checkout, named by the folder
+    register_repo(RepoRegistration(local_dir=str(code / "svc"), graph_name=graph.name,
+                                   project_name=None if typed == "./svc" else "link"))
+    monkeypatch.chdir(tmp_path)
+    text = _ask(falkordb_connection, graph, "pkg/svc.py")
+    assert "current on disk" in text and "1\tdef save(x):" in text, text
+    uris = {r[0] for r in graph.ro_query("MATCH (p:Project) RETURN p.repo_uri").result_set}
+    assert uris == {str((code / "svc").resolve())}
+
+
+def test_a_local_remote_reached_through_a_symlink_still_names_its_checkout(falkordb_connection, graph, tmp_path,
+                                                                           monkeypatch):
+    """A bare repo ingested through a symlinked path is stored by its full path; a checkout whose origin is
+    the symlinked path is still the one that holds it (its origin is compared in full form too)."""
+    monkeypatch.setenv("AURYN_MCP_TOOLS", "explore")
+    monkeypatch.delenv("CLAUDE_PROJECT_DIR", raising=False)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "store").mkdir()
+    git.Repo.init(str(tmp_path / "store" / "svc.git"), bare=True)
+    (tmp_path / "links").mkdir()
+    (tmp_path / "links" / "svc.git").symlink_to(tmp_path / "store" / "svc.git")
+    commit = _py_repo(tmp_path / "work" / "svc")
+    checkout = git.Repo(str(tmp_path / "work" / "svc"))
+    checkout.create_remote("origin", str(tmp_path / "links" / "svc.git")).push("main")
+    _ingest_ref(graph, str(tmp_path / "links" / "svc.git"), commit, tmp_path / "cache")
+    register_repo(RepoRegistration(local_dir=str(tmp_path / "work" / "svc"), graph_name=graph.name))
+    text = _ask(falkordb_connection, graph, "pkg/svc.py")
+    assert "current on disk" in text and "1\tdef save(x):" in text, text

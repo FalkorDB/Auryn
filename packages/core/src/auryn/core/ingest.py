@@ -268,7 +268,7 @@ def ingest_repository(
         writer,
         repo,
         target_sha,
-        source_uri=repo_uri,
+        source_uri=_stored_repo_uri(repo_uri),
         project_name=project_name,
         solution_name=solution_name,
         ref=ref,
@@ -1260,6 +1260,13 @@ def _scan_unsupported(source: Source, target_sha: str, claimed_suffixes: set[str
         entry["extensions"].append(ext)
         entry["files"] += count
     return sorted(by_language.values(), key=lambda e: e["files"], reverse=True)
+
+
+def _stored_repo_uri(repo_uri: str) -> str:
+    """The repo_uri a git ingest records on its Projects: a local repo's full path, as a directory ingest
+    records it, whatever spelling reached it (`./svc`, a symlink) -- explore and git-info find the repo's
+    checkout by it. A remote URI is recorded as given."""
+    return str(Path(repo_uri).resolve()) if os.path.isdir(repo_uri) else repo_uri
 
 
 def _derive_project_name(repo_uri: str) -> str:

@@ -221,7 +221,8 @@ def _source_checkouts(graph_name: str) -> tuple[list[str], list[explore_mod.Chec
 def _repo_ids(root: Path) -> frozenset[str]:
     """What a Project's repo_uri may name a checkout by: its path, and for a git checkout the path and origin
     remote of its worktree and of the main checkout it belongs to (a linked worktree's project was ingested
-    from its main checkout)."""
+    from its main checkout). An origin that is a local repo counts by its full path too, as a git ingest of
+    it records it (ingest._stored_repo_uri)."""
     from auryn.core.session_hook import repo_roots
 
     ids = {str(root)}
@@ -229,7 +230,10 @@ def _repo_ids(root: Path) -> frozenset[str]:
         for top in repo_roots(root):
             ids.add(str(top))
             with contextlib.suppress(Exception):
-                ids.add(git.Repo(str(top)).remotes.origin.url)
+                url = git.Repo(str(top)).remotes.origin.url
+                ids.add(url)
+                if os.path.isabs(url) and os.path.isdir(url):
+                    ids.add(str(Path(url).resolve()))
     return frozenset(ids)
 
 
