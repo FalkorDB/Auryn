@@ -175,7 +175,7 @@ class TestCompactSymbols:
 
     def test_locate_keeps_a_long_signature_and_drops_internal_keys(self, graph):
         self._seed(graph)
-        props = gq.locate_nodes(graph, "Function", "f")[0]["properties"]
+        props = gq.locate_nodes(graph, "Function", "f")[0][0]["properties"]
         assert props["signature"].startswith("f(argument_0") and len(props["signature"]) <= 403
         assert props["file_path"] == "p/f.py" and props["qualified_name"] == "p.f"
         for gone in ("linkage_key", "decorators", "unresolved_calls", "source"):

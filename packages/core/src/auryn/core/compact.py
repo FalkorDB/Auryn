@@ -53,14 +53,6 @@ _TAIL_RESERVE = 220  # room kept for the "+N more" line
 _SITE_CODE_MAX = 90  # a call site's code, clipped
 _SITE_MORE_MAX = 4  # other call lines listed after the first
 
-_TEST_PATH = re.compile(
-    r"(^|/)(tests?|__tests__|testing|e2e|spec|specs)(/|$)"
-    r"|(^|/)test_[^/]*$|(^|/)[^/]*_tests?\.[A-Za-z0-9]+$"
-    r"|\.(test|spec)\.[A-Za-z0-9]+$|(^|/)conftest\.py$"
-    r"|(^|/)[A-Za-z0-9_]*Tests?\.(cs|java|kt|swift|scala)$"
-)
-_TEST_QNAME = re.compile(r"(^|[./:])(tests?|__tests__|conftest)([./:]|$)")
-
 
 class SymbolNotFound(LookupError):
     pass
@@ -69,12 +61,6 @@ class SymbolNotFound(LookupError):
 def budget_chars(budget: int | None) -> int:
     b = DEFAULT_BUDGET if budget is None else int(budget)
     return max(MIN_BUDGET, min(MAX_BUDGET, b)) * CHARS_PER_TOKEN
-
-
-def is_test(path: str | None, qualified_name: str | None) -> bool:
-    if path:
-        return bool(_TEST_PATH.search(path.replace("\\", "/")))
-    return bool(qualified_name and _TEST_QNAME.search(qualified_name))
 
 
 # -- one node -> one line ---------------------------------------------------------------------
@@ -179,16 +165,11 @@ def make_hits(graph, nodes: list[tuple[Node | dict, dict]]) -> list[Hit]:
             props.setdefault("name", node.get("name"))
             label = node.get("label")
         hits.append(Hit(id=str(props.get("id")), label=label or "", props=props,
-                        path=gq.node_file(props), line=gq.node_line(props), **extra))
-    missing = [h.id for h in hits if h.path is None and not gq.is_external(h.props)]
-    if missing:
-        paths = gq.file_paths(graph, missing)
-        for h in hits:
-            if h.path is None:
-                h.path = paths.get(h.id)
-    for h in hits:
+                        line=gq.node_line(props), **extra))
+    for h, path in zip(hits, gq.node_files(graph, [h.props for h in hits])):
+        h.path = path
         h.external = gq.is_external(h.props)
-        h.test = is_test(h.path, h.props.get("qualified_name"))
+        h.test = gq.is_test(path, h.props.get("qualified_name"))
     if (collected := _hit_ids.get()) is not None:
         collected.update(h.id for h in hits)
     return hits
@@ -635,8 +616,11 @@ _LABEL_RANK = {label: 0 for label in (*gq.CALLABLE_LABELS, "Class", "Interface",
 
 def locate(graph, name: str, kind: str | None = None, limit: int = 20, *, include_tests: bool = False,
            budget: int | None = None) -> str:
-    nodes = gq.name_search(graph, name, kind, limit=max(limit * 5, 100))
-    hits, hidden = _split_tests(make_hits(graph, [(n, {}) for n in nodes]), include_tests)
+    hits, hidden, capped = gq.read_past_tests(
+        lambda after, size: gq.name_search(graph, name, kind, size, after),
+        lambda nodes: [(h, h.test) for h in make_hits(graph, [(n, {}) for n in nodes])],
+        limit, gq.locate_candidates(limit), include_tests=include_tests,
+    )
     low = name.lower()
 
     def rank(h: Hit):
@@ -652,6 +636,7 @@ def locate(graph, name: str, kind: str | None = None, limit: int = 20, *, includ
     head = [f"{len(hits)} symbol(s) named like {name!r}" + (f" (kind={kind})" if kind else "")
             + (f"; {exact} exact" if exact else "")
             + (f"; {hidden} in tests hidden" if hidden else "")
+            + (f"; {gq.LOCATE_CAPPED_HINT}" if capped else "")
             + ("; pass an id below to related / path_between / get_entities" if hits else "")]
     for i, h in enumerate(shown):
         h.depth = i  # keep the relevance order through render()'s ranking
