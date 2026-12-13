@@ -150,8 +150,10 @@ def _source_roots(graph_name: str) -> list[str]:
     agent runs in, then every registered checkout of `graph_name`. Each of the agent's two directories
     (CLAUDE_PROJECT_DIR and the cwd) is judged on its own. It counts as itself when `graph_name` is its
     default name (the graph was indexed from it), else as its repo's top level when that repo is
-    registered to `graph_name` (a linked worktree reads its own files): a subdirectory never stands in
-    for the repo. Another graph's paths are never tried under them: its `setup.py` is not that graph's.
+    registered to `graph_name`: a subdirectory never stands in for the repo. A linked worktree reads its
+    own files only, not its main checkout's: an edit the agent made there must not be hidden by the main
+    checkout's copy matching the graph. Another graph's paths are never tried under them: its
+    `setup.py` is not that graph's.
     A registered directory is resolved (`~` expanded, symlinks followed) before its default graph name
     is derived, as cli.py's `_graph_for` does."""
     from auryn.core.session_hook import repo_roots
@@ -166,6 +168,7 @@ def _source_roots(graph_name: str) -> list[str]:
     except Exception:
         pass  # no config: only a graph indexed from the agent's own directory has a checkout here
     mine: list[str] = []
+    replaced: set[Path] = set()  # registered checkouts the agent's worktree of them stands in for
     for d in (os.environ.get("CLAUDE_PROJECT_DIR"), os.getcwd()):
         if not d:
             continue
@@ -177,10 +180,12 @@ def _source_roots(graph_name: str) -> list[str]:
             tops = repo_roots(path)
         except Exception:
             tops = []
-        if tops and (tops[0] / ".git").exists() and any(
-                name == graph_name and root in tops for root, name in registered):
+        owned = [root for root, name in registered if name == graph_name and root in tops]
+        if tops and (tops[0] / ".git").exists() and owned:
             mine.append(str(tops[0]))
-    return list(dict.fromkeys(mine + [str(root) for root, name in registered if name == graph_name]))
+            replaced.update(owned)
+    return list(dict.fromkeys(
+        mine + [str(root) for root, name in registered if name == graph_name and root not in replaced]))
 
 
 def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *, embed: str | None = None) -> MCPServer:

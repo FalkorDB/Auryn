@@ -153,7 +153,8 @@ def _git(*args, cwd):
 
 def test_a_subdirectory_reads_from_its_repos_top_and_a_worktree_from_itself(tmp_path, monkeypatch):
     """The agent in `repo/sub` of a registered repo: `src/x.py` is the repo's, so it is read from the
-    repo's top, never from `repo/sub/src/x.py`. A linked worktree of the repo reads its own files first."""
+    repo's top, never from `repo/sub/src/x.py`. A linked worktree of the repo reads its own files, not the
+    main checkout's."""
     repo = tmp_path / "repo"
     (repo / "sub").mkdir(parents=True)
     _git("init", "-q", cwd=repo)
@@ -165,7 +166,7 @@ def test_a_subdirectory_reads_from_its_repos_top_and_a_worktree_from_itself(tmp_
     assert server_mod._source_roots(graph) == [str(repo.resolve())]
     _git("worktree", "add", "-q", str(tmp_path / "wt"), cwd=repo)
     monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(tmp_path / "wt"))
-    assert server_mod._source_roots(graph) == [str((tmp_path / "wt").resolve()), str(repo.resolve())]
+    assert server_mod._source_roots(graph) == [str((tmp_path / "wt").resolve())]
 
 
 def test_explore_in_a_subdirectory_reads_the_repos_file_not_a_same_path_one_below(
@@ -186,3 +187,26 @@ def test_explore_in_a_subdirectory_reads_the_repos_file_not_a_same_path_one_belo
     text = _client_call(server, lambda c: c.call_tool("ask", {"query": "who calls sanitize"})).content[0].text
     assert "21\t    y = 1" in text and "y = 2" not in text
 
+
+
+def test_an_edit_in_the_agents_worktree_is_not_hidden_by_the_main_checkouts_copy(
+        falkordb_connection, graph, monkeypatch, tmp_path):
+    """The graph was indexed from the main checkout; the agent edits `save` in a linked worktree. The
+    worktree's file is the one checked: the main checkout's unedited copy is never shown as current."""
+    monkeypatch.setenv("AURYN_MCP_TOOLS", "explore")
+    repo = tmp_path / "repo"
+    (repo / "pkg").mkdir(parents=True)
+    (repo / "pkg" / "svc.py").write_text("\n" * 19 + "def save(x):\n    y = 1\n    return sanitize(x)\n")
+    _git("init", "-q", cwd=repo)
+    _git("add", "-A", cwd=repo)
+    _git("commit", "-q", "-m", "base", cwd=repo)
+    _git("worktree", "add", "-q", str(tmp_path / "wt"), cwd=repo)
+    (tmp_path / "wt" / "pkg" / "svc.py").write_text("\n" * 19 + "def save(x):\n    y = 2\n    return sanitize(x)\n")
+    register_repo(RepoRegistration(local_dir=str(repo), graph_name=graph.name))
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(tmp_path / "wt"))
+    monkeypatch.chdir(tmp_path)
+    _seed(graph)
+    server = create_server(falkordb_connection, graph.name)
+    text = _client_call(server, lambda c: c.call_tool("ask", {"query": "who calls sanitize"})).content[0].text
+    assert "y = 1" not in text
+    assert "pkg/svc.py changed since the last sync" in text

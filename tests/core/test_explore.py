@@ -179,6 +179,21 @@ def test_naming_a_file_returns_its_symbols_and_its_current_source(graph, repo):
     assert "source -- pkg/svc.py, current on disk" in text and "18\tdef route():" in text
 
 
+def test_a_named_file_two_repos_share_is_read_from_the_copy_the_graph_holds(graph, repo, tmp_path_factory):
+    # The other repo's pkg/svc.py is not in the graph: naming the file shows this repo's copy, not the first root's.
+    other = tmp_path_factory.mktemp("other")
+    (other / "pkg").mkdir()
+    (other / "pkg" / "svc.py").write_text("def unrelated():\n    pass\n")
+    text = explore.explore(graph, "pkg/svc.py", roots=[other, repo])
+    assert "def unrelated" not in text
+    assert "source -- pkg/svc.py, current on disk" in text and "18\tdef route():" in text
+    # Neither copy holds the graph's symbols any more: neither is shown as the graph's file.
+    (repo / "pkg" / "svc.py").write_text("def rewritten():\n    pass\n")
+    text = explore.explore(graph, "pkg/svc.py", roots=[other, repo])
+    assert "current on disk" not in text and "def unrelated" not in text and "def rewritten" not in text
+    assert "source: pkg/svc.py is on disk in 2 checkouts and none holds the graph's symbols" in text
+
+
 def test_a_question_about_a_symbol_in_a_file_is_about_the_symbol(graph, repo):
     text = explore.explore(graph, "who calls sanitize in pkg/util.py", roots=[repo])
     assert text.startswith("callers of pkg.util.sanitize")
@@ -572,6 +587,20 @@ def test_the_best_doc_sections_come_back_two_with_their_line_then_cited(graph, d
             '  also: "Backups" (docs/storage.md:44)') in text
 
 
+def test_text_before_the_first_heading_is_searched_like_a_section(graph, documented):
+    # A README with no heading is all preamble, kept on its Document: a question finds it as it finds a section.
+    graph.query("CREATE (:Document {id:'d', name:'README.md', title:'', path:'README.md', doc_line:1, "
+                "doc:'To reverse a payment, call `helper` with the receipt.'})")
+    graph.query("MATCH (d:Document {id:'d'}), (b:Function {id:'b'}) CREATE (d)-[:MENTIONS {resolution:'name'}]->(b)")
+    text = explore.explore(graph, "how do I reverse a payment", roots=[documented])
+    assert '"README.md" (README.md:1), names helper: To reverse a payment, call `helper` with the receipt.' in text
+    # A Document whose text is all under headings has no preamble: its sections are the matches, not it.
+    graph.query("CREATE (:Document {id:'e', name:'storage.md', title:'Storage', path:'docs/storage.md', "
+                "doc_line:0, doc:''})")
+    docs = explore._docs(graph, explore._words("storage snapshots pruned"))
+    assert docs and all(d.heading != "storage.md" for d in docs)
+
+
 def test_without_docs_in_the_graph_no_doc_section_matches(graph, commented):
     assert explore._docs(graph, ["label", "kept", "json", "string"]) == []
 
@@ -601,14 +630,14 @@ def test_a_path_outside_the_checkout_is_never_read(tmp_path_factory, repo):
     outside = tmp_path_factory.mktemp("outside")
     (outside / "secret.py").write_text("TOKEN = 1\n")
     disk = explore.Disk([repo])
-    assert disk.lines("pkg/util.py") is not None  # inside the checkout: read
-    assert disk.lines(f"../{outside.name}/secret.py") is None
-    assert disk.lines(str(outside / "secret.py")) is None
+    assert disk.copies("pkg/util.py")  # inside the checkout: read
+    assert disk.copies(f"../{outside.name}/secret.py") == []
+    assert disk.copies(str(outside / "secret.py")) == []
     try:
         (repo / "pkg" / "link.py").symlink_to(outside / "secret.py")
     except OSError:  # Windows without the symlink privilege
         return
-    assert disk.lines("pkg/link.py") is None  # a tracked symlink that leads out
+    assert disk.copies("pkg/link.py") == []  # a tracked symlink that leads out
 
 
 def test_a_symlink_loop_reads_as_no_file(repo):
@@ -616,7 +645,7 @@ def test_a_symlink_loop_reads_as_no_file(repo):
         (repo / "pkg" / "loop.py").symlink_to(repo / "pkg" / "loop.py")
     except OSError:  # Windows without the symlink privilege
         pytest.skip("can't make a symlink here")
-    assert explore.Disk([repo]).lines("pkg/loop.py") is None
+    assert explore.Disk([repo]).copies("pkg/loop.py") == []
 
 
 def test_a_line_too_long_to_show_whole_is_marked_as_cut(graph, repo):

@@ -134,11 +134,6 @@ class Disk:
         self.roots = [Path(r) for r in dict.fromkeys(str(r) for r in roots if r)]
         self._files: dict[str, list[list[str]]] = {}
 
-    def lines(self, path: str) -> list[str] | None:
-        """The first root's copy of `path`, or None when no root has it."""
-        found = self.copies(path)
-        return found[0] if found else None
-
     def copies(self, path: str) -> list[list[str]]:
         """Every root's copy of `path`, in root order."""
         if path not in self._files:
@@ -233,8 +228,9 @@ def _plan_answer(graph, plan: ask_mod.Plan, doc_text: str, disk: Disk, total: in
 
 def _file_answer(graph, path: str, disk: Disk, total: int, map_tokens: int) -> str:
     """The answer to a question naming a file: what the graph holds for it, then its current source."""
-    head = _file_map(graph, path, map_tokens)
-    return head + "\n\n" + _file_source(path, disk, total - len(head) - 2)
+    hits = _file_hits(graph, path)
+    head = _file_map(path, hits, map_tokens)
+    return head + "\n\n" + _file_source(path, hits, disk, total - len(head) - 2)
 
 
 # -- what to show --------------------------------------------------------------------------------
@@ -630,25 +626,31 @@ def _gates(words: list[str]) -> tuple[int, int]:
 
 def _docs(graph, words: list[str]) -> list[Doc]:
     """The doc sections sharing at least a third of the question's words in their heading, text or file
-    path, best first, each with the code it names. Best = most question words for its length (shared
-    words / log(length)): a long section holds many words by chance. The sections are scanned for the
-    words as _comment_candidates scans bodies, not looked up in the full-text index: that index keeps
-    `annotationPrefix` as one token and scores long sections high. Empty when the graph holds no docs."""
+    path, best first, each with the code it names. The text before a document's first heading (all of a
+    README with no heading) is kept on its Document and counts as one more section, cited by file name.
+    Best = most question words for its length (shared words / log(length)): a long section holds many
+    words by chance. The sections are scanned for the words as _comment_candidates scans bodies, not
+    looked up in the full-text index: that index keeps `annotationPrefix` as one token and scores long
+    sections high. Empty when the graph holds no docs."""
     if not words:
         return []
     enough, _need = _gates(words)
+    rows = []
     try:
-        rows = graph.ro_query(
-            "MATCH (s:Section) WITH s, toLower(coalesce(s.name, '') + ' ' + coalesce(s.path, '') + ' ' "
-            "+ coalesce(s.doc, '')) AS t WITH s, t, size([w IN $words WHERE t CONTAINS w]) AS k WHERE k >= $enough "
-            "RETURN s.id, s.name, s.path, s.line_start, s.doc ORDER BY toFloat(k) / log($offset + size(t)) DESC "
-            "LIMIT $limit",
-            {"words": words, "enough": enough, "offset": float(_DOC_LENGTH_OFFSET), "limit": _DOC_SCAN},
-            timeout=gq.DEFAULT_QUERY_TIMEOUT_MS).result_set
+        for match in ("MATCH (s:Section)", "MATCH (s:Document) WHERE s.doc <> ''"):  # each by its label's index
+            rows += graph.ro_query(
+                match + " WITH s, toLower(coalesce(s.name, '') + ' ' + coalesce(s.path, '') + ' ' "
+                "+ coalesce(s.doc, '')) AS t WITH s, t, size([w IN $words WHERE t CONTAINS w]) AS k WHERE k >= $enough "
+                "WITH s, toFloat(k) / log($offset + size(t)) AS score "
+                "RETURN s.id, s.name, s.path, coalesce(s.line_start, s.doc_line), s.doc, score ORDER BY score DESC "
+                "LIMIT $limit",
+                {"words": words, "enough": enough, "offset": float(_DOC_LENGTH_OFFSET), "limit": _DOC_SCAN},
+                timeout=gq.DEFAULT_QUERY_TIMEOUT_MS).result_set
     except Exception:
         return []  # no docs, or a timeout on a huge doc set: the code matches still stand
+    rows = sorted(rows, key=lambda r: -r[5])[:_DOC_SCAN]
     found: dict[str, Doc] = {}
-    for sid, heading, path, line, text in rows:
+    for sid, heading, path, line, text, _score in rows:
         said = tuple(w for w in words if w in f"{heading or ''} {path or ''} {text or ''}".lower())
         if path and len(said) >= enough:
             found[sid] = Doc(str(heading or ""), str(path), int(line or 1), str(text or ""), said)
@@ -784,8 +786,8 @@ def _named_file(graph, query: str) -> str | None:
     return None
 
 
-def _file_map(graph, path: str, budget: int) -> str:
-    """The symbols the graph holds for a file, one line each, by line."""
+def _file_hits(graph, path: str) -> list[cx.Hit]:
+    """The symbols the graph holds for a file."""
     types = gq._containment_types(graph)
     nodes = []
     if types:
@@ -804,15 +806,44 @@ def _file_map(graph, path: str, budget: int) -> str:
     hits = [h for h in cx.make_hits(graph, [(n, {}) for n in nodes]) if h.label not in ("Parameter", "Attribute")]
     for h in hits:
         h.path = h.path or path
+    return hits
+
+
+def _file_map(path: str, hits: list[cx.Hit], budget: int) -> str:
+    """The symbols the graph holds for a file, one line each, by line."""
     head = [f"file {path}: {len(hits)} symbol(s) in the graph"]
     return cx.render(head, hits, budget=budget, show_label=True, narrow="ask about one symbol")
 
 
-def _file_source(path: str, disk: Disk, room: int) -> str:
+def _graph_copy(path: str, hits: list[cx.Hit], copies: list[list[str]]) -> list[str] | None:
+    """The copy of `path` on disk that is the graph's file. Two repos of one graph can share a path whose
+    file the graph holds from one only: with several copies it is the one holding most of the file's
+    symbols' first lines at their lines (the first of those on a tie), and none when no copy holds one."""
+    if len(copies) <= 1:
+        return copies[0] if copies else None
+
+    def held(copy: list[str]) -> int:
+        count = 0
+        for h in hits:
+            stored = _stored(h)
+            if stored is not None:
+                lines, start = stored
+                count += 0 < start <= len(copy) and _same_line(lines[0], copy[start - 1], True, len(lines) == 1, path)
+        return count
+
+    best = max(copies, key=held)
+    return best if held(best) else None
+
+
+def _file_source(path: str, hits: list[cx.Hit], disk: Disk, room: int) -> str:
     """The file's current source, numbered as Read numbers it, cut to the room."""
-    lines = disk.lines(path)
-    if lines is None:
+    copies = disk.copies(path)
+    if not copies:
         return f"source: {path} is in the graph but not on disk here -- Read it where it lives"
+    lines = _graph_copy(path, hits, copies)
+    if lines is None:
+        return (f"source: {path} is on disk in {len(copies)} checkouts and none holds the graph's symbols "
+                "-- Read it where it lives")
     out = [f"source -- {path}, current on disk, line-numbered like Read:"]
     used = len(out[0]) + 1
     for i, code in enumerate(lines, 1):
