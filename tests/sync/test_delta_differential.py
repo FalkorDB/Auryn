@@ -1162,6 +1162,22 @@ def _build_rust(repo: GitRepo) -> list[str]:
     repo.rm("src/lex/a.rs")
     shas.append(repo.commit("c37 drop lex::a -> r's trait and body calls fall back to p"))
 
+    # -- a written path resolves by that path; a field's type where its struct declares it (#860) ------
+    fx_item = "pub struct FxChild;\nimpl FxChild {\n    pub fn load(&self) {}\n}\npub trait FxT {}\n"
+    fx_b = (fx_item + "impl super::a::FxCfg {\n    pub fn go(&self, other: FxChild) {\n        self.child.load();\n"
+            "        other.load();\n    }\n}\npub struct FxX;\nimpl super::c::FxT for FxX {}\n"
+            "pub trait FxD: crate::fx::c::FxT {}\npub fn fxq(c: super::c::FxChild) {\n    c.load();\n}\n")
+    repo.write({"src/fx/mod.rs": "pub mod a;\npub mod b;\npub mod c;\n",
+                "src/fx/a.rs": "use super::c::FxChild;\npub struct FxCfg {\n    pub child: FxChild,\n}\n",
+                "src/fx/b.rs": fx_b, "src/fx/c.rs": fx_item})
+    shas.append(repo.commit("c38 fx: b's impl of a::FxCfg reads self.child as c's (a's import); qualified paths to c"))
+
+    repo.write({"src/fx/b.rs": fx_b + "\n"})
+    shas.append(repo.commit("c39 edit b only -> the untouched a::FxCfg seed stub still reads its field via a's import"))
+
+    repo.write({"src/fx/a.rs": "use super::b::FxChild;\npub struct FxCfg {\n    pub child: FxChild,\n}\n"})
+    shas.append(repo.commit("c40 a imports b's FxChild -> untouched b's self.child.load() moves to b"))
+
     return shas
 
 

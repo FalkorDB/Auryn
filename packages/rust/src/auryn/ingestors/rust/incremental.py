@@ -626,12 +626,12 @@ def read_rust_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], n
         "AND t.id >= $lo AND t.id < $hi RETURN t.id, fld.name, fld.type", {"lo": lo, "hi": hi},
     ).result_set:
         fields_by_tid[str(tid)].append(RawField(name=str(fname), type=str(ftype) if ftype is not None else ""))
-    for tid, label, tname, tparams, aliased, alias_specialization, scope_id in writer.ro_query(
+    for tid, label, tname, tparams, aliased, alias_specialization, scope_id, uses in writer.ro_query(
         f"MATCH (file:File)-[:DEFINES]->(t) WHERE file.id IN $fids "
         f"AND (t:Struct OR t:Enum OR t:Interface OR t:TypeAlias) "
         f"OPTIONAL MATCH (scope)-[:HAS_TYPE]->(t) "
         f"RETURN DISTINCT t.id, {semantic_label('t')}, t.name, t.type_parameters, t.aliased, t.alias_specialization, "
-        f"scope.id",
+        f"scope.id, t._uses",
         {"fids": seed_file_ids},
     ).result_set:
         if ".externtype." in str(tid):
@@ -649,6 +649,8 @@ def read_rust_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], n
             str(alias_specialization) if alias_specialization is not None else "",
             # its owning scope (the HAS_TYPE source), so a lexical lookup binds it as a full ingest would (#860)
             scope_id=str(scope_id) if scope_id is not None else "",
+            # the imports a struct's field types read (`_uses`), so its field-typed receivers resolve as in a full ingest
+            uses=[str(u) for u in uses] if uses else (),
         ))
 
     # Free functions defined by the surviving files -> name -> [(func_id, scope_id)] (scope = the

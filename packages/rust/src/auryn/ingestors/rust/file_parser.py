@@ -170,7 +170,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
     def scoped_type_path(node) -> str | None:
         """The full `::`-joined path a type node WRITES when qualified, generics stripped --
         `orx_tree::DynNode` for `orx_tree::DynNode<'_, IR, T>` -- or None for an unqualified
-        one (`DynNode`, `&T`, tuples, ...). Feeds RawImpl.type_path (#861)."""
+        one (`DynNode`, `&T`, tuples, ...). Feeds RawImpl.type_path (#861) and the written trait paths (#860)."""
         if node is None:
             return None
         t = node.type
@@ -713,6 +713,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 nm = simple_type_name(c)
                 if nm:
                     rt.supertraits.append(nm)
+                    rt.supertrait_paths.append(scoped_type_path(c))
         body = fieldn(node, "body")
         if body is not None:
             for c in body.named_children:
@@ -728,6 +729,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             type_name=simple_type_name(fieldn(node, "type")) or "",
             trait_name=simple_type_name(fieldn(node, "trait")),
             type_path=scoped_type_path(fieldn(node, "type")),
+            trait_path=scoped_type_path(fieldn(node, "trait")),
             self_specialization=specialized_arguments(fieldn(node, "type"), node),
             trait_specialization=specialized_arguments(fieldn(node, "trait"), node),
             type_parameters=type_parameters(node),  # `impl<T> Foo<T>` -> [T]; drives dynamic-dispatch flagging

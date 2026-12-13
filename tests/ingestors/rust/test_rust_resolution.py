@@ -1929,3 +1929,103 @@ def test_glob_import_of_the_parent_reaches_its_items():
         "src/b.rs": "pub fn helper() {} mod tests { use super::*; fn t() { helper(); } }\n",
     })
     assert ("b.tests.fn.t()", "b.fn.helper()") in _edges(edges, "CALLS")
+
+
+# -- a written path resolves by that path (#860 review, round 2) ---------------------------------
+# Only a BARE name prefers the caller's module. Each case writes the path to `a` from `b`, which defines
+# a same-named item of its own (the wrong candidate the caller-module preference would pick).
+
+def test_a_field_typed_receiver_reads_the_field_type_from_its_declaring_type_scope():
+    # `a::Cfg.child: Child` names `c::Child` (through `a`'s `use`). `impl crate::a::Cfg` sits in `b`, which
+    # has its own `Child`: `self.child.load()` is `c`'s, while a parameter written in `b` is `b`'s.
+    _nodes_, edges = _resolve({
+        "src/lib.rs": "pub mod a; pub mod b; pub mod c;\n",
+        "src/a.rs": "use crate::c::Child; pub struct Cfg { pub child: Child }\n",
+        "src/b.rs": (
+            "pub struct Child; impl Child { pub fn load(&self) {} }\n"
+            "impl crate::a::Cfg {\n"
+            "    pub fn go(&self) { self.child.load(); }\n"
+            "    pub fn by_param(&self, other: Child) { other.load(); }\n"
+            "}\n"
+        ),
+        "src/c.rs": "pub struct Child; impl Child { pub fn load(&self) {} }\n",
+    })
+    calls = _edges(edges, "CALLS")
+    assert ("a.struct.cfg.method.go()", "c.struct.child.method.load()") in calls
+    assert ("a.struct.cfg.method.go()", "b.struct.child.method.load()") not in calls
+    assert ("a.struct.cfg.method.by_param(child)", "b.struct.child.method.load()") in calls
+
+
+def test_a_qualified_trait_path_binds_implements_and_extends_to_the_trait_it_names():
+    _nodes_, edges = _resolve({
+        "src/lib.rs": "pub mod a; pub mod b;\n",
+        "src/a.rs": "pub trait T {}\n",
+        "src/b.rs": (
+            "pub trait T {}\n"
+            "pub struct X; impl crate::a::T for X {}\n"
+            "pub struct Y; impl T for Y {}\n"
+            "pub trait D: crate::a::T {}\n"
+            "pub trait E: T {}\n"
+        ),
+    })
+    implements, extends = _edges(edges, "IMPLEMENTS"), _edges(edges, "EXTENDS")
+    assert {("b.struct.x", "a.trait.t"), ("b.struct.y", "b.trait.t")} <= set(implements)
+    assert ("b.struct.x", "b.trait.t") not in implements
+    assert {("b.trait.d", "a.trait.t"), ("b.trait.e", "b.trait.t")} <= set(extends)
+    assert ("b.trait.d", "b.trait.t") not in extends
+
+
+def test_a_qualified_receiver_type_calls_the_method_of_the_type_it_names():
+    _nodes_, edges = _resolve({
+        "src/lib.rs": "pub mod a; pub mod b;\n",
+        "src/a.rs": "pub struct Cfg; impl Cfg { pub fn load(&self) {} }\n",
+        "src/b.rs": (
+            "pub struct Cfg; impl Cfg { pub fn load(&self) {} }\n"
+            "pub fn go(c: crate::a::Cfg) { c.load(); }\n"
+            "pub fn own(c: Cfg) { c.load(); }\n"
+        ),
+    })
+    calls = _edges(edges, "CALLS")
+    assert ("b.fn.go(crate::a::cfg)", "a.struct.cfg.method.load()") in calls
+    assert ("b.fn.go(crate::a::cfg)", "b.struct.cfg.method.load()") not in calls
+    assert ("b.fn.own(cfg)", "b.struct.cfg.method.load()") in calls
+
+
+def test_a_qualified_type_reference_depends_on_the_type_it_names():
+    _nodes_, edges = _resolve({
+        "src/lib.rs": "pub mod a; pub mod b;\n",
+        "src/a.rs": "pub struct Cfg;\n",
+        "src/b.rs": (
+            "pub struct Cfg;\n"
+            "pub fn param(c: crate::a::Cfg) {}\n"
+            "pub struct Holder { pub c: super::a::Cfg, pub own: Cfg }\n"
+            "pub type Alias = crate::a::Cfg;\n"
+        ),
+    })
+    deps = _edges(edges, "DEPENDS_ON")
+    assert ("b.fn.param(crate::a::cfg)", "a.struct.cfg") in deps
+    assert ("b.struct.holder.field.c", "a.struct.cfg") in deps
+    assert ("b.struct.holder.field.own", "b.struct.cfg") in deps
+    assert ("b.type.alias", "a.struct.cfg") in deps
+    assert not any(src in ("b.fn.param(crate::a::cfg)", "b.struct.holder.field.c", "b.type.alias")
+                   and dst == "b.struct.cfg" for (src, dst) in deps)
+
+
+def test_a_path_written_into_std_names_no_project_type():
+    # `std::fmt::Result` / `fmt::Result` under `use std::fmt` is std's, never the project's own `Result`
+    # (nor another module's); `thread::Builder::new()` is std's, not a project `Builder::new`.
+    _nodes_, edges = _resolve({
+        "src/lib.rs": "pub mod a; pub mod b;\n",
+        "src/a.rs": "pub type Result<T> = std::result::Result<T, ()>;\npub struct Builder; impl Builder { pub fn new() -> Builder { Builder } }\n",
+        "src/b.rs": (
+            "use std::fmt; use std::thread;\n"
+            "pub fn direct() -> std::fmt::Result { Ok(()) }\n"
+            "pub fn imported() -> fmt::Result { Ok(()) }\n"
+            "pub fn spawn() { thread::Builder::new(); }\n"
+            "pub fn own() -> crate::a::Result<()> { Ok(()) }\n"
+        ),
+    })
+    deps, calls = _edges(edges, "DEPENDS_ON"), _edges(edges, "CALLS")
+    assert not any(src in ("b.fn.direct()", "b.fn.imported()") for (src, _dst) in deps)
+    assert ("b.fn.own()", "a.type.result`1") in deps
+    assert ("b.fn.spawn()", "a.struct.builder.method.new()") not in calls
