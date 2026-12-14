@@ -187,8 +187,9 @@ def wire_trigger(
     import sys
 
     from auryn.core import hooks
-    from auryn.core.app_config import RepoRegistration, load_config, recorded_filters, register_repo
+    from auryn.core.app_config import RepoRegistration, get_repo, load_config, recorded_filters, register_repo
     from auryn.core.dep_policy import ingest_deps_enabled
+    from auryn.core.project import pinned_graph
 
     if local_dir is None:
         return {
@@ -198,6 +199,10 @@ def wire_trigger(
         }
 
     local_dir = str(local_dir)
+    if pinned_graph() is not None and graph_name == pinned_graph():
+        # a job pinned to its own graph (a pull request's) leaves the checkout's own graph as it was
+        prior = get_repo(local_dir)
+        graph_name = prior.graph_name if prior is not None else None
     default_trigger = load_config().resync_trigger  # the install-time choice
     trigger = trigger or default_trigger
     # Persist only a per-repo override, never the install default (matches the CLI / ADR 0003).

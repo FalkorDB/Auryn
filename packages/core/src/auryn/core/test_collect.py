@@ -525,21 +525,42 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             out.everywhere.setdefault(p, set()).update(ls)
         if ids and not cov:  # pytest ran, but none of the tests it listed: an error, not "no coverage"
             raise ValueError(f"pytest listed {len(ids)} tests but recorded none running: {_tail(res.stdout + res.stderr)}")
-        ran = _junit_cases(junit)
-        if ran < len(ids):  # stopped early (a `--stepwise` in addopts, a crash): the rest never ran
-            raise ValueError(f"pytest reported {ran} of the {len(ids)} tests it listed: the run stopped early "
-                             f"(--stepwise, --exitfirst in addopts?): {_tail(res.stdout + res.stderr)}")
+        # every listed test has an outcome, by id: stopped early (a `--stepwise` in addopts, a crash),
+        # or another test run in its place (a collection hook), the rest never ran. Parameter cases
+        # by count: their ids may differ from one process to the next (built from sets, reprs).
+        reported = _junit_cases(junit)
+        bare = {(c, test_impact._PARAMS.sub("", n)) for c, n in reported}
+        missing = [i for i in ids if _junit_key(test_impact._PARAMS.sub("", i)) not in bare]
+        if not missing and len(reported) < len(ids):
+            missing = [i for i in ids if _junit_key(i) not in reported] or ids
+        if missing:
+            raise ValueError(f"pytest reported no outcome for {len(missing)} of the {len(ids)} tests it listed "
+                             f"(e.g. {missing[0]}): the run stopped early (--stepwise, --exitfirst in addopts?) "
+                             f"or ran other tests: {_tail(res.stdout + res.stderr)}")
         failed = [_prefix(r.root, i) for i in _junit_failures(junit, cwd)]
+        for f in failed:  # failed before running a line of the repository: still recorded as failed
+            cov.setdefault(f, {})
         out.coverage.update(cov)
         out.failed += failed
         _check_runs(r, len(ids), len(failed), out)
 
 
-def _junit_cases(path: str) -> int:
-    """How many tests pytest's junit report has an outcome for (passed, failed, skipped, errored)."""
+def _junit_cases(path: str) -> set[tuple[str, str]]:
+    """The (classname, name) of every test pytest's junit report has an outcome for (passed, failed,
+    skipped, errored)."""
     if not os.path.exists(path):
-        return 0
-    return len({(c.get("classname"), c.get("name")) for c in ET.parse(path).iter("testcase")})
+        return set()
+    return {(c.get("classname"), c.get("name")) for c in ET.parse(path).iter("testcase")}
+
+
+def _junit_key(nodeid: str) -> tuple[str, str]:
+    """A pytest node id as its junit report names it (pytest's own junitxml.mangle_test_address):
+    `a/test_x.py::C::t[p]` -> ("a.test_x.C", "t[p]")."""
+    path, bracket, params = nodeid.partition("[")
+    names = path.split("::")
+    names[0] = re.sub(r"\.py$", "", names[0].replace("/", "."))
+    names[-1] += bracket + params
+    return ".".join(names[:-1]), names[-1]
 
 
 def _junit_failures(path: str, cwd: str) -> list[str]:
@@ -660,7 +681,8 @@ def _go(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                 out.coverage[full] = {_prefix(r.root, p): ls for p, ls in cov.items()}
             elif ok:  # passed with no profile (an os.Exit(0)): empty coverage would replace what it covered
                 raise ValueError(f"{full} passed but wrote no coverage profile")
-            if not ok:
+            if not ok:  # also with no profile: empty coverage carries the failure, the old edges stay
+                out.coverage.setdefault(full, {})
                 out.failed.append(full)
                 failed += 1
         _check_runs(r, len(ids), failed, out)

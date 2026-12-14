@@ -890,3 +890,86 @@ def test_the_snapshot_lifts_the_result_size_cap_first(graph, tmp_path, monkeypat
     test_impact.snapshot_coverage(graph, set())
     assert calls == []
     assert test_impact.snapshot_coverage(graph, {"pkg/lib.py"}).edges and calls == [graph]
+
+
+# -- PR #1025 review, round 3 ---------------------------------------------------------------------
+
+def test_a_partial_ingest_keeps_the_edges_of_parameter_cases_it_did_not_rerun(graph, tmp_path):
+    root, _ = _repo(tmp_path)
+    _ingest(graph, root)
+    case = "pkg/tests/test_lib.py::test_area[{}]"
+    test_impact.ingest_coverage(graph, {case.format(1): {"pkg/lib.py": {2}}, case.format(2): {"pkg/lib.py": {15}}})
+    test_impact.ingest_coverage(graph, {case.format(1): {"pkg/lib.py": {2}}})  # only case 1 re-run
+    assert _covers(graph) == [["test_area", "helper"], ["test_area", "perimeter"]]
+    test_impact.ingest_coverage(graph, {case.format(1): {"pkg/lib.py": {2}}}, complete=True)  # the whole suite
+    assert _covers(graph) == [["test_area", "helper"]]
+
+
+def test_unmarking_and_lost_test_cleanup_stay_in_their_project(graph, tmp_path):
+    root_a, _ = _repo(tmp_path / "a")
+    root_b, _ = _repo(tmp_path / "b")
+    ingest.ingest_directory(GraphWriter(graph), str(root_a), project_name="aa", deep="off", embed="off")
+    ingest.ingest_directory(GraphWriter(graph), str(root_b), project_name="bb", deep="off", embed="off")
+    test_impact.ingest_coverage(graph, COVERAGE, project="aa")
+    test_impact.ingest_coverage(graph, COVERAGE, project="bb")
+    graph.query("MATCH (n:Function {name: 'unused'}) SET n._lost_tests = ['x::t'], n.is_test = false")
+    test_impact.mark_tests(graph, ["pkg/tests/test_lib.py::test_area"], project="aa")
+    test_impact.ingest_coverage(graph, {}, complete=True, project="aa")
+    rows = graph.query("MATCH (t:Entity) WHERE t.is_test = true RETURN t.id").result_set
+    assert sorted(r[0].split("://", 1)[1].split("/", 1)[0] for r in rows) == ["aa", "bb", "bb"]
+    lost = graph.query("MATCH (n:Entity) WHERE n._lost_tests IS NOT NULL RETURN n.id").result_set
+    assert [r[0].split("://", 1)[1].split("/", 1)[0] for r in lost] == ["bb"]
+
+
+def test_order_flags_survive_a_resync_with_no_test_marked(graph, tmp_path):
+    # a signature change gives the Go functions new ids; no test is marked, so nothing else keeps
+    # their flags in the snapshot (CodeRabbit #1025)
+    root = _go_repo(tmp_path, {"lib.go": GO_LIB, "lib_test.go": GO_TEST})
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, {}, everywhere={"lib.go": {4}})  # import-only: no test marked
+    test_impact.mark_order_dependent(graph, {".::TestA": {"lib.go": {8}}, ".::TestB": {}},
+                                     {".::TestA": {}, ".::TestB": {"lib.go": {8}}})
+    (root / "lib.go").write_text(GO_LIB.replace("package m\n", "package m\n\n// moved\n").replace("x int", "x int64")
+                              .replace("w, h int", "w, h int64"))
+    _commit(git.Repo(str(root)), "edit")
+    _ingest(graph, root)
+    assert graph.query("MATCH (f {name: 'Helper'}) RETURN f.line_start, f._order_dependent").result_set == [[5, True]]
+    assert graph.query("MATCH (f {name: 'Area'}) RETURN f._order_scope").result_set == [[["."]]]
+
+
+def _go_repo(tmp_path, files):
+    root = tmp_path / "m"
+    root.mkdir()
+    (root / "go.mod").write_text("module example.com/m\n\ngo 1.22\n")
+    for name, text in files.items():
+        (root / name).write_text(text)
+    repo = git.Repo.init(str(root), initial_branch="main")
+    with repo.config_writer() as cw:
+        cw.set_value("user", "name", "T"); cw.set_value("user", "email", "t@example.com")
+    _commit(repo, "init")
+    return root
+
+
+def test_a_go_build_constraint_on_a_file_of_types_only_selects_the_package(graph, tmp_path):
+    root = _go_repo(tmp_path, {"lib.go": GO_LIB, "lib_test.go": GO_TEST,
+                               "plat.go": "//go:build linux\n\npackage m\n\ntype Platform struct{}\n"})
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, {".::TestArea": {"lib.go": {4, 8}}})
+    sel = test_impact.select_tests(graph, {"plat.go": [(1, 1), test_impact.BUILD_CONSTRAINTS]})
+    assert list(sel.tests) == [".::TestArea"]
+
+
+def test_a_dev_null_line_inside_a_hunk_is_no_deletion_header():
+    diff = "--- a/a.py\n+++ b/a.py\n@@ -1 +1,2 @@\n-x = 1\n+x = '''\n+++ /dev/null\n"
+    assert test_impact.code_changes(diff, lambda p: None, lambda p: None) == {"a.py": [(1, 2)]}
+    gone = "--- a/b.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-y = 1\n"
+    assert test_impact.code_changes(gone, lambda p: None, lambda p: None) == {"b.py": [(0, 10**9)]}
+
+
+def test_a_stale_go_id_the_list_no_longer_has_is_left_out(graph, tmp_path):
+    root = _go_repo(tmp_path, {"lib.go": GO_LIB, "lib_test.go": GO_TEST})
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, {".::TestArea": {"lib.go": {4, 8}}})
+    graph.query("MATCH (t:Entity) WHERE t.is_test = true SET t.test_ids = ['.::TestArea', '.::TestGone']")
+    sel = test_impact.select_tests(graph, {"lib.go": [(4, 4)]}, test_list=[".::TestArea"])
+    assert (list(sel.tests), sel.not_listed) == ([".::TestArea"], [".::TestGone"])

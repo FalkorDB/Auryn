@@ -353,6 +353,13 @@ class IngestReport:
     everywhere: int = 0  # functions every test depends on, flagged to run them all when changed
 
 
+# A node that is no test but carries something a resync must carry over (`_lost_tests`, an order
+# flag) has `is_test = false`: the snapshot's one indexed `is_test IN [true, false]` read finds it,
+# also when no test is marked. The expression below recomputes it when one of them is removed.
+_KEEP_IN_SNAPSHOT = ("CASE WHEN n.is_test = true THEN true WHEN n._lost_tests IS NOT NULL OR n._order_dependent = true "
+                     "OR n._order_scope IS NOT NULL THEN false END")
+
+
 def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
                     source_root: str | None = None, failed: Iterable[str] = (),
                     everywhere: dict[str, Iterable[int]] | None = None, complete: bool = False,
@@ -374,17 +381,21 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
     shared = sorted({sp.id for path, lines in (everywhere or {}).items() if spans.get(path)
                      for line in lines if (sp := _innermost(spans[path], line)) is not None})
     for chunk in _chunks(shared):
-        _write(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) SET n._order_dependent = true", {"ids": chunk})
+        _write(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) "
+                      "SET n._order_dependent = true, n.is_test = coalesce(n.is_test, false)", {"ids": chunk})
     resolver = _TestResolver(graph, spans, source_root, project)
     report = IngestReport(tests=len(coverage))
     per_node: dict[str, set[str]] = defaultdict(set)
     ids_of: dict[str, set[str]] = defaultdict(set)
+    cases: set[str] = set()  # nodes run under parameter cases: which of them were recorded before is not kept
     for runner_id, files in coverage.items():
         node_id = resolver.resolve(runner_id)
         if node_id is None:
             report.unresolved.append(runner_id)
             continue
         ids_of[node_id].add(_PARAMS.sub("", runner_id))
+        if _PARAMS.sub("", runner_id) != runner_id:
+            cases.add(node_id)
         for path, lines in files.items():
             file_spans = spans.get(path)
             if not file_spans:
@@ -400,7 +411,9 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
     # replaces nothing, and the test is marked so the next selection runs it again
     failed_ids = {_PARAMS.sub("", r) for r in failed}
     failing = {n for n, rids in ids_of.items() if rids & failed_ids}
-    replace = [n for n in ids_of if set(known.get(n) or ()) <= ids_of[n] and n not in failing]
+    # part of the suite only: a test run under parameter cases may have had others, whose edges stay
+    replace = [n for n in ids_of if set(known.get(n) or ()) <= ids_of[n] and n not in failing
+               and (complete or n not in cases)]
     rows = [{"id": n, "test_ids": sorted(ids_of[n] | set(known.get(n) or ())), "failed": n in failing}
             for n in ids_of]
     for chunk in _chunks(rows):
@@ -415,9 +428,14 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
     report.nodes, report.edges, report.everywhere = len(rows), len(pairs), len(shared)
     _stamp_body_hashes(graph, set(ids_of) | {f for fs in per_node.values() for f in fs})
     # no longer waiting: `_lost_tests` goes, and the `is_test = false` that kept it in the snapshot
-    unlost = "REMOVE n._lost_tests SET n.is_test = CASE WHEN n.is_test = true THEN true END"
-    if complete:
+    unlost = f"REMOVE n._lost_tests SET n.is_test = {_KEEP_IN_SNAPSHOT}"
+    if complete and project is None:
         _write(graph, f"MATCH (n:Entity) WHERE n._lost_tests IS NOT NULL {unlost}", {})
+    elif complete:  # this project's only, in a graph shared by several
+        mine = [i for (i,) in graph.ro_query("MATCH (n:Entity) WHERE n._lost_tests IS NOT NULL RETURN n.id").result_set
+                if in_project(i, project)]
+        for chunk in _chunks(mine):
+            _write(graph, f"UNWIND $ids AS id MATCH (n:Entity {{id: id}}) {unlost}", {"ids": chunk})
     else:
         for chunk in _chunks(sorted({f for fs in per_node.values() for f in fs})):
             _write(graph, f"UNWIND $ids AS id MATCH (n:Entity {{id: id}}) WHERE n._lost_tests IS NOT NULL {unlost}",
@@ -455,8 +473,9 @@ def mark_tests(graph, runner_ids: Iterable[str], source_root: str | None = None,
         "MATCH (t:Entity) WHERE t.is_test = true RETURN t.id, t.test_ids").result_set
         if nid not in listed.by_node and nid in path_of and listed.covers(path_of[nid])]
     for chunk in _chunks([nid for nid, _ in stale]):
-        _write(graph, f"UNWIND $ids AS id MATCH (t:Entity {{id: id}}) OPTIONAL MATCH (t)-[c:{COVERS}]->() "
-                      "DELETE c REMOVE t.is_test, t.test_ids, t.last_failed", {"ids": chunk})
+        _write(graph, f"UNWIND $ids AS id MATCH (n:Entity {{id: id}}) OPTIONAL MATCH (n)-[c:{COVERS}]->() "
+                      f"DELETE c REMOVE n.is_test, n.test_ids, n.last_failed SET n.is_test = {_KEEP_IN_SNAPSHOT}",
+               {"ids": chunk})
     rep.unmarked = sorted(r for _, tids in stale for r in tids or ())
     _stamp_body_hashes(graph, listed.by_node)
     return rep
@@ -514,10 +533,11 @@ def mark_order_dependent(graph, first: dict[str, dict[str, Iterable[int]]],
         else:
             process.append(f)
     for chunk in _chunks(process):
-        _write(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) SET n._order_dependent = true", {"ids": chunk})
+        _write(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) "
+                      "SET n._order_dependent = true, n.is_test = coalesce(n.is_test, false)", {"ids": chunk})
     for chunk in _chunks([{"id": f, "files": fs} for f, fs in scope.items()]):
         _write(graph, "UNWIND $rows AS r MATCH (n:Entity {id: r.id}) "
-                      "SET n._order_scope = r.files", {"rows": chunk})
+                      "SET n._order_scope = r.files, n.is_test = coalesce(n.is_test, false)", {"rows": chunk})
     return {"process": process, "scope": sorted(scope)}
 
 
@@ -551,8 +571,8 @@ def snapshot_coverage(graph, paths: set[str] | None = None) -> CoverageSnapshot:
     # this runs before the ingest's setup_schema lifts it.
     lift_resultset_cap(graph)
     try:
-        # `is_test = false`: a function that still waits for tests a resync removed (`_lost_tests`),
-        # when no test is marked any more -- one index seek finds both
+        # `is_test = false`: a function that still waits for tests a resync removed (`_lost_tests`), or
+        # carries an order flag, when no test is marked -- one index seek finds them all
         rows = graph.ro_query("MATCH (t:Entity) WHERE t.is_test IN [true, false] "
                               "RETURN t.id, t.test_ids, t.last_failed, t.is_test").result_set
     except ResponseError as e:
@@ -590,7 +610,7 @@ def restore_coverage(graph, snap: CoverageSnapshot) -> None:
     A test the resync removed (deleted, or renamed: the new name is a new test) leaves its runner ids
     on the functions it ran, as `_lost_tests`, until coverage is next ingested: `select_tests`
     reports them, and the functions no test runs any more."""
-    if not snap.tests and not snap.lost:
+    if not snap.tests and not snap.lost and not snap.order_dependent and not snap.order_scope:
         return
     ids = sorted(set(snap.tests) | {f for _, f in snap.edges} | snap.order_dependent | set(snap.order_scope)
                  | set(snap.lost))
@@ -652,10 +672,10 @@ def restore_coverage(graph, snap: CoverageSnapshot) -> None:
     flags = sorted({remap.get(n, n) for n in snap.order_dependent})
     for chunk in _chunks(flags):
         _write(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n._order_dependent IS NULL "
-                      "SET n._order_dependent = true", {"ids": chunk})
+                      "SET n._order_dependent = true, n.is_test = coalesce(n.is_test, false)", {"ids": chunk})
     for chunk in _chunks([{"id": remap.get(n, n), "files": fs} for n, fs in snap.order_scope.items()]):
         _write(graph, "UNWIND $rows AS r MATCH (n:Entity {id: r.id}) WHERE n._order_scope IS NULL "
-                      "SET n._order_scope = r.files", {"rows": chunk})
+                      "SET n._order_scope = r.files, n.is_test = coalesce(n.is_test, false)", {"rows": chunk})
     removed = {t for t in snap.tests if t not in alive and t not in remap}
     lost: dict[str, set[str]] = defaultdict(set)
     for f, rids in snap.lost.items():
@@ -1068,6 +1088,8 @@ class TestList:
         self.by_file: dict[str, set[str]] = defaultdict(set)
         self.unresolved: list[str] = []
         self.suffixes: set[str] = set()  # the languages the list speaks for, by file suffix
+        # a Go id names its package's folder, not a file
+        self.go_dirs = {os.path.dirname(p) or "." for p in spans if p.endswith(".go")}
         path_of = {s.id: s.path for ss in spans.values() for s in ss}
         for rid in self.ids:
             where = rid.split("::", 1)[0]
@@ -1084,7 +1106,8 @@ class TestList:
     def covers(self, path: str) -> bool:
         """Whether the list speaks for this file's language: a repository with several runners may
         list the tests of only some; the others are still recognised by their names."""
-        return os.path.splitext(path)[1] in self.suffixes
+        suffix = os.path.splitext(path)[1] or (".go" if path in self.go_dirs else "")
+        return suffix in self.suffixes
 
     def in_files(self, files: Iterable[str]) -> list[str]:
         return sorted({rid for f in files for rid in self.by_file.get(f, ())})
@@ -1528,10 +1551,10 @@ def code_changes(diff_text: str, read_old, read_new) -> dict[str, list[tuple[int
     lines (comments, blank lines, docstrings, lint suppressions; see inert_lines) -- judged on both
     sides, so commenting code out still counts as code. `read_old(path)` / `read_new(path)` give a
     file's text before / after the change (None if absent). Deleted files keep their full-span range."""
-    from auryn.core.impact import diff_header_path, parse_unified_diff
+    from auryn.core.impact import _FULL_SPAN, diff_header_path
 
-    changed, deleted = parse_unified_diff(diff_text)
-    keep: dict[str, list[tuple[int, int]]] = {p: list(r) for p, r in changed.items() if p in deleted}
+    keep: dict[str, list[tuple[int, int]]] = {}
+    deleted: list[str] = []  # by a `+++ /dev/null` header: outside any hunk, like the other headers
     old_path = new_path = None
     hunk = None
     docs: dict[tuple[str, str], set[int]] = {}
@@ -1575,6 +1598,8 @@ def code_changes(diff_text: str, read_old, read_new) -> dict[str, list[tuple[int
             old_path = diff_header_path(line[4:])
         elif line.startswith("+++ "):
             new_path = diff_header_path(line[4:])
+            if new_path is None and old_path is not None:
+                deleted.append(old_path)
         elif line.startswith("@@"):
             flush()
             m = _HUNK.match(line)
@@ -1582,6 +1607,8 @@ def code_changes(diff_text: str, read_old, read_new) -> dict[str, list[tuple[int
             hunk = [int(m.group(1)), int(m.group(3)), int(m.group(4) or 1), [], [],
                     int(m.group(2) or 1), 0, 0] if m else None
     flush()
+    for path in deleted:
+        keep.setdefault(path, []).append(_FULL_SPAN)
     return keep
 
 
@@ -1624,6 +1651,13 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                     sel.add([rid], f"{path} changed")
     changed_spans: dict[str, Span] = {}
     for path, ranges in changed.items():
+        if BUILD_CONSTRAINTS in ranges:  # a Go file now compiled, or no longer: its package's tests
+            pkg = os.path.dirname(path) or "."
+            for tids in _marked(graph, project):
+                sel.add([r for r in tids if r.startswith(pkg + "::")], f"{path}: build constraints changed")
+            sel.add(_tests_in_files(graph, spans, [p for p in spans if (os.path.dirname(p) or ".") == pkg],
+                                    listed, project), f"{path}: build constraints changed")
+            ranges = [r for r in ranges if r != BUILD_CONSTRAINTS]
         file_spans = spans.get(path)
         if file_spans is None:
             symbols = [x for x in symbols_in_ranges(graph, {path: [_FULL]})[0] if in_project(x["id"], project)]
@@ -1643,13 +1677,6 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         for (lo, hi), hit in hits.items():
             for s in hit:
                 changed_spans[s.id] = s
-            if (lo, hi) == BUILD_CONSTRAINTS:  # a Go file now compiled, or no longer: its package's tests
-                pkg = os.path.dirname(path) or "."
-                for tids in _marked(graph, project):
-                    sel.add([r for r in tids if r.startswith(pkg + "::")], f"{path}: build constraints changed")
-                sel.add(_tests_in_files(graph, spans, [p for p in spans if (os.path.dirname(p) or ".") == pkg],
-                                        listed, project), f"{path}: build constraints changed")
-                continue
             if not hit and _only_comments(source_root, path, lo, hi):
                 continue
             # imports a change to this file's functions needs: those functions' tests are selected

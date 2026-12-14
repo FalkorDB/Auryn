@@ -77,8 +77,10 @@ class _LazyConnection(Mapping):
     (see _resolve_connection). Asking whether the key is there resolves nothing."""
 
     def __init__(self, host, port, username, password, ssl, graph_name) -> None:
+        from auryn.core.project import pinned_graph
+
         self._args = (host, port, username, password, ssl)
-        self._graph_name = graph_name
+        self._graph_name = graph_name or pinned_graph() or "auryn"  # --graph-name, else the job's pin
         self._config: FalkorDBConfig | None = None
 
     def __getitem__(self, key: str) -> FalkorDBConfig:
@@ -112,7 +114,7 @@ class _LazyConnection(Mapping):
 @click.option("--username", default=None, help="FalkorDB username, if auth is enabled.")
 @click.option("--password", default=None, help="FalkorDB password, if auth is enabled.")
 @click.option("--ssl", is_flag=True, default=False, help="Connect to FalkorDB over TLS.")
-@click.option("--graph-name", default="auryn", show_default=True, help="Target graph name.")
+@click.option("--graph-name", default=None, help="Target graph name. Default: AURYN_GRAPH, else 'auryn'.")
 @click.pass_context
 def run(
     ctx: click.Context,
@@ -121,7 +123,7 @@ def run(
     username: str | None,
     password: str | None,
     ssl: bool,
-    graph_name: str,
+    graph_name: str | None,
 ) -> None:
     """Run a registered ingestor against a FalkorDB instance."""
     # Deliberately just stashes how to reach FalkorDB, without resolving or connecting --
@@ -973,8 +975,9 @@ def _repo_graph(path, graph_name, host, port, username, password, ssl, project=N
     graph = client.select_graph(graph_name)
     try:  # coverage reads are only whole without the result-size cap, which a server restart restores
         lift_resultset_cap(graph)
-    except Exception as e:  # noqa: BLE001 -- e.g. a read-only user: say so, the reads may be cut short
-        click.echo(f"# couldn't lift the server's result-size cap ({e}): large reads may be incomplete", err=True)
+    except Exception as e:  # noqa: BLE001 -- e.g. a read-only user: a cut-short read could miss tests
+        raise click.ClickException(f"couldn't lift the server's result-size cap ({e}): reads could be cut short "
+                                   "(set RESULTSET_SIZE -1 on the server, or connect as a user who can)") from e
     ids = {}  # project name -> the name its node ids carry
     for name, pid in graph.ro_query("MATCH (p:Project) RETURN p.name, p.id").result_set:
         if name and pid and "://" in pid:
@@ -1155,9 +1158,8 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
     """The tests a change needs, from the COVERS edges `auryn coverage ingest` recorded and the call
     graph. Prints one test id per line (feed it to the test runner), or everything with --json.
 
-    When the change needs every test (a build file changed): with --test-list, every listed test is
-    printed; without one, nothing is printed and the exit code is 3 -- run the whole suite. With
-    --json, `run_all` says so. Exit 2: see --fail-on-uncovered."""
+    When the change needs every test (a build file changed), nothing is printed and the exit code
+    is 3 -- run the whole suite. With --json, `run_all` says so. Exit 2: see --fail-on-uncovered."""
     import json as _json
     import subprocess
 
@@ -1236,22 +1238,18 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
                    f"(e.g. {sel.unlisted_tests[0]}): they run when their file changes", err=True)
     if as_json:
         # every runner id the graph knows as a test: what `tests` is a part of
-        known = graph.ro_query("MATCH (t:Entity) WHERE t.is_test = true "
-                               "RETURN sum(size(coalesce(t.test_ids, [])))").result_set
+        known = sum(int(n or 0) for tid, n in graph.ro_query(
+            "MATCH (t:Entity) WHERE t.is_test = true RETURN t.id, size(coalesce(t.test_ids, []))").result_set
+            if test_impact.in_project(tid, project))
         click.echo(_json.dumps({"tests": sel.tests, "run_all": sel.run_all, "uncovered": sel.uncovered,
-                                "known_tests": int((known[0][0] if known else 0) or 0),
+                                "known_tests": known,
                                 "changed": sel.changed, "unlisted_tests": sel.unlisted_tests,
                                 "removed_tests": sel.removed_tests, "not_listed": sel.not_listed}, indent=2))
     else:
         ids = sorted(sel.tests)
-        if sel.run_all:
-            if listed is None:  # an empty list here would read as "no test needed"
-                click.echo(f"# run every test: {', '.join(sel.run_all)} changed (exit 3; pass --test-list "
-                           "to have them listed)", err=True)
-                raise SystemExit(3)
-            click.echo(f"# run every test: {', '.join(sel.run_all)} changed; all {len(set(listed))} listed tests "
-                       "follow", err=True)
-            ids = sorted(set(listed) | set(sel.tests))
+        if sel.run_all:  # never a list: empty reads as "no test needed", one runner's as the whole suite
+            click.echo(f"# run every test: {', '.join(sel.run_all)} changed (exit 3)", err=True)
+            raise SystemExit(3)
         for rid in ids:
             click.echo(rid)
         for fid in sel.uncovered:
@@ -1338,13 +1336,27 @@ def graph_rename(source, target, replace, host, port, username, password, ssl) -
         "MATCH (p:Project) WHERE p._copied_from = $t WITH p, p._copied_from_sha AS sha "
         "REMOVE p._copied_from, p._copied_from_sha RETURN p.id, sha", {"t": target}).result_set
     client.connection.execute_command("PERSIST", source)  # RENAME keeps a TTL; the staging one must not survive
-    # Without --replace, RENAMENX: a TARGET another job created since the check above is not overwritten.
-    if not client.connection.execute_command("RENAME" if replace else "RENAMENX", source, target) and not replace:
-        client.select_graph(source).query(  # SOURCE as it was: its stamps and its expiry back
+
+    def restore():  # SOURCE as it was: its stamps and its expiry back
+        client.select_graph(source).query(
             "UNWIND $rows AS r MATCH (p:Project {id: r[0]}) SET p._copied_from = $t, p._copied_from_sha = r[1]",
             {"rows": stamps, "t": target})
         if ttl and ttl > 0:
             client.connection.execute_command("EXPIRE", source, ttl)
+
+    # Without --replace, RENAMENX: a TARGET another job created since the check above is not overwritten.
+    try:
+        renamed = client.connection.execute_command("RENAME" if replace else "RENAMENX", source, target)
+    except Exception:
+        try:  # restored only if SOURCE is known to be still there: the rename may have been done
+            still = client.connection.execute_command("EXISTS", source)
+        except Exception:  # can't tell: leave it
+            still = False
+        if still:
+            restore()
+        raise
+    if not renamed and not replace:
+        restore()
         raise click.ClickException(f"graph {target!r} was created meanwhile (--replace to overwrite it)")
     click.echo(f"renamed {source} -> {target}")
 
@@ -1656,7 +1668,7 @@ def _wire_trigger(local_dir, graph_name: str, project_name: str | None, trigger:
 @click.option("--username", default=None, help="FalkorDB username, if auth is enabled.")
 @click.option("--password", default=None, help="FalkorDB password, if auth is enabled.")
 @click.option("--ssl", is_flag=True, default=False, help="Connect to FalkorDB over TLS.")
-@click.option("--graph-name", default="auryn", show_default=True, help="Target graph name.")
+@click.option("--graph-name", default=None, help="Target graph name. Default: AURYN_GRAPH, else 'auryn'.")
 @click.pass_context
 def git_sync(
     ctx: click.Context,
@@ -1665,7 +1677,7 @@ def git_sync(
     username: str | None,
     password: str | None,
     ssl: bool,
-    graph_name: str,
+    graph_name: str | None,
 ) -> None:
     """Ingest, or move to a different commit/branch/tag, a git-tracked project's graph."""
     ctx.obj = _LazyConnection(host, port, username, password, ssl, graph_name)

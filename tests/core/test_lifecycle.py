@@ -148,6 +148,23 @@ def test_wire_trigger_commit_installs_git_hook(monkeypatch, tmp_path):
     assert get_repo(str(repo)).graph_name == "g"
 
 
+def test_wire_trigger_under_a_pinned_graph_keeps_the_registered_graph(monkeypatch, tmp_path):
+    """`AURYN_GRAPH=pr-42 auryn ingest repo .` must not make pr-42 the checkout's graph: a later
+    unpinned `sync` still goes to the graph it had (CodeRabbit #1025)."""
+    monkeypatch.setenv("AURYN_HOME", str(tmp_path / "home"))
+    from auryn.core.app_config import get_repo, set_resync_trigger
+
+    repo = _git_repo(tmp_path / "r")
+    set_resync_trigger("manual")
+    lifecycle.wire_trigger(str(repo), "main-graph", "proj")
+    monkeypatch.setenv("AURYN_GRAPH", "pr-42")
+    lifecycle.wire_trigger(str(repo), "pr-42", "proj")
+    assert get_repo(str(repo)).graph_name == "main-graph"
+    fresh = _git_repo(tmp_path / "fresh")  # never registered: no graph of its own is recorded
+    lifecycle.wire_trigger(str(fresh), "pr-42", "proj")
+    assert get_repo(str(fresh)).graph_name is None
+
+
 @pytest.mark.parametrize("skipped", [1, 4])
 def test_wire_trigger_commit_is_not_reported_when_post_commit_was_left_alone(monkeypatch, tmp_path, skipped):
     """The repo's own post-commit hook is a Python script: it is skipped, so an ordinary commit

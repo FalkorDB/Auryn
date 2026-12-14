@@ -660,3 +660,48 @@ def test_cargo_coverage_that_cannot_be_read_is_an_error(monkeypatch, tmp_path, p
     with pytest.raises(ValueError, match=error):
         tc._cargo(str(tmp_path), tc.Runner(name="cargo", kind="cargo", root="", jobs=1), tc.Collected(), False,
                   lambda *_: None)
+
+
+# -- PR #1025 review, round 3 ---------------------------------------------------------------------
+
+def test_pytest_outcomes_are_checked_by_test_id_not_by_count(tmp_path, monkeypatch):
+    # the run swaps test_2 for test_3: two outcomes for two listed tests, but test_2 never ran
+    pytest.importorskip("pytest_cov")
+    monkeypatch.setenv("AURYN_PROGRESS_EVERY", "0")
+    _write(tmp_path, {
+        "pytest.ini": "[pytest]\n",
+        "conftest.py": """\
+            def pytest_collection_modifyitems(config, items):
+                drop = "test_3" if config.option.collectonly else "test_2"
+                items[:] = [i for i in items if i.name != drop]
+        """,
+        "tests/test_a.py": "def test_1():\n    pass\n\n\ndef test_2():\n    pass\n\n\ndef test_3():\n    pass\n",
+    })
+    runner = test_collect.Runner(name="pytest", kind="pytest", root="", command=sys.executable, jobs=1)
+    with pytest.raises(ValueError, match="tests/test_a.py::test_2"):
+        test_collect._pytest(str(tmp_path), runner, test_collect.Collected(), False, lambda m: None)
+
+
+def test_pytest_a_failed_test_with_no_coverage_is_still_recorded_as_failed(tmp_path, monkeypatch):
+    # an error at setup (a missing fixture) runs no line of the repository: its empty coverage
+    # carries the failure to ingest, which keeps its old edges and selects it again
+    pytest.importorskip("pytest_cov")
+    monkeypatch.setenv("AURYN_PROGRESS_EVERY", "0")
+    _write(tmp_path, {
+        "pytest.ini": "[pytest]\n",
+        "tests/test_a.py": "def test_1():\n    pass\n\n\ndef test_2(no_such_fixture):\n    pass\n",
+    })
+    runner = test_collect.Runner(name="pytest", kind="pytest", root="", command=sys.executable, jobs=1)
+    out = test_collect.Collected()
+    test_collect._pytest(str(tmp_path), runner, out, False, lambda m: None)
+    assert out.failed == ["tests/test_a.py::test_2"] and out.coverage["tests/test_a.py::test_2"] == {}
+
+
+@pytest.mark.skipif(not shutil.which("go"), reason="needs go")
+def test_go_a_failed_test_with_no_profile_is_still_recorded_as_failed(tmp_path):
+    _write(tmp_path, {
+        "go.mod": "module example.com/m\n\ngo 1.21\n",
+        "lib_test.go": 'package m\n\nimport (\n\t"os"\n\t"testing"\n)\n\nfunc TestExit(t *testing.T) { os.Exit(1) }\n',
+    })
+    res = test_collect.collect(str(tmp_path))
+    assert res.failed == [".::TestExit"] and res.coverage == {".::TestExit": {}}

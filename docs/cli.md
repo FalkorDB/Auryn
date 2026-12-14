@@ -228,8 +228,10 @@ which the re-ingest rebuilds unless embedding is off), then ingest it again with
 ### `graph copy|rename|expire|delete|info`
 Whole graphs on the backend, for a CI job that gives each branch or pull request a graph of its own.
 `AURYN_GRAPH=<name>` pins every other command to one graph -- over a repository's registered graph
-too (`sync`, `forget`, `ingest`, `tests-for`, `coverage`, the MCP server) -- so a job never reaches
-another. An explicit `--graph-name` / `--graph` still wins.
+too (`sync`, `forget`, `ingest`, `run`, `git-sync`, `tests-for`, `coverage`, the MCP server) -- so a
+job never reaches another. An explicit `--graph-name` / `--graph` still wins. A pinned `ingest` or
+`sync` leaves the checkout's registered graph as it was: a later unpinned `sync` goes where it went
+before.
 - `graph copy SRC DST [--expire 7d] [--replace]` — an atomic snapshot of `SRC`, recording on the
   copy where it came from and at which commit. The copy is made beside `DST` and renamed into place,
   so a failed copy leaves `DST` as it was (`--replace` overwrites an existing `DST`; without it, a
@@ -373,9 +375,9 @@ its package for a changed Go build directive (`//go:build`, `// +build`); docs (
 `.pre-commit-config.yaml`, `.flake8`, `ruff.toml`, `.eslintrc*`, ...) select nothing. Prints one
 test id per line, or `--json` with each test's reasons; `--fail-on-uncovered` exits 2 when the change
 touches a function no test runs. When the change needs every test (`run_all` in `--json`: a build
-file at the top of the repository, a submodule, once-per-process code), plain output prints every
-test of `--test-list`; without a list it prints nothing and **exits 3** -- a script must run the
-whole suite then, not read the empty output as "no tests". In a graph shared by several
+file at the top of the repository, a submodule, once-per-process code), plain output prints nothing
+and **exits 3**, with or without `--test-list` -- a script must run the whole suite then, not read
+the empty output as "no tests". In a graph shared by several
 repositories, `--project` (default: the registered project, else the folder's name) keeps
 `tests-for` and `coverage` to this repository's tests.
 

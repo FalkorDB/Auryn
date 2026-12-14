@@ -248,8 +248,8 @@ def _two_test_repo(tmp_path):
 
 
 def test_tests_for_plain_output_never_reads_run_all_as_no_tests(monkeypatch, graph, tmp_path):
-    """A root Makefile changed: every test. Plain output prints the runner's whole list when it has
-    one; without one it prints nothing and exits 3, never an empty "no tests" success."""
+    """A root Makefile changed: every test. Plain output prints nothing and exits 3, also with a
+    runner's list (it may be one runner's of several), never an empty "no tests" success."""
     root, repo = _two_test_repo(tmp_path)
     ingest.ingest_directory(GraphWriter(graph), str(root), project_name="r", deep="off", embed="off")
     test_impact.ingest_coverage(graph, {"tests/test_lib.py::test_a": {"pkg/lib.py": {2}}})
@@ -263,8 +263,7 @@ def test_tests_for_plain_output_never_reads_run_all_as_no_tests(monkeypatch, gra
     listing.write_text("tests/test_lib.py::test_a\ntests/test_lib.py::test_b\n")
     res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", "HEAD",
                                        "--test-list", str(listing), "--test-list-format", "ids"])
-    assert res.exit_code == 0, res.output
-    assert res.stdout.split() == ["tests/test_lib.py::test_a", "tests/test_lib.py::test_b"]
+    assert res.exit_code == 3 and res.stdout == "" and "run every test" in res.stderr
     as_json = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", "HEAD", "--json"])
     assert as_json.exit_code == 0 and json.loads(as_json.stdout)["run_all"] == ["Makefile"]
 
@@ -369,4 +368,32 @@ def test_a_target_created_meanwhile_is_not_overwritten_without_replace(monkeypat
     finally:
         for g in real():
             if g.startswith((src, dst, stage)):
+                falkordb_connection.select_graph(g).delete()
+
+
+def test_a_rename_that_raises_keeps_source_as_it_was(monkeypatch, falkordb_connection):
+    """RENAME failing on the server (SOURCE still there): its stamps and expiry come back (CodeRabbit #1025)."""
+    dst, stage = (f"g_{k}_{uuid4().hex[:8]}" for k in ("pr", "stage"))
+    falkordb_connection.select_graph(stage).query(
+        "CREATE (:Project {id: 'p', name: 'repo', _copied_from: $d, _copied_from_sha: 'x'})", {"d": dst})
+    conn = falkordb_connection.connection
+    conn.execute_command("EXPIRE", stage, 3600)
+    real = conn.execute_command
+
+    def failing_rename(*args, **kw):
+        if args[0] in ("RENAME", "RENAMENX"):
+            raise RuntimeError("server error")
+        return real(*args, **kw)
+
+    monkeypatch.setattr(conn, "execute_command", failing_rename)
+    try:
+        res = _run(monkeypatch, falkordb_connection, "graph", "rename", stage, dst)
+        assert res.exit_code != 0
+        assert falkordb_connection.select_graph(stage).query(
+            "MATCH (p:Project) RETURN p._copied_from, p._copied_from_sha").result_set == [[dst, "x"]]
+        assert real("TTL", stage) > 0
+    finally:
+        monkeypatch.setattr(conn, "execute_command", real)
+        for g in falkordb_connection.list_graphs():
+            if g.startswith((dst, stage)):
                 falkordb_connection.select_graph(g).delete()

@@ -73,3 +73,37 @@ def test_resolve_ref_on_a_detached_local_checkout(tmp_path):
     cache, sha = _repo(tmp_path)
     subprocess.run(["git", "-C", str(tmp_path / "src"), "checkout", "-q", "--detach"], check=True)
     assert cache.resolve_ref(None) == sha
+
+
+def test_checkout_into_repairing_a_sparse_index_still_deletes_removed_files(tmp_path):
+    # the repaired index keeps what it tracked: a file the next commit deletes is deleted (CodeRabbit #1025)
+    cache, _ = _repo(tmp_path)
+    src = tmp_path / "src"
+
+    def commit(msg):
+        subprocess.run(["git", "-C", str(src), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(src), "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-qm", msg],
+                       check=True)
+        return subprocess.run(["git", "-C", str(src), "rev-parse", "HEAD"], capture_output=True, text=True,
+                              check=True).stdout.strip()
+
+    (src / "b").mkdir()
+    (src / "b" / "y.txt").write_text("y\n")
+    first = commit("c2")
+    (src / "a.txt").unlink()
+    (src / "c.txt").write_text("c\n")
+    second = commit("c3")
+    subprocess.run(["git", "-C", str(src), "config", "core.sparseCheckout", "true"], check=True)
+    (src / ".git" / "info").mkdir(exist_ok=True)
+    (src / ".git" / "info" / "sparse-checkout").write_text("/a.txt\n")
+    work = tmp_path / "work"
+    env = {"GIT_INDEX_FILE": str(tmp_path / "work.index"), "PATH": __import__("os").environ["PATH"]}
+    work.mkdir()
+    subprocess.run(["git", f"--git-dir={src / '.git'}", f"--work-tree={work}", "read-tree", "--reset", "-u", first],
+                   env=env, check=True, capture_output=True)
+    assert (work / "a.txt").exists() and not (work / "b" / "y.txt").exists()
+    (work / "build.out").write_text("kept\n")  # untracked build output
+    out = cache.checkout_into(second, work)
+    assert not (out / "a.txt").exists()
+    assert (out / "b" / "y.txt").read_text() == "y\n" and (out / "c.txt").read_text() == "c\n"
+    assert (out / "build.out").read_text() == "kept\n"

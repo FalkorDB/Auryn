@@ -372,14 +372,19 @@ class GitRepoCache:
         env = {**clean_git_env(), "GIT_INDEX_FILE": str(dest.parent / f"{dest.name}.index")}
         git_dir = git.Repo(str(self._path)).git_dir  # the bare cache itself, or a local repository's .git
         # The whole tree, whatever sparse checkout the user's own repository is set to (its config is
-        # shared here); an index a sparse checkout once wrote marks the files it skipped, so it is
-        # started again rather than trusted.
+        # shared here). An index a sparse checkout once wrote marks the files it skipped: the marks
+        # are cleared, so read-tree writes those files too, and the index is kept -- it knows which
+        # files the last checkout wrote, so the ones the new tree drops are deleted.
         git_cmd = ["git", "-c", "core.sparseCheckout=false", f"--git-dir={git_dir}", f"--work-tree={dest}"]
         index = Path(env["GIT_INDEX_FILE"])
         if index.exists():
-            flags = subprocess.run(git_cmd + ["ls-files", "-t"], env=env, capture_output=True, text=True, check=False)
-            if flags.returncode != 0 or any(ln.startswith("S ") for ln in flags.stdout.splitlines()):
+            flags = subprocess.run(git_cmd + ["ls-files", "-t", "-z"], env=env, capture_output=True, check=False)
+            if flags.returncode != 0:  # unreadable: nothing in it to keep
                 index.unlink()
+            skipped = [e[2:] for e in flags.stdout.split(b"\0") if e.startswith(b"S ")]
+            if skipped:
+                subprocess.run(git_cmd + ["update-index", "--no-skip-worktree", "-z", "--stdin"], env=env,
+                               input=b"\0".join(skipped) + b"\0", capture_output=True, check=False)
         cmd = git_cmd + ["read-tree", "--reset", "-u", sha]
         run = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
         if run.returncode != 0:

@@ -480,14 +480,17 @@ def test_non_routing_edit_stays_incremental():
 
 
 def test_forwarding_a_non_router_stays_incremental():
-    # Passing `ctx` or `b *testing.B` on to another function forwards no route prefix: it must not
-    # force a full recompute (it did for nearly every Go file: Prometheus re-parsed all 765 per commit).
+    # Passing `ctx`, a string, a callback, a map of ints on to another function forwards no route prefix
     files = {"engine.go": (
-        "package promql\nimport (\n  \"context\"\n  \"testing\"\n)\n"
-        "func (e *Engine) Exec(ctx context.Context, b *testing.B) {\n"
-        "  trace.SpanFromContext(ctx)\n  require.NoError(b, nil)\n}\n"
+        "package promql\nimport (\n  \"context\"\n)\n"
+        "func (e *Engine) Exec(ctx context.Context, q string, f func(int) error, m map[string][]int, "
+        "c <-chan error, xs ...[]byte) {\n"
+        "  trace.SpanFromContext(ctx)\n  run(q, f, m, c, xs)\n}\n"
     )}
     assert _forces_full(files, ["engine.go"]) is False
+    # `context` from another import path is not the standard library's
+    files["engine.go"] = files["engine.go"].replace('"context"', 'context "example.com/m/routes"')
+    assert _forces_full(files, ["engine.go"]) is True
 
 
 def test_forwarding_a_router_parameter_down_a_chain_forces_full_recompute():
@@ -498,13 +501,12 @@ def test_forwarding_a_router_parameter_down_a_chain_forces_full_recompute():
     assert _forces_full(files, ["mid.go"]) is True
 
 
-def test_forwarding_a_router_alias_parameter_forces_full_recompute():
-    # `type Api = *mux.Router` names no router: the alias is followed to one (CodeRabbit #1025)
-    files = {
-        "types.go": 'package api\nimport "github.com/gorilla/mux"\ntype Api = *mux.Router\n',
-        "mid.go": "package api\nfunc middle(r Api) {\n  register(r)\n}\n",
-    }
-    assert _forces_full(files, ["mid.go"]) is True
+def test_forwarding_any_parameter_not_clearly_a_non_router_forces_full_recompute():
+    # an alias of a router, a project struct, a pointer, `any`: not looked into, so a full recompute
+    # (the classification of project types was replaced by this conservative rule, CodeRabbit #1025)
+    for typ in ("Api", "*Options", "Labels", "any", "*int", "*testing.T"):
+        files = {"mid.go": f'package api\nimport "testing"\nfunc middle(r {typ}) {{\n  register(r)\n}}\n'}
+        assert _forces_full(files, ["mid.go"]) is True, typ
 
 
 def test_forwarding_a_reassigned_subrouter_forces_full_recompute():
@@ -515,17 +517,6 @@ def test_forwarding_a_reassigned_subrouter_forces_full_recompute():
         "  r := root.PathPrefix(\"/old\").Subrouter()\n  r = root\n  register(r)\n}\n"
     )}
     assert _forces_full(files, ["api.go"]) is True
-
-
-def test_forwarding_a_project_type_that_is_no_router_stays_incremental():
-    files = {
-        "opts.go": 'package api\nimport "github.com/gorilla/mux"\ntype Options struct {\n  Name string\n  R *mux.Router\n}\n'
-                   "type Labels []Label\ntype Label struct{ Name, Value string }\n",
-        "use.go": "package api\nfunc f(o *Options, ls Labels) {\n  g(o)\n  h(ls)\n}\n",
-    }
-    assert _forces_full(files, ["use.go"]) is False
-    files["opts.go"] = files["opts.go"].replace("  R *mux.Router", "  *mux.Router")  # embedded: a router
-    assert _forces_full(files, ["use.go"]) is True
 
 
 def test_wrapper_with_leading_config_call_still_finds_the_handler():
