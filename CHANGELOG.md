@@ -197,6 +197,7 @@ All notable changes to Auryn are documented here. The format is based on
   `mcp__auryn__*` after `auryn install` and `mcp__plugin_auryn_auryn__*` from the plugin.
 
 ### Fixed
+- **An explicit `--host` gets the schema-upgrade notice for its own DB** (#1027). Once this machine's stamp was current, a command aimed at another database with `--host` never read that database's graphs, so a graph there built under an older schema got no notice. The `--host` check now always reads that database's graphs; the configured backend still skips the read once its stamp is current.
 - **No false "schema changed" warning on a fresh machine.** A shared graph now carries the
   schema version it was built under, and an ingest warns only when *that graph* is older,
   naming it. Before, the check used the machine's own stamp, so every fresh CI runner warned

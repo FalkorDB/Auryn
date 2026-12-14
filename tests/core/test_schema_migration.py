@@ -150,6 +150,22 @@ def test_an_unreadable_db_keeps_the_stamp_for_a_later_check(monkeypatch, caplog)
     assert _version() == 1 and "couldn't be listed" in caplog.records[0].getMessage()
 
 
+def test_an_unreadable_explicit_host_with_a_current_stamp_claims_no_schema_change(caplog):
+    # With the stamp current, a failed --host read knows of no schema change: say so neutrally.
+    from auryn.core.graph_model import GRAPH_SCHEMA_VERSION
+
+    _stamp(GRAPH_SCHEMA_VERSION)
+
+    def _boom():
+        raise ConnectionError("down")
+
+    with caplog.at_level(logging.WARNING, logger="auryn.ingest"):
+        assert schema_migration.warn_if_stale(_boom, target="h:6379", stamps=False) == []
+    msg = caplog.records[0].getMessage()
+    assert "couldn't be listed" in msg and "schema changed" not in msg and "h:6379" in msg
+    assert _version() == GRAPH_SCHEMA_VERSION
+
+
 def test_up_to_date_reads_nothing():
     from auryn.core.graph_model import GRAPH_SCHEMA_VERSION
 

@@ -110,9 +110,13 @@ def warn_if_stale(read_graph_languages, *, target: str, stamps: bool,
     try:
         graphs = read_graph_languages()
     except Exception as e:  # noqa: BLE001 -- an unreadable DB must not break the ingest; retry next time
-        logger.warning("Auryn's graph schema changed (v%d -> v%d), but the graphs on %s couldn't be listed "
-                       "to check which need re-ingesting (%s); will check again next time.",
-                       cfg.schema_version, current_version, target, e)
+        if cfg.schema_version >= current_version:  # an explicit --host check: no change is known here
+            logger.warning("The graphs on %s couldn't be listed to check whether any was built under an "
+                           "older graph schema (%s); will check again next time.", target, e)
+        else:
+            logger.warning("Auryn's graph schema changed (v%d -> v%d), but the graphs on %s couldn't be "
+                           "listed to check which need re-ingesting (%s); will check again next time.",
+                           cfg.schema_version, current_version, target, e)
         return []
     stale = [g for g in affected_graphs(graphs, cfg.schema_version, current_version)
              if (target, g) not in _warned]
