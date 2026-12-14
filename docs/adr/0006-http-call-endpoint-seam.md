@@ -86,6 +86,9 @@ the caller-side unresolved endpoint is a placeholder `APIEndpoint`, not a bespok
   delta, diffs that edge like any call, so a call removed from the code takes its edge (and the hook's
   `INVOKES` built from it) with it. The other edges into an endpoint — `EXPOSES_ENDPOINT`, `SERVES`,
   `ROUTES` — belong to the declaring ingestor or the hook that wrote them, never to a caller's resync.
+  The claim is by target, not type alone: only a `CALLS_API` into `extern://http/` is the ingestor's
+  (`graph_client.INGESTOR_OWNED_TARGETS`, applied by the full and both scoped diffs); the GraphQL hook's
+  `CALLS_API` into a `graphql://` operation stays the hook's.
 - **Shared-node lifecycle.** Because the endpoint id is route-keyed, it sits *outside* any single
   project's id-prefix, so a project's own resync can't reclaim it (the same property caller placeholders
   already had). The hook GCs an endpoint once it has no caller, no declared handler and no Ingress

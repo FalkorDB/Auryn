@@ -209,7 +209,8 @@ All notable changes to Auryn are documented here. The format is based on
   (`fetch`, `$.get`, `requests.get`, `http.Get`, a C# `HttpClient` call) left its `CALLS_API` edge,
   and the `INVOKES` edge the HTTP stitch builds from it, so `who_calls`/`impact_of` still crossed
   into the handler. The full-recompute diff now owns `CALLS_API` edges into `extern://http/`, and the
-  TypeScript, Python and Go delta resyncs list it among their source-owned edges. The HTTP stitch
+  TypeScript, Python and Go delta resyncs claim the same edges (one shared rule in core, so a GraphQL
+  operation's `CALLS_API`, which the GraphQL hook owns, is left to the hook). The HTTP stitch
   also collects orphaned endpoints before it re-resolves, so an endpoint whose last caller is gone
   is removed; an endpoint an Ingress routes to (with or without a backend) is kept, and a handler
   that both declares a route and matches it by MVC convention keeps its declared edge.

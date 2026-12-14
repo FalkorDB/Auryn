@@ -29,7 +29,8 @@ from pathlib import Path
 
 from auryn.core import progress
 from auryn.core.graph_client import (
-    SHARED_NODE_LABEL, GraphWriter, detach_delete, ro_rows_chunked, semantic_label, write_chunked,
+    SHARED_NODE_LABEL, GraphWriter, detach_delete, ingestor_owns_edge, ro_rows_chunked, semantic_label,
+    write_chunked,
 )
 from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.core.graph_sync import compute_delta, edge_key, node_key, unstamped
@@ -1146,6 +1147,8 @@ def read_authored_fingerprints(writer: GraphWriter, spec: ScopedSpec, emit_file_
             #     is ambiguous if those authors are split across emit/non-emit files.
             if rel in impl_rels and src not in emit_set:
                 continue
+            if not ingestor_owns_edge(rel, tid):
+                continue  # a seam hook's edge of a shared type (graph_client.INGESTOR_OWNED_TARGETS)
             edge_fps[edge_key(GraphEdge(rel, fl, {"id": fid}, tl, {"id": tid}, {}))] = fp
     # ... and the converse: a `type_impl_rels` edge an EMIT file authored is that file's to re-author,
     # even when its source type is owned by a file outside the emit set. Editing `impl Marker for Pool {}`
@@ -1315,7 +1318,9 @@ def read_scoped_fingerprints(writer: GraphWriter, spec: ScopedSpec, scope_ids: l
                     f"AND type(r) IN $lat RETURN type(r), {semantic_label('b')}, a.id, b.id, r._fingerprint",
                     {**params, "lat": lat},
                 ).result_set:
-                    if owned(from_id):
+                    # A seam hook's edge of a shared type (graph_client.INGESTOR_OWNED_TARGETS) is not
+                    # re-emitted by this resolve, so it must not be diffed (compute_delta would delete it).
+                    if owned(from_id) and ingestor_owns_edge(rel, to_id):
                         edge_fps[edge_key(GraphEdge(rel, label, {"id": from_id}, to_label, {"id": to_id}, {}))] = fp
             if con:
                 for rel, from_label, from_id, to_id, fp in writer.ro_query(

@@ -384,6 +384,24 @@ SHARED_EMBEDDING_LABEL = "Embeddable"
 _SHARED_LABELS = (SHARED_NODE_LABEL, SHARED_EMBEDDING_LABEL)
 
 
+# Edge types SHARED between a language ingestor's resolve and a post-ingestion seam hook: the ingestor
+# authors (and re-emits every resync) only the edges of that type whose target id falls under one of the
+# listed namespaces; the type's other edges belong to a hook. `CALLS_API` into an `extern://http/`
+# endpoint is an HTTP call the language resolver emits (ADR 0006), while a `CALLS_API` into a
+# `graphql://` operation is minted by the GraphQL hook, which rebuilds it by provenance. Every diff that
+# claims ingestor-owned edges -- the full recompute's (`_edge_fingerprint_query`) and both scoped
+# read-backs (incremental_scoped) -- must apply this same rule, or a delta would delete hook edges the
+# ingestor never re-emits (and a skipped hook could not restore them).
+INGESTOR_OWNED_TARGETS: dict[str, tuple[str, ...]] = {"CALLS_API": ("extern://http/",)}
+
+
+def ingestor_owns_edge(rel: str, to_id) -> bool:
+    """Is an edge of type `rel` into `to_id` authored by the language ingestor (vs. a seam hook)? True
+    for every type outside INGESTOR_OWNED_TARGETS; for a shared type, only into its owned namespaces."""
+    prefixes = INGESTOR_OWNED_TARGETS.get(rel)
+    return prefixes is None or str(to_id).startswith(prefixes)
+
+
 def semantic_label(var: str) -> str:
     """Cypher expression for a node's dedicated label: the first label that is not a system label.
     Use everywhere a query would otherwise `RETURN labels(n)[0]` -- with the system labels present,
@@ -418,7 +436,7 @@ def _edge_fingerprint_query(from_label: str) -> str:
 
     Two kinds of edge are deliberately still EXCLUDED: (1) a reconciled cross-repo edge (source here, target a
     DIFFERENT real project), owned by the linkage reconciler not this per-project diff; (2) every edge into
-    an `extern://http/` endpoint (ADR 0006) EXCEPT `CALLS_API`. That namespace is a SEAM: a caller's
+    an `extern://http/` endpoint (ADR 0006) EXCEPT `CALLS_API` (INGESTOR_OWNED_TARGETS). That namespace is a SEAM: a caller's
     `CALLS_API` is authored by its ingestor's resolve like any call placeholder, so it is diffed here (a
     deleted HTTP call drops its edge), but the other edges into it are owned elsewhere -- the
     http-endpoints hook's EXPOSES_ENDPOINT (rebuilt by its own clear/GC), the k8s stitch's SERVES/ROUTES,
@@ -430,8 +448,9 @@ def _edge_fingerprint_query(from_label: str) -> str:
         f"MATCH (a:{from_label}) WHERE a.id = $own OR a.id STARTS WITH $sub OR a.id STARTS WITH $dot "
         "MATCH (a)-[r]->(b) WHERE b.id = $own OR b.id STARTS WITH $sub OR b.id STARTS WITH $dot "
         "   OR (b.id STARTS WITH 'extern://' AND NOT b.id STARTS WITH 'extern://http/') "
-        "   OR (b.id STARTS WITH 'extern://http/' AND type(r) = 'CALLS_API') "
-        "   OR b.id STARTS WITH 'image://' "
+        + "".join(f"   OR (b.id STARTS WITH '{p}' AND type(r) = '{rel}') "
+                  for rel, prefixes in INGESTOR_OWNED_TARGETS.items() for p in prefixes)
+        + "   OR b.id STARTS WITH 'image://' "
         f"RETURN type(r), {semantic_label('b')}, a.id, b.id, r._fingerprint"
     )
 
