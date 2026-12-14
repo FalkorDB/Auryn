@@ -73,6 +73,36 @@ def test_symbol_helpers_handle_overload_disambiguators():
     assert not _is_callable_symbol("rust-analyzer cargo c 1.0 via_dyn().(x)")        # a parameter
 
 
+# Fixture fixtures/tsns_src (indexed with `scip-typescript index` into fixtures/tsns.scip).
+def _tsns():
+    src = _FIX / "tsns_src" / "src"
+    return [parse_source((src / f).read_bytes(), f"src/{f}") for f in ("a.ts", "b.ts")]
+
+
+def _short(i):
+    return i.rsplit("/", 1)[-1]
+
+
+def test_namespace_members_are_callables_the_deep_pass_resolves():
+    # `export namespace Ev { export function signal() }` -- VS Code's `Event.any`, `ThemeIcon.asClassName`.
+    # Each member (nested namespaces and `const f = () =>` included) is a Function, and the deep pass
+    # resolves `Ev.signal(...)` / `Ev.Inner.deep()` to it. (`Ev.twice(1)` gets no deep edge: SCIP names a
+    # `const` arrow as a term, not a callable -- the same as for a top-level one.)
+    files = _tsns()
+    a = files[0]
+    assert {f.name for f in a.functions} == {"signal", "helper", "twice", "deep"}
+    assert not a.module_calls  # the members' bodies belong to the members, not to module-scope code
+    locs = resolution.callable_locations(files, project_id("p"))
+    deep = resolve_calls((_FIX / "tsns.scip").read_bytes(), locs, require_call_site=True, emit_self_calls=True)
+    pairs = {(_short(e.from_key["id"]), _short(e.to_key["id"])) for e in deep.edges}
+    # ids carry the namespace path (`Ev.Inner.deep`); `name` stays simple, which is what the SCIP join matches
+    assert {f.namespace for f in a.functions if f.name == "deep"} == {"Ev.Inner"}
+    assert {("b.ts.func.use()", "a.ts.func.Ev.signal(x)"), ("b.ts.func.use()", "a.ts.func.Ev.Inner.deep()"),
+            ("a.ts.func.Ev.signal(x)", "a.ts.func.Ev.helper(x)"),
+            ("a.ts.func.Ev.Inner.deep()", "a.ts.func.Ev.signal(x)"),
+            ("a.ts.func.Ev.twice(x)", "a.ts.func.Ev.signal(x)")} <= pairs
+
+
 def test_new_expression_resolves_to_the_constructor():
     # scip-typescript names a constructor `<constructor>` and points `new Foo(1)` at it; the fast pass names
     # the method `constructor`. The two must match, else the call counts as external and gets no deep edge.
