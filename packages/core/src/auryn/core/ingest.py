@@ -446,7 +446,7 @@ def _ingest_from_source(
             writer, source, target_sha, source_uri=source_uri, project_name=project_name,
             solution_name=solution_name, ref=ref, cache_root=cache_root, started=started,
             auto_install=auto_install, deep=deep, async_eligible=async_eligible, embed=embed,
-            enrichment_only=enrichment_only, enrichment_skip=enrichment_skip)
+            defer_embed=defer_embed, enrichment_only=enrichment_only, enrichment_skip=enrichment_skip)
     finally:
         test_impact.restore_coverage(writer, coverage)
     # The graph records the schema it was built under -- only when it was current before and every
@@ -501,6 +501,7 @@ def _ingest_from_source_inner(
     deep: str = "async",
     async_eligible: bool = True,
     embed: str | None = None,
+    defer_embed: bool = False,
     enrichment_only: tuple[str, ...] = (),
     enrichment_skip: tuple[str, ...] = (),
 ) -> RepoIngestReport:
