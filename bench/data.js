@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797265279835,
+  "lastUpdate": 1797265518440,
   "repoUrl": "https://github.com/FalkorDB/Auryn",
   "entries": {
     "Auryn benchmarks": [
@@ -21273,6 +21273,255 @@ window.BENCHMARK_DATA = {
           {
             "name": "Hook startup — Wall time (not gated)",
             "value": 0.2591,
+            "unit": "s"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "swilly22@users.noreply.github.com",
+            "name": "Roi Lipman",
+            "username": "swilly22"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5a1970dee625584792b4caf577dc5c24ff01722f",
+          "message": "fix(core): complete result sets for impact and run_cypher; page instead of truncating (#1015)\n\n* fix(core): complete result sets for impact and run_cypher; page instead of truncating\n\nimpact_of_diff walked the closure with a capped variable-length query and computed its\nsummaries (total, endpoints, tests, cross-service consumers) over the first 500 affected nodes\nonly, so a large blast radius under-reported exactly what --fail-on gates on. It now walks the\nwhole closure breadth-first, one hop per query (no path enumeration, no cap), summarises all of\nit, and pages only the affected list: limit/offset (0 = all), ordered by hop then id, with\nnext_offset. run_cypher (MCP, viewer) takes limit/offset as well; it was fixed at 1,000 rows.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(core): impact walks nodes not ids; one paging envelope; refuse negative bounds\n\n- The breadth-first closure follows (id, label) pairs: a node that only shares a\n  frontier node's id is no longer a step on the path, so its dependents (e.g. a\n  false cross-service consumer) stay out of the blast radius (CodeRabbit).\n- The fan test connected `g` to a second, duplicate `p/f9`; it now MATCHes the\n  real one, so it tests a genuine two-hop dependency (CodeRabbit).\n- `truncated` means \"this page is not the whole result\" on a later page too.\n- The no-symbol report and the MCP empty-diff answer carry offset/next_offset/\n  truncated like every other answer (Copilot, CodeRabbit).\n- Negative limit/offset raise ValueError before any query (shared\n  graph_queries.check_page/page_bounds), so next_offset can't loop (Copilot,\n  CodeRabbit).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(impact, run_cypher): page edges with their rows, never cut silently at RESULTSET_SIZE, validate bounds first\n\n- run_cypher: a page returns only the edges its rows hold, plus their endpoint nodes, so it is bounded\n  and self-contained; edge_count still counts the whole result.\n- run_read_query and impact_of_diff lift the server's RESULTSET_SIZE cap (new graph_client.read_cap,\n  built on lift_resultset_cap). A connection that can't lift it reads the configured cap and reports\n  `truncated` + `server_capped` (and an \"incomplete\" flag in impact) when a read reaches it.\n- impact_of_diff MCP tool validates limit/offset before the empty-diff early return.\n- check_page and the viewer /query route reject booleans (and non-ints) as limit/offset.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(impact, run_cypher): page by result rows, repeat edges per page, watch every read for the server cap\n\n- run_cypher: next_offset counts result rows only (never nodes/endpoints), so there is no empty\n  trailing page; a page's nodes are its rows' nodes plus its edges' endpoints.\n- An edge repeated across rows is on every page holding one of those rows (deduped within a page;\n  edge_count stays global).\n- The endpoint lookups count toward capped-read detection.\n- impact_of_diff installs the cap lift/monitor before _projects/_map_diff, so the diff-mapping reads\n  are covered, and the empty-mapping early return reports a cap hit too.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(impact): --fail-on refuses to pass a server-capped (incomplete) blast radius\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-14T18:22:38+02:00",
+          "tree_id": "e2cf833b3e0ecac301b6a1d38de9fbfaad82fbda",
+          "url": "https://github.com/FalkorDB/Auryn/commit/5a1970dee625584792b4caf577dc5c24ff01722f"
+        },
+        "date": 1797265516843,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Deep pass (SCIP) — DB read queries",
+            "value": 166,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB records read",
+            "value": 16334,
+            "unit": "records"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB items written",
+            "value": 717,
+            "unit": "items"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB write queries",
+            "value": 71,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — CPU instructions",
+            "value": 2387053990,
+            "unit": "instr"
+          },
+          {
+            "name": "Deep pass (SCIP) — Python peak memory",
+            "value": 3816697,
+            "unit": "bytes"
+          },
+          {
+            "name": "Deep pass (SCIP) — Wall time (not gated)",
+            "value": 1.7788,
+            "unit": "s"
+          },
+          {
+            "name": "Embeddings — DB read queries",
+            "value": 36,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — DB records read",
+            "value": 7473,
+            "unit": "records"
+          },
+          {
+            "name": "Embeddings — DB items written",
+            "value": 1069,
+            "unit": "items"
+          },
+          {
+            "name": "Embeddings — DB write queries",
+            "value": 109,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — CPU instructions",
+            "value": 339254462,
+            "unit": "instr"
+          },
+          {
+            "name": "Embeddings — Python peak memory",
+            "value": 3106916,
+            "unit": "bytes"
+          },
+          {
+            "name": "Embeddings — Wall time (not gated)",
+            "value": 0.3783,
+            "unit": "s"
+          },
+          {
+            "name": "Cold ingest — DB read queries",
+            "value": 286,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — DB records read",
+            "value": 24292,
+            "unit": "records"
+          },
+          {
+            "name": "Cold ingest — DB items written",
+            "value": 51425,
+            "unit": "items"
+          },
+          {
+            "name": "Cold ingest — DB write queries",
+            "value": 309,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — CPU instructions",
+            "value": 6751779813,
+            "unit": "instr"
+          },
+          {
+            "name": "Cold ingest — Python peak memory",
+            "value": 24762122,
+            "unit": "bytes"
+          },
+          {
+            "name": "Cold ingest — Wall time (not gated)",
+            "value": 5.0703,
+            "unit": "s"
+          },
+          {
+            "name": "Agent queries (MCP) — Answer size",
+            "value": 109205,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — DB read queries",
+            "value": 198,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — DB records read",
+            "value": 49298,
+            "unit": "records"
+          },
+          {
+            "name": "Agent queries (MCP) — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "Agent queries (MCP) — DB write queries",
+            "value": 0,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — CPU instructions",
+            "value": 530730475,
+            "unit": "instr"
+          },
+          {
+            "name": "Agent queries (MCP) — Python peak memory",
+            "value": 4211655,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — Wall time (not gated)",
+            "value": 0.6066,
+            "unit": "s"
+          },
+          {
+            "name": "One-commit resync — DB read queries",
+            "value": 195,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — DB records read",
+            "value": 28298,
+            "unit": "records"
+          },
+          {
+            "name": "One-commit resync — DB items written",
+            "value": 73,
+            "unit": "items"
+          },
+          {
+            "name": "One-commit resync — DB write queries",
+            "value": 81,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — CPU instructions",
+            "value": 1844044823,
+            "unit": "instr"
+          },
+          {
+            "name": "One-commit resync — Python peak memory",
+            "value": 3434743,
+            "unit": "bytes"
+          },
+          {
+            "name": "One-commit resync — Wall time (not gated)",
+            "value": 1.3521,
+            "unit": "s"
+          },
+          {
+            "name": "No-op resync — DB read queries",
+            "value": 31,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — DB records read",
+            "value": 65,
+            "unit": "records"
+          },
+          {
+            "name": "No-op resync — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "No-op resync — DB write queries",
+            "value": 1,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — CPU instructions",
+            "value": 797187379,
+            "unit": "instr"
+          },
+          {
+            "name": "No-op resync — Python peak memory",
+            "value": 223401,
+            "unit": "bytes"
+          },
+          {
+            "name": "No-op resync — Wall time (not gated)",
+            "value": 0.1358,
+            "unit": "s"
+          },
+          {
+            "name": "Hook startup — CPU instructions",
+            "value": 990710617,
+            "unit": "instr"
+          },
+          {
+            "name": "Hook startup — Wall time (not gated)",
+            "value": 0.253,
             "unit": "s"
           }
         ]
