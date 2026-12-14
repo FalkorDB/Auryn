@@ -10,6 +10,7 @@ import pytest
 from click.testing import CliRunner
 
 from auryn.cli import cli
+from auryn.core import graph_client
 from auryn.core.impact import git_diff, git_toplevel, impact_of_diff, parse_unified_diff, symbols_in_ranges
 
 
@@ -78,6 +79,30 @@ def test_parse_a_removed_sql_comment_is_a_body_line():
     diff = "--- a/q.sql\n+++ b/q.sql\n@@ -3,2 +3,1 @@\n--- note\n select 1;\n--- a/r.sql\n+++ b/r.sql\n@@ -1 +1 @@\n-a\n+b\n"
     changed, deleted = parse_unified_diff(diff)
     assert changed == {"q.sql": [(2, 2)], "r.sql": [(1, 1)]} and deleted == []
+
+def test_git_diff_never_runs_a_ref_as_an_option(tmp_path, monkeypatch):
+    """`base` / `head` arrive from the caller; one that starts with `-` must fail as a bad
+    revision, not run as a git option (`--output=<file>` would write that file). It is refused
+    before git is started, and without `--end-of-options`, which git only has from 2.24 -- on an
+    older git that flag failed every diff. A real ref still diffs."""
+    r = tmp_path / "repo"
+    r.mkdir()
+    def git(*a): subprocess.run(["git", "-C", str(r), *a], check=True, capture_output=True)
+    git("init"); git("config", "user.email", "t@t"); git("config", "user.name", "t")
+    (r / "m.py").write_text("def f():\n    return 1\n")
+    git("add", "."); git("commit", "-m", "init")
+    diffs, real_run = [], subprocess.run
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: (diffs.append(cmd) if "diff" in cmd else None) or real_run(cmd, **kw))
+    victim = tmp_path / "victim.txt"
+    for kwargs in ({"base": f"--output={victim}"}, {"base": "HEAD", "head": f"--output={victim}"}):
+        with pytest.raises(subprocess.CalledProcessError):
+            git_diff(str(r), **kwargs)
+    assert not victim.exists() and diffs == []
+
+    (r / "m.py").write_text("def f():\n    return 2\n")
+    assert "+    return 2" in git_diff(str(r), base="HEAD")
+    assert git_diff(str(r), base="HEAD", head="HEAD") == ""
+    assert len(diffs) == 2 and not any("--end-of-options" in cmd for cmd in diffs)
 
 
 def test_git_diff_roundtrip(tmp_path):
@@ -284,13 +309,13 @@ def graph(tmp_path):
     g = connect_client(cfg).select_graph(cfg.graph_name)
     g.query(
         "CREATE "
-        "(gc:Function {id:'orders://orders/db.get_connection', name:'get_connection', file_path:'orders/db.py', line_start:10, line_end:14}),"
-        "(place:Function {id:'orders://orders/svc.place_order', name:'place_order', file_path:'orders/svc.py', line_start:20, line_end:40}),"
-        "(cancel:Function {id:'orders://orders/svc.cancel_order', name:'cancel_order', file_path:'orders/svc.py', line_start:42, line_end:55}),"
-        "(report:Function {id:'orders://orders/report.nightly_totals', name:'nightly_totals', file_path:'orders/report.py', line_start:5, line_end:30}),"
-        "(ep:APIEndpoint {id:'orders://orders/ep.post_orders', name:'POST /orders'}),"
-        "(test:Function {id:'orders://orders/tests.test_place_order', name:'test_place_order', file_path:'orders/tests/test_svc.py', line_start:8, line_end:20}),"
-        "(charge:Function {id:'billing://billing/svc.charge', name:'charge', file_path:'billing/svc.py', line_start:12, line_end:30}) "
+        "(gc:Function:Entity {id:'orders://orders/db.get_connection', name:'get_connection', file_path:'orders/db.py', line_start:10, line_end:14}),"
+        "(place:Function:Entity {id:'orders://orders/svc.place_order', name:'place_order', file_path:'orders/svc.py', line_start:20, line_end:40}),"
+        "(cancel:Function:Entity {id:'orders://orders/svc.cancel_order', name:'cancel_order', file_path:'orders/svc.py', line_start:42, line_end:55}),"
+        "(report:Function:Entity {id:'orders://orders/report.nightly_totals', name:'nightly_totals', file_path:'orders/report.py', line_start:5, line_end:30}),"
+        "(ep:APIEndpoint:Entity {id:'orders://orders/ep.post_orders', name:'POST /orders'}),"
+        "(test:Function:Entity {id:'orders://orders/tests.test_place_order', name:'test_place_order', file_path:'orders/tests/test_svc.py', line_start:8, line_end:20}),"
+        "(charge:Function:Entity {id:'billing://billing/svc.charge', name:'charge', file_path:'billing/svc.py', line_start:12, line_end:30}) "
         "CREATE (place)-[:CALLS]->(gc), (cancel)-[:CALLS]->(gc), (report)-[:CALLS]->(gc),"
         "(place)-[:EXPOSES_ENDPOINT]->(ep), (test)-[:CALLS]->(place), (charge)-[:CALLS]->(place)"
     )
@@ -335,6 +360,7 @@ def _seeded(tmp_path, cypher):
     cfg = FalkorDBConfig(embedded=True, db_path=str(tmp_path / "seed.db"), graph_name="seed")
     g = connect_client(cfg).select_graph(cfg.graph_name)
     g.query(cypher)
+    g.query("MATCH (n) WHERE n.id IS NOT NULL SET n:Entity")  # what GraphWriter adds to every node
     return g
 
 
@@ -355,7 +381,7 @@ _FILE_HOLDS = {
     "File -DEFINES-> every symbol (Java/Go/Rust/C++)":
         "(f)-[:DEFINES]->(cls), (cls)-[:DEFINED_IN]->(f), (f)-[:DEFINES]->(work), (f)-[:DEFINES]->(other)",
     "the class -DEFINED_IN-> File (Kotlin/PHP/Ruby/Swift/C#)": "(cls)-[:DEFINED_IN]->(f)",
-    "a Module -HAS_CLASS-> the class (Python)": "(f)-[:HAS_CLASS]->(cls)",
+    "a Module -HAS_TYPE-> the class (Python)": "(f)-[:HAS_TYPE]->(cls)",
 }
 
 
@@ -449,3 +475,62 @@ def test_impact_of_diff_keeps_dot_separated_ids_in_their_project(tmp_path):
     ))
     report = impact_of_diff(g, {"svc.cpp": [(6, 6)]})
     assert report["impact"]["cross_service_consumers"] == ["cpp://billing"]
+
+def test_impact_of_diff_is_unchanged_when_the_changed_ids_are_chunked(graph, monkeypatch):
+    # #975: the reverse-dependency reads run in id slices; per-slice DISTINCT/LIMIT and the
+    # changed-id exclusion are applied in Python, so slicing must not change the report.
+    diff = {"orders/db.py": [(10, 12)], "orders/svc.py": [(20, 55)]}
+    whole = impact_of_diff(graph, diff)
+    monkeypatch.setattr(graph_client, "_LIST_CHUNK", 1)
+    sliced = impact_of_diff(graph, diff)
+    assert sorted(a["id"] for a in sliced["impact"]["affected"]) == sorted(a["id"] for a in whole["impact"]["affected"])
+    assert sliced["impact"]["direct_callers"] == whole["impact"]["direct_callers"]
+    assert sliced["impact"]["api_endpoints_reached"] == whole["impact"]["api_endpoints_reached"]
+    # the changed symbols never appear as their own dependents
+    changed = {s["id"] for s in sliced["changed_symbols"]}
+    assert len(changed) == 3 and not changed & {a["id"] for a in sliced["impact"]["affected"]}
+    # truncation still trips when the cap is below the true blast radius
+    assert impact_of_diff(graph, diff, limit=1)["truncated"] is True
+
+
+def test_each_slice_cap_is_bounded_by_one_slice_not_the_whole_diff(graph, monkeypatch):
+    # room for the changed symbols the exclusion drops is at most one slice's worth: a cap that grew
+    # with the whole changed set would let every slice of a huge diff return a repo-sized result
+    changed = [{"id": f"p/c{i}", "name": f"c{i}", "kind": "Function"} for i in range(10)]
+    monkeypatch.setattr("auryn.core.impact._map_diff", lambda g, ch, projects, repo: (changed, set(ch), {}))
+    monkeypatch.setattr(graph_client, "_LIST_CHUNK", 2)
+    caps = []
+    real = graph_client.ro_rows_each
+    monkeypatch.setattr("auryn.core.impact.ro_rows_each",
+                        lambda r, q, ps: (caps.extend(p["lim"] for p in ps), real(r, q, ps))[1])
+    impact_of_diff(graph, {"p/x.py": [(1, 2)]}, limit=5)
+    assert caps and set(caps) == {5 + 1 + 2}
+
+
+def test_truncation_counts_distinct_dependent_ids(graph, monkeypatch):
+    # Two nodes may share an id under different labels. The cap must count distinct ids, or same-id
+    # rows (and the changed symbol calling itself) use it up and a real extra caller goes unreported.
+    graph.query(
+        "CREATE (c:Function:Entity {id: 'p/c', name: 'c'}), (c)-[:CALLS]->(c), "
+        "(:Function:Entity {id: 'p/d', name: 'd'})-[:CALLS]->(c), "
+        "(:Method:Entity {id: 'p/d', name: 'd2'})-[:CALLS]->(c), "
+        "(:Module:Entity {id: 'p/d', name: 'd3'})-[:CALLS]->(c), "
+        "(:Class:Entity {id: 'p/d', name: 'd4'})-[:CALLS]->(c), "
+        "(:Function:Entity {id: 'p/e', name: 'e'})-[:CALLS]->(c)")
+    monkeypatch.setattr("auryn.core.impact._map_diff",
+                        lambda g, changed, projects, repo: ([{"id": "p/c", "name": "c", "kind": "Function"}], set(changed), {}))
+    report = impact_of_diff(graph, {"p/x.py": [(1, 2)]}, limit=1)
+    assert report["truncated"] is True                         # d and e both depend on c; the cap is 1
+    assert len(report["impact"]["affected"]) == 1
+
+
+def test_a_dependent_is_reported_with_its_own_name_and_kind(graph, monkeypatch):
+    # A node that shares a dependent's id but doesn't depend on the change must not lend it its name/kind.
+    graph.query(
+        "CREATE (c:Function:Entity {id: 'p/c', name: 'c'}), "
+        "(:Module:Entity {id: 'p/x', name: 'unrelated_module'}), "
+        "(:Method:Entity {id: 'p/x', name: 'caller'})-[:CALLS]->(c)")
+    monkeypatch.setattr("auryn.core.impact._map_diff",
+                        lambda g, changed, projects, repo: ([{"id": "p/c", "name": "c", "kind": "Function"}], set(changed), {}))
+    (dep,) = impact_of_diff(graph, {"p/x.py": [(1, 2)]})["impact"]["affected"]
+    assert (dep["id"], dep["name"], dep["kind"]) == ("p/x", "caller", "Method")

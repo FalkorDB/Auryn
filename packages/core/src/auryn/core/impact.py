@@ -28,8 +28,15 @@ import re
 import subprocess
 from pathlib import Path
 
-from auryn.core.graph_client import semantic_label
-from auryn.core.graph_client import GraphWriter
+from auryn.core import graph_client
+from auryn.core.graph_client import (
+    SHARED_NODE_LABEL,
+    GraphWriter,
+    list_slices,
+    ro_rows_chunked,
+    ro_rows_each,
+    semantic_label,
+)
 from auryn.core.graph_queries import DEFAULT_IMPACT_EDGE_TYPES
 
 _HUNK = re.compile(r"^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
@@ -40,7 +47,7 @@ _DEFAULT_LIMIT = 500
 _CALLABLE_KINDS = frozenset({"Function", "Method", "Procedure", "Constructor", "Routine"})
 """Kinds whose span is a body of code. A change inside one is its own change, never its type's."""
 
-_MEMBER_EDGES = "HAS_METHOD|HAS_FUNCTION|HAS_PROCEDURE|HAS_CLASS|HAS_TYPE|HAS_NESTED_TYPE"
+_MEMBER_EDGES = "HAS_METHOD|HAS_FUNCTION|HAS_PROCEDURE|HAS_TYPE|HAS_NESTED_TYPE"
 """Edges from a type to what it declares in its own body (a method, a nested type)."""
 
 _ROUTE_PARAM = re.compile(r"\{[^}]*\}")
@@ -52,6 +59,34 @@ def _strip_ab(path: str) -> str | None:
     if path == "/dev/null":
         return None
     return path[2:] if path.startswith(("a/", "b/")) else path
+
+
+_C_ESCAPES = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, '"': 34, "\\": 92}
+
+
+def diff_header_path(raw: str) -> str | None:
+    """The path of a `--- ` / `+++ ` header (the text after that prefix), repo-relative, or None
+    for /dev/null. git quotes a path holding non-ASCII or control characters C-style
+    (`"b/caf\\303\\251.py"`) and ends one holding a space with a tab (`b/test space.py\\t`); a
+    plain `diff -u` puts a tab and a timestamp there."""
+    if not raw.startswith('"'):
+        return _strip_ab(raw.split("\t", 1)[0].rstrip("\r"))
+    out, i = bytearray(), 1
+    while i < len(raw) and raw[i] != '"':
+        ch = raw[i]
+        if ch == "\\" and i + 1 < len(raw):
+            octal = raw[i + 1:i + 4]
+            if len(octal) == 3 and all(c in "01234567" for c in octal):
+                out.append(int(octal, 8) & 0xFF)
+                i += 4
+                continue
+            if raw[i + 1] in _C_ESCAPES:
+                out.append(_C_ESCAPES[raw[i + 1]])
+                i += 2
+                continue
+        out += ch.encode("utf-8")
+        i += 1
+    return _strip_ab(out.decode("utf-8", errors="replace"))
 
 
 def parse_unified_diff(text: str) -> tuple[dict[str, list[tuple[int, int]]], list[str]]:
@@ -102,9 +137,9 @@ def parse_unified_diff(text: str) -> tuple[dict[str, list[tuple[int, int]]], lis
             if body:
                 continue
         if line.startswith("--- "):
-            old_path = _strip_ab(line[4:].strip())
+            old_path = diff_header_path(line[4:])
         elif line.startswith("+++ "):
-            new_path = _strip_ab(line[4:].strip())
+            new_path = diff_header_path(line[4:])
             if new_path is None and old_path is not None:  # +++ /dev/null -> file deleted
                 deleted.append(old_path)
         elif line.startswith("@@"):
@@ -146,6 +181,13 @@ def git_diff(repo_dir: str, base: str | None = None, head: str | None = None, *,
         cmd += ["--staged"]
     else:
         cmd += ["HEAD"]
+    # `base`/`head` come from the caller (the impact_of_diff MCP tool, --base/--head). One that
+    # starts with `-` would run as a git option (`--output=<file>` overwrites that file), so it is
+    # refused here the way git refuses any other bad revision. Checked in Python rather than with
+    # git's `--end-of-options`: that flag needs git 2.24, and this must hold on any git.
+    for rev in (base, head):
+        if rev and rev.startswith("-"):
+            raise subprocess.CalledProcessError(129, cmd, stderr=f"fatal: bad revision '{rev}'")
     return subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
 
 
@@ -252,7 +294,7 @@ def _file_symbols(graph, path: str) -> list[dict]:
         # (a) file_path directly on the symbol (C/C++/TS)
         "MATCH (n) WHERE n.file_path = $p",
         # (b) symbol under a Module/File container (Python, PL/SQL)
-        "MATCH (m)-[:HAS_FUNCTION|HAS_CLASS|HAS_METHOD|HAS_PROCEDURE|HAS_TYPE]->(n) "
+        "MATCH (m)-[:HAS_FUNCTION|HAS_METHOD|HAS_PROCEDURE|HAS_TYPE]->(n) "
         "WHERE (m.file_path = $p OR m.path = $p)",
         # (c) a type -> its File via DEFINED_IN (Java/Kotlin/C#/Go/Rust/PHP/Ruby/Swift)
         "MATCH (n)-[:DEFINED_IN]->(f) WHERE (f.path = $p OR f.file_path = $p)",
@@ -372,19 +414,47 @@ def impact_of_diff(
     base_projects = {_project_of(i, pids) for i in changed_ids}
     pattern = "|".join(DEFAULT_IMPACT_EDGE_TYPES)  # edge types are our own constants -> safe to interpolate
 
-    all_rows = graph.ro_query(
-        f"MATCH (dep)-[:{pattern}*1..{max_depth}]->(c) WHERE c.id IN $ids AND NOT dep.id IN $ids "
-        "RETURN DISTINCT dep.id, dep.name, " + semantic_label("dep") + " LIMIT $lim",
-        {"ids": changed_ids, "lim": limit + 1},
-    ).result_set
-    truncated = len(all_rows) > limit
+    # #975: start from the changed symbols' :Entity id index (chunked `c.id IN $ids` seeks) and walk to
+    # their dependents; the `NOT dep.id IN $ids` exclusion and the cross-slice dedupe are applied here,
+    # since a membership test per traversed row is list-sized. Rows are distinct dependent NODES, each
+    # with its own name and label. Two nodes can share an id under different labels, so a slice's rows
+    # can hold fewer ids than rows: a slice that fills its cap may have stopped short, and counts as
+    # truncated. The cap is limit+1 plus room for changed symbols the exclusion drops, at most one
+    # slice's worth: room for every changed symbol would let each slice of a huge diff return a
+    # repo-sized result. A slice of mutually dependent changes may then fill its cap early; that is
+    # reported as truncated, never silently cut.
+    changed_set = set(changed_ids)
+    reader = graph if isinstance(graph, GraphWriter) else GraphWriter(graph)  # reads carry the query timeout
+    lim = limit + 1 + min(len(changed_ids), graph_client._LIST_CHUNK)
+    param_sets = [{**p, "slice": i} for i, p in enumerate(list_slices({"ids": changed_ids, "lim": lim}, "ids"))]
+    rows = ro_rows_each(
+        reader,
+        f"MATCH (c:{SHARED_NODE_LABEL}) WHERE c.id IN $ids "
+        f"MATCH (dep:{SHARED_NODE_LABEL})-[:{pattern}*1..{max_depth}]->(c) "
+        "WITH DISTINCT dep LIMIT $lim "
+        "RETURN dep.id, dep.name, " + semantic_label("dep") + ", $slice",
+        param_sets,
+    )
+    per_slice: dict = {}
+    seen: set = set()
+    all_rows = []
+    for nid, name, kind, slice_no in rows:
+        per_slice[slice_no] = per_slice.get(slice_no, 0) + 1
+        if nid not in changed_set and nid not in seen:
+            seen.add(nid)
+            all_rows.append((nid, name, kind))
+    truncated = len(all_rows) > limit or any(n >= lim for n in per_slice.values())
     all_rows = all_rows[:limit]
     direct_ids = {
         r[0]
-        for r in graph.ro_query(
-            f"MATCH (dep)-[:{pattern}]->(c) WHERE c.id IN $ids AND NOT dep.id IN $ids RETURN DISTINCT dep.id",
+        for r in ro_rows_chunked(
+            reader,
+            f"MATCH (c:{SHARED_NODE_LABEL}) WHERE c.id IN $ids "
+            f"MATCH (dep:{SHARED_NODE_LABEL})-[:{pattern}]->(c) RETURN DISTINCT dep.id",
             {"ids": changed_ids},
-        ).result_set
+            "ids",
+        )
+        if r[0] not in changed_set
     }
 
     affected = [
@@ -393,10 +463,13 @@ def impact_of_diff(
     ]
     affected_ids = [a["id"] for a in affected]
 
-    endpoints = _endpoint_names(graph.ro_query(
-        "MATCH (m)-[:EXPOSES_ENDPOINT]->(e) WHERE m.id IN $ids RETURN DISTINCT e.id, e.name",
+    endpoints = _endpoint_names(ro_rows_chunked(
+        reader,
+        f"MATCH (m:{SHARED_NODE_LABEL}) WHERE m.id IN $ids "
+        "MATCH (m)-[:EXPOSES_ENDPOINT]->(e) RETURN DISTINCT e.id, e.name",
         {"ids": affected_ids + changed_ids},
-    ).result_set)
+        "ids",
+    ))
     tests = sorted({a["name"] for a in affected if _looks_like_test(a["name"], a["id"])})
     cross = sorted({_project_of(i, pids) for i in affected_ids} - base_projects - {""})
 
