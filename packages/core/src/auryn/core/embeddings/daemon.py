@@ -147,7 +147,7 @@ def ensure_embed_daemon() -> bool:
     embed_dir().mkdir(parents=True, exist_ok=True)
     log = open(embed_log_path(), "ab")  # noqa: SIM115 -- handed to the detached child
     subprocess.Popen(
-        [sys.executable, "-m", "auryn", "embed-daemon"],
+        [sys.executable, "-P", "-m", "auryn", "embed-daemon"],
         stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True, close_fds=True,
     )
     logger.info("Spawned background embed daemon")
