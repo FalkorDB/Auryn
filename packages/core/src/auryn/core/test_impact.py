@@ -419,7 +419,7 @@ class _Writer:
             if self.error is None:
                 try:
                     _write(self.graph, *job)
-                except BaseException as e:  # noqa: BLE001 -- handed to the caller
+                except Exception as e:  # noqa: BLE001 -- handed to the caller
                     self.error = e
 
     def __exit__(self, *exc) -> None:

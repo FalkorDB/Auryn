@@ -141,6 +141,16 @@ def test_the_reader_says_when_there_is_nothing_to_report(tmp_path):
     assert res.returncode == 2 and not (tmp_path / "o.json").exists()
 
 
+def test_the_reader_leaves_paths_remapping_to_coverage_json(tmp_path):
+    """coverage.py remaps file names under [paths] (chained groups included) as it reports; the
+    data file alone doesn't hold every step, so the reader hands such a project to `coverage json`."""
+    data = _record(tmp_path)
+    (tmp_path / ".coveragerc").write_text("[paths]\nsrc =\n    pkg/\n    /elsewhere/pkg/\n")
+    res = subprocess.run([sys.executable, coverage_reader.__file__, str(data), str(tmp_path / "o.json"), "2"],
+                         cwd=tmp_path, env=_env(), capture_output=True, text=True)
+    assert res.returncode == 3 and not (tmp_path / "o.json").exists()
+
+
 def _collect(tmp_path, monkeypatch, reader=None):
     """`collect` on PROJECT, the coverage commands it ran, with `reader` in place of Auryn's."""
     if reader is not None:

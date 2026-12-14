@@ -19,7 +19,7 @@ file tracers), as `coverage json` would. Hence plain Python with no Auryn import
 Exit 0: OUT holds {"auryn_contexts": 1, "contexts": [name, ...], "files": [[path, [[lines,
 [context index, ...]], ...]], ...]}, `path` as `coverage json` names the file. Exit 2: nothing to
 report (as `coverage json` fails then). Exit 3: this coverage.py can't be read this way (too old,
-an API moved) -- the caller falls back to `coverage json`.
+an API moved) or a [paths] remapping is configured -- the caller falls back to `coverage json`.
 """
 
 from __future__ import annotations
@@ -116,6 +116,11 @@ def main(argv: list[str]) -> int:
     data_file, dest, jobs = argv[0], argv[1], int(argv[2]) if len(argv) > 2 else 0
     try:
         _setup(data_file)
+        if _cov.config.paths:
+            # [paths] remapping: the report remaps file names (chained groups too) in steps the data
+            # file alone doesn't hold -- let `coverage json` do it rather than report a stale name
+            print("auryn: [paths] remapping is configured; using coverage json", file=sys.stderr)
+            return 3
         files = sorted(_cov.get_data().measured_files())
         jobs = min(jobs or os.cpu_count() or 1, len(files))
         if jobs > 1 and len(files) >= 20:
