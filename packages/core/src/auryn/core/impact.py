@@ -284,6 +284,23 @@ def impact_of_diff(
         }
     )
     tests = sorted({a["name"] for a in affected if _looks_like_test(a["name"], a["id"])})
+    # Measured coverage (#1029): the tests a coverage run saw execute each changed symbol, recorded as
+    # `(test)-[:COVERS]->(symbol)` by `auryn coverage ingest`, named by their runner ids (`test_ids`,
+    # what `tests-for` prints), else by name. Aggregated in the query -- one row per changed symbol,
+    # never one per test -- so a function every test runs can't overflow the server's result-size cap.
+    by_symbol: dict[str, set[str]] = {}
+    for cid, runner_ids in ro_rows_chunked(
+        reader,
+        f"MATCH (c:{SHARED_NODE_LABEL}) WHERE c.id IN $ids "
+        f"MATCH (t:{SHARED_NODE_LABEL})-[:COVERS]->(c) "
+        "UNWIND coalesce(t.test_ids, [t.name]) AS rid "
+        "RETURN c.id, collect(DISTINCT rid)",
+        {"ids": changed_ids},
+        "ids",
+    ):
+        by_symbol.setdefault(cid, set()).update(str(r) for r in runner_ids or () if r)
+    tests_by_symbol = {cid: sorted(rids) for cid, rids in sorted(by_symbol.items()) if rids}
+    tests_measured = sorted(set().union(*tests_by_symbol.values()))
     cross = sorted({_project_of(i) for i in affected_ids} - base_projects - {""})
 
     flags: list[str] = []
@@ -291,7 +308,7 @@ def impact_of_diff(
         flags.append(f"cross-service: change reaches {len(cross)} other service(s): {', '.join(cross)}")
     if endpoints:
         flags.append(f"reaches {len(endpoints)} API endpoint(s)")
-    if affected_ids and not tests:
+    if affected_ids and not (tests or tests_measured):
         flags.append("no test coverage found on the blast radius")
     if truncated:
         flags.append(f"blast radius exceeded {limit} nodes -- report truncated")
@@ -305,12 +322,40 @@ def impact_of_diff(
             "transitive": sorted(a["name"] for a in affected if not a["direct"]),
             "api_endpoints_reached": endpoints,
             "tests_covering": tests,
+            "tests_covering_measured": tests_measured,
+            "tests_covering_by_symbol": tests_by_symbol,
             "cross_service_consumers": cross,
             "affected": affected,  # full list with ids -> pivot via who_calls/get_context
         },
         "flags": flags,
         "truncated": truncated,
     }
+
+
+MEASURED_TESTS_PER_SYMBOL = 20  # covering-test ids an agent-facing answer lists per changed symbol
+
+
+def cap_measured_tests(report: dict, per_symbol: int = MEASURED_TESTS_PER_SYMBOL) -> dict:
+    """`report` (an impact_of_diff report) with its measured coverage cut to fit an agent's context:
+    a function the whole suite runs has every test id of the suite. Each changed symbol keeps its
+    count and at most `per_symbol` ids (`{"count", "tests"}`); `tests_covering_measured` keeps the
+    union of those, with `tests_covering_measured_count` the real total, and a `tests_covering_truncated`
+    note says how to ask for every id (`tests_per_symbol=0`). A report under the cap only gains the counts.
+    The CLI and the Python API keep the full lists; this is for the MCP answer."""
+    imp = report.get("impact") or {}
+    by_symbol = imp.get("tests_covering_by_symbol")
+    if not isinstance(by_symbol, dict):
+        return report
+    measured = imp.get("tests_covering_measured") or []
+    capped = {sid: {"count": len(tests), "tests": tests[:per_symbol]} for sid, tests in by_symbol.items()}
+    cut = any(len(tests) > per_symbol for tests in by_symbol.values())
+    out_imp = {**imp, "tests_covering_by_symbol": capped, "tests_covering_measured_count": len(measured)}
+    if cut:
+        out_imp["tests_covering_measured"] = sorted({t for c in capped.values() for t in c["tests"]})
+        out_imp["tests_covering_truncated"] = (
+            f"at most {per_symbol} covering tests listed per symbol (see each symbol's count); "
+            "call again with tests_per_symbol=0 for every id")
+    return {**report, "impact": out_imp}
 
 
 def _empty_impact() -> dict:
@@ -320,6 +365,8 @@ def _empty_impact() -> dict:
         "transitive": [],
         "api_endpoints_reached": [],
         "tests_covering": [],
+        "tests_covering_measured": [],
+        "tests_covering_by_symbol": {},
         "cross_service_consumers": [],
         "affected": [],
     }
