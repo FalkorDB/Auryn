@@ -335,13 +335,13 @@ def test_impact_of_diff_maps_a_php_method_through_its_class(tmp_path):
     g = connect_client(cfg).select_graph(cfg.graph_name)
     g.query(
         "CREATE "
-        "(f:File {id:'php://app/file/src/Connection.php', path:'src/Connection.php'}),"
-        "(c:Class {id:'php://app/class/App\\\\Connection', name:'Connection', line_start:5, line_end:60}),"
-        "(run:Method {id:'php://app/method/App\\\\Connection::run', name:'run', line_start:10, line_end:20}),"
-        "(log:Method {id:'php://app/method/App\\\\Connection::logQuery', name:'logQuery', line_start:30, line_end:40}),"
-        "(g2:File {id:'php://app/file/src/Builder.php', path:'src/Builder.php'}),"
-        "(b:Class {id:'php://app/class/App\\\\Builder', name:'Builder', line_start:3, line_end:50}),"
-        "(get:Method {id:'php://app/method/App\\\\Builder::get', name:'get', line_start:8, line_end:15}) "
+        "(f:File:Entity {id:'php://app/file/src/Connection.php', path:'src/Connection.php'}),"
+        "(c:Class:Entity {id:'php://app/class/App\\\\Connection', name:'Connection', line_start:5, line_end:60}),"
+        "(run:Method:Entity {id:'php://app/method/App\\\\Connection::run', name:'run', line_start:10, line_end:20}),"
+        "(log:Method:Entity {id:'php://app/method/App\\\\Connection::logQuery', name:'logQuery', line_start:30, line_end:40}),"
+        "(g2:File:Entity {id:'php://app/file/src/Builder.php', path:'src/Builder.php'}),"
+        "(b:Class:Entity {id:'php://app/class/App\\\\Builder', name:'Builder', line_start:3, line_end:50}),"
+        "(get:Method:Entity {id:'php://app/method/App\\\\Builder::get', name:'get', line_start:8, line_end:15}) "
         "CREATE (c)-[:DEFINED_IN]->(f), (c)-[:HAS_METHOD]->(run), (c)-[:HAS_METHOD]->(log),"
         "(b)-[:DEFINED_IN]->(g2), (b)-[:HAS_METHOD]->(get), (get)-[:CALLS]->(run)"
     )
@@ -352,18 +352,23 @@ def test_impact_of_diff_maps_a_php_method_through_its_class(tmp_path):
     assert "get" in report["impact"]["direct_callers"]
 
 
-def test_a_method_in_another_file_than_its_type_is_not_mapped_by_line_numbers(tmp_path):
-    """A Go method can live in another file than its type; it carries its own DEFINED_IN. A change in
-    the type's file must not map it just because its line numbers overlap."""
+@pytest.mark.parametrize("own_link", ["DEFINES", "DEFINED_IN", "file_path"])
+def test_a_method_in_another_file_than_its_type_is_not_mapped_by_line_numbers(tmp_path, own_link):
+    """A Go/Rust/C++ method can live in another file than its type, and carries its own file link (Go
+    and Rust: `File-[:DEFINES]->Method`). A change in the type's file must not map it just because its
+    line numbers overlap -- only a method with NO file link of its own inherits its type's file."""
     cfg = FalkorDBConfig(embedded=True, db_path=str(tmp_path / "go.db"), graph_name="go")
     g = connect_client(cfg).select_graph(cfg.graph_name)
+    link = {"DEFINES": ", (b)-[:DEFINES]->(m)", "DEFINED_IN": ", (m)-[:DEFINED_IN]->(b)",
+            "file_path": ""}[own_link]  # file_path: the property below, no edge
+    fp = ", file_path:'pkg/ops.go'" if own_link == "file_path" else ""
     g.query(
         "CREATE "
         "(a:File {id:'go://m/file/pkg/types.go', path:'pkg/types.go'}),"
         "(b:File {id:'go://m/file/pkg/ops.go', path:'pkg/ops.go'}),"
         "(t:Struct {id:'go://m/package/pkg.struct.Store', name:'Store', line_start:5, line_end:9}),"
-        "(m:Method {id:'go://m/package/pkg.struct.Store.method.Put()', name:'Put', line_start:6, line_end:8}) "
-        "CREATE (t)-[:DEFINED_IN]->(a), (m)-[:DEFINED_IN]->(b), (t)-[:HAS_METHOD]->(m)"
+        f"(m:Method {{id:'go://m/package/pkg.struct.Store.method.Put()', name:'Put', line_start:6, line_end:8{fp}}}) "
+        f"CREATE (t)-[:DEFINED_IN]->(a), (a)-[:DEFINES]->(t), (t)-[:HAS_METHOD]->(m){link}"
     )
     syms, _ = symbols_in_ranges(g, {"pkg/types.go": [(6, 7)]})
     assert {s["name"] for s in syms} == {"Store"}

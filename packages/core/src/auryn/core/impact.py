@@ -9,11 +9,11 @@ Turns a git diff into a blast-radius report:
 
 Reuses the same edge set as graph_queries.impact_of and the graph's existing `line_start`/
 `line_end` + cross-repo id-prefix convention; only the diff->symbol mapping and report assembly
-are new. The symbol mapping handles the ways ingestors attach a file to a symbol: a
+are new. The symbol mapping handles the five ways ingestors attach a file to a symbol: a
 `file_path` on the symbol itself (C/C++/TS), a containing `Module`/`File` via `HAS_*` (Python,
 PL/SQL), an incoming `DEFINED_IN` (Go/Java/Rust/PHP types), an outgoing `DEFINES` from the
-File (Go/Java/Rust functions and methods), or a `DEFINED_IN` on the type that holds the method
-(PHP methods).
+File (Go/Java/Rust functions and methods), or -- for a method with no file link of its own --
+the `DEFINED_IN` of the type that holds it (PHP methods).
 """
 
 from __future__ import annotations
@@ -150,7 +150,7 @@ def _project_of(node_id: str) -> str:
 
 def symbols_in_ranges(graph, changed: dict[str, list[tuple[int, int]]]) -> tuple[list[dict], set[str]]:
     """(symbols, mapped_paths): graph symbols whose source span overlaps any changed line range
-    (deduped), and the set of diff paths that produced at least one symbol. Covers the four
+    (deduped), and the set of diff paths that produced at least one symbol. Covers the five
     file<->symbol attachments used across ingestors (see module docstring); a path that yields
     nothing (config/docs, or an unindexed file) is absent from `mapped_paths`."""
     found: dict[str, dict] = {}
@@ -172,11 +172,13 @@ def symbols_in_ranges(graph, changed: dict[str, list[tuple[int, int]]]) -> tuple
                 # (d) File -> symbol via DEFINES (Go/Rust/Java functions and methods)
                 "MATCH (f)-[:DEFINES]->(n) WHERE (f.path = $p OR f.file_path = $p) "
                 "AND n.line_start <= $hi AND n.line_end >= $lo RETURN n.id, n.name, " + semantic_label("n"),
-                # (e) a method with no file link of its own, under a type DEFINED_IN the File (PHP:
-                # only the class carries the link). A method that has its own link is left to (a)/(c):
-                # a Go method can sit in another file than its type.
+                # (e) a method with NO file link of its own, under a type DEFINED_IN the File (PHP: only
+                # the class carries the link). A method with any own link -- `file_path`, `DEFINED_IN` or
+                # an incoming `DEFINES` -- is left to (a)/(c)/(d): a Go/Rust/C++ method can sit in another
+                # file than its type, and its line numbers say nothing about the type's file.
                 "MATCH (o)-[:DEFINED_IN]->(f) WHERE (f.path = $p OR f.file_path = $p) "
                 "MATCH (o)-[:HAS_METHOD]->(n) WHERE n.file_path IS NULL AND NOT (n)-[:DEFINED_IN]->() "
+                "AND NOT ()-[:DEFINES]->(n) "
                 "AND n.line_start <= $hi AND n.line_end >= $lo RETURN n.id, n.name, " + semantic_label("n"),
             ):
                 for nid, name, kind in graph.ro_query(q, params).result_set:

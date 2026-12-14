@@ -197,6 +197,12 @@ All notable changes to Auryn are documented here. The format is based on
   `mcp__auryn__*` after `auryn install` and `mcp__plugin_auryn_auryn__*` from the plugin.
 
 ### Fixed
+- **`impact_of_diff`: a change inside a PHP method maps to that method, not only its class.** A PHP
+  method has no file link of its own (only its class is `DEFINED_IN` the file), so the diff-to-symbol
+  mapping found the class and its callers but never the changed method or the method's callers. A
+  method with no file link of its own now takes its type's file; a method with any link of its own
+  (`file_path`, `DEFINED_IN`, or a file's `DEFINES` -- a Go/Rust/C++ method in another file than its
+  type) is still mapped only from its own file.
 - **No false "schema changed" warning on a fresh machine.** A shared graph now carries the
   schema version it was built under, and an ingest warns only when *that graph* is older,
   naming it. Before, the check used the machine's own stamp, so every fresh CI runner warned
