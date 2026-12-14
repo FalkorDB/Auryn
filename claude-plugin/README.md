@@ -1,6 +1,6 @@
 # Auryn plugin for Claude Code
 
-Auryn indexes your repository into a code graph and gives Claude Code tools that answer structural questions in a few calls: where a symbol is defined, who calls it, what it calls, what breaks if it changes, and how an endpoint runs end to end. Claude uses the graph instead of grepping and reading whole files.
+Auryn indexes your repository into a codegraph and gives Claude Code tools that answer structural questions in a few calls: where a symbol is defined, who calls it, what it calls, what breaks if it changes, and how an endpoint runs end to end. Claude uses the graph instead of grepping and reading whole files.
 
 The plugin contains two things:
 
