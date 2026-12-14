@@ -676,3 +676,23 @@ def test_hook_fires_on_commit(tmp_path):
             break
         time.sleep(0.05)
     assert sentinel.exists(), "post-commit hook did not run the resync command"
+
+
+def test_forget_hands_the_post_hooks_only_the_forgotten_projects_folders(tmp_path, monkeypatch):
+    """`forget /path/A --project B`: A's folder is not B's source, so the post hooks must not get it
+    (they would drop A's declarations); B's own registered folder is passed."""
+    from types import SimpleNamespace
+
+    from auryn.cli import _forgotten_roots
+
+    monkeypatch.setenv("AURYN_HOME", str(tmp_path / "home"))
+    a, b = tmp_path / "A", tmp_path / "B"
+    a.mkdir()
+    b.mkdir()
+    app_config.register_repo(app_config.RepoRegistration(local_dir=str(a), graph_name="g", project_name="A"))
+    app_config.register_repo(app_config.RepoRegistration(local_dir=str(b), graph_name="g", project_name="B"))
+    plan = SimpleNamespace(mode="project", project_name="B", graph_name="g")
+    assert _forgotten_roots([str(a)], plan) == []
+    assert _forgotten_roots([str(b)], plan) == [str(b)]
+    assert _forgotten_roots([str(tmp_path / "unregistered")], plan) == []
+    assert _forgotten_roots([str(a)], SimpleNamespace(mode="drop_graph", project_name=None, graph_name="g")) == [str(a)]

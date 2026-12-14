@@ -1562,7 +1562,7 @@ def forget(path, graph_opt, project, host, port, username, password, ssl, yes, d
         return
     local_dirs = _unhook_repo(path, graph_opt, plan)
     try:
-        lifecycle.execute_forget(client, plan, source_roots=local_dirs)
+        lifecycle.execute_forget(client, plan, source_roots=_forgotten_roots(local_dirs, plan))
     except Exception:
         for local_dir in local_dirs:  # still registered, but no longer resynced on commit
             click.echo(f"The resync hooks of {local_dir} are already removed -- run `auryn forget` again "
@@ -1571,6 +1571,22 @@ def forget(path, graph_opt, project, host, port, username, password, ssl, yes, d
     for local_dir in local_dirs:
         unregister_repo(local_dir)
     click.echo(f"Forgot {target}.")
+
+
+def _forgotten_roots(local_dirs, plan) -> list[str]:
+    """The checkout folders that are the forgotten project's own source: only a folder registered
+    to that very project. `forget /path/A --project B` must not hand A's folder to the post hooks,
+    which would drop A's declarations; an unknown folder leaves its declarations behind instead."""
+    from auryn.core import app_config
+
+    if plan.mode == "drop_graph":
+        return list(local_dirs)
+    roots = []
+    for d in local_dirs:
+        reg = app_config.get_repo(d)
+        if reg is not None and app_config.registered_project_name(reg) == plan.project_name:
+            roots.append(d)
+    return roots
 
 
 def _unhook_repo(path, graph_opt, plan) -> list[str]:
