@@ -3,7 +3,7 @@
 Every command is also self-documenting: `auryn <command> --help` (or `python -m auryn
 <command> --help`). This page is the consolidated map of the whole surface.
 
-The commands fall into six groups:
+The commands fall into seven groups:
 
 | group | commands |
 |-------|----------|
@@ -13,6 +13,7 @@ The commands fall into six groups:
 | **Keep fresh** | `sync`, `watch` |
 | **Manage what's ingested** | `list`, `forget`, `stats` |
 | **Use the graph** | `mcp`, `view`, `embed`, `impact` |
+| **Agent hooks** | `hook session-start`, `hook pre-tool-use` |
 
 **Shared FalkorDB connection options** (on the connecting commands): `--host`, `--port`,
 `--username`, `--password`, `--ssl`, and (where a single graph is targeted) `--graph-name` (the
@@ -32,6 +33,9 @@ every detected agent (e.g. Claude Code).
 - `--trigger manual|commit|save` — how the graph is kept fresh after an edit (prompted if omitted).
 - `--git-info on|off` — collect local Git history and public GitHub metadata after ingestion
   (prompted if omitted; defaults to the saved setting, else off).
+- `--include-deps on|off` — machine-wide default: also ingest dependency source (vendor,
+  `node_modules`, …) on every ingest and resync (default: the saved setting, off). Makes graphs much larger.
+- `--agents-md/--no-agents-md` — also write an Auryn block into `~/AGENTS.md` (off by default).
 - `-y/--yes` — non-interactive (local backend unless `--backend` is given; an omitted `--trigger`
   or `--git-info` keeps the saved setting).
 
@@ -56,9 +60,9 @@ Stop the local bundled FalkorDB daemon if running (no-op for a remote backend).
 Two families:
 
 - **`ingest` / `quickstart`** — the multi-language endpoint. Auto-detects and ingests **every
-  supported language** under a source in one pass. This is how the tree-sitter languages
-  (Python, C, C++, C#, Java, Go, Rust, PHP, Julia, TypeScript/JS) are ingested — they have no
-  standalone command; they're detected by file suffix.
+  supported language** under a source in one pass. This is how the file-based languages
+  (Python, TypeScript/JS, C#, Java, Kotlin, C, C++, CUDA, Go, Rust, PHP, Julia, Ruby, Swift, Bash,
+  Lean 4, PL/SQL) are ingested — they have no standalone command; they're detected by file suffix.
 - **`run <ingestor>` / `git-sync <ingestor>`** — a single named ingestor, for sources that aren't
   just "a directory of files": live databases, an Oracle export, or when you want one language in
   isolation. Registered ingestors: `sql`, `oracle`, `oraschema`, `plsql`, `csharp` (`run`) and
@@ -67,14 +71,25 @@ Two families:
 ### `ingest dir <path>`
 Ingest every supported file under a local directory, recursively (no git required). Re-running
 derives a precise delta.
+
+Options on the `ingest` group go **before** `dir`/`repo`: the connection options, `--graph-name`
+(default: one graph per repo/dir; set it to put several codebases in one graph), and
+`--include-deps/--no-include-deps` (override the install-wide dependency-source setting for this
+ingest), e.g. `auryn ingest --graph-name system dir .`. The options of `dir` itself:
+
 - `--project-name` (default: dir name), `--solution-name`.
 - `--trigger manual|commit|save` — resync trigger registered for this repo.
 - `--include-ext/--exclude-ext`, `--include-dir/--exclude-dir` — repeatable white/black-lists.
 - `--skip-hook/--only-hook` (repeatable) — per-run post-hook overrides (see [hooks](#hooks)):
   `--skip-hook` drops a hook for this run, `--only-hook` runs exactly those (ignoring disables).
-- `--deep inline|background|off` — deep semantic pass for two-phase languages (Python via Jedi,
-  C# via Roslyn): `inline` (fast then deep, default), `background` (query the fast graph
-  immediately), `off` (fast structural only — much quicker; no .NET SDK needed for C#).
+  `--force-hooks` runs the selected hooks even when nothing changed.
+- `--deep async|inline|background|off` — deep semantic pass for two-phase languages (Python via
+  Jedi, C# via Roslyn, Rust via rust-analyzer, TypeScript/JS, Go, Java and C++ via SCIP indexers,
+  Lean via `lake`): `async` (default: return on the fast graph and deepen in a detached daemon;
+  an explicit `--host` falls back to `inline`), `inline` (fast then deep, synchronous),
+  `background` (an in-process thread, for long-lived processes only), `off` (fast structural
+  only — much quicker; no .NET SDK needed for C#).
+- `--workers N` — parse-pool size (default: CPU count).
 
 Python's fast and deep passes use the same filtered file list, honoring the include/exclude
 options and, for local git working trees, `.gitignore`. Generated files and vendored directories
@@ -86,7 +101,7 @@ not executed. Invalid escape sequences in otherwise parseable Python files produ
 
 ### `ingest repo <repo_uri>`
 Like `ingest dir` but for a git repository — a remote URI is `git clone`d into the current
-directory first. Same `--project-name/--solution-name/--trigger/--include-*/--exclude-*/--deep`
+directory first. Same `--project-name/--solution-name/--trigger/--include-*/--exclude-*/--deep/--workers`
 options, plus `--ref` (branch/tag/commit; default: the repo's default branch).
 
 ### `quickstart [<path>]`
@@ -198,6 +213,11 @@ Delete an ingested repo from the graph — the counter to `ingest`. Give a `<pat
 would be deleted; `--yes` skips the prompt. (Cross-repo references into the removed repo demote to
 placeholders rather than vanish — ADR 0004.)
 
+After an upgrade that changes the graph schema for a language (1.0.0 did for Rust), the first
+`ingest` or `sync` names each graph that needs rebuilding, once. Auryn never deletes or rebuilds a
+graph by itself: `forget` the repo (same connection flags; `--project <name>` in a shared graph),
+then ingest it again with the filters you used.
+
 ### `stats`
 How an agent is using the code graph: MCP tool-call counts by operation, error rate, and result
 sizes — visibility into how well the graph is being used. Reads the local usage log only.
@@ -236,7 +256,17 @@ needed. To re-enable, export `ORT_DISABLE_TELEMETRY=0` yourself.
 range via `--base/--head`, or `--staged`), maps changed lines to graph symbols, and reports the
 reverse-dependency closure: direct + transitive callers, API endpoints reached, tests covering it,
 and cross-service consumers. `--json` for a PR bot; `--fail-on none|any|cross-service|endpoint`
-exits non-zero to gate a merge in CI. `--graph-name` + connection options.
+exits non-zero to gate a merge in CI. `--path` (repo to diff), `--max-depth` (default 4),
+`--graph-name` + connection options.
+
+---
+
+## Agent hooks
+
+### `hook session-start` / `hook pre-tool-use`
+Claude Code hooks that `auryn install` registers: at session start, a short note when the repo has
+a graph; on an agent's first text search for a symbol, a nudge toward the graph. Run by the agent,
+not by hand. (Not the same as the post-ingestion [`hooks`](#hooks).)
 
 ---
 
@@ -245,7 +275,7 @@ exits non-zero to gate a merge in CI. `--graph-name` + connection options.
 ```bash
 auryn install -y                       # local backend, register the MCP server
 auryn ingest dir .                     # ingest the current repo (all languages)
-auryn ingest dir . --graph-name system # …into a SHARED graph (cross-repo edges; see demo/multi-repo)
+auryn ingest --graph-name system dir . # …into a SHARED graph (cross-repo edges; see demo/multi-repo)
 auryn list                             # what's ingested
 auryn sync .                           # incremental resync after edits
 auryn stats --since 24h                # how the agent used the graph today

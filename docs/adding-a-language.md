@@ -182,7 +182,7 @@ class GitLanguage:
     file_suffixes: tuple[str, ...]
     excluded_dir_names: frozenset[str]
     sync: Callable[..., Any]
-    deep_sync: Callable[..., Any] | None = None   # optional second pass — see §9
+    deep_sync: Callable[..., Any] | None = None   # optional second pass — see §13
 ```
 
 ---
@@ -584,7 +584,7 @@ register_git_language(GitLanguage(
     language=LANGUAGE, file_suffixes=FILE_SUFFIXES,
     excluded_dir_names=EXCLUDED_DIR_NAMES,
     sync=_sync,            # fast: tree-sitter, queryable immediately
-    deep_sync=_deep_sync,  # deep: e.g. gopls / go-types, resolves what the fast pass couldn't
+    deep_sync=_deep_sync,  # deep: e.g. scip-go (go/types), resolves what the fast pass couldn't
 ))
 ```
 
@@ -594,8 +594,10 @@ ids, the deep pass is a pure delta over the fast one** — it adds the `IMPLEMEN
 resolves interface-dispatch calls, fills inferred types, and re-tags `CALLS` edges from
 `resolution="name"` to `"resolved"`/`"inferred"`. This is exactly how Python works today
 (stdlib `ast` fast pass → Jedi deep pass) and how C# runs Roslyn behind the tree-sitter
-fallback. Go/Rust/PHP/Julia ship the fast pass only; the deep pass is their planned future
-phase. **Ship the fast pass first** — it's independently valuable and the deep pass slots in
+fallback. Go, Rust, TypeScript, Java and C++ run a SCIP indexer (scip-go, rust-analyzer,
+scip-typescript, scip-java, scip-clang) whose index the shared `core.scip_resolve` turns into
+`CALLS`; a new language with a SCIP indexer only adds a runner. PHP/Julia ship the fast pass only.
+**Ship the fast pass first** — it's independently valuable and the deep pass slots in
 without touching it.
 
 ---
