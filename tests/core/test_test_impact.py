@@ -723,6 +723,10 @@ def test_one_lcov_file_with_test_names(tmp_path):
     f.write_text("TN:t::one\nSF:a.py\nDA:1,1\nend_of_record\nTN:\nSF:a.py\nDA:3,1\nend_of_record\n")
     with pytest.raises(ValueError, match="1 LCOV records carry no test name"):
         test_impact.read_lcov_tests(str(f), str(tmp_path))
+    # a record with no TN: line at all does not inherit the name of the record before it
+    f.write_text("TN:t::one\nSF:a.py\nDA:1,1\nend_of_record\nSF:a.py\nDA:3,1\nend_of_record\n")
+    with pytest.raises(ValueError, match="1 LCOV records carry no test name"):
+        test_impact.read_lcov_tests(str(f), str(tmp_path))
 
 
 def test_a_go_test_and_function_renamed_keep_their_coverage(graph, tmp_path):
@@ -767,3 +771,122 @@ def test_a_commit_resync_snapshots_only_the_changed_files_coverage(graph, tmp_pa
     ingest.ingest_repository(writer, str(root), project_name="proj", deep="off", embed="off", cache_root=cache)
     assert seen == [{"pkg/lib.py"}]
     assert _covers(graph) == before
+
+
+def test_test_data_and_build_files_are_not_documentation(graph, tmp_path):
+    """A `.txt` is not prose by its suffix: a fixture a test reads, `requirements.txt` and
+    `CMakeLists.txt` select tests; in a folder of tests or test data no suffix makes a file docs."""
+    root, _ = _repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    both = ["pkg/tests/test_lib.py::TestShapes::test_perimeter", "pkg/tests/test_lib.py::test_area"]
+    for path in ("pkg/tests/fixtures/expected.txt", "pkg/tests/data/notes.md", "pkg/tests/fixtures/LICENSE"):
+        assert sorted(test_impact.select_tests(graph, {path: [(1, 1)]}).tests) == both, path
+    for path in ("requirements.txt", "CMakeLists.txt"):
+        assert test_impact.select_tests(graph, {path: [(1, 1)]}).run_all == [path], path
+    for path in ("README.md", "docs/guide.txt", "docs/logo.png", "CHANGELOG", "pkg/README.txt", "notes.rst"):
+        sel = test_impact.select_tests(graph, {path: [(1, 1)]})
+        assert (sel.tests, sel.run_all) == ({}, []), path
+
+
+def test_a_go_build_directive_is_code_and_selects_its_package():
+    """`//go:build` decides whether the file is compiled at all: a change to it is not a comment,
+    and selects every test of the package (`BUILD_CONSTRAINTS`). An ordinary comment stays inert."""
+    old = {"p/x.go": "//go:build linux\n\npackage p\n\n// F does f.\nfunc F() {}\n"}
+    new = {"p/x.go": "//go:build windows\n\npackage p\n\n// F does g.\nfunc F() {}\n"}
+    diff = ("--- a/p/x.go\n+++ b/p/x.go\n@@ -1 +1 @@\n-//go:build linux\n+//go:build windows\n"
+            "@@ -5 +5 @@\n-// F does f.\n+// F does g.\n")
+    got = test_impact.code_changes(diff, old.get, new.get)
+    assert got == {"p/x.go": [(1, 1), test_impact.BUILD_CONSTRAINTS]}
+    plus = "--- a/p/x.go\n+++ b/p/x.go\n@@ -1 +1 @@\n-// +build linux\n+// +build windows\n"
+    assert test_impact.BUILD_CONSTRAINTS in test_impact.code_changes(plus, lambda p: None, lambda p: None)["p/x.go"]
+
+
+def test_a_go_build_constraint_change_selects_the_whole_package(graph, tmp_path):
+    root = tmp_path / "m"
+    root.mkdir()
+    (root / "go.mod").write_text("module example.com/m\n\ngo 1.22\n")
+    (root / "lib.go").write_text(GO_LIB)
+    (root / "lib_test.go").write_text(GO_TEST + "\nfunc TestOther(t *testing.T) {}\n")
+    (root / "plat.go").write_text("//go:build linux\n\npackage m\n\nfunc Plat() int {\n\treturn 1\n}\n")
+    repo = git.Repo.init(str(root), initial_branch="main")
+    with repo.config_writer() as cw:
+        cw.set_value("user", "name", "T"); cw.set_value("user", "email", "t@example.com")
+    _commit(repo, "init")
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, {".::TestArea": {"lib.go": {4, 8}}, ".::TestOther": {}})
+    sel = test_impact.select_tests(graph, {"plat.go": [(1, 1), test_impact.BUILD_CONSTRAINTS]})
+    assert sorted(sel.tests) == [".::TestArea", ".::TestOther"]
+
+
+def test_quoted_and_tab_terminated_diff_paths_are_read():
+    """git quotes a non-ASCII path C-style and ends one holding a space with a tab: both must name
+    the file, or its hunks are dropped."""
+    from auryn.core.impact import parse_unified_diff
+
+    diff = ('diff --git "a/caf\\303\\251.py" "b/caf\\303\\251.py"\n--- "a/caf\\303\\251.py"\n'
+            '+++ "b/caf\\303\\251.py"\n@@ -1 +1 @@\n-a = 1\n+a = 2\n'
+            "diff --git a/test space.py b/test space.py\n--- a/test space.py\t\n+++ b/test space.py\t\n"
+            "@@ -2 +2 @@\n-b = 1\n+b = 2\n")
+    assert parse_unified_diff(diff)[0] == {"café.py": [(1, 1)], "test space.py": [(2, 2)]}
+    assert test_impact.code_changes(diff, lambda p: None, lambda p: None) == {"café.py": [(1, 1)],
+                                                                            "test space.py": [(2, 2)]}
+
+
+def test_a_removed_line_that_starts_with_two_dashes_stays_in_its_hunk():
+    # a SQL/Lua `-- x` line removed reads `--- x`: it is no file header
+    diff = "--- a/q.lua\n+++ b/q.lua\n@@ -1,2 +1 @@\n--- a comment\n-x = 1\n+x = 2\n"
+    assert test_impact.code_changes(diff, lambda p: None, lambda p: None) == {"q.lua": [(1, 1)]}
+
+
+def test_a_shared_graph_selects_only_this_projects_tests(graph, tmp_path):
+    """Two repositories with the same paths in one graph: each one's coverage, selection and marks
+    stay its own (`project`)."""
+    root_a, _ = _repo(tmp_path / "a")
+    root_b, _ = _repo(tmp_path / "b")
+    ingest.ingest_directory(GraphWriter(graph), str(root_a), project_name="aa", deep="off", embed="off")
+    ingest.ingest_directory(GraphWriter(graph), str(root_b), project_name="bb", deep="off", embed="off")
+    rep = test_impact.ingest_coverage(graph, COVERAGE, project="aa")
+    assert (rep.nodes, rep.unresolved) == (2, [])  # without a project, every test is ambiguous
+    sel = test_impact.select_tests(graph, {"pkg/lib.py": [(2, 2)]}, project="bb")
+    assert sel.tests == {}  # b's helper: no coverage recorded for b
+    sel = test_impact.select_tests(graph, {"pkg/lib.py": [(2, 2)]}, project="aa")
+    assert list(sel.tests) == ["pkg/tests/test_lib.py::test_area"]
+    graph.query("MATCH (t:Entity) WHERE t.is_test = true SET t.last_failed = true")
+    assert test_impact.select_tests(graph, {}, project="bb").tests == {}  # a's failed tests are a's
+
+
+def test_the_last_tests_removal_is_still_reported_after_a_rename(graph, tmp_path):
+    """The only marked test is deleted; a later resync renames a function it ran. The removed-test
+    notice must survive that too, though no test is marked any more."""
+    root, repo = _repo(tmp_path)
+    _ingest(graph, root)
+    area = "pkg/tests/test_lib.py::test_area"
+    test_impact.ingest_coverage(graph, {area: COVERAGE[area]})
+    tests = root / "pkg" / "tests" / "test_lib.py"
+    tests.write_text(TESTS.replace("def test_area():\n    assert area(1, 2) == 4\n", ""))
+    _commit(repo, "delete the test")
+    _ingest(graph, root)
+    assert list(test_impact.select_tests(graph, {}).removed_tests) == [area]
+    lib = root / "pkg" / "lib.py"
+    lib.write_text(LIB.replace("def helper(x):", "def plus_one(x):").replace("helper(w)", "plus_one(w)"))
+    _commit(repo, "rename a function it ran")
+    _ingest(graph, root)
+    removed = test_impact.select_tests(graph, {}).removed_tests
+    assert sorted(f.rsplit(".", 1)[-1] for f in removed[area]) == ["area(w,h)", "plus_one(x)"]
+    # coverage ingested again: no longer waiting, and no `is_test = false` left behind
+    test_impact.ingest_coverage(graph, {}, complete=True)
+    assert graph.query("MATCH (n) WHERE n.is_test = false RETURN count(n)").result_set == [[0]]
+
+
+def test_the_snapshot_lifts_the_result_size_cap_first(graph, tmp_path, monkeypatch):
+    """After a server restart the cap is back at its default, and the snapshot runs before the
+    ingest's setup_schema: it lifts it itself -- but not on a sync with nothing to rebuild."""
+    root, _ = _repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    calls = []
+    monkeypatch.setattr(test_impact, "lift_resultset_cap", lambda g: calls.append(g))
+    test_impact.snapshot_coverage(graph, set())
+    assert calls == []
+    assert test_impact.snapshot_coverage(graph, {"pkg/lib.py"}).edges and calls == [graph]

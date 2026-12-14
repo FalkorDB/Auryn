@@ -45,6 +45,7 @@ from dataclasses import dataclass, field
 
 from redis.exceptions import ResponseError
 
+from auryn.core.graph_client import lift_resultset_cap
 from auryn.core.impact import symbols_in_ranges
 
 COVERS = "COVERS"
@@ -52,9 +53,16 @@ _FULL = (1, 10**9)
 _WRITE_BATCH = 2000
 _STATIC_DEPTH = 8  # CALLS hops searched back from a changed function no test covers
 
-# Paths whose change cannot change a test's outcome.
-_DOC_SUFFIXES = (".md", ".rst", ".txt", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".pdf")
-_DOC_DIRS = ("doc/", "docs/")
+# Paths whose change cannot change a test's outcome: prose, by its suffix (not `.txt`: a
+# `requirements.txt`, a `CMakeLists.txt`, test data) or its name, and anything in the top-level
+# documentation folder -- never in a folder of tests or test data, which a test may read whatever
+# its suffix.
+_DOC_SUFFIXES = (".md", ".rst", ".adoc")
+_DOC_DIRS = ("doc", "docs")
+_DOC_NAME = re.compile(r"^(README|CHANGELOG|CHANGES|HISTORY|NEWS|CONTRIBUTING|CODE_OF_CONDUCT|SECURITY"
+                       r"|SUPPORT|MAINTAINERS)([.-].*)?$", re.IGNORECASE)
+_DATA_DIRS = frozenset({"test", "tests", "testing", "testdata", "test_data", "fixtures", "__fixtures__",
+                        "data", "snapshots", "__snapshots__", "golden", "goldens", "resources", "samples"})
 # Files read by git, licensing and linters/formatters, never by a test run.
 _NON_CODE_NAME = re.compile(
     r"^(LICEN[CS]E|COPYING|NOTICE|AUTHORS|CODEOWNERS)([.-].*)?$"
@@ -80,9 +88,18 @@ class Span:
     receiver: str | None
 
 
-def callable_spans(graph) -> dict[str, list[Span]]:
+def in_project(node_id: str | None, project: str | None) -> bool:
+    """Whether a node belongs to `project` (None: any). Ids are `scheme://<project>/...`; in a graph
+    shared by several repositories, two can hold the same repo-relative paths."""
+    if project is None or not node_id or "://" not in node_id:
+        return True
+    return node_id.split("://", 1)[1].split("/", 1)[0] == project
+
+
+def callable_spans(graph, project: str | None = None) -> dict[str, list[Span]]:
     """Every Function/Method with a source span, grouped by repo-relative file path, through the
-    four ways ingestors attach a symbol to its file (see impact.symbols_in_ranges)."""
+    four ways ingestors attach a symbol to its file (see impact.symbols_in_ranges). `project`: only
+    that project's (a graph shared by several repositories)."""
     ret = "n.id, n.name, {path}, n.line_start, n.line_end, n.qualified_name, n.receiver_type"
     queries = (
         "MATCH (n) WHERE (n:Function OR n:Method) AND n.file_path IS NOT NULL AND n.line_start > 0 "
@@ -98,7 +115,7 @@ def callable_spans(graph) -> dict[str, list[Span]]:
     out: dict[str, list[Span]] = defaultdict(list)
     for q in queries:
         for nid, name, path, lo, hi, qn, recv in graph.ro_query(q).result_set:
-            if nid in seen or path is None or lo is None or hi is None:
+            if nid in seen or path is None or lo is None or hi is None or not in_project(nid, project):
                 continue
             seen.add(nid)
             out[path].append(Span(nid, name, path, int(lo), int(hi), qn, recv))
@@ -228,10 +245,11 @@ def looks_like_test(span: Span) -> bool:
 
 
 class _TestResolver:
-    def __init__(self, graph, spans: dict[str, list[Span]], root: str | None = None):
+    def __init__(self, graph, spans: dict[str, list[Span]], root: str | None = None, project: str | None = None):
         self.graph = graph
         self.spans = spans
         self.root = root
+        self.project = project
         self.by_dir: dict[str, list[str]] = defaultdict(list)
         for path in spans:
             self.by_dir[os.path.dirname(path) or "."].append(path)
@@ -273,9 +291,9 @@ class _TestResolver:
         """A whole test class, for a runner that measures coverage per class (one server or fixture
         per class): its coverage belongs to the class node, not spread over methods that may not
         each have run all of it."""
-        rows = self.graph.ro_query(
+        rows = [r for r in self.graph.ro_query(
             "MATCH (c:Class {name: $cls}) WHERE c.file_path IN $files RETURN DISTINCT c.id",
-            {"cls": cls, "files": files}).result_set
+            {"cls": cls, "files": files}).result_set if in_project(r[0], self.project)]
         return rows[0][0] if len(rows) == 1 else None
 
     def _inherited(self, files: list[str], cls: str, method: str) -> str | None:
@@ -286,22 +304,23 @@ class _TestResolver:
         found = self._by_mro(files, cls, method)
         if found:
             return found
-        rows = self.graph.ro_query(
+        rows = [r for r in self.graph.ro_query(
             "MATCH (c:Class {name: $cls})-[:EXTENDS*1..10]->(b)-[:HAS_METHOD]->(m {name: $m}) "
             "WHERE c.file_path IN $files RETURN DISTINCT m.id",
-            {"cls": cls, "m": method, "files": files}).result_set
+            {"cls": cls, "m": method, "files": files}).result_set if in_project(r[0], self.project)]
         return rows[0][0] if len(rows) == 1 else None
 
 
     def _by_mro(self, files: list[str], cls: str, method: str) -> str | None:
-        rows = self.graph.ro_query("MATCH (c:Class {name: $cls}) WHERE c.file_path IN $files RETURN c.mro",
-                                   {"cls": cls, "files": files}).result_set
+        rows = [r[1:] for r in self.graph.ro_query(
+            "MATCH (c:Class {name: $cls}) WHERE c.file_path IN $files RETURN c.id, c.mro",
+            {"cls": cls, "files": files}).result_set if in_project(r[0], self.project)]
         if len(rows) != 1 or not rows[0][0]:
             return None
         order = self._mro(list(rows[0][0]))
-        hits = dict(self.graph.ro_query(
+        hits = {qn: mid for qn, mid in self.graph.ro_query(
             "MATCH (k:Class)-[:HAS_METHOD]->(m {name: $m}) WHERE k.qualified_name IN $order "
-            "RETURN k.qualified_name, m.id", {"m": method, "order": order}).result_set)
+            "RETURN k.qualified_name, m.id", {"m": method, "order": order}).result_set if in_project(mid, self.project)}
         return next((hits[k] for k in order if k in hits), None)
 
     def _mro(self, mro: list[str]) -> list[str]:
@@ -336,7 +355,8 @@ class IngestReport:
 
 def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
                     source_root: str | None = None, failed: Iterable[str] = (),
-                    everywhere: dict[str, Iterable[int]] | None = None, complete: bool = False) -> IngestReport:
+                    everywhere: dict[str, Iterable[int]] | None = None, complete: bool = False,
+                    project: str | None = None) -> IngestReport:
     """Record per-test coverage: {runner_id: {repo-relative path: executed lines}}. Each test node
     gets `is_test` and its runner ids, and its COVERS edges are replaced by what this coverage
     shows -- unless the node also stands for runner ids absent here (an inherited test method
@@ -347,13 +367,15 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
 
     `complete`: this is the whole suite's coverage. Then no function is left waiting for the tests a
     resync removed (`_lost_tests`): what runs it now is all there is. Otherwise only the functions
-    some test here ran stop waiting; the others still have no test of this run to show for it."""
-    spans = callable_spans(graph)
+    some test here ran stop waiting; the others still have no test of this run to show for it.
+
+    `project`: the project the coverage is of, in a graph shared by several repositories."""
+    spans = callable_spans(graph, project)
     shared = sorted({sp.id for path, lines in (everywhere or {}).items() if spans.get(path)
                      for line in lines if (sp := _innermost(spans[path], line)) is not None})
     for chunk in _chunks(shared):
         _write(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) SET n._order_dependent = true", {"ids": chunk})
-    resolver = _TestResolver(graph, spans, source_root)
+    resolver = _TestResolver(graph, spans, source_root, project)
     report = IngestReport(tests=len(coverage))
     per_node: dict[str, set[str]] = defaultdict(set)
     ids_of: dict[str, set[str]] = defaultdict(set)
@@ -392,12 +414,14 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
                       f"MERGE (t)-[:{COVERS}]->(f)", {"pairs": chunk})
     report.nodes, report.edges, report.everywhere = len(rows), len(pairs), len(shared)
     _stamp_body_hashes(graph, set(ids_of) | {f for fs in per_node.values() for f in fs})
+    # no longer waiting: `_lost_tests` goes, and the `is_test = false` that kept it in the snapshot
+    unlost = "REMOVE n._lost_tests SET n.is_test = CASE WHEN n.is_test = true THEN true END"
     if complete:
-        _write(graph, "MATCH (n:Entity) WHERE n._lost_tests IS NOT NULL REMOVE n._lost_tests", {})
+        _write(graph, f"MATCH (n:Entity) WHERE n._lost_tests IS NOT NULL {unlost}", {})
     else:
         for chunk in _chunks(sorted({f for fs in per_node.values() for f in fs})):
-            _write(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n._lost_tests IS NOT NULL "
-                          "REMOVE n._lost_tests", {"ids": chunk})
+            _write(graph, f"UNWIND $ids AS id MATCH (n:Entity {{id: id}}) WHERE n._lost_tests IS NOT NULL {unlost}",
+                   {"ids": chunk})
     return report
 
 
@@ -408,15 +432,16 @@ class MarkReport:
     unresolved: list[str] = field(default_factory=list)
 
 
-def mark_tests(graph, runner_ids: Iterable[str], source_root: str | None = None, unmark: bool = True) -> MarkReport:
+def mark_tests(graph, runner_ids: Iterable[str], source_root: str | None = None, unmark: bool = True,
+               project: str | None = None) -> MarkReport:
     """Mark the functions the runner lists (`read_test_list`) as tests -- `is_test`, `test_ids` --
     coverage or not. In the languages the list speaks for, a function marked before but no longer
     listed (renamed, deleted, disabled, or a helper once taken for a test) stops being a test and
     loses its COVERS edges; tests of other languages are left as they are. Not with `unmark` False:
     the list is only some of the runners' (another runner's tests, in the same language, are
     missing from it, not gone)."""
-    spans = callable_spans(graph)
-    listed = TestList(runner_ids, _TestResolver(graph, spans, source_root), spans)
+    spans = callable_spans(graph, project)
+    listed = TestList(runner_ids, _TestResolver(graph, spans, source_root, project), spans)
     rep = MarkReport(marked=len(listed.by_node), unresolved=listed.unresolved)
     rows = [{"id": n, "test_ids": sorted(r)} for n, r in listed.by_node.items()]
     # Some of the runners only (`unmark` False): a test's ids from the runners not run stay, added to.
@@ -447,7 +472,7 @@ def _write(graph, cypher: str, params: dict) -> None:
 
 # -- surviving a resync ------------------------------------------------------------------------
 def mark_order_dependent(graph, first: dict[str, dict[str, Iterable[int]]],
-                         second: dict[str, dict[str, Iterable[int]]]) -> dict[str, list[str]]:
+                         second: dict[str, dict[str, Iterable[int]]], project: str | None = None) -> dict[str, list[str]]:
     """Flag the functions whose coverage depends on the order the tests ran in, from two runs of the
     suite in different orders (`first`, `second`: runner id -> {path: lines}). Setup shared by the
     tests of a class or module (a `setup_class`, a module-scoped fixture) is credited to whichever of
@@ -456,7 +481,7 @@ def mark_order_dependent(graph, first: dict[str, dict[str, Iterable[int]]],
     fill, a singleton's setup -- is credited to whichever test anywhere reached it first: the runs
     credit it to different files, and a change to it runs every test (`_order_dependent`). Returns
     {"process": ids, "scope": ids}; a flag, once set, stays."""
-    spans = callable_spans(graph)
+    spans = callable_spans(graph, project)
     common = {_PARAMS.sub("", r) for r in first} & {_PARAMS.sub("", r) for r in second}
 
     def covering(coverage) -> dict[str, set[str]]:
@@ -522,15 +547,21 @@ def snapshot_coverage(graph, paths: set[str] | None = None) -> CoverageSnapshot:
     snap = CoverageSnapshot(paths=paths)
     if paths is not None and not paths:  # the graph is already at the target commit: nothing is rebuilt
         return snap
+    # Every read below must be whole: after a server restart the cap is back at its default, and
+    # this runs before the ingest's setup_schema lifts it.
+    lift_resultset_cap(graph)
     try:
-        rows = graph.ro_query("MATCH (t:Entity) WHERE t.is_test = true RETURN t.id, t.test_ids, t.last_failed").result_set
+        # `is_test = false`: a function that still waits for tests a resync removed (`_lost_tests`),
+        # when no test is marked any more -- one index seek finds both
+        rows = graph.ro_query("MATCH (t:Entity) WHERE t.is_test IN [true, false] "
+                              "RETURN t.id, t.test_ids, t.last_failed, t.is_test").result_set
     except ResponseError as e:
         if "empty key" in str(e):  # a first ingest: the graph does not exist yet
             return snap
         raise
-    snap.tests = {tid: list(ids or []) for tid, ids, _ in rows}
-    snap.failed = {tid for tid, _, failed in rows if failed}
-    if snap.tests:
+    snap.tests = {tid: list(ids or []) for tid, ids, _, is_test in rows if is_test}
+    snap.failed = {tid for tid, _, failed, is_test in rows if failed and is_test}
+    if rows:
         snap.where = {s.id: (path, s.name) for path, spans in callable_spans(graph).items() for s in spans}
         if paths is None:
             snap.edges = {(t, f) for t, f in _rows(graph, _COVERS_OF, list(snap.tests), 100)}
@@ -559,7 +590,7 @@ def restore_coverage(graph, snap: CoverageSnapshot) -> None:
     A test the resync removed (deleted, or renamed: the new name is a new test) leaves its runner ids
     on the functions it ran, as `_lost_tests`, until coverage is next ingested: `select_tests`
     reports them, and the functions no test runs any more."""
-    if not snap.tests:
+    if not snap.tests and not snap.lost:
         return
     ids = sorted(set(snap.tests) | {f for _, f in snap.edges} | snap.order_dependent | set(snap.order_scope)
                  | set(snap.lost))
@@ -632,8 +663,11 @@ def restore_coverage(graph, snap: CoverageSnapshot) -> None:
     for t, f in snap.edges:
         if t in removed:
             lost[remap.get(f, f)].update(snap.tests[t])
+    # `is_test = false` (unless it is a test itself) keeps them in the next snapshot's one indexed read,
+    # also once no test is left
     for chunk in _chunks([{"id": f, "lost": sorted(r)} for f, r in lost.items()]):
-        _write(graph, "UNWIND $rows AS r MATCH (n:Entity {id: r.id}) SET n._lost_tests = r.lost", {"rows": chunk})
+        _write(graph, "UNWIND $rows AS r MATCH (n:Entity {id: r.id}) "
+                      "SET n._lost_tests = r.lost, n.is_test = coalesce(n.is_test, false)", {"rows": chunk})
     missing = [list(e) for e in {(remap.get(t, t), remap.get(f, f)) for t, f in snap.edges} - now]
     for chunk in _chunks(missing):
         _write(graph, f"UNWIND $pairs AS p MATCH (t:Entity {{id: p[0]}}), (f:Entity {{id: p[1]}}) "
@@ -861,7 +895,7 @@ def read_lcov_tests(path: str, repo_root: str) -> dict[str, dict[str, set[int]]]
                 if len(parts) >= 2 and parts[1].strip() not in ("0", "-") and parts[0].isdigit():
                     out[tn][rel].add(int(parts[0]))
             elif line.startswith("end_of_record"):
-                rel = None
+                tn, rel = "", None  # each record names its own test
     if unnamed:  # even beside named ones: what an unnamed record ran would be missing from some test
         raise ValueError(f"{path}: {unnamed} LCOV records carry no test name (TN:); use a manifest instead")
     return {t: dict(v) for t, v in out.items()}
@@ -1073,9 +1107,13 @@ class Selection:
 
 
 def _is_doc(path: str) -> bool:
-    """Documentation, licensing, git and lint/format configuration: no test can depend on it."""
-    return (path.lower().endswith(_DOC_SUFFIXES) or path.startswith(_DOC_DIRS)
-            or bool(_NON_CODE_NAME.match(path.rsplit("/", 1)[-1])))
+    """Documentation, licensing, git and lint/format configuration: no test can depend on it. Told
+    by folder and name; a file in a folder of tests or test data is data, whatever its suffix."""
+    *dirs, name = path.split("/")
+    if any(d.lower() in _DATA_DIRS for d in dirs):
+        return False
+    return (bool(dirs) and dirs[0] in _DOC_DIRS or bool(_NON_CODE_NAME.match(name) or _DOC_NAME.match(name))
+            or name.lower().endswith(_DOC_SUFFIXES))
 
 
 # -- lines that cannot change behaviour -------------------------------------------------------------
@@ -1230,13 +1268,23 @@ def _attr_end(lines: list[str], k: int, col: int, opener: str, closer: str, opti
     return None, None
 
 
+# A Go compiler directive is a comment that is code: `//go:build`, `// +build` (which files are
+# compiled), `//go:embed`, `//go:linkname`, ...
+_GO_DIRECTIVE = re.compile(r"\s*//(go:|\s*\+build\b)")
+# The range `code_changes` adds for a Go file whose directives changed: the file may now be compiled
+# where it was not, or the other way round, so every test of its package is selected.
+BUILD_CONSTRAINTS = (0, 0)
+
+
 def inert_lines(path: str, text: str | None) -> set[int] | None:
-    """Lines of a file that cannot change what a test does: blank lines, comments, Python
-    docstrings, lint suppressions. None without the text."""
+    """Lines of a file that cannot change what a test does: blank lines, comments (not Go
+    directives), Python docstrings, lint suppressions. None without the text."""
     if text is None:
         return None
     lines = text.split("\n")
     code = _code_lines(text, _syntax(path), path.lower().endswith(".rs"))
+    if path.endswith(".go"):
+        code |= {k + 1 for k, ln in enumerate(lines) if _GO_DIRECTIVE.match(ln)}
     out = {k for k in range(1, len(lines) + 1) if k not in code}
     return out | _docstring_lines(path, text) | _lint_lines(path, lines)
 
@@ -1247,6 +1295,8 @@ def _inert_line(path: str, line: str) -> bool:
     s, syn = line.strip(), _syntax(path)
     if not s:
         return True
+    if path.endswith(".go") and _GO_DIRECTIVE.match(line):
+        return False
     if syn == "slash":
         return s.startswith("//") or s.startswith("/*") and s.endswith("*/")
     if syn == "hash":
@@ -1405,7 +1455,7 @@ def _inherited_runner_ids(graph, method_id: str, name: str) -> list[str]:
 
 
 def _tests_in_files(graph, spans: dict[str, list[Span]], files: Iterable[str],
-                    listed: TestList | None = None) -> list[str]:
+                    listed: TestList | None = None, project: str | None = None) -> list[str]:
     """Runner ids of every test defined or run in `files`, whether or not a coverage run saw it: a
     test skipped in that run, or one whose own body ran no project code (its class's shared setup
     was credited to the test that ran first), has no node marked `is_test`, yet it runs that setup
@@ -1415,7 +1465,7 @@ def _tests_in_files(graph, spans: dict[str, list[Span]], files: Iterable[str],
     files = sorted(set(files))
     if listed is not None:
         rest = [f for f in files if not listed.covers(f)]
-        return listed.in_files(files) + (_tests_in_files(graph, spans, rest) if rest else [])
+        return listed.in_files(files) + (_tests_in_files(graph, spans, rest, project=project) if rest else [])
     marked = [r for tids in _rows(graph, "UNWIND $ids AS id MATCH (t:Entity {id: id}) WHERE t.is_test = true "
                                          "RETURN t.test_ids", [sp.id for f in files for sp in spans.get(f, ())])
               for r in tids[0] or ()]
@@ -1425,13 +1475,15 @@ def _tests_in_files(graph, spans: dict[str, list[Span]], files: Iterable[str],
         own: dict[tuple[str, str], set[str]] = defaultdict(set)
         rows = []
         for chunk in _chunks(py, 500):
-            rows += graph.ro_query(
+            rows += [r[1:] for r in graph.ro_query(
                 "MATCH (sub:Class)-[:EXTENDS*1..10]->(:Class)-[:HAS_METHOD]->(m) WHERE sub.file_path IN $files "
-                "RETURN DISTINCT sub.file_path, sub.qualified_name, m.name", {"files": chunk}).result_set
-            for path, qn, name in graph.ro_query(
+                "RETURN DISTINCT sub.id, sub.file_path, sub.qualified_name, m.name", {"files": chunk}).result_set
+                if in_project(r[0], project)]
+            for sid, path, qn, name in graph.ro_query(
                     "MATCH (sub:Class)-[:HAS_METHOD]->(m) WHERE sub.file_path IN $files "
-                    "RETURN sub.file_path, sub.qualified_name, m.name", {"files": chunk}).result_set:
-                own[(path, qn)].add(name)
+                    "RETURN sub.id, sub.file_path, sub.qualified_name, m.name", {"files": chunk}).result_set:
+                if in_project(sid, project):
+                    own[(path, qn)].add(name)
         for path, qn, name in rows:
             module = path[:-3].replace("/", ".")
             if qn and qn.startswith(module + ".") and _PY_TEST_NAME.match(name or "") and name not in own[(path, qn)]:
@@ -1476,7 +1528,7 @@ def code_changes(diff_text: str, read_old, read_new) -> dict[str, list[tuple[int
     lines (comments, blank lines, docstrings, lint suppressions; see inert_lines) -- judged on both
     sides, so commenting code out still counts as code. `read_old(path)` / `read_new(path)` give a
     file's text before / after the change (None if absent). Deleted files keep their full-span range."""
-    from auryn.core.impact import parse_unified_diff
+    from auryn.core.impact import diff_header_path, parse_unified_diff
 
     changed, deleted = parse_unified_diff(diff_text)
     keep: dict[str, list[tuple[int, int]]] = {p: list(r) for p, r in changed.items() if p in deleted}
@@ -1500,25 +1552,35 @@ def code_changes(diff_text: str, read_old, read_new) -> dict[str, list[tuple[int
     def flush():
         if hunk is None or new_path is None or new_path in deleted:
             return
-        a, c, d, removed, added = hunk
+        a, c, d, removed, added = hunk[:5]
         code = is_code("old", old_path, a, removed) or is_code("new", new_path, c, added)
         if code:
             keep.setdefault(new_path, []).append((c, c if d == 0 else c + d - 1))
+        if new_path.endswith(".go") and any(_GO_DIRECTIVE.match(t) for t in removed + added):
+            keep.setdefault(new_path, []).append(BUILD_CONSTRAINTS)
 
     for line in diff_text.splitlines():
-        if line.startswith("--- "):
+        # a hunk's own lines first, by its line counts: a removed `-- x` (SQL, Lua) reads `--- x`
+        if hunk is not None and line[:1] == "-" and hunk[6] < hunk[5]:
+            hunk[3].append(line[1:])
+            hunk[6] += 1
+        elif hunk is not None and line[:1] == "+" and hunk[7] < hunk[2]:
+            hunk[4].append(line[1:])
+            hunk[7] += 1
+        elif hunk is not None and line[:1] == " " and hunk[6] < hunk[5] and hunk[7] < hunk[2]:
+            hunk[6] += 1  # a context line (a diff without -U0)
+            hunk[7] += 1
+        elif line.startswith("--- "):
             flush(); hunk = None
-            old_path = line[6:] if line.startswith("--- a/") else None
+            old_path = diff_header_path(line[4:])
         elif line.startswith("+++ "):
-            new_path = line[6:] if line.startswith("+++ b/") else None
+            new_path = diff_header_path(line[4:])
         elif line.startswith("@@"):
             flush()
             m = _HUNK.match(line)
-            hunk = (int(m.group(1)), int(m.group(3)), int(m.group(4) or 1), [], []) if m else None
-        elif hunk is not None and line[:1] == "-":
-            hunk[3].append(line[1:])
-        elif hunk is not None and line[:1] == "+":
-            hunk[4].append(line[1:])
+            # [old start, new start, new count, removed, added, old count, old seen, new seen]
+            hunk = [int(m.group(1)), int(m.group(3)), int(m.group(4) or 1), [], [],
+                    int(m.group(2) or 1), 0, 0] if m else None
     flush()
     return keep
 
@@ -1533,15 +1595,25 @@ def _is_submodule(source_root: str | None, path: str) -> bool:
     return path.rstrip("/") in {p.rstrip("/") for p in paths}
 
 
+def _marked(graph, project: str | None, failed: bool = False) -> list[list[str]]:
+    """The runner ids of every marked test (of `project`), one list per test node; with `failed`,
+    only those whose last run failed."""
+    q = ("MATCH (t:Entity) WHERE t.is_test = true" + (" AND t.last_failed = true" if failed else "")
+         + " RETURN t.id, t.test_ids")
+    return [list(tids or ()) for tid, tids in graph.ro_query(q).result_set if in_project(tid, project)]
+
+
 def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: str | None = None,
-                 test_list: Iterable[str] | None = None) -> Selection:
+                 test_list: Iterable[str] | None = None, project: str | None = None) -> Selection:
     """See the module docstring. `source_root`, the checkout the diff's new side is in (or a reader
     of it, see `_read`), lets a change
     to comments outside any function select nothing. `test_list`, the runner's own list of its tests
-    (`read_test_list`), says which functions are tests instead of their names and files."""
+    (`read_test_list`), says which functions are tests instead of their names and files. `project`:
+    the project the diff is of, in a graph shared by several repositories."""
     sel = Selection()
-    spans = callable_spans(graph)
-    listed = TestList(test_list, _TestResolver(graph, spans, source_root), spans) if test_list is not None else None
+    spans = callable_spans(graph, project)
+    listed = (TestList(test_list, _TestResolver(graph, spans, source_root, project), spans)
+              if test_list is not None else None)
     if listed is not None:
         sel.unlisted_tests = listed.unresolved
         # a test the runner lists but the graph has no function for (a test framework whose tests
@@ -1554,24 +1626,30 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
     for path, ranges in changed.items():
         file_spans = spans.get(path)
         if file_spans is None:
-            symbols, _ = symbols_in_ranges(graph, {path: [_FULL]})
+            symbols = [x for x in symbols_in_ranges(graph, {path: [_FULL]})[0] if in_project(x["id"], project)]
             if not symbols and not _is_doc(path):
                 scope = _non_code_scope(path)
                 if not scope or _is_submodule(source_root, path):  # a new submodule commit: a dependency
                     sel.run_all.append(path)
                     continue
-                for (tids,) in graph.ro_query(
-                        "MATCH (t:Entity) WHERE t.is_test = true RETURN t.test_ids").result_set:
-                    sel.add([r for r in tids or () if r == scope or r.startswith(scope + "/")
+                for tids in _marked(graph, project):
+                    sel.add([r for r in tids if r == scope or r.startswith(scope + "/")
                              or r.startswith(scope + "::")], f"{path} changed")
-                sel.add(_tests_in_files(graph, spans, [p for p in spans if p.startswith(scope + "/")], listed),
-                        f"{path} changed")
+                sel.add(_tests_in_files(graph, spans, [p for p in spans if p.startswith(scope + "/")], listed,
+                                        project), f"{path} changed")
             continue
         hits = {(lo, hi): [s for s in file_spans if s.lo <= hi and s.hi >= lo] for lo, hi in ranges}
         file_changed = any(hits.values())
         for (lo, hi), hit in hits.items():
             for s in hit:
                 changed_spans[s.id] = s
+            if (lo, hi) == BUILD_CONSTRAINTS:  # a Go file now compiled, or no longer: its package's tests
+                pkg = os.path.dirname(path) or "."
+                for tids in _marked(graph, project):
+                    sel.add([r for r in tids if r.startswith(pkg + "::")], f"{path}: build constraints changed")
+                sel.add(_tests_in_files(graph, spans, [p for p in spans if (os.path.dirname(p) or ".") == pkg],
+                                        listed, project), f"{path}: build constraints changed")
+                continue
             if not hit and _only_comments(source_root, path, lo, hi):
                 continue
             # imports a change to this file's functions needs: those functions' tests are selected
@@ -1585,10 +1663,11 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                             {"ids": rows}).result_set:
                         sel.add(tids[0], f"{path}:{lo} outside any function")
                 # tests defined in (or inherited into) a test file whose module-level code changed
-                sel.add(_tests_in_files(graph, spans, [path], listed), f"{path}:{lo} outside any function")
+                sel.add(_tests_in_files(graph, spans, [path], listed, project), f"{path}:{lo} outside any function")
     # tests the change removed (deleted or renamed), and the functions no test runs any more
-    lost_fns: dict[str, list[str]] = dict(graph.ro_query(
-        "MATCH (n:Entity) WHERE n._lost_tests IS NOT NULL RETURN n.id, n._lost_tests").result_set)
+    lost_fns: dict[str, list[str]] = {fid: rids for fid, rids in graph.ro_query(
+        "MATCH (n:Entity) WHERE n._lost_tests IS NOT NULL RETURN n.id, n._lost_tests").result_set
+        if in_project(fid, project)}
     if lost_fns:
         for fid, rids in lost_fns.items():
             for r in rids or ():
@@ -1597,8 +1676,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                                             "RETURN DISTINCT f.id", list(lost_fns))}
         sel.uncovered += sorted(f for f in lost_fns if f not in still)
     # a test whose last run failed runs again until it passes
-    for (tids,) in graph.ro_query("MATCH (t:Entity) WHERE t.is_test = true AND t.last_failed = true "
-                                  "RETURN t.test_ids").result_set:
+    for tids in _marked(graph, project, failed=True):
         sel.add(tids, "failed last run")
     sel.changed = sorted(changed_spans)
     if not changed_spans:
@@ -1614,11 +1692,10 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
     scoped = dict(_rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n._order_scope IS NOT NULL "
                                "RETURN n.id, n._order_scope", ids))
     if scoped:
-        all_ids = [tid for (tids,) in graph.ro_query(
-            "MATCH (t:Entity) WHERE t.is_test = true RETURN t.test_ids").result_set for tid in tids or ()]
+        all_ids = [tid for tids in _marked(graph, project) for tid in tids]
         for fid, files in scoped.items():
             prefixes = tuple(f + "::" for f in files)
-            sel.add([t for t in all_ids if t.startswith(prefixes)] + _tests_in_files(graph, spans, files, listed),
+            sel.add([t for t in all_ids if t.startswith(prefixes)] + _tests_in_files(graph, spans, files, listed, project),
                     f"shares {changed_spans[fid].name}'s setup with the test that ran it first")
     covered: set[str] = set()
     for fid, tids in _rows(graph, f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(f:Entity {{id: id}}) "

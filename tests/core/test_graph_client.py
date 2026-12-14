@@ -903,3 +903,17 @@ def test_invalidate_embeddings_best_effort_swallows_write_errors(graph, monkeypa
     monkeypatch.setattr(writer, "invalidate_embeddings",
                         lambda items: (_ for _ in ()).throw(RuntimeError("server down")))
     writer._invalidate_embeddings_best_effort([("Function", "x")])  # must NOT raise
+
+
+def test_setup_schema_waits_for_the_is_test_index_it_creates(graph, monkeypatch):
+    # FalkorDB populates a new index in the background: the first `is_test = true` read after the
+    # ingest that created it must not race the build. Only when it creates it: no read on a resync.
+    writer = GraphWriter(graph)
+    writer.merge_node(GraphNode("Function", {"id": "f"}, {}))
+    awaited = []
+    real = writer.await_indexes
+    monkeypatch.setattr(writer, "await_indexes", lambda label, **kw: awaited.append(label) or real(label, **kw))
+    writer.setup_schema([NodeSchema(label="Function")])
+    assert awaited == ["Entity"]
+    writer.setup_schema([NodeSchema(label="Function")])
+    assert awaited == ["Entity"]

@@ -45,6 +45,19 @@ def default_graph_name(root: Path | None = None) -> str:
     return _stable_name(root.name, str(root))
 
 
+def pinned_graph() -> str | None:
+    """`AURYN_GRAPH`: the one graph every command uses when it is set (a CI job's own graph, e.g. a
+    pull request's), over a repository's registered graph too."""
+    return os.environ.get("AURYN_GRAPH") or None
+
+
+def repo_graph_name(reg, root: Path | None = None) -> str:
+    """The graph a repository's commands use: `AURYN_GRAPH`, else its registered graph (`reg`, a
+    RepoRegistration or None), else the default for its folder."""
+    return pinned_graph() or (reg.graph_name if reg is not None and reg.graph_name else None) \
+        or default_graph_name(root)
+
+
 def graph_name_for_repo(uri: str) -> str:
     """A stable graph name for a git repo URI: its basename (minus ``.git``) plus a hash of the
     full URI, so two same-named repos from different hosts don't collide. `AURYN_GRAPH` wins."""

@@ -206,7 +206,9 @@ class GitRepoCache:
         callers (the CLI, the viewer) don't need to know GitPython's exception
         types to handle "the user typed a ref that doesn't exist" gracefully."""
         repo = git.Repo(str(self._path))
-        target = ref or self.default_ref()
+        # a local repository: what is checked out -- also a detached HEAD (a CI checkout), which has
+        # no default branch to name
+        target = ref or ("HEAD" if self._local else self.default_ref())
         try:
             return repo.commit(target).hexsha
         except git.BadName as e:
@@ -369,7 +371,16 @@ class GitRepoCache:
         dest.mkdir(parents=True, exist_ok=True)
         env = {**clean_git_env(), "GIT_INDEX_FILE": str(dest.parent / f"{dest.name}.index")}
         git_dir = git.Repo(str(self._path)).git_dir  # the bare cache itself, or a local repository's .git
-        cmd = ["git", f"--git-dir={git_dir}", f"--work-tree={dest}", "read-tree", "--reset", "-u", sha]
+        # The whole tree, whatever sparse checkout the user's own repository is set to (its config is
+        # shared here); an index a sparse checkout once wrote marks the files it skipped, so it is
+        # started again rather than trusted.
+        git_cmd = ["git", "-c", "core.sparseCheckout=false", f"--git-dir={git_dir}", f"--work-tree={dest}"]
+        index = Path(env["GIT_INDEX_FILE"])
+        if index.exists():
+            flags = subprocess.run(git_cmd + ["ls-files", "-t"], env=env, capture_output=True, text=True, check=False)
+            if flags.returncode != 0 or any(ln.startswith("S ") for ln in flags.stdout.splitlines()):
+                index.unlink()
+        cmd = git_cmd + ["read-tree", "--reset", "-u", sha]
         run = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
         if run.returncode != 0:
             raise git.GitCommandError(cmd, run.returncode, run.stderr, run.stdout)

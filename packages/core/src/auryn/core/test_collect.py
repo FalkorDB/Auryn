@@ -437,8 +437,10 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
     py = _tool(r, shutil.which("python") or shutil.which("python3") or sys.executable)
     listing = py + ["-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider"]
     def run_cmd(junit):
+        # --maxfail=0 (no limit) after the project's addopts: a `-x` / `--maxfail` there would stop
+        # the run at the first failures, leaving the rest of the suite unrecorded
         return py + ["-m", "pytest", "-p", "no:cacheprovider", "--cov=.", "--cov-context=test",
-                     "--cov-report=", f"--junitxml={junit}", "-q"]
+                     "--cov-report=", f"--junitxml={junit}", "-q", "--maxfail=0"]
     out.commands += [shlex.join(listing), shlex.join(run_cmd("<tmp>/junit.xml"))]
     if dry:
         return
@@ -523,10 +525,21 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             out.everywhere.setdefault(p, set()).update(ls)
         if ids and not cov:  # pytest ran, but none of the tests it listed: an error, not "no coverage"
             raise ValueError(f"pytest listed {len(ids)} tests but recorded none running: {_tail(res.stdout + res.stderr)}")
+        ran = _junit_cases(junit)
+        if ran < len(ids):  # stopped early (a `--stepwise` in addopts, a crash): the rest never ran
+            raise ValueError(f"pytest reported {ran} of the {len(ids)} tests it listed: the run stopped early "
+                             f"(--stepwise, --exitfirst in addopts?): {_tail(res.stdout + res.stderr)}")
         failed = [_prefix(r.root, i) for i in _junit_failures(junit, cwd)]
         out.coverage.update(cov)
         out.failed += failed
         _check_runs(r, len(ids), len(failed), out)
+
+
+def _junit_cases(path: str) -> int:
+    """How many tests pytest's junit report has an outcome for (passed, failed, skipped, errored)."""
+    if not os.path.exists(path):
+        return 0
+    return len({(c.get("classname"), c.get("name")) for c in ET.parse(path).iter("testcase")})
 
 
 def _junit_failures(path: str, cwd: str) -> list[str]:
@@ -610,6 +623,10 @@ def _go(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         return
     env = _env(r)
     lst = _sh(listing, cwd, env, r.timeout)
+    if lst.returncode != 0:  # a package that doesn't build is missing from the list: it is partial
+        # (an error, so nothing is ingested; the listed packages still run, to show their own errors)
+        out.errors.append(f"{r.name}: go test -list exited with code {lst.returncode}: "
+                          f"{_tail(lst.stderr or lst.stdout)}")
     ids = test_impact.read_test_list(lst.stdout, cwd, "go")
     out.listed += [_prefix(r.root, i) for i in ids]
     ids = [i for i in ids if r.want(_prefix(r.root, i))]

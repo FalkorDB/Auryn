@@ -606,14 +606,13 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         Network + disk read; nothing is written to the graph."""
         from auryn.core.app_config import get_repo
         from auryn.core.osv import query_vulns
-        from auryn.core.project import default_graph_name
+        from auryn.core.project import repo_graph_name
         from auryn.core.reachable_cves import reachable_cves as _reachable
         from auryn.core.sbom import read_sbom
 
         root = str(resolve_project_root(path))
         if graph is None:  # derive the graph from the SBOM's tree, as the CLI does -- never the session default
-            reg = get_repo(root)
-            graph = reg.graph_name if reg and reg.graph_name else default_graph_name(root)
+            graph = repo_graph_name(get_repo(root), root)
         g, gname = _read_graph(graph)
         errors: list[str] = []  # anything that makes the scan INCOMPLETE: bad manifests, OSV failures
         deps = read_sbom(root, errors=errors)

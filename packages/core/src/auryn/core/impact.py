@@ -45,6 +45,34 @@ def _strip_ab(path: str) -> str | None:
     return path[2:] if path.startswith(("a/", "b/")) else path
 
 
+_C_ESCAPES = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, '"': 34, "\\": 92}
+
+
+def diff_header_path(raw: str) -> str | None:
+    """The path of a `--- ` / `+++ ` header (the text after that prefix), repo-relative, or None
+    for /dev/null. git quotes a path holding non-ASCII or control characters C-style
+    (`"b/caf\\303\\251.py"`) and ends one holding a space with a tab (`b/test space.py\\t`); a
+    plain `diff -u` puts a tab and a timestamp there."""
+    if not raw.startswith('"'):
+        return _strip_ab(raw.split("\t", 1)[0].rstrip("\r"))
+    out, i = bytearray(), 1
+    while i < len(raw) and raw[i] != '"':
+        ch = raw[i]
+        if ch == "\\" and i + 1 < len(raw):
+            octal = raw[i + 1:i + 4]
+            if len(octal) == 3 and all(c in "01234567" for c in octal):
+                out.append(int(octal, 8) & 0xFF)
+                i += 4
+                continue
+            if raw[i + 1] in _C_ESCAPES:
+                out.append(_C_ESCAPES[raw[i + 1]])
+                i += 2
+                continue
+        out += ch.encode("utf-8")
+        i += 1
+    return _strip_ab(out.decode("utf-8", errors="replace"))
+
+
 def parse_unified_diff(text: str) -> tuple[dict[str, list[tuple[int, int]]], list[str]]:
     """Parse `git diff` output (ideally `-U0`) into ({new_path: [(lo, hi) changed line ranges]},
     [deleted_paths]). Ranges are in the NEW file; a deleted file gets a full-span range so all its
@@ -56,9 +84,9 @@ def parse_unified_diff(text: str) -> tuple[dict[str, list[tuple[int, int]]], lis
     new_path: str | None = None
     for line in text.splitlines():
         if line.startswith("--- "):
-            old_path = _strip_ab(line[4:].strip())
+            old_path = diff_header_path(line[4:])
         elif line.startswith("+++ "):
-            new_path = _strip_ab(line[4:].strip())
+            new_path = diff_header_path(line[4:])
             if new_path is None and old_path is not None:  # +++ /dev/null -> file deleted
                 deleted.append(old_path)
         elif line.startswith("@@") and new_path is not None:

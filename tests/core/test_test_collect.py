@@ -63,6 +63,7 @@ def test_the_config_file_replaces_detection(tmp_path):
         test_collect.runners(str(tmp_path))
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell commands")
 def test_a_command_runner_runs_each_test_and_reads_its_coverage(tmp_path):
     _write(tmp_path, {
         "lib.py": "a = 1\nb = 2\n",
@@ -170,6 +171,7 @@ def test_pytest_subset_runs_only_the_tests_asked_for(tmp_path):
     assert out.failed == []
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell commands")
 def test_progress_lines_while_tests_run(tmp_path, monkeypatch):
     """A recording of the whole suite takes minutes: a line every AURYN_PROGRESS_EVERY seconds says
     how far it is (here every test; none after the last, whose result follows anyway)."""
@@ -271,6 +273,54 @@ def test_pytest_a_run_that_breaks_down_is_an_error_not_empty_coverage(tmp_path, 
         test_collect._pytest(str(tmp_path), runner, test_collect.Collected(), False, lambda m: None)
 
 
+def test_pytest_fail_fast_in_addopts_still_runs_every_test(tmp_path, monkeypatch):
+    # `-x` in addopts would stop at the first failure and leave the rest of the suite unrecorded
+    pytest.importorskip("pytest_cov")
+    monkeypatch.setenv("AURYN_PROGRESS_EVERY", "0")
+    _write(tmp_path, {
+        "pytest.ini": "[pytest]\naddopts = -x\n",
+        "tests/test_a.py": "def test_1():\n    assert False\n\n\ndef test_2():\n    pass\n\n\ndef test_3():\n    pass\n",
+    })
+    runner = test_collect.Runner(name="pytest", kind="pytest", root="", command=sys.executable, jobs=1)
+    out = test_collect.Collected()
+    test_collect._pytest(str(tmp_path), runner, out, False, lambda m: None)
+    assert sorted(out.coverage) == ["tests/test_a.py::test_1", "tests/test_a.py::test_2", "tests/test_a.py::test_3"]
+    assert out.failed == ["tests/test_a.py::test_1"]
+
+
+def test_pytest_a_run_that_stops_early_is_an_error(tmp_path, monkeypatch):
+    # however it stopped (a --stepwise, a plugin): tests it listed but never ran have no coverage
+    pytest.importorskip("pytest_cov")
+    monkeypatch.setenv("AURYN_PROGRESS_EVERY", "0")
+    _write(tmp_path, {
+        "pytest.ini": "[pytest]\n",
+        "conftest.py": """\
+            def pytest_collection_modifyitems(config, items):
+                if not config.option.collectonly:
+                    items[:] = items[:1]
+        """,
+        "tests/test_a.py": "def test_1():\n    pass\n\n\ndef test_2():\n    pass\n",
+    })
+    runner = test_collect.Runner(name="pytest", kind="pytest", root="", command=sys.executable, jobs=1)
+    with pytest.raises(ValueError, match="1 of the 2 tests"):
+        test_collect._pytest(str(tmp_path), runner, test_collect.Collected(), False, lambda m: None)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell script stands in for go")
+def test_go_a_failed_test_listing_is_an_error(tmp_path):
+    # a package that doesn't compile is missing from `go test -list`, which exits non-zero: the
+    # rest of the list is not the suite
+    _write(tmp_path, {
+        "go.mod": "module example.com/m\n",
+        "fakego.sh": "#!/bin/sh\necho TestA\necho 'ok  \texample.com/m\t0.1s'\n"
+                     "echo 'FAIL\texample.com/m/broken [build failed]'\nexit 1\n",
+    })
+    runner = test_collect.Runner(name="go", kind="go", root="", command=f"sh {tmp_path / 'fakego.sh'}")
+    out = test_collect.Collected()
+    test_collect._go(str(tmp_path), runner, out, False, lambda m: None)
+    assert any("go test -list exited with code 1" in e for e in out.errors), out.errors
+
+
 @pytest.mark.skipif(not shutil.which("go"), reason="needs go")
 def test_go_subset(tmp_path):
     _write(tmp_path, {
@@ -325,8 +375,10 @@ def test_go_builds_every_package_and_reports_a_broken_one(tmp_path):
     (tmp_path / "c" / "c.go").write_text("package c\n\nfunc C() int {\n\treturn undefined\n}\n")
     res = test_collect.collect(str(tmp_path), tests={"a/util::TestA", "c::TestC"})
     assert sorted(res.coverage) == ["a/util::TestA"]   # the broken package doesn't stop the others
+    assert any("go test -list exited" in e for e in res.errors)  # ...but nothing is ingested
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell commands")
 def test_command_runner_subset(tmp_path):
     _write(tmp_path, {
         "lib.py": "a = 1\nb = 2\n",

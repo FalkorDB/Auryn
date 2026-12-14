@@ -45,35 +45,54 @@ _warned: set[tuple[str, str]] = set()  # (target, graph) already warned about in
 _PROJECT_VERSIONS = "MATCH (p:Project) RETURN p.id, p._schema_version"
 
 
-def graph_schema(graph) -> tuple[set[str], int | None]:
-    """(languages of `graph`'s projects, the oldest schema version they were built under -- None when
-    any project carries none). Raises if the graph can't be read; ({}, None) for a non-Auryn graph."""
-    rows = graph.ro_query(_PROJECT_VERSIONS).result_set
-    langs = {pid.split("://", 1)[0] for pid, _ in rows}
-    versions = [v for _, v in rows]
-    return langs, (None if not versions or None in versions else min(versions))
+def _built_by_language(rows) -> dict[str, int | None]:
+    """{language: the schema version its :Project nodes (rows of (id, _schema_version, ...)) were built
+    under -- the oldest of them, None when one carries none}. Per language, never collapsed: a shared
+    graph can hold a Rust project rebuilt under v2 beside a Go one still at v1."""
+    out: dict[str, int | None] = {}
+    for row in rows:
+        lang, v = row[0].split("://", 1)[0], row[1]
+        if lang not in out:
+            out[lang] = v
+        elif out[lang] is not None:
+            out[lang] = None if v is None else min(out[lang], v)
+    return out
 
 
-def _stale_languages(langs: set[str], built: int | None, machine: int, current: int) -> set[str]:
-    """The languages of a graph (built under `built`, None = unknown -> this machine's stamp) whose graph
-    changed since it was built; empty when the graph is current for them."""
-    since = machine if built is None else built
-    if since >= current:
-        return set()
-    changed = languages_changed(since, current)
-    return set(langs) if changed is None else set(langs) & changed
+def graph_schema(graph) -> dict[str, int | None]:
+    """{language of `graph`'s projects: the oldest schema version they were built under, None when
+    one carries none}. Raises if the graph can't be read; {} for a non-Auryn graph."""
+    return _built_by_language(graph.ro_query(_PROJECT_VERSIONS).result_set)
+
+
+def _by_language(v) -> dict[str, int | None]:
+    """A graph's languages as {language: built version}; also from the older shapes: a set of
+    languages (versions unknown), or (languages, one built version)."""
+    if isinstance(v, dict):
+        return dict(v)
+    langs, built = v if isinstance(v, tuple) else (v, None)
+    return dict.fromkeys(langs, built)
+
+
+def _stale_languages(built: dict[str, int | None], machine: int, current: int) -> set[str]:
+    """The languages (of {language: built version}; None = unknown -> this machine's stamp) whose graph
+    changed since that language was built; empty when the graph is current for all of them."""
+    out = set()
+    for lang, v in built.items():
+        since = machine if v is None else v
+        if since >= current:
+            continue
+        changed = languages_changed(since, current)
+        if changed is None or lang in changed:
+            out.add(lang)
+    return out
 
 
 def affected_graphs(graph_languages: dict, since: int, current: int = GRAPH_SCHEMA_VERSION) -> list[str]:
     """The graphs (of `graph_languages`: graph -> languages, or -> (languages, built version)) holding a
     language whose graphs changed between the schema they were built under and `current`; a graph with
     no built version is judged by `since` (this machine's stamp)."""
-    out = []
-    for g, v in graph_languages.items():
-        langs, built = v if isinstance(v, tuple) else (v, None)
-        if langs and _stale_languages(langs, built, since, current):
-            out.append(g)
-    return sorted(out)
+    return sorted(g for g, v in graph_languages.items() if _stale_languages(_by_language(v), since, current))
 
 
 def warn_if_stale(read_graph_languages, *, target: str, stamps: bool,
@@ -96,13 +115,18 @@ def warn_if_stale(read_graph_languages, *, target: str, stamps: bool,
     stale = [g for g in affected_graphs(graphs, cfg.schema_version, current_version)
              if (target, g) not in _warned]
     for g in stale:
-        langs, built = graphs[g] if isinstance(graphs[g], tuple) else (graphs[g], None)
+        built = _by_language(graphs[g])
+        langs = _stale_languages(built, cfg.schema_version, current_version)
         _warned.add((target, g))
-        _warn(g, target, _stale_languages(langs, built, cfg.schema_version, current_version),
-              cfg.schema_version if built is None else built, current_version)
+        _warn(g, target, langs, _oldest(built, langs, cfg.schema_version), current_version)
     if stamps:
         set_schema_version(current_version)
     return stale
+
+
+def _oldest(built: dict[str, int | None], langs: set[str], machine: int) -> int:
+    """The oldest schema the stale `langs` were built under (an unknown one: this machine's stamp)."""
+    return min(machine if built[lang] is None else built[lang] for lang in langs)
 
 
 def _warn(graph: str, target: str, langs: set[str], built: int, current: int) -> None:
@@ -122,7 +146,9 @@ def check_graph(writer, project_name: str, current_version: int = GRAPH_SCHEMA_V
     older schema that changed one of its languages, which an incremental resync can't fix. A project new
     to the graph is current. One built before graphs carried a version is judged by this machine's
     stamp, as before. `rows` -- (id, _schema_version, ...) of the project's :Project nodes, None when
-    unreadable -- is the caller's read when it has one; otherwise it's read here."""
+    unreadable -- is the caller's read when it has one; otherwise it's read here. Each language is
+    judged by its own nodes' version: an unversioned one (a language new to the project) falls back
+    to this machine's stamp without hiding an older version another language records."""
     if rows is ...:
         try:
             rows = writer.ro_query("MATCH (p:Project) WHERE p.name = $n RETURN p.id, p._schema_version",
@@ -131,17 +157,15 @@ def check_graph(writer, project_name: str, current_version: int = GRAPH_SCHEMA_V
             return True
     if not rows:
         return True
-    langs = {r[0].split("://", 1)[0] for r in rows}
-    versions = [r[1] for r in rows]
-    built = None if None in versions else min(versions)
+    built = _built_by_language(rows)
     machine = load_config().schema_version
-    stale = _stale_languages(langs, built, machine, current_version)
+    stale = _stale_languages(built, machine, current_version)
     if not stale:
         return True
     graph = getattr(getattr(writer, "_graph", writer), "name", "?")
     if not any(g == graph for _, g in _warned):
         _warned.add(("the target DB", graph))
-        _warn(graph, "the target DB", stale, machine if built is None else built, current_version)
+        _warn(graph, "the target DB", stale, _oldest(built, stale, machine), current_version)
     return False
 
 

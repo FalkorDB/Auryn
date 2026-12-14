@@ -227,10 +227,14 @@ which the re-ingest rebuilds unless embedding is off), then ingest it again with
 
 ### `graph copy|rename|expire|delete|info`
 Whole graphs on the backend, for a CI job that gives each branch or pull request a graph of its own.
-`AURYN_GRAPH=<name>` pins every other command to one graph, so a job never reaches another.
+`AURYN_GRAPH=<name>` pins every other command to one graph -- over a repository's registered graph
+too (`sync`, `forget`, `ingest`, `tests-for`, `coverage`, the MCP server) -- so a job never reaches
+another. An explicit `--graph-name` / `--graph` still wins.
 - `graph copy SRC DST [--expire 7d] [--replace]` — an atomic snapshot of `SRC`, recording on the
   copy where it came from and at which commit. The copy is made beside `DST` and renamed into place,
-  so a failed copy leaves `DST` as it was (`--replace` overwrites an existing `DST`). Move it to the branch's commit afterwards
+  so a failed copy leaves `DST` as it was (`--replace` overwrites an existing `DST`; without it, a
+  `DST` another job creates meanwhile is not overwritten: the command fails). `--expire` is checked
+  first and set on the copy before it is renamed into place. Move it to the branch's commit afterwards
   (`ingest repo . --ref SHA`: a delta sync).
 - `graph rename SRC DST [--replace]` — atomic; drops any expiry. Publish a graph updated on the side:
   copy it to a staging graph, update that, then rename it over the original, so a reader never
@@ -338,7 +342,9 @@ alone and exported as LCOV; needs `rustup component add llvm-tools`). Tests run 
 (`--jobs`, default the CPU count). `--dry-run` shows the runners and commands and runs nothing;
 `--runner NAME` runs only that one (the other runners' tests keep their marks). Nothing is ingested
 when a runner's list command fails, a configured runner lists no tests, a test passes without
-writing its coverage, or most of a runner's tests fail: that is the wrong environment, and wrong
+writing its coverage, or more than half of a runner's tests fail -- and more than five (six tests with
+four failures are still ingested) -- or pytest stops before every listed test ran (its own `-x` or
+`--maxfail` in `addopts` is overridden): that is the wrong environment, and wrong
 coverage is worse than none.
 
 `.auryn/tests.toml` names the runners itself, for harnesses no build file reveals:
@@ -360,11 +366,18 @@ The tests a diff needs (same `--base/--head/--staged` as `impact`): tests that `
 function, changed and new tests, the tests known to run the nearest callers of a changed function
 no coverage has seen, the tests of a file whose module-level code changed, and the tests under the
 folder of a changed config/data file (every test for one at the top of the repository), and every
-test for a change to once-per-process code (see `coverage ingest --order-check`); docs,
-licence files, `.gitignore`/`.gitattributes` and lint/format configs (`.golangci.yml`,
+test for a change to once-per-process code (see `coverage ingest --order-check`), and every test of
+its package for a changed Go build directive (`//go:build`, `// +build`); docs (`*.md`, `*.rst`,
+`README*`, `CHANGELOG*`, `docs/` -- but never a file under a tests or test-data folder, and never a
+`.txt` by its suffix alone), licence files, `.gitignore`/`.gitattributes` and lint/format configs (`.golangci.yml`,
 `.pre-commit-config.yaml`, `.flake8`, `ruff.toml`, `.eslintrc*`, ...) select nothing. Prints one
 test id per line, or `--json` with each test's reasons; `--fail-on-uncovered` exits 2 when the change
-touches a function no test runs.
+touches a function no test runs. When the change needs every test (`run_all` in `--json`: a build
+file at the top of the repository, a submodule, once-per-process code), plain output prints every
+test of `--test-list`; without a list it prints nothing and **exits 3** -- a script must run the
+whole suite then, not read the empty output as "no tests". In a graph shared by several
+repositories, `--project` (default: the registered project, else the folder's name) keeps
+`tests-for` and `coverage` to this repository's tests.
 
 `--merge-base REF` diffs from where the branch left `REF` (e.g. `origin/main`): the branch's own
 changes only, as a pull request shows them.

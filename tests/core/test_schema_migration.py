@@ -270,3 +270,28 @@ def test_an_ingest_stamps_the_graph_and_a_fresh_machine_then_sees_it_current(gra
     with caplog.at_level(logging.WARNING):
         ingest_directory(GraphWriter(graph), str(tmp_path / "src"), project_name="app", deep="off")
     assert not [r for r in caplog.records if "schema" in r.getMessage()]
+
+
+def _versions(graph, versions):
+    """Project `app`'s :Project nodes, one per language: {language: _schema_version or None}."""
+    for lang, v in versions.items():
+        graph.query("CREATE (p:Project {id: $id, name: 'app'})", {"id": f"{lang}://app"})
+        if v is not None:
+            graph.query("MATCH (p:Project {id: $id}) SET p._schema_version = $v", {"id": f"{lang}://app", "v": v})
+
+
+def test_check_graph_an_unversioned_language_does_not_hide_an_older_one(graph, monkeypatch):
+    # Rust built under v1 beside Go files whose plugin is new (no version yet): the machine stamp (2)
+    # stands in for Go only, and Rust's own v1 still makes the project stale
+    _versions(graph, {"rust": 1, "go": None})
+    assert _check(graph, "app", machine=2, monkeypatch=monkeypatch) is False
+
+
+def test_graph_schema_keeps_each_languages_version(graph):
+    # a Rust project rebuilt under v2 beside a Go one still at v1: v1 -> v2 changed only Rust, so the
+    # graph is current; collapsed to its oldest (v1), its Rust would be called stale
+    graph.query("CREATE (:Project {id: 'rust://a', name: 'a', _schema_version: 2}), "
+                "(:Project {id: 'go://b', name: 'b', _schema_version: 1})")
+    built = schema_migration.graph_schema(graph)
+    assert built == {"rust": 2, "go": 1}
+    assert schema_migration.affected_graphs({"g": built}, 0, 2) == []

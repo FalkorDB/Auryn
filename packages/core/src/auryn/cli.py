@@ -338,14 +338,11 @@ def _render_impact(report: dict) -> None:
 def _graph_of(folder) -> str:
     """The graph `sync` writes for `folder`: its registered name, else the default for it."""
     from auryn.core.app_config import get_repo
-    from auryn.core.project import default_graph_name
+    from auryn.core.project import pinned_graph, repo_graph_name
 
-    import os
-
-    if os.environ.get("AURYN_GRAPH"):  # a CI job pinned to its own graph: never another one
-        return os.environ["AURYN_GRAPH"]
-    reg = get_repo(str(folder))
-    return reg.graph_name if reg and reg.graph_name else default_graph_name(folder)
+    if pinned_graph():  # a CI job pinned to its own graph: never another one
+        return pinned_graph()
+    return repo_graph_name(get_repo(str(folder)), folder)
 
 
 @cli.command("impact")
@@ -776,7 +773,7 @@ def git_info_sync(path, host, port, username, password, ssl, graph_name, force_r
     from auryn.core.app_config import get_repo, load_config
     from auryn.core.git_info import sync_git_info
     from auryn.core.home import run_dir
-    from auryn.core.project import default_graph_name, resolve_project_root
+    from auryn.core.project import resolve_project_root
     try:
         import fcntl
     except ImportError:  # pragma: no cover -- native Windows: no single-flight lock, just run
@@ -790,8 +787,9 @@ def git_info_sync(path, host, port, username, password, ssl, graph_name, force_r
 
     root = Path(resolve_project_root(path))
     if not graph_name:
-        reg = get_repo(str(root))
-        graph_name = reg.graph_name if reg and reg.graph_name else default_graph_name(root)
+        from auryn.core.project import repo_graph_name
+
+        graph_name = repo_graph_name(get_repo(str(root)), root)
     config = dataclasses.replace(_resolve_connection(host, port, username, password, ssl), graph_name=graph_name)
 
     run_dir().mkdir(parents=True, exist_ok=True)
@@ -954,11 +952,16 @@ def _conn_options(fn):
     return fn
 
 
-def _repo_graph(path, graph_name, host, port, username, password, ssl):
-    """(repo root, graph) for a repository folder, resolved like `impact` and `sync` do."""
+def _repo_graph(path, graph_name, host, port, username, password, ssl, project=None):
+    """(repo root, graph, project) for a repository folder, resolved like `impact` and `sync` do.
+    `project` -- the one the repository is in the graph, as its node ids name it -- is None when the
+    graph holds one project only; in a graph shared by several it is `project`, else the repository's
+    registered project name, else its folder's name."""
     from pathlib import Path
 
     from auryn.core import impact as impact_mod
+    from auryn.core.app_config import get_repo
+    from auryn.core.graph_client import lift_resultset_cap
     from auryn.core.project import resolve_project_root
 
     target = resolve_project_root(path)
@@ -967,7 +970,33 @@ def _repo_graph(path, graph_name, host, port, username, password, ssl):
     graph_name = graph_name or _graph_of(root)
     if graph_name not in client.list_graphs():
         raise click.ClickException(f"{root} isn't indexed (no graph {graph_name!r}). Index it first: auryn ingest dir {root}")
-    return root, client.select_graph(graph_name)
+    graph = client.select_graph(graph_name)
+    try:  # coverage reads are only whole without the result-size cap, which a server restart restores
+        lift_resultset_cap(graph)
+    except Exception as e:  # noqa: BLE001 -- e.g. a read-only user: say so, the reads may be cut short
+        click.echo(f"# couldn't lift the server's result-size cap ({e}): large reads may be incomplete", err=True)
+    ids = {}  # project name -> the name its node ids carry
+    for name, pid in graph.ro_query("MATCH (p:Project) RETURN p.name, p.id").result_set:
+        if name and pid and "://" in pid:
+            ids.setdefault(name, pid.split("://", 1)[1].split("/", 1)[0])
+    if project is not None:
+        if project not in ids:
+            raise click.ClickException(f"no project {project!r} in graph {graph_name!r} (it has: {', '.join(sorted(ids))})")
+        return root, graph, ids[project]
+    if len(set(ids.values())) <= 1:
+        return root, graph, None
+    reg = get_repo(str(root))
+    guess = reg.project_name if reg and reg.project_name else root.name
+    if guess not in ids:
+        raise click.ClickException(f"graph {graph_name!r} holds several projects ({', '.join(sorted(ids))}): "
+                                   "say which is this repository's with --project")
+    return root, graph, ids[guess]
+
+
+_project_option = click.option(
+    "--project", "project", default=None,
+    help="In a graph shared by several repositories, this repository's project. Default: its registered "
+         "project, else its folder's name (not needed when the graph holds one project).")
 
 
 @cli.group("coverage")
@@ -995,9 +1024,10 @@ def coverage_group() -> None:
                    "a change to one runs every test.")
 @click.option("--path", default=None, help="Repository directory. Default: CLAUDE_PROJECT_DIR, else the current directory.")
 @click.option("--graph-name", default=None, help="Graph to write to. Default: the graph of that repository.")
+@_project_option
 @_conn_options
-def coverage_ingest(pytest_json, manifest, go_profiles, lcov, test_list, order_check, path, graph_name, host, port, username, password,
-                    ssl) -> None:
+def coverage_ingest(pytest_json, manifest, go_profiles, lcov, test_list, order_check, path, graph_name, project, host, port,
+                    username, password, ssl) -> None:
     """Record which functions each test ran: marks test functions (`is_test`, `test_ids`) and replaces
     each test's COVERS edges. Ingest the coverage of the tests you ran; the rest keep theirs."""
     from auryn.core import test_impact
@@ -1008,31 +1038,36 @@ def coverage_ingest(pytest_json, manifest, go_profiles, lcov, test_list, order_c
         raise click.UsageError("give one of --pytest-json / --manifest / --lcov, and/or --test-list")
     if order_check and not given:
         raise click.UsageError("--order-check needs the coverage it is compared with")
-    root, graph = _repo_graph(path, graph_name, host, port, username, password, ssl)
+    root, graph, project = _repo_graph(path, graph_name, host, port, username, password, ssl, project)
+    # Every input is read (and refused if it can't be) before the first write: a half-applied
+    # ingest -- tests unmarked, then the coverage unreadable -- is worse than none.
+    ids = []
+    for one in test_list:
+        with click.open_file(one) as fh:  # '-': stdin
+            ids += test_impact.read_test_list(fh.read(), str(root))
+    cov = second = None
+    every: dict[str, set[int]] = {}
+    if given:
+        read = {pytest_json: lambda f, e: test_impact.read_pytest_json(f, str(root), everywhere=e),
+                manifest: lambda f, e: test_impact.read_coverage_manifest(f, str(root)),
+                lcov: lambda f, e: test_impact.read_lcov_tests(f, str(root))}[given[0]]
+        try:
+            cov = read(given[0], every)
+            second = read(order_check, {}) if order_check else None
+        except (OSError, ValueError) as e:
+            raise click.ClickException(f"couldn't read coverage: {e}") from e
     if test_list:
-        ids = []
-        for one in test_list:
-            with click.open_file(one) as fh:  # '-': stdin
-                ids += test_impact.read_test_list(fh.read(), str(root))
-        mrep = test_impact.mark_tests(graph, ids, str(root))
+        mrep = test_impact.mark_tests(graph, ids, str(root), project=project)
         click.echo(f"{mrep.marked} test functions marked from the runner's list; {len(mrep.unmarked)} no longer "
                    f"listed, unmarked" + (f"; {len(mrep.unresolved)} with no function in the graph "
                                          f"(e.g. {mrep.unresolved[0]})" if mrep.unresolved else ""))
-        if not given:
-            return
-    every: dict[str, set[int]] = {}
-    read = {pytest_json: lambda f: test_impact.read_pytest_json(f, str(root), everywhere=every),
-            manifest: lambda f: test_impact.read_coverage_manifest(f, str(root)),
-            lcov: lambda f: test_impact.read_lcov_tests(f, str(root))}[given[0]]
-    try:
-        cov = read(given[0])
-    except (OSError, ValueError) as e:
-        raise click.ClickException(f"couldn't read coverage: {e}") from e
-    rep = test_impact.ingest_coverage(graph, cov, everywhere=every)
+    if cov is None:
+        return
+    rep = test_impact.ingest_coverage(graph, cov, everywhere=every, project=project)
     click.echo(f"{rep.tests} tests: {rep.nodes} test functions, {rep.edges} COVERS edges"
                + (f"; {len(rep.unresolved)} not found in the graph (e.g. {rep.unresolved[0]})" if rep.unresolved else ""))
-    if order_check:
-        flagged = test_impact.mark_order_dependent(graph, cov, read(order_check))
+    if second is not None:
+        flagged = test_impact.mark_order_dependent(graph, cov, second, project=project)
         click.echo(f"{len(flagged['process'])} functions run once per process (a change runs every test); "
                    f"{len(flagged['scope'])} are setup shared within test files (a change runs those files' tests)")
 
@@ -1047,8 +1082,10 @@ def coverage_ingest(pytest_json, manifest, go_profiles, lcov, test_list, order_c
               help="Only these tests: a file of test ids, one per line ('-' for stdin), as `tests-for` "
                    "prints them. Every other test keeps the coverage it has. For the main branch: "
                    "re-record what a push changed.")
+@_project_option
 @_conn_options
-def coverage_collect(path, graph_name, dry_run, only, jobs, tests_from, host, port, username, password, ssl) -> None:
+def coverage_collect(path, graph_name, dry_run, only, jobs, tests_from, project, host, port, username, password,
+                     ssl) -> None:
     """Run the whole test suite, each test's coverage recorded apart, and ingest it: for the job that
     runs the suite on the main branch, in the environment the tests run in. Runners come from
     `.auryn/tests.toml`, else are detected (pytest, Go modules, Cargo workspaces). Records which tests
@@ -1081,12 +1118,12 @@ def coverage_collect(path, graph_name, dry_run, only, jobs, tests_from, host, po
         for e in res.errors:
             click.echo(click.style(f"error: {e}", fg="red"), err=True)
         raise click.ClickException("coverage not ingested: fix the errors above (wrong coverage is worse than none)")
-    _, graph = _repo_graph(str(root), graph_name, host, port, username, password, ssl)
+    _, graph, project = _repo_graph(str(root), graph_name, host, port, username, password, ssl, project)
     # --runner: the other runners' tests are missing from the list, not gone; and --tests or
     # --runner: the coverage is only part of the suite's
-    mrep = test_impact.mark_tests(graph, res.listed, str(root), unmark=not only)
+    mrep = test_impact.mark_tests(graph, res.listed, str(root), unmark=not only, project=project)
     rep = test_impact.ingest_coverage(graph, res.coverage, failed=res.failed, everywhere=res.everywhere,
-                                      complete=not only and tests is None)
+                                      complete=not only and tests is None, project=project)
     click.echo(f"{len(res.listed)} tests listed, {len(res.coverage)} ran, {len(res.failed)} failed; "
                f"{rep.nodes} test functions, {rep.edges} COVERS edges; {len(mrep.unmarked)} tests no longer listed"
                + (f"; {len(rep.unresolved)} not found in the graph (e.g. {rep.unresolved[0]})" if rep.unresolved else ""))
@@ -1111,11 +1148,16 @@ def coverage_collect(path, graph_name, dry_run, only, jobs, tests_from, host, po
                    "each runner; languages no list covers are still guessed from names.")
 @click.option("--test-list-format", type=click.Choice(["auto", "pytest", "go", "cargo", "ids"]), default="auto",
               show_default=True, help="Format of --test-list.")
+@_project_option
 @_conn_options
 def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, merge_base, test_list,
-              test_list_format, host, port, username, password, ssl) -> None:
+              test_list_format, project, host, port, username, password, ssl) -> None:
     """The tests a change needs, from the COVERS edges `auryn coverage ingest` recorded and the call
-    graph. Prints one test id per line (feed it to the test runner), or everything with --json."""
+    graph. Prints one test id per line (feed it to the test runner), or everything with --json.
+
+    When the change needs every test (a build file changed): with --test-list, every listed test is
+    printed; without one, nothing is printed and the exit code is 3 -- run the whole suite. With
+    --json, `run_all` says so. Exit 2: see --fail-on-uncovered."""
     import json as _json
     import subprocess
 
@@ -1123,7 +1165,7 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
     from auryn.core import test_impact
 
     try:
-        root, graph = _repo_graph(path, graph_name, host, port, username, password, ssl)
+        root, graph, project = _repo_graph(path, graph_name, host, port, username, password, ssl, project)
         if merge_base:
             if base:
                 raise click.UsageError("give --base or --merge-base, not both")
@@ -1183,7 +1225,7 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
     changed = test_impact.code_changes(diff, read(old_rev), read(new_rev))
     # the new side's files: head's, through git, when it's a commit -- not whatever is checked out
     sel = test_impact.select_tests(graph, changed, source_root=read(new_rev) if (head and base) else str(root),
-                                   test_list=listed)
+                                   test_list=listed, project=project)
     for rid, fns in sorted(sel.removed_tests.items()):
         click.echo(f"# removed test {rid} (ran {len(fns)} functions)", err=True)
     if sel.not_listed:
@@ -1201,9 +1243,16 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
                                 "changed": sel.changed, "unlisted_tests": sel.unlisted_tests,
                                 "removed_tests": sel.removed_tests, "not_listed": sel.not_listed}, indent=2))
     else:
+        ids = sorted(sel.tests)
         if sel.run_all:
-            click.echo(f"# run every test: {', '.join(sel.run_all)} changed", err=True)
-        for rid in sorted(sel.tests):
+            if listed is None:  # an empty list here would read as "no test needed"
+                click.echo(f"# run every test: {', '.join(sel.run_all)} changed (exit 3; pass --test-list "
+                           "to have them listed)", err=True)
+                raise SystemExit(3)
+            click.echo(f"# run every test: {', '.join(sel.run_all)} changed; all {len(set(listed))} listed tests "
+                       "follow", err=True)
+            ids = sorted(set(listed) | set(sel.tests))
+        for rid in ids:
             click.echo(rid)
         for fid in sel.uncovered:
             click.echo(f"# no test runs {fid}", err=True)
@@ -1237,6 +1286,7 @@ def graph_copy(source, target, expire, replace, host, port, username, password, 
 
     if source == target:  # --replace would delete the very graph it copies
         raise click.ClickException("SOURCE and TARGET are the same graph")
+    ttl = _seconds(expire) if expire else None  # a bad --expire fails here, before anything is copied
     client = connect_client(_resolve_connection(host, port, username, password, ssl))
     names = client.list_graphs()
     if source not in names:
@@ -1252,13 +1302,15 @@ def graph_copy(source, target, expire, replace, host, port, username, password, 
         g = client.select_graph(dest)
         rows = g.query("MATCH (p:Project) SET p._copied_from = $src, p._copied_from_sha = p.commit_sha "
                        "RETURN p.commit_sha", {"src": source}).result_set
-        client.connection.execute_command("RENAME", dest, target)
+        if ttl is not None:  # set on the copy before it is published: RENAME keeps it
+            client.connection.execute_command("EXPIRE", dest, ttl)
+        # Without --replace, RENAMENX: a TARGET another job created since the check above is not overwritten.
+        if not client.connection.execute_command("RENAME" if replace else "RENAMENX", dest, target) and not replace:
+            raise click.ClickException(f"graph {target!r} was created meanwhile (--replace to overwrite it)")
     except Exception:
         if dest in client.list_graphs():
             client.select_graph(dest).delete()
         raise
-    if expire:
-        client.connection.execute_command("EXPIRE", target, _seconds(expire))
     click.echo(f"copied {source} -> {target} at {', '.join(sorted({str(r[0]) for r in rows})) or '?'}"
                + (f"; expires in {expire}" if expire else ""))
 
@@ -1272,6 +1324,8 @@ def graph_rename(source, target, replace, host, port, username, password, ssl) -
     """Rename graph SOURCE to TARGET in one atomic step, dropping any expiry. The way to publish a
     graph updated on the side: copy TARGET to a staging graph, update the staging graph, then
     rename it over TARGET -- a reader (`graph copy`) never sees TARGET half-updated."""
+    if source == target:  # nothing to rename; checked before the writes below touch SOURCE
+        raise click.ClickException("SOURCE and TARGET are the same graph")
     client = connect_client(_resolve_connection(host, port, username, password, ssl))
     names = client.list_graphs()
     if source not in names:
@@ -1279,10 +1333,19 @@ def graph_rename(source, target, replace, host, port, username, password, ssl) -
     if target in names and not replace:
         raise click.ClickException(f"graph {target!r} exists (--replace to overwrite it)")
     # A staging copy of TARGET was stamped as copied from it; that stamp is meaningless once it IS target.
-    client.select_graph(source).query(
-        "MATCH (p:Project) WHERE p._copied_from = $t REMOVE p._copied_from, p._copied_from_sha", {"t": target})
+    ttl = client.connection.execute_command("TTL", source)
+    stamps = client.select_graph(source).query(
+        "MATCH (p:Project) WHERE p._copied_from = $t WITH p, p._copied_from_sha AS sha "
+        "REMOVE p._copied_from, p._copied_from_sha RETURN p.id, sha", {"t": target}).result_set
     client.connection.execute_command("PERSIST", source)  # RENAME keeps a TTL; the staging one must not survive
-    client.connection.execute_command("RENAME", source, target)
+    # Without --replace, RENAMENX: a TARGET another job created since the check above is not overwritten.
+    if not client.connection.execute_command("RENAME" if replace else "RENAMENX", source, target) and not replace:
+        client.select_graph(source).query(  # SOURCE as it was: its stamps and its expiry back
+            "UNWIND $rows AS r MATCH (p:Project {id: r[0]}) SET p._copied_from = $t, p._copied_from_sha = r[1]",
+            {"rows": stamps, "t": target})
+        if ttl and ttl > 0:
+            client.connection.execute_command("EXPIRE", source, ttl)
+        raise click.ClickException(f"graph {target!r} was created meanwhile (--replace to overwrite it)")
     click.echo(f"renamed {source} -> {target}")
 
 
@@ -1423,13 +1486,15 @@ def forget(path, graph_opt, project, host, port, username, password, ssl, yes, d
     too). Your files are never touched."""
     from auryn.core import lifecycle
     from auryn.core.app_config import get_repo, unregister_repo
-    from auryn.core.project import default_graph_name, resolve_project_root
+    from auryn.core.project import default_graph_name, pinned_graph, resolve_project_root
 
     client = connect_client(_resolve_connection(host, port, username, password, ssl))
     # Resolve the target graph the same way `sync` does: the registry is authoritative (a repo may
     # have been ingested into a shared/renamed graph via --graph-name), falling back to the derived
     # per-repo graph. For a registered repo in a shared graph, default --project to its name so
-    # `forget <path>` just works instead of demanding --project.
+    # `forget <path>` just works instead of demanding --project. `AURYN_GRAPH` pins it to that graph,
+    # like --graph: the registration (and its hooks) belong to another graph and stay.
+    graph_opt = graph_opt or pinned_graph()
     if graph_opt:
         graph_name = graph_opt
     else:
@@ -1501,7 +1566,7 @@ def sync(path, host, port, username, password, ssl, deep) -> None:
 
     from auryn.core.app_config import get_repo
     from auryn.core.ingest import ingest_directory
-    from auryn.core.project import default_graph_name, resolve_project_root
+    from auryn.core.project import repo_graph_name, resolve_project_root
     from auryn.core.sync_lock import sync_lock
 
     _migrate_schema_if_stale(host, port, username, password, ssl)  # #851: one-time notice across a schema upgrade
@@ -1516,7 +1581,7 @@ def sync(path, host, port, username, password, ssl, deep) -> None:
             click.echo(f"A sync of {root} is already queued; it will pick up this change.")
             return
         reg = get_repo(str(root))
-        graph = reg.graph_name if reg and reg.graph_name else default_graph_name(root)
+        graph = repo_graph_name(reg, root)
         project = reg.project_name if reg else None
         config = dataclasses.replace(_resolve_connection(host, port, username, password, ssl), graph_name=graph)
         # An explicit --host is an ad-hoc connection the background daemon (which reconnects via
