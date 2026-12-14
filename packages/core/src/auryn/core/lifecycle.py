@@ -199,23 +199,26 @@ def wire_trigger(
         }
 
     local_dir = str(local_dir)
-    if pinned_graph() is not None and graph_name == pinned_graph():
-        # a job pinned to its own graph (a pull request's) leaves the checkout's own graph as it was
-        prior = get_repo(local_dir)
-        graph_name = prior.graph_name if prior is not None else None
     default_trigger = load_config().resync_trigger  # the install-time choice
-    trigger = trigger or default_trigger
-    # Persist only a per-repo override, never the install default (matches the CLI / ADR 0003).
-    register_repo(
-        RepoRegistration(
-            local_dir=local_dir,
-            graph_name=graph_name,
-            project_name=project_name,
-            trigger=None if trigger == default_trigger else trigger,
-            filters=recorded_filters(filters),
-            include_deps=ingest_deps_enabled(),
+    pinned = pinned_graph() is not None and graph_name == pinned_graph()
+    prior = get_repo(local_dir) if pinned else None
+    if prior is not None:
+        # A job pinned to its own graph (a pull request's) leaves the checkout's registration as it
+        # was -- its graph, project name, trigger and filters -- so a later unpinned sync is unchanged.
+        trigger = trigger or prior.trigger or default_trigger
+    else:
+        trigger = trigger or default_trigger
+        # Persist only a per-repo override, never the install default (matches the CLI / ADR 0003).
+        register_repo(
+            RepoRegistration(
+                local_dir=local_dir,
+                graph_name=None if pinned else graph_name,  # never record a pinned job's graph
+                project_name=project_name,
+                trigger=None if trigger == default_trigger else trigger,
+                filters=recorded_filters(filters),
+                include_deps=ingest_deps_enabled(),
+            )
         )
-    )
     status: dict = {"registered": True, "trigger": trigger}
 
     if trigger == "commit":

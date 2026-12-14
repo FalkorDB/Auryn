@@ -158,8 +158,8 @@ def test_wire_trigger_under_a_pinned_graph_keeps_the_registered_graph(monkeypatc
     set_resync_trigger("manual")
     lifecycle.wire_trigger(str(repo), "main-graph", "proj")
     monkeypatch.setenv("AURYN_GRAPH", "pr-42")
-    lifecycle.wire_trigger(str(repo), "pr-42", "proj")
-    assert get_repo(str(repo)).graph_name == "main-graph"
+    lifecycle.wire_trigger(str(repo), "pr-42", None)  # no --project-name in the job either
+    assert (get_repo(str(repo)).graph_name, get_repo(str(repo)).project_name) == ("main-graph", "proj")
     fresh = _git_repo(tmp_path / "fresh")  # never registered: no graph of its own is recorded
     lifecycle.wire_trigger(str(fresh), "pr-42", "proj")
     assert get_repo(str(fresh)).graph_name is None
