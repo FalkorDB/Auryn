@@ -439,3 +439,14 @@ def test_stop_deepen_daemon_leaves_the_pidfile_of_a_replacement_daemon(monkeypat
     monkeypatch.setattr(daemon.os, "kill", kill)
     assert daemon.stop_deepen_daemon() is True
     assert deepen_pid_path().read_text() == "4343"
+
+
+def test_a_deep_pass_dropped_after_stop_does_not_restart_falkordb(monkeypatch):
+    """Copilot #824: a request that outlives `auryn stop`'s wait and then fails must not record the
+    drop, since recording connects through ensure_server and would start FalkorDB again."""
+    connects = []
+    monkeypatch.setattr(daemon, "_connect", lambda: connects.append(1))
+    monkeypatch.setitem(daemon._STOP, "flag", True)
+    exc = daemon.DeepPassFailed("g", type("R", (), {"languages": []})(), [])
+    daemon._record_dropped("g", exc)
+    assert connects == []

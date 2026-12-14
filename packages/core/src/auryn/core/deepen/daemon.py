@@ -237,11 +237,15 @@ def run_deepen_daemon() -> None:
 
 def _install_signal_handlers() -> dict:
     """A tiny mutable flag the SIGTERM/SIGINT handlers flip so the drain loop exits cleanly."""
-    stop = {"flag": False}
+    stop = _STOP
     for sig in (signal.SIGTERM, signal.SIGINT):
         with contextlib.suppress(ValueError):  # only valid on the main thread
             signal.signal(sig, lambda *_: stop.__setitem__("flag", True))
     return stop
+
+
+_STOP = {"flag": False}
+"""Set once `auryn stop` signalled this daemon: from then on nothing may (re)start the local FalkorDB."""
 
 
 def _recover_inflight() -> None:
@@ -376,6 +380,9 @@ def _record_dropped(graph_name: str, exc: DeepPassFailed) -> None:
     from auryn.core.ingest import _deep_project_id
 
     report = exc.report
+    if _STOP["flag"]:  # `auryn stop` is shutting FalkorDB down: recording would start it again
+        logger.warning("Deep pass for %r dropped during shutdown; not recorded", graph_name)
+        return
     try:
         writer = GraphWriter(_connect().select_graph(graph_name))
         for r in exc.errored:
