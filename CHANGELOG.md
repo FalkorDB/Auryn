@@ -197,7 +197,7 @@ All notable changes to Auryn are documented here. The format is based on
   `mcp__auryn__*` after `auryn install` and `mcp__plugin_auryn_auryn__*` from the plugin.
 
 ### Fixed
-- **TypeScript: `extends X` / `implements X` follow the file's import when several modules declare X.** Base types were looked up by unique name only, so a common base (`extends Disposable`, declared by 10 classes in VS Code) got no `EXTENDS` edge. A base is now the type of that name in the same file, else the one the file imports, else the project's only one.
+- **TypeScript: `extends X` / `implements X` follow the file's import when several modules declare X.** Base types were looked up by unique name only, so a common base (`extends Disposable`, declared by 10 classes in VS Code) got no `EXTENDS` edge. A base is now the type of that name in the same file, else the one the file imports, else the project's only one. A renamed import (`{ Real as Base }`) resolves by its exported name, `implements` picks the interface of a merged `class X` + `interface X`, and a qualified base (`extends mod.Base`, `Outer.Nested`) or a mixin call gets no edge instead of one to the qualifier's class.
 - **No false "schema changed" warning on a fresh machine.** A shared graph now carries the
   schema version it was built under, and an ingest warns only when *that graph* is older,
   naming it. Before, the check used the machine's own stamp, so every fresh CI runner warned
