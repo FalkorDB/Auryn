@@ -48,7 +48,8 @@ __all__ = ["ChangeSet", "GO_SPEC", "read_go_index", "incremental_go_sync"]
 #    embedders -> CALLS + DEPENDS_ON + EMBEDS (NOT DEFINED_IN: moving a type's file doesn't change the
 #    type node, so its dependents need no re-resolve).
 _PROVENANCE_RELS = ("DEFINES",)
-_LATERAL_RELS = ("CALLS", "DEPENDS_ON", "EMBEDS", "DEFINED_IN")
+# CALLS_API (ADR 0006) is source-owned like a call: a file that drops an http.Get must diff its edge away.
+_LATERAL_RELS = ("CALLS", "DEPENDS_ON", "EMBEDS", "DEFINED_IN", "CALLS_API")
 _CONTAINMENT_RELS = ("HAS_MODULE", "HAS_PACKAGE", "HAS_FILE", "HAS_TYPE", "HAS_FUNCTION",
                      "HAS_METHOD", "HAS_FIELD", "HAS_PARAMETER", "HAS_CONST")
 _SYMBOL_REF_RELS = ("CALLS", "DEPENDS_ON", "EMBEDS")
@@ -151,11 +152,15 @@ def read_go_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], nam
         ).result_set
     }
     # Every project package's import path (a package spans files, so this is the full match-key set).
-    idx.project_import_paths = {
-        str(ip) for (ip,) in writer.ro_query(
-            "MATCH (p:Package) WHERE p.id >= $lo AND p.id < $hi RETURN p.import_path", {"lo": lo, "hi": hi}
-        ).result_set if ip is not None
-    }
+    # Its clause name too: what a non-aliased import of it binds (resolution._import_paths).
+    for ip, pname in writer.ro_query(
+        "MATCH (p:Package) WHERE p.id >= $lo AND p.id < $hi RETURN p.import_path, p.name", {"lo": lo, "hi": hi}
+    ).result_set:
+        if ip is None:
+            continue
+        idx.project_import_paths.add(str(ip))
+        if pname:
+            idx.clause_by_import_path[str(ip)] = str(pname)
     if not seed_file_ids:
         return idx
 

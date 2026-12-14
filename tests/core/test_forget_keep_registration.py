@@ -47,6 +47,8 @@ def test_forget_keep_registration_preserves_registration_and_hooks(tmp_path):
     mock_unhook.assert_not_called()
     mock_unregister.assert_not_called()
     assert f"Kept the registration of {repo_dir}" in result.output
+    # the post hooks still get the kept repo's folder, so its own declarations are cleaned (CodeRabbit #818)
+    assert mock_execute.call_args.kwargs["source_roots"] == [str(repo_dir)]
 
 
 def test_forget_default_unregisters_and_unhooks(tmp_path):
@@ -60,7 +62,7 @@ def test_forget_default_unregisters_and_unhooks(tmp_path):
         patch("auryn.cli.connect_client", return_value=MagicMock()),
         patch("auryn.core.app_config.get_repo", return_value=reg),
         patch("auryn.core.app_config.unregister_repo") as mock_unregister,
-        patch("auryn.cli._unhook_repo", return_value=str(repo_dir)) as mock_unhook,
+        patch("auryn.cli._unhook_repo", return_value=[str(repo_dir)]) as mock_unhook,
         patch("auryn.core.lifecycle.plan_forget", return_value=plan),
         patch("auryn.core.lifecycle.execute_forget") as mock_execute,
     ):

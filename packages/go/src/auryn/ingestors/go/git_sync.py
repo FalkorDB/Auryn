@@ -21,7 +21,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
-from auryn.core.graph_model import GraphNode
+from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.core.graph_sync import stream_apply
 from auryn.core.parallel import parse_blobs_ordered
 from auryn.core.registry import LanguageIngestResult
@@ -170,14 +170,21 @@ def _deep_resolve_modules(workdir: str, modules, locations, module_errors: list[
     `path_prefix=<module dir>`. A module that won't index is SKIPPED (its calls keep the fast edges); returns
     None only when NO module produced an index. A single-module repo (one dir, "") behaves exactly as before.
 
-    DIRECT cross-module calls within one repo (a Go workspace where module A imports module B's package)
-    stay on the FAST edge: B's def isn't in A's index, so scip-go marks the call external for A. Crucially
-    we must NOT let that external mark drop the fast edge -- the callee is a real project callable in B. So a
+    DIRECT cross-module calls within one repo (a Go workspace where module A imports module B's package):
+    B's def isn't in A's index, so scip-go marks the call external for A. So with more than one module each
+    module also keeps its unresolved calls to project callable names (`pending_names`), and `link_indexes`
+    resolves them against the OTHER modules' definitions once all modules are in -- a deep edge to B's
+    callable, including the method calls the fast pass can't see at all (`pod.ObjectMeta.SetAnnotations()`,
+    `f().M()`). No index is held or parsed twice for it. A call that still doesn't resolve must NOT let that
+    external mark drop the fast edge -- the callee may be a real project callable in B. So a
     module's `seen_by_caller` is propagated for a name only when that module either resolved it IN-SOURCE (a
     deep edge replaces the fast one) or the name is a genuine external (no project definition in any OTHER
     module). A name whose project definition lives in a different module is a cross-module false-external and
     is withheld, so `should_drop_name_edge` keeps the fast edge (CodeRabbit/Copilot #895). Single-module repos
     are unchanged: with one module, no name is ever "defined in another module", so nothing is withheld."""
+    import inspect
+
+    from auryn.core import scip_resolve
     from auryn.core.scip_resolve import DeepCalls, resolve_calls
     from auryn.ingestors.go import scip_go
 
@@ -235,6 +242,12 @@ def _deep_resolve_modules(workdir: str, modules, locations, module_errors: list[
     metrics: dict[str, int] = defaultdict(int)
     any_index = False
 
+    # Calls between modules (see the docstring): an older auryn-core without `link_indexes` keeps the
+    # per-module behaviour. One module -> nothing pending -> the same path as before.
+    cross_module = (len(mod_dirs) > 1 and hasattr(scip_resolve, "link_indexes")
+                    and "pending_names" in inspect.signature(resolve_calls).parameters)
+    extra = {"pending_names": frozenset(loc.name for loc in locations)} if cross_module else {}
+
     def _index_module(mdir: str):
         """Per-module SCIP acquire + parse -- PURE (reads shared read-only `locations`, returns a fresh
         DeepCalls), so it is safe to run concurrently; the merge of its result into the shared dicts stays
@@ -249,7 +262,7 @@ def _deep_resolve_modules(workdir: str, modules, locations, module_errors: list[
                 module_errors.append(f"module {mdir or '.'}: {exc}")  # list.append is atomic across threads
             return mdir, None
         return mdir, resolve_calls(scip_bytes, locations, require_call_site=True, path_prefix=mdir,
-                                   emit_implements=True)
+                                   emit_implements=True, **extra)
 
     # scip-go is a per-module whole-module `go build`+index -- the dominant cost of the deep pass -- and the
     # runs are independent blocking SUBPROCESSES (the GIL is released), so a multi-module repo indexes its
@@ -262,6 +275,8 @@ def _deep_resolve_modules(workdir: str, modules, locations, module_errors: list[
             results = list(ex.map(_index_module, mod_dirs))
     else:
         results = [_index_module(m) for m in mod_dirs]
+    if cross_module:
+        scip_resolve.link_indexes([dc for _, dc in results if dc is not None], locations)
 
     skipped = 0
     for mdir, dc in results:
@@ -282,11 +297,16 @@ def _deep_resolve_modules(workdir: str, modules, locations, module_errors: list[
         # reported by two modules de-dups).
         for e in dc.impl_edges:
             impl_edges.setdefault((e.rel_type, str(e.from_key.get("id")), str(e.to_key.get("id"))), e)
+        # Calls of this module that `link_indexes` could resolve in NO module (e.g. into a module that failed
+        # to index): a same-named call of the same caller that DID resolve must not retire their fast edge.
+        unlinked = getattr(dc, "unlinked", None) or {}
         for cid, names in dc.seen_by_caller.items():
             for n in names:
-                # drop the fast edge only if deep replaced it here, OR `n` names no project callable in
-                # another module (a genuine external the fast pass wrongly guessed local).
-                if n in resolved_names.get(cid, ()) or defn_modules.get(n, set()) <= {mdir}:
+                # drop the fast edge only if deep replaced it here (and no same-named call of this caller is
+                # still unresolved), OR `n` names no project callable in another module (a genuine external
+                # the fast pass wrongly guessed local).
+                replaced = n in resolved_names.get(cid, ()) and n not in unlinked.get(cid, ())
+                if replaced or defn_modules.get(n, set()) <= {mdir}:
                     seen[cid].add(n)
                 # else: cross-module project callee -> withhold, so the fast name-edge survives.
         covered |= dc.covered_ids
@@ -372,11 +392,19 @@ def _deep_sync_at(writer, source, target_sha: str, files, module_map, modules, p
     # "deep" claim.
     project_node = _project_node(proj_id, project_name, repo_uri, target_sha, ref, "fast")
 
+    # A fast edge that survives (a same-named call deep couldn't resolve keeps it) but whose exact pair deep
+    # also wrote is emitted once, as the deep edge: two writes of one key would count it added every sync.
+    deep_pairs = {(e.rel_type, str(e.from_key.get("id")), str(e.to_key.get("id")))
+                  for e in itertools.chain(deep.edges, deep.impl_edges)}
+
     def make_target():  # re-iterable: stream_apply runs it once for nodes, once for edges
         yield project_node
         for item in resolution.resolve(files, proj_id, module_map):
             if _is_name_calls_edge(item) and should_drop_name_edge(item, deep, loc_by_id):
                 continue  # deep identified this call -> drop the fast name-edge (deep edge replaces it)
+            if isinstance(item, GraphEdge) and (
+                    item.rel_type, str(item.from_key.get("id")), str(item.to_key.get("id"))) in deep_pairs:
+                continue
             yield item
         yield from deep.edges
         yield from deep.impl_edges  # interface-dispatch bridge (concrete method -> interface method)
