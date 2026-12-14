@@ -7,12 +7,16 @@ has two shapes:
   * dedicated graph (the repo is the only project in it): GRAPH.DELETE the whole graph;
   * shared graph: delete just that project's subgraph, prefix-scoped WITH THE TRAILING
     SEPARATOR so `acme` never takes `acme-api` with it, per-label so it uses the id range
-    index, and via DETACH DELETE so inbound cross-repo edges are removed too.
+    index, and via DETACH DELETE so inbound cross-repo edges are removed too. Then reclaim the
+    nodes outside every project's ids that only this repo used (its placeholders, framework
+    routes, topics, HTTP seams) and re-run the post hooks, so the graph matches the remaining
+    repos indexed without it.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import Path
 
 
 @dataclass
@@ -114,33 +118,140 @@ def plan_forget(client, graph_name: str, project_name: str | None = None) -> For
     return ForgetPlan(graph_name, "drop_project", project_name, langs, _count_project_nodes(g, project_name, langs))
 
 
-def execute_forget(client, plan: ForgetPlan) -> None:
+def execute_forget(client, plan: ForgetPlan, source_roots=()) -> None:
+    """Carry out `plan`. `source_roots` are the forgotten repo's checkout folders, when known: the post
+    hooks re-run as that repo with no files left, so a hook that records which source declared what (the
+    GraphQL contract's `declared_by`) drops this repo's declarations."""
     g = client.select_graph(plan.graph_name)
     if plan.mode == "drop_graph":
         g.delete()
         return
+    from auryn.core.linkage import demote_cross_repo, in_projects, owned_ranges
+
+    prefixes = [f"{lang}://{plan.project_name}" for lang in plan.languages]
+    nested = _nested_projects(g, prefixes)
     # Preserve cross-repo references INTO this project before deleting it: demote each of its
     # still-referenced externally-visible nodes back to a placeholder (ADR 0004), so a consumer
     # repo keeps an unresolved edge rather than losing it to DETACH DELETE.
-    from auryn.core.linkage import demote_cross_repo
-
-    demote_cross_repo(g, [f"{lang}://{plan.project_name}" for lang in plan.languages])
+    demote_cross_repo(g, prefixes, nested)
 
     labels = _labels(g)
-    for lang in plan.languages:
-        prefix = f"{lang}://{plan.project_name}"
-        lo, hi = prefix + "/", prefix + "/" + chr(0xFFFF)  # trailing "/" -> acme never takes acme-api
+    seams = _seam_neighbours(g, prefixes, labels)  # before the delete: DETACH drops the edges that find them
+    for prefix in prefixes:
         for label in labels:
-            # Two index-backed deletes per label -- the subtree by id range, the Project root by
-            # exact id. NOT a single `id = exact OR (id >= lo AND id < hi)`: that OR form makes
-            # FalkorDB drop the range's upper bound and delete sibling projects sorting after this
-            # one (a shared-graph data-loss bug). DETACH also clears inbound cross-repo edges left
-            # after demote_cross_repo has preserved the ones worth keeping.
-            g.query(
-                f"MATCH (n:{label}) WHERE n.id >= $lo AND n.id < $hi DETACH DELETE n",
-                {"lo": lo, "hi": hi},
-            )
+            # Index-backed deletes per label -- the subtree by id range (one per separator), the
+            # Project root by exact id. NOT a single `id = exact OR (id >= lo AND id < hi)`: that OR
+            # form makes FalkorDB drop the range's upper bound and delete sibling projects sorting
+            # after this one (a shared-graph data-loss bug). DETACH also clears inbound cross-repo
+            # edges left after demote_cross_repo has preserved the ones worth keeping.
+            for lo, hi in owned_ranges(prefix):
+                g.query(
+                    f"MATCH (n:{label}) WHERE n.id >= $lo AND n.id < $hi "
+                    f"AND NOT {in_projects('n', 'nested')} DETACH DELETE n",
+                    {"lo": lo, "hi": hi, "nested": nested},
+                )
             g.query(f"MATCH (n:{label} {{id: $exact}}) DETACH DELETE n", {"exact": prefix})
+    _reclaim_unreferenced(g, seams)
+    _rerun_post_hooks(g, source_roots)
+
+
+def _nested_projects(g, prefixes: list[str]) -> list[str]:
+    """Other projects whose id continues one of `prefixes` -- `python://api.v2` under
+    `python://api`. Their nodes fall in the forgotten project's "." range; every delete and count
+    here leaves them out."""
+    from auryn.core.linkage import PROJECT_ID_SEPS
+
+    starts = tuple(p + sep for p in prefixes for sep in PROJECT_ID_SEPS)
+    ids = [str(r[0]) for r in g.ro_query("MATCH (p:Project) RETURN p.id").result_set]
+    return sorted(q for q in ids if q not in prefixes and q.startswith(starts))
+
+
+def _seam_neighbours(g, prefixes: list[str], labels: list[str]) -> list[str]:
+    """Ids of the nodes outside every project's ids that this project's nodes link to: its
+    `extern://` placeholders, its framework routes (`pyapi://`, `javaapi://`), the `topic://` and
+    `extern://http/` seams it publishes to or calls. Some are this project's alone, some are shared
+    with the repos that stay; `_reclaim_unreferenced` tells them apart once the project is gone.
+    One index seek per (prefix, range, label), expanded to the neighbours -- no scan."""
+    from auryn.core.linkage import PROJECT_ID_SEPS, owned_ranges
+
+    found: set[str] = set()
+    for prefix in prefixes:
+        for lo, hi in owned_ranges(prefix):
+            for label in labels:
+                rows = g.ro_query(
+                    f"MATCH (n:{label}) WHERE n.id >= $lo AND n.id < $hi WITH n MATCH (n)--(m) "
+                    "WHERE NOT (m.id >= $lo AND m.id < $hi) RETURN DISTINCT m.id",
+                    {"lo": lo, "hi": hi},
+                ).result_set
+                found.update(str(r[0]) for r in rows if r[0] is not None)
+        rows = g.ro_query("MATCH (p:Project {id: $exact})--(m) RETURN DISTINCT m.id", {"exact": prefix}).result_set
+        found.update(str(r[0]) for r in rows if r[0] is not None)
+    # A node of ANY project -- this one's own, or a sibling's reached by a cross-repo edge -- is not
+    # a seam.
+    projects = [str(r[0]) for r in g.ro_query("MATCH (p:Project) RETURN p.id").result_set]
+    starts = tuple(p + sep for p in projects for sep in PROJECT_ID_SEPS)
+    return sorted(i for i in found if i not in projects and not i.startswith(starts))
+
+
+def _reclaim_unreferenced(g, seams: list[str]) -> int:
+    """Delete each seam node the deleted project leaves with no edge at all -- the placeholders,
+    routes and topics only it used. A seam a remaining repo still links to keeps that edge and
+    stays. Test and delete are one query, the same way a sync reclaims its orphaned placeholders
+    (graph_sync._reclaim_orphan_placeholders). Seams whose last edge is a derived one (the HTTP
+    stitch's EXPOSES_ENDPOINT) are left to that hook's GC (see _rerun_post_hooks), and so are the seams
+    whose owners are recorded in a property rather than an edge: a GraphQL operation lists the sources
+    that declare it in `declared_by`, and a repo that stays may declare one nobody else links to."""
+    from auryn.core.graph_client import _LIST_CHUNK, SHARED_NODE_LABEL
+
+    reclaimed = 0
+    for i in range(0, len(seams), _LIST_CHUNK):  # a repo can use thousands of placeholders (#975)
+        rows = g.query(
+            f"UNWIND $ids AS sid MATCH (n:{SHARED_NODE_LABEL} {{id: sid}}) "
+            "WHERE NOT (n)--() AND size(coalesce(n.declared_by, [])) = 0 "
+            "WITH n, n.id AS gone DELETE n RETURN count(gone)",
+            {"ids": seams[i:i + _LIST_CHUNK]},
+        ).result_set
+        reclaimed += int(rows[0][0]) if rows and rows[0][0] else 0
+    return reclaimed
+
+
+def _rerun_post_hooks(g, source_roots=()) -> None:
+    """Re-run the post hooks over what is left, as an ingest does after its languages: each
+    rebuilds its derived layer from the remaining graph (the HTTP seam's EXPOSES/INVOKES edges and
+    `resolved` flags, framework routes, topics, image flags) and GCs the seam nodes only the
+    forgotten repo held. There is no repo to read, so the source lists no files: the hooks that
+    read their repo take their graph-only path (grpc-contract keeps the contract it has); a local
+    hook that needs real files fails alone, logged (see ingest.run_post_hooks). The source is the
+    forgotten repo (its folder, when known), so a hook that keys ownership by source drops that repo's
+    share; one pass per folder (a project is rarely registered from more than one). Install-wide
+    disables apply."""
+    from auryn.core.app_config import effective_disabled_hooks
+    from auryn.core.graph_client import GraphWriter
+    from auryn.core.ingest import run_post_hooks
+
+    disabled = effective_disabled_hooks(None)
+    for root in list(source_roots) or [None]:
+        run_post_hooks(GraphWriter(g), _NoFiles(root), "", disabled=disabled)
+
+
+class _NoFiles:
+    """The source `forget` hands the post hooks: no repo, so no files. A hook that reads its repo
+    (grpc-contract's `.proto`, graphql-schema's SDL) sees an empty one and takes its graph-only path
+    instead of failing on None. It stands for the forgotten repo, so it carries that repo's folder as
+    `_root` -- the identity an ingest source has -- when it is known."""
+
+    def __init__(self, root=None):
+        if root is not None:
+            self._root = Path(root).expanduser().resolve()
+
+    def list_files(self, *_args, **_kwargs):
+        return iter(())
+
+    def list_files_glob(self, *_args, **_kwargs):
+        return iter(())
+
+    def read_blob(self, blob_sha):
+        raise KeyError(blob_sha)
 
 
 def _labels(g) -> list[str]:
@@ -153,16 +264,20 @@ def _labels(g) -> list[str]:
 
 
 def _count_project_nodes(g, project_name: str, langs: list[str]) -> int:
+    from auryn.core.linkage import in_projects, owned_ranges
+
     labels = _labels(g)
+    prefixes = [f"{lang}://{project_name}" for lang in langs]
+    nested = _nested_projects(g, prefixes)
     total = 0
-    for lang in langs:
-        prefix = f"{lang}://{project_name}"
-        lo, hi = prefix + "/", prefix + "/" + chr(0xFFFF)
+    for prefix in prefixes:
         for label in labels:
-            total += g.ro_query(
-                f"MATCH (n:{label}) WHERE n.id >= $lo AND n.id < $hi RETURN count(n)",
-                {"lo": lo, "hi": hi},
-            ).result_set[0][0]
+            for lo, hi in owned_ranges(prefix):
+                total += g.ro_query(
+                    f"MATCH (n:{label}) WHERE n.id >= $lo AND n.id < $hi "
+                    f"AND NOT {in_projects('n', 'nested')} RETURN count(n)",
+                    {"lo": lo, "hi": hi, "nested": nested},
+                ).result_set[0][0]
             total += g.ro_query(
                 f"MATCH (n:{label} {{id: $exact}}) RETURN count(n)", {"exact": prefix}
             ).result_set[0][0]
@@ -211,7 +326,11 @@ def wire_trigger(
             RepoRegistration(
                 local_dir=local_dir,
                 graph_name=None if pinned else graph_name,  # never record a pinned job's graph
-                project_name=project_name,
+                # Only a name other than the folder's own is stored (`registered_project_name`
+                # falls back to the folder): a local `ingest repo .` names its project "." and
+                # `repo.git` names it "repo", and without the stored name `sync`/`forget` would
+                # look for the folder's name -- a second project, and a registration left behind.
+                project_name=None if project_name == Path(local_dir).name else project_name,
                 trigger=None if trigger == default_trigger else trigger,
                 filters=recorded_filters(filters),
                 include_deps=ingest_deps_enabled(),
@@ -223,7 +342,10 @@ def wire_trigger(
         if hooks.is_git_repo(local_dir):
             # `.`, not `local_dir`: linked worktrees share one hooks directory, so the hook resyncs
             # the work tree git runs it in, if it is registered (see commit_resync_targets).
-            wired = hooks.install(local_dir, commit_hook_command())
+            # A hooks directory that isn't the repo's own gets no block, and the old one is swept
+            # out -- but not from the common hooks a registered sibling worktree still runs.
+            keep = [] if hooks.owns_hooks_dir(local_dir) else list(sibling_hooks_dirs(local_dir))
+            wired = hooks.install(local_dir, commit_hook_command(), keep=keep)
             status["hooks_installed"] = "post-commit" in wired  # the one an ordinary commit runs
             if not wired and not hooks.owns_hooks_dir(local_dir):
                 status["note"] = ("the hooks directory is outside this repo's git dir (core.hooksPath, or a "
@@ -282,7 +404,34 @@ def _in_work_tree(path, top) -> bool:
     return True
 
 
-def unwire_commit_hooks(local_dir) -> bool:
+def sibling_hooks_dirs(local_dir, leaving=()) -> dict:
+    """Hooks directory -> the registered repo that runs it: every *other* repo registered with
+    the `commit` trigger whose hooks directory is its own (Auryn writes no block to a redirected
+    one) -- a linked worktree of the same repo, a directory registered inside the same work tree.
+    Whatever sweeps `local_dir`'s hooks (`forget`, an install or refresh that finds them moved to
+    a `core.hooksPath`) leaves these alone: the sibling still needs its block. A sibling that can't
+    be asked (gone, no longer a repo) needs no hooks, nor does one in `leaving` (deregistered in
+    the same `forget`)."""
+    import subprocess
+
+    from auryn.core import hooks
+    from auryn.core.app_config import load_config
+
+    cfg = load_config()
+    users: dict = {}
+    for r in cfg.repos:
+        if (r.local_dir == str(local_dir) or r.local_dir in leaving
+                or (r.trigger or cfg.resync_trigger) != "commit"):
+            continue
+        try:
+            if hooks.owns_hooks_dir(r.local_dir):
+                users.setdefault(hooks.hooks_dir(r.local_dir).resolve(), r.local_dir)
+        except (OSError, subprocess.CalledProcessError):
+            continue
+    return users
+
+
+def unwire_commit_hooks(local_dir, leaving=()) -> bool:
     """Take the resync block out of `local_dir`'s git hooks, except from a hooks directory that
     another repo registered with the `commit` trigger runs -- a linked worktree of the same repo, a
     directory registered inside the same work tree -- and still needs. Every directory the
@@ -292,26 +441,20 @@ def unwire_commit_hooks(local_dir) -> bool:
     A kept block is rewritten in the current form: one written before `sync --if-registered` names
     a directory -- possibly `local_dir`, whose `sync` would then rebuild the graph just forgotten.
     So a kept hook whose begin marker lost its end marker (the old line under it would survive the
-    rewrite), or one we can't rewrite, raises before anything is removed."""
+    rewrite), or one we can't rewrite, raises before anything is removed.
+
+    `leaving`: other folders being deregistered in the same `forget`; they are no siblings to keep
+    hooks for (two worktrees forgotten together would otherwise each keep the shared hooks for the
+    other, and both registrations then go, leaving the hooks orphaned)."""
     import subprocess
 
     from auryn.core import hooks
-    from auryn.core.app_config import load_config
 
     try:
         swept = hooks.swept_dirs(local_dir)
     except (OSError, subprocess.CalledProcessError):  # gone, or no longer a git repo: nothing to take out
         return False
-    cfg = load_config()
-    users = {}  # hooks dir a registered sibling runs (and Auryn writes to) -> that sibling
-    for r in cfg.repos:
-        if r.local_dir == str(local_dir) or (r.trigger or cfg.resync_trigger) != "commit":
-            continue
-        try:  # a sibling we can't ask (gone, no longer a repo) needs no hooks
-            if hooks.owns_hooks_dir(r.local_dir):  # Auryn writes no block to a redirected one
-                users.setdefault(hooks.hooks_dir(r.local_dir).resolve(), r.local_dir)
-        except (OSError, subprocess.CalledProcessError):
-            continue
+    users = sibling_hooks_dirs(local_dir, leaving)
     kept = [d for d in swept if d.resolve() in users]
     for d in kept:
         bad = hooks.unclosed_block(d)
@@ -322,3 +465,39 @@ def unwire_commit_hooks(local_dir) -> bool:
             hooks.install(users[d.resolve()], commit_hook_command())
     hooks.uninstall(local_dir, keep=kept)
     return not kept
+
+
+def refresh_resync_hooks() -> list[str]:
+    """Re-point the git hooks of every commit-triggered registered repo at this interpreter where
+    they name another (see hooks.refresh). The MCP server calls it on start: an agent's launcher
+    may move Auryn to a new interpreter on any upgrade -- a new `uvx` pin is a new uv cache
+    environment -- and the hooks written by the old one would keep running the old version, or
+    nothing at all once the cache is cleaned. It also moves a block written before
+    `sync --if-registered .` to the current form. Linked worktrees share one hooks directory, which
+    gets the same block from every one of them, so it is refreshed once. A repo whose directory or
+    hooks can't be read is skipped. Returns the repos whose hooks were rewritten."""
+    import subprocess
+
+    from auryn.core import hooks
+    from auryn.core.app_config import load_config
+
+    cfg = load_config()
+    by_hooks_dir: dict = {}
+    for reg in cfg.repos:  # in registration order, so the last one registered wins a shared directory
+        if (reg.trigger or cfg.resync_trigger) != "commit":
+            continue
+        try:
+            by_hooks_dir[hooks.hooks_dir(reg.local_dir).resolve()] = reg.local_dir
+        except (OSError, subprocess.CalledProcessError):  # gone, or no longer a git repo
+            continue
+    refreshed = []
+    for local_dir in by_hooks_dir.values():
+        try:
+            # A repo whose hooks moved to a `core.hooksPath` has its old block swept out -- not
+            # from the common hooks a registered sibling still runs (as `forget` spares them).
+            keep = [] if hooks.owns_hooks_dir(local_dir) else list(sibling_hooks_dirs(local_dir))
+            if hooks.refresh(local_dir, commit_hook_command(), keep=keep):
+                refreshed.append(local_dir)
+        except (OSError, ValueError, subprocess.CalledProcessError):  # ValueError: a hook that isn't text
+            continue
+    return refreshed
