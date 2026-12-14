@@ -314,7 +314,8 @@ def run_server(port: int | None = None, db_path: str | None = None) -> None:
         signal.pthread_sigmask(signal.SIG_BLOCK, stop_signals)
         signal.sigwait(list(stop_signals))
     finally:
-        ready.set()
+        with publish_lock:  # a publisher mid-write finishes before the record is cleared
+            ready.set()
         # Explicitly stop the bundled redis-server (SIGTERM -> it saves its RDB, then exits).
         # redislite runs it outside our process group and its atexit doesn't reliably fire for
         # a signalled daemon, so killing the tracked pid -- not atexit or a group kill -- is what
