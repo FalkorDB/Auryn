@@ -693,6 +693,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             subrouters=subrouters,
             router_forwards=router_forwards,
             local_vars=local_vars,
+            local_values=frozenset(value_names - package_values),  # collect_calls filled in the locals
             call_sites=call_sites,
             deferred_generic_sites=deferred_generic_sites,
             source=txt(node),

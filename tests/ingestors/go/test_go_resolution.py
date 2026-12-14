@@ -313,6 +313,58 @@ def test_incremental_resolution_binds_the_same_package_name():
     assert _call_targets(incremental, "app.func.Run()") == _call_targets(full, "app.func.Run()") == expected
 
 
+def test_project_clause_name_beats_an_assumed_external_name():
+    # CodeRabbit #822: project dir `types` declares `package meta`; the file also imports
+    # `k8s.io/.../meta/v1` (which declares `package v1`, but is ASSUMED to bind `meta`). The project
+    # package's clause name is authoritative, so `meta.Accessor` is the project function -- never an
+    # external `.../meta/v1.Accessor` placeholder. Full and incremental (graph-seeded clause) agree.
+    files = {
+        "types/meta.go": "package meta\nfunc Accessor(x int) int { return x }\n",
+        "app/main.go": (
+            "package app\n"
+            "import (\n"
+            '\t"types"\n'
+            '\t"k8s.io/apimachinery/pkg/apis/meta/v1"\n'
+            ")\n"
+            "func Run() { meta.Accessor(0); v1.Now() }\n"
+        ),
+    }
+    raws = {path: parse_source(src.encode(), path) for path, src in files.items()}
+    nodes, full = _resolve(files)
+    acc_id = _by_name(nodes, "Function", "Accessor").key["id"]
+    expected = {"types.func.Accessor(int)", "extern://go/k8s.io/apimachinery/pkg/apis/meta/v1.Now"}
+    assert _call_targets(full, "app.func.Run()") == expected
+    seed = resolution.GoGraphIndex(project_import_paths={"types"}, clause_by_import_path={"types": "meta"},
+                                   func_by_name={"Accessor": [(acc_id, "types")]})
+    incremental = [i for i in resolution.resolve_incremental([raws["app/main.go"]], _PROJ, seed)
+                   if type(i).__name__ == "GraphEdge"]
+    assert _call_targets(incremental, "app.func.Run()") == expected
+
+
+def test_a_local_value_shadowing_an_import_is_not_a_package_call():
+    # CodeRabbit #822: `yaml := load()` shadows `import "gopkg.in/yaml.v3"`, so `yaml.Decode()` is a
+    # method on the local value, never `extern://go/gopkg.in/yaml.v3.Decode` (nor `encoding/json`
+    # for the last-segment key). Function-wide shadowing is conservative: no edge rather than a wrong one.
+    _, edges = _resolve({
+        "app/a.go": (
+            "package app\n"
+            "import (\n"
+            '\t"encoding/json"\n'
+            '\t"gopkg.in/yaml.v3"\n'
+            ")\n"
+            "type D struct{}\n"
+            "func load() D { return D{} }\n"
+            "func Run() { yaml := load(); yaml.Decode() }\n"
+            "func Each(xs []D) { for _, json := range xs { json.Marshal() } }\n"
+            "func Keep() { yaml.Unmarshal(nil, nil); json.Marshal(nil) }\n"
+        ),
+    })
+    assert _call_targets(edges, "app.func.Run()") == {"app.func.load()"}
+    assert _call_targets(edges, "app.func.Each([]D)") == set()
+    assert _call_targets(edges, "app.func.Keep()") == {
+        "extern://go/gopkg.in/yaml.v3.Unmarshal", "extern://go/encoding/json.Marshal"}
+
+
 def test_real_callables_carry_linkage_key():
     nodes, _ = _resolve({
         "model/store.go": (

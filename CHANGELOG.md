@@ -197,6 +197,7 @@ All notable changes to Auryn are documented here. The format is based on
   `mcp__auryn__*` after `auryn install` and `mcp__plugin_auryn_auryn__*` from the plugin.
 
 ### Fixed
+- **Go: a call into a versioned module (`chi/v5`, `yaml.v3`, `go-redis/v9`, `nats.go`) gets its CALLS edge.** A non-aliased import was keyed only by its last path segment (`v5`), but Go code writes the package name (`chi.NewRouter()`), so the call got no `extern://go/...` placeholder and no cross-repo linkage. The import is now also keyed by the name Go tooling assumes (goimports' rule), a weaker key than an alias, a last segment, or the real clause name of an imported project package. A local value that shadows an import's name (`yaml := load(); yaml.Decode()`) is no longer dispatched as a package call.
 - **No false "schema changed" warning on a fresh machine.** A shared graph now carries the
   schema version it was built under, and an ingest warns only when *that graph* is older,
   naming it. Before, the check used the machine's own stamp, so every fresh CI runner warned
