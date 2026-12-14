@@ -50,7 +50,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
-from auryn.core import test_impact
+from auryn.core import coverage_reader, test_impact
 
 CONFIG = os.path.join(".auryn", "tests.toml")
 _SKIP_DIRS = {".git", "node_modules", "target", "vendor", ".venv", "venv", "__pycache__", "build", "dist", ".tox"}
@@ -409,11 +409,30 @@ def _import_contexts(py, cwd, env, r, tmp, xdist: bool, log) -> tuple[str | None
                 "--cov-report=", "-p", "auryn_imports", *(["-n", "0"] if xdist else [])]
     res = _sh(cmd, cwd, ienv, r.timeout)
     if res.returncode == 0 and os.path.exists(data):
-        rep = _sh(py + ["-m", "coverage", "json", "-q", "-i", "--show-contexts", "-o", js], cwd, ienv, r.timeout)
+        rep = _coverage_report(py, cwd, ienv, data, js, tmp, r.timeout, 1)  # one test module's imports: small
         if rep.returncode == 0 and os.path.exists(js):
             return js, _first_imports(prefix, cwd)
     log("  couldn't tell which test module's import ran what; code run outside the tests counts for all of them")
     return None, {}
+
+
+_READER = "auryn_covread.py"
+
+
+def _coverage_report(py: list[str], cwd: str, env: dict, data: str, dest: str, tmp: str, timeout: int | None,
+                     jobs: int) -> subprocess.CompletedProcess:
+    """What each context (test) ran, by file, from the coverage data a pytest run wrote: Auryn's
+    reader (`coverage_reader`, the files read in parallel, by the project's Python, where
+    coverage.py is installed), else -- a coverage.py too old for it -- `coverage json
+    --show-contexts`, which `test_impact.read_pytest_json` reads as well. Either way code
+    coverage.py can't find the source of (attrs' tests exec generated code under a made-up file
+    name, `__init__`) is skipped -- it can't be in the graph anyway -- instead of failing the whole
+    report (`-i`)."""
+    script = os.path.join(tmp, _READER)  # put there by _pytest, before the runs that read it
+    rep = _sh(py + [script, data, dest, str(jobs)], cwd, env, timeout)
+    if rep.returncode == 0 and os.path.exists(dest):
+        return rep
+    return _sh(py + ["-m", "coverage", "json", "-q", "-i", "--show-contexts", "-o", dest], cwd, env, timeout)
 
 
 def _first_imports(prefix: str, cwd: str) -> dict[str, set[str]]:
@@ -490,6 +509,7 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                 fh.write(_PROGRESS_PLUGIN)
             env["AURYN_PROGRESS_FD"] = str(fd)
             run = run + ["-p", "auryn_progress"]
+        shutil.copyfile(coverage_reader.__file__, os.path.join(tmp, _READER))
         # what each test module's import runs: a short collect-only pass, beside the test run
         importing = ThreadPoolExecutor(1).submit(_import_contexts, py, cwd, dict(env), r, tmp, bool(xdist), log)
         try:
@@ -511,10 +531,7 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             raise ValueError(f"pytest exited with code {res.returncode}: {_tail(res.stdout + res.stderr)}")
         if not os.path.exists(data):
             raise ValueError(f"pytest wrote no coverage (is pytest-cov installed?): {_tail(res.stderr)}")
-        # -i: code coverage.py can't find the source of (attrs' tests exec generated code under a
-        # made-up file name, `__init__`) is skipped -- it can't be in the graph anyway -- instead
-        # of failing the whole report
-        rep = _sh(py + ["-m", "coverage", "json", "-q", "-i", "--show-contexts", "-o", js], cwd, env, r.timeout)
+        rep = _coverage_report(py, cwd, env, data, js, tmp, r.timeout, r.jobs or os.cpu_count() or 1)
         if rep.returncode != 0 or not os.path.exists(js):
             raise ValueError(f"coverage json failed: {_tail(rep.stderr or rep.stdout)}")
         imports, first = importing.result()

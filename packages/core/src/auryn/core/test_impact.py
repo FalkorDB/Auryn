@@ -733,8 +733,10 @@ def _chunks(items: list, size: int = _WRITE_BATCH):
 def read_pytest_json(path: str, repo_root: str, imports: str | None = None,
                      first_imports: dict[str, set[str]] | None = None,
                      everywhere: dict[str, set[int]] | None = None) -> dict[str, dict[str, set[int]]]:
-    """`coverage json --show-contexts` from a `pytest --cov --cov-context=test` run. Context
-    `path::name|phase` -> runner id `path::name` (setup and teardown count as the test's own run).
+    """`coverage json --show-contexts` from a `pytest --cov --cov-context=test` run, or the same
+    read by Auryn's reader (`coverage_reader`: contexts grouped by the lines they ran, in a file).
+    Context `path::name|phase` -> runner id `path::name` (setup and teardown count as the test's own
+    run).
 
     What ran outside any test (the empty context: conftest, plugins, importing the test modules)
     counts too: a test's outcome can hang on it (attrs' test modules build classes with
@@ -749,29 +751,40 @@ def read_pytest_json(path: str, repo_root: str, imports: str | None = None,
     root = os.path.realpath(repo_root) + os.sep
 
     def files(report):
+        """(repo-relative path, [(lines, contexts that ran them)]) for each file of the report."""
         with open(report) as fh:
             data = json.load(fh)
-        for fname, fdata in data.get("files", {}).items():
+        if data.get("auryn_contexts"):
+            names = data["contexts"]
+            items = ((f, [(lines, [names[c] for c in ctxs]) for lines, ctxs in groups]) for f, groups in data["files"])
+        else:
+            items = ((f, [((int(line),), ctxs) for line, ctxs in (fdata.get("contexts") or {}).items()])
+                     for f, fdata in data.get("files", {}).items())
+        for fname, groups in items:
             real = os.path.realpath(fname if os.path.isabs(fname) else os.path.join(repo_root, fname))
             # repository-relative, with `/` as the graph's paths are (Windows reports `\`)
             rel = real[len(root):] if real.startswith(root) else fname
-            yield rel.replace(os.sep, "/"), fdata.get("contexts") or {}
+            yield rel.replace(os.sep, "/"), groups
 
     out: dict[str, dict[str, set[int]]] = defaultdict(lambda: defaultdict(set))
     outside: dict[str, set[int]] = defaultdict(set)
-    for rel, contexts in files(path):
-        for line, ctxs in contexts.items():
+    test_of: dict[str, str] = {}
+    for rel, groups in files(path):
+        for lines, ctxs in groups:
             for ctx in ctxs:
-                test = ctx.rsplit("|", 1)[0]
-                if test:
-                    out[test][rel].add(int(line))
-                else:
-                    outside[rel].add(int(line))
+                test = test_of.get(ctx)
+                if test is None:
+                    test = test_of[ctx] = ctx.rsplit("|", 1)[0]
+                (out[test][rel] if test else outside[rel]).update(lines)
     owners: dict[tuple[str, int], set[str] | None] = {}  # None: every test's
     if imports:
         first_imports = first_imports or {}
-        for rel, contexts in files(imports):
-            for line, ctxs in contexts.items():
+        for rel, groups in files(imports):
+            by_line: dict[int, list[str]] = defaultdict(list)
+            for lines, ctxs in groups:
+                for line in lines:
+                    by_line[line].extend(ctxs)
+            for line, ctxs in by_line.items():
                 mods: set[str] | None = set()
                 for ctx in ctxs:
                     mod, _, phase = ctx.rpartition("|")
@@ -779,18 +792,23 @@ def read_pytest_json(path: str, repo_root: str, imports: str | None = None,
                         mods = None
                         break
                     mods.add(mod)
-                owners[(rel, int(line))] = mods
+                owners[(rel, line)] = mods
+    by_module: dict[str, list[str]] = defaultdict(list)  # the tests of each test module
+    for test in out:
+        by_module[test.split("::", 1)[0]].append(test)
     for rel, lines in outside.items():
         common = {ln for ln in lines if owners.get((rel, ln)) is None}
         if everywhere is not None:
             everywhere.setdefault(rel, set()).update(common)
-        for test, tfiles in out.items():
-            module = test.split("::", 1)[0]
-            mine = {ln for ln in lines - common if module in owners[(rel, ln)]}
-            if everywhere is None:
-                mine |= common
-            if mine:
-                tfiles[rel] |= mine
+        mine: dict[str, set[int]] = defaultdict(set)  # test module -> the lines only its import ran
+        for ln in lines - common:
+            for module in owners[(rel, ln)]:
+                mine[module].add(ln)
+        for module, tests in by_module.items():
+            add = mine.get(module, set()) | (common if everywhere is None else set())
+            if add:
+                for test in tests:
+                    out[test][rel] |= add
     return out
 
 
