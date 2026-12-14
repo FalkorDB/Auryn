@@ -224,9 +224,9 @@ def _sh(cmd: list[str] | str, cwd: str, env: dict, timeout: int | None = None,
             proc.wait()
             raise
         finally:
-            with _running_lock:
+            _kill_group(proc)  # what a finished command left running -- while still registered,
+            with _running_lock:  # so an interrupt landing here stops it too
                 _running.discard(proc)
-            _kill_group(proc)  # what a finished command left running
         if _stopping.is_set():  # killed by `_interruptible`: not a result
             raise KeyboardInterrupt
         out.seek(0)
