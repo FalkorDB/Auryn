@@ -1576,7 +1576,7 @@ def forget(path, graph_opt, project, host, port, username, password, ssl, keep_r
         if local_dir:  # still registered; resynced on commit only through hooks a sibling still runs
             from auryn.core import hooks
 
-            state = ("still run by another registered worktree, so its commits still resync it"
+            state = ("kept, since another registered worktree still runs them"
                      if hooks.is_installed(local_dir) else "already removed")
             click.echo(f"The resync hooks of {local_dir} are {state} -- run `auryn forget` again "
                        "to finish.", err=True)
