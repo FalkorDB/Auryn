@@ -197,6 +197,7 @@ All notable changes to Auryn are documented here. The format is based on
   `mcp__auryn__*` after `auryn install` and `mcp__plugin_auryn_auryn__*` from the plugin.
 
 ### Fixed
+- **`auryn forget --project P` in a shared graph leaves nothing of the repo behind.** It used to delete only the `<lang>://P/` id range. It now also deletes the ids that continue the project with `.` (PL/SQL tables, C++/Rust top-level items; a nested project such as `P.v2` is kept), reclaims the placeholders, framework routes, topics and HTTP endpoints only that repo used, and re-runs the post hooks so INVOKES edges and endpoint `resolved` flags match the remaining repos. `forget --graph G --project P` now removes the repo's registration and resync trigger even when it was indexed without `--project-name` (always the case through the MCP index tools), and a local `ingest repo` records the project name the graph holds. The HTTP stitch now collects an endpoint whose last caller is gone; an endpoint a k8s Ingress still routes to stays.
 - **No false "schema changed" warning on a fresh machine.** A shared graph now carries the
   schema version it was built under, and an ingest warns only when *that graph* is older,
   naming it. Before, the check used the machine's own stamp, so every fresh CI runner warned
