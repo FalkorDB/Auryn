@@ -9,6 +9,7 @@ All notable changes to Auryn are documented here. The format is based on
 ### Added
 - `auryn install --no-agents` sets up only the backend and leaves every agent's config alone. Without it, an install run with a scratch `AURYN_HOME` or from a throwaway environment rewrote each agent's user-wide MCP entry and Claude Code's hooks to that environment, which broke them once it was deleted. A custom `AURYN_HOME` without `--no-agents` now prints a note (#1038).
 - **`auryn impact` shows measured test coverage.** When coverage was ingested (`auryn coverage ingest`), the impact report (CLI, `--json` and the MCP `impact_of_diff` tool) lists the tests whose run executed each changed symbol, by runner id: `tests_covering_measured`, and `tests_covering_by_symbol` keyed by symbol id. The CLI labels them apart from tests matched by name, and measured coverage clears the "no test coverage" flag. The MCP answer gives each symbol's count and at most 20 test ids by default (`tests_per_symbol=0` lists every id, also for raw diff text); the CLI and `--json` list them all (#1029).
+- `auryn forget --keep-registration` (#1028) deletes a repo's graph data but keeps its registration (graph name, project name, trigger, filters, disabled hooks) and its resync hooks, so `auryn sync <dir>` rebuilds it into the same graph and project -- e.g. after a schema upgrade, where a plain re-ingest of a repo in a shared graph used to land in the default per-repo graph.
 - **Test-impact analysis: run only the tests a change needs.** `auryn coverage collect` runs the suite once with per-test coverage (pytest, Go, Rust) and `auryn coverage ingest` stores it as `COVERS` edges from each test to the functions it ran. `auryn tests-for --merge-base origin/main` then prints the tests a branch needs: those covering a changed function, changed and new tests, and for a function no test covers yet, the tests of its nearest callers in the call graph. A config or build file selects the tests under its folder; it runs everything when the file sits at the repo root, when a submodule moves, or when code that runs at import time changes. Coverage survives resyncs, re-attached by id to the rebuilt nodes. `--fail-on-uncovered` flags changed functions no test runs. New `auryn graph copy|rename|expire|delete|info` commands manage per-branch graphs in CI. This is the engine behind the `FalkorDB/auryn-test-impact` GitHub Action.
 - `auryn coverage collect --tests FILE` re-records only the tests listed in FILE (one id per line, `-` for stdin; what `tests-for` prints). Every runner still lists all its tests, so test marks stay right, and every other test keeps its coverage. A push to the main branch can re-record just what it changed instead of running the whole suite. pytest gets the ids through a file and a plugin, so a large subset doesn't hit the command-line limit.
 - **Lean 4 support (`auryn-lean`).** Each declaration is a node: `Theorem` (theorem, lemma,
@@ -210,6 +211,34 @@ All notable changes to Auryn are documented here. The format is based on
   back silently empty. `format="json"` ranks exact names first, as the text answer already did, so
   `limit` no longer drops an exact match stored after longer names. The viewer search box and the
   PostToolUse enrich hook (`search_nodes`) rank the same way: exact, then prefix, then substring.
+- **The background deep pass keeps the dependency setting of the ingest that queued it.** The deepen
+  daemon replays each request as a full ingest under its own environment, which it inherits from the
+  ingest that started it. So `--include-deps` / `--no-include-deps` could be undone (or a plain
+  ingest's default overridden) by a daemon started earlier with another setting, and dependency
+  directories (`vendor/`, `node_modules/`, ...) were kept or dropped against the request. The request
+  now carries the producer's setting, and the replay uses exactly that -- or none, so the config default
+  applies -- then restores the daemon's own.
+- **Answers name the file that defines a symbol, not a sibling file of its package.** (#911) A Java, Go or
+  Rust method or function that stores no file of its own got its file from the first container the
+  lookup returned, often another file of the same package or module, so `ask`, `locate`, `who_calls`
+  and `callees` printed the right line next to the wrong file. The nearest container now wins.
+- **A session in a folder of repos that share one graph gets that graph** (#900). An agent started in
+  a plain folder above several repos ingested with the same `--graph-name` (a multi-repo workspace)
+  used to get no graph: `auryn mcp` opened an empty `<folder>-<hash>` graph and the SessionStart hook
+  and grep nudge stayed silent. Now such a folder resolves to the graph of the registered repos below
+  it, when at least two lie below and all share one named graph; repos in different or default
+  graphs still give no graph, and a session inside a repo keeps that repo's own registration.
+- **`search_code` embeds the query with the configured model.** The MCP server built its query
+  embedder with the default model even when `AURYN_EMBED_MODEL` chose another for indexing (as
+  `auryn embed`, the auto-embed pass and the viewer already honor). On a graph embedded with a
+  model of another dimension, `mode="semantic"` returned nothing and `hybrid` fell back to the
+  full-text index alone, with no error.
+- **Agent skill: two wrong statements in the workflow.** It said names work wherever an id is
+  asked for, but `get_entities` takes ids only (a name comes back in `missing`); only `related`
+  and `path_between` take a name. It also didn't say `path_between` searches at most `max_depth`
+  hops (default 8) and, unless `directed=false`, only from the first node to the second, so a longer
+  or reversed chain came back with no path and could be reported as "no path exists".
+- **TypeScript: an ESM import of `./x.js` resolves to `x.ts`.** ESM-style projects (NodeNext, VS Code) name the emitted file in an import, and the resolver appended extensions to it (`x.js.ts`), so these imports reached no module. When no `x.js` file exists in the project, a `.js` specifier now maps back to `x.ts` / `x.tsx` / `x.d.ts` and a `.jsx` one to `x.tsx` / `x.d.ts`, as TypeScript does; an existing `x.js` still wins.
 - **No false "schema changed" warning on a fresh machine.** A shared graph now carries the
   schema version it was built under, and an ingest warns only when *that graph* is older,
   naming it. Before, the check used the machine's own stamp, so every fresh CI runner warned
