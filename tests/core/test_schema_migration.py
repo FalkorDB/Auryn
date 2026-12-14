@@ -120,6 +120,25 @@ def test_an_explicit_host_warns_about_that_db_but_keeps_the_stamp(monkeypatch, c
     assert _version() == 1
 
 
+def test_an_explicit_host_still_checks_older_graphs_when_local_stamp_is_current(monkeypatch, caplog):
+    # #1027: once the machine's stamp is current, an explicit --host command must still inspect
+    # that remote DB's graphs and warn about any built under an older schema.
+    from auryn.core.graph_model import GRAPH_SCHEMA_VERSION
+
+    _stamp(GRAPH_SCHEMA_VERSION)
+    with caplog.at_level(logging.WARNING, logger="auryn.ingest"):
+        client = _run_cli(
+            monkeypatch,
+            {"old_remote": (["rust"], 1), "fresh_remote": (["rust"], GRAPH_SCHEMA_VERSION)},
+            host="remote.example.com",
+        )
+    assert client.deleted == []
+    msgs = [r.getMessage() for r in caplog.records]
+    assert len(msgs) == 1
+    assert "'old_remote'" in msgs[0] and "remote.example.com:6379" in msgs[0]
+    assert _version() == GRAPH_SCHEMA_VERSION
+
+
 def test_an_unreadable_db_keeps_the_stamp_for_a_later_check(monkeypatch, caplog):
     _stamp(1)
 
@@ -129,6 +148,22 @@ def test_an_unreadable_db_keeps_the_stamp_for_a_later_check(monkeypatch, caplog)
     with caplog.at_level(logging.WARNING, logger="auryn.ingest"):
         assert schema_migration.warn_if_stale(_boom, target="x", stamps=True) == []
     assert _version() == 1 and "couldn't be listed" in caplog.records[0].getMessage()
+
+
+def test_an_unreadable_explicit_host_with_a_current_stamp_claims_no_schema_change(caplog):
+    # With the stamp current, a failed --host read knows of no schema change: say so neutrally.
+    from auryn.core.graph_model import GRAPH_SCHEMA_VERSION
+
+    _stamp(GRAPH_SCHEMA_VERSION)
+
+    def _boom():
+        raise ConnectionError("down")
+
+    with caplog.at_level(logging.WARNING, logger="auryn.ingest"):
+        assert schema_migration.warn_if_stale(_boom, target="h:6379", stamps=False) == []
+    msg = caplog.records[0].getMessage()
+    assert "couldn't be listed" in msg and "schema changed" not in msg and "h:6379" in msg
+    assert _version() == GRAPH_SCHEMA_VERSION
 
 
 def test_up_to_date_reads_nothing():
