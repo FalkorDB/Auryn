@@ -15,7 +15,8 @@ wheels/
 *.db
 
 # Embedded-graph working dir written by `auryn quickstart` (e.g. quickstart/.auryn/)
-.auryn/
+**/.auryn/*
+!/.auryn/tests.toml
 
 # .NET build output (roslyn-extractor tool + C# test fixtures)
 bin/
