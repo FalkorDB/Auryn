@@ -81,10 +81,10 @@ _GO_FIRST_ARG_SUBS = frozenset({"SubscribeSync", "QueueSubscribe", "QueueSubscri
                                 "ChanQueueSubscribe", "PullSubscribe", "ConsumePartition"})
 _GO_CTX_ARG = re.compile(r"^(?:[\w.]*[cC]tx|(?:[\w.]*\.)?ctx\w*|context\.\w+\(.*\)|[\w.]+\.Context\(\))$",
                          re.DOTALL)
-# amqp091's `mandatory, immediate` flags (3rd and 4th argument): a bool literal or a plain name. A
-# JetStream `js.Publish(subj, data, opts...)` with three options passes calls (`nats.MsgId("id")`) or a
-# spread there instead, so five arguments alone don't make a call amqp091.
-_GO_AMQP_FLAG = re.compile(r"^[A-Za-z_][\w.]*$")
+# amqp091's `mandatory, immediate` flags (3rd and 4th argument) are any bool expression (`false`, `m`,
+# `!m`). A JetStream `js.Publish(subj, data, opts...)` with three options passes `nats.`/`jetstream.`
+# option calls or a spread instead, so five arguments alone don't make a call amqp091.
+_GO_JS_OPTION = re.compile(r"^(?:(?:nats|jetstream)\.\w+\s*\(.*|.*\.\.\.)$", re.DOTALL)
 _GO_STRING = re.compile(r'^"((?:[^"\\\n]|\\.)*)"$|^`([^`]*)`$')
 _GO_STRING_LIST = re.compile(r"^\[\]string\s*\{")
 # Kafka composite literals, qualified by the client's own package name: kafka-go `kafka.Message{Topic: "x"}`, `kafka.Writer{...}`
@@ -132,23 +132,27 @@ def _extract(src: str, go: bool = False) -> tuple[set[str], set[str]]:
         src = _strip_comments(src)
     pubs: set[str] = set()
     subs: set[str] = set()
-    for m in _SEND.finditer(src):
+
+    def scan(rx):  # Go: a shared-pattern match that starts inside a string literal is not code
+        return (m for m in rx.finditer(src) if masked is None or masked[m.start()] == src[m.start()])
+
+    for m in scan(_SEND):
         pubs.add(m.group(1))
     for m in () if go else _SEND_CAP.finditer(src):  # Go: the argument-aware _extract_go instead
         pubs.add(m.group(1))
-    for m in _CONVERT.finditer(src):
+    for m in scan(_CONVERT):
         strs = _ARG_STR.findall(m.group(1))
         if strs:
             pubs.add(strs[-1])  # convertAndSend(exchange, routingKey, msg): the routing key is the last string
-    for m in _BASIC_PUB.finditer(src):
+    for m in scan(_BASIC_PUB):
         pubs.add(m.group(1))
-    for m in _SUBSCRIBE.finditer(src):
+    for m in scan(_SUBSCRIBE):
         subs.update(_ARG_STR.findall(m.group(1)))
     for m in () if go else _SUBSCRIBE_CAP.finditer(src):
         subs.add(m.group(1))
-    for m in _LISTENER.finditer(src):
+    for m in scan(_LISTENER):
         subs.update(_ARG_STR.findall(m.group(1)))
-    for m in _BASIC_CONSUME.finditer(src):
+    for m in scan(_BASIC_CONSUME):
         subs.add(m.group(1))
     if go:
         _extract_go(src, masked, pubs, subs)
@@ -173,13 +177,13 @@ def _extract_go(src: str, masked: str, pubs: set[str], subs: set[str]) -> None:
             # amqp091 `ch.Publish(exchange, key, mandatory, immediate, msg)` (also `PublishWithContext`
             # after its ctx): five arguments, the routing key second -- never the exchange.
             amqp = (len(args) == 5 and name in ("Publish", "PublishWithContext")
-                    and all(_GO_AMQP_FLAG.match(a) for a in args[2:4]))
+                    and not any(_GO_STRING.match(a) or _GO_JS_OPTION.match(a) for a in args[2:]))
             slot = 1 if amqp else 0
             pubs.update(_go_strings(args[slot:slot + 1]))
         elif name in ("ConsumeTopics",) or (name == "Subscribe" and had_ctx):
             subs.update(_go_strings(args))  # franz-go / go-redis: every channel argument
         elif name in ("SubscribeTopics", "Consume") and _GO_STRING_LIST.match(args[0]):
-            subs.update(_go_strings(_go_args(args[0], args[0].index("{"))))  # confluent / sarama group
+            subs.update(_go_string_list(args[0]))  # confluent / sarama group
         elif name in _GO_FIRST_ARG_SUBS or name in ("Subscribe", "Consume", "ConsumeWithContext"):
             subs.update(_go_strings(args[:1]))  # NATS, confluent `Subscribe("t", nil)`, amqp091 queue
     for m in _GO_LITERAL.finditer(masked):
@@ -193,8 +197,17 @@ def _extract_go(src: str, masked: str, pubs: set[str], subs: set[str]) -> None:
             key, value = fm.group(1), fm.group(2).strip()
             if key == "Topic":
                 found.update(_go_strings([value]))
-            elif key == "GroupTopics" and found is subs and _GO_STRING_LIST.match(value):
-                subs.update(_go_strings(_go_args(value, value.index("{"))))
+            elif key == "GroupTopics" and found is subs:
+                subs.update(_go_string_list(value))
+
+
+def _go_string_list(expr: str) -> list[str]:
+    """The string-literal elements of `expr` when ALL of it is one `[]string{...}` literal; an
+    expression built from one (`[]string{"a", "b"}[1:]`) names topics we can't tell, so none."""
+    if not _GO_STRING_LIST.match(expr):
+        return []
+    pieces, close = _go_args_span(expr, expr.index("{"))
+    return _go_strings(pieces) if close == len(expr) - 1 else []
 
 
 def _go_strings(args) -> list[str]:
@@ -254,10 +267,14 @@ def _go_lex(src: str) -> tuple[str, str]:
 
 
 def _go_args(src: str, open_idx: int) -> list[str]:
+    return _go_args_span(src, open_idx)[0]
+
+
+def _go_args_span(src: str, open_idx: int) -> tuple[list[str], int]:
     """The top-level, comma-separated pieces between `src[open_idx]` (an opening `(` or `{`) and its
     matching closer, each stripped; an empty trailing piece (a trailing comma) is dropped. Skips the
     contents of interpreted strings (with escapes), raw strings and rune literals, so a `"}"` or `","` in
-    a payload doesn't end the list. An unterminated list yields []."""
+    a payload doesn't end the list. Also returns the closer's index; an unterminated list yields ([], -1)."""
     closer = _GO_CLOSE[src[open_idx]]
     depth, i, start, pieces = 0, open_idx + 1, open_idx + 1, []
     n = len(src)
@@ -270,22 +287,22 @@ def _go_args(src: str, open_idx: int) -> list[str]:
         elif c == "`":
             end = src.find("`", i + 1)
             if end < 0:
-                return []
+                return [], -1
             i = end
         elif c in _GO_CLOSE:
             depth += 1
         elif c in ")]}":
             if depth == 0:
                 if c != closer:
-                    return []
+                    return [], -1
                 pieces.append(src[start:i].strip())
-                return [p for p in pieces if p] if pieces[-1] == "" else pieces
+                return ([p for p in pieces if p] if pieces[-1] == "" else pieces), i
             depth -= 1
         elif c == "," and depth == 0:
             pieces.append(src[start:i].strip())
             start = i + 1
         i += 1
-    return []
+    return [], -1
 
 
 def run(writer: GraphWriter, source, target_sha: str) -> dict | None:

@@ -236,3 +236,20 @@ def test_stitch_prefilter_accepts_space_before_topic_colon(graph):
                             "source": 'func Ship(w *kafka.Writer) error {\n'
                                       '\treturn w.WriteMessages(ctx, kafka.Message{Topic : "shipped"})\n}\n'}))
     assert stitch(w)["publishes_edges"] == 1
+
+
+@pytest.mark.parametrize("src, expected", [
+    # amqp091 flags given as bool expressions are still amqp091: the routing key, never the exchange.
+    ('ch.Publish("events", "orders", !mandatory, false, msg)', ({"orders"}, set())),
+    ('ch.PublishWithContext(ctx, "events", "orders", !m, cfg.Immediate(), msg)', ({"orders"}, set())),
+    # A shared-pattern call written inside a Go string is not code.
+    ('_ = `/* bus.publish("phantom", data) */`', (set(), set())),
+    ('log.Print("consumer.subscribe([\'phantom\'])")', (set(), set())),
+    ('bus.publish("real", data)', ({"real"}, set())),
+    # An expression built from a slice literal names topics we can't tell: none, not all of them.
+    ('c.SubscribeTopics([]string{"orders", "payments"}[1:], nil)', (set(), set())),
+    ('group.Consume(ctx, []string{"a", "b"}[:1], h)', (set(), set())),
+    ('kafka.NewReader(kafka.ReaderConfig{GroupTopics: []string{"a", "b"}[1:]})', (set(), set())),
+])
+def test_extract_go_round_four(src, expected):
+    assert _go(src) == expected
