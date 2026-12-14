@@ -11,6 +11,8 @@ and a first graph; come here to go deeper.
 | [graph-model.md](graph-model.md) | understand (and query) the graph — the shared node/edge vocabulary, provenance conventions, the id scheme, cross-repo linkage, and per-language schemas. |
 | [cli.md](cli.md) | look up any command — the consolidated `auryn` CLI reference. |
 | [adding-a-language.md](adding-a-language.md) | **contribute a new language ingestor** — a full, line-by-line walkthrough using the Go plugin as the reference. |
+| [authoring-a-hook.md](authoring-a-hook.md) | write a post-ingestion hook (graph enrichment) — a local drop-in file or a plugin. |
+| [portability.md](portability.md) | share a built graph — export and import the FalkorDB RDB file. |
 
 See also [CONTRIBUTING.md](../CONTRIBUTING.md) for the contribution quick-map and design
 principles.
@@ -28,6 +30,7 @@ The `adr/` folder records the deeper design decisions and their rationale:
 | [0005](adr/0005-delta-sync-all-languages.md) | Delta-sync across all languages — commit-driven incremental updates. |
 | [0006](adr/0006-http-call-endpoint-seam.md) | HTTP call↔endpoint seam — the route-keyed, language-agnostic stitch. |
 | [0007](adr/0007-deployment-infrastructure-tier.md) | Deployment & infrastructure tier — the image-keyed contract across Docker/Compose/k8s/Helm/Terraform. |
+| [0008](adr/0008-git-github-information.md) | Git & GitHub information — the opt-in repository-provenance layer. |
 
 ## Website content
 

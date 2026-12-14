@@ -18,7 +18,7 @@ declarative spec. Correctness (incremental == full) is enforced by the language-
 
 from __future__ import annotations
 
-from auryn.core.graph_client import SHARED_NODE_LABEL, GraphWriter, semantic_label
+from auryn.core.graph_client import SHARED_NODE_LABEL, GraphWriter, ro_rows_chunked, semantic_label
 from auryn.core.graph_model import GraphNode
 from auryn.core.incremental_scoped import (
     ChangeSet,
@@ -128,14 +128,17 @@ def _recv_ref_caller_files(writer: GraphWriter, proj_id: str, emit_raws, after: 
     # too: a superclass method turning private / visible changes what a typed receiver inherits
     before: dict[str, tuple[str, str | None, tuple, set[tuple]]] = {}
     if touched:
-        for tid, name, sup, ifaces, methods in writer.ro_query(
+        for tid, name, sup, ifaces, methods in ro_rows_chunked(
+            writer,
             "MATCH (f:File)-[:DEFINES]->(t) WHERE f.id IN $fids AND (t:Class OR t:Interface OR t:Enum OR t:Record) "
             "OPTIONAL MATCH (t)-[:HAS_METHOD]->(m:Method) "
             "RETURN t.id, t.name, t.superclass, t.interfaces, collect([m.id, m.name, m.accessibility])",
             {"fids": touched},
-        ).result_set:
-            before[str(tid)] = (str(name), sup or None, tuple(ifaces or ()),
-                                {(str(mid), str(mname), acc) for mid, mname, acc in methods if mid is not None})
+            "fids",
+        ):
+            ms = {(str(mid), str(mname), acc) for mid, mname, acc in methods if mid is not None}
+            prev = before.get(str(tid))  # a type defined by files in two chunks comes back once per chunk
+            before[str(tid)] = (str(name), sup or None, tuple(ifaces or ()), ms | (prev[3] if prev else set()))
     now: dict[str, tuple[str, str | None, tuple, set[tuple]]] = {}
     for e in after:  # `after` is in path order: keep-first == the definition _resolve keeps for a shared id
         if e.type_id in now:
@@ -199,8 +202,8 @@ def _java_displaced_caller_files(writer: GraphWriter, proj_id: str, emit_raws, r
     # preferred target; a body edit reuses the id, so it's skipped -- no needless reparse (PR #9 #3).
     # Match the shared :Entity label (every node carries it) so this is an id-INDEX seek over just the
     # emitted ids, not a full-graph scan -- the hook runs on every Java edit, including body-only ones.
-    existing = {str(tid) for (tid,) in writer.ro_query(
-        f"MATCH (t:{SHARED_NODE_LABEL}) WHERE t.id IN $ids RETURN t.id", {"ids": [t for t, _ in defined]}).result_set}
+    existing = {str(tid) for (tid,) in ro_rows_chunked(
+        writer, f"MATCH (t:{SHARED_NODE_LABEL}) WHERE t.id IN $ids RETURN t.id", {"ids": [t for t, _ in defined]}, "ids")}
     added_names = {name for tid, name in defined if tid not in existing}
     if not added_names:
         return out
@@ -208,7 +211,8 @@ def _java_displaced_caller_files(writer: GraphWriter, proj_id: str, emit_raws, r
     # (a) Files whose definitions reference a project type of that simple name via a TYPE edge. The
     # referencing source is a Type (EXTENDS/IMPLEMENTS -> its own DEFINED_IN file) or a Method/Field
     # whose owning Type has DEFINED_IN (DEPENDS_ON -- a param/field/return type ref).
-    rows = writer.ro_query(
+    rows = ro_rows_chunked(
+        writer,
         "MATCH (src)-[:EXTENDS|IMPLEMENTS|DEPENDS_ON]->(t) "
         "WHERE t.name IN $names AND (t:Class OR t:Interface OR t:Enum OR t:Record) "
         "AND t.id >= $lo AND t.id < $hi "
@@ -216,18 +220,21 @@ def _java_displaced_caller_files(writer: GraphWriter, proj_id: str, emit_raws, r
         "OPTIONAL MATCH (owner)-[:HAS_METHOD|HAS_FIELD]->(src), (owner)-[:DEFINED_IN]->(f2:File) "
         "RETURN f1.id, f2.id",
         {"names": names, "lo": lo, "hi": hi},
-    ).result_set
+        "names",
+    )
     out |= {str(fid) for row in rows for fid in row if fid is not None}
     # (b) Constructor-ONLY callers: `new X()` is a CALLS to X's constructor Method, NOT a DEPENDS_ON,
     # so a method that merely constructs X (no field/param/extends of it) is invisible to (a). Follow
     # the CALLS through the constructor's owning type to the caller's file (PR #9 follow-up #1).
-    ctor_rows = writer.ro_query(
+    ctor_rows = ro_rows_chunked(
+        writer,
         "MATCH (f:File)-[:DEFINES]->(:Method)-[:CALLS]->(ctor:Method)<-[:HAS_METHOD]-(t) "
         "WHERE ctor.kind = 'CONSTRUCTOR' AND t.name IN $names "
         "AND (t:Class OR t:Interface OR t:Enum OR t:Record) "
         "AND t.id >= $lo AND t.id < $hi RETURN DISTINCT f.id",
         {"names": names, "lo": lo, "hi": hi},
-    ).result_set
+        "names",
+    )
     out |= {str(fid) for (fid,) in ctor_rows if fid is not None}
     # (c) Callers of a placeholder under an added type: one the caller couldn't qualify (a same-package
     # type with no import, or one reached only via a wildcard import) is keyed `extern://java/<Name>#<m>`,
@@ -238,14 +245,16 @@ def _java_displaced_caller_files(writer: GraphWriter, proj_id: str, emit_raws, r
     # placeholder. An id-range seek per added name and per added type's fqcn.
     prefixes = set(names) | {dotted[tid] for tid, _ in defined if tid not in existing}
     bare = [(ids.extern_method_key(f"{n}#"), ids.extern_method_key(f"{n}#") + chr(0xFFFF)) for n in sorted(prefixes)]
-    bare_rows = writer.ro_query(
+    bare_rows = ro_rows_chunked(
+        writer,
         # `WITH DISTINCT ph` is load-bearing: without it FalkorDB's planner drops the range filter's
         # rows once the second MATCH is joined (returns nothing).
         f"UNWIND $ranges AS r MATCH (ph:{SHARED_NODE_LABEL}) WHERE ph.id >= r[0] AND ph.id < r[1] "
         "WITH DISTINCT ph MATCH (f:File)-[:DEFINES]->(:Method)-[:CALLS]->(ph) "
         "WHERE f.id >= $lo AND f.id < $hi RETURN DISTINCT f.id",
         {"ranges": [list(r) for r in bare], "lo": lo, "hi": hi},
-    ).result_set
+        "ranges",
+    )
     return out | {str(fid) for (fid,) in bare_rows if fid is not None}
 
 
@@ -298,19 +307,28 @@ def read_java_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], n
     # (ascending) and keep the first per type; an unordered query would pick an arbitrary overload
     # for a multi-ctor type (e.g. JsonIOException(String) vs (Throwable)) and diverge from full.
     ctor_by_type: dict[str, str] = {}
-    for tid, mid in writer.ro_query(
+    ctor_rows = ro_rows_chunked(
+        writer,
         "MATCH (file:File)-[:DEFINES]->(m:Method), (t)-[:HAS_METHOD]->(m) "
-        "WHERE file.id IN $fids AND m.kind = 'CONSTRUCTOR' RETURN t.id, m.id ORDER BY m.line_start",
+        "WHERE file.id IN $fids AND m.kind = 'CONSTRUCTOR' RETURN t.id, m.id, m.line_start",
         {"fids": seed_file_ids},
-    ).result_set:
+        "fids",
+    )
+    # ORDER BY m.line_start (nulls last) here, not in Cypher: a chunked read is ordered only per chunk
+    for tid, mid, _ in sorted(ctor_rows, key=lambda r: (r[2] is None, r[2] or 0)):
         ctor_by_type.setdefault(str(tid), str(mid))
 
-    for tid, label, tname, qn, module, sup, ifaces in writer.ro_query(
+    type_rows = ro_rows_chunked(
+        writer,
         f"MATCH (file:File)-[:DEFINES]->(t) WHERE file.id IN $fids "
         f"AND (t:Class OR t:Interface OR t:Enum OR t:Record) "
         f"RETURN DISTINCT t.id, {semantic_label('t')}, t.name, t.qualified_name, t.module, t.superclass, t.interfaces",
         {"fids": seed_file_ids},
-    ).result_set:
+        "fids",
+    )
+    # DISTINCT is per chunk (interfaces is a list: tuple it for the key)
+    type_rows = list({(*r[:6], tuple(r[6] or ())): r for r in type_rows}.values())
+    for tid, label, tname, qn, module, sup, ifaces in type_rows:
         tid, label, tname = str(tid), str(label), str(tname)
         qn = str(qn) if qn is not None else tname
         pkg = qn.rsplit(".", 1)[0] if "." in qn else ""
@@ -322,11 +340,13 @@ def read_java_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], n
     # method_index carries the owner type's module (via t.module) so an incremental resolve biases
     # same-module method binding exactly as the full resolve does (keeps two modules' same-package
     # methods from cross-binding).
-    for mname, owner_id, mid, qn, module, access in writer.ro_query(
+    for mname, owner_id, mid, qn, module, access in ro_rows_chunked(
+        writer,
         "MATCH (file:File)-[:DEFINES]->(m:Method), (t)-[:HAS_METHOD]->(m) "
         "WHERE file.id IN $fids RETURN m.name, t.id, m.id, t.qualified_name, t.module, m.accessibility",
         {"fids": seed_file_ids},
-    ).result_set:
+        "fids",
+    ):
         qn = str(qn) if qn is not None else ""
         pkg = qn.rsplit(".", 1)[0] if "." in qn else ""
         idx.method_index.setdefault(str(mname), []).append(
