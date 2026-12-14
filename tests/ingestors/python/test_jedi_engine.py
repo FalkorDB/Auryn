@@ -1158,3 +1158,36 @@ def test_a_call_with_several_possible_callees_binds_none_of_them(tmp_path, oracl
     assert not {dst for src, dst in calls if src == go}, calls
     holder = "python://demo/module/pkg.m.class.holder"
     assert fields[ids.attribute_id(holder, "value")] == "NoneType | str"
+
+
+def test_precomputed_oracle_batches_identically_regardless_of_input_order_or_workers(tmp_path, monkeypatch):
+    """#933: build_precomputed_oracle must sort modules by path and use identical batch boundaries
+    for workers=1 and pooled runs so Jedi's per-batch cache state cannot drift across runs."""
+    from auryn.ingestors.python import jedi_engine
+
+    files = {f"pkg/m{i:02d}.py": f"def f{i}():\n    return {i}\n" for i in range(10)}
+    modules = _materialize(tmp_path, files)
+    reversed_modules = list(reversed(modules))
+
+    seen_single: list[list[str]] = []
+    seen_pooled: list[list[str]] = []
+
+    def fake_worker(payload):
+        _src, batch = payload
+        seen_single.append([mpath for mpath, _, _ in batch])
+        return [(mpath, {}, {}) for mpath, _, _ in batch]
+
+    def fake_pool(source_dir, payloads, workers):
+        for _src, batch in payloads:
+            seen_pooled.append([mpath for mpath, _, _ in batch])
+        return [(mpath, {}, {}) for _src, batch in payloads for mpath, _, _ in batch]
+
+    monkeypatch.setattr(jedi_engine, "_infer_worker", fake_worker)
+    monkeypatch.setattr(jedi_engine, "_run_pool", fake_pool)
+
+    build_precomputed_oracle(str(tmp_path), reversed_modules, workers=1)
+    build_precomputed_oracle(str(tmp_path), modules, workers=4)
+
+    assert seen_single == seen_pooled
+    assert [p for batch in seen_single for p in batch] == sorted(files)
+

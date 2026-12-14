@@ -513,15 +513,23 @@ def _kill_forkserver() -> None:
 
 def build_precomputed_oracle(source_dir: str, modules: list[RawModule], workers: int | None = None) -> PrecomputedOracle:
     """Fan per-file Jedi inference across a process pool, then return a lookup-only oracle.
-    `workers=1` (or a single file) runs inline, skipping pool overhead."""
+    `workers=1` (or a single file) runs inline, skipping pool overhead.
+
+    Modules are sorted by path and partitioned into the same fixed-size batches whether run
+    inline (`workers=1`) or across a process pool, so Jedi's per-batch inference state is
+    identical across runs and independent of worker count (#933)."""
     workers = resolve_workers(workers)
-    per_file = [(m.path, *_collect_queries(m)) for m in modules]
+    per_file = sorted(
+        ((m.path, *_collect_queries(m)) for m in modules),
+        key=lambda item: item[0],
+    )
+    payloads = [(source_dir, batch) for batch in _batches(per_file, _BATCH_SIZE)]
 
     results: list = []
-    if workers <= 1 or len(per_file) <= 1:
-        results = _infer_worker((source_dir, per_file))
+    if workers <= 1 or len(payloads) <= 1:
+        for payload in payloads:
+            results.extend(_infer_worker(payload))
     else:
-        payloads = [(source_dir, batch) for batch in _batches(per_file, _BATCH_SIZE)]
         results = _run_pool(source_dir, payloads, workers)
 
     types: dict[tuple[str, int, int], str] = {}
