@@ -728,9 +728,10 @@ def _receiver_types(callable_obj, enclosing_class: str | None) -> dict[str, str]
 # source extension, then as a directory with an index file. `.d.ts` sits alongside `.ts`.
 _RESOLVE_EXTS = (".ts", ".tsx", ".d.ts", ".js", ".jsx", ".mjs", ".cjs")
 # ESM-style TS imports name the EMITTED file (`import { X } from './x.js'` for x.ts) -- TS maps the JS
-# extension back to its source extensions, so must we.
-_JS_TO_TS = {".js": (".ts", ".tsx", ".d.ts"), ".jsx": (".tsx",), ".mjs": (".mts", ".d.mts"),
-             ".cjs": (".cts", ".d.cts")}
+# extension back to its source extensions (in TypeScript's own probe order), so must we. `.mjs`/`.cjs`
+# would map to `.mts`/`.cts`, which this ingestor does not discover (plugin.FILE_SUFFIXES), so they are
+# left out until those files are ingested.
+_JS_TO_TS = {".js": (".ts", ".tsx", ".d.ts"), ".jsx": (".tsx", ".d.ts")}
 
 
 def _resolve_import(specifier: str, from_path: str, module_by_key: dict[str, str]) -> str | None:

@@ -197,7 +197,7 @@ All notable changes to Auryn are documented here. The format is based on
   `mcp__auryn__*` after `auryn install` and `mcp__plugin_auryn_auryn__*` from the plugin.
 
 ### Fixed
-- **TypeScript: an ESM import of `./x.js` resolves to `x.ts`.** ESM-style projects (NodeNext, VS Code) name the emitted file in an import, and the resolver appended extensions to it (`x.js.ts`), so these imports reached no module. A JS extension now maps back to its TypeScript source extensions, as TypeScript does.
+- **TypeScript: an ESM import of `./x.js` resolves to `x.ts`.** ESM-style projects (NodeNext, VS Code) name the emitted file in an import, and the resolver appended extensions to it (`x.js.ts`), so these imports reached no module. When no `x.js` file exists in the project, a `.js` specifier now maps back to `x.ts` / `x.tsx` / `x.d.ts` and a `.jsx` one to `x.tsx` / `x.d.ts`, as TypeScript does; an existing `x.js` still wins.
 - **No false "schema changed" warning on a fresh machine.** A shared graph now carries the
   schema version it was built under, and an ingest warns only when *that graph* is older,
   naming it. Before, the check used the machine's own stamp, so every fresh CI runner warned
