@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797263173539,
+  "lastUpdate": 1797263683247,
   "repoUrl": "https://github.com/FalkorDB/Auryn",
   "entries": {
     "Auryn benchmarks": [
@@ -20775,6 +20775,255 @@ window.BENCHMARK_DATA = {
           {
             "name": "Hook startup — Wall time (not gated)",
             "value": 0.2334,
+            "unit": "s"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "galshubeli93@gmail.com",
+            "name": "Gal Shubeli",
+            "username": "galshubeli"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "07879f799b5b3af68d43b5699ae533fd1671d719",
+          "message": "fix(hooks): keep the resync hooks working when the interpreter that wrote them goes away (#874)\n\n* fix(hooks): keep the resync hooks working when the interpreter that wrote them goes away\n\nThe git resync hooks ran `<sys.executable> -m auryn sync <repo>` with output to /dev/null. Under\nthe Claude Code plugin's `uvx` launcher that interpreter lives in the uv cache: a new pin left the\nhooks running the old version, and `uv cache clean` made every hook fail without a trace. A\ndeleted venv or a removed `uv tool` did the same.\n\n- The block falls back to the `auryn` on PATH once the recorded interpreter is gone.\n- A failed run is appended to `~/.auryn/run/resync.log` with its output (a successful run adds\n  nothing); the block's stdio is detached so nothing reading git's output waits for the sync.\n- `auryn mcp` re-points the hooks of every commit-triggered registered repo at its own\n  interpreter on start (`lifecycle.refresh_resync_hooks`, off the startup path). Only hooks that\n  already carry the block are touched; a shared worktree hooks directory is refreshed once.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(hooks): PR #874 review — Windows test skip, newline-safe log comment, one-step hook writes\n\n- The commit-driven tests skip native Windows like test_hook_fires_on_commit; the worktree test\n  compares the shell-quoted path the block holds.\n- The block's comment names the resync log only when its path is printable: a newline in\n  AURYN_HOME ended the comment and ran the rest of the path as a hook line.\n- install writes each hook through a temp file renamed over it, mode kept, so two `auryn mcp`\n  refreshing at once can't read a half-written hook and drop the user's lines. A symlinked or\n  read-only hook is still written in place.\n- refresh's docstring says what it does: it re-points stale blocks; it doesn't restore a lost one.\n- Test git calls drop inherited GIT_* variables.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* docs(changelog): resync hooks survive a missing interpreter (#874)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(hooks): set a new hook's mode before it appears; write in place when the hooks dir is read-only\n\nReview follow-ups on #874 (CodeRabbit):\n- A new hook is published already 0755 (the temp file's mode is set before the\n  rename), so a concurrent install can no longer copy a half-made 0600 mode\n  and leave post-commit disabled.\n- A writable hook in a hooks directory we may not write is rewritten in place,\n  as before the one-step write: mkstemp beside it would raise and fail the\n  ingest after registration.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(hooks): refresh rewrites a hook with a second Auryn block; spares a sibling's shared hooks\n\n- hooks.refresh counted a hook as up to date when the current block was\n  anywhere in it, so a hook also holding an older or duplicate block kept\n  both and each commit ran two resyncs. Up to date now means exactly one\n  begin marker and that block is current (_is_current).\n- A worktree whose hooks moved to its own core.hooksPath (.husky) with a\n  stale block made refresh -> install -> uninstall sweep the common\n  .git/hooks a registered sibling still runs. install/refresh take #826's\n  keep set, now factored out of unwire_commit_hooks as\n  lifecycle.sibling_hooks_dirs and passed by refresh_resync_hooks and\n  wire_trigger (only when the hooks dir isn't the repo's own).\n\nRegression tests for both in tests/core/test_hooks_interpreter.py.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\nCo-authored-by: Roi Lipman <roilipman@gmail.com>",
+          "timestamp": "2026-12-14T17:49:49+02:00",
+          "tree_id": "a5556370adeca42edf779e912b81b05a1cb8ec9d",
+          "url": "https://github.com/FalkorDB/Auryn/commit/07879f799b5b3af68d43b5699ae533fd1671d719"
+        },
+        "date": 1797263682002,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Deep pass (SCIP) — DB read queries",
+            "value": 166,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB records read",
+            "value": 16334,
+            "unit": "records"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB items written",
+            "value": 717,
+            "unit": "items"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB write queries",
+            "value": 71,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — CPU instructions",
+            "value": 2380844411,
+            "unit": "instr"
+          },
+          {
+            "name": "Deep pass (SCIP) — Python peak memory",
+            "value": 3791634,
+            "unit": "bytes"
+          },
+          {
+            "name": "Deep pass (SCIP) — Wall time (not gated)",
+            "value": 1.7632,
+            "unit": "s"
+          },
+          {
+            "name": "Embeddings — DB read queries",
+            "value": 36,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — DB records read",
+            "value": 7473,
+            "unit": "records"
+          },
+          {
+            "name": "Embeddings — DB items written",
+            "value": 1069,
+            "unit": "items"
+          },
+          {
+            "name": "Embeddings — DB write queries",
+            "value": 109,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — CPU instructions",
+            "value": 339212246,
+            "unit": "instr"
+          },
+          {
+            "name": "Embeddings — Python peak memory",
+            "value": 3106916,
+            "unit": "bytes"
+          },
+          {
+            "name": "Embeddings — Wall time (not gated)",
+            "value": 0.3693,
+            "unit": "s"
+          },
+          {
+            "name": "Cold ingest — DB read queries",
+            "value": 286,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — DB records read",
+            "value": 24292,
+            "unit": "records"
+          },
+          {
+            "name": "Cold ingest — DB items written",
+            "value": 51425,
+            "unit": "items"
+          },
+          {
+            "name": "Cold ingest — DB write queries",
+            "value": 309,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — CPU instructions",
+            "value": 6740161320,
+            "unit": "instr"
+          },
+          {
+            "name": "Cold ingest — Python peak memory",
+            "value": 24656039,
+            "unit": "bytes"
+          },
+          {
+            "name": "Cold ingest — Wall time (not gated)",
+            "value": 5.0212,
+            "unit": "s"
+          },
+          {
+            "name": "Agent queries (MCP) — Answer size",
+            "value": 109205,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — DB read queries",
+            "value": 198,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — DB records read",
+            "value": 49298,
+            "unit": "records"
+          },
+          {
+            "name": "Agent queries (MCP) — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "Agent queries (MCP) — DB write queries",
+            "value": 0,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — CPU instructions",
+            "value": 526481822,
+            "unit": "instr"
+          },
+          {
+            "name": "Agent queries (MCP) — Python peak memory",
+            "value": 4204549,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — Wall time (not gated)",
+            "value": 0.6001,
+            "unit": "s"
+          },
+          {
+            "name": "One-commit resync — DB read queries",
+            "value": 195,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — DB records read",
+            "value": 28298,
+            "unit": "records"
+          },
+          {
+            "name": "One-commit resync — DB items written",
+            "value": 73,
+            "unit": "items"
+          },
+          {
+            "name": "One-commit resync — DB write queries",
+            "value": 81,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — CPU instructions",
+            "value": 1844304738,
+            "unit": "instr"
+          },
+          {
+            "name": "One-commit resync — Python peak memory",
+            "value": 3446196,
+            "unit": "bytes"
+          },
+          {
+            "name": "One-commit resync — Wall time (not gated)",
+            "value": 1.3161,
+            "unit": "s"
+          },
+          {
+            "name": "No-op resync — DB read queries",
+            "value": 31,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — DB records read",
+            "value": 65,
+            "unit": "records"
+          },
+          {
+            "name": "No-op resync — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "No-op resync — DB write queries",
+            "value": 1,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — CPU instructions",
+            "value": 796282914,
+            "unit": "instr"
+          },
+          {
+            "name": "No-op resync — Python peak memory",
+            "value": 223447,
+            "unit": "bytes"
+          },
+          {
+            "name": "No-op resync — Wall time (not gated)",
+            "value": 0.135,
+            "unit": "s"
+          },
+          {
+            "name": "Hook startup — CPU instructions",
+            "value": 990398536,
+            "unit": "instr"
+          },
+          {
+            "name": "Hook startup — Wall time (not gated)",
+            "value": 0.2488,
             "unit": "s"
           }
         ]
