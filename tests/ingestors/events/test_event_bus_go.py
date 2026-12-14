@@ -196,3 +196,43 @@ def test_go_services_join_python_and_java_in_one_graph(graph, tmp_path):
     assert joined("order.cancelled") == [["cancel", "WatchCancels"]]
     assert joined("order.shipped") == [["Ship", "track"]]
     assert joined("payments") == [["Charge", "onPayment"]]
+
+
+@pytest.mark.parametrize("src, expected", [
+    # Only the broker clients' own literal types: another package's `Topic` field is no publish.
+    ('return pb.Message{Topic: "orders"}', (set(), set())),
+    ('ev := domain.Record{Topic: "orders"}', (set(), set())),
+    ('kafka.Message{Topic : "spaced"}', ({"spaced"}, set())),
+    # JetStream's variadic options: five arguments, but the subject is still the first.
+    ('js.Publish("orders", data, nats.MsgId("id"), nats.ExpectStream("s"), nats.StallWait(time.Second))',
+     ({"orders"}, set())),
+    ('js.Publish(ctx, "orders", data, jetstream.WithMsgID("id"), jetstream.WithExpectStream("s"), o...)',
+     ({"orders"}, set())),
+    # An expression receiver, as main's shared pattern matched.
+    ('return s.conn().Publish("orders", data)', ({"orders"}, set())),
+    ('conns[i].Subscribe("orders", h)', (set(), {"orders"})),
+    # Context names starting with `ctx`, and a context built inline.
+    ('rdb.Publish(ctx1, "chat", msg)', ({"chat"}, set())),
+    ('rdb.Subscribe(ctxTimeout, "a", "b")', (set(), {"a", "b"})),
+    ('rdb.Publish(context.WithValue(ctx, k, v), "chat", msg)', ({"chat"}, set())),
+    # Comments: a comment marker inside a string is not one; a trailing comment is not code.
+    ('kafka.Message{\n\tValue: []byte("/*"),\n\tTopic: "orders",\n\tKey:   []byte("*/"),\n}', ({"orders"}, set())),
+    ('kafka.Writer{Addr: kafka.TCP("b:9092"), // broker address\n\tTopic: "orders"}', ({"orders"}, set())),
+    ('nc.Subscribe("orders", // handler ]\n\thandler,\n)', (set(), {"orders"})),
+    ('rdb.Subscribe(ctx, // channels\n\t"orders",\n)', (set(), {"orders"})),
+    # A call or literal written inside a string is not code.
+    ('_ = `kafka.Message{Topic: "phantom"}`', (set(), set())),
+    ('log.Print("nc.Subscribe(\\"phantom\\", h)")', (set(), set())),
+])
+def test_extract_go_final_round(src, expected):
+    assert _go(src) == expected
+
+
+def test_stitch_prefilter_accepts_space_before_topic_colon(graph):
+    """`Topic : "x"` is valid Go; the pre-filter must not drop the callable before the extractor sees it."""
+    w = GraphWriter(graph)
+    w.merge_node(GraphNode("Function", {"id": "go://orders/package.func.Ship(*kafka.Writer)"},
+                           {"name": "Ship",
+                            "source": 'func Ship(w *kafka.Writer) error {\n'
+                                      '\treturn w.WriteMessages(ctx, kafka.Message{Topic : "shipped"})\n}\n'}))
+    assert stitch(w)["publishes_edges"] == 1
