@@ -287,6 +287,83 @@ def test_http_client_call_emits_route_keyed_apiendpoint_placeholder():
     assert all(e.properties.get("provenance") == "http-derived" for e in edges if e.rel_type == "CALLS_API")
 
 
+def test_same_named_namespace_members_are_distinct_nodes():
+    # `Range.from(value)` and `Position.from(value)` (VS Code) plus a top-level `from(value)`: one id each,
+    # keyed by the namespace path, so no node merges two bodies and their callers. `name` stays simple.
+    nodes, edges = _resolve({"src/a.ts": (
+        "export function from(value: number) { return top(); }\n"
+        "export namespace Range { export function from(value: number) { return r(); } function r() {} }\n"
+        "export namespace Position { export function from(value: number) { return p(); } function p() {} }\n"
+        "export namespace Range.Deep { export class C {} }\n"
+        "function top() {}\n"
+    )})
+    froms = {n.key["id"].replace(_PROJ + "/module/", ""): n.properties for n in nodes
+             if n.label == "Function" and n.properties["name"] == "from"}
+    assert set(froms) == {"src/a.ts.func.from(value)", "src/a.ts.func.Range.from(value)",
+                          "src/a.ts.func.Position.from(value)"}
+    assert froms["src/a.ts.func.Range.from(value)"]["namespace"] == "Range"
+    assert "namespace" not in froms["src/a.ts.func.from(value)"]
+    assert any(n.key["id"].endswith("src/a.ts.class.Range.Deep.C") for n in nodes if n.label == "Class")
+    calls = set(_edges(edges, "CALLS"))
+    assert calls == {("src/a.ts.func.from(value)", "src/a.ts.func.top()"),
+                     ("src/a.ts.func.Range.from(value)", "src/a.ts.func.Range.r()"),
+                     ("src/a.ts.func.Position.from(value)", "src/a.ts.func.Position.p()")}
+
+
+def test_a_bare_name_reaches_a_namespace_member_only_from_inside_its_namespace():
+    # A namespace member is not in scope outside its namespace: a module-scope or other-file `parseInt(...)`
+    # is the global one, never `Hidden.parseInt`. Inside the namespace (nested ones too, walking outward) a
+    # bare call does reach it, and a namespace member shadows a same-named top-level function there.
+    _, edges = _resolve({
+        "src/a.ts": (
+            "namespace Hidden {\n"
+            "  function parseInt(v: string) { return 0; }\n"
+            "  export function use() { return parseInt('1') + shadow(); }\n"
+            "  function shadow() { return 1; }\n"
+            "  export namespace Inner { export function deep() { return parseInt('2'); } }\n"
+            "  export class W { run() { return new Box(); } }\n"
+            "  class Box {}\n"
+            "}\n"
+            "function shadow() { return 2; }\n"
+            "const result = parseInt('42');\n"
+            "export function outside() { return parseInt('3') + shadow(); }\n"
+        ),
+        "src/b.ts": "export function other() { return parseInt('4'); }\nconst b = new Box();\n",
+    })
+    calls = set(_edges(edges, "CALLS"))
+    assert calls == {
+        ("src/a.ts.func.Hidden.use()", "src/a.ts.func.Hidden.parseInt(v)"),
+        ("src/a.ts.func.Hidden.use()", "src/a.ts.func.Hidden.shadow()"),
+        ("src/a.ts.func.Hidden.Inner.deep()", "src/a.ts.func.Hidden.parseInt(v)"),
+        ("src/a.ts.func.outside()", "src/a.ts.func.shadow()"),
+    }  # no edge from module scope, `outside`, or b.ts to Hidden.parseInt / Hidden.Box
+
+
+def test_heritage_inside_a_namespace_prefers_the_namespace_then_the_file_import():
+    # Inside `namespace N`, `extends Base` is N's own `Base` (innermost namespace first), never the imported or
+    # top-level one; a name N doesn't declare follows the file's import / same file as at top level. A
+    # top-level `extends Base` never reaches `N.Base`. Merged `class I` + `interface I` in N: implements -> I.
+    _, edges = _resolve({
+        "src/lib.ts": "export class Base {}\nexport class Shared {}",
+        "src/other.ts": "export class Shared {}",
+        "src/w.ts": ('import { Base, Shared } from "./lib";\n'
+                     "namespace N {\n"
+                     "  class Base {}\n"
+                     "  class I {}\n  interface I {}\n"
+                     "  export class A extends Base implements I {}\n"
+                     "  export class S extends Shared {}\n"
+                     "  export namespace Inner { export class D extends Base {} }\n"
+                     "}\n"
+                     "export class Top extends Base {}\n"),
+    })
+    ext = set(_edges(edges, "EXTENDS"))
+    assert ("src/w.ts.class.N.A", "src/w.ts.class.N.Base") in ext
+    assert ("src/w.ts.class.N.Inner.D", "src/w.ts.class.N.Base") in ext  # walks outward to N
+    assert ("src/w.ts.class.N.S", "src/lib.ts.class.Shared") in ext  # not in N -> the file's import
+    assert ("src/w.ts.class.Top", "src/lib.ts.class.Base") in ext  # top level never sees N.Base
+    assert ("src/w.ts.class.N.A", "src/w.ts.iface.N.I") in set(_edges(edges, "IMPLEMENTS"))
+
+
 def test_base_class_resolves_through_the_import_when_its_name_is_not_unique():
     # Two modules declare `Disposable`; `extends Disposable` follows the file's import, or the same file.
     _, edges = _resolve({
@@ -409,3 +486,15 @@ def test_esm_js_specifier_resolves_to_the_ts_source():
     assert ("src/index.ts", "src/d.d.ts") in imports  # `.jsx` -> its declaration file
     assert ("src/index.ts", "src/both.js") in imports  # a real `.js` file still wins
     assert ("src/index.ts", "src/both.ts") not in imports
+
+
+def test_super_in_a_namespace_reaches_the_namespace_base():
+    # A namespace member's `extends B` / `super()` take the namespace's `B` over a same-named top-level one.
+    _, edges = _resolve({
+        "src/a.ts": ("export class B { constructor() {} }\nexport namespace N {\n"
+                     "  export class B { constructor() {} }\n"
+                     "  export class C extends B { constructor() { super(); } }\n}"),
+    })
+    calls = _edges(edges, "CALLS")
+    assert ("src/a.ts.class.N.C.method.constructor()", "src/a.ts.class.N.B.method.constructor()") in calls
+    assert ("src/a.ts.class.N.C.method.constructor()", "src/a.ts.class.B.method.constructor()") not in calls

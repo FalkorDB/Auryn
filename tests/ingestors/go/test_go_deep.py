@@ -825,3 +825,312 @@ def test_emit_implements_bridges_interface_dispatch_to_the_concrete_impl():
         seen2.add(n)
         stack2.extend(adj_calls.get(n, ()))
     assert sink.id not in seen2
+
+
+# -- calls between modules of one repo (go.work / Kubernetes staging/ modules) ----------------------------
+# scip-go runs once per module, so module A's call into module B is "external" in A's index. Each module keeps
+# those calls as `pending`, and `link_indexes` resolves them against the other modules' definitions, matching
+# symbols without their version field (A writes its go.mod's view of B's version, B writes its own).
+
+_LIB_SRC = b"""package meta
+
+type ObjectMeta struct{ Annotations map[string]string }
+
+func (m *ObjectMeta) SetAnnotations(a map[string]string) { m.Annotations = a }
+
+type Annotated interface {
+\tSetAnnotations(a map[string]string)
+}
+"""
+
+_APP_SRC = b"""package main
+
+import "example.com/lib/meta"
+
+type Pod struct{ ObjectMeta meta.ObjectMeta }
+
+func run(p *Pod) {
+\tp.ObjectMeta.SetAnnotations(nil)
+}
+
+type Job struct{}
+
+func (j *Job) SetAnnotations(a map[string]string) {}
+"""
+
+_SET_DEF = "scip-go gomod example.com/lib 1a2b3c4d `example.com/lib/meta`/ObjectMeta#SetAnnotations()."
+_SET_REF = "scip-go gomod example.com/lib v0.0.0 `example.com/lib/meta`/ObjectMeta#SetAnnotations()."
+_SPEC_DEF = "scip-go gomod example.com/lib 1a2b3c4d `example.com/lib/meta`/Annotated#SetAnnotations."
+_SPEC_REF = "scip-go gomod example.com/lib v0.0.0 `example.com/lib/meta`/Annotated#SetAnnotations."
+_JOB_SET = "scip-go gomod example.com/app . `example.com/app`/Job#SetAnnotations()."
+
+
+def _occ_at(symbol, src, line0, name, is_def=False):
+    col = src.split(b"\n")[line0].index(name.encode())
+    body = _lf(1, _vi(line0) + _vi(col) + _vi(col + len(name))) + _lf(2, symbol.encode())
+    if is_def:
+        body += _vi((3 << 3) | 0) + _vi(0x1)
+    return body
+
+
+def _two_module_locations():
+    files = [parse_source(_LIB_SRC, "lib/meta/meta.go"), parse_source(_APP_SRC, "app/main.go")]
+    locs = resolution.callable_locations(files, _PROJ)
+    return locs, next(loc for loc in locs if loc.name == "run"), \
+        next(loc for loc in locs if loc.name == "SetAnnotations" and loc.rel_path.startswith("lib/")
+             and not loc.is_interface_method)
+
+
+def _lib_index():  # module-relative paths, as scip-go writes them with --module-root=lib
+    return _scip_index("meta/meta.go", [_occ_at(_SET_DEF, _LIB_SRC, 4, "SetAnnotations", is_def=True),
+                                        _occ_at(_SPEC_DEF, _LIB_SRC, 7, "SetAnnotations", is_def=True)])
+
+
+def _app_index():
+    return _scip_index("main.go", [_occ_at(_SET_REF, _APP_SRC, 7, "SetAnnotations"),
+                                   _occ_at(_JOB_SET, _APP_SRC, 12, "SetAnnotations", is_def=True)],
+                       [_scip_sym_info(_JOB_SET, implements=[_SPEC_REF])])
+
+
+def _per_module(monkeypatch, by_root):
+    monkeypatch.setattr("auryn.ingestors.go.scip_go.run_scip",
+                        lambda root, containment_root=None, patterns=(): by_root[os.path.basename(root)])
+
+
+def test_unversioned_symbol_drops_only_the_version():
+    from auryn.core.scip_resolve import unversioned_symbol
+    assert unversioned_symbol(_SET_DEF) == unversioned_symbol(_SET_REF) == \
+        "scip-go gomod example.com/lib `example.com/lib/meta`/ObjectMeta#SetAnnotations()."
+    assert unversioned_symbol("local 3") == "local 3"
+
+
+def test_link_indexes_resolves_a_call_into_another_index():
+    from auryn.core.scip_resolve import link_indexes
+    locs, run, set_ann = _two_module_locations()
+    names = frozenset(loc.name for loc in locs)
+    lib = resolve_calls(_lib_index(), locs, require_call_site=True, path_prefix="lib", pending_names=names)
+    app = resolve_calls(_app_index(), locs, require_call_site=True, path_prefix="app", pending_names=names)
+    # each index alone: the call is external, and kept as pending
+    assert app.edges == [] and app.metrics["external"] == 1 and len(app.pending) == 1
+    link_indexes([lib, app], locs)
+    assert {(e.from_key["id"], e.to_key["id"]) for e in app.edges} == {(run.id, set_ann.id)}
+    assert app.metrics["external"] == 0 and app.metrics["resolved"] == 1
+    assert app.seen_by_caller[run.id] == {"SetAnnotations"}
+    # without `pending_names` nothing extra is kept: a single index is unchanged
+    alone = resolve_calls(_app_index(), locs, require_call_site=True, path_prefix="app")
+    assert alone.pending == [] and alone.defs == {} and alone.metrics["external"] == 1
+
+
+def test_deep_resolve_modules_links_calls_between_modules(monkeypatch):
+    from auryn.core import scip
+    locs, run, set_ann = _two_module_locations()
+    _per_module(monkeypatch, {"app": _app_index(), "lib": _lib_index()})
+    parses = []
+    real_parse = scip.parse_index
+    monkeypatch.setattr(scip, "parse_index", lambda data: parses.append(1) or real_parse(data))
+    deep = _gs._deep_resolve_modules("/repo", [_Mod("app"), _Mod("lib")], locs)
+    assert (run.id, set_ann.id) in {(e.from_key["id"], e.to_key["id"]) for e in deep.edges}
+    assert len(parses) == 2  # each module's index is parsed once
+
+
+def test_an_implements_pair_across_modules_is_linked(monkeypatch):
+    # app's Job.SetAnnotations satisfies lib's Annotated interface: the IMPLEMENTS edge crosses modules too.
+    locs, _, _ = _two_module_locations()
+    spec = next(loc for loc in locs if loc.name == "SetAnnotations" and loc.is_interface_method)
+    job = next(loc for loc in locs if loc.name == "SetAnnotations" and loc.rel_path.startswith("app/"))
+    _per_module(monkeypatch, {"app": _app_index(), "lib": _lib_index()})
+    deep = _gs._deep_resolve_modules("/repo", [_Mod("app"), _Mod("lib")], locs)
+    assert ("IMPLEMENTS", job.id, spec.id) in {(e.rel_type, e.from_key["id"], e.to_key["id"])
+                                               for e in deep.impl_edges}
+
+
+def test_a_symbol_two_modules_define_stays_unresolved(monkeypatch):
+    # the same version-free symbol defined by two modules (e.g. a copied package) is ambiguous: no edge
+    locs, run, set_ann = _two_module_locations()
+    other = parse_source(_LIB_SRC, "lib2/meta/meta.go")
+    locs = locs + resolution.callable_locations([other], _PROJ)
+    lib2 = _scip_index("meta/meta.go", [_occ_at(_SET_DEF, _LIB_SRC, 4, "SetAnnotations", is_def=True)])
+    _per_module(monkeypatch, {"app": _app_index(), "lib": _lib_index(), "lib2": lib2})
+    deep = _gs._deep_resolve_modules("/repo", [_Mod("app"), _Mod("lib"), _Mod("lib2")], locs)
+    assert not any(e.from_key["id"] == run.id for e in deep.edges)
+
+
+def test_a_symbol_one_module_could_not_pin_resolves_nowhere():
+    # Module X defines the symbol but couldn't pin which callable it is; module Y pins one. A call from a
+    # third module must not go to Y's callable -- X's definition may be the real one.
+    from auryn.core.scip_resolve import DeepCalls, PendingRef, link_indexes
+    locs, run, set_ann = _two_module_locations()
+    sym = "scip-go gomod example.com/lib `example.com/lib/meta`/ObjectMeta#SetAnnotations()."
+    x = DeepCalls([], {}, set(), {}, ambiguous={sym})
+    y = DeepCalls([], {}, set(), {}, defs={sym: set_ann})
+    z = DeepCalls([], {}, set(), {"external": 1, "resolved": 0},
+                  pending=[PendingRef(run.id, run.label, sym, 8, "SetAnnotations", False)])
+    link_indexes([x, y, z], locs)
+    assert z.edges == [] and z.metrics["external"] == 1
+    link_indexes([y, z], locs)  # without X's unpinned definition it resolves
+    assert [(e.from_key["id"], e.to_key["id"]) for e in z.edges] == [(run.id, set_ann.id)]
+
+
+def test_a_definition_with_no_fast_location_still_vetoes_a_sibling_copy():
+    # lib's file is not among the fast pass's locations (e.g. filtered out) but scip-go still indexed it;
+    # lib2 holds a located copy of the same version-free symbol. app's call must not resolve to lib2's copy:
+    # lib's own (unlocated) definition may be the real callee.
+    from auryn.core.scip_resolve import link_indexes
+    app_locs = resolution.callable_locations([parse_source(_APP_SRC, "app/main.go")], _PROJ)
+    lib2_locs = resolution.callable_locations([parse_source(_LIB_SRC, "lib2/meta/meta.go")], _PROJ)
+    locs = app_locs + lib2_locs
+    run = next(loc for loc in locs if loc.name == "run")
+    names = frozenset(loc.name for loc in locs)
+    lib = resolve_calls(_lib_index(), locs, require_call_site=True, path_prefix="lib", pending_names=names)
+    lib2 = resolve_calls(_lib_index(), locs, require_call_site=True, path_prefix="lib2", pending_names=names)
+    app = resolve_calls(_app_index(), locs, require_call_site=True, path_prefix="app", pending_names=names)
+    assert lib.edges == [] and lib.metrics.get("ambiguous", 0) == 0  # no veto inside lib's own index
+    link_indexes([lib, lib2, app], locs)
+    assert not any(e.from_key["id"] == run.id for e in app.edges)
+    assert app.unlinked == {run.id: {"SetAnnotations"}}
+    link_indexes([lib2, app], locs)  # without lib's definition, lib2's copy is the only one: it resolves
+    assert any(e.from_key["id"] == run.id for e in app.edges)
+
+
+_CALLER_SRC = b"""package main
+
+import (
+\t"example.com/b"
+\t"example.com/c"
+)
+
+func run() {
+\tb.Get()
+\tc.Get()
+}
+"""
+_GET_SRC = b"package %s\n\nfunc Get() {}\n"
+_B_GET = "scip-go gomod example.com/b 1a2b `example.com/b`/Get()."
+_C_GET = "scip-go gomod example.com/c 1a2b `example.com/c`/Get()."
+
+
+def test_an_unresolved_cross_module_call_keeps_its_fast_edge_beside_a_resolved_one(monkeypatch):
+    # run() calls b.Get() and c.Get(); module c fails to index. b.Get resolves across modules, but that must
+    # not retire the fast name-edges for `Get`: c.Get has no deep replacement (Naseem77, PR #994).
+    files = [parse_source(_CALLER_SRC, "app/main.go"), parse_source(_GET_SRC % b"b", "b/get.go"),
+             parse_source(_GET_SRC % b"c", "c/get.go")]
+    locs = resolution.callable_locations(files, _PROJ)
+    run = next(loc for loc in locs if loc.name == "run")
+    b_get = next(loc for loc in locs if loc.name == "Get" and loc.rel_path.startswith("b/"))
+    app_idx = _scip_index("main.go", [_occ_at(_B_GET, _CALLER_SRC, 8, "Get"),
+                                      _occ_at(_C_GET, _CALLER_SRC, 9, "Get")])
+    b_idx = _scip_index("get.go", [_occ_at(_B_GET, _GET_SRC % b"b", 2, "Get", is_def=True)])
+
+    def fake_run(root, containment_root=None, patterns=()):
+        if os.path.basename(root) == "c":
+            raise scip_go.ScipGoUnavailable("c won't load")
+        return {"app": app_idx, "b": b_idx}[os.path.basename(root)]
+
+    monkeypatch.setattr("auryn.ingestors.go.scip_go.run_scip", fake_run)
+    deep = _gs._deep_resolve_modules("/repo", [_Mod("app"), _Mod("b"), _Mod("c")], locs)
+    assert (run.id, b_get.id) in {(e.from_key["id"], e.to_key["id"]) for e in deep.edges}
+    assert "Get" not in deep.seen_by_caller.get(run.id, set())  # both fast `Get` edges survive
+
+    # once c indexes too, both calls resolve deep and the fast edges may go
+    c_idx = _scip_index("get.go", [_occ_at(_C_GET, _GET_SRC % b"c", 2, "Get", is_def=True)])
+    _per_module(monkeypatch, {"app": app_idx, "b": b_idx, "c": c_idx})
+    deep = _gs._deep_resolve_modules("/repo", [_Mod("app"), _Mod("b"), _Mod("c")], locs)
+    assert "Get" in deep.seen_by_caller.get(run.id, set())
+
+
+def test_an_unlinked_foreign_interface_call_keeps_the_fast_edge_beside_a_resolved_one():
+    # run() calls SetAnnotations on lib's ObjectMeta (links) and on an interface no index defines (doesn't).
+    # The interface call has no deep replacement, so it must be `unlinked` like any unresolved call -- else
+    # the resolved one retires the fast `SetAnnotations` edge (Copilot, PR #994).
+    from auryn.core.scip_resolve import DeepCalls, PendingRef, link_indexes
+    locs, run, set_ann = _two_module_locations()
+    sym = "scip-go gomod example.com/lib `example.com/lib/meta`/ObjectMeta#SetAnnotations()."
+    foreign = "scip-go gomod example.com/other `example.com/other`/Setter#SetAnnotations."
+    lib = DeepCalls([], {}, set(), {}, defs={sym: set_ann})
+    app = DeepCalls([], {}, set(), {"external": 1, "resolved": 0},
+                    pending=[PendingRef(run.id, run.label, sym, 8, "SetAnnotations", False),
+                             PendingRef(run.id, run.label, foreign, 9, "SetAnnotations", True)])
+    link_indexes([lib, app], locs)
+    assert [(e.from_key["id"], e.to_key["id"]) for e in app.edges] == [(run.id, set_ann.id)]
+    assert app.unlinked == {run.id: {"SetAnnotations"}}
+    assert app.metrics["external"] == 0  # the interface term was never counted external
+
+
+def test_a_kept_fast_edge_that_deep_also_wrote_is_emitted_once(graph, monkeypatch, tmp_path):
+    # run() calls b.Get() and c.Get(); c fails to index, so the fast `Get` edges are kept -- including
+    # run -> b.Get, which the cross-module link also writes as a deep edge. One edge per pair is emitted,
+    # and the deep one wins, so a re-sync at the same state writes nothing (CodeRabbit, PR #994).
+    from auryn.core.graph_sync import stream_apply as real_stream_apply
+    for rel, src in {"app/main.go": _CALLER_SRC, "b/get.go": _GET_SRC % b"b", "c/get.go": _GET_SRC % b"c"}.items():
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_bytes(src)
+    for mod, path in {"app": "example.com/app", "b": "example.com/b", "c": "example.com/c"}.items():
+        (tmp_path / mod / "go.mod").write_text(f"module {path}\n\ngo 1.21\n")
+    files = [parse_source(_CALLER_SRC, "app/main.go"), parse_source(_GET_SRC % b"b", "b/get.go"),
+             parse_source(_GET_SRC % b"c", "c/get.go")]
+    locs = resolution.callable_locations(files, project_id("dup"))
+    run = next(loc for loc in locs if loc.name == "run")
+    b_get = next(loc for loc in locs if loc.name == "Get" and loc.rel_path.startswith("b/"))
+    app_idx = _scip_index("main.go", [_occ_at(_B_GET, _CALLER_SRC, 8, "Get"),
+                                      _occ_at(_C_GET, _CALLER_SRC, 9, "Get")])
+    b_idx = _scip_index("get.go", [_occ_at(_B_GET, _GET_SRC % b"b", 2, "Get", is_def=True)])
+
+    def fake_run(root, containment_root=None, patterns=()):
+        if os.path.basename(root) == "c":
+            raise scip_go.ScipGoUnavailable("c won't load")
+        return {"app": app_idx, "b": b_idx}[os.path.basename(root)]
+
+    monkeypatch.setattr("auryn.ingestors.go.scip_go.run_scip", fake_run)
+    monkeypatch.setattr("auryn.ingestors.go.scip_go.ensure_tool", lambda: None)
+    emitted = []
+
+    def spy(writer, proj_id, labels, make_target, *a, **kw):
+        emitted[:] = [(i.rel_type, i.from_key["id"], i.to_key["id"]) for i in make_target()
+                      if getattr(i, "rel_type", None) == "CALLS"]
+        return real_stream_apply(writer, proj_id, labels, make_target, *a, **kw)
+
+    monkeypatch.setattr(_gs, "stream_apply", spy)
+    ingest.ingest_directory(GraphWriter(graph), str(tmp_path), project_name="dup", deep="inline")
+    assert emitted.count(("CALLS", run.id, b_get.id)) == 1
+    resolutions = graph.query("MATCH (a {id: $a})-[c:CALLS]->(b {id: $b}) RETURN c.resolution",
+                              {"a": run.id, "b": b_get.id}).result_set
+    assert resolutions == [["resolved"]]
+
+
+_SAMELINE_SRC = b"""package main
+
+import "example.com/b"
+
+type A struct{}
+type B struct{}
+
+func (A) Get() {}; func (B) Get() {}
+
+func run(a A) {
+\ta.Get()
+\tb.Get()
+}
+"""
+_A_GET = "scip-go gomod example.com/app . `example.com/app`/A#Get()."
+_BB_GET = "scip-go gomod example.com/app . `example.com/app`/B#Get()."
+
+
+def test_a_call_to_a_same_line_ambiguous_def_keeps_its_fast_edge_beside_a_linked_one(monkeypatch):
+    # A.Get and B.Get share a line, so scip-go's defs can't be pinned and run's `a.Get()` stays with its fast
+    # edge. run's `b.Get()` (module b) links across modules -- that must not retire the `Get` fast edges
+    # (CodeRabbit, PR #994).
+    files = [parse_source(_SAMELINE_SRC, "app/main.go"), parse_source(_GET_SRC % b"b", "b/get.go")]
+    locs = resolution.callable_locations(files, _PROJ)
+    run = next(loc for loc in locs if loc.name == "run")
+    b_get = next(loc for loc in locs if loc.name == "Get" and loc.rel_path.startswith("b/"))
+    line = _SAMELINE_SRC.split(b"\n")[7]
+    defs = [_lf(1, _vi(7) + _vi(col) + _vi(col + 3)) + _lf(2, sym.encode()) + _vi(3 << 3) + _vi(1)
+            for sym, col in ((_A_GET, line.index(b"Get")), (_BB_GET, line.rindex(b"Get")))]
+    app_idx = _scip_index("main.go", defs + [_occ_at(_A_GET, _SAMELINE_SRC, 10, "Get"),
+                                             _occ_at(_B_GET, _SAMELINE_SRC, 11, "Get")])
+    b_idx = _scip_index("get.go", [_occ_at(_B_GET, _GET_SRC % b"b", 2, "Get", is_def=True)])
+    _per_module(monkeypatch, {"app": app_idx, "b": b_idx})
+    deep = _gs._deep_resolve_modules("/repo", [_Mod("app"), _Mod("b")], locs)
+    assert (run.id, b_get.id) in {(e.from_key["id"], e.to_key["id"]) for e in deep.edges}
+    assert deep.metrics["ambiguous"] == 1
+    assert "Get" not in deep.seen_by_caller.get(run.id, set())  # the fast `Get` edges survive

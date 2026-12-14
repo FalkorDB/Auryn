@@ -23,6 +23,10 @@ Every node type / field name below was confirmed empirically against tree-sitter
 - calls: `call_expression` [function] (identifier | member_expression [object]/[property]) and
   `new_expression` [constructor]; `super(...)` (a `super` callee) is recorded as a call of `constructor` with
   receiver "super", and `super.m()` as `m` with receiver "super" -- resolution maps "super" to the base class.
+- namespaces: `namespace N {...}` is an `internal_module` ([name], [body] statement_block), `module N {...}` a
+  `module` (wrapped in an `expression_statement` when bare at top level); their bodies hold ordinary
+  declarations (functions, classes, nested namespaces), which are extracted under their simple names. An
+  ambient `declare namespace` / `declare module "x"` (an `ambient_declaration`) has no bodies and is skipped.
 - JSX (tsx grammar): `jsx_opening_element` / `jsx_self_closing_element` [name] is an `identifier`
   (`<Card>`, `<div>`), a `member_expression` (`<Tabs.Panel>`, `<this.Slot>`), or a
   `jsx_namespace_name` (`<svg:rect>`); a fragment `<>` has no [name]. `jsx_closing_element` repeats
@@ -85,6 +89,30 @@ _HTTP_CLIENT_RECEIVERS = {"$", "jquery", "axios", "http", "httpclient"}
 _HTTP_VERB_METHODS = {"ajax", "get", "post", "put", "delete", "patch", "getjson", "request"}
 _HTTP_VERB_TO_METHOD = {"get": "GET", "post": "POST", "put": "PUT", "delete": "DELETE",
                         "patch": "PATCH", "getjson": "GET"}
+
+
+_NAMESPACE_DECLS = {"internal_module", "module"}
+
+
+def _is_namespace(node):
+    """The `internal_module` / `module` node when `node` is a namespace declaration with a body (bare,
+    or wrapped in the `expression_statement` tree-sitter gives a top-level `namespace N {}`), else None.
+    A string-named `module "x" {}` is an ambient module declaration, not a namespace: None."""
+    if node.type == "expression_statement" and node.named_child_count == 1:
+        node = node.named_children[0]
+    if node.type not in _NAMESPACE_DECLS or node.child_by_field_name("body") is None:
+        return None
+    name = node.child_by_field_name("name")
+    return None if name is None or name.type == "string" else node
+
+
+def _in_namespace_body(node) -> bool:
+    """True if `node` (a declaration, or its `export_statement` wrapper's child) sits directly in a
+    namespace body -- `namespace N { <node> }`."""
+    while node is not None and node.type in ("lexical_declaration", "variable_declaration", "export_statement"):
+        node = node.parent
+    return (node is not None and node.type == "statement_block" and node.parent is not None
+            and node.parent.type in _NAMESPACE_DECLS)
 
 
 def _is_http_idiom(name: str, receiver: str | None, client_vars: frozenset[str] = frozenset()) -> bool:
@@ -564,6 +592,10 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         if p.type == "public_field_definition":
             val = field(p, "value")
             return val is not None and n.start_byte == val.start_byte and n.end_byte == val.end_byte
+        # A `const f = () => ...` directly inside a namespace body is a Function (see _namespace_members), so
+        # its body is owned by that Function, as for a top-level one.
+        if n.type in _FUNC_VALUE_KINDS and p.type == "variable_declarator" and _in_namespace_body(p.parent):
+            return True
         return False
 
     def module_scope_calls() -> list:
@@ -804,26 +836,54 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                     names.append(txt(alias) if alias is not None else txt(field(spec, "name")))
         return RawImport(module=src, kind="reexport", names=names, line_start=lines(node)[0])
 
-    def dispatch_declaration(decl, exported: bool, outer=None) -> None:
+    def dispatch_declaration(decl, exported: bool, outer=None, ns: str = "") -> None:
         # A comment above `export class X` / `export const f = ...` attaches to the OUTER
         # export_statement, so `outer` (the wrapper, or None when the decl is bare) is consulted.
+        # `ns` is the enclosing namespace path ("" at top level), stamped on what this declares.
         doc = doc_for(decl, outer)
+        made = None
         if decl.type in _CLASS_DECLS:
-            rf.classes.append(class_from(decl, exported, doc))
+            made = class_from(decl, exported, doc)
+            rf.classes.append(made)
         elif decl.type == "interface_declaration":
-            rf.interfaces.append(interface_from(decl, exported, doc))
+            made = interface_from(decl, exported, doc)
+            rf.interfaces.append(made)
         elif decl.type == "enum_declaration":
-            rf.enums.append(enum_from(decl, exported, doc))
+            made = enum_from(decl, exported, doc)
+            rf.enums.append(made)
         elif decl.type == "type_alias_declaration":
-            rf.type_aliases.append(type_alias_from(decl, exported, doc))
+            made = type_alias_from(decl, exported, doc)
+            rf.type_aliases.append(made)
         elif decl.type == "function_declaration":
             name = txt(field(decl, "name"))
             if name:
-                rf.functions.append(function_from(decl, exported, "FUNCTION", name, doc))
+                made = function_from(decl, exported, "FUNCTION", name, doc)
+                rf.functions.append(made)
         elif decl.type in _LEXICAL:
-            _lexical_functions(decl, exported, doc)
+            _lexical_functions(decl, exported, doc, ns)
+        elif _is_namespace(decl):
+            _namespace_members(_is_namespace(decl), ns)
+        if made is not None:
+            made.namespace = ns
 
-    def _lexical_functions(decl, exported: bool, doc: str = "") -> None:
+    def _namespace_members(ns_node, outer_ns: str) -> None:
+        """The declarations inside a `namespace N { ... }` / `module N { ... }` body, extracted like top-level
+        ones (`export namespace Event { export function any() }` -> Function `any`), nested namespaces
+        included. `name` stays simple -- what SCIP's definition join matches on; the namespace path
+        (`Event`, `A.B` for `namespace A.B {}` or a nested one) is kept on `namespace` and keys the id."""
+        body = field(ns_node, "body")
+        if body is None:
+            return
+        ns = ".".join(p for p in (outer_ns, txt(field(ns_node, "name"))) if p)
+        for child in body.named_children:
+            if child.type == "export_statement":
+                decl = field(child, "declaration")
+                if decl is not None:
+                    dispatch_declaration(decl, exported=True, outer=child, ns=ns)
+            else:
+                dispatch_declaration(child, exported=False, ns=ns)
+
+    def _lexical_functions(decl, exported: bool, doc: str = "", ns: str = "") -> None:
         """`const f = () => ...` / `const g = function () {}` -> a module-level Function. Plain
         value bindings (`const x = 42`) are deferred (no Variable node in v1). The doc comment
         sits above the `lexical_declaration` (or its export wrapper), never the arrow/function
@@ -835,9 +895,9 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             if value is not None and value.type in _FUNC_VALUE_KINDS:
                 name = txt(field(d, "name"))
                 if name:
-                    rf.functions.append(
-                        function_from(value, exported, _FUNC_VALUE_KINDS[value.type], name, doc)
-                    )
+                    fn = function_from(value, exported, _FUNC_VALUE_KINDS[value.type], name, doc)
+                    fn.namespace = ns
+                    rf.functions.append(fn)
 
     for child in tree.root_node.children:
         if child.type == "import_statement":
