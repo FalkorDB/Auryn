@@ -32,6 +32,7 @@ import pydantic_core
 from falkordb import FalkorDB
 from mcp.server.mcpserver import MCPServer
 from mcp_types import CallToolResult, TextContent, ToolAnnotations
+from redis.exceptions import ResponseError
 
 from auryn.core import ask as ask_mod
 from auryn.core import compact
@@ -442,7 +443,9 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         """Find symbols by name (substring; exact names first), optionally by `kind` (Function, Method, Class, ...). Text: `L<line>  name(signature)` under each file; `format="json"` adds ids and line ranges. For meaning, use search_code."""
         g, gname = _read_graph(graph)
         if _check_format(format):
-            return _json({"graph": gname, "name": name, "kind": kind, "results": gq.locate_nodes(g, kind, name, limit)})
+            results, capped = gq.locate_nodes(g, kind, name, limit, include_tests=include_tests)
+            hint = {"hint": gq.LOCATE_CAPPED_HINT} if capped else {}
+            return _json({"graph": gname, "name": name, "kind": kind, "results": results, **hint})
         return _text(g, None, compact.locate, g, name, kind, limit, include_tests=include_tests, budget=budget)
 
     @tool(read_only, "read")
@@ -452,9 +455,24 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         writer = GraphWriter(g)
         rp = ("name", "qualified_name", "doc", "source")
         mode = (mode or "hybrid").lower()
+        lexical_hint = None
         try:
             if mode == "lexical":
-                hits = writer.fulltext_search(query, k, return_properties=rp)
+                search_error = None
+                try:
+                    hits = writer.fulltext_search(query, k, return_properties=rp, raise_on_error=True)
+                except ResponseError as error:
+                    hits = []
+                    search_error = error
+                # Only a miss pays for the status read: no rows can mean no index or one still building.
+                if not hits:
+                    status = writer.fulltext_index_status()
+                    if status is None:
+                        lexical_hint = "no lexical index -- re-run index_repository(), or use locate()."
+                    elif status != "OPERATIONAL":
+                        lexical_hint = "lexical index still building -- retry shortly, or use locate()."
+                    elif search_error is not None:
+                        raise search_error
             elif mode == "semantic":
                 hits = writer.knn_search(_cached_embedder().embed_query(query), k, return_properties=rp)
             else:  # hybrid (default) -- degrades to lexical/vector internally if one ranker is down
@@ -465,9 +483,10 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
                     embedder = None
                 hits = hybrid_search(writer, embedder, query, k, return_properties=rp)
         except Exception as e:  # e.g. semantic mode with the model unavailable -> degrade, don't crash
+            fallback = "Try locate()." if mode == "lexical" else "Try mode='lexical', or locate()."
             return {
                 "graph": gname, "query": query, "mode": mode, "results": [],
-                "hint": f"search unavailable: {type(e).__name__}: {e}. Try mode='lexical', or locate().",
+                "hint": f"search unavailable: {type(e).__name__}: {e}. {fallback}",
             }
         results = [
             {
@@ -479,10 +498,13 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         ]
         out = {"graph": gname, "query": query, "mode": mode, "results": results}
         if not results:
-            out["hint"] = (
-                "no results -- build the index with `auryn embed` (hybrid/semantic need it), "
-                "or fall back to locate()."
-            )
+            if mode == "lexical":
+                out["hint"] = lexical_hint or "no keyword matches -- try other keywords, or locate() a known name."
+            else:
+                out["hint"] = (
+                    "no results -- build the index with `auryn embed` (hybrid/semantic need it), "
+                    "or fall back to locate()."
+                )
         return out
 
     @tool(read_only, "read")
@@ -589,14 +611,13 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         Network + disk read; nothing is written to the graph."""
         from auryn.core.app_config import get_repo
         from auryn.core.osv import query_vulns
-        from auryn.core.project import default_graph_name
+        from auryn.core.project import repo_graph_name
         from auryn.core.reachable_cves import reachable_cves as _reachable
         from auryn.core.sbom import read_sbom
 
         root = str(resolve_project_root(path))
         if graph is None:  # derive the graph from the SBOM's tree, as the CLI does -- never the session default
-            reg = get_repo(root)
-            graph = reg.graph_name if reg and reg.graph_name else default_graph_name(root)
+            graph = repo_graph_name(get_repo(root), root)
         g, gname = _read_graph(graph)
         errors: list[str] = []  # anything that makes the scan INCOMPLETE: bad manifests, OSV failures
         deps = read_sbom(root, errors=errors)
