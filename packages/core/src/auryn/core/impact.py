@@ -275,6 +275,27 @@ def impact_of_diff(
         }
     )
     tests = sorted({a["name"] for a in affected if _looks_like_test(a["name"], a["id"])})
+    # Measured per-test coverage recorded as `(t:Entity)-[:COVERS]->(c:Entity)` (#1025, #1029).
+    # Prefer the test runner IDs (`t.test_ids`) when present so callers get runnable identifiers;
+    # otherwise fall back to `t.name`.
+    measured_by_symbol: dict[str, set[str]] = {}
+    measured_all: set[str] = set()
+    for cid, cname, _tid, tname, tids in ro_rows_chunked(
+        reader,
+        f"MATCH (c:{SHARED_NODE_LABEL}) WHERE c.id IN $ids "
+        f"MATCH (t:{SHARED_NODE_LABEL})-[:COVERS]->(c) "
+        "RETURN DISTINCT c.id, c.name, t.id, t.name, t.test_ids",
+        {"ids": changed_ids},
+        "ids",
+    ):
+        labels = [str(r) for r in (tids or ()) if r] or ([str(tname)] if tname else [])
+        if not labels:
+            continue
+        sym_key = str(cname or cid)
+        measured_by_symbol.setdefault(sym_key, set()).update(labels)
+        measured_all.update(labels)
+    tests_measured = sorted(measured_all)
+    tests_by_symbol = {k: sorted(v) for k, v in sorted(measured_by_symbol.items())}
     cross = sorted({_project_of(i) for i in affected_ids} - base_projects - {""})
 
     flags: list[str] = []
@@ -282,7 +303,7 @@ def impact_of_diff(
         flags.append(f"cross-service: change reaches {len(cross)} other service(s): {', '.join(cross)}")
     if endpoints:
         flags.append(f"reaches {len(endpoints)} API endpoint(s)")
-    if affected_ids and not tests:
+    if affected_ids and not (tests or tests_measured):
         flags.append("no test coverage found on the blast radius")
     if truncated:
         flags.append(f"blast radius exceeded {limit} nodes -- report truncated")
@@ -296,6 +317,8 @@ def impact_of_diff(
             "transitive": sorted(a["name"] for a in affected if not a["direct"]),
             "api_endpoints_reached": endpoints,
             "tests_covering": tests,
+            "tests_covering_measured": tests_measured,
+            "tests_covering_by_symbol": tests_by_symbol,
             "cross_service_consumers": cross,
             "affected": affected,  # full list with ids -> pivot via who_calls/get_context
         },
@@ -311,6 +334,8 @@ def _empty_impact() -> dict:
         "transitive": [],
         "api_endpoints_reached": [],
         "tests_covering": [],
+        "tests_covering_measured": [],
+        "tests_covering_by_symbol": {},
         "cross_service_consumers": [],
         "affected": [],
     }
