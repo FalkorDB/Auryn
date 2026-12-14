@@ -36,8 +36,9 @@ X", "what does this endpoint/handler do end to end", "list the public API / entr
      not many hops; returns minimal records (ids) — hydrate the ones you want with `get_entities`.
    - **`path_between(from_id, to_id)`** — how two specific nodes connect (does X reach Y, and how;
      `edge_types=["CALLS"]` for a pure call chain). It searches up to `max_depth` hops (default 8,
-     limit 10): raise it for a long chain, and report `found: false` as "no path within N hops",
-     not "no path".
+     limit 10), from `from_id` to `to_id` only unless `directed=false`: raise `max_depth` for a long
+     chain, and report `found: false` as "no path within N hops" in the direction and edge types
+     searched, not "no path".
 3. **HYDRATE ids.** **`get_entities([ids], fields?)`** — the full records (or just the `fields`
    you name) for a list of ids. Omit `fields` for the whole node incl. source.
 4. **AGGREGATE or anything bespoke.** **`run_cypher(query)`** — call **`get_schema()`** first for
