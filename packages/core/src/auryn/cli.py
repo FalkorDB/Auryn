@@ -327,10 +327,27 @@ def _render_impact(report: dict) -> None:
     click.echo(f"Changed symbols: {', '.join(s['name'] for s in syms)}")
     click.echo(f"Affected (blast radius): {imp['total_affected']}")
     for label, key in (("direct", "direct_callers"), ("transitive", "transitive"),
-                       ("endpoints", "api_endpoints_reached"), ("tests", "tests_covering"),
-                       ("cross-service", "cross_service_consumers")):
+                       ("endpoints", "api_endpoints_reached")):
         if imp.get(key):
             click.echo(f"  {label + ':':14}" + ", ".join(imp[key]))
+    measured = imp.get("tests_covering_measured") or []
+    by_symbol = imp.get("tests_covering_by_symbol") or {}  # changed symbol id -> its covering tests
+    if measured:
+        if len(syms) > 1 and by_symbol:  # say which changed symbol each test covers
+            names = {s["id"]: s["name"] for s in syms}
+            clash = {n for n in names.values() if list(names.values()).count(n) > 1}
+            click.echo(f"  {'tests (measured):':18}" + f"{len(measured)} covering changed symbols")
+            for sid, sym_tests in sorted(by_symbol.items(), key=lambda kv: (names.get(kv[0], kv[0]), kv[0])):
+                name = names.get(sid, sid)
+                click.echo(f"    {sid if name in clash else name}: {', '.join(sym_tests)}")
+        else:
+            click.echo(f"  {'tests (measured):':18}" + ", ".join(measured))
+    if imp.get("tests_covering"):
+        label = "tests (name):" if measured else "tests:"
+        width = 18 if measured else 14
+        click.echo(f"  {label:{width}}" + ", ".join(imp["tests_covering"]))
+    if imp.get("cross_service_consumers"):
+        click.echo(f"  {'cross-service:':14}" + ", ".join(imp["cross_service_consumers"]))
     for flag in report.get("flags", []):
         click.echo(click.style(f"  ⚠ {flag}", fg="yellow"))
     if report.get("unmapped_files"):
