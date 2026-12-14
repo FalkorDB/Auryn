@@ -285,3 +285,22 @@ def test_http_client_call_emits_route_keyed_apiendpoint_placeholder():
     calls_api = {e.to_key["id"] for e in edges if e.rel_type == "CALLS_API"}
     assert calls_api == set(endpoints)
     assert all(e.properties.get("provenance") == "http-derived" for e in edges if e.rel_type == "CALLS_API")
+
+
+def test_esm_js_specifier_resolves_to_the_ts_source():
+    # ESM-style TS names the emitted file: `from "./util.js"` for util.ts (VS Code, NodeNext projects).
+    _, edges = _resolve({
+        "src/index.ts": ('import { y } from "./util.js";\nimport { C } from "./c.jsx";\n'
+                         'import { D } from "./d.jsx";\nimport { j } from "./both.js";'),
+        "src/util.ts": "export function y() {}",
+        "src/c.tsx": "export class C {}",
+        "src/d.d.ts": "export declare class D {}",
+        "src/both.js": "export function j() {}",
+        "src/both.ts": "export function j() {}",
+    })
+    imports = _edges(edges, "IMPORTS")
+    assert ("src/index.ts", "src/util.ts") in imports
+    assert ("src/index.ts", "src/c.tsx") in imports
+    assert ("src/index.ts", "src/d.d.ts") in imports  # `.jsx` -> its declaration file
+    assert ("src/index.ts", "src/both.js") in imports  # a real `.js` file still wins
+    assert ("src/index.ts", "src/both.ts") not in imports

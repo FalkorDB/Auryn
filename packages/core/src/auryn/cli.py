@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import dataclasses
 import io
+import os
 import sys
 import weakref
 from collections.abc import Iterator, Mapping
@@ -327,10 +328,27 @@ def _render_impact(report: dict) -> None:
     click.echo(f"Changed symbols: {', '.join(s['name'] for s in syms)}")
     click.echo(f"Affected (blast radius): {imp['total_affected']}")
     for label, key in (("direct", "direct_callers"), ("transitive", "transitive"),
-                       ("endpoints", "api_endpoints_reached"), ("tests", "tests_covering"),
-                       ("cross-service", "cross_service_consumers")):
+                       ("endpoints", "api_endpoints_reached")):
         if imp.get(key):
             click.echo(f"  {label + ':':14}" + ", ".join(imp[key]))
+    measured = imp.get("tests_covering_measured") or []
+    by_symbol = imp.get("tests_covering_by_symbol") or {}  # changed symbol id -> its covering tests
+    if measured:
+        if len(syms) > 1 and by_symbol:  # say which changed symbol each test covers
+            names = {s["id"]: s["name"] for s in syms}
+            clash = {n for n in names.values() if list(names.values()).count(n) > 1}
+            click.echo(f"  {'tests (measured):':18}" + f"{len(measured)} covering changed symbols")
+            for sid, sym_tests in sorted(by_symbol.items(), key=lambda kv: (names.get(kv[0], kv[0]), kv[0])):
+                name = names.get(sid, sid)
+                click.echo(f"    {sid if name in clash else name}: {', '.join(sym_tests)}")
+        else:
+            click.echo(f"  {'tests (measured):':18}" + ", ".join(measured))
+    if imp.get("tests_covering"):
+        label = "tests (name):" if measured else "tests:"
+        width = 18 if measured else 14
+        click.echo(f"  {label:{width}}" + ", ".join(imp["tests_covering"]))
+    if imp.get("cross_service_consumers"):
+        click.echo(f"  {'cross-service:':14}" + ", ".join(imp["cross_service_consumers"]))
     for flag in report.get("flags", []):
         click.echo(click.style(f"  ⚠ {flag}", fg="yellow"))
     if report.get("unmapped_files"):
@@ -411,7 +429,8 @@ def impact(base, head, staged, path, graph_name, max_depth, as_json, limit, offs
         raise click.ClickException(
             f"{root} isn't indexed (no graph {graph_name!r}). Index it first: auryn ingest dir {root}")
     graph = client.select_graph(graph_name)
-    report = impact_mod.impact_of_diff(graph, changed, max_depth=max_depth, limit=limit, offset=offset)
+    report = impact_mod.impact_of_diff(graph, changed, max_depth=max_depth, limit=limit, offset=offset,
+                                       repo=str(root))
 
     if as_json:
         click.echo(_json.dumps(report, indent=2))
@@ -632,9 +651,14 @@ def _prompt_backend(backend, host, port, username, password, ssl, assume_yes):
               help="Also write an Auryn block into ~/AGENTS.md (read by agents in repos without their own "
                    "CLAUDE.md, indexed or not). Off by default: Claude Code gets session hooks that speak "
                    "only in indexed repos.")
+@click.option("--agents/--no-agents", "agents", default=True,
+              help="Register the MCP server (and Claude Code's hooks) with every detected agent, in each "
+                   "agent's own user-wide config. --no-agents sets up only the backend and leaves every agent "
+                   "config alone: for CI, a scratch AURYN_HOME, or a throwaway environment.")
 @click.option("--yes", "-y", is_flag=True, default=False,
               help="Non-interactive: auto-select the backend (local unless --backend is given) and skip all prompts.")
-def install(backend, host, port, username, password, ssl, trigger, git_info, include_deps_global, agents_md, yes) -> None:
+def install(backend, host, port, username, password, ssl, trigger, git_info, include_deps_global, agents_md, agents,
+            yes) -> None:
     """Set up Auryn on this machine: choose a FalkorDB backend and register the MCP server
     with every detected agent (Claude Code, OpenAI Codex, Antigravity, GitHub Copilot, Cursor,
     Windsurf, Gemini CLI), user-scoped. Writes only to ~/.auryn and the agent's own config —
@@ -672,7 +696,11 @@ def install(backend, host, port, username, password, ssl, trigger, git_info, inc
             default=saved.git_info_enabled,
         ) else "off")
     was_git_info_enabled = load_config().git_info_enabled
-    config = do_install(chosen, agents_md=agents_md)
+    if agents and os.environ.get("AURYN_HOME"):
+        # the agents' entries start `auryn mcp` without this AURYN_HOME: they'd read the default home
+        click.echo(f"Note: AURYN_HOME is set ({os.environ['AURYN_HOME']}), but the agents registered now will use "
+                   "the default home. For a scratch or CI home, re-run with --no-agents.", err=True)
+    config = do_install(chosen, agents_md=agents_md, adapters=None if agents else [])
     set_resync_trigger(trigger)
     watcher.ensure_watcher()  # `uninstall` stopped it, and kept the save-triggered repos on record
     set_git_info_enabled(git_info == "on")
@@ -694,7 +722,9 @@ def install(backend, host, port, username, password, ssl, trigger, git_info, inc
         click.echo(f"Backend: remote FalkorDB at {chosen.host}:{chosen.port}")
     else:
         click.echo("Backend: local bundled falkordb-lite (starts on demand; no server/Docker)")
-    if config.agents:
+    if not agents:
+        click.echo("Agents: left alone (--no-agents)")
+    elif config.agents:
         for a in config.agents:
             where = f"; skill → {a.skill_path}" if a.skill_path else (f"; config → {a.config_path}" if a.config_path else "")
             click.echo(f"Registered Auryn with {a.name} ({a.scope} scope){where}")
@@ -1490,15 +1520,21 @@ def stats(since, graph, group_by, as_json) -> None:
 @click.option("--graph", "graph_opt", default=None, help="Forget by graph name instead of a path.")
 @click.option("--project", default=None, help="In a shared multi-repo graph, the project to forget.")
 @_conn_options
+@click.option("--keep-registration", is_flag=True, default=False,
+              help="Delete the graph data but keep the repo's registration (graph name, project name, "
+                   "trigger, filters, disabled hooks) and resync hooks, so `auryn sync` rebuilds it as it was.")
 @click.option("--yes", is_flag=True, default=False, help="Skip the confirmation prompt.")
 @click.option("--dry-run", is_flag=True, default=False, help="Show what would be deleted, then stop.")
-def forget(path, graph_opt, project, host, port, username, password, ssl, yes, dry_run) -> None:
+def forget(path, graph_opt, project, host, port, username, password, ssl, keep_registration, yes, dry_run) -> None:
     """Delete an ingested repo from the graph -- the counter to `ingest`.
 
     Targets the repo at PATH (default: the current directory), or a graph by --graph. A
     dedicated graph (the default one-graph-per-repo) is dropped wholesale; in a shared graph,
     pass --project to remove just that repo's subgraph (inbound cross-repo edges are cleaned up
-    too). Your files are never touched."""
+    too). Pass --keep-registration to drop the graph data while preserving the repo's saved
+    registration (graph name, project name, trigger, filters, disabled hooks): `auryn sync PATH`
+    then rebuilds it into the same graph and project (e.g. after a schema upgrade).
+    Your files are never touched."""
     from auryn.core import lifecycle
     from auryn.core.app_config import get_repo, unregister_repo
     from auryn.core.project import default_graph_name, pinned_graph, resolve_project_root
@@ -1534,7 +1570,10 @@ def forget(path, graph_opt, project, host, port, username, password, ssl, yes, d
     if not yes and not click.confirm("Proceed?", default=False):
         click.echo("Aborted.")
         return
-    local_dir = _unhook_repo(path, graph_opt, project, plan.graph_name)
+    if keep_registration:  # the registration and its hooks stay, so `sync` rebuilds it as it was
+        local_dir, kept = None, _registered_dir(path, graph_opt, project, plan.graph_name)
+    else:
+        local_dir = _unhook_repo(path, graph_opt, project, plan.graph_name)
     try:
         lifecycle.execute_forget(client, plan)
     except Exception:
@@ -1545,21 +1584,37 @@ def forget(path, graph_opt, project, host, port, username, password, ssl, yes, d
     if local_dir:
         unregister_repo(local_dir)
     click.echo(f"Forgot {target}.")
+    if keep_registration:
+        if kept:
+            click.echo(f"Kept the registration of {kept}: `auryn sync {kept}` rebuilds it into the same "
+                       "graph and project.")
+        else:
+            click.echo("(no registered repo maps there, so there was no registration to keep)")
+
+
+def _registered_dir(path, graph_opt, project, graph_name) -> str | None:
+    """The folder of the registry entry `forget` targets (None when no repo maps there): PATH's
+    entry, or forgetting by --graph, the entry that maps to that graph (and project)."""
+    from auryn.core import app_config
+    from auryn.core.project import resolve_project_root
+
+    if not graph_opt:
+        local_dir = str(resolve_project_root(path))
+        return local_dir if app_config.get_repo(local_dir) else None
+    match = next((r for r in app_config.load_config().repos
+                  if r.graph_name == graph_name and (project is None or r.project_name == project)), None)
+    return match.local_dir if match else None
 
 
 def _unhook_repo(path, graph_opt, project, graph_name) -> str | None:
     """Take a repo's resync block out of its git hooks ahead of `forget`'s delete, and return its
     folder, whose registry entry goes once the delete is done (None when no repo maps there). A
     hook we can't clean stops `forget` here, with nothing deleted, so running it again retries."""
-    from auryn.core import app_config, hooks
+    from auryn.core import hooks
     from auryn.core.project import resolve_project_root
 
-    if not graph_opt:
-        local_dir = str(resolve_project_root(path))
-    else:  # forgot by --graph: find the registry entry that maps there
-        match = next((r for r in app_config.load_config().repos
-                      if r.graph_name == graph_name and (project is None or r.project_name == project)), None)
-        local_dir = match.local_dir if match else None
+    local_dir = (_registered_dir(path, graph_opt, project, graph_name) if graph_opt
+                 else str(resolve_project_root(path)))
     if local_dir:
         try:
             hooks.uninstall(local_dir)
