@@ -355,8 +355,7 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
             if is_iface_term:
                 nm = nm[:-1] if nm.endswith(".") else nm
             # scip-typescript names a constructor `<constructor>`; the fast pass names it `constructor`. Without
-            # this, no `new X()` maps to X's constructor, and the reference counts as external -- which also
-            # drops the fast `new X()` edge.
+            # this, no `new X()` maps to X's constructor and the deep pass counts the reference as external.
             nm = _SCIP_NAME_ALIASES.get(nm, nm)
             hits = [loc for loc in locs if loc.line_start <= occ.start_line + 1 <= loc.line_end
                     and loc.name == nm

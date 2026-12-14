@@ -75,8 +75,8 @@ def test_symbol_helpers_handle_overload_disambiguators():
 
 def test_new_expression_resolves_to_the_constructor():
     # scip-typescript names a constructor `<constructor>` and points `new Foo(1)` at it; the fast pass names
-    # the method `constructor`. The two must match, else the call counts as external (and its fast edge is
-    # dropped). Fixture: fixtures/tsctor_src, indexed with `scip-typescript index` into fixtures/tsctor.scip.
+    # the method `constructor`. The two must match, else the call counts as external and gets no deep edge.
+    # `new Bar()` (no explicit constructor) checks that an implicit constructor is not counted either. Fixture: fixtures/tsctor_src, indexed with `scip-typescript index` into fixtures/tsctor.scip.
     src = _FIX / "tsctor_src" / "src"
     files = [parse_source((src / f).read_bytes(), f"src/{f}") for f in ("a.ts", "b.ts")]
     locs = resolution.callable_locations(files, project_id("p"))

@@ -104,15 +104,13 @@ class JediOracle:
         return script
 
     def infer_type(self, module_path: str, line: int, col: int) -> str | None:
-        """The inferred type name at (line, col), e.g. 'str' / 'list' / 'Widget'. Jedi
-        returns nothing for an un-inferrable name (unannotated param with no usable info),
+        """The inferred type name at (line, col), e.g. 'str' / 'list' / 'Widget' (or
+        'NoneType | Widget' when it may be several -- see _inferred_type). Jedi returns nothing for an un-inferrable name (unannotated param with no usable info),
         which becomes an honest `unresolved` in the graph."""
         if not line:
             return None
         try:
-            for d in self._script(module_path).infer(line, col):
-                if d.name:
-                    return d.name
+            return _inferred_type(self._script(module_path).infer(line, col))
         except Exception as e:  # jedi can raise on odd positions; degrade to unresolved
             logger.debug("jedi.infer failed at %s:%d:%d (%s)", module_path, line, col, e)
         return None
@@ -130,6 +128,30 @@ class JediOracle:
         except Exception as e:
             logger.debug("jedi.goto failed at %s:%d:%d (%s)", module_path, line, col, e)
         return None
+
+
+# -- several candidates ------------------------------------------------------------
+#
+# Jedi may answer a position with several definitions (a receiver typed `A | B`, a name bound
+# in try/except), and lists them in an order its per-process caches decide: what a pool worker
+# inferred earlier in its batch can reorder them, so "take the first" made the deep pass differ
+# run to run and full ingest differ from a resync (#933). Every choice below is a function of
+# the candidate SET, never of its order.
+
+
+def _inferred_type(defs) -> str | None:
+    """The inferred type name: `str`, or every candidate sorted (`NoneType | str`) when Jedi
+    infers several, rather than one of them picked by Jedi's order."""
+    names = sorted({d.name for d in defs if d.name})
+    return " | ".join(names) or None
+
+
+def _is_project_file(module_path, root: Path) -> bool:
+    """`module_path` lies under the (resolved) project root and not in a vendored site-packages."""
+    if not module_path:
+        return False
+    path = Path(module_path).resolve()
+    return path.is_relative_to(root) and "site-packages" not in path.relative_to(root).parts
 
 
 # -- parallel precompute -----------------------------------------------------------
@@ -200,13 +222,21 @@ def _goto_callee(script: "jedi.Script", line: int, col: int, project: "jedi.Proj
     so for such an alias we bind where calling its right-hand side directly would. `script_for`
     gives the (cached) Script of the alias's file."""
     first = None
+    root = Path(project.path).resolve()
     for _ in range(_ALIAS_HOPS + 1):  # the call site's own goto, then one per alias followed
         named = [d for d in script.goto(line, col, follow_imports=True) if d.full_name]
         if not named:
             # nothing at the call site, or an alias whose right-hand side leads nowhere: never
             # answer with the alias statement, whose name may be a project def it rebinds
             return None
-        target = named[0]
+        if len({d.full_name for d in named}) > 1:
+            # several callees (`x.run()` with x an `A | B`, `f` imported in try/except): any one
+            # of them would be a guess, so bind nothing and leave the call to the ast rules
+            return None
+        # one callee defined in several places (`def f` on both branches of an `if`, or a
+        # project module that is also installed): the project's copy, then a fixed order
+        target = min(named, key=lambda d: (not _is_project_file(d.module_path, root),
+                                           str(d.module_path), d.line or 0, d.column or 0))
         if first is None:
             first = target
         elif target.type == "property":
@@ -255,8 +285,7 @@ def _project_module_alias_rhs(d, script, line: int, col: int, project) -> tuple[
     under a symlinked root (macOS temp dirs) a resolved path would fall outside the project."""
     if d.type != "statement" or d.parent().type != "module" or not d.module_path:
         return None
-    path, root = Path(d.module_path).resolve(), Path(project.path).resolve()
-    if not path.is_relative_to(root) or "site-packages" in path.relative_to(root).parts:
+    if not _is_project_file(d.module_path, Path(project.path).resolve()):
         return None
     m = _PLAIN_ALIAS.fullmatch(d.get_line_code().rstrip("\n"))
     # (line, col) in `script` is the reference whose goto gave `d`, so this infers every value
@@ -276,10 +305,9 @@ def _infer_one(script: "jedi.Script", type_positions, call_positions, project: "
         if not line:
             continue
         try:
-            for d in script.infer(line, col):
-                if d.name:
-                    types[(line, col)] = d.name
-                    break
+            inferred = _inferred_type(script.infer(line, col))
+            if inferred is not None:
+                types[(line, col)] = inferred
         except Exception:
             pass
     calls: dict[tuple[int, int], tuple[str, str, str]] = {}

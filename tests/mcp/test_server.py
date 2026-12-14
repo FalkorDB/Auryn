@@ -18,6 +18,7 @@ import git
 import pytest
 from mcp.client import Client
 
+from auryn.core import graph_queries as gq
 from auryn.core.graph_client import GraphWriter
 from auryn.mcp.server import create_server
 
@@ -88,6 +89,203 @@ def test_locate_finds_seeded_node(falkordb_connection, graph):
     assert result.is_error is False
     assert result.structured_content["graph"] == graph.name
     assert result.structured_content["results"][0]["name"] == "TransferEmployee"
+
+
+def _seed_probe_flood(graph, tests: int) -> None:
+    """`tests` test Functions named `probe`, then one production `probe` (a later id)."""
+    graph.query(
+        """
+        CREATE (f:File {id:'test-file', path:'tests/probe.rs'})
+        WITH f
+        UNWIND range(1, $n) AS i
+        CREATE (f)-[:DEFINES]->(:Function {id:'test-probe-' + toString(i), name:'probe'})
+        """,
+        {"n": tests},
+    )
+    graph.query(
+        """
+        CREATE (f:File {id:'source-file', path:'src/probe.rs'})
+               -[:DEFINES]->(:Function {id:'source-probe', name:'probe'})
+        """
+    )
+
+
+@pytest.mark.parametrize("tests", [30, 105], ids=["within-one-read", "past-one-read"])
+def test_locate_filters_tests_before_applying_limit(falkordb_connection, graph, tests):
+    # 105 test matches fill the first read (locate_candidates(1) == 100), so the production symbol
+    # is only found by reading on -- on both the JSON and the text answer.
+    _seed_probe_flood(graph, tests)
+    server = create_server(falkordb_connection, graph.name)
+    params = {"name": "probe", "kind": "Function", "limit": 1}
+
+    hidden = _call_tool(server, "locate", {**params, "format": "json"})
+    assert not hidden.is_error
+    assert [n["id"] for n in hidden.structured_content["results"]] == ["source-probe"]
+
+    text = _call_tool(server, "locate", params).content[0].text
+    assert f"{tests} in tests hidden" in text and "src/probe.rs" in text
+
+    # Tests shown: every match comes back (no row-order assumption: the limit covers them all).
+    visible = _call_tool(server, "locate", {**params, "format": "json", "include_tests": True,
+                                            "limit": tests + 1})
+    assert not visible.is_error
+    files = [n["properties"]["file_path"] for n in visible.structured_content["results"]]
+    assert sorted(files) == ["src/probe.rs"] + ["tests/probe.rs"] * tests
+
+
+def test_locate_partial_answer_is_one_read(falkordb_connection, graph, monkeypatch):
+    # 95 test + 6 production `probe`s: whichever 100 matches the first (unordered) read returns, it
+    # keeps 5 or 6 -- fewer than limit=20, but not none -- so that partial answer stands (its note
+    # says tests were hidden): exactly one name-match read, on each answer.
+    import falkordb
+
+    graph.query(
+        """
+        CREATE (t:File {id:'test-file', path:'tests/probe.rs'}),
+               (s:File {id:'source-file', path:'src/probe.rs'})
+        WITH t, s
+        UNWIND range(1, 95) AS i
+        CREATE (t)-[:DEFINES]->(:Function {id:'test-probe-' + toString(i), name:'probe'})
+        WITH DISTINCT s
+        UNWIND range(1, 6) AS i
+        CREATE (s)-[:DEFINES]->(:Function {id:'source-probe-' + toString(i), name:'probe'})
+        """
+    )
+    name_reads = []
+    ro_query = falkordb.Graph.ro_query
+
+    def counting(self, q, *a, **kw):
+        if "CONTAINS toLower($q)" in q:
+            name_reads.append(q)
+        return ro_query(self, q, *a, **kw)
+
+    monkeypatch.setattr(falkordb.Graph, "ro_query", counting)
+    server = create_server(falkordb_connection, graph.name)
+    params = {"name": "probe", "kind": "Function", "limit": 20}
+
+    hidden = _call_tool(server, "locate", {**params, "format": "json"})
+    ids = [n["id"] for n in hidden.structured_content["results"]]
+    assert len(ids) in (5, 6) and all(i.startswith("source-probe-") for i in ids)
+    assert "hint" not in hidden.structured_content
+    assert len(name_reads) == 1
+    text = _call_tool(server, "locate", params).content[0].text  # ordered: exact, then id
+    assert "5 symbol(s)" in text and "95 in tests hidden" in text
+    assert len(name_reads) == 2
+
+
+def test_locate_reports_a_search_stopped_at_the_read_cap(falkordb_connection, graph, monkeypatch):
+    # Every match read is a test and the read cap stops the search: the empty answer says it is
+    # not exhaustive (JSON `hint`, text note), on both answers. Every match is a test here, so
+    # which rows the unordered first read returns doesn't matter.
+    graph.query(
+        """
+        CREATE (f:File {id:'test-file', path:'tests/probe.rs'})
+        WITH f
+        UNWIND range(1, 150) AS i
+        CREATE (f)-[:DEFINES]->(:Function {id:'test-probe-' + toString(i), name:'probe'})
+        """
+    )
+    monkeypatch.setattr(gq, "LOCATE_MAX_READS", 1)
+    server = create_server(falkordb_connection, graph.name)
+    params = {"name": "probe", "kind": "Function", "limit": 1}
+
+    capped = _call_tool(server, "locate", {**params, "format": "json"}).structured_content
+    assert capped["results"] == [] and capped["hint"] == gq.LOCATE_CAPPED_HINT
+    text = _call_tool(server, "locate", params).content[0].text
+    assert "100 in tests hidden" in text and gq.LOCATE_CAPPED_HINT in text
+
+
+def test_locate_exhaustive_miss_has_no_cap_hint(falkordb_connection, graph):
+    graph.query(  # 30 test matches only: one read, not full -- the search saw every match
+        """
+        CREATE (f:File {id:'test-file', path:'tests/probe.rs'})
+        WITH f
+        UNWIND range(1, 30) AS i
+        CREATE (f)-[:DEFINES]->(:Function {id:'test-probe-' + toString(i), name:'probe'})
+        """
+    )
+    server = create_server(falkordb_connection, graph.name)
+    params = {"name": "probe", "kind": "Function", "limit": 1}
+
+    missed = _call_tool(server, "locate", {**params, "format": "json"}).structured_content
+    assert missed["results"] == [] and "hint" not in missed
+    assert gq.LOCATE_CAPPED_HINT not in _call_tool(server, "locate", params).content[0].text
+
+
+def test_json_locate_uses_inherited_test_path_for_properties(falkordb_connection, graph):
+    graph.query(
+        """
+        CREATE (:Class {id:'test-suite', file_path:'tests/probe.test.ts'})
+               -[:HAS_PROPERTY]->(:Property {id:'test-probe', name:'Probe'}),
+               (:Class {id:'source-class', file_path:'src/probe.ts'})
+               -[:HAS_PROPERTY]->(:Property {id:'source-probe', name:'Probe'})
+        """
+    )
+    server = create_server(falkordb_connection, graph.name)
+    params = {"name": "Probe", "kind": "Property", "limit": 1}
+
+    compact = _call_tool(server, "locate", params)
+    assert not compact.is_error
+    assert "1 in tests hidden" in compact.content[0].text
+    assert "src/probe.ts" in compact.content[0].text
+
+    hidden = _call_tool(server, "locate", {**params, "format": "json"})
+    assert not hidden.is_error
+    assert [node["id"] for node in hidden.structured_content["results"]] == ["source-probe"]
+
+    visible = _call_tool(server, "locate", {**params, "format": "json", "include_tests": True, "limit": 2})
+    assert not visible.is_error
+    assert sorted(node["id"] for node in visible.structured_content["results"]) == ["source-probe", "test-probe"]
+
+
+def test_locate_uses_the_owning_callable_file_for_parameters(falkordb_connection, graph):
+    # A Parameter carries no file or qualified name (TypeScript's); it is in tests when the callable
+    # it belongs to (HAS_PARAMETER, the shared schema) is.
+    graph.query(
+        """
+        CREATE (:File {id:'test-file', path:'tests/probe.test.ts'})-[:DEFINES]->(:Function {id:'test-run', name:'run'})
+               -[:HAS_PARAMETER]->(:Parameter {id:'test-param', name:'probe'}),
+               (:File {id:'source-file', path:'src/probe.ts'})-[:DEFINES]->(:Function {id:'source-run', name:'run'})
+               -[:HAS_PARAMETER]->(:Parameter {id:'source-param', name:'probe'})
+        """
+    )
+    server = create_server(falkordb_connection, graph.name)
+    params = {"name": "probe", "kind": "Parameter"}
+
+    hidden = _call_tool(server, "locate", {**params, "format": "json"})
+    assert [node["id"] for node in hidden.structured_content["results"]] == ["source-param"]
+    text = _call_tool(server, "locate", params).content[0].text
+    assert "1 in tests hidden" in text and "src/probe.ts" in text
+
+
+@pytest.mark.parametrize(("label", "property_name", "value"), [
+    pytest.param("File", "path", "tests/" + "x" * 201 + "/probe.rs", id="file-path"),
+    pytest.param("Function", "source_file", "tests/" + "x" * 201 + "/probe.rs", id="source-file"),
+    pytest.param("Function", "qualified_name", "crate.tests." + "x" * 201 + ".probe", id="qualified-name"),
+])
+def test_locate_classifies_tests_before_trimming_properties(
+    falkordb_connection, graph, label, property_name, value,
+):
+    graph.query(
+        f"CREATE (n:{label} {{id:'test-probe', name:'probe'}}) SET n.{property_name} = $value",
+        {"value": value},
+    )
+    server = create_server(falkordb_connection, graph.name)
+    params = {"name": "probe", "kind": label}
+
+    compact = _call_tool(server, "locate", params)
+    assert not compact.is_error
+    assert "1 in tests hidden" in compact.content[0].text
+
+    hidden = _call_tool(server, "locate", {**params, "format": "json"})
+    assert not hidden.is_error
+    assert hidden.structured_content["results"] == []
+
+    visible = _call_tool(server, "locate", {**params, "format": "json", "include_tests": True})
+    assert not visible.is_error
+    (result,) = visible.structured_content["results"]
+    assert result["id"] == "test-probe"
+    assert property_name not in result["properties"]
 
 
 def test_auryn_status_reports_contents(falkordb_connection, graph):
@@ -197,6 +395,33 @@ def test_find_path_direction_matters(falkordb_connection, graph):
     ).structured_content
     assert undirected["found"] is True
     assert undirected["hops"] == 2
+
+
+def test_related_does_not_answer_for_the_one_callable_a_capped_lookup_returned(falkordb_connection, graph):
+    # Same rule as compact.resolve: a name lookup that filled its row cap may have left another
+    # same-named symbol out, so the one project symbol among the rows is not the only candidate.
+    # related resolves with prefer_callable=False, so the narrowing here is the external filter.
+    from auryn.core import graph_queries as gq
+
+    cap = gq.SYMBOL_LOOKUP_LIMIT
+    graph.query(
+        "CREATE (:Function {id:'fn', name:'save', qualified_name:'pkg.a.save', "
+        "signature:'save()', line_start:1})"
+    )
+    graph.query(
+        "UNWIND range(1, $n) AS i "
+        "CREATE (:Function {id:'extern://python/pkg::save' + toString(i), name:'save', "
+        "qualified_name:'pkg.save' + toString(i), resolved:false})",
+        {"n": cap - 1},
+    )
+    # the case under test: the project function is among the capped rows (LIMIT has no ORDER BY)
+    assert "fn" in {n.properties["id"] for n in gq.find_symbol(graph, "save")}
+
+    server = create_server(falkordb_connection, graph.name, tools="all")
+    content = _call_tool(server, "related", {"node_id": "save", "direction": "in"}).structured_content
+    assert content["ambiguous"] == "save"
+    assert content["matches"] >= cap
+    assert [c["id"] for c in content["candidates"]] == ["fn"]
 
 
 def test_related_covers_callers_and_callees(falkordb_connection, graph):
@@ -738,3 +963,122 @@ def test_reachable_cves_with_only_unreadable_manifests_is_incomplete(falkordb_co
     server = create_server(falkordb_connection, graph.name, tools="all")
     out = _call_tool(server, "reachable_cves", {"path": str(tmp_path), "graph": graph.name}).structured_content
     assert out["incomplete"] is True and "invalid JSON" in out["warning"]
+
+
+def test_deepening_scopes_compact_answers_and_solution_qualified_ids(falkordb_connection, graph):
+    graph.query(
+        "CREATE (:Project {id:'go://demo', name:'Go', depth:'deep'}), "
+        "(:Project {id:'ts://demo', name:'TS', depth:'fast'}), "
+        "(:Project {id:'csharp://Solution/Library', name:'CSharp', depth:'fast'}), "
+        "(:Function {id:'go://demo/pkg/run', name:'runGo'}), "
+        "(:Function {id:'csharp://Solution/Library/file/Run.cs', name:'runCs'})"
+    )
+    server = create_server(falkordb_connection, graph.name, tools="all")
+    assert "'fast' depth" not in _call_tool(server, "locate", {"name": "runGo"}).content[0].text
+    assert "'fast' depth" not in _call_tool(server, "ask", {"query": "runGo"}).content[0].text
+
+    compact = _call_tool(server, "locate", {"name": "runCs"}).content[0].text
+    assert "CSharp still at 'fast' depth" in compact
+    assert "TS still at" not in compact
+    note = _call_tool(server, "related", {"node_id": "runCs"}).structured_content["deepening"]
+    assert note["projects"] == ["CSharp"]
+    assert note["project_ids"] == ["csharp://Solution/Library"]
+
+
+def test_deepening_keeps_shallow_projects_observed_during_traversal(
+    falkordb_connection, graph, monkeypatch,
+):
+    from auryn.core import graph_queries as gq
+
+    graph.query(
+        "CREATE (:Project {id:'go://demo', name:'Go', depth:'fast'}), "
+        "(:Project {id:'ts://demo', name:'TS', depth:'fast'}), "
+        "(:Project {id:'rust://demo', name:'Rust', depth:'fast'}), "
+        "(a:Function {id:'go://demo/pkg/run', name:'runGo'}), "
+        "(b:Function {id:'ts://demo/pkg/call', name:'callTs'}) "
+        "CREATE (a)-[:CALLS]->(b)"
+    )
+    original = gq.related
+
+    def related(*args, **kwargs):
+        out = original(*args, **kwargs)
+        graph.query("MATCH (p:Project {id:'go://demo'}) SET p.depth = 'deep'")
+        return out
+
+    monkeypatch.setattr(gq, "related", related)
+    server = create_server(falkordb_connection, graph.name)
+    note = _call_tool(server, "related", {"node_id": "runGo", "direction": "out"}).structured_content["deepening"]
+    assert note["projects"] == ["Go", "TS"]
+    assert note["project_ids"] == ["go://demo", "ts://demo"]
+
+
+def test_deepening_owns_ids_that_extend_the_project_id_with_a_dot(falkordb_connection, graph):
+    # Global-namespace C++ / C# symbols hang directly off the Project id with a '.', no '/'.
+    graph.query(
+        "CREATE (:Project {id:'go://demo', name:'Go', depth:'deep'}), "
+        "(:Project {id:'cpp://demo', name:'Cpp', depth:'fast'}), "
+        "(:Function {id:'cpp://demo.func.main()', name:'main'})"
+    )
+    server = create_server(falkordb_connection, graph.name, tools="all")
+    note = _call_tool(server, "related", {"node_id": "main"}).structured_content["deepening"]
+    assert note["project_ids"] == ["cpp://demo"]
+    assert "Cpp still at 'fast' depth" in _call_tool(server, "ask", {"query": "main"}).content[0].text
+
+
+def test_deepening_counts_compact_rows_the_budget_summarised(falkordb_connection, graph):
+    # Go callers fill the budget; the TS caller ranks last and is only counted in the "+N more"
+    # tail -- the answer still rests on it, so its fast project warns.
+    graph.query(
+        "CREATE (:Project {id:'go://demo', name:'Go', depth:'deep'}), "
+        "(:Project {id:'ts://demo', name:'TS', depth:'fast'}), "
+        "(a:Function {id:'go://demo/pkg/run', name:'runGo', path:'pkg/run.go', line:1}), "
+        "(t:Function {id:'ts://demo/web/call', name:'callTs', path:'zz/call.ts', line:1}) "
+        "CREATE (t)-[:CALLS]->(a) "
+        "WITH a UNWIND range(1, 40) AS i "
+        "CREATE (:Function {id:'go://demo/pkg/c' + toString(i), name:'caller' + toString(i), "
+        "path:'pkg/callers.go', line:i})-[:CALLS]->(a)"
+    )
+    server = create_server(falkordb_connection, graph.name, tools="all")
+    text = _call_tool(server, "ask", {"query": "who calls runGo", "budget": 1}).content[0].text
+    assert "callTs" not in text and "more" in text
+    assert "TS still at 'fast' depth" in text
+
+
+def test_deepening_unscoped_when_an_answer_names_no_node(falkordb_connection, graph):
+    graph.query("CREATE (:Project {id:'ts://demo', name:'TS', depth:'fast'})")
+    server = create_server(falkordb_connection, graph.name, tools="all")
+    assert "TS still at 'fast' depth" in _call_tool(server, "ask", {"query": "zzz_nothing_here"}).content[0].text
+
+
+def test_deepening_catches_a_project_downgraded_during_traversal(falkordb_connection, graph, monkeypatch):
+    from auryn.core import graph_queries as gq
+
+    graph.query(
+        "CREATE (:Project {id:'go://demo', name:'Go', depth:'deep'}), "
+        "(:Project {id:'ts://demo', name:'TS', depth:'deep'}), "
+        "(:Function {id:'go://demo/pkg/run', name:'runGo'})"
+    )
+    original = gq.related
+
+    def related(*args, **kwargs):  # a concurrent fast resync lands mid-read
+        out = original(*args, **kwargs)
+        graph.query("MATCH (p:Project) SET p.depth = 'fast'")
+        return out
+
+    monkeypatch.setattr(gq, "related", related)
+    server = create_server(falkordb_connection, graph.name)
+    note = _call_tool(server, "related", {"node_id": "runGo"}).structured_content["deepening"]
+    assert note["project_ids"] == ["go://demo"]
+
+
+def test_deepening_owns_ids_embedded_in_a_synthesized_id(falkordb_connection, graph):
+    # A route endpoint's id embeds its handler's (`pyapi://python://demo/...#GET:/items`): the
+    # handler's fast project still owns it, while a fast sibling project stays out of the note.
+    graph.query(
+        "CREATE (:Project {id:'python://demo', name:'Py', depth:'fast'}), "
+        "(:Project {id:'ts://demo', name:'TS', depth:'fast'}), "
+        "(:APIEndpoint {id:'pyapi://python://demo/m/app.func.items()#GET:/items', name:'GET /items'})"
+    )
+    server = create_server(falkordb_connection, graph.name, tools="all")
+    note = _call_tool(server, "related", {"node_id": "GET /items"}).structured_content["deepening"]
+    assert note["project_ids"] == ["python://demo"]
