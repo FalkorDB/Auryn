@@ -162,15 +162,16 @@ def read_graph_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], 
 
     # methods_of_class / method_index cover CLASS methods only (interface methods aren't call
     # targets) -- exactly what _build_scope collects -- so read them via Class-[:HAS_METHOD].
-    for cid, mname, mid in ro_rows_chunked(
+    # `is_static` too: a class's static and instance `m` are distinct lookup keys (methods_of_class).
+    for cid, mname, mid, is_static in ro_rows_chunked(
         writer,
         "MATCH (c:Class)-[:HAS_METHOD]->(m:Method) WHERE c.id >= $lo AND c.id < $hi AND m.name IN $names "
-        "RETURN c.id, m.name, m.id",
+        "RETURN c.id, m.name, m.id, m.is_static = true",
         {"lo": lo, "hi": hi, "names": name_list},
         "names",
     ):
         if not excluded(cid):
-            index.methods.append((cid, mname, mid))
+            index.methods.append((cid, mname, mid, bool(is_static)))
     return index
 
 

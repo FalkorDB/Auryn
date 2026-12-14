@@ -498,3 +498,21 @@ def test_super_in_a_namespace_reaches_the_namespace_base():
     calls = _edges(edges, "CALLS")
     assert ("src/a.ts.class.N.C.method.constructor()", "src/a.ts.class.N.B.method.constructor()") in calls
     assert ("src/a.ts.class.N.C.method.constructor()", "src/a.ts.class.B.method.constructor()") not in calls
+
+
+def test_super_method_takes_the_callers_static_or_instance_kind():
+    # `super.m()` in a static method is the base's static `m`, in an instance method its instance `m`; with
+    # no base method of that kind there is no edge (not the other kind's).
+    _, edges = _resolve({
+        "src/a.ts": ("export class B { static m(x: number) {} m() {} static only() {} inst() {} }\n"
+                     "export class C extends B {\n"
+                     "  static s() { super.m(1); super.inst(); }\n"
+                     "  i() { super.m(); super.only(); }\n}"),
+    })
+    calls = _edges(edges, "CALLS")
+    assert ("src/a.ts.class.C.method.s()", "src/a.ts.class.B.method.m(x)") in calls
+    assert ("src/a.ts.class.C.method.i()", "src/a.ts.class.B.method.m()") in calls
+    assert ("src/a.ts.class.C.method.s()", "src/a.ts.class.B.method.m()") not in calls
+    assert ("src/a.ts.class.C.method.i()", "src/a.ts.class.B.method.m(x)") not in calls
+    assert ("src/a.ts.class.C.method.s()", "src/a.ts.class.B.method.inst()") not in calls
+    assert ("src/a.ts.class.C.method.i()", "src/a.ts.class.B.method.only()") not in calls

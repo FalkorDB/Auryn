@@ -216,6 +216,18 @@ CASES: list[Case] = [
                           "export class W extends Base implements IBase {\n  m(): number {\n    return 1;\n  }\n}\n"
                           "export interface J extends IBase {}\n"),
          }),
+    # `super.m()` takes the base method of the caller's kind (static / instance); a body-only edit of the
+    # subclass must read each base method's `is_static` back from the graph. `n` is a static + instance pair
+    # with the same parameters: one id, one node, so both paths must key it by the node's (last) kind.
+    Case("super_static_instance_body_edit",
+         lambda r: _edit(r, "src/sub.ts", "return 1;", "return 2;"),
+         ChangeSet(modified=["src/sub.ts"]),
+         extra_baseline={
+             "src/base.ts": "export class B {\n  static m(x: number) {}\n  m() {}\n  static n() {}\n  n() {}\n}\n",
+             "src/sub.ts": ("import { B } from './base';\n\n\n"
+                            "export class S extends B {\n  static s() {\n    super.m(1);\n    super.n();\n  }\n"
+                            "  i(): number {\n    super.m();\n    super.n();\n    return 1;\n  }\n}\n"),
+         }),
     # A has_error file whose only recovered content is module-scope calls (Vitest's partial-mock
     # idiom sets has_error on valid TS): _ts_is_broken must count module_calls, else incremental
     # keeps the last-good subgraph while a full ingest emits the file (PR #854 review).

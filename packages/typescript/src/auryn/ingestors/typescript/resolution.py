@@ -36,6 +36,7 @@ class _Callable:
     calls: list  # list[RawCall]
     receiver_types: dict[str, str]  # receiver simple name -> bare type name (+ "this")
     ctx: tuple | None = None  # (Module id, namespace path) for a namespace member, else None (_ns_lookup)
+    is_static: bool = False  # a `static` method: its `super.m()` names the base's static `m`
 
 
 @dataclass
@@ -47,7 +48,9 @@ class _Scope:
     func_index: dict[str, list[str]]  # function name -> [Function id, ...]
     method_index: dict[str, list[str]]  # method name -> [Method id, ...] (class methods only)
     class_by_name: dict[str, str]  # unambiguous class name -> Class id
-    methods_of_class: dict[str, dict[str, str]]  # Class id -> {method name -> Method id}
+    # Class id -> {(method name, is_static) -> Method id}. Keyed by kind too, so a class's `static m` and its
+    # instance `m` both stay (a name-only key kept whichever came last). Read it through `_method_of`.
+    methods_of_class: dict[str, dict[tuple[str, bool], str]]
     class_counts: dict[str, int] = field(default_factory=dict)  # class name -> how many classes carry it
     # (class_by_name keeps only unambiguous names, so _resolve_jsx needs the raw count to tell
     # "one function + one class" (ambiguous -> no edge) from "one function, no class")
@@ -74,7 +77,7 @@ class GraphIndex:
     types: list = field(default_factory=list)      # (name, label, id) for Class/Interface/Enum/TypeAlias
     functions: list = field(default_factory=list)  # (name, id)
     classes: list = field(default_factory=list)    # (name, class_id)
-    methods: list = field(default_factory=list)    # (class_id, method_name, method_id)
+    methods: list = field(default_factory=list)    # (class_id, method_name, method_id, is_static)
 
 
 def resolve(files: list[RawFile], proj_id: str) -> list[GraphNode | GraphEdge]:
@@ -135,7 +138,7 @@ def _build_scope(files, module_ids, proj_id, seed: GraphIndex | None = None) -> 
     func_index: dict[str, list[str]] = defaultdict(list)
     method_index: dict[str, list[str]] = defaultdict(list)
     class_by_name: dict[str, list[str]] = defaultdict(list)
-    methods_of_class: dict[str, dict[str, str]] = {}
+    methods_of_class: dict[str, dict[tuple[str, bool], str]] = {}
     module_by_key: dict[str, str] = {}
     ns_syms: dict = defaultdict(list)
 
@@ -146,8 +149,8 @@ def _build_scope(files, module_ids, proj_id, seed: GraphIndex | None = None) -> 
             func_index[name].append(nid)
         for name, cid in seed.classes:
             class_by_name[name].append(cid)
-        for cid, mname, mid in seed.methods:
-            methods_of_class.setdefault(cid, {})[mname] = mid
+        for cid, mname, mid, is_static in seed.methods:
+            methods_of_class.setdefault(cid, {})[(mname, bool(is_static))] = mid
             method_index[mname].append(mid)
         module_by_key.update(seed.module_by_key)
 
@@ -192,10 +195,16 @@ def _index_file(rf, mid, type_index, func_index, method_index, class_by_name, me
         cid = ids.class_id(mid, ids.qualified(c))
         add(c, "Class", cid, (type_index, ("Class", cid)), (class_by_name, cid))
         mmap = methods_of_class.setdefault(cid, {})
+        kind_of: dict[str, tuple[str, bool]] = {}
         for m in c.methods:
             meth_id = ids.method_id(cid, m.name, _param_names(m))
-            mmap[m.name] = meth_id
+            # A `static m()` and an instance `m()` with the same parameters share one id, so one node whose
+            # `is_static` is the last declaration's. Key the node by that kind only, as the incremental seed
+            # (read back from the graph) does -- else full and incremental would resolve differently.
+            kind_of[meth_id] = (m.name, bool(m.is_static))
             method_index[m.name].append(meth_id)
+        for meth_id, key in kind_of.items():
+            mmap[key] = meth_id
     for it in rf.interfaces:
         iid = ids.interface_id(mid, ids.qualified(it))
         add(it, "Interface", iid, (type_index, ("Interface", iid)))
@@ -239,7 +248,7 @@ def build_plan(file_refs, load_fn, proj_id: str) -> StreamPlan:
     func_index: dict[str, list[str]] = defaultdict(list)
     method_index: dict[str, list[str]] = defaultdict(list)
     class_by_name: dict[str, list[str]] = defaultdict(list)
-    methods_of_class: dict[str, dict[str, str]] = {}
+    methods_of_class: dict[str, dict[tuple[str, bool], str]] = {}
     broken: list[str] = []
     raw_regs: list[tuple[str, str, str]] = []
     ns_syms: dict = defaultdict(list)
@@ -585,7 +594,8 @@ def _emit_calls(scope: _Scope, items: list) -> None:
             if call.http_url:
                 _emit_http_call(call_owner, call, http_seen, items)
             hit = _resolve_call(call, call_owner.receiver_types, scope,
-                                module_scope=call_owner.label == "Module", ctx=call_owner.ctx)
+                                module_scope=call_owner.label == "Module", ctx=call_owner.ctx,
+                                caller_static=call_owner.is_static)
             if hit is None:
                 continue
             label, target, extra = hit
@@ -672,7 +682,8 @@ def _emit_method(m: RawMethod, owner_id: str, owner_name: str, rf, scope: _Scope
     _emit_parameters(m, meth_id, "Method", items)
     _emit_type_edges(m, meth_id, "Method", scope, items, ctx)
     if not owner_is_interface:  # interface methods have no body -> no calls
-        scope.callables.append(_Callable("Method", meth_id, m.calls, _receiver_types(m, owner_name, base_id), ctx))
+        scope.callables.append(_Callable("Method", meth_id, m.calls, _receiver_types(m, owner_name, base_id), ctx,
+                                         is_static=bool(m.is_static)))
 
 
 def _emit_parameters(callable_obj, owner_id: str, owner_label: str, items: list) -> None:
@@ -706,7 +717,17 @@ def _emit_type_edges(callable_obj, owner_id: str, owner_label: str, scope: _Scop
 
 # -- call resolution ----------------------------------------------------------------------
 
-def _resolve_call(call, receiver_types: dict[str, str], scope: _Scope, module_scope: bool = False, ctx=None):
+def _method_of(scope: _Scope, cid: str | None, name: str, is_static: bool | None = None) -> str | None:
+    """Class `cid`'s method `name` of that kind (`is_static`), or -- `is_static` None -- of either kind,
+    the instance one first."""
+    methods = scope.methods_of_class.get(cid, {}) if cid else {}
+    if is_static is not None:
+        return methods.get((name, is_static))
+    return methods.get((name, False)) or methods.get((name, True))
+
+
+def _resolve_call(call, receiver_types: dict[str, str], scope: _Scope, module_scope: bool = False, ctx=None,
+                  caller_static: bool = False):
     """(target_label, target_id, extra_props) or None. `new X()` -> X's constructor;
     `foo()` -> a unique project function; `recv.m()` -> a method, preferring the receiver's
     declared type, else a unique method name. A JSX element is resolved by `_resolve_jsx`.
@@ -724,16 +745,17 @@ def _resolve_call(call, receiver_types: dict[str, str], scope: _Scope, module_sc
     if call.receiver == "super":
         # `super(...)` -> the base class's constructor, `super.m()` -> its `m`. scip-typescript records no
         # occurrence for a `super(...)` call, so the deep pass never replaces that edge: it is the only one.
-        cid = receiver_types.get("super")
-        hit = scope.methods_of_class.get(cid, {}).get(call.name) if cid else None
-        # No such method on the direct base (an inherited one, an external base, an unknown base, or no
-        # explicit base constructor): no edge, never a by-name guess. An inherited `super.m()` is left to
+        # In a `static` method `super.m()` is the base's static `m`, else its instance `m` (and `super(...)`, only
+        # legal in a constructor, its instance `constructor`): only the base method of the caller's kind.
+        hit = _method_of(scope, receiver_types.get("super"), call.name, caller_static)
+        # No such method of that kind on the direct base (an inherited one, an external base, an unknown base,
+        # or no explicit base constructor): no edge, never a by-name guess. An inherited `super.m()` is left to
         # the deep pass (scip-typescript does record it); the fast pass has no base chain for seeded classes.
         return ("Method", hit, {}) if hit is not None else None
     if call.is_new:
         cid = _class_hit(call.name, scope, ctx)
         if cid is not None:
-            ctor = scope.methods_of_class.get(cid, {}).get("constructor")
+            ctor = _method_of(scope, cid, "constructor", False)
             if ctor is not None:
                 return ("Method", ctor, {})
         return None
@@ -746,7 +768,7 @@ def _resolve_call(call, receiver_types: dict[str, str], scope: _Scope, module_sc
     if rtype is not None:
         cid = _class_hit(rtype, scope, ctx)
         if cid is not None:
-            m = scope.methods_of_class.get(cid, {}).get(call.name)
+            m = _method_of(scope, cid, call.name)
             if m is not None:
                 return ("Method", m, {"receiver_type": rtype})
     hits = scope.method_index.get(call.name)
@@ -783,7 +805,7 @@ def _resolve_jsx(call, scope: _Scope, ctx=None):
             return ("Function", hits[0], {})
         cid = scope.class_by_name.get(call.name)
     if cid is not None:
-        render = scope.methods_of_class.get(cid, {}).get("render")
+        render = _method_of(scope, cid, "render", False)
         if render is not None:
             return ("Method", render, {})
     return None
