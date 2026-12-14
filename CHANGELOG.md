@@ -227,6 +227,11 @@ All notable changes to Auryn are documented here. The format is based on
   `auryn embed`, the auto-embed pass and the viewer already honor). On a graph embedded with a
   model of another dimension, `mode="semantic"` returned nothing and `hybrid` fell back to the
   full-text index alone, with no error.
+- **Agent skill: two wrong statements in the workflow.** It said names work wherever an id is
+  asked for, but `get_entities` takes ids only (a name comes back in `missing`); only `related`
+  and `path_between` take a name. It also didn't say `path_between` searches at most `max_depth`
+  hops (default 8) and, unless `directed=false`, only from the first node to the second, so a longer
+  or reversed chain came back with no path and could be reported as "no path exists".
 - **No false "schema changed" warning on a fresh machine.** A shared graph now carries the
   schema version it was built under, and an ingest warns only when *that graph* is older,
   naming it. Before, the check used the machine's own stamp, so every fresh CI runner warned
