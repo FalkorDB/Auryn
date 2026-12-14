@@ -19,7 +19,7 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 
-from auryn.core.graph_client import GraphWriter
+from auryn.core.graph_client import GraphWriter, ro_rows_chunked
 from auryn.core.graph_model import GraphNode
 from auryn.core.incremental_scoped import ChangeSet, ScopedSpec, incremental_sync
 from auryn.ingestors.python import ids, resolution
@@ -31,8 +31,8 @@ from auryn.ingestors.python.schema import NODE_SCHEMAS
 __all__ = ["ChangeSet", "incremental_ast_sync", "PYTHON_SPEC", "read_graph_index"]
 
 _CONTAINMENT_RELS = (
-    "HAS_PACKAGE", "HAS_SUBPACKAGE", "HAS_MODULE", "HAS_CLASS", "HAS_FUNCTION",
-    "HAS_METHOD", "HAS_NESTED_CLASS", "HAS_NESTED_FUNCTION", "HAS_ATTRIBUTE", "HAS_PARAMETER",
+    "HAS_PACKAGE", "HAS_SUBPACKAGE", "HAS_MODULE", "HAS_TYPE", "HAS_FUNCTION",
+    "HAS_METHOD", "HAS_NESTED_TYPE", "HAS_NESTED_FUNCTION", "HAS_FIELD", "HAS_PARAMETER",
 )
 _SYMBOL_REF_RELS = ("CALLS", "EXTENDS", "IMPLEMENTS", "RETURNS")
 
@@ -143,10 +143,12 @@ def read_graph_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], 
             index.module_dotteds.add(dotted)
 
     if name_list:
-        for qname, cid in writer.ro_query(
+        for qname, cid in ro_rows_chunked(
+            writer,
             "MATCH (c:Class) WHERE c.id >= $lo AND c.id < $hi AND c.name IN $names RETURN c.qualified_name, c.id",
             {"lo": lo, "hi": hi, "names": name_list},
-        ).result_set:
+            "names",
+        ):
             if _module_dotted_from_id(cid) not in exclude_keys:
                 index.class_by_qname[qname] = cid
         for label in ("Function", "Method"):
@@ -155,11 +157,13 @@ def read_graph_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], 
             # fire on an incremental resync for a class that DOES define __init__ -- diverging from a
             # full recompute (which targets the __init__ Method). See _constructor_call.
             q_names = name_list + ["__init__"] if label == "Method" else name_list
-            for qname, nid in writer.ro_query(
+            for qname, nid in ro_rows_chunked(
+                writer,
                 f"MATCH (f:{label}) WHERE f.id >= $lo AND f.id < $hi AND f.name IN $names "
                 "RETURN f.qualified_name, f.id",
                 {"lo": lo, "hi": hi, "names": q_names},
-            ).result_set:
+                "names",
+            ):
                 if _module_dotted_from_id(nid) not in exclude_keys:
                     index.callable_by_qname[qname] = (nid, label)
 

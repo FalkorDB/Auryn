@@ -26,8 +26,9 @@ over MCP.
   become edges you can traverse.
 - **Community** — a cluster the graph detects automatically; it usually corresponds to a real subsystem
   (a module, a feature area). The viewer can colour and name them.
-- **Provenance / confidence** — every relationship is tagged by how it was derived: `resolved` (a real
-  analyzer confirmed it), `inferred` (a best-effort guess), or `unresolved`. Types are similarly
+- **Provenance / confidence** — call edges (and inheritance edges, where the ingestor resolves them) are tagged by how they were derived, e.g.
+  `resolved` (a real analyzer confirmed it), `inferred` (a best-effort guess), `name` (a name match from
+  the fast pass), or `external` (a symbol outside the repo). Types are similarly
   `annotated` / `inferred` / `unresolved`. Grounded answers over confident-sounding ones.
 - **Blast radius / impact** — everything reachable from a symbol across "uses" edges: what a change can
   affect.
@@ -38,9 +39,11 @@ over MCP.
 
 ## How it works
 
-1. **Extract.** Language-specific ingestors parse your code. A fast tree-sitter pass gets structure with
-   no build step; a deeper pass adds real semantics where an analyzer exists (Roslyn for C#, Jedi for
-   Python, an ANTLR grammar for PL/SQL). Auto-detects every supported language in one pass.
+1. **Extract.** Language-specific ingestors parse your code. A fast pass gets structure with no build step
+   (tree-sitter; Python's `ast`, Lean's line scanner); a deeper pass adds real semantics where an analyzer exists (Roslyn for C#, Jedi for
+   Python, rust-analyzer and SCIP indexers for Rust/TypeScript/Go/Java/C++, `lake` for Lean, an ANTLR
+   grammar for PL/SQL; Java, C++ and Lean only when opted in via `AURYN_SCIP_JAVA`, `AURYN_SCIP_CLANG`,
+   `AURYN_LEAN_LAKE`). Auto-detects every supported language in one pass.
 2. **Store.** Nodes and edges are written to FalkorDB with idempotent `MERGE`s. One graph per repo. Re-run
    it and only the delta changes.
 3. **Serve.** An MCP server exposes curated, read-only graph tools to your agent; a web viewer exposes the
@@ -100,8 +103,8 @@ Each answer comes back with node ids and file paths, and each edge with its conf
 
 We'd rather tell you than have you find out:
 
-- **Structural, not semantic-similarity.** No embeddings. It's the wrong tool for "find code that feels
-  like this"; it's the right tool for "trace and cite this".
+- **Structure first.** Semantic search (local embeddings) finds code by meaning, but answers come from
+  the graph: it's the right tool for "trace and cite this".
 - **Line ranges not everywhere yet.** Some ingestors carry a file path and/or full source text but not a
   precise line span.
 - **Two subgraphs, joined at seams.** C# and PL/SQL connect only through the modeled routing/UI seams —
@@ -113,5 +116,5 @@ We'd rather tell you than have you find out:
 
 ## Open source & running it
 
-Apache-2.0. Runs entirely on your machine by default (a bundled local database, no account, no
+MIT. Runs entirely on your machine by default (a bundled local database, no account, no
 telemetry). Bring your own FalkorDB for a shared/team setup.
