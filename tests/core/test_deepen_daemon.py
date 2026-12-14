@@ -280,6 +280,30 @@ def test_run_deepen_daemon_is_single_flight():
         held.close()
 
 
+@pytest.mark.skipif(fcntl is None, reason="POSIX fcntl required for the run-lock")
+def test_run_deepen_daemon_exits_when_a_second_daemon_takes_its_lock_path(monkeypatch, tmp_path):
+    """Regression: wiping AURYN_HOME under a live daemon deleted its lock file, so the next ingest
+    started a second daemon while the first kept draining the same queue. The first now exits at
+    its next poll and leaves the pidfile the second one wrote."""
+    monkeypatch.setattr(daemon, "_IDLE_GRACE_SECONDS", 999.0)  # would never idle-exit
+    monkeypatch.setattr(daemon, "_POLL_SECONDS", 0.01)
+    done = threading.Event()
+    threading.Thread(target=lambda: (daemon.run_deepen_daemon(), done.set()), daemon=True).start()
+    deadline = time.monotonic() + 3.0
+    while not deepen_pid_path().exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert deepen_pid_path().exists(), "daemon did not start"
+
+    # The second daemon's pidfile and lock file, each moved in whole (pidfile first, as the second
+    # daemon writes it before this one can notice the new lock).
+    (tmp_path / "second.pid").write_text("4242")
+    (tmp_path / "second.lock").write_text("")
+    (tmp_path / "second.pid").replace(deepen_pid_path())
+    (tmp_path / "second.lock").replace(deepen_lock_path())
+    assert done.wait(timeout=3.0), "daemon kept running after its lock file was replaced"
+    assert deepen_pid_path().read_text() == "4242"
+
+
 def test_repos_sharing_a_graph_keep_separate_requests(tmp_path):
     # MCP can index several repos into ONE graph; each must keep its own pending deep request so one
     # doesn't overwrite another's (coalescing is per (graph, project), not per graph).
@@ -398,3 +422,45 @@ def test_process_request_without_a_carried_dep_setting_drops_the_daemons_own(mon
     daemon._process_request(daemon._request_path("g-deps", "proj"), client=_FakeClient(), attempts={})
     assert seen["deps"] == "unset"
     assert os.environ.get(dep_policy.ENV) == daemon_value
+
+
+def test_stop_deepen_daemon_leaves_the_pidfile_of_a_replacement_daemon(monkeypatch):
+    """Regression: a daemon started while the stopper waited for the old one to exit had its
+    pidfile removed by the stopper, so the next `auryn stop` couldn't find it."""
+    deepen_pid_path().parent.mkdir(parents=True, exist_ok=True)
+    deepen_pid_path().write_text("4242")
+    alive = {4242: True, 4343: True}
+    monkeypatch.setattr(daemon, "_pid_alive", lambda pid: alive.get(pid, False))
+
+    def kill(pid, sig):  # the old daemon exits; a new one starts and writes its own pid
+        alive[pid] = False
+        deepen_pid_path().write_text("4343")
+
+    monkeypatch.setattr(daemon.os, "kill", kill)
+    assert daemon.stop_deepen_daemon() is True
+    assert deepen_pid_path().read_text() == "4343"
+
+
+def test_a_deep_pass_dropped_after_stop_does_not_restart_falkordb(monkeypatch):
+    """Copilot #824: a request that outlives `auryn stop`'s wait and then fails must not record the
+    drop, since recording connects through ensure_server and would start FalkorDB again."""
+    connects = []
+    monkeypatch.setattr(daemon, "_connect", lambda: connects.append(1))
+    monkeypatch.setitem(daemon._STOP, "flag", True)
+    exc = daemon.DeepPassFailed("g", type("R", (), {"languages": []})(), [])
+    daemon._record_dropped("g", exc)
+    assert connects == []
+
+
+def test_a_request_finishing_after_stop_starts_no_embed_daemon(monkeypatch, tmp_path):
+    """Copilot/CodeRabbit #824: a deepen request that outlives `auryn stop` must not spawn a fresh
+    embed daemon through the embed tail; the next sync embeds the delta."""
+    embeds = []
+    monkeypatch.setattr(ingest_mod, "ingest_directory", lambda *a, **k: _Report(languages=[_Lang("inline")]))
+    monkeypatch.setattr(ingest_mod, "embed_after_ingest", lambda *a, **k: embeds.append(1))
+    monkeypatch.setitem(daemon._STOP, "flag", True)
+    deepen_requests_dir().mkdir(parents=True, exist_ok=True)
+    req = daemon._request_path("g-stop", "proj")
+    req.write_text(json.dumps({"graph": "g-stop", "local_dir": str(tmp_path), "project_name": "proj"}))
+    daemon._process_request(req, client=_FakeClient(), attempts={})
+    assert embeds == []
