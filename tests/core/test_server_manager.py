@@ -63,8 +63,10 @@ def test_reap_orphaned_server_kills_listener_on_stale_port(tmp_path, monkeypatch
     cleared: list = []
     monkeypatch.setattr(sm, "_signal_pids", lambda pids, sig: signalled.append((list(pids), sig)))
     monkeypatch.setattr(sm, "_clear_server_info", lambda: cleared.append(True))
+    stale = {"pid": 111, "server_pid": 222, "port": 6390}
+    monkeypatch.setattr(sm, "_read_server_info", lambda: stale)  # still the stale record
 
-    sm._reap_orphaned_server({"pid": 111, "server_pid": 222, "port": 6390})
+    sm._reap_orphaned_server(stale)
 
     assert signalled == [([222], signal.SIGTERM)]  # reaped the redis-server pid, SIGTERM only
     assert cleared == [True]
@@ -203,3 +205,107 @@ def test_a_previous_servers_registry_is_not_taken_for_this_one(tmp_path):
     (tmp_path / "store.db.settings").write_text(json.dumps({"pidfile": str(tmp_path / "redis.pid")}))
     assert sm._spawned_redis_pid(db, time.time() - 5) == os.getpid()
     assert sm._spawned_redis_pid(db, time.time() + 5) is None  # written before this start: stale
+
+
+# ── a starting / running daemon is never mistaken for an orphan, nor its record clobbered ──
+def _write_record(info: dict) -> None:
+    import json
+
+    sm.run_dir().mkdir(parents=True, exist_ok=True)
+    sm.server_info_path().write_text(json.dumps(info))
+
+
+def test_ensure_server_waits_for_a_starting_daemon_instead_of_reaping_it(tmp_path, monkeypatch):
+    """A daemon still loading its store (e.g. a foreground `auryn serve`, which holds no startup
+    lock) publishes a `starting` record whose redis-server already listens. ensure_server must wait
+    for it to come up, not reap its redis-server and spawn a second daemon."""
+    monkeypatch.setenv("AURYN_HOME", str(tmp_path / "cg"))
+    starting = {"pid": 111, "server_pid": 222, "port": 6390, "starting": True}
+    ready = {**starting, "starting": False}
+    records = iter([starting, starting, starting, ready])
+    calls: list = []
+    monkeypatch.setattr(sm, "local_backend_supported", lambda: True)
+    monkeypatch.setattr(sm, "_read_server_info", lambda: next(records, ready))
+    monkeypatch.setattr(sm, "_pid_alive", lambda pid: True)
+    monkeypatch.setattr(sm, "_port_open", lambda port: True)
+    monkeypatch.setattr(sm, "_reap_orphaned_server", lambda info: calls.append("reap"))
+    monkeypatch.setattr(sm, "_start_daemon", lambda: (calls.append("start"), {"port": 6401})[1])
+
+    cfg = sm.ensure_server(Backend(mode="local"))
+
+    assert cfg.port == 6390 and calls == []
+
+
+def test_ensure_server_reaps_a_start_that_died(tmp_path, monkeypatch):
+    """A `starting` record whose daemon is gone is not waited on: reap and cold-start as before."""
+    monkeypatch.setenv("AURYN_HOME", str(tmp_path / "cg"))
+    dead = {"pid": 111, "server_pid": 222, "port": 6390, "starting": True}
+    calls: list = []
+    monkeypatch.setattr(sm, "local_backend_supported", lambda: True)
+    monkeypatch.setattr(sm, "_read_server_info", lambda: dead)
+    monkeypatch.setattr(sm, "_pid_alive", lambda pid: pid == 222)  # daemon died, its redis lingers
+    monkeypatch.setattr(sm, "_reap_orphaned_server", lambda info: calls.append(("reap", info)))
+    monkeypatch.setattr(sm, "_start_daemon", lambda: (calls.append(("start", None)), {"port": 6401})[1])
+
+    assert sm.ensure_server(Backend(mode="local")).port == 6401
+    assert calls == [("reap", dead), ("start", None)]
+
+
+def test_serve_refuses_to_replace_a_running_daemons_record(tmp_path, monkeypatch):
+    """A foreground `auryn serve` while another daemon runs must not overwrite that daemon's
+    record -- and, if its own start then fails, delete it -- leaving `auryn stop` unable to find it."""
+    import os
+    import socket
+
+    from auryn.core import graph_client
+
+    monkeypatch.setenv("AURYN_HOME", str(tmp_path / "cg"))
+    monkeypatch.setattr(graph_client, "open_embedded", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("start failed")))
+    with socket.socket() as listener:  # the running daemon's port
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        running = {"pid": os.getppid(), "server_pid": None, "port": listener.getsockname()[1],
+                   "db": "x", "starting": False}
+        _write_record(running)
+
+        with pytest.raises(RuntimeError, match="already running"):
+            sm.run_server(port=sm._free_port(), db_path=str(tmp_path / "store.db"))
+
+    assert sm._read_server_info() == running
+
+
+def test_a_failed_serve_leaves_a_replacement_record_alone(tmp_path, monkeypatch):
+    """run_server's cleanup drops the record only while it is still its own."""
+    from auryn.core import graph_client
+
+    monkeypatch.setenv("AURYN_HOME", str(tmp_path / "cg"))
+    replacement = {"pid": 4242, "server_pid": 4243, "port": 6390, "db": "x", "starting": True}
+
+    def failing_open(*a, **k):
+        _write_record(replacement)  # another daemon published while this one was starting
+        raise RuntimeError("start failed")
+
+    monkeypatch.setattr(graph_client, "open_embedded", failing_open)
+    with pytest.raises(RuntimeError, match="start failed"):
+        sm.run_server(port=sm._free_port(), db_path=str(tmp_path / "store.db"))
+
+    assert sm._read_server_info() == replacement
+
+
+def test_timeout_cleanup_leaves_a_record_published_during_its_waits(tmp_path, monkeypatch):
+    """_cleanup_timed_out_daemon owns the record when it starts, but a replacement published while
+    it waits for the processes to exit must survive."""
+    monkeypatch.setenv("AURYN_HOME", str(tmp_path / "cg"))
+    _write_record({"pid": 777, "server_pid": 888, "port": 6399, "db": "x", "starting": True})
+    replacement = {"pid": 4242, "server_pid": 4243, "port": 6390, "db": "x", "starting": True}
+    monkeypatch.setattr(sm, "_signal_pids", lambda pids, sig: None)
+
+    def await_gone(pids, port, timeout):
+        _write_record(replacement)
+        return True
+
+    monkeypatch.setattr(sm, "_await_all_gone", await_gone)
+
+    sm._cleanup_timed_out_daemon(_fake_proc(777))
+
+    assert sm._read_server_info() == replacement

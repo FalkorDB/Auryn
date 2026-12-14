@@ -106,6 +106,14 @@ def _clear_server_info() -> None:
         server_info_path().unlink()
 
 
+def _clear_server_info_if_owned(pid: int | None) -> None:
+    """Drop the record only if it still names daemon `pid`: one published meanwhile by a
+    replacement daemon must survive, or `auryn stop` could no longer find that daemon."""
+    info = _read_server_info()
+    if info and info.get("pid") == pid:
+        _clear_server_info()
+
+
 def _pid_alive(pid: int | None) -> bool:
     if not pid:
         return False
@@ -133,6 +141,26 @@ def _live(info: dict | None) -> bool:
         and _pid_alive(info.get("pid"))
         and _port_open(int(info["port"]))
     )
+
+
+def _await_starting_daemon(info: dict | None) -> dict | None:
+    """Wait out a daemon that is still starting (its store loading) instead of taking it for an
+    orphan: a foreground `auryn serve`, or one whose spawning caller died, holds no startup lock.
+    Returns the latest record -- live once it is up, or whatever is left once that start is over
+    (its daemon or redis-server died, or it ran past the startup timeout)."""
+    deadline = time.time() + _STARTUP_TIMEOUT_S
+    while (
+        info
+        and info.get("starting")
+        and _pid_alive(info.get("pid"))
+        and (not info.get("server_pid") or _pid_alive(info["server_pid"]))
+        and time.time() < deadline
+    ):
+        time.sleep(0.1)
+        info = _read_server_info()
+        if _live(info):
+            break
+    return info
 
 
 def _free_port() -> int:
@@ -178,6 +206,7 @@ def ensure_server(backend: Backend | None = None) -> FalkorDBConfig:
         return FalkorDBConfig(host=_LOOPBACK, port=int(info["port"]))
     with _startup_lock():
         info = _read_server_info()  # re-check: another caller may have just started it
+        info = _await_starting_daemon(info)  # a daemon still loading its store is not an orphan
         if _live(info):
             return FalkorDBConfig(host=_LOOPBACK, port=int(info["port"]))
         _reap_orphaned_server(info)  # a redis-server left by a prior unclean shutdown, if any
@@ -234,6 +263,12 @@ def run_server(port: int | None = None, db_path: str | None = None) -> None:
     Normally spawned detached by :func:`ensure_server`; runnable directly to inspect/debug."""
     if not local_backend_supported():  # no falkordb-lite here (Windows, x86_64 macOS, old glibc)
         raise RuntimeError(local_unsupported_message())
+    existing = _read_server_info()
+    if _live(existing):  # never overwrite (and, on a failed start, drop) a running daemon's record
+        raise RuntimeError(
+            f"a local FalkorDB daemon is already running (pid {existing['pid']}, port "
+            f"{existing['port']}); run `auryn stop` first"
+        )
     port = port or _free_port()
     db = Path(db_path) if db_path else store_db_path()
     db.parent.mkdir(parents=True, exist_ok=True)
@@ -288,7 +323,7 @@ def run_server(port: int | None = None, db_path: str | None = None) -> None:
         if target:
             with contextlib.suppress(ProcessLookupError):
                 os.kill(target, signal.SIGTERM)
-        _clear_server_info()
+        _clear_server_info_if_owned(os.getpid())
 
 
 # ── internals ────────────────────────────────────────────────────────────────
@@ -317,7 +352,7 @@ def _reap_orphaned_server(info: dict | None) -> None:
     if not _await_all_gone([server_pid], port, timeout=5.0):
         _signal_pids([server_pid], signal.SIGKILL)  # last resort
         _await_all_gone([server_pid], port, timeout=2.0)
-    _clear_server_info()
+    _clear_server_info_if_owned(info.get("pid"))
 
 
 def _cleanup_timed_out_daemon(proc: subprocess.Popen) -> None:
@@ -333,8 +368,7 @@ def _cleanup_timed_out_daemon(proc: subprocess.Popen) -> None:
     if not _await_all_gone(pids, port, timeout=5.0):
         _signal_pids(pids, signal.SIGKILL)  # last resort
         _await_all_gone(pids, port, timeout=2.0)
-    if own:
-        _clear_server_info()
+    _clear_server_info_if_owned(proc.pid)  # re-read: a replacement may have published meanwhile
 
 
 def _start_daemon() -> dict:
