@@ -973,3 +973,27 @@ def test_a_stale_go_id_the_list_no_longer_has_is_left_out(graph, tmp_path):
     graph.query("MATCH (t:Entity) WHERE t.is_test = true SET t.test_ids = ['.::TestArea', '.::TestGone']")
     sel = test_impact.select_tests(graph, {"lib.go": [(4, 4)]}, test_list=[".::TestArea"])
     assert (list(sel.tests), sel.not_listed) == ([".::TestArea"], [".::TestGone"])
+
+
+def test_a_failing_coverage_write_is_raised_not_lost():
+    """ingest_coverage writes from a thread of its own: a write that fails still fails the ingest
+    (the first error, raised when the writing ends), and the writes after it are not sent."""
+    class Graph:
+        sent = []
+
+        def query(self, cypher, params, timeout=None):
+            self.sent.append(cypher)
+            if cypher == "bad":
+                raise RuntimeError("write failed")
+
+        def ro_query(self, *a, **k):
+            raise AssertionError("not read")
+
+    g = Graph()
+    with pytest.raises(RuntimeError, match="write failed"):
+        with test_impact._Writer(g, depth=1) as w:
+            w.put("ok", {})
+            w.put("bad", {})
+            for _ in range(5):
+                w.put("after", {})
+    assert g.sent == ["ok", "bad"]

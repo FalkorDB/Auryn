@@ -36,6 +36,7 @@ every detected agent (e.g. Claude Code).
 - `--include-deps on|off` — machine-wide default: also ingest dependency source (vendor,
   `node_modules`, …) on every ingest and resync (default: the saved setting, off). Makes graphs much larger.
 - `--agents-md/--no-agents-md` — also write an Auryn block into `~/AGENTS.md` (off by default).
+- `--no-agents` — set up only the backend: no agent's config is touched (each agent's user-wide MCP entry and Claude Code's hooks). Use it in CI, with a scratch `AURYN_HOME`, or from a throwaway environment, whose path would otherwise end up in every agent's config. The agents' entries don't carry `AURYN_HOME`, so registering them from a custom home prints a note.
 - `-y/--yes` — non-interactive (local backend unless `--backend` is given; an omitted `--trigger`
   or `--git-info` keeps the saved setting).
 
