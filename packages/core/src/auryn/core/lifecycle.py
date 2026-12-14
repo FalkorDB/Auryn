@@ -223,7 +223,10 @@ def wire_trigger(
         if hooks.is_git_repo(local_dir):
             # `.`, not `local_dir`: linked worktrees share one hooks directory, so the hook resyncs
             # the work tree git runs it in, if it is registered (see commit_resync_targets).
-            wired = hooks.install(local_dir, commit_hook_command())
+            # A hooks directory that isn't the repo's own gets no block, and the old one is swept
+            # out -- but not from the common hooks a registered sibling worktree still runs.
+            keep = [] if hooks.owns_hooks_dir(local_dir) else list(sibling_hooks_dirs(local_dir))
+            wired = hooks.install(local_dir, commit_hook_command(), keep=keep)
             status["hooks_installed"] = "post-commit" in wired  # the one an ordinary commit runs
             if not wired and not hooks.owns_hooks_dir(local_dir):
                 status["note"] = ("the hooks directory is outside this repo's git dir (core.hooksPath, or a "
@@ -282,6 +285,31 @@ def _in_work_tree(path, top) -> bool:
     return True
 
 
+def sibling_hooks_dirs(local_dir) -> dict:
+    """Hooks directory -> the registered repo that runs it: every *other* repo registered with
+    the `commit` trigger whose hooks directory is its own (Auryn writes no block to a redirected
+    one) -- a linked worktree of the same repo, a directory registered inside the same work tree.
+    Whatever sweeps `local_dir`'s hooks (`forget`, an install or refresh that finds them moved to
+    a `core.hooksPath`) leaves these alone: the sibling still needs its block. A sibling that can't
+    be asked (gone, no longer a repo) needs no hooks."""
+    import subprocess
+
+    from auryn.core import hooks
+    from auryn.core.app_config import load_config
+
+    cfg = load_config()
+    users: dict = {}
+    for r in cfg.repos:
+        if r.local_dir == str(local_dir) or (r.trigger or cfg.resync_trigger) != "commit":
+            continue
+        try:
+            if hooks.owns_hooks_dir(r.local_dir):
+                users.setdefault(hooks.hooks_dir(r.local_dir).resolve(), r.local_dir)
+        except (OSError, subprocess.CalledProcessError):
+            continue
+    return users
+
+
 def unwire_commit_hooks(local_dir) -> bool:
     """Take the resync block out of `local_dir`'s git hooks, except from a hooks directory that
     another repo registered with the `commit` trigger runs -- a linked worktree of the same repo, a
@@ -296,22 +324,12 @@ def unwire_commit_hooks(local_dir) -> bool:
     import subprocess
 
     from auryn.core import hooks
-    from auryn.core.app_config import load_config
 
     try:
         swept = hooks.swept_dirs(local_dir)
     except (OSError, subprocess.CalledProcessError):  # gone, or no longer a git repo: nothing to take out
         return False
-    cfg = load_config()
-    users = {}  # hooks dir a registered sibling runs (and Auryn writes to) -> that sibling
-    for r in cfg.repos:
-        if r.local_dir == str(local_dir) or (r.trigger or cfg.resync_trigger) != "commit":
-            continue
-        try:  # a sibling we can't ask (gone, no longer a repo) needs no hooks
-            if hooks.owns_hooks_dir(r.local_dir):  # Auryn writes no block to a redirected one
-                users.setdefault(hooks.hooks_dir(r.local_dir).resolve(), r.local_dir)
-        except (OSError, subprocess.CalledProcessError):
-            continue
+    users = sibling_hooks_dirs(local_dir)
     kept = [d for d in swept if d.resolve() in users]
     for d in kept:
         bad = hooks.unclosed_block(d)
@@ -340,7 +358,7 @@ def refresh_resync_hooks() -> list[str]:
 
     cfg = load_config()
     by_hooks_dir: dict = {}
-    for reg in cfg.repos:
+    for reg in cfg.repos:  # in registration order, so the last one registered wins a shared directory
         if (reg.trigger or cfg.resync_trigger) != "commit":
             continue
         try:
@@ -350,7 +368,10 @@ def refresh_resync_hooks() -> list[str]:
     refreshed = []
     for local_dir in by_hooks_dir.values():
         try:
-            if hooks.refresh(local_dir, commit_hook_command()):
+            # A repo whose hooks moved to a `core.hooksPath` has its old block swept out -- not
+            # from the common hooks a registered sibling still runs (as `forget` spares them).
+            keep = [] if hooks.owns_hooks_dir(local_dir) else list(sibling_hooks_dirs(local_dir))
+            if hooks.refresh(local_dir, commit_hook_command(), keep=keep):
                 refreshed.append(local_dir)
         except (OSError, ValueError, subprocess.CalledProcessError):  # ValueError: a hook that isn't text
             continue

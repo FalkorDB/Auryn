@@ -201,14 +201,16 @@ def _write(path: Path, text: str, new_mode: int | None = None) -> None:
         raise
 
 
-def install(local_dir, sync_cmd: list[str]) -> list[str]:
+def install(local_dir, sync_cmd: list[str], keep=()) -> list[str]:
     """Add (or refresh) our resync block in every hook, preserving any existing hook body.
     Returns the hooks that will now run it -- empty when the hooks directory isn't the repo's own,
     and short of HOOKS when an existing hook isn't a shell script, is a symlink or is disabled
-    (see the module docstring)."""
+    (see the module docstring). In that case a block an earlier version put there is swept out,
+    except from the hooks directories in `keep` (another registered repo still runs them, as in
+    `uninstall`)."""
     if not owns_hooks_dir(local_dir):
         with contextlib.suppress(OSError, ValueError):  # best effort: the directory may not be ours to write
-            uninstall(local_dir)  # a block an earlier version put there
+            uninstall(local_dir, keep=keep)  # a block an earlier version put there
         return []
     d = hooks_dir(local_dir)
     d.mkdir(parents=True, exist_ok=True)
@@ -254,18 +256,26 @@ def _swept_dirs(local_dir) -> list[Path]:
     return [current] if own == current.resolve() or own.is_symlink() else [current, own]
 
 
-def refresh(local_dir, sync_cmd: list[str]) -> bool:
-    """Re-install our block when a hook carries it with another command -- typically another
-    interpreter, from before an upgrade or a reinstall. Returns whether it did. It re-points, it
-    doesn't repair: while no hook's block is stale it writes nothing, even to a hook that lost its
-    block (removed by hand, or overwritten by another tool). When one is stale it re-runs `install`,
-    which wires every hook it would on an ingest."""
+def _is_current(text: str, block: str) -> bool:
+    """Whether a hook's text carries exactly one block of ours, and that one is `block`: a second
+    one -- older, or a duplicate -- would run a second resync on every commit."""
+    return sum(ln.strip() == _BEGIN for ln in text.splitlines()) == 1 and block in text
+
+
+def refresh(local_dir, sync_cmd: list[str], keep=()) -> bool:
+    """Re-install our block when a hook carries one that isn't exactly the current block --
+    another command (typically another interpreter, from before an upgrade or a reinstall), or a
+    second block beside it. Returns whether it did. It re-points, it doesn't repair: while no
+    hook's block is stale it writes nothing, even to a hook that lost its block (removed by hand,
+    or overwritten by another tool). When one is stale it re-runs `install`, which wires every
+    hook it would on an ingest -- or, for a hooks directory that isn't the repo's own (where any
+    block of ours is stale), sweeps the block out, sparing the directories in `keep`."""
     d = hooks_dir(local_dir)
     ours = [t for t in (_read(d / n) for n in HOOKS if (d / n).is_file()) if t is not None and _has_begin(t)]
     block = _block(sync_cmd)
-    if not ours or all(block in t for t in ours):
+    if not ours or (owns_hooks_dir(local_dir) and all(_is_current(t, block) for t in ours)):
         return False
-    install(local_dir, sync_cmd)
+    install(local_dir, sync_cmd, keep=keep)
     return True
 
 

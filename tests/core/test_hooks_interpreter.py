@@ -345,3 +345,50 @@ def test_mcp_server_refreshes_hooks_on_start_and_starts_when_that_fails(monkeypa
 
     assert res.exit_code == 0, res.output
     assert sorted(calls) == ["refresh", "run:stdio"]
+
+
+def test_refresh_rewrites_a_hook_holding_the_current_block_and_another(monkeypatch, tmp_path):
+    """Regression: a hook carrying the current block AND an older (or a duplicate) one is not up
+    to date -- every commit would run two resyncs. Refresh leaves exactly one, the current one."""
+    monkeypatch.setenv("AURYN_HOME", str(tmp_path / "home"))
+    repo = _init_repo(tmp_path / "r")
+    d = hooks.hooks_dir(repo)
+    cmd = _resync("/new/python", repo)
+    hooks.install(repo, cmd)
+    old = f"# >>> auryn resync >>>\n/old/python -m auryn sync {repo} >/dev/null 2>&1 &\n# <<< auryn resync <<<\n"
+    for name in hooks.HOOKS:
+        (d / name).write_text((d / name).read_text() + old)
+    (d / "post-merge").write_text((d / "post-merge").read_text() + hooks._block(cmd))  # a duplicate
+
+    assert hooks.refresh(repo, cmd) is True
+    for name in hooks.HOOKS:
+        text = (d / name).read_text()
+        assert text.count("# >>> auryn resync >>>") == 1 and "/old/python" not in text
+        assert hooks._block(cmd) in text
+    assert hooks.refresh(repo, cmd) is False
+
+
+def test_refresh_spares_the_common_hooks_a_registered_sibling_runs(monkeypatch, tmp_path):
+    """Regression: worktree B moved to its own `core.hooksPath` (.husky), which still holds a stale
+    block. Refreshing B cleans .husky, but must not sweep the shared `.git/hooks` that registered
+    worktree A still runs (the protection `forget` uses, #826)."""
+    monkeypatch.setenv("AURYN_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(sys, "executable", "/new/python")
+    main = _init_repo(tmp_path / "main")
+    wt = tmp_path / "wt"
+    _git(main, "worktree", "add", "-q", "-b", "side", str(wt))
+    app_config.register_repo(app_config.RepoRegistration(local_dir=str(main)))
+    hooks.install(main, lifecycle.commit_hook_command())  # A: current block in the shared hooks
+    _git(main, "config", "extensions.worktreeConfig", "true")
+    _git(wt, "config", "--worktree", "core.hooksPath", ".husky")
+    husky = wt / ".husky"
+    husky.mkdir()
+    old = "# >>> auryn resync >>>\n/old/python -m auryn sync . >/dev/null 2>&1 &\n# <<< auryn resync <<<\n"
+    (husky / "post-commit").write_text("#!/bin/sh\n" + old + "echo husky\n")
+    app_config.register_repo(app_config.RepoRegistration(local_dir=str(wt)))
+
+    lifecycle.refresh_resync_hooks()
+
+    shared = hooks.hooks_dir(main) / "post-commit"
+    assert hooks._block(lifecycle.commit_hook_command()) in shared.read_text()  # A still resyncs
+    assert (husky / "post-commit").read_text() == "#!/bin/sh\necho husky\n"  # B's stale block is gone
