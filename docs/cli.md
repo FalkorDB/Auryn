@@ -415,4 +415,5 @@ auryn stats --since 24h                # how the agent used the graph today
 auryn view                             # browse it in the web UI
 auryn run sql --dsn postgresql+psycopg2://u:p@host/db --database-name shop
 auryn forget . --dry-run               # preview removal
+auryn forget . --keep-registration --yes && auryn sync .   # rebuild with the same graph, project, trigger
 ```

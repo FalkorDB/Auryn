@@ -1516,15 +1516,21 @@ def stats(since, graph, group_by, as_json) -> None:
 @click.option("--graph", "graph_opt", default=None, help="Forget by graph name instead of a path.")
 @click.option("--project", default=None, help="In a shared multi-repo graph, the project to forget.")
 @_conn_options
+@click.option("--keep-registration", is_flag=True, default=False,
+              help="Delete the graph data but keep the repo's registration (graph name, project name, "
+                   "trigger, filters, disabled hooks) and resync hooks, so `auryn sync` rebuilds it as it was.")
 @click.option("--yes", is_flag=True, default=False, help="Skip the confirmation prompt.")
 @click.option("--dry-run", is_flag=True, default=False, help="Show what would be deleted, then stop.")
-def forget(path, graph_opt, project, host, port, username, password, ssl, yes, dry_run) -> None:
+def forget(path, graph_opt, project, host, port, username, password, ssl, keep_registration, yes, dry_run) -> None:
     """Delete an ingested repo from the graph -- the counter to `ingest`.
 
     Targets the repo at PATH (default: the current directory), or a graph by --graph. A
     dedicated graph (the default one-graph-per-repo) is dropped wholesale; in a shared graph,
     pass --project to remove just that repo's subgraph (inbound cross-repo edges are cleaned up
-    too). Your files are never touched."""
+    too). Pass --keep-registration to drop the graph data while preserving the repo's saved
+    registration (graph name, project name, trigger, filters, disabled hooks): `auryn sync PATH`
+    then rebuilds it into the same graph and project (e.g. after a schema upgrade).
+    Your files are never touched."""
     from auryn.core import lifecycle
     from auryn.core.app_config import get_repo, unregister_repo
     from auryn.core.project import default_graph_name, pinned_graph, resolve_project_root
@@ -1560,7 +1566,10 @@ def forget(path, graph_opt, project, host, port, username, password, ssl, yes, d
     if not yes and not click.confirm("Proceed?", default=False):
         click.echo("Aborted.")
         return
-    local_dir = _unhook_repo(path, graph_opt, project, plan.graph_name)
+    if keep_registration:  # the registration and its hooks stay, so `sync` rebuilds it as it was
+        local_dir, kept = None, _registered_dir(path, graph_opt, project, plan.graph_name)
+    else:
+        local_dir = _unhook_repo(path, graph_opt, project, plan.graph_name)
     try:
         lifecycle.execute_forget(client, plan)
     except Exception:
@@ -1571,6 +1580,26 @@ def forget(path, graph_opt, project, host, port, username, password, ssl, yes, d
     if local_dir:
         unregister_repo(local_dir)
     click.echo(f"Forgot {target}.")
+    if keep_registration:
+        if kept:
+            click.echo(f"Kept the registration of {kept}: `auryn sync {kept}` rebuilds it into the same "
+                       "graph and project.")
+        else:
+            click.echo("(no registered repo maps there, so there was no registration to keep)")
+
+
+def _registered_dir(path, graph_opt, project, graph_name) -> str | None:
+    """The folder of the registry entry `forget` targets (None when no repo maps there): PATH's
+    entry, or forgetting by --graph, the entry that maps to that graph (and project)."""
+    from auryn.core import app_config
+    from auryn.core.project import resolve_project_root
+
+    if not graph_opt:
+        local_dir = str(resolve_project_root(path))
+        return local_dir if app_config.get_repo(local_dir) else None
+    match = next((r for r in app_config.load_config().repos
+                  if r.graph_name == graph_name and (project is None or r.project_name == project)), None)
+    return match.local_dir if match else None
 
 
 def _unhook_repo(path, graph_opt, project, graph_name) -> str | None:
@@ -1579,15 +1608,11 @@ def _unhook_repo(path, graph_opt, project, graph_name) -> str | None:
     hook we can't clean stops `forget` here, with nothing deleted, so running it again retries.
     Hooks that another registered worktree of the repo still runs stay (see
     lifecycle.unwire_commit_hooks)."""
-    from auryn.core import app_config, lifecycle
+    from auryn.core import lifecycle
     from auryn.core.project import resolve_project_root
 
-    if not graph_opt:
-        local_dir = str(resolve_project_root(path))
-    else:  # forgot by --graph: find the registry entry that maps there
-        match = next((r for r in app_config.load_config().repos
-                      if r.graph_name == graph_name and (project is None or r.project_name == project)), None)
-        local_dir = match.local_dir if match else None
+    local_dir = (_registered_dir(path, graph_opt, project, graph_name) if graph_opt
+                 else str(resolve_project_root(path)))
     if local_dir:
         try:
             lifecycle.unwire_commit_hooks(local_dir)
