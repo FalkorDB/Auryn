@@ -1591,7 +1591,7 @@ def forget(path, graph_opt, project, host, port, username, password, ssl, keep_r
         for k in kept:
             click.echo(f"Kept the registration of {k}: `auryn sync {k}` rebuilds it into the same "
                        "graph and project.")
-        else:
+        if not kept:
             click.echo("(no registered repo maps there, so there was no registration to keep)")
 
 
@@ -1639,7 +1639,7 @@ def _unhook_repo(path, graph_opt, plan) -> list[str]:
     local_dirs = _target_dirs(path, graph_opt, plan)
     for local_dir in local_dirs:
         try:
-            lifecycle.unwire_commit_hooks(local_dir)
+            lifecycle.unwire_commit_hooks(local_dir, leaving=set(local_dirs) - {local_dir})
         except (OSError, ValueError) as e:  # a hook we may not write, or a stray marker
             raise click.ClickException(f"Could not remove the resync hooks from {local_dir} ({e}). Nothing was "
                                        "deleted: fix that, then run `auryn forget` again.") from e

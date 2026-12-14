@@ -185,6 +185,26 @@ def test_forgetting_one_worktree_keeps_the_hooks_the_other_runs(monkeypatch, tmp
     assert not hooks.is_installed(str(main))  # the last one out takes the block with it
 
 
+def test_forgetting_two_worktrees_together_takes_their_shared_hooks(monkeypatch, tmp_path):
+    """Copilot #818: `forget --graph` selecting both worktrees must not have each keep the shared hooks
+    for the other -- both registrations go, so the block must go too."""
+    monkeypatch.setenv("AURYN_HOME", str(tmp_path / "home"))
+    from types import SimpleNamespace
+
+    from auryn.cli import _unhook_repo
+    from auryn.core import hooks
+    from auryn.core.app_config import set_resync_trigger
+
+    main, other = _repo_with_worktree(tmp_path)
+    set_resync_trigger("commit")
+    lifecycle.wire_trigger(str(main), "g")
+    lifecycle.wire_trigger(str(other), "g")
+    plan = SimpleNamespace(mode="drop_graph", graph_name="g", project_name=None)
+
+    assert sorted(_unhook_repo(None, "g", plan)) == sorted([str(main), str(other)])
+    assert not hooks.is_installed(str(main))
+
+
 def test_a_hook_body_that_changes_directory_still_resyncs_the_work_tree(monkeypatch, tmp_path):
     """The block sits ahead of the user's own hook body (#754), so a `cd` there can't move the `.`
     the block resyncs off the top of the committing work tree."""

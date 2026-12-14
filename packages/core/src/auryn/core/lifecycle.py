@@ -401,7 +401,7 @@ def _in_work_tree(path, top) -> bool:
     return True
 
 
-def unwire_commit_hooks(local_dir) -> bool:
+def unwire_commit_hooks(local_dir, leaving=()) -> bool:
     """Take the resync block out of `local_dir`'s git hooks, except from a hooks directory that
     another repo registered with the `commit` trigger runs -- a linked worktree of the same repo, a
     directory registered inside the same work tree -- and still needs. Every directory the
@@ -411,7 +411,11 @@ def unwire_commit_hooks(local_dir) -> bool:
     A kept block is rewritten in the current form: one written before `sync --if-registered` names
     a directory -- possibly `local_dir`, whose `sync` would then rebuild the graph just forgotten.
     So a kept hook whose begin marker lost its end marker (the old line under it would survive the
-    rewrite), or one we can't rewrite, raises before anything is removed."""
+    rewrite), or one we can't rewrite, raises before anything is removed.
+
+    `leaving`: other folders being deregistered in the same `forget`; they are no siblings to keep
+    hooks for (two worktrees forgotten together would otherwise each keep the shared hooks for the
+    other, and both registrations then go, leaving the hooks orphaned)."""
     import subprocess
 
     from auryn.core import hooks
@@ -424,7 +428,8 @@ def unwire_commit_hooks(local_dir) -> bool:
     cfg = load_config()
     users = {}  # hooks dir a registered sibling runs (and Auryn writes to) -> that sibling
     for r in cfg.repos:
-        if r.local_dir == str(local_dir) or (r.trigger or cfg.resync_trigger) != "commit":
+        if (r.local_dir == str(local_dir) or r.local_dir in leaving
+                or (r.trigger or cfg.resync_trigger) != "commit"):
             continue
         try:  # a sibling we can't ask (gone, no longer a repo) needs no hooks
             if hooks.owns_hooks_dir(r.local_dir):  # Auryn writes no block to a redirected one
