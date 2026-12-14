@@ -170,7 +170,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
     def scoped_type_path(node) -> str | None:
         """The full `::`-joined path a type node WRITES when qualified, generics stripped --
         `orx_tree::DynNode` for `orx_tree::DynNode<'_, IR, T>` -- or None for an unqualified
-        one (`DynNode`, `&T`, tuples, ...). Feeds RawImpl.type_path (#861)."""
+        one (`DynNode`, `&T`, tuples, ...). Feeds RawImpl.type_path (#861) and the written trait paths (#860)."""
         if node is None:
             return None
         t = node.type
@@ -310,6 +310,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 return None
             val = fieldn(fn, "value")
             recv = None
+            receiver_is_self_field = False
             if val is not None and val.type == "self":
                 recv = "self"
             elif val is not None and val.type == "identifier":
@@ -317,7 +318,10 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             elif val is not None and val.type == "field_expression":
                 inner = fieldn(val, "field")  # `self.store.m()` -> receiver key "store"
                 recv = txt(inner) if inner is not None else None
-            return RawCall(name=txt(method), kind="method", receiver=recv)
+                base = fieldn(val, "value")
+                receiver_is_self_field = base is not None and base.type == "self"
+            return RawCall(name=txt(method), kind="method", receiver=recv,
+                           receiver_is_self_field=receiver_is_self_field)
         if t == "scoped_identifier":
             name_node = fieldn(fn, "name")
             if name_node is None:
@@ -354,6 +358,22 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             part.type == "identifier" and txt(part) in ("cfg", "cfg_attr")
             for part in attr.named_children
         ) for attr in node.named_children)
+
+    def path_attribute(node) -> str | None:
+        """The file a `#[path = "x.rs"]` attribute on `node` names (`x.rs`), else None."""
+        prev = node.prev_named_sibling
+        while prev is not None and (prev.type == "attribute_item" or prev.type.endswith("_comment")):
+            for attr in prev.named_children:
+                if attr.type != "attribute" or not any(
+                        part.type == "identifier" and txt(part) == "path" for part in attr.named_children):
+                    continue
+                value = fieldn(attr, "value")
+                content = next((c for c in value.named_children if c.type == "string_content"), None) \
+                    if value is not None and value.type == "string_literal" else None
+                if content is not None:
+                    return txt(content)
+            prev = prev.prev_named_sibling
+        return None
 
     def conditionally_present(node):
         prev = node.prev_named_sibling
@@ -534,7 +554,8 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                     # arg_count is in the key: two unnameable-receiver calls of the same method name
                     # but different arity (`foo().check()` vs `bar().check("x")`) are distinct call
                     # shapes that may resolve to distinct methods (#872).
-                    key = (call.name, call.kind, call.receiver, call.qualifier, call.path, call.arg_count)
+                    key = (call.name, call.kind, call.receiver, call.qualifier, call.path, call.arg_count,
+                           call.receiver_is_self_field)
                     if key not in seen:
                         seen[key] = call
                         out.append(call)
@@ -713,6 +734,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 nm = simple_type_name(c)
                 if nm:
                     rt.supertraits.append(nm)
+                    rt.supertrait_paths.append(scoped_type_path(c))
         body = fieldn(node, "body")
         if body is not None:
             for c in body.named_children:
@@ -728,6 +750,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             type_name=simple_type_name(fieldn(node, "type")) or "",
             trait_name=simple_type_name(fieldn(node, "trait")),
             type_path=scoped_type_path(fieldn(node, "type")),
+            trait_path=scoped_type_path(fieldn(node, "trait")),
             self_specialization=specialized_arguments(fieldn(node, "type"), node),
             trait_specialization=specialized_arguments(fieldn(node, "trait"), node),
             type_parameters=type_parameters(node),  # `impl<T> Foo<T>` -> [T]; drives dynamic-dispatch flagging
@@ -767,6 +790,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         body = fieldn(node, "body")
         if body is None:
             rm.is_declaration = True  # `mod foo;` -- body lives in another file
+            rm.path_attr = path_attribute(node)
             return rm
         collect_scope(body, rm)
         return rm
