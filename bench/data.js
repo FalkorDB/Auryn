@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797236973657,
+  "lastUpdate": 1797243913231,
   "repoUrl": "https://github.com/FalkorDB/Auryn",
   "entries": {
     "Auryn benchmarks": [
@@ -14052,6 +14052,255 @@ window.BENCHMARK_DATA = {
           {
             "name": "Hook startup — Wall time (not gated)",
             "value": 0.246,
+            "unit": "s"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "swilly22@users.noreply.github.com",
+            "name": "Roi Lipman",
+            "username": "swilly22"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "35a2ef822c8fcaf1afea059a81e235b5445337ad",
+          "message": "feat: test-impact analysis (coverage collect/ingest, tests-for, per-branch graphs) (#1025)\n\n* feat(core): per-test coverage in the graph (COVERS) and test selection for a diff\n\nauryn coverage ingest records which functions each test ran (pytest contexts, Go per-test\nprofiles) as COVERS edges from the test's node; auryn tests-for picks the tests a diff needs.\nCoverage survives a resync. Impact maps Go/Rust/Java functions through File-[:DEFINES].\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* test-impact: an import serving a changed function of its file adds no tests\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* test-impact: licence, git and lint/format config files select no tests\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* test-impact: hunks that only touch comments, blank lines or docstrings select no tests\n\nJudged on both sides of the diff, so commenting code out still counts as a code change.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* test-impact: a new test method is selected under every subclass that inherits it\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* test-impact: a parenthesised Python import over several lines is an import\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(rust): scope file-module items under their path-derived module (#860)\n\nApplied locally from PR #894 (chenyangsu) so the FalkorDB test-impact replay\ndoes not merge 17 same-named `register` functions into one node.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* test-impact: fixes from the FalkorDB replay and order-dependent coverage\n\n- RESULTSET_SIZE unlimited: a 1M cap silently truncated 1.34M COVERS reads\n- any pytest-collected test* name is a test; no silent drop without a runner id\n- a failed test keeps its previous coverage and is selected until it passes\n- coverage follows a renamed (signature-changed) node by file and name\n- an existing function no coverage saw no longer walks its callers\n- order check: shared class/module setup and once-per-process code are flagged\n  and select every test in their files / every test\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* test-impact: shared setup selects its files' skipped and setup-only tests; module test vs same-named method\n\nFound by bug injection on networkx (graph.py add_edges_from, ==->!=): 40 failing\ntests were not selected.\n- 38 graphml writer tests were skipped in the coverage run (lxml missing), so no\n  node was marked is_test; with the bug, BaseGraphML.setup_class fails before the\n  skip guard and every one of them errors. Shared-setup (order-scope) expansion,\n  module-level changes and folder-scoped data changes now add every test defined\n  in or inherited into those files, not only tests coverage saw.\n- TestEdgeSubGraph::test_graph_attr_dict ran no project code itself (setup_class\n  credited to the first test): same fix.\n- bipartite test_matching.py::test_eppstein_matching (module function) was\n  unresolved because TestMatching has a same-named method: the resolver now\n  prefers the candidate whose runner id matches exactly.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* test-impact: an inherited test method resolves by its class's MRO\n\nOn networkx 138 of 4,631 pytest ids (TestMultiDiGraph::test_adjacency,\nTestDiGraph::test_degree, ...) matched no node: several bases define the\nmethod (an override, a diamond), so their coverage was dropped. The class's\n`mro` (Python ingestor) picks the one the runner ran; a base's own `mro`\ncontinues a chain cut at a cross-file base. 138 -> 0 unresolved.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* test-impact: the runner's own test list, and per-test coverage in standard formats\n\n- `tests-for --test-list` (repeatable; pytest --collect-only -q, go test -list, cargo test -- --list,\n  or plain ids): a function is a test because its runner lists it, not because of its name. A new\n  test is selected under every id the runner gives it; a test-named helper is code; a listed test\n  with no function in the graph runs when its file changes. A list speaks only for its own\n  languages: the others are still guessed from names.\n- `coverage ingest --manifest`: {test id: coverage file(s)} in LCOV, Cobertura XML or Go\n  coverprofile, read by content. `--go-profiles` is kept as a hidden alias.\n- In Python a `def` line alone no longer means the function ran: a test run on its own records\n  every def its imports executed. One-line functions keep it.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* test-impact: tests marked from the runner's list; removed and renamed tests reported\n\n- `coverage ingest --test-list` marks the functions the runner lists as tests (coverage or not)\n  and unmarks, with their COVERS edges, the ones it no longer lists in its languages.\n- A resync that removes a test (deleted, or renamed) leaves its runner ids on the functions it ran\n  (`_lost_tests`, carried across resyncs, cleared by the next coverage ingest); `tests-for` reports\n  them and flags the functions no test runs any more.\n- With a list, ids the runner does not have are left out of the selection and reported.\n- Without a list, tests marked in the graph count as the tests of their files.\n- `coverage ingest --lcov`: one LCOV file, each record named by its test (TN:).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* test-impact: coverage and test marks follow renamed, moved and re-signed code\n\nTests and covered functions keep `_body_hash`, a signed 64-bit hash of their source with their\nown name masked and whitespace collapsed. When a resync removes one, restore_coverage re-attaches\nits marks and COVERS edges to the one new function with the same name in the same file (a\nsignature change) or the same hash, same file first, else anywhere (a rename or a move), and\nrewrites a renamed test's runner ids. Only a rename together with an edit is reported as a\nremoved test. Confined to test-impact: the resync engines are untouched.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* test-impact: `auryn coverage collect` runs the suite and records each test's coverage\n\nRunners from `.auryn/tests.toml`, else detected from build files: pytest (one run, per-test\ncontexts, junit for failures), every Go module (each package's test binary built once, each test\nalone, in parallel), Cargo workspaces (instrumented build once, each test alone, profile exported\nas LCOV). A `command` runner covers any other harness: a list command and a per-test run template\nwriting LCOV, Cobertura or a Go profile. `--dry-run` shows runners and commands. Ingests nothing\nwhen a configured runner lists no tests or most tests fail. Marks every listed test and records\nfailures for the \"failed last run\" rule.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* test-impact: a graph per pull request -- graph copy/expire/delete/info, AURYN_GRAPH, --merge-base\n\n- `auryn graph copy SRC DST [--expire 7d]`: GRAPH.COPY, recording on the copy's Project nodes where\n  it came from and at which commit; `graph expire` (EXPIRE: writes do not extend it), `graph delete`,\n  `graph info [--json]` (origin, commit, expiry) for a CI job to decide when to copy again.\n- `AURYN_GRAPH` pins every command's default graph: a job on its own graph never reaches another.\n- `tests-for --merge-base REF`: the branch's own changes, as a pull request shows them.\n- `coverage collect`: the project's python is found as python, python3, else Auryn's own; pytest\n  writes no bytecode, so the tree stays clean and the graph keeps the git commit.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* graph info: one line per project, not per language\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* graph rename: publish a graph updated on the side in one atomic step; document the graph commands\n\nA PR job copying the default branch's graph must never catch it half-updated by a push job.\nThe push job now updates a staging copy and renames it over the original (RENAME is atomic in\nFalkorDB, and replaces the target). The staging copy's expiry and copy marks don't follow it.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* coverage collect: a failed build reports its cause (first error lines + last lines), not its last 300 characters\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* coverage collect: a cargo test binary that cannot start is an error with its output, not zero tests\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* coverage collect (cargo): a failed test build is an error even when some binaries built; log each binary's test count\n\nCoverage from the part of the suite that built is wrong: FalkorDB's main crates failed to build while\ntwo fuzz crates' test binaries built, and collect went on to report 'no runner lists any test'.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* coverage collect (cargo): a failed build shows rustc's own errors (JSON on stdout), not only cargo's summary\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* coverage collect (cargo): add -C instrument-coverage without dropping the project's own rustflags\n\nRUSTFLAGS in the environment REPLACES every config rustflags. FalkorDB's Linux config adds\n-Wl,--allow-multiple-definition (RediSearch bundles its own std); without it its test binaries don't\nlink. The flag now goes through --config where cargo joins it with the project's: an always-true\n[target.'cfg(all())'] when the project has target rustflags (cargo joins every matching target\ntable), else build.rustflags (config layers' arrays merge). A RUSTFLAGS the user set is extended.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* coverage collect (cargo): a failed build shows each rustc error whole (a link error's command line cut to its head)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* tests-for: a submodule moved to another commit runs every test\n\nIt is a new commit of a dependency (FalkorDB links GraphBLAS, LAGraph and RediSearch from\nsubmodules), which can change any test's outcome. Before, its path fell to the 'tests under its\nfolder' rule and selected nothing.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* a shared graph carries its own schema version: no false 'schema changed' warning on a fresh machine\n\nThe schema-change check compared this machine's stamp (~/.auryn/config.toml) with Auryn's\nschema version. A fresh CI runner has no stamp, so every run warned that the shared graph\nmight be stale, though the same Auryn built it a minute earlier.\n\nEach project's :Project nodes now carry _schema_version, written after a clean ingest of a\ngraph that was current. Before an ingest, check_graph judges that graph's own version for the\nproject and warns, naming the graph, only if it is older. A project new to the graph is\ncurrent; one built before graphs carried a version falls back to the machine stamp, as\nbefore. The local migration is unchanged.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* changelog: per-graph schema version\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* coverage collect --tests: re-record only the tests a change needs\n\nEach runner still lists all its tests (marks stay right) but runs only the given ids; every\nother test keeps its coverage (ingest_coverage replaces a test's COVERS only when it ran).\npytest gets the ids from a file through a small plugin (-p auryn_keep), not the command line,\nso a large subset can't pass the argument limit; a parametrized test matches its bare id.\nA runner none of whose tests were asked for is not an error.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* tests-for --json: known_tests, the number of tests the graph knows\n\nSo a caller can tell how much of the suite a selection is (the CI action runs everything above\na threshold rather than list thousands of ids).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* coverage collect: a progress line every 30 s while tests run\n\n'coverage: 1,204 of 2,241 tests (54%), 6m10s so far, about 5m left' -- a whole-suite recording\ntakes minutes and CI logs stream it. Go/cargo/command count their per-test runs; pytest (one\ncaptured process) gets a small plugin that writes to Auryn's stderr through a passed fd, skipped\nwhen stderr isn't a file. AURYN_PROGRESS_EVERY sets the interval.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* coverage collect: pytest-xdist across every CPU when the project has it\n\nPer-test coverage stays each test's own (checked on networkx: 609/654 identical, the rest only\ngain the one-time setup a worker's first test runs -- never fewer lines). 3.4x faster on a\nnetworkx subset with 4 workers. Progress reporting follows xdist (the controller counts).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* ingest repo: key the clone cache by a local repository's real path\n\nGitRepoCache hashed the URI string, so every repository ingested as '.' shared one bare clone:\nthe second fetched the first's commits and its own were 'missing'. Bites a developer working in\ntwo repos, and a self-hosted CI runner serving several (the cache in ~/.cache persists).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* ingest repo: read a local repository in place, no clone\n\nA local repository (a CI checkout, a developer's clone) is read from its own object store: no\nbare clone to make and keep in step, and with a shallow/blobless checkout no second place for\nobjects to be missing. Remote URIs still go through the cache.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* go: forwarding a non-router no longer forces a full recompute\n\nrouter_forwards lists every call passing along a local or parameter (ctx, *testing.B, ...), so\nthe 'forwards a router across files' fallback fired on nearly every Go file: Prometheus re-parsed\nall 765 files on each commit (17.5 s of a 29 s sync). Only a forwarded mounted subrouter, or a\nrouter-typed parameter passed down a chain, carries a route prefix across files.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* git source: one Repo per thread for blob reads, not one per read\n\nread_blob built a new git.Repo for every blob, each starting its own 'git cat-file' process\n(~16 ms a read): 1,193 reads were 19.7 s of a 28 s Prometheus sync (Go re-parse + k8s reading\nevery *.yaml). The cache drops its readers when pickled for a worker process.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* coverage collect (go): build the test binaries in parallel, with progress\n\nEach package's test binary was built one after another (Prometheus: 124 s before the first test\nran). The builds now run side by side, as many as tests do; the go build cache is safe to share.\nThe progress line names what it counts: tests, or test binaries.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* coverage collect (go): build the test binaries in one multi-package go test -c\n\nSeparate go test -c runs side by side each compiled the shared dependencies again (cold cache on\nPrometheus: 391 s against 306 s one by one). One go test -c -o DIR over many packages compiles a\ndependency once and links in parallel. Same-named packages (binaries are named by package) go in\nseparate rounds; a package that fails to build is reported and the rest still build.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* coverage collect: detect pytest 9's native TOML config ([tool.pytest], pytest.toml)\n\nattrs configures pytest under [tool.pytest] (pytest 9's native table), which detection missed:\n'no test runner found', so the test-impact action never built a graph for it.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* coverage collect (go): name test binaries as go does; a missing one is an error\n\ngo names a test binary after the import path's last element (a /vN suffix skipped), not the\npackage name: Prometheus's two main packages and two prompb packages lost their binaries, and\ntheir tests, silently (87 of 91 built, 0 errors). Now named as go does, and a binary that\nisn't there is always reported.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* test impact: a pytest parameter holding '::' no longer hides its test\n\nmarshmallow's test_invalid_ip_deserialization[ff::aa:1::2] and click's ANSI-sequence params\nwere split at the '::' inside the brackets, so their coverage was dropped ('not found in the\ngraph'): a change only they exercise would not have selected them.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* coverage collect (go): only v2 and later are major-version elements in a binary's name\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* coverage collect (pytest): code with no source file is skipped, not fatal\n\nattrs' tests exec generated code under a made-up file name ('__init__' in the repository);\n'coverage json' failed on it, so no coverage was ingested at all. -i skips such code (it can't\nbe in the graph), and a failing 'coverage json' now reports its own error.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* coverage collect (pytest): a run that ran no tests is an error, not empty coverage\n\nOn marshmallow, pytest-xdist's workers collected the tests differently and refused to run any\n('Different tests were collected', exit code 1); the run was then ingested as 1195 tests with no\ncoverage, and every pull request selected nothing. Now: that xdist refusal falls back to one\nprocess, pytest exiting with anything but 0 or 1 is an error, and so is a run that recorded none\nof the tests it listed.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* coverage collect (pytest): code run at import counts for the tests that depend on it\n\nWhat ran outside any test (conftest, plugins, importing the test modules) belonged to no test, so\na change to code a test module runs as it is imported was never selected: attrs' test modules\nbuild classes with @attrs.define at import, and a change in attrs' _make.py broke 3 tests that\nweren't selected. Now it belongs to every test, narrowed by a --collect-only pass (about a second)\nunder an import plugin: a line that ran only while importing given test modules belongs to their\ntests; one in a repository module first imported then stays every test's (its import-time code\nruns once, under whichever module comes first). networkx: 23 functions count for every test, all\nimport-time machinery (the backend dispatcher, configs, decorators).\n\nThe collect-only pass is separate because switching coverage contexts while an xdist worker\ncollects corrupts the worker's coverage data.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* coverage: code every test depends on is flagged once, not a COVERS edge from every test\n\nWhat ran outside any test and isn't narrowed to a test module's import belongs to every test:\nnetworkx's import-time machinery, 23 functions, made 235k COVERS edges (+67%). It is now kept\napart (Collected.everywhere, read_pytest_json(everywhere=)) and ingest flags its functions\n_order_dependent, like code that runs once per process: a change to one runs every test. The\ncollect-only import pass runs beside the test run. networkx: 497k COVERS (+14%, test modules that\nrun library code as they import), recording 79 -> 86 s.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* tests-for --base/--head: read the head commit's files, not none\n\nWith --base and --head (how the action calls it) selection got no source for the new side, so\nit couldn't name a new Rust test (FalkorDB replay: 30 missed), recognise an import added for a\nchanged function, or see a moved submodule (the run-everything rule never fired). It now reads\n--head through git show, the reader the diff already uses: source_root may be a reader function.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* resync: snapshot only the coverage of the files the commit changes\n\nEvery sync read back every COVERS edge before the ingest and re-read them all after, whatever\nchanged (FalkorDB: 1.37M edges, 13 of an 18 s sync). A node in an unchanged file keeps its id and\nits edges, so only the edges into or out of the changed files' functions (both sides of a rename)\nare snapshotted and checked; when the graph's commit can't be diffed (a first ingest, a working\ntree, a commit gone) it is all of them, as before. networkx, real coverage over 6 commits: the\nsame COVERS edges, test marks and flags as the full snapshot; sync 2.4 -> 0.9 s.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* resync: check restored coverage by node, not one read per edge\n\nThe scoped snapshot checked which of its COVERS edges survived the resync one (test, function)\npair at a time. In FalkorDB's core files each function is covered by ~2,000 tests, so a 55-file\ncommit checked hundreds of thousands of pairs: 45 of a 60 s sync. The check now repeats the\nsnapshot's own two reads on the rebuilt ids -- the changed files' tests' edges out, and their\nfunctions' edges in.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* tests-for: read each head file once, through one git cat-file\n\nSelection reads a changed file once per function in it (a Rust test's runner id needs its\nfile's text), and each read started its own `git show`: about 5 s of a big commit's selection\non FalkorDB. A side of the diff is now read once per path, and a commit's files stream from one\n`git cat-file --batch`, closed with the reader.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* changelog: describe test-impact analysis\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* test-impact: index is_test, one project read per ingest; Windows and CI-runner fixes\n\n- The coverage snapshot starts every resync from MATCH (t:Entity) WHERE\n  t.is_test = true: setup_schema now indexes :Entity(is_test), so a graph\n  without coverage reads nothing (it scanned every node: +3.2k records on the\n  bench's one-commit resync). Created after the :Entity back-fill, whose done-\n  marker is any :Entity index.\n- One read of the project's :Project nodes serves the schema check and the\n  changed-files diff; a sync already at the target commit skips the snapshot.\n- Windows: go names test binaries <pkg>.test.exe; no stderr fd is passed to\n  pytest (pass_fds is POSIX-only; progress lines only); pytest coverage paths\n  use / like the graph's.\n- Tests that commit set a git identity (a CI runner has none).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* docs: test-impact in README, graph model and architecture; cli.md fixes\n\nREADME: coverage collect / tests-for in the CLI block, and an \"Under the hood\"\nbullet. graph-model: the COVERS edge. architecture: how coverage and per-branch\ngraphs fit the lifecycle. cli.md: the missing tests-for heading, the coverage\ningest inputs count, and the --graph-name example (an ingest-group option).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* test-impact: never ingest partial coverage as complete; safe graph copy --replace\n\nAddress the AI review of #1025:\n- coverage collect: a failing `pytest --collect-only` or command-runner list, an llvm-profdata /\n  llvm-cov failure, or a test that passes without writing its coverage is a runner error, not\n  empty coverage that replaces the test's COVERS edges\n- nested pytest roots: import-time code every test depends on reaches `everywhere` (the rebased\n  key is `<root>/`, not `\"\"`)\n- LCOV: any record without a test name is refused, also beside named ones\n- `--runner` no longer unmarks the other runners' tests; `--tests`/`--runner` (and `coverage\n  ingest`) clear `_lost_tests` only on the functions the ingested tests ran\n- `graph copy --replace` copies beside TARGET and renames over it; SOURCE == TARGET is refused\n- files opened with context managers (code-quality)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* test-impact: keep other runners' test ids; Go exit-0 without a profile is an error; graph copy never half-makes a target\n\n- mark_tests with unmark=False (some runners only) merges a test's runner ids\n  instead of replacing the omitted runners' ids.\n- A Go test that passes without writing its coverage profile (os.Exit(0)) is a\n  runner error, like cargo's and a command runner's.\n- graph copy always copies to a temporary graph and renames it into place, so a\n  failed stamp leaves no half-made new target either.\n- The POSIX-shell collector tests skip on Windows; comments on the two\n  deliberate skips of malformed coverage lines; an unused constant removed.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(test-impact): address the PR #1025 review (round 2)\n\nSelection:\n- documentation is told by folder and name, not suffix: test fixtures and data (`tests/`,\n  `fixtures/`, `data/`, ...), `requirements.txt` and `CMakeLists.txt` now select tests\n- a changed Go build directive (`//go:build`, `// +build`, `//go:embed`) is code, and selects\n  every test of its package\n- git's quoted (non-ASCII) and tab-terminated (space) diff paths are decoded; a removed `-- x`\n  line no longer reads as a file header\n- `tests-for` plain output: on run_all it prints every --test-list test, or exits 3 without one\n- `--project` (default: registered project, else folder name) scopes spans, marks and selection\n  in a graph shared by several repositories\n- the schema version is judged per language; an unversioned language no longer hides an older one\n\nCoverage completeness:\n- pytest runs with --maxfail=0 after addopts; a run reporting fewer tests than listed is an error\n- a failed `go test -list` is an error; LCOV `TN:` resets at end_of_record\n- `coverage ingest` reads every input before its first write\n- the coverage snapshot lifts RESULTSET_SIZE itself (not on a no-op sync); so does the CLI\n- removed-test notices survive the last test's deletion (`is_test = false`, same index seek)\n- setup_schema waits for the `:Entity(is_test)` index it creates\n\nData loss / CI isolation:\n- `graph copy` checks --expire first and sets it on the staging copy; RENAMENX without --replace\n- `graph rename` refuses SOURCE == TARGET before any write; a lost race restores SOURCE\n- AURYN_GRAPH wins over a registered graph (sync, forget, git-info, MCP, session hook)\n- a detached local checkout resolves to HEAD; checkout_into ignores (and repairs) sparse checkout\n\nGo incremental: a forwarded parameter whose type may be a router (aliases, embedding structs,\nrouter-like interfaces, unresolved project types) or any forwarded local subrouter forces the\nfull recompute.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(test-impact): address the PR #1025 review (round 3)\n\n- partial coverage ingest never deletes the edges of parameter cases it did not re-run\n- a complete run clears `_lost_tests` only in its project; order flags keep their node in\n  the resync snapshot (is_test = false), so they survive a rebuild with no test marked\n- pytest outcomes checked by test id; a failed test with no coverage (pytest or Go) still\n  reaches ingest as failed\n- Go: a build constraint on a file of types only selects its package; stale Go ids are\n  left out under --test-list; a `+++ /dev/null` inside a hunk is no deletion\n- tests-for: plain output with run_all always exits 3; an unliftable result-size cap is an\n  error; known_tests counts this project's only\n- graph rename restores SOURCE when RENAME raises and SOURCE is still there\n- checkout_into clears sparse skip marks instead of dropping the index (deletions survive)\n- a pinned ingest/sync keeps the checkout's registered graph; `run`/`git-sync` honour\n  AURYN_GRAPH\n- Go incremental: forwarding any parameter not clearly a non-router (basic types, error,\n  context.Context, func types, containers of those) forces a full recompute; the type\n  classification is gone\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* lifecycle: a pinned job leaves the checkout's whole registration as it was\n\nNot only its graph: a pinned ingest without --project-name wiped the\nregistered project name, sending later unpinned syncs to the folder name.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-14T12:22:40+02:00",
+          "tree_id": "2a7c93f34c562eca9f766b3709248db26e904e33",
+          "url": "https://github.com/FalkorDB/Auryn/commit/35a2ef822c8fcaf1afea059a81e235b5445337ad"
+        },
+        "date": 1797243912626,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Deep pass (SCIP) — DB read queries",
+            "value": 166,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB records read",
+            "value": 16259,
+            "unit": "records"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB items written",
+            "value": 713,
+            "unit": "items"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB write queries",
+            "value": 71,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — CPU instructions",
+            "value": 2321211315,
+            "unit": "instr"
+          },
+          {
+            "name": "Deep pass (SCIP) — Python peak memory",
+            "value": 3758303,
+            "unit": "bytes"
+          },
+          {
+            "name": "Deep pass (SCIP) — Wall time (not gated)",
+            "value": 1.6812,
+            "unit": "s"
+          },
+          {
+            "name": "Embeddings — DB read queries",
+            "value": 36,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — DB records read",
+            "value": 7448,
+            "unit": "records"
+          },
+          {
+            "name": "Embeddings — DB items written",
+            "value": 1069,
+            "unit": "items"
+          },
+          {
+            "name": "Embeddings — DB write queries",
+            "value": 109,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — CPU instructions",
+            "value": 339085056,
+            "unit": "instr"
+          },
+          {
+            "name": "Embeddings — Python peak memory",
+            "value": 3100015,
+            "unit": "bytes"
+          },
+          {
+            "name": "Embeddings — Wall time (not gated)",
+            "value": 0.3789,
+            "unit": "s"
+          },
+          {
+            "name": "Cold ingest — DB read queries",
+            "value": 286,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — DB records read",
+            "value": 24292,
+            "unit": "records"
+          },
+          {
+            "name": "Cold ingest — DB items written",
+            "value": 51216,
+            "unit": "items"
+          },
+          {
+            "name": "Cold ingest — DB write queries",
+            "value": 309,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — CPU instructions",
+            "value": 6686044383,
+            "unit": "instr"
+          },
+          {
+            "name": "Cold ingest — Python peak memory",
+            "value": 23812488,
+            "unit": "bytes"
+          },
+          {
+            "name": "Cold ingest — Wall time (not gated)",
+            "value": 4.9843,
+            "unit": "s"
+          },
+          {
+            "name": "Agent queries (MCP) — Answer size",
+            "value": 108858,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — DB read queries",
+            "value": 189,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — DB records read",
+            "value": 48958,
+            "unit": "records"
+          },
+          {
+            "name": "Agent queries (MCP) — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "Agent queries (MCP) — DB write queries",
+            "value": 0,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — CPU instructions",
+            "value": 516332862,
+            "unit": "instr"
+          },
+          {
+            "name": "Agent queries (MCP) — Python peak memory",
+            "value": 4128384,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — Wall time (not gated)",
+            "value": 0.6207,
+            "unit": "s"
+          },
+          {
+            "name": "One-commit resync — DB read queries",
+            "value": 195,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — DB records read",
+            "value": 28298,
+            "unit": "records"
+          },
+          {
+            "name": "One-commit resync — DB items written",
+            "value": 72,
+            "unit": "items"
+          },
+          {
+            "name": "One-commit resync — DB write queries",
+            "value": 81,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — CPU instructions",
+            "value": 1796119615,
+            "unit": "instr"
+          },
+          {
+            "name": "One-commit resync — Python peak memory",
+            "value": 3435110,
+            "unit": "bytes"
+          },
+          {
+            "name": "One-commit resync — Wall time (not gated)",
+            "value": 1.2159,
+            "unit": "s"
+          },
+          {
+            "name": "No-op resync — DB read queries",
+            "value": 31,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — DB records read",
+            "value": 65,
+            "unit": "records"
+          },
+          {
+            "name": "No-op resync — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "No-op resync — DB write queries",
+            "value": 1,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — CPU instructions",
+            "value": 782990524,
+            "unit": "instr"
+          },
+          {
+            "name": "No-op resync — Python peak memory",
+            "value": 223134,
+            "unit": "bytes"
+          },
+          {
+            "name": "No-op resync — Wall time (not gated)",
+            "value": 0.1354,
+            "unit": "s"
+          },
+          {
+            "name": "Hook startup — CPU instructions",
+            "value": 988742901,
+            "unit": "instr"
+          },
+          {
+            "name": "Hook startup — Wall time (not gated)",
+            "value": 0.2492,
             "unit": "s"
           }
         ]
