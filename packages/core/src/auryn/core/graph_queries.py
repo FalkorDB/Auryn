@@ -30,6 +30,8 @@ except Exception:  # pragma: no cover - defensive
 
 from auryn.core.graph_client import (
     _LIST_WARN,
+    SHARED_EMBEDDING_LABEL,
+    SHARED_NODE_LABEL,
     first_semantic_label,
     ro_rows_chunked,
     semantic_label,
@@ -416,19 +418,65 @@ def root_nodes(graph: Graph, limit: int = DEFAULT_ROOT_LIMIT) -> list[dict]:
     return roots
 
 
+def node_kinds(graph: Graph) -> list[str]:
+    """Every node kind (dedicated label) the graph holds nodes of, sorted -- the system labels left
+    out. Read from the engine's own label counts (see _meta_stats), so no scan. Without them, each
+    `db.labels()` label is kept only if one node carries it (a label-scan LIMIT 1): `db.labels()`
+    alone would also list a label that only an index was ever created on."""
+    stats = _meta_stats(graph)
+    if stats is not None:
+        labels = [label for label, count in stats["label_counts"].items() if count]
+    else:
+        try:
+            listed = [label for (label,) in graph.ro_query(
+                "CALL db.labels() YIELD label RETURN label", timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set]
+        except Exception as exc:
+            if "empty key" in str(exc):  # a never-written graph (fresh install) holds no kinds
+                return []
+            raise
+        labels = [label for label in listed if graph.ro_query(
+            f"MATCH (n:`{label}`) RETURN 1 LIMIT 1", timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set]
+    return sorted(label for label in labels if label not in (SHARED_NODE_LABEL, SHARED_EMBEDDING_LABEL))
+
+
+def resolve_kind(graph: Graph, kind: str) -> str | None:
+    """The graph's own label for `kind`, matched case-insensitively ("function" -> "Function"), or
+    None when the graph has no node kind by that name. The system labels are not kinds."""
+    kinds = node_kinds(graph)
+    if kind in kinds:
+        return kind
+    return next((label for label in kinds if label.lower() == kind.strip().lower()), None)
+
+
 def search_nodes(
     graph: Graph, label: str | None, q: str | None, limit: int = DEFAULT_SEARCH_LIMIT
 ) -> list[dict]:
-    rows = graph.ro_query(
-        """
+    """Nodes whose `name` contains `q` (case-insensitive), best match first: an exact name, then a
+    name starting with `q`, then the rest. Within each, a real definition comes before a cross-repo
+    placeholder, then shorter names first, then by name and id, so `limit` never drops an exact
+    match for a longer one. `label` narrows to one node kind (see resolve_kind); a kind the graph
+    doesn't have finds nothing. With no `q`, nodes come back in storage order."""
+    if label is not None:
+        label = resolve_kind(graph, label)
+        if label is None:
+            return []
+    if q is None:
+        query = "MATCH (n) WHERE ($label IS NULL OR $label IN labels(n)) RETURN n LIMIT $limit"
+    else:
+        query = """
         MATCH (n)
         WHERE ($label IS NULL OR $label IN labels(n))
-          AND ($q IS NULL OR (n.name IS NOT NULL AND toLower(n.name) CONTAINS toLower($q)))
+          AND n.name IS NOT NULL AND toLower(n.name) CONTAINS toLower($q)
+        WITH n, toLower(n.name) AS name, toLower($q) AS q
         RETURN n
+        ORDER BY
+          CASE WHEN name = q THEN 0 WHEN name STARTS WITH q THEN 1 ELSE 2 END,
+          CASE WHEN n.resolved = false OR n.id STARTS WITH 'extern://' THEN 1 ELSE 0 END,
+          size(name), n.name, n.id
         LIMIT $limit
-        """,
-        {"label": label, "q": q, "limit": limit},
-        timeout=DEFAULT_QUERY_TIMEOUT_MS,
+        """
+    rows = graph.ro_query(
+        query, {"label": label, "q": q, "limit": limit}, timeout=DEFAULT_QUERY_TIMEOUT_MS
     ).result_set
     return _attach_file_paths(graph, [serialize_node_lean(row[0]) for row in rows])
 
@@ -481,15 +529,21 @@ def locate_nodes(
     graph: Graph, label: str | None, q: str | None, limit: int = DEFAULT_SEARCH_LIMIT,
     *, include_tests: bool = True,
 ) -> tuple[list[dict], bool]:
-    """search_nodes for the agent-facing `locate` tool: same matches, each in the compact shape
+    """search_nodes for the agent-facing `locate` tool: the text answer's matches in its order
+    (name_search candidates sorted by locate_rank; no `q`: storage order), each in the compact shape
     (serialize_node_compact) with `file_path` filled from the defining module when the node lacks
     it. search_nodes itself keeps its lean shape for the web viewer. `include_tests=False` drops
     test symbols (is_test, on each node's full path and name -- before the reply trims them) before
     the limit applies, reading past them as the text answer does (read_past_tests). Returns the
     nodes and whether the read cap stopped the search with nothing kept."""
 
+    def ranked(cursor: tuple | None, size: int) -> list[tuple[Node, tuple]]:
+        # A name search reads the text answer's candidates (name_search, locate_candidates) and
+        # orders them by its locate_rank below, so both answers keep the same `limit` matches.
+        return name_search(graph, q, label, size, cursor)
+
     def read(cursor: tuple | None, size: int) -> list[tuple[Node, tuple]]:
-        # The first read is unordered, so its LIMIT stops the scan early. An unordered LIMIT is an
+        # No name: the first read is unordered, so its LIMIT stops the scan early. An unordered LIMIT is an
         # arbitrary subset, so reading on restarts in id order (cursor `()`) and pages from there.
         page = "AND id(n) > $after" if cursor else ""
         order = "" if cursor is None else "ORDER BY id(n)"
@@ -508,17 +562,23 @@ def locate_nodes(
         ).result_set
         return [(row[0], (row[0].id,)) for row in rows]
 
-    def classify(nodes: list[Node]) -> list[tuple[Node, bool]]:
-        if include_tests:  # nothing is hidden: skip the file lookups
-            return [(n, False) for n in nodes]
+    def classify(nodes: list[Node]) -> list[tuple[tuple[Node, str | None], bool]]:
+        if include_tests and q is None:  # nothing hidden, nothing ranked: skip the file lookups
+            return [((n, None), False) for n in nodes]
         props = [n.properties for n in nodes]
         files = node_files(graph, props)
-        return [(n, is_test(f, p.get("qualified_name"))) for n, p, f in zip(nodes, props, files)]
+        return [((n, f), not include_tests and is_test(f, p.get("qualified_name")))
+                for n, p, f in zip(nodes, props, files)]
 
     try:
-        size = limit if include_tests else locate_candidates(limit)
-        nodes, _hidden, capped = read_past_tests(read, classify, limit, size, include_tests=include_tests,
-                                                 first_ordered=False)
+        size = limit if include_tests and q is None else locate_candidates(limit)
+        kept, _hidden, capped = read_past_tests(
+            read if q is None else ranked, classify, limit, size, include_tests=include_tests,
+            first_ordered=q is not None)
+        if q is not None:
+            kept.sort(key=lambda nf: locate_rank(
+                q, _visible_properties(nf[0].properties), first_semantic_label(nf[0].labels), nf[1]))
+        nodes = [n for n, _file in kept]
     except Exception as exc:
         # A never-written graph key (fresh install) -- RO_QUERY rejects it ("empty key"); locate-first
         # must come back empty, not error, so the agent reaches auryn_status. ANY OTHER failure (a
@@ -1875,6 +1935,20 @@ def is_external(props: dict) -> bool:
     return node_id.startswith("extern://") or props.get("resolved") is False
 
 
+_LOCATE_LABEL_RANK = {label: 0 for label in (*CALLABLE_LABELS, "Class", "Interface", "APIEndpoint", "Table")}
+
+
+def locate_rank(q: str, props: dict, label: str | None, path: str | None) -> tuple:
+    """`locate`'s order, shared by its text and JSON answers: real definitions before external
+    placeholders and Parameter/Attribute nodes, then an exact name, a prefix, a substring; then
+    callables/types before modules before the rest; then by file and line."""
+    bare, low = str(props.get("name") or "").lower(), q.lower()
+    return (is_external(props), label in ("Parameter", "Attribute"),
+            0 if bare == low else 1 if bare.startswith(low) else 2,
+            _LOCATE_LABEL_RANK.get(label, 1 if label in ("Module", "Package") else 2),
+            path or "~", node_line(props) or 0)
+
+
 _TEST_PATH = re.compile(
     r"(^|/)(tests?|__tests__|testing|e2e|spec|specs)(/|$)"
     r"|(^|/)test_[^/]*$|(^|/)[^/]*_tests?\.[A-Za-z0-9]+$"
@@ -1930,16 +2004,20 @@ def file_paths(graph: Graph, ids: Sequence[str]) -> dict[str, str]:
     if not types:
         return {}
     rows = graph.ro_query(
-        f"UNWIND $ids AS nid MATCH (c)-[:{types}*1..4]->(n:Entity {{id: nid}}) "
+        f"UNWIND $ids AS nid MATCH p = (c)-[:{types}*1..4]->(n:Entity {{id: nid}}) "
         "WHERE c.file_path IS NOT NULL OR c.path IS NOT NULL "
-        "RETURN nid, coalesce(c.file_path, c.path)",
+        "RETURN nid, coalesce(c.file_path, c.path), length(p)",
         {"ids": ids},
         timeout=DEFAULT_QUERY_TIMEOUT_MS,
     ).result_set
-    out: dict[str, str] = {}
-    for nid, path in rows:
-        out.setdefault(nid, path)
-    return out
+    # The nearest container wins: a Java or Rust method is DEFINED by its own file one hop away, but
+    # every other file of its package or module DEFINES that package too, a few hops further up.
+    # Rows come back in no particular order; ties break on the path so the answer is stable.
+    best: dict[str, tuple[int, str]] = {}
+    for nid, path, hops in rows:
+        if nid not in best or (hops, path) < best[nid]:
+            best[nid] = (hops, path)
+    return {nid: path for nid, (_, path) in best.items()}
 
 
 SYMBOL_LOOKUP_LIMIT = 50  # rows find_symbol returns per name: a full reply may be truncated
