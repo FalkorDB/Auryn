@@ -10,7 +10,7 @@ from auryn.core.embeddings.search import hybrid_search, rrf_fuse
 
 falkordb = pytest.importorskip("redislite.falkordb_client", reason="falkordblite (embedded extra) not installed")
 
-from auryn.core.embeddings.worker import embed_graph
+from auryn.core.embeddings.worker import build_lexical_index, embed_graph
 from auryn.core.graph_client import FalkorDBConfig, GraphWriter, connect_client
 
 
@@ -87,8 +87,28 @@ def test_fulltext_search_ranks_by_keywords(writer):
 
 
 def test_fulltext_search_empty_without_index(writer):
-    _seed(writer)  # no embed pass -> no full-text index
+    _seed(writer)  # no embed pass and no lexical-index build -> no full-text index
     assert writer.fulltext_search("database", 5) == []
+    # FalkorDB answers a missing full-text index with no rows, not an error -- so search_code reads
+    # the index status on a miss to tell "no index" from "no match"
+    assert writer.fulltext_search("database", 5, raise_on_error=True) == []
+    assert writer.fulltext_index_status() is None
+
+
+def test_build_lexical_index_enables_search_without_embeddings(writer):
+    """#862: lexical search must work after an ingest done with embeddings off -- the full-text index
+    needs no model. build_lexical_index labels the content nodes and creates the index on its own."""
+    _seed(writer)
+    assert writer.fulltext_search("database", 5) == []       # precondition: no index yet
+    assert build_lexical_index(writer) is True               # builds label + full-text index, NO model
+    assert writer.fulltext_index_status() == "OPERATIONAL"
+    hits = writer.fulltext_search("database connection", 5, return_properties=("name",))
+    ids = [h["id"] for h in hits]
+    assert "connect" in ids and "Connection" in ids          # lexical hits, no embedder involved
+    assert "login" not in ids                                # no keyword overlap
+    # idempotent: a second build is a no-op and search still works
+    assert build_lexical_index(writer) is True
+    assert "connect" in [h["id"] for h in writer.fulltext_search("database", 5)]
 
 
 def test_hybrid_fuses_lexical_and_vector(writer):

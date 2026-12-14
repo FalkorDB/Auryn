@@ -29,11 +29,28 @@ language-specific labels/edges where its concepts genuinely don't map.
 | **`Function`** | A free/top-level callable. |
 | **`Method`** | A callable bound to a type (has a receiver/owner). |
 | **`Parameter`** | A parameter of a function/method; carries a **`type`** property. |
-| `Class` / `Interface` / `Struct` / `Enum` / `Trait` / `Record` … | Named types (which exist depends on the language). |
-| `Field` / `Property` | Members of a type. |
+| `Class` / `Interface` / `Struct` / `Enum` / `Union` / `Record` / `TypeAlias` … | Named types (which exist depends on the language). |
+| `Field` / `Property` | Data members of a type. Languages with a first-class *property* construct (C#/Swift/TS/PHP) label theirs `Property`; the rest use `Field`. A consumer wanting every data member should match both. |
+| `EnumMember` | A member of an enum (every language — never `EnumCase`/`EnumVariant`). |
+| `Const` | A named constant (every language — never `Constant`). |
 
-Callables are always `Function` (free) or `Method` (bound) — never a language-specific name —
-so call-graph traversal is uniform.
+Callables are `Function` (free) or `Method` (bound), so call-graph traversal is uniform. A few kinds
+have no function/method counterpart and keep their own label: `Procedure` and `Trigger` (SQL/PL-SQL),
+`Constructor`, and Lean's `Theorem`. Symbol lookup and ranking count them as callables
+(`graph_queries.CALLABLE_LABELS`); a query that walks `CALLS` reaches them like any other callee.
+
+**The vocabulary is deliberately minimal — one name per concept, no aliases.** A language reuses the
+shared labels/edges and only introduces its own when the concept *genuinely differs*. Convergences already
+enforced: enum members are `EnumMember` (not `EnumCase`/`EnumVariant`), a constant is `Const`, a type alias
+is `TypeAlias` (not `Typedef`), a Swift protocol / Rust trait is an `Interface` (those languages have no
+separate interface), a class data member is a `Field` (not `Attribute`), and the container→type edge is
+always `HAS_TYPE` (not `HAS_CLASS`/`HAS_INTERFACE`/`HAS_ENUM`/`HAS_TYPE_ALIAS`); a type nested **inside another
+type** uses `HAS_NESTED_TYPE`. The few distinctions that
+*earn* a separate name: **PHP `Trait`/`USES_TRAIT`** (PHP has both traits and interfaces — a `use`d mixin is
+not an `implements`ed contract), and C/C++ **`DEFINES` vs `DECLARES`** (a definition vs a forward
+declaration, load-bearing for incremental resync). A future step folds the remaining type labels
+(`Class`/`Struct`/`Record`/…) into a single `Type` label carrying a `kind` property, extending the
+`Function`/`Method` rule to types.
 
 ### Shared node properties
 
@@ -57,12 +74,46 @@ without re-reading the file.
 |---|---|---|
 | `HAS_*` | container → contained | Structural backbone: `HAS_PACKAGE`, `HAS_TYPE`, `HAS_METHOD`, `HAS_PARAMETER`, `HAS_FIELD`, … |
 | `DEFINED_IN` | type → `File` | Provenance of where a type is declared. |
-| **`CALLS`** | callable → callable | **Always carries a `resolution` property** (see below). |
+| `COVERS` | test callable or test class → callable | A test ran this function (from `auryn coverage ingest`); a runner that measures coverage per class (one fixture per class) records it from the `Class`. The test's node carries `is_test` and `test_ids` (its runner ids). Survives resyncs; follows renames and moves. |
+| **`CALLS`** | callable → callable | **Always carries a `resolution` property** (see below), and `lines`: the sorted 1-based lines of its call sites (at most 20; missing when they aren't known: the caller's id is defined in more than one file, or the parser records no positions, e.g. the PL/SQL accelerator). Module-scope code with no enclosing callable (Python top-level statements, TS/JS top-level statements and test callbacks) calls from its `Module`. A TS/JS JSX element is a call of its component. |
 | **`EXTENDS`** | class→class, interface→interface | Inheritance. |
 | **`IMPLEMENTS`** | class → interface | Interface conformance. |
 | **`DEPENDS_ON`** | member → type | A type reference (parameter/return/field type, construction site). |
 | `READS` / `WRITES` | code → `Table` | Data access (`WRITES` carries an `operation`: `INSERT`/`UPDATE`/`DELETE`). |
 | `REFERENCES` | column → column | Foreign keys. |
+
+### Git provenance labels (opt-in)
+
+When `[git_info].enabled = true`, verified public GitHub repositories add a repo-scoped provenance
+subgraph. IDs start with `github://<owner>/<repo>` and do not depend on the checked-out branch.
+The current collector writes `GitCheckout` (a local source mapping), `GitRepository`, `GitCommit`,
+`GitUser`, `GitBranch`, `GitTag`, `GitIssue`, `GitPullRequest`, `GitRelease`, `GitCheckSuite`,
+`GitCheckRun`, and `GitHubApp` nodes. A commit links directly to matching code `File` nodes (Python and
+TypeScript: the source file's `Module`) through `CHANGED`; paths without a matching code node (such as
+a Python `__init__.py`, which is a `Package` with no file path) do not get a synthetic node, while the
+commit's `changed_files`
+JSON property preserves their paths and change types (`A`, `M`, or `D`). Renames appear as a deletion
+at the old path and an addition at the new path. Diffs compare against the first parent (root
+commits compare against an empty tree). Check suites and runs come from GitHub's provider-neutral
+Checks API, so results published by GitHub Actions and other GitHub Apps use the same model. The
+first remote sync fetches checks for **every ingested commit** (made affordable by batched GraphQL);
+later refreshes add checks for new commits plus current ref tips and PR head commits. (A very large
+history therefore pays a one-time Checks cost on the first sync.) Edges include `HAS_COMMIT`, `AUTHORED`, `COMMITTED`, `PARENT_COMMIT`,
+`HAS_BRANCH`, `POINTS_TO_COMMIT`, `HAS_TAG`, `TAGS_COMMIT`, `USES_REPOSITORY`, `HAS_ISSUE`,
+`HAS_PULL_REQUEST`, `HAS_RELEASE`, `OPENED_BY`, `CREATED_BY`, `REFERENCES_ISSUE`, `CLOSES_ISSUE`,
+`MERGED_AS`, `CHANGED`, `HAS_CHECK_SUITE`, `HAS_CHECK_RUN`, and `PROVIDED_BY`.
+
+Issue and pull-request authors link through `OPENED_BY`; release authors use `CREATED_BY`. A PR links
+to same-repository issues mentioned in its title or body through `REFERENCES_ISSUE`. `CLOSES_ISSUE`
+is emitted only when the PR is merged into the repository's verified default branch and its
+description uses GitHub closing syntax (`close`, `fix`, or `resolve`). Cross-repository issue
+references are currently ignored.
+
+The collector retains public contributor names, commit messages, and issue/PR/release text. It
+verifies repository visibility is public before reading any local history or GitHub contents. All
+reads (visibility, metadata, Checks) use the local `gh` token when one is present — only to raise the
+rate limit; they read exclusively public data — and the anonymous public API otherwise. A remote
+refresh runs at most daily during ordinary ingestion; `auryn git-info sync` forces one.
 
 > **Golden rule for a new ingestor: emit no edge rather than a wrong one.** The fast
 > tree-sitter pass is name-based; when a reference is ambiguous or unresolvable, it drops the
@@ -149,11 +200,11 @@ cases that don't yet heal (and why) are catalogued in the Python ingestor's
 The [README](../README.md) has the full prose for each; this is the condensed schema. All
 share the backbone above.
 
-### Python, TypeScript/JavaScript, Java, Kotlin, C, C++, Go, Rust, PHP, Julia
+### Python, TypeScript/JavaScript, Java, Kotlin, C, C++, Go, Rust, PHP, Julia, Lean 4
 
-Fast tree-sitter ingestors. Each models its language faithfully rather than forcing one
+Fast-pass ingestors (tree-sitter, except Python's `ast` and Lean's line scanner). Each models its language faithfully rather than forcing one
 shape — but all use `Function`/`Method` for callables, `CALLS` with `resolution`, and
-`Parameter.type`. Highlights of the language-specific parts:
+`Parameter.type` (Lean: `Function`/`Theorem` callables and no `Parameter` nodes). Highlights of the language-specific parts:
 
 - **Go** — go.mod aware: a `Module` tier (one per `go.mod`) over `Package`s keyed by **directory**
   (not the bare `package` clause name, so a workspace's many identically-named packages — every
@@ -161,13 +212,16 @@ shape — but all use `Function`/`Method` for callables, `CALLS` with `resolutio
   `[:HAS_PACKAGE]`→`Package`. A package carries its canonical `import_path` (module path + dir),
   which is what cross-repo linkage keys use (`extern://go/<import-path>.<Name>`), so healing matches
   the path a consumer actually imports. `Method` = func with a receiver (`HAS_METHOD`); `EMBEDS` for
-  struct/interface embedding; `Module`-`[:DEPENDS_ON]`→`Module` from `require`. `IMPLEMENTS`
-  (structural) is deferred to a deep pass.
+  struct/interface embedding; `Module`-`[:DEPENDS_ON]`→`Module` from `require`. The fast pass emits
+  no `IMPLEMENTS` (Go interface satisfaction is structural); the scip-go deep pass adds method-level
+  `IMPLEMENTS` (concrete method → the interface method it satisfies).
 - **Rust** — Cargo-aware: a `Package` tier (one per `Cargo.toml`) over a `Crate` tier (one per
   build target — lib/bin/test/example/bench), `Project`-`[:HAS_PACKAGE]`→`Package`-`[:HAS_TARGET]`→
   `Crate`. The **crate is the scope root** (crate-derived from the file's `src/` layout), so two
   crates in a workspace keep identically-named items distinct. A `Module` tier hangs under each
-  crate; methods live in impl blocks re-attached to their type; `IMPLEMENTS` (impl Trait for T) and
+  crate, and a file module's items are scoped under its path-derived module
+  (`src/runtime/functions/agg.rs` is `{crate}/module/runtime.functions.agg`; `lib.rs`, `main.rs` and
+  `src/bin/*.rs` stay at the crate root), so same-named functions in different files are separate nodes; methods live in impl blocks re-attached to their type; `IMPLEMENTS` (impl Trait for T) and
   `EXTENDS` (supertraits); `HAS_VARIANT` for enums; `Package`-`[:DEPENDS_ON]`→`Package` for a
   crate-to-crate dependency (from `[dependencies]`).
 - **PHP** — Java's structural sibling: `Namespace` → `Class`/`Interface`/`Trait`/`Enum`,
@@ -186,6 +240,17 @@ shape — but all use `Function`/`Method` for callables, `CALLS` with `resolutio
   **FQCN**, never the Gradle module name), so the `Module` carries no linkage key and heals nothing —
   cross-repo linkage stays FQCN-based (`extern://java/<fqcn>#<member>`). Kotlin adds top-level
   `Function`s/`Field`s (`HAS_FUNCTION`).
+- **Lean 4** — one node per declaration, labelled by what it is: `Theorem` (theorem, lemma, axiom),
+  `Function` (def, abbrev, instance, opaque), `Struct`, `Class`, `Inductive`; a `Module` per file
+  (`IMPORTS` between project modules), and a `Namespace` per name prefix (`Tree.insert` is in `Tree`),
+  chained from the Project by `HAS_NAMESPACE` / `HAS_SUBNAMESPACE`; a declaration sits in both its
+  Module and its Namespace. A use of another declaration is `CALLS` (to a theorem or function) or
+  `DEPENDS_ON` (to a type). Ids keep Lean's case-sensitive full names; a private declaration's id
+  includes its module, and its Lake project when that isn't the repository root
+  (`lean://p/decl/Core::Main/private/helper`), since two projects may each have a module `Main`. A file `DEFINES` its module, declarations and namespaces (the authored-shared
+  incremental resync's ownership handle). The fast pass is a line scanner and resyncs incrementally;
+  the optional deep pass builds each Lake project and reads Lean's own proof terms (`resolution:
+  "resolved"` for the modules Lean exported; a module that didn't build keeps the fast pass's `"name"`).
 - **C# / C / C++** — class/namespace models; `EXTENDS`/`IMPLEMENTS`/`DEPENDS_ON`;
   C uses `DEFINES`/`DECLARES`/`INCLUDES`/`REFERENCES`.
 - **Python** — two-phase: stdlib `ast` fast pass, then a Jedi deep pass (inferred types,

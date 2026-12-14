@@ -38,6 +38,9 @@ class RawCall:
     or the last segment of a chain ("store" for `self.store.m()`). None for a bare call `foo()` /
     a construction `Foo(...)` (resolved by name against functions then types), or a receiver too
     complex to name (a call chain, a subscript, ...)."""
+    lines: list[int] = field(default_factory=list)
+    """1-based line of the callee identifier at every call site with this (name, receiver) -- one RawCall
+    stands for all of them (unordered; resolution sorts them): the CALLS edge's `lines` call-site evidence."""
 
 
 @dataclass
@@ -80,7 +83,7 @@ class RawEnumMember:
 
 @dataclass
 class RawType:
-    kind: str  # "Class" | "Struct" | "Enum" | "Protocol"
+    kind: str  # "Class" | "Struct" | "Enum" | "Interface"
     name: str
     accessibility: str = "internal"
     modifiers: list[str] = field(default_factory=list)
@@ -89,8 +92,8 @@ class RawType:
     inherits: list[str] = field(default_factory=list)
     """The comma-separated inheritance clause names, in source order (`class Dog: Animal, Named`
     -> ["Animal", "Named"]). resolution.py splits these into EXTENDS (a resolved project Class,
-    or -- for a protocol -- a resolved project Protocol) vs IMPLEMENTS (a resolved project
-    Protocol on a class/struct/enum), by the resolved target's kind; an enum's raw-value type
+    or -- for a protocol -- a resolved project Interface) vs IMPLEMENTS (a resolved project
+    Interface on a class/struct/enum), by the resolved target's kind; an enum's raw-value type
     (`enum E: String`) also lands here and simply resolves to nothing."""
     methods: list[RawFunction] = field(default_factory=list)  # incl. initializers (kind == "INITIALIZER")
     properties: list[RawProperty] = field(default_factory=list)

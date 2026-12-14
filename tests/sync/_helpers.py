@@ -103,11 +103,13 @@ def lang_report(report, lang: str):
 
 # ── graph dump + comparison ──────────────────────────────────────────────────────────
 def dump(graph, id_prefix: str = "") -> tuple[dict, dict]:
-    """(nodes, edges) as plain dicts, `_fingerprint` stripped, optionally scoped to ids under
+    """(nodes, edges) as plain dicts, cache bookkeeping stripped, optionally scoped to ids under
     `id_prefix` (for per-project isolation checks). Order-independent (keyed by label+id /
     type+endpoints)."""
+    # Membership revisions track write history, not the graph at the target commit.
+    node_cache_fields = {"_fingerprint", "_embedding_member_rev"}
     nodes = {
-        (label, nid): {k: v for k, v in props.items() if k != "_fingerprint"}
+        (label, nid): {k: v for k, v in props.items() if k not in node_cache_fields}
         for label, nid, props in graph.ro_query(
             "MATCH (n) WHERE n.id STARTS WITH $p RETURN labels(n)[0], n.id, properties(n)",
             {"p": id_prefix},
@@ -169,7 +171,7 @@ def drop(*graphs) -> None:
 
 
 # ── differential delta-sync harness ───────────────────────────────────────────────────
-def walk_and_assert(conn, repo: GitRepo, cache_root: Path, refs, *, project: str, label: str = ""):
+def walk_and_assert(conn, repo: GitRepo, cache_root: Path, refs, *, project: str, label: str = "", check_hop=None):
     """Drive ONE incremental graph through `refs` in order; at every hop assert it is
     node-for-node / edge-for-edge equal to a *fresh full* ingest at that same ref.
 
@@ -179,7 +181,8 @@ def walk_and_assert(conn, repo: GitRepo, cache_root: Path, refs, *, project: str
     behind on a backward switch (a stale node/edge the delta failed to remove) fails here.
 
     Returns the per-hop incremental RepoIngestReport list so callers can also assert the
-    incremental path was actually taken (how little re-parsed).
+    incremental path was actually taken (how little re-parsed). An optional
+    `check_hop(graph, ref)` checks specific graph properties beyond parity.
 
     IMPORTANT: every ref in `refs` must be syntactically valid in every language. The
     last-known-good behaviour on broken files deliberately makes delta != full at a broken
@@ -201,6 +204,8 @@ def walk_and_assert(conn, repo: GitRepo, cache_root: Path, refs, *, project: str
                 finally:
                     drop(full)
             assert_graphs_equal(expected[ref], dump(incr), f"{label} hop {i} → {str(ref)[:12]}")
+            if check_hop is not None:
+                check_hop(incr, ref)
     finally:
         drop(incr)
     return reports
