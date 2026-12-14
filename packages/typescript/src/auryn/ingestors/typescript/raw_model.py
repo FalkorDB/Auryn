@@ -176,6 +176,7 @@ class RawImport:
     kind: str  # "named" | "default" | "namespace" | "side_effect" | "reexport"
     names: list[str] = field(default_factory=list)  # imported/re-exported local names
     line_start: int = 0
+    renamed: dict[str, str] = field(default_factory=dict)  # local name -> exported name, for `{ A as B }`
 
 
 @dataclass

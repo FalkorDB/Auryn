@@ -42,9 +42,11 @@ and silently gate out every nonzero-column call, so reparse is mandatory. v5: JS
 recorded as calls (RawCall.is_jsx) and RawFile gained `module_calls` -- a v4 pickle would silently
 miss every component usage and module-scope call. v6: RawCall gained `member_callee` (chained/
 subscript callees must not pass as bare at module scope) -- a v5 pickle would deserialize it
-absent and crash module-scope resolution. v10: namespace bodies are extracted and their
-members carry `namespace` (part of their ids) -- an older pickle would miss every namespace member. (v8 and
-v9 are left to concurrent TS parser changes, so no two of them share a cache dir whatever the merge order.)"""
+absent and crash module-scope resolution. v8: RawImport gained `renamed` (`{ A as B }` -> the exported
+name) and a qualified heritage name (`mod.Base`) is no longer reduced to its qualifier -- a v7 pickle
+would lack the attribute and keep the wrong base name. v10: namespace bodies are extracted and their
+members carry `namespace` (part of their ids) -- an older pickle would miss every namespace member. (v9
+is left to a concurrent TS parser change, so no two of them share a cache dir whatever the merge order.)"""
 
 logger = logging.getLogger(__name__)
 

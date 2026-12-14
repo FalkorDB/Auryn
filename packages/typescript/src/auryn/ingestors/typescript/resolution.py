@@ -57,6 +57,8 @@ class _Scope:
     ns_syms: dict = field(default_factory=dict)
     callables: list = field(default_factory=list)  # _Callable, filled during emission
     emitted_externs: set = field(default_factory=set)  # placeholder ids emitted this pass (ADR 0004)
+    type_ids: dict[str, str] = field(default_factory=dict)  # every type id -> its label, ambiguous names too
+    # (type_index keeps only unambiguous names; _resolve_type finds an imported / same-file type by its id)
     registrations: dict = field(default_factory=dict)  # registrar Module id -> [encoded handler_registrations
     # entries] (handlers that module WIRES via `addService(desc, {m: fn})`); stamped on the Module node
 
@@ -169,6 +171,7 @@ def _build_scope(files, module_ids, proj_id, seed: GraphIndex | None = None) -> 
         methods_of_class=methods_of_class,
         class_counts={n: len(v) for n, v in class_by_name.items()},
         ns_syms=dict(ns_syms),
+        type_ids={nid: label for v in type_index.values() for label, nid in v},
         registrations=registrations,
     )
 
@@ -260,6 +263,7 @@ def build_plan(file_refs, load_fn, proj_id: str) -> StreamPlan:
         methods_of_class=methods_of_class,
         class_counts={n: len(v) for n, v in class_by_name.items()},
         ns_syms=dict(ns_syms),
+        type_ids={nid: label for v in type_index.values() for label, nid in v},
         registrations=_resolve_registrations(raw_regs, method_index, func_index),
     )
     return StreamPlan(scope=scope, file_refs=file_refs, broken=sorted(broken))
@@ -295,6 +299,14 @@ def emit_streaming(plan: StreamPlan, load_fn, proj_id: str):
         del rf, buf
 
 
+def _overlay_name(call) -> str:
+    """The name of the callable the fast pass targets at a call site -- what the deep overlay retires a fast
+    edge by (`CallableLocation.call_cols`). `new X()` targets X's `constructor`, not a callable named `X`, so
+    a wrong constructor guess (`import {Real as Foo}` beside an unrelated project class `Foo`) is retired
+    once SCIP identifies the call."""
+    return "constructor" if call.is_new else call.name
+
+
 def callable_locations(files, proj_id: str):
     """Every project callable's SCIP-join location (graph id, file, 1-based line span, name, called
     names) -- the bridge the deep (scip-typescript / SCIP) pass needs. Reuses the SAME id builders as
@@ -317,7 +329,7 @@ def callable_locations(files, proj_id: str):
                 ids.function_id(mid, ids.qualified(fn), _param_names(fn)), "Function", rel,
                 fn.line_start, fn.line_end, fn.name, frozenset(c.name for c in fn.calls),
                 frozenset((c.name, c.line) for c in fn.calls),
-                frozenset((c.line, c.col, c.name) for c in fn.calls)))
+                frozenset((c.line, c.col, _overlay_name(c)) for c in fn.calls)))
         for c in rf.classes:
             cid = ids.class_id(mid, ids.qualified(c))
             for m in c.methods:
@@ -325,7 +337,7 @@ def callable_locations(files, proj_id: str):
                     ids.method_id(cid, m.name, _param_names(m)), "Method", rel,
                     m.line_start, m.line_end, m.name, frozenset(cc.name for cc in m.calls),
                     frozenset((cc.name, cc.line) for cc in m.calls),
-                    frozenset((cc.line, cc.col, cc.name) for cc in m.calls)))
+                    frozenset((cc.line, cc.col, _overlay_name(cc)) for cc in m.calls)))
         for it in rf.interfaces:
             iid = ids.interface_id(mid, ids.qualified(it))
             for m in it.methods:
@@ -352,7 +364,7 @@ def _emit_classes(files, scope: _Scope, items: list) -> None:
                 **_loc(rf.path, c.line_start, c.line_end),
             }))
             items.append(GraphEdge("HAS_TYPE", "Module", {"id": mid}, "Class", {"id": cid}))
-            _emit_heritage(c, cid, "Class", scope, items, ctx)
+            _emit_heritage(c, cid, "Class", rf, mid, scope, items, ctx)
             _emit_properties(c.properties, cid, "Class", rf, scope, items, ctx)
             for m in c.methods:
                 _emit_method(m, cid, c.name, rf, scope, items, ctx=ctx, owner_qual=qn)
@@ -372,7 +384,7 @@ def _emit_interfaces(files, scope: _Scope, items: list) -> None:
                 "source": it.source, "doc": it.doc, **_loc(rf.path, it.line_start, it.line_end),
             }))
             items.append(GraphEdge("HAS_TYPE", "Module", {"id": mid}, "Interface", {"id": iid}))
-            _emit_heritage(it, iid, "Interface", scope, items, ctx)
+            _emit_heritage(it, iid, "Interface", rf, mid, scope, items, ctx)
             _emit_properties(it.properties, iid, "Interface", rf, scope, items, ctx)
             for m in it.methods:  # method_signature -- no body, so no CALLS
                 _emit_method(m, iid, it.name, rf, scope, items, owner_is_interface=True, ctx=ctx, owner_qual=qn)
@@ -592,15 +604,17 @@ def _emit_calls(scope: _Scope, items: list) -> None:
 
 # -- shared member emission ---------------------------------------------------------------
 
-def _emit_heritage(decl, owner_id: str, owner_label: str, scope: _Scope, items: list, ctx=None) -> None:
+def _emit_heritage(decl, owner_id: str, owner_label: str, rf, mid: str, scope: _Scope, items: list,
+                   ctx=None) -> None:
     for base in decl.extends:
-        hit = _type_hit(base, scope, ctx)
+        hit = _resolve_type(base, rf, mid, scope, ("Class", "Interface") if owner_label == "Class"
+                            else ("Interface", "Class"), ctx)
         if hit is not None and hit[1] != owner_id:
             # class extends class; interface extends interface
             items.append(GraphEdge("EXTENDS", owner_label, {"id": owner_id}, hit[0], {"id": hit[1]}, _NAME))
     implements = getattr(decl, "implements", [])
     for iface in implements:
-        hit = _type_hit(iface, scope, ctx)
+        hit = _resolve_type(iface, rf, mid, scope, ("Interface",), ctx)
         if hit is not None and hit[0] == "Interface":
             items.append(GraphEdge("IMPLEMENTS", owner_label, {"id": owner_id}, "Interface", {"id": hit[1]}, _NAME))
 
@@ -809,6 +823,46 @@ def _receiver_types(callable_obj, enclosing_class: str | None) -> dict[str, str]
         if p.name and p.type_refs:
             out[p.name] = p.type_refs[0]
     return out
+
+
+_TYPE_ID_MAKERS = {"Class": ids.class_id, "Interface": ids.interface_id}
+
+
+def _resolve_type(name: str, rf, mid: str, scope: _Scope, labels=("Class", "Interface"), ctx=None):
+    """A type name as written in `rf` -> (label, id): inside a namespace, the type of that name declared in
+    the innermost enclosing namespace that has one (`_ns_lookup`, as `_type_hit` scopes it); else the type
+    of that name declared at the top level of this file, else
+    the one this file imports under that name (by its exported name: `{ Real as Base }` -> `Real`), else
+    the project's only type of that name -- except for an aliased import the resolver can't follow (a
+    package), whose binding is no project type. The by-name fallback alone misses every common base name
+    (`extends Disposable` when several modules declare a `Disposable`). `labels` is the probe order:
+    `implements` wants the Interface of a merged `class X` + `interface X`, `extends` the Class."""
+    local = _ns_lookup(scope, ctx, name, labels)
+    if local is not None:
+        for label in labels:  # probe order picks within a merged `class X` + `interface X`
+            hits = [h for h in local if h[0] == label]
+            if hits:
+                return hits[0] if len(hits) == 1 else None
+        return None
+    probes = [(mid, name)]
+    fallback: str | None = name
+    for imp in rf.imports:
+        if name in imp.names and imp.kind in ("named", "default"):
+            exported = getattr(imp, "renamed", {}).get(name, name)
+            target = _resolve_import(imp.module, rf.path, scope.module_by_key)
+            if target is not None:
+                probes.append((target, exported))
+                fallback = exported
+            elif exported != name:
+                # `{ Real as Base } from "pkg"` (or a path the resolver can't follow): the binding is the
+                # package's `Real`, so neither a project `Real` nor a project `Base` is it -- no edge.
+                fallback = None
+    for m, nm in probes:
+        for label in labels:
+            tid = _TYPE_ID_MAKERS[label](m, nm)
+            if scope.type_ids.get(tid) == label:
+                return (label, tid)
+    return scope.type_index.get(fallback) if fallback is not None else None
 
 
 # -- module resolution --------------------------------------------------------------------

@@ -103,6 +103,41 @@ def test_namespace_members_are_callables_the_deep_pass_resolves():
             ("a.ts.func.Ev.twice(x)", "a.ts.func.Ev.signal(x)")} <= pairs
 
 
+def test_new_expression_resolves_to_the_constructor():
+    # scip-typescript names a constructor `<constructor>` and points `new Foo(1)` at it; the fast pass names
+    # the method `constructor`. The two must match, else the call counts as external and gets no deep edge.
+    # `new Bar()` (no explicit constructor) checks that an implicit constructor is not counted either. Fixture: fixtures/tsctor_src, indexed with `scip-typescript index` into fixtures/tsctor.scip.
+    src = _FIX / "tsctor_src" / "src"
+    files = [parse_source((src / f).read_bytes(), f"src/{f}") for f in ("a.ts", "b.ts")]
+    locs = resolution.callable_locations(files, project_id("p"))
+    deep = resolve_calls((_FIX / "tsctor.scip").read_bytes(), locs, require_call_site=True, emit_self_calls=True)
+    pairs = {(e.from_key["id"].rsplit("/", 1)[-1], e.to_key["id"].rsplit("/", 1)[-1]) for e in deep.edges}
+    assert ("b.ts.func.make()", "a.ts.class.Foo.method.constructor(x)") in pairs
+    assert ("b.ts.func.make()", "a.ts.class.Foo.method.m()") in pairs
+    assert deep.metrics["external"] == 0  # `new Bar()` has no constructor: a type reference, not counted
+
+
+def test_overlay_retires_a_wrong_fast_constructor_guess():
+    # d.ts: `import {Real as Foo} from './c'; new Foo(2)`. The fast pass resolves `new Foo` by class name and
+    # guesses the unrelated project class Foo (a.ts); SCIP ties the call to Real's constructor. The overlay
+    # drops a fast edge by its TARGET's name (`constructor`), so the call site must report that name -- else
+    # the wrong guess survives beside the deep edge.
+    from auryn.core.deep_sync import is_name_calls_edge, should_drop_name_edge
+
+    src = _FIX / "tsctor_src" / "src"
+    files = [parse_source((src / f).read_bytes(), f"src/{f}") for f in ("a.ts", "b.ts", "c.ts", "d.ts")]
+    proj = project_id("p")
+    locs = resolution.callable_locations(files, proj)
+    deep = resolve_calls((_FIX / "tsctor.scip").read_bytes(), locs, require_call_site=True, emit_self_calls=True)
+    tail = lambda e: (e.from_key["id"].rsplit("/", 1)[-1], e.to_key["id"].rsplit("/", 1)[-1])  # noqa: E731
+    assert ("d.ts.func.build()", "c.ts.class.Real.method.constructor(n)") in {tail(e) for e in deep.edges}
+    loc_by_id = {loc.id: loc for loc in locs}
+    fast = [it for it in resolution.resolve(files, proj) if is_name_calls_edge(it)]
+    kept = {tail(e) for e in fast if not should_drop_name_edge(e, deep, loc_by_id)}
+    assert not any(frm == "d.ts.func.build()" for frm, _ in kept), kept  # the wrong a.ts Foo guess is retired
+    assert ("b.ts.func.make()", "a.ts.class.Foo.method.constructor(x)") not in kept  # replaced by its deep edge
+
+
 # -- callable_locations parity (deep edges must land on the fast pass's node ids) ----------------
 
 def test_callable_locations_match_resolution_node_ids():

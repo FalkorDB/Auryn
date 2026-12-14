@@ -203,17 +203,20 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         return " ".join(raw.split()), collect_type_refs(type_annotation_node)
 
     def simple_type_name(node) -> str | None:
-        """The bare name a heritage/type node denotes: `Base` for `Base`, `Base<T>`, or
-        `mod.Base`; None if it names nothing simple."""
+        """The bare name a heritage node denotes: `Base` for `Base`, `(Base)` or `Base<T>`. None for anything
+        else -- a qualified `mod.Base` / `Base.Nested` or a mixin call `Mixin(Base)`: resolution matches a
+        bare name in this file, its imports or the project, and the qualifier's (or the inner) name would
+        link the wrong type. No edge rather than a wrong one."""
         if node is None:
             return None
         if node.type in ("type_identifier", "identifier"):
             return txt(node)
         if node.type == "generic_type":
             return simple_type_name(field(node, "name"))
-        if node.type in ("member_expression", "nested_type_identifier"):
-            return simple_type_name(field(node, "property")) or _first_type_identifier(node)
-        return _first_type_identifier(node)
+        if node.type == "parenthesized_expression":  # `extends (Base)` is still the bare `Base`
+            inner = [c for c in node.named_children if c.type != "comment"]
+            return simple_type_name(inner[0]) if len(inner) == 1 else None
+        return None
 
     def _first_type_identifier(node) -> str | None:
         stack = [node]
@@ -785,6 +788,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             return RawImport(module=src, kind="side_effect", line_start=lines(node)[0])
         names: list[str] = []
         kind = "named"
+        renamed: dict[str, str] = {}
         for c in clause.children:
             if c.type == "identifier":  # default import
                 kind = "default" if not names else kind
@@ -797,7 +801,9 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                     if spec.type == "import_specifier":
                         alias = field(spec, "alias")
                         names.append(txt(alias) if alias is not None else txt(field(spec, "name")))
-        return RawImport(module=src, kind=kind, names=names, line_start=lines(node)[0])
+                        if alias is not None:
+                            renamed[txt(alias)] = txt(field(spec, "name"))
+        return RawImport(module=src, kind=kind, names=names, line_start=lines(node)[0], renamed=renamed)
 
     def reexport_from(node) -> RawImport | None:
         """`export { A } from "m"` / `export * from "m"` -- a Module->Module dependency."""
