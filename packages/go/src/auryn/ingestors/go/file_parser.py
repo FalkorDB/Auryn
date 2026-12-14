@@ -455,7 +455,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             return simple_type_name(fieldn(rhs, "type"))
         return None
 
-    def collect_calls(body, param_names, type_names, value_names, deferred_generic_sites):
+    def collect_calls(body, param_names, type_names, value_names, deferred_generic_sites, bound=None):
         """(calls, construct_refs, call_sites, routes, local_vars, subrouters, router_forwards) from a function/method
         body (`param_names` = this body's parameter names, for router-forward capture). A selector call keeps its
         operand identifier as the receiver; construction (`T{}`, `&T{}`, `new(T)`) yields type refs, not
@@ -489,6 +489,8 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 if nm and nm != "_":
                     cur_values.add(nm)
                     cur_types.discard(nm)
+                    if bound is not None:  # also the body's OWN bindings, function-wide (RawFunction.local_values)
+                        bound.add(nm)
 
         def bind_type(name: str, cur_types: set[str], cur_values: set[str]) -> None:
             if name and name != "_":
@@ -761,10 +763,15 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         value_names.update(p.name for p in parameters(result) if p.name)
         if receiver is not None:
             value_names.add(receiver.name)
+        # The function's OWN bindings (RawFunction.local_values): receiver, params, named results, plus
+        # every binding in its body (collect_calls adds those) -- even one that reuses a package var's name.
+        bound = set(param_names) | {p.name for p in parameters(result) if p.name}
+        if receiver is not None and receiver.name:
+            bound.add(receiver.name)
         deferred_generic_sites: list[tuple[str, int, str]] = []
         calls, construct_refs, call_sites, routes, local_vars, subrouters, router_forwards = collect_calls(
             fieldn(node, "body"), param_names, package_types | type_param_names(node), value_names,
-            deferred_generic_sites)
+            deferred_generic_sites, bound)
         ls, le = lines(node)
         refs = signature_refs(fieldn(node, "parameters"), result)
         refs.extend(construct_refs)
@@ -779,6 +786,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             subrouters=subrouters,
             router_forwards=router_forwards,
             local_vars=local_vars,
+            local_values=frozenset(bound),
             call_sites=call_sites,
             deferred_generic_sites=deferred_generic_sites,
             source=txt(node),

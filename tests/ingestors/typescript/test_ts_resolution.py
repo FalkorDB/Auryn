@@ -337,3 +337,22 @@ def test_a_bare_name_reaches_a_namespace_member_only_from_inside_its_namespace()
         ("src/a.ts.func.Hidden.Inner.deep()", "src/a.ts.func.Hidden.parseInt(v)"),
         ("src/a.ts.func.outside()", "src/a.ts.func.shadow()"),
     }  # no edge from module scope, `outside`, or b.ts to Hidden.parseInt / Hidden.Box
+
+
+def test_esm_js_specifier_resolves_to_the_ts_source():
+    # ESM-style TS names the emitted file: `from "./util.js"` for util.ts (VS Code, NodeNext projects).
+    _, edges = _resolve({
+        "src/index.ts": ('import { y } from "./util.js";\nimport { C } from "./c.jsx";\n'
+                         'import { D } from "./d.jsx";\nimport { j } from "./both.js";'),
+        "src/util.ts": "export function y() {}",
+        "src/c.tsx": "export class C {}",
+        "src/d.d.ts": "export declare class D {}",
+        "src/both.js": "export function j() {}",
+        "src/both.ts": "export function j() {}",
+    })
+    imports = _edges(edges, "IMPORTS")
+    assert ("src/index.ts", "src/util.ts") in imports
+    assert ("src/index.ts", "src/c.tsx") in imports
+    assert ("src/index.ts", "src/d.d.ts") in imports  # `.jsx` -> its declaration file
+    assert ("src/index.ts", "src/both.js") in imports  # a real `.js` file still wins
+    assert ("src/index.ts", "src/both.ts") not in imports
