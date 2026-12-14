@@ -439,8 +439,18 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         name: str, kind: str | None = None, limit: int = 20, include_tests: bool = False,
         budget: int = compact.DEFAULT_BUDGET, format: str | None = None, graph: str | None = None,
     ) -> Any:
-        """Find symbols by name (substring; exact names first), optionally by `kind` (Function, Method, Class, ...). Text: `L<line>  name(signature)` under each file; `format="json"` adds ids and line ranges. For meaning, use search_code."""
+        """Find symbols by name (substring; exact names first), optionally by `kind` (Function, Method, Class, ..., any case). Text: `L<line>  name(signature)` under each file; `format="json"` adds ids and line ranges. For meaning, use search_code."""
         g, gname = _read_graph(graph)
+        if kind is not None:
+            resolved = gq.resolve_kind(g, kind)
+            if resolved is None:  # a kind this graph holds no nodes of (or a system label): say which it has
+                kinds = gq.node_kinds(g)
+                hint = (f"no node kind {kind!r} in this graph -- its kinds: {', '.join(kinds)}" if kinds
+                        else f"no node kind {kind!r}: this graph holds no nodes yet")
+                if _check_format(format):
+                    return _json({"graph": gname, "name": name, "kind": kind, "results": [], "hint": hint})
+                return hint
+            kind = resolved
         if _check_format(format):
             results, capped = gq.locate_nodes(g, kind, name, limit, include_tests=include_tests)
             hint = {"hint": gq.LOCATE_CAPPED_HINT} if capped else {}
