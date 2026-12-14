@@ -63,13 +63,13 @@ structural answer with ids and file paths, without pulling whole files into cont
 
 - **Structure, not similarity.** Follows real call/import/dependency edges. Results are exact and
   complete-by-construction — not the top-k nearest vectors.
-- **Every edge is sourced.** Relations are tagged `resolved`, `inferred`, `name` or `external`; types as
+- **Every call is sourced.** Call edges are tagged by provenance (e.g. `resolved`, `inferred`, `name`, `external`); types as
   `annotated`, `inferred`, or `unresolved`. The agent trusts the strong ones and tells you when it's guessing.
-- **17 languages, one graph.** Python, TypeScript/JavaScript, C#, Java, Kotlin, C, C++, CUDA, Go, Rust, PHP, Julia, Ruby, Swift, Bash, Lean 4 and PL/SQL, plus live SQL schemas — auto-detected
-  and ingested in a single pass.
+- **17 languages, one graph.** Python, TypeScript/JavaScript, C#, Java, Kotlin, C, C++, CUDA, Go, Rust, PHP, Julia, Ruby, Swift, Bash, Lean 4 and PL/SQL — auto-detected
+  and ingested in a single pass. Live SQL schemas are one more command (`auryn run sql`).
 - **Deep where it counts.** Real semantic analysis — Roslyn (C#, incl. DI resolution), Jedi (Python),
   rust-analyzer and SCIP indexers (Rust, TypeScript/JS, Go, Java, C++), Lean itself (`lake`), an ANTLR
-  PL/SQL grammar — not just syntax.
+  PL/SQL grammar — not just syntax. (Deep Java, C++ and Lean are opt-in.)
 - **Cross-tier tracing.** Follows a UI event into the controller and on into the database procedure it
   calls: **UI → C# → PL/SQL → tables**, one unbroken trace.
 - **A real graph database.** FalkorDB under the hood — run arbitrary read-only Cypher, scale to hundreds

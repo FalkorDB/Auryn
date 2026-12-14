@@ -17,7 +17,7 @@ cites* structure instead of grepping and guessing.
           ▼
  ┌──────────────────────┐   auto-detects each language present
  │  Language ingestors  │   17 languages (Python · TypeScript/JS · C# · Java · Go · Rust · C/C++ · Lean …) + SQL
- │  (tree-sitter +      │   fast structural pass, then a deeper semantic pass where available
+ │  (fast parsers +     │   fast structural pass, then a deeper semantic pass where available
  │   deep engines)      │
  └──────────┬───────────┘
             │  nodes (functions, classes, modules, tables, endpoints…)
@@ -43,13 +43,14 @@ cites* structure instead of grepping and guessing.
 ## The four parts
 
 **1. Language ingestors (extraction).** Each supported language has its own ingestor. They share a
-two-phase design: a **fast structural pass** with tree-sitter (definitions, imports, references —
-no build or SDK needed), then an optional **deep semantic pass** where a real analyzer exists:
+two-phase design: a **fast structural pass** with tree-sitter (Python's `ast`, Lean's line scanner)
+for definitions, imports, references — no build or SDK needed — then an optional **deep semantic pass** where a real analyzer exists:
 - **C#** → Roslyn: full semantic model with dependency-injection resolution (interface calls resolve
   to concrete implementations), real base-type kinds for `EXTENDS`/`IMPLEMENTS`.
 - **Python** → Jedi: inferred types and receiver-resolved calls.
 - **Rust, TypeScript/JS, Go, Java, C++** → rust-analyzer and SCIP indexers (scip-typescript, scip-go,
-  scip-java, scip-clang): compiler-resolved calls. Java and C++ run the build, so they are opt-in.
+  scip-java, scip-clang): compiler-resolved calls. Java runs the build and C++ runs Clang with the repo's
+  `compile_commands.json` flags, so both are opt-in.
 - **Lean 4** → `lake build` and Lean's own proof terms (opt-in).
 - **PL/SQL** → a vendored ANTLR grammar: `CALLS`/`READS`/`WRITES` parsed from procedure bodies.
 
@@ -77,7 +78,7 @@ connection between two symbols, a schema overview, and git-tracked project sync.
 ## What makes the graph trustworthy
 
 - **Provenance on every edge/type.** Call and inheritance edges carry `resolution`
-  (`resolved` | `inferred` | `name` | `external`); type properties carry `type_source`
+  (e.g. `resolved` | `inferred` | `name` | `external`); type properties carry `type_source`
   (`annotated` | `inferred` | `unresolved`). The agent is told to trust `resolved`/`annotated` over
   `inferred` — and to say so.
 - **Citations, not vibes.** Answers reference the node `id` and file path the graph returns.

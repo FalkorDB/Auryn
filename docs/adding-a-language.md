@@ -596,7 +596,9 @@ resolves interface-dispatch calls, fills inferred types, and re-tags `CALLS` edg
 (stdlib `ast` fast pass → Jedi deep pass) and how C# runs Roslyn behind the tree-sitter
 fallback. Go, Rust, TypeScript, Java and C++ run a SCIP indexer (scip-go, rust-analyzer,
 scip-typescript, scip-java, scip-clang) whose index the shared `core.scip_resolve` turns into
-`CALLS`; a new language with a SCIP indexer only adds a runner. PHP/Julia ship the fast pass only.
+`CALLS`; a new language with a SCIP indexer adds a runner plus the `CallableLocation`s (fast-pass
+ids and source ranges) that `resolve_calls` joins SCIP references to, wired into its `deep_sync`.
+PHP/Julia ship the fast pass only.
 **Ship the fast pass first** — it's independently valuable and the deep pass slots in
 without touching it.
 

@@ -74,7 +74,7 @@ without re-reading the file.
 |---|---|---|
 | `HAS_*` | container → contained | Structural backbone: `HAS_PACKAGE`, `HAS_TYPE`, `HAS_METHOD`, `HAS_PARAMETER`, `HAS_FIELD`, … |
 | `DEFINED_IN` | type → `File` | Provenance of where a type is declared. |
-| **`CALLS`** | callable → callable | **Always carries a `resolution` property** (see below), and `lines`: the sorted 1-based lines of its call sites (at most 20; `null` when the caller's id is defined in more than one file). Module-scope code with no enclosing callable (Python top-level statements, TS/JS top-level statements and test callbacks) calls from its `Module`. A TS/JS JSX element is a call of its component. |
+| **`CALLS`** | callable → callable | **Always carries a `resolution` property** (see below), and `lines`: the sorted 1-based lines of its call sites (at most 20; `null` when the caller's id is defined in more than one file, absent when the parser records no positions, e.g. the PL/SQL accelerator). Module-scope code with no enclosing callable (Python top-level statements, TS/JS top-level statements and test callbacks) calls from its `Module`. A TS/JS JSX element is a call of its component. |
 | **`EXTENDS`** | class→class, interface→interface | Inheritance. |
 | **`IMPLEMENTS`** | class → interface | Interface conformance. |
 | **`DEPENDS_ON`** | member → type | A type reference (parameter/return/field type, construction site). |
@@ -203,7 +203,7 @@ share the backbone above.
 
 Fast-pass ingestors (tree-sitter, except Python's `ast` and Lean's line scanner). Each models its language faithfully rather than forcing one
 shape — but all use `Function`/`Method` for callables, `CALLS` with `resolution`, and
-`Parameter.type`. Highlights of the language-specific parts:
+`Parameter.type` (Lean: `Function`/`Theorem` callables and no `Parameter` nodes). Highlights of the language-specific parts:
 
 - **Go** — go.mod aware: a `Module` tier (one per `go.mod`) over `Package`s keyed by **directory**
   (not the bare `package` clause name, so a workspace's many identically-named packages — every

@@ -62,7 +62,8 @@ Two families:
 - **`ingest` / `quickstart`** — the multi-language endpoint. Auto-detects and ingests **every
   supported language** under a source in one pass. This is how the file-based languages
   (Python, TypeScript/JS, C#, Java, Kotlin, C, C++, CUDA, Go, Rust, PHP, Julia, Ruby, Swift, Bash,
-  Lean 4, PL/SQL) are ingested — they have no standalone command; they're detected by file suffix.
+  Lean 4, PL/SQL) are ingested — detected by file suffix; only C# and PL/SQL also have a named
+  command (below).
 - **`run <ingestor>` / `git-sync <ingestor>`** — a single named ingestor, for sources that aren't
   just "a directory of files": live databases, an Oracle export, or when you want one language in
   isolation. Registered ingestors: `sql`, `oracle`, `oraschema`, `plsql`, `csharp` (`run`) and
@@ -85,8 +86,10 @@ ingest), e.g. `auryn ingest --graph-name system dir .`. The options of `dir` its
   `--force-hooks` runs the selected hooks even when nothing changed.
 - `--deep async|inline|background|off` — deep semantic pass for two-phase languages (Python via
   Jedi, C# via Roslyn, Rust via rust-analyzer, TypeScript/JS, Go, Java and C++ via SCIP indexers,
-  Lean via `lake`): `async` (default: return on the fast graph and deepen in a detached daemon;
-  an explicit `--host` falls back to `inline`), `inline` (fast then deep, synchronous),
+  Lean via `lake`; Java, C++ and Lean only with `AURYN_SCIP_JAVA` / `AURYN_SCIP_CLANG` /
+  `AURYN_LEAN_LAKE` set): `async` (default: return on the fast graph and deepen in a detached
+  daemon; an explicit `--host`, include/exclude filters or `--solution-name` fall back to
+  `inline`), `inline` (fast then deep, synchronous),
   `background` (an in-process thread, for long-lived processes only), `off` (fast structural
   only — much quicker; no .NET SDK needed for C#).
 - `--workers N` — parse-pool size (default: CPU count).
@@ -102,7 +105,8 @@ not executed. Invalid escape sequences in otherwise parseable Python files produ
 ### `ingest repo <repo_uri>`
 Like `ingest dir` but for a git repository — a remote URI is `git clone`d into the current
 directory first. Same `--project-name/--solution-name/--trigger/--include-*/--exclude-*/--deep/--workers`
-options, plus `--ref` (branch/tag/commit; default: the repo's default branch).
+options, plus `--ref` (branch/tag/commit; default: the repo's default branch). A local path is
+ingested at that ref, so `--deep async` runs inline.
 
 ### `quickstart [<path>]`
 Zero-setup: ingest `PATH` into an **embedded** FalkorDB and open the viewer — no server, no Docker.
@@ -214,9 +218,11 @@ would be deleted; `--yes` skips the prompt. (Cross-repo references into the remo
 placeholders rather than vanish — ADR 0004.)
 
 After an upgrade that changes the graph schema for a language (1.0.0 did for Rust), the first
-`ingest` or `sync` names each graph that needs rebuilding, once. Auryn never deletes or rebuilds a
-graph by itself: `forget` the repo (same connection flags; `--project <name>` in a shared graph),
-then ingest it again with the filters you used.
+`ingest` or `sync` on the configured backend names each graph that needs rebuilding, once (a
+`--host` DB is checked only until then). Auryn never deletes or rebuilds a graph by itself: `forget`
+the repo (same connection flags; `--project <name>` in a shared graph), then ingest it again with
+the same `--graph-name`, `--project-name`, `--trigger`, `--include-deps` and filters — `forget` drops
+the repo's registration, so none of them carry over.
 
 ### `stats`
 How an agent is using the code graph: MCP tool-call counts by operation, error rate, and result

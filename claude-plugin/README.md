@@ -65,7 +65,7 @@ This keeps your settings and Auryn's registrations with other agents. `auryn uni
 - **Code indexers already on your machine.** For more exact call links, indexing runs `scip-go`, `scip-typescript` and `rust-analyzer` if they are on your `PATH`. Some of them work like a build:
   - `rust-analyzer` runs the crate's build scripts (`build.rs`) and procedural macros, and Cargo can download the crate's dependencies from crates.io.
   - `scip-go` can download the module's dependencies through your Go proxy (proxy.golang.org by default). Auryn also sets `GOTOOLCHAIN=auto` unless you set it yourself, so Go can download the toolchain the module asks for. `GOTOOLCHAIN=local` stops that.
-  - `scip-java` and `scip-clang` run your project's build, so Auryn runs them only if you point `AURYN_SCIP_JAVA` or `AURYN_SCIP_CLANG` at them. For Lean, `lake build` builds the project's code the same way, so it runs only if you point `AURYN_LEAN_LAKE` at a `lake` binary.
+  - `scip-java` runs your project's build and `scip-clang` runs Clang with your `compile_commands.json` flags, so Auryn runs them only if you point `AURYN_SCIP_JAVA` or `AURYN_SCIP_CLANG` at them. For Lean, `lake build` builds the project's code the same way, so it runs only if you point `AURYN_LEAN_LAKE` at a `lake` binary.
   - If you index C# code and the .NET SDK is installed, Auryn builds its bundled Roslyn extractor once with `dotnet publish`, which downloads `Microsoft.CodeAnalysis.CSharp` from NuGet, and keeps the build in `~/.auryn`.
 
   All of these run in the background "deep" pass. To index without them, ask Claude to index the repository with `deep="off"`. Resyncs after a commit or save don't run the deep pass.

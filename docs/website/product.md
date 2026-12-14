@@ -26,9 +26,9 @@ over MCP.
   become edges you can traverse.
 - **Community** — a cluster the graph detects automatically; it usually corresponds to a real subsystem
   (a module, a feature area). The viewer can colour and name them.
-- **Provenance / confidence** — every relationship is tagged by how it was derived: `resolved` (a real
-  analyzer confirmed it), `inferred` (a best-effort guess), `name` (a name match from the fast pass), or
-  `external` (a symbol outside the repo). Types are similarly
+- **Provenance / confidence** — call and inheritance edges are tagged by how they were derived, e.g.
+  `resolved` (a real analyzer confirmed it), `inferred` (a best-effort guess), `name` (a name match from
+  the fast pass), or `external` (a symbol outside the repo). Types are similarly
   `annotated` / `inferred` / `unresolved`. Grounded answers over confident-sounding ones.
 - **Blast radius / impact** — everything reachable from a symbol across "uses" edges: what a change can
   affect.
@@ -42,7 +42,8 @@ over MCP.
 1. **Extract.** Language-specific ingestors parse your code. A fast tree-sitter pass gets structure with
    no build step; a deeper pass adds real semantics where an analyzer exists (Roslyn for C#, Jedi for
    Python, rust-analyzer and SCIP indexers for Rust/TypeScript/Go/Java/C++, `lake` for Lean, an ANTLR
-   grammar for PL/SQL). Auto-detects every supported language in one pass.
+   grammar for PL/SQL; Java, C++ and Lean only when opted in via `AURYN_SCIP_JAVA`, `AURYN_SCIP_CLANG`,
+   `AURYN_LEAN_LAKE`). Auto-detects every supported language in one pass.
 2. **Store.** Nodes and edges are written to FalkorDB with idempotent `MERGE`s. One graph per repo. Re-run
    it and only the delta changes.
 3. **Serve.** An MCP server exposes curated, read-only graph tools to your agent; a web viewer exposes the

@@ -118,7 +118,7 @@ you're not using it; after a reboot the first query cold-starts it (~1s) from th
 
 ## MCP tools (what the agent gets)
 
-A curated, bounded, **read-only** tool set over one graph (plus two write tools to build it). Every query
+A curated, bounded, **read-only** tool set over one graph (plus a write tool to build it). Every query
 tool goes through `GRAPH.RO_QUERY`, so it's structurally incapable of mutating the graph.
 
 | Tool | Purpose |
@@ -146,7 +146,7 @@ Auto-detected and ingested in a single pass:
 
 | Language | Fast pass | Deep pass |
 |---|---|---|
-| **Python** | tree-sitter | Jedi (inferred types, receiver-resolved calls) |
+| **Python** | stdlib `ast` | Jedi (inferred types, receiver-resolved calls) |
 | **TypeScript / JavaScript** | tree-sitter (whole JS/TS family, dialect-tagged) | scip-typescript |
 | **C#** | tree-sitter | Roslyn (semantic model + DI resolution; needs .NET SDK) |
 | **Java** | tree-sitter | scip-java (opt-in: runs the build) |
@@ -184,7 +184,7 @@ Representative labels and relationships (varies by language):
 
 ```
 (Module|Package|Namespace)-[:HAS_*]->(Function|Class|Method|…)
-(Function|Method)-[:CALLS]->(Function|Method)        # resolution: resolved|inferred|name|external
+(Function|Method)-[:CALLS]->(Function|Method)        # resolution, e.g. resolved|inferred|name|external
 (Class)-[:EXTENDS]->(Class)   (Class)-[:IMPLEMENTS]->(Interface)
 (Method|Field)-[:DEPENDS_ON]->(Type)
 (Procedure|Function)-[:READS|WRITES]->(Table)          # WRITES carries INSERT|UPDATE|DELETE
