@@ -58,7 +58,7 @@ class _NS:
     parent_qualified: str
     superclasses: list[str] = field(default_factory=list)
     includes: list = field(default_factory=list)  # RawInclude
-    methods: list = field(default_factory=list)  # (RawMethod,)
+    methods: list = field(default_factory=list)  # (RawMethod, file_id of the file declaring it)
     fields: list = field(default_factory=list)  # RawField
     consts: list = field(default_factory=list)  # RawConst
 
@@ -70,16 +70,19 @@ class _Callable:
     scope_id: str  # owning ns_id (Method) or project_id (Function)
     owner: _NS | None
     raw: RawMethod
+    file_path: str = ""  # the file declaring it: a reopened class's methods are in several files
 
 
 def resolve(raw_files, project_id: str) -> Iterator[GraphNode | GraphEdge]:
     # -- files -----------------------------------------------------------------------------
     file_ids: dict[str, str] = {}
     norm_index: dict[str, str] = {}  # normalized rel path -> file_id (for require resolution)
+    path_of: dict[str, str] = {}  # file_id -> its normalized rel path
     for rf in raw_files:
         fid = ids.file_id(project_id, rf.path)
         file_ids[rf.path] = fid
         norm_index[_norm(rf.path)] = fid
+        path_of[fid] = _norm(rf.path)
         yield GraphNode("File", {"id": fid}, {"name": _basename(rf.path), "path": _norm(rf.path)})
         yield GraphEdge("HAS_FILE", "Project", {"id": project_id}, "File", {"id": fid})
 
@@ -107,14 +110,14 @@ def resolve(raw_files, project_id: str) -> Iterator[GraphNode | GraphEdge]:
             if m.kind != "FUNCTION":
                 continue
             fid = ids.function_id(project_id, m.name, [p.name for p in m.parameters])
-            callables.append(_Callable(fid, "Function", project_id, None, m))
+            callables.append(_Callable(fid, "Function", project_id, None, m, _norm(rf.path)))
             function_index[m.name].append(fid)
 
     for ns_id in order:
         ns = registry[ns_id]
-        for m in ns.methods:
+        for m, file_id in ns.methods:
             mid = ids.method_id(ns_id, m.name, [p.name for p in m.parameters], m.is_singleton)
-            callables.append(_Callable(mid, "Method", ns_id, ns, m))
+            callables.append(_Callable(mid, "Method", ns_id, ns, m, path_of[file_id]))
             method_map[ns_id][m.name].append((mid, m.is_singleton))
 
     ancestors = _build_ancestors(order, registry, by_qualified, by_simple)
@@ -184,7 +187,7 @@ def _merge_ns(rm: RawModule, label: str, project_id: str, parent_qualified: str,
     if rm.superclass:
         ns.superclasses.append(rm.superclass)
     ns.includes.extend(rm.includes)
-    ns.methods.extend(rm.methods)
+    ns.methods.extend((m, file_id) for m in rm.methods)
     ns.fields.extend(rm.fields)
     ns.consts.extend(rm.consts)
     _collect(rm, project_id, qualified, file_id, registry, order)
@@ -282,6 +285,7 @@ def _emit_callable(cal: _Callable, project_id: str) -> Iterator[GraphNode | Grap
         "doc": m.doc,
         "line_start": m.line_start,
         "line_end": m.line_end,
+        "file_path": cal.file_path,  # the file its lines are in (its class may be reopened elsewhere)
     }
     linkage = _linkage(cal)
     if linkage is not None:

@@ -80,6 +80,16 @@ def test_parse_a_removed_sql_comment_is_a_body_line():
     changed, deleted = parse_unified_diff(diff)
     assert changed == {"q.sql": [(2, 2)], "r.sql": [(1, 1)]} and deleted == []
 
+
+@pytest.mark.parametrize("sep", ["\f", "\u2028", "\x1c", "\r"])
+def test_parse_splits_a_diff_on_newlines_only(sep):
+    """Review (#816): git counts a hunk's lines by LF alone. `splitlines()` also broke an added
+    line at a form feed or a U+2028 in it, and the extra piece ended the hunk before its last line,
+    so line 3 below was lost. A CRLF-saved diff still parses, its CRs dropped."""
+    diff = f"--- a/m.py\n+++ b/m.py\n@@ -2,2 +2,2 @@\n-a\n-b\n+x = '{sep}'\n+y = 1\n"
+    assert parse_unified_diff(diff)[0] == {"m.py": [(2, 3)]}
+    assert parse_unified_diff(diff.replace("\n", "\r\n"))[0] == {"m.py": [(2, 3)]}
+
 def test_git_diff_never_runs_a_ref_as_an_option(tmp_path, monkeypatch):
     """`base` / `head` arrive from the caller; one that starts with `-` must fail as a bad
     revision, not run as a git option (`--output=<file>` would write that file). It is refused
@@ -591,3 +601,97 @@ def test_impact_of_diff_maps_a_nested_type_method(tmp_path):
     report = impact_of_diff(g, {"m.py": [(6, 6)]})
     assert [s["name"] for s in report["changed_symbols"]] == ["work"]
     assert report["impact"]["direct_callers"] == ["run"]
+
+
+def test_impact_of_diff_keeps_a_known_repos_path_out_of_other_repos(tmp_path):
+    """Review (#816): with `repo` a folder a project was indexed from, a path that project lacks (a
+    new file, or one not indexed yet) fell back to another repo that has that path, and its symbols
+    were reported as the change. It is unmapped; a repo no project comes from still falls back."""
+    g = _seeded(tmp_path, (
+        "CREATE (:Project {id:'python://alpha', name:'alpha', repo_uri:'/w/alpha'}),"
+        "(:Project {id:'python://beta', name:'beta', repo_uri:'/w/beta'}),"
+        "(ma:Module {id:'python://alpha/module/src.old', file_path:'src/old.py'}),"
+        "(mb:Module {id:'python://beta/module/src.app', file_path:'src/app.py'}),"
+        "(fb:Function {id:'python://beta/module/src.app.func.run()', name:'run_beta', line_start:1, line_end:5}) "
+        "CREATE (mb)-[:HAS_FUNCTION]->(fb)"
+    ))
+    mine = impact_of_diff(g, {"src/app.py": [(2, 2)]}, repo="/w/alpha")
+    assert mine["changed_symbols"] == [] and mine["unmapped_files"] == ["src/app.py"]
+    # a diff taken in a folder above alpha is alpha's too
+    assert impact_of_diff(g, {"alpha/src/app.py": [(2, 2)]}, repo="/w")["changed_symbols"] == []
+    unknown = impact_of_diff(g, {"src/app.py": [(2, 2)]}, repo="/w/gamma")
+    assert [s["name"] for s in unknown["changed_symbols"]] == ["run_beta"]
+
+
+def test_impact_of_diff_keeps_case_distinct_non_http_endpoints(tmp_path):
+    """Review (#816): a GraphQL endpoint is named by its bare field (`user`), not `VERB /route`;
+    read as a route its whole name became the verb and was uppercased, so `user` and `User` were
+    one endpoint and one of them went unreported."""
+    g = _seeded(tmp_path, (
+        "CREATE (h:Function {id:'ts://api/resolvers.user()', name:'user', file_path:'resolvers.ts', line_start:1, line_end:5}),"
+        "(h2:Function {id:'ts://api/resolvers.User()', name:'User', file_path:'resolvers.ts', line_start:7, line_end:9}),"
+        "(e1:APIEndpoint {id:'graphql://api#Query.user', name:'user'}),"
+        "(e2:APIEndpoint {id:'graphql://api#Query.User', name:'User'}) "
+        "CREATE (h)-[:EXPOSES_ENDPOINT]->(e1), (h2)-[:EXPOSES_ENDPOINT]->(e2)"
+    ))
+    report = impact_of_diff(g, {"resolvers.ts": [(2, 2), (8, 8)]})
+    assert report["impact"]["api_endpoints_reached"] == ["User", "user"]
+
+
+def _ingested(tmp_path, files: dict[str, str]):
+    """An embedded graph with `files` (name -> source) ingested the way `auryn index` does."""
+    from auryn.core import ingest
+    from auryn.core.graph_client import GraphWriter
+
+    src = tmp_path / "src"
+    src.mkdir()
+    for name, text in files.items():
+        (src / name).write_text(text)
+    g = _seeded(tmp_path, "RETURN 1")
+    ingest.ingest_directory(GraphWriter(g), str(src), project_name="demo", deep="off")
+    return g
+
+
+@pytest.mark.parametrize("files", [
+    {"a.rb": "class Store\n  def a\n    1\n  end\nend\n",  # a Ruby class reopened in b.rb
+     "b.rb": "class Store\n  def b\n    2\n  end\nend\n"},
+    {"a.swift": "struct Store {\n  func a() -> Int {\n    return 1\n  }\n}\n",  # a Swift extension in b.swift
+     "b.swift": "extension Store {\n  func b() -> Int {\n    return 2\n  }\n}\n"},
+], ids=["ruby-reopened-class", "swift-extension"])
+def test_impact_of_diff_maps_a_member_to_the_file_declaring_it(tmp_path, files):
+    """Review (#816): a member declared in another file than its type (a reopened Ruby class, a
+    Swift extension) hung off the type alone, so its lines were read against the type's file: a
+    change in `a.<ext>` selected `b` too, and a change in `b.<ext>` mapped nothing. Each member
+    carries the file it is declared in."""
+    g = _ingested(tmp_path, files)
+    a_file, b_file = sorted(files)
+    assert [s["name"] for s in impact_of_diff(g, {a_file: [(3, 3)]})["changed_symbols"]] == ["a"]
+    assert [s["name"] for s in impact_of_diff(g, {b_file: [(3, 3)]})["changed_symbols"]] == ["b"]
+
+
+@pytest.mark.parametrize("line", [3, 4], ids=["header", "promoted-property"])
+def test_impact_of_diff_keeps_a_kotlin_class_for_its_primary_constructor(tmp_path, line):
+    """Review (#816): a Kotlin primary constructor's span is the class header, and its `val`s are
+    the class's properties. A change there (the class's visibility, a property's type) fell inside
+    the constructor's span, so the class was dropped and whoever uses it -- `find`, which takes a
+    `User` -- went unreported. A change inside a method body is still the method's alone."""
+    g = _ingested(tmp_path, {"User.kt": (
+        "package demo\n"
+        "\n"
+        "data class User(\n"
+        "    val id: Int,\n"
+        ") {\n"
+        "    fun label(): String {\n"
+        "        return id.toString()\n"
+        "    }\n"
+        "}\n"
+        "\n"
+        "fun find(u: User): Int {\n"
+        "    return u.id\n"
+        "}\n"
+    )})
+    report = impact_of_diff(g, {"User.kt": [(line, line)]})
+    assert "Class" in {s["kind"] for s in report["changed_symbols"]}
+    assert "find" in {a["name"] for a in report["impact"]["affected"]}
+    in_body = impact_of_diff(g, {"User.kt": [(7, 7)]})
+    assert [(s["name"], s["kind"]) for s in in_body["changed_symbols"]] == [("label", "Method")]

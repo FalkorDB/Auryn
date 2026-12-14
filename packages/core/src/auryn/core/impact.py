@@ -116,7 +116,14 @@ def parse_unified_diff(text: str) -> tuple[dict[str, list[tuple[int, int]]], lis
             changed.setdefault(new_path, []).append((lo, hi))
         block = None
 
-    for line in text.splitlines():
+    # Split on LF alone, as git counts the lines of a hunk: `splitlines()` also breaks at a form feed
+    # or a U+2028 inside a changed line, and the extra piece ends the hunk early. A CR before the LF
+    # (a diff saved with CRLF endings) is dropped, so a header path never carries it.
+    lines = text.split("\n")
+    if lines and not lines[-1]:
+        lines.pop()  # the empty piece after the final newline is not a line
+    for line in lines:
+        line = line.removesuffix("\r")
         if old_left or new_left:
             tag, body = line[:1], True
             if tag == "\\":  # "\ No newline at end of file"
@@ -240,7 +247,9 @@ def _resolve_paths(graph, paths, projects: dict[str, _Project], repo: str | None
     the last of them: `payments-lib/harbor_payments/charges.py` is `harbor_payments/charges.py`
     of the project indexed from `.../payments-lib`, never of another repo's. `repo`, the folder
     the diff was taken in, picks among several projects that have the file: the one indexed from
-    `repo` (joined with the stripped folders) wins alone. A path no project holds is absent."""
+    `repo` (joined with the stripped folders) wins alone, and once any project is known to come
+    from `repo`, a path only other repos' projects hold is not matched. A path no project holds is
+    absent."""
     tries = {p: ["/".join(_parts(p)[k:]) for k in range(len(_parts(p)))] for p in paths}
     wanted = sorted({t for ts in tries.values() for t in ts})
     holders: dict[str, set[str]] = {}
@@ -251,6 +260,11 @@ def _resolve_paths(graph, paths, projects: dict[str, _Project], repo: str | None
         for f in {file_path, path} & set(wanted):
             holders.setdefault(f, set()).add(_project_of(nid, pids))
     here = _parts(_resolved(repo)) if repo else None
+    # The projects of `repo`: indexed from it, from a folder inside it, or from one it is inside.
+    # When there are any, a path is matched in them alone; only a repo no project is known to come
+    # from (or no repo) falls back to every project.
+    ours = {pid for pid, pr in projects.items()
+            if here is not None and pr.folder and (pr.folder[:len(here)] == here or here[:len(pr.folder)] == pr.folder)}
 
     def owners_of(p: str, k: int, t: str) -> set[str]:
         stripped = _parts(p)[:k]
@@ -272,6 +286,8 @@ def _resolve_paths(graph, paths, projects: dict[str, _Project], repo: str | None
                 continue
         for k, t in enumerate(ts):
             owners = owners_of(p, k, t)
+            if ours:  # the repo is indexed: a file it has but its projects lack is not another repo's
+                owners &= ours
             if owners:
                 resolved[p] = (t, owners)
                 break
@@ -301,7 +317,7 @@ def _file_symbols(graph, path: str) -> list[dict]:
                 found[nid] = {"id": nid, "name": name, "kind": kind, "lo": lo, "hi": hi}
 
     for q in (
-        # (a) file_path directly on the symbol (C/C++/TS)
+        # (a) file_path directly on the symbol (C/C++/TS; Ruby/Swift callables, whose type may be elsewhere)
         "MATCH (n) WHERE n.file_path = $p",
         # (b) symbol under a Module/File container (Python, PL/SQL)
         "MATCH (m)-[:HAS_FUNCTION|HAS_METHOD|HAS_PROCEDURE|HAS_TYPE]->(n) "
@@ -322,22 +338,38 @@ def _file_symbols(graph, path: str) -> list[dict]:
     return list(found.values())
 
 
-def _innermost(syms: list[dict], ranges) -> list[dict]:
+def _innermost(syms: list[dict], ranges, fields: dict[str, list[tuple[int, int]]] | None = None) -> list[dict]:
     """`syms` without each one that is not a callable and whose changed lines all lie inside
     callables it holds. A class's span holds its methods' spans, so a change inside a method body
     overlaps both -- but it is the method's change: whoever uses the class at all (a constructor
     that takes it, a field of its type) is not its blast radius. A type stays when a changed line
-    is outside its callables (a field, its signature)."""
+    is outside its callables (a field, its signature). A callable declared in the type's header --
+    one that starts on the type's first line, or holds one of the type's `fields` (Kotlin's primary
+    constructor, whose `val`s are the class's properties) -- is the header, not a body inside it."""
+    fields = fields or {}
     bodies = sorted((s["lo"], s["hi"]) for s in syms if s["kind"] in _CALLABLE_KINDS)
     keep = []
     for s in syms:
-        inner = [(lo, hi) for lo, hi in bodies if s["lo"] <= lo and hi <= s["hi"]]
+        own = fields.get(s["id"], ())
+        inner = [(lo, hi) for lo, hi in bodies if s["lo"] <= lo and hi <= s["hi"] and lo != s["lo"]
+                 and not any(lo <= a and b <= hi for a, b in own)]
         if s["kind"] in _CALLABLE_KINDS or any(
             _line_outside(max(lo, s["lo"]), min(hi, s["hi"]), inner) for lo, hi in ranges
             if lo <= s["hi"] and hi >= s["lo"]
         ):
             keep.append(s)
     return keep
+
+
+def _field_spans(graph, type_ids: list[str]) -> dict[str, list[tuple[int, int]]]:
+    """{type id: the line spans of its fields}, for the types that have fields with spans."""
+    spans: dict[str, list[tuple[int, int]]] = {}
+    for tid, lo, hi in graph.ro_query(
+        "MATCH (t)-[:HAS_FIELD]->(f) WHERE t.id IN $ids AND f.line_start > 0 AND f.line_end IS NOT NULL "
+        "RETURN t.id, f.line_start, f.line_end", {"ids": type_ids}
+    ).result_set:
+        spans.setdefault(tid, []).append((lo, hi))
+    return spans
 
 
 def _line_outside(lo: int, hi: int, spans: list[tuple[int, int]]) -> bool:
@@ -366,8 +398,10 @@ def _map_diff(graph, changed: dict[str, list[tuple[int, int]]], projects: dict[s
                 owner = _project_of(s["id"], pids)
                 if owner in owners or not pids:  # no Project nodes: nothing to scope by
                     by_project.setdefault(owner, []).append(s)
+        types = [s["id"] for syms in by_project.values() for s in syms if s["kind"] not in _CALLABLE_KINDS]
+        fields = _field_spans(graph, types) if types else {}
         for syms in by_project.values():
-            for s in _innermost(syms, changed[path]):
+            for s in _innermost(syms, changed[path], fields):
                 found[s["id"]] = {"id": s["id"], "name": s["name"], "kind": s["kind"]}
                 mapped_paths.add(path)
         if len(by_project) > 1:
@@ -537,8 +571,12 @@ def _endpoint_names(rows) -> list[str]:
 
 def _route_key(name: str) -> str:
     """An endpoint name with its path parameters blanked, its path lowercased and its empty
-    segments dropped -- the way the HTTP stitch matches a call to a route."""
-    verb, _, route = name.partition(" ")
+    segments dropped -- the way the HTTP stitch matches a call to a route. A name that is not
+    `VERB route` (a GraphQL field, a gRPC method) is its own key, case and all: `user` and `User`
+    are two fields."""
+    verb, http, route = name.partition(" ")
+    if not http:
+        return name
     return f"{verb.upper()} /" + "/".join(_parts(_ROUTE_PARAM.sub("{}", route).lower()))
 
 
