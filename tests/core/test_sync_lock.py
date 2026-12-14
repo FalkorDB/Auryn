@@ -89,6 +89,7 @@ def test_a_waiting_sync_says_what_it_is_waiting_for(tmp_path, monkeypatch, caplo
 
 def test_another_repo_is_not_held_up(tmp_path, monkeypatch):
     monkeypatch.setenv("AURYN_HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("AURYN_GRAPH", raising=False)  # a pinned graph is one lock for every repo
     with sync_lock(tmp_path / "a") as a, sync_lock(tmp_path / "b") as b:
         assert (a, b) == (True, True)
 
@@ -243,18 +244,20 @@ def test_the_vector_pass_runs_after_the_lock_with_the_callers_embed_mode(tmp_pat
     assert events == ["lock", ("ingest", embed, True), "unlock", ("embed", embed)]
 
 
-def test_a_pinned_graph_does_not_merge_two_repos_locks(tmp_path, monkeypatch):
-    # A CI job pins its graph ($AURYN_GRAPH): the lock is still the directory's, or holding one
-    # repo's lock would wait for ever on another's -- in the same process
+
+def test_a_pinned_graph_serializes_the_syncs_of_every_repo_written_to_it(tmp_path, monkeypatch):
+    # $AURYN_GRAPH: every directory writes the one graph, so their syncs take turns
     monkeypatch.setenv("AURYN_HOME", str(tmp_path / "home"))
     monkeypatch.setenv("AURYN_GRAPH", "pinned")
-    turns: list = []
+    done = threading.Event()
 
-    def both():
-        with sync_lock(tmp_path / "a") as a, sync_lock(tmp_path / "b", queue_one=False) as b:
-            turns.append((a, b))
+    def other_repo():
+        with sync_lock(tmp_path / "b", queue_one=False):
+            done.set()
 
-    t = threading.Thread(target=both, daemon=True)
-    t.start()
+    with sync_lock(tmp_path / "a"):
+        t = threading.Thread(target=other_repo, daemon=True)
+        t.start()
+        assert not done.wait(timeout=0.5)
+    assert done.wait(timeout=10)
     t.join(timeout=10)
-    assert turns == [(True, True)], "the second repo's lock waited on the first's"

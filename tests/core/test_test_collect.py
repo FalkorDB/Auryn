@@ -727,18 +727,39 @@ def test_the_tests_run_without_auryns_own_settings(monkeypatch):
     assert env["SOME_PROJECT_SETTING"] == "kept"
 
 
+
+def _alive(pid: int) -> bool:
+    """Running -- not gone, and not a zombie (killed, but in a container whose init doesn't reap)."""
+    st = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    return bool(st) and not st.startswith("Z")
+
+
+def _gone_soon(pid: int) -> bool:
+    import time
+    for _ in range(50):
+        if not _alive(pid):
+            return True
+        time.sleep(0.1)
+    os.kill(pid, 9)
+    return False
+
+
+_LEAVES_A_SLEEPER = """
+import subprocess, sys, time
+p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+open({pidfile!r}, "w").write(str(p.pid))
+print("done", flush=True)
+time.sleep({linger})
+"""
+
+
 @pytest.mark.skipif(os.name == "nt", reason="process groups are POSIX")
 def test_a_process_the_command_leaves_running_holds_up_nothing_and_is_stopped(tmp_path):
     # a test that starts a server and never stops it: the server inherits the command's output;
     # the run still ends when the command does, with its output, and the server is gone
-    pidfile = tmp_path / "pid"
-    script = textwrap.dedent(f"""
-        import subprocess, sys
-        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
-        open({str(pidfile)!r}, "w").write(str(p.pid))
-        print("done")
-    """)
     import threading
+    pidfile = tmp_path / "pid"
+    script = _LEAVES_A_SLEEPER.format(pidfile=str(pidfile), linger=0)
     res: list = []
     t = threading.Thread(target=lambda: res.append(test_collect._sh([sys.executable, "-c", script], str(tmp_path), dict(os.environ))),
                          daemon=True)
@@ -746,31 +767,50 @@ def test_a_process_the_command_leaves_running_holds_up_nothing_and_is_stopped(tm
     t.join(timeout=30)
     assert res, "the run waited on the process the command left running"
     assert res[0].returncode == 0 and res[0].stdout.strip() == "done"
-    pid = int(pidfile.read_text())
-    for _ in range(50):
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            break
-        import time
-        time.sleep(0.1)
-    else:
-        os.kill(pid, 9)
-        pytest.fail("the process the command left running is still running")
+    assert _gone_soon(int(pidfile.read_text())), "the process the command left running is still running"
 
 
 @pytest.mark.skipif(os.name == "nt", reason="process groups are POSIX")
 def test_a_command_out_of_time_is_stopped_with_its_children(tmp_path):
     pidfile = tmp_path / "pid"
-    script = textwrap.dedent(f"""
-        import subprocess, sys, time
-        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
-        open({str(pidfile)!r}, "w").write(str(p.pid))
-        time.sleep(600)
-    """)
+    script = _LEAVES_A_SLEEPER.format(pidfile=str(pidfile), linger=600)
     with pytest.raises(subprocess.TimeoutExpired):
         test_collect._sh([sys.executable, "-c", script], str(tmp_path), dict(os.environ), timeout=3)
+    assert _gone_soon(int(pidfile.read_text()))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="process groups are POSIX")
+def test_ctrl_c_stops_the_commands_running_in_worker_threads(tmp_path):
+    # go / cargo / command runners run their commands in worker threads, in process groups of
+    # their own that a terminal's Ctrl-C does not reach: the collector stops them itself
+    import signal
+    import threading
     import time
-    time.sleep(0.5)
-    with pytest.raises(ProcessLookupError):
-        os.kill(int(pidfile.read_text()), 0)
+    pidfile = tmp_path / "pid"
+    script = _LEAVES_A_SLEEPER.format(pidfile=str(pidfile), linger=600)
+    ended: list = []
+
+    def worker():
+        try:
+            test_collect._sh([sys.executable, "-c", script], str(tmp_path), dict(os.environ), timeout=600)
+        except BaseException as e:
+            ended.append(type(e))
+
+    with pytest.raises(KeyboardInterrupt):
+        with test_collect._interruptible():
+            t = threading.Thread(target=worker, daemon=True)
+            t.start()
+            for _ in range(100):
+                if pidfile.exists() and pidfile.read_text():
+                    break
+                time.sleep(0.1)
+            os.kill(os.getpid(), signal.SIGINT)
+            time.sleep(5)  # the handler raises here
+    try:
+        t.join(timeout=10)
+        assert ended == [KeyboardInterrupt]
+        assert _gone_soon(int(pidfile.read_text()))
+        with pytest.raises(KeyboardInterrupt):  # and work still queued is refused
+            test_collect._sh([sys.executable, "-c", "pass"], str(tmp_path), dict(os.environ))
+    finally:
+        test_collect._stopping.clear()

@@ -34,6 +34,7 @@ to replace the tool (`"uv run python"`, `"cargo +1.85"`).
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -188,39 +189,83 @@ def _env(r: Runner, extra: dict[str, str] | None = None) -> dict[str, str]:
     return env
 
 
+# Every command `_sh` has running, and whether the collector was interrupted: commands run in a
+# process group of their own, which a terminal's Ctrl-C does not reach, and several run at once in
+# worker threads (go / cargo / command runners), which an interrupt in the main thread does not
+# reach either -- `_interruptible` stops them all.
+_running: set[subprocess.Popen] = set()
+_running_lock = threading.Lock()
+_stopping = threading.Event()
+
+
 def _sh(cmd: list[str] | str, cwd: str, env: dict, timeout: int | None = None,
         pass_fds: tuple[int, ...] = ()) -> subprocess.CompletedProcess:
     """Run `cmd` to the end; its output read from files, not pipes. A process the command leaves
     running (a server or a worker pool a test started) keeps any pipe it inherited open, and
     reading a pipe to its end would wait for that process too -- for ever, if it never exits.
-    The command runs in a process group of its own (POSIX), killed with whatever it left behind
-    once the command ends or runs out of time."""
+    The command runs in a process group of its own, killed with whatever it left behind once the
+    command ends, runs out of time or the collector is interrupted. (Native Windows has no process
+    groups: there the command's process tree is killed on a timeout or an interrupt, and what a
+    command that ended by itself left running is not.)"""
+    if _stopping.is_set():
+        raise KeyboardInterrupt
     with tempfile.TemporaryFile("w+", errors="replace") as out, tempfile.TemporaryFile("w+", errors="replace") as err:
         proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
                                 text=True, shell=isinstance(cmd, str), pass_fds=pass_fds,
                                 start_new_session=os.name != "nt")
+        with _running_lock:
+            _running.add(proc)
         try:
             code = proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            _kill_group(proc)
+        except BaseException:  # out of time, or interrupted
+            _kill_group(proc, tree=True)
             proc.wait()
             raise
         finally:
-            _kill_group(proc)  # a timeout, an interrupt -- or what a finished command left running
+            with _running_lock:
+                _running.discard(proc)
+            _kill_group(proc)  # what a finished command left running
+        if _stopping.is_set():  # killed by `_interruptible`: not a result
+            raise KeyboardInterrupt
         out.seek(0)
         err.seek(0)
         return subprocess.CompletedProcess(cmd, code, out.read(), err.read())
 
 
-def _kill_group(proc: subprocess.Popen) -> None:
+def _kill_group(proc: subprocess.Popen, tree: bool = False) -> None:
     if os.name == "nt":
-        if proc.poll() is None:
-            proc.kill()
+        if tree and proc.poll() is None:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, check=False)
         return
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):  # the group is gone already
         pass
+
+
+@contextlib.contextmanager
+def _interruptible():
+    """On Ctrl-C (SIGINT, also what a CI cancel sends first), stop every command still running and
+    refuse new ones, before the worker threads are waited for; then interrupt as usual."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    previous = signal.getsignal(signal.SIGINT)
+
+    def stop(signum, frame):
+        _stopping.set()
+        with _running_lock:
+            for proc in list(_running):
+                _kill_group(proc, tree=True)
+        raise KeyboardInterrupt
+
+    _stopping.clear()
+    signal.signal(signal.SIGINT, stop)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous if previous is not None else signal.default_int_handler)
+        # once interrupted it stays so: the worker threads still finishing must see it
 
 
 def _tool(r: Runner, default: str) -> list[str]:
@@ -312,6 +357,11 @@ def collect(repo_root: str, only: list[str] | None = None, dry_run: bool = False
     """Run every runner (or the `only` ones, by name) and gather each test's coverage. With `tests`
     (repository-relative runner ids), each runner still lists all its tests but runs only those:
     the coverage of every other test stays as recorded."""
+    with _interruptible():
+        return _collect(repo_root, only, dry_run, jobs, log, tests)
+
+
+def _collect(repo_root, only, dry_run, jobs, log, tests) -> Collected:
     repo_root = os.path.abspath(repo_root)
     out = Collected()
     for r in runners(repo_root):
