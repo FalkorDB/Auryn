@@ -100,17 +100,23 @@ def warn_if_stale(read_graph_languages, *, target: str, stamps: bool,
     """If this machine last ingested under an older, schema-incompatible Auryn, warn once per affected
     graph on the target DB and (when `stamps`: the command targets the configured backend) advance the
     stamp. `read_graph_languages()` -> {graph: languages} or {graph: (languages, built version)} reads
-    the target DB; it is called only when the stamp is behind. Returns the graphs warned about. Never
-    deletes anything."""
+    the target DB; for the configured backend (`stamps=True`) it is skipped once the local stamp is
+    current, whereas an explicit `--host` (`stamps=False`) always inspects that DB's graphs since the
+    local stamp tracks only the configured backend. Returns the graphs warned about. Never deletes
+    anything."""
     cfg = load_config()
-    if cfg.schema_version >= current_version:
+    if stamps and cfg.schema_version >= current_version:
         return []
     try:
         graphs = read_graph_languages()
     except Exception as e:  # noqa: BLE001 -- an unreadable DB must not break the ingest; retry next time
-        logger.warning("Auryn's graph schema changed (v%d -> v%d), but the graphs on %s couldn't be listed "
-                       "to check which need re-ingesting (%s); will check again next time.",
-                       cfg.schema_version, current_version, target, e)
+        if cfg.schema_version >= current_version:  # an explicit --host check: no change is known here
+            logger.warning("The graphs on %s couldn't be listed to check whether any was built under an "
+                           "older graph schema (%s); will check again next time.", target, e)
+        else:
+            logger.warning("Auryn's graph schema changed (v%d -> v%d), but the graphs on %s couldn't be "
+                           "listed to check which need re-ingesting (%s); will check again next time.",
+                           cfg.schema_version, current_version, target, e)
         return []
     stale = [g for g in affected_graphs(graphs, cfg.schema_version, current_version)
              if (target, g) not in _warned]

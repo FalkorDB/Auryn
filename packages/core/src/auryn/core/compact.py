@@ -600,7 +600,9 @@ def trace(graph, ref: str, max_depth: int | None = None, limit: int = gq.DEFAULT
     hits, hidden = _split_tests(make_hits(graph, [(n, {}) for n in result["functions"]]), include_tests)
     head = [f"trace of {center_line(center)}",
             _count_line("functions reached", hits, hidden, 1), STATIC_NOTE]
-    for key, word in (("tables_read", "reads"), ("tables_written", "writes")):
+    # tables_mapped: the tables its ORM models map to -- MAPS_TO carries no read/write direction.
+    for key, word in (("tables_read", "reads"), ("tables_written", "writes"),
+                      ("tables_mapped", "uses ORM models mapped to")):
         names = [t.get("name") or t.get("id") for t in result[key]]
         if names:
             head.append(f"{word} {len(names)} table(s): " + ", ".join(map(str, names[:20]))
