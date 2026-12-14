@@ -195,30 +195,47 @@ def _reclaim_unreferenced(g, seams: list[str]) -> int:
     stays. Test and delete are one query, the same way a sync reclaims its orphaned placeholders
     (graph_sync._reclaim_orphan_placeholders). Seams whose last edge is a derived one (the HTTP
     stitch's EXPOSES_ENDPOINT) are left to that hook's GC (see _rerun_post_hooks)."""
-    if not seams:
-        return 0
-    from auryn.core.graph_client import SHARED_NODE_LABEL
+    from auryn.core.graph_client import _LIST_CHUNK, SHARED_NODE_LABEL
 
-    rows = g.query(
-        f"UNWIND $ids AS sid MATCH (n:{SHARED_NODE_LABEL} {{id: sid}}) WHERE NOT (n)--() "
-        "WITH n, n.id AS gone DELETE n RETURN count(gone)",
-        {"ids": seams},
-    ).result_set
-    return int(rows[0][0]) if rows and rows[0][0] else 0
+    reclaimed = 0
+    for i in range(0, len(seams), _LIST_CHUNK):  # a repo can use thousands of placeholders (#975)
+        rows = g.query(
+            f"UNWIND $ids AS sid MATCH (n:{SHARED_NODE_LABEL} {{id: sid}}) WHERE NOT (n)--() "
+            "WITH n, n.id AS gone DELETE n RETURN count(gone)",
+            {"ids": seams[i:i + _LIST_CHUNK]},
+        ).result_set
+        reclaimed += int(rows[0][0]) if rows and rows[0][0] else 0
+    return reclaimed
 
 
 def _rerun_post_hooks(g) -> None:
     """Re-run the post hooks over what is left, as an ingest does after its languages: each
     rebuilds its derived layer from the remaining graph (the HTTP seam's EXPOSES/INVOKES edges and
     `resolved` flags, framework routes, topics, image flags) and GCs the seam nodes only the
-    forgotten repo held. There is no repo to read -- the built-in hooks read only the graph
-    (grpc-contract keeps the contract it has) -- so `repo` is None; a local hook that needs it
-    fails alone, logged (see ingest.run_post_hooks). Install-wide disables apply."""
+    forgotten repo held. There is no repo to read, so the source lists no files: the hooks that
+    read their repo take their graph-only path (grpc-contract keeps the contract it has); a local
+    hook that needs real files fails alone, logged (see ingest.run_post_hooks). Install-wide
+    disables apply."""
     from auryn.core.app_config import effective_disabled_hooks
     from auryn.core.graph_client import GraphWriter
     from auryn.core.ingest import run_post_hooks
 
-    run_post_hooks(GraphWriter(g), None, "", disabled=effective_disabled_hooks(None))
+    run_post_hooks(GraphWriter(g), _NoFiles(), "", disabled=effective_disabled_hooks(None))
+
+
+class _NoFiles:
+    """The source `forget` hands the post hooks: no repo, so no files. A hook that reads its repo
+    (grpc-contract's `.proto`, graphql-schema's SDL) sees an empty one and takes its graph-only path
+    instead of failing on None."""
+
+    def list_files(self, *_args, **_kwargs):
+        return iter(())
+
+    def list_files_glob(self, *_args, **_kwargs):
+        return iter(())
+
+    def read_blob(self, blob_sha):
+        raise KeyError(blob_sha)
 
 
 def _labels(g) -> list[str]:
