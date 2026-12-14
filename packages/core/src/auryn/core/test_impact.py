@@ -48,7 +48,6 @@ from redis.exceptions import ResponseError
 from auryn.core.impact import symbols_in_ranges
 
 COVERS = "COVERS"
-_CALLABLE_KINDS = {"Function", "Method"}
 _FULL = (1, 10**9)
 _WRITE_BATCH = 2000
 _STATIC_DEPTH = 8  # CALLS hops searched back from a changed function no test covers
@@ -420,8 +419,11 @@ def mark_tests(graph, runner_ids: Iterable[str], source_root: str | None = None,
     listed = TestList(runner_ids, _TestResolver(graph, spans, source_root), spans)
     rep = MarkReport(marked=len(listed.by_node), unresolved=listed.unresolved)
     rows = [{"id": n, "test_ids": sorted(r)} for n, r in listed.by_node.items()]
+    # Some of the runners only (`unmark` False): a test's ids from the runners not run stay, added to.
+    ids = "r.test_ids" if unmark else \
+        "[x IN coalesce(t.test_ids, []) WHERE NOT x IN r.test_ids] + r.test_ids"
     for chunk in _chunks(rows):
-        _write(graph, "UNWIND $rows AS r MATCH (t:Entity {id: r.id}) SET t.is_test = true, t.test_ids = r.test_ids",
+        _write(graph, f"UNWIND $rows AS r MATCH (t:Entity {{id: r.id}}) SET t.is_test = true, t.test_ids = {ids}",
                {"rows": chunk})
     path_of = {sp.id: sp.path for ss in spans.values() for sp in ss}
     stale = [] if not unmark else [(nid, tids) for nid, tids in graph.ro_query(
@@ -817,7 +819,7 @@ def read_coverage_file(path: str, paths: _RepoPaths) -> dict[str, set[int]]:
                 if len(parts) >= 2 and parts[1].strip() not in ("0", "-"):
                     try:
                         out[rel].add(int(parts[0]))
-                    except ValueError:
+                    except ValueError:  # a malformed DA line: skip it, the record's other lines still count
                         pass
             elif line.startswith("end_of_record"):
                 rel = None
@@ -834,7 +836,7 @@ def read_coverage_file(path: str, paths: _RepoPaths) -> dict[str, set[int]]:
                 try:
                     if int(ln.get("hits") or 0) > 0:
                         out[rel].add(int(ln.get("number")))
-                except ValueError:
+                except ValueError:  # a malformed <line>: skip it, the class's other lines still count
                     pass
     return {k: v for k, v in out.items() if v}
 

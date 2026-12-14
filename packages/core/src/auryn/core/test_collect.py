@@ -641,6 +641,8 @@ def _go(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             if os.path.exists(prof):
                 cov = test_impact.read_coverage_file(prof, paths)
                 out.coverage[full] = {_prefix(r.root, p): ls for p, ls in cov.items()}
+            elif ok:  # passed with no profile (an os.Exit(0)): empty coverage would replace what it covered
+                raise ValueError(f"{full} passed but wrote no coverage profile")
             if not ok:
                 out.failed.append(full)
                 failed += 1

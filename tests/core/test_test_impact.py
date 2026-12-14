@@ -602,6 +602,11 @@ def test_the_runners_list_marks_tests_in_the_graph(graph, tmp_path):
     assert sorted(graph.query("MATCH (t) WHERE t.is_test = true RETURN t.name").result_set) == [
         ["test_area"], ["test_perimeter"]]
     assert ["test_perimeter", "perimeter"] in _covers(graph)
+    # ...and a test's ids from the runners not run (another runner lists it under its own id) stay
+    graph.query("MATCH (t {name: 'test_area'}) SET t.test_ids = ['other-runner::area', 'pkg/tests/test_lib.py::test_area']")
+    test_impact.mark_tests(graph, ["pkg/tests/test_lib.py::test_area"], str(root), unmark=False)
+    assert graph.query("MATCH (t {name: 'test_area'}) RETURN t.test_ids").result_set == [
+        [["other-runner::area", "pkg/tests/test_lib.py::test_area"]]]
 
 
 def test_a_renamed_or_deleted_test_is_reported_with_the_code_it_leaves_untested(graph, tmp_path):

@@ -1243,18 +1243,18 @@ def graph_copy(source, target, expire, replace, host, port, username, password, 
         raise click.ClickException(f"no graph {source!r}")
     if target in names and not replace:
         raise click.ClickException(f"graph {target!r} exists (--replace to overwrite it)")
-    # Replacing: copy beside TARGET and rename over it once the copy is whole -- a failed copy
-    # leaves TARGET as it was, never deleted with nothing in its place.
-    dest = f"{target}.auryn-copy-{uuid.uuid4().hex[:8]}" if target in names else target
+    # Copy beside TARGET and rename it into place once whole (copied and stamped): a failure leaves
+    # TARGET as it was -- an existing one never deleted with nothing in its place, a new one never
+    # half-made (no provenance, no expiry) for a retry to trip over.
+    dest = f"{target}.auryn-copy-{uuid.uuid4().hex[:8]}"
     try:
         client.connection.execute_command("GRAPH.COPY", source, dest)
         g = client.select_graph(dest)
         rows = g.query("MATCH (p:Project) SET p._copied_from = $src, p._copied_from_sha = p.commit_sha "
                        "RETURN p.commit_sha", {"src": source}).result_set
-        if dest != target:
-            client.connection.execute_command("RENAME", dest, target)
+        client.connection.execute_command("RENAME", dest, target)
     except Exception:
-        if dest != target and dest in client.list_graphs():
+        if dest in client.list_graphs():
             client.select_graph(dest).delete()
         raise
     if expire:

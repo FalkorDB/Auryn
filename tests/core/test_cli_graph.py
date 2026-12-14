@@ -74,6 +74,20 @@ def test_copy_replace_never_loses_the_target(monkeypatch, falkordb_connection):
         assert res.exit_code == 0, res.output
         assert sorted(g for g in falkordb_connection.list_graphs() if g.startswith(dst)) == [dst]
         assert falkordb_connection.select_graph(dst).query("MATCH (p:Project) RETURN p.commit_sha").result_set == [["new"]]
+        # a NEW target whose stamping fails is not left half-made (no provenance, no expiry)
+        new = f"{dst}_new"
+        real_select = falkordb_connection.select_graph
+
+        def failing_stamp(name):
+            g = real_select(name)
+            if name.startswith(new):
+                g.query = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("timeout"))
+            return g
+
+        monkeypatch.setattr(falkordb_connection, "select_graph", failing_stamp)
+        assert _run(monkeypatch, falkordb_connection, "graph", "copy", src, new).exit_code != 0
+        monkeypatch.setattr(falkordb_connection, "select_graph", real_select)
+        assert not [g for g in falkordb_connection.list_graphs() if g.startswith(new)]
     finally:
         for g in falkordb_connection.list_graphs():
             if g.startswith((src, dst)):

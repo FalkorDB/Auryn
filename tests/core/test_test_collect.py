@@ -287,6 +287,17 @@ def test_go_subset(tmp_path):
 
 
 @pytest.mark.skipif(not shutil.which("go"), reason="needs go")
+def test_go_test_passing_without_a_profile_is_an_error(tmp_path):
+    # os.Exit(0) ends the binary before it writes -test.coverprofile: no coverage is not "ran nothing"
+    _write(tmp_path, {
+        "go.mod": "module example.com/m\n\ngo 1.21\n",
+        "lib_test.go": 'package m\n\nimport (\n\t"os"\n\t"testing"\n)\n\nfunc TestExit(t *testing.T) { os.Exit(0) }\n',
+    })
+    res = test_collect.collect(str(tmp_path))
+    assert any("wrote no coverage profile" in e for e in res.errors), res.errors
+
+
+@pytest.mark.skipif(not shutil.which("go"), reason="needs go")
 def test_go_builds_every_package_and_reports_a_broken_one(tmp_path):
     # Binaries are named after their package: two `util` packages are built in separate rounds.
     _write(tmp_path, {
@@ -498,6 +509,7 @@ def test_pytest_import_time_code_belongs_to_the_modules_tests(tmp_path, jobs):
     assert 2 in out.everywhere["pkg/reg.py"] and 2 not in b.get("pkg/reg.py", set())
 
 
+@pytest.mark.skipif(os.name == "nt", reason="fakes the runner with a POSIX shell script")
 def test_pytest_collection_errors_are_an_error_not_a_shorter_list(tmp_path):
     """A test module that fails to import drops its tests from `--collect-only`: the rest of the
     list is not the suite. (Without --continue-on-collection-errors the run itself breaks too; with
@@ -529,6 +541,7 @@ def test_nested_pytest_import_time_code_is_every_tests(tmp_path):
     assert 2 in out.everywhere["sub/pkg/reg.py"]
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell commands")
 def test_command_runner_list_failure_is_an_error(tmp_path):
     _write(tmp_path, {
         "run_one.sh": "#!/bin/sh\nprintf 'SF:lib.py\\nDA:1,1\\nend_of_record\\n' > \"$2\"\n",
@@ -545,6 +558,7 @@ def test_command_runner_list_failure_is_an_error(tmp_path):
     assert res.coverage == {}
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell commands")
 def test_command_runner_passing_without_coverage_is_an_error(tmp_path):
     """A test that passes but writes no {coverage_out} is a broken `run`, not a test that ran
     nothing: empty coverage would replace what it covered. A failed one is still recorded failed."""
