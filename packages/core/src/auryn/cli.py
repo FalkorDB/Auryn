@@ -568,9 +568,18 @@ def serve(port: int | None, db_path: str | None) -> None:
 
 @cli.command("stop")
 def stop() -> None:
-    """Stop the local bundled FalkorDB daemon if it's running (no-op for a remote backend)."""
-    from auryn.core.server_manager import stop_server
+    """Stop the background deepen and embed daemons, then the local bundled FalkorDB if it's running.
 
+    The daemons stop with either backend; FalkorDB only when it is the local one. They stop first
+    because they reconnect through ensure_server(), so one left running would start the local
+    FalkorDB again for its next queued request."""
+    from auryn.core.server_manager import stop_background_daemons, stop_server
+
+    for name, exited in stop_background_daemons():
+        click.echo(
+            f"Stopped the background {name} daemon." if exited
+            else f"Asked the background {name} daemon to stop; it exits after its current request."
+        )
     click.echo("Stopped the local FalkorDB." if stop_server() else "No local FalkorDB running.")
 
 
@@ -1573,8 +1582,12 @@ def forget(path, graph_opt, project, host, port, username, password, ssl, keep_r
     try:
         lifecycle.execute_forget(client, plan)
     except Exception:
-        if local_dir:  # still registered, but no longer resynced on commit
-            click.echo(f"The resync hooks of {local_dir} are already removed -- run `auryn forget` again "
+        if local_dir:  # still registered; resynced on commit only through hooks a sibling still runs
+            from auryn.core import hooks
+
+            state = ("kept, since another registered worktree still runs them"
+                     if hooks.is_installed(local_dir) else "already removed")
+            click.echo(f"The resync hooks of {local_dir} are {state} -- run `auryn forget` again "
                        "to finish.", err=True)
         raise
     if local_dir:
@@ -1605,15 +1618,17 @@ def _registered_dir(path, graph_opt, project, graph_name) -> str | None:
 def _unhook_repo(path, graph_opt, project, graph_name) -> str | None:
     """Take a repo's resync block out of its git hooks ahead of `forget`'s delete, and return its
     folder, whose registry entry goes once the delete is done (None when no repo maps there). A
-    hook we can't clean stops `forget` here, with nothing deleted, so running it again retries."""
-    from auryn.core import hooks
+    hook we can't clean stops `forget` here, with nothing deleted, so running it again retries.
+    Hooks that another registered worktree of the repo still runs stay (see
+    lifecycle.unwire_commit_hooks)."""
+    from auryn.core import lifecycle
     from auryn.core.project import resolve_project_root
 
     local_dir = (_registered_dir(path, graph_opt, project, graph_name) if graph_opt
                  else str(resolve_project_root(path)))
     if local_dir:
         try:
-            hooks.uninstall(local_dir)
+            lifecycle.unwire_commit_hooks(local_dir)
         except (OSError, ValueError) as e:  # a hook we may not write, or a stray marker
             raise click.ClickException(f"Could not remove the resync hooks from {local_dir} ({e}). Nothing was "
                                        "deleted: fix that, then run `auryn forget` again.") from e
@@ -1625,7 +1640,10 @@ def _unhook_repo(path, graph_opt, project, graph_name) -> str | None:
 @_conn_options
 @click.option("--deep", type=click.Choice(["off", "inline", "background"]), default="off",
               help="Deep pass (default: off = fast incremental, the freshness path).")
-def sync(path, host, port, username, password, ssl, deep) -> None:
+@click.option("--if-registered", is_flag=True, default=False,
+              help="Resync only what is registered with the commit trigger at PATH or inside its "
+                   "work tree, if anything. What the git hooks run.")
+def sync(path, host, port, username, password, ssl, deep, if_registered) -> None:
     """Resync a repo's graph incrementally — the target of the commit hook / save watcher, and
     runnable by hand. Re-ingests the working directory; only the change's blast radius is touched."""
     import dataclasses
@@ -1635,6 +1653,21 @@ def sync(path, host, port, username, password, ssl, deep) -> None:
     from auryn.core.project import repo_graph_name, resolve_project_root
     from auryn.core.sync_lock import sync_lock
 
+    if if_registered:  # the git hooks' form, run in whichever linked worktree committed
+        from auryn.core.lifecycle import commit_resync_targets
+
+        failed = []
+        for target in commit_resync_targets(resolve_project_root(path)):
+            try:  # one target failing (its folder gone, a language erroring) doesn't skip the rest
+                sync.callback(target, host, port, username, password, ssl, deep, if_registered=False)
+            except (Exception, SystemExit) as e:  # noqa: BLE001 -- reported below, after every target ran
+                if isinstance(e, SystemExit) and not e.code:
+                    continue
+                click.echo(f"Resync of {target} failed: {e}", err=True)
+                failed.append(target)
+        if failed:
+            raise SystemExit(1)
+        return
     _migrate_schema_if_stale(host, port, username, password, ssl)  # #851: one-time notice across a schema upgrade
     root = resolve_project_root(path)
     # One sync per repo at a time: the git hooks fire a burst of these (a rebase starts one per

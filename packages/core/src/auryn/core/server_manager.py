@@ -214,6 +214,28 @@ def ensure_server(backend: Backend | None = None) -> FalkorDBConfig:
     return FalkorDBConfig(host=_LOOPBACK, port=int(info["port"]))
 
 
+def stop_background_daemons() -> list[tuple[str, bool]]:
+    """Stop the background deepen and embed daemons; `auryn stop` and `uninstall` call this BEFORE
+    `stop_server()`. Both reconnect through `ensure_server()`, so one left running would start the
+    local FalkorDB again for its next queued request. Deepen goes first: a deep pass re-runs the
+    ingest, which queues an embed request.
+
+    Returns `(name, exited)` for each daemon that was running. `exited` is False for one still
+    finishing its current request after the stop wait: it has its stop flag, so once the server is
+    gone that request fails, is re-queued, and the daemon exits without taking another."""
+    from auryn.core.deepen import daemon as deepen_daemon
+    from auryn.core.embeddings import daemon as embed_daemon
+
+    stopped = []
+    for name, mod, stop in (
+        ("deepen", deepen_daemon, "stop_deepen_daemon"),
+        ("embed", embed_daemon, "stop_embed_daemon"),
+    ):
+        if getattr(mod, stop)():
+            stopped.append((name, not mod.is_daemon_running()))
+    return stopped
+
+
 def stop_server() -> bool:
     """Stop the local daemon and its bundled redis-server if running, and clear the rendezvous
     file. Returns False if nothing was running. No-op for a remote backend.
