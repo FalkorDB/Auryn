@@ -529,7 +529,8 @@ def locate_nodes(
     graph: Graph, label: str | None, q: str | None, limit: int = DEFAULT_SEARCH_LIMIT,
     *, include_tests: bool = True,
 ) -> tuple[list[dict], bool]:
-    """search_nodes for the agent-facing `locate` tool: same matches, each in the compact shape
+    """search_nodes for the agent-facing `locate` tool: the text answer's matches in its order
+    (name_search candidates sorted by locate_rank; no `q`: storage order), each in the compact shape
     (serialize_node_compact) with `file_path` filled from the defining module when the node lacks
     it. search_nodes itself keeps its lean shape for the web viewer. `include_tests=False` drops
     test symbols (is_test, on each node's full path and name -- before the reply trims them) before
@@ -537,8 +538,8 @@ def locate_nodes(
     nodes and whether the read cap stopped the search with nothing kept."""
 
     def ranked(cursor: tuple | None, size: int) -> list[tuple[Node, tuple]]:
-        # A name search reads in the text answer's order (name_search: exact names first), so a
-        # `limit` never drops the exact match for longer names that happen to be stored first.
+        # A name search reads the text answer's candidates (name_search, locate_candidates) and
+        # orders them by its locate_rank below, so both answers keep the same `limit` matches.
         return name_search(graph, q, label, size, cursor)
 
     def read(cursor: tuple | None, size: int) -> list[tuple[Node, tuple]]:
@@ -561,18 +562,23 @@ def locate_nodes(
         ).result_set
         return [(row[0], (row[0].id,)) for row in rows]
 
-    def classify(nodes: list[Node]) -> list[tuple[Node, bool]]:
-        if include_tests:  # nothing is hidden: skip the file lookups
-            return [(n, False) for n in nodes]
+    def classify(nodes: list[Node]) -> list[tuple[tuple[Node, str | None], bool]]:
+        if include_tests and q is None:  # nothing hidden, nothing ranked: skip the file lookups
+            return [((n, None), False) for n in nodes]
         props = [n.properties for n in nodes]
         files = node_files(graph, props)
-        return [(n, is_test(f, p.get("qualified_name"))) for n, p, f in zip(nodes, props, files)]
+        return [((n, f), not include_tests and is_test(f, p.get("qualified_name")))
+                for n, p, f in zip(nodes, props, files)]
 
     try:
-        size = limit if include_tests else locate_candidates(limit)
-        nodes, _hidden, capped = read_past_tests(
+        size = limit if include_tests and q is None else locate_candidates(limit)
+        kept, _hidden, capped = read_past_tests(
             read if q is None else ranked, classify, limit, size, include_tests=include_tests,
             first_ordered=q is not None)
+        if q is not None:
+            kept.sort(key=lambda nf: locate_rank(
+                q, _visible_properties(nf[0].properties), first_semantic_label(nf[0].labels), nf[1]))
+        nodes = [n for n, _file in kept]
     except Exception as exc:
         # A never-written graph key (fresh install) -- RO_QUERY rejects it ("empty key"); locate-first
         # must come back empty, not error, so the agent reaches auryn_status. ANY OTHER failure (a
@@ -1927,6 +1933,20 @@ def is_external(props: dict) -> bool:
     not-yet-ingested repo)."""
     node_id = props.get("id") or ""
     return node_id.startswith("extern://") or props.get("resolved") is False
+
+
+_LOCATE_LABEL_RANK = {label: 0 for label in (*CALLABLE_LABELS, "Class", "Interface", "APIEndpoint", "Table")}
+
+
+def locate_rank(q: str, props: dict, label: str | None, path: str | None) -> tuple:
+    """`locate`'s order, shared by its text and JSON answers: real definitions before external
+    placeholders and Parameter/Attribute nodes, then an exact name, a prefix, a substring; then
+    callables/types before modules before the rest; then by file and line."""
+    bare, low = str(props.get("name") or "").lower(), q.lower()
+    return (is_external(props), label in ("Parameter", "Attribute"),
+            0 if bare == low else 1 if bare.startswith(low) else 2,
+            _LOCATE_LABEL_RANK.get(label, 1 if label in ("Module", "Package") else 2),
+            path or "~", node_line(props) or 0)
 
 
 _TEST_PATH = re.compile(

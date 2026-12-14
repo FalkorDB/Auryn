@@ -122,6 +122,30 @@ def test_json_locate_ranks_the_exact_name_first(falkordb_connection, graph):
     assert [r["id"] for r in got["results"]] == ["python://pay/charge"]
 
 
+@pytest.mark.parametrize("name, expected", [
+    # an exact-name placeholder stored first must not displace the real definition
+    ("charge", "python://pay/charge"),
+    # no exact name: the prefix match beats a substring match stored first
+    ("charg", "python://pay/charges"),
+])
+def test_json_locate_uses_the_text_ranking_before_the_limit(falkordb_connection, graph, name, expected):
+    # Regression: JSON locate kept name_search's storage order (exact, then id), so `limit=1`
+    # returned an extern:// placeholder or `submit_charge` where the text answer ranks first.
+    graph.query(
+        """
+        CREATE (:Function:Entity {id: 'extern://python/pay::charge', name: 'charge', resolved: false}),
+               (:Function:Entity {id: 'python://pay/submit_charge', name: 'submit_charge'}),
+               (:Function:Entity {id: 'python://pay/charges', name: 'charges'}),
+               (:Function:Entity {id: 'python://pay/charge', name: 'charge'})
+        """
+    )
+    server = create_server(falkordb_connection, graph.name)
+    for include_tests in (True, False):
+        got = _call_tool(server, "locate", {"name": name, "limit": 1, "format": "json",
+                                            "include_tests": include_tests}).structured_content
+        assert [r["id"] for r in got["results"]] == [expected]
+
+
 def _seed_probe_flood(graph, tests: int) -> None:
     """`tests` test Functions named `probe`, then one production `probe` (a later id)."""
     graph.query(

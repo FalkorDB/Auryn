@@ -208,8 +208,9 @@ All notable changes to Auryn are documented here. The format is based on
 - **`locate` takes `kind` in any case and says when the graph has no such kind.** `kind="function"`
   finds Functions; a system label (`Entity`, `Embeddable`) or a kind the graph holds no nodes of
   finds nothing and answers with the kinds it does hold, instead of matching every node or coming
-  back silently empty. `format="json"` ranks exact names first, as the text answer already did, so
-  `limit` no longer drops an exact match stored after longer names. The viewer search box and the
+  back silently empty. `format="json"` now ranks its matches exactly as the text answer does (one
+  shared ranking: real definitions before `extern://` placeholders, then exact, prefix, substring)
+  before `limit` applies, so `limit` no longer drops an exact match stored after longer names. The viewer search box and the
   PostToolUse enrich hook (`search_nodes`) rank the same way: exact, then prefix, then substring.
 - **The background deep pass keeps the dependency setting of the ingest that queued it.** The deepen
   daemon replays each request as a full ingest under its own environment, which it inherits from the
