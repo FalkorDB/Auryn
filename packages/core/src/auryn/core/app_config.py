@@ -60,6 +60,22 @@ class Backend:
 
 
 @dataclass(frozen=True)
+class EmbedEndpoint:
+    """The user's own embedding API (the ``[embeddings]`` url/model keys), used instead of the
+    built-in local model. Any server that answers the common ``POST {url}/embeddings`` request
+    (``{"model", "input"}`` -> ``data[].embedding``) fits: OpenAI, Ollama, vLLM, LM Studio, Hugging
+    Face TEI, or a LiteLLM proxy in front of anything else. The key is never stored here: only the
+    NAME of the environment variable that holds it."""
+
+    url: str
+    model: str
+    dim: int | None = None  # filled in by `auryn embedder set` from a test call
+    api_key_env: str | None = None
+    query_prefix: str = ""  # some models expect a marker on questions (e.g. "search_query: ")
+    document_prefix: str = ""  # ... and on the code they embed (e.g. "search_document: ")
+
+
+@dataclass(frozen=True)
 class AgentRegistration:
     """One agent ``install`` registered the MCP server with -- enough for ``uninstall`` to
     reverse it exactly (which agent, which scope, and where its copy of the skill went)."""
@@ -118,6 +134,7 @@ class Config:
     repos: tuple[RepoRegistration, ...] = ()
     disabled_hooks: tuple[str, ...] = ()  # post hooks turned off machine-wide (see core/registry.py)
     embed_mode: str = "background"  # inline | background | off -- how the always-on embed runs (see embedder.embed_mode)
+    embed_endpoint: EmbedEndpoint | None = None  # the user's own embedding API; None = the built-in model
     git_info_enabled: bool = False  # collect local git history and public GitHub metadata on ingest
     ingest_deps: bool = False  # machine-wide default: also ingest dependency source (vendor, node_modules, ...).
     # Per-ingest `--include-deps`/`--no-include-deps` (AURYN_INGEST_DEPS) overrides this (see dep_policy).
@@ -126,6 +143,26 @@ class Config:
     # version, the graphs holding a changed language are schema-incompatible, and the next ingest/sync
     # warns about them once (see schema_migration).
     schema_version: int = 0
+
+
+def _parse_endpoint(section: object) -> EmbedEndpoint | None:
+    """The ``[embeddings]`` endpoint keys, or None when they are absent or unusable. A config the
+    user hand-edited into a bad shape must never break an ingest: it falls back to the built-in model."""
+    if not isinstance(section, dict):
+        return None
+    url, model = section.get("url"), section.get("model")
+    if not (isinstance(url, str) and url.strip() and isinstance(model, str) and model.strip()):
+        return None
+    dim = section.get("dim")
+    key_env = section.get("api_key_env")
+    return EmbedEndpoint(
+        url=url.strip(),
+        model=model.strip(),
+        dim=dim if isinstance(dim, int) and not isinstance(dim, bool) and dim > 0 else None,
+        api_key_env=key_env.strip() if isinstance(key_env, str) and key_env.strip() else None,
+        query_prefix=str(section.get("query_prefix") or ""),
+        document_prefix=str(section.get("document_prefix") or ""),
+    )
 
 
 def _parse_backend(section: dict) -> Backend:
@@ -179,7 +216,9 @@ def load_config() -> Config:
         if r.get("local_dir") and isinstance(r["local_dir"], str)  # a folder: `local_dir = 123` names none
     )
     disabled_hooks = tuple(data.get("hooks", {}).get("disabled", []))
-    embed_mode = str(data.get("embeddings", {}).get("mode", "background")).strip().lower()
+    embeddings = data.get("embeddings", {})
+    embed_mode = str(embeddings.get("mode", "background") if isinstance(embeddings, dict) else "background").strip().lower()
+    embed_endpoint = _parse_endpoint(embeddings)
     if embed_mode not in ("inline", "background", "off"):
         embed_mode = "background"  # a stray value must never break an ingest; fall back to the default
     # Robust against a malformed config: `git_info = false` (a bare value, not a table) would make
@@ -194,7 +233,7 @@ def load_config() -> Config:
     except (TypeError, ValueError, OverflowError):
         schema_version = 0  # a stray value (text, inf, …) must never break an ingest
     return Config(backend=backend, agents=agents, resync_trigger=trigger, repos=repos,
-                  disabled_hooks=disabled_hooks, embed_mode=embed_mode,
+                  disabled_hooks=disabled_hooks, embed_mode=embed_mode, embed_endpoint=embed_endpoint,
                   git_info_enabled=git_info_enabled, ingest_deps=ingest_deps,
                   schema_version=schema_version)
 
@@ -239,8 +278,21 @@ def save_config(config: Config) -> None:
         doc["resync"] = {"trigger": config.resync_trigger}
     if config.disabled_hooks:
         doc["hooks"] = {"disabled": list(config.disabled_hooks)}
+    embeddings: dict = {}
     if config.embed_mode and config.embed_mode != "background":
-        doc["embeddings"] = {"mode": config.embed_mode}  # only persist a non-default mode
+        embeddings["mode"] = config.embed_mode  # only persist a non-default mode
+    ep = config.embed_endpoint
+    if ep is not None:
+        embeddings.update({k: v for k, v in {
+            "url": ep.url,
+            "model": ep.model,
+            "dim": ep.dim,
+            "api_key_env": ep.api_key_env,
+            "query_prefix": ep.query_prefix or None,
+            "document_prefix": ep.document_prefix or None,
+        }.items() if v is not None})
+    if embeddings:
+        doc["embeddings"] = embeddings
     if config.git_info_enabled:
         doc["git_info"] = {"enabled": True}
     if config.ingest_deps:
@@ -296,6 +348,14 @@ def set_embed_mode(mode: str) -> None:
     if mode not in ("inline", "background", "off"):
         raise ValueError(f"embed mode must be one of ('inline', 'background', 'off'), got {mode!r}")
     save_config(replace(load_config(), embed_mode=mode))
+
+
+def set_embed_endpoint(endpoint: EmbedEndpoint | None) -> None:
+    """Persist the user's own embedding API (None = back to the built-in local model). Every Auryn
+    process reads it from here -- the CLI, the MCP server, the embed daemon and the hooks -- so they
+    all embed with the same model. Locked read-modify-write, like the registry helpers."""
+    with _config_lock():
+        save_config(replace(load_config(), embed_endpoint=endpoint))
 
 
 def set_git_info_enabled(enabled: bool) -> None:

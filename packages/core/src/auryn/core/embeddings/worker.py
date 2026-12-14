@@ -136,6 +136,45 @@ _ID_CHUNK = 1000
 bounded regardless of how many types/containers are pending."""
 
 
+class EmbedModelMismatch(RuntimeError):
+    """The graph's vectors were made by another model (or have another size) than the embedder at
+    hand. Adding vectors would mix two vector spaces in one index, so nothing is written; the fix is
+    `auryn embed --reembed` (rebuild with the new model) or switching back to the graph's model."""
+
+
+def model_conflict(writer: GraphWriter, embedder: Embedder) -> str | None:
+    """Why `writer`'s graph can't take (or be searched with) `embedder`'s vectors, or None when it
+    can. Three cases: the graph records another model; its vector index has another size (a graph
+    embedded before graphs recorded their model); or it holds unrecorded vectors and `embedder` is
+    an embedding API -- vectors from before the record were always made by a local model, and two
+    models of the same size (jina and nomic are both 768) still don't share a vector space."""
+    others = sorted(writer.recorded_embed_models() - {embedder.model_id})
+    if others:
+        return f"was embedded with {', '.join(others)}"
+    index_dim = writer.vector_index_dim()
+    if not index_dim:
+        return None
+    dim = embedder.dim
+    if dim and index_dim != dim:
+        return f"holds {index_dim}-dimension vectors, but {embedder.model_id} makes {dim}-dimension ones"
+    if not writer.recorded_embed_models() and getattr(embedder, "endpoint", None) is not None:
+        return "was embedded with a local model"
+    return None
+
+
+def check_compatible(writer: GraphWriter, embedder: Embedder) -> None:
+    """Raise EmbedModelMismatch when `writer`'s graph can't take `embedder`'s vectors (see
+    model_conflict)."""
+    conflict = model_conflict(writer, embedder)
+    if conflict:
+        graph = getattr(getattr(writer, "_graph", None), "_name", None) or "this graph"
+        raise EmbedModelMismatch(
+            f"graph {graph!r} {conflict}, but the embedder is set to {embedder.model_id}. "
+            f"Run `auryn embed --graph-name {graph} --reembed` to rebuild it with {embedder.model_id}, "
+            f"or switch back to the graph's model."
+        )
+
+
 @dataclass
 class EmbedStats:
     scanned: int = 0  # nodes found pending (had content, no embedding)
@@ -297,9 +336,19 @@ def embed_graph(
         len(documents), scanned, embedder.model_id, embedder.dim,
     )
 
+    # Never mix two models' vectors in one index: check before the first write. An embedder that
+    # learns its size from the first answer (an API without a configured dim) is checked once it has.
+    checked = False
+    if documents and embedder.dim:
+        check_compatible(writer, embedder)
+        checked = True
+
     embedded = 0
     for chunk in _memory_aware_batches(documents, _batch_char_budget(), batch_size):
         vectors = _embed_batch(embedder, chunk)
+        if not checked:
+            check_compatible(writer, embedder)  # the first answer has set embedder.dim
+            checked = True
         embedded += writer.write_embeddings(
             [(kind_label, node_id, vec, fp)
              for (kind_label, node_id, _, fp), vec in zip(chunk, vectors)],
@@ -312,6 +361,7 @@ def embed_graph(
     # no-op run doesn't touch the schema.
     index_ready = False
     if embedded:
+        writer.stamp_embed_model(embedder.model_id)
         writer.create_vector_index(
             writer.SHARED_EMBEDDING_LABEL, writer.EMBEDDING_PROPERTY, embedder.dim
         )

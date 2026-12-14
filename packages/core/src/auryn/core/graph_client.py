@@ -1427,11 +1427,48 @@ class GraphWriter:
     def clear_all_embeddings(self) -> None:
         """Remove every vector + the shared marker label from the graph -- the data half of a model
         switch (pair with drop_vector_index, which removes the index half). The embed worker then
-        recomputes every node from scratch under the new model's dimension."""
+        recomputes every node from scratch under the new model's dimension. The graph's record of
+        which model made its vectors goes too."""
         self._write(
             f"MATCH (n:{self.SHARED_EMBEDDING_LABEL}) "
             f"REMOVE n:{self.SHARED_EMBEDDING_LABEL}, n.{self.EMBEDDING_PROPERTY}"
         )
+        self._write("MATCH (p:Project) WHERE p._embed_model IS NOT NULL REMOVE p._embed_model")
+
+    def vector_index_dim(self) -> int | None:
+        """The vector size the graph's embedding index was built for, or None when it has no
+        vector index (or no graph key yet). Lets a caller check a model against a graph that was
+        embedded before graphs recorded their model."""
+        try:
+            rows = self.ro_query(
+                "CALL db.indexes() YIELD label, types, options, entitytype "
+                "WHERE label = $label AND entitytype = 'NODE' RETURN types, options",
+                {"label": self.SHARED_EMBEDDING_LABEL},
+            ).result_set
+        except ResponseError:
+            return None
+        for types, options in rows:
+            if "VECTOR" in (types or {}).get(self.EMBEDDING_PROPERTY, ()):
+                dim = ((options or {}).get(self.EMBEDDING_PROPERTY) or {}).get("dimension")
+                return int(dim) if dim is not None else None
+        return None
+
+    def recorded_embed_models(self) -> set[str]:
+        """The embedding model(s) the graph's vectors were made with, as recorded on its :Project
+        nodes when they were embedded (`stamp_embed_model`). Empty for a graph embedded before
+        graphs carried the record, or never embedded."""
+        try:
+            rows = self.ro_query(
+                "MATCH (p:Project) WHERE p._embed_model IS NOT NULL RETURN DISTINCT p._embed_model"
+            ).result_set
+        except ResponseError:
+            return set()
+        return {r[0] for r in rows if isinstance(r[0], str) and r[0]}
+
+    def stamp_embed_model(self, model_id: str) -> None:
+        """Record on every :Project in the graph which model made its vectors. The vector index is
+        shared by every project in the graph, so the record is graph-wide."""
+        self._write("MATCH (p:Project) SET p._embed_model = $m", {"m": model_id})
 
     def invalidate_embeddings(self, items) -> None:
         """Clear embeddings for the embeddable nodes among `items` ((kind_label, node_id) pairs).
