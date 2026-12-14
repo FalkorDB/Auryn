@@ -222,6 +222,11 @@ All notable changes to Auryn are documented here. The format is based on
   and grep nudge stayed silent. Now such a folder resolves to the graph of the registered repos below
   it, when at least two lie below and all share one named graph; repos in different or default
   graphs still give no graph, and a session inside a repo keeps that repo's own registration.
+- **`search_code` embeds the query with the configured model.** The MCP server built its query
+  embedder with the default model even when `AURYN_EMBED_MODEL` chose another for indexing (as
+  `auryn embed`, the auto-embed pass and the viewer already honor). On a graph embedded with a
+  model of another dimension, `mode="semantic"` returned nothing and `hybrid` fell back to the
+  full-text index alone, with no error.
 - **No false "schema changed" warning on a fresh machine.** A shared graph now carries the
   schema version it was built under, and an ingest warns only when *that graph* is older,
   naming it. Before, the check used the machine's own stamp, so every fresh CI runner warned
