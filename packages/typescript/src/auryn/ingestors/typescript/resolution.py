@@ -273,6 +273,14 @@ def emit_streaming(plan: StreamPlan, load_fn, proj_id: str):
         del rf, buf
 
 
+def _overlay_name(call) -> str:
+    """The name of the callable the fast pass targets at a call site -- what the deep overlay retires a fast
+    edge by (`CallableLocation.call_cols`). `new X()` targets X's `constructor`, not a callable named `X`, so
+    a wrong constructor guess (`import {Real as Foo}` beside an unrelated project class `Foo`) is retired
+    once SCIP identifies the call."""
+    return "constructor" if call.is_new else call.name
+
+
 def callable_locations(files, proj_id: str):
     """Every project callable's SCIP-join location (graph id, file, 1-based line span, name, called
     names) -- the bridge the deep (scip-typescript / SCIP) pass needs. Reuses the SAME id builders as
@@ -295,7 +303,7 @@ def callable_locations(files, proj_id: str):
                 ids.function_id(mid, fn.name, _param_names(fn)), "Function", rel,
                 fn.line_start, fn.line_end, fn.name, frozenset(c.name for c in fn.calls),
                 frozenset((c.name, c.line) for c in fn.calls),
-                frozenset((c.line, c.col, c.name) for c in fn.calls)))
+                frozenset((c.line, c.col, _overlay_name(c)) for c in fn.calls)))
         for c in rf.classes:
             cid = ids.class_id(mid, c.name)
             for m in c.methods:
@@ -303,7 +311,7 @@ def callable_locations(files, proj_id: str):
                     ids.method_id(cid, m.name, _param_names(m)), "Method", rel,
                     m.line_start, m.line_end, m.name, frozenset(cc.name for cc in m.calls),
                     frozenset((cc.name, cc.line) for cc in m.calls),
-                    frozenset((cc.line, cc.col, cc.name) for cc in m.calls)))
+                    frozenset((cc.line, cc.col, _overlay_name(cc)) for cc in m.calls)))
         for it in rf.interfaces:
             iid = ids.interface_id(mid, it.name)
             for m in it.methods:
@@ -727,6 +735,11 @@ def _receiver_types(callable_obj, enclosing_class: str | None) -> dict[str, str]
 # TS/Node resolution order for an extensionless relative specifier: try the path with each
 # source extension, then as a directory with an index file. `.d.ts` sits alongside `.ts`.
 _RESOLVE_EXTS = (".ts", ".tsx", ".d.ts", ".js", ".jsx", ".mjs", ".cjs")
+# ESM-style TS imports name the EMITTED file (`import { X } from './x.js'` for x.ts) -- TS maps the JS
+# extension back to its source extensions (in TypeScript's own probe order), so must we. `.mjs`/`.cjs`
+# would map to `.mts`/`.cts`, which this ingestor does not discover (plugin.FILE_SUFFIXES), so they are
+# left out until those files are ingested.
+_JS_TO_TS = {".js": (".ts", ".tsx", ".d.ts"), ".jsx": (".tsx", ".d.ts")}
 
 
 def _resolve_import(specifier: str, from_path: str, module_by_key: dict[str, str]) -> str | None:
@@ -739,7 +752,8 @@ def _resolve_import(specifier: str, from_path: str, module_by_key: dict[str, str
     base_dir = posixpath.dirname(_np(from_path))
     target = _np(posixpath.join(base_dir, specifier))
     # exact (specifier already carried an extension), then extension probes, then index files
-    for cand in (target, *(target + e for e in _RESOLVE_EXTS),
+    stem, ext = posixpath.splitext(target)
+    for cand in (target, *(stem + e for e in _JS_TO_TS.get(ext, ())), *(target + e for e in _RESOLVE_EXTS),
                  *(_np(posixpath.join(target, "index" + e)) for e in _RESOLVE_EXTS)):
         hit = module_by_key.get(cand)
         if hit is not None:
