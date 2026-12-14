@@ -54,3 +54,6 @@ def test_impact_of_diff_tool_empty_diff(falkordb_connection, graph):
     content = _call_tool(server, "impact_of_diff", {"diff": ""}).structured_content
     assert content["impact"]["total_affected"] == 0
     assert "hint" in content
+    # the same paging envelope as every other answer, so a client needs no special case
+    assert (content["offset"], content["next_offset"], content["truncated"]) == (0, None, False)
+    assert content["impact"]["affected"] == []

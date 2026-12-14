@@ -589,7 +589,8 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         changed, _deleted = impact_mod.parse_unified_diff(diff)
         if not changed:
             return {"graph": gname, "base": base, "head": head,
-                    "changed_symbols": [], "impact": {"total_affected": 0},
+                    "changed_symbols": [], "impact": impact_mod._empty_impact(),
+                    "offset": offset, "next_offset": None, "truncated": False,
                     "hint": "empty diff -- nothing changed in the given range."}
         report = impact_mod.impact_of_diff(g, changed, max_depth=max_depth, limit=limit, offset=offset)
         return {"graph": gname, "base": base, "head": head, **report}

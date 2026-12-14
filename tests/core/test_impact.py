@@ -351,7 +351,7 @@ def _fan(graph, n):
     graph.query("UNWIND range(1, $n) AS i MATCH (c:Entity {id: 'p/c'}) "
                 "CREATE (:Function:Entity {id: 'p/f' + toString(i), name: 'f' + toString(i)})-[:CALLS]->(c)", {"n": n})
     graph.query("MATCH (f:Entity {id: 'p/f1'}) CREATE (f)-[:EXPOSES_ENDPOINT]->(:APIEndpoint {name: 'GET /a'})")
-    graph.query("CREATE (:Function:Entity {id: 'other://svc/g', name: 'g'})-[:CALLS]->(:Function:Entity {id: 'p/f9'})")
+    graph.query("MATCH (f:Entity {id: 'p/f9'}) CREATE (:Function:Entity {id: 'other://svc/g', name: 'g'})-[:CALLS]->(f)")
 
 
 def test_a_paged_report_still_summarises_the_whole_blast_radius(graph, monkeypatch):
@@ -392,6 +392,34 @@ def test_the_closure_is_complete_however_the_changed_ids_are_sliced(graph, monke
     monkeypatch.setattr(graph_client, "_LIST_CHUNK", 2)                   # every hop's frontier in slices of 2
     sliced = impact_of_diff(graph, {"p/x.py": [(1, 2)]}, limit=0)
     assert sliced["impact"] == whole["impact"]
+
+
+def test_a_node_sharing_a_dependents_id_is_not_a_step_on_the_path(graph, monkeypatch):
+    # a -> c; an unrelated Module shares a's id, and g depends only on that Module. The walk follows
+    # nodes, not ids: g is not in the blast radius (a false cross-service consumer would trip --fail-on).
+    graph.query(
+        "CREATE (c:Function:Entity {id: 'p/c', name: 'c'}), "
+        "(:Function:Entity {id: 'p/a', name: 'a'})-[:CALLS]->(c), "
+        "(:Function:Entity {id: 'other://svc/g', name: 'g'})-[:CALLS]->(:Module:Entity {id: 'p/a', name: 'm'})")
+    monkeypatch.setattr("auryn.core.impact.symbols_in_ranges",
+                        lambda g, changed: ([{"id": "p/c", "name": "c", "kind": "Function"}], set(changed)))
+    imp = impact_of_diff(graph, {"p/x.py": [(1, 2)]})["impact"]
+    assert [(a["id"], a["name"], a["kind"]) for a in imp["affected"]] == [("p/a", "a", "Function")]
+    assert imp["cross_service_consumers"] == []
+
+
+def test_a_later_page_is_truncated_and_bad_bounds_are_refused(graph, monkeypatch):
+    _fan(graph, 12)
+    monkeypatch.setattr("auryn.core.impact.symbols_in_ranges",
+                        lambda g, changed: ([{"id": "p/c", "name": "c", "kind": "Function"}], set(changed)))
+    last = impact_of_diff(graph, {"p/x.py": [(1, 2)]}, limit=5, offset=10)
+    assert (last["offset"], last["next_offset"], last["truncated"]) == (10, None, True)  # not the whole list
+    for bad in ({"limit": -1}, {"offset": -1}):
+        with pytest.raises(ValueError):
+            impact_of_diff(graph, {"p/x.py": [(1, 2)]}, **bad)
+    monkeypatch.setattr("auryn.core.impact.symbols_in_ranges", lambda g, changed: ([], set()))
+    empty = impact_of_diff(graph, {"p/x.py": [(1, 2)]}, offset=4)
+    assert (empty["offset"], empty["next_offset"], empty["truncated"]) == (4, None, False)
 
 
 def test_truncation_counts_distinct_dependent_ids(graph, monkeypatch):

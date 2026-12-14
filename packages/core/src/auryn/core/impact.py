@@ -26,7 +26,7 @@ from auryn.core.graph_client import (
     ro_rows_chunked,
     semantic_label,
 )
-from auryn.core.graph_queries import DEFAULT_IMPACT_EDGE_TYPES
+from auryn.core.graph_queries import DEFAULT_IMPACT_EDGE_TYPES, check_page, page_bounds
 
 _HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 _FULL_SPAN = (0, 10**9)  # a deleted file: treat every symbol it held as changed
@@ -200,6 +200,7 @@ def impact_of_diff(
     `affected` detail list (and the direct/transitive name lists drawn from it) is paged:
     `limit` entries from `offset`, ordered by hop then id, so pages are stable. `next_offset`
     is where the next page starts, None on the last; `limit` None or 0 returns them all."""
+    check_page(limit, offset)
     changed_syms, mapped_paths = symbols_in_ranges(graph, changed)
     changed_ids = [s["id"] for s in changed_syms]
     unmapped = sorted(p for p in changed if p not in mapped_paths)
@@ -211,6 +212,7 @@ def impact_of_diff(
             "impact": _empty_impact(),
             "flags": ["no graph symbols overlap the changed lines (config/docs-only change, or graph not indexed for these files)"],
             "truncated": False,
+            "offset": offset or 0,
             "next_offset": None,
         }
 
@@ -221,37 +223,39 @@ def impact_of_diff(
     # Breadth-first, one hop per query, from the changed symbols' :Entity id index (chunked
     # `c.id IN $ids` seeks, #975): each level's rows are distinct neighbours of the frontier, so no
     # variable-length pattern enumerates paths, and nothing is capped -- the closure is complete.
-    # A node is reported at the hop it was first reached; two nodes may share an id under different
-    # labels, and the first row seen names it.
-    depth_of: dict[str, int] = {i: 0 for i in changed_ids}
+    # Two nodes may share an id under different labels, so the walk follows (id, label) pairs: a
+    # node that merely shares a frontier node's id is not a step on the path, and its dependents
+    # are not reached through it. The report lists each id once, at the hop it was first reached.
+    frontier = {(s["id"], s.get("kind")) for s in changed_syms}
+    visited = set(frontier)
+    changed_set = set(changed_ids)
     found: dict[str, tuple] = {}
-    frontier = list(dict.fromkeys(changed_ids))
     for hop in range(1, max_depth + 1):
         if not frontier:
             break
-        nxt = []
-        for nid, name, kind in ro_rows_chunked(
+        nxt: set[tuple] = set()
+        rows = ro_rows_chunked(
             reader,
             f"MATCH (c:{SHARED_NODE_LABEL}) WHERE c.id IN $ids "
             f"MATCH (dep:{SHARED_NODE_LABEL})-[:{pattern}]->(c) "
-            "RETURN DISTINCT dep.id, dep.name, " + semantic_label("dep"),
-            {"ids": frontier},
+            f"RETURN DISTINCT c.id, {semantic_label('c')}, dep.id, dep.name, {semantic_label('dep')}",
+            {"ids": sorted({i for i, _k in frontier})},
             "ids",
-        ):
-            if nid is None or nid in depth_of:
+        )
+        for cid, ckind, nid, name, kind in sorted(rows, key=lambda r: tuple(str(v) for v in r)):
+            if nid is None or (cid, ckind) not in frontier or (nid, kind) in visited:
                 continue
-            depth_of[nid] = hop
-            found[nid] = (nid, name, kind, hop)
-            nxt.append(nid)
+            visited.add((nid, kind))
+            nxt.add((nid, kind))
+            if nid not in changed_set and nid not in found:
+                found[nid] = (nid, name, kind, hop)
         frontier = nxt
 
     everything = sorted(found.values(), key=lambda r: (r[3], r[0]))
     all_ids = [r[0] for r in everything]
     total = len(everything)
-    start = max(0, offset or 0)
-    end = total if not limit else start + limit
+    start, end, next_offset = page_bounds(limit, offset, total)
     page = everything[start:end]
-    next_offset = end if end < total else None
 
     affected = [{"id": nid, "name": name, "kind": kind, "direct": hop == 1} for nid, name, kind, hop in page]
 
@@ -298,7 +302,7 @@ def impact_of_diff(
         "flags": flags,
         "offset": start,
         "next_offset": next_offset,
-        "truncated": next_offset is not None,  # this page is not the whole list; see next_offset
+        "truncated": start > 0 or next_offset is not None,  # this page is not the whole list; see next_offset
     }
 
 

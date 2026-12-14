@@ -632,6 +632,21 @@ def _result_columns(result) -> list[str]:
     return columns
 
 
+def check_page(limit: int | None, offset: int | None) -> None:
+    """Refuse a negative `limit`/`offset`: it would hand back a negative next_offset that pages forever."""
+    if (limit or 0) < 0 or (offset or 0) < 0:
+        raise ValueError("'limit' and 'offset' must be non-negative integers")
+
+
+def page_bounds(limit: int | None, offset: int | None, total: int) -> tuple[int, int, int | None]:
+    """One page of a `total`-long result: `limit` entries from `offset` (`limit` None or 0: all
+    of them). Returns (start, end, next_offset), next_offset None on the last page."""
+    check_page(limit, offset)
+    start = offset or 0
+    end = total if not limit else min(total, start + limit)
+    return start, end, (end if end < total else None)
+
+
 def run_read_query(graph: Graph, cypher: str, limit: int | None = DEFAULT_ALL_LIMIT, *, lean: bool = False,
                    offset: int = 0) -> dict:
     """Run an arbitrary user-supplied Cypher query **read-only** (GRAPH.RO_QUERY,
@@ -648,9 +663,11 @@ def run_read_query(graph: Graph, cypher: str, limit: int | None = DEFAULT_ALL_LI
     is available, else a positional list), with graph objects compacted and scalars passed
     through. `node_count`/`edge_count`/`row_count` count the whole result. `rows` and `nodes` are
     one page of it: `limit` entries from `offset` (None or 0: all of them). `next_offset` is where
-    the next page starts, None on the last; `truncated` says this page is not the whole result.
+    the next page starts, None on the last; `truncated` says this page is not the whole result
+    (a later page, or one with more after it). A negative `limit`/`offset` raises ValueError.
     The query runs again for each page, so a query paged across calls needs an ORDER BY to keep
     its rows in the same order."""
+    check_page(limit, offset)
     result = graph.ro_query(cypher, timeout=DEFAULT_QUERY_TIMEOUT_MS)
 
     nodes_by_internal: dict = {}
@@ -710,8 +727,7 @@ def run_read_query(graph: Graph, cypher: str, limit: int | None = DEFAULT_ALL_LI
     # Tabular view: the raw result set, so non-graph data (counts, aggregations, projected
     # properties) survives. Keyed by column name when the header lines up, else positional.
     columns = _result_columns(result)
-    start = max(0, offset or 0)
-    end = None if not limit else start + limit
+    start, end, next_offset = page_bounds(limit, offset, max(len(renderable), len(result.result_set)))
     tabular_rows = []
     for row in result.result_set[start:end]:
         cells = [_serialize_cell(c) for c in row]
@@ -720,8 +736,6 @@ def run_read_query(graph: Graph, cypher: str, limit: int | None = DEFAULT_ALL_LI
         else:
             tabular_rows.append(cells)
 
-    longest = max(len(renderable), len(result.result_set))
-    next_offset = end if end is not None and end < longest else None
     return {
         "nodes": renderable[start:end],
         "edges": edges,
@@ -732,7 +746,7 @@ def run_read_query(graph: Graph, cypher: str, limit: int | None = DEFAULT_ALL_LI
         "row_count": len(result.result_set),
         "offset": start,
         "next_offset": next_offset,
-        "truncated": next_offset is not None,
+        "truncated": start > 0 or next_offset is not None,  # this page is not the whole result
     }
 
 

@@ -889,6 +889,10 @@ def test_run_read_query_pages_through_the_whole_result(graph):
     assert whole["next_offset"] is None and whole["truncated"] is False
     nodes = gq.run_read_query(graph, "MATCH (f:Function) RETURN f ORDER BY f.n", 5, offset=5)
     assert [n["id"] for n in nodes["nodes"]] == ["f6", "f7"] and nodes["next_offset"] is None
+    assert nodes["truncated"] is True                          # the last page is still not the whole result
+    for bad in ({"limit": -1}, {"offset": -1}):                # would page forever on a negative next_offset
+        with pytest.raises(ValueError):
+            gq.run_read_query(graph, q, **bad)
 
 
 def test_read_past_tests_restarts_in_order_after_an_unordered_first_read():
