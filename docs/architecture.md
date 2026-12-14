@@ -149,6 +149,10 @@ Beyond one-shot ingestion, the tool tracks what it has ingested (`config.toml` r
 the change's blast radius), git hooks, and a `watch` daemon. See
 [`adr/0003-repo-lifecycle-and-resync-triggers.md`](adr/0003-repo-lifecycle-and-resync-triggers.md).
 
+Per-test coverage (`auryn coverage collect|ingest`) is stored as `COVERS` edges that outlive resyncs,
+and `auryn tests-for` walks them, plus `CALLS` for code no test has run, to pick the tests a diff
+needs; `auryn graph copy|rename|expire|delete|info` gives each CI branch a graph of its own.
+
 ## Where things live
 
 | Path | What |

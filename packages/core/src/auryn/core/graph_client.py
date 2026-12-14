@@ -119,24 +119,25 @@ def _intern_clause(var: str, rows: list[dict]) -> str:
     )
 
 
-_RESULTSET_SIZE = 1_000_000
-"""FalkorDB's RESULTSET_SIZE config defaults to 10000 and silently truncates any
-query result past that many rows -- regardless of what the query itself asks for
-(confirmed empirically: even a plain MATCH...RETURN with no ORDER BY/SKIP/LIMIT at
-all still comes back capped at 10000 rows, no error or warning). A real project's
-per-label node/edge count blows straight through that (dotnet/aspnetcore has
-~271k DEPENDS_ON edges from Method alone) -- discovered via a benchmark run that
-reported a suspiciously enormous nodes_added count with zero nodes_removed.
-setup_schema() raises this once, idempotently, rather than working around the cap
-with SKIP/LIMIT pagination: paginating a query that has an ORDER BY (needed for
-pagination to be deterministic across calls -- confirmed a plain SKIP/LIMIT
-without one silently drops rows) means every page re-sorts the *entire* matching
-set just to skip to a different window, and running pages concurrently only
-turns that redundant work into redundant work in parallel, not less work. Setting
-this instead lets read_fingerprints() issue one plain, unordered query per label.
-This is a server-wide config, not scoped to one graph -- 1,000,000 is comfortably
-above any real per-label count seen so far, chosen over -1 (unlimited) to keep
-some ceiling against a truly pathological query."""
+_RESULTSET_SIZE = -1
+"""Unlimited. FalkorDB's RESULTSET_SIZE config (default 10000) silently truncates any query
+result past that many rows -- no error, no warning, whatever the query asks for. A real project
+blows through any fixed number: dotnet/aspnetcore has ~271k DEPENDS_ON edges from Method alone,
+and per-test coverage holds 1.34M COVERS edges for FalkorDB's own suite (a 1M cap here once
+dropped coverage without a trace). A silently partial answer is worse than a slow or large one,
+so there is no cap: a reader that wants to bound its memory reads in chunks of ids instead.
+setup_schema() sets this once, idempotently, rather than paginating with SKIP/LIMIT: that needs
+an ORDER BY to be deterministic (a plain SKIP/LIMIT silently drops rows), so every page re-sorts
+the whole matching set. This is a server-wide config, not scoped to one graph."""
+
+
+
+def lift_resultset_cap(graph) -> None:
+    """Lift the server's RESULTSET_SIZE cap (see _RESULTSET_SIZE) for a reader that runs before, or
+    without, setup_schema: the setting is the server's, and a restart puts the default back.
+    `graph` is a FalkorDB Graph or a GraphWriter."""
+    getattr(graph, "_graph", graph).execute_command("GRAPH.CONFIG", "SET", "RESULTSET_SIZE", _RESULTSET_SIZE)
+
 
 _SUBGRAPH_QUERY_TIMEOUT_MS = 30_000
 """FalkorDB's own query TIMEOUT config defaults to 1000ms. Confirmed via
@@ -671,6 +672,14 @@ class GraphWriter:
             # its "nothing to relabel" meaning.
             self._ensure_shared_node_index(
                 None if catalog is None else [(label, "NODE") for kind, label, _ in rows if kind == "index"])
+        # Test-impact reads start from `MATCH (t:Entity) WHERE t.is_test = true` on every resync; the
+        # index makes that a seek -- nothing read on a graph without coverage -- instead of a scan of
+        # every node. Created only AFTER _ensure_shared_node_index: any :Entity index is its done-marker.
+        # FalkorDB builds a new index in the background: wait for it, once, so the first test-impact
+        # read after this ingest never meets an index still being populated.
+        if (SHARED_NODE_LABEL, "is_test") not in ranges:
+            self._create_range_index(SHARED_NODE_LABEL, "is_test")
+            self.await_indexes(SHARED_NODE_LABEL)
 
     def _read_catalog(self):
         """The node range indexes and unique constraints that exist, as (kind, label, detail) rows

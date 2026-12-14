@@ -12,7 +12,7 @@ The commands fall into seven groups:
 | **Hooks** | `hooks list`, `hooks new`, `hooks enable`, `hooks disable` |
 | **Keep fresh** | `sync`, `watch` |
 | **Manage what's ingested** | `list`, `forget`, `stats` |
-| **Use the graph** | `mcp`, `view`, `embed`, `impact` |
+| **Use the graph** | `mcp`, `view`, `embed`, `impact`, `coverage`, `tests-for` |
 | **Agent hooks** | `hook session-start`, `hook pre-tool-use` |
 
 **Shared FalkorDB connection options** (on the connecting commands): `--host`, `--port`,
@@ -225,6 +225,26 @@ which the re-ingest rebuilds unless embedding is off), then ingest it again with
 `--graph-name`, `--project-name`, `--solution-name`, `--trigger`, `--include-deps` and filters —
 `forget` drops the repo's registration, so none of them carry over.
 
+### `graph copy|rename|expire|delete|info`
+Whole graphs on the backend, for a CI job that gives each branch or pull request a graph of its own.
+`AURYN_GRAPH=<name>` pins every other command to one graph -- over a repository's registered graph
+too (`sync`, `forget`, `ingest`, `run`, `git-sync`, `tests-for`, `coverage`, the MCP server) -- so a
+job never reaches another. An explicit `--graph-name` / `--graph` still wins. A pinned `ingest` or
+`sync` leaves the checkout's registered graph as it was: a later unpinned `sync` goes where it went
+before.
+- `graph copy SRC DST [--expire 7d] [--replace]` — an atomic snapshot of `SRC`, recording on the
+  copy where it came from and at which commit. The copy is made beside `DST` and renamed into place,
+  so a failed copy leaves `DST` as it was (`--replace` overwrites an existing `DST`; without it, a
+  `DST` another job creates meanwhile is not overwritten: the command fails). `--expire` is checked
+  first and set on the copy before it is renamed into place. Move it to the branch's commit afterwards
+  (`ingest repo . --ref SHA`: a delta sync).
+- `graph rename SRC DST [--replace]` — atomic; drops any expiry. Publish a graph updated on the side:
+  copy it to a staging graph, update that, then rename it over the original, so a reader never
+  copies it half-updated.
+- `graph expire NAME 7d` — delete it after this long. Writes don't extend it: refresh it each run.
+- `graph delete NAME [--missing-ok]` — when the pull request closes.
+- `graph info NAME [--json]` — its commit, where it was copied from and at which commit, its expiry.
+
 ### `stats`
 How an agent is using the code graph: MCP tool-call counts by operation, error rate, and result
 sizes — visibility into how well the graph is being used. Reads the local usage log only.
@@ -274,6 +294,109 @@ exits non-zero to gate a merge in CI. `--path` (repo to diff), `--max-depth` (de
 Claude Code hooks that `auryn install` registers: at session start, a short note when the repo has
 a graph; on an agent's first text search for a symbol, a nudge toward the graph. Run by the agent,
 not by hand. (Not the same as the post-ingestion [`hooks`](#hooks).)
+
+### `coverage ingest`
+Records which functions each test ran, from a per-test coverage run. The inputs:
+
+- `--manifest FILE`, any language: a JSON map `{test id: coverage file}` (or a list of files per
+  test), one test's coverage per file, in a standard format: **LCOV** (coverage.py `coverage lcov`,
+  `llvm-cov export -format=lcov`, c8/Istanbul, coverlet), **Cobertura XML**, or a Go coverprofile.
+  The format is read from each file's content, so formats can be mixed; relative file names are
+  taken from the manifest's folder. Each file must hold one test's run: run each test alone (they run
+  in parallel), or reset the counters between tests.
+- `--pytest-json FILE`: `coverage json --show-contexts` of `pytest --cov --cov-context=test`,
+  which records every test of a single run apart.
+- `--lcov FILE`: one standard LCOV file holding every test, each record named by its test in
+  `TN:` (as `lcov --test-name` writes it): no manifest needed.
+- `--test-list FILE` (repeatable, one per runner; same formats as `tests-for --test-list`): marks
+  the functions the runner lists as tests, whether or not coverage saw them, and unmarks those it
+  no longer lists in its languages (renamed, deleted, disabled), dropping their COVERS edges. Can be
+  given alone.
+
+Marks
+each test's Function/Method node (`is_test`, `test_ids`: the ids the test runner uses) and replaces
+its `COVERS` edges, one to every function or method the test ran. Ingest the coverage of the tests
+you ran; the other tests keep theirs. `COVERS` edges outlive a resync. They also follow the code when it is renamed,
+moved to another file or has its signature changed: each test and covered function keeps a 64-bit
+hash of its code with its own name masked out (`_body_hash`), and a resync that removes one
+re-attaches its marks and edges to the one new function with the same name (a signature change) or
+the same hash (a rename or move), renaming a test's runner ids to match. A rename together with an
+edit is a removed test and a new one. A test whose run failed keeps
+the coverage it had (a failed run stops early) and is selected again until it passes.
+
+`--order-check FILE` takes the same coverage from a second run in another test order; code whose
+covering tests change with the order is flagged. Setup shared by a class's or module's tests (a
+`setup_class`, a module-scoped fixture) is credited to whichever of them ran first, in the same
+files in both runs: a change to it selects every test in those files, also the ones the coverage run skipped
+or whose own body ran no project code (they still run the setup). Code that runs once per
+process (a lazy compile, a cache fill, a singleton's setup) is credited to tests in different files:
+a change to it selects every test.
+
+### `coverage collect`
+Runs the whole test suite with each test's coverage recorded apart, then ingests it (tests marked,
+`COVERS` edges, which tests failed): no coverage files to produce or name. Run it where the suite
+normally runs (its dependencies installed), on the commit the graph is at. Runners come from
+`.auryn/tests.toml` when the repository has one, else are detected: **pytest** (a pytest
+configuration or a top-level `conftest.py`; one run with per-test contexts), **Go** (every
+`go.mod`; each package's test binary built once, each test run alone), **Cargo** (a workspace or
+package; test binaries built once with `-C instrument-coverage` in `target/auryn-cov`, each test run
+alone and exported as LCOV; needs `rustup component add llvm-tools`). Tests run in parallel
+(`--jobs`, default the CPU count). `--dry-run` shows the runners and commands and runs nothing;
+`--runner NAME` runs only that one (the other runners' tests keep their marks). Nothing is ingested
+when a runner's list command fails, a configured runner lists no tests, a test passes without
+writing its coverage, or more than half of a runner's tests fail -- and more than five (six tests with
+four failures are still ingested) -- or pytest stops before every listed test ran (its own `-x` or
+`--maxfail` in `addopts` is overridden): that is the wrong environment, and wrong
+coverage is worse than none.
+
+`.auryn/tests.toml` names the runners itself, for harnesses no build file reveals:
+
+```toml
+[[runner]]
+name = "flow"
+kind = "command"                         # or pytest | go | cargo (then `command` replaces the tool)
+root = "tests/flow"
+list = "python -m RLTest --list"         # prints one test id per line
+run = "./run_one.sh {id} {coverage_out}" # runs one test, writes its coverage (lcov | cobertura | go)
+format = "lcov"
+jobs = 4
+timeout = 600
+```
+
+### `tests-for`
+The tests a diff needs (same `--base/--head/--staged` as `impact`): tests that `COVERS` a changed
+function, changed and new tests, the tests known to run the nearest callers of a changed function
+no coverage has seen, the tests of a file whose module-level code changed, and the tests under the
+folder of a changed config/data file (every test for one at the top of the repository), and every
+test for a change to once-per-process code (see `coverage ingest --order-check`), and every test of
+its package for a changed Go build directive (`//go:build`, `// +build`); docs (`*.md`, `*.rst`,
+`README*`, `CHANGELOG*`, `docs/` -- but never a file under a tests or test-data folder, and never a
+`.txt` by its suffix alone), licence files, `.gitignore`/`.gitattributes` and lint/format configs (`.golangci.yml`,
+`.pre-commit-config.yaml`, `.flake8`, `ruff.toml`, `.eslintrc*`, ...) select nothing. Prints one
+test id per line, or `--json` with each test's reasons; `--fail-on-uncovered` exits 2 when the change
+touches a function no test runs. When the change needs every test (`run_all` in `--json`: a build
+file at the top of the repository, a submodule, once-per-process code), plain output prints nothing
+and **exits 3**, with or without `--test-list` -- a script must run the whole suite then, not read
+the empty output as "no tests". In a graph shared by several
+repositories, `--project` (default: the registered project, else the folder's name) keeps
+`tests-for` and `coverage` to this repository's tests.
+
+`--merge-base REF` diffs from where the branch left `REF` (e.g. `origin/main`): the branch's own
+changes only, as a pull request shows them.
+
+`--test-list FILE` (`-` for stdin) is the runner's own list of its tests, taken in the environment
+that will run them: `pytest --collect-only -q`, `go test -list . ./...` (once per Go module),
+`cargo test -- --list 2>&1`, or one test id per line for any other runner (`--test-list-format`;
+`auto` reads it from the content). With it, a function is a test because the runner lists it, not
+because of its name: a new test is selected under every id the runner gives it (each subclass that
+inherits a test method), a test-named helper is ordinary code, and a listed test with no function in
+the graph (a framework whose tests are not named functions) runs when its file changes. Without it,
+tests are recognised by their names and files. An id the runner's list does not have is left out (`not_listed` in
+`--json`): the runner would refuse it.
+
+A test the change removes -- deleted, or renamed (the new name is a new test) -- is reported
+(`removed_tests`: its id and the functions it ran) once the graph is resynced to the change, and
+the functions no test runs any more join `uncovered`, until coverage is next ingested.
 
 ---
 

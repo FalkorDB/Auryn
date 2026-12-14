@@ -9,9 +9,10 @@ Turns a git diff into a blast-radius report:
 
 Reuses the same edge set as graph_queries.impact_of and the graph's existing `line_start`/
 `line_end` + cross-repo id-prefix convention; only the diff->symbol mapping and report assembly
-are new. The symbol mapping handles the three ways ingestors attach a file to a symbol: a
+are new. The symbol mapping handles the four ways ingestors attach a file to a symbol: a
 `file_path` on the symbol itself (C/C++/TS), a containing `Module`/`File` via `HAS_*` (Python,
-PL/SQL), or an incoming `DEFINED_IN` (Go/Java/Rust/PHP).
+PL/SQL), an incoming `DEFINED_IN` (Go/Java/Rust/PHP types), or an outgoing `DEFINES` from the
+File (Go/Java/Rust functions and methods).
 """
 
 from __future__ import annotations
@@ -44,6 +45,34 @@ def _strip_ab(path: str) -> str | None:
     return path[2:] if path.startswith(("a/", "b/")) else path
 
 
+_C_ESCAPES = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, '"': 34, "\\": 92}
+
+
+def diff_header_path(raw: str) -> str | None:
+    """The path of a `--- ` / `+++ ` header (the text after that prefix), repo-relative, or None
+    for /dev/null. git quotes a path holding non-ASCII or control characters C-style
+    (`"b/caf\\303\\251.py"`) and ends one holding a space with a tab (`b/test space.py\\t`); a
+    plain `diff -u` puts a tab and a timestamp there."""
+    if not raw.startswith('"'):
+        return _strip_ab(raw.split("\t", 1)[0].rstrip("\r"))
+    out, i = bytearray(), 1
+    while i < len(raw) and raw[i] != '"':
+        ch = raw[i]
+        if ch == "\\" and i + 1 < len(raw):
+            octal = raw[i + 1:i + 4]
+            if len(octal) == 3 and all(c in "01234567" for c in octal):
+                out.append(int(octal, 8) & 0xFF)
+                i += 4
+                continue
+            if raw[i + 1] in _C_ESCAPES:
+                out.append(_C_ESCAPES[raw[i + 1]])
+                i += 2
+                continue
+        out += ch.encode("utf-8")
+        i += 1
+    return _strip_ab(out.decode("utf-8", errors="replace"))
+
+
 def parse_unified_diff(text: str) -> tuple[dict[str, list[tuple[int, int]]], list[str]]:
     """Parse `git diff` output (ideally `-U0`) into ({new_path: [(lo, hi) changed line ranges]},
     [deleted_paths]). Ranges are in the NEW file; a deleted file gets a full-span range so all its
@@ -55,9 +84,9 @@ def parse_unified_diff(text: str) -> tuple[dict[str, list[tuple[int, int]]], lis
     new_path: str | None = None
     for line in text.splitlines():
         if line.startswith("--- "):
-            old_path = _strip_ab(line[4:].strip())
+            old_path = diff_header_path(line[4:])
         elif line.startswith("+++ "):
-            new_path = _strip_ab(line[4:].strip())
+            new_path = diff_header_path(line[4:])
             if new_path is None and old_path is not None:  # +++ /dev/null -> file deleted
                 deleted.append(old_path)
         elif line.startswith("@@") and new_path is not None:
@@ -120,7 +149,7 @@ def _project_of(node_id: str) -> str:
 
 def symbols_in_ranges(graph, changed: dict[str, list[tuple[int, int]]]) -> tuple[list[dict], set[str]]:
     """(symbols, mapped_paths): graph symbols whose source span overlaps any changed line range
-    (deduped), and the set of diff paths that produced at least one symbol. Covers the three
+    (deduped), and the set of diff paths that produced at least one symbol. Covers the four
     file<->symbol attachments used across ingestors (see module docstring); a path that yields
     nothing (config/docs, or an unindexed file) is absent from `mapped_paths`."""
     found: dict[str, dict] = {}
@@ -138,6 +167,9 @@ def symbols_in_ranges(graph, changed: dict[str, list[tuple[int, int]]]) -> tuple
                 "RETURN n.id, n.name, " + semantic_label("n"),
                 # (c) symbol -> File via DEFINED_IN (Go/Java/Rust/PHP)
                 "MATCH (n)-[:DEFINED_IN]->(f) WHERE (f.path = $p OR f.file_path = $p) "
+                "AND n.line_start <= $hi AND n.line_end >= $lo RETURN n.id, n.name, " + semantic_label("n"),
+                # (d) File -> symbol via DEFINES (Go/Rust/Java functions and methods)
+                "MATCH (f)-[:DEFINES]->(n) WHERE (f.path = $p OR f.file_path = $p) "
                 "AND n.line_start <= $hi AND n.line_end >= $lo RETURN n.id, n.name, " + semantic_label("n"),
             ):
                 for nid, name, kind in graph.ro_query(q, params).result_set:
