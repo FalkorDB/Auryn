@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import dataclasses
 import io
+import os
 import sys
 import weakref
 from collections.abc import Iterator, Mapping
@@ -646,9 +647,14 @@ def _prompt_backend(backend, host, port, username, password, ssl, assume_yes):
               help="Also write an Auryn block into ~/AGENTS.md (read by agents in repos without their own "
                    "CLAUDE.md, indexed or not). Off by default: Claude Code gets session hooks that speak "
                    "only in indexed repos.")
+@click.option("--agents/--no-agents", "agents", default=True,
+              help="Register the MCP server (and Claude Code's hooks) with every detected agent, in each "
+                   "agent's own user-wide config. --no-agents sets up only the backend and leaves every agent "
+                   "config alone: for CI, a scratch AURYN_HOME, or a throwaway environment.")
 @click.option("--yes", "-y", is_flag=True, default=False,
               help="Non-interactive: auto-select the backend (local unless --backend is given) and skip all prompts.")
-def install(backend, host, port, username, password, ssl, trigger, git_info, include_deps_global, agents_md, yes) -> None:
+def install(backend, host, port, username, password, ssl, trigger, git_info, include_deps_global, agents_md, agents,
+            yes) -> None:
     """Set up Auryn on this machine: choose a FalkorDB backend and register the MCP server
     with every detected agent (Claude Code, OpenAI Codex, Antigravity, GitHub Copilot, Cursor,
     Windsurf, Gemini CLI), user-scoped. Writes only to ~/.auryn and the agent's own config —
@@ -686,7 +692,11 @@ def install(backend, host, port, username, password, ssl, trigger, git_info, inc
             default=saved.git_info_enabled,
         ) else "off")
     was_git_info_enabled = load_config().git_info_enabled
-    config = do_install(chosen, agents_md=agents_md)
+    if agents and os.environ.get("AURYN_HOME"):
+        # the agents' entries start `auryn mcp` without this AURYN_HOME: they'd read the default home
+        click.echo(f"Note: AURYN_HOME is set ({os.environ['AURYN_HOME']}), but the agents registered now will use "
+                   "the default home. For a scratch or CI home, re-run with --no-agents.", err=True)
+    config = do_install(chosen, agents_md=agents_md, adapters=None if agents else [])
     set_resync_trigger(trigger)
     watcher.ensure_watcher()  # `uninstall` stopped it, and kept the save-triggered repos on record
     set_git_info_enabled(git_info == "on")
@@ -708,7 +718,9 @@ def install(backend, host, port, username, password, ssl, trigger, git_info, inc
         click.echo(f"Backend: remote FalkorDB at {chosen.host}:{chosen.port}")
     else:
         click.echo("Backend: local bundled falkordb-lite (starts on demand; no server/Docker)")
-    if config.agents:
+    if not agents:
+        click.echo("Agents: left alone (--no-agents)")
+    elif config.agents:
         for a in config.agents:
             where = f"; skill → {a.skill_path}" if a.skill_path else (f"; config → {a.config_path}" if a.config_path else "")
             click.echo(f"Registered Auryn with {a.name} ({a.scope} scope){where}")
