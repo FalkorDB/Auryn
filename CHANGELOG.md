@@ -197,6 +197,11 @@ All notable changes to Auryn are documented here. The format is based on
   `mcp__auryn__*` after `auryn install` and `mcp__plugin_auryn_auryn__*` from the plugin.
 
 ### Fixed
+- **`search_code` embeds the query with the configured model.** The MCP server built its query
+  embedder with the default model even when `AURYN_EMBED_MODEL` chose another for indexing (as
+  `auryn embed`, the auto-embed pass and the viewer already honor). On a graph embedded with a
+  model of another dimension, `mode="semantic"` returned nothing and `hybrid` fell back to the
+  full-text index alone, with no error.
 - **No false "schema changed" warning on a fresh machine.** A shared graph now carries the
   schema version it was built under, and an ingest warns only when *that graph* is older,
   naming it. Before, the check used the machine's own stamp, so every fresh CI runner warned
