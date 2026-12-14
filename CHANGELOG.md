@@ -197,6 +197,7 @@ All notable changes to Auryn are documented here. The format is based on
   `mcp__auryn__*` after `auryn install` and `mcp__plugin_auryn_auryn__*` from the plugin.
 
 ### Fixed
+- **Go: a call on a typed package-level var gets its CALLS edge.** `client.Do(req)` on `var client *http.Client` (or `nc.Publish(...)` on `var nc *nats.Conn`, `store.Put()` on `var store *Store`) got no edge, not even an `extern://go/...` placeholder. The fast pass now types a receiver by the explicitly typed package vars of the function's own file (a sibling file's var is not used, so an incremental resync resolves exactly as a full ingest). A local, a named result or a nested-function parameter of the same name shadows the var; the var shadows a same-named receiver field.
 - **No false "schema changed" warning on a fresh machine.** A shared graph now carries the
   schema version it was built under, and an ingest warns only when *that graph* is older,
   naming it. Before, the check used the machine's own stamp, so every fresh CI runner warned

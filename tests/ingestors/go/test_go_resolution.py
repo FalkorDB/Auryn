@@ -150,10 +150,10 @@ def test_call_on_package_var_typed_receiver():
     })
     calls = _edges(edges, "CALLS")
     nats_publish = "extern://go/github.com/nats-io/nats.go.Conn.Publish"
-    assert calls[("bus.func.Send()", nats_publish)] == {"resolution": "external"}
+    assert calls[("bus.func.Send()", nats_publish)] == {"resolution": "external", "lines": [12]}
     assert _node_by_id(nodes, nats_publish).properties["origin"] == "external"
     assert _node_by_id(nodes, "extern://go/net/http.Client.Do").properties["origin"] == "stdlib"
-    assert calls[("bus.func.Send()", "bus.interface.Cache.method.Put(string)")] == {"resolution": "name"}
+    assert calls[("bus.func.Send()", "bus.interface.Cache.method.Put(string)")] == {"resolution": "name", "lines": [12]}
 
 
 def test_param_shadows_a_package_var():
@@ -163,6 +163,60 @@ def test_param_shadows_a_package_var():
             'import (\n"net/http"\n"sync"\n)\n'
             "var c *http.Client\n"
             "func Send(c *sync.Mutex) { c.Lock() }\n"
+        ),
+    })
+    assert {t for (_f, t) in _edges(edges, "CALLS")} == {"extern://go/sync.Mutex.Lock"}
+
+
+def test_pointer_package_var_reaches_the_project_method():
+    # Copilot/CodeRabbit #821: `var store *Store` and an imported `var remote *model.Store` both
+    # resolve to the project method (the `*` is stripped before the project-type lookup).
+    _, edges = _resolve({
+        "model/store.go": "package model\ntype Store struct {}\nfunc (s *Store) Put(k string) {}\n",
+        "bus/bus.go": (
+            "package bus\n"
+            'import "model"\n'
+            "type Store struct {}\n"
+            "func (s *Store) Put(k string) {}\n"
+            "var store *Store\n"
+            "var remote *model.Store\n"
+            'func Send() { store.Put("k"); remote.Put("k") }\n'
+        ),
+    })
+    calls = _edges(edges, "CALLS")
+    assert {t for (f, t) in calls if f == "bus.func.Send()"} == {
+        "bus.struct.Store.method.Put(string)", "model.struct.Store.method.Put(string)"}
+
+
+def test_a_local_binding_shadows_a_package_var():
+    # Copilot #821: an untyped local, a named result and a nested func-literal param named like a
+    # package var are NOT that var -- their calls get no edge rather than `net/http.Client.Lock`.
+    _, edges = _resolve({
+        "bus/bus.go": (
+            "package bus\n"
+            'import "net/http"\n'
+            "var c *http.Client\n"
+            "func mk() int { return 0 }\n"
+            "func Local() { c := mk(); c.Lock() }\n"
+            "func Named() (c int) { c.Lock(); return }\n"
+            "func Nested() { f := func(c int) { c.Lock() }; f(1) }\n"
+            "func Uses() { c.Do(nil) }\n"
+        ),
+    })
+    calls = _edges(edges, "CALLS")
+    assert not any(t.endswith(".Lock") for (_f, t) in calls)
+    assert ("bus.func.Uses()", "extern://go/net/http.Client.Do") in calls
+
+
+def test_a_package_var_beats_a_same_named_field():
+    # Copilot #821: a bare `mu` in a method is the package var; Go has no implicit field access.
+    _, edges = _resolve({
+        "bus/bus.go": (
+            "package bus\n"
+            'import "sync"\n'
+            "var mu *sync.Mutex\n"
+            "type Worker struct { mu *sync.RWMutex }\n"
+            "func (w *Worker) Run() { mu.Lock() }\n"
         ),
     })
     assert {t for (_f, t) in _edges(edges, "CALLS")} == {"extern://go/sync.Mutex.Lock"}

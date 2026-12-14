@@ -808,10 +808,15 @@ def _emit_call_items(f: _Func, r: _Resolver, edge_lines: dict[str, set[int]]) ->
 
 def _member_types(f: _Func) -> dict:
     """identifier -> type-ref string, for names whose static type this file knows: the receiver
-    (its owner type), the parameters, (for a method) the receiver struct's fields, and last the
-    typed package-level vars of the func's own file. A var declared in a sibling file of the
-    package is not used: an incremental resync re-parses only the files it re-emits, so a var
-    from an untouched sibling would resolve a call differently there than in a full ingest."""
+    (its owner type), the parameters, typed `x := new(T)` locals, the typed package-level vars of the
+    func's own file, and (for a method) the receiver struct's fields.
+
+    A package var is used only when no binding of the function shadows its name (`rfn.local_values`:
+    locals, named results, nested-literal params -- an untyped `c := mk()` must not inherit `var c
+    *http.Client`'s type), and it ranks ABOVE fields: a bare `mu` in a method is the package var,
+    never the receiver's field `mu` (Go has no implicit field access). A var declared in a sibling
+    file of the package is not used: an incremental resync re-parses only the files it re-emits, so a
+    var from an untouched sibling would resolve a call differently there than in a full ingest."""
     out: dict = {}
     rfn = f.raw
     if rfn.receiver is not None and rfn.receiver.name:
@@ -821,11 +826,12 @@ def _member_types(f: _Func) -> dict:
             out[p.name] = p.type
     for name, type_name in rfn.local_vars.items():  # `x := new(T)` locals (handler/receiver typing)
         out.setdefault(name, type_name)             # lexical locals take precedence over receiver FIELDS
+    for name, type_ in f.file_vars.items():
+        if name not in rfn.local_values:
+            out.setdefault(name, type_)
     if f.owner is not None:                          # (a local `svc := new(B)` shadows a field `svc`, #898)
         for fld in f.owner.raw.fields:
             out.setdefault(fld.name, fld.type)
-    for name, type_ in f.file_vars.items():
-        out.setdefault(name, type_)
     return out
 
 
