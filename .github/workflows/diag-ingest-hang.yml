@@ -1,0 +1,37 @@
+name: diag-ingest-hang
+# TEMPORARY: the hang reproduction (live embedded FalkorDB, the action's environment, AURYN_GRAPH
+# pinned) with `auryn coverage collect` from this branch (#1048). Removed with this PR.
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
+      - run: uv sync --frozen
+      - name: Start the action's embedded FalkorDB and ingest, as the action does
+        env:
+          AURYN_HOME: ${{ runner.temp }}/auryn-home
+          AURYN_AUTO_INSTALL: "0"
+          AURYN_EMBED: "0"
+        run: |
+          uv run auryn install -y --backend local --trigger manual --no-agents >/dev/null
+          AURYN_GRAPH=probe uv run auryn ingest repo . --ref "$(git rev-parse HEAD)" --project-name Auryn --trigger manual --deep off >/dev/null 2>&1
+      - name: Coverage collect with this branch's Auryn
+        env:
+          AURYN_HOME: ${{ runner.temp }}/auryn-home
+          AURYN_AUTO_INSTALL: "0"
+          AURYN_EMBED: "0"
+          PYTEST_ADDOPTS: >-
+            --ignore=tests/ingestors/plsql/test_plsql_ingestor.py
+            --ignore=tests/ingestors/sql/test_sql_live_engines.py
+            --ignore=tests/ingestors/csharp/test_roslyn.py
+            --deselect=tests/core/test_clone_into_cwd.py
+        run: |
+          start=$(date +%s)
+          AURYN_GRAPH=probe AURYN_PROGRESS_EVERY=60 timeout 1500 uv run auryn coverage collect --path .
+          echo "collect finished after $(( $(date +%s) - start ))s"
