@@ -201,6 +201,15 @@ All notable changes to Auryn are documented here. The format is based on
   `mcp__auryn__*` after `auryn install` and `mcp__plugin_auryn_auryn__*` from the plugin.
 
 ### Fixed
+
+- **`auryn coverage collect` no longer hangs in CI.** The project's tests ran with the job's own
+  Auryn settings: under the action's pinned graph (`AURYN_GRAPH`), every sync lock is one lock,
+  and a test taking two repos' locks waited for ever on itself. The tests now run without
+  `AURYN_*`, unless the runner's `env` in `.auryn/tests.toml` sets them. Every command the
+  collector runs writes its output to files instead of pipes, in a process group of its own: a
+  server or worker pool a test leaves running no longer holds the run up, and is stopped when the
+  command ends, runs out of time or the collector is interrupted (Ctrl-C stops the commands
+  running in parallel too).
 - **A capped answer no longer hides part of the result.**
   - `impact` (CLI, MCP `impact_of_diff`) always walks the whole blast radius. Before, its totals,
     endpoints, tests and cross-service consumers covered only the first 500 affected nodes, so

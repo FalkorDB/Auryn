@@ -89,6 +89,7 @@ def test_a_waiting_sync_says_what_it_is_waiting_for(tmp_path, monkeypatch, caplo
 
 def test_another_repo_is_not_held_up(tmp_path, monkeypatch):
     monkeypatch.setenv("AURYN_HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("AURYN_GRAPH", raising=False)  # a pinned graph is one lock for every repo
     with sync_lock(tmp_path / "a") as a, sync_lock(tmp_path / "b") as b:
         assert (a, b) == (True, True)
 
@@ -241,3 +242,22 @@ def test_the_vector_pass_runs_after_the_lock_with_the_callers_embed_mode(tmp_pat
 
     assert res.exit_code == 0, res.output
     assert events == ["lock", ("ingest", embed, True), "unlock", ("embed", embed)]
+
+
+
+def test_a_pinned_graph_serializes_the_syncs_of_every_repo_written_to_it(tmp_path, monkeypatch):
+    # $AURYN_GRAPH: every directory writes the one graph, so their syncs take turns
+    monkeypatch.setenv("AURYN_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("AURYN_GRAPH", "pinned")
+    done = threading.Event()
+
+    def other_repo():
+        with sync_lock(tmp_path / "b", queue_one=False):
+            done.set()
+
+    with sync_lock(tmp_path / "a"):
+        t = threading.Thread(target=other_repo, daemon=True)
+        t.start()
+        assert not done.wait(timeout=0.5)
+    assert done.wait(timeout=10)
+    t.join(timeout=10)
