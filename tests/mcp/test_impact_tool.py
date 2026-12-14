@@ -54,3 +54,39 @@ def test_impact_of_diff_tool_empty_diff(falkordb_connection, graph):
     content = _call_tool(server, "impact_of_diff", {"diff": ""}).structured_content
     assert content["impact"]["total_affected"] == 0
     assert "hint" in content
+
+
+def test_impact_of_diff_tool_caps_measured_coverage_per_symbol(falkordb_connection, graph):
+    """A function the whole suite runs: the MCP answer keeps the count, lists at most 20 test ids and
+    points to `auryn tests-for`; the Python API still returns every id."""
+    from auryn.core.impact import MEASURED_TESTS_PER_SYMBOL, impact_of_diff
+
+    _seed(graph)
+    graph.query(
+        "MATCH (gc {id: 'orders://orders/db.get_connection'}) UNWIND range(1, 25) AS i "
+        "CREATE (:Function {id: 'orders://t' + toString(i), name: 'test_' + toString(i), is_test: true, "
+        "test_ids: ['tests/test_x.py::test_' + right('0' + toString(i), 2)]})-[:COVERS]->(gc)"
+    )
+    sym = "orders://orders/db.get_connection"
+    full = impact_of_diff(graph, {"orders/db.py": [(10, 12)]})["impact"]
+    assert len(full["tests_covering_by_symbol"][sym]) == 25
+
+    server = create_server(falkordb_connection, graph.name, tools="all")
+    imp = _call_tool(server, "impact_of_diff", {"diff": DIFF}).structured_content["impact"]
+    entry = imp["tests_covering_by_symbol"][sym]
+    assert entry["count"] == 25
+    assert entry["tests"] == full["tests_covering_by_symbol"][sym][:MEASURED_TESTS_PER_SYMBOL]
+    assert len(imp["tests_covering_measured"]) == MEASURED_TESTS_PER_SYMBOL
+    assert imp["tests_covering_measured_count"] == 25
+    assert "auryn tests-for" in imp["tests_covering_truncated"]
+
+
+def test_impact_of_diff_tool_under_the_cap_lists_every_covering_test(falkordb_connection, graph):
+    _seed(graph)
+    graph.query("MATCH (gc {id: 'orders://orders/db.get_connection'}) "
+                "CREATE (:Function {id: 'orders://t1', name: 't1', test_ids: ['t.py::t1']})-[:COVERS]->(gc)")
+    server = create_server(falkordb_connection, graph.name, tools="all")
+    imp = _call_tool(server, "impact_of_diff", {"diff": DIFF}).structured_content["impact"]
+    assert imp["tests_covering_by_symbol"] == {"orders://orders/db.get_connection": {"count": 1, "tests": ["t.py::t1"]}}
+    assert imp["tests_covering_measured"] == ["t.py::t1"]
+    assert "tests_covering_truncated" not in imp

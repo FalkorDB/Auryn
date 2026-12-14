@@ -589,7 +589,8 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
             return {"graph": gname, "base": base, "head": head,
                     "changed_symbols": [], "impact": {"total_affected": 0},
                     "hint": "empty diff -- nothing changed in the given range."}
-        report = impact_mod.impact_of_diff(g, changed, max_depth=max_depth)
+        # a function the whole suite runs is covered by every test: cap the ids, keep the counts
+        report = impact_mod.cap_measured_tests(impact_mod.impact_of_diff(g, changed, max_depth=max_depth))
         return {"graph": gname, "base": base, "head": head, **report}
 
     @tool(read_only, "read", title="Which dependency CVEs can my code reach?")
