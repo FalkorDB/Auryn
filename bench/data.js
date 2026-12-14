@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797260077100,
+  "lastUpdate": 1797260231890,
   "repoUrl": "https://github.com/FalkorDB/Auryn",
   "entries": {
     "Auryn benchmarks": [
@@ -18783,6 +18783,255 @@ window.BENCHMARK_DATA = {
           {
             "name": "Hook startup — Wall time (not gated)",
             "value": 0.2463,
+            "unit": "s"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "galshubeli93@gmail.com",
+            "name": "Gal Shubeli",
+            "username": "galshubeli"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b3ff7c39a8bf8c1a8ea583287e5a02f5d2d484d8",
+          "message": "fix(sync): a removed HTTP call kept its CALLS_API and INVOKES edges on resync (#823)\n\n* fix(sync): a removed HTTP call kept its CALLS_API and INVOKES edges on resync\n\nDeleting `fetch(\"/api/x\")` (or a C# `GetAsync`) and resyncing left the caller's CALLS_API edge in\nthe graph, so the http-endpoints stitch rebuilt the INVOKES edge from it every run and traces still\ncrossed into the handler. Both sync paths missed it:\n\n- Full recompute: `_edge_fingerprint_query` excluded every edge into `extern://http/`, on the\n  premise that the seam's edges are hook-authored. CALLS_API is not: the caller's ingestor emits it\n  on every recompute. It is now diffed like any call placeholder; the other edges into an endpoint\n  (the stitch's EXPOSES_ENDPOINT, the k8s stitch's SERVES/ROUTES, C#'s declared EXPOSES_ENDPOINT,\n  which csharp git_sync prunes itself) stay excluded.\n- Delta: TS_SPEC did not list CALLS_API among its lateral (source-owned) rels, so the scoped\n  read-back never saw the edge. It does now.\n\nWith the edge gone, the stitch must also let the endpoint go: it GCs orphan endpoints right after\nclearing its own layer, so the EXPOSES edge it would re-add to a route-template handler no longer\nkeeps a caller-less endpoint alive. This is the same hunk as the forget fix\n(fix/forget-shared-graph), so either merges cleanly after the other.\n\nTests: removing the calls drops CALLS_API, INVOKES and the caller-side endpoints, keeping the\ndeclared one, for a TS caller on the full and the delta path and a C# caller (full); each fails\nwithout its part of the fix. The TS delta corpus adds and removes a fetch() (incremental == full\nfails at that hop without the spec change). A gate fails if a delta language's schema declares\nCALLS_API but its ScopedSpec doesn't list it as lateral. ADR 0006 states who owns which seam edge.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(sync): Python and Go delta resyncs also own CALLS_API\n\nBoth now emit CALLS_API (requests/httpx, net/http) and have delta specs, so a\nremoved call must diff its edge away as TypeScript's does. Go's schema declares\nCALLS_API like the other callers, so the generic lateral_rels guard test covers\nit. The e2e removal test gains python/go full+delta cases and spies on both\ndelta engines (Go uses the authored-shared one).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(http): early GC keeps Ingress-routed endpoints and declared edges\n\nWith the orphan GC now before resolution:\n- count ROUTES as a referrer, so an Ingress whose backend isn't indexed no\n  longer loses its endpoint before a code handler can be stitched to it;\n- never write an http-stitch EXPOSES edge for a handler that already declares\n  the endpoint, even via the MVC convention match -- the MERGE overwrote the\n  declared edge's provenance and the next clear deleted it (then the GC took\n  the still-declared endpoint once its caller left).\nADR 0006 + CHANGELOG updated.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(sync): a delta resync claims only HTTP CALLS_API, leaving GraphQL's to its hook\n\nAdding CALLS_API to the TypeScript/Python/Go delta specs' lateral rels made the\nscoped read-backs claim every CALLS_API edge, including the GraphQL hook's\n(into graphql:// operations), which the language resolver never re-emits. A\ndelta then deleted them: with the hook skipped an unchanged operation lost its\nlink, and a client that dropped its last inline operation and its GraphQL\ndependency lost the only evidence _prior_contribution needs, so the stale\nINVOKES stayed traversable.\n\nOne shared rule in core, graph_client.INGESTOR_OWNED_TARGETS\n(CALLS_API -> extern://http/), now drives the full-recompute edge query and\nboth scoped read-backs (read_scoped_fingerprints, read_authored_fingerprints).\nRegression test covers both cases and checks incremental == full.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(sync): reclaim a placeholder with its no-referrer check inside the delete\n\n_reclaim_orphans read each candidate's incoming-edge count and then deleted it\nin a second query. Different repo roots take different sync locks, so another\nrepo's resync could add a CALLS_API (or CALLS) edge to that placeholder or\nendpoint in between, and the DETACH DELETE removed it on the stale zero count.\n\nThe check and the delete are now one statement per label and chunk\n(`WHERE n.id IN $ids AND NOT ()-->(n) ... DETACH DELETE`). FalkorDB runs one write\nper graph at a time, so a referenced node is always kept. It is chunked per #975.\nwrite_chunked now returns its rows, so the caller can count what it deleted.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\nCo-authored-by: Roi Lipman <roilipman@gmail.com>",
+          "timestamp": "2026-12-14T16:53:55+02:00",
+          "tree_id": "c22d66752d072a58758486d685e08c8eedc44ce8",
+          "url": "https://github.com/FalkorDB/Auryn/commit/b3ff7c39a8bf8c1a8ea583287e5a02f5d2d484d8"
+        },
+        "date": 1797260230967,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Deep pass (SCIP) — DB read queries",
+            "value": 166,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB records read",
+            "value": 16334,
+            "unit": "records"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB items written",
+            "value": 717,
+            "unit": "items"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB write queries",
+            "value": 71,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — CPU instructions",
+            "value": 2356139379,
+            "unit": "instr"
+          },
+          {
+            "name": "Deep pass (SCIP) — Python peak memory",
+            "value": 3785170,
+            "unit": "bytes"
+          },
+          {
+            "name": "Deep pass (SCIP) — Wall time (not gated)",
+            "value": 1.36,
+            "unit": "s"
+          },
+          {
+            "name": "Embeddings — DB read queries",
+            "value": 36,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — DB records read",
+            "value": 7473,
+            "unit": "records"
+          },
+          {
+            "name": "Embeddings — DB items written",
+            "value": 1069,
+            "unit": "items"
+          },
+          {
+            "name": "Embeddings — DB write queries",
+            "value": 109,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — CPU instructions",
+            "value": 339145810,
+            "unit": "instr"
+          },
+          {
+            "name": "Embeddings — Python peak memory",
+            "value": 3106916,
+            "unit": "bytes"
+          },
+          {
+            "name": "Embeddings — Wall time (not gated)",
+            "value": 0.3093,
+            "unit": "s"
+          },
+          {
+            "name": "Cold ingest — DB read queries",
+            "value": 286,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — DB records read",
+            "value": 24292,
+            "unit": "records"
+          },
+          {
+            "name": "Cold ingest — DB items written",
+            "value": 51425,
+            "unit": "items"
+          },
+          {
+            "name": "Cold ingest — DB write queries",
+            "value": 309,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — CPU instructions",
+            "value": 6720287368,
+            "unit": "instr"
+          },
+          {
+            "name": "Cold ingest — Python peak memory",
+            "value": 23791186,
+            "unit": "bytes"
+          },
+          {
+            "name": "Cold ingest — Wall time (not gated)",
+            "value": 3.9477,
+            "unit": "s"
+          },
+          {
+            "name": "Agent queries (MCP) — Answer size",
+            "value": 109205,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — DB read queries",
+            "value": 189,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — DB records read",
+            "value": 48958,
+            "unit": "records"
+          },
+          {
+            "name": "Agent queries (MCP) — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "Agent queries (MCP) — DB write queries",
+            "value": 0,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — CPU instructions",
+            "value": 518400850,
+            "unit": "instr"
+          },
+          {
+            "name": "Agent queries (MCP) — Python peak memory",
+            "value": 4130193,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — Wall time (not gated)",
+            "value": 0.4822,
+            "unit": "s"
+          },
+          {
+            "name": "One-commit resync — DB read queries",
+            "value": 195,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — DB records read",
+            "value": 28298,
+            "unit": "records"
+          },
+          {
+            "name": "One-commit resync — DB items written",
+            "value": 73,
+            "unit": "items"
+          },
+          {
+            "name": "One-commit resync — DB write queries",
+            "value": 81,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — CPU instructions",
+            "value": 1830650730,
+            "unit": "instr"
+          },
+          {
+            "name": "One-commit resync — Python peak memory",
+            "value": 3435189,
+            "unit": "bytes"
+          },
+          {
+            "name": "One-commit resync — Wall time (not gated)",
+            "value": 1.0452,
+            "unit": "s"
+          },
+          {
+            "name": "No-op resync — DB read queries",
+            "value": 31,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — DB records read",
+            "value": 65,
+            "unit": "records"
+          },
+          {
+            "name": "No-op resync — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "No-op resync — DB write queries",
+            "value": 1,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — CPU instructions",
+            "value": 785225678,
+            "unit": "instr"
+          },
+          {
+            "name": "No-op resync — Python peak memory",
+            "value": 223290,
+            "unit": "bytes"
+          },
+          {
+            "name": "No-op resync — Wall time (not gated)",
+            "value": 0.1028,
+            "unit": "s"
+          },
+          {
+            "name": "Hook startup — CPU instructions",
+            "value": 990259806,
+            "unit": "instr"
+          },
+          {
+            "name": "Hook startup — Wall time (not gated)",
+            "value": 0.2137,
             "unit": "s"
           }
         ]
