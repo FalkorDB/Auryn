@@ -254,10 +254,11 @@ def _resolve_paths(graph, paths, projects: dict[str, _Project], repo: str | None
     wanted = sorted({t for ts in tries.values() for t in ts})
     holders: dict[str, set[str]] = {}
     pids = list(projects)
+    wanted_set = set(wanted)
     for file_path, path, nid in graph.ro_query(
         "MATCH (n) WHERE n.file_path IN $c OR n.path IN $c RETURN n.file_path, n.path, n.id", {"c": wanted}
     ).result_set:
-        for f in {file_path, path} & set(wanted):
+        for f in {file_path, path} & wanted_set:
             holders.setdefault(f, set()).add(_project_of(nid, pids))
     here = _parts(_resolved(repo)) if repo else None
     # The projects of `repo`: indexed from it, from a folder inside it, or from one it is inside.
