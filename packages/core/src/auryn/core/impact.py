@@ -318,8 +318,9 @@ def _file_symbols(graph, path: str) -> list[dict]:
                 found[nid] = {"id": nid, "name": name, "kind": kind, "lo": lo, "hi": hi}
 
     for q in (
-        # (a) file_path directly on the symbol (C/C++/TS; Ruby/Swift callables, whose type may be elsewhere)
-        "MATCH (n) WHERE n.file_path = $p",
+        # (a) the symbol's own file: `file_path` (C/C++/TS; Ruby/Swift callables, whose type may be
+        #     elsewhere) or Roslyn's `file` (C#: a partial class's methods are in several files)
+        "MATCH (n) WHERE (n.file_path = $p OR n.file = $p)",
         # (b) symbol under a Module/File container (Python, PL/SQL)
         "MATCH (m)-[:HAS_FUNCTION|HAS_METHOD|HAS_PROCEDURE|HAS_TYPE]->(n) "
         "WHERE (m.file_path = $p OR m.path = $p)",
@@ -332,7 +333,7 @@ def _file_symbols(graph, path: str) -> list[dict]:
     # (e) the methods and nested types a type above declares in its own body
     add(graph.ro_query(
         f"MATCH (t)-[:{_MEMBER_EDGES}*1..3]->(n) WHERE t.id IN $ids "
-        "AND n.line_start >= t.line_start AND n.line_end <= t.line_end AND n.file_path IS NULL "
+        "AND n.line_start >= t.line_start AND n.line_end <= t.line_end AND n.file_path IS NULL AND n.file IS NULL "
         "AND NOT ()-[:DEFINES]->(n) AND NOT (n)-[:DEFINED_IN]->()" + ret,
         {"ids": list(found)},
     ).result_set)
@@ -362,12 +363,15 @@ def _innermost(syms: list[dict], ranges, fields: dict[str, list[tuple[int, int]]
     return keep
 
 
-def _field_spans(graph, type_ids: list[str]) -> dict[str, list[tuple[int, int]]]:
-    """{type id: the line spans of its fields}, for the types that have fields with spans."""
+def _field_spans(graph, type_ids: list[str], path: str) -> dict[str, list[tuple[int, int]]]:
+    """{type id: the line spans of its fields in the file `path`}, for the types that have fields
+    with spans. A field that names its own file (a reopened Ruby class, a partial C# class) counts
+    only in that file: its lines mean nothing against another file's."""
     spans: dict[str, list[tuple[int, int]]] = {}
     for tid, lo, hi in graph.ro_query(
         "MATCH (t)-[:HAS_FIELD]->(f) WHERE t.id IN $ids AND f.line_start > 0 AND f.line_end IS NOT NULL "
-        "RETURN t.id, f.line_start, f.line_end", {"ids": type_ids}
+        "AND coalesce(f.file_path, f.file, $p) = $p RETURN t.id, f.line_start, f.line_end",
+        {"ids": type_ids, "p": path},
     ).result_set:
         spans.setdefault(tid, []).append((lo, hi))
     return spans
@@ -400,7 +404,7 @@ def _map_diff(graph, changed: dict[str, list[tuple[int, int]]], projects: dict[s
                 if owner in owners or not pids:  # no Project nodes: nothing to scope by
                     by_project.setdefault(owner, []).append(s)
         types = [s["id"] for syms in by_project.values() for s in syms if s["kind"] not in _CALLABLE_KINDS]
-        fields = _field_spans(graph, types) if types else {}
+        fields = _field_spans(graph, types, graph_path) if types else {}
         for syms in by_project.values():
             for s in _innermost(syms, changed[path], fields):
                 found[s["id"]] = {"id": s["id"], "name": s["name"], "kind": s["kind"]}
@@ -575,17 +579,19 @@ def _endpoint_names(rows) -> list[str]:
     stitch has matched calls to it, the call sites' endpoints too (`http-stitch` edges to
     `GET /orders/42`, `ANY /orders/{param}`, ...): those are aliases of the declared route, so a
     handler's stitched endpoints count only when it declares none. Two declarations of one route
-    (parameters named differently) are reported once, by the declared name."""
+    (parameters named differently) are reported once, by the declared name -- across handlers too:
+    one handler's stitched fallback never names a route another handler declares."""
     by_handler: dict = {}
     for mid, eid, name, prov in rows:
         if name:
             by_handler.setdefault(mid, []).append((eid, name, prov))
-    names: dict[str, str] = {}
+    picked = []  # (a stitched fallback?, an extern:// id?, name): declarations sort first
     for eps in by_handler.values():
         declared = [e for e in eps if e[2] != _STITCH_PROVENANCE]
-        for eid, name, _prov in sorted(declared or eps,
-                                       key=lambda e: (str(e[0]).startswith("extern://"), str(e[1]))):
-            names.setdefault(_route_key(name), name)
+        picked += [(not declared, str(eid).startswith("extern://"), str(name)) for eid, name, _ in declared or eps]
+    names: dict[str, str] = {}
+    for _fallback, _extern, name in sorted(picked):
+        names.setdefault(_route_key(name), name)
     return sorted(names.values())
 
 

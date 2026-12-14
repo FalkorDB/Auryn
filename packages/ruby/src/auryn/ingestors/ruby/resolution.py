@@ -59,7 +59,7 @@ class _NS:
     superclasses: list[str] = field(default_factory=list)
     includes: list = field(default_factory=list)  # RawInclude
     methods: list = field(default_factory=list)  # (RawMethod, file_id of the file declaring it)
-    fields: list = field(default_factory=list)  # RawField
+    fields: list = field(default_factory=list)  # (RawField, file_id of the file declaring it)
     consts: list = field(default_factory=list)  # RawConst
 
 
@@ -124,7 +124,7 @@ def resolve(raw_files, project_id: str) -> Iterator[GraphNode | GraphEdge]:
 
     # -- pass 1: nodes + structural edges (landing nodes for pass 2) -----------------------
     for ns_id in order:
-        yield from _emit_namespace(registry[ns_id], project_id, by_qualified)
+        yield from _emit_namespace(registry[ns_id], project_id, by_qualified, path_of)
     for cal in callables:
         yield from _emit_callable(cal, project_id)
 
@@ -188,7 +188,7 @@ def _merge_ns(rm: RawModule, label: str, project_id: str, parent_qualified: str,
         ns.superclasses.append(rm.superclass)
     ns.includes.extend(rm.includes)
     ns.methods.extend((m, file_id) for m in rm.methods)
-    ns.fields.extend(rm.fields)
+    ns.fields.extend((f, file_id) for f in rm.fields)
     ns.consts.extend(rm.consts)
     _collect(rm, project_id, qualified, file_id, registry, order)
 
@@ -228,7 +228,7 @@ def _build_ancestors(order, registry, by_qualified, by_simple) -> dict[str, list
 
 # -- pass 1 emitters -----------------------------------------------------------------------
 
-def _emit_namespace(ns: _NS, project_id: str, by_qualified) -> Iterator[GraphNode | GraphEdge]:
+def _emit_namespace(ns: _NS, project_id: str, by_qualified, path_of: dict[str, str]) -> Iterator[GraphNode | GraphEdge]:
     rm = ns.first
     props = {
         "name": ns.simple,
@@ -252,13 +252,14 @@ def _emit_namespace(ns: _NS, project_id: str, by_qualified) -> Iterator[GraphNod
     yield GraphEdge("DEFINED_IN", ns.label, {"id": ns.ns_id}, "File", {"id": ns.file_id})
 
     emitted_fields: set[str] = set()
-    for f in ns.fields:
+    for f, file_id in ns.fields:
         fid = ids.field_id(ns.ns_id, f.name)
         if fid in emitted_fields:
             continue
         emitted_fields.add(fid)
         yield GraphNode("Field", {"id": fid}, {
             "name": f.name, "access": f.access, "line_start": f.line_start, "line_end": f.line_end,
+            "file_path": path_of[file_id],  # the file its lines are in (its class may be reopened elsewhere)
         })
         yield GraphEdge("HAS_FIELD", ns.label, {"id": ns.ns_id}, "Field", {"id": fid})
 

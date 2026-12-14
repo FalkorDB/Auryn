@@ -816,3 +816,42 @@ def test_render_impact_names_the_symbol_even_when_only_one_of_several_is_covered
     assert "    beta: t::x" in render({"p/b": ["t::x"]})  # three changed, one covered: still attributed
     out = render({"p/a": ["t::x"], "q/a": ["t::y"]})
     assert "    p/a: t::x" in out and "    q/a: t::y" in out  # same-named symbols told apart by id
+
+
+def test_impact_of_diff_maps_a_roslyn_method_by_its_own_file(tmp_path):
+    """Review (#816): Roslyn names a symbol's file `file`, not `file_path`, so a method of a
+    partial C# class was taken as file-less: read against the class's file, a change in `A.cs`
+    selected `b` from `B.cs` (and dropped the class), and a change in `B.cs` mapped nothing."""
+    g = _seeded(tmp_path, (
+        "CREATE (fa:File {id:'csharp://shop/file/A.cs', path:'A.cs'}), (fb:File {id:'csharp://shop/file/B.cs', path:'B.cs'}),"
+        "(cls:Class {id:'csharp://shop/Store', name:'Store', file:'A.cs', line_start:1, line_end:10}),"
+        "(a:Method {id:'csharp://shop/Store.a()', name:'a', file:'A.cs', line_start:3, line_end:5}),"
+        "(b:Method {id:'csharp://shop/Store.b()', name:'b', file:'B.cs', line_start:3, line_end:5}) "
+        "CREATE (cls)-[:DEFINED_IN]->(fa), (cls)-[:HAS_METHOD]->(a), (cls)-[:HAS_METHOD]->(b)"
+    ))
+    assert [s["name"] for s in symbols_in_ranges(g, {"A.cs": [(4, 4)]})[0]] == ["a"]
+    assert [s["name"] for s in symbols_in_ranges(g, {"B.cs": [(4, 4)]})[0]] == ["b"]
+
+
+def test_impact_of_diff_reads_a_reopened_classs_fields_in_their_own_file(tmp_path):
+    """Review (#816): a field of a reopened Ruby class declared in `b.rb` was compared with the
+    spans of `a.rb`'s methods, so an edit inside `a` kept `Store` too and reported its users."""
+    g = _ingested(tmp_path, {
+        "a.rb": "class Store\n  def a\n    1\n  end\nend\n",
+        "b.rb": "class Store\n\n  attr_reader :x\nend\n",
+    })
+    assert [s["name"] for s in impact_of_diff(g, {"a.rb": [(3, 3)]})["changed_symbols"]] == ["a"]
+
+
+def test_endpoint_names_prefers_a_declared_route_across_handlers():
+    """Review (#816): declared-over-stitched priority held only within one handler, so a stitched
+    `GET /{param}/widgets/list` of one handler, read first, named the route another handler
+    declares as `GET /{tenant}/widgets/list`. A stitched route nobody declares is still kept."""
+    from auryn.core.impact import _endpoint_names
+
+    rows = [
+        ("h1", "extern://http/GET:/{param}/widgets/list", "GET /{param}/widgets/list", "http-stitch"),
+        ("h3", "extern://http/GET:/legacy", "GET /legacy", "http-stitch"),
+        ("h2", "csapi://shop#GET:/{tenant}/widgets/list", "GET /{tenant}/widgets/list", None),
+    ]
+    assert _endpoint_names(rows) == ["GET /legacy", "GET /{tenant}/widgets/list"]
