@@ -380,6 +380,22 @@ def test_base_class_resolves_through_the_import_when_its_name_is_not_unique():
     assert not any(b.startswith("src/other.ts") for _, b in ext)
 
 
+def test_super_follows_the_imported_base_class():
+    # Two modules declare `Disposable`; `super()` / `super.dispose()` reach the one the file imports.
+    _, edges = _resolve({
+        "src/lifecycle.ts": "export class Disposable { constructor() {} dispose() {} }",
+        "src/other.ts": "export class Disposable { constructor() {} dispose() {} }",
+        "src/w.ts": 'import { Disposable } from "./lifecycle";\n'
+                    "export class W extends Disposable { constructor() { super(); } dispose() { super.dispose(); } }",
+        "src/local.ts": "class Disposable { constructor() {} }\nexport class L extends Disposable { constructor() { super(); } }",
+    })
+    calls = _edges(edges, "CALLS")
+    assert ("src/w.ts.class.W.method.constructor()", "src/lifecycle.ts.class.Disposable.method.constructor()") in calls
+    assert ("src/w.ts.class.W.method.dispose()", "src/lifecycle.ts.class.Disposable.method.dispose()") in calls
+    assert ("src/local.ts.class.L.method.constructor()", "src/local.ts.class.Disposable.method.constructor()") in calls
+    assert not any(b.startswith("src/other.ts") for _, b in calls)
+
+
 def test_renamed_import_qualified_base_and_merged_declaration():
     # `{ Real as Base }`: the base is the module's `Real`, not a `Base` it (or another module) also declares.
     # `implements X` takes the Interface of a merged `class X` + `interface X`. A qualified `extends m.Base`
@@ -397,6 +413,35 @@ def test_renamed_import_qualified_base_and_merged_declaration():
     assert not any(a == "src/w.ts.class.W" and b != "src/a.ts.class.Real" for a, b in ext)
     assert ("src/x.ts.class.X", "src/m.ts.iface.Disposable") in _edges(edges, "IMPLEMENTS")
     assert not any(a == "src/q.ts.class.Q" for a, _ in ext)
+
+
+def test_only_a_super_constructor_call_is_deep_blind():
+    # `_deep_blind` (hidden) marks the calls scip-typescript can't see: `super(...)`. A `new X()` reaching the
+    # same constructor makes it visible (None, so a resync clears a stale flag); `super.m()` gets no key.
+    edges = resolution.resolve([parse_source(src.encode(), path) for path, src in {
+        "src/a.ts": ("export class B { constructor() {} m() {} }\n"
+                     "export class C extends B { constructor() { super(); } m() { super.m(); } }\n"
+                     "export class D extends B { constructor() { super(); new B(); } }"),
+    }.items()], project_id("p"))
+    blind = {(e.from_key["id"].rsplit("/", 1)[-1], e.to_key["id"].rsplit("/", 1)[-1]): e.properties.get("_deep_blind", "absent")
+             for e in edges if type(e).__name__ == "GraphEdge" and e.rel_type == "CALLS"}
+    assert blind[("a.ts.class.C.method.constructor()", "a.ts.class.B.method.constructor()")] is True
+    assert blind[("a.ts.class.C.method.m()", "a.ts.class.B.method.m()")] == "absent"
+    assert blind[("a.ts.class.D.method.constructor()", "a.ts.class.B.method.constructor()")] is None
+
+
+def test_super_never_guesses_and_ignores_a_nested_class_super():
+    # `super.flush()` with no `flush` on the base: no edge (not the project's only `flush`). A `super()` in a
+    # class declared inside a method belongs to that nested class, not to the outer class's base.
+    _, edges = _resolve({
+        "src/a.ts": ("export class G { constructor() {} }\nexport class Other { constructor() {} }\n"
+                     "export class Unrelated { flush() {} }\n"
+                     "export class C extends G {\n  run() { super.flush(); }\n"
+                     "  make() { class Inner extends Other { constructor() { super(); } } return new Inner(); }\n}"),
+    })
+    calls = _edges(edges, "CALLS")
+    assert not any(b.endswith("Unrelated.method.flush()") for _, b in calls)
+    assert ("src/a.ts.class.C.method.make()", "src/a.ts.class.G.method.constructor()") not in calls
 
 
 def test_parenthesized_bare_base_keeps_its_edge():
@@ -441,3 +486,67 @@ def test_esm_js_specifier_resolves_to_the_ts_source():
     assert ("src/index.ts", "src/d.d.ts") in imports  # `.jsx` -> its declaration file
     assert ("src/index.ts", "src/both.js") in imports  # a real `.js` file still wins
     assert ("src/index.ts", "src/both.ts") not in imports
+
+
+def test_super_in_a_namespace_reaches_the_namespace_base():
+    # A namespace member's `extends B` / `super()` take the namespace's `B` over a same-named top-level one.
+    _, edges = _resolve({
+        "src/a.ts": ("export class B { constructor() {} }\nexport namespace N {\n"
+                     "  export class B { constructor() {} }\n"
+                     "  export class C extends B { constructor() { super(); } }\n}"),
+    })
+    calls = _edges(edges, "CALLS")
+    assert ("src/a.ts.class.N.C.method.constructor()", "src/a.ts.class.N.B.method.constructor()") in calls
+    assert ("src/a.ts.class.N.C.method.constructor()", "src/a.ts.class.B.method.constructor()") not in calls
+
+
+def test_super_method_takes_the_callers_static_or_instance_kind():
+    # `super.m()` in a static method is the base's static `m`, in an instance method its instance `m`; with
+    # no base method of that kind there is no edge (not the other kind's).
+    _, edges = _resolve({
+        "src/a.ts": ("export class B { static m(x: number) {} m() {} static only() {} inst() {} }\n"
+                     "export class C extends B {\n"
+                     "  static s() { super.m(1); super.inst(); }\n"
+                     "  i() { super.m(); super.only(); }\n}"),
+    })
+    calls = _edges(edges, "CALLS")
+    assert ("src/a.ts.class.C.method.s()", "src/a.ts.class.B.method.m(x)") in calls
+    assert ("src/a.ts.class.C.method.i()", "src/a.ts.class.B.method.m()") in calls
+    assert ("src/a.ts.class.C.method.s()", "src/a.ts.class.B.method.m()") not in calls
+    assert ("src/a.ts.class.C.method.i()", "src/a.ts.class.B.method.m(x)") not in calls
+    assert ("src/a.ts.class.C.method.s()", "src/a.ts.class.B.method.inst()") not in calls
+    assert ("src/a.ts.class.C.method.i()", "src/a.ts.class.B.method.only()") not in calls
+
+
+def test_this_method_takes_the_callers_static_or_instance_kind():
+    # In a static method `this` is the constructor, so `this.m()` is the static `m`; in an instance method the
+    # instance `m`. Own class first, then the base; with no method of that kind there is no edge.
+    _, edges = _resolve({
+        "src/a.ts": ("export class B { static bs() {} bi() {} }\n"
+                     "export class C extends B {\n"
+                     "  static m(x: number) {}\n  m() {}\n  static onlyStatic() {}\n  onlyInst() {}\n"
+                     "  static s() { this.m(1); this.bs(); this.onlyInst(); this.bi(); }\n"
+                     "  i() { this.m(); this.bi(); this.onlyStatic(); this.bs(); }\n}"),
+    })
+    calls = _edges(edges, "CALLS")
+    c = "src/a.ts.class.C.method."
+    b = "src/a.ts.class.B.method."
+    assert (c + "s()", c + "m(x)") in calls and (c + "s()", c + "m()") not in calls
+    assert (c + "i()", c + "m()") in calls and (c + "i()", c + "m(x)") not in calls
+    assert (c + "s()", b + "bs()") in calls and (c + "i()", b + "bi()") in calls
+    assert (c + "s()", c + "onlyInst()") not in calls and (c + "s()", b + "bi()") not in calls
+    assert (c + "i()", c + "onlyStatic()") not in calls and (c + "i()", b + "bs()") not in calls
+
+
+def test_this_method_inherited_from_a_grandparent_keeps_its_edge():
+    # Neither the own class nor the direct base has `g`: `this.g()` falls through to the unique-name lookup, as
+    # before, and reaches the grandparent's `g`. Only a candidate of the wrong kind is discarded there.
+    _, edges = _resolve({
+        "src/a.ts": ("export class A { g() {} static sg() {} }\nexport class B extends A {}\n"
+                     "export class C extends B {\n  i() { this.g(); this.sg(); }\n  static s() { this.sg(); this.g(); }\n}"),
+    })
+    calls = _edges(edges, "CALLS")
+    c, a = "src/a.ts.class.C.method.", "src/a.ts.class.A.method."
+    assert (c + "i()", a + "g()") in calls
+    assert (c + "s()", a + "sg()") in calls
+    assert (c + "i()", a + "sg()") not in calls and (c + "s()", a + "g()") not in calls
