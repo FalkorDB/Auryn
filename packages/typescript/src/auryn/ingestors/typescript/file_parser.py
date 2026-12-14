@@ -175,7 +175,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         return " ".join(raw.split()), collect_type_refs(type_annotation_node)
 
     def simple_type_name(node) -> str | None:
-        """The bare name a heritage node denotes: `Base` for `Base` or `Base<T>`. None for anything
+        """The bare name a heritage node denotes: `Base` for `Base`, `(Base)` or `Base<T>`. None for anything
         else -- a qualified `mod.Base` / `Base.Nested` or a mixin call `Mixin(Base)`: resolution matches a
         bare name in this file, its imports or the project, and the qualifier's (or the inner) name would
         link the wrong type. No edge rather than a wrong one."""
@@ -185,6 +185,9 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             return txt(node)
         if node.type == "generic_type":
             return simple_type_name(field(node, "name"))
+        if node.type == "parenthesized_expression":  # `extends (Base)` is still the bare `Base`
+            inner = [c for c in node.named_children if c.type != "comment"]
+            return simple_type_name(inner[0]) if len(inner) == 1 else None
         return None
 
     def _first_type_identifier(node) -> str | None:

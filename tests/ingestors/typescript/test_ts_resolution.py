@@ -322,6 +322,31 @@ def test_renamed_import_qualified_base_and_merged_declaration():
     assert not any(a == "src/q.ts.class.Q" for a, _ in ext)
 
 
+def test_parenthesized_bare_base_keeps_its_edge():
+    # `extends (Base)` is a bare base in parentheses -- as `extends Base`; a parenthesized qualified base or a
+    # mixin call still names no bare type.
+    _, edges = _resolve({
+        "src/a.ts": "export class Base {}\nexport class Outer {}",
+        "src/w.ts": ('import { Base, Outer } from "./a";\nexport class W extends (Base) {}\n'
+                     "export class V extends ((Base)) {}\nexport class Q extends (Outer.Nested) {}\n"
+                     "export class M extends (Mixin(Base)) {}"),
+    })
+    ext = _edges(edges, "EXTENDS")
+    assert ("src/w.ts.class.W", "src/a.ts.class.Base") in ext
+    assert ("src/w.ts.class.V", "src/a.ts.class.Base") in ext
+    assert not any(a in ("src/w.ts.class.Q", "src/w.ts.class.M") for a, _ in ext)
+
+
+def test_aliased_import_from_a_package_does_not_fall_back_to_its_exported_name():
+    # `{ Real as Base } from "pkg"` names the package's `Real`; an unrelated project class `Real` (or `Base`)
+    # is not it, so no edge.
+    _, edges = _resolve({
+        "src/a.ts": "export class Real {}\nexport class Base {}",
+        "src/w.ts": 'import { Real as Base } from "pkg";\nexport class W extends Base {}',
+    })
+    assert not any(a == "src/w.ts.class.W" for a, _ in _edges(edges, "EXTENDS"))
+
+
 def test_esm_js_specifier_resolves_to_the_ts_source():
     # ESM-style TS names the emitted file: `from "./util.js"` for util.ts (VS Code, NodeNext projects).
     _, edges = _resolve({

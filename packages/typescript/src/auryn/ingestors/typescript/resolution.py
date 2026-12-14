@@ -733,24 +733,29 @@ _TYPE_ID_MAKERS = {"Class": ids.class_id, "Interface": ids.interface_id}
 def _resolve_type(name: str, rf, mid: str, scope: _Scope, labels=("Class", "Interface")):
     """A type name as written in `rf` -> (label, id): the type of that name declared in this file, else
     the one this file imports under that name (by its exported name: `{ Real as Base }` -> `Real`), else
-    the project's only type of that name. The by-name fallback alone misses every common base name
+    the project's only type of that name -- except for an aliased import the resolver can't follow (a
+    package), whose binding is no project type. The by-name fallback alone misses every common base name
     (`extends Disposable` when several modules declare a `Disposable`). `labels` is the probe order:
     `implements` wants the Interface of a merged `class X` + `interface X`, `extends` the Class."""
     probes = [(mid, name)]
-    fallback = name
+    fallback: str | None = name
     for imp in rf.imports:
         if name in imp.names and imp.kind in ("named", "default"):
             exported = getattr(imp, "renamed", {}).get(name, name)
-            fallback = exported
             target = _resolve_import(imp.module, rf.path, scope.module_by_key)
             if target is not None:
                 probes.append((target, exported))
+                fallback = exported
+            elif exported != name:
+                # `{ Real as Base } from "pkg"` (or a path the resolver can't follow): the binding is the
+                # package's `Real`, so neither a project `Real` nor a project `Base` is it -- no edge.
+                fallback = None
     for m, nm in probes:
         for label in labels:
             tid = _TYPE_ID_MAKERS[label](m, nm)
             if scope.type_ids.get(tid) == label:
                 return (label, tid)
-    return scope.type_index.get(fallback)
+    return scope.type_index.get(fallback) if fallback is not None else None
 
 
 # -- module resolution --------------------------------------------------------------------
