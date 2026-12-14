@@ -248,3 +248,36 @@ def test_doc_property_reaches_nodes():
     put = next(n for n in nodes if n.label == "Method" and n.properties["name"] == "put")
     assert store.properties["doc"] == "Store persists widgets."
     assert put.properties["doc"] == "Puts a value."
+
+
+def test_a_calls_edge_carries_every_call_site_line_of_its_target():
+    # #950: one edge per (caller, target) with the line of each site's callee identifier -- a member name on
+    # a continuation line, and a bare call plus two receivers' calls (distinct call shapes) unioned.
+    _, edges = _resolve({
+        "G.kt": (
+            "class G {\n"                                    # 1
+            "    fun run(): Int = 1\n"                       # 2
+            "    fun caller(a: G): Int {\n"                  # 3
+            "        val x = a\n"                            # 4
+            "            .run()\n"                           # 5
+            "        return x + run() + this.run() + a.run()\n"  # 6
+            "    }\n"
+            "}\n"
+        ),
+    })
+    calls = _edges(edges, "CALLS")
+    assert calls[("~.class.g.method.caller(g)", "~.class.g.method.run()")]["lines"] == [5, 6]
+
+
+def test_a_caller_id_defined_in_several_files_carries_no_call_site_lines():
+    # Two files' top-level `fun main()` in one package share one id; their CALLS merge onto one edge, and a
+    # line without its file would be last-writer-wins, so the edge carries no `lines`.
+    _, edges = _resolve({
+        "a.kt": "package p\nfun helper() {}\nfun main() {\n    helper()\n}\n",
+        "b.kt": "package p\nfun main() {\n\n    helper()\n}\nfun other() {\n    helper()\n}\n",
+    })
+    calls = _edges(edges, "CALLS")
+    main = next(v for k, v in calls.items() if k[0].endswith("fun.main()") or ".main(" in k[0])
+    assert main["lines"] is None  # present and None, not omitted: a resync must clear a stale value
+    other = next(v for k, v in calls.items() if ".other(" in k[0])
+    assert other["lines"] == [7]

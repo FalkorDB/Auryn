@@ -51,9 +51,9 @@ def test_module_tier(graph):
 def test_type_kinds_and_members(graph):
     q = _ingest(graph)
     assert q("MATCH (s:Struct {name:'Circle'})-[:HAS_FIELD]->(f) RETURN count(f)")[0][0] == 2
-    assert q("MATCH (t:Trait {name:'Shape'}) RETURN 1") == [[1]]
+    assert q("MATCH (t:Interface {name:'Shape'}) RETURN 1") == [[1]]
     # enum with unit/tuple/struct variants
-    kinds = {r[0] for r in q("MATCH (:Enum {name:'Kind'})-[:HAS_VARIANT]->(v) RETURN v.kind")}
+    kinds = {r[0] for r in q("MATCH (:Enum {name:'Kind'})-[:HAS_ENUM_MEMBER]->(v) RETURN v.kind")}
     assert kinds == {"unit", "tuple", "struct"}
     # associated function (no self) vs method (has self)
     assert q("MATCH (:Struct {name:'Circle'})-[:HAS_METHOD]->(m:Method {name:'new'}) RETURN m.is_associated") == [[True]]
@@ -65,10 +65,10 @@ def test_type_kinds_and_members(graph):
 def test_hierarchy_resolution(graph):
     q = _ingest(graph)
     # impl Trait for Type -> IMPLEMENTS (both a bare and a supertrait'd trait)
-    assert q("MATCH (:Struct {name:'Circle'})-[:IMPLEMENTS]->(t:Trait {name:'Named'}) RETURN 1") == [[1]]
-    assert q("MATCH (:Struct {name:'Circle'})-[:IMPLEMENTS]->(t:Trait {name:'Shape'}) RETURN 1") == [[1]]
+    assert q("MATCH (:Struct {name:'Circle'})-[:IMPLEMENTS]->(t:Interface {name:'Named'}) RETURN 1") == [[1]]
+    assert q("MATCH (:Struct {name:'Circle'})-[:IMPLEMENTS]->(t:Interface {name:'Shape'}) RETURN 1") == [[1]]
     # supertrait bound -> EXTENDS
-    assert q("MATCH (:Trait {name:'Shape'})-[:EXTENDS]->(t:Trait {name:'Named'}) RETURN 1") == [[1]]
+    assert q("MATCH (:Interface {name:'Shape'})-[:EXTENDS]->(t:Interface {name:'Named'}) RETURN 1") == [[1]]
 
 
 def test_call_resolution(graph):
@@ -91,9 +91,10 @@ def test_call_resolution(graph):
 def test_external_calls_surface_as_placeholders(graph):
     q = _ingest(graph)
     # Circle::new calls String::from -- an out-of-project path call -> a first-class placeholder
-    # Function node keyed by its cross-repo linkage, reached by an ordinary (external) CALLS edge.
+    # keyed by its cross-repo linkage, reached by an ordinary (external) CALLS edge. `String` is a
+    # type, so the placeholder is a Method, as `s.from()`-style calls on a String receiver make it.
     assert q(
-        "MATCH (:Method {name:'new'})-[c:CALLS {resolution:'external'}]->(p:Function {name:'from'}) "
+        "MATCH (:Method {name:'new'})-[c:CALLS {resolution:'external'}]->(p:Method {name:'from'}) "
         "RETURN p.id, p.resolved, p.origin, p.linkage_key"
     ) == [["extern://rust/String::from", False, "external", "extern://rust/String::from"]]
     # `self.label.clone()` -- a method call on a known external type (String) -> a Method placeholder.
