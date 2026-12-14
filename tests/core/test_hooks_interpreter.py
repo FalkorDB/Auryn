@@ -276,6 +276,45 @@ def test_install_rewrites_a_hook_in_one_step(monkeypatch, tmp_path):
     assert not [p for p in hook.parent.iterdir() if p.name.endswith(".auryn")]  # no temp file left
 
 
+def test_a_new_hook_is_executable_the_moment_it_appears(monkeypatch, tmp_path):
+    """A new hook's mode is set before the rename publishes it: a concurrent install that copied
+    the mode of a just-published 0600 file would otherwise leave the hook disabled for good."""
+    monkeypatch.setenv("AURYN_HOME", str(tmp_path / "home"))
+    repo = _init_repo(tmp_path / "r")
+    hook = hooks.hooks_dir(repo) / "post-commit"
+    hook.unlink(missing_ok=True)
+    modes = {}
+    real_replace = os.replace
+
+    def replace(src, dst):
+        modes.setdefault(Path(dst).name, os.stat(src).st_mode & 0o777)  # the mode it is published with
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", replace)
+    hooks.install(repo, _resync("/new/python", repo))
+    if os.name != "nt":
+        assert modes["post-commit"] == 0o755
+
+
+@pytest.mark.skipif(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+                    reason="POSIX directory permissions; root ignores them")
+def test_a_writable_hook_in_a_read_only_hooks_directory_is_rewritten_in_place(monkeypatch, tmp_path):
+    """No temp file can go beside a hook in a directory we may not write: the hook, writable
+    itself, is rewritten in place as before rather than failing the ingest."""
+    monkeypatch.setenv("AURYN_HOME", str(tmp_path / "home"))
+    repo = _init_repo(tmp_path / "r")
+    d = hooks.hooks_dir(repo)
+    hooks.install(repo, _resync("/old/python", repo))
+    for name in hooks.HOOKS:
+        assert (d / name).exists()
+    d.chmod(0o555)
+    try:
+        hooks.install(repo, _resync("/new/python", repo))
+        assert "/new/python" in (d / "post-commit").read_text()
+    finally:
+        d.chmod(0o755)
+
+
 def test_mcp_server_refreshes_hooks_on_start_and_starts_when_that_fails(monkeypatch):
     import auryn.cli as cli_mod
     import auryn.mcp.server as server_mod

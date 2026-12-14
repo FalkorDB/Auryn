@@ -170,14 +170,17 @@ def _is_shell(text: str) -> bool:
     return bool(words) and Path(words[0]).name in _SHELLS
 
 
-def _write(path: Path, text: str) -> None:
+def _write(path: Path, text: str, new_mode: int | None = None) -> None:
     """Write a hook's whole text in one step -- a temp file beside it, renamed over it -- keeping
-    its mode. Two MCP servers that start together both refresh a stale hook (see
-    lifecycle.refresh_resync_hooks): rewritten in place, it is empty for a moment, and the other
-    one, reading it then, would write it back without the user's lines. A hook that is a symlink,
-    or that we may not write, is written in place as before: a rename would replace the link, or
-    get round the file's read-only mode."""
-    if path.is_symlink() or (path.exists() and not os.access(path, os.W_OK)):
+    its mode (`new_mode` for a hook that doesn't exist yet, set before it appears, so a concurrent
+    install never copies a half-made file's mode). Two MCP servers that start together both refresh
+    a stale hook (see lifecycle.refresh_resync_hooks): rewritten in place, it is empty for a moment,
+    and the other one, reading it then, would write it back without the user's lines. A hook that
+    is a symlink, that we may not write, or whose directory we may not write (no temp file can go
+    beside it) is written in place as before: a rename would replace the link, get round the file's
+    read-only mode, or fail."""
+    if (path.is_symlink() or (path.exists() and not os.access(path, os.W_OK))
+            or (path.exists() and not os.access(path.parent, os.W_OK))):
         path.write_text(text, newline="")
         return
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".auryn")
@@ -186,6 +189,8 @@ def _write(path: Path, text: str) -> None:
             f.write(text)
         if path.exists():
             os.chmod(tmp, path.stat().st_mode & 0o7777)
+        elif new_mode is not None:
+            os.chmod(tmp, new_mode)
         os.replace(tmp, path)
     except BaseException:
         with contextlib.suppress(OSError):
@@ -232,8 +237,7 @@ def install(local_dir, sync_cmd: list[str]) -> list[str]:
         elif path.is_symlink():  # a dangling link: its target isn't ours to create
             continue
         else:
-            _write(path, "#!/bin/sh\n" + block)  # LF on Windows too
-            path.chmod(0o755)
+            _write(path, "#!/bin/sh\n" + block, new_mode=0o755)  # LF on Windows too
         if os.access(path, os.X_OK):  # git skips a non-executable hook: the block is in, but inert
             wired.append(name)
     return [name for name in HOOKS if name in wired or aliases.get(name) in wired]
