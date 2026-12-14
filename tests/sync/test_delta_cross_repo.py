@@ -334,3 +334,36 @@ def test_multi_repo_isolated(cross_repo, falkordb_connection):
     projects = [(a, pa), (b, pb)]
     steps = [{pa: a_shas[i], pb: b_sha} for i in (0, 1, 4, 5)]
     _walk_multi(falkordb_connection, cache, projects, steps, label=f"{lang} multi-repo")
+
+
+# ── placeholder reclamation is one conditional write (no read-then-delete window) ────────
+def test_reclaim_orphans_checks_and_deletes_in_one_statement(graph):
+    """`_reclaim_orphans` deletes exactly the candidates nothing points at -- an orphan of either label
+    goes, a placeholder another repo still references (here: just gained an edge) stays with that edge,
+    a candidate already gone is ignored -- across chunked slices (the suite's chunk is 3, see conftest).
+    The check is inside the delete: it issues no separate read, so a concurrent repo's new edge can never
+    be deleted on a stale zero count (an `extern://http/` endpoint or a call placeholder alike)."""
+    from auryn.core.graph_client import GraphWriter
+    from auryn.core.incremental_scoped import _reclaim_orphans
+
+    w = GraphWriter(graph)
+    orphans = [(f"extern://http/GET /a{i}", "APIEndpoint") for i in range(4)] + \
+              [(f"extern://c/gone{i}", "Function") for i in range(3)]
+    kept = [("extern://http/GET /b", "APIEndpoint"), ("extern://c/used", "Function")]
+    for eid, label in orphans + kept:
+        graph.query(f"CREATE (:{label}:Entity {{id: $id}})", {"id": eid})
+    graph.query("CREATE (:Function:Entity {id: 'repo_b/caller'})")
+    for eid, label in kept:  # repo B's edges, written after repo A's resync dropped its own
+        graph.query(f"MATCH (c:Function {{id: 'repo_b/caller'}}), (n:{label} {{id: $id}}) "
+                    "CREATE (c)-[:CALLS_API]->(n)", {"id": eid})
+
+    reads = []
+    real_ro = w.ro_query
+    w.ro_query = lambda *a, **k: reads.append(a) or real_ro(*a, **k)
+
+    candidates = set(orphans) | set(kept) | {("extern://c/never-existed", "Function")}
+    assert _reclaim_orphans(w, candidates) == len(orphans)
+    assert reads == []  # check-and-delete is one statement per slice
+    left = {r[0] for r in graph.query("MATCH (n) WHERE n.id STARTS WITH 'extern://' RETURN n.id").result_set}
+    assert left == {eid for eid, _ in kept}
+    assert graph.query("MATCH (:Function {id:'repo_b/caller'})-[r]->() RETURN count(r)").result_set == [[2]]

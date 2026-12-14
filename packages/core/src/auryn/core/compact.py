@@ -600,7 +600,9 @@ def trace(graph, ref: str, max_depth: int | None = None, limit: int = gq.DEFAULT
     hits, hidden = _split_tests(make_hits(graph, [(n, {}) for n in result["functions"]]), include_tests)
     head = [f"trace of {center_line(center)}",
             _count_line("functions reached", hits, hidden, 1), STATIC_NOTE]
-    for key, word in (("tables_read", "reads"), ("tables_written", "writes")):
+    # tables_mapped: the tables its ORM models map to -- MAPS_TO carries no read/write direction.
+    for key, word in (("tables_read", "reads"), ("tables_written", "writes"),
+                      ("tables_mapped", "uses ORM models mapped to")):
         names = [t.get("name") or t.get("id") for t in result[key]]
         if names:
             head.append(f"{word} {len(names)} table(s): " + ", ".join(map(str, names[:20]))
@@ -611,9 +613,6 @@ def trace(graph, ref: str, max_depth: int | None = None, limit: int = gq.DEFAULT
                   narrow='max_depth=2, budget=<more> or format="json"')
 
 
-_LABEL_RANK = {label: 0 for label in (*gq.CALLABLE_LABELS, "Class", "Interface", "APIEndpoint", "Table")}
-
-
 def locate(graph, name: str, kind: str | None = None, limit: int = 20, *, include_tests: bool = False,
            budget: int | None = None) -> str:
     hits, hidden, capped = gq.read_past_tests(
@@ -622,15 +621,7 @@ def locate(graph, name: str, kind: str | None = None, limit: int = 20, *, includ
         limit, gq.locate_candidates(limit), include_tests=include_tests,
     )
     low = name.lower()
-
-    def rank(h: Hit):
-        bare = str(h.props.get("name") or "").lower()
-        return (h.external, h.label in ("Parameter", "Attribute"),
-                0 if bare == low else 1 if bare.startswith(low) else 2,
-                _LABEL_RANK.get(h.label, 1 if h.label in ("Module", "Package") else 2),
-                h.path or "~", h.line or 0)
-
-    hits.sort(key=rank)
+    hits.sort(key=lambda h: gq.locate_rank(name, h.props, h.label, h.path))
     shown, rest = hits[:limit], hits[limit:]
     exact = sum(1 for h in hits if str(h.props.get("name") or "").lower() == low)
     head = [f"{len(hits)} symbol(s) named like {name!r}" + (f" (kind={kind})" if kind else "")

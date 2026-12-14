@@ -277,6 +277,14 @@ def emit_streaming(plan: StreamPlan, load_fn, proj_id: str):
         del rf, buf
 
 
+def _overlay_name(call) -> str:
+    """The name of the callable the fast pass targets at a call site -- what the deep overlay retires a fast
+    edge by (`CallableLocation.call_cols`). `new X()` targets X's `constructor`, not a callable named `X`, so
+    a wrong constructor guess (`import {Real as Foo}` beside an unrelated project class `Foo`) is retired
+    once SCIP identifies the call."""
+    return "constructor" if call.is_new else call.name
+
+
 def callable_locations(files, proj_id: str):
     """Every project callable's SCIP-join location (graph id, file, 1-based line span, name, called
     names) -- the bridge the deep (scip-typescript / SCIP) pass needs. Reuses the SAME id builders as
@@ -299,7 +307,7 @@ def callable_locations(files, proj_id: str):
                 ids.function_id(mid, fn.name, _param_names(fn)), "Function", rel,
                 fn.line_start, fn.line_end, fn.name, frozenset(c.name for c in fn.calls),
                 frozenset((c.name, c.line) for c in fn.calls),
-                frozenset((c.line, c.col, c.name) for c in fn.calls)))
+                frozenset((c.line, c.col, _overlay_name(c)) for c in fn.calls)))
         for c in rf.classes:
             cid = ids.class_id(mid, c.name)
             for m in c.methods:
@@ -307,7 +315,7 @@ def callable_locations(files, proj_id: str):
                     ids.method_id(cid, m.name, _param_names(m)), "Method", rel,
                     m.line_start, m.line_end, m.name, frozenset(cc.name for cc in m.calls),
                     frozenset((cc.name, cc.line) for cc in m.calls),
-                    frozenset((cc.line, cc.col, cc.name) for cc in m.calls)))
+                    frozenset((cc.line, cc.col, _overlay_name(cc)) for cc in m.calls)))
         for it in rf.interfaces:
             iid = ids.interface_id(mid, it.name)
             for m in it.methods:
@@ -651,6 +659,18 @@ def _emit_type_edges(callable_obj, owner_id: str, owner_label: str, scope: _Scop
 
 # -- call resolution ----------------------------------------------------------------------
 
+_SUPER_CONSTRUCTOR = {"receiver": "super"}  # the extra props of a `super(...)` CALLS edge
+
+
+def is_super_constructor_call(item) -> bool:
+    """A fast `super(...)` CALLS edge, which the deep overlay must keep. scip-typescript records no
+    occurrence for `super(...)`, so the deep pass never identifies or replaces that call; but the overlay
+    retires a caller's name edges by their TARGET's name, and a `new X()` in the same constructor is
+    identified as a `constructor` call, which would retire the `super(...)` edge with nothing in its place.
+    (`super.m()` is not marked: scip-typescript does record it, so the deep edge replaces it.)"""
+    return (item.properties or {}).get("receiver") == "super"
+
+
 def _resolve_call(call, receiver_types: dict[str, str], scope: _Scope, module_scope: bool = False):
     """(target_label, target_id, extra_props) or None. `new X()` -> X's constructor;
     `foo()` -> a unique project function; `recv.m()` -> a method, preferring the receiver's
@@ -674,7 +694,9 @@ def _resolve_call(call, receiver_types: dict[str, str], scope: _Scope, module_sc
         # No such method on the direct base (an inherited one, an external base, an unknown base, or no
         # explicit base constructor): no edge, never a by-name guess. An inherited `super.m()` is left to
         # the deep pass (scip-typescript does record it); the fast pass has no base chain for seeded classes.
-        return ("Method", hit, {}) if hit is not None else None
+        if hit is None:
+            return None
+        return ("Method", hit, _SUPER_CONSTRUCTOR if call.name == "constructor" else {})
     if call.is_new:
         cid = scope.class_by_name.get(call.name)
         if cid is not None:
@@ -747,24 +769,29 @@ _TYPE_ID_MAKERS = {"Class": ids.class_id, "Interface": ids.interface_id}
 def _resolve_type(name: str, rf, mid: str, scope: _Scope, labels=("Class", "Interface")):
     """A type name as written in `rf` -> (label, id): the type of that name declared in this file, else
     the one this file imports under that name (by its exported name: `{ Real as Base }` -> `Real`), else
-    the project's only type of that name. The by-name fallback alone misses every common base name
+    the project's only type of that name -- except for an aliased import the resolver can't follow (a
+    package), whose binding is no project type. The by-name fallback alone misses every common base name
     (`extends Disposable` when several modules declare a `Disposable`). `labels` is the probe order:
     `implements` wants the Interface of a merged `class X` + `interface X`, `extends` the Class."""
     probes = [(mid, name)]
-    fallback = name
+    fallback: str | None = name
     for imp in rf.imports:
         if name in imp.names and imp.kind in ("named", "default"):
             exported = getattr(imp, "renamed", {}).get(name, name)
-            fallback = exported
             target = _resolve_import(imp.module, rf.path, scope.module_by_key)
             if target is not None:
                 probes.append((target, exported))
+                fallback = exported
+            elif exported != name:
+                # `{ Real as Base } from "pkg"` (or a path the resolver can't follow): the binding is the
+                # package's `Real`, so neither a project `Real` nor a project `Base` is it -- no edge.
+                fallback = None
     for m, nm in probes:
         for label in labels:
             tid = _TYPE_ID_MAKERS[label](m, nm)
             if scope.type_ids.get(tid) == label:
                 return (label, tid)
-    return scope.type_index.get(fallback)
+    return scope.type_index.get(fallback) if fallback is not None else None
 
 
 # -- module resolution --------------------------------------------------------------------
@@ -772,6 +799,11 @@ def _resolve_type(name: str, rf, mid: str, scope: _Scope, labels=("Class", "Inte
 # TS/Node resolution order for an extensionless relative specifier: try the path with each
 # source extension, then as a directory with an index file. `.d.ts` sits alongside `.ts`.
 _RESOLVE_EXTS = (".ts", ".tsx", ".d.ts", ".js", ".jsx", ".mjs", ".cjs")
+# ESM-style TS imports name the EMITTED file (`import { X } from './x.js'` for x.ts) -- TS maps the JS
+# extension back to its source extensions (in TypeScript's own probe order), so must we. `.mjs`/`.cjs`
+# would map to `.mts`/`.cts`, which this ingestor does not discover (plugin.FILE_SUFFIXES), so they are
+# left out until those files are ingested.
+_JS_TO_TS = {".js": (".ts", ".tsx", ".d.ts"), ".jsx": (".tsx", ".d.ts")}
 
 
 def _resolve_import(specifier: str, from_path: str, module_by_key: dict[str, str]) -> str | None:
@@ -784,7 +816,8 @@ def _resolve_import(specifier: str, from_path: str, module_by_key: dict[str, str
     base_dir = posixpath.dirname(_np(from_path))
     target = _np(posixpath.join(base_dir, specifier))
     # exact (specifier already carried an extension), then extension probes, then index files
-    for cand in (target, *(target + e for e in _RESOLVE_EXTS),
+    stem, ext = posixpath.splitext(target)
+    for cand in (target, *(stem + e for e in _JS_TO_TS.get(ext, ())), *(target + e for e in _RESOLVE_EXTS),
                  *(_np(posixpath.join(target, "index" + e)) for e in _RESOLVE_EXTS)):
         hit = module_by_key.get(cand)
         if hit is not None:

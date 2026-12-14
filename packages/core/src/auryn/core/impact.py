@@ -9,16 +9,24 @@ Turns a git diff into a blast-radius report:
 
 Reuses the same edge set as graph_queries.impact_of and the graph's existing `line_start`/
 `line_end` + cross-repo id-prefix convention; only the diff->symbol mapping and report assembly
-are new. The symbol mapping handles the four ways ingestors attach a file to a symbol: a
-`file_path` on the symbol itself (C/C++/TS), a containing `Module`/`File` via `HAS_*` (Python,
-PL/SQL), an incoming `DEFINED_IN` (Go/Java/Rust/PHP types), or an outgoing `DEFINES` from the
-File (Go/Java/Rust functions and methods).
+are new. The symbol mapping handles the ways ingestors attach a file to a symbol: a `file_path`
+on the symbol itself (C/C++/TS), a containing `Module`/`File` via `HAS_*` (Python, PL/SQL), an
+outgoing `DEFINED_IN` (the types of Java/Kotlin/C#/Go/Rust/PHP/Ruby/Swift), an incoming `DEFINES`
+from the `File` (C/C++/Go/Java/Rust functions and methods), and the members a type in the file
+holds (`HAS_METHOD`, ...; Kotlin/PHP/Ruby/Swift/Python/C# methods). A change inside a method
+body is that method's change, not its class's (see _innermost).
+
+A diff path is matched against the paths each project stores, which are relative to the folder
+the project was indexed from (see _resolve_paths). A diff taken above that folder -- a monorepo,
+or a workspace that holds several repos -- has a prefix; it is stripped, and the match is then
+scoped to the project indexed from that folder.
 """
 
 from __future__ import annotations
 
 import re
 import subprocess
+from pathlib import Path
 
 from auryn.core import graph_client
 from auryn.core.graph_client import (
@@ -31,10 +39,19 @@ from auryn.core.graph_client import (
 )
 from auryn.core.graph_queries import DEFAULT_IMPACT_EDGE_TYPES
 
-_HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+_HUNK = re.compile(r"^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _FULL_SPAN = (0, 10**9)  # a deleted file: treat every symbol it held as changed
 _DEFAULT_MAX_DEPTH = 4
 _DEFAULT_LIMIT = 500
+
+_CALLABLE_KINDS = frozenset({"Function", "Method", "Procedure", "Constructor", "Routine"})
+"""Kinds whose span is a body of code. A change inside one is its own change, never its type's."""
+
+_MEMBER_EDGES = "HAS_METHOD|HAS_FUNCTION|HAS_PROCEDURE|HAS_TYPE|HAS_NESTED_TYPE"
+"""Edges from a type to what it declares in its own body (a method, a nested type)."""
+
+_ROUTE_PARAM = re.compile(r"\{[^}]*\}")
+_STITCH_PROVENANCE = "http-stitch"  # the HTTP stitch's EXPOSES_ENDPOINT edges (auryn-http)
 
 
 # ── diff parsing ───────────────────────────────────────────────────────────────────────
@@ -74,29 +91,74 @@ def diff_header_path(raw: str) -> str | None:
 
 
 def parse_unified_diff(text: str) -> tuple[dict[str, list[tuple[int, int]]], list[str]]:
-    """Parse `git diff` output (ideally `-U0`) into ({new_path: [(lo, hi) changed line ranges]},
-    [deleted_paths]). Ranges are in the NEW file; a deleted file gets a full-span range so all its
-    symbols count as changed. A pure-add file contributes no reverse-dependency impact (nothing
-    references brand-new code yet), so its ranges are recorded but usually map to nothing upstream."""
+    """Parse `git diff` output into ({new_path: [(lo, hi) changed line ranges]}, [deleted_paths]).
+
+    Only the `+`/`-` lines count, never the context lines around them, so a diff taken with any
+    `-U` gives the ranges of a `-U0` one. Ranges are in the NEW file: a block of added or
+    rewritten lines is its new lines, and a block of removed lines alone is the line just above
+    where they were -- git's own anchor for a `-U0` deletion. A deleted file gets a full-span
+    range so all its symbols count as changed. A pure-add file contributes no reverse-dependency
+    impact (nothing references brand-new code yet), so its ranges are recorded but usually map to
+    nothing upstream. A hunk ends when its header's line counts are used up, so a removed SQL
+    comment (`--- ...` in the diff) is never read as a file header."""
     changed: dict[str, list[tuple[int, int]]] = {}
     deleted: list[str] = []
     old_path: str | None = None
     new_path: str | None = None
-    for line in text.splitlines():
+    old_left = new_left = 0  # body lines of each side the current hunk has still to show
+    line_no = 0  # the new-file line the next body line is at
+    block: list[int] | None = None  # the +/- run being read: [first, last] new line, [] if only `-`
+
+    def close_block() -> None:
+        nonlocal block
+        if block is not None and new_path is not None:
+            lo, hi = block if block else (line_no - 1, line_no - 1)
+            changed.setdefault(new_path, []).append((lo, hi))
+        block = None
+
+    # Split on LF alone, as git counts the lines of a hunk: `splitlines()` also breaks at a form feed
+    # or a U+2028 inside a changed line, and the extra piece ends the hunk early. A CR before the LF
+    # (a diff saved with CRLF endings) is dropped, so a header path never carries it.
+    lines = text.split("\n")
+    if lines and not lines[-1]:
+        lines.pop()  # the empty piece after the final newline is not a line
+    for line in lines:
+        line = line.removesuffix("\r")
+        if old_left or new_left:
+            tag, body = line[:1], True
+            if tag == "\\":  # "\ No newline at end of file"
+                continue
+            if tag in (" ", "") and old_left and new_left:  # context (an editor may strip its space)
+                close_block()
+                old_left, new_left, line_no = old_left - 1, new_left - 1, line_no + 1
+            elif tag == "-" and old_left:
+                block = block if block is not None else []
+                old_left -= 1
+            elif tag == "+" and new_left:
+                block = [block[0] if block else line_no, line_no]
+                new_left, line_no = new_left - 1, line_no + 1
+            else:  # the hunk is shorter than its header says: read this line as a header
+                old_left = new_left = 0
+                body = False
+            if not (old_left or new_left):
+                close_block()
+            if body:
+                continue
         if line.startswith("--- "):
             old_path = diff_header_path(line[4:])
         elif line.startswith("+++ "):
             new_path = diff_header_path(line[4:])
             if new_path is None and old_path is not None:  # +++ /dev/null -> file deleted
                 deleted.append(old_path)
-        elif line.startswith("@@") and new_path is not None:
+        elif line.startswith("@@"):
             m = _HUNK.match(line)
             if not m:
                 continue
-            start = int(m.group(1))
-            count = int(m.group(2)) if m.group(2) is not None else 1
-            hi = start if count == 0 else start + count - 1  # count 0 = deletion at `start`
-            changed.setdefault(new_path, []).append((start, hi))
+            old_left = int(m.group(1)) if m.group(1) is not None else 1
+            new_left = int(m.group(3)) if m.group(3) is not None else 1
+            start = int(m.group(2))
+            line_no = start if new_left else start + 1  # `+N,0`: N is the line above the removal
+    close_block()
     for path in deleted:
         changed.setdefault(path, []).append(_FULL_SPAN)
     return changed, deleted
@@ -138,45 +200,230 @@ def git_diff(repo_dir: str, base: str | None = None, head: str | None = None, *,
 
 
 # ── symbol mapping ─────────────────────────────────────────────────────────────────────
-def _project_of(node_id: str) -> str:
-    """A node's owning project id -- `scheme://name`, the stable prefix every one of a project's
-    ids carries. Two symbols with different project ids belong to different repos/services."""
+class _Project:
+    """A project of the graph: its id, its name, and the parts of the folder it was indexed from
+    (its `repo_uri`, a local path or a git URL; empty when the graph doesn't say)."""
+
+    def __init__(self, pid: str, name: str | None, repo_uri: str | None):
+        self.id, self.name = pid, name or pid.split("://", 1)[-1]
+        uri = (repo_uri or "").split("://", 1)[-1].replace("\\", "/").rstrip("/")
+        self.folder = _parts(uri[:-4] if uri.endswith(".git") else uri)
+
+
+def _parts(path: str) -> tuple[str, ...]:
+    return tuple(p for p in path.split("/") if p)
+
+
+def _projects(graph) -> dict[str, _Project]:
+    """The graph's projects by id."""
+    rows = graph.ro_query("MATCH (p:Project) RETURN p.id, p.name, p.repo_uri").result_set
+    return {pid: _Project(pid, name, uri) for pid, name, uri in rows if pid}
+
+
+def _project_of(node_id: str, projects=()) -> str:
+    """A node's owning project id: the longest of `projects` (the graph's project ids) that is the
+    node's id or its prefix up to a `/` or a `.` -- C++ and PHP ids go on with a `.`
+    (`cpp://demo.class.svc`) -- else `scheme://name`, the id up to its first `/`. Two symbols with
+    different project ids belong to different repos/services."""
+    owners = [p for p in projects if node_id == p or node_id.startswith((p + "/", p + "."))]
+    if owners:
+        return max(owners, key=len)
     if "://" not in node_id:
         return ""
     scheme, rest = node_id.split("://", 1)
     return f"{scheme}://{rest.split('/', 1)[0]}"
 
 
-def symbols_in_ranges(graph, changed: dict[str, list[tuple[int, int]]]) -> tuple[list[dict], set[str]]:
-    """(symbols, mapped_paths): graph symbols whose source span overlaps any changed line range
-    (deduped), and the set of diff paths that produced at least one symbol. Covers the four
-    file<->symbol attachments used across ingestors (see module docstring); a path that yields
-    nothing (config/docs, or an unindexed file) is absent from `mapped_paths`."""
+def _resolve_paths(graph, paths, projects: dict[str, _Project], repo: str | None = None
+                   ) -> dict[str, tuple[str, set[str]]]:
+    """{diff path: (the graph's path for it, ids of the projects it is scoped to)}, for each diff
+    path that names a file of the graph.
+
+    A project stores its paths relative to the folder it was indexed from, while a diff names
+    them relative to the top of its repository or to wherever it was taken. So a path is tried as
+    it is, then with its leading folders stripped one at a time, and the longest that names a
+    file wins. As it is, it matches that file in every project that has one. Stripped, it matches
+    only in a project indexed from a folder that ends with the stripped folders, or named after
+    the last of them: `payments-lib/harbor_payments/charges.py` is `harbor_payments/charges.py`
+    of the project indexed from `.../payments-lib`, never of another repo's. `repo`, the folder
+    the diff was taken in, picks among several projects that have the file: the one indexed from
+    `repo` (joined with the stripped folders) wins alone, and once any project is known to come
+    from `repo`, a path only other repos' projects hold is not matched. A path no project holds is
+    absent."""
+    tries = {p: ["/".join(_parts(p)[k:]) for k in range(len(_parts(p)))] for p in paths}
+    wanted = sorted({t for ts in tries.values() for t in ts})
+    holders: dict[str, set[str]] = {}
+    pids = list(projects)
+    wanted_set = set(wanted)
+    for file_path, path, nid in graph.ro_query(
+        "MATCH (n) WHERE n.file_path IN $c OR n.path IN $c RETURN n.file_path, n.path, n.id", {"c": wanted}
+    ).result_set:
+        for f in {file_path, path} & wanted_set:
+            holders.setdefault(f, set()).add(_project_of(nid, pids))
+    here = _parts(_resolved(repo)) if repo else None
+    # The projects of `repo`: indexed from it, from a folder inside it, or from one it is inside.
+    # When there are any, a path is matched in them alone; only a repo no project is known to come
+    # from (or no repo) falls back to every project.
+    ours = {pid for pid, pr in projects.items()
+            if here is not None and pr.folder and (pr.folder[:len(here)] == here or here[:len(pr.folder)] == pr.folder)}
+
+    def owners_of(p: str, k: int, t: str) -> set[str]:
+        stripped = _parts(p)[:k]
+        return {pid for pid in holders.get(t, ())
+                if not k or _indexed_from(projects.get(pid) or _Project(pid, None, None), stripped)}
+
+    resolved: dict[str, tuple[str, set[str]]] = {}
+    for p, ts in tries.items():
+        # The project indexed from `repo` (joined with the stripped folders) wins at any length:
+        # a longer path only another project holds must not shadow the repo's own shorter one.
+        if here is not None:
+            for k, t in enumerate(ts):
+                mine = {pid for pid in owners_of(p, k, t)
+                        if pid in projects and projects[pid].folder == here + _parts(p)[:k]}
+                if mine:
+                    resolved[p] = (t, mine)
+                    break
+            if p in resolved:
+                continue
+        for k, t in enumerate(ts):
+            owners = owners_of(p, k, t)
+            if ours:  # the repo is indexed: a file it has but its projects lack is not another repo's
+                owners &= ours
+            if owners:
+                resolved[p] = (t, owners)
+                break
+    return resolved
+
+
+def _indexed_from(project: _Project, stripped: tuple[str, ...]) -> bool:
+    return project.folder[-len(stripped):] == stripped or project.name == stripped[-1]
+
+
+def _resolved(folder: str) -> str:
+    return Path(folder).resolve().as_posix()
+
+
+def _file_symbols(graph, path: str) -> list[dict]:
+    """Every symbol with a line span in the file the graph stores as `path`: {id, name, kind,
+    lo, hi}. Covers the file<->symbol attachments in the module docstring. A member is taken from
+    its type only when it is inside the type's span and has no file of its own: a C++ method
+    defined out of line, or a Go method in another file of its package, belongs to that file."""
+    ret = (" AND n.line_start > 0 AND n.line_end IS NOT NULL "
+           f"RETURN n.id, n.name, {semantic_label('n')}, n.line_start, n.line_end")
+    found: dict[str, dict] = {}
+
+    def add(rows) -> None:
+        for nid, name, kind, lo, hi in rows:
+            if nid is not None:
+                found[nid] = {"id": nid, "name": name, "kind": kind, "lo": lo, "hi": hi}
+
+    for q in (
+        # (a) the symbol's own file: `file_path` (C/C++/TS; Ruby/Swift callables, whose type may be
+        #     elsewhere) or Roslyn's `file` (C#: a partial class's methods are in several files)
+        "MATCH (n) WHERE (n.file_path = $p OR n.file = $p)",
+        # (b) symbol under a Module/File container (Python, PL/SQL)
+        "MATCH (m)-[:HAS_FUNCTION|HAS_METHOD|HAS_PROCEDURE|HAS_TYPE]->(n) "
+        "WHERE (m.file_path = $p OR m.path = $p)",
+        # (c) a type -> its File via DEFINED_IN (Java/Kotlin/C#/Go/Rust/PHP/Ruby/Swift)
+        "MATCH (n)-[:DEFINED_IN]->(f) WHERE (f.path = $p OR f.file_path = $p)",
+        # (d) File -DEFINES-> its functions, methods and types (C/C++/Go/Java/Rust)
+        "MATCH (f)-[:DEFINES]->(n) WHERE (f.path = $p OR f.file_path = $p)",
+    ):
+        add(graph.ro_query(q + ret, {"p": path}).result_set)
+    # (e) the methods and nested types a type above declares in its own body
+    add(graph.ro_query(
+        f"MATCH (t)-[:{_MEMBER_EDGES}*1..3]->(n) WHERE t.id IN $ids "
+        "AND n.line_start >= t.line_start AND n.line_end <= t.line_end AND n.file_path IS NULL AND n.file IS NULL "
+        "AND NOT ()-[:DEFINES]->(n) AND NOT (n)-[:DEFINED_IN]->()" + ret,
+        {"ids": list(found)},
+    ).result_set)
+    return list(found.values())
+
+
+def _innermost(syms: list[dict], ranges, fields: dict[str, list[tuple[int, int]]] | None = None) -> list[dict]:
+    """`syms` without each one that is not a callable and whose changed lines all lie inside
+    callables it holds. A class's span holds its methods' spans, so a change inside a method body
+    overlaps both -- but it is the method's change: whoever uses the class at all (a constructor
+    that takes it, a field of its type) is not its blast radius. A type stays when a changed line
+    is outside its callables (a field, its signature). A callable declared in the type's header --
+    one that starts on the type's first line, or holds one of the type's `fields` (Kotlin's primary
+    constructor, whose `val`s are the class's properties) -- is the header, not a body inside it."""
+    fields = fields or {}
+    bodies = sorted((s["lo"], s["hi"]) for s in syms if s["kind"] in _CALLABLE_KINDS)
+    keep = []
+    for s in syms:
+        own = fields.get(s["id"], ())
+        inner = [(lo, hi) for lo, hi in bodies if s["lo"] <= lo and hi <= s["hi"] and lo != s["lo"]
+                 and not any(lo <= a and b <= hi for a, b in own)]
+        if s["kind"] in _CALLABLE_KINDS or any(
+            _line_outside(max(lo, s["lo"]), min(hi, s["hi"]), inner) for lo, hi in ranges
+            if lo <= s["hi"] and hi >= s["lo"]
+        ):
+            keep.append(s)
+    return keep
+
+
+def _field_spans(graph, type_ids: list[str], path: str) -> dict[str, list[tuple[int, int]]]:
+    """{type id: the line spans of its fields in the file `path`}, for the types that have fields
+    with spans. A field that names its own file (a reopened Ruby class, a partial C# class) counts
+    only in that file: its lines mean nothing against another file's."""
+    spans: dict[str, list[tuple[int, int]]] = {}
+    for tid, lo, hi in graph.ro_query(
+        "MATCH (t)-[:HAS_FIELD]->(f) WHERE t.id IN $ids AND f.line_start > 0 AND f.line_end IS NOT NULL "
+        "AND coalesce(f.file_path, f.file, $p) = $p RETURN t.id, f.line_start, f.line_end",
+        {"ids": type_ids, "p": path},
+    ).result_set:
+        spans.setdefault(tid, []).append((lo, hi))
+    return spans
+
+
+def _line_outside(lo: int, hi: int, spans: list[tuple[int, int]]) -> bool:
+    """Whether a line of lo..hi is in none of `spans` (sorted by start)."""
+    for a, b in spans:
+        if a > lo:
+            return True
+        lo = max(lo, b + 1)
+        if lo > hi:
+            return False
+    return lo <= hi
+
+
+def _map_diff(graph, changed: dict[str, list[tuple[int, int]]], projects: dict[str, _Project],
+              repo: str | None) -> tuple[list[dict], set[str], dict[str, list[str]]]:
+    """(symbols, mapped_paths, ambiguous): see symbols_in_ranges. `ambiguous` is {diff path: the
+    projects it mapped symbols in} for each path that mapped in more than one."""
+    pids = list(projects)
     found: dict[str, dict] = {}
     mapped_paths: set[str] = set()
-    for path, ranges in changed.items():
-        for lo, hi in ranges:
-            params = {"p": path, "lo": lo, "hi": hi}
-            for q in (
-                # (a) file_path directly on the symbol (C/C++/TS)
-                "MATCH (n) WHERE n.file_path = $p AND n.line_start <= $hi AND n.line_end >= $lo "
-                "AND n.line_start > 0 RETURN n.id, n.name, " + semantic_label("n"),
-                # (b) symbol under a Module/File container (Python, PL/SQL)
-                "MATCH (m)-[:HAS_FUNCTION|HAS_METHOD|HAS_PROCEDURE|HAS_TYPE]->(n) "
-                "WHERE (m.file_path = $p OR m.path = $p) AND n.line_start <= $hi AND n.line_end >= $lo "
-                "RETURN n.id, n.name, " + semantic_label("n"),
-                # (c) symbol -> File via DEFINED_IN (Go/Java/Rust/PHP)
-                "MATCH (n)-[:DEFINED_IN]->(f) WHERE (f.path = $p OR f.file_path = $p) "
-                "AND n.line_start <= $hi AND n.line_end >= $lo RETURN n.id, n.name, " + semantic_label("n"),
-                # (d) File -> symbol via DEFINES (Go/Rust/Java functions and methods)
-                "MATCH (f)-[:DEFINES]->(n) WHERE (f.path = $p OR f.file_path = $p) "
-                "AND n.line_start <= $hi AND n.line_end >= $lo RETURN n.id, n.name, " + semantic_label("n"),
-            ):
-                for nid, name, kind in graph.ro_query(q, params).result_set:
-                    if nid is not None:
-                        found[nid] = {"id": nid, "name": name, "kind": kind}
-                        mapped_paths.add(path)
-    return list(found.values()), mapped_paths
+    ambiguous: dict[str, list[str]] = {}
+    for path, (graph_path, owners) in _resolve_paths(graph, changed, projects, repo).items():
+        by_project: dict[str, list[dict]] = {}
+        for s in sorted(_file_symbols(graph, graph_path), key=lambda s: (s["lo"], s["id"])):
+            if any(s["lo"] <= hi and s["hi"] >= lo for lo, hi in changed[path]):
+                owner = _project_of(s["id"], pids)
+                if owner in owners or not pids:  # no Project nodes: nothing to scope by
+                    by_project.setdefault(owner, []).append(s)
+        types = [s["id"] for syms in by_project.values() for s in syms if s["kind"] not in _CALLABLE_KINDS]
+        fields = _field_spans(graph, types, graph_path) if types else {}
+        for syms in by_project.values():
+            for s in _innermost(syms, changed[path], fields):
+                found[s["id"]] = {"id": s["id"], "name": s["name"], "kind": s["kind"]}
+                mapped_paths.add(path)
+        if len(by_project) > 1:
+            ambiguous[path] = sorted(by_project)
+    return list(found.values()), mapped_paths, ambiguous
+
+
+def symbols_in_ranges(graph, changed: dict[str, list[tuple[int, int]]], *,
+                      repo: str | None = None) -> tuple[list[dict], set[str]]:
+    """(symbols, mapped_paths): graph symbols whose source span overlaps any changed line range
+    (deduped), and the set of diff paths that produced at least one symbol. Covers the
+    file<->symbol attachments used across ingestors (see module docstring), keeps only the
+    innermost symbol a change is in (see _innermost), and matches each diff path to a project's
+    file (see _resolve_paths; `repo` is the folder the diff was taken in, if known). A path that
+    yields nothing (config/docs, or an unindexed file) is absent from `mapped_paths`."""
+    symbols, mapped_paths, _ambiguous = _map_diff(graph, changed, _projects(graph), repo)
+    return symbols, mapped_paths
 
 
 # ── impact ─────────────────────────────────────────────────────────────────────────────
@@ -191,12 +438,16 @@ def impact_of_diff(
     *,
     max_depth: int = _DEFAULT_MAX_DEPTH,
     limit: int = _DEFAULT_LIMIT,
+    repo: str | None = None,
 ) -> dict:
     """Blast-radius report for a parsed diff. `changed` is {path: [(lo, hi)]} (see
-    parse_unified_diff). Returns the changed symbols, the reverse-dependency closure (with
+    parse_unified_diff); `repo` is the folder the diff was taken in, when the caller ran git
+    itself (see _resolve_paths). Returns the changed symbols, the reverse-dependency closure (with
     direct-vs-transitive split), API endpoints reached, tests covering it, cross-service
     consumers, and human-readable flags. Pure graph reads."""
-    changed_syms, mapped_paths = symbols_in_ranges(graph, changed)
+    projects = _projects(graph)
+    pids = list(projects)
+    changed_syms, mapped_paths, ambiguous = _map_diff(graph, changed, projects, repo)
     changed_ids = [s["id"] for s in changed_syms]
     unmapped = sorted(p for p in changed if p not in mapped_paths)
 
@@ -209,7 +460,7 @@ def impact_of_diff(
             "truncated": False,
         }
 
-    base_projects = {_project_of(i) for i in changed_ids}
+    base_projects = {_project_of(i, pids) for i in changed_ids}
     pattern = "|".join(DEFAULT_IMPACT_EDGE_TYPES)  # edge types are our own constants -> safe to interpolate
 
     # #975: start from the changed symbols' :Entity id index (chunked `c.id IN $ids` seeks) and walk to
@@ -261,31 +512,47 @@ def impact_of_diff(
     ]
     affected_ids = [a["id"] for a in affected]
 
-    endpoints = sorted(
-        {
-            r[0]
-            for r in ro_rows_chunked(
-                reader,
-                f"MATCH (m:{SHARED_NODE_LABEL}) WHERE m.id IN $ids "
-                "MATCH (m)-[:EXPOSES_ENDPOINT]->(e) RETURN DISTINCT e.name",
-                {"ids": affected_ids + changed_ids},
-                "ids",
-            )
-            if r[0]
-        }
-    )
+    endpoints = _endpoint_names(ro_rows_chunked(
+        reader,
+        f"MATCH (m:{SHARED_NODE_LABEL}) WHERE m.id IN $ids "
+        "MATCH (m)-[r:EXPOSES_ENDPOINT]->(e) RETURN DISTINCT m.id, e.id, e.name, r.provenance",
+        {"ids": affected_ids + changed_ids},
+        "ids",
+    ))
     tests = sorted({a["name"] for a in affected if _looks_like_test(a["name"], a["id"])})
-    cross = sorted({_project_of(i) for i in affected_ids} - base_projects - {""})
+    # Measured coverage (#1029): the tests a coverage run saw execute each changed symbol, recorded as
+    # `(test)-[:COVERS]->(symbol)` by `auryn coverage ingest`, named by their runner ids (`test_ids`,
+    # what `tests-for` prints), else by name. Aggregated in the query -- one row per changed symbol,
+    # never one per test -- so a function every test runs can't overflow the server's result-size cap.
+    by_symbol: dict[str, set[str]] = {}
+    for cid, runner_ids in ro_rows_chunked(
+        reader,
+        f"MATCH (c:{SHARED_NODE_LABEL}) WHERE c.id IN $ids "
+        f"MATCH (t:{SHARED_NODE_LABEL})-[:COVERS]->(c) "
+        "UNWIND coalesce(t.test_ids, [t.name]) AS rid "
+        "RETURN c.id, collect(DISTINCT rid)",
+        {"ids": changed_ids},
+        "ids",
+    ):
+        by_symbol.setdefault(cid, set()).update(str(r) for r in runner_ids or () if r)
+    tests_by_symbol = {cid: sorted(rids) for cid, rids in sorted(by_symbol.items()) if rids}
+    tests_measured = sorted(set().union(*tests_by_symbol.values()))
+    cross = sorted({_project_of(i, pids) for i in affected_ids} - base_projects - {""})
 
     flags: list[str] = []
     if cross:
         flags.append(f"cross-service: change reaches {len(cross)} other service(s): {', '.join(cross)}")
     if endpoints:
         flags.append(f"reaches {len(endpoints)} API endpoint(s)")
-    if affected_ids and not tests:
+    if affected_ids and not (tests or tests_measured):
         flags.append("no test coverage found on the blast radius")
     if truncated:
         flags.append(f"blast radius exceeded {limit} nodes -- report truncated")
+    if ambiguous:
+        flags.append(
+            f"{len(ambiguous)} changed file(s) exist in more than one project of this graph and were "
+            f"mapped in each: {', '.join(sorted(ambiguous))} -- put the repo's folder in front of a "
+            "path to pick its project")
 
     return {
         "changed_symbols": changed_syms,
@@ -296,12 +563,73 @@ def impact_of_diff(
             "transitive": sorted(a["name"] for a in affected if not a["direct"]),
             "api_endpoints_reached": endpoints,
             "tests_covering": tests,
+            "tests_covering_measured": tests_measured,
+            "tests_covering_by_symbol": tests_by_symbol,
             "cross_service_consumers": cross,
             "affected": affected,  # full list with ids -> pivot via who_calls/get_context
         },
         "flags": flags,
         "truncated": truncated,
     }
+
+
+def _endpoint_names(rows) -> list[str]:
+    """The names of the endpoints in `rows` ((handler id, endpoint id, name, edge provenance)), one
+    per route. A handler exposes the route it declares (`GET /orders/{id}`) and, once the HTTP
+    stitch has matched calls to it, the call sites' endpoints too (`http-stitch` edges to
+    `GET /orders/42`, `ANY /orders/{param}`, ...): those are aliases of the declared route, so a
+    handler's stitched endpoints count only when it declares none. Two declarations of one route
+    (parameters named differently) are reported once, by the declared name -- across handlers too:
+    one handler's stitched fallback never names a route another handler declares."""
+    by_handler: dict = {}
+    for mid, eid, name, prov in rows:
+        if name:
+            by_handler.setdefault(mid, []).append((eid, name, prov))
+    picked = []  # (a stitched fallback?, an extern:// id?, name): declarations sort first
+    for eps in by_handler.values():
+        declared = [e for e in eps if e[2] != _STITCH_PROVENANCE]
+        picked += [(not declared, str(eid).startswith("extern://"), str(name)) for eid, name, _ in declared or eps]
+    names: dict[str, str] = {}
+    for _fallback, _extern, name in sorted(picked):
+        names.setdefault(_route_key(name), name)
+    return sorted(names.values())
+
+
+def _route_key(name: str) -> str:
+    """An endpoint name with its path parameters blanked, its path lowercased and its empty
+    segments dropped -- the way the HTTP stitch matches a call to a route. A name that is not
+    `VERB route` (a GraphQL field, a gRPC method) is its own key, case and all: `user` and `User`
+    are two fields."""
+    verb, http, route = name.partition(" ")
+    if not http:
+        return name
+    return f"{verb.upper()} /" + "/".join(_parts(_ROUTE_PARAM.sub("{}", route).lower()))
+
+
+MEASURED_TESTS_PER_SYMBOL = 20  # covering-test ids an agent-facing answer lists per changed symbol
+
+
+def cap_measured_tests(report: dict, per_symbol: int = MEASURED_TESTS_PER_SYMBOL) -> dict:
+    """`report` (an impact_of_diff report) with its measured coverage cut to fit an agent's context:
+    a function the whole suite runs has every test id of the suite. Each changed symbol keeps its
+    count and at most `per_symbol` ids (`{"count", "tests"}`); `tests_covering_measured` keeps the
+    union of those, with `tests_covering_measured_count` the real total, and a `tests_covering_truncated`
+    note says how to ask for every id (`tests_per_symbol=0`). A report under the cap only gains the counts.
+    The CLI and the Python API keep the full lists; this is for the MCP answer."""
+    imp = report.get("impact") or {}
+    by_symbol = imp.get("tests_covering_by_symbol")
+    if not isinstance(by_symbol, dict):
+        return report
+    measured = imp.get("tests_covering_measured") or []
+    capped = {sid: {"count": len(tests), "tests": tests[:per_symbol]} for sid, tests in by_symbol.items()}
+    cut = any(len(tests) > per_symbol for tests in by_symbol.values())
+    out_imp = {**imp, "tests_covering_by_symbol": capped, "tests_covering_measured_count": len(measured)}
+    if cut:
+        out_imp["tests_covering_measured"] = sorted({t for c in capped.values() for t in c["tests"]})
+        out_imp["tests_covering_truncated"] = (
+            f"at most {per_symbol} covering tests listed per symbol (see each symbol's count); "
+            "call again with tests_per_symbol=0 for every id")
+    return {**report, "impact": out_imp}
 
 
 def _empty_impact() -> dict:
@@ -311,6 +639,8 @@ def _empty_impact() -> dict:
         "transitive": [],
         "api_endpoints_reached": [],
         "tests_covering": [],
+        "tests_covering_measured": [],
+        "tests_covering_by_symbol": {},
         "cross_service_consumers": [],
         "affected": [],
     }
