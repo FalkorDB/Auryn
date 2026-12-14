@@ -91,6 +91,7 @@ class GoGraphIndex:
     func_by_name: dict = field(default_factory=dict)      # name -> [(func_id, import_path)]
     method_by_name: dict = field(default_factory=dict)    # name -> [(owner_type_id, method_id)]
     module_map: dict = field(default_factory=dict)        # module_dir -> module_path (from go.mod nodes)
+    clause_by_import_path: dict = field(default_factory=dict)  # project import path -> `package` clause name
 
 
 def resolve(raw_files: list[RawFile], project_id: str, module_map: dict | None = None) -> Iterator[GraphNode | GraphEdge]:
@@ -262,6 +263,13 @@ def _resolve(raw_files: list[RawFile], project_id: str, seed: "GoGraphIndex | No
     for fid, mid in sorted(mod_defs):
         yield GraphEdge("DEFINES", "File", {"id": fid}, "Module", {"id": mid})
 
+    # A project package's `package` clause name by import path: what a non-aliased import of it binds
+    # (authoritative, unlike gomod.package_name's guess for an external path). Seeded from the graph's
+    # Package nodes so an incremental resolves an emit file's imports exactly as a full ingest would.
+    clause_of: dict[str, str] = dict(seed.clause_by_import_path) if seed is not None else {}
+    for pkey, ip in import_path_of.items():
+        clause_of[ip] = pkg_name_of[pkey]
+
     # -- index types (needed before methods can find their receiver owner) ------------------
     types: list[_Type] = []
     for rf in raw_files:
@@ -270,7 +278,7 @@ def _resolve(raw_files: list[RawFile], project_id: str, seed: "GoGraphIndex | No
         pkey = pkg_key_of[rf.path]
         ip = import_path_of[pkey]
         pid = ids.package_id(project_id, pkey)
-        file_imports = _import_paths(rf)  # the defining file's alias->import-path, for embed/field refs
+        file_imports = _import_paths(rf, clause_of)  # the defining file's alias->import-path, for embed/field refs
         for rt in rf.types:
             tid = ids.type_id(pid, rt.kind, rt.name, rt.type_parameters)
             types.append(_Type(tid, rt.kind, rt.name, pkey, rf.package, ip, rt, file_ids[rf.path], file_imports))
@@ -300,7 +308,7 @@ def _resolve(raw_files: list[RawFile], project_id: str, seed: "GoGraphIndex | No
         ip = import_path_of[pkey]
         pid = ids.package_id(project_id, pkey)
         imports = _import_map(rf)
-        import_paths = _import_paths(rf)
+        import_paths = _import_paths(rf, clause_of)
         for rfn in rf.functions:
             ptypes = [p.type for p in rfn.parameters]
             if rfn.receiver is None:
@@ -835,6 +843,8 @@ def _resolve_call(call, f: _Func, member_types: dict, r: _Resolver):
         cands = sorted(mid for (owner_id, mid) in r.method_by_name.get(call.name, []) if owner_id == target.type_id)
         return (cands[0], "Method") if cands else None
 
+    if call.receiver in f.raw.local_values:
+        return None  # a local value shadows any same-named import: not a package-qualified call
     ip = r.ip_for_qualifier(call.receiver, f.import_paths)
     if ip is not None:
         cands = sorted(fid for (fid, p) in r.func_by_name.get(call.name, []) if p == ip)
@@ -866,7 +876,9 @@ def _external_call(call, f: _Func, member_types: dict, r: _Resolver):
             qualified = f"{import_path}.{type_name}.{call.name}"
             return ids.extern_function_key(qualified), "Method", _external_props(call.name, qualified, import_path)
         return None
-    # package-qualified free-function call
+    # package-qualified free-function call (unless a local value shadows the import's name)
+    if call.receiver in f.raw.local_values:
+        return None
     if call.receiver in f.import_paths and r.ip_for_qualifier(call.receiver, f.import_paths) is None:
         import_path = f.import_paths[call.receiver]
         qualified = f"{import_path}.{call.name}"
@@ -906,13 +918,34 @@ def _import_map(rf: RawFile) -> dict:
     return out
 
 
-def _import_paths(rf: RawFile) -> dict:
-    """alias -> full import path (keyed exactly like `_import_map`), so an external call's origin
-    (stdlib vs third-party) can be classified from the path's first segment (ADR 0004)."""
+def _import_paths(rf: RawFile, clause_of: dict | None = None) -> dict:
+    """alias -> full import path, so a qualified call names its package's path (the extern placeholder
+    key, whose first segment classifies stdlib vs third-party -- ADR 0004). A non-aliased import binds
+    its package's `package` clause. For a PROJECT package that name is known (`clause_of`: import
+    path -> clause name) and is authoritative. For a module outside the project the fast pass can't
+    read it, so the import is keyed by its last path segment AND by the name Go tooling assumes
+    (gomod.package_name: `chi` for `github.com/go-chi/chi/v5`). The assumed name is the weakest key: it
+    never displaces an alias, a project clause name or a last segment, and two imports assuming the
+    same name bind neither. (`k8s.io/.../meta/v1` assumes `meta`, but if the file also imports a
+    project package whose clause is `meta`, `meta.X` is that project package.)"""
+    clause_of = clause_of or {}
     out: dict = {}
+    strong: dict = {}  # aliases + known project clause names: never displaced
+    assumed: dict[str, set[str]] = defaultdict(set)
     for imp in rf.imports:
-        seg = imp.path.rstrip("/").split("/")[-1]
-        out[imp.alias or seg] = imp.path
+        if imp.alias:
+            strong[imp.alias] = imp.path
+            continue
+        out[imp.path.rstrip("/").split("/")[-1]] = imp.path
+        clause = clause_of.get(imp.path)
+        if clause:
+            strong.setdefault(clause, imp.path)
+        else:
+            assumed[gomod.package_name(imp.path)].add(imp.path)
+    out.update(strong)
+    for name, paths in assumed.items():
+        if name and len(paths) == 1:
+            out.setdefault(name, next(iter(paths)))
     return out
 
 
