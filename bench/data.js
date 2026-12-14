@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797260591133,
+  "lastUpdate": 1797260778016,
   "repoUrl": "https://github.com/FalkorDB/Auryn",
   "entries": {
     "Auryn benchmarks": [
@@ -19281,6 +19281,255 @@ window.BENCHMARK_DATA = {
           {
             "name": "Hook startup — Wall time (not gated)",
             "value": 0.3047,
+            "unit": "s"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "galshubeli93@gmail.com",
+            "name": "Gal Shubeli",
+            "username": "galshubeli"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "2e7ab28e133fea2963b20e1461e86370021da151",
+          "message": "fix(core): callers of a method include calls made through its interface or base method (#996)\n\n* fix(core): callers of a method include calls made through its interface or base method\n\n`related(direction=\"in\", edge_types=[\"CALLS\"])` only followed CALLS edges into the method itself.\nA call written against an interface or base-class method (`IFileService.readFile`) resolves to\nthat method, not to the implementation (`FileService.readFile`), so every caller that goes through\nthe interface was missing -- in VS Code, most callers of a service method.\n\nCallers now also take the callers of the interface/base methods of the same name on any type the\nowner IMPLEMENTS/EXTENDS (up to 4 levels), plus a method-level IMPLEMENTS edge (Go). Crossing to the\ninterface method does not use up a level; a caller found only that way is marked `via_dispatch`.\nConstructors are never dispatched. Every other traversal is unchanged.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* docs(changelog): entry for this fix\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(core): dispatch callers -- keep the plain walk, bound the read, no super()/overload leaks\n\nRework _callers_across_dispatch on top of the plain caller walk instead of replacing it:\n- The plain CALLS walk runs first (unchanged, recursive callers included -- seeding `visited` with the\n  center dropped f->f and a cycle back to it raised AttributeError). Dispatch-reached callers are\n  added after, up to `limit`, so a direct caller is never cut for a dispatch-only one.\n- `via_dispatch` = not in the plain walk: a caller with any direct path is never flagged (also at a\n  later level), and one reached only through a dispatch-only caller is.\n- Caller reads return DISTINCT callers capped in the database (LIMIT), not every (caller, target) pair.\n- A same-name method calling a base-CLASS method (a sibling override's super.m()) is not a caller;\n  interface methods have no body to super-call, so a composite delegating through one still counts.\n- An overloaded ancestor dispatches only to the same parameter count (HAS_PARAMETER).\n- Constructor exclusions add PHP __construct, Swift init, Ruby initialize, Python __new__.\n\nTests for each; 6 of them fail on the previous version.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(core): dispatch skips constructors by kind; Java/C#/Kotlin match arity even for a lone base method\n\n- A constructor is excluded by its CONSTRUCTOR kind as well as by name, on both\n  ends: a base's ordinary method named like a subclass (Base.Derived) no longer\n  dispatches to the Derived constructor, nor a subclass method Base() to the\n  base constructor.\n- In Java/C#/Kotlin an override keeps the base's parameter list, so a lone base\n  method of another parameter count is an overload and is not dispatched to.\n  TS/JS/Python/Ruby (optional params) and C++ (unnamed params) keep name-only\n  matching for a lone candidate.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(core): dispatch callers -- super() filter before the cap, only real overrides, ctors by kind\n\n- The sibling-override super.m() exclusion runs inside the capped caller\n  read, so excluded rows no longer fill LIMIT $cap and hide real callers.\n- It only drops a same-named Method whose owner EXTENDS/IMPLEMENTS the base\n  method's owner (a real override calling up). An unrelated Helper.dispose or\n  Composite.dispose(child) delegating to child.dispose() is a caller again.\n- Constructors are excluded by kind (CONSTRUCTOR; Swift INITIALIZER). Names\n  remain only where no kind is written: Python __init__/__new__, and Ruby\n  initialize on ruby:// ids. TS/JS init()/initialize() overrides dispatch.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\nCo-authored-by: Roi Lipman <roilipman@gmail.com>",
+          "timestamp": "2026-12-14T17:03:59+02:00",
+          "tree_id": "14080e6c99203d39c35f75ef55d28f7e8dbc866b",
+          "url": "https://github.com/FalkorDB/Auryn/commit/2e7ab28e133fea2963b20e1461e86370021da151"
+        },
+        "date": 1797260777234,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Deep pass (SCIP) — DB read queries",
+            "value": 166,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB records read",
+            "value": 16334,
+            "unit": "records"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB items written",
+            "value": 717,
+            "unit": "items"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB write queries",
+            "value": 71,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — CPU instructions",
+            "value": 2365294588,
+            "unit": "instr"
+          },
+          {
+            "name": "Deep pass (SCIP) — Python peak memory",
+            "value": 3799189,
+            "unit": "bytes"
+          },
+          {
+            "name": "Deep pass (SCIP) — Wall time (not gated)",
+            "value": 1.1204,
+            "unit": "s"
+          },
+          {
+            "name": "Embeddings — DB read queries",
+            "value": 36,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — DB records read",
+            "value": 7473,
+            "unit": "records"
+          },
+          {
+            "name": "Embeddings — DB items written",
+            "value": 1069,
+            "unit": "items"
+          },
+          {
+            "name": "Embeddings — DB write queries",
+            "value": 109,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — CPU instructions",
+            "value": 339153157,
+            "unit": "instr"
+          },
+          {
+            "name": "Embeddings — Python peak memory",
+            "value": 3106916,
+            "unit": "bytes"
+          },
+          {
+            "name": "Embeddings — Wall time (not gated)",
+            "value": 0.2972,
+            "unit": "s"
+          },
+          {
+            "name": "Cold ingest — DB read queries",
+            "value": 286,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — DB records read",
+            "value": 24292,
+            "unit": "records"
+          },
+          {
+            "name": "Cold ingest — DB items written",
+            "value": 51425,
+            "unit": "items"
+          },
+          {
+            "name": "Cold ingest — DB write queries",
+            "value": 309,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — CPU instructions",
+            "value": 6721248316,
+            "unit": "instr"
+          },
+          {
+            "name": "Cold ingest — Python peak memory",
+            "value": 23873545,
+            "unit": "bytes"
+          },
+          {
+            "name": "Cold ingest — Wall time (not gated)",
+            "value": 3.2999,
+            "unit": "s"
+          },
+          {
+            "name": "Agent queries (MCP) — Answer size",
+            "value": 109205,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — DB read queries",
+            "value": 198,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — DB records read",
+            "value": 49298,
+            "unit": "records"
+          },
+          {
+            "name": "Agent queries (MCP) — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "Agent queries (MCP) — DB write queries",
+            "value": 0,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — CPU instructions",
+            "value": 526361874,
+            "unit": "instr"
+          },
+          {
+            "name": "Agent queries (MCP) — Python peak memory",
+            "value": 4198865,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — Wall time (not gated)",
+            "value": 0.423,
+            "unit": "s"
+          },
+          {
+            "name": "One-commit resync — DB read queries",
+            "value": 195,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — DB records read",
+            "value": 28298,
+            "unit": "records"
+          },
+          {
+            "name": "One-commit resync — DB items written",
+            "value": 73,
+            "unit": "items"
+          },
+          {
+            "name": "One-commit resync — DB write queries",
+            "value": 81,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — CPU instructions",
+            "value": 1830608540,
+            "unit": "instr"
+          },
+          {
+            "name": "One-commit resync — Python peak memory",
+            "value": 3451923,
+            "unit": "bytes"
+          },
+          {
+            "name": "One-commit resync — Wall time (not gated)",
+            "value": 0.8555,
+            "unit": "s"
+          },
+          {
+            "name": "No-op resync — DB read queries",
+            "value": 31,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — DB records read",
+            "value": 65,
+            "unit": "records"
+          },
+          {
+            "name": "No-op resync — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "No-op resync — DB write queries",
+            "value": 1,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — CPU instructions",
+            "value": 785068260,
+            "unit": "instr"
+          },
+          {
+            "name": "No-op resync — Python peak memory",
+            "value": 223488,
+            "unit": "bytes"
+          },
+          {
+            "name": "No-op resync — Wall time (not gated)",
+            "value": 0.0954,
+            "unit": "s"
+          },
+          {
+            "name": "Hook startup — CPU instructions",
+            "value": 990272695,
+            "unit": "instr"
+          },
+          {
+            "name": "Hook startup — Wall time (not gated)",
+            "value": 0.1823,
             "unit": "s"
           }
         ]
