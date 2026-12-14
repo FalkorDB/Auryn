@@ -84,8 +84,8 @@ Colour by subsystem, trace a path between two symbols, browse the schema.
 
 ```bash
 auryn ingest dir .                       # ingest the current directory (one graph per dir)
-auryn ingest dir ../api --graph-name platform
-auryn ingest dir ../web --graph-name platform   # …merge several repos into one graph
+auryn ingest --graph-name platform dir ../api
+auryn ingest --graph-name platform dir ../web   # …merge several repos into one graph
 ```
 
 ### 5. Uninstall cleanly
@@ -104,7 +104,7 @@ uv tool uninstall falkordb-auryn    # remove the binary
 |---|---|
 | `auryn install [-y] [--backend local\|remote]` | Pick a backend, register the MCP server + skill with detected agents |
 | `auryn uninstall [--purge]` | Reverse install; `--purge` also deletes `~/.auryn` |
-| `auryn ingest dir <path>` | Ingest every supported language under a directory (graph per dir; `--graph-name` to override) |
+| `auryn ingest dir <path>` | Ingest every supported language under a directory (graph per dir; `auryn ingest --graph-name <g> dir <path>` to override) |
 | `auryn ingest repo <uri> [--ref …]` | Ingest a git repository at a ref |
 | `auryn view` | Open the web graph explorer |
 | `auryn mcp` | Run the MCP server (this is what your agent launches) |
@@ -125,7 +125,6 @@ tool goes through `GRAPH.RO_QUERY`, so it's structurally incapable of mutating t
 |---|---|
 | `auryn_status` | Is a graph built for this repo, and what's in it? |
 | `index_repository(path=".")` | **(write)** Build the graph for a local directory |
-| `ingest_repository(uri, ref)` | **(write)** Build the graph from a git URL |
 | `locate(name, kind?)` | Find a node by name → its id (every other tool takes the id) |
 | `search_code(query)` | Find a node by meaning (semantic) when you don't know the name |
 | `related(node_id, direction, edge_types?, max_depth?)` | The **set** of connected nodes — callers/callees, sub/supertypes, change-impact; `edge_types` blank = any edge, `max_depth` for transitive |
@@ -133,6 +132,9 @@ tool goes through `GRAPH.RO_QUERY`, so it's structurally incapable of mutating t
 | `get_entities(ids, fields?)` | Full records (or chosen attributes) for a list of ids — the hydrate step |
 | `get_schema` | Labels, relationship types, counts |
 | `run_cypher(query)` | Arbitrary **read-only** Cypher — aggregates and the escape hatch |
+
+`AURYN_MCP_TOOLS=all` adds `ingest_repository` (build from a git URL), `list_graphs`/`use_graph`,
+`ask`, `impact_of_diff` and `reachable_cves`.
 
 Transport: stdio (the agent launches `auryn mcp` as a subprocess). One server instance = one graph.
 
@@ -145,10 +147,15 @@ Auto-detected and ingested in a single pass:
 | Language | Fast pass | Deep pass |
 |---|---|---|
 | **Python** | tree-sitter | Jedi (inferred types, receiver-resolved calls) |
-| **TypeScript / JavaScript** | tree-sitter (whole JS/TS family, dialect-tagged) | — |
+| **TypeScript / JavaScript** | tree-sitter (whole JS/TS family, dialect-tagged) | scip-typescript |
 | **C#** | tree-sitter | Roslyn (semantic model + DI resolution; needs .NET SDK) |
-| **Java** | tree-sitter | — |
-| **C** | tree-sitter | — |
+| **Java** | tree-sitter | scip-java (opt-in: runs the build) |
+| **Kotlin · Ruby · Swift · PHP · Julia · Bash** | tree-sitter | — |
+| **Go** | tree-sitter | scip-go |
+| **Rust** | tree-sitter | rust-analyzer |
+| **C++** | tree-sitter | scip-clang (opt-in: needs `compile_commands.json`) |
+| **C · CUDA** | tree-sitter | — |
+| **Lean 4** | line scanner | `lake build` + Lean's proof terms (opt-in) |
 | **PL/SQL** | ANTLR grammar (from source files) | `CALLS`/`READS`/`WRITES` from bodies |
 | **SQL** | schema reflection (live DB) + DDL from files | — |
 
@@ -177,7 +184,7 @@ Representative labels and relationships (varies by language):
 
 ```
 (Module|Package|Namespace)-[:HAS_*]->(Function|Class|Method|…)
-(Function|Method)-[:CALLS]->(Function|Method)        # resolution: resolved|inferred|unresolved
+(Function|Method)-[:CALLS]->(Function|Method)        # resolution: resolved|inferred|name|external
 (Class)-[:EXTENDS]->(Class)   (Class)-[:IMPLEMENTS]->(Interface)
 (Method|Field)-[:DEPENDS_ON]->(Type)
 (Procedure|Function)-[:READS|WRITES]->(Table)          # WRITES carries INSERT|UPDATE|DELETE

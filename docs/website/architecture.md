@@ -16,7 +16,7 @@ cites* structure instead of grepping and guessing.
           │
           ▼
  ┌──────────────────────┐   auto-detects each language present
- │  Language ingestors  │   Python · TypeScript/JS · C# · Java · C · PL/SQL · SQL
+ │  Language ingestors  │   17 languages (Python · TypeScript/JS · C# · Java · Go · Rust · C/C++ · Lean …) + SQL
  │  (tree-sitter +      │   fast structural pass, then a deeper semantic pass where available
  │   deep engines)      │
  └──────────┬───────────┘
@@ -48,6 +48,9 @@ no build or SDK needed), then an optional **deep semantic pass** where a real an
 - **C#** → Roslyn: full semantic model with dependency-injection resolution (interface calls resolve
   to concrete implementations), real base-type kinds for `EXTENDS`/`IMPLEMENTS`.
 - **Python** → Jedi: inferred types and receiver-resolved calls.
+- **Rust, TypeScript/JS, Go, Java, C++** → rust-analyzer and SCIP indexers (scip-typescript, scip-go,
+  scip-java, scip-clang): compiler-resolved calls. Java and C++ run the build, so they are opt-in.
+- **Lean 4** → `lake build` and Lean's own proof terms (opt-in).
 - **PL/SQL** → a vendored ANTLR grammar: `CALLS`/`READS`/`WRITES` parsed from procedure bodies.
 
 Ingestion runs over a git repo **or** a plain directory, in parallel across a process pool, and is
@@ -74,7 +77,7 @@ connection between two symbols, a schema overview, and git-tracked project sync.
 ## What makes the graph trustworthy
 
 - **Provenance on every edge/type.** Call and inheritance edges carry `resolution`
-  (`resolved` | `inferred` | `unresolved`); type properties carry `type_source`
+  (`resolved` | `inferred` | `name` | `external`); type properties carry `type_source`
   (`annotated` | `inferred` | `unresolved`). The agent is told to trust `resolved`/`annotated` over
   `inferred` — and to say so.
 - **Citations, not vibes.** Answers reference the node `id` and file path the graph returns.
@@ -99,5 +102,5 @@ whole repo, so keeping the graph current is cheap.
 - Some ingestors store a file path and/or full source text but **not yet line ranges**.
 - C# and PL/SQL are two subgraphs joined only at the modeled seams above — traversals don't silently
   cross elsewhere.
-- **No embeddings / semantic search** — Auryn is structural on purpose. (Great for "who calls X",
-  not for "find code that feels like Y".)
+- **Structure first** — semantic search (local embeddings, `search_code`) finds a starting node by
+  meaning; the answer comes from following graph edges.
