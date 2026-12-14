@@ -197,6 +197,7 @@ All notable changes to Auryn are documented here. The format is based on
   `mcp__auryn__*` after `auryn install` and `mcp__plugin_auryn_auryn__*` from the plugin.
 
 ### Fixed
+- **A local FalkorDB daemon that times out starting is stopped, with its redis-server** (#1006). The daemon now publishes its record while it is still starting -- marked `starting`, with the redis-server's pid as soon as falkordb-lite has spawned it -- so a timed-out `ensure_server`, or `auryn stop`, terminates both processes instead of leaving them running unrecorded (where the next start could spawn a second server on the same store). The record is written atomically.
 - **No false "schema changed" warning on a fresh machine.** A shared graph now carries the
   schema version it was built under, and an ingest warns only when *that graph* is older,
   naming it. Before, the check used the machine's own stamp, so every fresh CI runner warned

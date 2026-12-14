@@ -102,33 +102,29 @@ def test_ensure_server_reaps_orphan_before_cold_start(tmp_path, monkeypatch):
     assert calls == [("reap", stale), ("start", None)]  # reaped, and strictly before cold-start
 
 
-def test_start_daemon_timeout_terminates_daemon_and_redis_from_pidfile(tmp_path, monkeypatch):
-    """#1006: when _start_daemon times out while the daemon is still starting, it must terminate
-    both the spawned daemon pid and the redis-server pid recorded via the provisional pidfile,
-    and remove the provisional rendezvous so nothing is left orphaned."""
-    monkeypatch.setenv("AURYN_HOME", str(tmp_path / "cg"))
-    pidfile = tmp_path / "redis-777.pid"
-    pidfile.write_text("888\n")
-    provisional = {
-        "pid": 777,
-        "server_pid": None,
-        "port": 6399,
-        "pidfile": str(pidfile),
-        "starting": True,
-    }
-
+def _fake_proc(pid):
     class _FakeProc:
-        pid = 777
         returncode = None
 
         def poll(self):
             return None
 
-    signalled: list = []
-    cleared: list = []
-    monkeypatch.setattr(sm, "_STARTUP_TIMEOUT_S", 0.0)
-    monkeypatch.setattr(sm.subprocess, "Popen", lambda *a, **k: _FakeProc())
+    proc = _FakeProc()
+    proc.pid = pid
+    return proc
+
+
+def test_start_daemon_timeout_terminates_daemon_and_its_redis(tmp_path, monkeypatch):
+    """#1006: a daemon still starting when _start_daemon times out is terminated together with the
+    redis-server its provisional record names, and the record is dropped. The record says
+    `starting`, so it is never taken for a ready server even though its port answers."""
+    monkeypatch.setenv("AURYN_HOME", str(tmp_path / "cg"))
+    provisional = {"pid": 777, "server_pid": 888, "port": 6399, "db": "x", "starting": True}
+    signalled, cleared = [], []
+    monkeypatch.setattr(sm, "_STARTUP_TIMEOUT_S", 0.3)
+    monkeypatch.setattr(sm.subprocess, "Popen", lambda *a, **k: _fake_proc(777))
     monkeypatch.setattr(sm, "_read_server_info", lambda: provisional)
+    monkeypatch.setattr(sm, "_port_open", lambda port: True)
     monkeypatch.setattr(sm, "_signal_pids", lambda pids, sig: signalled.append((list(pids), sig)))
     monkeypatch.setattr(sm, "_await_all_gone", lambda pids, port, timeout: True)
     monkeypatch.setattr(sm, "_clear_server_info", lambda: cleared.append(True))
@@ -138,6 +134,72 @@ def test_start_daemon_timeout_terminates_daemon_and_redis_from_pidfile(tmp_path,
 
     assert signalled == [([777, 888], signal.SIGTERM)]
     assert cleared == [True]
-    assert not pidfile.exists()
+    assert not sm._live(provisional)
 
 
+def test_a_timed_out_daemon_leaves_another_daemons_record_alone(tmp_path, monkeypatch):
+    monkeypatch.setenv("AURYN_HOME", str(tmp_path / "cg"))
+    other = {"pid": 555, "server_pid": 556, "port": 6399, "db": "x", "starting": False}
+    signalled, cleared = [], []
+    monkeypatch.setattr(sm, "_STARTUP_TIMEOUT_S", 0.0)
+    monkeypatch.setattr(sm.subprocess, "Popen", lambda *a, **k: _fake_proc(777))
+    monkeypatch.setattr(sm, "_read_server_info", lambda: other)
+    monkeypatch.setattr(sm, "_signal_pids", lambda pids, sig: signalled.append((list(pids), sig)))
+    monkeypatch.setattr(sm, "_await_all_gone", lambda pids, port, timeout: True)
+    monkeypatch.setattr(sm, "_clear_server_info", lambda: cleared.append(True))
+
+    with pytest.raises(RuntimeError):
+        sm._start_daemon()
+    assert signalled == [([777], signal.SIGTERM)] and cleared == []
+
+
+def test_a_starting_daemon_publishes_its_real_redis_pid(tmp_path, monkeypatch):
+    """Against the real falkordb-lite: while `open_embedded` is still blocked (the store loading),
+    the daemon's record already names the redis-server it spawned -- the pid a timed-out parent or
+    `auryn stop` must kill. A daemon whose start fails stops that server and drops the record."""
+    import os
+    import time
+
+    from auryn.core import graph_client
+
+    monkeypatch.setenv("AURYN_HOME", str(tmp_path / "cg"))
+    monkeypatch.setenv("AURYN_AUTO_INSTALL", "0")
+    real_open = graph_client.open_embedded
+    seen = {}
+
+    def slow_open(db_path, serverconfig=None):
+        server = real_open(db_path, serverconfig)
+        seen["pid"] = server.connection.pid
+        deadline = time.time() + 10
+        while time.time() < deadline:  # still "inside" open_embedded, as during a long load
+            info = sm._read_server_info()
+            if info and info.get("server_pid"):
+                seen["info"] = info
+                break
+            time.sleep(0.05)
+        raise RuntimeError("start failed")
+
+    monkeypatch.setattr(graph_client, "open_embedded", slow_open)
+    with pytest.raises(RuntimeError, match="start failed"):
+        sm.run_server(port=sm._free_port(), db_path=str(tmp_path / "store.db"))
+
+    pid = seen["pid"]
+    try:
+        assert seen["info"]["starting"] is True and seen["info"]["server_pid"] == pid
+        assert sm._await_all_gone([pid], None, timeout=10.0)  # the failed start stopped it
+        assert sm._read_server_info() is None
+    finally:
+        if sm._pid_alive(pid):
+            os.kill(pid, signal.SIGKILL)
+
+
+def test_a_previous_servers_registry_is_not_taken_for_this_one(tmp_path):
+    import json
+    import os
+    import time
+
+    db = tmp_path / "store.db"
+    (tmp_path / "redis.pid").write_text(str(os.getpid()))
+    (tmp_path / "store.db.settings").write_text(json.dumps({"pidfile": str(tmp_path / "redis.pid")}))
+    assert sm._spawned_redis_pid(db, time.time() - 5) == os.getpid()
+    assert sm._spawned_redis_pid(db, time.time() + 5) is None  # written before this start: stale
