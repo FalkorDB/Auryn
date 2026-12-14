@@ -201,6 +201,20 @@ All notable changes to Auryn are documented here. The format is based on
   `mcp__auryn__*` after `auryn install` and `mcp__plugin_auryn_auryn__*` from the plugin.
 
 ### Fixed
+- **A capped answer no longer hides part of the result.**
+  - `impact` (CLI, MCP `impact_of_diff`) always walks the whole blast radius. Before, its totals,
+    endpoints, tests and cross-service consumers covered only the first 500 affected nodes, so
+    `--fail-on cross-service` could pass a change that reached another service.
+  - Only the `affected` list is paged: `--limit`/`--offset` (MCP `limit`/`offset`), with `0` for all.
+  - `run_cypher` (MCP and the viewer) takes `limit` and `offset` too; it was fixed at 1,000 rows.
+  - Every paged answer returns `next_offset`, where the next page starts.
+  - A `run_cypher` page is `limit` result rows: the edges those rows hold and the nodes they join, not every
+    edge each time; `next_offset` counts rows.
+  - Both lift the server's `RESULTSET_SIZE` cap (a restart puts its 10,000 default back); a connection that
+    can't lift it gets `truncated` and `server_capped` when a read reaches the cap, never a silent cut.
+  - A negative or boolean `limit`/`offset` is refused, on an empty diff too.
+  - Measured coverage (`tests_covering_by_symbol`) is per changed symbol, so it is not paged; the MCP
+    tool's `tests_per_symbol` cap still trims its ids.
 - **Git resync hooks keep working after the Python that installed them is gone (#874).** The hook
   ran the interpreter recorded at ingest. Under the Claude Code plugin's uvx launcher that is a uv
   cache path, so after a cache clean or a reinstall every commit's resync failed, and its output

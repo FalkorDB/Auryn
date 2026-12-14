@@ -28,16 +28,14 @@ import re
 import subprocess
 from pathlib import Path
 
-from auryn.core import graph_client
 from auryn.core.graph_client import (
     SHARED_NODE_LABEL,
     GraphWriter,
-    list_slices,
+    read_cap,
     ro_rows_chunked,
-    ro_rows_each,
     semantic_label,
 )
-from auryn.core.graph_queries import DEFAULT_IMPACT_EDGE_TYPES
+from auryn.core.graph_queries import DEFAULT_IMPACT_EDGE_TYPES, check_page, page_bounds
 
 _HUNK = re.compile(r"^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _FULL_SPAN = (0, 10**9)  # a deleted file: treat every symbol it held as changed
@@ -437,89 +435,100 @@ def impact_of_diff(
     changed: dict[str, list[tuple[int, int]]],
     *,
     max_depth: int = _DEFAULT_MAX_DEPTH,
-    limit: int = _DEFAULT_LIMIT,
+    limit: int | None = _DEFAULT_LIMIT,
+    offset: int = 0,
     repo: str | None = None,
 ) -> dict:
     """Blast-radius report for a parsed diff. `changed` is {path: [(lo, hi)]} (see
     parse_unified_diff); `repo` is the folder the diff was taken in, when the caller ran git
     itself (see _resolve_paths). Returns the changed symbols, the reverse-dependency closure (with
     direct-vs-transitive split), API endpoints reached, tests covering it, cross-service
-    consumers, and human-readable flags. Pure graph reads."""
-    projects = _projects(graph)
+    consumers, and human-readable flags. Pure graph reads.
+
+    The closure is always walked in full, so every summary -- `total_affected`, the endpoints,
+    tests and cross-service consumers, the flags -- covers the WHOLE blast radius. Only the
+    `affected` detail list (and the direct/transitive name lists drawn from it) is paged:
+    `limit` entries from `offset`, ordered by hop then id, so pages are stable. `next_offset`
+    is where the next page starts, None on the last; `limit` None or 0 returns them all. The
+    measured coverage (`tests_covering_measured` / `_by_symbol`) is keyed by changed symbol, not by
+    the blast radius, so it is never paged; the MCP tool trims its ids separately (cap_measured_tests)."""
+    check_page(limit, offset)
+    reader = graph if isinstance(graph, GraphWriter) else GraphWriter(graph)  # reads carry the query timeout
+    # The server's RESULTSET_SIZE cap would silently drop rows past it -- a file's symbols, a hop's
+    # callers: lift it, and if this connection can't, watch every read (the diff mapping's too) for one
+    # that reached it, so the report says it is incomplete.
+    reader = _CapWatch(reader, read_cap(graph))
+    projects = _projects(reader)
     pids = list(projects)
-    changed_syms, mapped_paths, ambiguous = _map_diff(graph, changed, projects, repo)
+    changed_syms, mapped_paths, ambiguous = _map_diff(reader, changed, projects, repo)
     changed_ids = [s["id"] for s in changed_syms]
     unmapped = sorted(p for p in changed if p not in mapped_paths)
 
     if not changed_ids:
-        return {
+        empty = {
             "changed_symbols": [],
             "unmapped_files": unmapped,
             "impact": _empty_impact(),
             "flags": ["no graph symbols overlap the changed lines (config/docs-only change, or graph not indexed for these files)"],
-            "truncated": False,
+            "truncated": reader.hit,
+            "offset": offset or 0,
+            "next_offset": None,
         }
+        if reader.hit:
+            empty["server_capped"] = True
+            empty["flags"].append(_capped_flag(reader.cap))
+        return empty
 
     base_projects = {_project_of(i, pids) for i in changed_ids}
     pattern = "|".join(DEFAULT_IMPACT_EDGE_TYPES)  # edge types are our own constants -> safe to interpolate
 
-    # #975: start from the changed symbols' :Entity id index (chunked `c.id IN $ids` seeks) and walk to
-    # their dependents; the `NOT dep.id IN $ids` exclusion and the cross-slice dedupe are applied here,
-    # since a membership test per traversed row is list-sized. Rows are distinct dependent NODES, each
-    # with its own name and label. Two nodes can share an id under different labels, so a slice's rows
-    # can hold fewer ids than rows: a slice that fills its cap may have stopped short, and counts as
-    # truncated. The cap is limit+1 plus room for changed symbols the exclusion drops, at most one
-    # slice's worth: room for every changed symbol would let each slice of a huge diff return a
-    # repo-sized result. A slice of mutually dependent changes may then fill its cap early; that is
-    # reported as truncated, never silently cut.
+    # Breadth-first, one hop per query, from the changed symbols' :Entity id index (chunked
+    # `c.id IN $ids` seeks, #975): each level's rows are distinct neighbours of the frontier, so no
+    # variable-length pattern enumerates paths, and nothing is capped -- the closure is complete.
+    # Two nodes may share an id under different labels, so the walk follows (id, label) pairs: a
+    # node that merely shares a frontier node's id is not a step on the path, and its dependents
+    # are not reached through it. The report lists each id once, at the hop it was first reached.
+    frontier = {(s["id"], s.get("kind")) for s in changed_syms}
+    visited = set(frontier)
     changed_set = set(changed_ids)
-    reader = graph if isinstance(graph, GraphWriter) else GraphWriter(graph)  # reads carry the query timeout
-    lim = limit + 1 + min(len(changed_ids), graph_client._LIST_CHUNK)
-    param_sets = [{**p, "slice": i} for i, p in enumerate(list_slices({"ids": changed_ids, "lim": lim}, "ids"))]
-    rows = ro_rows_each(
-        reader,
-        f"MATCH (c:{SHARED_NODE_LABEL}) WHERE c.id IN $ids "
-        f"MATCH (dep:{SHARED_NODE_LABEL})-[:{pattern}*1..{max_depth}]->(c) "
-        "WITH DISTINCT dep LIMIT $lim "
-        "RETURN dep.id, dep.name, " + semantic_label("dep") + ", $slice",
-        param_sets,
-    )
-    per_slice: dict = {}
-    seen: set = set()
-    all_rows = []
-    for nid, name, kind, slice_no in rows:
-        per_slice[slice_no] = per_slice.get(slice_no, 0) + 1
-        if nid not in changed_set and nid not in seen:
-            seen.add(nid)
-            all_rows.append((nid, name, kind))
-    truncated = len(all_rows) > limit or any(n >= lim for n in per_slice.values())
-    all_rows = all_rows[:limit]
-    direct_ids = {
-        r[0]
-        for r in ro_rows_chunked(
+    found: dict[str, tuple] = {}
+    for hop in range(1, max_depth + 1):
+        if not frontier:
+            break
+        nxt: set[tuple] = set()
+        rows = ro_rows_chunked(
             reader,
             f"MATCH (c:{SHARED_NODE_LABEL}) WHERE c.id IN $ids "
-            f"MATCH (dep:{SHARED_NODE_LABEL})-[:{pattern}]->(c) RETURN DISTINCT dep.id",
-            {"ids": changed_ids},
+            f"MATCH (dep:{SHARED_NODE_LABEL})-[:{pattern}]->(c) "
+            f"RETURN DISTINCT c.id, {semantic_label('c')}, dep.id, dep.name, {semantic_label('dep')}",
+            {"ids": sorted({i for i, _k in frontier})},
             "ids",
         )
-        if r[0] not in changed_set
-    }
+        for cid, ckind, nid, name, kind in sorted(rows, key=lambda r: tuple(str(v) for v in r)):
+            if nid is None or (cid, ckind) not in frontier or (nid, kind) in visited:
+                continue
+            visited.add((nid, kind))
+            nxt.add((nid, kind))
+            if nid not in changed_set and nid not in found:
+                found[nid] = (nid, name, kind, hop)
+        frontier = nxt
 
-    affected = [
-        {"id": nid, "name": name, "kind": kind, "direct": nid in direct_ids}
-        for nid, name, kind in all_rows
-    ]
-    affected_ids = [a["id"] for a in affected]
+    everything = sorted(found.values(), key=lambda r: (r[3], r[0]))
+    all_ids = [r[0] for r in everything]
+    total = len(everything)
+    start, end, next_offset = page_bounds(limit, offset, total)
+    page = everything[start:end]
+
+    affected = [{"id": nid, "name": name, "kind": kind, "direct": hop == 1} for nid, name, kind, hop in page]
 
     endpoints = _endpoint_names(ro_rows_chunked(
         reader,
         f"MATCH (m:{SHARED_NODE_LABEL}) WHERE m.id IN $ids "
         "MATCH (m)-[r:EXPOSES_ENDPOINT]->(e) RETURN DISTINCT m.id, e.id, e.name, r.provenance",
-        {"ids": affected_ids + changed_ids},
+        {"ids": all_ids + changed_ids},
         "ids",
     ))
-    tests = sorted({a["name"] for a in affected if _looks_like_test(a["name"], a["id"])})
+    tests = sorted({name for nid, name, _k, _h in everything if _looks_like_test(name, nid)})
     # Measured coverage (#1029): the tests a coverage run saw execute each changed symbol, recorded as
     # `(test)-[:COVERS]->(symbol)` by `auryn coverage ingest`, named by their runner ids (`test_ids`,
     # what `tests-for` prints), else by name. Aggregated in the query -- one row per changed symbol,
@@ -537,28 +546,32 @@ def impact_of_diff(
         by_symbol.setdefault(cid, set()).update(str(r) for r in runner_ids or () if r)
     tests_by_symbol = {cid: sorted(rids) for cid, rids in sorted(by_symbol.items()) if rids}
     tests_measured = sorted(set().union(*tests_by_symbol.values()))
-    cross = sorted({_project_of(i, pids) for i in affected_ids} - base_projects - {""})
+    cross = sorted({_project_of(i, pids) for i in all_ids} - base_projects - {""})
 
     flags: list[str] = []
     if cross:
         flags.append(f"cross-service: change reaches {len(cross)} other service(s): {', '.join(cross)}")
     if endpoints:
         flags.append(f"reaches {len(endpoints)} API endpoint(s)")
-    if affected_ids and not (tests or tests_measured):
+    if all_ids and not (tests or tests_measured):
         flags.append("no test coverage found on the blast radius")
-    if truncated:
-        flags.append(f"blast radius exceeded {limit} nodes -- report truncated")
+    if next_offset is not None:
+        flags.append(f"listing {len(affected)} of {total} affected nodes -- the next page starts at offset "
+                     f"{next_offset}; the summaries above cover all {total}")
+    if reader.hit:
+        flags.append(_capped_flag(reader.cap))
     if ambiguous:
         flags.append(
             f"{len(ambiguous)} changed file(s) exist in more than one project of this graph and were "
             f"mapped in each: {', '.join(sorted(ambiguous))} -- put the repo's folder in front of a "
             "path to pick its project")
 
-    return {
+    report = {
         "changed_symbols": changed_syms,
         "unmapped_files": unmapped,
         "impact": {
-            "total_affected": len(affected),
+            "total_affected": total,
+            "direct_count": sum(1 for r in everything if r[3] == 1),
             "direct_callers": sorted(a["name"] for a in affected if a["direct"]),
             "transitive": sorted(a["name"] for a in affected if not a["direct"]),
             "api_endpoints_reached": endpoints,
@@ -566,11 +579,36 @@ def impact_of_diff(
             "tests_covering_measured": tests_measured,
             "tests_covering_by_symbol": tests_by_symbol,
             "cross_service_consumers": cross,
-            "affected": affected,  # full list with ids -> pivot via who_calls/get_context
+            "affected": affected,  # this page, with ids -> pivot via who_calls/get_context
         },
         "flags": flags,
-        "truncated": truncated,
+        "offset": start,
+        "next_offset": next_offset,
+        # this page is not the whole list (see next_offset), or the server's cap cut a read
+        "truncated": start > 0 or next_offset is not None or reader.hit,
     }
+    if reader.hit:
+        report["server_capped"] = True
+    return report
+
+
+def _capped_flag(cap: int | None) -> str:
+    return (f"incomplete: a read reached the server's RESULTSET_SIZE cap ({cap}), which this connection can't "
+            "lift -- the changed symbols or blast radius may be missing nodes (set RESULTSET_SIZE -1 on the server)")
+
+
+class _CapWatch:
+    """A reader that notes whether any read came back with as many rows as the server's RESULTSET_SIZE
+    `cap` (None: no cap) -- i.e. may have been cut short by it."""
+
+    def __init__(self, reader, cap: int | None) -> None:
+        self._reader, self.cap, self.hit = reader, cap, False
+
+    def ro_query(self, cypher: str, params: dict | None = None):
+        result = self._reader.ro_query(cypher, params)
+        if self.cap is not None and len(result.result_set) >= self.cap:
+            self.hit = True
+        return result
 
 
 def _endpoint_names(rows) -> list[str]:
@@ -643,4 +681,5 @@ def _empty_impact() -> dict:
         "tests_covering_by_symbol": {},
         "cross_service_consumers": [],
         "affected": [],
+        "direct_count": 0,
     }

@@ -169,7 +169,7 @@ def _stub_the_graph(monkeypatch, indexed):
     monkeypatch.setattr("auryn.cli._resolve_connection", lambda *conn: None)
     monkeypatch.setattr("auryn.cli.connect_client", lambda config: _Client())
     monkeypatch.setattr("auryn.core.impact.impact_of_diff",
-                        lambda graph, changed, max_depth, repo: analysed.append(sorted(changed)) or {"impact": {}})
+                        lambda graph, changed, max_depth, **kw: analysed.append(sorted(changed)) or {"impact": {}})
     return selected, analysed
 
 
@@ -504,18 +504,81 @@ def test_impact_of_diff_is_unchanged_when_the_changed_ids_are_chunked(graph, mon
     assert impact_of_diff(graph, diff, limit=1)["truncated"] is True
 
 
-def test_each_slice_cap_is_bounded_by_one_slice_not_the_whole_diff(graph, monkeypatch):
-    # room for the changed symbols the exclusion drops is at most one slice's worth: a cap that grew
-    # with the whole changed set would let every slice of a huge diff return a repo-sized result
-    changed = [{"id": f"p/c{i}", "name": f"c{i}", "kind": "Function"} for i in range(10)]
-    monkeypatch.setattr("auryn.core.impact._map_diff", lambda g, ch, projects, repo: (changed, set(ch), {}))
-    monkeypatch.setattr(graph_client, "_LIST_CHUNK", 2)
-    caps = []
-    real = graph_client.ro_rows_each
-    monkeypatch.setattr("auryn.core.impact.ro_rows_each",
-                        lambda r, q, ps: (caps.extend(p["lim"] for p in ps), real(r, q, ps))[1])
-    impact_of_diff(graph, {"p/x.py": [(1, 2)]}, limit=5)
-    assert caps and set(caps) == {5 + 1 + 2}
+def _fan(graph, n):
+    # one changed function `p/c` with n callers, each exposing an endpoint, one of them in another service
+    graph.query("CREATE (:Function:Entity {id: 'p/c', name: 'c'})")
+    graph.query("UNWIND range(1, $n) AS i MATCH (c:Entity {id: 'p/c'}) "
+                "CREATE (:Function:Entity {id: 'p/f' + toString(i), name: 'f' + toString(i)})-[:CALLS]->(c)", {"n": n})
+    graph.query("MATCH (f:Entity {id: 'p/f1'}) CREATE (f)-[:EXPOSES_ENDPOINT]->(:APIEndpoint {name: 'GET /a'})")
+    graph.query("MATCH (f:Entity {id: 'p/f9'}) CREATE (:Function:Entity {id: 'other://svc/g', name: 'g'})-[:CALLS]->(f)")
+
+
+def test_a_paged_report_still_summarises_the_whole_blast_radius(graph, monkeypatch):
+    # The summaries -- total, endpoints, cross-service consumers, tests -- feed `--fail-on`, a merge
+    # gate: they must cover every affected node, not just the listed page.
+    _fan(graph, 12)
+    monkeypatch.setattr("auryn.core.impact._map_diff",
+                        lambda g, changed, projects, repo: ([{"id": "p/c", "name": "c", "kind": "Function"}], set(changed), {}))
+    report = impact_of_diff(graph, {"p/x.py": [(1, 2)]}, limit=3)
+    imp = report["impact"]
+    assert len(imp["affected"]) == 3 and report["next_offset"] == 3 and report["truncated"] is True
+    assert imp["total_affected"] == 13                                   # 12 callers + g, two hops out
+    assert imp["api_endpoints_reached"] == ["GET /a"]
+    assert imp["cross_service_consumers"] == ["other://svc"]
+
+
+def test_pages_are_stable_and_together_are_the_whole_list(graph, monkeypatch):
+    _fan(graph, 12)
+    monkeypatch.setattr("auryn.core.impact._map_diff",
+                        lambda g, changed, projects, repo: ([{"id": "p/c", "name": "c", "kind": "Function"}], set(changed), {}))
+    pages, offset = [], 0
+    while offset is not None:
+        r = impact_of_diff(graph, {"p/x.py": [(1, 2)]}, limit=5, offset=offset)
+        pages.append([a["id"] for a in r["impact"]["affected"]])
+        offset = r["next_offset"]
+    everything = impact_of_diff(graph, {"p/x.py": [(1, 2)]}, limit=0)
+    assert everything["next_offset"] is None and everything["truncated"] is False
+    whole = [a["id"] for a in everything["impact"]["affected"]]
+    assert [len(p) for p in pages] == [5, 5, 3] and sum(pages, []) == whole and len(set(whole)) == 13
+    assert whole[-1] == "other://svc/g"                                  # ordered by hop: two hops out comes last
+
+
+def test_the_closure_is_complete_however_the_changed_ids_are_sliced(graph, monkeypatch):
+    _fan(graph, 12)
+    monkeypatch.setattr("auryn.core.impact._map_diff",
+                        lambda g, changed, projects, repo: ([{"id": "p/c", "name": "c", "kind": "Function"}], set(changed), {}))
+    whole = impact_of_diff(graph, {"p/x.py": [(1, 2)]}, limit=0)
+    monkeypatch.setattr(graph_client, "_LIST_CHUNK", 2)                   # every hop's frontier in slices of 2
+    sliced = impact_of_diff(graph, {"p/x.py": [(1, 2)]}, limit=0)
+    assert sliced["impact"] == whole["impact"]
+
+
+def test_a_node_sharing_a_dependents_id_is_not_a_step_on_the_path(graph, monkeypatch):
+    # a -> c; an unrelated Module shares a's id, and g depends only on that Module. The walk follows
+    # nodes, not ids: g is not in the blast radius (a false cross-service consumer would trip --fail-on).
+    graph.query(
+        "CREATE (c:Function:Entity {id: 'p/c', name: 'c'}), "
+        "(:Function:Entity {id: 'p/a', name: 'a'})-[:CALLS]->(c), "
+        "(:Function:Entity {id: 'other://svc/g', name: 'g'})-[:CALLS]->(:Module:Entity {id: 'p/a', name: 'm'})")
+    monkeypatch.setattr("auryn.core.impact._map_diff",
+                        lambda g, changed, projects, repo: ([{"id": "p/c", "name": "c", "kind": "Function"}], set(changed), {}))
+    imp = impact_of_diff(graph, {"p/x.py": [(1, 2)]})["impact"]
+    assert [(a["id"], a["name"], a["kind"]) for a in imp["affected"]] == [("p/a", "a", "Function")]
+    assert imp["cross_service_consumers"] == []
+
+
+def test_a_later_page_is_truncated_and_bad_bounds_are_refused(graph, monkeypatch):
+    _fan(graph, 12)
+    monkeypatch.setattr("auryn.core.impact._map_diff",
+                        lambda g, changed, projects, repo: ([{"id": "p/c", "name": "c", "kind": "Function"}], set(changed), {}))
+    last = impact_of_diff(graph, {"p/x.py": [(1, 2)]}, limit=5, offset=10)
+    assert (last["offset"], last["next_offset"], last["truncated"]) == (10, None, True)  # not the whole list
+    for bad in ({"limit": -1}, {"offset": -1}):
+        with pytest.raises(ValueError):
+            impact_of_diff(graph, {"p/x.py": [(1, 2)]}, **bad)
+    monkeypatch.setattr("auryn.core.impact._map_diff", lambda g, changed, projects, repo: ([], set(), {}))
+    empty = impact_of_diff(graph, {"p/x.py": [(1, 2)]}, offset=4)
+    assert (empty["offset"], empty["next_offset"], empty["truncated"]) == (4, None, False)
 
 
 def test_truncation_counts_distinct_dependent_ids(graph, monkeypatch):
@@ -855,3 +918,90 @@ def test_endpoint_names_prefers_a_declared_route_across_handlers():
         ("h2", "csapi://shop#GET:/{tenant}/widgets/list", "GET /{tenant}/widgets/list", None),
     ]
     assert _endpoint_names(rows) == ["GET /legacy", "GET /{tenant}/widgets/list"]
+
+
+class _CantLiftCap:
+    """A graph whose connection may not change the server's config (a read-only ACL user)."""
+
+    def __init__(self, g):
+        self._g = g
+        self._graph = self
+
+    def __getattr__(self, name):
+        return getattr(self._g, name)
+
+    def execute_command(self, *args):
+        if args[:2] == ("GRAPH.CONFIG", "SET"):
+            from redis.exceptions import ResponseError
+            raise ResponseError("NOPERM this user has no permissions to run the 'graph.config' command")
+        return self._g.execute_command(*args)
+
+
+def _seed_fan_in(graph, n):
+    graph.query(
+        "CREATE (:Function:Entity {id: 'p://p/core.hub', name: 'hub', file_path: 'p/core.py', line_start: 1, line_end: 5})")
+    graph.query(
+        "MATCH (h:Entity {id: 'p://p/core.hub'}) UNWIND range(1, $n) AS i "
+        "CREATE (:Function:Entity {id: 'p://p/use.c' + toString(i), name: 'c' + toString(i)})-[:CALLS]->(h)",
+        {"n": n})
+
+
+def test_impact_lifts_the_server_result_cap(graph):
+    # a restart puts RESULTSET_SIZE's default back: one hop's callers past it were dropped without a word
+    _seed_fan_in(graph, 7)
+    graph.execute_command("GRAPH.CONFIG", "SET", "RESULTSET_SIZE", 3)
+    try:
+        report = impact_of_diff(graph, {"p/core.py": [(2, 3)]}, limit=0)
+    finally:
+        graph.execute_command("GRAPH.CONFIG", "SET", "RESULTSET_SIZE", -1)
+    assert report["impact"]["total_affected"] == 7 and "server_capped" not in report
+
+
+def test_impact_reports_a_server_cap_it_cannot_lift(graph):
+    _seed_fan_in(graph, 7)
+    graph.execute_command("GRAPH.CONFIG", "SET", "RESULTSET_SIZE", 3)
+    try:
+        report = impact_of_diff(_CantLiftCap(graph), {"p/core.py": [(2, 3)]}, limit=0)
+    finally:
+        graph.execute_command("GRAPH.CONFIG", "SET", "RESULTSET_SIZE", -1)
+    assert report["server_capped"] is True and report["truncated"] is True
+    assert any("RESULTSET_SIZE" in f and "incomplete" in f for f in report["flags"])
+
+
+def test_impact_watches_the_diff_mapping_reads_for_the_cap(graph):
+    # a file with more symbols than the cap: the mapping read is cut, so changed roots go missing
+    graph.query(
+        "UNWIND range(1, 5) AS i CREATE (:Function:Entity {id: 'p://p/core.f' + toString(i), "
+        "name: 'f' + toString(i), file_path: 'p/core.py', line_start: i * 10, line_end: i * 10 + 5})")
+    graph.execute_command("GRAPH.CONFIG", "SET", "RESULTSET_SIZE", 3)
+    try:
+        report = impact_of_diff(_CantLiftCap(graph), {"p/core.py": [(1, 100)]}, limit=0)
+    finally:
+        graph.execute_command("GRAPH.CONFIG", "SET", "RESULTSET_SIZE", -1)
+    assert report["server_capped"] is True and report["truncated"] is True
+    assert any("RESULTSET_SIZE" in f for f in report["flags"])
+
+
+def test_fail_on_refuses_to_pass_a_server_capped_report(monkeypatch, tmp_path):
+    """Copilot #1015: a read-only connection that can't lift the cap must not let `--fail-on` pass on
+    an incomplete blast radius."""
+    from click.testing import CliRunner
+
+    import auryn.cli as cli_mod
+    from auryn.core import impact as impact_mod
+
+    capped = {"impact": {"total_affected": 0, "cross_service_consumers": [], "api_endpoints_reached": []},
+              "server_capped": True, "truncated": True, "flags": []}
+    monkeypatch.setattr(impact_mod, "git_toplevel", lambda p: str(tmp_path))
+    monkeypatch.setattr(impact_mod, "git_diff", lambda *a, **k: "diff --git a/x.py b/x.py\n+++ b/x.py\n@@ -1 +1 @@\n+x\n")
+    monkeypatch.setattr(impact_mod, "impact_of_diff", lambda *a, **k: capped)
+    monkeypatch.setattr(cli_mod, "_render_impact", lambda r: None)
+    from unittest.mock import MagicMock
+
+    client = MagicMock()
+    client.list_graphs.return_value = ["g"]
+    monkeypatch.setattr(cli_mod, "connect_client", lambda *a, **k: client)
+    monkeypatch.setattr(cli_mod, "_resolve_connection", lambda *a, **k: object())
+    res = CliRunner().invoke(cli_mod.cli, ["impact", "--path", str(tmp_path), "--graph-name", "g", "--fail-on", "endpoint"])
+    assert res.exit_code == 2, res.output
+    assert "incomplete" in res.output

@@ -54,6 +54,9 @@ def test_impact_of_diff_tool_empty_diff(falkordb_connection, graph):
     content = _call_tool(server, "impact_of_diff", {"diff": ""}).structured_content
     assert content["impact"]["total_affected"] == 0
     assert "hint" in content
+    # the same paging envelope as every other answer, so a client needs no special case
+    assert (content["offset"], content["next_offset"], content["truncated"]) == (0, None, False)
+    assert content["impact"]["affected"] == []
 
 
 def test_impact_of_diff_tool_scopes_its_own_git_diff_to_the_repo(falkordb_connection, graph, tmp_path, monkeypatch):
@@ -125,3 +128,41 @@ def test_impact_of_diff_tool_under_the_cap_lists_every_covering_test(falkordb_co
     assert imp["tests_covering_by_symbol"] == {"orders://orders/db.get_connection": {"count": 1, "tests": ["t.py::t1"]}}
     assert imp["tests_covering_measured"] == ["t.py::t1"]
     assert "tests_covering_truncated" not in imp
+
+
+def test_impact_of_diff_tool_pages_affected_and_caps_measured_tests_together(falkordb_connection, graph):
+    """The two size controls are independent: `limit`/`offset` page the blast radius (`affected`), and
+    `tests_per_symbol` trims the measured coverage of the changed symbols, which is not paged -- every
+    page carries the same capped coverage and the same whole-radius totals."""
+    _seed(graph)
+    graph.query(
+        "MATCH (gc {id: 'orders://orders/db.get_connection'}) UNWIND range(1, 5) AS i "
+        "CREATE (:Function {id: 'orders://t' + toString(i), name: 'test_' + toString(i), "
+        "test_ids: ['t.py::test_' + toString(i)]})-[:COVERS]->(gc)"
+    )
+    server = create_server(falkordb_connection, graph.name, tools="all")
+    sym = "orders://orders/db.get_connection"
+    pages, offset = [], 0
+    while offset is not None:
+        c = _call_tool(server, "impact_of_diff",
+                       {"diff": DIFF, "limit": 2, "offset": offset, "tests_per_symbol": 2}).structured_content
+        imp = c["impact"]
+        assert imp["total_affected"] == 3 and imp["cross_service_consumers"] == ["billing://billing"]
+        assert imp["tests_covering_by_symbol"][sym]["count"] == 5
+        assert len(imp["tests_covering_by_symbol"][sym]["tests"]) == 2 and "tests_covering_truncated" in imp
+        pages.append([a["id"] for a in imp["affected"]])
+        offset = c["next_offset"]
+    assert [len(p) for p in pages] == [2, 1] and len(set(sum(pages, []))) == 3
+
+
+def test_impact_of_diff_tool_refuses_a_bad_page_on_an_empty_diff_too(falkordb_connection, graph):
+    # the empty-diff early return used to echo a negative offset back as a success
+    _seed(graph)
+    server = create_server(falkordb_connection, graph.name, tools="all")
+    for bad in ({"offset": -1}, {"limit": -1}):
+        try:
+            result = _call_tool(server, "impact_of_diff", {"diff": "", **bad})
+        except Exception as e:  # noqa: BLE001 -- the client raises a tool error
+            assert "non-negative" in str(e)
+        else:
+            assert result.is_error and "non-negative" in result.content[0].text

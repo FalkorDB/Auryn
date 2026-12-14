@@ -385,6 +385,9 @@ def _graph_of(folder) -> str:
 @click.option("--graph-name", default=None, help="Graph to resolve against. Default: the graph of that repository.")
 @click.option("--max-depth", default=4, type=int, show_default=True, help="Max reverse-dependency hops.")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Emit the raw JSON report (for a PR bot).")
+@click.option("--limit", default=500, type=click.IntRange(min=0), show_default=True,
+              help="Affected nodes to list (0 = all). The totals, endpoints, tests and --fail-on always cover the whole blast radius.")
+@click.option("--offset", default=0, type=click.IntRange(min=0), help="List affected nodes from this one on (the report's next_offset).")
 @click.option("--fail-on", type=click.Choice(["none", "any", "cross-service", "endpoint"]), default="none",
               show_default=True, help="Exit non-zero when the blast radius trips this (CI merge gate).")
 @click.option("--host", default=None, help="FalkorDB host. Default: the configured backend (local starts on demand).")
@@ -392,7 +395,7 @@ def _graph_of(folder) -> str:
 @click.option("--username", default=None, help="FalkorDB username, if auth is enabled.")
 @click.option("--password", default=None, help="FalkorDB password, if auth is enabled.")
 @click.option("--ssl", is_flag=True, default=False, help="Connect to FalkorDB over TLS.")
-def impact(base, head, staged, path, graph_name, max_depth, as_json, fail_on,
+def impact(base, head, staged, path, graph_name, max_depth, as_json, limit, offset, fail_on,
            host, port, username, password, ssl) -> None:
     """"What will this change break?" -- the blast radius of a diff. Diffs the working tree (or a
     git range via --base/--head, or --staged), maps changed lines to graph symbols, and reports
@@ -438,7 +441,8 @@ def impact(base, head, staged, path, graph_name, max_depth, as_json, fail_on,
         raise click.ClickException(
             f"{root} isn't indexed (no graph {graph_name!r}). Index it first: auryn ingest dir {root}")
     graph = client.select_graph(graph_name)
-    report = impact_mod.impact_of_diff(graph, changed, max_depth=max_depth, repo=str(root))
+    report = impact_mod.impact_of_diff(graph, changed, max_depth=max_depth, limit=limit, offset=offset,
+                                       repo=str(root))
 
     if as_json:
         click.echo(_json.dumps(report, indent=2))
@@ -452,6 +456,10 @@ def impact(base, head, staged, path, graph_name, max_depth, as_json, fail_on,
         or (fail_on == "endpoint" and imp.get("api_endpoints_reached"))
     )
     if trip:
+        raise SystemExit(2)
+    if fail_on != "none" and report.get("server_capped"):  # a gate can't pass on a partial blast radius
+        click.echo("--fail-on: the server's result cap cut the impact reads, so the blast radius is "
+                   "incomplete -- failing rather than passing on it.", err=True)
         raise SystemExit(2)
 
 

@@ -139,6 +139,33 @@ def lift_resultset_cap(graph) -> None:
     getattr(graph, "_graph", graph).execute_command("GRAPH.CONFIG", "SET", "RESULTSET_SIZE", _RESULTSET_SIZE)
 
 
+_DEFAULT_SERVER_RESULTSET_SIZE = 10_000
+"""FalkorDB's own RESULTSET_SIZE default: what read_cap assumes when it can read neither way."""
+
+
+def read_cap(graph) -> int | None:
+    """The server's RESULTSET_SIZE cap that a read through `graph` runs under: None when there is none.
+    Lifts it first (lift_resultset_cap) -- a server restart puts the 10,000 default back, and a reader
+    that runs before any ingest would otherwise be cut short without a word. A user who can't lift it
+    (a read-only ACL) gets the configured value instead, so the reader can tell a result that hit the
+    cap (len(rows) >= the cap) from a whole one; if that can't be read either, the server default is
+    assumed -- a false alarm on a 10,000-row answer beats a silent cut."""
+    target = getattr(graph, "_graph", graph)
+    try:
+        lift_resultset_cap(target)
+    except Exception:  # noqa: BLE001 -- read-only user, a stub graph, an old server: fall back to reading it
+        logger.debug("couldn't lift RESULTSET_SIZE; reading the configured cap", exc_info=True)
+    else:
+        return None
+    try:
+        value = _config_int(target.execute_command("GRAPH.CONFIG", "GET", "RESULTSET_SIZE"))
+    except Exception:  # noqa: BLE001
+        value = None
+    if value is None:
+        return _DEFAULT_SERVER_RESULTSET_SIZE
+    return value if value >= 0 else None
+
+
 _SUBGRAPH_QUERY_TIMEOUT_MS = 30_000
 """FalkorDB's own query TIMEOUT config defaults to 1000ms. Confirmed via
 GRAPH.EXPLAIN that an unlabeled `MATCH (n) WHERE n.id STARTS WITH ...` (or the
