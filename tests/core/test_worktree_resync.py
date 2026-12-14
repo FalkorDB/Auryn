@@ -87,7 +87,7 @@ def test_a_commit_resyncs_the_worktree_it_was_made_in(monkeypatch, tmp_path, com
     _commit(here, "b.txt")
 
     [(cwd, args)] = _wait_for_runs(log, 1)
-    assert args[:4] == ["-m", "auryn", "sync", "--if-registered"]
+    assert args[:5] == ["-P", "-m", "auryn", "sync", "--if-registered"]
     assert (cwd / args[-1]).resolve() == here
 
 
@@ -384,4 +384,4 @@ def test_a_failed_forget_of_a_worktree_says_its_shared_hooks_still_run(monkeypat
     res = CliRunner().invoke(cli, ["forget", str(other), "--yes"])
 
     assert res.exit_code != 0 and get_repo(str(other))
-    assert "still run by another registered worktree" in res.output
+    assert "kept, since another registered worktree still runs them" in res.output

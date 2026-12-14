@@ -693,3 +693,114 @@ def test_callable_schema_owner_follows_the_fields_it_declares(graph):
     stitch(w, _Repo("/s", {"requirements.txt": "ariadne\n"}), "HEAD")
     routes = sorted(r[0] for r in graph.query("MATCH (e:APIEndpoint {protocol:'graphql'}) RETURN e.route").result_set)
     assert routes == ["Query.orders"]
+
+
+# ---- delta resync ownership: the HTTP seam's CALLS_API vs this hook's ------------------------------
+
+_CLIENT_V1 = (
+    "import { gql } from '@apollo/client';\n\n"
+    "export function loadUser(client: any, id: string) {\n"
+    "  return client.query({ query: gql`query GetUser($id: ID!) { user(id: $id) { name } }`, variables: { id } });\n"
+    "}\n\n"
+    "export function ping() {\n  fetch('/api/ping');\n  return 1;\n}\n"
+)
+# v2 drops the HTTP call (an ingestor-owned CALLS_API into extern://http/) and adds an unrelated statement
+# to the GraphQL client; with `keep_gql=False` it also drops the operation and the GraphQL dependency.
+_CLIENT_V2_KEEP = _CLIENT_V1.replace("  fetch('/api/ping');\n", "").replace(
+    "export function loadUser(client: any, id: string) {\n",
+    "export function loadUser(client: any, id: string) {\n  const unused = 1;\n")
+_CLIENT_V2_DROP = (
+    "export function loadUser(client: any, id: string) {\n  return null;\n}\n\n"
+    "export function ping() {\n  return 1;\n}\n"
+)
+
+
+def _edge_rows(g):
+    return sorted(tuple(r) for r in g.query(
+        "MATCH (a)-[r]->(b) RETURN type(r), a.id, b.id, coalesce(r.provenance, '')").result_set)
+
+
+@pytest.mark.parametrize("keep_gql", [True, False], ids=["unchanged-operation", "operation-removed"])
+def test_delta_resync_leaves_graphql_calls_api_to_the_hook(graph, falkordb_connection, tmp_path,
+                                                            monkeypatch, keep_gql):
+    """A delta resync owns only the CALLS_API edges its language resolver emits -- the HTTP ones, into
+    `extern://http/` (graph_client.INGESTOR_OWNED_TARGETS) -- never the GraphQL hook's. Regression: the
+    scoped read-back claimed every CALLS_API, so compute_delta deleted the hook's edges the resolver
+    never re-emits: (a) with the hook skipped, an unchanged operation lost its link; (b) when a client
+    dropped its last inline operation AND its GraphQL dependency, the deleted CALLS_API was the only
+    evidence `_prior_contribution` had, so the hook skipped its cleanup and the stale INVOKES stayed
+    traversable. Either way the delta must equal a full ingest of the same final state."""
+    import shutil
+    import uuid
+
+    import git
+    from auryn.core import incremental_scoped
+
+    delta_runs = []
+    real = incremental_scoped.incremental_sync
+
+    def spy(*a, **k):
+        delta_runs.append(1)
+        return real(*a, **k)
+
+    monkeypatch.setattr(incremental_scoped, "incremental_sync", spy)
+
+    def build_server(root):
+        root.mkdir()
+        (root / "requirements.txt").write_text("ariadne==0.23\n")
+        (root / "server.py").write_text(
+            "from ariadne import QueryType, gql\n\n"
+            'type_defs = gql("""\n' + _SDL + '""")\n\nquery = QueryType()\n\n'
+            '@query.field("user")\ndef resolve_user(obj, info, id):\n    return {"id": id}\n')
+        return root
+
+    w = GraphWriter(graph)
+    ingest.ingest_directory(w, str(build_server(tmp_path / "srv")), project_name="srv", deep="off",
+                            auto_install=False)
+
+    web = tmp_path / "web"
+    web.mkdir()
+    (web / "package.json").write_text(_APOLLO_PKG)
+    (web / "client.ts").write_text(_CLIENT_V1)
+    repo = git.Repo.init(str(web), initial_branch="main")
+    with repo.config_writer() as cw:
+        cw.set_value("user", "email", "t@e.com")
+        cw.set_value("user", "name", "T")
+    repo.index.add(["package.json", "client.ts"])
+    repo.index.commit("v1")
+    ingest.ingest_directory(w, str(web), project_name="web", deep="off", auto_install=False)
+    assert _links(graph, "CALLS_GQL") == [("loadUser", "Query.user")]
+    assert graph.query("MATCH ({name:'loadUser'})-[r:INVOKES]->({name:'resolve_user'}) "
+                       "RETURN count(r)").result_set == [[1]]
+    assert graph.query("MATCH ({name:'ping'})-[r:CALLS_API]->() RETURN count(r)").result_set == [[1]]
+
+    if keep_gql:
+        (web / "client.ts").write_text(_CLIENT_V2_KEEP)
+        skip = ("graphql-schema",)  # the hook can't restore what the delta takes
+    else:
+        (web / "client.ts").write_text(_CLIENT_V2_DROP)
+        (web / "package.json").write_text('{"dependencies": {}}')
+        skip = ()
+    repo.index.add(["package.json", "client.ts"])
+    repo.index.commit("v2")
+    ingest.ingest_directory(w, str(web), project_name="web", deep="off", auto_install=False,
+                            enrichment_skip=skip)
+    assert delta_runs  # the path under test is the one that ran
+
+    assert graph.query("MATCH ({name:'ping'})-[r:CALLS_API]->() RETURN count(r)").result_set == [[0]]
+    want = [("loadUser", "Query.user")] if keep_gql else []
+    assert _links(graph, "CALLS_GQL") == want
+    assert graph.query("MATCH ({name:'loadUser'})-[r:INVOKES]->() RETURN count(r)").result_set == [[len(want)]]
+
+    # incremental == full: the same final state ingested from scratch (every hook on) into a fresh graph.
+    full = falkordb_connection.select_graph(f"ingestor_test_{uuid.uuid4().hex}")
+    try:
+        fw = GraphWriter(full)
+        ingest.ingest_directory(fw, str(build_server(tmp_path / "srv_full")), project_name="srv", deep="off",
+                                auto_install=False)
+        web_full = tmp_path / "web_full"
+        shutil.copytree(web, web_full, ignore=shutil.ignore_patterns(".git"))
+        ingest.ingest_directory(fw, str(web_full), project_name="web", deep="off", auto_install=False)
+        assert _edge_rows(graph) == _edge_rows(full)
+    finally:
+        full.delete()

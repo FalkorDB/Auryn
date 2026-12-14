@@ -246,7 +246,7 @@ def commit_hook_command() -> list[str]:
     """The command the `commit` trigger's git hooks run (see commit_resync_targets for why `.`)."""
     import sys
 
-    return [sys.executable, "-m", "auryn", "sync", "--if-registered", "."]
+    return [sys.executable, "-P", "-m", "auryn", "sync", "--if-registered", "."]
 
 
 def commit_resync_targets(work_tree) -> list[str]:
