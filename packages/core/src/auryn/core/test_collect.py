@@ -327,7 +327,8 @@ class _Progress:
 def progress_line(done: int, total: int, elapsed: float, what: str = "tests") -> str:
     left = elapsed / done * (total - done) if done else 0
     step = "coverage" if what == "tests" else "building"
-    return (f"  {step}: {done:,} of {total:,} {what} ({100 * done // max(total, 1)}%), "
+    pct = 100 * done // max(total, 1)
+    return (f"  {step}: {done:,} of {total:,} {what} ({pct}%), "
             f"{_duration(elapsed)} so far, about {_duration(left)} left")
 
 
