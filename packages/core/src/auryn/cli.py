@@ -2125,7 +2125,10 @@ def ingest_repo(
         raise click.ClickException(str(e)) from e
     failed = _echo_ingest_report(report, background_failures=bg["failed"])
     local_dir = str(resolve_project_root(repo_uri)) if hooks.is_git_repo(repo_uri) else None
-    _wire_trigger(local_dir, graph, project_name, trigger or load_config().resync_trigger, filters=_filters)
+    # The project name the graph holds (derived from REPO_URI when none was given), so sync and
+    # forget find the same project.
+    _wire_trigger(local_dir, graph, report.project_name, trigger or load_config().resync_trigger,
+                  filters=_filters)
     if failed:
         raise SystemExit(1)  # a language or its deep pass failed -> signal it (#857, #975)
 

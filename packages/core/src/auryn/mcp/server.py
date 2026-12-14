@@ -425,7 +425,7 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         # Parity with the CLI: wire the resync trigger onto a local checkout when the URI is one;
         # a remote clone-to-cache has no working tree to attach hooks/watcher to.
         local_dir = str(resolve_project_root(repo_uri)) if hooks.is_git_repo(repo_uri) else None
-        resync = lifecycle.wire_trigger(local_dir, gname, project_name)
+        resync = lifecycle.wire_trigger(local_dir, gname, report.project_name)  # the name the graph holds
         return {"graph": gname, "resync": resync, **report.to_dict()}
 
     # -- lookup --------------------------------------------------------------------

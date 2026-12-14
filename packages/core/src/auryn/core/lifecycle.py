@@ -16,6 +16,7 @@ has two shapes:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import Path
 
 
 @dataclass
@@ -312,7 +313,11 @@ def wire_trigger(
             RepoRegistration(
                 local_dir=local_dir,
                 graph_name=None if pinned else graph_name,  # never record a pinned job's graph
-                project_name=project_name,
+                # Only a name other than the folder's own is stored (`registered_project_name`
+                # falls back to the folder): a local `ingest repo .` names its project "." and
+                # `repo.git` names it "repo", and without the stored name `sync`/`forget` would
+                # look for the folder's name -- a second project, and a registration left behind.
+                project_name=None if project_name == Path(local_dir).name else project_name,
                 trigger=None if trigger == default_trigger else trigger,
                 filters=recorded_filters(filters),
                 include_deps=ingest_deps_enabled(),

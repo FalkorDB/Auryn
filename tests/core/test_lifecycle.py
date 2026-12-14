@@ -240,6 +240,34 @@ def test_cli_forget_by_graph_removes_a_registration_without_a_project_name(falko
         client.select_graph(gname).delete()
 
 
+def test_cli_forget_by_graph_removes_a_registration_whose_project_is_not_the_folder_name(
+        falkordb_connection, tmp_path, monkeypatch):
+    # A local `ingest repo .` names its project "." (and `x.git` names it "x"): the name the graph
+    # holds differs from the folder's. The registration keeps it, so `forget --project .` finds the
+    # entry; a folder-named project still stores no name.
+    from click.testing import CliRunner
+
+    from auryn.cli import cli
+    from auryn.core.app_config import get_repo, load_config
+
+    client = falkordb_connection
+    gname = f"reg_{uuid4().hex}"
+    for folder, project in (("aa", "."), ("bb", "bb")):
+        _write(tmp_path / folder, {"m.py": "def f():\n    return 1\n"})
+        _ingest(client, gname, tmp_path / folder, project)
+        lifecycle.wire_trigger(str(tmp_path / folder), gname, project, "manual")
+    assert (get_repo(str(tmp_path / "aa")).project_name, get_repo(str(tmp_path / "bb")).project_name) == (".", None)
+    monkeypatch.setattr("auryn.cli._resolve_connection", lambda *conn: None)
+    monkeypatch.setattr("auryn.cli.connect_client", lambda config: client)
+    try:
+        res = CliRunner().invoke(cli, ["forget", "--graph", gname, "--project", ".", "--yes"])
+
+        assert res.exit_code == 0, res.output
+        assert [r.local_dir for r in load_config().repos] == [str(tmp_path / "bb")]
+    finally:
+        client.select_graph(gname).delete()
+
+
 # --- wire_trigger: the shared post-ingest step (CLI == MCP), honouring the install-time choice ---
 
 
