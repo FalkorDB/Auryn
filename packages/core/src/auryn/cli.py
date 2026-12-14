@@ -1487,15 +1487,20 @@ def stats(since, graph, group_by, as_json) -> None:
 @click.option("--graph", "graph_opt", default=None, help="Forget by graph name instead of a path.")
 @click.option("--project", default=None, help="In a shared multi-repo graph, the project to forget.")
 @_conn_options
+@click.option("--keep-registration", is_flag=True, default=False,
+              help="Delete the graph data but keep the repo's registration (graph name, project name, "
+                   "trigger, filters, disabled hooks) and resync hooks so a rebuild reuses them.")
 @click.option("--yes", is_flag=True, default=False, help="Skip the confirmation prompt.")
 @click.option("--dry-run", is_flag=True, default=False, help="Show what would be deleted, then stop.")
-def forget(path, graph_opt, project, host, port, username, password, ssl, yes, dry_run) -> None:
+def forget(path, graph_opt, project, host, port, username, password, ssl, keep_registration, yes, dry_run) -> None:
     """Delete an ingested repo from the graph -- the counter to `ingest`.
 
     Targets the repo at PATH (default: the current directory), or a graph by --graph. A
     dedicated graph (the default one-graph-per-repo) is dropped wholesale; in a shared graph,
     pass --project to remove just that repo's subgraph (inbound cross-repo edges are cleaned up
-    too). Your files are never touched."""
+    too). Pass --keep-registration to drop the graph data while preserving the repo's saved
+    registration (graph name, project name, trigger, filters, disabled hooks) for a rebuild.
+    Your files are never touched."""
     from auryn.core import lifecycle
     from auryn.core.app_config import get_repo, unregister_repo
     from auryn.core.project import default_graph_name, pinned_graph, resolve_project_root
@@ -1531,7 +1536,7 @@ def forget(path, graph_opt, project, host, port, username, password, ssl, yes, d
     if not yes and not click.confirm("Proceed?", default=False):
         click.echo("Aborted.")
         return
-    local_dir = _unhook_repo(path, graph_opt, project, plan.graph_name)
+    local_dir = None if keep_registration else _unhook_repo(path, graph_opt, project, plan.graph_name)
     try:
         lifecycle.execute_forget(client, plan)
     except Exception:
@@ -1541,7 +1546,8 @@ def forget(path, graph_opt, project, host, port, username, password, ssl, yes, d
         raise
     if local_dir:
         unregister_repo(local_dir)
-    click.echo(f"Forgot {target}.")
+    suffix = " (kept repo registration)" if keep_registration else ""
+    click.echo(f"Forgot {target}{suffix}.")
 
 
 def _unhook_repo(path, graph_opt, project, graph_name) -> str | None:
