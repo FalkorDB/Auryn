@@ -37,7 +37,7 @@ def stitch(writer: GraphWriter) -> dict | None:
     # no duplicate. This pass only has to (a) reach the endpoints that DON'T converge by id: MVC
     # `/Controller/Action` conventions and `/api/x/5` -> `api/x/{id}` templates; (b) set every
     # endpoint's `resolved` from whether a handler exposes it; (c) GC endpoints left with no caller, no
-    # handler, AND no deployment exposure (SERVES, a k8s Ingress -- ADR 0007) -- e.g. a route deleted
+    # handler, AND no deployment exposure (SERVES/ROUTES, a k8s Ingress -- ADR 0007) -- e.g. a route deleted
     # from the code and from every manifest.
     if not writer.ro_query("MATCH (e:APIEndpoint) RETURN e.id LIMIT 1").result_set:
         # No endpoints remain -- but if the LAST route was just removed from the code, this layer's
@@ -69,11 +69,13 @@ def stitch(writer: GraphWriter) -> dict | None:
         resolved_ids.append(endpoint_id)
         if len({method_id for method_id, _, _ in handlers}) > 1:
             ambiguous.append(route)  # matches >1 repo -> the "does this already exist as a service?" signal
+        # Exact-route declarations: these handlers already EXPOSE this very node (that's why it
+        # merged). Re-adding an `http-stitch` edge -- from the exact match OR from a convention match
+        # that reaches the same handler -- would overwrite the declared edge's provenance, and the
+        # next run's _clear would then delete it. So never write one for a handler that declares it.
+        declaring = {mid for mid, matched, _ in handlers if matched == endpoint_id}
         for method_id, matched_endpoint_id, handler_label in handlers:
-            if matched_endpoint_id == endpoint_id:
-                # Exact-route declaration: the handler already EXPOSES this very node (that's why it
-                # merged). Re-adding an `http-stitch` edge would overwrite the declared edge's
-                # provenance, and the next run's _clear would then delete it -- so leave it alone.
+            if method_id in declaring:
                 continue
             # A handler is a Method (C#/Java controllers) or a Function (Python FastAPI/Flask routes
             # synthesized by pyframework); use its real label so the MERGE matches the right node.
@@ -149,16 +151,18 @@ def _recompute_resolved(writer: GraphWriter) -> None:
 
 def _gc_orphan_endpoints(writer: GraphWriter) -> int:
     """Delete route-keyed endpoints left with no referrer at all: no caller (CALLS_API), no handler
-    (EXPOSES_ENDPOINT), and no deployment exposure (SERVES, a k8s Ingress -- ADR 0007). These are the
+    (EXPOSES_ENDPOINT), and no deployment exposure (SERVES or ROUTES, a k8s Ingress -- ADR 0007; an
+    Ingress whose backend workload isn't indexed writes ROUTES without SERVES). These are the
     residue of a removed route/call/Ingress: the `extern://http/` node lives outside any single
     project's id-prefix, so a project resync can't reclaim it -- this does. Scoped to `extern://http/`
     so it never touches a project-scoped endpoint another ingestor owns (e.g. pyframework's
     `Function`-exposed routes). An endpoint that is merely uncalled (declared, or Ingress-served, with
-    no caller) keeps its EXPOSES/SERVES and is NOT an orphan. Runs right after `_clear_prior_layer`,
+    no caller) keeps its EXPOSES/SERVES/ROUTES and is NOT an orphan. Runs right after `_clear_prior_layer`,
     so an EXPOSES edge seen here is a declared one, never this hook's own."""
     orphans = writer.ro_query(
         "MATCH (e:APIEndpoint) WHERE e.id STARTS WITH 'extern://http/' "
         "AND NOT ()-[:EXPOSES_ENDPOINT]->(e) AND NOT ()-[:CALLS_API]->(e) AND NOT ()-[:SERVES]->(e) "
+        "AND NOT ()-[:ROUTES]->(e) "
         "RETURN e.id"
     ).result_set
     ids = [r[0] for r in orphans]

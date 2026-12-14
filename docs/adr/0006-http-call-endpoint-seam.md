@@ -88,6 +88,8 @@ the caller-side unresolved endpoint is a placeholder `APIEndpoint`, not a bespok
   `ROUTES` — belong to the declaring ingestor or the hook that wrote them, never to a caller's resync.
 - **Shared-node lifecycle.** Because the endpoint id is route-keyed, it sits *outside* any single
   project's id-prefix, so a project's own resync can't reclaim it (the same property caller placeholders
-  already had). The hook GCs an endpoint once it has neither a caller nor a handler — the residue of a
-  route or call removed from the code.
+  already had). The hook GCs an endpoint once it has no caller, no declared handler and no Ingress
+  (`SERVES`/`ROUTES`) — the residue of a route or call removed from the code. The GC runs right after
+  the hook clears its own `EXPOSES_ENDPOINT` layer and before it re-resolves, so an edge the hook is
+  about to re-add can't keep a dead endpoint alive.
 - Non-goal (for now): request/response *body* shape inference; only the routing edge is synthesized.

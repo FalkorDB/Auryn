@@ -197,6 +197,14 @@ All notable changes to Auryn are documented here. The format is based on
   `mcp__auryn__*` after `auryn install` and `mcp__plugin_auryn_auryn__*` from the plugin.
 
 ### Fixed
+- **A removed HTTP call no longer stays in the graph after a resync.** Deleting an outbound call
+  (`fetch`, `$.get`, `requests.get`, `http.Get`, a C# `HttpClient` call) left its `CALLS_API` edge,
+  and the `INVOKES` edge the HTTP stitch builds from it, so `who_calls`/`impact_of` still crossed
+  into the handler. The full-recompute diff now owns `CALLS_API` edges into `extern://http/`, and the
+  TypeScript, Python and Go delta resyncs list it among their source-owned edges. The HTTP stitch
+  also collects orphaned endpoints before it re-resolves, so an endpoint whose last caller is gone
+  is removed; an endpoint an Ingress routes to (with or without a backend) is kept, and a handler
+  that both declares a route and matches it by MVC convention keeps its declared edge.
 - **No false "schema changed" warning on a fresh machine.** A shared graph now carries the
   schema version it was built under, and an ingest warns only when *that graph* is older,
   naming it. Before, the check used the machine's own stamp, so every fresh CI runner warned
