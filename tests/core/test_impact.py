@@ -966,3 +966,17 @@ def test_impact_reports_a_server_cap_it_cannot_lift(graph):
         graph.execute_command("GRAPH.CONFIG", "SET", "RESULTSET_SIZE", -1)
     assert report["server_capped"] is True and report["truncated"] is True
     assert any("RESULTSET_SIZE" in f and "incomplete" in f for f in report["flags"])
+
+
+def test_impact_watches_the_diff_mapping_reads_for_the_cap(graph):
+    # a file with more symbols than the cap: the mapping read is cut, so changed roots go missing
+    graph.query(
+        "UNWIND range(1, 5) AS i CREATE (:Function:Entity {id: 'p://p/core.f' + toString(i), "
+        "name: 'f' + toString(i), file_path: 'p/core.py', line_start: i * 10, line_end: i * 10 + 5})")
+    graph.execute_command("GRAPH.CONFIG", "SET", "RESULTSET_SIZE", 3)
+    try:
+        report = impact_of_diff(_CantLiftCap(graph), {"p/core.py": [(1, 100)]}, limit=0)
+    finally:
+        graph.execute_command("GRAPH.CONFIG", "SET", "RESULTSET_SIZE", -1)
+    assert report["server_capped"] is True and report["truncated"] is True
+    assert any("RESULTSET_SIZE" in f for f in report["flags"])

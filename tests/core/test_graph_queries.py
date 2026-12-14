@@ -1117,3 +1117,40 @@ def test_run_read_query_reports_a_server_cap_it_cannot_lift(server_cap_3):
     assert res["server_capped"] is True and res["truncated"] is True and "RESULTSET_SIZE" in res["note"]
     small = gq.run_read_query(_CantLiftCap(graph), "MATCH (f:Function) RETURN f.n AS n ORDER BY n LIMIT 2", 0)
     assert small["truncated"] is False and "server_capped" not in small   # ... under the cap is whole
+
+
+def test_run_read_query_next_offset_counts_rows_not_nodes(graph):
+    # 3 disjoint edges = 3 rows but 6 endpoint nodes: the cursor must stop after the rows, not after the nodes
+    graph.query("UNWIND range(1, 3) AS i CREATE (:Function:Entity {id: 'a' + toString(i), n: i})"
+                "-[:CALLS]->(:Function:Entity {id: 'b' + toString(i)})")
+    q = "MATCH (a:Function)-[r:CALLS]->() RETURN r ORDER BY a.n"
+    offsets, offset = [], 0
+    while offset is not None:
+        offsets.append(offset)
+        res = gq.run_read_query(graph, q, 2, offset=offset)
+        assert res["rows"] and res["edges"]                    # no empty trailing page
+        offset = res["next_offset"]
+    assert offsets == [0, 2]
+    one = gq.run_read_query(graph, "MATCH (a {id: 'a1'})-[r]->() RETURN r", 1)
+    assert one["next_offset"] is None and one["truncated"] is False and len(one["nodes"]) == 2
+
+
+def test_run_read_query_repeats_an_edge_on_every_page_whose_rows_hold_it(graph):
+    graph.query("CREATE (:Function:Entity {id: 'a'})-[:CALLS]->(:Function:Entity {id: 'b'})")
+    q = "MATCH ()-[r:CALLS]->() UNWIND [1, 2] AS k RETURN r, k ORDER BY k"
+    for off in (0, 1):
+        res = gq.run_read_query(graph, q, 1, offset=off)
+        assert [(e["from"], e["to"]) for e in res["edges"]] == [("a", "b")], off
+        assert {n["id"] for n in res["nodes"]} == {"a", "b"}
+    whole = gq.run_read_query(graph, q, 0)
+    assert len(whole["edges"]) == 1 and whole["edge_count"] == 1   # once per page, counted once
+
+
+def test_run_read_query_counts_a_capped_endpoint_lookup(server_cap_3):
+    # 2 rows fit under the cap, but their 4 endpoints don't: a cut lookup silently dropped an edge
+    graph = server_cap_3
+    graph.query("UNWIND range(1, 2) AS i CREATE (:Function:Entity {id: 'a' + toString(i)})"
+                "-[:CALLS]->(:Function:Entity {id: 'b' + toString(i)})")
+    res = gq.run_read_query(_CantLiftCap(graph), "MATCH ()-[r:CALLS]->() RETURN r", 0)
+    assert res["row_count"] == 2
+    assert res["server_capped"] is True and res["truncated"] is True

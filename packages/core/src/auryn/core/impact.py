@@ -453,29 +453,34 @@ def impact_of_diff(
     measured coverage (`tests_covering_measured` / `_by_symbol`) is keyed by changed symbol, not by
     the blast radius, so it is never paged; the MCP tool trims its ids separately (cap_measured_tests)."""
     check_page(limit, offset)
-    projects = _projects(graph)
+    reader = graph if isinstance(graph, GraphWriter) else GraphWriter(graph)  # reads carry the query timeout
+    # The server's RESULTSET_SIZE cap would silently drop rows past it -- a file's symbols, a hop's
+    # callers: lift it, and if this connection can't, watch every read (the diff mapping's too) for one
+    # that reached it, so the report says it is incomplete.
+    reader = _CapWatch(reader, read_cap(graph))
+    projects = _projects(reader)
     pids = list(projects)
-    changed_syms, mapped_paths, ambiguous = _map_diff(graph, changed, projects, repo)
+    changed_syms, mapped_paths, ambiguous = _map_diff(reader, changed, projects, repo)
     changed_ids = [s["id"] for s in changed_syms]
     unmapped = sorted(p for p in changed if p not in mapped_paths)
 
     if not changed_ids:
-        return {
+        empty = {
             "changed_symbols": [],
             "unmapped_files": unmapped,
             "impact": _empty_impact(),
             "flags": ["no graph symbols overlap the changed lines (config/docs-only change, or graph not indexed for these files)"],
-            "truncated": False,
+            "truncated": reader.hit,
             "offset": offset or 0,
             "next_offset": None,
         }
+        if reader.hit:
+            empty["server_capped"] = True
+            empty["flags"].append(_capped_flag(reader.cap))
+        return empty
 
     base_projects = {_project_of(i, pids) for i in changed_ids}
     pattern = "|".join(DEFAULT_IMPACT_EDGE_TYPES)  # edge types are our own constants -> safe to interpolate
-    reader = graph if isinstance(graph, GraphWriter) else GraphWriter(graph)  # reads carry the query timeout
-    # The server's RESULTSET_SIZE cap would silently drop a hop's callers past it: lift it, and if this
-    # connection can't, watch every read for one that reached it, so the report says it is incomplete.
-    reader = _CapWatch(reader, read_cap(graph))
 
     # Breadth-first, one hop per query, from the changed symbols' :Entity id index (chunked
     # `c.id IN $ids` seeks, #975): each level's rows are distinct neighbours of the frontier, so no
@@ -554,9 +559,7 @@ def impact_of_diff(
         flags.append(f"listing {len(affected)} of {total} affected nodes -- the next page starts at offset "
                      f"{next_offset}; the summaries above cover all {total}")
     if reader.hit:
-        flags.append(f"incomplete: a read reached the server's RESULTSET_SIZE cap ({reader.cap}), which this "
-                     "connection can't lift -- the blast radius may be missing nodes (set RESULTSET_SIZE -1 "
-                     "on the server)")
+        flags.append(_capped_flag(reader.cap))
     if ambiguous:
         flags.append(
             f"{len(ambiguous)} changed file(s) exist in more than one project of this graph and were "
@@ -587,6 +590,11 @@ def impact_of_diff(
     if reader.hit:
         report["server_capped"] = True
     return report
+
+
+def _capped_flag(cap: int | None) -> str:
+    return (f"incomplete: a read reached the server's RESULTSET_SIZE cap ({cap}), which this connection can't "
+            "lift -- the changed symbols or blast radius may be missing nodes (set RESULTSET_SIZE -1 on the server)")
 
 
 class _CapWatch:

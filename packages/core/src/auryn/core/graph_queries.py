@@ -724,14 +724,14 @@ def run_read_query(graph: Graph, cypher: str, limit: int | None = DEFAULT_ALL_LI
     that way `MATCH ()-[r]->() RETURN r` still draws real edges instead of dropping them.
     `rows` mirrors the result set row-for-row (each row keyed by column name when the header
     is available, else a positional list), with graph objects compacted and scalars passed
-    through. `node_count`/`edge_count`/`row_count` count the whole result. `rows` and `nodes` are
-    one page of it: `limit` entries from `offset` (None or 0: all of them); `edges` are the
-    relationships the page's rows hold, and `nodes` also carries their endpoints, so a page draws on
-    its own and no edge comes back on every page. `next_offset` is where
+    through. `node_count`/`edge_count`/`row_count` count the whole result. A page is `limit` result
+    rows from `offset` (None or 0: all of them): `rows`, the `edges` those rows hold (an edge on
+    several rows is on every page holding one), and `nodes` -- the rows' nodes plus those edges'
+    endpoints, so a page draws on its own. `next_offset` (counted in rows) is where
     the next page starts, None on the last; `truncated` says this page is not the whole result
     (a later page, or one with more after it). A negative `limit`/`offset` raises ValueError.
-    The server's RESULTSET_SIZE cap is lifted first (read_cap); when it can't be and the result
-    reaches it, `server_capped` is set and `truncated` too -- the rows past the cap are not there.
+    The server's RESULTSET_SIZE cap is lifted first (read_cap); when it can't be and the result or an
+    endpoint lookup reaches it, `server_capped` is set and `truncated` too -- what's past the cap is missing.
     The query runs again for each page, so a query paged across calls needs an ORDER BY to keep
     its rows in the same order."""
     check_page(limit, offset)
@@ -740,12 +740,17 @@ def run_read_query(graph: Graph, cypher: str, limit: int | None = DEFAULT_ALL_LI
     server_capped = cap is not None and len(result.result_set) >= cap
 
     nodes_by_internal: dict = {}
-    raw_edges: list = []
-    edge_row: list[int] = []  # the result row each raw edge came from: an edge is paged with its row
-    for i, row in enumerate(result.result_set):
+    row_nodes: list[list] = []  # per result row: the internal ids of the nodes it holds
+    row_edges: list[list] = []  # per result row: the relationships it holds (a page carries its rows' own)
+    for row in result.result_set:
+        here: dict = {}
+        edges_here: list = []
         for cell in row:
-            _collect_graph_objects(cell, nodes_by_internal, raw_edges)
-        edge_row.extend([i] * (len(raw_edges) - len(edge_row)))
+            _collect_graph_objects(cell, here, edges_here)
+        nodes_by_internal.update(here)
+        row_nodes.append(list(here))
+        row_edges.append(edges_here)
+    raw_edges = [e for es in row_edges for e in es]
 
     # resolve edge endpoints that weren't themselves returned as nodes
     missing = {
@@ -758,45 +763,62 @@ def run_read_query(graph: Graph, cypher: str, limit: int | None = DEFAULT_ALL_LI
         # UNWIND + `id(n) = i` plans as a NodeByIdSeek per id; `id(n) IN $ids` is an All Node Scan
         # testing every node against the whole list (#975). The list comes from every edge the query
         # returned, before the row cap, so `MATCH ()-[r]->() RETURN r` can make it repo-sized: chunked.
-        timed = SimpleNamespace(
-            ro_query=lambda q, p=None: graph.ro_query(q, p or {}, timeout=DEFAULT_QUERY_TIMEOUT_MS))
-        rows = ro_rows_chunked(timed, "UNWIND $ids AS i MATCH (n) WHERE id(n) = i RETURN n",
+        # Each lookup is held to the server's cap too: a cut one would silently drop the edges it ends.
+        def lookup(q, p=None):
+            nonlocal server_capped
+            res = graph.ro_query(q, p or {}, timeout=DEFAULT_QUERY_TIMEOUT_MS)
+            if cap is not None and len(res.result_set) >= cap:
+                server_capped = True
+            return res
+
+        rows = ro_rows_chunked(SimpleNamespace(ro_query=lookup),
+                               "UNWIND $ids AS i MATCH (n) WHERE id(n) = i RETURN n",
                                {"ids": list(missing)}, "ids")
         for (node,) in rows:
             nodes_by_internal[node.id] = node
 
-    # lean (MCP run_cypher) drops bulky props so e.g. `MATCH (c:GitCommit) RETURN c` can't flood the
-    # agent's context with commit messages / changed_files blobs; the viewer (default) keeps full nodes.
-    node_ser = serialize_node_lean if lean else serialize_node
-    serialized = [node_ser(n) for n in nodes_by_internal.values()]
-    # a node the viewer can render must have an "id" property to key on
-    renderable = [n for n in serialized if n["id"] is not None]
     id_by_internal = {
         internal: node.properties.get("id") for internal, node in nodes_by_internal.items()
     }
 
-    edges = []  # (row, edge): each distinct edge once, under the first row that holds it
+    def edge_key(e):
+        from_id, to_id = id_by_internal.get(e.src_node), id_by_internal.get(e.dest_node)
+        return None if from_id is None or to_id is None else (from_id, e.relation, to_id)
+
+    # Pages are result rows: `next_offset` counts rows only, never nodes or endpoints.
+    start, end, next_offset = page_bounds(limit, offset, len(result.result_set))
+
+    # The page's edges are the ones its rows hold -- an edge several rows repeat is on every page holding
+    # one of them, once per page -- and its nodes are its rows' nodes plus those edges' endpoints, so the
+    # canvas can draw the page on its own and no page carries the whole result's edges.
+    page_edges = []
+    page_internals: dict = {}  # insertion-ordered set
     seen_edges = set()
-    for row_i, e in zip(edge_row, raw_edges):
-        from_id = id_by_internal.get(e.src_node)
-        to_id = id_by_internal.get(e.dest_node)
-        if from_id is None or to_id is None:
-            continue
-        key = (from_id, e.relation, to_id)
-        if key in seen_edges:
-            continue
-        seen_edges.add(key)
-        edges.append((row_i, {
-            "from": from_id,
-            "to": to_id,
-            "type": e.relation,
-            "properties": _visible_properties(dict(e.properties)),
-        }))
+    for i in range(start, end):
+        page_internals.update(dict.fromkeys(row_nodes[i]))
+        for e in row_edges[i]:
+            key = edge_key(e)
+            if key is None or key in seen_edges:
+                continue
+            seen_edges.add(key)
+            page_internals.update(dict.fromkeys((e.src_node, e.dest_node)))
+            page_edges.append({
+                "from": key[0],
+                "to": key[2],
+                "type": e.relation,
+                "properties": _visible_properties(dict(e.properties)),
+            })
+
+    # lean (MCP run_cypher) drops bulky props so e.g. `MATCH (c:GitCommit) RETURN c` can't flood the
+    # agent's context with commit messages / changed_files blobs; the viewer (default) keeps full nodes.
+    node_ser = serialize_node_lean if lean else serialize_node
+    # a node the viewer can render must have an "id" property to key on
+    page_nodes = [node_ser(nodes_by_internal[i]) for i in page_internals
+                  if i in nodes_by_internal and id_by_internal.get(i) is not None]
 
     # Tabular view: the raw result set, so non-graph data (counts, aggregations, projected
     # properties) survives. Keyed by column name when the header lines up, else positional.
     columns = _result_columns(result)
-    start, end, next_offset = page_bounds(limit, offset, max(len(renderable), len(result.result_set)))
     tabular_rows = []
     for row in result.result_set[start:end]:
         cells = [_serialize_cell(c) for c in row]
@@ -805,25 +827,13 @@ def run_read_query(graph: Graph, cypher: str, limit: int | None = DEFAULT_ALL_LI
         else:
             tabular_rows.append(cells)
 
-    # The page's edges are those its rows hold (not every edge of the result, again on each page), and
-    # its nodes carry their endpoints, so the canvas can draw the page on its own.
-    page_edges = [edge for row_i, edge in edges if start <= row_i < end]
-    page_nodes = renderable[start:end]
-    on_page = {n["id"] for n in page_nodes}
-    by_id = {n["id"]: n for n in renderable}
-    for edge in page_edges:
-        for end_id in (edge["from"], edge["to"]):
-            if end_id not in on_page and end_id in by_id:
-                on_page.add(end_id)
-                page_nodes.append(by_id[end_id])
-
     out = {
         "nodes": page_nodes,
         "edges": page_edges,
         "columns": columns,
         "rows": tabular_rows,
-        "node_count": len(renderable),
-        "edge_count": len(edges),
+        "node_count": sum(1 for v in id_by_internal.values() if v is not None),
+        "edge_count": len({k for k in map(edge_key, raw_edges) if k is not None}),
         "row_count": len(result.result_set),
         "offset": start,
         "next_offset": next_offset,
