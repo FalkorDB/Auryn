@@ -194,6 +194,12 @@ def _prior_contribution(writer: GraphWriter, owner: str, files) -> tuple[bool, s
         "MATCH (m:Module) WHERE m.graphql_facts IS NOT NULL RETURN 1 LIMIT 1").result_set
     if not any_ops and not any_facts:
         return False, None
+    if not files:
+        # A source with no files at all is a repo that was just removed (`forget` re-runs the hooks
+        # with one): its links and module facts went with it, so nothing here can attribute them. Run
+        # the graph-wide rebuild -- it drops this source's declarations and recomputes `resolved` from
+        # the resolvers that are left.
+        return True, None
     if any_ops and writer.ro_query(
             "MATCH (e:APIEndpoint) WHERE e.protocol = $p AND $o IN e.declared_by RETURN 1 LIMIT 1",
             {"p": _PROTOCOL, "o": owner}).result_set:

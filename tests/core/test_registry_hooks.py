@@ -617,7 +617,8 @@ def test_forget_cleans_the_hooks_before_its_delete_so_it_can_be_run_again(monkey
     monkeypatch.setattr("auryn.cli.connect_client", lambda config: None)
     monkeypatch.setattr(lifecycle, "plan_forget", lambda client, graph, project: lifecycle.ForgetPlan(
         graph_name=graph, mode="drop_graph", project_name=None, languages=["python"], nodes=3))
-    monkeypatch.setattr(lifecycle, "execute_forget", lambda client, plan: deleted.append(plan.graph_name))
+    monkeypatch.setattr(lifecycle, "execute_forget",
+                        lambda client, plan, source_roots=(): deleted.append(plan.graph_name))
 
     first = CliRunner().invoke(cli, ["forget", str(repo), "--yes"])
     assert first.exit_code == 1 and "Nothing was deleted" in first.output
@@ -646,7 +647,7 @@ def test_a_forget_whose_delete_fails_says_the_hooks_are_already_gone(monkeypatch
     monkeypatch.setattr(lifecycle, "plan_forget", lambda client, graph, project: lifecycle.ForgetPlan(
         graph_name=graph, mode="drop_graph", project_name=None, languages=["python"], nodes=3))
 
-    def fails(client, plan):
+    def fails(client, plan, source_roots=()):
         raise RuntimeError("connection lost")
 
     monkeypatch.setattr(lifecycle, "execute_forget", fails)

@@ -118,7 +118,10 @@ def plan_forget(client, graph_name: str, project_name: str | None = None) -> For
     return ForgetPlan(graph_name, "drop_project", project_name, langs, _count_project_nodes(g, project_name, langs))
 
 
-def execute_forget(client, plan: ForgetPlan) -> None:
+def execute_forget(client, plan: ForgetPlan, source_roots=()) -> None:
+    """Carry out `plan`. `source_roots` are the forgotten repo's checkout folders, when known: the post
+    hooks re-run as that repo with no files left, so a hook that records which source declared what (the
+    GraphQL contract's `declared_by`) drops this repo's declarations."""
     g = client.select_graph(plan.graph_name)
     if plan.mode == "drop_graph":
         g.delete()
@@ -149,7 +152,7 @@ def execute_forget(client, plan: ForgetPlan) -> None:
                 )
             g.query(f"MATCH (n:{label} {{id: $exact}}) DETACH DELETE n", {"exact": prefix})
     _reclaim_unreferenced(g, seams)
-    _rerun_post_hooks(g)
+    _rerun_post_hooks(g, source_roots)
 
 
 def _nested_projects(g, prefixes: list[str]) -> list[str]:
@@ -195,13 +198,16 @@ def _reclaim_unreferenced(g, seams: list[str]) -> int:
     routes and topics only it used. A seam a remaining repo still links to keeps that edge and
     stays. Test and delete are one query, the same way a sync reclaims its orphaned placeholders
     (graph_sync._reclaim_orphan_placeholders). Seams whose last edge is a derived one (the HTTP
-    stitch's EXPOSES_ENDPOINT) are left to that hook's GC (see _rerun_post_hooks)."""
+    stitch's EXPOSES_ENDPOINT) are left to that hook's GC (see _rerun_post_hooks), and so are the seams
+    whose owners are recorded in a property rather than an edge: a GraphQL operation lists the sources
+    that declare it in `declared_by`, and a repo that stays may declare one nobody else links to."""
     from auryn.core.graph_client import _LIST_CHUNK, SHARED_NODE_LABEL
 
     reclaimed = 0
     for i in range(0, len(seams), _LIST_CHUNK):  # a repo can use thousands of placeholders (#975)
         rows = g.query(
-            f"UNWIND $ids AS sid MATCH (n:{SHARED_NODE_LABEL} {{id: sid}}) WHERE NOT (n)--() "
+            f"UNWIND $ids AS sid MATCH (n:{SHARED_NODE_LABEL} {{id: sid}}) "
+            "WHERE NOT (n)--() AND size(coalesce(n.declared_by, [])) = 0 "
             "WITH n, n.id AS gone DELETE n RETURN count(gone)",
             {"ids": seams[i:i + _LIST_CHUNK]},
         ).result_set
@@ -209,25 +215,34 @@ def _reclaim_unreferenced(g, seams: list[str]) -> int:
     return reclaimed
 
 
-def _rerun_post_hooks(g) -> None:
+def _rerun_post_hooks(g, source_roots=()) -> None:
     """Re-run the post hooks over what is left, as an ingest does after its languages: each
     rebuilds its derived layer from the remaining graph (the HTTP seam's EXPOSES/INVOKES edges and
     `resolved` flags, framework routes, topics, image flags) and GCs the seam nodes only the
     forgotten repo held. There is no repo to read, so the source lists no files: the hooks that
     read their repo take their graph-only path (grpc-contract keeps the contract it has); a local
-    hook that needs real files fails alone, logged (see ingest.run_post_hooks). Install-wide
+    hook that needs real files fails alone, logged (see ingest.run_post_hooks). The source is the
+    forgotten repo (its folder, when known), so a hook that keys ownership by source drops that repo's
+    share; one pass per folder (a project is rarely registered from more than one). Install-wide
     disables apply."""
     from auryn.core.app_config import effective_disabled_hooks
     from auryn.core.graph_client import GraphWriter
     from auryn.core.ingest import run_post_hooks
 
-    run_post_hooks(GraphWriter(g), _NoFiles(), "", disabled=effective_disabled_hooks(None))
+    disabled = effective_disabled_hooks(None)
+    for root in list(source_roots) or [None]:
+        run_post_hooks(GraphWriter(g), _NoFiles(root), "", disabled=disabled)
 
 
 class _NoFiles:
     """The source `forget` hands the post hooks: no repo, so no files. A hook that reads its repo
     (grpc-contract's `.proto`, graphql-schema's SDL) sees an empty one and takes its graph-only path
-    instead of failing on None."""
+    instead of failing on None. It stands for the forgotten repo, so it carries that repo's folder as
+    `_root` -- the identity an ingest source has -- when it is known."""
+
+    def __init__(self, root=None):
+        if root is not None:
+            self._root = Path(root).expanduser().resolve()
 
     def list_files(self, *_args, **_kwargs):
         return iter(())

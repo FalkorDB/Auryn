@@ -391,3 +391,67 @@ def test_wire_trigger_no_local_checkout_is_skipped(monkeypatch, tmp_path):
     monkeypatch.setenv("AURYN_HOME", str(tmp_path / "home"))
     status = lifecycle.wire_trigger(None, "g")
     assert status["registered"] is False and status["trigger"] is None
+
+
+# A GraphQL contract shared by three repos: `schema` declares it (an SDL file -- ownership lives in the
+# endpoint's `declared_by`, not in an edge), `web` calls Query.user, `api` resolves Query.user and
+# Query.orders (nobody calls Query.orders).
+_GQL_SDL = "type Query {\n  user(id: ID!): User\n  orders: [Order]\n}\ntype User { id: ID! }\ntype Order { id: ID! }\n"
+_GQL_SYSTEM = {
+    "schema": {"schema.graphql": _GQL_SDL, "meta.py": "def version():\n    return 1\n"},
+    "web": {
+        "package.json": '{"dependencies": {"@apollo/client": "^3"}}',
+        "src/user.ts": (
+            "import { gql } from '@apollo/client';\n\n"
+            "export function loadUser(client: any, id: string) {\n"
+            "  return client.query({ query: gql`query GetUser($id: ID!) { user(id: $id) { id } }` });\n"
+            "}\n"
+        ),
+    },
+    "api": {
+        "requirements.txt": "ariadne==0.23\n",
+        "api/resolvers.py": (
+            "from ariadne import QueryType\n\n"
+            "query = QueryType()\n\n\n"
+            '@query.field("user")\n'
+            "def resolve_user(obj, info, id):\n    return {'id': id}\n\n\n"
+            '@query.field("orders")\n'
+            "def resolve_orders(obj, info):\n    return []\n"
+        ),
+    },
+}
+
+
+def _gql_shape(g) -> tuple[set, set, dict, dict]:
+    nodes, edges, _ = _shape(g)
+    resolved = dict(g.ro_query("MATCH (e:APIEndpoint {protocol: 'graphql'}) RETURN e.id, e.resolved").result_set)
+    declared = {r[0]: sorted(r[1] or []) for r in g.ro_query(
+        "MATCH (e:APIEndpoint {protocol: 'graphql'}) RETURN e.id, e.declared_by").result_set}
+    return nodes, edges, resolved, declared
+
+
+@pytest.mark.parametrize("gone", ["api", "web", "schema"])
+def test_forget_in_shared_graph_rebuilds_the_graphql_seam(falkordb_connection, tmp_path, gone):
+    # Regressions: forgetting `api` (the only resolver of both operations) deleted Query.orders -- a
+    # contract `schema` still declares, with no edge left once `api` is gone -- and left Query.user
+    # `resolved` (the GraphQL hook saw an empty source and stopped before recomputing it). Forgetting
+    # `schema` must drop just its declarations.
+    client = falkordb_connection
+    shared, alone = f"gql_{uuid4().hex}", f"gqlref_{uuid4().hex}"
+    for name, files in _GQL_SYSTEM.items():
+        _write(tmp_path / name, files)
+        _ingest(client, shared, tmp_path / name, name)
+        if name != gone:
+            _ingest(client, alone, tmp_path / name, name)
+    g, ref = client.select_graph(shared), client.select_graph(alone)
+    try:
+        assert _count(g, "MATCH (e:APIEndpoint {protocol: 'graphql', resolved: true}) RETURN count(e)") == 2
+        assert _count(g, "MATCH ()-[:CALLS_API]->(:APIEndpoint {protocol: 'graphql'}) RETURN count(*)") == 1
+
+        lifecycle.execute_forget(client, lifecycle.plan_forget(client, shared, gone),
+                                 source_roots=[tmp_path / gone])
+
+        assert _gql_shape(g) == _gql_shape(ref)
+    finally:
+        g.delete()
+        ref.delete()

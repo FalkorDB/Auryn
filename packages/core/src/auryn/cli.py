@@ -1562,7 +1562,7 @@ def forget(path, graph_opt, project, host, port, username, password, ssl, yes, d
         return
     local_dirs = _unhook_repo(path, graph_opt, plan)
     try:
-        lifecycle.execute_forget(client, plan)
+        lifecycle.execute_forget(client, plan, source_roots=local_dirs)
     except Exception:
         for local_dir in local_dirs:  # still registered, but no longer resynced on commit
             click.echo(f"The resync hooks of {local_dir} are already removed -- run `auryn forget` again "
