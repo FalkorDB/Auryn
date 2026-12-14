@@ -34,6 +34,8 @@ from __future__ import annotations
 
 import re
 from collections import Counter
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 
 from falkordb.node import Node
@@ -51,14 +53,6 @@ _TAIL_RESERVE = 220  # room kept for the "+N more" line
 _SITE_CODE_MAX = 90  # a call site's code, clipped
 _SITE_MORE_MAX = 4  # other call lines listed after the first
 
-_TEST_PATH = re.compile(
-    r"(^|/)(tests?|__tests__|testing|e2e|spec|specs)(/|$)"
-    r"|(^|/)test_[^/]*$|(^|/)[^/]*_tests?\.[A-Za-z0-9]+$"
-    r"|\.(test|spec)\.[A-Za-z0-9]+$|(^|/)conftest\.py$"
-    r"|(^|/)[A-Za-z0-9_]*Tests?\.(cs|java|kt|swift|scala)$"
-)
-_TEST_QNAME = re.compile(r"(^|[./:])(tests?|__tests__|conftest)([./:]|$)")
-
 
 class SymbolNotFound(LookupError):
     pass
@@ -67,12 +61,6 @@ class SymbolNotFound(LookupError):
 def budget_chars(budget: int | None) -> int:
     b = DEFAULT_BUDGET if budget is None else int(budget)
     return max(MIN_BUDGET, min(MAX_BUDGET, b)) * CHARS_PER_TOKEN
-
-
-def is_test(path: str | None, qualified_name: str | None) -> bool:
-    if path:
-        return bool(_TEST_PATH.search(path.replace("\\", "/")))
-    return bool(qualified_name and _TEST_QNAME.search(qualified_name))
 
 
 # -- one node -> one line ---------------------------------------------------------------------
@@ -147,6 +135,22 @@ def _with_signature(name: str, props: dict) -> str:
     return name
 
 
+_hit_ids: ContextVar[set[str] | None] = ContextVar("hit_ids", default=None)
+
+
+@contextmanager
+def collect_hit_ids():
+    """Collect the id of every node a compact answer read into a Hit -- shown, or summarised in a
+    count / "+N more" tail -- so a caller can tell which projects the answer touched without
+    scraping its text."""
+    ids: set[str] = set()
+    token = _hit_ids.set(ids)
+    try:
+        yield ids
+    finally:
+        _hit_ids.reset(token)
+
+
 def make_hits(graph, nodes: list[tuple[Node | dict, dict]]) -> list[Hit]:
     """Hits from (node, extra) pairs; `node` is a FalkorDB Node or a serialized node dict.
     Fills in each node's file from its container when the node doesn't carry one."""
@@ -161,16 +165,13 @@ def make_hits(graph, nodes: list[tuple[Node | dict, dict]]) -> list[Hit]:
             props.setdefault("name", node.get("name"))
             label = node.get("label")
         hits.append(Hit(id=str(props.get("id")), label=label or "", props=props,
-                        path=gq.node_file(props), line=gq.node_line(props), **extra))
-    missing = [h.id for h in hits if h.path is None and not gq.is_external(h.props)]
-    if missing:
-        paths = gq.file_paths(graph, missing)
-        for h in hits:
-            if h.path is None:
-                h.path = paths.get(h.id)
-    for h in hits:
+                        line=gq.node_line(props), **extra))
+    for h, path in zip(hits, gq.node_files(graph, [h.props for h in hits])):
+        h.path = path
         h.external = gq.is_external(h.props)
-        h.test = is_test(h.path, h.props.get("qualified_name"))
+        h.test = gq.is_test(path, h.props.get("qualified_name"))
+    if (collected := _hit_ids.get()) is not None:
+        collected.update(h.id for h in hits)
     return hits
 
 
@@ -196,8 +197,9 @@ def center_line(hit: Hit) -> str:
 
 def resolve_hits(graph, ref: str, *, prefer_callable: bool = True) -> tuple[list[Hit], int]:
     """The symbols an id OR a name refers to, narrowed by preferring callables, then project
-    code, then non-test code. Returns (pool, total matches before narrowing); a pool of one means
-    the reference is unambiguous. Raises SymbolNotFound when nothing matches."""
+    code, then non-test code. Returns (pool, total matches before narrowing). Raises SymbolNotFound
+    when nothing matches. A `total` at the lookup cap means the rows may be truncated (see
+    gq.lookup_truncated), so callers must not read a pool of one as the only candidate."""
     nodes = gq.find_symbol(graph, ref)
     if not nodes:
         raise SymbolNotFound(
@@ -222,14 +224,18 @@ def resolve(graph, ref: str, *, prefer_callable: bool = True) -> tuple[Hit | Non
     """(hit, None) when `ref` names exactly one symbol; (None, text) with a short candidate list
     when it's ambiguous. Raises SymbolNotFound when nothing matches."""
     pool, total = resolve_hits(graph, ref, prefer_callable=prefer_callable)
-    if len(pool) == 1:
+    if len(pool) == 1 and not gq.lookup_truncated(total):
         return pool[0], None
     return None, ambiguous_text(ref, pool, total=total)
 
 
 def ambiguous_text(ref: str, pool: list[Hit], total: int, show: int = 12) -> str:
     qn_counts = Counter(h.qualified for h in pool)
-    lines = [f"{ref!r} matches {len(pool)} symbols; call again with one qualified name (or id):"]
+    if gq.lookup_truncated(total):  # the lookup stopped at its cap: there may be more
+        count = f"at least {total}"
+    else:
+        count = str(len(pool))
+    lines = [f"{ref!r} matches {count} symbols; call again with one qualified name (or id):"]
     for h in sorted(pool, key=lambda h: (h.test, h.external, h.path or "~", h.line or 0))[:show]:
         tail = f"  id={h.id}" if qn_counts[h.qualified] > 1 else ""
         lines.append(f"  {h.qualified}  {h.label}  {h.location()}{tail}")
@@ -610,8 +616,11 @@ _LABEL_RANK = {label: 0 for label in (*gq.CALLABLE_LABELS, "Class", "Interface",
 
 def locate(graph, name: str, kind: str | None = None, limit: int = 20, *, include_tests: bool = False,
            budget: int | None = None) -> str:
-    nodes = gq.name_search(graph, name, kind, limit=max(limit * 5, 100))
-    hits, hidden = _split_tests(make_hits(graph, [(n, {}) for n in nodes]), include_tests)
+    hits, hidden, capped = gq.read_past_tests(
+        lambda after, size: gq.name_search(graph, name, kind, size, after),
+        lambda nodes: [(h, h.test) for h in make_hits(graph, [(n, {}) for n in nodes])],
+        limit, gq.locate_candidates(limit), include_tests=include_tests,
+    )
     low = name.lower()
 
     def rank(h: Hit):
@@ -627,6 +636,7 @@ def locate(graph, name: str, kind: str | None = None, limit: int = 20, *, includ
     head = [f"{len(hits)} symbol(s) named like {name!r}" + (f" (kind={kind})" if kind else "")
             + (f"; {exact} exact" if exact else "")
             + (f"; {hidden} in tests hidden" if hidden else "")
+            + (f"; {gq.LOCATE_CAPPED_HINT}" if capped else "")
             + ("; pass an id below to related / path_between / get_entities" if hits else "")]
     for i, h in enumerate(shown):
         h.depth = i  # keep the relevance order through render()'s ranking

@@ -1,0 +1,975 @@
+"""Per-test coverage in the graph (core/test_impact.py): COVERS edges from a coverage run, test
+selection for a diff, and coverage surviving a resync. Integration tests against the `graph`
+fixture, over a small Python package ingested for real."""
+
+from __future__ import annotations
+
+import json
+import textwrap
+
+import git
+import pytest
+
+from auryn.core import ingest, test_impact
+from auryn.core.graph_client import GraphWriter
+
+LIB = '''\
+def helper(x):
+    return x + 1
+
+
+def area(w, h):
+    return helper(w) * h
+
+
+def unused(x):
+    return x
+
+
+# a comment between functions
+def perimeter(w, h):
+    return 2 * (w + h)
+'''
+
+TESTS = '''\
+from pkg.lib import area, perimeter
+
+
+def test_area():
+    assert area(1, 2) == 4
+
+
+class TestShapes:
+    def test_perimeter(self):
+        assert perimeter(1, 2) == 6
+'''
+
+
+def _repo(tmp_path):
+    root = tmp_path / "proj"
+    (root / "pkg" / "tests").mkdir(parents=True)
+    (root / "pkg" / "__init__.py").write_text("")
+    (root / "pkg" / "tests" / "__init__.py").write_text("")
+    (root / "pkg" / "lib.py").write_text(LIB)
+    (root / "pkg" / "tests" / "test_lib.py").write_text(TESTS)
+    (root / "setup.cfg").write_text("[metadata]\nname = pkg\n")
+    repo = git.Repo.init(str(root), initial_branch="main")
+    with repo.config_writer() as cw:  # a CI runner has no git identity
+        cw.set_value("user", "name", "T"); cw.set_value("user", "email", "t@example.com")
+    repo.git.add(A=True)
+    repo.index.commit("init", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    return root, repo
+
+
+def _ingest(graph, root):
+    ingest.ingest_directory(GraphWriter(graph), str(root), project_name="proj", deep="off", embed="off")
+
+
+# The lines each test ran, as `coverage json --show-contexts` would record them.
+COVERAGE = {
+    "pkg/tests/test_lib.py::test_area": {"pkg/lib.py": {2, 6}, "pkg/tests/test_lib.py": {5}},
+    "pkg/tests/test_lib.py::TestShapes::test_perimeter": {"pkg/lib.py": {15}, "pkg/tests/test_lib.py": {10}},
+}
+
+
+def _covers(graph):
+    return sorted(graph.query("MATCH (t)-[:COVERS]->(f) RETURN t.name, f.name").result_set)
+
+
+def test_coverage_marks_tests_and_links_what_each_ran(graph, tmp_path):
+    root, _ = _repo(tmp_path)
+    _ingest(graph, root)
+    rep = test_impact.ingest_coverage(graph, COVERAGE)
+    assert (rep.nodes, rep.unresolved) == (2, [])
+    assert _covers(graph) == [["test_area", "area"], ["test_area", "helper"], ["test_perimeter", "perimeter"]]
+    marks = sorted(graph.query("MATCH (t) WHERE t.is_test = true RETURN t.name, t.test_ids").result_set)
+    assert marks == [["test_area", ["pkg/tests/test_lib.py::test_area"]],
+                     ["test_perimeter", ["pkg/tests/test_lib.py::TestShapes::test_perimeter"]]]
+
+
+def test_ingesting_a_test_again_replaces_its_edges(graph, tmp_path):
+    root, _ = _repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    test_impact.ingest_coverage(graph, {"pkg/tests/test_lib.py::test_area": {"pkg/lib.py": {6}}})
+    assert _covers(graph) == [["test_area", "area"], ["test_perimeter", "perimeter"]]
+
+
+def test_selection_for_a_diff(graph, tmp_path):
+    root, _ = _repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+
+    def picked(changed, **kw):
+        sel = test_impact.select_tests(graph, changed, **kw)
+        return sorted(sel.tests), sel
+
+    # a function a test ran
+    assert picked({"pkg/lib.py": [(2, 2)]})[0] == ["pkg/tests/test_lib.py::test_area"]
+    # a function no test ran: no test, and the missing-tests alert names it
+    tests, sel = picked({"pkg/lib.py": [(10, 10)]})
+    assert tests == [] and [i.rsplit(".", 1)[-1] for i in sel.uncovered] == ["unused(x)"]
+    # a changed test selects itself
+    assert picked({"pkg/tests/test_lib.py": [(10, 10)]})[0] == ["pkg/tests/test_lib.py::TestShapes::test_perimeter"]
+    # a comment outside any function selects nothing when the source is at hand...
+    assert picked({"pkg/lib.py": [(13, 13)]}, source_root=str(root))[0] == []
+    # ...and, without it, every test that runs code of that file
+    assert len(picked({"pkg/lib.py": [(13, 13)]})[0]) == 2
+    # an import added for a change to a function of the file adds nothing; on its own it is code
+    lines = LIB.splitlines(keepends=True)
+    (root / "pkg" / "lib.py").write_text("".join(lines[:2] + ["import os\n"] + lines[3:]))  # same line numbers
+    assert picked({"pkg/lib.py": [(2, 2), (3, 3)]}, source_root=str(root))[0] == ["pkg/tests/test_lib.py::test_area"]
+    assert len(picked({"pkg/lib.py": [(3, 3)]}, source_root=str(root))[0]) == 2
+    # a parenthesised import over several lines, likewise
+    (root / "pkg" / "lib.py").write_text("".join(lines[:2] + ["from os import (path,\n"] + [" sep)\n"] + lines[4:]))
+    assert picked({"pkg/lib.py": [(2, 2), (3, 4)]}, source_root=str(root))[0] == ["pkg/tests/test_lib.py::test_area"]
+    (root / "pkg" / "lib.py").write_text(LIB)
+    # a file the graph does not index and that is not documentation: run everything
+    assert picked({"setup.cfg": [(1, 1)]})[1].run_all == ["setup.cfg"]
+    for path in ("README.md", "LICENSE", "LICENSE.txt", ".gitignore", "sub/.gitignore", ".golangci.yml",
+                 ".pre-commit-config.yaml", ".flake8", ".eslintrc.json", "ruff.toml"):
+        assert picked({path: [(1, 1)]})[1].run_all == [] and not picked({path: [(1, 1)]})[0], path
+    for path in ("Makefile", "pyproject.toml", "go.mod", "tox.ini"):
+        assert picked({path: [(1, 1)]})[1].run_all == [path], path
+    # one under a folder: the tests under that folder
+    tests, sel = picked({"pkg/tests/data/graph.csv": [(1, 1)]})
+    assert (len(tests), sel.run_all) == (2, [])
+    assert picked({"other/conf.toml": [(1, 1)]})[0] == []
+    # a submodule moved to another commit is a new dependency: everything, wherever it sits
+    (root / ".gitmodules").write_text('[submodule "deps/lib"]\n\tpath = deps/lib\n\turl = https://example.invalid/lib.git\n')
+    assert picked({"deps/lib": [(1, 1)]}, source_root=str(root))[1].run_all == ["deps/lib"]
+    assert picked({"deps/other.txt": [(1, 1)]}, source_root=str(root))[1].run_all == []
+    (root / ".gitmodules").unlink()
+
+
+def test_a_new_call_path_is_found_through_the_call_graph(graph, tmp_path):
+    """`unused` is now called by `area`: the edit to `area` selects test_area, whose coverage has
+    not yet seen `unused`. An edit to `unused` alone -- existing code no test runs -- selects nothing:
+    the tests that run its callers did not enter it, and an unchanged caller still does not."""
+    root, repo = _repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    (root / "pkg" / "lib.py").write_text(LIB.replace("return helper(w) * h", "return helper(unused(w)) * h"))
+    repo.git.add(A=True)
+    repo.index.commit("call unused", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    sel = test_impact.select_tests(graph, {"pkg/lib.py": [(6, 6)]})
+    assert sorted(sel.tests) == ["pkg/tests/test_lib.py::test_area"]
+    sel = test_impact.select_tests(graph, {"pkg/lib.py": [(10, 10)]})
+    assert sel.tests == {} and [u.rsplit(".", 1)[-1] for u in sel.uncovered] == ["unused(x)"]
+
+
+def test_a_new_function_is_reached_through_its_callers(graph, tmp_path):
+    """A function the change adds whole (new, or moved here) has no coverage yet: the tests of its
+    callers are the ones that may now run it."""
+    root, repo = _repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    new = LIB.replace("return helper(w) * h", "return twice(helper(w)) * h") + "\n\ndef twice(x):\n    return 2 * x\n"
+    (root / "pkg" / "lib.py").write_text(new)
+    repo.git.add(A=True)
+    repo.index.commit("add twice", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    n = len(LIB.splitlines())
+    sel = test_impact.select_tests(graph, {"pkg/lib.py": [(n + 1, n + 4)]})  # only the new function
+    assert sorted(sel.tests) == ["pkg/tests/test_lib.py::test_area"]
+
+
+def test_coverage_survives_a_python_resync(graph, tmp_path):
+    root, repo = _repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    before = _covers(graph)
+    (root / "pkg" / "lib.py").write_text("import os\n\n" + LIB.replace("return x + 1", "return x + 2"))
+    (root / "pkg" / "tests" / "test_lib.py").write_text(TESTS + "\n\ndef test_new():\n    pass\n")
+    repo.git.add(A=True)
+    repo.index.commit("edit", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    assert graph.query("MATCH (f {name: 'helper'}) RETURN f.line_start").result_set == [[3]]  # resynced
+    assert _covers(graph) == before
+    assert graph.query("MATCH (t {name: 'test_perimeter'}) RETURN t.is_test").result_set == [[True]]
+    # a test no coverage run has seen yet is selected as new
+    sel = test_impact.select_tests(graph, {"pkg/tests/test_lib.py": [(13, 14)]})
+    assert sel.tests == {"pkg/tests/test_lib.py::test_new": ["new test"]}
+
+
+def test_a_new_test_method_runs_under_every_subclass(graph, tmp_path):
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "tests" / "test_lib.py").write_text(
+        TESTS + "\n\nclass TestMore(TestShapes):\n    pass\n\n\nclass TestOwn(TestShapes):\n"
+        "    def test_new(self):\n        pass\n")
+    repo.git.add(A=True)
+    repo.index.commit("sub", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    tests = (root / "pkg" / "tests" / "test_lib.py").read_text().replace(
+        "        assert perimeter(1, 2) == 6\n", "        assert perimeter(1, 2) == 6\n\n    def test_new(self):\n        pass\n", 1)
+    (root / "pkg" / "tests" / "test_lib.py").write_text(tests)
+    repo.git.add(A=True)
+    repo.index.commit("new", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    sel = test_impact.select_tests(graph, {"pkg/tests/test_lib.py": [(12, 13)]})
+    assert sorted(sel.tests) == ["pkg/tests/test_lib.py::TestMore::test_new",
+                                 "pkg/tests/test_lib.py::TestShapes::test_new"]  # TestOwn overrides it
+
+
+def test_readers(tmp_path):
+    cov = tmp_path / "cov.json"
+    cov.write_text(json.dumps({"files": {str(tmp_path / "pkg/lib.py"): {"contexts": {
+        "2": ["pkg/tests/test_lib.py::test_area|run"], "6": ["pkg/tests/test_lib.py::test_area|setup", ""]}}}}))
+    assert test_impact.read_pytest_json(str(cov), str(tmp_path)) == {
+        "pkg/tests/test_lib.py::test_area": {"pkg/lib.py": {2, 6}}}
+
+    (tmp_path / "go.mod").write_text("module example.com/m\n\ngo 1.22\n")
+    prof = tmp_path / "t.cov"
+    prof.write_text(textwrap.dedent("""\
+        mode: set
+        example.com/m/a/a.go:3.10,5.2 1 1
+        example.com/m/a/a.go:7.10,8.2 1 0
+        """))
+    man = tmp_path / "m.json"
+    man.write_text(json.dumps({"a::TestA": str(prof)}))
+    assert test_impact.read_go_profiles(str(man), str(tmp_path)) == {"a::TestA": {"a/a.go": {3, 4, 5}}}
+
+
+GO_LIB = "package m\n\nfunc Helper(x int) int {\n\treturn x + 1\n}\n\nfunc Area(w, h int) int {\n\treturn Helper(w) * h\n}\n"
+GO_TEST = 'package m\n\nimport "testing"\n\nfunc TestArea(t *testing.T) {\n\tif Area(1, 2) != 4 {\n\t\tt.Fatal()\n\t}\n}\n'
+
+
+def test_coverage_survives_a_go_resync_that_deletes_and_rebuilds_the_file(graph, tmp_path):
+    """The Go engine deletes a changed file's nodes and writes them again, which drops their edges."""
+    root = tmp_path / "m"
+    root.mkdir()
+    (root / "go.mod").write_text("module example.com/m\n\ngo 1.22\n")
+    (root / "lib.go").write_text(GO_LIB)
+    (root / "lib_test.go").write_text(GO_TEST)
+    repo = git.Repo.init(str(root), initial_branch="main")
+    with repo.config_writer() as cw:  # a CI runner has no git identity
+        cw.set_value("user", "name", "T"); cw.set_value("user", "email", "t@example.com")
+    repo.git.add(A=True)
+    actor = git.Actor("T", "t@example.com")
+    repo.index.commit("init", author=actor, committer=actor)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, {".::TestArea": {"lib.go": {4, 8}}})
+    assert _covers(graph) == [["TestArea", "Area"], ["TestArea", "Helper"]]
+    (root / "lib.go").write_text(GO_LIB.replace("package m\n", "package m\n\n// moved\n").replace("x + 1", "x + 2"))
+    repo.index.add(["lib.go"])
+    repo.index.commit("edit", author=actor, committer=actor)
+    _ingest(graph, root)
+    assert graph.query("MATCH (f {name: 'Helper'}) RETURN f.line_start").result_set == [[5]]
+    assert _covers(graph) == [["TestArea", "Area"], ["TestArea", "Helper"]]
+    assert sorted(test_impact.select_tests(graph, {"lib.go": [(6, 6)]}).tests) == [".::TestArea"]
+
+
+def test_hunks_that_touch_only_comments_or_docstrings_are_not_code():
+    old = {"m.py": 'def f(x):\n    """Old doc."""\n    return x  # old\n'}
+    new_doc = {"m.py": 'def f(x):\n    """New doc."""\n    return x  # old\n'}
+    commented_out = {"m.py": 'def f(x):\n    """Old doc."""\n    # return x  # old\n'}
+
+    def diff(before, after):
+        import difflib
+        lines = difflib.unified_diff(before["m.py"].splitlines(), after["m.py"].splitlines(),
+                                     "a/m.py", "b/m.py", n=0, lineterm="")
+        return "\n".join(lines)
+
+    def code(before, after):
+        return test_impact.code_changes(diff(before, after), before.get, after.get)
+
+    assert code(old, new_doc) == {}  # a docstring edit
+    assert code(old, commented_out) == {"m.py": [(3, 3)]}  # commenting code out is a code change
+    go_old = {"m.py": "x = 1\n# a\n"}
+    assert code(go_old, {"m.py": "x = 1\n# b\n"}) == {}
+    assert code(go_old, {"m.py": "x = 2\n# a\n"}) == {"m.py": [(1, 1)]}
+
+
+def test_inert_lines_follow_each_languages_syntax():
+    """What a test cannot depend on: comments in the file's own syntax, docstrings, lint
+    suppressions. `#` starts a Rust attribute or a C directive, not a comment, and a line starting
+    with `*` can be a dereference."""
+    from auryn.core.test_impact import inert_lines
+
+    rs = (
+        "// a comment\n"
+        "#[derive(Clone)]\n"
+        "#[allow(\n"
+        "    clippy::missing_const_for_fn,\n"
+        '    reason = "x ] y"\n'
+        ")]\n"
+        "fn f<'a>(x: &'a str) -> char {\n"
+        "    *p = 0;\n"
+        "    /* block /* nested */ still */\n"
+        '    let s = "// not a comment";\n'
+        '    let r = r#"a "/*" b"#;\n'
+        "    'c'\n"
+        "}\n"
+        "#[allow(dead_code)] fn g() {}\n"
+        "#[cfg(test)]\n"
+        "#[rustfmt::skip]\n"
+    )
+    assert sorted(inert_lines("a.rs", rs)) == [1, 3, 4, 5, 6, 9, 16, 17]
+    py = 'import os\n# comment\ndef f():\n    """doc"""\n    s = """\n    # not a comment\n    """\n    *a, b = x\n'
+    assert sorted(inert_lines("a.py", py)) == [2, 4, 9]
+    c = '#define X 1\n#pragma GCC diagnostic ignored "-Wx"\n/*\n * doc\n */\n*p = 0;\n'
+    assert sorted(inert_lines("a.c", c)) == [2, 3, 4, 5, 7]
+    java = '@SuppressWarnings("unchecked")\n@Override\n@SuppressWarnings({"a",\n   "b"})\nvoid f() {}\n'
+    assert sorted(inert_lines("A.java", java)) == [1, 3, 4, 6]
+
+
+def test_lint_attribute_change_is_not_code_but_derive_is():
+    old = "#[allow(clippy::a)]\nfn f() {}\n#[derive(Debug)]\nstruct S;\n"
+    new = "#[allow(\n    clippy::a,\n    clippy::b,\n)]\nfn f() {}\n#[derive(Debug, Clone)]\nstruct S;\n"
+    diff = ("--- a/x.rs\n+++ b/x.rs\n@@ -1 +1,4 @@\n-#[allow(clippy::a)]\n+#[allow(\n+    clippy::a,\n"
+            "+    clippy::b,\n+)]\n@@ -3 +6 @@\n-#[derive(Debug)]\n+#[derive(Debug, Clone)]\n")
+    from auryn.core.test_impact import code_changes
+    assert code_changes(diff, lambda p: old, lambda p: new) == {"x.rs": [(6, 6)]}
+
+
+def test_rust_use_block_lines_are_imports(tmp_path):
+    from auryn.core.test_impact import _only_imports
+
+    src = "use std::{\n    fs::File,\n    os::fd::{AsFd, RawFd},\n};\n\nfn f() {}\n"
+    (tmp_path / "a.rs").write_text(src)
+    assert _only_imports(str(tmp_path), "a.rs", 3, 3)
+    assert not _only_imports(str(tmp_path), "a.rs", 6, 6)
+
+
+def test_a_failed_run_keeps_the_tests_coverage_and_reruns_it(graph, tmp_path):
+    """A test that failed stopped early: its partial coverage replaces nothing, and the next
+    selection runs it again whatever changed; a passing run clears that."""
+    root, _ = _repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    area = "pkg/tests/test_lib.py::test_area"
+    test_impact.ingest_coverage(graph, {area: {"pkg/tests/test_lib.py": {5}}}, failed=[area])
+    assert ["test_area", "helper"] in _covers(graph)
+    assert test_impact.select_tests(graph, {}).tests == {area: ["failed last run"]}
+    test_impact.ingest_coverage(graph, {area: {"pkg/lib.py": {2, 6}, "pkg/tests/test_lib.py": {5}}})
+    assert test_impact.select_tests(graph, {}).tests == {}
+
+
+def test_coverage_follows_a_function_whose_id_changed(graph, tmp_path):
+    """Some languages put the signature in a function's id: changing it rebuilds the node under a
+    new id. Its coverage moves to the one function of that name left in the same file."""
+    root, _ = _repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    snap = test_impact.snapshot_coverage(graph)
+    graph.query("MATCH (f {name: 'helper'})<-[c:COVERS]-() DELETE c")
+    graph.query("MATCH (f {name: 'helper'}) SET f.id = f.id + '(int)'")
+    test_impact.restore_coverage(graph, snap)
+    assert ["test_area", "helper"] in _covers(graph)
+
+
+def test_coverage_follows_a_rust_function_whose_signature_changed(graph, tmp_path):
+    """Rust ids carry the signature: a resync that changes it must carry the coverage over."""
+    root = tmp_path / "rs"
+    (root / "src").mkdir(parents=True)
+    (root / "Cargo.toml").write_text('[package]\nname = "rs"\nversion = "0.1.0"\n')
+    lib = "pub fn f(x: u32) -> u32 {\n    x + 1\n}\n\n#[test]\nfn t() {\n    assert_eq!(f(1), 2);\n}\n"
+    (root / "src" / "lib.rs").write_text(lib)
+    repo = git.Repo.init(root)
+    with repo.config_writer() as cw:  # a CI runner has no git identity
+        cw.set_value("user", "name", "T"); cw.set_value("user", "email", "t@example.com")
+    repo.git.add(A=True)
+    repo.index.commit("a", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, {"src/lib.rs::t": {"src/lib.rs": {2, 7}}}, source_root=str(root))
+    assert ["t", "f"] in _covers(graph)
+    (root / "src" / "lib.rs").write_text(lib.replace("x: u32", "x: u64").replace("-> u32", "-> u64"))
+    repo.git.add(A=True)
+    repo.index.commit("b", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    assert ["t", "f"] in _covers(graph)
+
+
+
+def test_a_new_test_named_test_and_a_digit_is_selected(graph, tmp_path):
+    """Runners collect any `test*` name: `test25_long` is a test, new ones must run."""
+    root, repo = _repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    (root / "pkg" / "tests" / "test_lib.py").write_text(TESTS + "\n\nclass TestMore:\n    def test25_long(self):\n        pass\n")
+    repo.git.add(A=True)
+    repo.index.commit("t", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    n = len(TESTS.splitlines())
+    sel = test_impact.select_tests(graph, {"pkg/tests/test_lib.py": [(n + 3, n + 5)]})
+    assert "pkg/tests/test_lib.py::TestMore::test25_long" in sel.tests
+
+
+def test_order_dependent_coverage(graph, tmp_path):
+    """Two coverage runs in different orders. `helper` is credited to tests in different files: it
+    runs once per process, and a change to it runs everything -- also after a resync rebuilt its
+    file. `perimeter` is credited to different tests of the same file (shared class/module setup):
+    a change to it runs that file's tests."""
+    root, repo = _repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    area, perim = "pkg/tests/test_lib.py::test_area", "pkg/tests/test_lib.py::TestShapes::test_perimeter"
+    other = "pkg/tests/test_other.py::test_x"
+    first = {area: {"pkg/lib.py": {2, 6}}, perim: {"pkg/lib.py": {15}}, other: {}}
+    second = {area: {"pkg/lib.py": {6, 15}}, perim: {"pkg/lib.py": set()}, other: {"pkg/lib.py": {2}}}
+    flagged = test_impact.mark_order_dependent(graph, first, second)
+    assert [f.rsplit(".", 1)[-1] for f in flagged["process"]] == ["helper(x)"]
+    assert [f.rsplit(".", 1)[-1] for f in flagged["scope"]] == ["perimeter(w,h)"]
+    assert test_impact.select_tests(graph, {"pkg/lib.py": [(2, 2)]}).run_all == ["pkg/lib.py"]
+    sel = test_impact.select_tests(graph, {"pkg/lib.py": [(15, 15)]})
+    assert sel.run_all == [] and sorted(sel.tests) == [perim, area]
+    (root / "pkg" / "lib.py").write_text(LIB.replace("return x + 1", "return x + 2"))
+    repo.git.add(A=True)
+    repo.index.commit("edit", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    assert test_impact.select_tests(graph, {"pkg/lib.py": [(2, 2)]}).run_all == ["pkg/lib.py"]
+    assert sorted(test_impact.select_tests(graph, {"pkg/lib.py": [(15, 15)]}).tests) == [perim, area]
+
+
+def test_code_every_test_depends_on_runs_them_all(graph, tmp_path):
+    """Coverage's `everywhere` (code run at import, outside any test) flags its functions once,
+    rather than a COVERS edge from every test: a change to one runs every test."""
+    root, _repo_ = _repo(tmp_path)
+    _ingest(graph, root)
+    rep = test_impact.ingest_coverage(graph, COVERAGE, everywhere={"pkg/lib.py": {2}})
+    assert rep.everywhere == 1
+    assert test_impact.select_tests(graph, {"pkg/lib.py": [(2, 2)]}).run_all == ["pkg/lib.py"]
+    assert test_impact.select_tests(graph, {"pkg/lib.py": [(15, 15)]}).run_all == []
+
+
+def test_a_module_test_and_a_same_named_method_resolve_apart(graph, tmp_path):
+    """`file::test_x` is the module-level test even when a test class in the file has a `test_x`."""
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "tests" / "test_lib.py").write_text(TESTS + "\n\ndef test_perimeter():\n    assert perimeter(2, 2) == 8\n")
+    repo.git.add(A=True)
+    repo.index.commit("dup", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    rep = test_impact.ingest_coverage(graph, {"pkg/tests/test_lib.py::test_perimeter": {"pkg/lib.py": {15}}})
+    assert rep.unresolved == []
+    assert graph.query("MATCH (t {is_test: true}) RETURN t.qualified_name").result_set == [
+        ["pkg.tests.test_lib.test_perimeter"]]
+
+
+def test_shared_setup_selects_the_tests_no_coverage_run_saw(graph, tmp_path):
+    """A change to setup shared by a file's tests selects every test of that file, also the ones the
+    coverage run skipped or whose own body ran no project code -- they still run the setup -- and
+    the methods a subclass in the file inherits."""
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "tests" / "test_lib.py").write_text(
+        TESTS + "\n\nclass TestSkipped(TestShapes):\n    def test_skipped(self):\n        pass\n")
+    repo.git.add(A=True)
+    repo.index.commit("more", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    area, perim = "pkg/tests/test_lib.py::test_area", "pkg/tests/test_lib.py::TestShapes::test_perimeter"
+    test_impact.mark_order_dependent(graph, {area: {"pkg/lib.py": {6}}, perim: {"pkg/lib.py": {15}}},
+                                     {area: {"pkg/lib.py": {6, 15}}, perim: {"pkg/lib.py": set()}})
+    sel = test_impact.select_tests(graph, {"pkg/lib.py": [(15, 15)]})
+    assert sorted(sel.tests) == [perim, "pkg/tests/test_lib.py::TestSkipped::test_perimeter",
+                                 "pkg/tests/test_lib.py::TestSkipped::test_skipped", area]
+
+
+def test_an_inherited_test_resolves_by_the_classs_mro(graph, tmp_path):
+    """`Sub::test_x` with several bases defining `test_x` is the first one in the MRO."""
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "tests" / "test_mro.py").write_text(
+        "from pkg.lib import area\n\n\nclass Base:\n    def test_x(self):\n        assert area(1) == 1\n\n\n"
+        "class Mid(Base):\n    def test_x(self):\n        assert area(2) == 4\n\n\n"
+        "class Other:\n    def test_x(self):\n        pass\n\n\n"
+        "class TestSub(Mid, Other):\n    pass\n")
+    repo.git.add(A=True)
+    repo.index.commit("mro", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    rep = test_impact.ingest_coverage(graph, {"pkg/tests/test_mro.py::TestSub::test_x": {"pkg/lib.py": {6}}})
+    assert rep.unresolved == []
+    assert graph.query("MATCH (t {is_test: true}) RETURN t.qualified_name").result_set == [
+        ["pkg.tests.test_mro.Mid.test_x"]]
+
+
+def test_coverage_manifest_reads_lcov_cobertura_and_go_files(tmp_path):
+    """One test per coverage file, in whichever standard format its tool writes; files outside the
+    repository (dependencies, the standard library) are dropped."""
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "lib.py").write_text("x\n" * 20)
+    (tmp_path / "go.mod").write_text("module example.com/m\n")
+    lcov = tmp_path / "a.info"
+    lcov.write_text(f"TN:\nSF:{tmp_path}/pkg/lib.py\nDA:2,1\nDA:3,0\nDA:5,4\nend_of_record\n"
+                    "SF:/usr/lib/python3/os.py\nDA:1,1\nend_of_record\n")
+    cob = tmp_path / "b.xml"
+    cob.write_text(textwrap.dedent(f"""\
+        <?xml version="1.0" ?>
+        <coverage><sources><source>{tmp_path}/pkg</source></sources><packages><package><classes>
+          <class filename="lib.py"><lines><line number="6" hits="1"/><line number="7" hits="0"/></lines></class>
+        </classes></package></packages></coverage>
+        """))
+    gop = tmp_path / "c.cov"
+    gop.write_text("mode: set\nexample.com/m/a/a.go:3.10,5.2 1 1\n")
+    man = tmp_path / "m.json"
+    man.write_text(json.dumps({"t::a": "a.info", "t::b": str(cob), "t::c": ["c.cov", "a.info"]}))
+    assert test_impact.read_coverage_manifest(str(man), str(tmp_path)) == {
+        "t::a": {"pkg/lib.py": {2, 5}},
+        "t::b": {"pkg/lib.py": {6}},
+        "t::c": {"a/a.go": {3, 4, 5}, "pkg/lib.py": {2, 5}},
+    }
+
+
+def test_the_runners_test_list_in_each_format(tmp_path):
+    (tmp_path / "go.mod").write_text("module example.com/m\n")
+    pytest_out = ("pkg/tests/test_lib.py::test_area\npkg/tests/test_lib.py::TestShapes::test_perimeter[1]\n"
+                  "\n2 tests collected in 0.01s\n")
+    assert test_impact.read_test_list(pytest_out, str(tmp_path)) == [
+        "pkg/tests/test_lib.py::test_area", "pkg/tests/test_lib.py::TestShapes::test_perimeter[1]"]
+    go_out = "TestA\nExampleB\nok  \texample.com/m/a\t0.01s\n?   \texample.com/m/b\t[no test files]\nTestRoot\nok  \texample.com/m\t0.01s\n"
+    assert test_impact.read_test_list(go_out, str(tmp_path)) == ["a::TestA", "a::ExampleB", ".::TestRoot"]
+    # cargo: a module in its own file is followed there; an inline `mod tests {}` stays in the id
+    crate = tmp_path / "crates" / "my-lib"
+    (crate / "src" / "store").mkdir(parents=True)
+    (crate / "Cargo.toml").write_text('[package]\nname = "my-lib"\n')
+    (crate / "src" / "lib.rs").write_text("mod store;\n#[cfg(test)]\nmod tests {\n}\n")
+    (crate / "src" / "store.rs").write_text("mod btree;\n")
+    (crate / "src" / "store" / "btree.rs").write_text("#[cfg(test)]\nmod tests {\n}\n")
+    cargo_out = ("     Running unittests src/lib.rs (target/debug/deps/my_lib-0123abcd)\n"
+                 "tests::top: test\nstore::btree::tests::merge: test\nbench_x: bench\n\n"
+                 "   Doc-tests my_lib\nsrc/lib.rs - f (line 3): test\n")
+    assert test_impact.read_test_list(cargo_out, str(tmp_path)) == [
+        "crates/my-lib/src/lib.rs::tests::top", "crates/my-lib/src/store/btree.rs::tests::merge"]
+    assert test_impact.read_test_list("# a comment\nspec/a.test.js::adds\n\n", str(tmp_path), "ids") == [
+        "spec/a.test.js::adds"]
+
+
+def test_the_runners_list_says_which_functions_are_tests(graph, tmp_path):
+    """With the runner's list, a new test runs under every id the runner gives it (each subclass
+    that inherits it, without walking the class graph); a test-named helper the runner does not
+    collect is code, not a test; a listed test with no function in the graph runs when its file
+    changes."""
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "tests" / "test_lib.py").write_text(
+        TESTS + "\n\nclass TestMore(TestShapes):\n    pass\n\n\ndef test_helper_not_collected():\n    pass\n")
+    repo.git.add(A=True)
+    repo.index.commit("sub", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    listed = ["pkg/tests/test_lib.py::test_area", "pkg/tests/test_lib.py::TestShapes::test_perimeter",
+              "pkg/tests/test_lib.py::TestMore::test_perimeter", "spec/ui.test.js::renders"]
+    sel = test_impact.select_tests(graph, {"pkg/tests/test_lib.py": [(10, 10)]}, test_list=listed)
+    assert sorted(sel.tests) == ["pkg/tests/test_lib.py::TestMore::test_perimeter",
+                                 "pkg/tests/test_lib.py::TestShapes::test_perimeter"]
+    n = len(TESTS.splitlines())
+    helper = test_impact.select_tests(graph, {"pkg/tests/test_lib.py": [(n + 7, n + 8)]}, test_list=listed)
+    assert helper.tests == {} and len(helper.uncovered) == 1
+    assert "pkg/tests/test_lib.py::test_helper_not_collected" in test_impact.select_tests(
+        graph, {"pkg/tests/test_lib.py": [(n + 7, n + 8)]}).tests  # guessed from its name, without the list
+    js = test_impact.select_tests(graph, {"spec/ui.test.js": [(3, 3)]}, test_list=listed)
+    assert "spec/ui.test.js::renders" in js.tests and js.unlisted_tests == ["spec/ui.test.js::renders"]
+
+
+def test_a_list_speaks_only_for_its_own_languages(graph, tmp_path):
+    """A repository with two runners where only one lists its tests: the other language's new tests
+    are still recognised by their names."""
+    root, repo = _repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    (root / "pkg" / "tests" / "test_lib.py").write_text(TESTS + "\n\ndef test_new():\n    pass\n")
+    repo.git.add(A=True)
+    repo.index.commit("t", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    n = len(TESTS.splitlines())
+    sel = test_impact.select_tests(graph, {"pkg/tests/test_lib.py": [(n + 3, n + 4)]},
+                                   test_list=["lib/src/lib.rs::tests::adds"])  # cargo's list only
+    assert "pkg/tests/test_lib.py::test_new" in sel.tests
+
+
+def _commit(repo, msg):
+    repo.git.add(A=True)
+    repo.index.commit(msg, author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+
+
+def test_the_runners_list_marks_tests_in_the_graph(graph, tmp_path):
+    """Listed functions are marked as tests with no coverage at all; a function marked before that
+    the runner no longer lists stops being a test and loses its COVERS edges."""
+    root, _ = _repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    rep = test_impact.mark_tests(graph, ["pkg/tests/test_lib.py::test_area"], str(root))
+    assert (rep.marked, rep.unmarked) == (1, ["pkg/tests/test_lib.py::TestShapes::test_perimeter"])
+    assert sorted(graph.query("MATCH (t) WHERE t.is_test = true RETURN t.name").result_set) == [["test_area"]]
+    assert _covers(graph) == [["test_area", "area"], ["test_area", "helper"]]
+    # marked without coverage: an edit to it selects it
+    test_impact.mark_tests(graph, ["pkg/tests/test_lib.py::test_area",
+                                   "pkg/tests/test_lib.py::TestShapes::test_perimeter"], str(root))
+    sel = test_impact.select_tests(graph, {"pkg/tests/test_lib.py": [(10, 10)]})
+    assert list(sel.tests) == ["pkg/tests/test_lib.py::TestShapes::test_perimeter"]
+    # the list of only some runners (`coverage collect --runner`): the others' tests stay tests
+    test_impact.ingest_coverage(graph, COVERAGE)
+    rep = test_impact.mark_tests(graph, ["pkg/tests/test_lib.py::test_area"], str(root), unmark=False)
+    assert (rep.marked, rep.unmarked) == (1, [])
+    assert sorted(graph.query("MATCH (t) WHERE t.is_test = true RETURN t.name").result_set) == [
+        ["test_area"], ["test_perimeter"]]
+    assert ["test_perimeter", "perimeter"] in _covers(graph)
+    # ...and a test's ids from the runners not run (another runner lists it under its own id) stay
+    graph.query("MATCH (t {name: 'test_area'}) SET t.test_ids = ['other-runner::area', 'pkg/tests/test_lib.py::test_area']")
+    test_impact.mark_tests(graph, ["pkg/tests/test_lib.py::test_area"], str(root), unmark=False)
+    assert graph.query("MATCH (t {name: 'test_area'}) RETURN t.test_ids").result_set == [
+        [["other-runner::area", "pkg/tests/test_lib.py::test_area"]]]
+
+
+def test_a_renamed_or_deleted_test_is_reported_with_the_code_it_leaves_untested(graph, tmp_path):
+    """Add, change, rename, delete. A rename that keeps the code keeps the test's marks and coverage
+    under its new name; a rename with an edit is the old test removed and a new one added: the new
+    name runs, the old id is never passed on, and the functions only the removed test ran are
+    flagged until coverage is next ingested."""
+    root, repo = _repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    tests = root / "pkg" / "tests" / "test_lib.py"
+    # renamed, same code: still the same test, with its coverage
+    tests.write_text(TESTS.replace("def test_area():", "def test_area_renamed():"))
+    _commit(repo, "rename")
+    _ingest(graph, root)
+    sel = test_impact.select_tests(graph, {"pkg/lib.py": [(6, 6)]})
+    assert list(sel.tests) == ["pkg/tests/test_lib.py::test_area_renamed"] and sel.removed_tests == {}
+    # renamed and edited: removed + new
+    tests.write_text(TESTS.replace("def test_area():\n    assert area(1, 2) == 4",
+                                   "def test_area_v2():\n    assert area(2, 2) == 8"))
+    _commit(repo, "rename+edit")
+    _ingest(graph, root)
+    listed = ["pkg/tests/test_lib.py::test_area_v2", "pkg/tests/test_lib.py::TestShapes::test_perimeter"]
+    sel = test_impact.select_tests(graph, {"pkg/tests/test_lib.py": [(4, 5)]}, test_list=listed)
+    assert list(sel.tests) == ["pkg/tests/test_lib.py::test_area_v2"]
+    assert list(sel.removed_tests) == ["pkg/tests/test_lib.py::test_area_renamed"]
+    assert sorted(i.rsplit(".", 1)[-1] for i in sel.uncovered) == ["area(w,h)", "helper(x)"]
+    # the stamp outlives another resync, and goes once coverage is ingested again
+    _ingest(graph, root)
+    assert list(test_impact.select_tests(graph, {}).removed_tests) == ["pkg/tests/test_lib.py::test_area_renamed"]
+    # part of the suite's coverage (`coverage collect --tests`): only the functions it ran stop
+    # waiting -- helper, which no test ran here, is still reported
+    test_impact.ingest_coverage(graph, {"pkg/tests/test_lib.py::test_area_v2": {"pkg/lib.py": {6}}})
+    removed = test_impact.select_tests(graph, {}).removed_tests
+    assert [(r, [f.rsplit(".", 1)[-1] for f in fs]) for r, fs in removed.items()] == [
+        ("pkg/tests/test_lib.py::test_area_renamed", ["helper(x)"])]
+    # the whole suite's: all of them
+    test_impact.ingest_coverage(graph, {"pkg/tests/test_lib.py::test_area_v2": {"pkg/lib.py": {6}}}, complete=True)
+    assert test_impact.select_tests(graph, {}).removed_tests == {}
+    # deleted: its id is gone from what runs, and reported
+    tests.write_text(tests.read_text().split("class TestShapes")[0])
+    _commit(repo, "delete")
+    _ingest(graph, root)
+    sel = test_impact.select_tests(graph, {"pkg/tests/test_lib.py": [(6, 6)]})
+    assert list(sel.removed_tests) == ["pkg/tests/test_lib.py::TestShapes::test_perimeter"]
+    assert "pkg/tests/test_lib.py::TestShapes::test_perimeter" not in sel.tests
+    assert any(i.endswith("perimeter(w,h)") for i in sel.uncovered)
+
+
+def test_renamed_moved_and_resigned_code_keeps_its_coverage(graph, tmp_path):
+    """A covered function renamed (its recursive call too), its signature changed, or a test moved
+    to another file: the coverage follows the code."""
+    root, repo = _repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    lib = root / "pkg" / "lib.py"
+    lib.write_text(LIB.replace("def helper(x):", "def plus_one(x):").replace("helper(w)", "plus_one(w)"))
+    _commit(repo, "rename a covered function")
+    _ingest(graph, root)
+    assert _covers(graph) == [["test_area", "area"], ["test_area", "plus_one"], ["test_perimeter", "perimeter"]]
+    lib.write_text(lib.read_text().replace("def plus_one(x):\n    return x + 1", "def plus_one(y):\n    return y + 1"))
+    _commit(repo, "signature")
+    _ingest(graph, root)
+    assert ["test_area", "plus_one"] in _covers(graph)
+    # the test moves to a file of its own
+    (root / "pkg" / "tests" / "test_lib.py").write_text(TESTS.split("class TestShapes")[0])
+    (root / "pkg" / "tests" / "test_shapes.py").write_text("from pkg.lib import perimeter\n\n\nclass TestShapes" +
+                                                           TESTS.split("class TestShapes")[1])
+    _commit(repo, "move")
+    _ingest(graph, root)
+    assert ["test_perimeter", "perimeter"] in _covers(graph)
+    marks = dict(graph.query("MATCH (t) WHERE t.is_test = true RETURN t.name, t.test_ids").result_set)
+    assert marks["test_perimeter"] == ["pkg/tests/test_shapes.py::TestShapes::test_perimeter"]
+    assert test_impact.select_tests(graph, {}).removed_tests == {}
+
+
+def test_parameters_holding_double_colons_stay_with_their_test():
+    # marshmallow's test_invalid_ip_deserialization[ff::aa:1::2], click's ANSI-sequence params
+    split = test_impact._split_runner_id
+    assert split("tests/t.py::C::test_ip[ff::aa:1::2]") == ("tests/t.py", ["C", "test_ip"])
+    assert split("tests/t.py::test_ansi[\x1b[1;38:2::255:0:0m]") == ("tests/t.py", ["test_ansi"])
+    assert split("tests/t.py::test_x[a-b]") == ("tests/t.py", ["test_x"])
+    assert split("pkg/dir::TestX") == ("pkg/dir", ["TestX"])
+    assert split("src/lib.rs::tests::it_works") == ("src/lib.rs", ["tests", "it_works"])
+
+
+def test_body_hash():
+    h = test_impact.body_hash
+    assert h("def f(n):\n    return f(n - 1)", "f") == h("def g(n):\n  return g(n - 1)", "g")
+    assert h("def f(n):\n    return n", "f") != h("def f(n):\n    return n + 1", "f")
+    assert h("def f(n): return fx(n)", "f") != h("def g(n): return gx(n)", "g")  # only whole names
+    assert -2**63 <= h("x", "x") < 2**63 and h("", "f") is None
+
+
+def test_ids_the_runner_does_not_list_are_left_out(graph, tmp_path):
+    root, _ = _repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    sel = test_impact.select_tests(graph, {"pkg/lib.py": [(2, 2), (15, 15)]},
+                                   test_list=["pkg/tests/test_lib.py::test_area"])
+    assert (list(sel.tests), sel.not_listed) == (["pkg/tests/test_lib.py::test_area"],
+                                                 ["pkg/tests/test_lib.py::TestShapes::test_perimeter"])
+
+
+def test_one_lcov_file_with_test_names(tmp_path):
+    (tmp_path / "a.py").write_text("x\n" * 9)
+    f = tmp_path / "all.info"
+    f.write_text("TN:t::one\nSF:a.py\nDA:1,1\nDA:2,0\nend_of_record\nTN:t::two\nSF:a.py\nDA:3,2\nend_of_record\n")
+    assert test_impact.read_lcov_tests(str(f), str(tmp_path)) == {"t::one": {"a.py": {1}}, "t::two": {"a.py": {3}}}
+    f.write_text("TN:\nSF:a.py\nDA:1,1\nend_of_record\n")
+    with pytest.raises(ValueError):
+        test_impact.read_lcov_tests(str(f), str(tmp_path))
+    # beside named records too: what the unnamed one ran would be missing from some test
+    f.write_text("TN:t::one\nSF:a.py\nDA:1,1\nend_of_record\nTN:\nSF:a.py\nDA:3,1\nend_of_record\n")
+    with pytest.raises(ValueError, match="1 LCOV records carry no test name"):
+        test_impact.read_lcov_tests(str(f), str(tmp_path))
+    # a record with no TN: line at all does not inherit the name of the record before it
+    f.write_text("TN:t::one\nSF:a.py\nDA:1,1\nend_of_record\nSF:a.py\nDA:3,1\nend_of_record\n")
+    with pytest.raises(ValueError, match="1 LCOV records carry no test name"):
+        test_impact.read_lcov_tests(str(f), str(tmp_path))
+
+
+def test_a_go_test_and_function_renamed_keep_their_coverage(graph, tmp_path):
+    root = tmp_path / "m"
+    root.mkdir()
+    (root / "go.mod").write_text("module example.com/m\n\ngo 1.22\n")
+    (root / "lib.go").write_text(GO_LIB)
+    (root / "lib_test.go").write_text(GO_TEST)
+    repo = git.Repo.init(str(root), initial_branch="main")
+    with repo.config_writer() as cw:  # a CI runner has no git identity
+        cw.set_value("user", "name", "T"); cw.set_value("user", "email", "t@example.com")
+    _commit(repo, "init")
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, {".::TestArea": {"lib.go": {4, 8}}})
+    (root / "lib.go").write_text(GO_LIB.replace("Helper", "PlusOne"))
+    (root / "lib_test.go").write_text(GO_TEST.replace("TestArea", "TestAreaOfRect"))
+    _commit(repo, "rename")
+    _ingest(graph, root)
+    assert _covers(graph) == [["TestAreaOfRect", "Area"], ["TestAreaOfRect", "PlusOne"]]
+    sel = test_impact.select_tests(graph, {"lib.go": [(4, 4)]})
+    assert list(sel.tests) == [".::TestAreaOfRect"] and sel.removed_tests == {}
+
+
+def test_a_commit_resync_snapshots_only_the_changed_files_coverage(graph, tmp_path, monkeypatch):
+    """Resyncing a repository commit to commit reads back only the coverage of the files the commit
+    changed (re-reading every edge was most of a sync); coverage of a rebuilt file comes back."""
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "other.py").write_text("def other():\n    return 0\n")
+    repo.git.add(A=True)
+    repo.index.commit("other", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    writer, cache = GraphWriter(graph), tmp_path / "cache"
+    ingest.ingest_repository(writer, str(root), project_name="proj", deep="off", embed="off", cache_root=cache)
+    cov = dict(COVERAGE, **{"pkg/tests/test_lib.py::test_area": {**COVERAGE["pkg/tests/test_lib.py::test_area"],
+                                                               "pkg/other.py": {2}}})
+    test_impact.ingest_coverage(graph, cov)
+    before = _covers(graph)
+    (root / "pkg" / "lib.py").write_text(LIB + "\n\ndef extra():\n    return 3\n")
+    repo.git.commit("-am", "extra", author="T <t@example.com>")
+    seen = []
+    real = test_impact.snapshot_coverage
+    monkeypatch.setattr(test_impact, "snapshot_coverage", lambda g, paths=None: seen.append(paths) or real(g, paths))
+    ingest.ingest_repository(writer, str(root), project_name="proj", deep="off", embed="off", cache_root=cache)
+    assert seen == [{"pkg/lib.py"}]
+    assert _covers(graph) == before
+
+
+def test_test_data_and_build_files_are_not_documentation(graph, tmp_path):
+    """A `.txt` is not prose by its suffix: a fixture a test reads, `requirements.txt` and
+    `CMakeLists.txt` select tests; in a folder of tests or test data no suffix makes a file docs."""
+    root, _ = _repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    both = ["pkg/tests/test_lib.py::TestShapes::test_perimeter", "pkg/tests/test_lib.py::test_area"]
+    for path in ("pkg/tests/fixtures/expected.txt", "pkg/tests/data/notes.md", "pkg/tests/fixtures/LICENSE"):
+        assert sorted(test_impact.select_tests(graph, {path: [(1, 1)]}).tests) == both, path
+    for path in ("requirements.txt", "CMakeLists.txt"):
+        assert test_impact.select_tests(graph, {path: [(1, 1)]}).run_all == [path], path
+    for path in ("README.md", "docs/guide.txt", "docs/logo.png", "CHANGELOG", "pkg/README.txt", "notes.rst"):
+        sel = test_impact.select_tests(graph, {path: [(1, 1)]})
+        assert (sel.tests, sel.run_all) == ({}, []), path
+
+
+def test_a_go_build_directive_is_code_and_selects_its_package():
+    """`//go:build` decides whether the file is compiled at all: a change to it is not a comment,
+    and selects every test of the package (`BUILD_CONSTRAINTS`). An ordinary comment stays inert."""
+    old = {"p/x.go": "//go:build linux\n\npackage p\n\n// F does f.\nfunc F() {}\n"}
+    new = {"p/x.go": "//go:build windows\n\npackage p\n\n// F does g.\nfunc F() {}\n"}
+    diff = ("--- a/p/x.go\n+++ b/p/x.go\n@@ -1 +1 @@\n-//go:build linux\n+//go:build windows\n"
+            "@@ -5 +5 @@\n-// F does f.\n+// F does g.\n")
+    got = test_impact.code_changes(diff, old.get, new.get)
+    assert got == {"p/x.go": [(1, 1), test_impact.BUILD_CONSTRAINTS]}
+    plus = "--- a/p/x.go\n+++ b/p/x.go\n@@ -1 +1 @@\n-// +build linux\n+// +build windows\n"
+    assert test_impact.BUILD_CONSTRAINTS in test_impact.code_changes(plus, lambda p: None, lambda p: None)["p/x.go"]
+
+
+def test_a_go_build_constraint_change_selects_the_whole_package(graph, tmp_path):
+    root = tmp_path / "m"
+    root.mkdir()
+    (root / "go.mod").write_text("module example.com/m\n\ngo 1.22\n")
+    (root / "lib.go").write_text(GO_LIB)
+    (root / "lib_test.go").write_text(GO_TEST + "\nfunc TestOther(t *testing.T) {}\n")
+    (root / "plat.go").write_text("//go:build linux\n\npackage m\n\nfunc Plat() int {\n\treturn 1\n}\n")
+    repo = git.Repo.init(str(root), initial_branch="main")
+    with repo.config_writer() as cw:
+        cw.set_value("user", "name", "T"); cw.set_value("user", "email", "t@example.com")
+    _commit(repo, "init")
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, {".::TestArea": {"lib.go": {4, 8}}, ".::TestOther": {}})
+    sel = test_impact.select_tests(graph, {"plat.go": [(1, 1), test_impact.BUILD_CONSTRAINTS]})
+    assert sorted(sel.tests) == [".::TestArea", ".::TestOther"]
+
+
+def test_quoted_and_tab_terminated_diff_paths_are_read():
+    """git quotes a non-ASCII path C-style and ends one holding a space with a tab: both must name
+    the file, or its hunks are dropped."""
+    from auryn.core.impact import parse_unified_diff
+
+    diff = ('diff --git "a/caf\\303\\251.py" "b/caf\\303\\251.py"\n--- "a/caf\\303\\251.py"\n'
+            '+++ "b/caf\\303\\251.py"\n@@ -1 +1 @@\n-a = 1\n+a = 2\n'
+            "diff --git a/test space.py b/test space.py\n--- a/test space.py\t\n+++ b/test space.py\t\n"
+            "@@ -2 +2 @@\n-b = 1\n+b = 2\n")
+    assert parse_unified_diff(diff)[0] == {"café.py": [(1, 1)], "test space.py": [(2, 2)]}
+    assert test_impact.code_changes(diff, lambda p: None, lambda p: None) == {"café.py": [(1, 1)],
+                                                                            "test space.py": [(2, 2)]}
+
+
+def test_a_removed_line_that_starts_with_two_dashes_stays_in_its_hunk():
+    # a SQL/Lua `-- x` line removed reads `--- x`: it is no file header
+    diff = "--- a/q.lua\n+++ b/q.lua\n@@ -1,2 +1 @@\n--- a comment\n-x = 1\n+x = 2\n"
+    assert test_impact.code_changes(diff, lambda p: None, lambda p: None) == {"q.lua": [(1, 1)]}
+
+
+def test_a_shared_graph_selects_only_this_projects_tests(graph, tmp_path):
+    """Two repositories with the same paths in one graph: each one's coverage, selection and marks
+    stay its own (`project`)."""
+    root_a, _ = _repo(tmp_path / "a")
+    root_b, _ = _repo(tmp_path / "b")
+    ingest.ingest_directory(GraphWriter(graph), str(root_a), project_name="aa", deep="off", embed="off")
+    ingest.ingest_directory(GraphWriter(graph), str(root_b), project_name="bb", deep="off", embed="off")
+    rep = test_impact.ingest_coverage(graph, COVERAGE, project="aa")
+    assert (rep.nodes, rep.unresolved) == (2, [])  # without a project, every test is ambiguous
+    sel = test_impact.select_tests(graph, {"pkg/lib.py": [(2, 2)]}, project="bb")
+    assert sel.tests == {}  # b's helper: no coverage recorded for b
+    sel = test_impact.select_tests(graph, {"pkg/lib.py": [(2, 2)]}, project="aa")
+    assert list(sel.tests) == ["pkg/tests/test_lib.py::test_area"]
+    graph.query("MATCH (t:Entity) WHERE t.is_test = true SET t.last_failed = true")
+    assert test_impact.select_tests(graph, {}, project="bb").tests == {}  # a's failed tests are a's
+
+
+def test_the_last_tests_removal_is_still_reported_after_a_rename(graph, tmp_path):
+    """The only marked test is deleted; a later resync renames a function it ran. The removed-test
+    notice must survive that too, though no test is marked any more."""
+    root, repo = _repo(tmp_path)
+    _ingest(graph, root)
+    area = "pkg/tests/test_lib.py::test_area"
+    test_impact.ingest_coverage(graph, {area: COVERAGE[area]})
+    tests = root / "pkg" / "tests" / "test_lib.py"
+    tests.write_text(TESTS.replace("def test_area():\n    assert area(1, 2) == 4\n", ""))
+    _commit(repo, "delete the test")
+    _ingest(graph, root)
+    assert list(test_impact.select_tests(graph, {}).removed_tests) == [area]
+    lib = root / "pkg" / "lib.py"
+    lib.write_text(LIB.replace("def helper(x):", "def plus_one(x):").replace("helper(w)", "plus_one(w)"))
+    _commit(repo, "rename a function it ran")
+    _ingest(graph, root)
+    removed = test_impact.select_tests(graph, {}).removed_tests
+    assert sorted(f.rsplit(".", 1)[-1] for f in removed[area]) == ["area(w,h)", "plus_one(x)"]
+    # coverage ingested again: no longer waiting, and no `is_test = false` left behind
+    test_impact.ingest_coverage(graph, {}, complete=True)
+    assert graph.query("MATCH (n) WHERE n.is_test = false RETURN count(n)").result_set == [[0]]
+
+
+def test_the_snapshot_lifts_the_result_size_cap_first(graph, tmp_path, monkeypatch):
+    """After a server restart the cap is back at its default, and the snapshot runs before the
+    ingest's setup_schema: it lifts it itself -- but not on a sync with nothing to rebuild."""
+    root, _ = _repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    calls = []
+    monkeypatch.setattr(test_impact, "lift_resultset_cap", lambda g: calls.append(g))
+    test_impact.snapshot_coverage(graph, set())
+    assert calls == []
+    assert test_impact.snapshot_coverage(graph, {"pkg/lib.py"}).edges and calls == [graph]
+
+
+# -- PR #1025 review, round 3 ---------------------------------------------------------------------
+
+def test_a_partial_ingest_keeps_the_edges_of_parameter_cases_it_did_not_rerun(graph, tmp_path):
+    root, _ = _repo(tmp_path)
+    _ingest(graph, root)
+    case = "pkg/tests/test_lib.py::test_area[{}]"
+    test_impact.ingest_coverage(graph, {case.format(1): {"pkg/lib.py": {2}}, case.format(2): {"pkg/lib.py": {15}}})
+    test_impact.ingest_coverage(graph, {case.format(1): {"pkg/lib.py": {2}}})  # only case 1 re-run
+    assert _covers(graph) == [["test_area", "helper"], ["test_area", "perimeter"]]
+    test_impact.ingest_coverage(graph, {case.format(1): {"pkg/lib.py": {2}}}, complete=True)  # the whole suite
+    assert _covers(graph) == [["test_area", "helper"]]
+
+
+def test_unmarking_and_lost_test_cleanup_stay_in_their_project(graph, tmp_path):
+    root_a, _ = _repo(tmp_path / "a")
+    root_b, _ = _repo(tmp_path / "b")
+    ingest.ingest_directory(GraphWriter(graph), str(root_a), project_name="aa", deep="off", embed="off")
+    ingest.ingest_directory(GraphWriter(graph), str(root_b), project_name="bb", deep="off", embed="off")
+    test_impact.ingest_coverage(graph, COVERAGE, project="aa")
+    test_impact.ingest_coverage(graph, COVERAGE, project="bb")
+    graph.query("MATCH (n:Function {name: 'unused'}) SET n._lost_tests = ['x::t'], n.is_test = false")
+    test_impact.mark_tests(graph, ["pkg/tests/test_lib.py::test_area"], project="aa")
+    test_impact.ingest_coverage(graph, {}, complete=True, project="aa")
+    rows = graph.query("MATCH (t:Entity) WHERE t.is_test = true RETURN t.id").result_set
+    assert sorted(r[0].split("://", 1)[1].split("/", 1)[0] for r in rows) == ["aa", "bb", "bb"]
+    lost = graph.query("MATCH (n:Entity) WHERE n._lost_tests IS NOT NULL RETURN n.id").result_set
+    assert [r[0].split("://", 1)[1].split("/", 1)[0] for r in lost] == ["bb"]
+
+
+def test_order_flags_survive_a_resync_with_no_test_marked(graph, tmp_path):
+    # a signature change gives the Go functions new ids; no test is marked, so nothing else keeps
+    # their flags in the snapshot (CodeRabbit #1025)
+    root = _go_repo(tmp_path, {"lib.go": GO_LIB, "lib_test.go": GO_TEST})
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, {}, everywhere={"lib.go": {4}})  # import-only: no test marked
+    test_impact.mark_order_dependent(graph, {".::TestA": {"lib.go": {8}}, ".::TestB": {}},
+                                     {".::TestA": {}, ".::TestB": {"lib.go": {8}}})
+    (root / "lib.go").write_text(GO_LIB.replace("package m\n", "package m\n\n// moved\n").replace("x int", "x int64")
+                              .replace("w, h int", "w, h int64"))
+    _commit(git.Repo(str(root)), "edit")
+    _ingest(graph, root)
+    assert graph.query("MATCH (f {name: 'Helper'}) RETURN f.line_start, f._order_dependent").result_set == [[5, True]]
+    assert graph.query("MATCH (f {name: 'Area'}) RETURN f._order_scope").result_set == [[["."]]]
+
+
+def _go_repo(tmp_path, files):
+    root = tmp_path / "m"
+    root.mkdir()
+    (root / "go.mod").write_text("module example.com/m\n\ngo 1.22\n")
+    for name, text in files.items():
+        (root / name).write_text(text)
+    repo = git.Repo.init(str(root), initial_branch="main")
+    with repo.config_writer() as cw:
+        cw.set_value("user", "name", "T"); cw.set_value("user", "email", "t@example.com")
+    _commit(repo, "init")
+    return root
+
+
+def test_a_go_build_constraint_on_a_file_of_types_only_selects_the_package(graph, tmp_path):
+    root = _go_repo(tmp_path, {"lib.go": GO_LIB, "lib_test.go": GO_TEST,
+                               "plat.go": "//go:build linux\n\npackage m\n\ntype Platform struct{}\n"})
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, {".::TestArea": {"lib.go": {4, 8}}})
+    sel = test_impact.select_tests(graph, {"plat.go": [(1, 1), test_impact.BUILD_CONSTRAINTS]})
+    assert list(sel.tests) == [".::TestArea"]
+
+
+def test_a_dev_null_line_inside_a_hunk_is_no_deletion_header():
+    diff = "--- a/a.py\n+++ b/a.py\n@@ -1 +1,2 @@\n-x = 1\n+x = '''\n+++ /dev/null\n"
+    assert test_impact.code_changes(diff, lambda p: None, lambda p: None) == {"a.py": [(1, 2)]}
+    gone = "--- a/b.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-y = 1\n"
+    assert test_impact.code_changes(gone, lambda p: None, lambda p: None) == {"b.py": [(0, 10**9)]}
+
+
+def test_a_stale_go_id_the_list_no_longer_has_is_left_out(graph, tmp_path):
+    root = _go_repo(tmp_path, {"lib.go": GO_LIB, "lib_test.go": GO_TEST})
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, {".::TestArea": {"lib.go": {4, 8}}})
+    graph.query("MATCH (t:Entity) WHERE t.is_test = true SET t.test_ids = ['.::TestArea', '.::TestGone']")
+    sel = test_impact.select_tests(graph, {"lib.go": [(4, 4)]}, test_list=[".::TestArea"])
+    assert (list(sel.tests), sel.not_listed) == ([".::TestArea"], [".::TestGone"])

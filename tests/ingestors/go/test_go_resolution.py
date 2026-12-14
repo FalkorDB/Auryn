@@ -299,3 +299,25 @@ def test_a_caller_id_defined_in_several_files_carries_no_call_site_lines():
     calls = _edges(edges, "CALLS")
     assert calls[("app.func.init()", "app.func.helper()")]["lines"] is None  # present and None, not omitted
     assert calls[("app.func.other()", "app.func.helper()")]["lines"] == [7]
+
+
+def test_bracketed_generic_calls_resolve_but_indexed_values_do_not():
+    # #970: `sets.New[string]()` / `Empty[T]()` are named generic calls -> name-pass CALLS edges; a
+    # parameter `handlers []func()` indexed and invoked must NOT resolve to the same-named package func.
+    _, edges = _resolve({
+        "sets/sets.go": "package sets\nfunc New[T comparable]() {}\n",
+        "app/app.go": (
+            "package app\n"
+            'import "sets"\n'
+            "func Empty[T any]() {}\n"
+            "func handlers() {}\n"
+            "func Run[T any](handlers []func()) {\n"
+            "\tsets.New[string]()\n"
+            "\tEmpty[T]()\n"
+            "\thandlers[0]()\n"
+            "}\n"
+        ),
+    })
+    calls = _edges(edges, "CALLS")
+    run = {to: props["lines"] for (frm, to), props in calls.items() if frm.startswith("app.func.Run")}
+    assert run == {"sets.func.New()": [6], "app.func.Empty()": [7]}
