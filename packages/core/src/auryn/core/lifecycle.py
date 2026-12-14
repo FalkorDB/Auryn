@@ -184,8 +184,6 @@ def wire_trigger(
     registry/trigger are skipped. `filters` are the file filters the ingest just ran with (the
     `ingest_directory` keywords; None = none): they are recorded with the dependency policy in force, so
     a rebuild indexes the same files. Returns a status dict describing what was wired."""
-    import sys
-
     from auryn.core import hooks
     from auryn.core.app_config import RepoRegistration, get_repo, load_config, recorded_filters, register_repo
     from auryn.core.dep_policy import ingest_deps_enabled
@@ -223,7 +221,9 @@ def wire_trigger(
 
     if trigger == "commit":
         if hooks.is_git_repo(local_dir):
-            wired = hooks.install(local_dir, [sys.executable, "-P", "-m", "auryn", "sync", local_dir])
+            # `.`, not `local_dir`: linked worktrees share one hooks directory, so the hook resyncs
+            # the work tree git runs it in, if it is registered (see commit_resync_targets).
+            wired = hooks.install(local_dir, commit_hook_command())
             status["hooks_installed"] = "post-commit" in wired  # the one an ordinary commit runs
             if not wired and not hooks.owns_hooks_dir(local_dir):
                 status["note"] = ("the hooks directory is outside this repo's git dir (core.hooksPath, or a "
@@ -240,3 +240,85 @@ def wire_trigger(
 
         status["watcher_running"] = bool(watcher.ensure_watcher())
     return status
+
+
+def commit_hook_command() -> list[str]:
+    """The command the `commit` trigger's git hooks run (see commit_resync_targets for why `.`)."""
+    import sys
+
+    return [sys.executable, "-P", "-m", "auryn", "sync", "--if-registered", "."]
+
+
+def commit_resync_targets(work_tree) -> list[str]:
+    """The registered repos a git hook running in `work_tree` resyncs: those with the `commit`
+    trigger that are `work_tree` itself or a directory inside it, but not inside a work tree nested
+    in it (a linked worktree placed there, a submodule), which commits through hooks of its own.
+
+    Linked worktrees of one repo share its hooks directory, so the hook can't name the repo it
+    resyncs: whichever worktree was ingested last would own it, and a commit in any other would
+    resync that one. Git runs a hook from the top of the committing work tree, so the hook passes
+    `.` and this picks what is registered there -- nothing for a worktree nobody ingested (`git
+    worktree add` alone runs post-checkout in the new one). No git call: git hands its hooks a
+    GIT_DIR, which would answer for the committing repo whatever directory it was asked about."""
+    from pathlib import Path
+
+    from auryn.core.app_config import load_config
+
+    cfg = load_config()
+    top = Path(work_tree).resolve()
+    return [r.local_dir for r in cfg.repos
+            if (r.trigger or cfg.resync_trigger) == "commit"
+            and _in_work_tree(Path(r.local_dir).resolve(), top)]
+
+
+def _in_work_tree(path, top) -> bool:
+    """Whether `path` is `top` or below it with no `.git` of its own on the way down."""
+    if not path.is_dir():  # deleted (or never checked out) without a `forget`: nothing to resync
+        return False
+    while path != top:
+        if top not in path.parents or (path / ".git").exists():
+            return False
+        path = path.parent
+    return True
+
+
+def unwire_commit_hooks(local_dir) -> bool:
+    """Take the resync block out of `local_dir`'s git hooks, except from a hooks directory that
+    another repo registered with the `commit` trigger runs -- a linked worktree of the same repo, a
+    directory registered inside the same work tree -- and still needs. Every directory the
+    uninstall sweeps is checked (a worktree with its own `core.hooksPath` still sweeps the common
+    `.git/hooks` its siblings run). Returns whether nothing was kept.
+
+    A kept block is rewritten in the current form: one written before `sync --if-registered` names
+    a directory -- possibly `local_dir`, whose `sync` would then rebuild the graph just forgotten.
+    So a kept hook whose begin marker lost its end marker (the old line under it would survive the
+    rewrite), or one we can't rewrite, raises before anything is removed."""
+    import subprocess
+
+    from auryn.core import hooks
+    from auryn.core.app_config import load_config
+
+    try:
+        swept = hooks.swept_dirs(local_dir)
+    except (OSError, subprocess.CalledProcessError):  # gone, or no longer a git repo: nothing to take out
+        return False
+    cfg = load_config()
+    users = {}  # hooks dir a registered sibling runs (and Auryn writes to) -> that sibling
+    for r in cfg.repos:
+        if r.local_dir == str(local_dir) or (r.trigger or cfg.resync_trigger) != "commit":
+            continue
+        try:  # a sibling we can't ask (gone, no longer a repo) needs no hooks
+            if hooks.owns_hooks_dir(r.local_dir):  # Auryn writes no block to a redirected one
+                users.setdefault(hooks.hooks_dir(r.local_dir).resolve(), r.local_dir)
+        except (OSError, subprocess.CalledProcessError):
+            continue
+    kept = [d for d in swept if d.resolve() in users]
+    for d in kept:
+        bad = hooks.unclosed_block(d)
+        if bad:
+            raise ValueError(f"{bad}: an auryn begin marker without its end marker -- remove it by hand")
+    for d in kept:  # errors propagate: `forget` stops before the sibling's hooks are touched
+        if hooks.has_block(d):
+            hooks.install(users[d.resolve()], commit_hook_command())
+    hooks.uninstall(local_dir, keep=kept)
+    return not kept
