@@ -1650,16 +1650,19 @@ def _resolve_calls(cal: _Callable, type_fields, type_index, function_index, meth
     A plain stdlib/other-crate external (concrete receiver type, or a concrete path) is genuinely
     external and reconciles cross-repo, so it does NOT count. Generics in scope = the method's own +
     its enclosing impl block's + its owning type's (so `impl<T> Foo<T>` method params counted too)."""
-    member_types: dict[str, str] = {}
     # A field's type reads names where its struct declares it -- that module and its `use`s -- not
     # where the impl block sits (`impl crate::a::Cfg` in `b`); a parameter's, where the method does.
-    member_scopes: dict[str, tuple[str, tuple[str, ...]]] = {}
+    # `self.f.m()` reads the field alone (`field_types`); a bare `f.m()` reads a parameter `f` first,
+    # then a same-named field (`member_types`).
+    field_types: dict[str, str] = {}
+    field_scopes: dict[str, tuple[str, tuple[str, ...]]] = {}
     if cal.self_type_id:
-        fields = type_fields.get(cal.self_type_id, {})
-        member_types.update(fields)
+        field_types = type_fields.get(cal.self_type_id, {})
         owner = type_by_id.get(cal.self_type_id)
         if owner is not None and owner.scope_id:
-            member_scopes = dict.fromkeys(fields, (owner.scope_id, _type_uses_of(owner)))
+            field_scopes = dict.fromkeys(field_types, (owner.scope_id, _type_uses_of(owner)))
+    member_types = dict(field_types)
+    member_scopes = dict(field_scopes)
     for p in cal.raw.parameters:
         if p.type:
             member_types[p.name] = p.type
@@ -1679,9 +1682,13 @@ def _resolve_calls(cal: _Callable, type_fields, type_index, function_index, meth
     unresolved = cal.raw.unresolved_macro_calls  # macro-internal calls never produce an edge
     path_refs: set[str] = set()
     for call in cal.raw.calls:
-        hit = _resolve_call(call, cal, member_types, type_index, function_index, method_index,
-                            project_modules, caller_crate_id, path_refs, workspace_crates, member_scopes)
-        for alias_id in _call_alias_deps(call, member_types, type_index, project_modules, cal, member_scopes):
+        if call.receiver_is_self_field:
+            receiver_types, receiver_scopes = field_types, field_scopes
+        else:
+            receiver_types, receiver_scopes = member_types, member_scopes
+        hit = _resolve_call(call, cal, receiver_types, type_index, function_index, method_index,
+                            project_modules, caller_crate_id, path_refs, workspace_crates, receiver_scopes)
+        for alias_id in _call_alias_deps(call, receiver_types, type_index, project_modules, cal, receiver_scopes):
             if alias_id not in emitted:
                 emitted.add(alias_id)
                 items.append(GraphEdge("DEPENDS_ON", cal.label, {"id": cal.id}, "TypeAlias", {"id": alias_id}))
@@ -1691,7 +1698,7 @@ def _resolve_calls(cal: _Callable, type_fields, type_index, function_index, meth
         # An edge IS emitted below, but count the site as unresolved when it can't name the concrete
         # callee -- a generic/dyn/impl dispatch (even one resolved to a project trait decl, whose real
         # impls stay unknown). Per call site, before dedup.
-        if _is_incomplete_dispatch(call, member_types, generics, in_trait):
+        if _is_incomplete_dispatch(call, receiver_types, generics, in_trait):
             unresolved += 1
         if isinstance(hit, _External):
             # Unresolved but nameable (stdlib / other-crate / external type): a placeholder node

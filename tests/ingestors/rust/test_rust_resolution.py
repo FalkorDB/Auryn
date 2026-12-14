@@ -41,6 +41,42 @@ def _nodes(nodes, label):
     return {n.properties.get("name"): n for n in nodes if n.label == label}
 
 
+def test_field_receiver_and_same_named_parameter_keep_distinct_targets():
+    source = """
+        struct FieldRequest;
+        impl FieldRequest {
+            fn measure(&self) -> u8 { 1 }
+        }
+        struct InputRequest;
+        impl InputRequest {
+            fn measure(&self) -> u8 { 2 }
+        }
+        struct Host {
+            request: FieldRequest,
+        }
+        impl Host {
+            fn run(&self, request: &InputRequest) -> u8 {
+                let field = self.request.measure();
+                let parameter = request.measure();
+                field * 10 + parameter
+            }
+        }
+        #[test]
+        fn run_targets() {
+            assert_eq!(Host { request: FieldRequest }.run(&InputRequest), 12);
+        }
+    """
+    _, edges = _resolve({"lib.rs": source})
+    calls = _edges(edges, "CALLS")
+    caller = "~.struct.host.method.run(&inputrequest)"
+    lines = {text.strip(): line for line, text in enumerate(source.splitlines(), 1)}
+
+    assert {to: props["lines"] for (fr, to), props in calls.items() if fr == caller} == {
+        "~.struct.fieldrequest.method.measure()": [lines["let field = self.request.measure();"]],
+        "~.struct.inputrequest.method.measure()": [lines["let parameter = request.measure();"]],
+    }
+
+
 def test_bare_call_to_parameter_does_not_resolve_to_shadowed_function():
     nodes, edges = _resolve({
         "lib.rs": """
@@ -1954,6 +1990,31 @@ def test_a_field_typed_receiver_reads_the_field_type_from_its_declaring_type_sco
     assert ("a.struct.cfg.method.go()", "c.struct.child.method.load()") in calls
     assert ("a.struct.cfg.method.go()", "b.struct.child.method.load()") not in calls
     assert ("a.struct.cfg.method.by_param(child)", "b.struct.child.method.load()") in calls
+
+
+def test_a_self_field_receiver_shadowed_by_a_parameter_reads_the_field_type_where_its_struct_declares_it():
+    # The parameter `child` shadows the field's name and both write `Child`: `self.child.load()` still
+    # reads `Child` where `a::Cfg` declares it (`c`'s), the bare `child.load()` where the method does (`b`'s).
+    _nodes_, edges = _resolve({
+        "src/lib.rs": "pub mod a; pub mod b; pub mod c;\n",
+        "src/a.rs": "use crate::c::Child; pub struct Cfg { pub child: Child }\n",
+        "src/b.rs": (
+            "pub struct Child; impl Child { pub fn load(&self) {} }\n"
+            "impl crate::a::Cfg {\n"
+            "    pub fn both(&self, child: Child) {\n"
+            "        self.child.load();\n"
+            "        child.load();\n"
+            "    }\n"
+            "}\n"
+        ),
+        "src/c.rs": "pub struct Child; impl Child { pub fn load(&self) {} }\n",
+    })
+    calls = _edges(edges, "CALLS")
+    caller = "a.struct.cfg.method.both(child)"
+    assert {to: props["lines"] for (fr, to), props in calls.items() if fr == caller} == {
+        "c.struct.child.method.load()": [4],
+        "b.struct.child.method.load()": [5],
+    }
 
 
 def test_a_qualified_trait_path_binds_implements_and_extends_to_the_trait_it_names():
