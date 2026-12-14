@@ -208,6 +208,25 @@ def test_a_local_binding_shadows_a_package_var():
     assert ("bus.func.Uses()", "extern://go/net/http.Client.Do") in calls
 
 
+def test_a_local_type_shadows_a_package_var():
+    # Copilot/CodeRabbit #821: a local `type c = ...` names a type, not the package var `c`, so
+    # `c.Lock(...)` (a method expression) must not resolve through `var c *sync.Mutex`.
+    _, edges = _resolve({
+        "bus/bus.go": (
+            "package bus\n"
+            'import "sync"\n'
+            "var c *sync.Mutex\n"
+            "type Other struct{}\n"
+            "func (Other) Lock() {}\n"
+            "func Run() { type c = Other; c.Lock(c{}) }\n"
+            "func Uses() { c.Unlock() }\n"
+        ),
+    })
+    calls = _edges(edges, "CALLS")
+    assert not any(t == "extern://go/sync.Mutex.Lock" for (_f, t) in calls)
+    assert ("bus.func.Uses()", "extern://go/sync.Mutex.Unlock") in calls
+
+
 def test_a_package_var_beats_a_same_named_field():
     # Copilot #821: a bare `mu` in a method is the package var; Go has no implicit field access.
     _, edges = _resolve({

@@ -498,6 +498,8 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             if name and name != "_":
                 cur_types.add(name)
                 cur_values.discard(name)
+                if bound is not None:  # a local type shadows a package var / import too (RawFunction.local_values)
+                    bound.add(name)
 
         def lhs_identifiers(lhs) -> list[str]:
             if lhs is None:

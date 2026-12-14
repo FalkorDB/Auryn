@@ -820,7 +820,7 @@ def _member_types(f: _Func) -> dict:
     func's own file, and (for a method) the receiver struct's fields.
 
     A package var is used only when no binding of the function shadows its name (`rfn.local_values`:
-    locals, named results, nested-literal params -- an untyped `c := mk()` must not inherit `var c
+    locals, named results, nested-literal params, local types -- an untyped `c := mk()` must not inherit `var c
     *http.Client`'s type), and it ranks ABOVE fields: a bare `mu` in a method is the package var,
     never the receiver's field `mu` (Go has no implicit field access). A var declared in a sibling
     file of the package is not used: an incremental resync re-parses only the files it re-emits, so a

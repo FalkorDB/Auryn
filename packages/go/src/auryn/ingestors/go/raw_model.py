@@ -113,11 +113,11 @@ class RawFunction:
     local_vars: dict = field(default_factory=dict)  # name -> owner type for `x := new(T)`/`&T{}`/`T{}`;
     # lets resolution type a local-var receiver (e.g. an HTTP handler ref `svc.H` where `svc := new(S)`)
     local_values: frozenset = frozenset()
-    """Every value name this body binds (its receiver, parameters, results, `:=`/`var` locals, range and
-    nested-literal parameters), function-wide. A selector call whose operand is one of them is a call on
-    a value, never through an imported package of the same name (`yaml := load(); yaml.Decode()`), so
-    resolution.py never dispatches it as `pkg.Func` -- function-wide is conservative: no edge, never a
-    wrong one."""
+    """Every name this body binds (its receiver, parameters, results, `:=`/`var` locals, range and
+    nested-literal parameters, and local `type` declarations), function-wide. A selector call whose
+    operand is one of them is never a call through an imported package of the same name (`yaml := load();
+    yaml.Decode()`) nor on a same-named package-level var (`type c = T; c.M(c{})`), so resolution.py
+    dispatches it as neither -- function-wide is conservative: no edge, never a wrong one."""
     call_sites: list[tuple[str, int]] = field(default_factory=list)
     """(callee simple name, callee-identifier 1-based line) for EVERY syntactic call in this body -- the
     deep (SCIP) pass's line-precise call-site gate (`CallableLocation.called_sites`). UNLIKE `calls`, this
