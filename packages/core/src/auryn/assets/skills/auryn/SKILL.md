@@ -38,7 +38,8 @@ X", "what does this endpoint/handler do end to end", "list the public API / entr
      `edge_types=["CALLS"]` for a pure call chain). It searches up to `max_depth` hops (default 8,
      limit 10), from `from_id` to `to_id` only unless `directed=false`: raise `max_depth` for a long
      chain, and report `found: false` as "no path within N hops" in the direction and edge types
-     searched, not "no path".
+     searched, not "no path". If the answer also has `stopped_at_limit: true`, the search ran out of
+     budget first: say it stopped before completing, not that no path exists.
 3. **HYDRATE ids.** **`get_entities([ids], fields?)`** — the full records (or just the `fields`
    you name) for a list of ids. Omit `fields` for the whole node incl. source.
 4. **AGGREGATE or anything bespoke.** **`run_cypher(query)`** — call **`get_schema()`** first for
