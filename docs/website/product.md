@@ -26,7 +26,7 @@ over MCP.
   become edges you can traverse.
 - **Community** — a cluster the graph detects automatically; it usually corresponds to a real subsystem
   (a module, a feature area). The viewer can colour and name them.
-- **Provenance / confidence** — call and inheritance edges are tagged by how they were derived, e.g.
+- **Provenance / confidence** — call edges (and inheritance edges, where the ingestor resolves them) are tagged by how they were derived, e.g.
   `resolved` (a real analyzer confirmed it), `inferred` (a best-effort guess), `name` (a name match from
   the fast pass), or `external` (a symbol outside the repo). Types are similarly
   `annotated` / `inferred` / `unresolved`. Grounded answers over confident-sounding ones.
@@ -39,8 +39,8 @@ over MCP.
 
 ## How it works
 
-1. **Extract.** Language-specific ingestors parse your code. A fast tree-sitter pass gets structure with
-   no build step; a deeper pass adds real semantics where an analyzer exists (Roslyn for C#, Jedi for
+1. **Extract.** Language-specific ingestors parse your code. A fast pass gets structure with no build step
+   (tree-sitter; Python's `ast`, Lean's line scanner); a deeper pass adds real semantics where an analyzer exists (Roslyn for C#, Jedi for
    Python, rust-analyzer and SCIP indexers for Rust/TypeScript/Go/Java/C++, `lake` for Lean, an ANTLR
    grammar for PL/SQL; Java, C++ and Lean only when opted in via `AURYN_SCIP_JAVA`, `AURYN_SCIP_CLANG`,
    `AURYN_LEAN_LAKE`). Auto-detects every supported language in one pass.

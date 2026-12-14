@@ -105,7 +105,7 @@ not executed. Invalid escape sequences in otherwise parseable Python files produ
 ### `ingest repo <repo_uri>`
 Like `ingest dir` but for a git repository — a remote URI is `git clone`d into the current
 directory first. Same `--project-name/--solution-name/--trigger/--include-*/--exclude-*/--deep/--workers`
-options, plus `--ref` (branch/tag/commit; default: the repo's default branch). A local path is
+options, plus `--ref` (branch/tag/commit; default: the repo's default branch, or for a local path the branch it has checked out). A local path is
 ingested at that ref, so `--deep async` runs inline.
 
 ### `quickstart [<path>]`
@@ -220,9 +220,10 @@ placeholders rather than vanish — ADR 0004.)
 After an upgrade that changes the graph schema for a language (1.0.0 did for Rust), the first
 `ingest` or `sync` on the configured backend names each graph that needs rebuilding, once (a
 `--host` DB is checked only until then). Auryn never deletes or rebuilds a graph by itself: `forget`
-the repo (same connection flags; `--project <name>` in a shared graph), then ingest it again with
-the same `--graph-name`, `--project-name`, `--trigger`, `--include-deps` and filters — `forget` drops
-the repo's registration, so none of them carry over.
+the repo (same connection flags; `--project <name>` in a shared graph; this drops its embeddings too,
+which the re-ingest rebuilds unless embedding is off), then ingest it again with the same
+`--graph-name`, `--project-name`, `--solution-name`, `--trigger`, `--include-deps` and filters —
+`forget` drops the repo's registration, so none of them carry over.
 
 ### `stats`
 How an agent is using the code graph: MCP tool-call counts by operation, error rate, and result
