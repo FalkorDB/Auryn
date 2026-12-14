@@ -63,15 +63,16 @@ def do_install(
 
 
 def do_uninstall(*, purge: bool = False, force: bool = False, adapters=None) -> Config:
-    """Reverse an install: stop the local server, deregister every recorded agent, then either
-    clear the manifest (keep data) or purge ``~/.auryn`` entirely. An agent that can't be
-    deregistered stays in the manifest -- and the home dir with it -- to retry from; `force`
+    """Reverse an install: stop the background daemons and the local server, deregister every
+    recorded agent, then either clear the manifest (keep data) or purge ``~/.auryn`` entirely. An
+    agent that can't be deregistered stays in the manifest -- and the home dir with it -- to retry from; `force`
     forgets it all the same (the way out when its CLI is gone for good). Returns the prior Config
     with ``agents`` narrowed to those deregistered (so the caller can report what was removed)."""
     from auryn.core import hooks
-    from auryn.core.server_manager import stop_server
+    from auryn.core.server_manager import stop_background_daemons, stop_server
 
     prior = load_config()
+    stop_background_daemons()  # first: a daemon left running would start the server again
     stop_server()
 
     by_name = {a.name: a for a in (default_adapters() if adapters is None else adapters)}

@@ -554,15 +554,13 @@ def stop() -> None:
 
     The background deepen and embed daemons stop first: they reconnect through ensure_server(),
     so one left running would start the local FalkorDB again for its next queued request."""
-    from auryn.core.deepen.daemon import stop_deepen_daemon
-    from auryn.core.embeddings.daemon import stop_embed_daemon
-    from auryn.core.server_manager import stop_server
+    from auryn.core.server_manager import stop_background_daemons, stop_server
 
-    # Deepen before embed: a deep pass re-runs the ingest, which queues an embed request.
-    if stop_deepen_daemon():
-        click.echo("Stopped the background deepen daemon.")
-    if stop_embed_daemon():
-        click.echo("Stopped the background embed daemon.")
+    for name, exited in stop_background_daemons():
+        click.echo(
+            f"Stopped the background {name} daemon." if exited
+            else f"Asked the background {name} daemon to stop; it exits after its current request."
+        )
     click.echo("Stopped the local FalkorDB." if stop_server() else "No local FalkorDB running.")
 
 

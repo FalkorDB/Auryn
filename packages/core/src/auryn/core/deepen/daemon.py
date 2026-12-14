@@ -47,6 +47,7 @@ from auryn.core.home import (
     deepen_log_path,
     deepen_pid_path,
     deepen_requests_dir,
+    holds_lock_file,
 )
 
 logger = logging.getLogger(__name__)
@@ -61,6 +62,9 @@ _POLL_SECONDS = float(os.environ.get("AURYN_DEEPEN_DAEMON_POLL", "") or 2.0)
 
 _IDLE_GRACE_SECONDS = float(os.environ.get("AURYN_DEEPEN_DAEMON_IDLE", "") or 60.0)
 """How long the queue must stay empty before the daemon self-terminates (the no-orphan guard)."""
+
+_STOP_WAIT_SECONDS = 5.0
+"""How long `stop_*_daemon()` waits for the daemon to exit after SIGTERM."""
 
 _MAX_ATTEMPTS = 3
 """Per-repo deepen attempts before a request is dropped -- rides out a transient blip without
@@ -164,7 +168,10 @@ def ensure_deepen_daemon() -> bool:
 
 def stop_deepen_daemon() -> bool:
     """Signal a running deepen daemon to stop (it also idle-exits on its own). Returns False if nothing
-    was running. `auryn stop` calls it before stopping the local FalkorDB."""
+    was running. Waits up to `_STOP_WAIT_SECONDS`; a daemon in the middle of a
+    request finishes it first and keeps its pidfile, so `is_daemon_running()` afterwards says
+    whether it is gone yet. `auryn stop` calls it via
+    `server_manager.stop_background_daemons()`."""
     pid = _read_pid()
     if not _pid_alive(pid):
         with contextlib.suppress(OSError):
@@ -172,11 +179,12 @@ def stop_deepen_daemon() -> bool:
         return False
     with contextlib.suppress(ProcessLookupError):
         os.kill(pid, signal.SIGTERM)
-    deadline = time.monotonic() + 5.0
+    deadline = time.monotonic() + _STOP_WAIT_SECONDS
     while time.monotonic() < deadline and _pid_alive(pid):
         time.sleep(0.05)
-    with contextlib.suppress(OSError):
-        deepen_pid_path().unlink()
+    if not _pid_alive(pid):  # one still finishing its current request keeps its pidfile until it exits
+        with contextlib.suppress(OSError):
+            deepen_pid_path().unlink()
     return True
 
 
@@ -224,18 +232,6 @@ def _install_signal_handlers() -> dict:
     return stop
 
 
-def _holds_lock_file(lock_file) -> bool:
-    """Whether `lock_file` is still the file at `deepen_lock_path()`. Wiping AURYN_HOME under a live
-    daemon deletes it, and the next ingest then locks a new file and starts a second daemon on the
-    same queue -- so a daemon whose lock file is gone or replaced no longer owns the queue."""
-    try:
-        on_disk = os.stat(deepen_lock_path())
-    except OSError:
-        return False
-    held = os.fstat(lock_file.fileno())
-    return (on_disk.st_dev, on_disk.st_ino) == (held.st_dev, held.st_ino)
-
-
 def _recover_inflight() -> None:
     """Reclaim requests a previous daemon crashed mid-deepen on. `_process_request` claims a request by
     renaming `<g>.json` -> `<g>.inflight`; if the daemon then dies, the drain loop (which scans only
@@ -250,7 +246,7 @@ def _drain_loop(stop: dict, lock_file=None) -> None:
     def done() -> bool:
         if stop["flag"]:
             return True
-        if lock_file is not None and not _holds_lock_file(lock_file):
+        if lock_file is not None and not holds_lock_file(lock_file, deepen_lock_path()):
             logger.warning("Deepen daemon lock file %s was removed or replaced; exiting", deepen_lock_path())
             return True
         return False

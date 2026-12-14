@@ -197,6 +197,7 @@ All notable changes to Auryn are documented here. The format is based on
   `mcp__auryn__*` after `auryn install` and `mcp__plugin_auryn_auryn__*` from the plugin.
 
 ### Fixed
+- **`auryn stop` and `uninstall` stop the background deepen and embed daemons, and a wiped `AURYN_HOME` no longer starts a second one.** Both daemons reconnect through `ensure_server()`, so one left running started the local FalkorDB again for its next queued request; they now stop first (deepen, then embed, then the server), and a daemon still finishing a request is reported as such rather than as stopped. Deleting `AURYN_HOME` under a live daemon deleted its lock file, so the next ingest started a second daemon on the same queue (two embed passes over one graph); a daemon now exits at its next poll once the file at its lock path is gone or replaced, leaving the new daemon's pidfile alone.
 - **No false "schema changed" warning on a fresh machine.** A shared graph now carries the
   schema version it was built under, and an ingest warns only when *that graph* is older,
   naming it. Before, the check used the machine's own stamp, so every fresh CI runner warned

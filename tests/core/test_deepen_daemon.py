@@ -278,16 +278,6 @@ def test_run_deepen_daemon_is_single_flight():
         held.close()
 
 
-def test_holds_lock_file_until_it_is_removed_or_replaced():
-    deepen_lock_path().parent.mkdir(parents=True, exist_ok=True)
-    with open(deepen_lock_path(), "w") as held:
-        assert daemon._holds_lock_file(held)
-        deepen_lock_path().unlink()
-        assert not daemon._holds_lock_file(held)
-        deepen_lock_path().write_text("")  # a new file at the same path: another daemon's lock
-        assert not daemon._holds_lock_file(held)
-
-
 @pytest.mark.skipif(fcntl is None, reason="POSIX fcntl required for the run-lock")
 def test_run_deepen_daemon_exits_when_a_second_daemon_takes_its_lock_path(monkeypatch, tmp_path):
     """Regression: wiping AURYN_HOME under a live daemon deleted its lock file, so the next ingest
