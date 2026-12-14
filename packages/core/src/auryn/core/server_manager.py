@@ -291,7 +291,8 @@ def run_server(port: int | None = None, db_path: str | None = None) -> None:
                         _write_server_info(port, db, pid, starting=True)
                 return
 
-    threading.Thread(target=_publish_redis_pid, name="auryn-serve-pid", daemon=True).start()
+    publisher = threading.Thread(target=_publish_redis_pid, name="auryn-serve-pid", daemon=True)
+    publisher.start()
 
     # falkordb-lite is the optional `embedded` extra; open_embedded auto-installs it on demand
     # (opt-out), same policy as the live-DB drivers -- a remote-only machine never needs it.
@@ -311,6 +312,7 @@ def run_server(port: int | None = None, db_path: str | None = None) -> None:
         # Block until asked to stop. sigwait (with the signals masked) is race-free -- unlike a
         # handler + signal.pause(), a SIGTERM that arrives "between" checks can't be missed.
         stop_signals = {signal.SIGTERM, signal.SIGINT}
+        publisher.join(1.0)  # ready is set: it exits within one poll; no unmasked thread outlives the mask
         signal.pthread_sigmask(signal.SIG_BLOCK, stop_signals)
         signal.sigwait(list(stop_signals))
     finally:
