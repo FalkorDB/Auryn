@@ -1012,8 +1012,8 @@ def coverage_ingest(pytest_json, manifest, go_profiles, lcov, test_list, order_c
     if test_list:
         ids = []
         for one in test_list:
-            ids += test_impact.read_test_list(click.get_text_stream("stdin").read() if one == "-" else open(one).read(),
-                                              str(root))
+            with click.open_file(one) as fh:  # '-': stdin
+                ids += test_impact.read_test_list(fh.read(), str(root))
         mrep = test_impact.mark_tests(graph, ids, str(root))
         click.echo(f"{mrep.marked} test functions marked from the runner's list; {len(mrep.unmarked)} no longer "
                    f"listed, unmarked" + (f"; {len(mrep.unresolved)} with no function in the graph "
@@ -1082,8 +1082,11 @@ def coverage_collect(path, graph_name, dry_run, only, jobs, tests_from, host, po
             click.echo(click.style(f"error: {e}", fg="red"), err=True)
         raise click.ClickException("coverage not ingested: fix the errors above (wrong coverage is worse than none)")
     _, graph = _repo_graph(str(root), graph_name, host, port, username, password, ssl)
-    mrep = test_impact.mark_tests(graph, res.listed, str(root))
-    rep = test_impact.ingest_coverage(graph, res.coverage, failed=res.failed, everywhere=res.everywhere)
+    # --runner: the other runners' tests are missing from the list, not gone; and --tests or
+    # --runner: the coverage is only part of the suite's
+    mrep = test_impact.mark_tests(graph, res.listed, str(root), unmark=not only)
+    rep = test_impact.ingest_coverage(graph, res.coverage, failed=res.failed, everywhere=res.everywhere,
+                                      complete=not only and tests is None)
     click.echo(f"{len(res.listed)} tests listed, {len(res.coverage)} ran, {len(res.failed)} failed; "
                f"{rep.nodes} test functions, {rep.edges} COVERS edges; {len(mrep.unmarked)} tests no longer listed"
                + (f"; {len(rep.unresolved)} not found in the graph (e.g. {rep.unresolved[0]})" if rep.unresolved else ""))
@@ -1171,7 +1174,8 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
     new_rev = head if (base and head) else ("" if staged else None)
     listed = None
     for one in test_list:
-        listing = click.get_text_stream("stdin").read() if one == "-" else open(one).read()
+        with click.open_file(one) as fh:  # '-': stdin
+            listing = fh.read()
         ids = test_impact.read_test_list(listing, str(root), test_list_format)
         if not ids:
             raise click.ClickException(f"--test-list {one} names no tests (format {test_list_format})")
@@ -1229,18 +1233,30 @@ def graph_copy(source, target, expire, replace, host, port, username, password, 
     """Copy graph SOURCE to TARGET (GRAPH.COPY: atomic, a consistent snapshot), recording on the copy
     where it came from and at which commit (`auryn graph info`). Then move the copy to the branch's
     commit with `auryn sync` (delta sync)."""
+    import uuid
+
+    if source == target:  # --replace would delete the very graph it copies
+        raise click.ClickException("SOURCE and TARGET are the same graph")
     client = connect_client(_resolve_connection(host, port, username, password, ssl))
     names = client.list_graphs()
     if source not in names:
         raise click.ClickException(f"no graph {source!r}")
-    if target in names:
-        if not replace:
-            raise click.ClickException(f"graph {target!r} exists (--replace to overwrite it)")
-        client.select_graph(target).delete()
-    client.connection.execute_command("GRAPH.COPY", source, target)
-    g = client.select_graph(target)
-    rows = g.query("MATCH (p:Project) SET p._copied_from = $src, p._copied_from_sha = p.commit_sha "
-                   "RETURN p.commit_sha", {"src": source}).result_set
+    if target in names and not replace:
+        raise click.ClickException(f"graph {target!r} exists (--replace to overwrite it)")
+    # Replacing: copy beside TARGET and rename over it once the copy is whole -- a failed copy
+    # leaves TARGET as it was, never deleted with nothing in its place.
+    dest = f"{target}.auryn-copy-{uuid.uuid4().hex[:8]}" if target in names else target
+    try:
+        client.connection.execute_command("GRAPH.COPY", source, dest)
+        g = client.select_graph(dest)
+        rows = g.query("MATCH (p:Project) SET p._copied_from = $src, p._copied_from_sha = p.commit_sha "
+                       "RETURN p.commit_sha", {"src": source}).result_set
+        if dest != target:
+            client.connection.execute_command("RENAME", dest, target)
+    except Exception:
+        if dest != target and dest in client.list_graphs():
+            client.select_graph(dest).delete()
+        raise
     if expire:
         client.connection.execute_command("EXPIRE", target, _seconds(expire))
     click.echo(f"copied {source} -> {target} at {', '.join(sorted({str(r[0]) for r in rows})) or '?'}"

@@ -595,6 +595,13 @@ def test_the_runners_list_marks_tests_in_the_graph(graph, tmp_path):
                                    "pkg/tests/test_lib.py::TestShapes::test_perimeter"], str(root))
     sel = test_impact.select_tests(graph, {"pkg/tests/test_lib.py": [(10, 10)]})
     assert list(sel.tests) == ["pkg/tests/test_lib.py::TestShapes::test_perimeter"]
+    # the list of only some runners (`coverage collect --runner`): the others' tests stay tests
+    test_impact.ingest_coverage(graph, COVERAGE)
+    rep = test_impact.mark_tests(graph, ["pkg/tests/test_lib.py::test_area"], str(root), unmark=False)
+    assert (rep.marked, rep.unmarked) == (1, [])
+    assert sorted(graph.query("MATCH (t) WHERE t.is_test = true RETURN t.name").result_set) == [
+        ["test_area"], ["test_perimeter"]]
+    assert ["test_perimeter", "perimeter"] in _covers(graph)
 
 
 def test_a_renamed_or_deleted_test_is_reported_with_the_code_it_leaves_untested(graph, tmp_path):
@@ -625,7 +632,14 @@ def test_a_renamed_or_deleted_test_is_reported_with_the_code_it_leaves_untested(
     # the stamp outlives another resync, and goes once coverage is ingested again
     _ingest(graph, root)
     assert list(test_impact.select_tests(graph, {}).removed_tests) == ["pkg/tests/test_lib.py::test_area_renamed"]
+    # part of the suite's coverage (`coverage collect --tests`): only the functions it ran stop
+    # waiting -- helper, which no test ran here, is still reported
     test_impact.ingest_coverage(graph, {"pkg/tests/test_lib.py::test_area_v2": {"pkg/lib.py": {6}}})
+    removed = test_impact.select_tests(graph, {}).removed_tests
+    assert [(r, [f.rsplit(".", 1)[-1] for f in fs]) for r, fs in removed.items()] == [
+        ("pkg/tests/test_lib.py::test_area_renamed", ["helper(x)"])]
+    # the whole suite's: all of them
+    test_impact.ingest_coverage(graph, {"pkg/tests/test_lib.py::test_area_v2": {"pkg/lib.py": {6}}}, complete=True)
     assert test_impact.select_tests(graph, {}).removed_tests == {}
     # deleted: its id is gone from what runs, and reported
     tests.write_text(tests.read_text().split("class TestShapes")[0])
@@ -699,6 +713,10 @@ def test_one_lcov_file_with_test_names(tmp_path):
     assert test_impact.read_lcov_tests(str(f), str(tmp_path)) == {"t::one": {"a.py": {1}}, "t::two": {"a.py": {3}}}
     f.write_text("TN:\nSF:a.py\nDA:1,1\nend_of_record\n")
     with pytest.raises(ValueError):
+        test_impact.read_lcov_tests(str(f), str(tmp_path))
+    # beside named records too: what the unnamed one ran would be missing from some test
+    f.write_text("TN:t::one\nSF:a.py\nDA:1,1\nend_of_record\nTN:\nSF:a.py\nDA:3,1\nend_of_record\n")
+    with pytest.raises(ValueError, match="1 LCOV records carry no test name"):
         test_impact.read_lcov_tests(str(f), str(tmp_path))
 
 

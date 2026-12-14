@@ -496,3 +496,101 @@ def test_pytest_import_time_code_belongs_to_the_modules_tests(tmp_path, jobs):
     # pkg.reg's import-time code is every test's, kept once rather than in each test (first
     # imported under test_a.py, so all it ran then counts for every test: more, never less)
     assert 2 in out.everywhere["pkg/reg.py"] and 2 not in b.get("pkg/reg.py", set())
+
+
+def test_pytest_collection_errors_are_an_error_not_a_shorter_list(tmp_path):
+    """A test module that fails to import drops its tests from `--collect-only`: the rest of the
+    list is not the suite. (Without --continue-on-collection-errors the run itself breaks too; with
+    it, the run exits 1 like a run with failed tests.)"""
+    _write(tmp_path, {
+        "pytest.ini": "[pytest]\naddopts = --continue-on-collection-errors\n",
+        "tests/test_ok.py": "def test_one():\n    pass\n",
+        "tests/test_broken.py": "import no_such_module\n\n\ndef test_two():\n    pass\n",
+    })
+    runner = test_collect.Runner(name="pytest", kind="pytest", root="", command=sys.executable, jobs=1)
+    out = test_collect.Collected()
+    with pytest.raises(ValueError, match="collect-only exited with code 1"):
+        test_collect._pytest(str(tmp_path), runner, out, False, lambda m: None)
+    assert out.listed == []
+
+
+def test_nested_pytest_import_time_code_is_every_tests(tmp_path):
+    """A pytest root below the repository's: what every test depends on still reaches `everywhere`,
+    under repository-relative paths."""
+    pytest.importorskip("pytest_cov")
+    _write(tmp_path, {
+        "sub/pytest.ini": "[pytest]\n",
+        "sub/pkg/__init__.py": "",
+        "sub/pkg/reg.py": "def register():\n    return 3\n\n\nREG = register()\n",
+        "sub/tests/test_a.py": "import pkg.reg\n\n\ndef test_a():\n    pass\n",
+    })
+    out = test_collect.collect(str(tmp_path), jobs=1)
+    assert out.errors == []
+    assert 2 in out.everywhere["sub/pkg/reg.py"]
+
+
+def test_command_runner_list_failure_is_an_error(tmp_path):
+    _write(tmp_path, {
+        "run_one.sh": "#!/bin/sh\nprintf 'SF:lib.py\\nDA:1,1\\nend_of_record\\n' > \"$2\"\n",
+        "lib.py": "a = 1\n",
+        ".auryn/tests.toml": """\
+            [[runner]]
+            name = "custom"
+            list = "printf 't1\\\\n'; exit 3"
+            run = "sh run_one.sh {id} {coverage_out}"
+        """,
+    })
+    res = test_collect.collect(str(tmp_path))
+    assert len(res.errors) == 1 and "list command exited with code 3" in res.errors[0]
+    assert res.coverage == {}
+
+
+def test_command_runner_passing_without_coverage_is_an_error(tmp_path):
+    """A test that passes but writes no {coverage_out} is a broken `run`, not a test that ran
+    nothing: empty coverage would replace what it covered. A failed one is still recorded failed."""
+    _write(tmp_path, {
+        "lib.py": "a = 1\n",
+        ".auryn/tests.toml": """\
+            [[runner]]
+            name = "custom"
+            list = "printf 't1\\\\nt2\\\\n'"
+            run = "[ {id} = t1 ]"
+        """,
+    })
+    res = test_collect.collect(str(tmp_path))
+    assert len(res.errors) == 1 and "1 tests passed but wrote no {coverage_out} (e.g. t1)" in res.errors[0]
+    assert res.coverage == {"t2": {}} and res.failed == ["t2"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="fakes the test binary with a shell script")
+@pytest.mark.parametrize("profdata, llvm_cov, wrote, error", [
+    ("false", "true", True, "llvm-profdata merge failed"),
+    ("true", "false", True, "llvm-cov export failed"),
+    ("true", "true", False, "passed but wrote no coverage profile"),
+])
+def test_cargo_coverage_that_cannot_be_read_is_an_error(monkeypatch, tmp_path, profdata, llvm_cov, wrote, error):
+    """llvm-profdata or llvm-cov failing, or a passing test with no profile, leaves no coverage:
+    an error, not a test that ran nothing."""
+    import json as _json
+    import subprocess
+
+    from auryn.core import test_collect as tc
+
+    exe = tmp_path / "lib-0123abcd"
+    touch = 'touch "$(dirname "$LLVM_PROFILE_FILE")/x.profraw"\n' if wrote else ""
+    exe.write_text('#!/bin/sh\nif [ "$1" = --list ]; then echo "t: test"; exit 0; fi\n' + touch)
+    exe.chmod(0o755)
+    msg = {"reason": "compiler-artifact", "executable": str(exe), "profile": {"test": True},
+           "target": {"src_path": str(tmp_path / "src" / "lib.rs")}, "manifest_path": str(tmp_path / "Cargo.toml")}
+    real = tc._sh
+
+    def fake(cmd, cwd, env, timeout=None):
+        if cmd[:2] == ["cargo", "test"]:
+            return subprocess.CompletedProcess(cmd, 0, _json.dumps(msg) + "\n", "")
+        return real(cmd, cwd, env, timeout)
+
+    monkeypatch.setattr(tc, "_sh", fake)
+    monkeypatch.setattr(tc, "_llvm_tool", lambda name, *a: profdata if name == "llvm-profdata" else llvm_cov)
+    with pytest.raises(ValueError, match=error):
+        tc._cargo(str(tmp_path), tc.Runner(name="cargo", kind="cargo", root="", jobs=1), tc.Collected(), False,
+                  lambda *_: None)

@@ -202,7 +202,8 @@ placeholders rather than vanish — ADR 0004.)
 Whole graphs on the backend, for a CI job that gives each branch or pull request a graph of its own.
 `AURYN_GRAPH=<name>` pins every other command to one graph, so a job never reaches another.
 - `graph copy SRC DST [--expire 7d] [--replace]` — an atomic snapshot of `SRC`, recording on the
-  copy where it came from and at which commit. Move it to the branch's commit afterwards
+  copy where it came from and at which commit. With `--replace`, the copy is made beside `DST` and
+  renamed over it, so a failed copy leaves `DST` as it was. Move it to the branch's commit afterwards
   (`ingest repo . --ref SHA`: a delta sync).
 - `graph rename SRC DST [--replace]` — atomic; drops any expiry. Publish a graph updated on the side:
   copy it to a staging graph, update that, then rename it over the original, so a reader never
@@ -298,8 +299,10 @@ configuration or a top-level `conftest.py`; one run with per-test contexts), **G
 package; test binaries built once with `-C instrument-coverage` in `target/auryn-cov`, each test run
 alone and exported as LCOV; needs `rustup component add llvm-tools`). Tests run in parallel
 (`--jobs`, default the CPU count). `--dry-run` shows the runners and commands and runs nothing;
-`--runner NAME` runs only that one. Nothing is ingested when a configured runner lists no tests or
-most of a runner's tests fail: that is the wrong environment, and wrong coverage is worse than none.
+`--runner NAME` runs only that one (the other runners' tests keep their marks). Nothing is ingested
+when a runner's list command fails, a configured runner lists no tests, a test passes without
+writing its coverage, or most of a runner's tests fail: that is the wrong environment, and wrong
+coverage is worse than none.
 
 `.auryn/tests.toml` names the runners itself, for harnesses no build file reveals:
 

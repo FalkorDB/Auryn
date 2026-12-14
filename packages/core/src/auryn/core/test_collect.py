@@ -424,9 +424,10 @@ def _first_imports(prefix: str, cwd: str) -> dict[str, set[str]]:
     for f in os.listdir(folder):
         if not f.startswith(base + "."):
             continue
-        for line in open(os.path.join(folder, f)):
-            rec = json.loads(line)
-            out[rec["module"]] |= {p[len(root):] for p in rec["new"] if p.startswith(root)}
+        with open(os.path.join(folder, f)) as fh:
+            for line in fh:
+                rec = json.loads(line)
+                out[rec["module"]] |= {p[len(root):] for p in rec["new"] if p.startswith(root)}
     return out
 
 
@@ -446,6 +447,8 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         run = run_cmd(junit)
         env = _env(r, {"COVERAGE_FILE": data, "PYTHONDONTWRITEBYTECODE": "1"})  # leave the tree clean
         lst = _sh(listing, cwd, env, r.timeout)
+        if lst.returncode not in (0, 5):  # 5: no tests; else collection broke (an import error): the list is partial
+            raise ValueError(f"pytest --collect-only exited with code {lst.returncode}: {_tail(lst.stdout + lst.stderr)}")
         ids = test_impact.read_test_list(lst.stdout, cwd, "pytest")
         out.listed += [_prefix(r.root, i) for i in ids]
         if r.subset:  # the asked-for tests that pytest lists
@@ -515,7 +518,8 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         imports, first = importing.result()
         every: dict[str, set[int]] = {}
         cov = _rebase(test_impact.read_pytest_json(js, cwd, imports, first, every), r.root)
-        for p, ls in _rebase({"": every}, r.root).get("", {}).items() if r.root else every.items():
+        # its one entry, whatever key the root gave it (`""` becomes `<root>/`), its paths rebased
+        for p, ls in next(iter(_rebase({"": every}, r.root).values())).items():
             out.everywhere.setdefault(p, set()).update(ls)
         if ids and not cov:  # pytest ran, but none of the tests it listed: an error, not "no coverage"
             raise ValueError(f"pytest listed {len(ids)} tests but recorded none running: {_tail(res.stdout + res.stderr)}")
@@ -785,10 +789,17 @@ def _cargo(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                 ok = False
             raws = [os.path.join(d, f) for f in os.listdir(d) if f.endswith(".profraw")]
             if not raws:
+                if ok:  # it passed but wrote no profile: empty coverage would replace what it covered
+                    raise ValueError(f"{rid} passed but wrote no coverage profile")
                 return rid, {}, ok
             merged = os.path.join(d, "t.profdata")
-            _sh([profdata, "merge", "-sparse", *raws, "-o", merged], d, env, r.timeout)
+            # either step failing leaves no coverage: an error, not a test that ran nothing
+            merge = _sh([profdata, "merge", "-sparse", *raws, "-o", merged], d, env, r.timeout)
+            if merge.returncode != 0:
+                raise ValueError(f"llvm-profdata merge failed for {rid}: {_tail(merge.stderr or merge.stdout)}")
             lcov = _sh([llvm_cov, "export", "-format=lcov", f"-instr-profile={merged}", exe], d, env, r.timeout)
+            if lcov.returncode != 0:
+                raise ValueError(f"llvm-cov export failed for {rid}: {_tail(lcov.stderr)}")
             f = os.path.join(d, "t.info")
             with open(f, "w") as fh:
                 fh.write(lcov.stdout)
@@ -812,6 +823,8 @@ def _command(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
     if dry:
         return
     lst = _sh(r.list, cwd, _env(r), r.timeout)
+    if lst.returncode != 0:  # what it printed may be part of the list
+        raise ValueError(f"the list command exited with code {lst.returncode}: {_tail(lst.stderr or lst.stdout)}")
     ids = test_impact.read_test_list(lst.stdout, cwd, "ids")
     out.listed += [_prefix(r.root, i) for i in ids]
     ids = [i for i in ids if r.want(_prefix(r.root, i))]
@@ -827,14 +840,21 @@ def _command(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                 ok = _sh(cmd, cwd, _env(r, {"TMPDIR": tmp}), r.timeout).returncode == 0
             except subprocess.TimeoutExpired:
                 ok = False
-            cov = test_impact.read_coverage_file(f, paths) if os.path.exists(f) else {}
-            return rid, cov, ok
+            if not os.path.exists(f):  # failed: added to nothing (still marked failed); passed: a broken `run`
+                return rid, {} if not ok else None, ok
+            return rid, test_impact.read_coverage_file(f, paths), ok
 
         failed = 0
+        missing = []
         for rid, cov, ok in _parallel(one, list(enumerate(ids)), r.jobs, log):
             full = _prefix(r.root, rid)
-            out.coverage[full] = {_prefix(r.root, p): ls for p, ls in cov.items()}
+            if cov is None:
+                missing.append(full)
+            else:
+                out.coverage[full] = {_prefix(r.root, p): ls for p, ls in cov.items()}
             if not ok:
                 out.failed.append(full)
                 failed += 1
+    if missing:  # empty coverage would replace what these tests covered
+        out.errors.append(f"{r.name}: {len(missing)} tests passed but wrote no {{coverage_out}} (e.g. {missing[0]})")
     _check_runs(r, len(ids), failed, out)

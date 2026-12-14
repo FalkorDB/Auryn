@@ -337,14 +337,18 @@ class IngestReport:
 
 def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
                     source_root: str | None = None, failed: Iterable[str] = (),
-                    everywhere: dict[str, Iterable[int]] | None = None) -> IngestReport:
+                    everywhere: dict[str, Iterable[int]] | None = None, complete: bool = False) -> IngestReport:
     """Record per-test coverage: {runner_id: {repo-relative path: executed lines}}. Each test node
     gets `is_test` and its runner ids, and its COVERS edges are replaced by what this coverage
     shows -- unless the node also stands for runner ids absent here (an inherited test method
     pytest runs once per subclass), whose edges are kept and added to.
 
     `everywhere` ({path: lines}): code every test depends on (run at import, outside any test).
-    Its functions are flagged like code that runs once per process: a change to one runs every test."""
+    Its functions are flagged like code that runs once per process: a change to one runs every test.
+
+    `complete`: this is the whole suite's coverage. Then no function is left waiting for the tests a
+    resync removed (`_lost_tests`): what runs it now is all there is. Otherwise only the functions
+    some test here ran stop waiting; the others still have no test of this run to show for it."""
     spans = callable_spans(graph)
     shared = sorted({sp.id for path, lines in (everywhere or {}).items() if spans.get(path)
                      for line in lines if (sp := _innermost(spans[path], line)) is not None})
@@ -389,12 +393,13 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
                       f"MERGE (t)-[:{COVERS}]->(f)", {"pairs": chunk})
     report.nodes, report.edges, report.everywhere = len(rows), len(pairs), len(shared)
     _stamp_body_hashes(graph, set(ids_of) | {f for fs in per_node.values() for f in fs})
-    _clear_lost(graph)
+    if complete:
+        _write(graph, "MATCH (n:Entity) WHERE n._lost_tests IS NOT NULL REMOVE n._lost_tests", {})
+    else:
+        for chunk in _chunks(sorted({f for fs in per_node.values() for f in fs})):
+            _write(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n._lost_tests IS NOT NULL "
+                          "REMOVE n._lost_tests", {"ids": chunk})
     return report
-
-
-def _clear_lost(graph) -> None:
-    _write(graph, "MATCH (n:Entity) WHERE n._lost_tests IS NOT NULL REMOVE n._lost_tests", {})
 
 
 @dataclass
@@ -404,11 +409,13 @@ class MarkReport:
     unresolved: list[str] = field(default_factory=list)
 
 
-def mark_tests(graph, runner_ids: Iterable[str], source_root: str | None = None) -> MarkReport:
+def mark_tests(graph, runner_ids: Iterable[str], source_root: str | None = None, unmark: bool = True) -> MarkReport:
     """Mark the functions the runner lists (`read_test_list`) as tests -- `is_test`, `test_ids` --
     coverage or not. In the languages the list speaks for, a function marked before but no longer
     listed (renamed, deleted, disabled, or a helper once taken for a test) stops being a test and
-    loses its COVERS edges; tests of other languages are left as they are."""
+    loses its COVERS edges; tests of other languages are left as they are. Not with `unmark` False:
+    the list is only some of the runners' (another runner's tests, in the same language, are
+    missing from it, not gone)."""
     spans = callable_spans(graph)
     listed = TestList(runner_ids, _TestResolver(graph, spans, source_root), spans)
     rep = MarkReport(marked=len(listed.by_node), unresolved=listed.unresolved)
@@ -417,7 +424,7 @@ def mark_tests(graph, runner_ids: Iterable[str], source_root: str | None = None)
         _write(graph, "UNWIND $rows AS r MATCH (t:Entity {id: r.id}) SET t.is_test = true, t.test_ids = r.test_ids",
                {"rows": chunk})
     path_of = {sp.id: sp.path for ss in spans.values() for sp in ss}
-    stale = [(nid, tids) for nid, tids in graph.ro_query(
+    stale = [] if not unmark else [(nid, tids) for nid, tids in graph.ro_query(
         "MATCH (t:Entity) WHERE t.is_test = true RETURN t.id, t.test_ids").result_set
         if nid not in listed.by_node and nid in path_of and listed.covers(path_of[nid])]
     for chunk in _chunks([nid for nid, _ in stale]):
@@ -686,7 +693,9 @@ def read_pytest_json(path: str, repo_root: str, imports: str | None = None,
     root = os.path.realpath(repo_root) + os.sep
 
     def files(report):
-        for fname, fdata in json.load(open(report)).get("files", {}).items():
+        with open(report) as fh:
+            data = json.load(fh)
+        for fname, fdata in data.get("files", {}).items():
             real = os.path.realpath(fname if os.path.isabs(fname) else os.path.join(repo_root, fname))
             # repository-relative, with `/` as the graph's paths are (Windows reports `\`)
             rel = real[len(root):] if real.startswith(root) else fname
@@ -735,7 +744,8 @@ _GO_BLOCK = re.compile(r"^(.+?):(\d+)\.\d+,(\d+)\.\d+ \d+ (\d+)$")
 def _go_module(repo_root: str) -> str:
     gomod = os.path.join(repo_root, "go.mod")
     if os.path.exists(gomod):
-        m = re.search(r"^module\s+(\S+)", open(gomod).read(), re.M)
+        with open(gomod) as fh:
+            m = re.search(r"^module\s+(\S+)", fh.read(), re.M)
         return m.group(1) if m else ""
     return ""
 
@@ -786,7 +796,8 @@ def read_coverage_file(path: str, paths: _RepoPaths) -> dict[str, set[int]]:
     """One test's coverage file -- LCOV (`DA:` lines), Cobertura XML (`<line hits>`) or a Go
     coverprofile, told apart by content -- as {repo-relative path: executed lines}. Files outside
     the repository are dropped; a Go block counts every line it spans."""
-    text = open(path, encoding="utf-8", errors="replace").read()
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        text = fh.read()
     out: dict[str, set[int]] = defaultdict(set)
     kind = _sniff(text)
     if kind == "go":
@@ -835,21 +846,22 @@ def read_lcov_tests(path: str, repo_root: str) -> dict[str, dict[str, set[int]]]
     paths = _RepoPaths(repo_root)
     out: dict[str, dict[str, set[int]]] = defaultdict(lambda: defaultdict(set))
     tn, rel, unnamed = "", None, 0
-    for line in open(path, encoding="utf-8", errors="replace"):
-        line = line.rstrip("\n")
-        if line.startswith("TN:"):
-            tn = line[3:].strip()
-        elif line.startswith("SF:"):
-            rel = paths.rel(line[3:].strip())
-            unnamed += not tn
-        elif line.startswith("DA:") and rel and tn:
-            parts = line[3:].split(",")
-            if len(parts) >= 2 and parts[1].strip() not in ("0", "-") and parts[0].isdigit():
-                out[tn][rel].add(int(parts[0]))
-        elif line.startswith("end_of_record"):
-            rel = None
-    if unnamed and not out:
-        raise ValueError(f"{path}: LCOV records carry no test name (TN:); use a manifest instead")
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            line = line.rstrip("\n")
+            if line.startswith("TN:"):
+                tn = line[3:].strip()
+            elif line.startswith("SF:"):
+                rel = paths.rel(line[3:].strip())
+                unnamed += not tn
+            elif line.startswith("DA:") and rel and tn:
+                parts = line[3:].split(",")
+                if len(parts) >= 2 and parts[1].strip() not in ("0", "-") and parts[0].isdigit():
+                    out[tn][rel].add(int(parts[0]))
+            elif line.startswith("end_of_record"):
+                rel = None
+    if unnamed:  # even beside named ones: what an unnamed record ran would be missing from some test
+        raise ValueError(f"{path}: {unnamed} LCOV records carry no test name (TN:); use a manifest instead")
     return {t: dict(v) for t, v in out.items()}
 
 
@@ -861,7 +873,9 @@ def read_coverage_manifest(manifest: str, repo_root: str) -> dict[str, dict[str,
     base = os.path.dirname(os.path.abspath(manifest))
     paths = _RepoPaths(repo_root)
     out: dict[str, dict[str, set[int]]] = {}
-    for runner_id, files in json.load(open(manifest)).items():
+    with open(manifest) as fh:
+        listed = json.load(fh)
+    for runner_id, files in listed.items():
         acc: dict[str, set[int]] = defaultdict(set)
         for f in [files] if isinstance(files, str) else files:
             for rel, lines in read_coverage_file(os.path.join(base, f), paths).items():
@@ -935,8 +949,8 @@ def _crate_dirs(repo_root: str) -> dict[str, list[str]]:
     for dirpath, dirnames, filenames in os.walk(repo_root):
         dirnames[:] = [d for d in dirnames if d not in ("target", ".git", "node_modules")]
         if "Cargo.toml" in filenames:
-            m = re.search(r'^\[package\][^\[]*?^name\s*=\s*"([^"]+)"',
-                          open(os.path.join(dirpath, "Cargo.toml"), errors="replace").read(), re.M | re.S)
+            with open(os.path.join(dirpath, "Cargo.toml"), errors="replace") as fh:
+                m = re.search(r'^\[package\][^\[]*?^name\s*=\s*"([^"]+)"', fh.read(), re.M | re.S)
             if m:
                 rel = os.path.relpath(dirpath, repo_root).replace(os.sep, "/")
                 out[m.group(1).replace("-", "_")].append("" if rel == "." else rel)
@@ -983,7 +997,8 @@ def _rust_file_id(repo_root: str, root: str, mods: list[str], name: str) -> str 
     their child modules beside them; any other file `x.rs` keeps them in `x/`."""
     def text(rel):
         try:
-            return open(os.path.join(repo_root, rel), errors="replace").read()
+            with open(os.path.join(repo_root, rel), errors="replace") as fh:
+                return fh.read()
         except OSError:
             return None
     cur = root

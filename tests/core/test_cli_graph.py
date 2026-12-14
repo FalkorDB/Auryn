@@ -47,6 +47,39 @@ def test_copy_expire_info_delete(monkeypatch, falkordb_connection):
                 falkordb_connection.select_graph(g).delete()
 
 
+def test_copy_replace_never_loses_the_target(monkeypatch, falkordb_connection):
+    """--replace copies beside TARGET and renames over it: a copy that fails leaves TARGET as it was
+    (and no stray graph); SOURCE == TARGET is refused, not deleted."""
+    src, dst = f"g_main_{uuid4().hex[:8]}", f"g_pr_{uuid4().hex[:8]}"
+    falkordb_connection.select_graph(src).query("CREATE (:Project {id: 'p', name: 'repo', commit_sha: 'new'})")
+    falkordb_connection.select_graph(dst).query("CREATE (:Project {id: 'p', name: 'repo', commit_sha: 'old'})")
+    conn = falkordb_connection.connection
+    real = conn.execute_command
+
+    def failing_copy(*args, **kw):
+        if args[0] == "GRAPH.COPY":
+            raise RuntimeError("out of memory")
+        return real(*args, **kw)
+
+    try:
+        res = _run(monkeypatch, falkordb_connection, "graph", "copy", src, src, "--replace")
+        assert res.exit_code != 0 and "same graph" in res.output
+        assert src in falkordb_connection.list_graphs()
+        monkeypatch.setattr(conn, "execute_command", failing_copy)
+        assert _run(monkeypatch, falkordb_connection, "graph", "copy", src, dst, "--replace").exit_code != 0
+        monkeypatch.setattr(conn, "execute_command", real)
+        assert sorted(g for g in falkordb_connection.list_graphs() if g.startswith(dst)) == [dst]
+        assert falkordb_connection.select_graph(dst).query("MATCH (p:Project) RETURN p.commit_sha").result_set == [["old"]]
+        res = _run(monkeypatch, falkordb_connection, "graph", "copy", src, dst, "--replace")
+        assert res.exit_code == 0, res.output
+        assert sorted(g for g in falkordb_connection.list_graphs() if g.startswith(dst)) == [dst]
+        assert falkordb_connection.select_graph(dst).query("MATCH (p:Project) RETURN p.commit_sha").result_set == [["new"]]
+    finally:
+        for g in falkordb_connection.list_graphs():
+            if g.startswith((src, dst)):
+                falkordb_connection.select_graph(g).delete()
+
+
 def test_staged_update_published_by_rename(monkeypatch, falkordb_connection):
     """Update main on the side and swap it in: the published graph is never half-updated, and the
     staging graph's copy marks and expiry don't follow it."""
