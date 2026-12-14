@@ -52,7 +52,7 @@ Run the local bundled FalkorDB (falkordb-lite) in the foreground.
 - `--port` — default: a random free loopback port. `--db-path` — default: `~/.auryn/store.db`.
 
 ### `stop`
-Stop the local bundled FalkorDB daemon if running (no-op for a remote backend).
+Stop the background deepen and embed daemons (with either backend), then the local bundled FalkorDB if running.
 
 ---
 
@@ -183,7 +183,9 @@ For a one-off run, use `ingest`'s `--skip-hook`/`--only-hook` instead of persist
 Resync a repo's graph **incrementally** — the target of the commit hook / save watcher (ADR 0002).
 Reads the git diff + graph blast radius; re-parses only what changed. Post [hooks](#hooks) run at
 the tail (honouring install-wide/per-repo disables). `--deep off|inline|background`
-(default `off` = the fast freshness path) + connection options.
+(default `off` = the fast freshness path) + connection options. `--if-registered` resyncs only
+what is registered with the `commit` trigger at the path or inside its work tree, and nothing
+otherwise — the form the git hooks run, so a linked worktree nobody ingested gets no graph.
 
 ### `git-info sync [<path>]`
 For a repository verified as **public** on GitHub, collect all reachable commits, contributors, local
@@ -216,7 +218,10 @@ Connection options only.
 Delete an ingested repo from the graph — the counter to `ingest`. Give a `<path>`, or `--graph`
 (by graph name) / `--project` (one project in a shared multi-repo graph). `--dry-run` shows what
 would be deleted; `--yes` skips the prompt. (Cross-repo references into the removed repo demote to
-placeholders rather than vanish — ADR 0004.)
+placeholders rather than vanish — ADR 0004.) In a shared graph it also removes what only that repo
+used outside its own ids — its `extern://` placeholders, framework routes, topics and HTTP endpoints —
+and re-runs the post hooks, so the graph matches the other repos indexed without it. The repo's
+registry entry and resync trigger go too, whether it was indexed from the CLI or an MCP tool.
 
 After an upgrade that changes the graph schema for a language (1.0.0 did for Rust), the first
 `ingest` or `sync` on the configured backend names each graph that needs rebuilding, once (a

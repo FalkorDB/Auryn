@@ -19,8 +19,8 @@ Go resolution specifics:
   cross-package guess). Cross-package references are always qualified (`model.Store`,
   `model.New()`) and resolved via the file's import set -> the target project package.
 - **Methods attach to their receiver type** (HAS_METHOD): `func (s *Store) Put()` -> Method
-  "Put" on Struct "Store". The receiver variable (`s`) types like Java's `this`; param and
-  receiver-struct-field names type the same way for call resolution."""
+  "Put" on Struct "Store". The receiver variable (`s`) types like Java's `this`; param,
+  receiver-struct-field and same-file package-var names type the same way for call resolution."""
 
 from __future__ import annotations
 
@@ -77,6 +77,7 @@ class _Func:
     label: str = "Function"  # "Function" | "Method"
     param_types: list = field(default_factory=list)
     file_id: str = ""  # the File that DEFINES this func/method (per-file provenance for delta-sync)
+    file_vars: dict = field(default_factory=dict)  # name -> type of the defining file's typed package-level vars
 
 
 @dataclass
@@ -309,19 +310,22 @@ def _resolve(raw_files: list[RawFile], project_id: str, seed: "GoGraphIndex | No
         pid = ids.package_id(project_id, pkey)
         imports = _import_map(rf)
         import_paths = _import_paths(rf, clause_of)
+        file_vars = {v.name: v.type for v in rf.vars}
         for rfn in rf.functions:
             ptypes = [p.type for p in rfn.parameters]
             if rfn.receiver is None:
                 fid = ids.function_id(pid, rfn.name, ptypes)
                 funcs.append(_Func(fid, rfn.name, pkey, rf.package, ip, rfn, imports, import_paths,
-                                   label="Function", param_types=ptypes, file_id=file_ids[rf.path]))
+                                   label="Function", param_types=ptypes, file_id=file_ids[rf.path],
+                                   file_vars=file_vars))
             else:
                 owner = type_by_import_path.get((ip, rfn.receiver.type_name))
                 if owner is None:  # receiver type not a project type (shouldn't happen in valid Go)
                     continue
                 mid = ids.method_id(owner.type_id, rfn.name, ptypes)
                 funcs.append(_Func(mid, rfn.name, pkey, rf.package, ip, rfn, imports, import_paths,
-                                   owner=owner, label="Method", param_types=ptypes, file_id=file_ids[rf.path]))
+                                   owner=owner, label="Method", param_types=ptypes, file_id=file_ids[rf.path],
+                                   file_vars=file_vars))
 
     func_by_name: dict[str, list[tuple[str, str]]] = defaultdict(list)  # name -> [(func_id, import_path)]
     method_by_name: dict[str, list[tuple[str, str]]] = defaultdict(list)  # name -> [(owner_id, method_id)]
@@ -494,7 +498,8 @@ def _emit_type(t: _Type, project_id: str) -> Iterator[GraphNode | GraphEdge]:
         ptypes = [p.type for p in m.parameters]
         mid = ids.method_id(t.type_id, m.name, ptypes)
         mprops: dict = {
-            "name": m.name, "kind": "INTERFACE_METHOD", "is_exported": _exported(m.name),
+            "name": m.name, "qualified_name": _qualified(t.pkg_name, t.name, m.name),
+            "kind": "INTERFACE_METHOD", "is_exported": _exported(m.name),
             "receiver": None, "return_type": m.return_type or None,
             "source": "", "doc": m.doc, "line_start": m.line_start, "line_end": m.line_end,
         }
@@ -507,10 +512,17 @@ def _emit_type(t: _Type, project_id: str) -> Iterator[GraphNode | GraphEdge]:
             yield from _emit_parameter(mid, p, i)
 
 
+def _qualified(pkg_name: str, *names: str) -> str:
+    """The name Go code writes for a package member: `mfs.NewRoot`, `mfs.Root.Flush` (the `package`
+    clause name, as for types). It lets a `pkg.Func` / `pkg.Type.Method` lookup hit the exact
+    qualified-name tier of core's find_symbol; two packages sharing a clause name stay ambiguous."""
+    return ".".join((pkg_name, *names) if pkg_name else names)
+
+
 def _type_props(t: _Type) -> dict:
     props: dict = {
         "name": t.name,
-        "qualified_name": f"{t.pkg_name}.{t.name}" if t.pkg_name else t.name,
+        "qualified_name": _qualified(t.pkg_name, t.name),
         "is_exported": _exported(t.name),
         "type_parameters": list(t.raw.type_parameters),
         "source": t.raw.source,
@@ -529,7 +541,8 @@ def _emit_func(f: _Func, project_id: str) -> Iterator[GraphNode | GraphEdge]:
     if f.label == "Function":
         pid = ids.package_id(project_id, f.pkg_dir)
         props: dict = {
-            "name": rfn.name, "kind": "FUNCTION", "is_exported": _exported(rfn.name),
+            "name": rfn.name, "qualified_name": _qualified(f.pkg_name, rfn.name),
+            "kind": "FUNCTION", "is_exported": _exported(rfn.name),
             "return_type": rfn.return_type or None, "source": rfn.source, "doc": rfn.doc,
             "line_start": rfn.line_start, "line_end": rfn.line_end,
         }
@@ -540,7 +553,8 @@ def _emit_func(f: _Func, project_id: str) -> Iterator[GraphNode | GraphEdge]:
     else:
         recv = rfn.receiver
         props = {
-            "name": rfn.name, "kind": "METHOD", "is_exported": _exported(rfn.name),
+            "name": rfn.name, "qualified_name": _qualified(f.owner.pkg_name, f.owner.name, rfn.name),
+            "kind": "METHOD", "is_exported": _exported(rfn.name),
             "receiver": recv.name or None, "receiver_type": recv.type_name,
             "is_pointer_receiver": recv.is_pointer, "return_type": rfn.return_type or None,
             "source": rfn.source, "doc": rfn.doc,
@@ -812,7 +826,15 @@ def _emit_call_items(f: _Func, r: _Resolver, edge_lines: dict[str, set[int]]) ->
 
 def _member_types(f: _Func) -> dict:
     """identifier -> type-ref string, for names whose static type this file knows: the receiver
-    (its owner type), the parameters, and (for a method) the receiver struct's fields."""
+    (its owner type), the parameters, typed `x := new(T)` locals, the typed package-level vars of the
+    func's own file, and (for a method) the receiver struct's fields.
+
+    A package var is used only when no binding of the function shadows its name (`rfn.local_values`:
+    locals, named results, nested-literal params, local types -- an untyped `c := mk()` must not inherit `var c
+    *http.Client`'s type), and it ranks ABOVE fields: a bare `mu` in a method is the package var,
+    never the receiver's field `mu` (Go has no implicit field access). A var declared in a sibling
+    file of the package is not used: an incremental resync re-parses only the files it re-emits, so a
+    var from an untouched sibling would resolve a call differently there than in a full ingest."""
     out: dict = {}
     rfn = f.raw
     if rfn.receiver is not None and rfn.receiver.name:
@@ -822,6 +844,9 @@ def _member_types(f: _Func) -> dict:
             out[p.name] = p.type
     for name, type_name in rfn.local_vars.items():  # `x := new(T)` locals (handler/receiver typing)
         out.setdefault(name, type_name)             # lexical locals take precedence over receiver FIELDS
+    for name, type_ in f.file_vars.items():
+        if name not in rfn.local_values:
+            out.setdefault(name, type_)
     if f.owner is not None:                          # (a local `svc := new(B)` shadows a field `svc`, #898)
         for fld in f.owner.raw.fields:
             out.setdefault(fld.name, fld.type)

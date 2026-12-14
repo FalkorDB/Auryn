@@ -30,6 +30,8 @@ except Exception:  # pragma: no cover - defensive
 
 from auryn.core.graph_client import (
     _LIST_WARN,
+    SHARED_EMBEDDING_LABEL,
+    SHARED_NODE_LABEL,
     first_semantic_label,
     ro_rows_chunked,
     semantic_label,
@@ -416,19 +418,65 @@ def root_nodes(graph: Graph, limit: int = DEFAULT_ROOT_LIMIT) -> list[dict]:
     return roots
 
 
+def node_kinds(graph: Graph) -> list[str]:
+    """Every node kind (dedicated label) the graph holds nodes of, sorted -- the system labels left
+    out. Read from the engine's own label counts (see _meta_stats), so no scan. Without them, each
+    `db.labels()` label is kept only if one node carries it (a label-scan LIMIT 1): `db.labels()`
+    alone would also list a label that only an index was ever created on."""
+    stats = _meta_stats(graph)
+    if stats is not None:
+        labels = [label for label, count in stats["label_counts"].items() if count]
+    else:
+        try:
+            listed = [label for (label,) in graph.ro_query(
+                "CALL db.labels() YIELD label RETURN label", timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set]
+        except Exception as exc:
+            if "empty key" in str(exc):  # a never-written graph (fresh install) holds no kinds
+                return []
+            raise
+        labels = [label for label in listed if graph.ro_query(
+            f"MATCH (n:`{label}`) RETURN 1 LIMIT 1", timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set]
+    return sorted(label for label in labels if label not in (SHARED_NODE_LABEL, SHARED_EMBEDDING_LABEL))
+
+
+def resolve_kind(graph: Graph, kind: str) -> str | None:
+    """The graph's own label for `kind`, matched case-insensitively ("function" -> "Function"), or
+    None when the graph has no node kind by that name. The system labels are not kinds."""
+    kinds = node_kinds(graph)
+    if kind in kinds:
+        return kind
+    return next((label for label in kinds if label.lower() == kind.strip().lower()), None)
+
+
 def search_nodes(
     graph: Graph, label: str | None, q: str | None, limit: int = DEFAULT_SEARCH_LIMIT
 ) -> list[dict]:
-    rows = graph.ro_query(
-        """
+    """Nodes whose `name` contains `q` (case-insensitive), best match first: an exact name, then a
+    name starting with `q`, then the rest. Within each, a real definition comes before a cross-repo
+    placeholder, then shorter names first, then by name and id, so `limit` never drops an exact
+    match for a longer one. `label` narrows to one node kind (see resolve_kind); a kind the graph
+    doesn't have finds nothing. With no `q`, nodes come back in storage order."""
+    if label is not None:
+        label = resolve_kind(graph, label)
+        if label is None:
+            return []
+    if q is None:
+        query = "MATCH (n) WHERE ($label IS NULL OR $label IN labels(n)) RETURN n LIMIT $limit"
+    else:
+        query = """
         MATCH (n)
         WHERE ($label IS NULL OR $label IN labels(n))
-          AND ($q IS NULL OR (n.name IS NOT NULL AND toLower(n.name) CONTAINS toLower($q)))
+          AND n.name IS NOT NULL AND toLower(n.name) CONTAINS toLower($q)
+        WITH n, toLower(n.name) AS name, toLower($q) AS q
         RETURN n
+        ORDER BY
+          CASE WHEN name = q THEN 0 WHEN name STARTS WITH q THEN 1 ELSE 2 END,
+          CASE WHEN n.resolved = false OR n.id STARTS WITH 'extern://' THEN 1 ELSE 0 END,
+          size(name), n.name, n.id
         LIMIT $limit
-        """,
-        {"label": label, "q": q, "limit": limit},
-        timeout=DEFAULT_QUERY_TIMEOUT_MS,
+        """
+    rows = graph.ro_query(
+        query, {"label": label, "q": q, "limit": limit}, timeout=DEFAULT_QUERY_TIMEOUT_MS
     ).result_set
     return _attach_file_paths(graph, [serialize_node_lean(row[0]) for row in rows])
 
@@ -481,15 +529,21 @@ def locate_nodes(
     graph: Graph, label: str | None, q: str | None, limit: int = DEFAULT_SEARCH_LIMIT,
     *, include_tests: bool = True,
 ) -> tuple[list[dict], bool]:
-    """search_nodes for the agent-facing `locate` tool: same matches, each in the compact shape
+    """search_nodes for the agent-facing `locate` tool: the text answer's matches in its order
+    (name_search candidates sorted by locate_rank; no `q`: storage order), each in the compact shape
     (serialize_node_compact) with `file_path` filled from the defining module when the node lacks
     it. search_nodes itself keeps its lean shape for the web viewer. `include_tests=False` drops
     test symbols (is_test, on each node's full path and name -- before the reply trims them) before
     the limit applies, reading past them as the text answer does (read_past_tests). Returns the
     nodes and whether the read cap stopped the search with nothing kept."""
 
+    def ranked(cursor: tuple | None, size: int) -> list[tuple[Node, tuple]]:
+        # A name search reads the text answer's candidates (name_search, locate_candidates) and
+        # orders them by its locate_rank below, so both answers keep the same `limit` matches.
+        return name_search(graph, q, label, size, cursor)
+
     def read(cursor: tuple | None, size: int) -> list[tuple[Node, tuple]]:
-        # The first read is unordered, so its LIMIT stops the scan early. An unordered LIMIT is an
+        # No name: the first read is unordered, so its LIMIT stops the scan early. An unordered LIMIT is an
         # arbitrary subset, so reading on restarts in id order (cursor `()`) and pages from there.
         page = "AND id(n) > $after" if cursor else ""
         order = "" if cursor is None else "ORDER BY id(n)"
@@ -508,17 +562,23 @@ def locate_nodes(
         ).result_set
         return [(row[0], (row[0].id,)) for row in rows]
 
-    def classify(nodes: list[Node]) -> list[tuple[Node, bool]]:
-        if include_tests:  # nothing is hidden: skip the file lookups
-            return [(n, False) for n in nodes]
+    def classify(nodes: list[Node]) -> list[tuple[tuple[Node, str | None], bool]]:
+        if include_tests and q is None:  # nothing hidden, nothing ranked: skip the file lookups
+            return [((n, None), False) for n in nodes]
         props = [n.properties for n in nodes]
         files = node_files(graph, props)
-        return [(n, is_test(f, p.get("qualified_name"))) for n, p, f in zip(nodes, props, files)]
+        return [((n, f), not include_tests and is_test(f, p.get("qualified_name")))
+                for n, p, f in zip(nodes, props, files)]
 
     try:
-        size = limit if include_tests else locate_candidates(limit)
-        nodes, _hidden, capped = read_past_tests(read, classify, limit, size, include_tests=include_tests,
-                                                 first_ordered=False)
+        size = limit if include_tests and q is None else locate_candidates(limit)
+        kept, _hidden, capped = read_past_tests(
+            read if q is None else ranked, classify, limit, size, include_tests=include_tests,
+            first_ordered=q is not None)
+        if q is not None:
+            kept.sort(key=lambda nf: locate_rank(
+                q, _visible_properties(nf[0].properties), first_semantic_label(nf[0].labels), nf[1]))
+        nodes = [n for n, _file in kept]
     except Exception as exc:
         # A never-written graph key (fresh install) -- RO_QUERY rejects it ("empty key"); locate-first
         # must come back empty, not error, so the agent reaches auryn_status. ANY OTHER failure (a
@@ -966,7 +1026,11 @@ def related(
     subtypes over EXTENDS/IMPLEMENTS, upstream/what-breaks-if-it-changes), "out" (nodes
     node_id points at -- callees, supertypes, downstream), or "both". Minimal node
     records (serialize_node_min); hydrate ids with get_entities. None if node_id is
-    unknown; `truncated` set if either direction hit `limit`."""
+    unknown; `truncated` set if either direction hit `limit`.
+
+    Callers (`direction="in"`, `edge_types=["CALLS"]`) also cross interface / base-class
+    dispatch: a call written against `IFileService.readFile` runs `FileService.readFile`,
+    so its caller counts (marked `via_dispatch`). See `_callers_across_dispatch`."""
     center = node_summary(graph, node_id)
     if center is None:
         return None
@@ -1005,7 +1069,7 @@ def related(
                 prev["direction"] = "both"  # a node reached both inward and outward
 
     related_nodes = _attach_file_paths(graph, sorted(seen.values(), key=lambda r: (r.get("name") or "")))
-    return {
+    result = {
         "center": center,
         "direction": direction,
         "edge_types": list(edge_types) if edge_types else "any",
@@ -1014,6 +1078,148 @@ def related(
         "total": len(related_nodes),
         "truncated": truncated,
     }
+    if direction == "in" and edge_types and {str(t).upper() for t in edge_types} == {"CALLS"} and not truncated:
+        return _callers_across_dispatch(graph, result, node_id, max_depth, limit)
+    return result
+
+
+_DISPATCH_CHUNK = 2000
+# The method(s) a call may have been written against when it runs `n`: the interface or base-class
+# method of the same name on a type n's owner IMPLEMENTS/EXTENDS (TS/Java/C#/Rust type-level edges),
+# plus a method-level IMPLEMENTS edge where the deep pass writes one (Go). A call through an
+# interface-typed receiver resolves to that method, not to `n`, so its callers are callers of `n` too.
+# A constructor is never dispatched: a caller of the base constructor (every subclass's `super()`) does
+# not reach a subclass constructor. Constructors are matched by their kind -- `CONSTRUCTOR` (Java, C#,
+# C++, Kotlin, TS/JS, PHP) or `INITIALIZER` (Swift) -- on both ends, since a base may hold an ordinary
+# method named like the subclass (`Base.Derived()` vs the `Derived` constructor). Names are a fallback
+# only where an ingestor writes no constructor kind: Python's `__init__`/`__new__` (dunder names no other
+# language gives an ordinary method), and Ruby's `initialize` (Ruby ids only -- a TS or Swift method named `initialize`/`init` is ordinary).
+# Ancestors are collected (DISTINCT) before their methods are scanned -- matching the whole ancestor
+# path and methods in one pattern is ~200x slower on a large class graph.
+_CTOR_KINDS = ["CONSTRUCTOR", "INITIALIZER"]
+_NOT_DISPATCHED = ["__init__", "__new__"]
+_RUBY_CTOR = "initialize"
+_RUBY_SCHEME = "ruby://"
+# Owner labels whose methods have no body to `super()`-call (see `_callers_across_dispatch`).
+_INTERFACE_LABELS = ["Interface", "Trait", "Protocol"]
+_IS_CTOR = ("(coalesce({v}.kind, '') IN $ctor_kinds OR {v}.name IN $ctors "
+            "OR ({v}.name = $ruby_ctor AND {v}.id STARTS WITH $ruby))")
+_CTOR_PARAMS = {"ctor_kinds": _CTOR_KINDS, "ctors": _NOT_DISPATCHED, "ruby_ctor": _RUBY_CTOR, "ruby": _RUBY_SCHEME}
+_DISPATCH_SOURCES = (
+    "MATCH (n:Entity) WHERE n.id IN $ids AND NOT " + _IS_CTOR.format(v="n") + " "
+    "MATCH (o)-[:HAS_METHOD]->(n) WITH DISTINCT o, n "
+    "MATCH (o)-[:IMPLEMENTS|EXTENDS*1..4]->(t) WITH DISTINCT t, n "
+    "MATCH (t)-[:HAS_METHOD]->(s) WHERE s.name = n.name AND s <> n AND NOT " + _IS_CTOR.format(v="s") + " "
+    "RETURN DISTINCT n.id, t.id, s.id, s.name, any(l IN labels(t) WHERE l IN $ifaces), "
+    "size([(s)-[:HAS_PARAMETER]->(x) | x]), size([(n)-[:HAS_PARAMETER]->(x) | x])"
+)
+# Languages where an override must repeat the base method's parameter list: there a same-named method
+# with another parameter count is an overload, never an override, even when the base has only one.
+# (Elsewhere -- TS/JS/Python/Ruby -- an override may add optional parameters. C++ is left out: an
+# override may leave a parameter unnamed, which the fast pass need not count.)
+_SAME_ARITY_OVERRIDE_SCHEMES = ("java://", "csharp://", "kotlin://")
+# Go's deep pass writes the concrete -> interface method link itself: exact, no name matching.
+_METHOD_IMPLEMENTS = "MATCH (n:Entity) WHERE n.id IN $ids MATCH (n)-[:IMPLEMENTS]->(s) RETURN DISTINCT s.id"
+# One row per DISTINCT caller (with the targets it calls), capped in the database: a hot method's
+# whole caller set is never shipped to Python when `limit` is small. A sibling override's `super.m()`
+# is filtered out BEFORE the cap, so it never uses up a row: a caller is dropped when it is a Method
+# and EVERY target it calls here is a base-class method ($bases) of its own name on a type its owner
+# EXTENDS/IMPLEMENTS -- a real override calling up. A same-named method of an unrelated type
+# (`Helper.dispose`, `Composite.dispose(child)` calling `child.dispose()`) is an ordinary caller.
+_CALLERS_OF = (
+    "MATCH (n:Entity) WHERE n.id IN $ids MATCH (m)-[:CALLS]->(n) "
+    "WITH m, n, CASE WHEN n.id IN $bases AND n.name = m.name AND 'Method' IN labels(m) "
+    "THEN size([(m)<-[:HAS_METHOD]-()-[:IMPLEMENTS|EXTENDS*1..4]->()-[:HAS_METHOD]->(n) | 1]) > 0 "
+    "ELSE false END AS up "
+    "WITH m, collect(DISTINCT n.id) AS called, collect(up) AS ups WHERE NOT all(u IN ups WHERE u) "
+    "RETURN m, called LIMIT $cap"
+)
+
+
+def _dispatch_sources(graph: Graph, ids: list[str]) -> tuple[set[str], dict[str, str]]:
+    """(interface sources, base-class sources -> their name) for the methods `ids`. Same-name methods
+    on an ancestor are the dispatch candidates; when that ancestor OVERLOADS the name (several
+    methods), only those with the same parameter count as the reached method are kept -- a call to
+    `read(string)` must not count for the override of `read(int)` -- and in Java/C#/Kotlin, whose
+    overrides keep the base's parameter list, a lone base method of another count is not kept either."""
+    ifaces: set[str] = set()
+    bases: dict[str, str] = {}
+    by_pair: dict[tuple[str, str], list[tuple]] = {}
+    for i in range(0, len(ids), _DISPATCH_CHUNK):
+        rows = graph.ro_query(_DISPATCH_SOURCES, {"ids": ids[i:i + _DISPATCH_CHUNK], "ifaces": _INTERFACE_LABELS,
+                                                  **_CTOR_PARAMS},
+                              timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set
+        for nid, tid, sid, sname, is_iface, s_arity, n_arity in rows:
+            by_pair.setdefault((nid, tid), []).append((sid, sname, is_iface, s_arity, n_arity))
+        for (sid,) in graph.ro_query(_METHOD_IMPLEMENTS, {"ids": ids[i:i + _DISPATCH_CHUNK]},
+                                     timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set:
+            ifaces.add(sid)
+    for (nid, _tid), cands in by_pair.items():
+        # an overload set on that ancestor, or a language whose overrides keep the parameter list:
+        # keep the same-arity ones only
+        if len(cands) > 1 or nid.startswith(_SAME_ARITY_OVERRIDE_SCHEMES):
+            cands = [c for c in cands if c[3] == c[4]]
+        for sid, sname, is_iface, _sa, _na in cands:
+            if is_iface:
+                ifaces.add(sid)
+            else:
+                bases[sid] = sname
+    return ifaces, bases
+
+
+def _callers_across_dispatch(graph: Graph, direct: dict, node_id: str, max_depth: int, limit: int) -> dict:
+    """`related(direction="in", edge_types=["CALLS"])`: the plain caller walk (`direct`, already
+    computed and NOT truncated), plus the callers reached across interface / base-class dispatch, up to
+    `limit` in all. Each level of the walk below also takes the callers of the interface/base methods a
+    reached method may have been called through (`_dispatch_sources`); that hop does not use up a level.
+    A caller NOT in the plain walk carries `via_dispatch: true` -- so a caller with any direct path is
+    never flagged, and one reached only through a dispatch-only caller is. Direct callers come first,
+    so `limit` never drops one in favour of a dispatch-only caller.
+
+    A same-name METHOD of a subtype calling a base-CLASS method is taken for a `super.m()` call from a
+    sibling override, which can't reach this override, and is left out in the query (`_CALLERS_OF`), so it
+    never uses up the cap; an interface method has no body to call that way."""
+    seen: dict[str, dict] = {r["id"]: r for r in direct["related"]}
+    added: dict[str, dict] = {}
+    expanded = {node_id}
+    frontier = [node_id]
+    truncated = False
+    for _ in range(max_depth):
+        if not frontier or truncated:
+            break
+        ifaces, bases = _dispatch_sources(graph, frontier)
+        targets = sorted(set(frontier) | ifaces | set(bases))
+        nxt: list[str] = []
+        cap = limit + len(seen) + len(added) + 1
+        for i in range(0, len(targets), _DISPATCH_CHUNK):
+            rows = graph.ro_query(_CALLERS_OF, {"ids": targets[i:i + _DISPATCH_CHUNK], "cap": cap,
+                                                "bases": sorted(bases)},
+                                  timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set
+            if len(rows) >= cap:
+                truncated = True
+            for node, called in rows:
+                rec = serialize_node_min(node)
+                rid = rec["id"]
+                if rid not in expanded:
+                    expanded.add(rid)
+                    nxt.append(rid)
+                if rid in seen or rid in added:
+                    continue
+                if len(seen) + len(added) >= limit:
+                    truncated = True
+                    break
+                rec["direction"] = "in"
+                rec["via_dispatch"] = True
+                added[rid] = rec
+            if truncated:
+                break
+        frontier = nxt
+
+    if not added:
+        return {**direct, "truncated": direct["truncated"] or truncated}
+    related_nodes = sorted([*seen.values(), *_attach_file_paths(graph, list(added.values()))],
+                           key=lambda r: (r.get("name") or ""))
+    return {**direct, "related": related_nodes, "total": len(related_nodes), "truncated": truncated}
 
 
 def get_entities(graph: Graph, ids: Sequence[str], fields: Sequence[str] | None = None) -> dict:
@@ -1896,6 +2102,20 @@ def is_external(props: dict) -> bool:
     not-yet-ingested repo)."""
     node_id = props.get("id") or ""
     return node_id.startswith("extern://") or props.get("resolved") is False
+
+
+_LOCATE_LABEL_RANK = {label: 0 for label in (*CALLABLE_LABELS, "Class", "Interface", "APIEndpoint", "Table")}
+
+
+def locate_rank(q: str, props: dict, label: str | None, path: str | None) -> tuple:
+    """`locate`'s order, shared by its text and JSON answers: real definitions before external
+    placeholders and Parameter/Attribute nodes, then an exact name, a prefix, a substring; then
+    callables/types before modules before the rest; then by file and line."""
+    bare, low = str(props.get("name") or "").lower(), q.lower()
+    return (is_external(props), label in ("Parameter", "Attribute"),
+            0 if bare == low else 1 if bare.startswith(low) else 2,
+            _LOCATE_LABEL_RANK.get(label, 1 if label in ("Module", "Package") else 2),
+            path or "~", node_line(props) or 0)
 
 
 _TEST_PATH = re.compile(

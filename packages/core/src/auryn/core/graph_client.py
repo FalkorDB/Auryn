@@ -384,6 +384,24 @@ SHARED_EMBEDDING_LABEL = "Embeddable"
 _SHARED_LABELS = (SHARED_NODE_LABEL, SHARED_EMBEDDING_LABEL)
 
 
+# Edge types SHARED between a language ingestor's resolve and a post-ingestion seam hook: the ingestor
+# authors (and re-emits every resync) only the edges of that type whose target id falls under one of the
+# listed namespaces; the type's other edges belong to a hook. `CALLS_API` into an `extern://http/`
+# endpoint is an HTTP call the language resolver emits (ADR 0006), while a `CALLS_API` into a
+# `graphql://` operation is minted by the GraphQL hook, which rebuilds it by provenance. Every diff that
+# claims ingestor-owned edges -- the full recompute's (`_edge_fingerprint_query`) and both scoped
+# read-backs (incremental_scoped) -- must apply this same rule, or a delta would delete hook edges the
+# ingestor never re-emits (and a skipped hook could not restore them).
+INGESTOR_OWNED_TARGETS: dict[str, tuple[str, ...]] = {"CALLS_API": ("extern://http/",)}
+
+
+def ingestor_owns_edge(rel: str, to_id) -> bool:
+    """Is an edge of type `rel` into `to_id` authored by the language ingestor (vs. a seam hook)? True
+    for every type outside INGESTOR_OWNED_TARGETS; for a shared type, only into its owned namespaces."""
+    prefixes = INGESTOR_OWNED_TARGETS.get(rel)
+    return prefixes is None or str(to_id).startswith(prefixes)
+
+
 def semantic_label(var: str) -> str:
     """Cypher expression for a node's dedicated label: the first label that is not a system label.
     Use everywhere a query would otherwise `RETURN labels(n)[0]` -- with the system labels present,
@@ -416,17 +434,23 @@ def _edge_fingerprint_query(from_label: str) -> str:
     the full-recompute diff never removes. Both the `extern://` and `image://` target NODES are shared
     and GC'd elsewhere (the linkage reconciler / the deploy stitch), not by this per-project diff.
 
-    Two id spaces are deliberately still EXCLUDED: (1) a reconciled cross-repo edge (source here, target a
-    DIFFERENT real project), owned by the linkage reconciler not this per-project diff; (2) `extern://http/`
-    endpoint nodes (ADR 0006), a SEAM namespace whose edges are authored by the http-endpoints HOOK (and
-    its own dedup/GC), not by any ingestor's resolve -- diffing them here would churn hook-owned edges the
-    target never emits (and drop them entirely if the hook is disabled). The call-placeholder namespaces
-    (c/csharp/python/go/rust/...) are each fully re-emitted by their ingestor's resolve, so are safe to diff."""
+    Two kinds of edge are deliberately still EXCLUDED: (1) a reconciled cross-repo edge (source here, target a
+    DIFFERENT real project), owned by the linkage reconciler not this per-project diff; (2) every edge into
+    an `extern://http/` endpoint (ADR 0006) EXCEPT `CALLS_API` (INGESTOR_OWNED_TARGETS). That namespace is a SEAM: a caller's
+    `CALLS_API` is authored by its ingestor's resolve like any call placeholder, so it is diffed here (a
+    deleted HTTP call drops its edge), but the other edges into it are owned elsewhere -- the
+    http-endpoints hook's EXPOSES_ENDPOINT (rebuilt by its own clear/GC), the k8s stitch's SERVES/ROUTES,
+    and a C# declared route's EXPOSES_ENDPOINT (see csharp git_sync._prune_stale_endpoint_edges). Diffing
+    the hook-owned ones here would churn edges the target never emits (and drop them entirely if the hook
+    is disabled). The call-placeholder namespaces (c/csharp/python/go/rust/...) are each fully re-emitted
+    by their ingestor's resolve, so are safe to diff."""
     return (
         f"MATCH (a:{from_label}) WHERE a.id = $own OR a.id STARTS WITH $sub OR a.id STARTS WITH $dot "
         "MATCH (a)-[r]->(b) WHERE b.id = $own OR b.id STARTS WITH $sub OR b.id STARTS WITH $dot "
         "   OR (b.id STARTS WITH 'extern://' AND NOT b.id STARTS WITH 'extern://http/') "
-        "   OR b.id STARTS WITH 'image://' "
+        + "".join(f"   OR (b.id STARTS WITH '{p}' AND type(r) = '{rel}') "
+                  for rel, prefixes in INGESTOR_OWNED_TARGETS.items() for p in prefixes)
+        + "   OR b.id STARTS WITH 'image://' "
         f"RETURN type(r), {semantic_label('b')}, a.id, b.id, r._fingerprint"
     )
 
@@ -607,15 +631,18 @@ def pair_slices(pairs, first: str, second: str, params: dict) -> list[dict]:
     return [{**params, first: sorted({a for a, _ in c}), second: sorted({b for _, b in c})} for c in chunks]
 
 
-def write_chunked(writer, cypher: str, params: dict, chunk: str) -> None:
+def write_chunked(writer, cypher: str, params: dict, chunk: str) -> list:
     """Run a write whose list parameter `params[chunk]` may be repo-sized one _LIST_CHUNK slice at a time,
     serially -- the write-side twin of ro_rows_chunked (an `IN $list` SET/DELETE has the same keys x rows
     cost, and FalkorDB runs one write per graph at a time, so slices gain nothing from concurrency). The
     write must act on each list item independently (a plain `x IN $list` or `UNWIND $list`); an empty
-    list writes nothing."""
+    list writes nothing. Returns every slice's rows, concatenated (empty for a write that RETURNs none)."""
     values = list(params.get(chunk) or ())
+    rows: list = []
     for i in range(0, len(values), _LIST_CHUNK):
-        writer.query(cypher, {**params, chunk: values[i:i + _LIST_CHUNK]})
+        res = writer.query(cypher, {**params, chunk: values[i:i + _LIST_CHUNK]})
+        rows.extend(getattr(res, "result_set", None) or ())
+    return rows
 
 
 class GraphWriter:

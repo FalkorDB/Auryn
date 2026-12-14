@@ -89,6 +89,8 @@ class RawParameterized:
 class RawFunction(RawParameterized):
     kind: str = "FUNCTION"  # "FUNCTION" (function decl) | "ARROW" | "FUNCTION_EXPR"
     is_exported: bool = False
+    namespace: str = ""  # enclosing namespace path: "Ev.Inner" for a member of `namespace Ev { namespace Inner
+    # {...} }`, "" at top level. Part of the node id (ids.qualified), never of `name`
 
 
 @dataclass
@@ -124,6 +126,7 @@ class RawClass:
     doc: str = ""  # shared `doc` property: the leading comment above the declaration, cleaned
     line_start: int = 0
     line_end: int = 0
+    namespace: str = ""  # enclosing namespace path (see RawFunction.namespace)
 
 
 @dataclass
@@ -138,6 +141,7 @@ class RawInterface:
     doc: str = ""  # shared `doc` property: the leading comment above the declaration, cleaned
     line_start: int = 0
     line_end: int = 0
+    namespace: str = ""  # enclosing namespace path (see RawFunction.namespace)
 
 
 @dataclass
@@ -150,6 +154,7 @@ class RawEnum:
     doc: str = ""  # shared `doc` property: the leading comment above the declaration, cleaned
     line_start: int = 0
     line_end: int = 0
+    namespace: str = ""  # enclosing namespace path (see RawFunction.namespace)
 
 
 @dataclass
@@ -162,6 +167,7 @@ class RawTypeAlias:
     doc: str = ""  # shared `doc` property: the leading comment above the declaration, cleaned
     line_start: int = 0
     line_end: int = 0
+    namespace: str = ""  # enclosing namespace path (see RawFunction.namespace)
 
 
 @dataclass
@@ -170,6 +176,7 @@ class RawImport:
     kind: str  # "named" | "default" | "namespace" | "side_effect" | "reexport"
     names: list[str] = field(default_factory=list)  # imported/re-exported local names
     line_start: int = 0
+    renamed: dict[str, str] = field(default_factory=dict)  # local name -> exported name, for `{ A as B }`
 
 
 @dataclass

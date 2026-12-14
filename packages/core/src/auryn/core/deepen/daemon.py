@@ -19,7 +19,8 @@ upgrades the graph to `depth="deep"`. That makes a duplicate or replayed request
 already-deep graph short-circuits both phases), and a working tree that moved meanwhile self-heals.
 
 No-orphan guarantees mirror the embed daemon: idle-exit after `IDLE_GRACE`, an fcntl single-flight
-run-lock the OS drops on any death, and detached-never-waited spawning (reparent + reap).
+run-lock the OS drops on any death, detached-never-waited spawning (reparent + reap), an exit once
+the lock file is gone or replaced, and `auryn stop` stopping it before the local FalkorDB.
 
 CONNECTION. Like the embed daemon, this runs only against the *configured* backend (the shared local
 daemon or a configured remote) via `ensure_server(load_backend())` -- ad-hoc connections an external
@@ -47,6 +48,7 @@ from auryn.core.home import (
     deepen_log_path,
     deepen_pid_path,
     deepen_requests_dir,
+    holds_lock_file,
 )
 
 logger = logging.getLogger(__name__)
@@ -61,6 +63,9 @@ _POLL_SECONDS = float(os.environ.get("AURYN_DEEPEN_DAEMON_POLL", "") or 2.0)
 
 _IDLE_GRACE_SECONDS = float(os.environ.get("AURYN_DEEPEN_DAEMON_IDLE", "") or 60.0)
 """How long the queue must stay empty before the daemon self-terminates (the no-orphan guard)."""
+
+_STOP_WAIT_SECONDS = 5.0
+"""How long `stop_*_daemon()` waits for the daemon to exit after SIGTERM."""
 
 _MAX_ATTEMPTS = 3
 """Per-repo deepen attempts before a request is dropped -- rides out a transient blip without
@@ -170,20 +175,29 @@ def ensure_deepen_daemon() -> bool:
 
 def stop_deepen_daemon() -> bool:
     """Signal a running deepen daemon to stop (it also idle-exits on its own). Returns False if nothing
-    was running. Mainly for tests and a clean teardown."""
+    was running. Waits up to `_STOP_WAIT_SECONDS`; a daemon in the middle of a
+    request finishes it first and keeps its pidfile, so `is_daemon_running()` afterwards says
+    whether it is gone yet. `auryn stop` calls it via
+    `server_manager.stop_background_daemons()`."""
     pid = _read_pid()
     if not _pid_alive(pid):
-        with contextlib.suppress(OSError):
-            deepen_pid_path().unlink()
+        _drop_pidfile_of(pid)
         return False
     with contextlib.suppress(ProcessLookupError):
         os.kill(pid, signal.SIGTERM)
-    deadline = time.monotonic() + 5.0
+    deadline = time.monotonic() + _STOP_WAIT_SECONDS
     while time.monotonic() < deadline and _pid_alive(pid):
         time.sleep(0.05)
-    with contextlib.suppress(OSError):
-        deepen_pid_path().unlink()
+    if not _pid_alive(pid):  # one still finishing its current request keeps its pidfile until it exits
+        _drop_pidfile_of(pid)
     return True
+
+
+def _drop_pidfile_of(pid: int | None) -> None:
+    """Remove the pidfile if it still names `pid` -- not one a replacement daemon wrote meanwhile."""
+    if pid and _read_pid() == pid:
+        with contextlib.suppress(OSError):
+            deepen_pid_path().unlink()
 
 
 # -- daemon side ------------------------------------------------------------------------------
@@ -210,10 +224,11 @@ def run_deepen_daemon() -> None:
     stop = _install_signal_handlers()
     deepen_pid_path().write_text(str(os.getpid()))
     try:
-        _drain_loop(stop)
+        _drain_loop(stop, lock_file)
     finally:
-        with contextlib.suppress(OSError):
-            deepen_pid_path().unlink()
+        if _read_pid() == os.getpid():  # a daemon that lost its lock file leaves the new one's pidfile
+            with contextlib.suppress(OSError):
+                deepen_pid_path().unlink()
         with contextlib.suppress(Exception):
             fcntl.flock(lock_file, fcntl.LOCK_UN)
         lock_file.close()
@@ -222,11 +237,15 @@ def run_deepen_daemon() -> None:
 
 def _install_signal_handlers() -> dict:
     """A tiny mutable flag the SIGTERM/SIGINT handlers flip so the drain loop exits cleanly."""
-    stop = {"flag": False}
+    stop = _STOP
     for sig in (signal.SIGTERM, signal.SIGINT):
         with contextlib.suppress(ValueError):  # only valid on the main thread
             signal.signal(sig, lambda *_: stop.__setitem__("flag", True))
     return stop
+
+
+_STOP = {"flag": False}
+"""Set once `auryn stop` signalled this daemon: from then on nothing may (re)start the local FalkorDB."""
 
 
 def _recover_inflight() -> None:
@@ -239,14 +258,22 @@ def _recover_inflight() -> None:
             os.replace(inflight, inflight.with_suffix(".json"))
 
 
-def _drain_loop(stop: dict) -> None:
+def _drain_loop(stop: dict, lock_file=None) -> None:
+    def done() -> bool:
+        if stop["flag"]:
+            return True
+        if lock_file is not None and not holds_lock_file(lock_file, deepen_lock_path()):
+            logger.warning("Deepen daemon lock file %s was removed or replaced; exiting", deepen_lock_path())
+            return True
+        return False
+
     _recover_inflight()  # re-queue anything a prior daemon crashed on before we start draining
     attempts: dict[str, int] = {}
     client = None  # resolved lazily; cached across requests, dropped on a connection error
     idle_since: float | None = None
 
     logger.info("Deepen daemon up (poll=%.1fs idle-grace=%.1fs)", _POLL_SECONDS, _IDLE_GRACE_SECONDS)
-    while not stop["flag"]:
+    while not done():
         requests = sorted(deepen_requests_dir().glob("*.json"))
         if not requests:
             if idle_since is None:
@@ -258,7 +285,7 @@ def _drain_loop(stop: dict) -> None:
 
         idle_since = None
         for req in requests:
-            if stop["flag"]:
+            if done():
                 return
             client = _process_request(req, client, attempts)
         time.sleep(_POLL_SECONDS)  # breathe between passes so a failing+requeued request can't hot-spin
@@ -353,6 +380,9 @@ def _record_dropped(graph_name: str, exc: DeepPassFailed) -> None:
     from auryn.core.ingest import _deep_project_id
 
     report = exc.report
+    if _STOP["flag"]:  # `auryn stop` is shutting FalkorDB down: recording would start it again
+        logger.warning("Deep pass for %r dropped during shutdown; not recorded", graph_name)
+        return
     try:
         writer = GraphWriter(_connect().select_graph(graph_name))
         for r in exc.errored:
@@ -376,7 +406,7 @@ def _deepen(client, graph_name: str, local_dir: str, project_name: str | None, e
     resync can't interleave with the delta read+write. Raises on a deep-phase error so the caller
     retries (ingest_directory reports an error on the LanguageReport rather than raising)."""
     from auryn.core.graph_client import GraphWriter
-    from auryn.core.ingest import ingest_directory
+    from auryn.core.ingest import embed_after_ingest, ingest_directory
     from auryn.core.project import resolve_project_root
     from auryn.core.sync_lock import sync_lock
 
@@ -416,7 +446,10 @@ def _deepen(client, graph_name: str, local_dir: str, project_name: str | None, e
             # embed and now (the replay's incremental resync picks up the delta, and its embed tail
             # embeds the new nodes). Embedding is idempotent, so when nothing changed this is a cheap
             # scan that embeds nothing.
-            report = ingest_directory(writer, local_dir, project_name=project_name, deep="inline", embed=embed)
+            report = ingest_directory(writer, local_dir, project_name=project_name, deep="inline", embed=embed,
+                                      defer_embed=True)
+        if not _STOP["flag"]:  # after `auryn stop`, no new embed daemon: the next sync embeds the delta
+            embed_after_ingest(writer, "inline", embed)  # vector pass outside the lock, like the CLI/MCP syncs
     finally:
         if workers:
             if _prev_workers is None:
