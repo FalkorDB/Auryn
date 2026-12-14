@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797191084056,
+  "lastUpdate": 1797223721746,
   "repoUrl": "https://github.com/FalkorDB/Auryn",
   "entries": {
     "Auryn benchmarks": [
@@ -13305,6 +13305,255 @@ window.BENCHMARK_DATA = {
           {
             "name": "Hook startup — Wall time (not gated)",
             "value": 0.2498,
+            "unit": "s"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "30608+jkordish@users.noreply.github.com",
+            "name": "Joseph Kordish",
+            "username": "jkordish"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "2554eb845ecba9eadfce163ef0c9ea339773aadb",
+          "message": "fix(rust): distinguish self field call receivers (#1012)\n\n* fix(rust): scope file-module items under their path-derived module (#860)\n\n* fix(rust): resolve same-named items by the module a reference reads (#860)\n\nWith file modules keyed apart, a name tie among same-named items in\nsibling modules was still broken by id order, so calls and impls could\nland on another module's item. Addresses the four CodeRabbit findings on\n#894 and generalizes them:\n\n- `_resolve_target` reads a known lexical scope first: the module a written\n  path or a `use` names (relative, then crate-rooted for 2015 `use`), else\n  the caller's own scope, then its glob imports; name-global id order only\n  when none decides. Used for path qualifiers (`Cfg::new()`), typed\n  receivers, DEPENDS_ON, impl traits, supertraits and alias walks (alias\n  walks read scope + written path only, which a resync's seed carries).\n- `impl crate::a::Cfg` binds `a`'s Cfg even where the impl's module has its\n  own Cfg (`_resolve_impl_owner`, shared by the SCIP join).\n- an impl method's body resolves in the impl block's module; its identity\n  stays the owner type's.\n- a project-relative path call (`child::f()`, `self::`, `super::`,\n  `crate::a::f()`) first matches the exact module it names from the\n  caller; main's looser fit rules stay as the fallback.\n- incremental: a new definition sharing a name with an existing one pulls\n  every file bound to a same-named item (`_same_name_rebind_files`), since\n  it can take a referrer over without removing any id. Delta corpus\n  c29-c37 locks this in (fails without the pull).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* chore(schema): bump graph schema to v2 for the Rust file-module ids (#860)\n\nEvery Rust item in a file module gets a new id. An incremental resync only\nre-keys the files it re-emits, so an existing graph would mix old and new\nids (and keep the collapsed nodes) indefinitely. Bumping\nGRAPH_SCHEMA_VERSION makes local graphs re-ingest once on upgrade and\nwarns for remote ones; the comment now names an id-scheme change as a\nreason to bump. CHANGELOG entry under Unreleased/Fixed.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* perf(rust): skip the lexical read for a bare call with a single candidate (#860)\n\nMatches _resolve_target's len>1 guard; behaviour is unchanged.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(rust): distinguish self field call receivers\n\n* fix(rust): a written path resolves by that path; a field type where its struct declares it (#860)\n\nOnly a bare name prefers the caller's module. A name written with a path now resolves by\nthat path everywhere a type is named, instead of keeping just its last segment:\n\n- `impl crate::a::T for X` / `trait D: crate::a::T` keep the written trait path (RawImpl.trait_path,\n  RawType.supertrait_paths), so IMPLEMENTS/EXTENDS reach `a::T`, not a local `b::T`.\n- a receiver typed `crate::a::Cfg` calls `a::Cfg::load`; DEPENDS_ON for a parameter, field or\n  alias written `crate::a::Cfg` reaches `a::Cfg` (`_type_refs` carries each path's last segment\n  with its written path; a projection like `Self::Item` stays bare).\n- a path through an imported name (`use crate::a as m; m::Cfg`) reads the module the `use` names,\n  and a path into std/core/alloc (`std::fmt::Result`, `fmt::Result` under `use std::fmt`) names no\n  project type -- it used to fall back to any same-named project type, even another crate's.\n\nA field-typed receiver (`self.child.load()`) reads the field's type in its struct's module,\nthrough that module's imports, even from an impl block in another module; a parameter keeps the\nimpl's. The struct stores the imports its field types read as a hidden `_uses`, which the\nresync seed reads back, so an untouched struct resolves as in a full ingest (new differential\ncommits c38-c40 cover it; without the read-back c39 diverges).\n\nType texts and `use` lists are indexed once (lru_cache), so resolution stays as fast as before\n(FalkorDB's Rust crates: resolve 0.33s -> 0.32s).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Chen-Yang Su <cysu@stanford.edu>\nCo-authored-by: Roi Lipman <roilipman@gmail.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-14T06:45:54+02:00",
+          "tree_id": "10bf7f80f965464123224b421c336a910aae1be0",
+          "url": "https://github.com/FalkorDB/Auryn/commit/2554eb845ecba9eadfce163ef0c9ea339773aadb"
+        },
+        "date": 1797223721210,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Deep pass (SCIP) — DB read queries",
+            "value": 164,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB records read",
+            "value": 16250,
+            "unit": "records"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB items written",
+            "value": 713,
+            "unit": "items"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB write queries",
+            "value": 70,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — CPU instructions",
+            "value": 2276699075,
+            "unit": "instr"
+          },
+          {
+            "name": "Deep pass (SCIP) — Python peak memory",
+            "value": 3756711,
+            "unit": "bytes"
+          },
+          {
+            "name": "Deep pass (SCIP) — Wall time (not gated)",
+            "value": 1.5504,
+            "unit": "s"
+          },
+          {
+            "name": "Embeddings — DB read queries",
+            "value": 36,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — DB records read",
+            "value": 7448,
+            "unit": "records"
+          },
+          {
+            "name": "Embeddings — DB items written",
+            "value": 1069,
+            "unit": "items"
+          },
+          {
+            "name": "Embeddings — DB write queries",
+            "value": 109,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — CPU instructions",
+            "value": 339164708,
+            "unit": "instr"
+          },
+          {
+            "name": "Embeddings — Python peak memory",
+            "value": 3100015,
+            "unit": "bytes"
+          },
+          {
+            "name": "Embeddings — Wall time (not gated)",
+            "value": 0.3945,
+            "unit": "s"
+          },
+          {
+            "name": "Cold ingest — DB read queries",
+            "value": 284,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — DB records read",
+            "value": 24292,
+            "unit": "records"
+          },
+          {
+            "name": "Cold ingest — DB items written",
+            "value": 51210,
+            "unit": "items"
+          },
+          {
+            "name": "Cold ingest — DB write queries",
+            "value": 307,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — CPU instructions",
+            "value": 6644755224,
+            "unit": "instr"
+          },
+          {
+            "name": "Cold ingest — Python peak memory",
+            "value": 23470483,
+            "unit": "bytes"
+          },
+          {
+            "name": "Cold ingest — Wall time (not gated)",
+            "value": 4.5675,
+            "unit": "s"
+          },
+          {
+            "name": "Agent queries (MCP) — Answer size",
+            "value": 108858,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — DB read queries",
+            "value": 189,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — DB records read",
+            "value": 48958,
+            "unit": "records"
+          },
+          {
+            "name": "Agent queries (MCP) — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "Agent queries (MCP) — DB write queries",
+            "value": 0,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — CPU instructions",
+            "value": 516398315,
+            "unit": "instr"
+          },
+          {
+            "name": "Agent queries (MCP) — Python peak memory",
+            "value": 4167892,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — Wall time (not gated)",
+            "value": 0.5582,
+            "unit": "s"
+          },
+          {
+            "name": "One-commit resync — DB read queries",
+            "value": 193,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — DB records read",
+            "value": 28280,
+            "unit": "records"
+          },
+          {
+            "name": "One-commit resync — DB items written",
+            "value": 72,
+            "unit": "items"
+          },
+          {
+            "name": "One-commit resync — DB write queries",
+            "value": 80,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — CPU instructions",
+            "value": 1749421723,
+            "unit": "instr"
+          },
+          {
+            "name": "One-commit resync — Python peak memory",
+            "value": 3432102,
+            "unit": "bytes"
+          },
+          {
+            "name": "One-commit resync — Wall time (not gated)",
+            "value": 1.1012,
+            "unit": "s"
+          },
+          {
+            "name": "No-op resync — DB read queries",
+            "value": 29,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — DB records read",
+            "value": 47,
+            "unit": "records"
+          },
+          {
+            "name": "No-op resync — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "No-op resync — DB write queries",
+            "value": 0,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — CPU instructions",
+            "value": 739103082,
+            "unit": "instr"
+          },
+          {
+            "name": "No-op resync — Python peak memory",
+            "value": 219459,
+            "unit": "bytes"
+          },
+          {
+            "name": "No-op resync — Wall time (not gated)",
+            "value": 0.1201,
+            "unit": "s"
+          },
+          {
+            "name": "Hook startup — CPU instructions",
+            "value": 983449933,
+            "unit": "instr"
+          },
+          {
+            "name": "Hook startup — Wall time (not gated)",
+            "value": 0.2311,
             "unit": "s"
           }
         ]
