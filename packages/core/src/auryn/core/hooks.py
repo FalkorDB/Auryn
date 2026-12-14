@@ -196,17 +196,37 @@ def _swept_dirs(local_dir) -> list[Path]:
     return [current] if own == current.resolve() or own.is_symlink() else [current, own]
 
 
-def uninstall(local_dir) -> None:
+def swept_dirs(local_dir) -> list[Path]:
+    """The hooks directories `uninstall(local_dir)` cleans (git errors propagate)."""
+    return _swept_dirs(local_dir)
+
+
+def unclosed_block(d: Path) -> Path | None:
+    """The first hook in `d` whose begin marker lost its end marker (see `uninstall`), else None."""
+    for name in HOOKS:
+        path = d / name
+        if path.exists() and not _alias_of(path, d):
+            text = _read(path)
+            if text is not None and _has_begin(_strip_block(text)):
+                return path
+    return None
+
+
+def uninstall(local_dir, keep=()) -> None:
     """Remove our block from every hook; delete a hook file that was only ours. A hook that
     doesn't carry our block is left byte-for-byte as it is. One we may not write -- or one whose
     begin marker lost its end marker, so the line under it may still run a sync -- doesn't end the
-    sweep: the hooks after it are cleaned too, then its error is raised."""
+    sweep: the hooks after it are cleaned too, then its error is raised. Hooks directories in
+    `keep` (another registered repo still runs them) are left alone."""
     try:
         dirs = _swept_dirs(local_dir)
     except Exception:
         return
+    kept = {Path(k).resolve() for k in keep}
     failed = None
     for d in dirs:
+        if d.resolve() in kept:
+            continue
         for name in HOOKS:
             path = d / name
             if not path.exists() or _alias_of(path, d):
@@ -231,9 +251,14 @@ def uninstall(local_dir) -> None:
         raise failed
 
 
+def has_block(d: Path) -> bool:
+    """Whether a hook in the directory `d` carries our block."""
+    return any((d / n).exists() and _has_begin(_read(d / n) or "") for n in HOOKS)
+
+
 def is_installed(local_dir) -> bool:
     try:
         dirs = _swept_dirs(local_dir)
     except Exception:
         return False
-    return any((d / n).exists() and _has_begin(_read(d / n) or "") for d in dirs for n in HOOKS)
+    return any(has_block(d) for d in dirs)
