@@ -22,13 +22,13 @@ from __future__ import annotations
 import builtins
 import sys
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Protocol
 
 from auryn.core import http_seam
 from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.ingestors.python import ids
-from auryn.ingestors.python.raw_model import RawAttribute, RawCall, RawClass, RawFunction, RawModule
+from auryn.ingestors.python.raw_model import RawAttribute, RawCall, RawClass, RawFunction, RawImport, RawModule
 
 _PROTOCOL_BASES = {"Protocol", "typing.Protocol"}
 _ABC_BASES = {"ABC", "abc.ABC"}
@@ -171,6 +171,19 @@ class _Index:
             if prefix in self.packages:
                 return prefix
         return None
+
+
+def _root_member_import(imp: RawImport, idx: "_Index") -> RawImport:
+    """`from . import foo` against a root `__init__.py` parses to target `foo`, but the root
+    package's dotted path is empty, so its symbols are indexed as `.foo`. Point the import at that
+    qname when the root package defines it, so a call through it binds to the root symbol instead
+    of being dropped (the empty qualifier is a project package, so no placeholder is made either)."""
+    if imp.is_module or "." in imp.target or "" not in idx.packages:
+        return imp
+    rooted = f".{imp.target}"
+    if rooted in idx.callable_by_qname or rooted in idx.class_by_qname:
+        return replace(imp, target=rooted)
+    return imp
 
 
 def _scope_id(proj_id: str, m: RawModule) -> str:
@@ -342,7 +355,7 @@ def _emit_module(m: RawModule, idx: _Index, oracle: SemanticOracle | None) -> It
 
     ctx = _ModCtx(
         idx=idx,
-        import_map={imp.local: imp for imp in m.imports},
+        import_map={imp.local: _root_member_import(imp, idx) for imp in m.imports},
         local_funcs={fn.name for fn in m.functions},
         rebound=frozenset(m.local_names),
         module_path=m.path,
@@ -374,10 +387,12 @@ def _emit_imports(m: RawModule, scope_id: str, scope_label: str, idx: _Index) ->
     project: dict[str, set[str]] = {}
     external: dict[str, set[str]] = {}
     for imp in m.imports:
+        imp = _root_member_import(imp, idx)
+        rooted = imp.target.startswith(".")  # a member of the root package, whose dotted path is ""
         target_module = imp.target if imp.is_module else imp.target.rsplit(".", 1)[0]
-        if not target_module or target_module == m.dotted:
+        if (not target_module and not rooted) or target_module == m.dotted:
             continue
-        bucket = project if target_module in idx.module_dotteds else external
+        bucket = project if rooted or target_module in idx.module_dotteds else external
         bucket.setdefault(target_module, set()).add(imp.local)
     for target_module in sorted(project):
         if target_module in idx.packages:

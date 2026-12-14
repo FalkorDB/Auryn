@@ -330,3 +330,17 @@ def test_ingest_directory_writes_root_package_edges(graph, tmp_path):
         "MATCH (:Package {id:'python://rootpkg/package/'})-[:CALLS]->"
         "(f:Function) RETURN f.name"
     ).result_set == [["work"]]
+
+
+def test_ingest_directory_binds_imports_of_root_package_symbols(graph, tmp_path):
+    (tmp_path / "__init__.py").write_text("def exported():\n    return 1\n")
+    (tmp_path / "caller.py").write_text("from . import exported\n\ndef call_root():\n    return exported()\n")
+
+    ingest.ingest_directory(GraphWriter(graph), str(tmp_path), project_name="rootimp")
+
+    assert graph.query(
+        "MATCH (:Function {name:'call_root'})-[:CALLS]->(f) RETURN f.id"
+    ).result_set == [["python://rootimp/package/.func.exported()"]]
+    assert graph.query(
+        "MATCH (:Module {id:'python://rootimp/module/caller'})-[:IMPORTS]->(t) RETURN t.id"
+    ).result_set == [["python://rootimp/package/"]]

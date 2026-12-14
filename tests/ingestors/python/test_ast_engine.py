@@ -607,3 +607,39 @@ def test_root_initializer_has_a_package_node(mode):
     ]:
         assert any(e.from_key["id"] == root and e.to_key["id"] == target
                    for e in _edges_of(items, rel))
+
+
+@pytest.mark.parametrize("mode", ["full", "streaming", "incremental"])
+def test_import_from_the_root_initializer_binds_to_its_symbols(mode):
+    """`from . import exported` against a root `__init__.py` names `.exported` (the root package's
+    dotted path is empty): the call binds to it and the import edges to the root Package, rather
+    than the call being dropped and the import pointing at a placeholder module `exported`."""
+    texts = {
+        "__init__.py": "def exported():\n    return 1\n",
+        "caller.py": "from . import exported\n\ndef call_root():\n    return exported()\n",
+    }
+
+    def load(path, _blob):
+        return parse_module(texts[path], path)
+
+    root = f"{_PROJ}/package/"
+    exported = f"{root}.func.exported()"
+    if mode == "incremental":
+        items = list(resolution.resolve_incremental(
+            [load("caller.py", None)], _PROJ, resolution.GraphIndex(
+                packages={""}, module_dotteds={""},
+                callable_by_qname={".exported": (exported, "Function")},
+            ),
+        ))
+    elif mode == "streaming":
+        plan = resolution.build_plan([(path, None) for path in texts], load, _PROJ)
+        items = list(resolution.emit_streaming(plan, load, _PROJ))
+    else:
+        items = list(resolution.resolve([load(path, None) for path in texts], _PROJ))
+
+    caller = f"{_PROJ}/module/caller"
+    assert [(e.from_key["id"], e.to_key["id"]) for e in _edges_of(items, "CALLS")] == [
+        (f"{caller}.func.call_root()", exported),
+    ]
+    assert [(e.from_key["id"], e.to_key["id"]) for e in _edges_of(items, "IMPORTS")] == [(caller, root)]
+    assert not [n for n in _nodes(items) if n.key["id"].startswith("extern://")]
