@@ -70,8 +70,11 @@ def _block(sync_cmd: list[str]) -> str:
     # detached from the hook's, so neither git nor whatever reads git's output (an IDE) waits for
     # the sync either. Its output is kept only on failure.
     run = " ".join(shlex.quote(c) for c in sync_cmd)
-    if len(sync_cmd) > 3 and sync_cmd[1:3] == ["-m", "auryn"]:  # `<python> -m auryn ...`: see the module docstring
-        rest = " ".join(shlex.quote(c) for c in sync_cmd[3:])
+    m = sync_cmd.index("-m") if "-m" in sync_cmd else -1
+    # `<python> [-P ...] -m auryn ...`: see the module docstring
+    if m >= 1 and sync_cmd[m + 1:m + 2] == ["auryn"] and len(sync_cmd) > m + 2 \
+            and all(a.startswith("-") for a in sync_cmd[1:m]):
+        rest = " ".join(shlex.quote(c) for c in sync_cmd[m + 2:])
         run = f"if [ -x {shlex.quote(sync_cmd[0])} ]; then {run}; else auryn {rest}; fi"
     log = resync_log_path()
     # Named in the comment only when it can't end the comment: a newline in AURYN_HOME would make
@@ -266,17 +269,37 @@ def refresh(local_dir, sync_cmd: list[str]) -> bool:
     return True
 
 
-def uninstall(local_dir) -> None:
+def swept_dirs(local_dir) -> list[Path]:
+    """The hooks directories `uninstall(local_dir)` cleans (git errors propagate)."""
+    return _swept_dirs(local_dir)
+
+
+def unclosed_block(d: Path) -> Path | None:
+    """The first hook in `d` whose begin marker lost its end marker (see `uninstall`), else None."""
+    for name in HOOKS:
+        path = d / name
+        if path.exists() and not _alias_of(path, d):
+            text = _read(path)
+            if text is not None and _has_begin(_strip_block(text)):
+                return path
+    return None
+
+
+def uninstall(local_dir, keep=()) -> None:
     """Remove our block from every hook; delete a hook file that was only ours. A hook that
     doesn't carry our block is left byte-for-byte as it is. One we may not write -- or one whose
     begin marker lost its end marker, so the line under it may still run a sync -- doesn't end the
-    sweep: the hooks after it are cleaned too, then its error is raised."""
+    sweep: the hooks after it are cleaned too, then its error is raised. Hooks directories in
+    `keep` (another registered repo still runs them) are left alone."""
     try:
         dirs = _swept_dirs(local_dir)
     except Exception:
         return
+    kept = {Path(k).resolve() for k in keep}
     failed = None
     for d in dirs:
+        if d.resolve() in kept:
+            continue
         for name in HOOKS:
             path = d / name
             if not path.exists() or _alias_of(path, d):
@@ -301,9 +324,14 @@ def uninstall(local_dir) -> None:
         raise failed
 
 
+def has_block(d: Path) -> bool:
+    """Whether a hook in the directory `d` carries our block."""
+    return any((d / n).exists() and _has_begin(_read(d / n) or "") for n in HOOKS)
+
+
 def is_installed(local_dir) -> bool:
     try:
         dirs = _swept_dirs(local_dir)
     except Exception:
         return False
-    return any((d / n).exists() and _has_begin(_read(d / n) or "") for d in dirs for n in HOOKS)
+    return any(has_block(d) for d in dirs)

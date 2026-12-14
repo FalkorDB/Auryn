@@ -220,8 +220,9 @@ def test_refresh_resync_hooks_rewrites_registered_commit_repos_only(monkeypatch,
 
 
 def test_refresh_resync_hooks_settles_on_one_worktree_of_a_shared_hooks_dir(monkeypatch, tmp_path):
-    """Linked worktrees share one hooks directory. Refreshing it per worktree would rewrite it
-    twice on every server start, each worktree undoing the other."""
+    """Linked worktrees share one hooks directory. It is refreshed once, to the worktree-agnostic
+    `sync --if-registered .` block (#826), which also replaces a pre-#826 block naming one
+    worktree."""
     monkeypatch.setenv("AURYN_HOME", str(tmp_path / "home"))
     monkeypatch.setattr(sys, "executable", "/new/python")
     main = _init_repo(tmp_path / "main")
@@ -232,7 +233,10 @@ def test_refresh_resync_hooks_settles_on_one_worktree_of_a_shared_hooks_dir(monk
         hooks.install(repo, _resync("/old/python", repo))
 
     assert lifecycle.refresh_resync_hooks() == [str(wt)]
-    assert f"sync {shlex.quote(str(wt))}" in (hooks.hooks_dir(main) / "post-commit").read_text()
+    text = (hooks.hooks_dir(main) / "post-commit").read_text()
+    assert "/new/python -P -m auryn sync --if-registered ." in text
+    assert "else auryn sync --if-registered .; fi" in text  # the PATH fallback survives `-P`
+    assert str(wt) not in text.split("logged to")[0] and f"sync {shlex.quote(str(wt))}" not in text
     assert lifecycle.refresh_resync_hooks() == []
 
 

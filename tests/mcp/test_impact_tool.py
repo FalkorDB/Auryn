@@ -54,3 +54,74 @@ def test_impact_of_diff_tool_empty_diff(falkordb_connection, graph):
     content = _call_tool(server, "impact_of_diff", {"diff": ""}).structured_content
     assert content["impact"]["total_affected"] == 0
     assert "hint" in content
+
+
+def test_impact_of_diff_tool_scopes_its_own_git_diff_to_the_repo(falkordb_connection, graph, tmp_path, monkeypatch):
+    """With no `diff`, the tool runs git in the project folder, so it knows which repo the paths
+    are in: in a graph where two repos both have `src/app.py`, only the one indexed from that
+    folder is matched."""
+    import subprocess
+
+    repo = tmp_path / "alpha"
+    (repo / "src").mkdir(parents=True)
+    def git(*a): subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True)
+    git("init"); git("config", "user.email", "t@t"); git("config", "user.name", "t")
+    (repo / "src" / "app.py").write_text("def run():\n    return 1\n")
+    git("add", "."); git("commit", "-m", "init")
+    (repo / "src" / "app.py").write_text("def run():\n    return 2\n")
+    graph.query(
+        f"CREATE (:Project {{id:'python://alpha', name:'alpha', repo_uri:'{repo.resolve().as_posix()}'}}),"
+        "(:Project {id:'python://beta', name:'beta', repo_uri:'/elsewhere/beta'}),"
+        "(ma:Module {id:'python://alpha/module/src.app', file_path:'src/app.py'}),"
+        "(mb:Module {id:'python://beta/module/src.app', file_path:'src/app.py'}),"
+        "(fa:Function {id:'python://alpha/module/src.app.func.run()', name:'run_alpha', line_start:1, line_end:2}),"
+        "(fb:Function {id:'python://beta/module/src.app.func.run()', name:'run_beta', line_start:1, line_end:2}) "
+        "CREATE (ma)-[:HAS_FUNCTION]->(fa), (mb)-[:HAS_FUNCTION]->(fb)"
+    )
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(repo / "src"))  # a subfolder: paths are the top's
+    server = create_server(falkordb_connection, graph.name, tools="all")
+
+    content = _call_tool(server, "impact_of_diff", {}).structured_content
+
+    assert [s["name"] for s in content["changed_symbols"]] == ["run_alpha"]
+
+
+def test_impact_of_diff_tool_caps_measured_coverage_per_symbol(falkordb_connection, graph):
+    """A function the whole suite runs: the MCP answer keeps the count, lists at most 20 test ids and
+    says how to get every id (`tests_per_symbol=0`, which works for raw diff text too); the Python API
+    still returns every id."""
+    from auryn.core.impact import MEASURED_TESTS_PER_SYMBOL, impact_of_diff
+
+    _seed(graph)
+    graph.query(
+        "MATCH (gc {id: 'orders://orders/db.get_connection'}) UNWIND range(1, 25) AS i "
+        "CREATE (:Function {id: 'orders://t' + toString(i), name: 'test_' + toString(i), is_test: true, "
+        "test_ids: ['tests/test_x.py::test_' + right('0' + toString(i), 2)]})-[:COVERS]->(gc)"
+    )
+    sym = "orders://orders/db.get_connection"
+    full = impact_of_diff(graph, {"orders/db.py": [(10, 12)]})["impact"]
+    assert len(full["tests_covering_by_symbol"][sym]) == 25
+
+    server = create_server(falkordb_connection, graph.name, tools="all")
+    imp = _call_tool(server, "impact_of_diff", {"diff": DIFF}).structured_content["impact"]
+    entry = imp["tests_covering_by_symbol"][sym]
+    assert entry["count"] == 25
+    assert entry["tests"] == full["tests_covering_by_symbol"][sym][:MEASURED_TESTS_PER_SYMBOL]
+    assert len(imp["tests_covering_measured"]) == MEASURED_TESTS_PER_SYMBOL
+    assert imp["tests_covering_measured_count"] == 25
+    assert "tests_per_symbol=0" in imp["tests_covering_truncated"]
+
+    uncapped = _call_tool(server, "impact_of_diff", {"diff": DIFF, "tests_per_symbol": 0}).structured_content["impact"]
+    assert uncapped["tests_covering_by_symbol"][sym] == full["tests_covering_by_symbol"][sym]
+    assert "tests_covering_truncated" not in uncapped
+
+
+def test_impact_of_diff_tool_under_the_cap_lists_every_covering_test(falkordb_connection, graph):
+    _seed(graph)
+    graph.query("MATCH (gc {id: 'orders://orders/db.get_connection'}) "
+                "CREATE (:Function {id: 'orders://t1', name: 't1', test_ids: ['t.py::t1']})-[:COVERS]->(gc)")
+    server = create_server(falkordb_connection, graph.name, tools="all")
+    imp = _call_tool(server, "impact_of_diff", {"diff": DIFF}).structured_content["impact"]
+    assert imp["tests_covering_by_symbol"] == {"orders://orders/db.get_connection": {"count": 1, "tests": ["t.py::t1"]}}
+    assert imp["tests_covering_measured"] == ["t.py::t1"]
+    assert "tests_covering_truncated" not in imp

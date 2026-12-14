@@ -83,12 +83,15 @@ matching mechanism for that repo (per-ingest `--trigger` override allowed):
 
 - **`commit` → git hooks (no daemon).** Install `post-commit`/`post-checkout`/`post-merge`/
   `post-rewrite` in `.git/hooks/`, chained inside guard markers (never overwrite; removed on
-  `forget`/`uninstall`). Each runs `auryn sync <repo>` → incremental resync
-  (`ingest_repository(ref=HEAD)`), detached so a commit isn't slowed. The hook names the
-  interpreter that wrote it; once that interpreter is gone (a deleted venv, a cleaned uv cache)
-  it falls back to `auryn` on PATH, a failed run is appended to `~/.auryn/run/resync.log`, and
-  the MCP server re-points registered repos' hooks at its own interpreter on start (a new `uvx`
-  pin).
+  `forget`/`uninstall`). Each runs `auryn sync --if-registered .` → incremental resync
+  (`ingest_repository(ref=HEAD)`), detached so a commit isn't slowed. Linked worktrees of a repo
+  share its hooks, so the hook resyncs the worktree git runs it in (`.` is its top level), and
+  only what is registered there with this trigger — a worktree nobody ingested gets no graph.
+  `forget` leaves the hooks in place while another registered worktree still runs them.
+  The hook names the interpreter that wrote it; once that interpreter is gone (a deleted venv,
+  a cleaned uv cache) it falls back to `auryn` on PATH, a failed run is appended to
+  `~/.auryn/run/resync.log`, and the MCP server re-points registered repos' hooks at its own
+  interpreter on start (a new `uvx` pin).
 - **`save` → one watcher daemon** (managed under `~/.auryn/run/`, like the FalkorDB
   daemon; `watchdog`, pulled in only when `save` is chosen). Watches every save-triggered repo's
   working dir (excluding `.git`/vendored/build dirs, filtered to ingested suffixes), debounces

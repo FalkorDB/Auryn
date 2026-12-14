@@ -676,6 +676,65 @@ def test_edge_endpoint_lookup_is_chunked(graph, monkeypatch):
     assert sizes == [1, 1, 1]
 
 
+class TestSearchNodesRanking:
+    """`locate`'s ranking. Regression: results came back in storage order, so `charge` was listed
+    after `charges` and `submit_charge`, and `limit=2` left the exact match out."""
+
+    def _seed(self, graph):
+        # stored in the order the Harbor graph holds them: the exact match last
+        graph.query(
+            """
+            CREATE (:Function {id: 'python://pay/charges', name: 'charges'}),
+                   (:Function {id: 'python://pay/submit_charge', name: 'submit_charge'}),
+                   (:Function {id: 'extern://python/pay::charge', name: 'charge', resolved: false}),
+                   (:Table {id: 'sql://db/CHARGE_LOG', name: 'CHARGE_LOG'}),
+                   (:Function {id: 'python://pay/charge', name: 'charge'})
+            """
+        )
+
+    def test_exact_then_prefix_then_substring(self, graph):
+        self._seed(graph)
+
+        ids = [n["id"] for n in gq.search_nodes(graph, None, "Charge", 10)]
+
+        assert ids == [
+            "python://pay/charge",          # exact, a real definition before its placeholder
+            "extern://python/pay::charge",
+            "python://pay/charges",         # prefix, shorter first
+            "sql://db/CHARGE_LOG",
+            "python://pay/submit_charge",   # substring
+        ]
+
+    def test_limit_keeps_the_exact_match(self, graph):
+        self._seed(graph)
+
+        assert [n["id"] for n in gq.search_nodes(graph, None, "charge", 1)] == ["python://pay/charge"]
+
+    def test_kind_matches_in_any_case(self, graph):
+        self._seed(graph)
+
+        assert [n["id"] for n in gq.search_nodes(graph, "table", "charge", 10)] == ["sql://db/CHARGE_LOG"]
+
+    @pytest.mark.parametrize("kind", ["Entity", "Embeddable", "Trigger", "Nope"])
+    def test_system_labels_and_unknown_kinds_find_nothing(self, graph, kind):
+        self._seed(graph)
+        graph.query("MATCH (n:Function {id: 'python://pay/charge'}) SET n:Embeddable")
+        graph.create_node_range_index("Trigger", "id")  # a label with an index but no nodes
+
+        assert gq.search_nodes(graph, kind, "charge", 10) == []
+        assert gq.resolve_kind(graph, kind) is None
+        assert gq.node_kinds(graph) == ["Function", "Table"]
+
+    def test_kinds_without_engine_stats_skip_index_only_labels(self, graph, monkeypatch):
+        # The db.labels() fallback (no db.meta.stats) also lists a label only an index was made on.
+        self._seed(graph)
+        graph.create_node_range_index("Trigger", "id")
+        monkeypatch.setattr(gq, "_meta_stats", lambda _graph: None)
+
+        assert gq.node_kinds(graph) == ["Function", "Table"]
+        assert gq.resolve_kind(graph, "trigger") is None and gq.resolve_kind(graph, "TABLE") == "Table"
+
+
 def test_returned_entities_never_include_embedding(graph):
     """The `embedding` vector is stored on nodes for semantic search but must never ride along
     on a returned entity (any serialization path: lean list results + full/raw-cypher nodes)."""
@@ -836,6 +895,59 @@ class TestTraceCrossesHttpSeam:
         _seed_call_and_data_graph(graph)
         result = gq.trace_entrypoint(graph, "a")
         assert {f["name"] for f in result["functions"]} == {"LogChange", "DeepHelper"}
+
+
+class TestTraceOrmMappedTables:
+    """trace_entrypoint follows the ORM stitch's Class -MAPS_TO-> Table from the models in its
+    closure into `tables_mapped`. Regression: ORM-backed code used to report no tables at all,
+    because the trace collected them from READS/WRITES edges only."""
+
+    def _seed_orm_service(self, graph):
+        # place_order constructs Order (no __init__: CALLS -> the Class) and Payment (its own
+        # __init__: CALLS -> the Method); Customer maps to a table but nothing in the closure uses it.
+        graph.query(
+            """
+            CREATE (f:Function {id:'python://app/module/service.func.place_order', name:'place_order'}),
+                   (o:Class    {id:'python://app/module/models.class.order', name:'Order'}),
+                   (p:Class    {id:'python://app/module/models.class.payment', name:'Payment'}),
+                   (pinit:Method {id:'python://app/module/models.class.payment.method.__init__', name:'__init__'}),
+                   (c:Class    {id:'python://app/module/models.class.customer', name:'Customer'}),
+                   (t1:Table  {id:'sql://db/table/orders', name:'orders'}),
+                   (k1:Column {id:'sql://db/table/orders/column/id', name:'id'}),
+                   (t2:Table  {id:'sql://db/table/payments', name:'payments'}),
+                   (t3:Table  {id:'sql://db/table/customers', name:'customers'})
+            CREATE (f)-[:CALLS]->(o), (f)-[:CALLS]->(pinit), (p)-[:HAS_METHOD]->(pinit),
+                   (o)-[:MAPS_TO]->(t1), (o)-[:MAPS_TO]->(k1), (p)-[:MAPS_TO]->(t2), (c)-[:MAPS_TO]->(t3)
+            """
+        )
+
+    def test_models_in_the_closure_report_their_tables(self, graph):
+        self._seed_orm_service(graph)
+
+        result = gq.trace_entrypoint(graph, "python://app/module/service.func.place_order")
+
+        # Order through the Class, Payment through its __init__; not the unused Customer's table,
+        # and never a mapped Column.
+        assert {t["name"] for t in result["tables_mapped"]} == {"orders", "payments"}
+        # MAPS_TO carries no read/write direction, so neither directed list guesses one.
+        assert result["tables_read"] == [] and result["tables_written"] == []
+        assert result["truncated"] is False
+
+    def test_truncated_flag_set_when_mapped_limit_hit(self, graph):
+        # One model mapped to the same table name in two schemas: one closure node, two tables.
+        graph.query(
+            """
+            CREATE (f:Function {id:'f', name:'save'}), (o:Class {id:'o', name:'Order'}),
+                   (t1:Table {id:'oracle://db.ORDERS', name:'ORDERS'}),
+                   (t2:Table {id:'postgresql://db.orders', name:'orders'})
+            CREATE (f)-[:CALLS]->(o), (o)-[:MAPS_TO]->(t1), (o)-[:MAPS_TO]->(t2)
+            """
+        )
+
+        result = gq.trace_entrypoint(graph, "f", limit=1)
+
+        assert result["truncated"] is True
+        assert len(result["tables_mapped"]) == 1
 
 
 class TestRunReadQueryTabular:

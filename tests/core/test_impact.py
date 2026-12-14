@@ -11,6 +11,7 @@ from click.testing import CliRunner
 
 from auryn.cli import cli
 from auryn.core import graph_client
+from auryn.core import impact as impact_mod
 from auryn.core.impact import git_diff, git_toplevel, impact_of_diff, parse_unified_diff, symbols_in_ranges
 
 
@@ -18,7 +19,8 @@ from auryn.core.impact import git_diff, git_toplevel, impact_of_diff, parse_unif
 
 
 def test_parse_modified_file_hunk():
-    diff = "diff --git a/orders/db.py b/orders/db.py\n--- a/orders/db.py\n+++ b/orders/db.py\n@@ -10,3 +10,2 @@\n-old\n+new\n"
+    diff = ("diff --git a/orders/db.py b/orders/db.py\n--- a/orders/db.py\n+++ b/orders/db.py\n"
+            "@@ -10,3 +10,2 @@\n-a\n-b\n-c\n+x\n+y\n")
     changed, deleted = parse_unified_diff(diff)
     assert changed == {"orders/db.py": [(10, 11)]}  # +10,2 -> lines 10..11
     assert deleted == []
@@ -30,7 +32,7 @@ def test_parse_count_omitted_is_single_line():
 
 
 def test_parse_new_file():
-    diff = "--- /dev/null\n+++ b/new.py\n@@ -0,0 +1,4 @@\n+a\n+b\n"
+    diff = "--- /dev/null\n+++ b/new.py\n@@ -0,0 +1,4 @@\n+a\n+b\n+c\n+d\n"
     changed, deleted = parse_unified_diff(diff)
     assert changed == {"new.py": [(1, 4)]} and deleted == []
 
@@ -44,13 +46,50 @@ def test_parse_deleted_file_is_full_span():
 
 def test_parse_multiple_hunks_and_files():
     diff = (
-        "--- a/a.py\n+++ b/a.py\n@@ -1,1 +1,1 @@\n-x\n+y\n@@ -20,0 +21,3 @@\n+n\n"
+        "--- a/a.py\n+++ b/a.py\n@@ -1,1 +1,1 @@\n-x\n+y\n@@ -20,0 +21,3 @@\n+n\n+o\n+p\n"
         "--- a/b.py\n+++ b/b.py\n@@ -5,2 +5,0 @@\n-z\n"
     )
     changed, _ = parse_unified_diff(diff)
     assert changed["a.py"] == [(1, 1), (21, 23)]
     assert changed["b.py"] == [(5, 5)]  # +5,0 deletion -> anchored at 5
 
+
+def test_parse_counts_the_changed_lines_not_the_context():
+    """Regression: the ranges came from the hunk header, which spans the context lines too, so a
+    plain `git diff` (three lines of context) of a one-line change to `refund` also reported the
+    function above it."""
+    diff = (
+        "--- a/charges.py\n+++ b/charges.py\n@@ -16,6 +16,6 @@ def charge(customer_id):\n"
+        "     return record(customer_id)\n \n \n-def refund(payment_id):\n+def refund(payment_id, reason=None):\n"
+        "     payment = submit_refund(payment_id)\n     return record_refund(payment)\n"
+    )
+    assert parse_unified_diff(diff)[0] == {"charges.py": [(19, 19)]}
+
+
+def test_parse_a_removal_is_the_line_above_it():
+    """Removed lines alone are anchored at the new line above them -- git's own anchor for a
+    `-U0` deletion -- with or without context around them."""
+    with_context = "--- a/m.py\n+++ b/m.py\n@@ -4,7 +4,5 @@\n a\n b\n c\n-x\n-y\n d\n e\n"
+    without = "--- a/m.py\n+++ b/m.py\n@@ -7,2 +6,0 @@\n-x\n-y\n"
+    assert parse_unified_diff(with_context)[0] == parse_unified_diff(without)[0] == {"m.py": [(6, 6)]}
+
+
+def test_parse_a_removed_sql_comment_is_a_body_line():
+    """A removed `-- note` shows as `--- note`: the hunk's line counts, not the prefix, say it is
+    a removed line and not the next file's header."""
+    diff = "--- a/q.sql\n+++ b/q.sql\n@@ -3,2 +3,1 @@\n--- note\n select 1;\n--- a/r.sql\n+++ b/r.sql\n@@ -1 +1 @@\n-a\n+b\n"
+    changed, deleted = parse_unified_diff(diff)
+    assert changed == {"q.sql": [(2, 2)], "r.sql": [(1, 1)]} and deleted == []
+
+
+@pytest.mark.parametrize("sep", ["\f", "\u2028", "\x1c", "\r"])
+def test_parse_splits_a_diff_on_newlines_only(sep):
+    """Review (#816): git counts a hunk's lines by LF alone. `splitlines()` also broke an added
+    line at a form feed or a U+2028 in it, and the extra piece ended the hunk before its last line,
+    so line 3 below was lost. A CRLF-saved diff still parses, its CRs dropped."""
+    diff = f"--- a/m.py\n+++ b/m.py\n@@ -2,2 +2,2 @@\n-a\n-b\n+x = '{sep}'\n+y = 1\n"
+    assert parse_unified_diff(diff)[0] == {"m.py": [(2, 3)]}
+    assert parse_unified_diff(diff.replace("\n", "\r\n"))[0] == {"m.py": [(2, 3)]}
 
 def test_git_diff_never_runs_a_ref_as_an_option(tmp_path, monkeypatch):
     """`base` / `head` arrive from the caller; one that starts with `-` must fail as a bad
@@ -130,7 +169,7 @@ def _stub_the_graph(monkeypatch, indexed):
     monkeypatch.setattr("auryn.cli._resolve_connection", lambda *conn: None)
     monkeypatch.setattr("auryn.cli.connect_client", lambda config: _Client())
     monkeypatch.setattr("auryn.core.impact.impact_of_diff",
-                        lambda graph, changed, max_depth: analysed.append(sorted(changed)) or {"impact": {}})
+                        lambda graph, changed, max_depth, repo: analysed.append(sorted(changed)) or {"impact": {}})
     return selected, analysed
 
 
@@ -328,6 +367,126 @@ def test_symbols_in_ranges_reports_mapped_paths(graph):
     assert mapped == {"orders/db.py"}  # config.yaml mapped nothing
 
 
+def _seeded(tmp_path, cypher):
+    cfg = FalkorDBConfig(embedded=True, db_path=str(tmp_path / "seed.db"), graph_name="seed")
+    g = connect_client(cfg).select_graph(cfg.graph_name)
+    g.query(cypher)
+    g.query("MATCH (n) WHERE n.id IS NOT NULL SET n:Entity")  # what GraphWriter adds to every node
+    return g
+
+
+# Svc.java: class Svc (lines 3-20) with a field on line 4, `work` (6-9) and `other` (11-13). `run`
+# calls `work`; `App`, a constructor, takes a Svc. Each shape ties them to the file the way one
+# family of ingestors does.
+_CLASS_WITH_METHODS = (
+    "CREATE (f:File {id:'java://shop/file/Svc.java', path:'Svc.java'}),"
+    "(cls:Class {id:'java://shop/svc.Svc', name:'Svc', line_start:3, line_end:20}),"
+    "(work:Method {id:'java://shop/svc.Svc.work()', name:'work', line_start:6, line_end:9}),"
+    "(other:Method {id:'java://shop/svc.Svc.other()', name:'other', line_start:11, line_end:13}),"
+    "(run:Method {id:'java://shop/app.App.run()', name:'run', line_start:5, line_end:8}),"
+    "(app:Method {id:'java://shop/app.App.App(svc)', name:'App', line_start:2, line_end:3}) "
+    "CREATE (cls)-[:HAS_METHOD]->(work), (cls)-[:HAS_METHOD]->(other),"
+    "(run)-[:CALLS]->(work), (app)-[:DEPENDS_ON]->(cls), "
+)
+_FILE_HOLDS = {
+    "File -DEFINES-> every symbol (Java/Go/Rust/C++)":
+        "(f)-[:DEFINES]->(cls), (cls)-[:DEFINED_IN]->(f), (f)-[:DEFINES]->(work), (f)-[:DEFINES]->(other)",
+    "the class -DEFINED_IN-> File (Kotlin/PHP/Ruby/Swift/C#)": "(cls)-[:DEFINED_IN]->(f)",
+    "a Module -HAS_TYPE-> the class (Python)": "(f)-[:HAS_TYPE]->(cls)",
+}
+
+
+@pytest.mark.parametrize("shape", sorted(_FILE_HOLDS))
+def test_impact_of_diff_maps_a_method_change_to_the_method(tmp_path, shape):
+    """Regression: a change inside a Java method mapped to its class alone (only `DEFINED_IN` was
+    followed, and only types have it), so the report listed whoever takes the class -- not the
+    method's callers. The method is found whether the file holds it or only its class does, and
+    the class is left out: the change is inside the method's body. A change outside every method
+    (a field) is still the class's."""
+    g = _seeded(tmp_path, _CLASS_WITH_METHODS + _FILE_HOLDS[shape])
+
+    in_method = impact_of_diff(g, {"Svc.java": [(7, 7)]})
+    assert [s["name"] for s in in_method["changed_symbols"]] == ["work"]
+    assert in_method["impact"]["direct_callers"] == ["run"]
+
+    on_field = impact_of_diff(g, {"Svc.java": [(4, 4)]})
+    assert [s["name"] for s in on_field["changed_symbols"]] == ["Svc"]
+    assert on_field["impact"]["direct_callers"] == ["App"]
+
+
+def test_impact_of_diff_leaves_a_member_to_its_own_file(tmp_path):
+    """A member is taken from its type only when it has no file of its own: a C++ method defined
+    out of line has lines in the .cpp, which may fall inside the class's span in the header."""
+    g = _seeded(tmp_path, (
+        "CREATE (:Project {id:'cpp://shop', name:'shop'}),"
+        "(h:File {id:'cpp://shop/file/svc.h', path:'svc.h'}), (cc:File {id:'cpp://shop/file/svc.cpp', path:'svc.cpp'}),"
+        "(cls:Class {id:'cpp://shop.class.svc', name:'Svc', line_start:1, line_end:10}),"
+        "(work:Method {id:'cpp://shop.class.svc.method.work()', name:'work', line_start:5, line_end:8}) "
+        "CREATE (h)-[:DEFINES]->(cls), (cls)-[:DEFINED_IN]->(h), (cls)-[:HAS_METHOD]->(work), (cc)-[:DEFINES]->(work)"
+    ))
+    assert [s["name"] for s in symbols_in_ranges(g, {"svc.h": [(6, 6)]})[0]] == ["Svc"]
+    assert [s["name"] for s in symbols_in_ranges(g, {"svc.cpp": [(6, 6)]})[0]] == ["work"]
+
+
+def _two_repos_with_one_path(tmp_path):
+    """Projects `alpha` and `beta`, indexed from /w/repos/alpha and /w/repos/beta, both with a
+    `src/app.py`."""
+    return _seeded(tmp_path, (
+        "CREATE (:Project {id:'python://alpha', name:'alpha', repo_uri:'/w/repos/alpha'}),"
+        "(:Project {id:'python://beta', name:'beta', repo_uri:'/w/repos/beta'}),"
+        "(ma:Module {id:'python://alpha/module/src.app', file_path:'src/app.py'}),"
+        "(mb:Module {id:'python://beta/module/src.app', file_path:'src/app.py'}),"
+        "(fa:Function {id:'python://alpha/module/src.app.func.run()', name:'run_alpha', line_start:1, line_end:5}),"
+        "(fb:Function {id:'python://beta/module/src.app.func.run()', name:'run_beta', line_start:1, line_end:5}) "
+        "CREATE (ma)-[:HAS_FUNCTION]->(fa), (mb)-[:HAS_FUNCTION]->(fb)"
+    ))
+
+
+@pytest.mark.parametrize("path, repo, expected", [
+    ("src/app.py", None, ["run_alpha", "run_beta"]),  # nothing says which repo: both, and a flag
+    ("alpha/src/app.py", None, ["run_alpha"]),  # a diff taken in the folder above the repos
+    ("w/repos/beta/src/app.py", None, ["run_beta"]),
+    ("src/app.py", "/w/repos/beta", ["run_beta"]),  # the folder the caller ran git in
+    ("gamma/src/app.py", None, []),  # no project was indexed from a `gamma` folder
+])
+def test_impact_of_diff_scopes_a_path_to_its_project(tmp_path, path, repo, expected):
+    """Regression: a diff path was matched exactly and against every project, so a path from a
+    diff taken above the repo (`alpha/src/app.py`) mapped nothing, and a path two repos share
+    mapped both. A prefix is stripped only toward a project indexed from a folder that ends with
+    it, and the match is scoped to that project."""
+    report = impact_of_diff(_two_repos_with_one_path(tmp_path), {path: [(2, 2)]}, repo=repo)
+    assert sorted(s["name"] for s in report["changed_symbols"]) == expected
+    assert any("more than one project" in f for f in report["flags"]) == (len(expected) > 1)
+
+
+def test_impact_of_diff_reports_a_route_once(tmp_path):
+    """Regression: a handler exposes its declared route and, once the HTTP stitch matched a call
+    to it, the call site's endpoint as well -- named with `{param}` -- so a route with a path
+    parameter was reported twice."""
+    g = _seeded(tmp_path, (
+        "CREATE (h:Function {id:'python://orders/module/api.func.cancel(order_id)', name:'cancel', file_path:'api.py', line_start:1, line_end:5}),"
+        "(own:APIEndpoint {id:'pyapi://python://orders/module/api.func.cancel(order_id)#POST:/orders/{order_id}/cancel', name:'POST /orders/{order_id}/cancel'}),"
+        "(call:APIEndpoint {id:'extern://http/POST:/orders/{param}/cancel', name:'POST /orders/{param}/cancel'}) "
+        "CREATE (h)-[:EXPOSES_ENDPOINT]->(own), (h)-[:EXPOSES_ENDPOINT]->(call)"
+    ))
+    report = impact_of_diff(g, {"api.py": [(2, 2)]})
+    assert report["impact"]["api_endpoints_reached"] == ["POST /orders/{order_id}/cancel"]
+
+
+def test_impact_of_diff_keeps_dot_separated_ids_in_their_project(tmp_path):
+    """C++ and PHP ids go on from the project's id with a `.` (`cpp://shop.class.svc`), so cutting
+    an id at its first `/` made each class its own "service" and flagged every caller in the same
+    repo as cross-service."""
+    g = _seeded(tmp_path, (
+        "CREATE (:Project {id:'cpp://shop', name:'shop'}), (:Project {id:'cpp://billing', name:'billing'}),"
+        "(work:Method {id:'cpp://shop.class.svc.method.work()', name:'work', file_path:'svc.cpp', line_start:5, line_end:8}),"
+        "(run:Method {id:'cpp://shop.class.app.method.run()', name:'run', file_path:'app.cpp', line_start:1, line_end:4}),"
+        "(pay:Function {id:'cpp://billing.func.pay()', name:'pay', file_path:'pay.cpp', line_start:1, line_end:4}) "
+        "CREATE (run)-[:CALLS]->(work), (pay)-[:CALLS]->(work)"
+    ))
+    report = impact_of_diff(g, {"svc.cpp": [(6, 6)]})
+    assert report["impact"]["cross_service_consumers"] == ["cpp://billing"]
+
 def test_impact_of_diff_is_unchanged_when_the_changed_ids_are_chunked(graph, monkeypatch):
     # #975: the reverse-dependency reads run in id slices; per-slice DISTINCT/LIMIT and the
     # changed-id exclusion are applied in Python, so slicing must not change the report.
@@ -349,7 +508,7 @@ def test_each_slice_cap_is_bounded_by_one_slice_not_the_whole_diff(graph, monkey
     # room for the changed symbols the exclusion drops is at most one slice's worth: a cap that grew
     # with the whole changed set would let every slice of a huge diff return a repo-sized result
     changed = [{"id": f"p/c{i}", "name": f"c{i}", "kind": "Function"} for i in range(10)]
-    monkeypatch.setattr("auryn.core.impact.symbols_in_ranges", lambda g, ch: (changed, set(ch)))
+    monkeypatch.setattr("auryn.core.impact._map_diff", lambda g, ch, projects, repo: (changed, set(ch), {}))
     monkeypatch.setattr(graph_client, "_LIST_CHUNK", 2)
     caps = []
     real = graph_client.ro_rows_each
@@ -369,8 +528,8 @@ def test_truncation_counts_distinct_dependent_ids(graph, monkeypatch):
         "(:Module:Entity {id: 'p/d', name: 'd3'})-[:CALLS]->(c), "
         "(:Class:Entity {id: 'p/d', name: 'd4'})-[:CALLS]->(c), "
         "(:Function:Entity {id: 'p/e', name: 'e'})-[:CALLS]->(c)")
-    monkeypatch.setattr("auryn.core.impact.symbols_in_ranges",
-                        lambda g, changed: ([{"id": "p/c", "name": "c", "kind": "Function"}], set(changed)))
+    monkeypatch.setattr("auryn.core.impact._map_diff",
+                        lambda g, changed, projects, repo: ([{"id": "p/c", "name": "c", "kind": "Function"}], set(changed), {}))
     report = impact_of_diff(graph, {"p/x.py": [(1, 2)]}, limit=1)
     assert report["truncated"] is True                         # d and e both depend on c; the cap is 1
     assert len(report["impact"]["affected"]) == 1
@@ -382,7 +541,317 @@ def test_a_dependent_is_reported_with_its_own_name_and_kind(graph, monkeypatch):
         "CREATE (c:Function:Entity {id: 'p/c', name: 'c'}), "
         "(:Module:Entity {id: 'p/x', name: 'unrelated_module'}), "
         "(:Method:Entity {id: 'p/x', name: 'caller'})-[:CALLS]->(c)")
-    monkeypatch.setattr("auryn.core.impact.symbols_in_ranges",
-                        lambda g, changed: ([{"id": "p/c", "name": "c", "kind": "Function"}], set(changed)))
+    monkeypatch.setattr("auryn.core.impact._map_diff",
+                        lambda g, changed, projects, repo: ([{"id": "p/c", "name": "c", "kind": "Function"}], set(changed), {}))
     (dep,) = impact_of_diff(graph, {"p/x.py": [(1, 2)]})["impact"]["affected"]
     assert (dep["id"], dep["name"], dep["kind"]) == ("p/x", "caller", "Method")
+
+
+def test_impact_of_diff_prefers_the_repo_folder_over_a_longer_path_of_another_project(tmp_path):
+    """Review (#816): with `repo=` known, a longer path that only another project holds must not
+    win over the repo's own shorter path. alpha is indexed from /w/alpha/src and stores `app.py`;
+    beta from /w/beta stores `src/app.py`; a diff of `src/app.py` taken in /w/alpha is alpha's."""
+    g = _seeded(tmp_path, (
+        "CREATE (:Project {id:'python://alpha', name:'alpha', repo_uri:'/w/alpha/src'}),"
+        "(:Project {id:'python://beta', name:'beta', repo_uri:'/w/beta'}),"
+        "(ma:Module {id:'python://alpha/module/app', file_path:'app.py'}),"
+        "(mb:Module {id:'python://beta/module/src.app', file_path:'src/app.py'}),"
+        "(fa:Function {id:'python://alpha/module/app.func.run()', name:'run_alpha', line_start:1, line_end:5}),"
+        "(fb:Function {id:'python://beta/module/src.app.func.run()', name:'run_beta', line_start:1, line_end:5}) "
+        "CREATE (ma)-[:HAS_FUNCTION]->(fa), (mb)-[:HAS_FUNCTION]->(fb)"
+    ))
+    names = lambda r: sorted(s["name"] for s in r["changed_symbols"])  # noqa: E731
+    assert names(impact_of_diff(g, {"src/app.py": [(2, 2)]}, repo="/w/alpha")) == ["run_alpha"]
+    # no repo: the as-is path still wins, as before
+    assert names(impact_of_diff(g, {"src/app.py": [(2, 2)]})) == ["run_beta"]
+    # a repo no project was indexed from: the unscoped match still applies
+    assert names(impact_of_diff(g, {"src/app.py": [(2, 2)]}, repo="/w/gamma")) == ["run_beta"]
+
+
+def test_impact_of_diff_reports_a_handlers_declared_route_not_its_stitched_aliases(tmp_path):
+    """Review (#816): the HTTP stitch links a handler to call-site endpoints that name a concrete
+    value (`GET /orders/42`) or any verb (`ANY /orders/{param}`); they are the same route as the
+    handler's declaration, which is the one reported. A stitched endpoint of a handler that
+    declares none is still reported."""
+    g = _seeded(tmp_path, (
+        "CREATE (h:Function {id:'python://orders/module/api.func.get(id)', name:'get', file_path:'api.py', line_start:1, line_end:5}),"
+        "(h2:Function {id:'python://orders/module/api.func.legacy()', name:'legacy', file_path:'api.py', line_start:7, line_end:9}),"
+        "(own:APIEndpoint {id:'pyapi://orders#GET:/orders/{id}', name:'GET /orders/{id}'}),"
+        "(c1:APIEndpoint {id:'extern://http/GET:/orders/42', name:'GET /orders/42'}),"
+        "(c2:APIEndpoint {id:'extern://http/ANY:/orders/{param}', name:'ANY /orders/{param}'}),"
+        "(c3:APIEndpoint {id:'extern://http/GET:/legacy', name:'GET /legacy'}) "
+        "CREATE (h)-[:EXPOSES_ENDPOINT]->(own),"
+        "(h)-[:EXPOSES_ENDPOINT {provenance:'http-stitch'}]->(c1), (h)-[:EXPOSES_ENDPOINT {provenance:'http-stitch'}]->(c2),"
+        "(h2)-[:EXPOSES_ENDPOINT {provenance:'http-stitch'}]->(c3)"
+    ))
+    report = impact_of_diff(g, {"api.py": [(2, 2), (8, 8)]})
+    assert report["impact"]["api_endpoints_reached"] == ["GET /legacy", "GET /orders/{id}"]
+
+
+def test_impact_of_diff_maps_a_nested_type_method(tmp_path):
+    """Review (#816): a method of a nested class (Python `Module -HAS_TYPE-> Outer
+    -HAS_NESTED_TYPE-> Inner -HAS_METHOD-> work`) is the change, not `Outer`."""
+    g = _seeded(tmp_path, (
+        "CREATE (m:Module {id:'python://app/module/m', file_path:'m.py'}),"
+        "(o:Class {id:'python://app/module/m.class.Outer', name:'Outer', line_start:1, line_end:20}),"
+        "(i:Class {id:'python://app/module/m.class.Outer.class.Inner', name:'Inner', line_start:3, line_end:12}),"
+        "(w:Method {id:'python://app/module/m.class.Outer.class.Inner.method.work', name:'work', line_start:5, line_end:9}),"
+        "(r:Function {id:'python://app/module/m.func.run', name:'run', line_start:22, line_end:24}) "
+        "CREATE (m)-[:HAS_TYPE]->(o), (o)-[:HAS_NESTED_TYPE]->(i), (i)-[:HAS_METHOD]->(w), (r)-[:CALLS]->(w)"
+    ))
+    report = impact_of_diff(g, {"m.py": [(6, 6)]})
+    assert [s["name"] for s in report["changed_symbols"]] == ["work"]
+    assert report["impact"]["direct_callers"] == ["run"]
+
+
+def test_impact_of_diff_keeps_a_known_repos_path_out_of_other_repos(tmp_path):
+    """Review (#816): with `repo` a folder a project was indexed from, a path that project lacks (a
+    new file, or one not indexed yet) fell back to another repo that has that path, and its symbols
+    were reported as the change. It is unmapped; a repo no project comes from still falls back."""
+    g = _seeded(tmp_path, (
+        "CREATE (:Project {id:'python://alpha', name:'alpha', repo_uri:'/w/alpha'}),"
+        "(:Project {id:'python://beta', name:'beta', repo_uri:'/w/beta'}),"
+        "(ma:Module {id:'python://alpha/module/src.old', file_path:'src/old.py'}),"
+        "(mb:Module {id:'python://beta/module/src.app', file_path:'src/app.py'}),"
+        "(fb:Function {id:'python://beta/module/src.app.func.run()', name:'run_beta', line_start:1, line_end:5}) "
+        "CREATE (mb)-[:HAS_FUNCTION]->(fb)"
+    ))
+    mine = impact_of_diff(g, {"src/app.py": [(2, 2)]}, repo="/w/alpha")
+    assert mine["changed_symbols"] == [] and mine["unmapped_files"] == ["src/app.py"]
+    # a diff taken in a folder above alpha is alpha's too
+    assert impact_of_diff(g, {"alpha/src/app.py": [(2, 2)]}, repo="/w")["changed_symbols"] == []
+    unknown = impact_of_diff(g, {"src/app.py": [(2, 2)]}, repo="/w/gamma")
+    assert [s["name"] for s in unknown["changed_symbols"]] == ["run_beta"]
+
+
+def test_impact_of_diff_keeps_case_distinct_non_http_endpoints(tmp_path):
+    """Review (#816): a GraphQL endpoint is named by its bare field (`user`), not `VERB /route`;
+    read as a route its whole name became the verb and was uppercased, so `user` and `User` were
+    one endpoint and one of them went unreported."""
+    g = _seeded(tmp_path, (
+        "CREATE (h:Function {id:'ts://api/resolvers.user()', name:'user', file_path:'resolvers.ts', line_start:1, line_end:5}),"
+        "(h2:Function {id:'ts://api/resolvers.User()', name:'User', file_path:'resolvers.ts', line_start:7, line_end:9}),"
+        "(e1:APIEndpoint {id:'graphql://api#Query.user', name:'user'}),"
+        "(e2:APIEndpoint {id:'graphql://api#Query.User', name:'User'}) "
+        "CREATE (h)-[:EXPOSES_ENDPOINT]->(e1), (h2)-[:EXPOSES_ENDPOINT]->(e2)"
+    ))
+    report = impact_of_diff(g, {"resolvers.ts": [(2, 2), (8, 8)]})
+    assert report["impact"]["api_endpoints_reached"] == ["User", "user"]
+
+
+def _ingested(tmp_path, files: dict[str, str]):
+    """An embedded graph with `files` (name -> source) ingested the way `auryn index` does."""
+    from auryn.core import ingest
+    from auryn.core.graph_client import GraphWriter
+
+    src = tmp_path / "src"
+    src.mkdir()
+    for name, text in files.items():
+        (src / name).write_text(text)
+    g = _seeded(tmp_path, "RETURN 1")
+    ingest.ingest_directory(GraphWriter(g), str(src), project_name="demo", deep="off")
+    return g
+
+
+@pytest.mark.parametrize("files", [
+    {"a.rb": "class Store\n  def a\n    1\n  end\nend\n",  # a Ruby class reopened in b.rb
+     "b.rb": "class Store\n  def b\n    2\n  end\nend\n"},
+    {"a.swift": "struct Store {\n  func a() -> Int {\n    return 1\n  }\n}\n",  # a Swift extension in b.swift
+     "b.swift": "extension Store {\n  func b() -> Int {\n    return 2\n  }\n}\n"},
+], ids=["ruby-reopened-class", "swift-extension"])
+def test_impact_of_diff_maps_a_member_to_the_file_declaring_it(tmp_path, files):
+    """Review (#816): a member declared in another file than its type (a reopened Ruby class, a
+    Swift extension) hung off the type alone, so its lines were read against the type's file: a
+    change in `a.<ext>` selected `b` too, and a change in `b.<ext>` mapped nothing. Each member
+    carries the file it is declared in."""
+    g = _ingested(tmp_path, files)
+    a_file, b_file = sorted(files)
+    assert [s["name"] for s in impact_of_diff(g, {a_file: [(3, 3)]})["changed_symbols"]] == ["a"]
+    assert [s["name"] for s in impact_of_diff(g, {b_file: [(3, 3)]})["changed_symbols"]] == ["b"]
+
+
+@pytest.mark.parametrize("line", [3, 4], ids=["header", "promoted-property"])
+def test_impact_of_diff_keeps_a_kotlin_class_for_its_primary_constructor(tmp_path, line):
+    """Review (#816): a Kotlin primary constructor's span is the class header, and its `val`s are
+    the class's properties. A change there (the class's visibility, a property's type) fell inside
+    the constructor's span, so the class was dropped and whoever uses it -- `find`, which takes a
+    `User` -- went unreported. A change inside a method body is still the method's alone."""
+    g = _ingested(tmp_path, {"User.kt": (
+        "package demo\n"
+        "\n"
+        "data class User(\n"
+        "    val id: Int,\n"
+        ") {\n"
+        "    fun label(): String {\n"
+        "        return id.toString()\n"
+        "    }\n"
+        "}\n"
+        "\n"
+        "fun find(u: User): Int {\n"
+        "    return u.id\n"
+        "}\n"
+    )})
+    report = impact_of_diff(g, {"User.kt": [(line, line)]})
+    assert "Class" in {s["kind"] for s in report["changed_symbols"]}
+    assert "find" in {a["name"] for a in report["impact"]["affected"]}
+    in_body = impact_of_diff(g, {"User.kt": [(7, 7)]})
+    assert [(s["name"], s["kind"]) for s in in_body["changed_symbols"]] == [("label", "Method")]
+
+
+def test_impact_of_diff_includes_measured_covers_edges(graph):
+    """#1029: COVERS edges recorded by `auryn coverage ingest` are reported as measured test
+    coverage per changed symbol, distinct from name-matched tests in the CALLS blast radius."""
+    graph.query(
+        "MATCH (gc:Entity {id: 'orders://orders/db.get_connection'}) "
+        "CREATE (cov:Function:Entity {id: 'orders://orders/checks.verify_db_pool', "
+        "name: 'verify_db_pool', is_test: true, test_ids: ['orders/tests/test_db.py::verify_db_pool']}), "
+        "(cov)-[:COVERS]->(gc)"
+    )
+    report = impact_of_diff(graph, {"orders/db.py": [(10, 12)]})
+    imp = report["impact"]
+    assert imp["tests_covering_measured"] == ["orders/tests/test_db.py::verify_db_pool"]
+    assert imp["tests_covering_by_symbol"] == {
+        "orders://orders/db.get_connection": ["orders/tests/test_db.py::verify_db_pool"],
+    }
+    assert imp["tests_covering"] == ["test_place_order"]
+
+
+def test_impact_of_diff_measured_covers_clears_no_coverage_flag(graph):
+    """A changed symbol with measured COVERS edges is covered even when no caller looks like a test."""
+    graph.query(
+        "MATCH (c:Entity {id: 'orders://orders/svc.cancel_order'}) "
+        "CREATE (caller:Function:Entity {id: 'orders://orders/api.handle_cancel', name: 'handle_cancel'}), "
+        "(caller)-[:CALLS]->(c), "
+        "(cov:Function:Entity {id: 'orders://orders/specs.cancel_spec', name: 'cancel_spec'}), "
+        "(cov)-[:COVERS]->(c)"
+    )
+    report = impact_of_diff(graph, {"orders/svc.py": [(42, 45)]})
+    imp = report["impact"]
+    assert imp["tests_covering"] == []
+    assert imp["tests_covering_measured"] == ["cancel_spec"]
+    assert imp["tests_covering_by_symbol"] == {"orders://orders/svc.cancel_order": ["cancel_spec"]}
+    assert not any("no test coverage" in f for f in report["flags"])
+
+
+def test_render_impact_distinguishes_measured_coverage_from_name_matches(capsys):
+    """`_render_impact` labels measured COVERS tests separately from name-matched tests."""
+    from auryn.cli import _render_impact
+
+    _render_impact({
+        "changed_symbols": [{"id": "p/a", "name": "alpha", "kind": "Function"}],
+        "unmapped_files": [],
+        "impact": {
+            "total_affected": 1,
+            "direct_callers": ["caller_a"],
+            "transitive": [],
+            "api_endpoints_reached": [],
+            "tests_covering": ["test_alpha_name"],
+            "tests_covering_measured": ["tests/test_a.py::test_alpha_cov"],
+            "tests_covering_by_symbol": {"p/a": ["tests/test_a.py::test_alpha_cov"]},
+            "cross_service_consumers": [],
+            "affected": [],
+        },
+        "flags": [],
+        "truncated": False,
+    })
+    out = capsys.readouterr().out
+    assert "tests (measured):" in out
+    assert "tests/test_a.py::test_alpha_cov" in out
+    assert "tests (name):" in out
+    assert "test_alpha_name" in out
+
+
+def test_measured_coverage_is_one_row_per_changed_symbol_not_per_test(graph, monkeypatch):
+    """A function every test runs has as many COVERS edges as the suite has tests; the server caps a
+    result at RESULTSET_SIZE records, so the read must aggregate per changed symbol (#1029 review)."""
+    graph.query(
+        "MATCH (gc:Entity {id: 'orders://orders/db.get_connection'}) "
+        "UNWIND range(1, 30) AS i "
+        "CREATE (t:Function:Entity {id: 'orders://t' + toString(i), name: 'test_' + toString(i), "
+        "is_test: true, test_ids: ['tests/test_x.py::test_' + toString(i)]})-[:COVERS]->(gc)"
+    )
+    seen: list[int] = []
+    real = impact_mod.ro_rows_chunked
+
+    def spy(reader, cypher, params, chunk):
+        rows = real(reader, cypher, params, chunk)
+        if "COVERS" in cypher:
+            seen.append(len(rows))
+        return rows
+
+    monkeypatch.setattr(impact_mod, "ro_rows_chunked", spy)
+    imp = impact_of_diff(graph, {"orders/db.py": [(10, 12)]})["impact"]
+    assert seen == [1]
+    assert len(imp["tests_covering_measured"]) == 30
+
+
+def test_same_named_changed_symbols_keep_their_own_coverage(graph):
+    """Two changed functions both named `run` (different modules) are keyed by id, not merged by name."""
+    graph.query(
+        "CREATE (a:Function:Entity {id: 'p://p/a.run', name: 'run', file_path: 'p/a.py', line_start: 1, line_end: 5}), "
+        "(b:Function:Entity {id: 'p://p/b.run', name: 'run', file_path: 'p/b.py', line_start: 1, line_end: 5}), "
+        "(:Function:Entity {id: 'p://t.ta', name: 'ta', test_ids: ['t.py::ta']})-[:COVERS]->(a), "
+        "(:Function:Entity {id: 'p://t.tb', name: 'tb', test_ids: ['t.py::tb']})-[:COVERS]->(b)"
+    )
+    imp = impact_of_diff(graph, {"p/a.py": [(2, 3)], "p/b.py": [(2, 3)]})["impact"]
+    assert imp["tests_covering_by_symbol"] == {"p://p/a.run": ["t.py::ta"], "p://p/b.run": ["t.py::tb"]}
+
+
+def test_render_impact_names_the_symbol_even_when_only_one_of_several_is_covered(capsys):
+    from auryn.cli import _render_impact
+
+    def render(by_symbol):
+        _render_impact({
+            "changed_symbols": [{"id": "p/a", "name": "alpha", "kind": "Function"},
+                                {"id": "p/b", "name": "beta", "kind": "Function"},
+                                {"id": "q/a", "name": "alpha", "kind": "Function"}],
+            "unmapped_files": [],
+            "impact": {"total_affected": 0, "tests_covering": [],
+                       "tests_covering_measured": sorted({t for ts in by_symbol.values() for t in ts}),
+                       "tests_covering_by_symbol": by_symbol},
+            "flags": [],
+        })
+        return capsys.readouterr().out
+
+    assert "    beta: t::x" in render({"p/b": ["t::x"]})  # three changed, one covered: still attributed
+    out = render({"p/a": ["t::x"], "q/a": ["t::y"]})
+    assert "    p/a: t::x" in out and "    q/a: t::y" in out  # same-named symbols told apart by id
+
+
+def test_impact_of_diff_maps_a_roslyn_method_by_its_own_file(tmp_path):
+    """Review (#816): Roslyn names a symbol's file `file`, not `file_path`, so a method of a
+    partial C# class was taken as file-less: read against the class's file, a change in `A.cs`
+    selected `b` from `B.cs` (and dropped the class), and a change in `B.cs` mapped nothing."""
+    g = _seeded(tmp_path, (
+        "CREATE (fa:File {id:'csharp://shop/file/A.cs', path:'A.cs'}), (fb:File {id:'csharp://shop/file/B.cs', path:'B.cs'}),"
+        "(cls:Class {id:'csharp://shop/Store', name:'Store', file:'A.cs', line_start:1, line_end:10}),"
+        "(a:Method {id:'csharp://shop/Store.a()', name:'a', file:'A.cs', line_start:3, line_end:5}),"
+        "(b:Method {id:'csharp://shop/Store.b()', name:'b', file:'B.cs', line_start:3, line_end:5}) "
+        "CREATE (cls)-[:DEFINED_IN]->(fa), (cls)-[:HAS_METHOD]->(a), (cls)-[:HAS_METHOD]->(b)"
+    ))
+    assert [s["name"] for s in symbols_in_ranges(g, {"A.cs": [(4, 4)]})[0]] == ["a"]
+    assert [s["name"] for s in symbols_in_ranges(g, {"B.cs": [(4, 4)]})[0]] == ["b"]
+
+
+def test_impact_of_diff_reads_a_reopened_classs_fields_in_their_own_file(tmp_path):
+    """Review (#816): a field of a reopened Ruby class declared in `b.rb` was compared with the
+    spans of `a.rb`'s methods, so an edit inside `a` kept `Store` too and reported its users."""
+    g = _ingested(tmp_path, {
+        "a.rb": "class Store\n  def a\n    1\n  end\nend\n",
+        "b.rb": "class Store\n\n  attr_reader :x\nend\n",
+    })
+    assert [s["name"] for s in impact_of_diff(g, {"a.rb": [(3, 3)]})["changed_symbols"]] == ["a"]
+
+
+def test_endpoint_names_prefers_a_declared_route_across_handlers():
+    """Review (#816): declared-over-stitched priority held only within one handler, so a stitched
+    `GET /{param}/widgets/list` of one handler, read first, named the route another handler
+    declares as `GET /{tenant}/widgets/list`. A stitched route nobody declares is still kept."""
+    from auryn.core.impact import _endpoint_names
+
+    rows = [
+        ("h1", "extern://http/GET:/{param}/widgets/list", "GET /{param}/widgets/list", "http-stitch"),
+        ("h3", "extern://http/GET:/legacy", "GET /legacy", "http-stitch"),
+        ("h2", "csapi://shop#GET:/{tenant}/widgets/list", "GET /{tenant}/widgets/list", None),
+    ]
+    assert _endpoint_names(rows) == ["GET /legacy", "GET /{tenant}/widgets/list"]

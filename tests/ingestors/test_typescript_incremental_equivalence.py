@@ -63,6 +63,21 @@ _REACT: dict[str, str] = {
 }
 
 
+_NS = "src/ns.ts"
+# A namespace member named like a project-wide function (`helper`): it must stay out of the seed index, or an
+# incremental resync of `main.ts` would see `helper` as ambiguous and drop the `run -> helper` edge a full
+# ingest makes.
+_NAMESPACED: dict[str, str] = {
+    _NS: (
+        "export namespace Ev {\n"
+        "  export function helper(x: number): number {\n    return x;\n  }\n"
+        "  export function use(): number {\n    return helper(1);\n  }\n"
+        "  export class Box {\n    constructor() {}\n  }\n"
+        "}\n"
+    ),
+}
+
+
 def _write(root: Path, files: dict[str, str]) -> None:
     for rel, content in files.items():
         p = root / rel
@@ -180,6 +195,27 @@ CASES: list[Case] = [
          lambda r: _edit(r, _SPEC, "helper(1);", "helper(1);\n    greet(2);"),
          ChangeSet(modified=[_SPEC]),
          extra_baseline=_REACT),
+    Case("namespace_member_not_in_seed",
+         lambda r: _edit(r, "src/main.ts", "return greet(1) + helper(2);", "return helper(2) + greet(1);"),
+         ChangeSet(modified=["src/main.ts"]),
+         extra_baseline=_NAMESPACED),
+    Case("namespace_member_edit",
+         lambda r: _edit(r, _NS, "    return helper(1);", "    return helper(1) + helper(2);"),
+         ChangeSet(modified=[_NS]),
+         extra_baseline=_NAMESPACED),
+    # `import { Real as Base }`: heritage resolves by the EXPORTED name, so a body-only edit of the importer
+    # must seed `Real` (not just the local `Base`) or the untouched provider's class is missing from the index
+    # and the EXTENDS / IMPLEMENTS edges are deleted.
+    Case("renamed_import_heritage_body_edit",
+         lambda r: _edit(r, "src/w.ts", "return 1;", "return 2;"),
+         ChangeSet(modified=["src/w.ts"]),
+         extra_baseline={
+             "src/a.ts": "export class Real {}\nexport interface IReal {}\n",
+             "src/other.ts": "export class Real {}\nexport interface IReal {}\n",
+             "src/w.ts": ("import { Real as Base, IReal as IBase } from './a';\n\n\n"
+                          "export class W extends Base implements IBase {\n  m(): number {\n    return 1;\n  }\n}\n"
+                          "export interface J extends IBase {}\n"),
+         }),
     # A has_error file whose only recovered content is module-scope calls (Vitest's partial-mock
     # idiom sets has_error on valid TS): _ts_is_broken must count module_calls, else incremental
     # keeps the last-good subgraph while a full ingest emits the file (PR #854 review).
