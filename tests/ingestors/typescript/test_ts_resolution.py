@@ -109,6 +109,116 @@ def test_new_resolves_to_constructor_when_present():
     assert any(t.endswith("Widget.method.constructor(n)") for (_f, t) in calls)
 
 
+def test_jsx_resolves_to_function_and_class_components():
+    _, edges = _resolve({
+        "src/Card.tsx": "export function Card() { return <div />; }",
+        "src/Panel.tsx": "export class Panel { render() { return null; } }",
+        "src/page.tsx": (
+            'import { Card } from "./Card";\n'
+            'import { Panel } from "./Panel";\n'
+            "export function Page() { return <main><Card /><Panel /></main>; }"
+        ),
+    })
+    calls = _edges(edges, "CALLS")
+    card = calls.get(("src/page.tsx.func.Page()", "src/Card.tsx.func.Card()"))
+    assert card is not None and card["resolution"] == "name"
+    # a class component's usage targets its render method (React invokes it), as `new X()` targets X's ctor
+    assert any(f == "src/page.tsx.func.Page()" and t.endswith("Panel.method.render()") for (f, t) in calls)
+    # the intrinsic <main>/<div> resolve to nothing
+    assert len(calls) == 2
+
+
+def test_jsx_member_and_ambiguous_tags_are_left_unresolved():
+    # Emit no edge rather than a wrong one: `<Tabs.Panel>` is a property of a value, not a class method, so
+    # a unique same-named method must not capture it; a component name defined twice is ambiguous.
+    _, edges = _resolve({
+        "src/a.tsx": "export function Dup() { return null; }",
+        "src/b.tsx": "export function Dup() { return null; }",
+        "src/tabs.ts": "export class Registry { Panel(): void {} }",
+        "src/page.tsx": "export function Page() { return <><Dup /><Tabs.Panel /></>; }",
+    })
+    assert not any(f.startswith("src/page.tsx") for (f, _t) in _edges(edges, "CALLS"))
+
+
+def test_jsx_same_name_function_and_class_is_left_unresolved():
+    # PR #854 review: `function Card` in one file + `class Card` in another is a coin flip the deep
+    # pass cannot correct (SCIP's reference to a class component is the class symbol, which the
+    # overlay's callable gate skips) -- so the fast pass must not pick the function.
+    _, edges = _resolve({
+        "src/a.tsx": "export function Card() { return null; }",
+        "src/b.tsx": "export class Card { render() { return null; } }",
+        "src/page.tsx": "export function Page() { return <Card />; }",
+    })
+    assert not any(f.startswith("src/page.tsx") for (f, _t) in _edges(edges, "CALLS"))
+
+
+def test_jsx_function_plus_duplicate_classes_is_left_unresolved():
+    # class_by_name keeps only unambiguous names, so two same-named classes vanish from it -- the
+    # per-name class COUNT must still block the unique function from winning (1 func + 2 classes).
+    _, edges = _resolve({
+        "src/a.tsx": "export function Card() { return null; }",
+        "src/b.tsx": "export class Card { render() { return null; } }",
+        "src/c.tsx": "export class Card { render() { return null; } }",
+        "src/page.tsx": "export function Page() { return <Card />; }",
+    })
+    assert not any(f.startswith("src/page.tsx") for (f, _t) in _edges(edges, "CALLS"))
+
+
+def test_module_scope_calls_have_the_module_as_caller():
+    _, edges = _resolve({
+        "src/util.ts": "export function helper(): number { return 1; }",
+        "src/Card.tsx": "export function Card() { return null; }",
+        "src/util.test.tsx": (
+            'import { helper } from "./util";\n'
+            'import { Card } from "./Card";\n'
+            "describe('helper', () => { it('works', () => { helper(); render(<Card />); }); });"
+        ),
+    })
+    calls = _edges(edges, "CALLS")
+    assert ("src/util.test.tsx", "src/util.ts.func.helper()") in calls
+    assert ("src/util.test.tsx", "src/Card.tsx.func.Card()") in calls
+    caller = next(e for e in edges if e.rel_type == "CALLS" and e.from_key["id"].endswith("src/util.test.tsx"))
+    assert caller.from_label == "Module"
+
+
+def test_module_scope_resolves_only_plain_calls_new_and_bare_jsx():
+    # PR #854 review (galshubeli): Modules are not deep-pass callers, so a guessed module-scope edge
+    # is never retired. A chained callee (`createRoot(el).render(…)`) must not degrade to the bare
+    # test-utils `render`, and a member call on an untyped receiver (`app.get(…)`) must not fall back
+    # to the unique project method (Cache.get). Ambiguous -> NO edge, as in #884.
+    _, edges = _resolve({
+        "src/test-utils.tsx": "export function render(ui: any) { return ui }",
+        "src/App.tsx": "export function App() { return null; }",
+        "src/main.tsx": (
+            "import { App } from './App';\n"
+            "createRoot(document.getElementById('root')!).render(<App />);\n"
+        ),
+        "src/cache.ts": "export class Cache { get(k: string) { return k } }",
+        "src/server.ts": "const app = express();\napp.get('/users', (req, res) => res.send([]));\n",
+    })
+    calls = _edges(edges, "CALLS")
+    assert not any(t.endswith("render(ui)") for (_f, t) in calls)
+    assert not any(t.endswith("Cache.method.get(k)") for (_f, t) in calls)
+    # the bare JSX tag in the chained call's argument still resolves from module scope
+    assert ("src/main.tsx", "src/App.tsx.func.App()") in calls
+
+
+def test_module_scope_plain_call_and_new_still_resolve():
+    _, edges = _resolve({
+        "src/util.ts": "export function setup(): void {}",
+        "src/w.ts": "export class Widget { constructor(n: number) {} }",
+        "src/main.ts": (
+            "import { setup } from './util';\n"
+            "import { Widget } from './w';\n"
+            "setup();\n"
+            "const w = new Widget(1);\n"
+        ),
+    })
+    calls = _edges(edges, "CALLS")
+    assert ("src/main.ts", "src/util.ts.func.setup()") in calls
+    assert any(f == "src/main.ts" and t.endswith("Widget.method.constructor(n)") for (f, t) in calls)
+
+
 def test_returns_and_references_to_project_types():
     _, edges = _resolve({
         "src/models.ts": "export class Store {}",

@@ -16,7 +16,7 @@ tests/ingestors/bash/test_bash_incremental.py.
 
 from __future__ import annotations
 
-from auryn.core.graph_client import GraphWriter
+from auryn.core.graph_client import GraphWriter, ro_rows_chunked
 from auryn.core.graph_model import GraphNode
 from auryn.core.incremental_scoped import ChangeSet, ScopedSpec, incremental_sync
 from auryn.ingestors.bash import ids, resolution
@@ -97,10 +97,12 @@ def read_graph_index(
 
     name_list = list(names)
     if name_list:
-        for name, fid in writer.ro_query(
+        for name, fid in ro_rows_chunked(
+            writer,
             "MATCH (f:Function) WHERE f.id >= $lo AND f.id < $hi AND f.name IN $names RETURN f.name, f.id",
             {"lo": lo, "hi": hi, "names": name_list},
-        ).result_set:
+            "names",
+        ):
             if not excluded(fid):
                 index.func_ids_by_name.setdefault(name, []).append(fid)
     return index

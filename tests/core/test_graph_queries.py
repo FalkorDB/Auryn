@@ -226,6 +226,28 @@ class TestNeighbors:
         assert len(result["nodes"]) == 3
         assert result["truncated"] is True
 
+    def test_lean_per_type_cap_bounds_each_type_and_reports_counts(self, graph):
+        # A hot File: many CHANGED commits (the new provenance layer) + a few structural DEFINES.
+        # get_context's lean + per_type_cap must bound EACH type so the commit flood can't crowd out
+        # the structural neighbours, and must report the true fan-out + drop bulky props.
+        graph.query("CREATE (f:File {id: 'f', name: 'f'})")
+        graph.query("UNWIND range(1, 3) AS j MATCH (f:File {id: 'f'}) "
+                    "CREATE (f)-[:DEFINES]->(:Function {id: 'fn' + toString(j), name: 'fn' + toString(j)})")
+        graph.query("UNWIND range(1, 30) AS i MATCH (f:File {id: 'f'}) "
+                    "CREATE (:GitCommit {id: 'c' + toString(i), sha: toString(i), message: $m})-[:CHANGED]->(f)",
+                    {"m": "m" * 300})
+
+        result = gq.neighbors(graph, "f", lean=True, per_type_cap=5)
+
+        changed = [e for e in result["edges"] if e["type"] == "CHANGED"]
+        assert len(changed) == 5                                   # the 30 CHANGED are capped at 5
+        assert result["edge_counts"]["in"]["CHANGED"] == 30        # true fan-out still reported
+        assert result["edge_counts"]["out"]["DEFINES"] == 3
+        assert result["truncated"] is True
+        assert any(e["type"] == "DEFINES" for e in result["edges"])  # structural neighbours survive the flood
+        commits = [n for n in result["nodes"] if n["label"] == "GitCommit"]
+        assert commits and all("message" not in n["properties"] for n in commits)  # lean dropped the >200-char message
+
 
 class TestShortestPath:
     """The single path primitive behind the viewer's Path finder and the MCP
@@ -295,6 +317,248 @@ class TestShortestPath:
         result = gq.shortest_path(graph, "a", "z", directed=False)
         assert result["found"] is False
 
+    def test_undirected_sends_no_variable_length_pattern(self, graph):
+        # #891: `MATCH p = (a {id: $from})-[*d..d]-(b {id: $to})` segfaults FalkorDB 4.22, so the
+        # undirected search must stick to one-hop queries.
+        self._seed(graph)
+        real_ro_query = graph.ro_query
+        sent = []
+
+        def spy(q, *args, **kwargs):
+            sent.append(q)
+            return real_ro_query(q, *args, **kwargs)
+
+        graph.ro_query = spy
+        assert gq.shortest_path(graph, "d", "a", max_depth=6, directed=False)["found"] is True
+        # The file-path lookup run on the found nodes is a directed walk up from one bound
+        # node (`<-[...*1..8]-`), not the crashing undirected two-endpoint pattern.
+        search = [q for q in sent if "file_path" not in q]
+        assert search and not [q for q in search if "*" in q]
+
+    def test_undirected_prefers_the_shortest_of_several_paths(self, graph):
+        # a long route s->x1->x2->x3->t and a short one with arrows pointing both ways s<-m->t
+        graph.query(
+            """
+            CREATE (s:Class {id: 's', name: 'S'}), (t:Class {id: 't', name: 'T'}),
+                   (x1:Class {id: 'x1', name: 'X1'}), (x2:Class {id: 'x2', name: 'X2'}),
+                   (x3:Class {id: 'x3', name: 'X3'}), (m:Class {id: 'm', name: 'M'})
+            CREATE (s)-[:CALLS]->(x1), (x1)-[:CALLS]->(x2), (x2)-[:CALLS]->(x3), (x3)-[:CALLS]->(t)
+            CREATE (m)-[:REFERENCES]->(s), (m)-[:IMPORTS]->(t)
+            """
+        )
+
+        result = gq.shortest_path(graph, "s", "t", max_depth=6, directed=False)
+        assert result["hops"] == 2
+        assert [n["name"] for n in result["nodes"]] == ["S", "M", "T"]
+        assert [(e["from"], e["type"], e["to"]) for e in result["edges"]] == [
+            ("m", "REFERENCES", "s"), ("m", "IMPORTS", "t"),
+        ]
+
+        # restricting to CALLS forces the long route, walked in order
+        calls = gq.shortest_path(graph, "t", "s", max_depth=6, directed=False, edge_types=["CALLS"])
+        assert calls["hops"] == 4
+        assert [n["name"] for n in calls["nodes"]] == ["T", "X3", "X2", "X1", "S"]
+        assert gq.shortest_path(graph, "t", "s", max_depth=3, directed=False, edge_types=["CALLS"])["found"] is False
+
+    def test_undirected_expansion_returns_one_row_per_neighbour_in_batches(self, graph, monkeypatch):
+        # s has 6 neighbours n1..n6, each linked to s by 21 parallel edges; t has 6 leaves w1..w6
+        # plus u, and the only route is s - n6 - u - t. Each expansion reply must be bounded by the
+        # distinct nodes reached (not by edges), and a frontier wider than the batch is paged.
+        graph.query(
+            """
+            CREATE (s:Class {id: 's', name: 'S'}), (t:Class {id: 't', name: 'T'}),
+                   (u:Class {id: 'u', name: 'U'})
+            CREATE (u)-[:CALLS]->(t)
+            WITH s, t
+            UNWIND range(1, 6) AS k
+            CREATE (s)-[:CALLS]->(:Class {id: 'n' + toString(k), name: 'N'}),
+                   (t)-[:CALLS]->(:Class {id: 'w' + toString(k), name: 'W'})
+            """
+        )
+        graph.query("MATCH (s {id: 's'}), (n:Class) WHERE n.id STARTS WITH 'n' "
+                    "UNWIND range(1, 20) AS _ CREATE (s)-[:REFERENCES]->(n)")
+        graph.query("MATCH (n {id: 'n6'}), (u {id: 'u'}) CREATE (n)-[:CALLS]->(u)")
+        monkeypatch.setattr(gq, "_PATH_EXPAND_BATCH", 2)
+        real_ro_query = graph.ro_query
+        expansions = []
+
+        def spy(q, params=None, *args, **kwargs):
+            result = real_ro_query(q, params, *args, **kwargs)
+            if q.startswith("UNWIND $ids"):
+                expansions.append((len(params["ids"]), len(result.result_set)))
+            return result
+
+        graph.ro_query = spy
+        result = gq.shortest_path(graph, "s", "t", max_depth=4, directed=False)
+        assert [n["id"] for n in result["nodes"]] == ["s", "n6", "u", "t"]
+        assert [(e["from"], e["type"], e["to"]) for e in result["edges"]][1:] == [
+            ("n6", "CALLS", "u"), ("u", "CALLS", "t"),
+        ]
+        assert all(batch <= 2 for batch, _ in expansions)
+        assert len(expansions) >= 5  # the 6-wide frontier of s's neighbours went out in 3 batches
+        assert expansions[0][1] == 6  # s: 126 incident edges, but one row per distinct neighbour
+
+    def test_undirected_expansion_reply_is_paged_below_the_result_set_cap(self, graph, monkeypatch):
+        # FalkorDB truncates a reply at RESULTSET_SIZE without an error, so a hub with more distinct
+        # neighbours than one page must be read page by page -- here the route's middle node sorts last.
+        graph.query(
+            """
+            CREATE (s:Class {id: 's', name: 'S'}), (t:Class {id: 't', name: 'T'}),
+                   (m:Class {id: 'z_mid', name: 'M'})
+            CREATE (s)-[:CALLS]->(m), (m)-[:CALLS]->(t)
+            WITH s
+            UNWIND range(1, 7) AS k
+            CREATE (s)-[:CALLS]->(:Class {id: 'leaf' + toString(k), name: 'L'})
+            """
+        )
+        monkeypatch.setattr(gq, "_PATH_EXPAND_PAGE", 3)
+        real_ro_query = graph.ro_query
+        replies = []
+
+        def spy(q, params=None, *args, **kwargs):
+            result = real_ro_query(q, params, *args, **kwargs)
+            if q.startswith("UNWIND $ids"):
+                replies.append(len(result.result_set))
+            return result
+
+        graph.ro_query = spy
+        result = gq.shortest_path(graph, "s", "t", max_depth=2, directed=False)
+        assert [n["id"] for n in result["nodes"]] == ["s", "z_mid", "t"]
+        assert max(replies) <= 3
+
+    def test_undirected_expansion_pages_by_key_not_offset(self, graph, monkeypatch):
+        # A neighbour removed by a concurrent sync between two pages must not shift the next page
+        # past a neighbour that is still there (it would with SKIP).
+        graph.query(
+            """
+            CREATE (s:Class {id: 's', name: 'S'}), (t:Class {id: 't', name: 'T'}),
+                   (m:Class {id: 'n3', name: 'M'})
+            CREATE (s)-[:CALLS]->(m), (m)-[:CALLS]->(t)
+            WITH s
+            UNWIND [1, 2, 4] AS k
+            CREATE (s)-[:CALLS]->(:Class {id: 'n' + toString(k), name: 'L'})
+            """
+        )
+        monkeypatch.setattr(gq, "_PATH_EXPAND_PAGE", 2)
+        real_ro_query = graph.ro_query
+        pages = []
+
+        def spy(q, params=None, *args, **kwargs):
+            if q.startswith("UNWIND $ids") and params["ids"] == ["s"]:
+                pages.append(1)
+                if len(pages) == 2:  # after the first page (n1, n2): a sync drops n1
+                    graph.query("MATCH (n {id: 'n1'}) DETACH DELETE n")
+            return real_ro_query(q, params, *args, **kwargs)
+
+        graph.ro_query = spy
+        result = gq.shortest_path(graph, "s", "t", max_depth=2, directed=False)
+        assert result["found"] is True
+        assert [n["id"] for n in result["nodes"]] == ["s", "n3", "t"]
+
+    def test_undirected_self_loop_is_a_one_hop_path(self, graph):
+        graph.query("CREATE (a:Method {id: 'a', name: 'recurse'}) CREATE (a)-[:CALLS]->(a)")
+        result = gq.shortest_path(graph, "a", "a", max_depth=1, directed=False, edge_types=["CALLS"])
+        assert result["found"] is True and result["hops"] == 1
+        assert [(e["from"], e["type"], e["to"]) for e in result["edges"]] == [("a", "CALLS", "a")]
+        assert gq.shortest_path(graph, "a", "a", directed=False, edge_types=["REFERENCES"])["found"] is False
+
+    def test_undirected_search_retries_when_a_sync_removes_the_route(self, graph):
+        # Two equal routes s-a-t and s-b-t. Between the search and the final fetch a concurrent
+        # sync deletes the route the search chose; the other route is still there, so the answer
+        # must still be found.
+        graph.query(
+            """
+            CREATE (s:Class {id: 's', name: 'S'}), (a:Class {id: 'a', name: 'A'}),
+                   (b:Class {id: 'b', name: 'B'}), (t:Class {id: 't', name: 'T'})
+            CREATE (s)-[:CALLS]->(a), (a)-[:CALLS]->(t), (s)-[:CALLS]->(b), (b)-[:CALLS]->(t)
+            """
+        )
+        real_ro_query = graph.ro_query
+        removed = []
+
+        def spy(q, params=None, *args, **kwargs):
+            if q.startswith("UNWIND range(") and not removed:
+                mid = params["ids"][1]
+                graph.query("MATCH (n {id: $id})-[r]-() DELETE r", {"id": mid})
+                removed.append(mid)
+            return real_ro_query(q, params, *args, **kwargs)
+
+        graph.ro_query = spy
+        result = gq.shortest_path(graph, "s", "t", max_depth=4, directed=False)
+        assert removed and result["found"] is True
+        assert [n["id"] for n in result["nodes"]][1] not in removed
+
+    def test_undirected_depth_bound_is_inclusive(self, graph):
+        self._seed(graph)
+        assert gq.shortest_path(graph, "d", "a", max_depth=3, directed=False)["hops"] == 3
+        assert gq.shortest_path(graph, "d", "a", max_depth=2, directed=False)["found"] is False
+
+    def test_undirected_search_reports_the_visited_cap_not_a_missing_path(self, graph, monkeypatch):
+        # Undirected search crosses hubs, so a no-path search on a big graph can visit most of
+        # it. Past the cap it stops -- and must say so, not report the route as absent.
+        self._seed(graph)
+        monkeypatch.setattr(gq, "_PATH_MAX_VISITED", 2)
+        result = gq.shortest_path(graph, "a", "z", max_depth=6, directed=False)
+        assert result["found"] is False and result["stopped_at_limit"] is True
+
+    def test_undirected_search_reports_the_overall_deadline(self, graph, monkeypatch):
+        self._seed(graph)
+        monkeypatch.setattr(gq, "_PATH_SEARCH_BUDGET_S", 0.0)
+        result = gq.shortest_path(graph, "d", "a", max_depth=6, directed=False)
+        assert result["found"] is False and result["stopped_at_limit"] is True
+
+    def test_a_search_within_the_limits_is_not_marked_stopped(self, graph):
+        self._seed(graph)
+        assert gq.shortest_path(graph, "d", "a", directed=False)["stopped_at_limit"] is False
+        assert gq.shortest_path(graph, "a", "z", directed=False)["stopped_at_limit"] is False
+        assert gq.shortest_path(graph, "a", "d", directed=True)["stopped_at_limit"] is False
+
+    def test_undirected_search_that_keeps_losing_its_route_is_stopped_not_absent(self, graph, monkeypatch):
+        # Every fetch finds the route changed under it: after the last retry the search hasn't
+        # finished, so it must not read as "no path".
+        self._seed(graph)
+        monkeypatch.setattr(gq, "_fetch_route", lambda *a, **k: None)
+        result = gq.shortest_path(graph, "d", "a", directed=False)
+        assert result["found"] is False and result["stopped_at_limit"] is True
+
+    def test_undirected_query_timeout_is_a_stopped_search_not_an_error(self, graph):
+        from redis.exceptions import ResponseError
+
+        self._seed(graph)
+        real_ro_query = graph.ro_query
+
+        def slow(q, params=None, *args, **kwargs):
+            if q.startswith("UNWIND $ids"):
+                raise ResponseError("Query timed out")
+            return real_ro_query(q, params, *args, **kwargs)
+
+        graph.ro_query = slow
+        result = gq.shortest_path(graph, "d", "a", directed=False)
+        assert result["found"] is False and result["stopped_at_limit"] is True
+
+    def test_undirected_queries_get_only_the_remaining_budget(self, graph, monkeypatch):
+        # A query started near the deadline must not get a fresh full timeout of its own.
+        self._seed(graph)
+        monkeypatch.setattr(gq, "_PATH_SEARCH_BUDGET_S", 2.0)
+        real_ro_query = graph.ro_query
+        timeouts = []
+
+        def spy(q, params=None, *args, **kwargs):
+            if q.startswith(("UNWIND", "MATCH (a:Entity {id: $id})-[r")):
+                timeouts.append(kwargs.get("timeout"))
+            return real_ro_query(q, params, *args, **kwargs)
+
+        graph.ro_query = spy
+        assert gq.shortest_path(graph, "d", "a", directed=False)["found"] is True
+        assert gq.shortest_path(graph, "a", "a", directed=False)["found"] is False
+        assert timeouts and all(t is not None and 0 < t <= 2000 for t in timeouts), timeouts
+
+    def test_a_self_loop_search_respects_the_budget(self, graph, monkeypatch):
+        graph.query("CREATE (a:Method {id: 'a', name: 'recurse'}) CREATE (a)-[:CALLS]->(a)")
+        monkeypatch.setattr(gq, "_PATH_SEARCH_BUDGET_S", 0.0)
+        result = gq.shortest_path(graph, "a", "a", directed=False)
+        assert result["found"] is False and result["stopped_at_limit"] is True
+
     def test_missing_endpoint_returns_none(self, graph):
         self._seed(graph)
         assert gq.shortest_path(graph, "a", "does-not-exist") is None
@@ -363,6 +627,54 @@ class TestDetectCommunities:
         self._seed(graph)
         assert gq.detect_communities(graph)["communities"] == gq.detect_communities(graph)["communities"]
 
+def test_all_nodes_and_edges_keeps_only_edges_between_returned_nodes(graph, monkeypatch):
+    # #975: edges are fetched from the page's nodes in id slices; the far endpoint is tested in Cypher for
+    # a page up to one slice and in Python above it. Either way an edge leaving the page is dropped.
+    import auryn.core.graph_client as gc
+
+    graph.query(
+        "CREATE (a:Function:Entity {id:'a'}), (b:Function:Entity {id:'b'}), (c:Function:Entity {id:'c'}) "
+        "CREATE (a)-[:CALLS {line: 3}]->(b), (b)-[:CALLS]->(c), (c)-[:CALLS]->(a)"
+    )
+
+    def edges(limit):
+        out = gq.all_nodes_and_edges(graph, limit=limit)
+        return {n["id"] for n in out["nodes"]}, {(e["from"], e["type"], e["to"]) for e in out["edges"]}, out
+
+    ids, full, _ = edges(10)
+    assert full == {("a", "CALLS", "b"), ("b", "CALLS", "c"), ("c", "CALLS", "a")}
+    monkeypatch.setattr(gc, "_LIST_CHUNK", 1)
+    assert edges(10)[1] == full
+    page, kept, out = edges(2)
+    assert out["truncated"] is True and len(page) == 2
+    assert kept == {e for e in full if e[0] in page and e[2] in page}
+    monkeypatch.setattr(gq, "_LIST_WARN", 1)                     # a "large" page: far end tested in Python
+    assert edges(2)[1] == kept and edges(10)[1] == full
+
+
+def test_run_read_query_resolves_edge_endpoints_it_did_not_return(graph):
+    # the follow-up lookup of edge endpoints by internal id (UNWIND + id seek, #975)
+    graph.query("CREATE (:Function:Entity {id:'x'})-[:CALLS]->(:Function:Entity {id:'y'})")
+    res = gq.run_read_query(graph, "MATCH ()-[r:CALLS]->() RETURN r")
+    assert {n["id"] for n in res["nodes"]} == {"x", "y"}
+    assert [(e["from"], e["to"]) for e in res["edges"]] == [("x", "y")]
+
+
+def test_edge_endpoint_lookup_is_chunked(graph, monkeypatch):
+    # the endpoints come from every returned edge, before the row cap: a repo-sized list, so it is
+    # read in slices like any other (#975)
+    from auryn.core import graph_client as gc
+    graph.query("CREATE (:Function:Entity {id:'x'})-[:CALLS]->(:Function:Entity {id:'y'})"
+                "-[:CALLS]->(:Function:Entity {id:'z'})")
+    monkeypatch.setattr(gc, "_LIST_CHUNK", 1)
+    sizes = []
+    real = gc.ro_rows_each
+    monkeypatch.setattr(gq, "ro_rows_chunked", lambda r, q, p, k: (sizes.extend(len(s[k]) for s in gc.list_slices(p, k)),
+                                                                   real(r, q, gc.list_slices(p, k)))[1])
+    res = gq.run_read_query(graph, "MATCH ()-[r:CALLS]->() RETURN r")
+    assert {n["id"] for n in res["nodes"]} == {"x", "y", "z"} and len(res["edges"]) == 2
+    assert sizes == [1, 1, 1]
+
 
 class TestSearchNodesRanking:
     """`locate`'s ranking. Regression: results came back in storage order, so `charge` was listed
@@ -412,6 +724,15 @@ class TestSearchNodesRanking:
         assert gq.search_nodes(graph, kind, "charge", 10) == []
         assert gq.resolve_kind(graph, kind) is None
         assert gq.node_kinds(graph) == ["Function", "Table"]
+
+    def test_kinds_without_engine_stats_skip_index_only_labels(self, graph, monkeypatch):
+        # The db.labels() fallback (no db.meta.stats) also lists a label only an index was made on.
+        self._seed(graph)
+        graph.create_node_range_index("Trigger", "id")
+        monkeypatch.setattr(gq, "_meta_stats", lambda _graph: None)
+
+        assert gq.node_kinds(graph) == ["Function", "Table"]
+        assert gq.resolve_kind(graph, "trigger") is None and gq.resolve_kind(graph, "TABLE") == "Table"
 
 
 def test_returned_entities_never_include_embedding(graph):
@@ -609,3 +930,45 @@ class TestRunReadQueryTabular:
         # tabular view carries both the (compacted) node and the scalar, keyed by column
         assert res["rows"][0]["name"] == "charge"
         assert res["rows"][0]["n"]["id"] == "f1"
+
+
+def test_read_past_tests_restarts_in_order_after_an_unordered_first_read():
+    # An unordered first read is an arbitrary subset: its highest key bounds nothing, so a production
+    # symbol with a LOWER id than every test it returned must still be found. Reading on restarts in key
+    # order (cursor ()) instead of continuing after the highest key seen (CodeRabbit, #1013).
+    from auryn.core import graph_queries as gq
+
+    nodes = {1: "prod", **{i: f"test{i}" for i in range(2, 12)}}
+    cursors = []
+
+    def read(cursor, size):
+        cursors.append(cursor)
+        if cursor is None:  # unordered: the engine happened to return the high-id tests
+            return [(nodes[i], (i,)) for i in range(11, 11 - size, -1)]
+        after = cursor[0] if cursor else 0
+        return [(nodes[i], (i,)) for i in sorted(nodes) if i > after][:size]
+
+    def classify(batch):
+        return [(n, n.startswith("test")) for n in batch]
+
+    kept, hidden, capped = gq.read_past_tests(read, classify, limit=1, size=3, include_tests=False,
+                                              first_ordered=False)
+    assert (kept, hidden, capped) == (["prod"], 2, False)  # the restart recounts: tests 2, 3 only
+    assert cursors == [None, ()]
+
+    # Every match a test: the cap stops a full read short of the end -- reported, not exhaustive.
+    everything_tests = [(f"test{i}", (i,)) for i in range(1, 100)]
+    kept, hidden, capped = gq.read_past_tests(
+        lambda c, s: [r for r in everything_tests if r[1] > (c or (0,))][:s],
+        classify, limit=1, size=3, include_tests=False)
+    assert (kept, hidden, capped) == ([], 3 * gq.LOCATE_MAX_READS, True)
+    kept, hidden, capped = gq.read_past_tests(  # a short read is the end: exhaustive, not capped
+        lambda c, s: [r for r in everything_tests[:4] if r[1] > (c or (0,))][:s],
+        classify, limit=1, size=3, include_tests=False)
+    assert (kept, hidden, capped) == ([], 4, False)
+
+    cursors.clear()  # an ordered first read continues after its highest key
+    kept, _hidden, _capped = gq.read_past_tests(
+        lambda c, s: [(nodes[i], (i,)) for i in sorted(nodes) if i > (c[0] if c else 0)][:s],
+        classify, limit=1, size=3, include_tests=False)
+    assert kept == ["prod"]

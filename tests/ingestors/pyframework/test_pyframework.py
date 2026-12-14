@@ -40,6 +40,49 @@ def test_non_route_decorators_are_ignored():
     assert parse_routes("property") == []
 
 
+def test_mock_patch_decorators_are_not_routes():
+    # unittest.mock's @mock.patch("a.b") is a verb-named attribute call, not an HTTP PATCH route
+    assert parse_routes("mock.patch('time.time')") == []
+    assert parse_routes("mock.patch('os.path.isdir', return_value=True)") == []
+    assert parse_routes("unittest.mock.patch('nova.utils.execute')") == []
+    assert parse_routes("mocker.patch('/etc/hosts')") == []
+    assert parse_routes("requests_mock.get('/v2/servers')") == []
+    assert parse_routes("self.requests_mock.get('/v2/servers')") == []
+    assert parse_routes("self.mocker.patch('nova.utils.execute')") == []
+
+
+def test_an_app_whose_name_contains_mock_still_registers_routes():
+    # only a test-double receiver is skipped, not any name that happens to contain "mock"
+    assert parse_routes("mock_app.get('/users')") == [RouteInfo("GET", "/users", "fastapi")]
+    assert parse_routes("hammock.post('/x')") == [RouteInfo("POST", "/x", "fastapi")]
+    # a router that happens to be called *_mock is still a router
+    assert parse_routes("api_mock.get('/x')") == [RouteInfo("GET", "/x", "fastapi")]
+
+
+def test_only_the_immediate_receiver_marks_a_test_double():
+    # a router hung off an object named mock, or a sub-router named mock, is still a router
+    assert parse_routes("mock.router.get('/users')") == [RouteInfo("GET", "/users", "fastapi")]
+    assert parse_routes("api.mock.get('/x')") == [RouteInfo("GET", "/x", "fastapi")]
+
+
+def test_a_dotted_python_name_is_not_a_patch_route():
+    assert parse_routes("patcher.patch('nova.utils.execute')") == []
+    assert parse_routes("router.get('')") == [RouteInfo("GET", "", "fastapi")]
+
+
+def test_a_dotted_path_under_a_router_prefix_is_kept():
+    # Blueprint(url_prefix="/assets") + @bp.route("items.json") serves /assets/items.json
+    assert parse_routes("bp.route('items.json')") == [RouteInfo("GET", "items.json", "flask")]
+    assert parse_routes("router.get('v1.users')") == [RouteInfo("GET", "v1.users", "fastapi")]
+
+
+def test_a_path_without_a_leading_slash_is_kept_for_a_router_prefix():
+    # APIRouter(prefix="/item") + @router.get("{item_id}") serves /item{item_id}; a Flask
+    # blueprint joins url_prefix and "items" with a slash
+    assert parse_routes("router.get('{item_id}')") == [RouteInfo("GET", "{item_id}", "fastapi")]
+    assert parse_routes("bp.route('items')") == [RouteInfo("GET", "items", "flask")]
+
+
 # -- enrichment against a live graph -----------------------------------------------
 
 _HANDLER = "python://demo/module/app.api.func.create_widget(name)"
@@ -97,3 +140,22 @@ def test_endpoint_is_a_trace_entrypoint_entry_point(seeded):
     # the closure reaches the handler AND what the handler calls
     names = {f["name"] for f in bi["functions"]}
     assert {"create_widget", "get_connection"} <= names
+
+
+def test_a_flask_route_on_an_app_named_like_a_test_double_is_kept():
+    # test doubles have verb methods, not Flask's `route`: only verb calls are filtered by receiver
+    assert parse_routes("mock.route('/x')") == [RouteInfo("GET", "/x", "flask")]
+    assert parse_routes("self.requests_mock.route('/x', methods=['POST'])") == [RouteInfo("POST", "/x", "flask")]
+
+
+def test_a_patch_target_with_unicode_identifiers_is_not_a_route():
+    # Python identifiers may be non-ASCII: `@um.patch("pkg.é")` is still a dotted patch target
+    assert parse_routes("um.patch('pkg.é')") == []
+    assert parse_routes("um.patch('paquet.función')") == []
+
+
+def test_test_double_names_match_case_sensitively():
+    # Python names are case-sensitive: `Mock` and `MOCKER` are not the `mock`/`mocker` doubles
+    assert parse_routes("Mock.get('/x')") == [RouteInfo("GET", "/x", "fastapi")]
+    assert parse_routes("MOCKER.patch('/items/{id}')") == [RouteInfo("PATCH", "/items/{id}", "fastapi")]
+    assert parse_routes("self.Requests_Mock.get('/x')") == [RouteInfo("GET", "/x", "fastapi")]

@@ -142,6 +142,30 @@ def test_call_sites_record_transparent_callee_wrappers():
     assert {("run", 2), ("ping", 3), ("send", 4), ("recv", 5)} <= caller.called_sites
 
 
+def test_call_cols_record_callee_columns_in_utf16_not_bytes():
+    # The column-precise gate (#802) joins on (line, column), and scip-typescript emits occurrence columns in
+    # UTF-16 code units. call_cols must use the SAME encoding -- tree-sitter gives a BYTE column, which differs
+    # when non-ASCII precedes the callee. `éé` = 4 bytes but 2 UTF-16 units; `😀` (astral) = 4 bytes but 2.
+    src = (
+        b"function g() {\n"
+        b'  const s = "\xc3\xa9\xc3\xa9"; foo();\n'   # line 2: `"éé"; foo()` -- byte col 20, UTF-16 col 18
+        b'  const e = "\xf0\x9f\x98\x80"; bar();\n'   # line 3: `"😀"; bar()` -- byte col 20, UTF-16 col 18
+        b"}\n"
+        b"function foo() {}\n"
+        b"function bar() {}\n"
+    )
+    locs = resolution.callable_locations([parse_source(src, "src/a.ts")], project_id("p"))
+    cols = next(l for l in locs if l.name == "g").call_cols
+    assert {(2, 18, "foo"), (3, 18, "bar")} <= cols     # UTF-16 columns (byte columns would be 20)
+    assert (2, 20, "foo") not in cols and (3, 20, "bar") not in cols
+
+
+def test_call_cols_are_populated_so_the_column_gate_activates():
+    # When call_cols is non-empty the resolver switches from the (name, line) gate to the (line, column)
+    # position gate -- the whole point of the TS adoption. The fixture's locations must carry them.
+    assert any(loc.call_cols for loc in _fixture_locations())
+
+
 # -- the resolver: inferred-receiver dispatch, same-name disambiguation, cross-module ------------
 
 def test_resolve_calls_resolves_what_the_name_pass_cannot():
@@ -286,3 +310,32 @@ def test_deep_inline_resolves_calls_end_to_end(graph, tmp_path):
         "MATCH (:Function {name:'getHelper'})-[:CALLS]->(:Function {name:'helper'}) RETURN count(*)"
     ).result_set
     assert val == [[0]]
+
+
+@pytest.mark.skipif(not _scip_typescript_available(),
+                    reason="requires a working scip-typescript (npm i -g @sourcegraph/scip-typescript)")
+def test_deep_inline_resolves_jsx_components_end_to_end(graph, tmp_path):
+    # Two `Card` components make the name pass ambiguous (no edge); the compiler knows which one the page
+    # imported, so the deep pass emits exactly that edge. The module-scope caller (no enclosing callable,
+    # not a deep callable) keeps its fast edge through the overlay.
+    proj = tmp_path / "tsxprobe"
+    (proj / "src" / "admin").mkdir(parents=True)
+    (proj / "tsconfig.json").write_text('{"compilerOptions": {"jsx": "preserve", "strict": false}, "include": ["src"]}')
+    (proj / "src" / "Card.tsx").write_text("export function Card() {\n  return null;\n}\n")
+    (proj / "src" / "admin" / "Card.tsx").write_text("export function Card() {\n  return null;\n}\n")
+    (proj / "src" / "Page.tsx").write_text(
+        "import { Card } from './Card';\n\nexport function Page() {\n  return <section><Card /></section>;\n}\n"
+    )
+    (proj / "src" / "main.tsx").write_text("import { Page } from './Page';\n\nmount(<Page />);\n")
+    report = ingest.ingest_directory(GraphWriter(graph), str(proj), project_name="tsx", deep="inline")
+
+    ts = next(r for r in report.languages if r.language == "typescript")
+    assert ts.deep_status == "inline" and _depth(graph, "tsx") == "deep"
+    hits = graph.query(
+        "MATCH (:Function {name:'Page'})-[c:CALLS]->(t:Function {name:'Card'}) RETURN t.id, c.resolution"
+    ).result_set
+    assert [(tid.endswith("/module/src/Card.tsx.func.Card()"), res) for tid, res in hits] == [(True, "resolved")]
+    mod = graph.query(
+        "MATCH (:Module {path:'src/main.tsx'})-[c:CALLS]->(:Function {name:'Page'}) RETURN c.resolution"
+    ).result_set
+    assert mod == [["name"]]

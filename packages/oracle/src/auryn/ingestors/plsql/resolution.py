@@ -110,7 +110,7 @@ def resolve(raw_files: Iterable[RawPlsqlFile], proj_id: str) -> Iterator[GraphNo
     # Pass 2 -- cross-cutting edges, once every endpoint node above exists.
     yield from _emit_foreign_keys(tables, proj_id)
     yield from _emit_calls_reads_writes(packages, standalones, proj_id, routine_index)
-    yield from _emit_trigger_edges(triggers, proj_id, routine_index)
+    yield from _emit_trigger_edges(triggers, proj_id, routine_index, _conflated_triggers(triggers, proj_id))
     yield from _emit_view_reads(views, proj_id)
 
 
@@ -381,6 +381,20 @@ def _emit_calls_reads_writes(packages, standalones, proj_id, routine_index) -> I
         yield from _emit_edges_for(_routine_label(routine), routine_id, routine, proj_id, routine_index)
 
 
+# Cap on call-site lines / shown call-site code stored per CALLS edge (as the Python ingestor caps them).
+_MAX_CALL_LINES = 20
+_MAX_SITE_CODES = 3
+
+
+def call_site_props(code_by_line: dict[int, str]) -> dict[str, object]:
+    """The `lines` + `site_code` edge properties for `{line: code}` call sites; both None (a null
+    property, which clears a stale value on a merged edge) when there are none."""
+    if not code_by_line:
+        return {"lines": None, "site_code": None}
+    kept = sorted(code_by_line)[:_MAX_CALL_LINES]
+    return {"lines": kept, "site_code": [f"{ln}:{code_by_line[ln]}" for ln in kept][:_MAX_SITE_CODES]}
+
+
 def _emit_edges_for(from_label, from_id, unit, proj_id, routine_index) -> Iterator[GraphEdge]:
     # A unit that calls the same routine (or touches the same table) several times -- the
     # norm in real code -- would otherwise emit several edges with an identical key. Dedupe
@@ -391,19 +405,31 @@ def _emit_edges_for(from_label, from_id, unit, proj_id, routine_index) -> Iterat
     # writer (graph_sync.stream_apply) that doesn't re-collapse the target still writes each
     # edge exactly once, with accurate counts.
     edges: dict[tuple[str, str], GraphEdge] = {}
-    for called in unit.calls:
+    # One CALLS edge per (caller, target) carries the line of every call site that reached it (`lines`,
+    # sorted, capped) plus the code of the first few (`site_code`): a PL/SQL routine node has no
+    # `line_start`, so the evidence can't be cut from its `source` and travels on the edge instead.
+    # Empty `call_sites` (the C++ accelerator returns no positions) -> no `lines`.
+    sites = unit.call_sites if len(unit.call_sites) == len(unit.calls) else []
+    call_sites: dict[str, dict[int, str]] = {}
+    for i, called in enumerate(unit.calls):
         target = routine_index.get(called.upper())
         if target is None:
             continue  # unresolved -- built-in, or something in another schema we didn't parse
         to_label, to_id = target
         if to_id == from_id:
             continue  # ignore trivial self-reference (recursion)
+        if sites:
+            call_sites.setdefault(to_id, {})[sites[i][0]] = sites[i][1]
         # `resolution` is the shared provenance key on CALLS across ingestors (Python/C/C#);
         # "source" = derived from parsing source text. (READS/WRITES below are Oracle-specific
         # edges, not part of the cross-ingestor common set, so they keep `provenance`.)
         edges[("CALLS", to_id)] = GraphEdge(
             "CALLS", from_label, {"id": from_id}, to_label, {"id": to_id}, {"resolution": "source"}
         )
+    for (rel, to_id), edge in edges.items():
+        if rel == "CALLS":
+            # Explicit None when there is no evidence: the writer's `SET r += props` never removes a key.
+            edge.properties.update(call_site_props(call_sites.get(to_id, {})))
     for table_name, operation in unit.table_refs:
         table_id = _table_id(proj_id, table_name)
         if operation == "SELECT":
@@ -431,10 +457,22 @@ def _emit_trigger_nodes(triggers, proj_id) -> Iterator[GraphNode | GraphEdge]:
         yield GraphEdge("HAS_TRIGGER", parent_label, {"id": parent_id}, "Trigger", {"id": trigger_id})
 
 
-def _emit_trigger_edges(triggers, proj_id, routine_index) -> Iterator[GraphEdge]:
+def _conflated_triggers(triggers, proj_id) -> set[str]:
+    """Trigger ids defined more than once (two files, one name): their CALLS merge on one edge, and a
+    line without its file would be a lie, so these carry no `lines`."""
+    counts: dict[str, int] = defaultdict(int)
+    for trigger in triggers:
+        counts[_trigger_ids(trigger, proj_id)[0]] += 1
+    return {tid for tid, n in counts.items() if n > 1}
+
+
+def _emit_trigger_edges(triggers, proj_id, routine_index, conflated: set[str]) -> Iterator[GraphEdge]:
     for trigger in triggers:
         trigger_id, _, _ = _trigger_ids(trigger, proj_id)
-        yield from _emit_edges_for("Trigger", trigger_id, trigger, proj_id, routine_index)
+        for edge in _emit_edges_for("Trigger", trigger_id, trigger, proj_id, routine_index):
+            if trigger_id in conflated and edge.rel_type == "CALLS":
+                edge.properties.update(call_site_props({}))
+            yield edge
 
 
 def _emit_types(types, proj_id) -> Iterator[GraphNode | GraphEdge]:
@@ -513,6 +551,7 @@ class StreamPlan:
         self.table_shas: dict[str, list[str]] = defaultdict(list)        # NAME(upper) -> [blob_sha]
         self.standalone_groups: dict[tuple[str, str], list[str]] = defaultdict(list)  # (kind,name)->shas
         self.trigger_shas: list[str] = []                               # blob_shas carrying >=1 trigger
+        self.conflated_triggers: set[str] = set()                       # trigger ids defined more than once
         self.view_winner: dict[str, str] = {}                           # NAME(upper) -> blob_sha (first wins)
         self.seq_objs: list[RawSequence] = []                           # deduped (no source)
         self.type_objs: list[RawType] = []                              # deduped (no source)
@@ -541,6 +580,7 @@ def build_plan(
     referenced: set[str] = set()
     seen_seq: dict[str, RawSequence] = {}
     seen_type: dict[str, RawType] = {}
+    seen_triggers: set[str] = set()
 
     for _path, sha in file_refs:
         f = load_fn(sha)
@@ -564,6 +604,10 @@ def build_plan(
         if f.triggers:
             plan.trigger_shas.append(sha)
             for tr in f.triggers:
+                trigger_id = _trigger_ids(tr, proj_id)[0]
+                if trigger_id in seen_triggers:
+                    plan.conflated_triggers.add(trigger_id)
+                seen_triggers.add(trigger_id)
                 referenced.update(n for n, _ in tr.table_refs)
                 if tr.table:
                     referenced.add(tr.table)
@@ -662,6 +706,6 @@ def emit_streaming(
     for sha in plan.trigger_shas:
         triggers = load_fn(sha).triggers
         yield from _emit_trigger_nodes(triggers, proj_id)
-        yield from _emit_trigger_edges(triggers, proj_id, ri)
+        yield from _emit_trigger_edges(triggers, proj_id, ri, plan.conflated_triggers)
     yield from _emit_types(plan.type_objs, proj_id)
     yield from _emit_indexes(plan.index_objs, proj_id)
