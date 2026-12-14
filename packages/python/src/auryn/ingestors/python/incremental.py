@@ -186,7 +186,8 @@ PYTHON_SPEC = ScopedSpec(
     file_suffixes=(".py",),
     excluded_dir_names=frozenset(_EXCLUDED_DIR_NAMES),
     symbol_ref_rels=_SYMBOL_REF_RELS,
-    lateral_rels=_SYMBOL_REF_RELS + ("IMPORTS",),
+    # CALLS_API (ADR 0006) is source-owned like a call: a file that drops a requests/httpx call must diff its edge away.
+    lateral_rels=_SYMBOL_REF_RELS + ("IMPORTS", "CALLS_API"),
     containment_rels=_CONTAINMENT_RELS,
     targetable_labels=("Function", "Method", "Class"),
     import_rel="IMPORTS",

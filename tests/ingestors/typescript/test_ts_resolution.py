@@ -287,6 +287,66 @@ def test_http_client_call_emits_route_keyed_apiendpoint_placeholder():
     assert all(e.properties.get("provenance") == "http-derived" for e in edges if e.rel_type == "CALLS_API")
 
 
+def test_base_class_resolves_through_the_import_when_its_name_is_not_unique():
+    # Two modules declare `Disposable`; `extends Disposable` follows the file's import, or the same file.
+    _, edges = _resolve({
+        "src/lifecycle.ts": "export class Disposable { dispose() {} }\nexport interface IDisposable {}",
+        "src/other.ts": "export class Disposable {}\nexport interface IDisposable {}",
+        "src/w.ts": 'import { Disposable, IDisposable } from "./lifecycle";\n'
+                    "export class W extends Disposable implements IDisposable {}",
+        "src/local.ts": "class Disposable {}\nexport class L extends Disposable {}",
+    })
+    ext = _edges(edges, "EXTENDS")
+    assert ("src/w.ts.class.W", "src/lifecycle.ts.class.Disposable") in ext
+    assert ("src/local.ts.class.L", "src/local.ts.class.Disposable") in ext  # same-file base first
+    assert ("src/w.ts.class.W", "src/lifecycle.ts.iface.IDisposable") in _edges(edges, "IMPLEMENTS")
+    assert not any(b.startswith("src/other.ts") for _, b in ext)
+
+
+def test_renamed_import_qualified_base_and_merged_declaration():
+    # `{ Real as Base }`: the base is the module's `Real`, not a `Base` it (or another module) also declares.
+    # `implements X` takes the Interface of a merged `class X` + `interface X`. A qualified `extends m.Base`
+    # / `Outer.Nested` names no bare type, so no edge (never the qualifier's class).
+    _, edges = _resolve({
+        "src/a.ts": "export class Real {}\nexport class Base {}\nexport class Outer {}",
+        "src/other.ts": "export class Base {}\nexport class Real {}",
+        "src/w.ts": 'import { Real as Base } from "./a";\nexport class W extends Base {}',
+        "src/m.ts": "export class Disposable {}\nexport interface Disposable { dispose(): void }",
+        "src/x.ts": 'import { Disposable } from "./m";\nexport class X implements Disposable {}',
+        "src/q.ts": 'import { Outer } from "./a";\nexport class Q extends Outer.Nested {}',
+    })
+    ext = _edges(edges, "EXTENDS")
+    assert ("src/w.ts.class.W", "src/a.ts.class.Real") in ext
+    assert not any(a == "src/w.ts.class.W" and b != "src/a.ts.class.Real" for a, b in ext)
+    assert ("src/x.ts.class.X", "src/m.ts.iface.Disposable") in _edges(edges, "IMPLEMENTS")
+    assert not any(a == "src/q.ts.class.Q" for a, _ in ext)
+
+
+def test_parenthesized_bare_base_keeps_its_edge():
+    # `extends (Base)` is a bare base in parentheses -- as `extends Base`; a parenthesized qualified base or a
+    # mixin call still names no bare type.
+    _, edges = _resolve({
+        "src/a.ts": "export class Base {}\nexport class Outer {}",
+        "src/w.ts": ('import { Base, Outer } from "./a";\nexport class W extends (Base) {}\n'
+                     "export class V extends ((Base)) {}\nexport class Q extends (Outer.Nested) {}\n"
+                     "export class M extends (Mixin(Base)) {}"),
+    })
+    ext = _edges(edges, "EXTENDS")
+    assert ("src/w.ts.class.W", "src/a.ts.class.Base") in ext
+    assert ("src/w.ts.class.V", "src/a.ts.class.Base") in ext
+    assert not any(a in ("src/w.ts.class.Q", "src/w.ts.class.M") for a, _ in ext)
+
+
+def test_aliased_import_from_a_package_does_not_fall_back_to_its_exported_name():
+    # `{ Real as Base } from "pkg"` names the package's `Real`; an unrelated project class `Real` (or `Base`)
+    # is not it, so no edge.
+    _, edges = _resolve({
+        "src/a.ts": "export class Real {}\nexport class Base {}",
+        "src/w.ts": 'import { Real as Base } from "pkg";\nexport class W extends Base {}',
+    })
+    assert not any(a == "src/w.ts.class.W" for a, _ in _edges(edges, "EXTENDS"))
+
+
 def test_esm_js_specifier_resolves_to_the_ts_source():
     # ESM-style TS names the emitted file: `from "./util.js"` for util.ts (VS Code, NodeNext projects).
     _, edges = _resolve({

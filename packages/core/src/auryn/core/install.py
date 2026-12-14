@@ -25,9 +25,10 @@ logger = logging.getLogger("auryn.install")
 
 
 def default_server_command() -> list[str]:
-    """How an agent should launch our MCP server. ``python -m auryn mcp`` with the current
-    interpreter -- stable across install methods (uv tool / pipx / venv) and independent of PATH."""
-    return [sys.executable, "-m", "auryn", "mcp"]
+    """How an agent should launch our MCP server. ``python -P -m auryn mcp`` with the current
+    interpreter -- stable across install methods (uv tool / pipx / venv) and independent of PATH.
+    Agents start it in the project folder, so ``-P`` matters here (see auryn/__main__.py)."""
+    return [sys.executable, "-P", "-m", "auryn", "mcp"]
 
 
 def do_install(
