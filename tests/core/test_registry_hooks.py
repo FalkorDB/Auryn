@@ -154,7 +154,7 @@ def test_a_block_without_its_end_marker_does_not_take_the_users_lines_with_it(tm
     monkeypatch.setenv("AURYN_HOME", str(tmp_path / "home"))
     app_config.register_repo(app_config.RepoRegistration(local_dir=str(repo)))
     with pytest.raises(ClickException, match="Nothing was deleted"):  # `auryn forget` stops before its delete
-        _unhook_repo(str(repo), None, None, "g")
+        _unhook_repo(str(repo), None, None)
     assert app_config.get_repo(str(repo))
 
 
@@ -587,7 +587,7 @@ def test_a_hook_we_may_not_write_does_not_end_the_uninstall_sweep(monkeypatch, t
     assert [n for n in hooks.HOOKS if (d / n).exists()] == ["post-commit"]  # the rest are cleaned
 
     with pytest.raises(ClickException):  # `auryn forget`
-        _unhook_repo(str(repo), None, None, "g")
+        _unhook_repo(str(repo), None, None)
     assert app_config.get_repo(str(repo))
     app_config.set_resync_trigger("save")
     do_uninstall(adapters=[])
