@@ -248,3 +248,7 @@ def test_a_folder_of_repos_sharing_the_graph_is_nudged_with_repo_relative_paths(
     out = nudge_hook.pre_tool_use(_event(ws, "Glob", {"pattern": str(target)}, session="w2"),
                                   graph_provider=provider)
     assert _context(out).startswith("[auryn] pkg/util.py is in the code graph.")
+    # a path relative to the folder, not to any repo, is made repo-relative the same way
+    out = nudge_hook.pre_tool_use(_event(ws, "Glob", {"pattern": "repos/eco/r0/pkg/util.py"}, session="w3"),
+                                  graph_provider=provider)
+    assert _context(out).startswith("[auryn] pkg/util.py is in the code graph.")

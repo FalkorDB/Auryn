@@ -74,12 +74,13 @@ def _registrations() -> dict[Path, object]:
 
 
 def _shared_graph_below(cwd: Path, by_dir: dict) -> tuple[str, list[Path]] | None:
-    """The graph a folder of repos shares, and those repos' directories, for a session opened in
-    a plain folder that holds them (a multi-repo workspace: `.../repos/a`, `.../repos/b`, each
-    ingested with the same `--graph-name`). None unless at least two registered repos lie below
-    `cwd`, all in one explicitly named graph, and `cwd` itself is not inside a git checkout: repos
-    in their own default graphs, or in different graphs, leave the session without a graph rather
-    than a guess, and a session inside a repo is that repo's, however its subfolders are indexed."""
+    """The graph a folder of repos shares, and those repos' directories (nested repos before the
+    repos holding them), for a session opened in a plain folder that holds them (a multi-repo
+    workspace: `.../repos/a`, `.../repos/b`, each ingested with the same `--graph-name`). None
+    unless at least two registered repos lie below `cwd`, all in one explicitly named graph, and
+    `cwd` itself is not inside a git checkout: repos in their own default graphs, or in different
+    graphs, leave the session without a graph rather than a guess, and a session inside a repo is
+    that repo's, however its subfolders are indexed."""
     here = cwd.resolve()
     below = [(d, reg) for d, reg in by_dir.items() if here in d.parents]
     if len(below) < 2:
@@ -89,40 +90,49 @@ def _shared_graph_below(cwd: Path, by_dir: dict) -> tuple[str, list[Path]] | Non
         return None
     if _git(cwd, "rev-parse", "--show-toplevel"):
         return None
-    return graphs.pop(), sorted(d for d, _ in below)
+    # Deepest first: a path in a repo nested inside another is made relative to the nested one.
+    return graphs.pop(), sorted((d for d, _ in below), key=lambda d: (-len(d.parts), str(d)))
+
+
+def _resolve(cwd: Path, roots: list[Path]):
+    """(root, RepoRegistration, shared repo dirs) for a session in `cwd`, or None. The shared repo
+    dirs are non-empty only when the graph is a folder's shared graph (see _shared_graph_below)."""
+    from auryn.core.app_config import RepoRegistration
+
+    by_dir = _registrations()
+    if not by_dir:
+        return None
+    for root in roots:
+        reg = by_dir.get(root)
+        if reg is not None:
+            return root, reg, []
+    shared = _shared_graph_below(cwd, by_dir)
+    if shared is not None:
+        here = cwd.resolve()
+        return here, RepoRegistration(local_dir=str(here), graph_name=shared[0]), shared[1]
+    return None
 
 
 def registered_graph(cwd: Path):
     """(root, RepoRegistration) for the repo containing `cwd`, or None if it isn't indexed.
 
     A plain folder above several repos that share one graph counts too (see _shared_graph_below):
-    the root is then the folder itself, with a registration naming the shared graph."""
-    from auryn.core.app_config import RepoRegistration
-
-    by_dir = _registrations()
-    if not by_dir:
-        return None
-    for root in repo_roots(cwd):
-        reg = by_dir.get(root)
-        if reg is not None:
-            return root, reg
-    shared = _shared_graph_below(cwd, by_dir)
-    if shared is not None:
-        here = cwd.resolve()
-        return here, RepoRegistration(local_dir=str(here), graph_name=shared[0])
-    return None
+    the root is then the folder itself, with a registration naming the shared graph. The folder's
+    own registration, or a registered folder above it, wins over that."""
+    found = _resolve(cwd, repo_roots(cwd))
+    return None if found is None else found[:2]
 
 
 def search_roots(cwd: Path) -> list[Path]:
     """Directories a searched path is made relative to before it is matched against the graph,
-    most specific first: for a folder of repos sharing a graph, each repo below it (graph paths
-    are repo-relative), then the roots of the repo containing `cwd`."""
+    most specific first: when the session's graph is a folder's shared graph, each repo below it
+    (graph paths are repo-relative), then the roots of the repo containing `cwd`."""
     roots = repo_roots(cwd)
     try:
-        shared = _shared_graph_below(cwd, _registrations())
+        found = _resolve(cwd, roots)
     except Exception:
-        shared = None
-    return [*(shared[1] if shared else []), *roots]
+        found = None
+    return [*(found[2] if found else []), *roots]
 
 
 def graph_name_for(cwd: Path) -> str | None:

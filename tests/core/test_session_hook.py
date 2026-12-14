@@ -243,7 +243,7 @@ def test_a_folder_of_repos_in_one_shared_graph_gets_that_graph(tmp_path):
     assert session_hook.graph_name_for(ws) == "shared"
     assert session_hook.graph_name_for(ws / "repos") == "shared"
     note = session_hook.session_start(json.dumps({"cwd": str(ws)}))
-    assert note.startswith("[auryn] ws has an Auryn code graph") and "mcp__auryn__ask" in note
+    assert note.startswith("[auryn] ws has an Auryn code graph") and "mcp__auryn__locate" in note
     # inside one of the repos, its own registration still wins
     assert session_hook.graph_name_for(ws / "repos" / "eco" / "r0") == "shared"
     proc = _run_hook(json.dumps({"cwd": str(ws)}), tmp_path / "auryn-home")
@@ -272,3 +272,21 @@ def test_search_roots_put_the_repos_below_first(tmp_path):
     # outside a workspace nothing changes
     plain = _repo(tmp_path / "plain")
     assert session_hook.search_roots(plain) == session_hook.repo_roots(plain)
+
+
+def test_search_roots_put_a_nested_repo_before_the_repo_holding_it(tmp_path):
+    ws = tmp_path / "ws"
+    outer = _repo(ws / "a")
+    inner = _repo(outer / "vendor" / "b")
+    for repo in (outer, inner):
+        register_repo(RepoRegistration(local_dir=str(repo.resolve()), graph_name="shared"))
+    assert session_hook.search_roots(ws)[:2] == [inner.resolve(), outer.resolve()]
+
+
+def test_a_folder_registered_on_its_own_keeps_its_graph_and_its_paths(tmp_path):
+    # The folder itself was ingested into graph "own": its registration wins, and its paths are
+    # relative to the folder, so the repos below are not search roots.
+    ws = _workspace(tmp_path, ("shared", "shared"))
+    register_repo(RepoRegistration(local_dir=str(ws.resolve()), graph_name="own"))
+    assert session_hook.graph_name_for(ws) == "own"
+    assert session_hook.search_roots(ws) == session_hook.repo_roots(ws)

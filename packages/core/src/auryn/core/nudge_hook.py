@@ -209,8 +209,12 @@ def _live_graph(graph_name: str):
     return client.select_graph(graph_name)
 
 
-def _relative(path: str, roots: list[Path]) -> str:
+def _relative(path: str, roots: list[Path], cwd: Path | None = None) -> str:
     p = Path(path)
+    if not p.is_absolute() and cwd is not None:
+        # A relative path is relative to the session's folder, which need not be a repo root (a
+        # folder of repos sharing a graph: `repos/a/pkg/util.py` is `pkg/util.py` in the graph).
+        p = cwd / p
     if p.is_absolute():
         for root in roots:
             with contextlib.suppress(ValueError):
@@ -218,7 +222,7 @@ def _relative(path: str, roots: list[Path]) -> str:
     return path[2:] if path.startswith("./") else path
 
 
-def nudge_text(graph, symbols: list[str], paths: list[str], roots: list[Path]) -> str:
+def nudge_text(graph, symbols: list[str], paths: list[str], roots: list[Path], cwd: Path | None = None) -> str:
     """One or two lines for the first symbol (else file/dir) the graph knows; '' if none."""
     from auryn.core import compact
     from auryn.core import graph_queries as gq
@@ -260,7 +264,7 @@ def nudge_text(graph, symbols: list[str], paths: list[str], roots: list[Path]) -
             )
 
     for raw in paths:
-        rel = _relative(raw, roots).rstrip("/")
+        rel = _relative(raw, roots, cwd).rstrip("/")
         if not rel or rel == ".":
             continue
         rows = graph.ro_query(
@@ -354,7 +358,7 @@ def _pre_tool_use(payload, graph_provider, budget_s: float) -> str:
         graph = graph_provider(graph_name)
         if graph is None:
             return ""
-        return nudge_text(graph, terms[0], terms[1], search_roots(cwd))
+        return nudge_text(graph, terms[0], terms[1], search_roots(cwd), cwd)
 
     text = _with_deadline(lookup, budget_s)
     if not text:
