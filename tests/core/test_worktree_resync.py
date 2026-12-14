@@ -201,3 +201,67 @@ def test_a_hook_body_that_changes_directory_still_resyncs_the_work_tree(monkeypa
     [(cwd, args)] = _wait_for_runs(log, 1)
     assert (cwd / args[-1]).resolve() == main
 
+
+def test_commit_resync_targets_skip_a_registered_dir_that_is_gone(monkeypatch, tmp_path):
+    """A nested worktree deleted without `forget` lost its `.git`, so it would look like a plain
+    directory of the parent's work tree; its sync would fail. It is no target."""
+    monkeypatch.setenv("AURYN_HOME", str(tmp_path / "home"))
+    from auryn.core.app_config import RepoRegistration, register_repo, set_resync_trigger
+
+    main, _ = _repo_with_worktree(tmp_path)
+    set_resync_trigger("commit")
+    for d in (main, main / ".claude" / "worktrees" / "gone"):
+        register_repo(RepoRegistration(local_dir=str(d), graph_name=d.name))
+
+    assert lifecycle.commit_resync_targets(main) == [str(main)]
+
+
+def test_sync_if_registered_runs_every_target_when_one_fails(monkeypatch, tmp_path):
+    """A failing target is reported and the command exits non-zero -- after the others ran."""
+    monkeypatch.setenv("AURYN_HOME", str(tmp_path / "home"))
+    from auryn.core.app_config import RepoRegistration, register_repo, set_resync_trigger
+    from auryn.core.graph_client import FalkorDBConfig
+
+    main, _ = _repo_with_worktree(tmp_path)
+    pkg = main / "pkg"
+    pkg.mkdir()
+    set_resync_trigger("commit")
+    for d in (pkg, main):  # the failing one first
+        register_repo(RepoRegistration(local_dir=str(d), graph_name=d.name))
+    ingested = []
+
+    def ingest(writer, root, **k):
+        if Path(root) == pkg:
+            raise RuntimeError("boom")
+        ingested.append(Path(root))
+
+    monkeypatch.setattr("auryn.cli._resolve_connection", lambda *a, **k: FalkorDBConfig())
+    monkeypatch.setattr("auryn.cli.connect", lambda config: None)
+    monkeypatch.setattr("auryn.core.ingest.ingest_directory", ingest)
+    monkeypatch.setattr("auryn.core.ingest.join_deep_phase", lambda: None)
+    monkeypatch.setattr("auryn.cli._echo_ingest_report", lambda report, **k: None)
+    monkeypatch.setattr("auryn.cli._migrate_schema_if_stale", lambda *a: None)
+    res = CliRunner().invoke(cli, ["sync", "--if-registered", str(main)])
+
+    assert ingested == [main]
+    assert res.exit_code == 1 and "boom" in res.output
+
+
+def test_forget_rewrites_a_kept_legacy_block(monkeypatch, tmp_path):
+    """A block written before `--if-registered` names a directory. Kept for a sibling, it would
+    rebuild the forgotten worktree's graph on the sibling's next commit; it is rewritten instead."""
+    monkeypatch.setenv("AURYN_HOME", str(tmp_path / "home"))
+    from auryn.cli import _unhook_repo
+    from auryn.core import hooks
+    from auryn.core.app_config import set_resync_trigger
+
+    main, other = _repo_with_worktree(tmp_path)
+    set_resync_trigger("commit")
+    lifecycle.wire_trigger(str(main), "g-main")
+    lifecycle.wire_trigger(str(other), "g-wt")
+    hooks.install(str(other), [sys.executable, "-m", "auryn", "sync", str(other)])  # the old form
+
+    _unhook_repo(str(other), None, None, "g-wt")
+
+    text = (hooks.hooks_dir(main) / "post-commit").read_text()
+    assert "--if-registered" in text and str(other) not in text

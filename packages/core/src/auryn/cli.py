@@ -1589,8 +1589,17 @@ def sync(path, host, port, username, password, ssl, deep, if_registered) -> None
     if if_registered:  # the git hooks' form, run in whichever linked worktree committed
         from auryn.core.lifecycle import commit_resync_targets
 
+        failed = []
         for target in commit_resync_targets(resolve_project_root(path)):
-            sync.callback(target, host, port, username, password, ssl, deep, if_registered=False)
+            try:  # one target failing (its folder gone, a language erroring) doesn't skip the rest
+                sync.callback(target, host, port, username, password, ssl, deep, if_registered=False)
+            except (Exception, SystemExit) as e:  # noqa: BLE001 -- reported below, after every target ran
+                if isinstance(e, SystemExit) and not e.code:
+                    continue
+                click.echo(f"Resync of {target} failed: {e}", err=True)
+                failed.append(target)
+        if failed:
+            raise SystemExit(1)
         return
     _migrate_schema_if_stale(host, port, username, password, ssl)  # #851: one-time notice across a schema upgrade
     root = resolve_project_root(path)

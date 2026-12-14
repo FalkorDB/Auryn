@@ -197,6 +197,7 @@ All notable changes to Auryn are documented here. The format is based on
   `mcp__auryn__*` after `auryn install` and `mcp__plugin_auryn_auryn__*` from the plugin.
 
 ### Fixed
+- **A commit resyncs the worktree it was made in.** Linked worktrees of a repo share its git hooks, and the hook named the worktree ingested last, so a commit in any other one resynced that one (and `git worktree add` did too). The hooks now run `auryn sync --if-registered .`, which resyncs only what is registered with the `commit` trigger in the committing work tree (a worktree nobody ingested gets no graph), runs every target even if one fails, and skips a registered folder that was deleted. `forget` keeps the hooks while another registered worktree still runs them, and rewrites a kept pre-upgrade block so it can't rebuild the forgotten graph. Hooks written by older versions switch to the new form on the next `auryn ingest` of any worktree.
 - **No false "schema changed" warning on a fresh machine.** A shared graph now carries the
   schema version it was built under, and an ingest warns only when *that graph* is older,
   naming it. Before, the check used the machine's own stamp, so every fresh CI runner warned
