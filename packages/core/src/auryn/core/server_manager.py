@@ -62,19 +62,35 @@ def _read_server_info() -> dict | None:
         return None
 
 
-def _write_server_info(port: int, db: Path, server_pid: int | None) -> None:
+def _write_server_info(
+    port: int,
+    db: Path,
+    server_pid: int | None,
+    *,
+    pidfile: Path | None = None,
+    starting: bool = False,
+) -> None:
     run_dir().mkdir(parents=True, exist_ok=True)
-    server_info_path().write_text(
-        json.dumps(
-            {
-                "pid": os.getpid(),  # the `serve` daemon
-                "server_pid": server_pid,  # the bundled redis-server it manages
-                "port": port,
-                "db": str(db),
-                "started": time.time(),
-            }
-        )
-    )
+    payload = {
+        "pid": os.getpid(),  # the `serve` daemon
+        "server_pid": server_pid,  # the bundled redis-server it manages
+        "port": port,
+        "db": str(db),
+        "started": time.time(),
+        "starting": starting,
+    }
+    if pidfile is not None:
+        payload["pidfile"] = str(pidfile)
+    server_info_path().write_text(json.dumps(payload))
+
+
+def _read_pidfile(pidfile: str | None) -> int | None:
+    if not pidfile:
+        return None
+    try:
+        return int(Path(pidfile).read_text().strip())
+    except (OSError, ValueError):
+        return None
 
 
 def _clear_server_info() -> None:
@@ -101,9 +117,14 @@ def _port_open(port: int) -> bool:
 
 
 def _live(info: dict | None) -> bool:
-    """A recorded daemon is usable only if its pid is alive *and* its port accepts a
-    connection -- guards against a stale file after a crash/reboot."""
-    return bool(info) and _pid_alive(info.get("pid")) and _port_open(int(info["port"]))
+    """A recorded daemon is usable only if its pid is alive, it has finished starting, *and*
+    its port accepts a connection -- guards against a stale or provisional file."""
+    return (
+        bool(info)
+        and not info.get("starting")
+        and _pid_alive(info.get("pid"))
+        and _port_open(int(info["port"]))
+    )
 
 
 def _free_port() -> int:
@@ -209,31 +230,44 @@ def run_server(port: int | None = None, db_path: str | None = None) -> None:
     db = Path(db_path) if db_path else store_db_path()
     db.parent.mkdir(parents=True, exist_ok=True)
 
+    # Publish a provisional record with an explicit pidfile BEFORE blocking in open_embedded / RDB
+    # load, so a timed-out parent (_start_daemon) can locate and terminate both this daemon and the
+    # bundled redis-server instead of leaving them orphaned (#1006).
+    pidfile = run_dir() / f"redis-{os.getpid()}.pid"
+    _write_server_info(port, db, None, pidfile=pidfile, starting=True)
+
     # falkordb-lite is the optional `embedded` extra; open_embedded auto-installs it on demand
     # (opt-out), same policy as the live-DB drivers -- a remote-only machine never needs it.
     from auryn.core.graph_client import open_embedded
 
-    server = open_embedded(str(db), serverconfig={"port": str(port), "bind": _LOOPBACK})
-    server.list_graphs()  # force the round-trip that confirms the server is actually up
-    server_pid = getattr(getattr(server, "connection", None), "pid", None)  # the redis-server pid
-
-    _write_server_info(port, db, server_pid)
-    logger.info("local FalkorDB (falkordb-lite) listening on %s:%s  db=%s", _LOOPBACK, port, db)
-
-    # Block until asked to stop. sigwait (with the signals masked) is race-free -- unlike a
-    # handler + signal.pause(), a SIGTERM that arrives "between" checks can't be missed.
-    stop_signals = {signal.SIGTERM, signal.SIGINT}
-    signal.pthread_sigmask(signal.SIG_BLOCK, stop_signals)
+    server_pid: int | None = None
     try:
+        server = open_embedded(
+            str(db),
+            serverconfig={"port": str(port), "bind": _LOOPBACK, "pidfile": str(pidfile)},
+        )
+        server.list_graphs()  # force the round-trip that confirms the server is actually up
+        server_pid = getattr(getattr(server, "connection", None), "pid", None) or _read_pidfile(str(pidfile))
+
+        _write_server_info(port, db, server_pid, pidfile=pidfile, starting=False)
+        logger.info("local FalkorDB (falkordb-lite) listening on %s:%s  db=%s", _LOOPBACK, port, db)
+
+        # Block until asked to stop. sigwait (with the signals masked) is race-free -- unlike a
+        # handler + signal.pause(), a SIGTERM that arrives "between" checks can't be missed.
+        stop_signals = {signal.SIGTERM, signal.SIGINT}
+        signal.pthread_sigmask(signal.SIG_BLOCK, stop_signals)
         signal.sigwait(list(stop_signals))
     finally:
         # Explicitly stop the bundled redis-server (SIGTERM -> it saves its RDB, then exits).
         # redislite runs it outside our process group and its atexit doesn't reliably fire for
         # a signalled daemon, so killing the tracked pid -- not atexit or a group kill -- is what
         # actually prevents an orphaned server.
-        if server_pid:
+        target_redis_pid = server_pid or _read_pidfile(str(pidfile))
+        if target_redis_pid:
             with contextlib.suppress(ProcessLookupError):
-                os.kill(server_pid, signal.SIGTERM)
+                os.kill(target_redis_pid, signal.SIGTERM)
+        with contextlib.suppress(OSError):
+            pidfile.unlink()
         _clear_server_info()
 
 
@@ -266,6 +300,31 @@ def _reap_orphaned_server(info: dict | None) -> None:
     _clear_server_info()
 
 
+def _cleanup_timed_out_daemon(proc: subprocess.Popen) -> None:
+    """Terminate a spawned ``auryn serve`` daemon (and its bundled redis-server, discovered via
+    the provisional rendezvous / pidfile) when ``_start_daemon`` times out (#1006)."""
+    info = _read_server_info()
+    own_info = info if (info and info.get("pid") == proc.pid) else None
+    pids = [proc.pid]
+    port = None
+    pidfile = None
+    if own_info:
+        port = own_info.get("port")
+        pidfile = own_info.get("pidfile")
+        redis_pid = own_info.get("server_pid") or _read_pidfile(pidfile)
+        if redis_pid and redis_pid not in pids:
+            pids.append(redis_pid)
+    _signal_pids(pids, signal.SIGTERM)
+    if not _await_all_gone(pids, port, timeout=5.0):
+        _signal_pids(pids, signal.SIGKILL)
+        _await_all_gone(pids, port, timeout=2.0)
+    if pidfile:
+        with contextlib.suppress(OSError):
+            Path(pidfile).unlink()
+    if own_info:
+        _clear_server_info()
+
+
 def _start_daemon() -> dict:
     """Spawn ``auryn serve`` fully detached (its own session; stdio -> serve.log so it
     never touches a caller's stdin/stdout) and wait until it publishes a live rendezvous."""
@@ -287,7 +346,8 @@ def _start_daemon() -> dict:
                 f"local FalkorDB daemon exited early (code {proc.returncode}); see {serve_log_path()}"
             )
         info = _read_server_info()
-        if info and info.get("pid") == proc.pid and _port_open(int(info["port"])):
+        if info and info.get("pid") == proc.pid and not info.get("starting") and _port_open(int(info["port"])):
             return info
         time.sleep(0.1)
+    _cleanup_timed_out_daemon(proc)
     raise RuntimeError(f"timed out starting local FalkorDB; see {serve_log_path()}")

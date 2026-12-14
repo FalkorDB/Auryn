@@ -101,3 +101,43 @@ def test_ensure_server_reaps_orphan_before_cold_start(tmp_path, monkeypatch):
     assert (cfg.host, cfg.port) == ("127.0.0.1", 6401)
     assert calls == [("reap", stale), ("start", None)]  # reaped, and strictly before cold-start
 
+
+def test_start_daemon_timeout_terminates_daemon_and_redis_from_pidfile(tmp_path, monkeypatch):
+    """#1006: when _start_daemon times out while the daemon is still starting, it must terminate
+    both the spawned daemon pid and the redis-server pid recorded via the provisional pidfile,
+    and remove the provisional rendezvous so nothing is left orphaned."""
+    monkeypatch.setenv("AURYN_HOME", str(tmp_path / "cg"))
+    pidfile = tmp_path / "redis-777.pid"
+    pidfile.write_text("888\n")
+    provisional = {
+        "pid": 777,
+        "server_pid": None,
+        "port": 6399,
+        "pidfile": str(pidfile),
+        "starting": True,
+    }
+
+    class _FakeProc:
+        pid = 777
+        returncode = None
+
+        def poll(self):
+            return None
+
+    signalled: list = []
+    cleared: list = []
+    monkeypatch.setattr(sm, "_STARTUP_TIMEOUT_S", 0.0)
+    monkeypatch.setattr(sm.subprocess, "Popen", lambda *a, **k: _FakeProc())
+    monkeypatch.setattr(sm, "_read_server_info", lambda: provisional)
+    monkeypatch.setattr(sm, "_signal_pids", lambda pids, sig: signalled.append((list(pids), sig)))
+    monkeypatch.setattr(sm, "_await_all_gone", lambda pids, port, timeout: True)
+    monkeypatch.setattr(sm, "_clear_server_info", lambda: cleared.append(True))
+
+    with pytest.raises(RuntimeError, match="timed out starting local FalkorDB"):
+        sm._start_daemon()
+
+    assert signalled == [([777, 888], signal.SIGTERM)]
+    assert cleared == [True]
+    assert not pidfile.exists()
+
+
