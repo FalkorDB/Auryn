@@ -24,6 +24,7 @@ from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.core.registry import register_ingestor
 from auryn.ingestors.plsql import catalog
 from auryn.ingestors.plsql.config import PLSQLSourceConfig
+from auryn.ingestors.plsql.resolution import call_site_props
 from auryn.ingestors.plsql.schema import EDGE_SCHEMAS, NODE_SCHEMAS
 
 logger = logging.getLogger(__name__)
@@ -510,12 +511,21 @@ class PLSQLIngestor(BaseIngestor):
         parsed = _sa().parse_unit(source, rule=rule)
         schema_id = f"{database_id}.{owner.lower()}"
 
-        for called_name in parsed.calls:
+        # One CALLS edge per (caller, target) carrying the line of every call site that reached it
+        # (`lines`) and the code of the first few (`site_code`). A catalog caller has no file: its lines
+        # count within the catalog text parsed here -- the node's `source` property for a Function,
+        # Procedure or Trigger, its `body_source` property (the PACKAGE BODY text) for a Package.
+        sites = parsed.call_sites if len(parsed.call_sites) == len(parsed.calls) else []
+        call_edges: dict[str, GraphEdge] = {}
+        call_codes: dict[str, dict[int, str]] = {}
+        for i, called_name in enumerate(parsed.calls):
             target = self._resolve_call(database_id, owner, called_name, routine_by_key)
             if target is None:
                 continue
             to_label, to_id = target
-            yield GraphEdge(
+            if sites:
+                call_codes.setdefault(to_id, {})[sites[i][0]] = sites[i][1]
+            call_edges[to_id] = GraphEdge(
                 rel_type="CALLS",
                 from_label=from_label,
                 from_key={"id": from_id},
@@ -526,6 +536,9 @@ class PLSQLIngestor(BaseIngestor):
                 # `detected_via` -- Oracle-specific edges, not part of the common set.)
                 properties={"resolution": "parsed"},
             )
+        for to_id, edge in call_edges.items():
+            edge.properties.update(call_site_props(call_codes.get(to_id, {})))
+            yield edge
 
         for table_ref in parsed.table_refs:
             to_id = f"{schema_id}.{table_ref.name.lower()}"

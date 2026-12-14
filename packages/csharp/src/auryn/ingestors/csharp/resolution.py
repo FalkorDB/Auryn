@@ -5,8 +5,9 @@ uses it to resolve everything that needs cross-file information -- EXTENDS vs
 IMPLEMENTS, API endpoint detection, DTO classification, and best-effort call/type-
 reference resolution -- before finally yielding the graph node/edge stream.
 
-Resolution here is deliberately best-effort and name-based (no real symbol table, no
-using-directive alias resolution), consistent with the syntax-only trade-off already
+Resolution here is deliberately best-effort and name-based (no real symbol table; `using`
+directives are read only to namespace-qualify well-known external types and to prefer an
+imported project type among same-named ones), consistent with the syntax-only trade-off already
 accepted for this parser (see grammar.py) and with the PL/SQL ingestor's own
 best-effort call resolution (source_analysis.py / ingestor.py's _resolve_call).
 Ambiguous or unresolved references simply don't produce an edge, rather than
@@ -23,7 +24,7 @@ from pathlib import Path
 
 from auryn.core import http_seam
 from auryn.core.graph_model import GraphEdge, GraphNode
-from auryn.ingestors.csharp import ids
+from auryn.ingestors.csharp import bcl, ids
 from auryn.ingestors.csharp.raw_model import (
     RawAttribute,
     RawCall,
@@ -72,6 +73,68 @@ class _TypeEntry:
     scope_label: str | None  # "Namespace" | "Project" (top-level only; None if nested)
     qualified_name: str  # dotted name a consumer writes for this type, e.g. "Acme.Widgets.Repo"
     #                      (namespace + nesting chain) -- the root of every method linkage key.
+    outermost: RawType | None = None  # the top-level declaration enclosing this one (itself if top-level)
+    scope: _FileScope | None = None  # what THIS declaration's code sees (set by _assign_scopes)
+
+
+@dataclass(frozen=True)
+class _MethodShape:
+    """How a method can be called -- for checking a call's form and argument count against it."""
+    min_args: int  # declared parameters, an extension's `this` one included
+    max_args: int | None  # None: a `params` array takes any number
+    is_static: bool  # static (incl. an extension method, called statically on its class)
+    is_extension: bool
+    accessibility: str = "public"
+
+
+_ACCESS_MODIFIERS = frozenset({"public", "private", "protected", "internal"})
+
+
+def _method_shape(method: RawMethod, declaring_kind: str = "Class") -> _MethodShape:
+    required = sum(1 for p in method.parameters if not p.has_default and p.direction != "PARAMS")
+    has_params_array = any(p.direction == "PARAMS" for p in method.parameters)
+    return _MethodShape(
+        required, None if has_params_array else len(method.parameters),
+        method.kind != "ORDINARY" or "static" in method.modifiers or method.is_extension, method.is_extension,
+        _effective_accessibility(method, declaring_kind),
+    )
+
+
+def _effective_accessibility(method: RawMethod, declaring_kind: str) -> str:
+    """The member's real accessibility: as written, else C#'s default -- `public` in an interface,
+    `private` in a class/struct/record (RawMethod.accessibility collapses an unwritten one to an
+    informational `internal`)."""
+    if _ACCESS_MODIFIERS & set(method.modifiers):
+        return method.accessibility
+    return "public" if declaring_kind == "Interface" else "private"
+
+
+def _fits(shape: _MethodShape | None, arg_count: int, static_call: bool) -> bool:
+    """Whether a call of this form (instance `x.M()` vs static `T.M()`) with `arg_count` arguments
+    can bind `shape` as an ordinary method. An extension method fits only a static call on its own
+    class (`Ext.M(x, y)`); its `x.M(y)` form is left to the deep pass. Unknown shape: assume yes."""
+    if shape is None:
+        return True
+    if shape.is_static != static_call:
+        return False
+    return shape.min_args <= arg_count and (shape.max_args is None or arg_count <= shape.max_args)
+
+
+@dataclass(frozen=True)
+class _FileScope:
+    """What a type declaration's `using` directives make visible -- enough to namespace-qualify an
+    external receiver type (see _qualify_type) and to prefer an imported project type."""
+    visible_namespaces: frozenset[str]  # file + enclosing namespace blocks + global + SDK-implicit usings
+    aliases: dict[str, str]  # `using Alias = Target;` (file, enclosing namespace blocks, `global using`)
+
+
+@dataclass(frozen=True)
+class _MemberType:
+    """A field/property type as seen from a method: the declared text plus the namespace and usings
+    of the type that DECLARES it -- an inherited member's type is read in its own file's scope."""
+    type_text: str
+    namespace: str
+    scope: _FileScope | None
 
 
 def resolve(raw_files: list[RawFile], project_id: str, dto_name_suffixes: tuple[str, ...]) -> Iterator[GraphNode | GraphEdge]:
@@ -91,15 +154,24 @@ def resolve(raw_files: list[RawFile], project_id: str, dto_name_suffixes: tuple[
         file_id = file_ids[raw_file.path]
         for raw_type in raw_file.types:
             _flatten_type(raw_type, file_id, project_id, None, entries)
+    entries_by_id = {entry.type_id: entry for entry in entries}
+
+    _assign_scopes(raw_files, file_ids, entries)
 
     type_index: dict[str, list[_TypeEntry]] = defaultdict(list)
     for entry in entries:
         type_index[entry.name].append(entry)
 
     method_index: dict[str, list[tuple[str, str, str]]] = defaultdict(list)
+    method_shapes: dict[str, _MethodShape] = {}
+    extensions: dict[str, list[tuple[str, _MethodShape]]] = defaultdict(list)
     for entry in entries:
         for method in entry.raw_type.methods:
-            method_index[method.name].append((entry.type_id, _method_id(entry.type_id, method), entry.namespace))
+            method_id = _method_id(entry.type_id, method)
+            method_index[method.name].append((entry.type_id, method_id, entry.namespace))
+            shape = method_shapes.setdefault(method_id, _method_shape(method, entry.kind))
+            if method.is_extension:
+                extensions[method.name].append((entry.namespace, shape))
 
     controller_like = _compute_controller_like(entries, type_index)
     definitive_dto_names = _definitive_dto_names(entries, controller_like)
@@ -118,11 +190,51 @@ def resolve(raw_files: list[RawFile], project_id: str, dto_name_suffixes: tuple[
     # dedups ADR 0004 placeholder Method nodes across the whole project (many callers can share
     # one external/BCL callee -- they MERGE onto a single placeholder node).
     emitted_externs: set[str] = set()
+    # Method ids defined in more than one file (a partial method's two halves, a type declared in several
+    # files under one name): their CALLS edges merge, so they carry no call-site `lines` (#950).
+    definers: dict[str, set[str]] = defaultdict(set)
+    for entry in entries:
+        for method in entry.raw_type.methods:
+            definers[_method_id(entry.type_id, method)].add(entry.file_id)
+    conflated = frozenset(i for i, files in definers.items() if len(files) > 1)
+    # One CALLS edge per (caller id, target id), collected over every method sharing that caller id (ids are
+    # lowercased: `Run()` and `run()` are one caller) and yielded last, each with the line of every call site
+    # that reached it (`lines`, sorted, capped). The writer merges an edge's props onto the existing pair, so a
+    # second emission of the pair would replace -- not add to -- the first one's lines.
+    call_edges: dict[tuple[str, str], GraphEdge] = {}
+    call_lines: dict[tuple[str, str], set[int]] = defaultdict(set)
     for entry in entries:
         yield from _emit_extends_implements(entry, type_index, final_label_by_type_id)
         yield from _emit_type_references(entry, type_index, final_label_by_type_id)
-        yield from _emit_calls(entry, method_index, type_index, emitted_externs)
+        yield from _emit_calls(
+            entry, method_index, type_index, emitted_externs, entries_by_id, method_shapes, extensions,
+            call_edges, call_lines,
+        )
         yield from _emit_endpoints(entry, controller_like, type_index, final_label_by_type_id)
+    for key, edge in call_edges.items():
+        # An explicit None (not an omitted key) so a resync clears a `lines` an earlier build wrote: edges are
+        # merged with `SET r += props`, which never removes an absent key.
+        lines = None if key[0] in conflated else call_lines[key] - {0}
+        edge.properties["lines"] = sorted(lines)[:_MAX_CALL_LINES] if lines else None
+        yield edge
+
+
+def _assign_scopes(raw_files: list[RawFile], file_ids: dict[str, str], entries: list[_TypeEntry]) -> None:
+    """Set each type DECLARATION's scope (a `partial` type's parts -- one type id -- each keep
+    their own): the file's top-level usings, those of the namespace block(s) enclosing it (read off
+    its outermost declaration -- a block's usings don't leak to a sibling block), `global using`s
+    from any file (project-wide, aliases too) and the SDK's implicit usings."""
+    global_usings = frozenset(ns for raw_file in raw_files for ns in raw_file.global_usings)
+    global_aliases = {alias: target for raw_file in raw_files for alias, target in raw_file.global_aliases.items()}
+    raw_by_file_id = {file_ids[raw_file.path]: raw_file for raw_file in raw_files}
+    for entry in entries:
+        outermost = entry.outermost or entry.raw_type
+        raw_file = raw_by_file_id[entry.file_id]
+        entry.scope = _FileScope(
+            frozenset(raw_file.using_namespaces) | frozenset(outermost.using_namespaces)
+            | global_usings | bcl.IMPLICIT_USINGS,
+            {**global_aliases, **raw_file.using_aliases, **outermost.using_aliases},
+        )
 
 
 # -- Namespace / File --------------------------------------------------------------
@@ -170,6 +282,7 @@ def _flatten_type(
     parent_type_id: str | None,
     entries: list[_TypeEntry],
     parent_qualified_name: str | None = None,
+    outermost: RawType | None = None,
 ) -> None:
     slug = _KIND_SLUG[raw_type.kind]
     if parent_type_id is not None:
@@ -195,10 +308,11 @@ def _flatten_type(
             scope_id=scope_id,
             scope_label=scope_label,
             qualified_name=qualified_name,
+            outermost=outermost or raw_type,
         )
     )
     for nested in raw_type.nested_types:
-        _flatten_type(nested, file_id, project_id, type_id, entries, qualified_name)
+        _flatten_type(nested, file_id, project_id, type_id, entries, qualified_name, outermost or raw_type)
 
 
 # -- Classification: EXTENDS vs IMPLEMENTS, controller-like, DTO -------------------
@@ -547,50 +661,359 @@ def _resolve_call(
     from_namespace: str,
     method_index: dict[str, list[tuple[str, str, str]]],
     type_index: dict[str, list[_TypeEntry]],
-    member_types: dict[str, str],
+    member_types: dict[str, _MemberType],
+    type_params: frozenset[str] = frozenset(),
+    method_shapes: dict[str, _MethodShape] | None = None,
+    scope: _FileScope | None = None,
 ) -> tuple[str, str] | None:
-    """Best-effort call resolution -- no real symbol table, so this is name-based
-    with a few tiers, cheapest/most-precise first:
+    """Best-effort call resolution -- no real symbol table, so this is name-based with a few
+    tiers, cheapest/most-precise first. No edge beats a wrong edge: whatever needs real C#
+    semantics (extension-method applicability, overload resolution beyond argument count) is left
+    to the Roslyn deep pass.
 
-    1. A receiver naming one of the caller's own fields/properties (the common `_x.Y()`
-       DI pattern): resolve the receiver's declared type, then require the match to
-       be a method of *that* type specifically. This exists so a call like
-       `_service.GetById()` inside a method that happens to itself be named
-       `GetById` doesn't spuriously resolve to itself -- a same-type-name coincidence
-       is otherwise indistinguishable from real recursion once we've thrown away the
-       receiver (see RawCall's docstring).
-    2. A bare call or `this.Y()`: same type as the caller, then same namespace, then
+    1. A receiver with a known static type -- a local variable or parameter typed by its
+       declaration (RawCall.receiver_type), else one of the caller's own (or inherited project)
+       fields/properties (the common `_x.Y()` DI pattern), else a project type named directly
+       (`Helper.Do()`, or through a `using` alias): the receiver type is looked up the way C#
+       would (_receiver_type_candidates: nearest enclosing namespace outward, then imports; a
+       dotted name by its qualified name; the generic arity must match, an alias's taken from its
+       target), and the call binds the ONE INSTANCE (resp. STATIC, for a type-name receiver)
+       method of that type -- or of its nearest project base class (base interfaces only for an
+       interface receiver) -- that can take the call's argument count. This exists so a call like
+       `_service.GetById()` inside a method that happens to itself be named `GetById` doesn't
+       spuriously resolve to itself (see RawCall's docstring). Several candidate types, several
+       fitting overloads, or none: no edge.
+    2. An untyped receiver -- a local whose type can't be inferred (`var x = Make(); x.Y()`), or a
+       lower-case identifier that is no local, member, alias or project type (e.g. a
+       primary-constructor parameter): the Rust fast pass's unknown-receiver rule (#884/#919) --
+       bind only when exactly ONE project instance method of that name can take this many
+       arguments, and the name isn't a common BCL method the receiver could equally be calling
+       (bcl.COMMON_METHOD_NAMES). Anything else is left unresolved rather than guessed; the deep
+       pass resolves it.
+    3. A bare call or `this.Y()`: same type as the caller, then same namespace, then
        anywhere else in the codebase.
-    3. A receiver we can't resolve at all (a local variable, an external/BCL type,
-       etc.): same namespace, then anywhere -- deliberately skipping the same-type
-       tier, since a qualified call on an unresolved receiver is unlikely to
-       coincidentally be a same-type call.
 
-    Ambiguous matches within a tier pick deterministically rather than guessing --
+    Ambiguous matches within tier 3 pick deterministically rather than guessing --
     same trade-off as the PL/SQL ingestor's _resolve_call."""
     candidates = method_index.get(call.name)
     if not candidates:
         return None
 
     if call.receiver is not None and call.receiver != "this":
-        receiver_type = member_types.get(call.receiver)
+        if call.receiver_type_variable:
+            return None
+        type_namespace, type_scope = from_namespace, scope  # where the receiver's type is read
+        if call.receiver_local:
+            receiver_type = call.receiver_type
+            if receiver_type is None:
+                return _unknown_receiver_target(call, candidates, method_shapes, from_type_id)
+        elif call.receiver in bcl.KEYWORD_TYPES:
+            receiver_type = call.receiver  # `int.Parse(s)` -- a static call on a keyword type
+        elif call.receiver in member_types:
+            member = member_types[call.receiver]
+            if not member.type_text:  # a `dynamic` member: untyped
+                return _unknown_receiver_target(call, candidates, method_shapes, from_type_id)
+            receiver_type, type_namespace, type_scope = member.type_text, member.namespace, member.scope
+        else:
+            receiver_type = None
         if receiver_type is not None:
-            for type_name in _referenced_type_names(receiver_type):
-                target_type = _resolve_target(type_name, type_index, from_namespace)
-                if target_type is None:
-                    continue
-                matches = [c for c in candidates if c[0] == target_type.type_id]
-                if matches:
-                    return _pick(matches)
-            return None  # resolved the receiver's type but it has no matching method
-        same_namespace = [c for c in candidates if c[2] == from_namespace]
-        return _pick(same_namespace or candidates)
+            type_name, project_types = _resolve_type(receiver_type, type_scope, type_namespace, type_index)
+            if type_name == "dynamic":
+                return _unknown_receiver_target(call, candidates, method_shapes, from_type_id)
+            if not type_name or type_name.rsplit(".", 1)[-1] in type_params:
+                return None
+            # A non-project type (BCL / another repo) can't own a project method: no edge here --
+            # _external_callee turns it into a placeholder instead.
+            return _unique_method(
+                project_types or [], candidates, type_index, call.arg_count, method_shapes, static_call=False
+            )
+        if call.receiver in type_params:
+            return None  # `T.Create()` on a generic parameter: a type variable, not a project class `T`
+        if _maybe_type_name(call.receiver, scope):
+            # `Helper.Do()` (or `R.Create()` through `using R = Acme.Repo;`) -- a static call on a
+            # project type; any other capitalized receiver is an external type or a property
+            # inherited from an external base: no project method is reachable without semantics.
+            _, target_types = _resolve_type(call.receiver, scope, from_namespace, type_index)
+            return _unique_method(
+                target_types or [], candidates, type_index, call.arg_count, method_shapes, static_call=True
+            )
+        return _unknown_receiver_target(call, candidates, method_shapes, from_type_id)
 
     same_type = [c for c in candidates if c[0] == from_type_id]
     if same_type:
         return _pick(same_type)
     same_namespace = [c for c in candidates if c[2] == from_namespace]
     return _pick(same_namespace or candidates)
+
+
+def _maybe_type_name(receiver: str, scope: _FileScope | None) -> bool:
+    """Whether an undeclared receiver identifier may name a TYPE: capitalized by convention, or a
+    `using` alias (`using console = System.Console;`) -- never a variable whose type we can't see."""
+    return receiver[:1].isupper() or (scope is not None and receiver in scope.aliases)
+
+
+def _unique_method(
+    target_types: list[_TypeEntry],
+    candidates: list[tuple[str, str, str]],
+    type_index: dict[str, list[_TypeEntry]],
+    arg_count: int,
+    method_shapes: dict[str, _MethodShape] | None,
+    *,
+    static_call: bool,
+) -> tuple[str, str] | None:
+    """The method a call binds on the receiver's ONE project type -- None when the receiver's
+    type name denotes several project types (C# itself can't resolve it: no edge, even if only one
+    of them has a fitting method), or when no fitting method is found."""
+    if len(target_types) != 1:
+        return None
+    targets = {
+        target for target in (
+            _method_on_type(t, candidates, type_index, arg_count, method_shapes, static_call=static_call)
+            for t in target_types
+        ) if target is not None
+    }
+    return next(iter(targets)) if len(targets) == 1 else None
+
+
+def _namespace_chain(namespace: str) -> list[str]:
+    """`A.B.C` -> [A.B.C, A.B, A]: the enclosing namespaces, nearest first (as C# searches them)."""
+    if not namespace:
+        return []
+    parts = namespace.split(".")
+    return [".".join(parts[:i]) for i in range(len(parts), 0, -1)]
+
+
+def _enclosing_namespaces(namespace: str) -> set[str]:
+    """`A.B.C` -> {A, A.B, A.B.C}: code in a namespace sees its own and every parent's members."""
+    return set(_namespace_chain(namespace))
+
+
+def _receiver_type_candidates(
+    name: str,
+    type_index: dict[str, list[_TypeEntry]],
+    from_namespace: str,
+    scope: _FileScope | None,
+    arity: int | None = None,
+) -> list[_TypeEntry] | None:
+    """The project types a receiver's simple type name can denote -- the C# lookup order
+    approximated, level by level: the caller's own namespace, then each enclosing one nearest
+    first, then the global namespace, then the imported namespaces, and only if no level has one
+    -- and no visible well-known external type has that name -- any project type of that name.
+    A well-known external type (bcl.TYPE_NAMESPACES) found at a level first makes it external
+    (`[]`); one imported alongside an imported project type of that name makes the name ambiguous
+    (None -- no edge, and no placeholder). Every distinct type of the winning level is returned
+    (one declaration per type id, sorted) so the caller can tell an ambiguity from a match.
+    `arity`: the generic arity written at the use site (`Repo<int>` -> 1), when known."""
+    matches = [m for m in type_index.get(name, ()) if arity is None or len(m.raw_type.type_parameters) == arity]
+    if not matches:
+        return []
+    external_namespaces = set(bcl.TYPE_NAMESPACES.get(name, ()))
+    for namespace in (*_namespace_chain(from_namespace), ""):
+        level = [m for m in matches if m.namespace == namespace]
+        if level:
+            return _distinct(level)
+        if namespace in external_namespaces:
+            return []
+    visible = scope.visible_namespaces if scope is not None else frozenset()
+    imported = [m for m in matches if m.namespace in visible]
+    external_imported = bool(external_namespaces & visible)
+    if imported:
+        return None if external_imported else _distinct(imported)
+    return [] if external_imported else _distinct(matches)
+
+
+def _distinct(entries: list[_TypeEntry]) -> list[_TypeEntry]:
+    return sorted({m.type_id: m for m in entries}.values(), key=lambda m: m.type_id)
+
+
+def _project_types_for(
+    type_name: str,
+    type_index: dict[str, list[_TypeEntry]],
+    from_namespace: str,
+    scope: _FileScope | None,
+    arity: int | None = None,
+) -> list[_TypeEntry] | None:
+    """The project types a normalized (alias-expanded) receiver type name denotes (None:
+    ambiguous with a visible external type). A simple name goes through the lookup order of
+    _receiver_type_candidates; a dotted one (`Acme.Data.Repo`, `Data.Repo` from inside `Acme`,
+    `Outer.Inner` with `Outer`'s namespace imported) must equal a project type's qualified name,
+    either as written or relative to a namespace the scope sees -- so `System.Text.StringBuilder`
+    is never a project `Acme.StringBuilder`."""
+    if "." not in type_name:
+        return _receiver_type_candidates(type_name, type_index, from_namespace, scope, arity)
+    simple = type_name.rsplit(".", 1)[-1]
+    reachable = {type_name} | {
+        f"{ns}.{type_name}"
+        for ns in _enclosing_namespaces(from_namespace) | (scope.visible_namespaces if scope is not None else frozenset())
+    }
+    return _distinct([
+        m for m in type_index.get(simple, ())
+        if m.qualified_name in reachable and (arity is None or len(m.raw_type.type_parameters) == arity)
+    ])
+
+
+def _generic_arity(type_text: str) -> int | None:
+    """The generic arity written on a type's LAST segment: `Repo<int>` -> 1, `Outer<int>.Inner` ->
+    0, `Dictionary<K, List<V>>?` -> 2, `Repo<(int, string)>` / `Repo<int[,]>` -> 1. None for what
+    isn't a plain named type (array, tuple)."""
+    text = type_text.strip().rstrip("?").strip()
+    if not text or text.startswith("(") or text.endswith("]"):
+        return None
+    if not text.endswith(">"):
+        return 0
+    angle, nested, commas = 0, 0, 0  # nested: () / [] depth inside the type arguments
+    for ch in reversed(text):
+        if ch == ">":
+            angle += 1
+        elif ch == "<":
+            angle -= 1
+            if angle == 0:
+                return commas + 1
+        elif ch in ")]":
+            nested += 1
+        elif ch in "([":
+            nested -= 1
+        elif ch == "," and angle == 1 and nested == 0:
+            commas += 1
+    return None
+
+
+def _unknown_receiver_target(
+    call: RawCall,
+    candidates: list[tuple[str, str, str]],
+    method_shapes: dict[str, _MethodShape] | None,
+    from_type_id: str = "",
+) -> tuple[str, str] | None:
+    """Tier 2 of _resolve_call: the project method an untyped receiver's call can reach -- when
+    exactly ONE instance method of that name can take the call's argument count -- or None when
+    there is none or several (even overloads of one type: which one binds is a type question), or
+    when the name is a common BCL method the receiver may just as well be calling. A private or
+    protected method counts only on the caller's own type (nowhere else could the call reach it). Extension
+    methods are never candidates here (whether one applies is a type question -- the deep pass's)."""
+    if call.name in bcl.COMMON_METHOD_NAMES:
+        return None
+    shapes = method_shapes or {}
+    fitting = {
+        c[1]: c for c in candidates
+        if (shape := shapes.get(c[1])) is not None and _fits(shape, call.arg_count, static_call=False)
+        and (shape.accessibility in _CALLABLE_FROM_ANYWHERE or c[0] == from_type_id)
+    }
+    return _pick(list(fitting.values())) if len(fitting) == 1 else None
+
+
+# Accessibility that lets an unrelated type call a method (the untyped rule's caller is unrelated
+# to the candidate's type, except when it IS that type).
+_CALLABLE_FROM_ANYWHERE = frozenset({"public", "internal", "protected internal"})
+
+
+def _parts(entry: _TypeEntry, type_index: dict[str, list[_TypeEntry]]) -> list[_TypeEntry]:
+    """Every declaration of `entry`'s type -- a `partial` type's members and bases are spread
+    over its parts, possibly in several files."""
+    return [m for m in type_index.get(entry.name, ()) if m.type_id == entry.type_id] or [entry]
+
+
+def _project_bases(entry: _TypeEntry, type_index: dict[str, list[_TypeEntry]]) -> list[_TypeEntry]:
+    """The project base types/interfaces of `entry`'s type (all parts), each base reference resolved
+    as written (`Alpha.Base<int>`, or `Base` through its declaring part's namespace and usings, by
+    arity). A reference that could mean two project types is skipped -- no guessing which one."""
+    bases: list[_TypeEntry] = []
+    for part in _parts(entry, type_index):
+        for ref in part.raw_type.base_refs or part.raw_type.base_list:
+            _, matches = _resolve_type(ref, part.scope, part.namespace, type_index)
+            if matches is not None and len(matches) == 1:
+                bases.append(matches[0])
+    return bases
+
+
+def _method_on_type(
+    target: _TypeEntry,
+    candidates: list[tuple[str, str, str]],
+    type_index: dict[str, list[_TypeEntry]],
+    arg_count: int | None = None,
+    method_shapes: dict[str, _MethodShape] | None = None,
+    *,
+    static_call: bool = False,
+) -> tuple[str, str] | None:
+    """The fitting candidate declared on `target` itself, else on its nearest project base class
+    (breadth-first, cycle-safe) -- an inherited `repo.GetById()` binds to the base that declares it,
+    which is also the method Roslyn's semantic model reports. Base INTERFACES are followed only
+    for an interface receiver: a class doesn't expose its interfaces' (default) members as its own.
+    A candidate fits when it has the call's form (instance vs static) and can take its
+    `arg_count`: C# binds `d.Work()` to `Base.Work()`, not to `Derived.Work(int)`. None when no
+    type in the chain has a fitting one (the call may be an extension method, or something this
+    pass misjudged), and when the nearest type with fitting ones has several (overload resolution
+    by argument TYPE is the deep pass's)."""
+    shapes = method_shapes or {}
+    fitting = _nearest_fitting(
+        target, candidates, type_index,
+        lambda c: arg_count is None or _fits(shapes.get(c[1]), arg_count, static_call),
+    )
+    return _pick(fitting) if len(fitting) == 1 else None
+
+
+def _nearest_fitting(
+    target: _TypeEntry,
+    candidates: list[tuple[str, str, str]],
+    type_index: dict[str, list[_TypeEntry]],
+    accepts,
+) -> list[tuple[str, str, str]]:
+    """The distinct candidates `accepts` admits on the NEAREST inheritance level of `target` that has
+    any: `target` itself, else its project base classes (base interfaces only for an interface
+    target), level by level -- every type at one distance competes (an interface's two base
+    interfaces may both offer a fitting overload), and a shared ancestor is visited once. An
+    override on `target` wins over the base method it overrides (it is nearer)."""
+    follow_interfaces = target.kind == "Interface"
+    seen: set[str] = set()
+    level = [target]
+    while level:
+        level = [t for t in {t.type_id: t for t in level if t.type_id not in seen}.values()]
+        seen.update(t.type_id for t in level)
+        level_ids = {t.type_id for t in level}
+        fitting = {c[1]: c for c in candidates if c[0] in level_ids and accepts(c)}
+        if fitting:
+            return list(fitting.values())
+        level = [
+            b for t in level for b in _project_bases(t, type_index) if follow_interfaces or b.kind != "Interface"
+        ]
+    return []
+
+
+def _member_types(entry: _TypeEntry, type_index: dict[str, list[_TypeEntry]]) -> dict[str, _MemberType]:
+    """name -> declared type of every field/property (and record positional parameter) visible as a
+    bare receiver inside `entry`'s methods: its own (from every partial part) first, then those
+    inherited from project base classes (nearest wins), so `_repo.Get()` in a subclass types `_repo`
+    from the base -- read in the namespace and usings of the part that declares it. A `dynamic`
+    member is kept with an empty type (it still shadows an inherited one; its calls are untyped)."""
+    member_types: dict[str, _MemberType] = {}
+    seen: set[str] = set()
+    queue = [entry]
+    while queue:
+        current = queue.pop(0)
+        if current.type_id in seen:
+            continue
+        seen.add(current.type_id)
+        for part in _parts(current, type_index):
+            raw_type = part.raw_type
+            for name, type_text in (
+                *((f.name, f.type) for f in raw_type.fields),
+                *((p.name, p.type) for p in raw_type.properties),
+                *((p.name, p.type) for p in raw_type.positional_parameters),
+            ):
+                if type_text and name not in member_types:
+                    member_types[name] = _MemberType("" if type_text == "dynamic" else type_text, part.namespace, part.scope)
+        queue.extend(base for base in _project_bases(current, type_index) if base.kind != "Interface")
+    return member_types
+
+
+def _type_params_in_scope(entry: _TypeEntry, entries_by_id: dict[str, _TypeEntry]) -> frozenset[str]:
+    """Generic type parameters of `entry` and every type enclosing it -- a receiver typed `T` is a
+    type variable, never an external type."""
+    names: set[str] = set()
+    current: _TypeEntry | None = entry
+    while current is not None:
+        names.update(current.raw_type.type_parameters)
+        current = entries_by_id.get(current.parent_type_id) if current.parent_type_id else None
+    return frozenset(names)
 
 
 _EXTERNALLY_VISIBLE = frozenset({"public", "protected", "protected internal"})
@@ -602,13 +1025,109 @@ def _externally_visible(accessibility: str) -> bool:
     return accessibility in _EXTERNALLY_VISIBLE
 
 
-def _type_qualified_name(type_text: str) -> str:
-    """The dotted type name inside a declared-type string, generics/arrays/nullable stripped:
-    `List<Foo>` -> `List`, `System.Text.StringBuilder` -> `System.Text.StringBuilder`,
-    `IWidgetService` -> `IWidgetService`. Keeps dots (they may carry the namespace) so the
-    resulting linkage key is as qualified as the source was."""
-    text = type_text.split("<", 1)[0]
-    return text.replace("[]", "").replace("?", "").replace("*", "").strip()
+_GENERIC_ARGS_RE = re.compile(r"<[^<>]*>")
+
+
+def _normalize_type(type_text: str) -> str:
+    """The dotted type name inside a declared-type string, generic arguments/nullable
+    annotation/pointer stripped: `List<Foo>` -> `List`, `Outer<int>.Inner?` -> `Outer.Inner`,
+    `System.Text.StringBuilder` -> unchanged. An array is `System.Array` (what its members are
+    declared on, as Roslyn reports them); a tuple `(int, string)` is "" (no nameable type).
+    Keeps dots (they may carry the namespace) so a linkage key is as qualified as the source was.
+    (A nullable VALUE type is told apart in _resolve_type, once aliases are expanded.)"""
+    text = type_text.strip()
+    if not text or text.startswith("("):
+        return ""
+    text = text.removeprefix("global::")
+    while "<" in text:
+        stripped = _GENERIC_ARGS_RE.sub("", text)
+        if stripped == text:
+            return ""  # unbalanced -- not a type we can name
+        text = stripped
+    if "[" in text:
+        return "System.Array"
+    return text.replace("*", "").replace(" ", "").replace("?", "")
+
+
+_SYSTEM_VALUE_TYPES = frozenset(v for k, v in bcl.KEYWORD_TYPES.items() if k not in ("string", "object"))
+
+
+def _resolve_type(
+    type_text: str, scope: _FileScope | None, namespace: str, type_index: dict[str, list[_TypeEntry]]
+) -> tuple[str, list[_TypeEntry] | None]:
+    """A declared type text, read in `scope`/`namespace` -> (name, project types it denotes).
+
+    `name` is the dotted name to look up / placeholder: normalized, alias-expanded (with the
+    generic arity taken from the alias TARGET -- `using R = Acme.Repo<int>;` makes `R` a
+    `Repo<T>`), "dynamic" for a dynamically bound type, "" for an unnameable one. A nullable VALUE
+    type -- `int?`, `System.Int32?`, `DateTime?`, `System.DateTime?`, an alias of one, a project
+    struct/enum however spelled -- is `System.Nullable`: its members are Nullable<T>'s (as Roslyn
+    names them), unlike `string?`'s, a reference annotation that stays String's. The project types
+    come from _project_types_for (None: ambiguous with a visible external type)."""
+    name = _normalize_type(type_text)
+    arity = _generic_arity(type_text)
+    if scope is not None and name:
+        head, _, rest = name.partition(".")
+        target = scope.aliases.get(head)
+        if target is not None:
+            name = _expand_alias(name, scope.aliases)
+            if not rest:
+                arity = _generic_arity(target)
+    if not name:
+        return "", []
+    if name == "dynamic":
+        return name, []
+    project_types = _project_types_for(name, type_index, namespace, scope, arity)
+    text = type_text.strip()
+    if text.endswith("?") and not text.rstrip("?").rstrip().endswith("]"):
+        if _is_bcl_value_type(name) or (project_types is not None and len(project_types) == 1 and _is_value_kind(project_types[0])):
+            return "System.Nullable", []
+    return name, project_types
+
+
+def _is_bcl_value_type(name: str) -> bool:
+    """A keyword value type or its System name, or a catalogued BCL struct bare or qualified by
+    its catalogued namespace."""
+    if name in bcl.VALUE_TYPES or name in _SYSTEM_VALUE_TYPES:
+        return True
+    namespace, _, simple = name.rpartition(".")
+    return bool(namespace) and simple in bcl.VALUE_TYPES and namespace in bcl.TYPE_NAMESPACES.get(simple, ())
+
+
+def _is_value_kind(entry: _TypeEntry) -> bool:
+    return entry.kind in ("Struct", "Enum") or (entry.kind == "Record" and entry.raw_type.is_value_type)
+
+
+def _expand_alias(type_name: str, aliases: dict[str, str]) -> str:
+    """`using Http = System.Net.Http.HttpClient;` makes `Http` (and `Http.Inner`) name the target."""
+    head, _, rest = type_name.partition(".")
+    target = aliases.get(head)
+    if target is None:
+        return type_name
+    target = _normalize_type(target)
+    return f"{target}.{rest}" if rest and target else target or type_name
+
+
+def _qualify_type(type_name: str, scope: _FileScope, from_namespace: str) -> str:
+    """Namespace-qualify an EXTERNAL type name where the file's usings determine it, so the fast
+    pass's placeholder id matches the Roslyn deep pass's (and a defining repo's linkage key):
+    `HttpClient` under `using System.Net.Http;` -> `System.Net.Http.HttpClient`; `string` ->
+    `System.String`. A name already written dotted is kept as written. A name not in the
+    well-known table (bcl.py), or visible from more than one of its namespaces, stays bare --
+    guessing a namespace would make a confidently wrong id."""
+    keyword = bcl.KEYWORD_TYPES.get(type_name)
+    if keyword is not None:
+        return keyword
+    if "." in type_name:
+        return type_name
+    namespaces = bcl.TYPE_NAMESPACES.get(type_name)
+    if not namespaces:
+        return type_name
+    visible = scope.visible_namespaces
+    # Code inside `namespace System.Foo` sees `System`'s types without a using.
+    enclosing = _enclosing_namespaces(from_namespace)
+    hits = [ns for ns in namespaces if ns in visible or ns in enclosing]
+    return f"{hits[0]}.{type_name}" if len(hits) == 1 else type_name
 
 
 def _csharp_origin(qualified_type: str) -> str:
@@ -622,31 +1141,112 @@ def _external_callee(
     call: RawCall,
     from_namespace: str,
     type_index: dict[str, list[_TypeEntry]],
-    member_types: dict[str, str],
+    member_types: dict[str, _MemberType],
+    scope: _FileScope | None = None,
+    type_params: frozenset[str] = frozenset(),
+    extensions: dict[str, list[tuple[str, _MethodShape]]] | None = None,
 ) -> tuple[str, str, str] | None:
     """For a call that didn't resolve to a project method, decide whether it names an *external*
     callee whose receiver type we can name -- returning (qualified_name, short_name, origin) for a
     placeholder -- or None to skip.
 
+    The receiver's type comes from (in C#'s own lookup order) a local/parameter declaration, a
+    field/property (read in the scope of the type declaring it), or the receiver itself read as a
+    type name (`Console.WriteLine()`); it is then alias-expanded and namespace-qualified from the
+    usings where that's determinable (_qualify_type).
+
     Skips (no placeholder) when:
     * the receiver is unnameable (a bare/`this` call, or a receiver too complex for RawCall to
-      name) -- an unresolved bare call is a dangling *project* reference, not an external one; or
+      name) -- an unresolved bare call is a dangling *project* reference, not an external one;
+    * the receiver is a local whose type can't be inferred, or a lower-case identifier that is
+      neither a local nor a member -- a variable's NAME is never its type;
+    * the receiver's type is a generic type parameter;
     * the receiver's type IS a project type -- then a missing member is intra-project dangling,
-      left dropped exactly as before (the ADR guard)."""
-    if call.receiver is None or call.receiver == "this":
+      left dropped exactly as before (the ADR guard); or
+    * the receiver's type name is ambiguous between a project type and a visible external one; or
+    * a project EXTENSION method the caller can see (its namespace visible) and that takes this
+      many arguments has the called name (`services.AddAcme()`): the call may well be that project
+      method, which this pass doesn't bind (the deep pass does) -- and a placeholder
+      `IServiceCollection.AddAcme` would be a wrong edge."""
+    if call.receiver is None or call.receiver == "this" or call.receiver_type_variable:
         return None
-    receiver_type_text = member_types.get(call.receiver)
-    if receiver_type_text is not None:
-        receiver_type = _type_qualified_name(receiver_type_text)  # `_x.Y()` -> _x's declared type
+    scope = scope or _FileScope(bcl.IMPLICIT_USINGS, {})
+    caller_scope = scope  # extensions are looked up where the CALL is written
+    type_namespace = from_namespace
+    if call.receiver_local:
+        receiver_type_text = call.receiver_type
+    elif call.receiver in member_types:
+        member = member_types[call.receiver]  # `_x.Y()` -> _x's declared type, in its declaring scope
+        receiver_type_text, type_namespace, scope = member.type_text, member.namespace, member.scope or scope
+    elif call.receiver in bcl.KEYWORD_TYPES or _maybe_type_name(call.receiver, scope):
+        receiver_type_text = call.receiver  # a static call on a type name, e.g. `Console.WriteLine()`
     else:
-        receiver_type = call.receiver  # a static call on a type name, e.g. `Console.WriteLine()`
-    if not receiver_type:
+        receiver_type_text = None  # a variable we couldn't see declared -- never a type name
+    if not receiver_type_text:
+        return None
+    type_name_receiver = not call.receiver_local and call.receiver not in member_types
+    receiver_type, project_types = _resolve_type(receiver_type_text, scope, type_namespace, type_index)
+    if not receiver_type or receiver_type == "dynamic":
         return None
     simple = receiver_type.rsplit(".", 1)[-1]
-    if _resolve_target(simple, type_index, from_namespace) is not None:
-        return None  # a project type is missing this member -> intra-project dangling, not external
+    if simple in type_params:
+        return None
+    if project_types is None or project_types:
+        return None  # ambiguous, or a project type missing this member (intra-project dangling)
+    qualified_type = _qualify_type(receiver_type, scope, type_namespace)
+    # An instance receiver -- or an undeclared capitalized one we can't tell from an inherited
+    # property -- may be calling a project extension of that name; a receiver that names a known
+    # type (`Int32.TryParse`, `Console.WriteLine`, an alias) can't be (an extension needs an instance).
+    known_type = type_name_receiver and (
+        qualified_type != receiver_type or call.receiver in bcl.KEYWORD_TYPES or call.receiver in scope.aliases
+    )
+    if not known_type and _visible_extension(call, extensions or {}, from_namespace, caller_scope):
+        return None
+    receiver_type = qualified_type
     qualified = f"{receiver_type}.{call.name}"
     return qualified, call.name, _csharp_origin(receiver_type)
+
+
+def _project_or_type_variable_receiver(
+    call: RawCall,
+    from_namespace: str,
+    type_index: dict[str, list[_TypeEntry]],
+    member_types: dict[str, _MemberType],
+    scope: _FileScope | None,
+    type_params: frozenset[str],
+) -> bool:
+    """Whether a call's receiver is known NOT to be an HttpClient: a type variable, or a receiver
+    whose type is a project type (or a name that may be one -- ambiguous)."""
+    if call.receiver_type_variable or call.receiver in type_params:
+        return True
+    namespace = from_namespace
+    if call.receiver_local:
+        text = call.receiver_type
+    elif call.receiver in member_types:
+        member = member_types[call.receiver]
+        text, namespace, scope = member.type_text, member.namespace, member.scope or scope
+    elif _maybe_type_name(call.receiver, scope):
+        text = call.receiver
+    else:
+        return False
+    if not text:
+        return False
+    name, project_types = _resolve_type(text, scope, namespace, type_index)
+    return name.rsplit(".", 1)[-1] in type_params or project_types is None or bool(project_types)
+
+
+def _visible_extension(
+    call: RawCall, extensions: dict[str, list[tuple[str, _MethodShape]]], from_namespace: str, scope: _FileScope
+) -> bool:
+    """Whether a project extension method named like `call` could be what it calls: its namespace
+    is visible from the caller (global, enclosing or imported) and it takes the call's arguments
+    plus the receiver."""
+    enclosing = _enclosing_namespaces(from_namespace)
+    return any(
+        (not namespace or namespace in enclosing or namespace in scope.visible_namespaces)
+        and _fits(shape, call.arg_count + 1, static_call=True)
+        for namespace, shape in extensions.get(call.name, ())
+    )
 
 
 def _external_method_node(eid: str, short_name: str, qualified_name: str, origin: str) -> GraphNode:
@@ -662,34 +1262,86 @@ def _external_method_node(eid: str, short_name: str, qualified_name: str, origin
     })
 
 
+# Cap on call-site lines stored per CALLS edge (as the Python ingestor caps them): enough to cite every site of
+# a normal call relationship, bounded so a generated/huge function can't bloat one edge.
+_MAX_CALL_LINES = 20
+
+
 def _emit_calls(
     entry: _TypeEntry,
     method_index: dict[str, list[tuple[str, str, str]]],
     type_index: dict[str, list[_TypeEntry]],
     emitted_externs: set[str],
+    entries_by_id: dict[str, _TypeEntry],
+    method_shapes: dict[str, _MethodShape],
+    extensions: dict[str, list[tuple[str, _MethodShape]]] | None,
+    call_edges: dict[tuple[str, str], GraphEdge],
+    call_lines: dict[tuple[str, str], set[int]],
 ) -> Iterator[GraphNode | GraphEdge]:
-    member_types = {f.name: f.type for f in entry.raw_type.fields if f.type}
-    member_types.update({p.name: p.type for p in entry.raw_type.properties if p.type})
+    """Yield the entry's HTTP seam and external placeholder nodes; its CALLS edges go to `call_edges` (one per
+    (caller id, target id)) and their call-site lines to `call_lines`, for `resolve` to complete and yield."""
+    scope = entry.scope
+    member_types = _member_types(entry, type_index)
+    type_type_params = _type_params_in_scope(entry, entries_by_id)
 
     for method in entry.raw_type.methods:
         method_id = _method_id(entry.type_id, method)
+        type_params = type_type_params | frozenset(method.type_parameters)
         for call in method.calls:
-            if call.http_url:  # an HttpClient call -> the route seam, not a CALLS to GetAsync
-                yield from _emit_http_call(method_id, call, emitted_externs)
-                continue
-            target = _resolve_call(call, entry.type_id, entry.namespace, method_index, type_index, member_types)
+            target = _resolve_call(
+                call, entry.type_id, entry.namespace, method_index, type_index, member_types, type_params, method_shapes,
+                scope,
+            )
+            # An HttpClient-shaped call (`GetAsync("api/x")`) is the route seam -- unless its receiver
+            # binds it to a project method (`store.GetAsync<Item>("cache/items")` on a project
+            # store), which it then calls, as Roslyn (which detects HttpClient calls by type) reports
+            # it too. A bare call counts only on the caller's own type or bases, and only when that
+            # method can take the call's arguments: tier 3's name-only pick of some unrelated
+            # `Cache.GetAsync`, or a `GetAsync(int, int)`, must not hide a real route.
+            if call.http_url:
+                if call.receiver in (None, "this"):
+                    # A bare / `this.` call binds the method of the caller's own type chain that
+                    # can take it, nearest level first (an override beats the base method), and
+                    # only one it can reach (a base's private method can't be); `this.` takes
+                    # instance methods only. One -> CALLS; several at that level -> a project call
+                    # we can't pin down, no edge and no route; none -> the inherited HttpClient
+                    # call, i.e. the route.
+                    instance_only = call.receiver == "this"
+                    own = _nearest_fitting(
+                        entry, method_index.get(call.name, []), type_index,
+                        lambda c: (shape := method_shapes[c[1]]) is not None
+                        and (not (instance_only and shape.is_static))
+                        and _fits(shape, call.arg_count, static_call=shape.is_static)
+                        and (shape.accessibility != "private" or c[0] == entry.type_id),
+                    )
+                    if len(own) > 1:
+                        continue
+                    target = _pick(own) if own else None
+                elif target is None and _project_or_type_variable_receiver(
+                    call, entry.namespace, type_index, member_types, scope, type_params
+                ):
+                    continue  # an unresolved call on a project type / type variable: not HttpClient
+                if target is None:
+                    yield from _emit_http_call(method_id, call, emitted_externs)
+                    continue
             if target is not None:
                 _, target_method_id = target
                 # `resolution` is the shared provenance key on CALLS across ingestors (Python/C use
                 # it too). The tree-sitter engine is name-based, so "name" -- the Roslyn deep pass
                 # re-emits the same edge with a stronger value (e.g. "di-resolved").
-                yield GraphEdge("CALLS", "Method", {"id": method_id}, "Method", {"id": target_method_id}, {"resolution": "name"})
+                key = (method_id, target_method_id)
+                call_lines[key].add(call.line)
+                if key not in call_edges:
+                    call_edges[key] = GraphEdge("CALLS", "Method", {"id": method_id}, "Method",
+                                                {"id": target_method_id}, {"resolution": "name"})
                 continue
             # Unresolved (ADR 0004): if we can name the callee's receiver type and it's NOT a
             # project type (a BCL call like Console.WriteLine, or a method from a repo not in this
             # ingest), surface it as a placeholder Method keyed by its cross-repo linkage, reached
             # by an ordinary CALLS edge. A later ingest of the defining repo heals it in place.
-            external = _external_callee(call, entry.namespace, type_index, member_types)
+            external = _external_callee(
+                call, entry.namespace, type_index, member_types, scope, type_params, extensions
+            )
             if external is None:
                 continue  # unnameable receiver, or a missing member of a *project* type (dangling)
             qualified, short_name, origin = external
@@ -697,7 +1349,11 @@ def _emit_calls(
             if eid not in emitted_externs:
                 emitted_externs.add(eid)
                 yield _external_method_node(eid, short_name, qualified, origin)
-            yield GraphEdge("CALLS", "Method", {"id": method_id}, "Method", {"id": eid}, {"resolution": "external"})
+            key = (method_id, eid)
+            call_lines[key].add(call.line)
+            if key not in call_edges:
+                call_edges[key] = GraphEdge("CALLS", "Method", {"id": method_id}, "Method", {"id": eid},
+                                            {"resolution": "external"})
 
 
 def _emit_http_call(method_id: str, call: RawCall, emitted_externs: set[str]) -> Iterator[GraphNode | GraphEdge]:

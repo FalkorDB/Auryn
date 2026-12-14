@@ -41,8 +41,10 @@ def run(writer: GraphWriter, repo, target_sha: str) -> dict | None:
 def stitch(writer: GraphWriter) -> dict | None:
     try:
         has_stage = bool(writer.ro_query("MATCH (s:BuildStage) RETURN s.id LIMIT 1").result_set)
-    except Exception:
-        return None  # empty graph key ("operation on empty key") -> nothing to stitch
+    except Exception as e:
+        if "empty key" in str(e).lower():
+            return None  # an empty graph -> nothing to stitch
+        raise  # anything else is a failure: reported, so the next sync retries
 
     _clear_prior_layer(writer)
 
