@@ -46,6 +46,7 @@ env:
 jobs:
   test-impact:
     runs-on: ubuntu-latest
+    timeout-minutes: 60  # a full collection takes ~5 min, the tests ~5: anything near this is a hang
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
 
@@ -74,7 +75,7 @@ jobs:
         # show, or main's graph goes stale unnoticed.
         continue-on-error: ${{ github.event_name == 'pull_request' }}
         with:
-          auryn-version: 1.2.0   # bumped deliberately, with the plugin's pin
+          auryn-version: 1.2.1   # bumped deliberately, with the plugin's pin
 
       - name: Run the selected tests
         if: github.event_name == 'pull_request' && github.event.action != 'closed'
