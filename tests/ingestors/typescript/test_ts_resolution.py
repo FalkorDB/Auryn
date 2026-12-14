@@ -536,3 +536,17 @@ def test_this_method_takes_the_callers_static_or_instance_kind():
     assert (c + "s()", b + "bs()") in calls and (c + "i()", b + "bi()") in calls
     assert (c + "s()", c + "onlyInst()") not in calls and (c + "s()", b + "bi()") not in calls
     assert (c + "i()", c + "onlyStatic()") not in calls and (c + "i()", b + "bs()") not in calls
+
+
+def test_this_method_inherited_from_a_grandparent_keeps_its_edge():
+    # Neither the own class nor the direct base has `g`: `this.g()` falls through to the unique-name lookup, as
+    # before, and reaches the grandparent's `g`. Only a candidate of the wrong kind is discarded there.
+    _, edges = _resolve({
+        "src/a.ts": ("export class A { g() {} static sg() {} }\nexport class B extends A {}\n"
+                     "export class C extends B {\n  i() { this.g(); this.sg(); }\n  static s() { this.sg(); this.g(); }\n}"),
+    })
+    calls = _edges(edges, "CALLS")
+    c, a = "src/a.ts.class.C.method.", "src/a.ts.class.A.method."
+    assert (c + "i()", a + "g()") in calls
+    assert (c + "s()", a + "sg()") in calls
+    assert (c + "i()", a + "sg()") not in calls and (c + "s()", a + "g()") not in calls

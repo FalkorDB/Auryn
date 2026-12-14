@@ -62,6 +62,7 @@ class _Scope:
     callables: list = field(default_factory=list)  # _Callable, filled during emission
     emitted_externs: set = field(default_factory=set)  # placeholder ids emitted this pass (ADR 0004)
     type_ids: dict[str, str] = field(default_factory=dict)  # every type id -> its label, ambiguous names too
+    static_method_ids: set | None = None  # lazily built by _is_static_method
     # (type_index keeps only unambiguous names; _resolve_type finds an imported / same-file type by its id)
     registrations: dict = field(default_factory=dict)  # registrar Module id -> [encoded handler_registrations
     # entries] (handlers that module WIRES via `addService(desc, {m: fn})`); stamped on the Module node
@@ -753,16 +754,19 @@ def _resolve_call(call, receiver_types: dict[str, str], scope: _Scope, module_sc
         # or no explicit base constructor): no edge, never a by-name guess. An inherited `super.m()` is left to
         # the deep pass (scip-typescript does record it); the fast pass has no base chain for seeded classes.
         return ("Method", hit, {}) if hit is not None else None
+    this_kind = None  # a `this.m()` in a class method: the kind (static?) its target must have
     if call.receiver == "this" and this_class is not None:
         # In a `static` method `this` is the constructor, so `this.m()` is a static `m`; in an instance method an
-        # instance `m`. The caller's own class first, then its direct base; none of that kind -> no edge, never
-        # the other kind or a by-name guess. (A method inherited from further up is left to the deep pass,
-        # which scip-typescript resolves: the fast pass has no base chain for seeded classes.)
-        hit = _method_of(scope, this_class, call.name, caller_static)
-        if hit is not None:
-            return ("Method", hit, {"receiver_type": receiver_types["this"]})
-        hit = _method_of(scope, receiver_types.get("super"), call.name, caller_static)
-        return ("Method", hit, {}) if hit is not None else None
+        # instance `m`. The kind only DISCARDS a wrong-kind candidate: the caller's own class, then its direct
+        # base, decides when it has an `m` at all (of the caller's kind -> that edge; only the other kind -> no
+        # edge). With no `m` in either, the usual lookup below runs (a grandparent's method is reached by the
+        # unique-name fallback), minus a candidate of the wrong kind.
+        this_kind = caller_static
+        for cid, extra in ((this_class, {"receiver_type": receiver_types["this"]}),
+                           (receiver_types.get("super"), {})):
+            if _method_of(scope, cid, call.name) is not None:
+                hit = _method_of(scope, cid, call.name, this_kind)
+                return ("Method", hit, extra) if hit is not None else None
     if call.is_new:
         cid = _class_hit(call.name, scope, ctx)
         if cid is not None:
@@ -783,9 +787,17 @@ def _resolve_call(call, receiver_types: dict[str, str], scope: _Scope, module_sc
             if m is not None:
                 return ("Method", m, {"receiver_type": rtype})
     hits = scope.method_index.get(call.name)
-    if hits and len(hits) == 1:
+    if hits and len(hits) == 1 and (this_kind is None or _is_static_method(scope, hits[0]) == this_kind):
         return ("Method", hits[0], {})
     return None
+
+
+def _is_static_method(scope: _Scope, mid: str) -> bool:
+    """Whether class method `mid` is static -- read from `methods_of_class` (the same keys the incremental seed
+    rebuilds from the graph), inverted once per scope."""
+    if scope.static_method_ids is None:
+        scope.static_method_ids = {m for ms in scope.methods_of_class.values() for (_n, st), m in ms.items() if st}
+    return mid in scope.static_method_ids
 
 
 def _resolve_jsx(call, scope: _Scope, ctx=None):
