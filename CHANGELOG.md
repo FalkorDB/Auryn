@@ -201,6 +201,11 @@ All notable changes to Auryn are documented here. The format is based on
 - **A trace of ORM-backed code names its tables.** `trace_entrypoint` (behind `ask`'s trace answers) collected tables only from `READS`/`WRITES` edges, so SQLAlchemy code that builds `Order` and `Payment` rows reported none. It now returns `tables_mapped`: every table an ORM model in the call closure maps to (constructed, or one of its methods called). It is a separate list because `MAPS_TO` says which table a model stands for, not whether the code reads or writes it.
 - **Go: a local binding shadows a generic call only where it is in scope.** `F[T]()` is no longer dropped because a value named `F` is declared later in the function or in a sibling block or closure; the body is walked in source order with block scopes (#1003). The walk keeps its own stack, so a very deep generated expression can't hit Python's recursion limit, and calls inside a `for a[i()] = range` / `case a[i()] = <-ch` target are kept.
 - **An explicit `--host` gets the schema-upgrade notice for its own DB** (#1027). Once this machine's stamp was current, a command aimed at another database with `--host` never read that database's graphs, so a graph there built under an older schema got no notice. The `--host` check now always reads that database's graphs; the configured backend still skips the read once its stamp is current.
+- **`search_code` embeds the query with the configured model.** The MCP server built its query
+  embedder with the default model even when `AURYN_EMBED_MODEL` chose another for indexing (as
+  `auryn embed`, the auto-embed pass and the viewer already honor). On a graph embedded with a
+  model of another dimension, `mode="semantic"` returned nothing and `hybrid` fell back to the
+  full-text index alone, with no error.
 - **No false "schema changed" warning on a fresh machine.** A shared graph now carries the
   schema version it was built under, and an ingest warns only when *that graph* is older,
   naming it. Before, the check used the machine's own stamp, so every fresh CI runner warned
