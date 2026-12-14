@@ -55,6 +55,7 @@ class RawCall:
     lines: list[int] = field(default_factory=list)
     """1-based line of the callee identifier at every call site with this call's shape (one RawCall stands for
     all of them, see collect_calls), in source order -- the CALLS edge's `lines` call-site evidence."""
+    receiver_is_self_field: bool = False  # `self.store.m()`, even if a parameter is also named `store`
 
 
 @dataclass
@@ -108,6 +109,9 @@ class RawType:
     visibility: str = "private"
     type_parameters: list[str] = field(default_factory=list)
     supertraits: list[str] = field(default_factory=list)  # Interface only (`trait Foo: Bar + Baz`)
+    supertrait_paths: list[str | None] = field(default_factory=list)  # aligned with `supertraits`: each
+    # bound's written path when QUALIFIED (`crate::a::T` for `trait D: crate::a::T`), else None -- a written
+    # path resolves by that path, only a bare name prefers the trait's own module (#860)
     fields: list[RawField] = field(default_factory=list)  # Struct only
     variants: list[RawVariant] = field(default_factory=list)  # Enum only
     trait_methods: list[RawFunction] = field(default_factory=list)  # Interface only (sig + default)
@@ -126,6 +130,8 @@ class RawImpl:
     type_path: str | None = None  # the `Self` type's written path when QUALIFIED, generics stripped
     # (`orx_tree::DynNode` for `impl Tr for orx_tree::DynNode<'_, T>`); None for a bare `impl Tr for X`.
     # Lets resolution key an impl-for-foreign-type's method stub by the real crate path (#861).
+    trait_path: str | None = None  # the implemented trait's written path when QUALIFIED, generics stripped
+    # (`crate::a::T` for `impl crate::a::T for X`); None for a bare trait name -- resolved by that path (#860)
     self_specialization: str = ""
     trait_specialization: str = ""
     type_parameters: list[str] = field(default_factory=list)  # the impl block's own generics (`impl<T>
@@ -150,6 +156,8 @@ class RawConst:
 class RawModule:
     name: str
     is_declaration: bool = False  # `mod x;` (True, external-file) vs inline `mod x { ... }` (False)
+    path_attr: str | None = None  # `#[path = "actual.rs"] mod x;` -> "actual.rs": the file holding the
+    # module, relative to the declaring file's directory; None without the attribute (#860)
     visibility: str = "private"
     uses: list[str] = field(default_factory=list)  # module-local `use` paths (own lexical scope);
     # a nested `impl Trait for foreign::Type` is qualified against ITS module's uses, not the file's (#861)

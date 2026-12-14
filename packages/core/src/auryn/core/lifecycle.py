@@ -12,7 +12,7 @@ has two shapes:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 @dataclass
@@ -20,6 +20,9 @@ class ProjectInfo:
     name: str
     languages: list[str]
     commit_shas: dict[str, str]  # lang -> short sha
+    # lang -> why its deep pass can't run AT the current commit (a deep tool missing, or the deepen
+    # daemon gave up after its retries) -- the same commit-scoped reason auryn_status reports.
+    deep_unavailable: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -44,17 +47,23 @@ class ForgetError(Exception):
 
 
 def _projects_in(graph) -> dict[str, dict]:
-    """Project nodes grouped by name -> {langs:set, shas:dict}; {} if not an Auryn graph."""
+    """Project nodes grouped by name -> {langs:set, shas:dict, deep_unavailable:dict}; {} if not an Auryn
+    graph. A `deep_unavailable` reason counts only when stamped at the project's current commit."""
     try:
-        rows = graph.ro_query("MATCH (p:Project) RETURN p.id, p.name, p.commit_sha").result_set
+        rows = graph.ro_query(
+            "MATCH (p:Project) RETURN p.id, p.name, p.commit_sha, "
+            "CASE WHEN p.depth = 'fast' AND p.deep_unavailable_sha = p.commit_sha THEN p.deep_unavailable END"
+        ).result_set
     except Exception:
         return {}
     by_name: dict[str, dict] = {}
-    for pid, pname, sha in rows:
+    for pid, pname, sha, why in rows:
         lang = pid.split("://", 1)[0]
-        info = by_name.setdefault(pname, {"langs": set(), "shas": {}})
+        info = by_name.setdefault(pname, {"langs": set(), "shas": {}, "deep_unavailable": {}})
         info["langs"].add(lang)
         info["shas"][lang] = (sha or "")[:12]
+        if why:
+            info["deep_unavailable"][lang] = str(why)
     return by_name
 
 
@@ -70,7 +79,8 @@ def list_ingested(client) -> list[GraphInfo]:
             continue
         nodes = g.ro_query("MATCH (n) RETURN count(n)").result_set[0][0]
         edges = g.ro_query("MATCH ()-[r]->() RETURN count(r)").result_set[0][0]
-        projects = [ProjectInfo(nm, sorted(v["langs"]), v["shas"]) for nm, v in sorted(by_name.items())]
+        projects = [ProjectInfo(nm, sorted(v["langs"]), v["shas"], v["deep_unavailable"])
+                    for nm, v in sorted(by_name.items())]
         out.append(GraphInfo(name, projects, nodes, edges))
     return out
 
@@ -160,7 +170,8 @@ def _count_project_nodes(g, project_name: str, langs: list[str]) -> int:
 
 
 def wire_trigger(
-    local_dir, graph_name: str, project_name: str | None = None, trigger: str | None = None
+    local_dir, graph_name: str, project_name: str | None = None, trigger: str | None = None,
+    filters: dict | None = None,
 ) -> dict:
     """Register a repo and set up its resync trigger per the user's install-time choice (ADR 0003).
 
@@ -170,11 +181,15 @@ def wire_trigger(
     ``[resync].trigger`` the user picked at install time is honoured (unless `trigger` overrides
     it): ``commit`` installs the git hooks, ``save`` starts the folder watcher, ``manual`` sets
     up nothing. `local_dir` is None for a remote-URI ingest with no local checkout, in which case
-    registry/trigger are skipped. Returns a status dict describing what was wired."""
+    registry/trigger are skipped. `filters` are the file filters the ingest just ran with (the
+    `ingest_directory` keywords; None = none): they are recorded with the dependency policy in force, so
+    a rebuild indexes the same files. Returns a status dict describing what was wired."""
     import sys
 
     from auryn.core import hooks
-    from auryn.core.app_config import RepoRegistration, load_config, register_repo
+    from auryn.core.app_config import RepoRegistration, get_repo, load_config, recorded_filters, register_repo
+    from auryn.core.dep_policy import ingest_deps_enabled
+    from auryn.core.project import pinned_graph
 
     if local_dir is None:
         return {
@@ -185,16 +200,25 @@ def wire_trigger(
 
     local_dir = str(local_dir)
     default_trigger = load_config().resync_trigger  # the install-time choice
-    trigger = trigger or default_trigger
-    # Persist only a per-repo override, never the install default (matches the CLI / ADR 0003).
-    register_repo(
-        RepoRegistration(
-            local_dir=local_dir,
-            graph_name=graph_name,
-            project_name=project_name,
-            trigger=None if trigger == default_trigger else trigger,
+    pinned = pinned_graph() is not None and graph_name == pinned_graph()
+    prior = get_repo(local_dir) if pinned else None
+    if prior is not None:
+        # A job pinned to its own graph (a pull request's) leaves the checkout's registration as it
+        # was -- its graph, project name, trigger and filters -- so a later unpinned sync is unchanged.
+        trigger = trigger or prior.trigger or default_trigger
+    else:
+        trigger = trigger or default_trigger
+        # Persist only a per-repo override, never the install default (matches the CLI / ADR 0003).
+        register_repo(
+            RepoRegistration(
+                local_dir=local_dir,
+                graph_name=None if pinned else graph_name,  # never record a pinned job's graph
+                project_name=project_name,
+                trigger=None if trigger == default_trigger else trigger,
+                filters=recorded_filters(filters),
+                include_deps=ingest_deps_enabled(),
+            )
         )
-    )
     status: dict = {"registered": True, "trigger": trigger}
 
     if trigger == "commit":

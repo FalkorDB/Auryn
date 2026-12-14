@@ -1,6 +1,6 @@
 # auryn-go
 
-Go language plugin for Auryn: a fast tree-sitter-go engine extracting packages/structs/interfaces/functions/methods/fields/params/consts, Go embedding (EMBEDS), and calls. IMPLEMENTS (structural interface satisfaction) and precise cross-file type resolution are the planned deep pass (a go/types or gopls-backed engine).
+Go language plugin for Auryn: a fast tree-sitter-go engine extracting packages/structs/interfaces/functions/methods/fields/params/consts, Go embedding (EMBEDS), and calls. A deep pass runs scip-go (go/types) when it is on `PATH` or `AURYN_SCIP_GO` names it: it resolves calls precisely and adds method-level IMPLEMENTS (structural interface satisfaction).
 
 Part of [Auryn](https://github.com/FalkorDB/Auryn), which turns a codebase into a queryable knowledge graph for AI agents.
 

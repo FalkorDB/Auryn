@@ -74,7 +74,8 @@ without re-reading the file.
 |---|---|---|
 | `HAS_*` | container → contained | Structural backbone: `HAS_PACKAGE`, `HAS_TYPE`, `HAS_METHOD`, `HAS_PARAMETER`, `HAS_FIELD`, … |
 | `DEFINED_IN` | type → `File` | Provenance of where a type is declared. |
-| **`CALLS`** | callable → callable | **Always carries a `resolution` property** (see below). Module-scope code with no enclosing callable (Python top-level statements, TS/JS top-level statements and test callbacks) calls from its `Module`. A TS/JS JSX element is a call of its component. |
+| `COVERS` | test callable or test class → callable | A test ran this function (from `auryn coverage ingest`); a runner that measures coverage per class (one fixture per class) records it from the `Class`. The test's node carries `is_test` and `test_ids` (its runner ids). Survives resyncs; follows renames and moves. |
+| **`CALLS`** | callable → callable | **Always carries a `resolution` property** (see below), and `lines`: the sorted 1-based lines of its call sites (at most 20; missing when they aren't known: the caller's id is defined in more than one file, or the parser records no positions, e.g. the PL/SQL accelerator). Module-scope code with no enclosing callable (Python top-level statements, TS/JS top-level statements and test callbacks) calls from its `Module`. A TS/JS JSX element is a call of its component. |
 | **`EXTENDS`** | class→class, interface→interface | Inheritance. |
 | **`IMPLEMENTS`** | class → interface | Interface conformance. |
 | **`DEPENDS_ON`** | member → type | A type reference (parameter/return/field type, construction site). |
@@ -199,11 +200,11 @@ cases that don't yet heal (and why) are catalogued in the Python ingestor's
 The [README](../README.md) has the full prose for each; this is the condensed schema. All
 share the backbone above.
 
-### Python, TypeScript/JavaScript, Java, Kotlin, C, C++, Go, Rust, PHP, Julia
+### Python, TypeScript/JavaScript, Java, Kotlin, C, C++, Go, Rust, PHP, Julia, Lean 4
 
-Fast tree-sitter ingestors. Each models its language faithfully rather than forcing one
+Fast-pass ingestors (tree-sitter, except Python's `ast` and Lean's line scanner). Each models its language faithfully rather than forcing one
 shape — but all use `Function`/`Method` for callables, `CALLS` with `resolution`, and
-`Parameter.type`. Highlights of the language-specific parts:
+`Parameter.type` (Lean: `Function`/`Theorem` callables and no `Parameter` nodes). Highlights of the language-specific parts:
 
 - **Go** — go.mod aware: a `Module` tier (one per `go.mod`) over `Package`s keyed by **directory**
   (not the bare `package` clause name, so a workspace's many identically-named packages — every
@@ -211,13 +212,16 @@ shape — but all use `Function`/`Method` for callables, `CALLS` with `resolutio
   `[:HAS_PACKAGE]`→`Package`. A package carries its canonical `import_path` (module path + dir),
   which is what cross-repo linkage keys use (`extern://go/<import-path>.<Name>`), so healing matches
   the path a consumer actually imports. `Method` = func with a receiver (`HAS_METHOD`); `EMBEDS` for
-  struct/interface embedding; `Module`-`[:DEPENDS_ON]`→`Module` from `require`. `IMPLEMENTS`
-  (structural) is deferred to a deep pass.
+  struct/interface embedding; `Module`-`[:DEPENDS_ON]`→`Module` from `require`. The fast pass emits
+  no `IMPLEMENTS` (Go interface satisfaction is structural); the scip-go deep pass adds method-level
+  `IMPLEMENTS` (concrete method → the interface method it satisfies).
 - **Rust** — Cargo-aware: a `Package` tier (one per `Cargo.toml`) over a `Crate` tier (one per
   build target — lib/bin/test/example/bench), `Project`-`[:HAS_PACKAGE]`→`Package`-`[:HAS_TARGET]`→
   `Crate`. The **crate is the scope root** (crate-derived from the file's `src/` layout), so two
   crates in a workspace keep identically-named items distinct. A `Module` tier hangs under each
-  crate; methods live in impl blocks re-attached to their type; `IMPLEMENTS` (impl Trait for T) and
+  crate, and a file module's items are scoped under its path-derived module
+  (`src/runtime/functions/agg.rs` is `{crate}/module/runtime.functions.agg`; `lib.rs`, `main.rs` and
+  `src/bin/*.rs` stay at the crate root), so same-named functions in different files are separate nodes; methods live in impl blocks re-attached to their type; `IMPLEMENTS` (impl Trait for T) and
   `EXTENDS` (supertraits); `HAS_VARIANT` for enums; `Package`-`[:DEPENDS_ON]`→`Package` for a
   crate-to-crate dependency (from `[dependencies]`).
 - **PHP** — Java's structural sibling: `Namespace` → `Class`/`Interface`/`Trait`/`Enum`,
