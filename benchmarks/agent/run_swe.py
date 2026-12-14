@@ -78,13 +78,12 @@ _GRAPH_CLAUDE_MD = (
     "server -- the intended way to navigate this large codebase (grep across ~2700 files is "
     "noisy; the graph resolves structure and impact precisely).\n\n"
     "The auryn tools are DEFERRED -- load them once at the start with:\n"
-    "  ToolSearch  select:mcp__auryn__auryn_status,mcp__auryn__locate,"
-    "mcp__auryn__who_calls,mcp__auryn__callees,mcp__auryn__impact_of,"
-    "mcp__auryn__get_context,mcp__auryn__behavioral_inventory,"
-    "mcp__auryn__find_path,mcp__auryn__get_schema,mcp__auryn__run_cypher\n\n"
-    "Then: `locate(name)` -> id; `who_calls(id)` / `impact_of(id)` to find EVERY caller of a "
+    "  ToolSearch  select:mcp__auryn__auryn_status,mcp__auryn__locate,mcp__auryn__search_code,"
+    "mcp__auryn__related,mcp__auryn__path_between,mcp__auryn__get_entities,"
+    "mcp__auryn__get_schema,mcp__auryn__run_cypher\n\n"
+    "Then: `locate(name)` -> id; `related(id, direction=\"in\")` to find EVERY caller of a "
     "shared symbol before you change it (a fix to shared code must satisfy all its callers); "
-    "`behavioral_inventory(id)` for a symbol's full behavior; `get_context(id)` to read a "
+    "`related(id, direction=\"out\")` for what it calls; `get_entities([id])` to read a "
     "symbol. Prefer the graph over grep for structure and impact.\n"
 )
 

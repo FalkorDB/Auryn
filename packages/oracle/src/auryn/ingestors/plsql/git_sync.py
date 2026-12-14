@@ -49,7 +49,7 @@ logger = logging.getLogger(__name__)
 
 _EXCLUDED_DIR_NAMES: frozenset[str] = frozenset()
 
-_PARSE_CACHE_VERSION = 2
+_PARSE_CACHE_VERSION = 3
 """Bump whenever RawPlsqlFile's shape (or what parse_declarations extracts) changes.
 The blob-sha parse cache stores pickled RawPlsqlFile objects; a pickle written by an
 older shape would unpickle into the new class missing fields and blow up at use. The

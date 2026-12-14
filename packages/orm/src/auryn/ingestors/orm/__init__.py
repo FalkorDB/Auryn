@@ -6,6 +6,6 @@ Table/Column nodes a SQL ingestor produced (in a schema graph), by table/column 
 from auryn.core.registry import GraphEnrichment, register_graph_enrichment
 from auryn.ingestors.orm.stitch import run as _run
 
-register_graph_enrichment(GraphEnrichment(name="orm-tables", run=_run))
+register_graph_enrichment(GraphEnrichment(name="orm-tables", run=_run, pure=True))
 
 __all__ = ["_run"]

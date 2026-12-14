@@ -67,3 +67,45 @@ def test_doc_property_reaches_nodes():
     assert _by_name(nodes, "Struct", "Widget").properties["doc"] == "Widget is a drawable thing."
     assert _by_name(nodes, "TypeAlias", "handle_t").properties["doc"] == "handle_t is an opaque handle."
     assert _by_name(nodes, "Enum", "Color").properties["doc"] == "Color enumerates the palette."
+
+
+def _lines_by_target(files: dict[str, str], caller: str) -> dict[str, list | None]:
+    out = {}
+    for e in _edges(files):
+        if e.rel_type == "CALLS" and e.from_key["id"].endswith(f"/{caller}"):
+            out[e.to_key["id"].rsplit("/", 1)[-1]] = e.properties.get("lines", "ABSENT")  # None must be present, not omitted
+    return out
+
+
+def test_calls_edge_lines_union_call_sites_at_the_callee_identifier():
+    """A CALLS edge carries the sorted lines of every site; a call whose arguments span lines is
+    reported at its callee identifier, and sites of one callee are unioned onto the single edge (#950)."""
+    got = _lines_by_target({
+        "a.c": ("int helper(int x) { return x; }\n"          # 1
+                "int run(void) {\n"                          # 2
+                "  int a = 1 +\n"                            # 3
+                "    helper(\n"                              # 4  identifier line
+                "      2);\n"                                # 5
+                "  return a + helper(3);\n"                  # 6
+                "}\n"),
+    }, "run")
+    assert got == {"helper": [4, 6]}
+
+
+def test_calls_edge_lines_come_only_from_the_defining_body():
+    """A prototype in a header has no body, so the edge's lines are the .c definition's alone."""
+    got = _lines_by_target({
+        "u.h": "int helper(void);\nint run(void);\n",
+        "u.c": '#include "u.h"\nint helper(void) { return 1; }\n\nint run(void) {\n  return helper();\n}\n',
+    }, "run")
+    assert got == {"helper": [5]}
+
+
+def test_calls_edge_has_no_lines_when_two_files_define_the_caller():
+    """Two .c files defining the same extern id have no single body: a line would point into whichever
+    file wrote last, so the edge carries none (keeps full == incremental)."""
+    got = _lines_by_target({
+        "a.c": "int helper(void) { return 1; }\nint dup(void) { return helper(); }\n",
+        "b.c": "int helper(void);\nint dup(void) {\n  return helper();\n}\n",
+    }, "dup")
+    assert got == {"helper": None}

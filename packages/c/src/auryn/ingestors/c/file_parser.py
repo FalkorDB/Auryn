@@ -172,8 +172,11 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             pos += 1
         return out
 
-    def collect_calls(body) -> list[str]:
+    def collect_calls(body) -> tuple[list[str], dict[str, list[int]]]:
+        """(callee names de-duplicated in order, callee name -> 1-based line of the callee identifier at
+        every call site, sorted -- the identifier is the token SCIP anchors a reference to)."""
         names: list[str] = []
+        site_lines: dict[str, list[int]] = {}
         stack = list(body.children)
         while stack:
             n = stack.pop()
@@ -181,10 +184,11 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 fn = n.child_by_field_name("function")
                 if fn is not None and fn.type == "identifier":
                     names.append(txt(fn))
+                    site_lines.setdefault(txt(fn), []).append(fn.start_point[0] + 1)
             stack.extend(n.children)
         # de-dup, preserve order
         seen: set[str] = set()
-        return [x for x in names if not (x in seen or seen.add(x))]
+        return [x for x in names if not (x in seen or seen.add(x))], {k: sorted(v) for k, v in site_lines.items()}
 
     def record_from_specifier(spec, outer=None) -> RawRecord | None:
         name_node = spec.child_by_field_name("name")
@@ -309,6 +313,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 name = name_of(fdecl.child_by_field_name("declarator"))
                 if name:
                     body = child.child_by_field_name("body")
+                    calls, call_lines = collect_calls(body) if body is not None else ([], {})
                     ls, le = lines(child)
                     rf.functions.append(
                         RawFunction(
@@ -317,7 +322,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                             params=parameters(fdecl),
                             is_static=is_static(child),
                             is_definition=True,
-                            calls=collect_calls(body) if body is not None else [],
+                            calls=calls, call_lines=call_lines,
                             signature=signature_of(child, decl),
                             source=txt(child), doc=leading_comment(child, source),
                             line_start=ls, line_end=le,

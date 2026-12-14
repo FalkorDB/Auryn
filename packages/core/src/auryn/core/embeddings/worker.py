@@ -36,6 +36,7 @@ from auryn.core.embeddings.documents import (
     CONTAINER_LABELS,
     MAX_CHARS,
     TYPE_LABELS,
+    TYPE_MEMBER_RELATIONS,
     build_document,
 )
 from auryn.core.embeddings.embedder import Embedder, get_embedder
@@ -56,18 +57,24 @@ memory via `_memory_aware_batches` below, so this only caps the short-document c
 
 def _batch_char_budget() -> int:
     """Ceiling on `len(batch) * longest_doc_chars**2` per model call. fastembed pads a batch to its
-    longest encoding, and transformer attention costs `batch * heads * L**2 * 4 bytes` -- so one long
-    document in a large batch can allocate hundreds of GB (issue #835: a 217 GB fused-MatMul alloc).
-    Bounding batch*chars^2 caps that quadratic term. The default keeps peak attention near ~2 GB for
-    the default 12-head model (~3.5 chars/token); override with AURYN_EMBED_BATCH_BUDGET on a smaller
-    or larger machine. Kept >= MAX_CHARS**2 so a single longest document always fits a batch alone."""
+    longest encoding and transformer attention is quadratic in length, so one long document in a large
+    batch can allocate hundreds of GB (issue #835: a 217 GB fused-MatMul alloc). Bounding batch*chars^2
+    caps that quadratic term.
+
+    The real cost is ~25 bytes * chars^2 (~300 bytes/token^2 measured for jina-v2-base-code via
+    fastembed, #855 -- ~6x the one-score-matrix estimate the old 5e8 default assumed, which actually
+    allowed ~12-13 GB). The DEFAULT is now MAX_CHARS**2, so a whole batch never costs more memory than a
+    single longest document (~2.9 GB = ~1.3 GB baseline + ~1.6 GB attention at MAX_CHARS=8,000) -- short
+    documents still batch together up to that same ceiling. Override with AURYN_EMBED_BATCH_BUDGET to
+    trade memory for throughput on a bigger machine; an override below one document's window is clamped
+    up (a single longest document is a batch's unavoidable minimum)."""
     try:
         override = int(os.environ.get("AURYN_EMBED_BATCH_BUDGET", "") or 0)
     except ValueError:
         override = 0
-    # Never below MAX_CHARS**2: one longest document is a batch's unavoidable minimum window, so a
-    # smaller override can't help (it would still yield that doc alone) -- clamp so the bound holds.
-    return max(override or 500_000_000, MAX_CHARS * MAX_CHARS)  # default 5e8 char^2; floor 4e8
+    # Default == floor == MAX_CHARS**2: one longest document is the minimum window, and the default
+    # keeps a batch no costlier than that so peak memory tracks a single document, not the batch size.
+    return max(override, MAX_CHARS * MAX_CHARS)
 
 
 def _memory_aware_batches(documents: list, char_budget: int, max_count: int):
@@ -161,12 +168,13 @@ def _scan_pending(writer: GraphWriter, labels: tuple[str, ...]) -> list[tuple[st
         query = (
             f"MATCH (n:{label}) "
             "WHERE n.embedding IS NULL AND (coalesce(n.source, '') <> '' OR coalesce(n.doc, '') <> '') "
-            "RETURN n.id, n.name, n.qualified_name, n.doc, n.source, n._fingerprint"
+            "RETURN n.id, n.name, n.qualified_name, n.doc, n.source, n._fingerprint, coalesce(n._embedding_member_rev, 0)"
         )
-        for node_id, name, qname, doc, source, fp in writer.ro_query(query).result_set:
+        for node_id, name, qname, doc, source, fp, rev in writer.ro_query(query).result_set:
             pending.append(
                 (label, node_id,
-                 {"name": name, "qualified_name": qname, "doc": doc, "source": source, "_fingerprint": fp})
+                 {"name": name, "qualified_name": qname, "doc": doc, "source": source,
+                  "_fingerprint": fp, "_embedding_member_rev": rev})
             )
     return pending
 
@@ -199,7 +207,7 @@ def _gather_type_members(writer: GraphWriter, pending: list[tuple[str, str, dict
     for label, ids in ids_by_label.items():
         for chunk in _chunked(ids, _ID_CHUNK):
             rows = writer.ro_query(
-                f"MATCH (t:{label})-[:HAS_METHOD|HAS_FIELD|HAS_PROPERTY]->(m) WHERE t.id IN $ids "
+                f"MATCH (t:{label})-[:{'|'.join(TYPE_MEMBER_RELATIONS)}]->(m) WHERE t.id IN $ids "
                 "RETURN t.id, collect(coalesce(m.signature, m.name))",
                 {"ids": chunk},
             ).result_set
@@ -207,6 +215,16 @@ def _gather_type_members(writer: GraphWriter, pending: list[tuple[str, str, dict
                 vals = [s for s in sigs if s]
                 if vals:
                     out[tid] = vals
+            # Member names a type stores on itself, having no member nodes: an enum's values (C, C++,
+            # TypeScript) or a Lean inductive's constructors. Its declaration header is often only the first
+            # line, which leaves them out.
+            for tid, names in writer.ro_query(
+                f"MATCH (t:{label}) WHERE t.id IN $ids AND t.members IS NOT NULL RETURN t.id, t.members",
+                {"ids": chunk},
+            ).result_set:
+                vals = [str(n) for n in (names if isinstance(names, list) else []) if n]
+                if vals:
+                    out[tid] = out.get(tid, []) + [v for v in vals if v not in out.get(tid, [])]
     return out
 
 
@@ -251,6 +269,10 @@ def embed_graph(
     containers = _scan_pending_containers(writer, _CONTAINER_SCAN_LABELS)
 
     # Enrich types (member signatures) and containers (symbol inventory) with graph context.
+    member_revisions = {
+        (label, node_id): props["_embedding_member_rev"]
+        for label, node_id, props in pending if label in TYPE_LABELS
+    }
     members = _gather_type_members(writer, pending)
     members.update(_gather_container_members(writer, containers))
 
@@ -258,7 +280,7 @@ def embed_graph(
     # fingerprint rides along so the write can drop a vector whose node changed underneath it.
     documents: list[tuple[str, str, str, str | None]] = []
     for kind_label, node_id, props in pending:
-        document = build_document(kind_label, props, members=members.get(node_id))
+        document = build_document(kind_label, props, members=members.get(node_id), node_id=node_id)
         if document:
             documents.append((kind_label, node_id, document, props.get("_fingerprint")))
     for kind_label, node_id, props in containers:
@@ -278,11 +300,11 @@ def embed_graph(
     embedded = 0
     for chunk in _memory_aware_batches(documents, _batch_char_budget(), batch_size):
         vectors = _embed_batch(embedder, chunk)
-        writer.write_embeddings(
+        embedded += writer.write_embeddings(
             [(kind_label, node_id, vec, fp)
-             for (kind_label, node_id, _, fp), vec in zip(chunk, vectors)]
+             for (kind_label, node_id, _, fp), vec in zip(chunk, vectors)],
+            member_revisions=member_revisions,
         )
-        embedded += len(chunk)
         logger.debug("Embedded %d/%d", embedded, len(documents))
 
     # Compute-then-index: create the vector index after the vectors are written (first run) or

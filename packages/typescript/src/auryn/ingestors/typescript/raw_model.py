@@ -44,6 +44,27 @@ class RawCall:
     # deep pass's line-precise call-site gate; 0 means "not captured"
     col: int = 0  # 0-based UTF-16 column of the callee identifier (scip-typescript's occurrence encoding), for
     # the deep pass's COLUMN-precise gate -- resolves aliased imports + same-line same-name calls (#802)
+    is_jsx: bool = False
+    """A JSX element (`<Card />`, `<Layout.Header>`): React invokes the component, so it is a call site of
+    the component function. Only component tags are recorded -- a lowercase `<div>` is an intrinsic host
+    element and a fragment has no name. `line`/`col` point at the tag-name identifier, as for a call."""
+    member_callee: bool = False
+    """The callee was a member expression -- `x.m()`, `a.b.m()`, `x().m()`, `a[0].m()` -- even when the
+    object was too complex to name, leaving `receiver` None. Module-scope resolution refuses to treat
+    such a call as a bare function reference: Modules are not deep-pass callers, so a guessed edge
+    there is never retired (PR #854 review)."""
+    handler_args: list = field(default_factory=list)
+    """Handlers REGISTERED by this call: `[(binding_name | None, handler_callable_simple_name)]` -- the
+    callable values of an object-literal argument (`addService(svc, {charge: ChargeHandler})` ->
+    `[("charge", "ChargeHandler")]`; shorthand `{convert}` -> `[("convert", "convert")]`). A generic
+    registration signal the gRPC / HTTP / event seams consume: resolution resolves each handler name to a
+    node id and records it on the REGISTRAR's Module node as a `handler_registrations` list entry -- on the
+    registrar (re-emitted) side so an incremental resync stays correct, with no new edge type. Anonymous
+    (arrow/function-expression) values are skipped -- no name to resolve."""
+    register_target: str | None = None
+    """Text of the registration call's first argument that is neither the handler object nor an inline
+    function -- the gRPC service descriptor (`pkg.PaymentService.service`), an HTTP route, an event name.
+    The seam reads the service/route out."""
 
 
 @dataclass
@@ -163,3 +184,9 @@ class RawFile:
     enums: list[RawEnum] = field(default_factory=list)
     type_aliases: list[RawTypeAlias] = field(default_factory=list)
     functions: list[RawFunction] = field(default_factory=list)
+    module_calls: list[RawCall] = field(default_factory=list)
+    """Call sites in module-scope code -- top-level statements, non-function `const` initializers,
+    `export default <expr>`, and the anonymous callbacks inside them (`describe(() => it(...))`,
+    `createRoot(el).render(<App />)`). The Module is their CALLS source, as for Python's top-level code.
+    Bodies of declared callables (function declarations, `const f = () => ...`, class members) are
+    excluded -- they are their own callers."""

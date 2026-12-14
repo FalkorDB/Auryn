@@ -4,14 +4,17 @@ interchangeable node ids. A future deep (rust-analyzer / rustc HIR) engine would
 these same functions, so its output stays a pure delta over the fast pass -- the id-parity the
 Java/C#/Python/C ingestors rely on.
 
-Ids embed names/positions and, for disambiguation, parameter *type* text and (for trait-impl
-methods) the implemented trait's written name -- never resolved/inferred types (the id-stability
-rule). Rust has no overloading, but a type may carry both an inherent `fn area` and a trait
-impl's `fn area`; the trait suffix keeps those two Method ids from colliding."""
+Ids use source names, positions, and written types. For impl methods, the trait name distinguishes
+trait methods from inherent methods, and `#impl=` records written reference qualifiers and
+specialization arguments. The fast ingestor and SCIP join share this encoding, independent of
+inferred types."""
 
 from __future__ import annotations
 
-_KIND_SLUG = {"Struct": "struct", "Enum": "enum", "Interface": "trait"}
+from urllib.parse import quote
+
+_KIND_SLUG = {"Struct": "struct", "Enum": "enum", "Interface": "trait", "TypeAlias": "type"}
+IMPL_SPECIALIZATION_MARKER = "#impl="
 
 
 def project_id(project_name: str) -> str:
@@ -63,11 +66,29 @@ def function_id(scope_id: str, name: str, param_types: list[str]) -> str:
     return f"{scope_id}.fn.{name.lower()}({signature})"
 
 
-def method_id(owner_type_id: str, name: str, param_types: list[str], trait_name: str | None = None) -> str:
+def method_id(owner_type_id: str, name: str, param_types: list[str], trait_name: str | None = None,
+              *, specialization: tuple[str, ...] = ()) -> str:
+    """Append `#impl=` with colon-separated, percent-encoded specialization components.
+
+    Empty components preserve the position of the Self, trait, and alias arguments; trailing empty
+    ones are dropped, so an id never ends in `:` (which `ask` would read as sentence punctuation).
+    Components keep their written case, unlike the name and parameter types: those never decide
+    between two Rust items (there is no overloading), while these are the only thing telling
+    `impl Value<'A'>` from `impl Value<'a'>`. Methods with no specialization retain the base ID and
+    optional trait suffix.
+    """
     signature = ",".join((t or "").lower() for t in param_types)
     base = f"{owner_type_id}.method.{name.lower()}({signature})"
     # A trait-impl method is discriminated by the trait so it can't collide with an inherent one.
-    return f"{base}#{trait_name.lower()}" if trait_name else base
+    if trait_name:
+        base = f"{base}#{trait_name.lower()}"
+    if any(specialization):
+        parts = list(specialization)
+        while not parts[-1]:
+            parts.pop()
+        encoded = ":".join(quote(args, safe="") for args in parts)
+        base = f"{base}{IMPL_SPECIALIZATION_MARKER}{encoded}"
+    return base
 
 
 def field_id(owner_type_id: str, name: str) -> str:
@@ -84,6 +105,18 @@ def parameter_id(owner_id: str, position: int, name: str) -> str:
 
 def const_id(scope_id: str, name: str) -> str:
     return f"{scope_id}.const.{name.lower()}"
+
+
+def foreign_type_id(crate_id: str, qualified: str) -> str:
+    """A stub node standing in for a type from ANOTHER crate that a local `impl` block targets
+    (#861): `impl LocalTrait for orx_tree::DynNode` needs a landing node for its methods. Keyed
+    under the impl's own CRATE -- project-scoped, deliberately NOT `extern://` (the methods are
+    real local definitions; two repos' impls of the same foreign type must not collapse into one
+    node, and ADR 0004 reserves `extern://` ids for placeholders). `qualified` is the type's
+    written path (`orx_tree::DynNode`) or its bare name when nothing qualifies it. Type ARGUMENTS
+    are instantiations, not identity, so they are never embedded -- every `impl ... for Foo<X>`
+    in a crate shares one stub."""
+    return f"{crate_id}.externtype.{qualified.replace('::', '.').lower()}"
 
 
 # -- cross-repo linkage (ADR 0004) -------------------------------------------------------

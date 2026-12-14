@@ -30,7 +30,8 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from auryn.core import generated
-from auryn.core.source_filter import SourceFilter
+from auryn.core.dep_policy import DEPENDENCY_DIR_NAMES, effective_excluded_dirs, ingest_deps_enabled
+from auryn.core.source_filter import SourceFilter, is_storable_path, log_skipped_unstorable
 
 logger = logging.getLogger(__name__)
 
@@ -70,9 +71,13 @@ class LocalDirectorySource:
         entries: list[tuple[str, str]] = []
         by_hash: dict[str, Path] = {}
         skipped: list[tuple[str, str]] = []
+        unstorable: list[str] = []
         for path in self._iter_candidate_files():
-            data = path.read_bytes()
             rel = path.relative_to(self._root).as_posix()
+            if not is_storable_path(rel):
+                unstorable.append(rel)
+                continue
+            data = path.read_bytes()
             # Drop generated/vendored files before hashing, so they're absent from the file set,
             # the content hash (tree_sha), AND every language's listing (core.generated). The
             # bytes are already in hand here, so detection costs no extra read.
@@ -91,6 +96,7 @@ class LocalDirectorySource:
         self._walked = True
         if skipped:
             log_skipped_generated(self._skipped_generated)
+        log_skipped_unstorable(sorted(unstorable))
 
     def _iter_candidate_files(self) -> Iterator[Path]:
         """Absolute paths of the files to consider, *before* the generated/vendored filter. The base
@@ -111,6 +117,7 @@ class LocalDirectorySource:
         anything under a directory named in `excluded_dir_names` -- returns
         (relative_path, content_hash) pairs, matching GitRepoCache.list_files exactly
         (there content_hash is the git blob sha; here it's a sha256 of the bytes)."""
+        excluded_dir_names = effective_excluded_dirs(excluded_dir_names)
         self._walk()
         out: list[tuple[str, str]] = []
         for rel, content_hash in self._entries:
@@ -133,6 +140,7 @@ class LocalDirectorySource:
         suffix can't express) used by detection and the ingestors."""
         from auryn.core.registry import glob_matches
 
+        excluded_dir_names = effective_excluded_dirs(excluded_dir_names)
         self._walk()
         out: list[tuple[str, str]] = []
         for rel, content_hash in self._entries:
@@ -206,14 +214,25 @@ class WorkingTreeSource(LocalDirectorySource):
         also keeps `tree_sha` -- and thus the re-ingest no-op check -- keyed on exactly the working
         set we ingest. Falls back to the base full walk if git can't answer."""
         try:
-            out = self._repo().git.ls_files("--cached", "--others", "--exclude-standard", "-z")
+            repo = self._repo()
+            # tracked + untracked-but-not-ignored (the default, gitignore honored)
+            rels = [r for r in repo.git.ls_files("--cached", "--others", "--exclude-standard", "-z").split("\0") if r]
+            if ingest_deps_enabled():
+                # Additionally surface gitignored files, but ONLY under a dependency dir (node_modules,
+                # a gitignored vendor/, .venv, ...) -- NOT every ignored build/output tree, so
+                # `_entries`/tree_sha stay meaningful. Deps are usually gitignored, so this is what
+                # makes --include-deps actually see them.
+                ignored = repo.git.ls_files("--others", "-z").split("\0")
+                seen = set(rels)
+                rels.extend(r for r in ignored if r and r not in seen
+                            and DEPENDENCY_DIR_NAMES & set(r.split("/")[:-1]))
         except Exception as e:  # git missing / corrupt repo / unusual worktree -> don't lose the ingest
             logger.warning("git ls-files failed (%s); walking the full directory instead", e)
             yield from super()._iter_candidate_files()
             return
         pruned = _ALWAYS_SKIPPED_DIRS | self._filter.exclude_dirs
-        for rel in out.split("\0"):
-            if not rel or pruned.intersection(rel.split("/")[:-1]):
+        for rel in rels:
+            if pruned.intersection(rel.split("/")[:-1]):
                 continue
             path = self._root / rel
             if path.is_file():  # a submodule gitlink or a tracked-but-deleted path is not a file
@@ -231,8 +250,9 @@ class WorkingTreeSource(LocalDirectorySource):
 
         repo = self._repo()
         refuse_option_like(base_commit)  # read back from the graph: never let it run as an option
-        changes = parse_name_status(repo.git.diff("-M", "--name-status", base_commit), suffix)
-        for rel in repo.git.ls_files("--others", "--exclude-standard").splitlines():
-            if rel.endswith(suffix):
+        changes = parse_name_status(repo.git.diff("-M", "--name-status", "-z", base_commit), suffix)
+        # -z: unquoted names (see parse_name_status), so `café.ts` matches its suffix.
+        for rel in repo.git.ls_files("--others", "--exclude-standard", "-z").split("\0"):
+            if rel and rel.endswith(suffix) and is_storable_path(rel):
                 changes["added"].append(rel)
         return changes

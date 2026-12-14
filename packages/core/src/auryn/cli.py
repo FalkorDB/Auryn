@@ -24,6 +24,7 @@ from __future__ import annotations
 import dataclasses
 import io
 import sys
+import weakref
 from collections.abc import Iterator, Mapping
 
 import click
@@ -76,8 +77,10 @@ class _LazyConnection(Mapping):
     (see _resolve_connection). Asking whether the key is there resolves nothing."""
 
     def __init__(self, host, port, username, password, ssl, graph_name) -> None:
+        from auryn.core.project import pinned_graph
+
         self._args = (host, port, username, password, ssl)
-        self._graph_name = graph_name
+        self._graph_name = graph_name or pinned_graph() or "auryn"  # --graph-name, else the job's pin
         self._config: FalkorDBConfig | None = None
 
     def __getitem__(self, key: str) -> FalkorDBConfig:
@@ -111,7 +114,7 @@ class _LazyConnection(Mapping):
 @click.option("--username", default=None, help="FalkorDB username, if auth is enabled.")
 @click.option("--password", default=None, help="FalkorDB password, if auth is enabled.")
 @click.option("--ssl", is_flag=True, default=False, help="Connect to FalkorDB over TLS.")
-@click.option("--graph-name", default="auryn", show_default=True, help="Target graph name.")
+@click.option("--graph-name", default=None, help="Target graph name. Default: AURYN_GRAPH, else 'auryn'.")
 @click.pass_context
 def run(
     ctx: click.Context,
@@ -120,7 +123,7 @@ def run(
     username: str | None,
     password: str | None,
     ssl: bool,
-    graph_name: str,
+    graph_name: str | None,
 ) -> None:
     """Run a registered ingestor against a FalkorDB instance."""
     # Deliberately just stashes how to reach FalkorDB, without resolving or connecting --
@@ -161,82 +164,19 @@ def _purge_git_info_backend() -> int:
 
 
 def _migrate_schema_if_stale(host, port, username, password, ssl) -> None:
-    """If this machine last ingested under a schema-incompatible older Auryn (#851), migrate before
-    the normal ingest/sync proceeds. Local DB (no --host + local backend): delete each registered
-    graph and re-ingest every registered repo from scratch -- a one-time clean rebuild that keeps the
-    disk hooks and registry. Remote/shared DB (any --host, or a remote backend): never destroyed,
-    only warned about. Detection is a pure version comparison (schema_migration); no graph is scanned."""
-    from pathlib import Path
-    from auryn.core.app_config import load_backend
-    from auryn.core.project import default_graph_name, resolve_project_root
-    from auryn.core.schema_migration import migrate_schema_if_stale
+    """If this machine last ingested under a schema-incompatible older Auryn (#851, #860), warn once per
+    graph on the target DB that holds a changed language, with the manual forget + ingest steps. No
+    graph is deleted or rebuilt (see schema_migration). The stamp advances when the command targets the
+    configured backend (no explicit --host)."""
+    from auryn.core.schema_migration import graph_schema, warn_if_stale
 
-    is_local = host is None and load_backend().mode == "local"
-
-    def _graph_for(repo) -> str:
-        return repo.graph_name or default_graph_name(resolve_project_root(repo.local_dir))
-
-    def local_migrate(repos) -> bool:
-        """Delete + re-ingest each registered repo; return True iff every graph it ATTEMPTED rebuilt
-        cleanly (only then does the caller advance the schema stamp). A graph is rebuilt only when
-        EVERY repo targeting it has a live source dir -- otherwise deleting it would lose the subgraph
-        of a repo it can't rebuild (so a shared graph with a missing source, or a path that's gone or
-        isn't a directory, is left untouched and warned about, never destroyed). A real deletion
-        failure propagates (aborting before more graphs are cleared); a per-language fast/deep error or
-        a language that doesn't come back (its ingestor was uninstalled) marks the rebuild incomplete."""
-        from auryn.core import ingest as ingest_mod, lifecycle
-
+    def read_graph_languages() -> dict[str, tuple[set[str], int | None]]:
+        # Per graph: its projects' languages and the schema it was built under (None = unrecorded).
         client = connect_client(_resolve_connection(host, port, username, password, ssl))
-        # is_dir (not exists): a registered path that's a regular file isn't ingestable either.
-        by_graph: dict[str, list] = {}
-        unrebuildable: dict[str, list[str]] = {}  # graph -> the missing sources that forbid destroying it
-        for r in repos:
-            g = _graph_for(r)
-            if Path(r.local_dir).is_dir():
-                by_graph.setdefault(g, []).append(r)
-            else:
-                unrebuildable.setdefault(g, []).append(r.local_dir)
+        return {name: graph_schema(client.select_graph(name)) for name in client.list_graphs()}
 
-        existing = set(client.list_graphs())
-        all_ok = True
-        for gname in sorted(set(by_graph) | set(unrebuildable)):
-            if gname in unrebuildable:
-                # A repo targeting this graph has no live source -> rebuilding would drop its data.
-                click.secho(f"  schema migration: NOT rebuilding graph {gname!r} -- registered source(s) "
-                            f"{', '.join(unrebuildable[gname])} are gone/not a dir; left untouched "
-                            f"(`auryn forget` the dead one, or restore it and re-ingest)", fg="yellow", err=True)
-                continue
-            # Capture the graph's current languages BEFORE deleting, so a language that fails to come
-            # back (e.g. its ingestor was uninstalled since) is caught rather than silently dropped.
-            old_langs: set[str] = set()
-            if gname in existing:
-                try:
-                    old_langs = {lang for proj in lifecycle._projects_in(client.select_graph(gname)).values()
-                                for lang in proj.get("langs", ())}
-                except Exception:  # noqa: BLE001 -- best-effort; a read failure just skips the language check
-                    old_langs = set()
-                client.select_graph(gname).delete()  # a transient failure propagates -> aborts the migration
-            built: set[str] = set()
-            for repo in by_graph[gname]:
-                report = ingest_mod.ingest_directory(
-                    GraphWriter(client.select_graph(gname)), str(Path(repo.local_dir)),
-                    project_name=repo.project_name,
-                )
-                built |= {lr.language for lr in report.languages if lr.result is not None}
-                bad = [lr.language for lr in report.languages if lr.error or lr.deep_status == "error"]
-                if bad:
-                    all_ok = False
-                    click.secho(f"  schema migration: {repo.local_dir} rebuilt with errors in {', '.join(bad)}",
-                                fg="yellow", err=True)
-            dropped = old_langs - built
-            if dropped:
-                all_ok = False
-                click.secho(f"  schema migration: graph {gname!r} did not rebuild language(s) "
-                            f"{', '.join(sorted(dropped))} (ingestor unavailable?) -- not marking migrated",
-                            fg="yellow", err=True)
-        return all_ok
-
-    migrate_schema_if_stale(is_local=is_local, local_migrate=local_migrate)
+    warn_if_stale(read_graph_languages, target=f"{host}:{port or 6379}" if host else "the configured DB",
+                  stamps=host is None)
 
 
 @cli.command("view")
@@ -285,14 +225,17 @@ def mcp_serve(
     This is what Claude Code launches after `auryn install`; the graph defaults to one per
     repository (derived from CLAUDE_PROJECT_DIR), and for the local backend the FalkorDB daemon
     is started on demand. See auryn/mcp/server.py for the tool set."""
-    from auryn.core.project import default_graph_name
+    from auryn.core.project import default_graph_name, resolve_project_root
+    from auryn.core.session_hook import graph_name_for
     from auryn.mcp.server import create_server
 
     config = _resolve_connection(host, port, username, password, ssl)
+    # The repo's registered graph first: a linked worktree (or a subdirectory) of an indexed repo
+    # uses the graph its main checkout was indexed into, and a custom --graph-name ingest is found.
+    graph_name = graph_name or graph_name_for(resolve_project_root()) or default_graph_name()
     # An explicit --host is an ad-hoc connection the background embed daemon (which reconnects via
     # the configured backend) might not match, so force inline embedding for this server's ingests.
-    server = create_server(connect_client(config), graph_name or default_graph_name(),
-                           embed=("inline" if host else None))
+    server = create_server(connect_client(config), graph_name, embed=("inline" if host else None))
     server.run("stdio")
 
 
@@ -397,10 +340,11 @@ def _render_impact(report: dict) -> None:
 def _graph_of(folder) -> str:
     """The graph `sync` writes for `folder`: its registered name, else the default for it."""
     from auryn.core.app_config import get_repo
-    from auryn.core.project import default_graph_name
+    from auryn.core.project import pinned_graph, repo_graph_name
 
-    reg = get_repo(str(folder))
-    return reg.graph_name if reg and reg.graph_name else default_graph_name(folder)
+    if pinned_graph():  # a CI job pinned to its own graph: never another one
+        return pinned_graph()
+    return repo_graph_name(get_repo(str(folder)), folder)
 
 
 @cli.command("impact")
@@ -481,6 +425,115 @@ def impact(base, head, staged, path, graph_name, max_depth, as_json, fail_on,
         raise SystemExit(2)
 
 
+def _fast_depth_projects(graph) -> list[str]:
+    """Projects still at depth='fast' (deep pass pending/unavailable): their call resolution is name-based,
+    so reachability can under-report. Empty on any error (never break the report over a diagnostic)."""
+    try:
+        rows = graph.ro_query("MATCH (p:Project) WHERE p.depth = 'fast' RETURN DISTINCT p.name").result_set
+    except Exception:
+        return []
+    return sorted({str(r[0]) for r in rows if r and r[0] is not None})
+
+
+@cli.command("reachable-cves", hidden=True)  # works, but not advertised yet
+@click.argument("path", default=".")
+@click.option("--graph-name", default=None, help="Graph to resolve against. Default: the graph of that repository.")
+@click.option("--all", "show_all", is_flag=True, default=False, help="Also list the CVEs filtered as unreachable (no path found from an entrypoint).")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Emit the raw JSON report (for a PR bot).")
+@click.option("--host", default=None, help="FalkorDB host. Default: the configured backend (local starts on demand).")
+@click.option("--port", default=None, type=int, help="FalkorDB port (only with --host).")
+@click.option("--username", default=None, help="FalkorDB username, if auth is enabled.")
+@click.option("--password", default=None, help="FalkorDB password, if auth is enabled.")
+@click.option("--ssl", is_flag=True, default=False, help="Connect to FalkorDB over TLS.")
+def reachable_cves_cmd(path, graph_name, show_all, as_json, host, port, username, password, ssl) -> None:
+    """"Which dependency CVEs can my code actually REACH?" -- the vulnerabilities worth acting on.
+
+    Reads the dependency manifests in the tree (an SBOM), looks each up in the public OSV database,
+    and keeps only the CVEs whose package is reachable from an entrypoint (HTTP/gRPC handler or main)
+    in the ingested graph -- filtering the lockfile noise an ordinary scanner floods you with. CVEs the
+    analysis can't decide are listed as unknown (possibly affected), never dropped. "Unreachable" means
+    no path was found from a detected entrypoint, not proven safe. Report time only; nothing is written to the graph. See auryn/core/reachable_cves.py."""
+    import json as _json
+
+    from auryn.core.osv import query_vulns
+    from auryn.core.project import resolve_project_root
+    from auryn.core.reachable_cves import reachable_cves as _reachable
+    from auryn.core.sbom import read_sbom
+
+    target = resolve_project_root(path)
+    errors: list[str] = []  # anything that makes the scan INCOMPLETE: unreadable manifests, OSV failures
+    deps = read_sbom(str(target), errors=errors)
+    if not deps:
+        if errors:  # manifests exist but none could be read -> say so, never a clean empty result
+            click.echo(click.style(f"warning: {len(errors)} manifest(s) could not be read, so nothing was "
+                                   "checked. First: " + errors[0], fg="yellow"), err=True)
+        click.echo("[]" if as_json else f"No dependencies found in readable manifests under {target}.")
+        return
+    client = connect_client(_resolve_connection(host, port, username, password, ssl))
+    gname = graph_name or _graph_of(target)
+    if gname not in client.list_graphs():
+        raise click.ClickException(
+            f"{target} isn't indexed (no graph {gname!r}). Index it first: auryn ingest dir {target}")
+    g = client.select_graph(gname)
+    vulns = query_vulns(deps, errors=errors)
+    rows = _reachable(GraphWriter(g), vulns)
+    reachable = [r for r in rows if r.status == "reachable"]
+    unknown = [r for r in rows if r.status == "unknown"]
+    unreachable = [r for r in rows if r.status == "unreachable"]
+    fast = _fast_depth_projects(g)  # name-based call resolution may miss edges -> under-report reachability
+    # An incomplete scan (unreadable manifest, OSV failure, or a not-yet-deep graph) must never read as a
+    # clean result -- warn on stderr so --json stdout stays pure.
+    if errors:
+        click.echo(click.style(
+            f"warning: {len(errors)} lookup(s)/manifest(s) failed — results are INCOMPLETE, not a clean "
+            "bill of health. First: " + errors[0], fg="yellow"), err=True)
+    if fast:
+        click.echo(click.style(
+            f"warning: {', '.join(fast)} still at 'fast' depth — some calls (dynamic/cross-module dispatch) "
+            "may be unresolved, so reachability can under-report. Re-run after the deep pass.", fg="yellow"),
+            err=True)
+
+    if unknown:  # undecided is NOT "not affected" -- say why, once per reason (stderr, so --json stays pure)
+        reasons: dict[str, int] = {}
+        for r in unknown:
+            reasons[r.unknown_reason or "?"] = reasons.get(r.unknown_reason or "?", 0) + 1
+        for reason, n in reasons.items():
+            click.echo(click.style(f"warning: {n} CVE(s) not analysed — {reason}. Treat them as possibly "
+                                   "affected.", fg="yellow"), err=True)
+
+    if as_json:  # possibly-affected rows (reachable + unknown) always; --all adds the filtered ones
+        shown = rows if show_all else reachable + unknown
+        click.echo(_json.dumps([{
+            "package": r.vuln.dep.name, "version": r.vuln.dep.version, "ecosystem": r.vuln.dep.ecosystem,
+            "cve": r.vuln.id, "severity": r.vuln.severity, "status": r.status, "reachable": r.reachable,
+            "unknown_reason": r.unknown_reason, "via": r.via,
+            "symbol_confirmed": r.symbol_confirmed, "summary": r.vuln.summary, "manifest": r.vuln.dep.manifest,
+        } for r in shown], indent=2))
+        return
+
+    click.echo(f"{len(deps)} dependencies · {len(rows)} known CVEs · "
+               f"{click.style(str(len(reachable)), bold=True)} reachable from an entrypoint · "
+               f"{len(unknown)} unknown · {len(unreachable)} filtered as unreachable")
+    if not reachable:
+        msg = ("No CVEs were confirmed reachable; "
+               f"{len(unknown)} could not be analysed (see warning above)." if unknown
+               else "None of the known CVEs are reachable from an entrypoint.")
+        click.echo(msg if not errors else msg + " Some lookups also failed (see warning above).")
+    for r in reachable:
+        sev = (r.vuln.severity or "").upper()
+        tag = click.style(f"[{sev or '—'}]", fg={"CRITICAL": "red", "HIGH": "red", "MODERATE": "yellow"}.get(sev))
+        conf = click.style(" ✓symbol", fg="green") if r.symbol_confirmed else ""
+        click.echo(f"  {tag} {r.vuln.dep.name}=={r.vuln.dep.version or '?'}  {r.vuln.id}{conf}")
+        if r.vuln.summary:
+            click.echo(f"      {r.vuln.summary}")
+        click.echo(f"      reached via {r.via}")
+    for r in unknown:  # possibly affected -> always listed, like the reachable ones
+        click.echo(f"  [unknown] {r.vuln.dep.name} {r.vuln.id} [{r.vuln.severity or '—'}]  {r.unknown_reason}")
+    if show_all:
+        for r in unreachable:
+            click.echo(f"  [not reachable] {r.vuln.dep.name} {r.vuln.id} [{r.vuln.severity or '—'}]")
+
+
 @cli.command("serve")
 @click.option("--port", type=int, default=None, help="Port to bind. Default: a random free loopback port.")
 @click.option("--db-path", default=None, help="RDB store path. Default: ~/.auryn/store.db.")
@@ -509,24 +562,29 @@ def _prompt_backend(backend, host, port, username, password, ssl, assume_yes):
     remote connection detail falls back to a default (localhost:6379, no creds). Without it,
     the choice and any unspecified detail are asked interactively."""
     from auryn.core.app_config import Backend
-    from auryn.core.platform_support import LOCAL_UNSUPPORTED_MESSAGE, local_backend_supported
+    from auryn.core.platform_support import local_unsupported_message, unsupported_platform
 
-    if not local_backend_supported():
-        # Native Windows can't run the local backend -- remote is the only option here. An explicit
+    unsupported = unsupported_platform()
+    if unsupported:
+        # The local backend can't run here (native Windows, x86_64 macOS, old glibc) -- remote is the
+        # only option. An explicit
         # --backend local is an error; otherwise force remote (and, non-interactively with no
         # connection given, tell them what to pass since we can't guess a server).
         if backend == "local":
-            raise click.ClickException(LOCAL_UNSUPPORTED_MESSAGE)
+            raise click.ClickException(local_unsupported_message())
         if backend is None:
             if assume_yes:
+                where, alternative = unsupported
                 raise click.ClickException(
-                    "Native Windows can't run the local backend, so -y has nothing to auto-select. "
+                    f"The local backend can't run on {where}, so -y has nothing to auto-select. "
                     "Re-run with an explicit remote:\n"
-                    "  auryn install -y --backend remote --host HOST --port PORT\n"
-                    "or run auryn inside WSL2 (where the local backend works)."
+                    "  auryn install -y --backend remote --host HOST --port PORT"
+                    + (f"\nor {alternative}." if alternative else "")
                 )
-            click.echo("Native Windows detected — the local (falkordb-lite) backend isn't available here.")
-            click.echo("Using a remote FalkorDB instead (start one in Docker/WSL2, or point at an existing server).")
+            click.echo(f"{unsupported[0][0].upper()}{unsupported[0][1:]} detected — the local (falkordb-lite) "
+                       "backend isn't available here.")
+            click.echo("Using a remote FalkorDB instead (start one in Docker, or point at an existing server)."
+                       + (f" Alternatively, {unsupported[1]}." if unsupported[1] else ""))
             backend = "remote"
 
     if backend is None:
@@ -563,9 +621,17 @@ def _prompt_backend(backend, host, port, username, password, ssl, assume_yes):
                    "saved setting, else commit).")
 @click.option("--git-info", "git_info", type=click.Choice(["on", "off"]), default=None,
               help="Collect full local Git history and public GitHub metadata whenever a repo is ingested.")
+@click.option("--include-deps", "include_deps_global", type=click.Choice(["on", "off"]), default=None,
+              help="Machine-wide default: also ingest dependency source (vendor, node_modules, ...) on every "
+                   "ingest and resync. A per-ingest `auryn ingest --include-deps/--no-include-deps` overrides "
+                   "it. Default: keep the saved setting (off). Makes graphs much larger.")
+@click.option("--agents-md/--no-agents-md", "agents_md", default=False,
+              help="Also write an Auryn block into ~/AGENTS.md (read by agents in repos without their own "
+                   "CLAUDE.md, indexed or not). Off by default: Claude Code gets session hooks that speak "
+                   "only in indexed repos.")
 @click.option("--yes", "-y", is_flag=True, default=False,
               help="Non-interactive: auto-select the backend (local unless --backend is given) and skip all prompts.")
-def install(backend, host, port, username, password, ssl, trigger, git_info, yes) -> None:
+def install(backend, host, port, username, password, ssl, trigger, git_info, include_deps_global, agents_md, yes) -> None:
     """Set up Auryn on this machine: choose a FalkorDB backend and register the MCP server
     with every detected agent (Claude Code, OpenAI Codex, Antigravity, GitHub Copilot, Cursor,
     Windsurf, Gemini CLI), user-scoped. Writes only to ~/.auryn and the agent's own config —
@@ -573,7 +639,9 @@ def install(backend, host, port, username, password, ssl, trigger, git_info, yes
     import tomllib
 
     from auryn.core import watcher
-    from auryn.core.app_config import load_config, set_git_info_enabled, set_resync_trigger
+    from auryn.core.app_config import (
+        load_config, set_git_info_enabled, set_ingest_deps, set_resync_trigger,
+    )
     from auryn.core.home import config_path
     from auryn.core.install import default_server_command, do_install
 
@@ -601,12 +669,14 @@ def install(backend, host, port, username, password, ssl, trigger, git_info, yes
             default=saved.git_info_enabled,
         ) else "off")
     was_git_info_enabled = load_config().git_info_enabled
-    config = do_install(chosen)
+    config = do_install(chosen, agents_md=agents_md)
     set_resync_trigger(trigger)
     watcher.ensure_watcher()  # `uninstall` stopped it, and kept the save-triggered repos on record
     set_git_info_enabled(git_info == "on")
     if was_git_info_enabled and git_info == "off":
         _purge_git_info_backend()
+    if include_deps_global is not None:  # omitted -> keep the saved machine-wide default
+        set_ingest_deps(include_deps_global == "on")
     # Semantic embeddings are always on (built in the background, off the ingest critical path) --
     # no install choice for it.
     click.echo("Semantic embeddings: on (built in the background on every ingest)")
@@ -638,8 +708,9 @@ def install(backend, host, port, username, password, ssl, trigger, git_info, yes
 @click.option("--yes", is_flag=True, default=False, help="Skip the confirmation prompt.")
 def uninstall(purge, force, yes) -> None:
     """Reverse `install`: stop the local server and deregister Auryn from every agent it was
-    registered with. Keeps ~/.auryn (your graphs) unless --purge. Your repos are untouched."""
-    from auryn.core import watcher
+    registered with. Keeps ~/.auryn (your graphs) unless --purge. In your repos, only Auryn's
+    resync block comes out of their git hooks; a repo where it can't is named, and the exit code is 1."""
+    from auryn.core import hooks, watcher
     from auryn.core.app_config import load_config
     from auryn.core.install import do_uninstall
 
@@ -650,11 +721,15 @@ def uninstall(purge, force, yes) -> None:
         if not click.confirm(msg, default=True):
             return
     watcher.stop_watcher()
-    recorded = load_config().agents
+    recorded = load_config()
     removed = do_uninstall(purge=purge, force=force).agents
-    failed = ", ".join(a.name for a in recorded if a not in removed)
+    failed = ", ".join(a.name for a in recorded.agents if a not in removed)
     if removed or not failed:
         click.echo(f"Deregistered from: {', '.join(a.name for a in removed) or '(no agents were registered)'}")
+    stuck = [repo.local_dir for repo in recorded.repos if hooks.is_installed(repo.local_dir)]
+    for local_dir in stuck:  # a hook we couldn't clean: its next commit runs `auryn sync` again
+        click.echo(f"Could not take Auryn's resync block out of the git hooks of {local_dir} -- "
+                   "remove it by hand.", err=True)
     if failed and not force:  # they stay on record, so the next run can retry
         raise click.ClickException(
             f"Could not deregister from: {failed} (see the warning above). Kept on record"
@@ -666,6 +741,8 @@ def uninstall(purge, force, yes) -> None:
     if purge:
         click.echo("Removed ~/.auryn.")
     click.echo("Remove the CLI itself with:  uv tool uninstall auryn")
+    if stuck:  # named above; a script sees it too
+        raise SystemExit(1)
 
 
 @cli.group("git-info")
@@ -698,7 +775,7 @@ def git_info_sync(path, host, port, username, password, ssl, graph_name, force_r
     from auryn.core.app_config import get_repo, load_config
     from auryn.core.git_info import sync_git_info
     from auryn.core.home import run_dir
-    from auryn.core.project import default_graph_name, resolve_project_root
+    from auryn.core.project import resolve_project_root
     try:
         import fcntl
     except ImportError:  # pragma: no cover -- native Windows: no single-flight lock, just run
@@ -712,8 +789,9 @@ def git_info_sync(path, host, port, username, password, ssl, graph_name, force_r
 
     root = Path(resolve_project_root(path))
     if not graph_name:
-        reg = get_repo(str(root))
-        graph_name = reg.graph_name if reg and reg.graph_name else default_graph_name(root)
+        from auryn.core.project import repo_graph_name
+
+        graph_name = repo_graph_name(get_repo(str(root)), root)
     config = dataclasses.replace(_resolve_connection(host, port, username, password, ssl), graph_name=graph_name)
 
     run_dir().mkdir(parents=True, exist_ok=True)
@@ -876,6 +954,468 @@ def _conn_options(fn):
     return fn
 
 
+def _repo_graph(path, graph_name, host, port, username, password, ssl, project=None):
+    """(repo root, graph, project) for a repository folder, resolved like `impact` and `sync` do.
+    `project` -- the one the repository is in the graph, as its node ids name it -- is None when the
+    graph holds one project only; in a graph shared by several it is `project`, else the repository's
+    registered project name, else its folder's name."""
+    from pathlib import Path
+
+    from auryn.core import impact as impact_mod
+    from auryn.core.app_config import get_repo
+    from auryn.core.graph_client import lift_resultset_cap
+    from auryn.core.project import resolve_project_root
+
+    target = resolve_project_root(path)
+    root = Path(impact_mod.git_toplevel(str(target))).resolve()
+    client = connect_client(_resolve_connection(host, port, username, password, ssl))
+    graph_name = graph_name or _graph_of(root)
+    if graph_name not in client.list_graphs():
+        raise click.ClickException(f"{root} isn't indexed (no graph {graph_name!r}). Index it first: auryn ingest dir {root}")
+    graph = client.select_graph(graph_name)
+    try:  # coverage reads are only whole without the result-size cap, which a server restart restores
+        lift_resultset_cap(graph)
+    except Exception as e:  # noqa: BLE001 -- e.g. a read-only user: a cut-short read could miss tests
+        raise click.ClickException(f"couldn't lift the server's result-size cap ({e}): reads could be cut short "
+                                   "(set RESULTSET_SIZE -1 on the server, or connect as a user who can)") from e
+    ids = {}  # project name -> the name its node ids carry
+    for name, pid in graph.ro_query("MATCH (p:Project) RETURN p.name, p.id").result_set:
+        if name and pid and "://" in pid:
+            ids.setdefault(name, pid.split("://", 1)[1].split("/", 1)[0])
+    if project is not None:
+        if project not in ids:
+            raise click.ClickException(f"no project {project!r} in graph {graph_name!r} (it has: {', '.join(sorted(ids))})")
+        return root, graph, ids[project]
+    if len(set(ids.values())) <= 1:
+        return root, graph, None
+    reg = get_repo(str(root))
+    guess = reg.project_name if reg and reg.project_name else root.name
+    if guess not in ids:
+        raise click.ClickException(f"graph {graph_name!r} holds several projects ({', '.join(sorted(ids))}): "
+                                   "say which is this repository's with --project")
+    return root, graph, ids[guess]
+
+
+_project_option = click.option(
+    "--project", "project", default=None,
+    help="In a graph shared by several repositories, this repository's project. Default: its registered "
+         "project, else its folder's name (not needed when the graph holds one project).")
+
+
+@cli.group("coverage")
+def coverage_group() -> None:
+    """Per-test coverage in the graph: which functions each test runs (COVERS edges), for picking
+    the tests a change needs (`auryn tests-for`)."""
+
+
+@coverage_group.command("ingest")
+@click.option("--pytest-json", "pytest_json", default=None,
+              help="`coverage json --show-contexts` output of a `pytest --cov --cov-context=test` run.")
+@click.option("--manifest", "manifest", default=None,
+              help="JSON {test id: coverage file (or a list)}: one test's coverage per file, in LCOV, "
+                   "Cobertura XML or Go coverprofile format (told apart by content).")
+@click.option("--go-profiles", "go_profiles", default=None, hidden=True,
+              help="Same as --manifest (kept for older scripts).")
+@click.option("--lcov", "lcov", default=None,
+              help="One LCOV file holding every test's coverage, each record named by its test (TN:).")
+@click.option("--test-list", "test_list", multiple=True,
+              help="The runner's own list of its tests (as for `tests-for --test-list`; repeat per runner): "
+                   "marks them as tests, coverage or not, and unmarks tests it no longer lists.")
+@click.option("--order-check", "order_check", default=None,
+              help="The same coverage from a second run in another test order (same format). Functions "
+                   "whose covering tests differ run once per process (a lazy compile, a cache fill); "
+                   "a change to one runs every test.")
+@click.option("--path", default=None, help="Repository directory. Default: CLAUDE_PROJECT_DIR, else the current directory.")
+@click.option("--graph-name", default=None, help="Graph to write to. Default: the graph of that repository.")
+@_project_option
+@_conn_options
+def coverage_ingest(pytest_json, manifest, go_profiles, lcov, test_list, order_check, path, graph_name, project, host, port,
+                    username, password, ssl) -> None:
+    """Record which functions each test ran: marks test functions (`is_test`, `test_ids`) and replaces
+    each test's COVERS edges. Ingest the coverage of the tests you ran; the rest keep theirs."""
+    from auryn.core import test_impact
+
+    manifest = manifest or go_profiles
+    given = [x for x in (pytest_json, manifest, lcov) if x]
+    if len(given) > 1 or not (given or test_list):
+        raise click.UsageError("give one of --pytest-json / --manifest / --lcov, and/or --test-list")
+    if order_check and not given:
+        raise click.UsageError("--order-check needs the coverage it is compared with")
+    root, graph, project = _repo_graph(path, graph_name, host, port, username, password, ssl, project)
+    # Every input is read (and refused if it can't be) before the first write: a half-applied
+    # ingest -- tests unmarked, then the coverage unreadable -- is worse than none.
+    ids = []
+    for one in test_list:
+        with click.open_file(one) as fh:  # '-': stdin
+            ids += test_impact.read_test_list(fh.read(), str(root))
+    cov = second = None
+    every: dict[str, set[int]] = {}
+    if given:
+        read = {pytest_json: lambda f, e: test_impact.read_pytest_json(f, str(root), everywhere=e),
+                manifest: lambda f, e: test_impact.read_coverage_manifest(f, str(root)),
+                lcov: lambda f, e: test_impact.read_lcov_tests(f, str(root))}[given[0]]
+        try:
+            cov = read(given[0], every)
+            second = read(order_check, {}) if order_check else None
+        except (OSError, ValueError) as e:
+            raise click.ClickException(f"couldn't read coverage: {e}") from e
+    if test_list:
+        mrep = test_impact.mark_tests(graph, ids, str(root), project=project)
+        click.echo(f"{mrep.marked} test functions marked from the runner's list; {len(mrep.unmarked)} no longer "
+                   f"listed, unmarked" + (f"; {len(mrep.unresolved)} with no function in the graph "
+                                         f"(e.g. {mrep.unresolved[0]})" if mrep.unresolved else ""))
+    if cov is None:
+        return
+    rep = test_impact.ingest_coverage(graph, cov, everywhere=every, project=project)
+    click.echo(f"{rep.tests} tests: {rep.nodes} test functions, {rep.edges} COVERS edges"
+               + (f"; {len(rep.unresolved)} not found in the graph (e.g. {rep.unresolved[0]})" if rep.unresolved else ""))
+    if second is not None:
+        flagged = test_impact.mark_order_dependent(graph, cov, second, project=project)
+        click.echo(f"{len(flagged['process'])} functions run once per process (a change runs every test); "
+                   f"{len(flagged['scope'])} are setup shared within test files (a change runs those files' tests)")
+
+
+@coverage_group.command("collect")
+@click.option("--path", default=None, help="Repository directory. Default: CLAUDE_PROJECT_DIR, else the current directory.")
+@click.option("--graph-name", default=None, help="Graph to write to. Default: the graph of that repository.")
+@click.option("--dry-run", is_flag=True, default=False, help="Show the runners found and the commands, run nothing.")
+@click.option("--runner", "only", multiple=True, help="Only this runner (by name, as --dry-run shows it). Repeatable.")
+@click.option("--jobs", default=0, type=int, help="Tests run at a time. Default: the runner's setting, else the CPU count.")
+@click.option("--tests", "tests_from", default=None,
+              help="Only these tests: a file of test ids, one per line ('-' for stdin), as `tests-for` "
+                   "prints them. Every other test keeps the coverage it has. For the main branch: "
+                   "re-record what a push changed.")
+@_project_option
+@_conn_options
+def coverage_collect(path, graph_name, dry_run, only, jobs, tests_from, project, host, port, username, password,
+                     ssl) -> None:
+    """Run the whole test suite, each test's coverage recorded apart, and ingest it: for the job that
+    runs the suite on the main branch, in the environment the tests run in. Runners come from
+    `.auryn/tests.toml`, else are detected (pytest, Go modules, Cargo workspaces). Records which tests
+    failed (they run again on every change until they pass) and marks every listed test."""
+    import os
+    from pathlib import Path
+
+    from auryn.core import test_collect, test_impact
+
+    root = Path(path or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()).resolve()
+    try:
+        found = test_collect.runners(str(root))
+    except (OSError, ValueError) as e:
+        raise click.ClickException(str(e)) from e
+    if not found:
+        raise click.ClickException(f"no test runner found in {root}: add {test_collect.CONFIG} (see `auryn coverage collect --help`)")
+    log = lambda m: click.echo(m, err=True)  # noqa: E731
+    tests = None
+    if tests_from is not None:
+        with click.open_file(tests_from) as fh:
+            tests = {line.strip() for line in fh if line.strip()}
+        if not tests:
+            click.echo("No tests to run: nothing to record.")
+            return
+    res = test_collect.collect(str(root), only=list(only) or None, dry_run=dry_run, jobs=jobs, log=log,
+                               tests=tests)
+    if dry_run:
+        return
+    if res.errors:
+        for e in res.errors:
+            click.echo(click.style(f"error: {e}", fg="red"), err=True)
+        raise click.ClickException("coverage not ingested: fix the errors above (wrong coverage is worse than none)")
+    _, graph, project = _repo_graph(str(root), graph_name, host, port, username, password, ssl, project)
+    # --runner: the other runners' tests are missing from the list, not gone; and --tests or
+    # --runner: the coverage is only part of the suite's
+    mrep = test_impact.mark_tests(graph, res.listed, str(root), unmark=not only, project=project)
+    rep = test_impact.ingest_coverage(graph, res.coverage, failed=res.failed, everywhere=res.everywhere,
+                                      complete=not only and tests is None, project=project)
+    click.echo(f"{len(res.listed)} tests listed, {len(res.coverage)} ran, {len(res.failed)} failed; "
+               f"{rep.nodes} test functions, {rep.edges} COVERS edges; {len(mrep.unmarked)} tests no longer listed"
+               + (f"; {len(rep.unresolved)} not found in the graph (e.g. {rep.unresolved[0]})" if rep.unresolved else ""))
+
+
+@cli.command("tests-for")
+@click.option("--base", default=None, help="Base git ref. With --head, diffs base..head; alone, base vs the working tree.")
+@click.option("--head", default=None, help="Head git ref (use with --base).")
+@click.option("--staged", is_flag=True, default=False, help="Use staged changes instead of all uncommitted changes.")
+@click.option("--path", default=None, help="Repository directory to diff. Default: CLAUDE_PROJECT_DIR, else the current directory.")
+@click.option("--graph-name", default=None, help="Graph to resolve against. Default: the graph of that repository.")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Emit JSON: tests (with reasons), run_all, uncovered.")
+@click.option("--fail-on-uncovered", is_flag=True, default=False,
+              help="Exit 2 when the change touches a function no test runs (missing-tests alert).")
+@click.option("--merge-base", "merge_base", default=None,
+              help="Diff from where the branch left this ref (e.g. origin/main): only the branch's own changes, "
+                   "as a pull request shows them. Instead of --base.")
+@click.option("--test-list", "test_list", multiple=True,
+              help="The runner's own list of its tests, '-' for stdin: `pytest --collect-only -q`, "
+                   "`go test -list . ./...`, `cargo test -- --list 2>&1`, or one test id per line. "
+                   "Says which functions are tests instead of guessing from names. Repeat it for "
+                   "each runner; languages no list covers are still guessed from names.")
+@click.option("--test-list-format", type=click.Choice(["auto", "pytest", "go", "cargo", "ids"]), default="auto",
+              show_default=True, help="Format of --test-list.")
+@_project_option
+@_conn_options
+def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, merge_base, test_list,
+              test_list_format, project, host, port, username, password, ssl) -> None:
+    """The tests a change needs, from the COVERS edges `auryn coverage ingest` recorded and the call
+    graph. Prints one test id per line (feed it to the test runner), or everything with --json.
+
+    When the change needs every test (a build file changed), nothing is printed and the exit code
+    is 3 -- run the whole suite. With --json, `run_all` says so. Exit 2: see --fail-on-uncovered."""
+    import json as _json
+    import subprocess
+
+    from auryn.core import impact as impact_mod
+    from auryn.core import test_impact
+
+    try:
+        root, graph, project = _repo_graph(path, graph_name, host, port, username, password, ssl, project)
+        if merge_base:
+            if base:
+                raise click.UsageError("give --base or --merge-base, not both")
+            base = subprocess.run(["git", "-C", str(root), "merge-base", merge_base, head or "HEAD"],
+                                  capture_output=True, text=True, check=True).stdout.strip()
+        diff = impact_mod.git_diff(str(root), base, head, staged=staged)
+    except subprocess.CalledProcessError as e:
+        reason = ((e.stderr or "").strip().splitlines() or [str(e)])[0]
+        raise click.ClickException(f"couldn't compute git diff: {reason}") from e
+    def _close_batch(proc):
+        proc.stdin.close()
+        proc.wait()
+
+    def read(rev):
+        """A path -> text reader of one side of the diff. Each file is read once (selection reads a
+        file per function in it), and a commit's files come from one `git cat-file --batch`."""
+        texts: dict[str, str | None] = {}
+        batch: list[subprocess.Popen] = []
+
+        def at(path):
+            if path in texts:
+                return texts[path]
+            if rev is None:  # the working tree
+                p = root / path
+                text = p.read_text(errors="replace") if p.is_file() else None
+            else:
+                if not batch:
+                    batch.append(subprocess.Popen(["git", "-C", str(root), "cat-file", "--batch"],
+                                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE))
+                    weakref.finalize(at, _close_batch, batch[0])  # ends with the reader
+                proc = batch[0]
+                proc.stdin.write(f"{rev}:{path}\n".encode())
+                proc.stdin.flush()
+                header = proc.stdout.readline().split()
+                if len(header) == 3:  # "<sha> <type> <size>", else "<object> missing"
+                    data = proc.stdout.read(int(header[2]))
+                    proc.stdout.read(1)  # the newline after the object
+                    text = data.decode("utf-8", errors="replace") if header[1] == b"blob" else None
+                else:
+                    text = None
+            texts[path] = text
+            return text
+        return at
+
+    # The diff's two sides, as git_diff takes them: base..head, base or HEAD vs the index (`:path`,
+    # rev "") when staged, else vs the working tree (None).
+    old_rev = base or "HEAD"
+    new_rev = head if (base and head) else ("" if staged else None)
+    listed = None
+    for one in test_list:
+        with click.open_file(one) as fh:  # '-': stdin
+            listing = fh.read()
+        ids = test_impact.read_test_list(listing, str(root), test_list_format)
+        if not ids:
+            raise click.ClickException(f"--test-list {one} names no tests (format {test_list_format})")
+        listed = (listed or []) + ids
+    changed = test_impact.code_changes(diff, read(old_rev), read(new_rev))
+    # the new side's files: head's, through git, when it's a commit -- not whatever is checked out
+    sel = test_impact.select_tests(graph, changed, source_root=read(new_rev) if (head and base) else str(root),
+                                   test_list=listed, project=project)
+    for rid, fns in sorted(sel.removed_tests.items()):
+        click.echo(f"# removed test {rid} (ran {len(fns)} functions)", err=True)
+    if sel.not_listed:
+        click.echo(f"# {len(sel.not_listed)} selected ids are not in the runner's list, left out "
+                   f"(e.g. {sel.not_listed[0]})", err=True)
+    if listed is not None and sel.unlisted_tests:
+        click.echo(f"# {len(sel.unlisted_tests)} listed tests have no function in the graph "
+                   f"(e.g. {sel.unlisted_tests[0]}): they run when their file changes", err=True)
+    if as_json:
+        # every runner id the graph knows as a test: what `tests` is a part of
+        known = sum(int(n or 0) for tid, n in graph.ro_query(
+            "MATCH (t:Entity) WHERE t.is_test = true RETURN t.id, size(coalesce(t.test_ids, []))").result_set
+            if test_impact.in_project(tid, project))
+        click.echo(_json.dumps({"tests": sel.tests, "run_all": sel.run_all, "uncovered": sel.uncovered,
+                                "known_tests": known,
+                                "changed": sel.changed, "unlisted_tests": sel.unlisted_tests,
+                                "removed_tests": sel.removed_tests, "not_listed": sel.not_listed}, indent=2))
+    else:
+        ids = sorted(sel.tests)
+        if sel.run_all:  # never a list: empty reads as "no test needed", one runner's as the whole suite
+            click.echo(f"# run every test: {', '.join(sel.run_all)} changed (exit 3)", err=True)
+            raise SystemExit(3)
+        for rid in ids:
+            click.echo(rid)
+        for fid in sel.uncovered:
+            click.echo(f"# no test runs {fid}", err=True)
+    if fail_on_uncovered and sel.uncovered:
+        raise SystemExit(2)
+
+
+def _seconds(text: str) -> int:
+    m = __import__("re").fullmatch(r"(\d+)([smhd]?)", text.strip())
+    if not m:
+        raise click.BadParameter(f"{text!r}: a number of seconds, or with s/m/h/d (7d, 12h)")
+    return int(m.group(1)) * {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
+
+
+@cli.group("graph")
+def graph_group() -> None:
+    """Whole graphs on the backend: copy one for a branch or pull request, expire it, delete it."""
+
+
+@graph_group.command("copy")
+@click.argument("source")
+@click.argument("target")
+@click.option("--expire", "expire", default=None, help="Delete the copy after this long unless refreshed (7d, 12h, seconds).")
+@click.option("--replace", is_flag=True, default=False, help="Replace TARGET if it exists.")
+@_conn_options
+def graph_copy(source, target, expire, replace, host, port, username, password, ssl) -> None:
+    """Copy graph SOURCE to TARGET (GRAPH.COPY: atomic, a consistent snapshot), recording on the copy
+    where it came from and at which commit (`auryn graph info`). Then move the copy to the branch's
+    commit with `auryn sync` (delta sync)."""
+    import uuid
+
+    if source == target:  # --replace would delete the very graph it copies
+        raise click.ClickException("SOURCE and TARGET are the same graph")
+    ttl = _seconds(expire) if expire else None  # a bad --expire fails here, before anything is copied
+    client = connect_client(_resolve_connection(host, port, username, password, ssl))
+    names = client.list_graphs()
+    if source not in names:
+        raise click.ClickException(f"no graph {source!r}")
+    if target in names and not replace:
+        raise click.ClickException(f"graph {target!r} exists (--replace to overwrite it)")
+    # Copy beside TARGET and rename it into place once whole (copied and stamped): a failure leaves
+    # TARGET as it was -- an existing one never deleted with nothing in its place, a new one never
+    # half-made (no provenance, no expiry) for a retry to trip over.
+    dest = f"{target}.auryn-copy-{uuid.uuid4().hex[:8]}"
+    try:
+        client.connection.execute_command("GRAPH.COPY", source, dest)
+        g = client.select_graph(dest)
+        rows = g.query("MATCH (p:Project) SET p._copied_from = $src, p._copied_from_sha = p.commit_sha "
+                       "RETURN p.commit_sha", {"src": source}).result_set
+        if ttl is not None:  # set on the copy before it is published: RENAME keeps it
+            client.connection.execute_command("EXPIRE", dest, ttl)
+        # Without --replace, RENAMENX: a TARGET another job created since the check above is not overwritten.
+        if not client.connection.execute_command("RENAME" if replace else "RENAMENX", dest, target) and not replace:
+            raise click.ClickException(f"graph {target!r} was created meanwhile (--replace to overwrite it)")
+    except Exception:
+        if dest in client.list_graphs():
+            client.select_graph(dest).delete()
+        raise
+    click.echo(f"copied {source} -> {target} at {', '.join(sorted({str(r[0]) for r in rows})) or '?'}"
+               + (f"; expires in {expire}" if expire else ""))
+
+
+@graph_group.command("rename")
+@click.argument("source")
+@click.argument("target")
+@click.option("--replace", is_flag=True, default=False, help="Replace TARGET if it exists, in the same atomic step.")
+@_conn_options
+def graph_rename(source, target, replace, host, port, username, password, ssl) -> None:
+    """Rename graph SOURCE to TARGET in one atomic step, dropping any expiry. The way to publish a
+    graph updated on the side: copy TARGET to a staging graph, update the staging graph, then
+    rename it over TARGET -- a reader (`graph copy`) never sees TARGET half-updated."""
+    if source == target:  # nothing to rename; checked before the writes below touch SOURCE
+        raise click.ClickException("SOURCE and TARGET are the same graph")
+    client = connect_client(_resolve_connection(host, port, username, password, ssl))
+    names = client.list_graphs()
+    if source not in names:
+        raise click.ClickException(f"no graph {source!r}")
+    if target in names and not replace:
+        raise click.ClickException(f"graph {target!r} exists (--replace to overwrite it)")
+    # A staging copy of TARGET was stamped as copied from it; that stamp is meaningless once it IS target.
+    ttl = client.connection.execute_command("TTL", source)
+    stamps = client.select_graph(source).query(
+        "MATCH (p:Project) WHERE p._copied_from = $t WITH p, p._copied_from_sha AS sha "
+        "REMOVE p._copied_from, p._copied_from_sha RETURN p.id, sha", {"t": target}).result_set
+    client.connection.execute_command("PERSIST", source)  # RENAME keeps a TTL; the staging one must not survive
+
+    def restore():  # SOURCE as it was: its stamps and its expiry back
+        client.select_graph(source).query(
+            "UNWIND $rows AS r MATCH (p:Project {id: r[0]}) SET p._copied_from = $t, p._copied_from_sha = r[1]",
+            {"rows": stamps, "t": target})
+        if ttl and ttl > 0:
+            client.connection.execute_command("EXPIRE", source, ttl)
+
+    # Without --replace, RENAMENX: a TARGET another job created since the check above is not overwritten.
+    try:
+        renamed = client.connection.execute_command("RENAME" if replace else "RENAMENX", source, target)
+    except Exception:
+        try:  # restored only if SOURCE is known to be still there: the rename may have been done
+            still = client.connection.execute_command("EXISTS", source)
+        except Exception:  # can't tell: leave it
+            still = False
+        if still:
+            restore()
+        raise
+    if not renamed and not replace:
+        restore()
+        raise click.ClickException(f"graph {target!r} was created meanwhile (--replace to overwrite it)")
+    click.echo(f"renamed {source} -> {target}")
+
+
+@graph_group.command("expire")
+@click.argument("name")
+@click.argument("after")
+@_conn_options
+def graph_expire(name, after, host, port, username, password, ssl) -> None:
+    """Delete graph NAME AFTER this long (7d, 12h, seconds) unless expired again later. Writes do
+    not extend it: refresh it on every run that uses the graph."""
+    client = connect_client(_resolve_connection(host, port, username, password, ssl))
+    if not client.connection.execute_command("EXPIRE", name, _seconds(after)):
+        raise click.ClickException(f"no graph {name!r}")
+    click.echo(f"{name} expires in {after}")
+
+
+@graph_group.command("delete")
+@click.argument("name")
+@click.option("--missing-ok", is_flag=True, default=False, help="No error when the graph does not exist.")
+@_conn_options
+def graph_delete(name, missing_ok, host, port, username, password, ssl) -> None:
+    """Delete graph NAME, all of it."""
+    client = connect_client(_resolve_connection(host, port, username, password, ssl))
+    if name not in client.list_graphs():
+        if missing_ok:
+            return
+        raise click.ClickException(f"no graph {name!r}")
+    client.select_graph(name).delete()
+    click.echo(f"deleted {name}")
+
+
+@graph_group.command("info")
+@click.argument("name")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Emit JSON.")
+@_conn_options
+def graph_info(name, as_json, host, port, username, password, ssl) -> None:
+    """Where graph NAME was copied from and at which commit, the commit it is at now, and when it
+    expires: what a CI job needs to decide whether to copy the default branch's graph again."""
+    import json as _json
+
+    client = connect_client(_resolve_connection(host, port, username, password, ssl))
+    if name not in client.list_graphs():
+        raise click.ClickException(f"no graph {name!r}")
+    rows = client.select_graph(name).ro_query(
+        "MATCH (p:Project) RETURN DISTINCT p.name, p.commit_sha, p._copied_from, p._copied_from_sha "
+        "ORDER BY p.name").result_set  # one Project node per language: show each once
+    ttl = client.connection.execute_command("TTL", name)
+    info = {"graph": name, "expires_in": None if ttl < 0 else ttl,
+            "projects": [{"name": n, "commit": c, "copied_from": f, "copied_from_commit": fc} for n, c, f, fc in rows]}
+    if as_json:
+        click.echo(_json.dumps(info, indent=2))
+        return
+    click.echo(f"{name}: " + ("no expiry" if ttl < 0 else f"expires in {ttl}s"))
+    for p in info["projects"]:
+        click.echo(f"  {p['name']} at {p['commit']}" + (f", copied from {p['copied_from']} at {p['copied_from_commit']}"
+                                                         if p["copied_from"] else ""))
+
+
 @cli.command("list")
 @_conn_options
 def list_repos(host, port, username, password, ssl) -> None:
@@ -892,6 +1432,8 @@ def list_repos(host, port, username, password, ssl) -> None:
         for p in gi.projects:
             shas = ", ".join(f"{lang} {sha}" for lang, sha in p.commit_shas.items())
             click.echo(f"  - {p.name}  [{', '.join(p.languages)}]  {shas}")
+            for lang, why in sorted(p.deep_unavailable.items()):
+                click.secho(f"      {lang}: shallow (depth=fast) -- {why}", fg="yellow")
 
 
 @cli.command("stats")
@@ -955,14 +1497,16 @@ def forget(path, graph_opt, project, host, port, username, password, ssl, yes, d
     pass --project to remove just that repo's subgraph (inbound cross-repo edges are cleaned up
     too). Your files are never touched."""
     from auryn.core import lifecycle
-    from auryn.core.app_config import get_repo
-    from auryn.core.project import default_graph_name, resolve_project_root
+    from auryn.core.app_config import get_repo, unregister_repo
+    from auryn.core.project import default_graph_name, pinned_graph, resolve_project_root
 
     client = connect_client(_resolve_connection(host, port, username, password, ssl))
     # Resolve the target graph the same way `sync` does: the registry is authoritative (a repo may
     # have been ingested into a shared/renamed graph via --graph-name), falling back to the derived
     # per-repo graph. For a registered repo in a shared graph, default --project to its name so
-    # `forget <path>` just works instead of demanding --project.
+    # `forget <path>` just works instead of demanding --project. `AURYN_GRAPH` pins it to that graph,
+    # like --graph: the registration (and its hooks) belong to another graph and stay.
+    graph_opt = graph_opt or pinned_graph()
     if graph_opt:
         graph_name = graph_opt
     else:
@@ -987,13 +1531,23 @@ def forget(path, graph_opt, project, host, port, username, password, ssl, yes, d
     if not yes and not click.confirm("Proceed?", default=False):
         click.echo("Aborted.")
         return
-    lifecycle.execute_forget(client, plan)
-    _deregister_repo(path, graph_opt, project, plan.graph_name)
+    local_dir = _unhook_repo(path, graph_opt, project, plan.graph_name)
+    try:
+        lifecycle.execute_forget(client, plan)
+    except Exception:
+        if local_dir:  # still registered, but no longer resynced on commit
+            click.echo(f"The resync hooks of {local_dir} are already removed -- run `auryn forget` again "
+                       "to finish.", err=True)
+        raise
+    if local_dir:
+        unregister_repo(local_dir)
     click.echo(f"Forgot {target}.")
 
 
-def _deregister_repo(path, graph_opt, project, graph_name) -> None:
-    """Remove a forgotten repo's git hooks + registry entry."""
+def _unhook_repo(path, graph_opt, project, graph_name) -> str | None:
+    """Take a repo's resync block out of its git hooks ahead of `forget`'s delete, and return its
+    folder, whose registry entry goes once the delete is done (None when no repo maps there). A
+    hook we can't clean stops `forget` here, with nothing deleted, so running it again retries."""
     from auryn.core import app_config, hooks
     from auryn.core.project import resolve_project_root
 
@@ -1004,8 +1558,12 @@ def _deregister_repo(path, graph_opt, project, graph_name) -> None:
                       if r.graph_name == graph_name and (project is None or r.project_name == project)), None)
         local_dir = match.local_dir if match else None
     if local_dir:
-        hooks.uninstall(local_dir)
-        app_config.unregister_repo(local_dir)
+        try:
+            hooks.uninstall(local_dir)
+        except (OSError, ValueError) as e:  # a hook we may not write, or a stray marker
+            raise click.ClickException(f"Could not remove the resync hooks from {local_dir} ({e}). Nothing was "
+                                       "deleted: fix that, then run `auryn forget` again.") from e
+    return local_dir
 
 
 @cli.command("sync")
@@ -1020,10 +1578,10 @@ def sync(path, host, port, username, password, ssl, deep) -> None:
 
     from auryn.core.app_config import get_repo
     from auryn.core.ingest import ingest_directory
-    from auryn.core.project import default_graph_name, resolve_project_root
+    from auryn.core.project import repo_graph_name, resolve_project_root
     from auryn.core.sync_lock import sync_lock
 
-    _migrate_schema_if_stale(host, port, username, password, ssl)  # #851: one-time re-ingest across a schema upgrade
+    _migrate_schema_if_stale(host, port, username, password, ssl)  # #851: one-time notice across a schema upgrade
     root = resolve_project_root(path)
     # One sync per repo at a time: the git hooks fire a burst of these (a rebase starts one per
     # commit) and overlapping syncs of one project corrupt its subgraph. See core/sync_lock.py.
@@ -1035,7 +1593,7 @@ def sync(path, host, port, username, password, ssl, deep) -> None:
             click.echo(f"A sync of {root} is already queued; it will pick up this change.")
             return
         reg = get_repo(str(root))
-        graph = reg.graph_name if reg and reg.graph_name else default_graph_name(root)
+        graph = repo_graph_name(reg, root)
         project = reg.project_name if reg else None
         config = dataclasses.replace(_resolve_connection(host, port, username, password, ssl), graph_name=graph)
         # An explicit --host is an ad-hoc connection the background daemon (which reconnects via
@@ -1047,7 +1605,7 @@ def sync(path, host, port, username, password, ssl, deep) -> None:
             report = ingest_directory(GraphWriter(connect(config)), str(root), project_name=project,
                                       deep=deep, auto_install=False, embed=("inline" if host else None))
     if _echo_ingest_report(report, background_failures=bg["failed"]):
-        raise SystemExit(1)  # a deep pass failed -> the graph is shallow; signal it, don't exit 0 (#857)
+        raise SystemExit(1)  # a language or its deep pass failed -> signal it, don't exit 0 (#857, #975)
 
 
 @cli.command("watch")
@@ -1081,13 +1639,14 @@ def _repo_basename(uri: str) -> str:
     return base[:-4] if base.endswith(".git") else (base or "repo")
 
 
-def _wire_trigger(local_dir, graph_name: str, project_name: str | None, trigger: str) -> None:
+def _wire_trigger(local_dir, graph_name: str, project_name: str | None, trigger: str,
+                  filters: dict | None = None) -> None:
     """Register the repo and install its resync trigger (ADR 0003), echoing what happened. Thin
     wrapper over `lifecycle.wire_trigger` so the CLI and the MCP index tools share ONE
     implementation -- the MCP can't drift from the CLI (e.g. silently skip hook installation)."""
     from auryn.core import lifecycle
 
-    status = lifecycle.wire_trigger(local_dir, graph_name, project_name, trigger)
+    status = lifecycle.wire_trigger(local_dir, graph_name, project_name, trigger, filters=filters)
     if not status["registered"]:
         click.echo(f"({status['note']})")
         return
@@ -1109,7 +1668,7 @@ def _wire_trigger(local_dir, graph_name: str, project_name: str | None, trigger:
 @click.option("--username", default=None, help="FalkorDB username, if auth is enabled.")
 @click.option("--password", default=None, help="FalkorDB password, if auth is enabled.")
 @click.option("--ssl", is_flag=True, default=False, help="Connect to FalkorDB over TLS.")
-@click.option("--graph-name", default="auryn", show_default=True, help="Target graph name.")
+@click.option("--graph-name", default=None, help="Target graph name. Default: AURYN_GRAPH, else 'auryn'.")
 @click.pass_context
 def git_sync(
     ctx: click.Context,
@@ -1118,7 +1677,7 @@ def git_sync(
     username: str | None,
     password: str | None,
     ssl: bool,
-    graph_name: str,
+    graph_name: str | None,
 ) -> None:
     """Ingest, or move to a different commit/branch/tag, a git-tracked project's graph."""
     ctx.obj = _LazyConnection(host, port, username, password, ssl, graph_name)
@@ -1226,6 +1785,11 @@ def git_sync_plsql(
 @click.option("--ssl", is_flag=True, default=False, help="Connect to FalkorDB over TLS.")
 @click.option("--graph-name", default=None,
               help="Target graph. Default: one per repo/dir. Set it to ingest several codebases into one graph.")
+@click.option("--include-deps/--no-include-deps", "include_deps", default=None,
+              help="Override the machine-wide default FOR THIS INGEST: also ingest (or skip) dependency "
+                   "SOURCE in the tree (vendor, node_modules, site-packages, .venv, Pods, ...), including "
+                   "gitignored ones, so call/reachability traversals can follow app -> dependency paths. "
+                   "Default: the `[ingest] deps` config (off unless set). Makes the graph much larger.")
 @click.pass_context
 def ingest_group(
     ctx: click.Context,
@@ -1235,6 +1799,7 @@ def ingest_group(
     password: str | None,
     ssl: bool,
     graph_name: str | None,
+    include_deps: bool | None,
 ) -> None:
     """Ingest every supported language from one source into a graph, in a single pass.
 
@@ -1245,6 +1810,11 @@ def ingest_group(
     # Stash raw options only -- do NOT resolve the connection here: click runs this group
     # callback even for `ingest dir --help`, and resolving would start the local daemon. The
     # subcommand resolves it (and the per-repo graph name) once it's actually about to ingest.
+    if include_deps is not None:  # per-ingest override; env so deep-pass subprocesses (scip-*) inherit it
+        import os
+
+        from auryn.core import dep_policy
+        os.environ[dep_policy.ENV] = "1" if include_deps else "0"
     ctx.obj = {"host": host, "port": port, "username": username, "password": password,
                "ssl": ssl, "graph_name": graph_name}
 
@@ -1276,10 +1846,11 @@ def _echo_ingest_report(report, background_failures: "set[str] | None" = None) -
     already streamed to stderr via the `auryn.ingest` logger (setup_logging on the
     top-level group), so this is just the final tally.
 
-    Returns the languages whose DEEP (semantic) pass FAILED. A deep failure leaves a SHALLOW
-    graph (`depth=fast`) that otherwise looks fine in the summary, so it is surfaced loudly here
-    (and the caller exits non-zero) -- otherwise a timed-out/erroring deep pass is invisible and
-    an agent or user queries an incomplete graph without knowing (#857).
+    Returns the languages that FAILED: their whole pass errored (no or stale subgraph for that
+    language), or their DEEP (semantic) pass did, leaving a SHALLOW graph (`depth=fast`) that otherwise
+    looks fine in the summary. Both are surfaced loudly here and the caller exits non-zero -- otherwise a
+    timed-out pass is invisible and an agent or user queries an incomplete graph without knowing (#857,
+    #975: a read timeout that failed the whole Python pass still exited 0).
 
     `background_failures` are languages whose `--deep background` pass failed AFTER the report was
     built (collected by ingest.deep_failure_scope()); the report still records them as "background",
@@ -1288,8 +1859,10 @@ def _echo_ingest_report(report, background_failures: "set[str] | None" = None) -
     d = report.to_dict()
     click.echo(f"Ingested {report.project_name!r} ({report.commit_sha[:12]}) in {d['elapsed_seconds']:.2f}s")
     deep_failed: list[str] = []
+    errored: list[str] = []
     for lang in d["languages"]:
         if "error" in lang:
+            errored.append(lang["language"])
             click.echo(f"  {lang['language']}: ERROR {lang['error']}")
             continue
         line = (
@@ -1317,8 +1890,8 @@ def _echo_ingest_report(report, background_failures: "set[str] | None" = None) -
     if deep_failed:
         click.secho(
             f"\nWARNING: the deep (semantic) pass FAILED for {', '.join(deep_failed)} -- the graph is "
-            "SHALLOW (depth=fast). Call resolution is name-based, so who_calls / callees / impact_of are "
-            "INCOMPLETE. See the error logged above.",
+            "SHALLOW (depth=fast). Call resolution is name-based, so any CALLS-based query (related / "
+            "path_between / impact_of_diff / ask over the call graph) is INCOMPLETE. See the error above.",
             fg="yellow", err=True,
         )
         click.secho(
@@ -1329,7 +1902,13 @@ def _echo_ingest_report(report, background_failures: "set[str] | None" = None) -
             "re-ingest.",
             fg="yellow", err=True,
         )
-    return deep_failed
+    if errored:
+        click.secho(
+            f"\nERROR: ingestion FAILED for {', '.join(errored)} -- the graph is missing or stale for "
+            "that language. See the error above, fix it, then re-ingest.",
+            fg="red", err=True,
+        )
+    return errored + deep_failed
 
 
 # Repeatable allow/deny filters (folders + file types), shared by `dir` and `repo`. Directory
@@ -1354,7 +1933,17 @@ def _hook_options(fn):
                       help="Run only these post hook(s) after ingest, repeatable (overrides disables).")(fn)
     fn = click.option("--skip-hook", "skip_hooks", multiple=True,
                       help="Skip these post hook(s) after ingest, repeatable.")(fn)
+    fn = click.option("--force-hooks", is_flag=True, default=False, expose_value=False, callback=_set_force_hooks,
+                      help="Run the selected post hooks even when nothing changed (a no-op resync "
+                           "skips the built-in ones).")(fn)
     return fn
+
+
+def _set_force_hooks(_ctx, _param, value: bool) -> None:
+    if value:
+        from auryn.core import ingest
+
+        ingest.FORCE_HOOKS = True  # this process only (see ingest.FORCE_HOOKS)
 
 
 def _validate_hook_names(names) -> None:
@@ -1443,10 +2032,12 @@ def ingest_dir(ctx: click.Context, path: str, project_name: str | None, solution
             )
     except ValueError as e:  # missing path / not a directory -- a clean CLI error, not a traceback
         raise click.ClickException(str(e)) from e
-    deep_failed = _echo_ingest_report(report, background_failures=bg["failed"])
-    _wire_trigger(str(resolve_project_root(path)), graph, project_name, trigger or load_config().resync_trigger)
-    if deep_failed:
-        raise SystemExit(1)  # deep pass failed -> shallow graph; signal it AFTER wiring the trigger (#857)
+    failed = _echo_ingest_report(report, background_failures=bg["failed"])
+    _wire_trigger(str(resolve_project_root(path)), graph, project_name, trigger or load_config().resync_trigger,
+                  filters=dict(include_dirs=include_dirs, exclude_dirs=exclude_dirs,
+                               include_suffixes=include_suffixes, exclude_suffixes=exclude_suffixes))
+    if failed:
+        raise SystemExit(1)  # a language or its deep pass failed; signal it AFTER wiring the trigger (#857)
 
 
 @ingest_group.command("repo")
@@ -1507,10 +2098,11 @@ def ingest_repo(
                                              solution_name=solution_name,
                                              deep=_effective_deep(deep, ctx.obj.get("host")),
                                              embed=("inline" if ctx.obj.get("host") else None), **_filters)
-        deep_failed = _echo_ingest_report(report, background_failures=bg["failed"])
-        _wire_trigger(str(dest.resolve()), graph, project_name, trigger or load_config().resync_trigger)
-        if deep_failed:
-            raise SystemExit(1)  # deep pass failed -> shallow graph; signal it (#857)
+        failed = _echo_ingest_report(report, background_failures=bg["failed"])
+        _wire_trigger(str(dest.resolve()), graph, project_name, trigger or load_config().resync_trigger,
+                      filters=_filters)
+        if failed:
+            raise SystemExit(1)  # a language or its deep pass failed -> signal it (#857, #975)
         return
 
     # Local path: ingest at --ref (bare-clone cache), then wire the trigger onto the checkout.
@@ -1525,11 +2117,11 @@ def ingest_repo(
             )
     except (ValueError, git.GitCommandError) as e:  # bad ref / unreachable repo -> clean CLI error
         raise click.ClickException(str(e)) from e
-    deep_failed = _echo_ingest_report(report, background_failures=bg["failed"])
+    failed = _echo_ingest_report(report, background_failures=bg["failed"])
     local_dir = str(resolve_project_root(repo_uri)) if hooks.is_git_repo(repo_uri) else None
-    _wire_trigger(local_dir, graph, project_name, trigger or load_config().resync_trigger)
-    if deep_failed:
-        raise SystemExit(1)  # deep pass failed -> shallow graph; signal it (#857)
+    _wire_trigger(local_dir, graph, project_name, trigger or load_config().resync_trigger, filters=_filters)
+    if failed:
+        raise SystemExit(1)  # a language or its deep pass failed -> signal it (#857, #975)
 
 
 @cli.command("quickstart")
@@ -1561,13 +2153,16 @@ def quickstart(path: str | None, db_path: str | None, graph_name: str, project_n
     from pathlib import Path
 
     from auryn.core import ingest
-    from auryn.core.platform_support import local_backend_supported
+    from auryn.core.platform_support import unsupported_platform
     from auryn.viewer.app import create_app
 
-    if not local_backend_supported():  # embedded falkordb-lite is POSIX-only; no remote fallback here
+    unsupported = unsupported_platform()
+    if unsupported:  # no embedded falkordb-lite here; quickstart has no remote fallback
+        where, alternative = unsupported
         raise click.ClickException(
-            "quickstart needs the embedded falkordb-lite, which isn't supported on native Windows. "
-            "Run it inside WSL2, or use a remote FalkorDB with the split workflow:\n"
+            f"quickstart needs the embedded falkordb-lite, which isn't supported on {where}. "
+            + (f"Either {alternative}, or use" if alternative else "Use")
+            + " a remote FalkorDB with the split workflow:\n"
             "  auryn install --backend remote --host HOST --port PORT\n"
             "  auryn ingest PATH  &&  auryn view"
         )
@@ -1721,6 +2316,29 @@ def run(writer, repo, target_sha):
 '''
 
 
+@click.group("hook")
+def hook_group() -> None:
+    """Agent hooks -- run by the agent (registered by `auryn install`), not by hand."""
+
+
+@hook_group.command("session-start")
+def hook_session_start() -> None:
+    """Claude Code SessionStart hook: print a short rule naming the `ask` tool when this repo has
+    a code graph; print nothing otherwise. Always exits 0."""
+    from auryn.core.session_hook import main
+
+    raise SystemExit(main())
+
+
+@hook_group.command("pre-tool-use")
+def hook_pre_tool_use() -> None:
+    """Claude Code PreToolUse hook: on an agent's first Grep/Glob/grep/rg/find that names a symbol
+    or file in this repo's graph, add a one-line pointer to `ask`. Never blocks; always exits 0."""
+    from auryn.core.nudge_hook import main
+
+    raise SystemExit(main())
+
+
 @click.group("hooks")
 def hooks_group() -> None:
     """List and toggle post-ingestion hooks (graph enrichments).
@@ -1807,3 +2425,4 @@ cli.add_command(run)
 cli.add_command(git_sync)
 cli.add_command(ingest_group)
 cli.add_command(hooks_group)
+cli.add_command(hook_group)
