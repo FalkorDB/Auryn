@@ -36,7 +36,8 @@ class _Callable:
     calls: list  # list[RawCall]
     receiver_types: dict[str, str]  # receiver simple name -> bare type name (+ "this")
     ctx: tuple | None = None  # (Module id, namespace path) for a namespace member, else None (_ns_lookup)
-    is_static: bool = False  # a `static` method: its `super.m()` names the base's static `m`
+    is_static: bool = False  # a `static` method: its `super.m()` / `this.m()` name a static `m`
+    class_id: str | None = None  # a method's own Class id: `this.m()` looks there, then in the direct base
 
 
 @dataclass
@@ -595,7 +596,7 @@ def _emit_calls(scope: _Scope, items: list) -> None:
                 _emit_http_call(call_owner, call, http_seen, items)
             hit = _resolve_call(call, call_owner.receiver_types, scope,
                                 module_scope=call_owner.label == "Module", ctx=call_owner.ctx,
-                                caller_static=call_owner.is_static)
+                                caller_static=call_owner.is_static, this_class=call_owner.class_id)
             if hit is None:
                 continue
             label, target, extra = hit
@@ -683,7 +684,7 @@ def _emit_method(m: RawMethod, owner_id: str, owner_name: str, rf, scope: _Scope
     _emit_type_edges(m, meth_id, "Method", scope, items, ctx)
     if not owner_is_interface:  # interface methods have no body -> no calls
         scope.callables.append(_Callable("Method", meth_id, m.calls, _receiver_types(m, owner_name, base_id), ctx,
-                                         is_static=bool(m.is_static)))
+                                         is_static=bool(m.is_static), class_id=owner_id))
 
 
 def _emit_parameters(callable_obj, owner_id: str, owner_label: str, items: list) -> None:
@@ -727,7 +728,7 @@ def _method_of(scope: _Scope, cid: str | None, name: str, is_static: bool | None
 
 
 def _resolve_call(call, receiver_types: dict[str, str], scope: _Scope, module_scope: bool = False, ctx=None,
-                  caller_static: bool = False):
+                  caller_static: bool = False, this_class: str | None = None):
     """(target_label, target_id, extra_props) or None. `new X()` -> X's constructor;
     `foo()` -> a unique project function; `recv.m()` -> a method, preferring the receiver's
     declared type, else a unique method name. A JSX element is resolved by `_resolve_jsx`.
@@ -751,6 +752,16 @@ def _resolve_call(call, receiver_types: dict[str, str], scope: _Scope, module_sc
         # No such method of that kind on the direct base (an inherited one, an external base, an unknown base,
         # or no explicit base constructor): no edge, never a by-name guess. An inherited `super.m()` is left to
         # the deep pass (scip-typescript does record it); the fast pass has no base chain for seeded classes.
+        return ("Method", hit, {}) if hit is not None else None
+    if call.receiver == "this" and this_class is not None:
+        # In a `static` method `this` is the constructor, so `this.m()` is a static `m`; in an instance method an
+        # instance `m`. The caller's own class first, then its direct base; none of that kind -> no edge, never
+        # the other kind or a by-name guess. (A method inherited from further up is left to the deep pass,
+        # which scip-typescript resolves: the fast pass has no base chain for seeded classes.)
+        hit = _method_of(scope, this_class, call.name, caller_static)
+        if hit is not None:
+            return ("Method", hit, {"receiver_type": receiver_types["this"]})
+        hit = _method_of(scope, receiver_types.get("super"), call.name, caller_static)
         return ("Method", hit, {}) if hit is not None else None
     if call.is_new:
         cid = _class_hit(call.name, scope, ctx)

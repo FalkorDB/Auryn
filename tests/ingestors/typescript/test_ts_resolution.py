@@ -516,3 +516,23 @@ def test_super_method_takes_the_callers_static_or_instance_kind():
     assert ("src/a.ts.class.C.method.i()", "src/a.ts.class.B.method.m(x)") not in calls
     assert ("src/a.ts.class.C.method.s()", "src/a.ts.class.B.method.inst()") not in calls
     assert ("src/a.ts.class.C.method.i()", "src/a.ts.class.B.method.only()") not in calls
+
+
+def test_this_method_takes_the_callers_static_or_instance_kind():
+    # In a static method `this` is the constructor, so `this.m()` is the static `m`; in an instance method the
+    # instance `m`. Own class first, then the base; with no method of that kind there is no edge.
+    _, edges = _resolve({
+        "src/a.ts": ("export class B { static bs() {} bi() {} }\n"
+                     "export class C extends B {\n"
+                     "  static m(x: number) {}\n  m() {}\n  static onlyStatic() {}\n  onlyInst() {}\n"
+                     "  static s() { this.m(1); this.bs(); this.onlyInst(); this.bi(); }\n"
+                     "  i() { this.m(); this.bi(); this.onlyStatic(); this.bs(); }\n}"),
+    })
+    calls = _edges(edges, "CALLS")
+    c = "src/a.ts.class.C.method."
+    b = "src/a.ts.class.B.method."
+    assert (c + "s()", c + "m(x)") in calls and (c + "s()", c + "m()") not in calls
+    assert (c + "i()", c + "m()") in calls and (c + "i()", c + "m(x)") not in calls
+    assert (c + "s()", b + "bs()") in calls and (c + "i()", b + "bi()") in calls
+    assert (c + "s()", c + "onlyInst()") not in calls and (c + "s()", b + "bi()") not in calls
+    assert (c + "i()", c + "onlyStatic()") not in calls and (c + "i()", b + "bs()") not in calls

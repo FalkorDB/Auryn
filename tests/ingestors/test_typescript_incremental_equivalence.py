@@ -216,7 +216,7 @@ CASES: list[Case] = [
                           "export class W extends Base implements IBase {\n  m(): number {\n    return 1;\n  }\n}\n"
                           "export interface J extends IBase {}\n"),
          }),
-    # `super.m()` takes the base method of the caller's kind (static / instance); a body-only edit of the
+    # `super.m()` / `this.m()` take the base method of the caller's kind (static / instance); a body-only edit of the
     # subclass must read each base method's `is_static` back from the graph. `n` is a static + instance pair
     # with the same parameters: one id, one node, so both paths must key it by the node's (last) kind.
     Case("super_static_instance_body_edit",
@@ -225,8 +225,8 @@ CASES: list[Case] = [
          extra_baseline={
              "src/base.ts": "export class B {\n  static m(x: number) {}\n  m() {}\n  static n() {}\n  n() {}\n}\n",
              "src/sub.ts": ("import { B } from './base';\n\n\n"
-                            "export class S extends B {\n  static s() {\n    super.m(1);\n    super.n();\n  }\n"
-                            "  i(): number {\n    super.m();\n    super.n();\n    return 1;\n  }\n}\n"),
+                            "export class S extends B {\n  static s() {\n    super.m(1);\n    super.n();\n    this.m(1);\n  }\n"
+                            "  i(): number {\n    super.m();\n    super.n();\n    this.m();\n    return 1;\n  }\n}\n"),
          }),
     # A has_error file whose only recovered content is module-scope calls (Vitest's partial-mock
     # idiom sets has_error on valid TS): _ts_is_broken must count module_calls, else incremental
