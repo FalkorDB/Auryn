@@ -27,7 +27,14 @@ concurrency:
 
 env:
   # As in tests.yml: leave out the tests that need Docker or the .NET SDK (the `integration` job
-  # runs them), and the one that needs a FalkorDB server on localhost:6379.
+  # runs them), and the one that needs a FalkorDB server on localhost:6379. Coverage collection
+  # skips them (PYTEST_ADDOPTS) and so does the selected run (EXCLUDED: pytest runs a test id it's
+  # given explicitly even from an --ignore'd file).
+  EXCLUDED: >-
+    tests/ingestors/plsql/test_plsql_ingestor.py
+    tests/ingestors/sql/test_sql_live_engines.py
+    tests/ingestors/csharp/test_roslyn.py
+    tests/core/test_clone_into_cwd.py
   PYTEST_ADDOPTS: >-
     --ignore=tests/ingestors/plsql/test_plsql_ingestor.py
     --ignore=tests/ingestors/sql/test_sql_live_engines.py
@@ -60,8 +67,10 @@ jobs:
 
       # .auryn/tests.toml runs pytest with the workspace's Python (uv run python).
       - id: auryn
-        uses: FalkorDB/auryn-test-impact@v1
-        continue-on-error: true   # if Auryn fails, the next step runs everything
+        uses: FalkorDB/auryn-test-impact@207bbf5aa465ed31486ecfee9a2b77690811a944  # v1.0.0
+        # On a pull request a failure falls back to the whole suite (next step); on main it must
+        # show, or main's graph goes stale unnoticed.
+        continue-on-error: ${{ github.event_name == 'pull_request' }}
 
       - name: Run the selected tests
         if: github.event_name == 'pull_request' && github.event.action != 'closed'
@@ -70,5 +79,9 @@ jobs:
           ALL: ${{ steps.auryn.outcome != 'success' || steps.auryn.outputs.run-all == 'true' }}
         run: |
           if [ "$ALL" = true ]; then uv run pytest -n 2
-          elif [ -s "$TESTS_FILE" ]; then xargs -r -a "$TESTS_FILE" uv run pytest -n 2
+          elif [ -s "$TESTS_FILE" ]; then
+            # one id per line (ids can hold spaces: parameter cases), minus the excluded files
+            grep -v -F -f <(tr ' ' '\n' <<<"$EXCLUDED" | sed '/^$/d') "$TESTS_FILE" > selected.txt || true
+            if [ -s selected.txt ]; then xargs -r -d '\n' -a selected.txt uv run pytest -n 2
+            else echo "No tests affected (outside the excluded files)."; fi
           else echo "No tests affected."; fi
