@@ -61,39 +61,35 @@ _KEYWORDS = (".send(", ".produce(", ".publish(", "convertAndSend", "basic_publis
              ".subscribe(", "KafkaListener", "RabbitListener", "basic_consume",
              ".Publish(", ".Produce(", ".Subscribe(", ".QueueSubscribe(")  # Go-style capitalised
 
-# Go -- run on `go://` callables only (see _extract). A Go string topic is a double-quoted literal ('x' is
-# a rune). A leading context argument is skipped: go-redis, JetStream and amqp091 take `(ctx, ...)`.
-_GO_CTX = r"(?:\w*[cC]tx|context\.(?:Background|TODO)\(\)|\w+\.Context\(\))\s*,\s*"
-# RabbitMQ amqp091 `ch.Publish("exchange", "routing.key", mandatory, immediate, msg)`: the routing key.
-_GO_AMQP_PUB = re.compile(
-    rf'\.Publish(?:WithContext)?\s*\(\s*(?:{_GO_CTX})?"[^"]*"\s*,\s*"([^"]+)"\s*,\s*(?:true|false)\b')
-# NATS/JetStream `nc.Publish("subj", data)`, go-redis `rdb.Publish(ctx, "ch", msg)`, MQTT: the first
-# string, unless the call has amqp091's shape. `expvar.Publish("name", v)` names a metric, not a topic.
-_GO_SEND = re.compile(rf'(?<!expvar)\.(?:Publish|PublishAsync)\s*\(\s*(?:{_GO_CTX})?"([^"]+)"\s*(?=[,)])'
-                      r'(?!\s*,\s*"[^"]*"\s*,\s*(?:true|false)\b)')
-# The first string only (NATS QueueSubscribe's second string is the queue group): NATS/JetStream,
-# confluent-kafka-go `c.Subscribe("t", nil)`, sarama `ConsumePartition("t", 0, offset)`, amqp091
-# `ch.Consume("queue", "consumer", ...)`.
-_GO_SUBSCRIBE = re.compile(r"\.(?:Subscribe|SubscribeSync|QueueSubscribe|QueueSubscribeSync|ChanSubscribe"
-                           r'|ChanQueueSubscribe|PullSubscribe|ConsumePartition|Consume)\s*\(\s*"([^"]+)"\s*(?=[,)])')
-# Every string argument: go-redis `rdb.Subscribe(ctx, "a", "b")`, franz-go `kgo.ConsumeTopics("a", "b")`.
-_GO_SUB_ARGS = re.compile(rf'(?:\.Subscribe\s*\(\s*{_GO_CTX}|\bConsumeTopics\s*\(\s*)((?:"[^"]*"\s*,\s*)*"[^"]*")\s*\)')
-# A `[]string{...}` list: confluent `c.SubscribeTopics([]string{"a"}, nil)`, sarama consumer group
-# `group.Consume(ctx, []string{"a"}, handler)`.
-_GO_SUB_LIST = re.compile(rf"\.(?:SubscribeTopics\s*\(|Consume\s*\(\s*(?:{_GO_CTX})?)\s*\[\]string\s*(\{{[^}}]*\}})")
+# Go -- run on `go://` callables only (see _extract), in place of the capitalised `_SEND_CAP` /
+# `_SUBSCRIBE_CAP` pair, which it covers. Go calls are read argument by argument (_go_args: string-,
+# rune- and bracket-aware), so a topic is only ever a WHOLE string-literal argument in the slot the
+# client API gives it: a concatenation, a variable or a string inside an expression
+# (`strings.ToUpper("orders")`) is never captured. A leading context argument is skipped: go-redis,
+# JetStream and amqp091 take `(ctx, ...)` (`ctx`, `s.ctx`, `r.Context()`, `context.Background()`).
+_GO_CALL = re.compile(
+    r"(?<![\w.])(?:(\w+)\.)?(?:\w+\.)*"
+    r"(Publish|PublishAsync|PublishWithContext|Produce|Subscribe|SubscribeSync|QueueSubscribe"
+    r"|QueueSubscribeSync|ChanSubscribe|ChanQueueSubscribe|PullSubscribe|ConsumePartition|Consume"
+    r"|ConsumeWithContext|SubscribeTopics|ConsumeTopics)\s*\(")
+_GO_PUB_CALLS = frozenset({"Publish", "PublishAsync", "PublishWithContext", "Produce"})
+# The first argument only (NATS QueueSubscribe's second string is the queue group).
+_GO_FIRST_ARG_SUBS = frozenset({"SubscribeSync", "QueueSubscribe", "QueueSubscribeSync", "ChanSubscribe",
+                                "ChanQueueSubscribe", "PullSubscribe", "ConsumePartition"})
+_GO_CTX_ARG = re.compile(r"^(?:[\w.]*[cC]tx|context\.\w+\(\)|[\w.]+\.Context\(\))$")
+_GO_STRING = re.compile(r'^"((?:[^"\\\n]|\\.)*)"$|^`([^`]*)`$')
+_GO_STRING_LIST = re.compile(r"^\[\]string\s*\{")
 # Kafka composite literals, package-qualified: kafka-go `kafka.Message{Topic: "x"}`, `kafka.Writer{...}`
 # and `kafka.WriterConfig{...}`, sarama `sarama.ProducerMessage{...}` and franz-go `kgo.Record{...}`
-# publish; kafka-go `kafka.ReaderConfig{Topic: "x"}` (or `GroupTopics: []string{...}`) subscribes.
-# confluent-kafka-go takes the topic by pointer (`TopicPartition{Topic: &topic}`), a variable, so it is
-# not resolved.
+# publish; kafka-go `kafka.ReaderConfig{Topic: "x"}` (or `GroupTopics: []string{...}`) subscribes. Only
+# the literal's OWN top-level fields count. confluent-kafka-go takes the topic by pointer
+# (`TopicPartition{Topic: &topic}`), a variable, so it is not resolved.
 _GO_LITERAL = re.compile(
     r"\b[A-Za-z_]\w*\.(Message|ProducerMessage|Record|Writer|WriterConfig|Reader|ReaderConfig)\s*\{")
 _GO_SUB_LITERALS = frozenset({"Reader", "ReaderConfig"})
-_GO_TOPIC_FIELD = re.compile(r'(?:^|[\s,])Topic\s*:\s*"([^"]+)"\s*(?=[,}]|$)')
-_GO_GROUP_TOPICS = re.compile(r"(?:^|[\s,])GroupTopics\s*:\s*\[\]string\s*(\{[^}]*\})")
-_INNER_LITERAL = re.compile(r"\{[^{}]*\}")
+_GO_FIELD = re.compile(r"^(\w+)\s*:\s*(.*)$", re.DOTALL)
 
-_GO_KEYWORDS = (".Publish", "Subscribe", ".Consume", "Topic:", "GroupTopics")
+_GO_KEYWORDS = (".Publish", ".Produce", "Subscribe", "Consume", "Topic:", "GroupTopics")
 
 _BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.DOTALL)
 _LINE_COMMENT = re.compile(r"(?m)^[ \t]*(?:#|//).*$")       # a FULL-line comment (a commented-out call)
@@ -114,13 +110,13 @@ def _strip_comments(src: str) -> str:
 
 def _extract(src: str, go: bool = False) -> tuple[set[str], set[str]]:
     """(published topics, subscribed topics) for one callable's source -- comment-stripped, complete
-    literals only, multi-topic lists expanded. `go` adds the Go pattern set (see _extract_go)."""
+    literals only, multi-topic lists expanded. `go` swaps the capitalised pair for the Go set (_extract_go)."""
     src = _strip_comments(src)
     pubs: set[str] = set()
     subs: set[str] = set()
     for m in _SEND.finditer(src):
         pubs.add(m.group(1))
-    for m in _SEND_CAP.finditer(src):
+    for m in () if go else _SEND_CAP.finditer(src):  # Go: the argument-aware _extract_go instead
         pubs.add(m.group(1))
     for m in _CONVERT.finditer(src):
         strs = _ARG_STR.findall(m.group(1))
@@ -130,7 +126,7 @@ def _extract(src: str, go: bool = False) -> tuple[set[str], set[str]]:
         pubs.add(m.group(1))
     for m in _SUBSCRIBE.finditer(src):
         subs.update(_ARG_STR.findall(m.group(1)))
-    for m in _SUBSCRIBE_CAP.finditer(src):
+    for m in () if go else _SUBSCRIBE_CAP.finditer(src):
         subs.add(m.group(1))
     for m in _LISTENER.finditer(src):
         subs.update(_ARG_STR.findall(m.group(1)))
@@ -142,38 +138,87 @@ def _extract(src: str, go: bool = False) -> tuple[set[str], set[str]]:
 
 
 def _extract_go(src: str, pubs: set[str], subs: set[str]) -> None:
-    """Add the topics the Go pattern set finds in `src` (comment-stripped) to `pubs` and `subs`."""
-    pubs.update(m.group(1) for m in _GO_SEND.finditer(src))
-    pubs.update(m.group(1) for m in _GO_AMQP_PUB.finditer(src))
-    subs.update(m.group(1) for m in _GO_SUBSCRIBE.finditer(src))
-    for pattern in (_GO_SUB_ARGS, _GO_SUB_LIST):
-        for m in pattern.finditer(src):
-            subs.update(_ARG_STR.findall(m.group(1)))
-    for type_name, body in _go_literals(src):
-        found = subs if type_name in _GO_SUB_LITERALS else pubs
-        for m in _GO_GROUP_TOPICS.finditer(body):
-            found.update(_ARG_STR.findall(m.group(1)))
-        found.update(_GO_TOPIC_FIELD.findall(_top_level(body)))
-
-
-def _go_literals(src: str):
-    """Yield (type name, body) for each Kafka composite literal (see _GO_LITERAL). The body runs to the
-    matching brace, so a nested literal (`Brokers: []string{...}`) stays inside it."""
+    """Add the topics the Go client calls and Kafka literals in `src` (comment-stripped) name."""
+    for m in _GO_CALL.finditer(src):
+        recv, name = m.group(1), m.group(2)
+        if recv == "expvar":  # `expvar.Publish("name", v)` names a metric, not a topic
+            continue
+        args = _go_args(src, m.end() - 1)
+        had_ctx = bool(args) and bool(_GO_CTX_ARG.match(args[0]))
+        if had_ctx:
+            args = args[1:]
+        if not args:
+            continue
+        if name in _GO_PUB_CALLS:
+            # amqp091 `ch.Publish(exchange, key, mandatory, immediate, msg)` (also `PublishWithContext`
+            # after its ctx): five arguments, the routing key second -- never the exchange.
+            slot = 1 if len(args) == 5 and name in ("Publish", "PublishWithContext") else 0
+            pubs.update(_go_strings(args[slot:slot + 1]))
+        elif name in ("ConsumeTopics",) or (name == "Subscribe" and had_ctx):
+            subs.update(_go_strings(args))  # franz-go / go-redis: every channel argument
+        elif name in ("SubscribeTopics", "Consume") and _GO_STRING_LIST.match(args[0]):
+            subs.update(_go_strings(_go_args(args[0], args[0].index("{"))))  # confluent / sarama group
+        elif name in _GO_FIRST_ARG_SUBS or name in ("Subscribe", "Consume", "ConsumeWithContext"):
+            subs.update(_go_strings(args[:1]))  # NATS, confluent `Subscribe("t", nil)`, amqp091 queue
     for m in _GO_LITERAL.finditer(src):
-        depth, i = 1, m.end()
-        while depth and i < len(src):
-            depth += {"{": 1, "}": -1}.get(src[i], 0)
+        found = subs if m.group(1) in _GO_SUB_LITERALS else pubs
+        for field in _go_args(src, m.end() - 1):
+            fm = _GO_FIELD.match(field)
+            if fm is None:
+                continue
+            key, value = fm.group(1), fm.group(2).strip()
+            if key == "Topic":
+                found.update(_go_strings([value]))
+            elif key == "GroupTopics" and found is subs and _GO_STRING_LIST.match(value):
+                subs.update(_go_strings(_go_args(value, value.index("{"))))
+
+
+def _go_strings(args) -> list[str]:
+    """The values of the arguments that are each one complete Go string literal (interpreted or raw)."""
+    out = []
+    for a in args:
+        m = _GO_STRING.match(a)
+        if m:
+            out.append(m.group(1) if m.group(1) is not None else m.group(2))
+    return out
+
+
+_GO_CLOSE = {"(": ")", "[": "]", "{": "}"}
+
+
+def _go_args(src: str, open_idx: int) -> list[str]:
+    """The top-level, comma-separated pieces between `src[open_idx]` (an opening `(` or `{`) and its
+    matching closer, each stripped; an empty trailing piece (a trailing comma) is dropped. Skips the
+    contents of interpreted strings (with escapes), raw strings and rune literals, so a `"}"` or `","` in
+    a payload doesn't end the list. An unterminated list yields []."""
+    closer = _GO_CLOSE[src[open_idx]]
+    depth, i, start, pieces = 0, open_idx + 1, open_idx + 1, []
+    n = len(src)
+    while i < n:
+        c = src[i]
+        if c in "\"'":
             i += 1
-        if not depth:
-            yield m.group(1), src[m.end():i - 1]
-
-
-def _top_level(body: str) -> str:
-    """A composite literal's body with its nested literals removed, so a `Topic:` match is one of the
-    literal's own fields."""
-    while (flat := _INNER_LITERAL.sub("", body)) != body:
-        body = flat
-    return body
+            while i < n and src[i] != c and src[i] != "\n":
+                i += 2 if src[i] == "\\" else 1
+        elif c == "`":
+            end = src.find("`", i + 1)
+            if end < 0:
+                return []
+            i = end
+        elif c in _GO_CLOSE:
+            depth += 1
+        elif c in ")]}":
+            if depth == 0:
+                if c != closer:
+                    return []
+                pieces.append(src[start:i].strip())
+                return [p for p in pieces if p] if pieces[-1] == "" else pieces
+            depth -= 1
+        elif c == "," and depth == 0:
+            pieces.append(src[start:i].strip())
+            start = i + 1
+        i += 1
+    return []
 
 
 def run(writer: GraphWriter, source, target_sha: str) -> dict | None:

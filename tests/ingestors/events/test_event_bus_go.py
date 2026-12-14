@@ -70,26 +70,58 @@ def test_extract_go_rejects_non_topics(src):
 
 
 def test_go_patterns_skip_other_languages():
-    """The capitalised forms only run on Go: C#'s `bus.Publish("orders", m)` is not reliably a broker
-    call, and the lowercase patterns that every language gets are unchanged."""
-    assert _extract('bus.Publish("orders", m);') == (set(), set())
+    """The Go set (Kafka literals, amqp091's routing-key slot, the extra NATS/Kafka calls) only runs on
+    Go. Other languages keep the shared patterns, including the capitalised `Publish`/`Subscribe` pair
+    (#899)."""
     assert _extract('var m = new kafka.Message{Topic: "orders"};') == (set(), set())
+    assert _extract('c.SubscribeTopics(new[] {"orders"}, null);') == (set(), set())
+    assert _extract('bus.Publish("orders", m);') == ({"orders"}, set())
     assert _go("producer.send('orders', b'x')") == ({"orders"}, set())
 
 
+def test_go_amqp_publish_never_takes_the_exchange():
+    """On Go the argument-aware set replaces the capitalised pair, which would read amqp091's exchange
+    (its first string) as the topic."""
+    assert _go('ch.Publish("events", "orders", mandatory, immediate, msg)') == ({"orders"}, set())
+    assert _go('ch.Publish("events", key, false, false, msg)') == (set(), set())
+    assert _go('ch.PublishWithContext(s.ctx, "events", "orders", m, i, msg)') == ({"orders"}, set())
+
+
 def test_stitch_reads_go_patterns_for_go_callables_only(graph):
-    """The keyword pre-filter and the Go patterns key off the `go://` id: the same source on a
-    non-Go callable mints nothing."""
+    """The keyword pre-filter and the Go set key off the `go://` id: the same source on a non-Go
+    callable mints nothing."""
     w = GraphWriter(graph)
-    src = 'func Place(d []byte) error {\n\treturn nc.Publish("order.placed", d)\n}\n'
-    w.merge_node(GraphNode("Function", {"id": "go://orders/package.func.Place([]byte)"},
-                           {"name": "Place", "source": src}))
-    w.merge_node(GraphNode("Method", {"id": "csharp://orders/Bus.Place(byte[])"},
-                           {"name": "CsPlace", "source": src}))
+    src = ('func Ship(w *kafka.Writer) error {\n'
+           '\treturn w.WriteMessages(ctx, kafka.Message{Topic: "order.shipped"})\n}\n')
+    w.merge_node(GraphNode("Function", {"id": "go://orders/package.func.Ship(*kafka.Writer)"},
+                           {"name": "Ship", "source": src}))
+    w.merge_node(GraphNode("Method", {"id": "csharp://orders/Bus.Ship(Writer)"},
+                           {"name": "CsShip", "source": src}))
     report = stitch(w)
     assert report["topics"] == 1 and report["publishes_edges"] == 1
-    assert graph.query("MATCH (f)-[:PUBLISHES_TO]->(:Topic {name:'order.placed'}) RETURN f.name"
-                       ).result_set == [["Place"]]
+    assert graph.query("MATCH (f)-[:PUBLISHES_TO]->(:Topic {name:'order.shipped'}) RETURN f.name"
+                       ).result_set == [["Ship"]]
+
+
+@pytest.mark.parametrize("src, expected", [
+    # A brace or comma inside a payload string doesn't end the literal.
+    ('kafka.Message{Value: []byte("}"), Topic: "orders"}', ({"orders"}, set())),
+    ('kafka.Message{Value: []byte(`{,}`), Key: []byte(\'}\'), Topic: "orders"}', ({"orders"}, set())),
+    # A string inside an expression is not the topic.
+    ('c.SubscribeTopics([]string{strings.ToUpper("orders")}, nil)', (set(), set())),
+    ('kafka.Message{Topic: strings.ToLower("ORDERS")}', (set(), set())),
+    # Only a literal's own field: a nested struct's `Topic`/`GroupTopics` is not it.
+    ('sarama.ProducerMessage{Topic: "pay", Metadata: meta{GroupTopics: []string{"debug"}}}', ({"pay"}, set())),
+    ('kafka.Writer{Topic: "w", Transport: &t{Topic: "inner"}}', ({"w"}, set())),
+    ('kafka.Message{GroupTopics: []string{"x"}}', (set(), set())),
+    # A context held in a field, trailing commas and a mixed literal/variable channel list.
+    ('rdb.Publish(s.ctx, "chat", msg)', ({"chat"}, set())),
+    ('rdb.Subscribe(ctx,\n\t"a",\n\t"b",\n)', (set(), {"a", "b"})),
+    ('rdb.Subscribe(ctx, "orders", extraChannel)', (set(), {"orders"})),
+    ('kgo.ConsumeTopics("a", "b",)', (set(), {"a", "b"})),
+])
+def test_extract_go_argument_aware(src, expected):
+    assert _go(src) == expected
 
 
 _GO_MOD = "module example.com/orders\n\ngo 1.22\n"
