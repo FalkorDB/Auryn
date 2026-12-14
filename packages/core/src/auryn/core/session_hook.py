@@ -80,7 +80,12 @@ def registered_graph(cwd: Path):
 
 def graph_name_for(cwd: Path) -> str | None:
     """The graph a session in `cwd` should query: the registered graph of its repo (worktrees map
-    to their main checkout's graph), or None when the repo was never indexed."""
+    to their main checkout's graph), or None when the repo was never indexed. `AURYN_GRAPH`, when
+    set, is the graph."""
+    from auryn.core.project import pinned_graph
+
+    if pinned_graph():
+        return pinned_graph()
     try:
         found = registered_graph(cwd)
     except Exception:

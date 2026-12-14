@@ -102,3 +102,13 @@ def test_the_lazy_connection_is_a_mapping_that_resolves_only_on_read(monkeypatch
 
     assert (obj.get("falkordb_config").host, obj["falkordb_config"].graph_name) == ("h", "g")
     assert len(resolved) == 1  # resolved once, then kept
+
+
+@pytest.mark.parametrize("group", ["run", "git-sync"])
+def test_a_pinned_graph_is_the_default_target(monkeypatch, connect_stub, group):
+    # AURYN_GRAPH pins these groups too; an explicit --graph-name still wins (CodeRabbit #1025)
+    monkeypatch.setenv("AURYN_GRAPH", "pr-42")
+    for extra, want in (([], "pr-42"), (["--graph-name", "g"], "g")):
+        res = CliRunner().invoke(cli, [group, "--host", "db.internal", *extra, *_SUBCOMMAND[group]])
+        assert isinstance(res.exception, _Connected), res.output
+        assert res.exception.args[0].graph_name == want

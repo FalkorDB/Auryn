@@ -36,6 +36,8 @@ KIND_BUILD = "build-script"
 
 # Directory (relative to a package root) that holds each non-library target kind.
 _TARGET_DIRS = {"bin": KIND_BIN, "tests": KIND_TEST, "examples": KIND_EXAMPLE, "benches": KIND_BENCH}
+_LIB_ROOT_FILES = frozenset({"lib.rs", "mod.rs"})
+_BIN_ROOT_FILES = frozenset({"main.rs", "mod.rs"})
 
 
 def _norm(path: str) -> str:
@@ -104,6 +106,51 @@ def _target_under_src(pkg: str, rest: list[str]) -> CrateTarget:
     if rest == ["main.rs"]:
         return CrateTarget(pkg, KIND_BIN, default_name)     # the package's default binary
     return CrateTarget(pkg, KIND_LIB, default_name)          # lib.rs and every other library module
+
+
+def _module_segments(sub: list[str], *, root_files: frozenset[str]) -> tuple[str, ...]:
+    if not sub:
+        return ()
+    if len(sub) == 1 and sub[0] in root_files:
+        return ()
+    if sub[-1] == "mod.rs":
+        return tuple(sub[:-1])
+    return (*sub[:-1], _stem(sub[-1]))
+
+
+def module_path_for_path(path: str) -> tuple[str, ...]:
+    """Crate-relative module segments for a `.rs` file, derived from the standard Cargo layout
+    alone (no manifest/source access, matching `crate_target_for_path` so full and incremental
+    syncs compute identical ids):
+
+        <pkg>/src/lib.rs                     -> ()
+        <pkg>/src/main.rs                    -> ()
+        <pkg>/src/math.rs                    -> ("math",)
+        <pkg>/src/runtime/functions/mod.rs   -> ("runtime", "functions")
+        <pkg>/src/runtime/functions/agg.rs   -> ("runtime", "functions", "agg")
+        <pkg>/src/bin/tool.rs                -> ()
+        <pkg>/src/bin/tool/main.rs           -> ()
+        <pkg>/src/bin/tool/helpers.rs        -> ("helpers",)
+        <pkg>/tests/it.rs                    -> ()
+        <pkg>/tests/it/helpers.rs            -> ("helpers",)
+        <pkg>/build.rs                       -> ()
+        <unconventional flat path>           -> ()
+    """
+    p = _norm(path)
+    parts = p.split("/")
+
+    for i, seg in enumerate(parts[:-1]):
+        if seg == "src":
+            rest = parts[i + 1:]
+            if rest[:1] == ["bin"] and len(rest) >= 2:
+                return _module_segments(rest[2:], root_files=_BIN_ROOT_FILES)
+            if rest == ["main.rs"]:
+                return ()
+            return _module_segments(rest, root_files=_LIB_ROOT_FILES)
+        if seg in _TARGET_DIRS:
+            return _module_segments(parts[i + 2:], root_files=_BIN_ROOT_FILES)
+
+    return ()
 
 
 def _basename(dir_path: str) -> str:

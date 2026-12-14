@@ -22,6 +22,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import os
+import re
 import threading
 import time
 from typing import Any
@@ -31,6 +32,7 @@ import pydantic_core
 from falkordb import FalkorDB
 from mcp.server.mcpserver import MCPServer
 from mcp_types import CallToolResult, TextContent, ToolAnnotations
+from redis.exceptions import ResponseError
 
 from auryn.core import ask as ask_mod
 from auryn.core import compact
@@ -68,6 +70,10 @@ _EMPTY_HINT_AGENT = (
 )
 
 _SNIPPET_CHARS = 280
+# keys whose value is an entity id in a structured result (what scopes the deepening note)
+_ID_KEYS = frozenset({"id", "node_id", "project_id", "from_id", "to_id", "center"})
+# where an id (or an id embedded in a synthesized one) starts: `pyapi://python://demo/m/app.func.f()#GET:/x`
+_ID_START = re.compile(r"(?<![\w+.-])[A-Za-z][\w+.-]*://")
 
 
 def _snippet(hit: dict) -> str:
@@ -163,36 +169,55 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
             state["embedder"] = get_embedder()
         return state["embedder"]
 
-    def _deepening(g) -> dict | None:
-        """A note when any Project is still at depth="fast": call resolution is name-based, so deep-only
-        edges (trait/generic dispatch, untyped-receiver and cross-module/crate calls) may be missing.
-        With deep analysis async by default a fast project usually has a deep pass (jedi / Roslyn /
-        rust-analyzer) still landing -- but "fast" is ALSO the final depth when deep is disabled or its
-        tool is unavailable, so the note names the state and lets the agent poll rather than promising a
-        pass is inbound. Returns None once every two-phase project is "deep" (single-phase projects set no
-        depth, so they never trip this). This is what tells an agent a who_calls/impact result might be
-        incomplete."""
+    def _result_ids(payload: Any) -> set[str]:
+        """Collect the entity IDs actually returned by structured and compact views."""
+        found: set[str] = set()
+        stack: list[Any] = [payload]
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, dict):
+                for key, value in cur.items():
+                    if key in _ID_KEYS and isinstance(value, str) and "://" in value:
+                        found.add(value)
+                    if isinstance(value, (dict, list)):
+                        stack.append(value)
+            elif isinstance(cur, list):
+                stack.extend(cur)
+        return found
+
+    def _fast_projects(g) -> dict[str, tuple[str, str | None]]:
+        """Project id -> (name, deep_unavailable reason) for every Project still at depth="fast" (one
+        cheap, Project-only read). A deep pass whose tool couldn't run records why on its Project
+        (`deep_unavailable`), stamped with the commit it was tried at. Only a reason for the project's
+        CURRENT commit means its pass isn't coming: one left from an earlier commit says nothing about
+        the pass a re-index may have started since, so it's dropped and the agent keeps polling."""
         try:
             rows = g.ro_query(
                 "MATCH (p:Project) WHERE p.depth = 'fast' "
-                "RETURN p.id, p.name, p.deep_unavailable, p.deep_unavailable_sha = p.commit_sha").result_set
+                "RETURN p.id, p.name, p.deep_unavailable, p.deep_unavailable_sha = p.commit_sha"
+            ).result_set
         except Exception:
-            return None  # a malformed/empty graph must never break a read
-        rows = [r for r in rows if r and r[1] is not None]
-        pending = sorted({str(r[1]) for r in rows})
+            return {}  # a malformed/empty graph must never break a read
+        return {str(pid): (str(name), str(reason) if reason and current is True else None)
+                for pid, name, reason, current in rows if pid is not None and name is not None}
+
+    def _deepening_note(projects: dict[str, tuple[str, str | None]]) -> dict | None:
+        """A note when any of `projects` (from _fast_projects) is at depth="fast": call resolution is
+        name-based, so deep-only edges (trait/generic dispatch, untyped-receiver and cross-module/crate
+        calls) may be missing. "fast" is usually a deep pass (jedi / Roslyn / rust-analyzer / scip-*)
+        still landing, but ALSO the final depth when deep is disabled or its tool is unavailable, so
+        the note names the state and lets the agent poll rather than promising a pass is inbound.
+        Single-phase projects set no depth, so they never trip this."""
+        pending = sorted({name for name, _ in projects.values()})
         if not pending:
             return None
         edges = ("these projects are at 'fast' depth: call resolution is name-based, so deep-only edges "
                  "(trait/generic dispatch, untyped-receiver and cross-module/crate calls) may be missing. ")
-        # A deep pass whose tool couldn't run records why on its Project (`deep_unavailable`), stamped
-        # with the commit it was tried at. Only a reason for the project's CURRENT commit means its pass
-        # isn't coming: one left from an earlier commit says nothing about the pass a re-index may have
-        # started since (it could be landing now), so it's ignored and the agent keeps polling.
-        unavailable = {str(r[0]): str(r[2]) for r in rows if r[2] and r[3] is True}
-        note = {"depth": "fast", "projects": pending}
+        unavailable = {pid: reason for pid, (_, reason) in projects.items() if reason}
+        note = {"depth": "fast", "projects": pending, "project_ids": sorted(projects)}
         if unavailable:
             note["deep_unavailable"] = unavailable
-        if unavailable and len(unavailable) == len(rows):
+        if unavailable and len(unavailable) == len(projects):
             note["note"] = (edges + "Deep analysis could not run for them (see deep_unavailable for why), so "
                             "'fast' is their final depth until that is fixed and they are re-indexed -- "
                             "don't poll for 'deep'.")
@@ -204,17 +229,37 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
                                if unavailable else "."))
         return note
 
-    def _attach_deepening(g, out: dict, note_before: dict | None) -> dict:
-        """Attach the deepening note to a call-resolution-dependent result, closing the TOCTOU in BOTH
-        directions around the traversal. `note_before` is _deepening(g) snapshotted BEFORE the traversal:
-        it catches a project that was shallow when the traversal read it even if a deep pass has since
-        landed (a conservative, still-correct note). If that was clean -- every project looked deep -- we
-        re-check AFTER the traversal too, because a concurrent resync could have downgraded a project to
-        "fast" between the snapshot and the traversal, and we'd otherwise hand back a shallow result with
-        no warning. The re-check costs one extra (cheap, Project-only) read, and only in the steady
-        all-deep state; while anything is still deepening, note_before already carries the note."""
-        note = note_before if note_before is not None else _deepening(g)
-        if note is not None:
+    def _deepening(g) -> dict | None:
+        return _deepening_note(_fast_projects(g))
+
+    def _scoped_note(g, entity_ids, projects_before):
+        """The deepening note for a result made of `entity_ids`, closing the TOCTOU in BOTH directions
+        around the read: `projects_before` (_fast_projects snapshotted BEFORE it, or None) keeps a
+        project that was shallow when the read saw it even if its deep pass has since landed. Only when
+        that snapshot leaves the result clean do we re-check AFTER, to catch a project a concurrent
+        resync downgraded to "fast" mid-read -- so the extra Project read is paid only in the steady
+        all-deep state, as before #967. Each snapshot is scoped to the projects that own a result id (issue #967: a fast ts://repo must not annotate a go://repo
+        answer). A project owns its own id and every id under it -- `/`, `::` or `.` follows the
+        Project id (csharp://Sln/Lib/..., cpp://p.func.main() in the global namespace); a dotted sibling
+        name (csharp://Sln/Foo.Tests) can over-match csharp://Sln/Foo, which only errs toward warning,
+        the pre-#967 behaviour. A result with no language-qualified ids can't be scoped, so it keeps
+        every fast project."""
+        # a synthesized id embeds the id it was built from (a route endpoint embeds its handler's),
+        # so every embedded id counts toward ownership too
+        ids = {node_id[m.start():] for node_id in entity_ids for m in _ID_START.finditer(node_id)}
+
+        def owning(projects: dict) -> dict:
+            if not ids:
+                return projects
+            return {pid: row for pid, row in projects.items()
+                    if any(key == pid or key.startswith((pid + "/", pid + "::", pid + ".")) for key in ids)}
+
+        scoped = owning(projects_before) if projects_before else {}
+        return _deepening_note(scoped or owning(_fast_projects(g)))
+
+    def _attach_deepening(g, out: dict, projects_before) -> dict:
+        """Attach the scoped deepening note (see _scoped_note) to a call-resolution-dependent result."""
+        if (note := _scoped_note(g, _result_ids(out), projects_before)) is not None:
             out["deepening"] = note
         return out
 
@@ -239,7 +284,7 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
             pool, total = compact.resolve_hits(g, ref, prefer_callable=prefer_callable)
         except compact.SymbolNotFound as e:
             raise ValueError(f"{e} (graph {gname!r})") from None
-        if len(pool) == 1:
+        if len(pool) == 1 and not gq.lookup_truncated(total):
             return pool[0].id, None
         return None, {
             "graph": gname, "ambiguous": ref, "matches": total,
@@ -250,13 +295,14 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
             "hint": "call again with one candidate's id or qualified_name",
         }
 
-    def _text(g, note_before: dict | None, fn, *args, **kwargs) -> str:
+    def _text(g, projects_before, fn, *args, **kwargs) -> str:
         """A compact-text answer, with the deepening note (see _attach_deepening) as a last line."""
         try:
-            text = fn(*args, **kwargs)
+            with compact.collect_hit_ids() as hit_ids:
+                text = fn(*args, **kwargs)
         except compact.SymbolNotFound as e:
             raise ValueError(str(e)) from None
-        note = note_before if note_before is not None else _deepening(g)
+        note = _scoped_note(g, hit_ids, projects_before)
         if note is not None:
             text += (f"\nnote: {', '.join(note['projects'])} still at 'fast' depth -- calls through dynamic "
                      "dispatch may be missing until the deep pass lands; re-query to confirm.")
@@ -312,7 +358,7 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
     def auryn_status(graph: str | None = None) -> dict[str, Any]:
         """Does the graph have data? Node counts and the indexed `projects`. Only needed if a query comes back empty."""
         g, gname = _read_graph(graph)
-        deepening = _deepening(g)  # snapshot before the read, so a deep pass landing mid-call keeps the note
+        deepening = _fast_projects(g)  # snapshot before the read, so a deep pass landing mid-call keeps the note
         status = gq.graph_status(g)
         out = {"graph": gname, **status}
         if not status.get("has_data"):
@@ -392,7 +438,9 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         """Find symbols by name (substring; exact names first), optionally by `kind` (Function, Method, Class, ...). Text: `L<line>  name(signature)` under each file; `format="json"` adds ids and line ranges. For meaning, use search_code."""
         g, gname = _read_graph(graph)
         if _check_format(format):
-            return _json({"graph": gname, "name": name, "kind": kind, "results": gq.locate_nodes(g, kind, name, limit)})
+            results, capped = gq.locate_nodes(g, kind, name, limit, include_tests=include_tests)
+            hint = {"hint": gq.LOCATE_CAPPED_HINT} if capped else {}
+            return _json({"graph": gname, "name": name, "kind": kind, "results": results, **hint})
         return _text(g, None, compact.locate, g, name, kind, limit, include_tests=include_tests, budget=budget)
 
     @tool(read_only, "read")
@@ -402,9 +450,24 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         writer = GraphWriter(g)
         rp = ("name", "qualified_name", "doc", "source")
         mode = (mode or "hybrid").lower()
+        lexical_hint = None
         try:
             if mode == "lexical":
-                hits = writer.fulltext_search(query, k, return_properties=rp)
+                search_error = None
+                try:
+                    hits = writer.fulltext_search(query, k, return_properties=rp, raise_on_error=True)
+                except ResponseError as error:
+                    hits = []
+                    search_error = error
+                # Only a miss pays for the status read: no rows can mean no index or one still building.
+                if not hits:
+                    status = writer.fulltext_index_status()
+                    if status is None:
+                        lexical_hint = "no lexical index -- re-run index_repository(), or use locate()."
+                    elif status != "OPERATIONAL":
+                        lexical_hint = "lexical index still building -- retry shortly, or use locate()."
+                    elif search_error is not None:
+                        raise search_error
             elif mode == "semantic":
                 hits = writer.knn_search(_cached_embedder().embed_query(query), k, return_properties=rp)
             else:  # hybrid (default) -- degrades to lexical/vector internally if one ranker is down
@@ -415,9 +478,10 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
                     embedder = None
                 hits = hybrid_search(writer, embedder, query, k, return_properties=rp)
         except Exception as e:  # e.g. semantic mode with the model unavailable -> degrade, don't crash
+            fallback = "Try locate()." if mode == "lexical" else "Try mode='lexical', or locate()."
             return {
                 "graph": gname, "query": query, "mode": mode, "results": [],
-                "hint": f"search unavailable: {type(e).__name__}: {e}. Try mode='lexical', or locate().",
+                "hint": f"search unavailable: {type(e).__name__}: {e}. {fallback}",
             }
         results = [
             {
@@ -429,10 +493,13 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         ]
         out = {"graph": gname, "query": query, "mode": mode, "results": results}
         if not results:
-            out["hint"] = (
-                "no results -- build the index with `auryn embed` (hybrid/semantic need it), "
-                "or fall back to locate()."
-            )
+            if mode == "lexical":
+                out["hint"] = lexical_hint or "no keyword matches -- try other keywords, or locate() a known name."
+            else:
+                out["hint"] = (
+                    "no results -- build the index with `auryn embed` (hybrid/semantic need it), "
+                    "or fall back to locate()."
+                )
         return out
 
     @tool(read_only, "read")
@@ -447,7 +514,7 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
     def ask(query: str, budget: int = compact.DEFAULT_BUDGET, graph: str | None = None) -> str:
         """One call for a structural question, in plain words or a symbol: "who calls parse_config", "what does Foo.run call", "what breaks if save_user changes", "which endpoints reach run_completion", "path from a to b", "trace POST /graphs/{id}". Compact text capped at `budget` tokens, with call-site lines and code."""
         g, _gname = _read_graph(graph)
-        return _text(g, _deepening(g), ask_mod.ask, g, query, budget)
+        return _text(g, _fast_projects(g), ask_mod.ask, g, query, budget)
 
     @tool(read_only, "read")
     def path_between(
@@ -460,7 +527,7 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
     ) -> dict[str, Any]:
         """The connecting path between TWO specific nodes (ids or names): does X reach Y, and how. Edge-agnostic by default; `edge_types=['CALLS']` restricts to a call chain, `directed=false` ignores direction. For the SET of things connected to ONE node, use related."""
         g, gname = _read_graph(graph)
-        deepening = _deepening(g)  # snapshot before the traversal (see _attach_deepening)
+        deepening = _fast_projects(g)  # snapshot before the traversal (see _attach_deepening)
         ids = []
         for ref in (from_id, to_id):
             node, ambiguous = _node_ref(g, gname, ref, prefer_callable=False)
@@ -484,7 +551,7 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
     ) -> dict[str, Any]:
         """The SET of nodes connected to ONE node (id or name) -- the general traversal that covers callers/callees, subtypes/supertypes and change-impact. `direction`: "in" = nodes pointing AT it (callers, subtypes, what-breaks-if-it-changes); "out" = nodes it points at (callees, supertypes). `edge_types` blank = ANY edge; ["CALLS"] = calls, ["EXTENDS","IMPLEMENTS"] = type hierarchy. Raise `max_depth` for TRANSITIVE (e.g. all subtypes). Returns minimal records -- hydrate ids with get_entities."""
         g, gname = _read_graph(graph)
-        deepening = _deepening(g)  # snapshot before the traversal (see _attach_deepening)
+        deepening = _fast_projects(g)  # snapshot before the traversal (see _attach_deepening)
         node_id, ambiguous = _node_ref(g, gname, node_id, prefer_callable=False)
         if ambiguous:
             return ambiguous
@@ -539,14 +606,13 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         Network + disk read; nothing is written to the graph."""
         from auryn.core.app_config import get_repo
         from auryn.core.osv import query_vulns
-        from auryn.core.project import default_graph_name
+        from auryn.core.project import repo_graph_name
         from auryn.core.reachable_cves import reachable_cves as _reachable
         from auryn.core.sbom import read_sbom
 
         root = str(resolve_project_root(path))
         if graph is None:  # derive the graph from the SBOM's tree, as the CLI does -- never the session default
-            reg = get_repo(root)
-            graph = reg.graph_name if reg and reg.graph_name else default_graph_name(root)
+            graph = repo_graph_name(get_repo(root), root)
         g, gname = _read_graph(graph)
         errors: list[str] = []  # anything that makes the scan INCOMPLETE: bad manifests, OSV failures
         deps = read_sbom(root, errors=errors)
