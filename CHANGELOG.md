@@ -197,6 +197,7 @@ All notable changes to Auryn are documented here. The format is based on
   `mcp__auryn__*` after `auryn install` and `mcp__plugin_auryn_auryn__*` from the plugin.
 
 ### Fixed
+- **A trace of ORM-backed code names its tables.** `trace_entrypoint` (behind `ask`'s trace answers) collected tables only from `READS`/`WRITES` edges, so SQLAlchemy code that builds `Order` and `Payment` rows reported none. It now returns `tables_mapped`: every table an ORM model in the call closure maps to (constructed, or one of its methods called). It is a separate list because `MAPS_TO` says which table a model stands for, not whether the code reads or writes it.
 - **No false "schema changed" warning on a fresh machine.** A shared graph now carries the
   schema version it was built under, and an ingest warns only when *that graph* is older,
   naming it. Before, the check used the machine's own stamp, so every fresh CI runner warned
