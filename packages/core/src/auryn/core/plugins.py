@@ -104,7 +104,7 @@ def _install_command(*args: str) -> list[str]:
         if sys.prefix == sys.base_prefix:  # system/global interpreter, not a virtualenv
             cmd.append("--system")
         return [*cmd, *args]
-    return [sys.executable, "-m", "pip", "install", *args]
+    return [sys.executable, "-P", "-m", "pip", "install", *args]  # -P: see auryn/__main__.py
 
 
 def install_plugin(package: str, label: str = "plugin") -> bool:

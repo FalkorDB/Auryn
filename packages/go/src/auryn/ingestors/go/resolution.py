@@ -498,7 +498,8 @@ def _emit_type(t: _Type, project_id: str) -> Iterator[GraphNode | GraphEdge]:
         ptypes = [p.type for p in m.parameters]
         mid = ids.method_id(t.type_id, m.name, ptypes)
         mprops: dict = {
-            "name": m.name, "kind": "INTERFACE_METHOD", "is_exported": _exported(m.name),
+            "name": m.name, "qualified_name": _qualified(t.pkg_name, t.name, m.name),
+            "kind": "INTERFACE_METHOD", "is_exported": _exported(m.name),
             "receiver": None, "return_type": m.return_type or None,
             "source": "", "doc": m.doc, "line_start": m.line_start, "line_end": m.line_end,
         }
@@ -511,10 +512,17 @@ def _emit_type(t: _Type, project_id: str) -> Iterator[GraphNode | GraphEdge]:
             yield from _emit_parameter(mid, p, i)
 
 
+def _qualified(pkg_name: str, *names: str) -> str:
+    """The name Go code writes for a package member: `mfs.NewRoot`, `mfs.Root.Flush` (the `package`
+    clause name, as for types). It lets a `pkg.Func` / `pkg.Type.Method` lookup hit the exact
+    qualified-name tier of core's find_symbol; two packages sharing a clause name stay ambiguous."""
+    return ".".join((pkg_name, *names) if pkg_name else names)
+
+
 def _type_props(t: _Type) -> dict:
     props: dict = {
         "name": t.name,
-        "qualified_name": f"{t.pkg_name}.{t.name}" if t.pkg_name else t.name,
+        "qualified_name": _qualified(t.pkg_name, t.name),
         "is_exported": _exported(t.name),
         "type_parameters": list(t.raw.type_parameters),
         "source": t.raw.source,
@@ -533,7 +541,8 @@ def _emit_func(f: _Func, project_id: str) -> Iterator[GraphNode | GraphEdge]:
     if f.label == "Function":
         pid = ids.package_id(project_id, f.pkg_dir)
         props: dict = {
-            "name": rfn.name, "kind": "FUNCTION", "is_exported": _exported(rfn.name),
+            "name": rfn.name, "qualified_name": _qualified(f.pkg_name, rfn.name),
+            "kind": "FUNCTION", "is_exported": _exported(rfn.name),
             "return_type": rfn.return_type or None, "source": rfn.source, "doc": rfn.doc,
             "line_start": rfn.line_start, "line_end": rfn.line_end,
         }
@@ -544,7 +553,8 @@ def _emit_func(f: _Func, project_id: str) -> Iterator[GraphNode | GraphEdge]:
     else:
         recv = rfn.receiver
         props = {
-            "name": rfn.name, "kind": "METHOD", "is_exported": _exported(rfn.name),
+            "name": rfn.name, "qualified_name": _qualified(f.owner.pkg_name, f.owner.name, rfn.name),
+            "kind": "METHOD", "is_exported": _exported(rfn.name),
             "receiver": recv.name or None, "receiver_type": recv.type_name,
             "is_pointer_receiver": recv.is_pointer, "return_type": rfn.return_type or None,
             "source": rfn.source, "doc": rfn.doc,
