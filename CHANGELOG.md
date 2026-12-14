@@ -201,6 +201,16 @@ All notable changes to Auryn are documented here. The format is based on
   `mcp__auryn__*` after `auryn install` and `mcp__plugin_auryn_auryn__*` from the plugin.
 
 ### Fixed
+- **Git resync hooks keep working after the Python that installed them is gone (#874).** The hook
+  ran the interpreter recorded at ingest. Under the Claude Code plugin's uvx launcher that is a uv
+  cache path, so after a cache clean or a reinstall every commit's resync failed, and its output
+  went to /dev/null. The hook now falls back to `auryn` on PATH when the recorded interpreter is
+  missing, and a failed resync is appended to `resync.log` under Auryn's run directory. `auryn mcp`
+  also re-points the hooks of commit-triggered repos to its own interpreter on start, in the
+  background; the user's own hook lines are kept. Hooks are now written through a temp file
+  renamed over them, so two servers starting together can't drop those lines. A hook holding a second Auryn block (an older one, or a
+  duplicate) is rewritten to one, and the refresh never sweeps the shared hooks a registered sibling
+  worktree still runs.
 - **Go: a call on a typed package-level var gets its CALLS edge.** `client.Do(req)` on `var client *http.Client` (or `nc.Publish(...)` on `var nc *nats.Conn`, `store.Put()` on `var store *Store`) got no edge, not even an `extern://go/...` placeholder. The fast pass now types a receiver by the explicitly typed package vars of the function's own file (a sibling file's var is not used, so an incremental resync resolves exactly as a full ingest). A local, a named result, a nested-function parameter or a local type of the same name shadows the var; the var shadows a same-named receiver field.
 - **Go: a call into a versioned module (`chi/v5`, `yaml.v3`, `go-redis/v9`, `nats.go`) gets its CALLS edge.** A non-aliased import was keyed only by its last path segment (`v5`), but Go code writes the package name (`chi.NewRouter()`), so the call got no `extern://go/...` placeholder and no cross-repo linkage. The import is now also keyed by the name Go tooling assumes (goimports' rule), a weaker key than an alias, a last segment, or the real clause name of an imported project package. A local value that shadows an import's name (`yaml := load(); yaml.Decode()`) is no longer dispatched as a package call.
 - **`coverage collect` records import-time coverage again when the project's pytest addopts turn on pytest-xdist** (`-n auto --dist loadgroup`, as Auryn's own do). The pass that records what each test module's import runs left that distribution on, so pytest-cov set up for workers that never started and recorded nothing: code run at import counted for every test. Tests were never missed, but a change to such code selected more tests than needed.

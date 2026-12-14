@@ -17,6 +17,13 @@ What we leave alone, rather than risk breaking a hook that isn't ours:
     manager's own file);
   * an existing hook's file mode (a hook the user disabled stays disabled) and line endings.
 Earlier versions wrote into all of these, so skipping one also takes an old block back out of it.
+
+The block names the interpreter that installed it, which can go away under it -- a deleted venv,
+a cleaned uv cache (the `uvx` launcher runs from one), a new `uvx` pin -- while the hook stays.
+So the block falls back to the `auryn` on PATH when that interpreter is gone, logs a failed run
+to the resync log (it runs in the background, where a failure is otherwise never seen), and
+`refresh` re-points a hook at a newer interpreter -- the MCP server calls it on start (see
+lifecycle.refresh_resync_hooks).
 """
 
 from __future__ import annotations
@@ -25,7 +32,10 @@ import contextlib
 import os
 import shlex
 import subprocess
+import tempfile
 from pathlib import Path
+
+from auryn.core.home import resync_log_path
 
 HOOKS = ("post-commit", "post-checkout", "post-merge", "post-rewrite")
 _BEGIN = "# >>> auryn resync >>>"
@@ -56,9 +66,30 @@ def hooks_dir(local_dir) -> Path:
 
 def _block(sync_cmd: list[str]) -> str:
     # Backgrounded from a subshell: the job is then no child of the hook's own shell, so a `wait`
-    # in the user's body -- which the block sits ahead of -- returns without it.
-    line = " ".join(shlex.quote(c) for c in sync_cmd)
-    return f"{_BEGIN}\n({line} >/dev/null 2>&1 &)\n{_END}\n"
+    # in the user's body -- which the block sits ahead of -- returns without it. Its stdio is
+    # detached from the hook's, so neither git nor whatever reads git's output (an IDE) waits for
+    # the sync either. Its output is kept only on failure.
+    run = " ".join(shlex.quote(c) for c in sync_cmd)
+    m = sync_cmd.index("-m") if "-m" in sync_cmd else -1
+    # `<python> [-P ...] -m auryn ...`: see the module docstring
+    if m >= 1 and sync_cmd[m + 1:m + 2] == ["auryn"] and len(sync_cmd) > m + 2 \
+            and all(a.startswith("-") for a in sync_cmd[1:m]):
+        rest = " ".join(shlex.quote(c) for c in sync_cmd[m + 2:])
+        run = f"if [ -x {shlex.quote(sync_cmd[0])} ]; then {run}; else auryn {rest}; fi"
+    log = resync_log_path()
+    # Named in the comment only when it can't end the comment: a newline in AURYN_HOME would make
+    # the rest of the path a line of the hook.
+    shown = str(log) if str(log).isprintable() else "the resync log"
+    return (
+        f"{_BEGIN}\n"
+        f"# Resyncs Auryn's graph in the background; a failed run is logged to {shown}\n"
+        f"({{ out=$({run} 2>&1) || {{\n"
+        f"  rc=$?; mkdir -p {shlex.quote(str(log.parent))}\n"
+        f"  printf '%s %s in %s: exit %s\\n%s\\n' \"$(date '+%Y-%m-%d %H:%M:%S')\" \"${{0##*/}}\" \"$PWD\""
+        f" \"$rc\" \"$out\" >>{shlex.quote(str(log))}\n"
+        f"}}; }} </dev/null >/dev/null 2>&1 &)\n"
+        f"{_END}\n"
+    )
 
 
 def _strip_block(text: str) -> str:
@@ -142,14 +173,44 @@ def _is_shell(text: str) -> bool:
     return bool(words) and Path(words[0]).name in _SHELLS
 
 
-def install(local_dir, sync_cmd: list[str]) -> list[str]:
+def _write(path: Path, text: str, new_mode: int | None = None) -> None:
+    """Write a hook's whole text in one step -- a temp file beside it, renamed over it -- keeping
+    its mode (`new_mode` for a hook that doesn't exist yet, set before it appears, so a concurrent
+    install never copies a half-made file's mode). Two MCP servers that start together both refresh
+    a stale hook (see lifecycle.refresh_resync_hooks): rewritten in place, it is empty for a moment,
+    and the other one, reading it then, would write it back without the user's lines. A hook that
+    is a symlink, that we may not write, or whose directory we may not write (no temp file can go
+    beside it) is written in place as before: a rename would replace the link, get round the file's
+    read-only mode, or fail."""
+    if (path.is_symlink() or (path.exists() and not os.access(path, os.W_OK))
+            or (path.exists() and not os.access(path.parent, os.W_OK))):
+        path.write_text(text, newline="")
+        return
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".auryn")
+    try:
+        with os.fdopen(fd, "w", newline="") as f:
+            f.write(text)
+        if path.exists():
+            os.chmod(tmp, path.stat().st_mode & 0o7777)
+        elif new_mode is not None:
+            os.chmod(tmp, new_mode)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def install(local_dir, sync_cmd: list[str], keep=()) -> list[str]:
     """Add (or refresh) our resync block in every hook, preserving any existing hook body.
     Returns the hooks that will now run it -- empty when the hooks directory isn't the repo's own,
     and short of HOOKS when an existing hook isn't a shell script, is a symlink or is disabled
-    (see the module docstring)."""
+    (see the module docstring). In that case a block an earlier version put there is swept out,
+    except from the hooks directories in `keep` (another registered repo still runs them, as in
+    `uninstall`)."""
     if not owns_hooks_dir(local_dir):
         with contextlib.suppress(OSError, ValueError):  # best effort: the directory may not be ours to write
-            uninstall(local_dir)  # a block an earlier version put there
+            uninstall(local_dir, keep=keep)  # a block an earlier version put there
         return []
     d = hooks_dir(local_dir)
     d.mkdir(parents=True, exist_ok=True)
@@ -169,7 +230,7 @@ def install(local_dir, sync_cmd: list[str]) -> list[str]:
             base = _strip_block(text)
             if path.is_symlink() or not _is_shell(base):
                 if base != text:  # a block an earlier version put there
-                    path.write_text(base, newline="")
+                    _write(path, base)
                 continue
             if not base.strip():
                 base = "#!/bin/sh\n"  # it held only our block
@@ -177,12 +238,11 @@ def install(local_dir, sync_cmd: list[str]) -> list[str]:
             # otherwise end the hook before our (backgrounded) line. The file keeps its mode.
             # The block's lines are LF whatever the hook's: sh reads `(... &)\r` as a syntax error.
             head, _, body = base.partition("\n") if base.startswith("#!") else ("", "", base)
-            path.write_text((head + "\n" if head else "") + block + body, newline="")
+            _write(path, (head + "\n" if head else "") + block + body)
         elif path.is_symlink():  # a dangling link: its target isn't ours to create
             continue
         else:
-            path.write_text("#!/bin/sh\n" + block, newline="")  # LF on Windows too
-            path.chmod(0o755)
+            _write(path, "#!/bin/sh\n" + block, new_mode=0o755)  # LF on Windows too
         if os.access(path, os.X_OK):  # git skips a non-executable hook: the block is in, but inert
             wired.append(name)
     return [name for name in HOOKS if name in wired or aliases.get(name) in wired]
@@ -194,6 +254,29 @@ def _swept_dirs(local_dir) -> list[Path]:
     goes. Not a shared one."""
     current, own = hooks_dir(local_dir), _own_hooks_dir(local_dir)
     return [current] if own == current.resolve() or own.is_symlink() else [current, own]
+
+
+def _is_current(text: str, block: str) -> bool:
+    """Whether a hook's text carries exactly one block of ours, and that one is `block`: a second
+    one -- older, or a duplicate -- would run a second resync on every commit."""
+    return sum(ln.strip() == _BEGIN for ln in text.splitlines()) == 1 and block in text
+
+
+def refresh(local_dir, sync_cmd: list[str], keep=()) -> bool:
+    """Re-install our block when a hook carries one that isn't exactly the current block --
+    another command (typically another interpreter, from before an upgrade or a reinstall), or a
+    second block beside it. Returns whether it did. It re-points, it doesn't repair: while no
+    hook's block is stale it writes nothing, even to a hook that lost its block (removed by hand,
+    or overwritten by another tool). When one is stale it re-runs `install`, which wires every
+    hook it would on an ingest -- or, for a hooks directory that isn't the repo's own (where any
+    block of ours is stale), sweeps the block out, sparing the directories in `keep`."""
+    d = hooks_dir(local_dir)
+    ours = [t for t in (_read(d / n) for n in HOOKS if (d / n).is_file()) if t is not None and _has_begin(t)]
+    block = _block(sync_cmd)
+    if not ours or (owns_hooks_dir(local_dir) and all(_is_current(t, block) for t in ours)):
+        return False
+    install(local_dir, sync_cmd, keep=keep)
+    return True
 
 
 def swept_dirs(local_dir) -> list[Path]:

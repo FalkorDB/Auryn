@@ -83,6 +83,13 @@ def watcher_log_path() -> Path:
     return run_dir() / "watcher.log"
 
 
+def resync_log_path() -> Path:
+    """Where the git resync hooks (core/hooks.py) log a failed resync: the hook runs it in the
+    background, so its output would otherwise go nowhere. Appended to; a run that succeeds adds
+    nothing."""
+    return run_dir() / "resync.log"
+
+
 def holds_lock_file(lock_file, path: Path) -> bool:
     """Whether the open `lock_file` is still the file at `path` (same device and inode). A daemon's
     flock guards single-flight only while its file stays on disk: wiping AURYN_HOME under a live
