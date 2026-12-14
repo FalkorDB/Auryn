@@ -216,6 +216,17 @@ All notable changes to Auryn are documented here. The format is based on
   PostToolUse enrich hook (`search_nodes`) rank the same way: exact, then prefix, then substring.
 - **Go: a function or method is found by the name Go code writes (`mfs.NewRoot`, `mfs.Root.Flush`).** A Go function or method node had no `qualified_name` (types did), so `related(node_id="dspinner.New")` and `ask("who calls mfs.NewRoot")` matched nothing. Go functions and methods now carry `qualified_name` = `<package clause>.<name>` (methods `<package>.<Type>.<name>`), so the exact qualified-name lookup finds them; `Root.Flush` matches by suffix, two packages sharing a name stay ambiguous, and a bare name is unchanged. An existing Go graph gets the names as its files change (ingesting an unchanged repo again skips it, since its commit is already in the graph); to name them all at once, run `auryn forget --keep-registration` on the repo (same connection flags; it drops the repo's graph, embeddings included, but keeps its registration and filters), then `auryn sync` it.
 - **Embedding no longer holds a repo's sync lock (#910).** `auryn sync`, `auryn ingest dir`, the MCP `index_repository` tool and the deepen daemon's replay ran the post-ingest vector pass while holding the per-repo sync lock. That pass runs inline on an explicit `--host` and can take minutes, so a commit hook's or the save watcher's resync, or a follow-up `--deep` pass, waited for the whole embed (once deadlocking a deep pass behind a 24k-node embed). The vector pass now runs right after the lock is released (`ingest_directory(defer_embed=True)` + `embed_after_ingest`) -- or, with `--deep background`, as before only once that deep pass has finished writing; the lexical index is still built under the lock. Only the timing changes: the ingest keeps the caller's embed mode, so an explicit `--host` still keeps the git-info sync in-process and a queued deepen replay still embeds the nodes it changes.
+- **A removed HTTP call no longer stays in the graph after a resync.** Deleting an outbound call
+  (`fetch`, `$.get`, `requests.get`, `http.Get`, a C# `HttpClient` call) left its `CALLS_API` edge,
+  and the `INVOKES` edge the HTTP stitch builds from it, so `who_calls`/`impact_of` still crossed
+  into the handler. The full-recompute diff now owns `CALLS_API` edges into `extern://http/`, and the
+  TypeScript, Python and Go delta resyncs claim the same edges (one shared rule in core, so a GraphQL
+  operation's `CALLS_API`, which the GraphQL hook owns, is left to the hook). The HTTP stitch
+  also collects orphaned endpoints before it re-resolves, so an endpoint whose last caller is gone
+  is removed; an endpoint an Ingress routes to (with or without a backend) is kept, and a handler
+  that both declares a route and matches it by MVC convention keeps its declared edge. A delta resync
+  now checks that a placeholder or endpoint has no referrer in the same statement that deletes it, so
+  another repo's concurrent resync can't lose a reference it just added.
 - **The background deep pass keeps the dependency setting of the ingest that queued it.** The deepen
   daemon replays each request as a full ingest under its own environment, which it inherits from the
   ingest that started it. So `--include-deps` / `--no-include-deps` could be undone (or a plain
