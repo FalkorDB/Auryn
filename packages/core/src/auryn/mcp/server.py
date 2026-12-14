@@ -41,7 +41,7 @@ from auryn.core import hooks
 from auryn.core import ingest
 from auryn.core import lifecycle
 from auryn.core import usage
-from auryn.core.embeddings import get_embedder, hybrid_search
+from auryn.core.embeddings import configured_model, get_embedder, hybrid_search
 from auryn.core.graph_client import GraphWriter
 from auryn.core.project import resolve_project_root
 from auryn.core.sync_lock import sync_lock
@@ -164,9 +164,13 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
 
     def _cached_embedder():
         """The query embedder, loaded once per server process (the model load is expensive) and
-        reused across search_code calls. Construction is lazy (no model download until embed)."""
+        reused across search_code calls. It is built from the same setting indexing reads
+        (AURYN_EMBED_MODEL, see configured_model), so the query vector matches the stored ones when
+        the server runs with the setting the graph was embedded under. A graph records no model, so
+        a server started with a different setting still embeds queries with its own model.
+        Construction is lazy (no model download until embed)."""
         if "embedder" not in state:
-            state["embedder"] = get_embedder()
+            state["embedder"] = get_embedder(configured_model())
         return state["embedder"]
 
     def _result_ids(payload: Any) -> set[str]:
@@ -573,8 +577,9 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         diff: str | None = None,
         max_depth: int = 4,
         graph: str | None = None,
+        tests_per_symbol: int = 20,
     ) -> dict[str, Any]:
-        """Blast radius of a whole diff: a git range (`base`/`head`), raw `diff` text, or (omit all) the uncommitted changes. Returns changed symbols, callers, endpoints and tests reached."""
+        """Blast radius of a whole diff: a git range (`base`/`head`), raw `diff` text, or (omit all) the uncommitted changes. Returns changed symbols, callers, endpoints and tests reached. Measured covering tests are capped at `tests_per_symbol` ids per symbol (0 = every id)."""
         from auryn.core import impact as impact_mod
 
         g, gname = _read_graph(graph)
@@ -589,7 +594,10 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
             return {"graph": gname, "base": base, "head": head,
                     "changed_symbols": [], "impact": {"total_affected": 0},
                     "hint": "empty diff -- nothing changed in the given range."}
+        # a function the whole suite runs is covered by every test: cap the ids, keep the counts
         report = impact_mod.impact_of_diff(g, changed, max_depth=max_depth)
+        if tests_per_symbol > 0:
+            report = impact_mod.cap_measured_tests(report, per_symbol=tests_per_symbol)
         return {"graph": gname, "base": base, "head": head, **report}
 
     @tool(read_only, "read", title="Which dependency CVEs can my code reach?")

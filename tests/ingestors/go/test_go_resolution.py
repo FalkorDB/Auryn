@@ -301,6 +301,166 @@ def test_external_method_call_via_typed_param():
     assert calls[("app.func.Use(io.Reader)", eid)] == {"resolution": "external", "lines": [3]}
 
 
+def _call_targets(edges, caller):
+    return {t for (f, t) in _edges(edges, "CALLS") if f == caller}
+
+
+def test_non_aliased_import_binds_the_package_name():
+    # Regression: a non-aliased import was keyed only by its LAST path segment, but Go code writes the
+    # package name, so `chi.NewRouter()` under `import "github.com/go-chi/chi/v5"` (keyed `v5`) got no
+    # placeholder. Same for every major-versioned module, a gopkg.in `.vN` path, and a `nats.go` /
+    # `go-redis` style repo name. The placeholder stays keyed by the FULL import path (ADR 0004).
+    nodes, edges = _resolve({
+        "app/main.go": (
+            "package app\n"
+            "import (\n"
+            '\t"github.com/go-chi/chi/v5"\n'
+            '\t"github.com/nats-io/nats.go"\n'
+            '\t"github.com/redis/go-redis/v9"\n'
+            '\t"gopkg.in/yaml.v3"\n'
+            ")\n"
+            "func Run() {\n"
+            "\tchi.NewRouter()\n"
+            '\tnats.Connect("nats://bus:4222")\n'
+            "\tredis.NewClient(nil)\n"
+            "\tyaml.Unmarshal(nil, nil)\n"
+            "}\n"
+        ),
+    })
+    expected = {
+        "extern://go/github.com/go-chi/chi/v5.NewRouter",
+        "extern://go/github.com/nats-io/nats.go.Connect",
+        "extern://go/github.com/redis/go-redis/v9.NewClient",
+        "extern://go/gopkg.in/yaml.v3.Unmarshal",
+    }
+    assert _call_targets(edges, "app.func.Run()") == expected
+    for eid in expected:
+        ph = _node_by_id(nodes, eid)
+        assert ph.properties["origin"] == "external" and ph.properties["linkage_key"] == eid
+
+
+def test_versioned_import_types_a_method_call():
+    # The same binding names the type of a param, so a method call on it gets a Method placeholder.
+    nodes, edges = _resolve({
+        "app/db.go": (
+            "package app\n"
+            'import "github.com/jackc/pgx/v5"\n'
+            "func Ping(conn *pgx.Conn) { conn.Ping(nil) }\n"
+        ),
+    })
+    eid = "extern://go/github.com/jackc/pgx/v5.Conn.Ping"
+    assert _node_by_id(nodes, eid).label == "Method"
+    assert _call_targets(edges, "app.func.Ping(*pgx.Conn)") == {eid}
+
+
+def test_assumed_package_name_never_displaces_a_stronger_key():
+    # The assumed name is a guess (only the imported package's own clause is authoritative):
+    # `k8s.io/apimachinery/pkg/apis/meta/v1` declares `package v1`, so its last segment stays bound;
+    # the exact last segment of `.../api/meta` keeps `meta` over the `meta` guessed for `.../meta/v1`;
+    # an aliased import binds its alias only, and two imports guessing the same name bind neither.
+    _, edges = _resolve({
+        "app/main.go": (
+            "package app\n"
+            "import (\n"
+            '\t"k8s.io/apimachinery/pkg/api/meta"\n'
+            '\t"k8s.io/apimachinery/pkg/apis/meta/v1"\n'
+            '\trouter "github.com/go-chi/chi/v5"\n'
+            '\t"github.com/go-redis/redis/v8"\n'
+            '\t"github.com/redis/go-redis/v9"\n'
+            ")\n"
+            "func Run() {\n"
+            "\tv1.Now()\n"
+            "\tmeta.Accessor(nil)\n"
+            "\trouter.NewRouter()\n"
+            "\tchi.NewMux()\n"
+            "\tredis.NewClient(nil)\n"
+            "}\n"
+        ),
+    })
+    assert _call_targets(edges, "app.func.Run()") == {
+        "extern://go/k8s.io/apimachinery/pkg/apis/meta/v1.Now",
+        "extern://go/k8s.io/apimachinery/pkg/api/meta.Accessor",
+        "extern://go/github.com/go-chi/chi/v5.NewRouter",
+    }
+
+
+def test_incremental_resolution_binds_the_same_package_name():
+    # resolve_incremental re-parses only the emit file and seeds the rest from the graph, which carries
+    # no import data (read_go_index), so the binding comes from the emit file alone and must name the
+    # same placeholder the full pass does.
+    files = {
+        "model/store.go": "package model\nfunc New() int { return 0 }\n",
+        "app/main.go": (
+            "package app\n"
+            "import (\n"
+            '\t"model"\n'
+            '\t"github.com/go-chi/chi/v5"\n'
+            ")\n"
+            "func Run() { chi.NewRouter(); model.New() }\n"
+        ),
+    }
+    raws = {path: parse_source(src.encode(), path) for path, src in files.items()}
+    nodes, full = _resolve(files)
+    new_id = _by_name(nodes, "Function", "New").key["id"]
+    seed = resolution.GoGraphIndex(project_import_paths={"model"}, func_by_name={"New": [(new_id, "model")]})
+    incremental = [i for i in resolution.resolve_incremental([raws["app/main.go"]], _PROJ, seed)
+                   if type(i).__name__ == "GraphEdge"]
+    expected = {"extern://go/github.com/go-chi/chi/v5.NewRouter", "model.func.New()"}
+    assert _call_targets(incremental, "app.func.Run()") == _call_targets(full, "app.func.Run()") == expected
+
+
+def test_project_clause_name_beats_an_assumed_external_name():
+    # CodeRabbit #822: project dir `types` declares `package meta`; the file also imports
+    # `k8s.io/.../meta/v1` (which declares `package v1`, but is ASSUMED to bind `meta`). The project
+    # package's clause name is authoritative, so `meta.Accessor` is the project function -- never an
+    # external `.../meta/v1.Accessor` placeholder. Full and incremental (graph-seeded clause) agree.
+    files = {
+        "types/meta.go": "package meta\nfunc Accessor(x int) int { return x }\n",
+        "app/main.go": (
+            "package app\n"
+            "import (\n"
+            '\t"types"\n'
+            '\t"k8s.io/apimachinery/pkg/apis/meta/v1"\n'
+            ")\n"
+            "func Run() { meta.Accessor(0); v1.Now() }\n"
+        ),
+    }
+    raws = {path: parse_source(src.encode(), path) for path, src in files.items()}
+    nodes, full = _resolve(files)
+    acc_id = _by_name(nodes, "Function", "Accessor").key["id"]
+    expected = {"types.func.Accessor(int)", "extern://go/k8s.io/apimachinery/pkg/apis/meta/v1.Now"}
+    assert _call_targets(full, "app.func.Run()") == expected
+    seed = resolution.GoGraphIndex(project_import_paths={"types"}, clause_by_import_path={"types": "meta"},
+                                   func_by_name={"Accessor": [(acc_id, "types")]})
+    incremental = [i for i in resolution.resolve_incremental([raws["app/main.go"]], _PROJ, seed)
+                   if type(i).__name__ == "GraphEdge"]
+    assert _call_targets(incremental, "app.func.Run()") == expected
+
+
+def test_a_local_value_shadowing_an_import_is_not_a_package_call():
+    # CodeRabbit #822: `yaml := load()` shadows `import "gopkg.in/yaml.v3"`, so `yaml.Decode()` is a
+    # method on the local value, never `extern://go/gopkg.in/yaml.v3.Decode` (nor `encoding/json`
+    # for the last-segment key). Function-wide shadowing is conservative: no edge rather than a wrong one.
+    _, edges = _resolve({
+        "app/a.go": (
+            "package app\n"
+            "import (\n"
+            '\t"encoding/json"\n'
+            '\t"gopkg.in/yaml.v3"\n'
+            ")\n"
+            "type D struct{}\n"
+            "func load() D { return D{} }\n"
+            "func Run() { yaml := load(); yaml.Decode() }\n"
+            "func Each(xs []D) { for _, json := range xs { json.Marshal() } }\n"
+            "func Keep() { yaml.Unmarshal(nil, nil); json.Marshal(nil) }\n"
+        ),
+    })
+    assert _call_targets(edges, "app.func.Run()") == {"app.func.load()"}
+    assert _call_targets(edges, "app.func.Each([]D)") == set()
+    assert _call_targets(edges, "app.func.Keep()") == {
+        "extern://go/gopkg.in/yaml.v3.Unmarshal", "extern://go/encoding/json.Marshal"}
+
+
 def test_real_callables_carry_linkage_key():
     nodes, _ = _resolve({
         "model/store.go": (
