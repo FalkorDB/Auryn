@@ -9,6 +9,6 @@ from __future__ import annotations
 from auryn.core.registry import GraphEnrichment, register_graph_enrichment
 from auryn.ingestors.docker.stitch import run as _run
 
-register_graph_enrichment(GraphEnrichment(name="deploy", run=_run))
+register_graph_enrichment(GraphEnrichment(name="deploy", run=_run, pure=True))
 
 __all__ = ["_run"]

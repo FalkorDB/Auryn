@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import posixpath
 
-from auryn.core.graph_client import GraphWriter
+from auryn.core.graph_client import GraphWriter, ro_rows_chunked
 from auryn.core.graph_model import GraphNode
 from auryn.core.incremental_scoped import ChangeSet, ScopedSpec, incremental_sync
 from auryn.ingestors.typescript import ids, resolution
@@ -28,7 +28,7 @@ from auryn.ingestors.typescript.schema import NODE_SCHEMAS
 __all__ = ["ChangeSet", "TS_SPEC", "read_graph_index"]
 
 _CONTAINMENT_RELS = (
-    "HAS_MODULE", "HAS_CLASS", "HAS_INTERFACE", "HAS_ENUM", "HAS_TYPE_ALIAS",
+    "HAS_MODULE", "HAS_TYPE",
     "HAS_FUNCTION", "HAS_METHOD", "HAS_PROPERTY", "HAS_PARAMETER", "HAS_ENUM_MEMBER",
 )
 _SYMBOL_REF_RELS = ("CALLS", "EXTENDS", "IMPLEMENTS", "RETURNS", "REFERENCES")
@@ -53,17 +53,34 @@ def _ts_project_node(project_name, repo_uri, proj_id, target_sha, ref) -> GraphN
 
 def _ts_referenced_names(rf) -> set[str]:
     """A generous superset of the simple names a file references cross-file: call
-    names/receivers (+ `constructor` for `new X()`), heritage names, and every type ref.
-    Over-collecting is safe; the equivalence oracle catches any under-collection."""
+    names/receivers (+ `constructor` for `new X()`, `render` for a JSX element), heritage names,
+    module-scope calls, and every type ref. Over-collecting is safe; the equivalence oracle catches
+    any under-collection."""
     names: set[str] = set()
 
-    def callable_(c) -> None:
-        for call in c.calls:
+    def calls_(calls) -> None:
+        for call in calls:
             names.add(call.name)
             if call.receiver:
                 names.add(call.receiver)
             if getattr(call, "is_new", False):
                 names.add("constructor")
+            if getattr(call, "is_jsx", False):
+                names.add("render")
+            # Registered handler refs (`addService(desc, {m: handler})`) resolve cross-file: seeding the
+            # handler's simple name lets read_index load its id, so a re-emitted registrar binds a handler
+            # defined in another file (its Module's handler_registrations stores the resolved id). This
+            # seeds the symbol INDEX, not the affected-file closure (that walks edges, and the registration
+            # is a property, not an edge): a handler ADDED elsewhere that newly collides with this name does
+            # not re-emit an untouched registrar -- the standard "adding a symbol pulls no callers"
+            # limitation (ADR 0002-v2), shared by edge-based seams. A rename/move edits the registrar's own
+            # reference, so it is re-emitted; a delete leaves a dead id the stitch simply no-ops.
+            for _binding, hname in getattr(call, "handler_args", ()):
+                if hname:
+                    names.add(hname)
+
+    def callable_(c) -> None:
+        calls_(c.calls)
         names.update(c.return_type_refs)
         for p in c.params:
             names.update(p.type_refs)
@@ -85,6 +102,7 @@ def _ts_referenced_names(rf) -> set[str]:
             callable_(m)
     for ta in rf.type_aliases:
         names.update(ta.type_refs)
+    calls_(getattr(rf, "module_calls", []))
     return names
 
 
@@ -113,29 +131,35 @@ def read_graph_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], 
         return index
 
     for label in ("Class", "Interface", "Enum", "TypeAlias"):
-        for name, nid in writer.ro_query(
+        for name, nid in ro_rows_chunked(
+            writer,
             f"MATCH (t:{label}) WHERE t.id >= $lo AND t.id < $hi AND t.name IN $names RETURN t.name, t.id",
             {"lo": lo, "hi": hi, "names": name_list},
-        ).result_set:
+            "names",
+        ):
             if not excluded(nid):
                 index.types.append((name, label, nid))
                 if label == "Class":
                     index.classes.append((name, nid))
 
-    for name, nid in writer.ro_query(
+    for name, nid in ro_rows_chunked(
+        writer,
         "MATCH (f:Function) WHERE f.id >= $lo AND f.id < $hi AND f.name IN $names RETURN f.name, f.id",
         {"lo": lo, "hi": hi, "names": name_list},
-    ).result_set:
+        "names",
+    ):
         if not excluded(nid):
             index.functions.append((name, nid))
 
     # methods_of_class / method_index cover CLASS methods only (interface methods aren't call
     # targets) -- exactly what _build_scope collects -- so read them via Class-[:HAS_METHOD].
-    for cid, mname, mid in writer.ro_query(
+    for cid, mname, mid in ro_rows_chunked(
+        writer,
         "MATCH (c:Class)-[:HAS_METHOD]->(m:Method) WHERE c.id >= $lo AND c.id < $hi AND m.name IN $names "
         "RETURN c.id, m.name, m.id",
         {"lo": lo, "hi": hi, "names": name_list},
-    ).result_set:
+        "names",
+    ):
         if not excluded(cid):
             index.methods.append((cid, mname, mid))
     return index
@@ -155,7 +179,11 @@ def _ts_is_broken(rf) -> bool:
     ``has_error`` files). A total parse failure (no symbols recovered) still preserves last-good."""
     if not rf.has_error:
         return False
-    return not (rf.functions or rf.classes or rf.interfaces or rf.type_aliases or rf.enums)
+    # module_calls count as recovered content too: test files and entry points often have ONLY
+    # module-scope code, and valid TS can still set has_error (e.g. Vitest's
+    # `await importOriginal<typeof import('./x')>()`) -- without this, incremental kept such a
+    # file's last-good subgraph while a full ingest emitted it (incremental != full, PR #854 review).
+    return not (rf.functions or rf.classes or rf.interfaces or rf.type_aliases or rf.enums or rf.module_calls)
 
 
 TS_SPEC = ScopedSpec(

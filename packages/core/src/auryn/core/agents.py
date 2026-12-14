@@ -22,7 +22,9 @@ without the real agent installed or its real config touched.
 
 from __future__ import annotations
 
+import contextlib
 import json
+import logging
 import os
 import shutil
 import subprocess
@@ -32,6 +34,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from auryn.core.app_config import AgentRegistration
+
+logger = logging.getLogger("auryn.agents")
 
 Runner = Callable[[list[str]], subprocess.CompletedProcess]
 
@@ -49,18 +53,85 @@ def _skill_source() -> Path:
     return Path(__file__).resolve().parent.parent / "assets" / "skills" / _SKILL_NAME
 
 
+def _remove_skill(dest: Path) -> None:
+    """Delete the files install copied into `dest` -- the bundled skill's own -- and then `dest`
+    itself if that leaves it empty. A file the user put in that folder is theirs, and stays.
+    Best-effort, like the rmtree it replaces: a file that can't be removed is left behind rather
+    than aborting the rest of uninstall."""
+    try:
+        if dest.is_symlink():  # the user pointed the skill at a folder of their own: none of it is ours
+            return
+    except OSError:  # a folder we cannot even look into is left as it is
+        return
+    src = _skill_source()
+    for item in sorted(src.rglob("*"), reverse=True):  # children before their directory
+        target = dest / item.relative_to(src)
+        with contextlib.suppress(OSError):  # gone already, not removable, or a dir holding the user's files
+            if target.is_dir() and not target.is_symlink():
+                target.rmdir()
+            else:
+                target.unlink()  # a file -- or a link the user put in its place: the link, never its target
+    with contextlib.suppress(OSError):
+        dest.rmdir()
+
+
 # ── Claude Code (CLI-based) ───────────────────────────────────────────────────
 class ClaudeCode:
-    """Claude Code integration via its `claude mcp` CLI."""
+    """Claude Code integration via its `claude mcp` CLI, plus two user-level hooks in
+    ~/.claude/settings.json, both silent outside indexed repos: SessionStart
+    (`auryn hook session-start`, core/session_hook.py) states the use-`ask`-first rule, and
+    PreToolUse (`auryn hook pre-tool-use`, core/nudge_hook.py) nudges once on the first search
+    that names a symbol or file in the graph."""
 
     name = "claude-code"
 
     def __init__(
-        self, run: Runner = _default_run, skills_dir: Path | None = None, config_path: Path | None = None
+        self, run: Runner = _default_run, skills_dir: Path | None = None, config_path: Path | None = None,
+        settings_path: Path | None = None,
     ) -> None:
         self._run = run
         self._skills_dir = skills_dir
         self._config_path = config_path
+        self._settings_path = settings_path
+
+    def _settings(self) -> Path:
+        if self._settings_path is not None:
+            return self._settings_path
+        env = os.environ.get("AURYN_CLAUDE_SETTINGS")  # test/override hook
+        if env:
+            return Path(env).expanduser()
+        # Honor CLAUDE_CONFIG_DIR so the hooks land in the SAME profile `claude mcp add` targeted:
+        # Claude Code reads user settings from $CLAUDE_CONFIG_DIR/settings.json when set, else
+        # ~/.claude/settings.json. Writing to the default profile when another is active would both
+        # miss the active profile and add hooks the user didn't intend to the default one.
+        cfg_dir = os.environ.get("CLAUDE_CONFIG_DIR")
+        base = Path(cfg_dir).expanduser() if cfg_dir else Path.home() / ".claude"
+        return base / "settings.json"
+
+    def _install_hook(self, server_command: list[str]) -> None:
+        """Merge our SessionStart + PreToolUse hooks into settings.json, keeping every other
+        setting. Best-effort: a settings file we can't parse is left alone (the MCP registration
+        still stands)."""
+        from auryn.core import session_hook
+
+        path = self._settings()
+        try:
+            data = _read_config(path)
+            _write_config(path, session_hook.add_to_settings(data, session_hook.hook_entries(server_command)))
+        except Exception as e:  # noqa: BLE001
+            logger.warning("Skipped the Claude Code session hooks (%s): %s", path, e)
+
+    def _remove_hook(self) -> None:
+        from auryn.core import session_hook
+
+        path = self._settings()
+        try:
+            data = _read_config(path)
+            if session_hook.remove_from_settings(data):
+                _write_config(path, data)
+        except (RuntimeError, OSError) as e:  # best-effort: a bad/unreadable/unwritable settings file
+            # must not break deregister after MCP + skill removal already ran
+            logger.warning("Skipped removing the Claude Code session hooks (%s): %s", path, e)
 
     def detect(self) -> bool:
         """Present iff the `claude` CLI is on PATH."""
@@ -132,16 +203,25 @@ class ClaudeCode:
         self._enable_always_load()  # surface the tools upfront, don't let them hide behind tool-search
 
         dest = self._skills_root() / _SKILL_NAME
+        if dest.is_symlink():
+            # The user pointed the skill at a folder of their own (see _remove_skill): a copy would
+            # go through the link and replace their files. The MCP server is registered regardless,
+            # and the hooks still install -- they're independent of the skill (install on both paths).
+            logger.warning("Kept your own skill at %s (a symlink); the bundled one was not copied", dest)
+            self._install_hook(server_command)
+            return AgentRegistration(name=self.name, scope="user", server_name=_SERVER_NAME)
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copytree(_skill_source(), dest, dirs_exist_ok=True)
+        self._install_hook(server_command)
         return AgentRegistration(name=self.name, scope="user", server_name=_SERVER_NAME, skill_path=str(dest))
 
     def deregister(self, reg: AgentRegistration) -> None:
-        """Reverse a register(): remove the MCP server and delete the installed skill. Best-effort
-        and idempotent -- a no-op if the user already removed either."""
+        """Reverse a register(): remove the MCP server, the installed skill and the session hooks.
+        Best-effort and idempotent -- a no-op if the user already removed any of them."""
         self._run(["claude", "mcp", "remove", "-s", reg.scope, reg.server_name])
         if reg.skill_path:
-            shutil.rmtree(reg.skill_path, ignore_errors=True)
+            _remove_skill(Path(reg.skill_path))
+        self._remove_hook()
 
 
 # ── OpenAI Codex (CLI-based) ──────────────────────────────────────────────────
@@ -177,18 +257,26 @@ class CodexCli:
 # ── File-config agents (Antigravity / Copilot / Cursor / Windsurf / Gemini CLI) ─
 def _read_config(path: Path) -> dict:
     """Parse an agent's MCP config, or {} if it doesn't exist yet. Raises if the file exists but
-    isn't valid JSON -- so we refuse to clobber a config we can't safely round-trip (e.g. a JSONC
-    file with comments) rather than silently wiping the user's other servers."""
+    isn't valid JSON, or isn't a JSON object -- so we refuse to clobber a config we can't safely
+    round-trip (e.g. a JSONC file with comments) rather than silently wiping the user's other
+    servers."""
     if not path.exists():
         return {}
-    text = path.read_text(encoding="utf-8")
+    try:
+        text = path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as e:
+        # not valid UTF-8 -> can't round-trip; same "refuse to clobber" contract as bad JSON. A
+        # RuntimeError (not the raw ValueError-subclass) so best-effort callers catch it uniformly.
+        raise RuntimeError(f"{path} is not valid UTF-8; refusing to overwrite it") from e
     if not text.strip():
         return {}
     try:
         data = json.loads(text)
     except ValueError as e:
         raise RuntimeError(f"{path} is not valid JSON (comments not supported); refusing to overwrite it") from e
-    return data if isinstance(data, dict) else {}
+    if not isinstance(data, dict):
+        raise RuntimeError(f"{path} is not a JSON object; refusing to overwrite it")
+    return data
 
 
 def _write_config(path: Path, data: dict) -> None:
@@ -244,8 +332,10 @@ class McpConfigAgent:
     def register(self, server_command: list[str]) -> AgentRegistration:
         data = _read_config(self.config_path)
         servers = data.get(self.servers_key)
-        if not isinstance(servers, dict):
+        if servers is None:  # absent, or an explicit `null`: nothing there to preserve
             servers = data[self.servers_key] = {}
+        if not isinstance(servers, dict):  # some other shape: not ours to replace with an empty map
+            raise RuntimeError(f"{self.config_path}: `{self.servers_key}` is not an object; refusing to overwrite it")
         entry = {"command": server_command[0], "args": list(server_command[1:])}
         if self.entry_extra:
             entry = {**self.entry_extra, **entry}
@@ -333,31 +423,35 @@ def _agents_md_block(server_command: list[str]) -> str:
     cmd = " ".join(server_command)
     body = f"""## Auryn (MCP server: `{_SERVER_NAME}`)
 
-This repository can be indexed into a queryable **code graph** exposed by the `{_SERVER_NAME}` MCP
-server (start command: `{cmd}`). For any *structural* question about the codebase -- where a symbol
-is defined, who calls it / what it calls, the path between two symbols, or the blast radius of a
-change -- **query the code graph first** instead of grepping and reading whole files. One query
-returns the precise answer with node ids, at a fraction of the tokens.
+Repositories indexed by Auryn have a queryable **code graph** behind the `{_SERVER_NAME}` MCP server
+(start command: `{cmd}`). For a *structural* question -- who calls X, what X calls, what breaks if X
+changes, which endpoints reach X, the path between two symbols -- query the graph before grepping and
+reading files. Start with `locate(name=...)` (or `search_code(query=...)` by meaning) for a node id,
+then `related(id, direction, edge_types?)` for its callers/callees/sub- or supertypes, or
+`path_between(a, b)` for how two symbols connect; `get_entities([ids])` hydrates ids and `run_cypher`
+(after `get_schema`) answers aggregates.
 
-Typical flow: `auryn_status` -> `index_repository(path=".")` if it reports no data ->
-`locate(name=...)` to turn a symbol name into its id -> answer with the smallest tool that fits
-(`who_calls`, `callees`, `find_path`, `impact_of`, `trace_entrypoint`, `get_context`). Cite the
-node id the graph returns as your evidence.
+Each result carries its `file_path` and `L<line>` location: **cite that file:line directly**, and
+`get_entities([id])` hydrates the full source only when you need it -- so open a file only for lines
+the answer does not show. If a query returns nothing, `auryn_status` says whether the graph has data
+(`index_repository(path=".")` builds it).
 
 Agents that read this file but do not speak MCP (e.g. Aider) still benefit: prefer the graph's
 structural view over ad-hoc file spelunking when reasoning about the code."""
     return f"{_AGENTS_MD_BEGIN}\n{body}\n{_AGENTS_MD_END}"
 
 
-def _merge_md_section(text: str, block: str) -> str:
+def _merge_md_section(text: str | None, block: str) -> str:
     """Insert or replace our delimited block, preserving all surrounding text. Idempotent: a second
-    call replaces the previous block in place rather than appending a duplicate."""
+    call replaces the previous block in place rather than appending a duplicate. `text` is None
+    for a file that doesn't exist yet: only then does the result START with our block, which is
+    how deregister later tells a file we created from an (even empty) one that predated us."""
+    if text is None:
+        return block + "\n"
     if _AGENTS_MD_BEGIN in text and _AGENTS_MD_END in text:
         start = text.index(_AGENTS_MD_BEGIN)
         end = text.index(_AGENTS_MD_END) + len(_AGENTS_MD_END)
         return text[:start] + block + text[end:]
-    if not text.strip():
-        return block + "\n"
     return text.rstrip("\n") + "\n\n" + block + "\n"
 
 
@@ -395,9 +489,9 @@ class AgentsMdAgent:
         return self.detector() if self.detector is not None else True
 
     def register(self, server_command: list[str]) -> AgentRegistration:
-        text = self.path.read_text() if self.path.exists() else ""
+        text = self.path.read_text(encoding="utf-8") if self.path.exists() else None
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(_merge_md_section(text, _agents_md_block(server_command)))
+        self.path.write_text(_merge_md_section(text, _agents_md_block(server_command)), encoding="utf-8")
         return AgentRegistration(
             name=self.name, scope="user", server_name=self.server_name, config_path=str(self.path)
         )
@@ -406,19 +500,30 @@ class AgentsMdAgent:
         path = Path(reg.config_path) if reg.config_path else self.path
         if not path.exists():
             return
-        stripped = _strip_md_section(path.read_text())
-        if stripped.strip():
-            path.write_text(stripped.rstrip("\n") + "\n")
+        text = path.read_text(encoding="utf-8")
+        stripped = _strip_md_section(text)
+        # A byte-order mark an editor added since is not content: without this a file we created
+        # would be kept, holding nothing but the mark.
+        if stripped.lstrip("\ufeff").strip():
+            path.write_text(stripped.rstrip("\n") + "\n", encoding="utf-8")
+        elif text.lstrip("\ufeff").startswith(_AGENTS_MD_BEGIN):
+            # The file held only our section, from its first byte (we created it) -> remove it.
+            # An EMPTY file that an older version merged into looks the same -- that version kept
+            # nothing to tell the two apart -- and is removed too.
+            path.unlink()
         else:
-            path.unlink()  # file held only our section (we created it) -> remove it
+            path.write_text("", encoding="utf-8")  # an empty file that predated us (see _merge_md_section): still the user's
 
 
-def agents_md_adapter() -> AgentsMdAgent:
+def agents_md_adapter(enabled: bool = False) -> AgentsMdAgent:
     # Generic AGENTS.md target: the emerging cross-agent convention is a Markdown instructions file
-    # many tools read. Install is user-scoped, so we write a user-global ~/AGENTS.md. Detection is
-    # deliberately always-True: this is the agent-agnostic fallback, and merging an idempotent,
-    # delimited section into ~/AGENTS.md is harmless even if nothing reads it.
-    return AgentsMdAgent("agents-md", _home() / "AGENTS.md")
+    # many tools read. Install is user-scoped, so it would be a user-global ~/AGENTS.md -- which
+    # Claude Code (and others) load in EVERY repo under $HOME that lacks its own CLAUDE.md, telling
+    # agents to query a graph that usually doesn't exist for that repo, while repos that do have a
+    # CLAUDE.md never see it. So it's opt-in (`auryn install --agents-md`); Claude Code gets the
+    # graph-aware session hooks instead. The adapter is always listed so uninstall can still
+    # remove a block an earlier install wrote.
+    return AgentsMdAgent("agents-md", _home() / "AGENTS.md", detector=lambda: enabled)
 
 
 def aider_adapter() -> AgentsMdAgent:
@@ -431,8 +536,9 @@ def aider_adapter() -> AgentsMdAgent:
     return AgentsMdAgent("aider", _home() / "CONVENTIONS.md", detector=lambda: shutil.which("aider") is not None)
 
 
-def default_adapters() -> list:
-    """Every agent install/uninstall considers; only *detected* ones are actually registered."""
+def default_adapters(*, agents_md: bool = False) -> list:
+    """Every agent install/uninstall considers; only *detected* ones are actually registered.
+    `agents_md` opts into the generic ~/AGENTS.md block (off by default)."""
     return [
         ClaudeCode(),
         CodexCli(),
@@ -442,6 +548,6 @@ def default_adapters() -> list:
         windsurf_adapter(),
         gemini_cli_adapter(),
         vscode_adapter(),
-        agents_md_adapter(),
+        agents_md_adapter(agents_md),
         aider_adapter(),
     ]
