@@ -1,0 +1,7 @@
+# The test runners `auryn coverage collect` records coverage with (the auryn-test-impact action):
+# the pytest suite, run by the workspace's own Python. The workflow leaves out the three test files
+# that need Docker or the .NET SDK (PYTEST_ADDOPTS); the `integration` job in tests.yml runs those.
+[[runner]]
+name = "pytest"
+kind = "pytest"
+command = "uv run python"
