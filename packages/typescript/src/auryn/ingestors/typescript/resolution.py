@@ -35,6 +35,7 @@ class _Callable:
     node_id: str
     calls: list  # list[RawCall]
     receiver_types: dict[str, str]  # receiver simple name -> bare type name (+ "this")
+    ctx: tuple | None = None  # (Module id, namespace path) for a namespace member, else None (_ns_lookup)
 
 
 @dataclass
@@ -50,6 +51,10 @@ class _Scope:
     class_counts: dict[str, int] = field(default_factory=dict)  # class name -> how many classes carry it
     # (class_by_name keeps only unambiguous names, so _resolve_jsx needs the raw count to tell
     # "one function + one class" (ambiguous -> no edge) from "one function, no class")
+    # (module id, namespace path, simple name) -> [(label, id)] for declarations INSIDE a namespace. They stay
+    # out of the project-wide name tables above: a namespace member is reachable by its bare name only from
+    # inside that namespace (same file), so only a caller/declaration there may resolve to it (_ns_lookup).
+    ns_syms: dict = field(default_factory=dict)
     callables: list = field(default_factory=list)  # _Callable, filled during emission
     emitted_externs: set = field(default_factory=set)  # placeholder ids emitted this pass (ADR 0004)
     registrations: dict = field(default_factory=dict)  # registrar Module id -> [encoded handler_registrations
@@ -130,6 +135,7 @@ def _build_scope(files, module_ids, proj_id, seed: GraphIndex | None = None) -> 
     class_by_name: dict[str, list[str]] = defaultdict(list)
     methods_of_class: dict[str, dict[str, str]] = {}
     module_by_key: dict[str, str] = {}
+    ns_syms: dict = defaultdict(list)
 
     if seed is not None:  # every OTHER module's symbols, read back from the graph
         for name, label, nid in seed.types:
@@ -144,7 +150,8 @@ def _build_scope(files, module_ids, proj_id, seed: GraphIndex | None = None) -> 
         module_by_key.update(seed.module_by_key)
 
     for rf in files:
-        _index_file(rf, module_ids[rf.path], type_index, func_index, method_index, class_by_name, methods_of_class)
+        _index_file(rf, module_ids[rf.path], type_index, func_index, method_index, class_by_name, methods_of_class,
+                    ns_syms)
     module_by_key.update({_np(rf.path): module_ids[rf.path] for rf in files})
     registrations = _resolve_registrations(
         [reg for rf in files for reg in _collect_raw_registrations(rf, module_ids[rf.path])],
@@ -161,31 +168,43 @@ def _build_scope(files, module_ids, proj_id, seed: GraphIndex | None = None) -> 
         class_by_name={n: v[0] for n, v in class_by_name.items() if len(v) == 1},
         methods_of_class=methods_of_class,
         class_counts={n: len(v) for n, v in class_by_name.items()},
+        ns_syms=dict(ns_syms),
         registrations=registrations,
     )
 
 
-def _index_file(rf, mid, type_index, func_index, method_index, class_by_name, methods_of_class) -> None:
+def _index_file(rf, mid, type_index, func_index, method_index, class_by_name, methods_of_class, ns_syms) -> None:
     """One file's raw (name -> id) contributions to the cross-file scope tables -- the per-file
     body of _build_scope, factored out so build_plan (streaming) can call it while loading each
-    cached file one at a time."""
+    cached file one at a time. A namespace member goes to `ns_syms` (keyed by its module and
+    namespace) instead of the project-wide name tables; its class's methods are indexed as usual."""
+    def add(decl, label, nid, *tables):
+        if decl.namespace:
+            ns_syms[(mid, decl.namespace, decl.name)].append((label, nid))
+        else:
+            for t, v in tables:
+                t[decl.name].append(v)
+
     for c in rf.classes:
-        cid = ids.class_id(mid, c.name)
-        type_index[c.name].append(("Class", cid))
-        class_by_name[c.name].append(cid)
+        cid = ids.class_id(mid, ids.qualified(c))
+        add(c, "Class", cid, (type_index, ("Class", cid)), (class_by_name, cid))
         mmap = methods_of_class.setdefault(cid, {})
         for m in c.methods:
             meth_id = ids.method_id(cid, m.name, _param_names(m))
             mmap[m.name] = meth_id
             method_index[m.name].append(meth_id)
     for it in rf.interfaces:
-        type_index[it.name].append(("Interface", ids.interface_id(mid, it.name)))
+        iid = ids.interface_id(mid, ids.qualified(it))
+        add(it, "Interface", iid, (type_index, ("Interface", iid)))
     for en in rf.enums:
-        type_index[en.name].append(("Enum", ids.enum_id(mid, en.name)))
+        eid = ids.enum_id(mid, ids.qualified(en))
+        add(en, "Enum", eid, (type_index, ("Enum", eid)))
     for ta in rf.type_aliases:
-        type_index[ta.name].append(("TypeAlias", ids.type_alias_id(mid, ta.name)))
+        tid = ids.type_alias_id(mid, ids.qualified(ta))
+        add(ta, "TypeAlias", tid, (type_index, ("TypeAlias", tid)))
     for fn in rf.functions:
-        func_index[fn.name].append(ids.function_id(mid, fn.name, _param_names(fn)))
+        fid = ids.function_id(mid, ids.qualified(fn), _param_names(fn))
+        add(fn, "Function", fid, (func_index, fid))
 
 
 # -- streaming resolution (memory-bounded: source stays on disk, loaded per file) ----------
@@ -220,12 +239,14 @@ def build_plan(file_refs, load_fn, proj_id: str) -> StreamPlan:
     methods_of_class: dict[str, dict[str, str]] = {}
     broken: list[str] = []
     raw_regs: list[tuple[str, str, str]] = []
+    ns_syms: dict = defaultdict(list)
     for path, sha in file_refs:
         rf = load_fn(sha)
         rf.path = path
         if rf.has_error:
             broken.append(path)
-        _index_file(rf, module_ids[path], type_index, func_index, method_index, class_by_name, methods_of_class)
+        _index_file(rf, module_ids[path], type_index, func_index, method_index, class_by_name, methods_of_class,
+                    ns_syms)
         raw_regs.extend(_collect_raw_registrations(rf, module_ids[path]))
         del rf
     scope = _Scope(
@@ -238,6 +259,7 @@ def build_plan(file_refs, load_fn, proj_id: str) -> StreamPlan:
         class_by_name={n: v[0] for n, v in class_by_name.items() if len(v) == 1},
         methods_of_class=methods_of_class,
         class_counts={n: len(v) for n, v in class_by_name.items()},
+        ns_syms=dict(ns_syms),
         registrations=_resolve_registrations(raw_regs, method_index, func_index),
     )
     return StreamPlan(scope=scope, file_refs=file_refs, broken=sorted(broken))
@@ -292,12 +314,12 @@ def callable_locations(files, proj_id: str):
         rel = _norm(rf.path)
         for fn in rf.functions:
             out.append(CallableLocation(
-                ids.function_id(mid, fn.name, _param_names(fn)), "Function", rel,
+                ids.function_id(mid, ids.qualified(fn), _param_names(fn)), "Function", rel,
                 fn.line_start, fn.line_end, fn.name, frozenset(c.name for c in fn.calls),
                 frozenset((c.name, c.line) for c in fn.calls),
                 frozenset((c.line, c.col, c.name) for c in fn.calls)))
         for c in rf.classes:
-            cid = ids.class_id(mid, c.name)
+            cid = ids.class_id(mid, ids.qualified(c))
             for m in c.methods:
                 out.append(CallableLocation(
                     ids.method_id(cid, m.name, _param_names(m)), "Method", rel,
@@ -305,7 +327,7 @@ def callable_locations(files, proj_id: str):
                     frozenset((cc.name, cc.line) for cc in m.calls),
                     frozenset((cc.line, cc.col, cc.name) for cc in m.calls)))
         for it in rf.interfaces:
-            iid = ids.interface_id(mid, it.name)
+            iid = ids.interface_id(mid, ids.qualified(it))
             for m in it.methods:
                 out.append(CallableLocation(
                     ids.method_id(iid, m.name, _param_names(m)), "Method", rel,
@@ -319,46 +341,50 @@ def _emit_classes(files, scope: _Scope, items: list) -> None:
     for rf in files:
         mid = scope.module_ids[rf.path]
         for c in rf.classes:
-            cid = ids.class_id(mid, c.name)
+            qn = ids.qualified(c)
+            cid = ids.class_id(mid, qn)
+            ctx = _ctx(mid, c)
             items.append(GraphNode("Class", {"id": cid}, {
-                "name": c.name, "qualified_name": f"{_norm(rf.path)}:{c.name}",
-                "linkage_key": ids.extern_symbol_key(_norm(rf.path), c.name),  # ADR 0004
+                "name": c.name, "qualified_name": f"{_norm(rf.path)}:{qn}", **_ns_prop(c),
+                "linkage_key": ids.extern_symbol_key(_norm(rf.path), qn),  # ADR 0004
                 "is_abstract": c.is_abstract, "is_exported": c.is_exported,
                 "type_parameters": c.type_parameters, "source": c.source, "doc": c.doc,
                 **_loc(rf.path, c.line_start, c.line_end),
             }))
             items.append(GraphEdge("HAS_TYPE", "Module", {"id": mid}, "Class", {"id": cid}))
-            _emit_heritage(c, cid, "Class", scope, items)
-            _emit_properties(c.properties, cid, "Class", rf, scope, items)
+            _emit_heritage(c, cid, "Class", scope, items, ctx)
+            _emit_properties(c.properties, cid, "Class", rf, scope, items, ctx)
             for m in c.methods:
-                _emit_method(m, cid, c.name, rf, scope, items)
+                _emit_method(m, cid, c.name, rf, scope, items, ctx=ctx, owner_qual=qn)
 
 
 def _emit_interfaces(files, scope: _Scope, items: list) -> None:
     for rf in files:
         mid = scope.module_ids[rf.path]
         for it in rf.interfaces:
-            iid = ids.interface_id(mid, it.name)
+            qn = ids.qualified(it)
+            iid = ids.interface_id(mid, qn)
+            ctx = _ctx(mid, it)
             items.append(GraphNode("Interface", {"id": iid}, {
-                "name": it.name, "qualified_name": f"{_norm(rf.path)}:{it.name}",
-                "linkage_key": ids.extern_symbol_key(_norm(rf.path), it.name),  # ADR 0004
+                "name": it.name, "qualified_name": f"{_norm(rf.path)}:{qn}", **_ns_prop(it),
+                "linkage_key": ids.extern_symbol_key(_norm(rf.path), qn),  # ADR 0004
                 "is_exported": it.is_exported, "type_parameters": it.type_parameters,
                 "source": it.source, "doc": it.doc, **_loc(rf.path, it.line_start, it.line_end),
             }))
             items.append(GraphEdge("HAS_TYPE", "Module", {"id": mid}, "Interface", {"id": iid}))
-            _emit_heritage(it, iid, "Interface", scope, items)
-            _emit_properties(it.properties, iid, "Interface", rf, scope, items)
+            _emit_heritage(it, iid, "Interface", scope, items, ctx)
+            _emit_properties(it.properties, iid, "Interface", rf, scope, items, ctx)
             for m in it.methods:  # method_signature -- no body, so no CALLS
-                _emit_method(m, iid, it.name, rf, scope, items, owner_is_interface=True)
+                _emit_method(m, iid, it.name, rf, scope, items, owner_is_interface=True, ctx=ctx, owner_qual=qn)
 
 
 def _emit_enums(files, scope: _Scope, items: list) -> None:
     for rf in files:
         mid = scope.module_ids[rf.path]
         for en in rf.enums:
-            eid = ids.enum_id(mid, en.name)
+            eid = ids.enum_id(mid, ids.qualified(en))
             items.append(GraphNode("Enum", {"id": eid}, {
-                "name": en.name, "qualified_name": f"{_norm(rf.path)}:{en.name}",
+                "name": en.name, "qualified_name": f"{_norm(rf.path)}:{ids.qualified(en)}", **_ns_prop(en),
                 "is_const": en.is_const, "is_exported": en.is_exported, "members": en.members,
                 "source": en.source, "doc": en.doc, **_loc(rf.path, en.line_start, en.line_end),
             }))
@@ -373,16 +399,16 @@ def _emit_type_aliases(files, scope: _Scope, items: list) -> None:
     for rf in files:
         mid = scope.module_ids[rf.path]
         for ta in rf.type_aliases:
-            tid = ids.type_alias_id(mid, ta.name)
+            tid = ids.type_alias_id(mid, ids.qualified(ta))
             items.append(GraphNode("TypeAlias", {"id": tid}, {
-                "name": ta.name, "qualified_name": f"{_norm(rf.path)}:{ta.name}",
+                "name": ta.name, "qualified_name": f"{_norm(rf.path)}:{ids.qualified(ta)}", **_ns_prop(ta),
                 "value": ta.value, "is_exported": ta.is_exported, "source": ta.source, "doc": ta.doc,
                 **_loc(rf.path, ta.line_start, ta.line_end),
             }))
             items.append(GraphEdge("HAS_TYPE", "Module", {"id": mid}, "TypeAlias", {"id": tid}))
             # a type alias referencing project types (`type X = A | B`)
             for ref in _dedup(ta.type_refs):
-                hit = scope.type_index.get(ref)
+                hit = _type_hit(ref, scope, _ctx(mid, ta))
                 if hit is not None and hit[1] != tid:
                     items.append(GraphEdge("REFERENCES", "TypeAlias", {"id": tid}, hit[0], {"id": hit[1]}, _NAME))
 
@@ -391,10 +417,12 @@ def _emit_functions(files, scope: _Scope, items: list) -> None:
     for rf in files:
         mid = scope.module_ids[rf.path]
         for fn in rf.functions:
-            fid = ids.function_id(mid, fn.name, _param_names(fn))
+            qn = ids.qualified(fn)
+            fid = ids.function_id(mid, qn, _param_names(fn))
+            ctx = _ctx(mid, fn)
             props = {
-                "name": fn.name, "qualified_name": f"{_norm(rf.path)}:{fn.name}",
-                "linkage_key": ids.extern_symbol_key(_norm(rf.path), fn.name),  # ADR 0004
+                "name": fn.name, "qualified_name": f"{_norm(rf.path)}:{qn}", **_ns_prop(fn),
+                "linkage_key": ids.extern_symbol_key(_norm(rf.path), qn),  # ADR 0004
                 "kind": fn.kind, "is_async": fn.is_async, "is_exported": fn.is_exported,
                 "return_type": fn.return_type, "signature": _signature(fn.name, fn),
                 "source": fn.source, "doc": fn.doc, **_loc(rf.path, fn.line_start, fn.line_end),
@@ -402,8 +430,8 @@ def _emit_functions(files, scope: _Scope, items: list) -> None:
             items.append(GraphNode("Function", {"id": fid}, props))
             items.append(GraphEdge("HAS_FUNCTION", "Module", {"id": mid}, "Function", {"id": fid}))
             _emit_parameters(fn, fid, "Function", items)
-            _emit_type_edges(fn, fid, "Function", scope, items)
-            scope.callables.append(_Callable("Function", fid, fn.calls, _receiver_types(fn, None)))
+            _emit_type_edges(fn, fid, "Function", scope, items, ctx)
+            scope.callables.append(_Callable("Function", fid, fn.calls, _receiver_types(fn, None), ctx))
 
 
 def _register_module_calls(files, scope: _Scope) -> None:
@@ -540,7 +568,7 @@ def _emit_calls(scope: _Scope, items: list) -> None:
             if call.http_url:
                 _emit_http_call(call_owner, call, http_seen, items)
             hit = _resolve_call(call, call_owner.receiver_types, scope,
-                                module_scope=call_owner.label == "Module")
+                                module_scope=call_owner.label == "Module", ctx=call_owner.ctx)
             if hit is None:
                 continue
             label, target, extra = hit
@@ -564,20 +592,21 @@ def _emit_calls(scope: _Scope, items: list) -> None:
 
 # -- shared member emission ---------------------------------------------------------------
 
-def _emit_heritage(decl, owner_id: str, owner_label: str, scope: _Scope, items: list) -> None:
+def _emit_heritage(decl, owner_id: str, owner_label: str, scope: _Scope, items: list, ctx=None) -> None:
     for base in decl.extends:
-        hit = scope.type_index.get(base)
+        hit = _type_hit(base, scope, ctx)
         if hit is not None and hit[1] != owner_id:
             # class extends class; interface extends interface
             items.append(GraphEdge("EXTENDS", owner_label, {"id": owner_id}, hit[0], {"id": hit[1]}, _NAME))
     implements = getattr(decl, "implements", [])
     for iface in implements:
-        hit = scope.type_index.get(iface)
+        hit = _type_hit(iface, scope, ctx)
         if hit is not None and hit[0] == "Interface":
             items.append(GraphEdge("IMPLEMENTS", owner_label, {"id": owner_id}, "Interface", {"id": hit[1]}, _NAME))
 
 
-def _emit_properties(properties, owner_id: str, owner_label: str, rf, scope: _Scope, items: list) -> None:
+def _emit_properties(properties, owner_id: str, owner_label: str, rf, scope: _Scope, items: list,
+                     ctx=None) -> None:
     ref_targets: set[tuple[str, str]] = set()
     for p in properties:
         pid = ids.property_id(owner_id, p.name)
@@ -587,7 +616,7 @@ def _emit_properties(properties, owner_id: str, owner_label: str, rf, scope: _Sc
         }))
         items.append(GraphEdge("HAS_PROPERTY", owner_label, {"id": owner_id}, "Property", {"id": pid}))
         for ref in p.type_refs:
-            hit = scope.type_index.get(ref)
+            hit = _type_hit(ref, scope, ctx)
             if hit is not None and hit[1] != owner_id:
                 ref_targets.add((hit[0], hit[1]))
     for label, tid in ref_targets:  # owner REFERENCES the property types (as C fields do)
@@ -595,11 +624,12 @@ def _emit_properties(properties, owner_id: str, owner_label: str, rf, scope: _Sc
 
 
 def _emit_method(m: RawMethod, owner_id: str, owner_name: str, rf, scope: _Scope, items: list,
-                 owner_is_interface: bool = False) -> None:
+                 owner_is_interface: bool = False, ctx=None, owner_qual: str | None = None) -> None:
     meth_id = ids.method_id(owner_id, m.name, _param_names(m))
+    qual = f"{owner_qual or owner_name}.{m.name}"  # the owner's namespace path rides along (`Ev.C.m`)
     props = {
-        "name": m.name, "qualified_name": f"{owner_name}.{m.name}",
-        "linkage_key": ids.extern_symbol_key(_norm(rf.path), f"{owner_name}.{m.name}"),  # ADR 0004
+        "name": m.name, "qualified_name": qual,
+        "linkage_key": ids.extern_symbol_key(_norm(rf.path), qual),  # ADR 0004
         "kind": m.kind,
         "accessibility": m.accessibility, "is_static": m.is_static, "is_abstract": m.is_abstract,
         "is_async": m.is_async, "return_type": m.return_type, "signature": _signature(m.name, m),
@@ -609,9 +639,9 @@ def _emit_method(m: RawMethod, owner_id: str, owner_name: str, rf, scope: _Scope
     items.append(GraphEdge("HAS_METHOD", "Class" if not owner_is_interface else "Interface",
                            {"id": owner_id}, "Method", {"id": meth_id}))
     _emit_parameters(m, meth_id, "Method", items)
-    _emit_type_edges(m, meth_id, "Method", scope, items)
+    _emit_type_edges(m, meth_id, "Method", scope, items, ctx)
     if not owner_is_interface:  # interface methods have no body -> no calls
-        scope.callables.append(_Callable("Method", meth_id, m.calls, _receiver_types(m, owner_name)))
+        scope.callables.append(_Callable("Method", meth_id, m.calls, _receiver_types(m, owner_name), ctx))
 
 
 def _emit_parameters(callable_obj, owner_id: str, owner_label: str, items: list) -> None:
@@ -625,17 +655,18 @@ def _emit_parameters(callable_obj, owner_id: str, owner_label: str, items: list)
         items.append(GraphEdge("HAS_PARAMETER", owner_label, {"id": owner_id}, "Parameter", {"id": pid}))
 
 
-def _emit_type_edges(callable_obj, owner_id: str, owner_label: str, scope: _Scope, items: list) -> None:
+def _emit_type_edges(callable_obj, owner_id: str, owner_label: str, scope: _Scope, items: list,
+                     ctx=None) -> None:
     """RETURNS for the return type; REFERENCES for parameter types -- both to project types
     only, name-resolved."""
     for ref in _dedup(callable_obj.return_type_refs):
-        hit = scope.type_index.get(ref)
+        hit = _type_hit(ref, scope, ctx)
         if hit is not None and hit[1] != owner_id:
             items.append(GraphEdge("RETURNS", owner_label, {"id": owner_id}, hit[0], {"id": hit[1]}, _NAME))
     param_targets: set[tuple[str, str]] = set()
     for p in callable_obj.params:
         for ref in p.type_refs:
-            hit = scope.type_index.get(ref)
+            hit = _type_hit(ref, scope, ctx)
             if hit is not None and hit[1] != owner_id:
                 param_targets.add((hit[0], hit[1]))
     for label, tid in param_targets:
@@ -644,7 +675,7 @@ def _emit_type_edges(callable_obj, owner_id: str, owner_label: str, scope: _Scop
 
 # -- call resolution ----------------------------------------------------------------------
 
-def _resolve_call(call, receiver_types: dict[str, str], scope: _Scope, module_scope: bool = False):
+def _resolve_call(call, receiver_types: dict[str, str], scope: _Scope, module_scope: bool = False, ctx=None):
     """(target_label, target_id, extra_props) or None. `new X()` -> X's constructor;
     `foo()` -> a unique project function; `recv.m()` -> a method, preferring the receiver's
     declared type, else a unique method name. A JSX element is resolved by `_resolve_jsx`.
@@ -656,24 +687,24 @@ def _resolve_call(call, receiver_types: dict[str, str], scope: _Scope, module_sc
     unique-method fallback must not fire (ambiguous -> NO edge, as in #884). Inside a declared
     callable the fallbacks stay: the deep pass retires wrong guesses there."""
     if call.is_jsx:
-        return _resolve_jsx(call, scope)
+        return _resolve_jsx(call, scope, ctx)
     if module_scope and (call.member_callee or call.receiver is not None):
         return None
     if call.is_new:
-        cid = scope.class_by_name.get(call.name)
+        cid = _class_hit(call.name, scope, ctx)
         if cid is not None:
             ctor = scope.methods_of_class.get(cid, {}).get("constructor")
             if ctor is not None:
                 return ("Method", ctor, {})
         return None
     if call.receiver is None:
-        hits = scope.func_index.get(call.name)
+        hits = _func_hits(call.name, scope, ctx)
         if hits and len(hits) == 1:
             return ("Function", hits[0], {})
         return None
     rtype = receiver_types.get(call.receiver)
     if rtype is not None:
-        cid = scope.class_by_name.get(rtype)
+        cid = _class_hit(rtype, scope, ctx)
         if cid is not None:
             m = scope.methods_of_class.get(cid, {}).get(call.name)
             if m is not None:
@@ -684,7 +715,7 @@ def _resolve_call(call, receiver_types: dict[str, str], scope: _Scope, module_sc
     return None
 
 
-def _resolve_jsx(call, scope: _Scope):
+def _resolve_jsx(call, scope: _Scope, ctx=None):
     """`<Card />` -> a unique project function component, else a unique class component's `render`
     (React invokes it, as `new X()` targets X's constructor). Resolves only when the functions and
     classes sharing the tag name total EXACTLY one -- a `function Card` next to a `class Card`
@@ -697,17 +728,75 @@ def _resolve_jsx(call, scope: _Scope):
     components (the class-symbol reference above)."""
     if call.receiver is not None:
         return None
-    hits = scope.func_index.get(call.name) or ()
-    if len(hits) + scope.class_counts.get(call.name, 0) != 1:
-        return None
-    if hits:
-        return ("Function", hits[0], {})
-    cid = scope.class_by_name.get(call.name)
+    local = _ns_lookup(scope, ctx, call.name, ("Function", "Class"))
+    if local is not None:  # an enclosing namespace declares the tag: it decides alone
+        if len(local) != 1:
+            return None
+        if local[0][0] == "Function":
+            return ("Function", local[0][1], {})
+        cid = local[0][1]
+    else:
+        hits = scope.func_index.get(call.name) or ()
+        if len(hits) + scope.class_counts.get(call.name, 0) != 1:
+            return None
+        if hits:
+            return ("Function", hits[0], {})
+        cid = scope.class_by_name.get(call.name)
     if cid is not None:
         render = scope.methods_of_class.get(cid, {}).get("render")
         if render is not None:
             return ("Method", render, {})
     return None
+
+
+_TYPE_LABELS = ("Class", "Interface", "Enum", "TypeAlias")
+
+
+def _ctx(mid: str, decl):
+    """The namespace context of a declaration: (its Module id, namespace path), or None at top level."""
+    return (mid, decl.namespace) if decl.namespace else None
+
+
+def _ns_prop(decl) -> dict:
+    """`namespace` on a namespace member's node (the path, e.g. "Ev.Inner"); top-level nodes carry none.
+    Its id embeds the path too, so a node never moves in or out of a namespace and the key can't go stale."""
+    return {"namespace": decl.namespace} if decl.namespace else {}
+
+
+def _ns_lookup(scope: _Scope, ctx, name: str, labels) -> list | None:
+    """[(label, id)] of `labels` named `name` in the innermost namespace enclosing `ctx` that declares one
+    (walking outward: `A.B`, then `A`), as TS scoping reads a bare name inside a namespace. None when no
+    enclosing namespace declares it, or at top level (ctx None): the project-wide tables decide then."""
+    if ctx is None:
+        return None
+    mid, ns = ctx
+    while ns:
+        hits = [h for h in scope.ns_syms.get((mid, ns, name), ()) if h[0] in labels]
+        if hits:
+            return hits
+        ns = ns.rpartition(".")[0]
+    return None
+
+
+def _type_hit(name: str, scope: _Scope, ctx):
+    local = _ns_lookup(scope, ctx, name, _TYPE_LABELS)
+    if local is not None:
+        return local[0] if len(local) == 1 else None
+    return scope.type_index.get(name)
+
+
+def _class_hit(name: str, scope: _Scope, ctx):
+    local = _ns_lookup(scope, ctx, name, ("Class",))
+    if local is not None:
+        return local[0][1] if len(local) == 1 else None
+    return scope.class_by_name.get(name)
+
+
+def _func_hits(name: str, scope: _Scope, ctx):
+    local = _ns_lookup(scope, ctx, name, ("Function",))
+    if local is not None:
+        return [nid for _label, nid in local]
+    return scope.func_index.get(name)
 
 
 def _receiver_types(callable_obj, enclosing_class: str | None) -> dict[str, str]:

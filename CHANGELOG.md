@@ -197,7 +197,7 @@ All notable changes to Auryn are documented here. The format is based on
   `mcp__auryn__*` after `auryn install` and `mcp__plugin_auryn_auryn__*` from the plugin.
 
 ### Fixed
-- **TypeScript: functions inside a `namespace` are extracted.** The parser skipped `namespace N { ... }` bodies, so their functions, classes and nested namespaces (VS Code's `Event.any`, `ThemeIcon.asClassName`) had no nodes. They are now extracted like top-level declarations; ambient `declare` blocks stay skipped. Parse cache v8.
+- **TypeScript: functions inside a `namespace` are extracted.** The parser skipped `namespace N { ... }` bodies, so their functions, classes and nested namespaces (VS Code's `Event.any`, `ThemeIcon.asClassName`) had no nodes. They are now extracted like top-level declarations; ambient `declare` blocks stay skipped. A member's id carries its namespace path (`a.ts.func.Range.from(value)`, `a.ts.class.Ev.Inner.C`) and the node a `namespace` property, while `name` stays simple, so `Range.from` and `Position.from` in one file are two nodes. A bare name reaches a namespace member only from inside that namespace (nested ones walk outward), so module-scope `parseInt(...)` never links to a private `Hidden.parseInt`. Parse cache v10.
 - **No false "schema changed" warning on a fresh machine.** A shared graph now carries the
   schema version it was built under, and an ingest warns only when *that graph* is older,
   naming it. Before, the check used the machine's own stamp, so every fresh CI runner warned

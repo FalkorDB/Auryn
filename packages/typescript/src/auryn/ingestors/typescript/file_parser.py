@@ -814,43 +814,54 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                     names.append(txt(alias) if alias is not None else txt(field(spec, "name")))
         return RawImport(module=src, kind="reexport", names=names, line_start=lines(node)[0])
 
-    def dispatch_declaration(decl, exported: bool, outer=None) -> None:
+    def dispatch_declaration(decl, exported: bool, outer=None, ns: str = "") -> None:
         # A comment above `export class X` / `export const f = ...` attaches to the OUTER
         # export_statement, so `outer` (the wrapper, or None when the decl is bare) is consulted.
+        # `ns` is the enclosing namespace path ("" at top level), stamped on what this declares.
         doc = doc_for(decl, outer)
+        made = None
         if decl.type in _CLASS_DECLS:
-            rf.classes.append(class_from(decl, exported, doc))
+            made = class_from(decl, exported, doc)
+            rf.classes.append(made)
         elif decl.type == "interface_declaration":
-            rf.interfaces.append(interface_from(decl, exported, doc))
+            made = interface_from(decl, exported, doc)
+            rf.interfaces.append(made)
         elif decl.type == "enum_declaration":
-            rf.enums.append(enum_from(decl, exported, doc))
+            made = enum_from(decl, exported, doc)
+            rf.enums.append(made)
         elif decl.type == "type_alias_declaration":
-            rf.type_aliases.append(type_alias_from(decl, exported, doc))
+            made = type_alias_from(decl, exported, doc)
+            rf.type_aliases.append(made)
         elif decl.type == "function_declaration":
             name = txt(field(decl, "name"))
             if name:
-                rf.functions.append(function_from(decl, exported, "FUNCTION", name, doc))
+                made = function_from(decl, exported, "FUNCTION", name, doc)
+                rf.functions.append(made)
         elif decl.type in _LEXICAL:
-            _lexical_functions(decl, exported, doc)
+            _lexical_functions(decl, exported, doc, ns)
         elif _is_namespace(decl):
-            _namespace_members(_is_namespace(decl))
+            _namespace_members(_is_namespace(decl), ns)
+        if made is not None:
+            made.namespace = ns
 
-    def _namespace_members(ns) -> None:
-        """The declarations inside a `namespace N { ... }` / `module N { ... }` body, extracted as if they were
-        top level (`export namespace Event { export function any() }` -> Function `any`), nested namespaces
-        included. Names stay simple -- what SCIP's definition join and a bare call match on."""
-        body = field(ns, "body")
+    def _namespace_members(ns_node, outer_ns: str) -> None:
+        """The declarations inside a `namespace N { ... }` / `module N { ... }` body, extracted like top-level
+        ones (`export namespace Event { export function any() }` -> Function `any`), nested namespaces
+        included. `name` stays simple -- what SCIP's definition join matches on; the namespace path
+        (`Event`, `A.B` for `namespace A.B {}` or a nested one) is kept on `namespace` and keys the id."""
+        body = field(ns_node, "body")
         if body is None:
             return
+        ns = ".".join(p for p in (outer_ns, txt(field(ns_node, "name"))) if p)
         for child in body.named_children:
             if child.type == "export_statement":
                 decl = field(child, "declaration")
                 if decl is not None:
-                    dispatch_declaration(decl, exported=True, outer=child)
+                    dispatch_declaration(decl, exported=True, outer=child, ns=ns)
             else:
-                dispatch_declaration(child, exported=False)
+                dispatch_declaration(child, exported=False, ns=ns)
 
-    def _lexical_functions(decl, exported: bool, doc: str = "") -> None:
+    def _lexical_functions(decl, exported: bool, doc: str = "", ns: str = "") -> None:
         """`const f = () => ...` / `const g = function () {}` -> a module-level Function. Plain
         value bindings (`const x = 42`) are deferred (no Variable node in v1). The doc comment
         sits above the `lexical_declaration` (or its export wrapper), never the arrow/function
@@ -862,9 +873,9 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             if value is not None and value.type in _FUNC_VALUE_KINDS:
                 name = txt(field(d, "name"))
                 if name:
-                    rf.functions.append(
-                        function_from(value, exported, _FUNC_VALUE_KINDS[value.type], name, doc)
-                    )
+                    fn = function_from(value, exported, _FUNC_VALUE_KINDS[value.type], name, doc)
+                    fn.namespace = ns
+                    rf.functions.append(fn)
 
     for child in tree.root_node.children:
         if child.type == "import_statement":

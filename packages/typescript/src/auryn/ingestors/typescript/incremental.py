@@ -130,10 +130,14 @@ def read_graph_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], 
     if not name_list:
         return index
 
+    # Namespace members (`namespace` set) are left out of the type/function tables, as _index_file leaves them
+    # out of the project-wide ones: only their own file binds them, and that file is in the emit set.
+
     for label in ("Class", "Interface", "Enum", "TypeAlias"):
         for name, nid in ro_rows_chunked(
             writer,
-            f"MATCH (t:{label}) WHERE t.id >= $lo AND t.id < $hi AND t.name IN $names RETURN t.name, t.id",
+            f"MATCH (t:{label}) WHERE t.id >= $lo AND t.id < $hi AND t.name IN $names AND t.namespace IS NULL "
+            "RETURN t.name, t.id",
             {"lo": lo, "hi": hi, "names": name_list},
             "names",
         ):
@@ -144,7 +148,8 @@ def read_graph_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], 
 
     for name, nid in ro_rows_chunked(
         writer,
-        "MATCH (f:Function) WHERE f.id >= $lo AND f.id < $hi AND f.name IN $names RETURN f.name, f.id",
+        "MATCH (f:Function) WHERE f.id >= $lo AND f.id < $hi AND f.name IN $names AND f.namespace IS NULL "
+        "RETURN f.name, f.id",
         {"lo": lo, "hi": hi, "names": name_list},
         "names",
     ):

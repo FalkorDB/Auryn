@@ -285,3 +285,55 @@ def test_http_client_call_emits_route_keyed_apiendpoint_placeholder():
     calls_api = {e.to_key["id"] for e in edges if e.rel_type == "CALLS_API"}
     assert calls_api == set(endpoints)
     assert all(e.properties.get("provenance") == "http-derived" for e in edges if e.rel_type == "CALLS_API")
+
+
+def test_same_named_namespace_members_are_distinct_nodes():
+    # `Range.from(value)` and `Position.from(value)` (VS Code) plus a top-level `from(value)`: one id each,
+    # keyed by the namespace path, so no node merges two bodies and their callers. `name` stays simple.
+    nodes, edges = _resolve({"src/a.ts": (
+        "export function from(value: number) { return top(); }\n"
+        "export namespace Range { export function from(value: number) { return r(); } function r() {} }\n"
+        "export namespace Position { export function from(value: number) { return p(); } function p() {} }\n"
+        "export namespace Range.Deep { export class C {} }\n"
+        "function top() {}\n"
+    )})
+    froms = {n.key["id"].replace(_PROJ + "/module/", ""): n.properties for n in nodes
+             if n.label == "Function" and n.properties["name"] == "from"}
+    assert set(froms) == {"src/a.ts.func.from(value)", "src/a.ts.func.Range.from(value)",
+                          "src/a.ts.func.Position.from(value)"}
+    assert froms["src/a.ts.func.Range.from(value)"]["namespace"] == "Range"
+    assert "namespace" not in froms["src/a.ts.func.from(value)"]
+    assert any(n.key["id"].endswith("src/a.ts.class.Range.Deep.C") for n in nodes if n.label == "Class")
+    calls = set(_edges(edges, "CALLS"))
+    assert calls == {("src/a.ts.func.from(value)", "src/a.ts.func.top()"),
+                     ("src/a.ts.func.Range.from(value)", "src/a.ts.func.Range.r()"),
+                     ("src/a.ts.func.Position.from(value)", "src/a.ts.func.Position.p()")}
+
+
+def test_a_bare_name_reaches_a_namespace_member_only_from_inside_its_namespace():
+    # A namespace member is not in scope outside its namespace: a module-scope or other-file `parseInt(...)`
+    # is the global one, never `Hidden.parseInt`. Inside the namespace (nested ones too, walking outward) a
+    # bare call does reach it, and a namespace member shadows a same-named top-level function there.
+    _, edges = _resolve({
+        "src/a.ts": (
+            "namespace Hidden {\n"
+            "  function parseInt(v: string) { return 0; }\n"
+            "  export function use() { return parseInt('1') + shadow(); }\n"
+            "  function shadow() { return 1; }\n"
+            "  export namespace Inner { export function deep() { return parseInt('2'); } }\n"
+            "  export class W { run() { return new Box(); } }\n"
+            "  class Box {}\n"
+            "}\n"
+            "function shadow() { return 2; }\n"
+            "const result = parseInt('42');\n"
+            "export function outside() { return parseInt('3') + shadow(); }\n"
+        ),
+        "src/b.ts": "export function other() { return parseInt('4'); }\nconst b = new Box();\n",
+    })
+    calls = set(_edges(edges, "CALLS"))
+    assert calls == {
+        ("src/a.ts.func.Hidden.use()", "src/a.ts.func.Hidden.parseInt(v)"),
+        ("src/a.ts.func.Hidden.use()", "src/a.ts.func.Hidden.shadow()"),
+        ("src/a.ts.func.Hidden.Inner.deep()", "src/a.ts.func.Hidden.parseInt(v)"),
+        ("src/a.ts.func.outside()", "src/a.ts.func.shadow()"),
+    }  # no edge from module scope, `outside`, or b.ts to Hidden.parseInt / Hidden.Box

@@ -95,9 +95,12 @@ def test_namespace_members_are_callables_the_deep_pass_resolves():
     locs = resolution.callable_locations(files, project_id("p"))
     deep = resolve_calls((_FIX / "tsns.scip").read_bytes(), locs, require_call_site=True, emit_self_calls=True)
     pairs = {(_short(e.from_key["id"]), _short(e.to_key["id"])) for e in deep.edges}
-    assert {("b.ts.func.use()", "a.ts.func.signal(x)"), ("b.ts.func.use()", "a.ts.func.deep()"),
-            ("a.ts.func.signal(x)", "a.ts.func.helper(x)"),
-            ("a.ts.func.deep()", "a.ts.func.signal(x)"), ("a.ts.func.twice(x)", "a.ts.func.signal(x)")} <= pairs
+    # ids carry the namespace path (`Ev.Inner.deep`); `name` stays simple, which is what the SCIP join matches
+    assert {f.namespace for f in a.functions if f.name == "deep"} == {"Ev.Inner"}
+    assert {("b.ts.func.use()", "a.ts.func.Ev.signal(x)"), ("b.ts.func.use()", "a.ts.func.Ev.Inner.deep()"),
+            ("a.ts.func.Ev.signal(x)", "a.ts.func.Ev.helper(x)"),
+            ("a.ts.func.Ev.Inner.deep()", "a.ts.func.Ev.signal(x)"),
+            ("a.ts.func.Ev.twice(x)", "a.ts.func.Ev.signal(x)")} <= pairs
 
 
 # -- callable_locations parity (deep edges must land on the fast pass's node ids) ----------------
