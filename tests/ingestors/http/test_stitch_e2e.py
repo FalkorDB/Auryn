@@ -268,13 +268,25 @@ _HTTP_CALLERS = {
         "      return null;\n    }\n  }\n}\n",
         "namespace Ui {\n  public class Gateway {\n    public object load() { return null; }\n  }\n}\n",
     ),
+    "python": (
+        "api.py",
+        "import requests\n\ndef load():\n    requests.get('/api/widgets/5')\n    requests.get('/api/missing')\n",
+        "def load():\n    return 1\n",
+    ),
+    "go": (
+        "api.go",
+        'package ui\n\nimport "net/http"\n\nfunc load() {\n\thttp.Get("/api/widgets/5")\n\thttp.Get("/api/missing")\n}\n',
+        "package ui\n\nfunc load() {}\n",
+    ),
 }
 
 
 @pytest.mark.parametrize(
     ("caller", "git_tracked"),
-    [("typescript", False), ("typescript", True), ("csharp", False)],
-    ids=["ts-full-recompute", "ts-delta", "csharp-full-recompute"],
+    [("typescript", False), ("typescript", True), ("csharp", False),
+     ("python", False), ("python", True), ("go", False), ("go", True)],
+    ids=["ts-full-recompute", "ts-delta", "csharp-full-recompute",
+         "python-full-recompute", "python-delta", "go-full-recompute", "go-delta"],
 )
 def test_removed_http_call_drops_its_seam(graph, tmp_path, monkeypatch, caller, git_tracked):
     """Removing an outbound HTTP call removes its CALLS_API edge, the INVOKES edge the stitch built
@@ -286,13 +298,18 @@ def test_removed_http_call_drops_its_seam(graph, tmp_path, monkeypatch, caller, 
     from auryn.core import incremental_scoped
 
     delta_runs = []
-    real_incremental_sync = incremental_scoped.incremental_sync
 
-    def spy(*args, **kwargs):
-        delta_runs.append(kwargs.get("project_name"))
-        return real_incremental_sync(*args, **kwargs)
+    def spy_on(engine_name):  # both delta engines (Go's authored-shared one too)
+        real = getattr(incremental_scoped, engine_name)
 
-    monkeypatch.setattr(incremental_scoped, "incremental_sync", spy)
+        def spy(*args, **kwargs):
+            delta_runs.append(engine_name)
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(incremental_scoped, engine_name, spy)
+
+    spy_on("incremental_sync")
+    spy_on("incremental_sync_authored")
     w = GraphWriter(graph)
 
     be = tmp_path / "backend"
