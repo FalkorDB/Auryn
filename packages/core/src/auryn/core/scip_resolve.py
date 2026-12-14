@@ -127,6 +127,9 @@ class DeepCalls:
     pending: list[PendingRef] = field(default_factory=list)  # calls to symbols this index doesn't define
     pending_impls: list[tuple] = field(default_factory=list)  # (implementer, implemented): each a
     # CallableLocation this index pinned, or the version-free symbol of one it doesn't define
+    # Filled by `link_indexes`: caller id -> the names of its pending calls that resolved in NO index. A
+    # same-named call that did resolve must not retire the fast edge this one still needs.
+    unlinked: dict[str, set[str]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -323,8 +326,10 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
     `pending_names`: for a project indexed in several parts (Go: one scip-go run per module). Also return what
     `link_indexes` needs to resolve calls BETWEEN the parts: this index's `defs` and `ambiguous` symbols, and
     as `pending` every call whose callee this index doesn't define and whose name is in `pending_names` (the
-    project's callable names -- a stdlib call never names one, so it isn't kept). The edges, `seen_by_caller`
-    and metrics returned are exactly those without it. None = a single index: nothing extra."""
+    project's callable names). The name filter only bounds the list: an external call whose name a project
+    callable shares (`Get`, `Error`) is kept too, and simply resolves in no other index. Pending implements
+    pairs are not name-filtered. The edges, `seen_by_caller` and metrics returned are exactly those without
+    it. None = a single index: nothing extra."""
     documents = scip.parse_index(scip_bytes)
     # `path_prefix` re-bases a SCIP index produced for a SUB-DIRECTORY (e.g. scip-go run per Go module with
     # `--module-root=<dir>`, whose document paths are module-relative) back onto the repo-relative paths the
@@ -366,6 +371,10 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
 
     symbol_to_loc: dict[str, CallableLocation] = {}
     ambiguous_defs: set[str] = set()  # same-line same-name defs we couldn't pin -> leave to the fast pass
+    # `pending_names` only: callables this index defines where no fast-pass location matches (e.g. a file
+    # the fast pass filtered out). Not a veto inside this index (behaviour unchanged), but exported with
+    # `ambiguous` so `link_indexes` never resolves another index's same symbol as if it were the only one.
+    unmatched_defs: set[str] = set()
     same_line_defs: dict[tuple[str, str, int], set[str | None]] = defaultdict(set)
     # Every id a symbol's definitions uniquely selected, across ALL documents, and the symbols where one of
     # those selections came from a column among same-line same-name candidates. A column-pinned symbol whose
@@ -394,6 +403,8 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
                     and loc.name == nm
                     and bool(getattr(loc, "is_interface_method", False)) == is_iface_term]
             if not hits:
+                if pending_names is not None:
+                    unmatched_defs.add(occ.symbol)  # defined here, but no fast-pass location holds it
                 continue
             position = (occ.start_line, occ.start_char)
             exact = [loc for loc in hits if _in_source_range(loc, position)]
@@ -543,7 +554,8 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
     result = DeepCalls(list(edges.values()), dict(seen_by_caller), covered_ids, metrics, impl_edges)
     if pending_names is not None:
         result.defs = {unversioned_symbol(sym): loc for sym, loc in symbol_to_loc.items()}
-        result.ambiguous = {unversioned_symbol(sym) for sym in ambiguous_defs}
+        result.ambiguous = {unversioned_symbol(sym)
+                            for sym in ambiguous_defs | (unmatched_defs - symbol_to_loc.keys())}
         result.pending = pending
         result.pending_impls = pending_impls
     return result
@@ -570,7 +582,9 @@ def link_indexes(results: "list[DeepCalls]", locations, *, emit_self_calls: bool
     resolve_calls(pending_names=...) on one index; a pending call whose version-free symbol exactly one
     other index defines becomes a deep CALLS edge of the result that saw it (and stops counting as
     external), and a pending implements pair becomes an IMPLEMENTS edge. A symbol two indexes define with
-    different callables, or that any index defines but couldn't pin, resolves nowhere -- as within one index.
+    different callables, or that any index defines but couldn't pin (or locate), resolves nowhere -- as
+    within one index. A pending call that resolves nowhere is recorded in its result's `unlinked`, so the
+    caller can keep that call's fast edge even when a same-named call of the same caller did resolve.
     No index is parsed again."""
     claimed: dict[str, set[str]] = defaultdict(set)
     loc_of: dict[str, CallableLocation] = {}
@@ -581,13 +595,13 @@ def link_indexes(results: "list[DeepCalls]", locations, *, emit_self_calls: bool
             claimed[sym].add(loc.id)
             loc_of[sym] = loc
     defined = {sym: loc_of[sym] for sym, ids in claimed.items() if len(ids) == 1 and sym not in unpinned}
-    if not defined:
-        return
     for dc in results:
         edges: dict[tuple[str, str], GraphEdge] = {}
         for ref in dc.pending:
             target = defined.get(ref.symbol)
             if target is None:
+                if not ref.iface_term:
+                    dc.unlinked.setdefault(ref.caller_id, set()).add(ref.seen_name)
                 continue
             dc.seen_by_caller.setdefault(ref.caller_id, set()).add(ref.seen_name)
             if not ref.iface_term:

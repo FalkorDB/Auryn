@@ -297,11 +297,16 @@ def _deep_resolve_modules(workdir: str, modules, locations, module_errors: list[
         # reported by two modules de-dups).
         for e in dc.impl_edges:
             impl_edges.setdefault((e.rel_type, str(e.from_key.get("id")), str(e.to_key.get("id"))), e)
+        # Calls of this module that `link_indexes` could resolve in NO module (e.g. into a module that failed
+        # to index): a same-named call of the same caller that DID resolve must not retire their fast edge.
+        unlinked = getattr(dc, "unlinked", None) or {}
         for cid, names in dc.seen_by_caller.items():
             for n in names:
-                # drop the fast edge only if deep replaced it here, OR `n` names no project callable in
-                # another module (a genuine external the fast pass wrongly guessed local).
-                if n in resolved_names.get(cid, ()) or defn_modules.get(n, set()) <= {mdir}:
+                # drop the fast edge only if deep replaced it here (and no same-named call of this caller is
+                # still unresolved), OR `n` names no project callable in another module (a genuine external
+                # the fast pass wrongly guessed local).
+                replaced = n in resolved_names.get(cid, ()) and n not in unlinked.get(cid, ())
+                if replaced or defn_modules.get(n, set()) <= {mdir}:
                     seen[cid].add(n)
                 # else: cross-module project callee -> withhold, so the fast name-edge survives.
         covered |= dc.covered_ids
