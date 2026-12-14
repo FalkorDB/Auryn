@@ -426,3 +426,26 @@ def test_template_string_url_becomes_route_param():
     )
     load = next(f for f in rf.functions if f.name == "load")
     assert {c.http_url for c in load.calls if c.http_url} == {"/api/widgets/{param}"}
+
+
+def test_bare_module_body_is_extracted_like_a_namespace():
+    # A top-level `module M {}` comes wrapped in an `expression_statement`; its members are extracted under
+    # the namespace path, exported or not, and calls inside them are recorded.
+    rf = _parse("module M {\n  export function f() { g(); }\n  function g() {}\n  export class C { m() {} }\n}\n"
+                "namespace Outer { module Inner { export const h = () => 1; } }\n")
+    assert {(f.name, f.namespace) for f in rf.functions} == {("f", "M"), ("g", "M"), ("h", "Outer.Inner")}
+    assert [(c.name, c.namespace, [m.name for m in c.methods]) for c in rf.classes] == [("C", "M", ["m"])]
+    assert [c.name for c in next(f for f in rf.functions if f.name == "f").calls] == ["g"]
+
+
+def test_ambient_declarations_are_not_extracted():
+    # `declare namespace` / `declare module "x"` / `declare global` and a string-named `module "y" {}` declare
+    # shapes with no bodies to run -- no nodes; the file's ordinary declarations are unaffected.
+    rf = _parse('declare namespace D {\n  function f(): void;\n  class C { m(): void; }\n}\n'
+                'declare module "x" {\n  export function f(): void;\n  export class K {}\n}\n'
+                "export declare namespace E {\n  function f(): void;\n}\n"
+                "declare global {\n  interface Window { x: number }\n}\n"
+                'module "y" {\n  export function f() {}\n}\n'
+                "export function top() {}\n")
+    assert [(f.name, f.namespace) for f in rf.functions] == [("top", "")]
+    assert rf.classes == [] and rf.interfaces == []
