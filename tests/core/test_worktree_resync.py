@@ -96,7 +96,8 @@ def _sync(monkeypatch, *args: str) -> list[Path]:
     monkeypatch.setattr("auryn.cli.connect", lambda config: None)
     monkeypatch.setattr("auryn.core.ingest.ingest_directory", lambda writer, root, **k: ingested.append(Path(root)))
     monkeypatch.setattr("auryn.core.ingest.join_deep_phase", lambda: None)
-    monkeypatch.setattr("auryn.cli._echo_ingest_report", lambda report: None)
+    monkeypatch.setattr("auryn.cli._echo_ingest_report", lambda report, **k: None)
+    monkeypatch.setattr("auryn.cli._migrate_schema_if_stale", lambda *a: None)
     res = CliRunner().invoke(cli, ["sync", *args])
     assert res.exit_code == 0, res.output
     return ingested
@@ -157,18 +158,46 @@ def test_commit_resync_targets_take_registered_dirs_inside_the_work_tree_only(mo
 
 def test_forgetting_one_worktree_keeps_the_hooks_the_other_runs(monkeypatch, tmp_path):
     monkeypatch.setenv("AURYN_HOME", str(tmp_path / "home"))
-    from auryn.cli import _deregister_repo
+    from auryn.cli import _unhook_repo
     from auryn.core import hooks
-    from auryn.core.app_config import get_repo, set_resync_trigger
+    from auryn.core.app_config import get_repo, set_resync_trigger, unregister_repo
+
+    def _deregister_repo(path, graph_name):  # what `forget` does around its delete
+        unregister_repo(_unhook_repo(path, None, None, graph_name))
 
     main, other = _repo_with_worktree(tmp_path)
     set_resync_trigger("commit")
     lifecycle.wire_trigger(str(main), "g-main")
     lifecycle.wire_trigger(str(other), "g-wt")
 
-    _deregister_repo(str(other), None, None, "g-wt")
+    _deregister_repo(str(other), "g-wt")
     assert get_repo(str(other)) is None
     assert hooks.is_installed(str(main))  # `main` still commits through the shared hooks
 
-    _deregister_repo(str(main), None, None, "g-main")
+    _deregister_repo(str(main), "g-main")
     assert not hooks.is_installed(str(main))  # the last one out takes the block with it
+
+
+def test_a_hook_body_that_changes_directory_still_resyncs_the_work_tree(monkeypatch, tmp_path):
+    """The block sits ahead of the user's own hook body (#754), so a `cd` there can't move the `.`
+    the block resyncs off the top of the committing work tree."""
+    monkeypatch.setenv("AURYN_HOME", str(tmp_path / "home"))
+    from auryn.core import hooks
+    from auryn.core.app_config import set_resync_trigger
+
+    main, _ = _repo_with_worktree(tmp_path)
+    (main / "sub").mkdir()
+    user_hook = hooks.hooks_dir(main) / "post-commit"
+    user_hook.parent.mkdir(parents=True, exist_ok=True)
+    user_hook.write_text("#!/bin/sh\ncd sub\n")
+    user_hook.chmod(0o755)
+    fake, log = _recording_interpreter(tmp_path)
+    monkeypatch.setattr(sys, "executable", str(fake))
+    set_resync_trigger("commit")
+    lifecycle.wire_trigger(str(main), "g-main")
+
+    _commit(main, "b.txt")
+
+    [(cwd, args)] = _wait_for_runs(log, 1)
+    assert (cwd / args[-1]).resolve() == main
+
