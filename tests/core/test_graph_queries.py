@@ -889,3 +889,45 @@ def test_run_read_query_pages_through_the_whole_result(graph):
     assert whole["next_offset"] is None and whole["truncated"] is False
     nodes = gq.run_read_query(graph, "MATCH (f:Function) RETURN f ORDER BY f.n", 5, offset=5)
     assert [n["id"] for n in nodes["nodes"]] == ["f6", "f7"] and nodes["next_offset"] is None
+
+
+def test_read_past_tests_restarts_in_order_after_an_unordered_first_read():
+    # An unordered first read is an arbitrary subset: its highest key bounds nothing, so a production
+    # symbol with a LOWER id than every test it returned must still be found. Reading on restarts in key
+    # order (cursor ()) instead of continuing after the highest key seen (CodeRabbit, #1013).
+    from auryn.core import graph_queries as gq
+
+    nodes = {1: "prod", **{i: f"test{i}" for i in range(2, 12)}}
+    cursors = []
+
+    def read(cursor, size):
+        cursors.append(cursor)
+        if cursor is None:  # unordered: the engine happened to return the high-id tests
+            return [(nodes[i], (i,)) for i in range(11, 11 - size, -1)]
+        after = cursor[0] if cursor else 0
+        return [(nodes[i], (i,)) for i in sorted(nodes) if i > after][:size]
+
+    def classify(batch):
+        return [(n, n.startswith("test")) for n in batch]
+
+    kept, hidden, capped = gq.read_past_tests(read, classify, limit=1, size=3, include_tests=False,
+                                              first_ordered=False)
+    assert (kept, hidden, capped) == (["prod"], 2, False)  # the restart recounts: tests 2, 3 only
+    assert cursors == [None, ()]
+
+    # Every match a test: the cap stops a full read short of the end -- reported, not exhaustive.
+    everything_tests = [(f"test{i}", (i,)) for i in range(1, 100)]
+    kept, hidden, capped = gq.read_past_tests(
+        lambda c, s: [r for r in everything_tests if r[1] > (c or (0,))][:s],
+        classify, limit=1, size=3, include_tests=False)
+    assert (kept, hidden, capped) == ([], 3 * gq.LOCATE_MAX_READS, True)
+    kept, hidden, capped = gq.read_past_tests(  # a short read is the end: exhaustive, not capped
+        lambda c, s: [r for r in everything_tests[:4] if r[1] > (c or (0,))][:s],
+        classify, limit=1, size=3, include_tests=False)
+    assert (kept, hidden, capped) == ([], 4, False)
+
+    cursors.clear()  # an ordered first read continues after its highest key
+    kept, _hidden, _capped = gq.read_past_tests(
+        lambda c, s: [(nodes[i], (i,)) for i in sorted(nodes) if i > (c[0] if c else 0)][:s],
+        classify, limit=1, size=3, include_tests=False)
+    assert kept == ["prod"]
