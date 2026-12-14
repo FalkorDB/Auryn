@@ -194,7 +194,7 @@ def _env(r: Runner, extra: dict[str, str] | None = None) -> dict[str, str]:
 # worker threads (go / cargo / command runners), which an interrupt in the main thread does not
 # reach either -- `_interruptible` stops them all.
 _running: set[subprocess.Popen] = set()
-_running_lock = threading.Lock()
+_running_lock = threading.RLock()  # reentrant: the SIGINT handler may run on a thread holding it
 _stopping = threading.Event()
 
 
@@ -213,9 +213,11 @@ def _sh(cmd: list[str] | str, cwd: str, env: dict, timeout: int | None = None,
         proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
                                 text=True, shell=isinstance(cmd, str), pass_fds=pass_fds,
                                 start_new_session=os.name != "nt")
-        with _running_lock:
-            _running.add(proc)
-        try:
+        try:  # from here on the command is ours to stop, an interrupt included
+            with _running_lock:
+                _running.add(proc)
+            if _stopping.is_set():  # interrupted while it started: the handler may have missed it
+                _kill_group(proc, tree=True)
             code = proc.wait(timeout=timeout)
         except BaseException:  # out of time, or interrupted
             _kill_group(proc, tree=True)
@@ -599,7 +601,7 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             with open(os.path.join(tmp, "auryn_progress.py"), "w") as fh:
                 fh.write(_PROGRESS_PLUGIN)
             env["AURYN_PROGRESS_FD"] = str(fd)
-            env["AURYN_PROGRESS_EVERY"] = str(_every())  # _env leaves Auryn's own settings out
+            env.setdefault("AURYN_PROGRESS_EVERY", str(_every()))  # _env leaves ours out; a runner's own stays
             run = run + ["-p", "auryn_progress"]
         shutil.copyfile(coverage_reader.__file__, os.path.join(tmp, _READER))
         # what each test module's import runs: a short collect-only pass, beside the test run
