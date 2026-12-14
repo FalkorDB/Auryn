@@ -252,7 +252,7 @@ and cross-service consumers. `--json` for a PR bot; `--fail-on none|any|cross-se
 exits non-zero to gate a merge in CI. `--graph-name` + connection options.
 
 ### `coverage ingest`
-Records which functions each test ran, from a per-test coverage run. Two inputs:
+Records which functions each test ran, from a per-test coverage run. The inputs:
 
 - `--manifest FILE`, any language: a JSON map `{test id: coverage file}` (or a list of files per
   test), one test's coverage per file, in a standard format: **LCOV** (coverage.py `coverage lcov`,
@@ -315,7 +315,7 @@ jobs = 4
 timeout = 600
 ```
 
-
+### `tests-for`
 The tests a diff needs (same `--base/--head/--staged` as `impact`): tests that `COVERS` a changed
 function, changed and new tests, the tests known to run the nearest callers of a changed function
 no coverage has seen, the tests of a file whose module-level code changed, and the tests under the
@@ -350,7 +350,7 @@ the functions no test runs any more join `uncovered`, until coverage is next ing
 ```bash
 auryn install -y                       # local backend, register the MCP server
 auryn ingest dir .                     # ingest the current repo (all languages)
-auryn ingest dir . --graph-name system # …into a SHARED graph (cross-repo edges; see demo/multi-repo)
+auryn ingest --graph-name system dir . # …into a SHARED graph (cross-repo edges; see demo/multi-repo)
 auryn list                             # what's ingested
 auryn sync .                           # incremental resync after edits
 auryn stats --since 24h                # how the agent used the graph today

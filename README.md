@@ -169,6 +169,7 @@ Blast radius: the two callers on the left. Closure: everything it reaches on the
 - **Search plus structure.** Semantic search is on by default — embeddings build in the background after each ingest, off the critical path, so the graph is queryable immediately while the vector index fills in. Semantic search finds the code; the graph returns what that code calls, imports and depends on.
 - **Cross-repo references.** When code points at a symbol in another repository, Auryn records it and links it once that repo is ingested. See [ADR 0004](docs/adr/0004-cross-repo-symbol-resolution.md).
 - **One vocabulary for every language.** Every ingestor writes the same node and edge types, so a single query follows a request from a TypeScript button, through a C# API, to the PL/SQL procedure and table it writes.
+- **Run only the tests a change needs.** `auryn coverage collect` records which functions each test ran (pytest, Go, Cargo, or any runner via LCOV/Cobertura) as `COVERS` edges; `auryn tests-for` prints the tests a diff needs, falling back to the tests of the nearest callers for code no test has run. The [`FalkorDB/auryn-test-impact`](https://github.com/FalkorDB/auryn-test-impact) GitHub Action runs this on pull requests. See [docs/cli.md](docs/cli.md#tests-for).
 
 ## Your code stays yours
 
@@ -222,6 +223,8 @@ Optional extras on either package: `[embedded]` (the in-process FalkorDB), `[ora
 auryn ingest dir /path/to/repo --project-name MyApp   # auto-detect every language
 auryn ingest repo https://github.com/you/repo.git --ref main
 auryn sync                    # incremental resync of a repo's graph
+auryn coverage collect        # run the suite once, recording which functions each test ran
+auryn tests-for --merge-base origin/main   # the tests this branch needs
 auryn view                    # open the viewer against the configured backend
 auryn serve | stop            # run/stop the local FalkorDB daemon explicitly
 auryn uninstall [--purge]     # reverse install
