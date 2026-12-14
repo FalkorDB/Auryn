@@ -52,7 +52,7 @@ Run the local bundled FalkorDB (falkordb-lite) in the foreground.
 - `--port` — default: a random free loopback port. `--db-path` — default: `~/.auryn/store.db`.
 
 ### `stop`
-Stop the local bundled FalkorDB daemon if running (no-op for a remote backend).
+Stop the background deepen and embed daemons (with either backend), then the local bundled FalkorDB if running.
 
 ---
 

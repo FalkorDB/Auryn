@@ -568,10 +568,11 @@ def serve(port: int | None, db_path: str | None) -> None:
 
 @cli.command("stop")
 def stop() -> None:
-    """Stop the local bundled FalkorDB daemon if it's running (no-op for a remote backend).
+    """Stop the background deepen and embed daemons, then the local bundled FalkorDB if it's running.
 
-    The background deepen and embed daemons stop first: they reconnect through ensure_server(),
-    so one left running would start the local FalkorDB again for its next queued request."""
+    The daemons stop with either backend; FalkorDB only when it is the local one. They stop first
+    because they reconnect through ensure_server(), so one left running would start the local
+    FalkorDB again for its next queued request."""
     from auryn.core.server_manager import stop_background_daemons, stop_server
 
     for name, exited in stop_background_daemons():

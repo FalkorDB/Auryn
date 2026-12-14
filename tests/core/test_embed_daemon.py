@@ -209,6 +209,7 @@ def test_run_embed_daemon_is_single_flight():
         held.close()
 
 
+@pytest.mark.skipif(fcntl is None, reason="Windows can't delete a file that is still open")
 def test_holds_lock_file_until_it_is_removed_or_replaced():
     embed_lock_path().parent.mkdir(parents=True, exist_ok=True)
     with open(embed_lock_path(), "w") as held:
@@ -316,6 +317,23 @@ def test_stop_embed_daemon_keeps_the_pidfile_of_a_daemon_that_has_not_exited(mon
     monkeypatch.setattr(daemon.os, "kill", lambda pid, sig: None)
     assert daemon.stop_embed_daemon() is True
     assert daemon.is_daemon_running() and embed_pid_path().read_text() == "4242"
+
+
+def test_stop_embed_daemon_leaves_the_pidfile_of_a_replacement_daemon(monkeypatch):
+    """Regression: a daemon started while the stopper waited for the old one to exit had its
+    pidfile removed by the stopper, so the next `auryn stop` couldn't find it."""
+    embed_pid_path().parent.mkdir(parents=True, exist_ok=True)
+    embed_pid_path().write_text("4242")
+    alive = {4242: True, 4343: True}
+    monkeypatch.setattr(daemon, "_pid_alive", lambda pid: alive.get(pid, False))
+
+    def kill(pid, sig):  # the old daemon exits; a new one starts and writes its own pid
+        alive[pid] = False
+        embed_pid_path().write_text("4343")
+
+    monkeypatch.setattr(daemon.os, "kill", kill)
+    assert daemon.stop_embed_daemon() is True
+    assert embed_pid_path().read_text() == "4343"
 
 
 def test_uninstall_stops_the_background_daemons_before_the_server(monkeypatch):

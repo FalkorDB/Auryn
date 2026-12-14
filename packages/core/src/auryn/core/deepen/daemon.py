@@ -181,8 +181,7 @@ def stop_deepen_daemon() -> bool:
     `server_manager.stop_background_daemons()`."""
     pid = _read_pid()
     if not _pid_alive(pid):
-        with contextlib.suppress(OSError):
-            deepen_pid_path().unlink()
+        _drop_pidfile_of(pid)
         return False
     with contextlib.suppress(ProcessLookupError):
         os.kill(pid, signal.SIGTERM)
@@ -190,9 +189,15 @@ def stop_deepen_daemon() -> bool:
     while time.monotonic() < deadline and _pid_alive(pid):
         time.sleep(0.05)
     if not _pid_alive(pid):  # one still finishing its current request keeps its pidfile until it exits
+        _drop_pidfile_of(pid)
+    return True
+
+
+def _drop_pidfile_of(pid: int | None) -> None:
+    """Remove the pidfile if it still names `pid` -- not one a replacement daemon wrote meanwhile."""
+    if pid and _read_pid() == pid:
         with contextlib.suppress(OSError):
             deepen_pid_path().unlink()
-    return True
 
 
 # -- daemon side ------------------------------------------------------------------------------

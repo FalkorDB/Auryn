@@ -422,3 +422,20 @@ def test_process_request_without_a_carried_dep_setting_drops_the_daemons_own(mon
     daemon._process_request(daemon._request_path("g-deps", "proj"), client=_FakeClient(), attempts={})
     assert seen["deps"] == "unset"
     assert os.environ.get(dep_policy.ENV) == daemon_value
+
+
+def test_stop_deepen_daemon_leaves_the_pidfile_of_a_replacement_daemon(monkeypatch):
+    """Regression: a daemon started while the stopper waited for the old one to exit had its
+    pidfile removed by the stopper, so the next `auryn stop` couldn't find it."""
+    deepen_pid_path().parent.mkdir(parents=True, exist_ok=True)
+    deepen_pid_path().write_text("4242")
+    alive = {4242: True, 4343: True}
+    monkeypatch.setattr(daemon, "_pid_alive", lambda pid: alive.get(pid, False))
+
+    def kill(pid, sig):  # the old daemon exits; a new one starts and writes its own pid
+        alive[pid] = False
+        deepen_pid_path().write_text("4343")
+
+    monkeypatch.setattr(daemon.os, "kill", kill)
+    assert daemon.stop_deepen_daemon() is True
+    assert deepen_pid_path().read_text() == "4343"
