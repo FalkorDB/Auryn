@@ -536,6 +536,32 @@ def test_yes_keeps_the_saved_trigger(tmp_path, monkeypatch):
     assert load_config().resync_trigger == "manual"
 
 
+def test_install_no_agents_sets_up_the_backend_and_leaves_every_agent_alone(tmp_path, monkeypatch):
+    """`install --no-agents` (CI, a scratch AURYN_HOME): the backend is set up, no agent config is
+    touched, and agents an earlier install registered stay on record. Without it, a custom
+    AURYN_HOME gets a note: the agents' entries would read the default home (#1038)."""
+    from click.testing import CliRunner
+
+    from auryn.cli import cli
+    from auryn.core.app_config import AgentRegistration
+
+    monkeypatch.setenv("AURYN_HOME", str(tmp_path / "cg"))
+    agent = _FakeAgent()
+    monkeypatch.setattr("auryn.core.install.default_adapters", lambda: [agent])
+    earlier = AgentRegistration(name="cursor", scope="user")
+    save_config(Config(agents=(earlier,)))
+
+    result = CliRunner().invoke(cli, ["install", "-y", "--backend", "remote", "--no-agents"])
+    assert result.exit_code == 0, result.output
+    assert agent.registered_command is None
+    assert "left alone (--no-agents)" in result.output and "AURYN_HOME is set" not in result.output
+    assert load_config().backend.mode == "remote" and load_config().agents == (earlier,)
+
+    result = CliRunner().invoke(cli, ["install", "-y", "--backend", "remote"])
+    assert result.exit_code == 0 and agent.registered_command is not None
+    assert "AURYN_HOME is set" in result.output and "--no-agents" in result.output
+
+
 def test_reinstall_starts_the_watcher_for_the_repos_kept_on_record(tmp_path, monkeypatch):
     """A plain `uninstall` stops the save watcher but keeps the repos on record. A re-install said
     "a watcher resyncs on save" and left it stopped: edits went unsynced until the next ingest."""
