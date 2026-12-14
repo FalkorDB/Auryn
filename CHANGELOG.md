@@ -204,6 +204,13 @@ All notable changes to Auryn are documented here. The format is based on
 - **Go: a local binding shadows a generic call only where it is in scope.** `F[T]()` is no longer dropped because a value named `F` is declared later in the function or in a sibling block or closure; the body is walked in source order with block scopes (#1003). The walk keeps its own stack, so a very deep generated expression can't hit Python's recursion limit, and calls inside a `for a[i()] = range` / `case a[i()] = <-ch` target are kept.
 - **An explicit `--host` gets the schema-upgrade notice for its own DB** (#1027). Once this machine's stamp was current, a command aimed at another database with `--host` never read that database's graphs, so a graph there built under an older schema got no notice. The `--host` check now always reads that database's graphs; the configured backend still skips the read once its stamp is current.
 - **A local FalkorDB daemon that times out starting is stopped, with its redis-server** (#1006). The daemon now publishes its record while it is still starting -- marked `starting`, with the redis-server's pid as soon as falkordb-lite has spawned it -- so a timed-out `ensure_server`, or `auryn stop`, terminates both processes instead of leaving them running unrecorded (where the next start could spawn a second server on the same store). The record is written atomically.
+- **The background deep pass keeps the dependency setting of the ingest that queued it.** The deepen
+  daemon replays each request as a full ingest under its own environment, which it inherits from the
+  ingest that started it. So `--include-deps` / `--no-include-deps` could be undone (or a plain
+  ingest's default overridden) by a daemon started earlier with another setting, and dependency
+  directories (`vendor/`, `node_modules/`, ...) were kept or dropped against the request. The request
+  now carries the producer's setting, and the replay uses exactly that -- or none, so the config default
+  applies -- then restores the daemon's own.
 - **No false "schema changed" warning on a fresh machine.** A shared graph now carries the
   schema version it was built under, and an ingest warns only when *that graph* is older,
   naming it. Before, the check used the machine's own stamp, so every fresh CI runner warned
