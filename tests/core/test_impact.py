@@ -980,3 +980,28 @@ def test_impact_watches_the_diff_mapping_reads_for_the_cap(graph):
         graph.execute_command("GRAPH.CONFIG", "SET", "RESULTSET_SIZE", -1)
     assert report["server_capped"] is True and report["truncated"] is True
     assert any("RESULTSET_SIZE" in f for f in report["flags"])
+
+
+def test_fail_on_refuses_to_pass_a_server_capped_report(monkeypatch, tmp_path):
+    """Copilot #1015: a read-only connection that can't lift the cap must not let `--fail-on` pass on
+    an incomplete blast radius."""
+    from click.testing import CliRunner
+
+    import auryn.cli as cli_mod
+    from auryn.core import impact as impact_mod
+
+    capped = {"impact": {"total_affected": 0, "cross_service_consumers": [], "api_endpoints_reached": []},
+              "server_capped": True, "truncated": True, "flags": []}
+    monkeypatch.setattr(impact_mod, "git_toplevel", lambda p: str(tmp_path))
+    monkeypatch.setattr(impact_mod, "git_diff", lambda *a, **k: "diff --git a/x.py b/x.py\n+++ b/x.py\n@@ -1 +1 @@\n+x\n")
+    monkeypatch.setattr(impact_mod, "impact_of_diff", lambda *a, **k: capped)
+    monkeypatch.setattr(cli_mod, "_render_impact", lambda r: None)
+    from unittest.mock import MagicMock
+
+    client = MagicMock()
+    client.list_graphs.return_value = ["g"]
+    monkeypatch.setattr(cli_mod, "connect_client", lambda *a, **k: client)
+    monkeypatch.setattr(cli_mod, "_resolve_connection", lambda *a, **k: object())
+    res = CliRunner().invoke(cli_mod.cli, ["impact", "--path", str(tmp_path), "--graph-name", "g", "--fail-on", "endpoint"])
+    assert res.exit_code == 2, res.output
+    assert "incomplete" in res.output

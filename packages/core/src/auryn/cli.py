@@ -457,6 +457,10 @@ def impact(base, head, staged, path, graph_name, max_depth, as_json, limit, offs
     )
     if trip:
         raise SystemExit(2)
+    if fail_on != "none" and report.get("server_capped"):  # a gate can't pass on a partial blast radius
+        click.echo("--fail-on: the server's result cap cut the impact reads, so the blast radius is "
+                   "incomplete -- failing rather than passing on it.", err=True)
+        raise SystemExit(2)
 
 
 def _fast_depth_projects(graph) -> list[str]:
