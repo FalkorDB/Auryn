@@ -27,13 +27,16 @@ What gets embedded:
 from __future__ import annotations
 
 import logging
+import os
 from collections import defaultdict
 from dataclasses import dataclass
 
 from auryn.core.embeddings.documents import (
     CALLABLE_LABELS,
     CONTAINER_LABELS,
+    MAX_CHARS,
     TYPE_LABELS,
+    TYPE_MEMBER_RELATIONS,
     build_document,
 )
 from auryn.core.embeddings.embedder import Embedder, get_embedder
@@ -48,8 +51,85 @@ _CONTAINER_SCAN_LABELS = tuple(sorted(CONTAINER_LABELS))
 _MEMBER_KINDS = sorted(CALLABLE_LABELS | TYPE_LABELS)
 
 _DEFAULT_BATCH = 128
-"""Documents embedded per model call. Batching amortizes model-call overhead; kept modest so a
-single batch's texts (which can each be a full function body) stay a reasonable payload."""
+"""Upper bound on documents per model call (a count cap). The ACTUAL batch is also bounded by
+memory via `_memory_aware_batches` below, so this only caps the short-document case."""
+
+
+def _batch_char_budget() -> int:
+    """Ceiling on `len(batch) * longest_doc_chars**2` per model call. fastembed pads a batch to its
+    longest encoding and transformer attention is quadratic in length, so one long document in a large
+    batch can allocate hundreds of GB (issue #835: a 217 GB fused-MatMul alloc). Bounding batch*chars^2
+    caps that quadratic term.
+
+    The real cost is ~25 bytes * chars^2 (~300 bytes/token^2 measured for jina-v2-base-code via
+    fastembed, #855 -- ~6x the one-score-matrix estimate the old 5e8 default assumed, which actually
+    allowed ~12-13 GB). The DEFAULT is now MAX_CHARS**2, so a whole batch never costs more memory than a
+    single longest document (~2.9 GB = ~1.3 GB baseline + ~1.6 GB attention at MAX_CHARS=8,000) -- short
+    documents still batch together up to that same ceiling. Override with AURYN_EMBED_BATCH_BUDGET to
+    trade memory for throughput on a bigger machine; an override below one document's window is clamped
+    up (a single longest document is a batch's unavoidable minimum)."""
+    try:
+        override = int(os.environ.get("AURYN_EMBED_BATCH_BUDGET", "") or 0)
+    except ValueError:
+        override = 0
+    # Default == floor == MAX_CHARS**2: one longest document is the minimum window, and the default
+    # keeps a batch no costlier than that so peak memory tracks a single document, not the batch size.
+    return max(override, MAX_CHARS * MAX_CHARS)
+
+
+def _memory_aware_batches(documents: list, char_budget: int, max_count: int):
+    """Yield batches of `documents` (each `(kind, id, doc, fp)`) so every batch keeps
+    `len(batch) * longest_doc_chars**2 <= char_budget` and `len(batch) <= max_count`. Documents are
+    sorted by length first, so long ones batch TOGETHER instead of padding many short docs up to a
+    single long one's length (which is what makes `batch * longest^2` explode). A document on its own
+    always fits (the budget is >= MAX_CHARS**2)."""
+    ordered = sorted(documents, key=lambda d: len(d[2]))
+    batch: list = []
+    longest = 0
+    for item in ordered:
+        candidate_longest = max(longest, len(item[2]))
+        if batch and ((len(batch) + 1) * candidate_longest * candidate_longest > char_budget
+                      or len(batch) >= max_count):
+            yield batch
+            batch, longest, candidate_longest = [], 0, len(item[2])
+        batch.append(item)
+        longest = candidate_longest
+    if batch:
+        yield batch
+
+
+def _is_allocation_error(exc: BaseException) -> bool:
+    """Whether `exc` is an out-of-memory / allocation failure worth retrying at a smaller batch.
+    MemoryError always; otherwise ONNX Runtime surfaces an over-allocation as a RuntimeError (or an
+    onnxruntime-specific type) whose message names the allocation -- so match the message. A smaller
+    batch can't fix an ImportError (fastembed's lazy install), a programming error, or bad input, so
+    those must NOT be retried."""
+    if isinstance(exc, MemoryError):
+        return True
+    text = f"{type(exc).__name__} {exc}".lower()
+    return any(s in text for s in ("alloc", "out of memory", "oom", "onnxruntimeerror"))
+
+
+def _embed_batch(embedder: "Embedder", docs: list) -> list:
+    """`embedder.embed` for one batch, halving on an ALLOCATION failure and retrying each half (down
+    to a single document, then re-raising). Only out-of-memory failures are retried -- an ImportError
+    from fastembed's lazy install, a programming error, or bad input won't improve with a smaller
+    batch and is propagated immediately (no repeating a failing install log2(batch) times). The retry
+    recursion runs OUTSIDE the except block, so the failed call's frame -- and any large buffers it
+    still references -- is released before the smaller retry; the point is to reduce memory pressure,
+    not keep the over-allocation alive underneath it."""
+    try:
+        return embedder.embed([doc for _, _, doc, _ in docs])
+    except Exception as exc:  # noqa: BLE001 -- allocation failures aren't a single fixed exception type
+        if len(docs) <= 1 or not _is_allocation_error(exc):
+            raise
+        # Keep the message TEXT, not the exception: its traceback would pin the failed embed frame's
+        # locals (the big batch) alive through the retry, defeating the release described above.
+        failure = f"{type(exc).__name__}: {exc}"
+    mid = len(docs) // 2
+    logger.warning("Embedding a batch of %d over-allocated (%s); halving to %d/%d and retrying",
+                   len(docs), failure, mid, len(docs) - mid)
+    return _embed_batch(embedder, docs[:mid]) + _embed_batch(embedder, docs[mid:])
 
 _ID_CHUNK = 1000
 """Ids per `WHERE id IN $ids` member-gathering query -- keeps a single request's parameter list
@@ -88,12 +168,13 @@ def _scan_pending(writer: GraphWriter, labels: tuple[str, ...]) -> list[tuple[st
         query = (
             f"MATCH (n:{label}) "
             "WHERE n.embedding IS NULL AND (coalesce(n.source, '') <> '' OR coalesce(n.doc, '') <> '') "
-            "RETURN n.id, n.name, n.qualified_name, n.doc, n.source, n._fingerprint"
+            "RETURN n.id, n.name, n.qualified_name, n.doc, n.source, n._fingerprint, coalesce(n._embedding_member_rev, 0)"
         )
-        for node_id, name, qname, doc, source, fp in writer.ro_query(query).result_set:
+        for node_id, name, qname, doc, source, fp, rev in writer.ro_query(query).result_set:
             pending.append(
                 (label, node_id,
-                 {"name": name, "qualified_name": qname, "doc": doc, "source": source, "_fingerprint": fp})
+                 {"name": name, "qualified_name": qname, "doc": doc, "source": source,
+                  "_fingerprint": fp, "_embedding_member_rev": rev})
             )
     return pending
 
@@ -126,7 +207,7 @@ def _gather_type_members(writer: GraphWriter, pending: list[tuple[str, str, dict
     for label, ids in ids_by_label.items():
         for chunk in _chunked(ids, _ID_CHUNK):
             rows = writer.ro_query(
-                f"MATCH (t:{label})-[:HAS_METHOD|HAS_FIELD|HAS_PROPERTY]->(m) WHERE t.id IN $ids "
+                f"MATCH (t:{label})-[:{'|'.join(TYPE_MEMBER_RELATIONS)}]->(m) WHERE t.id IN $ids "
                 "RETURN t.id, collect(coalesce(m.signature, m.name))",
                 {"ids": chunk},
             ).result_set
@@ -134,12 +215,22 @@ def _gather_type_members(writer: GraphWriter, pending: list[tuple[str, str, dict
                 vals = [s for s in sigs if s]
                 if vals:
                     out[tid] = vals
+            # Member names a type stores on itself, having no member nodes: an enum's values (C, C++,
+            # TypeScript) or a Lean inductive's constructors. Its declaration header is often only the first
+            # line, which leaves them out.
+            for tid, names in writer.ro_query(
+                f"MATCH (t:{label}) WHERE t.id IN $ids AND t.members IS NOT NULL RETURN t.id, t.members",
+                {"ids": chunk},
+            ).result_set:
+                vals = [str(n) for n in (names if isinstance(names, list) else []) if n]
+                if vals:
+                    out[tid] = out.get(tid, []) + [v for v in vals if v not in out.get(tid, [])]
     return out
 
 
 def _gather_container_members(writer: GraphWriter, containers: list[tuple[str, str, dict]]) -> dict[str, list[str]]:
     """Symbol inventory per container id: the names of the callables/types it contains -- via any
-    outgoing edge to a callable/type-labeled node (HAS_FUNCTION/HAS_CLASS/HAS_TYPE/... across
+    outgoing edge to a callable/type-labeled node (HAS_FUNCTION/HAS_TYPE/... across
     languages) and via incoming DEFINED_IN (types/functions that declare themselves in a File).
     `any(l IN labels(x) ...)` (not `labels(x)[0]`) so an already-embedded child -- which also
     carries the shared marker label -- is still recognised."""
@@ -178,6 +269,10 @@ def embed_graph(
     containers = _scan_pending_containers(writer, _CONTAINER_SCAN_LABELS)
 
     # Enrich types (member signatures) and containers (symbol inventory) with graph context.
+    member_revisions = {
+        (label, node_id): props["_embedding_member_rev"]
+        for label, node_id, props in pending if label in TYPE_LABELS
+    }
     members = _gather_type_members(writer, pending)
     members.update(_gather_container_members(writer, containers))
 
@@ -185,7 +280,7 @@ def embed_graph(
     # fingerprint rides along so the write can drop a vector whose node changed underneath it.
     documents: list[tuple[str, str, str, str | None]] = []
     for kind_label, node_id, props in pending:
-        document = build_document(kind_label, props, members=members.get(node_id))
+        document = build_document(kind_label, props, members=members.get(node_id), node_id=node_id)
         if document:
             documents.append((kind_label, node_id, document, props.get("_fingerprint")))
     for kind_label, node_id, props in containers:
@@ -203,13 +298,13 @@ def embed_graph(
     )
 
     embedded = 0
-    for chunk in _chunked(documents, batch_size):
-        vectors = embedder.embed([doc for _, _, doc, _ in chunk])
-        writer.write_embeddings(
+    for chunk in _memory_aware_batches(documents, _batch_char_budget(), batch_size):
+        vectors = _embed_batch(embedder, chunk)
+        embedded += writer.write_embeddings(
             [(kind_label, node_id, vec, fp)
-             for (kind_label, node_id, _, fp), vec in zip(chunk, vectors)]
+             for (kind_label, node_id, _, fp), vec in zip(chunk, vectors)],
+            member_revisions=member_revisions,
         )
-        embedded += len(chunk)
         logger.debug("Embedded %d/%d", embedded, len(documents))
 
     # Compute-then-index: create the vector index after the vectors are written (first run) or
@@ -236,6 +331,29 @@ def embed_graph(
     )
     logger.info("Embedding complete: %s", stats.to_dict())
     return stats
+
+
+def build_lexical_index(writer: GraphWriter) -> bool:
+    """Build just the LEXICAL half of search -- the full-text (BM25) index over name+doc -- which
+    needs NO embedding model. Stamps the shared marker label on every embeddable, content-bearing
+    node and (re)creates the full-text index on it. So `search_code`'s lexical and hybrid modes work
+    on a graph ingested with embeddings off, or before a deferred/background vector pass runs (#862).
+
+    Idempotent: an already-labelled node and an existing index are no-ops, so it's safe to call every
+    ingest and alongside the vector pass. `embed_graph` builds this same index as a side effect of
+    writing vectors (the marker label rides along with each vector), so the two paths converge on the
+    same end state. Returns True once the index is operational."""
+    label = writer.SHARED_EMBEDDING_LABEL
+    for scan_label in _SOURCE_BEARING_LABELS + _CONTAINER_SCAN_LABELS:
+        # Only content-bearing nodes, and only those not already labelled (so a resync labels just the
+        # new ones). A single SET per label -- the whole point is to avoid the per-node model compute.
+        writer.query(
+            f"MATCH (n:{scan_label}) WHERE NOT n:{label} "
+            "AND (coalesce(n.name, '') <> '' OR coalesce(n.doc, '') <> '') "
+            f"SET n:{label}"
+        )
+    writer.create_fulltext_index(label, *writer.FULLTEXT_PROPERTIES)
+    return writer.await_indexes(label)
 
 
 def reembed_all(writer: GraphWriter, embedder: Embedder | None = None, *, batch_size: int = _DEFAULT_BATCH) -> EmbedStats:

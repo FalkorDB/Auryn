@@ -36,6 +36,23 @@ def test_syntax_warning_reports_source_path():
     assert caught[0].lineno == 1
 
 
+def test_leading_utf8_bom_is_parsed_not_skipped():
+    # Python accepts a leading BOM; ast.parse() on a str rejects it, so a BOM-prefixed file used to
+    # be skipped ("invalid non-printable character U+FEFF"). It must now parse normally.
+    module = parse_module("\ufeffdef foo():\n    return 1\n", "src/bom.py")
+    assert module.parse_ok is True
+    assert [f.name for f in module.functions] == ["foo"]
+
+
+def test_leading_utf8_bom_as_bytes_is_parsed():
+    # Real ingests hand parse_module the file's bytes; a UTF-8 BOM (EF BB BF) decodes to a leading
+    # U+FEFF and must be handled the same way.
+    data = b"\xef\xbb\xbfclass Widget:\n    pass\n"
+    module = parse_module(data, "src/bom_bytes.py")
+    assert module.parse_ok is True
+    assert [c.name for c in module.classes] == ["Widget"]
+
+
 def _resolve(oracle=None):
     files = sorted(_SAMPLE.rglob("*.py"))
     modules = [parse_module(f.read_bytes(), str(f.relative_to(_SAMPLE))) for f in files]
@@ -98,7 +115,7 @@ def test_types_are_only_annotated_or_unresolved(items):
     for n in _nodes(items):
         if n.properties.get("resolved") is False:
             continue  # ADR 0004 placeholders are shallow (no type provenance)
-        if n.label in ("Attribute", "Parameter"):
+        if n.label in ("Field", "Parameter"):
             sources.add(n.properties["type_source"])
         if n.label in ("Method", "Function"):
             sources.add(n.properties["return_type_source"])
@@ -404,6 +421,29 @@ def test_nested_function_carries_file_path_for_impact():
     assert tool.properties["file_path"] == "m.py"
 
 
+def test_a_dotted_import_binds_the_package_not_the_submodule():
+    # `import pkg.core` binds `pkg`: `pkg.helper()` is the package's own `helper`. It was looked up
+    # under the import's target, so it bound to `pkg.core.helper` -- and `os.getcwd()` after
+    # `import os.path` became an `os.path::getcwd` placeholder.
+    pkg = parse_module(b"def helper():\n    return 0\n", "pkg/__init__.py")
+    core = parse_module(b"def helper():\n    return 1\n\n\ndef only_here():\n    return 2\n", "pkg/core.py")
+    main = parse_module(
+        b"import os.path\nimport pkg.core\n\n\ndef t():\n    pkg.helper()\n    pkg.only_here()\n    os.getcwd()\n",
+        "main.py",
+    )
+    items = list(resolution.resolve([pkg, core, main], "python://demo"))
+    assert _calls_from(items, "python://demo/module/main.func.t()") == {
+        ("python://demo/package/pkg.func.helper()", "resolved"),
+        ("extern://python/os::getcwd", "external"),
+    }
+    # `import pkg.core as pkg` binds the submodule itself, under the package's name
+    aliased = parse_module(b"import pkg.core as pkg\n\n\ndef t():\n    pkg.helper()\n", "aliased.py")
+    items = list(resolution.resolve([pkg, core, aliased], "python://demo"))
+    assert _calls_from(items, "python://demo/module/aliased.func.t()") == {
+        ("python://demo/module/pkg.core.func.helper()", "resolved"),
+    }
+
+
 def test_import_bound_instantiation_resolves_to_constructor():
     svc = parse_module(b"class Service:\n    def __init__(self, x):\n        self.x = x\n", "svc.py")
     main = parse_module(b"from svc import Service\n\nService(1)\n", "main.py")
@@ -431,3 +471,99 @@ def test_nested_def_body_calls_do_not_fold_into_the_enclosing_function():
     )
     items = list(resolution.resolve([m], "python://demo"))
     assert _calls_from(items, "python://demo/module/m.func.outer()") == set()
+
+
+def test_local_names_are_the_names_a_body_binds_itself():
+    # What the jedi engine's fallback must not bind through (see resolution._resolve_call): every
+    # way a body binds a name, an `import` in it included -- but not its parameters (kept apart),
+    # a nested scope's own names, or a name it only reads. A nested def's defaults and decorators
+    # run in this body, and so do a class's bases and a lambda's body (its calls count as this
+    # body's). A `del` target is a local too.
+    m = _module(
+        "def f(param, items):\n"
+        "    a = b, (c, *d) = param\n"
+        "    for e in items:\n"
+        "        pass\n"
+        "    with open(a) as g:\n"
+        "        pass\n"
+        "    try:\n"
+        "        pass\n"
+        "    except ValueError as h:\n"
+        "        pass\n"
+        "    if (i := len(items)):\n"
+        "        pass\n"
+        "    match param:\n"
+        "        case [j, *k]:\n"
+        "            pass\n"
+        "        case {'key': 1, **l}:\n"
+        "            pass\n"
+        "    m = [n for n in items]\n"
+        "    def nested(inner_param):\n"
+        "        inner_local = 1\n"
+        "    class Local:\n"
+        "        attr = 1\n"
+        "    import json\n"
+        "    from os import path as p, sep\n"
+        "    print(unbound)\n"
+        "    def with_default(x=(q := make())):\n"
+        "        pass\n"
+        "    @(r := deco)\n"
+        "    def decorated():\n"
+        "        pass\n"
+        "    run(lambda: (s := make()))\n"
+        "    del t\n"
+        "    class Sub((u := make()), metaclass=(v := Meta)):\n"
+        "        pass\n"
+    )
+    assert set(m.functions[0].local_names) == (
+        set("abcdeghijklmnpqrstuv") | {"nested", "Local", "json", "sep", "with_default", "decorated", "Sub"}
+    )
+
+
+def test_module_local_names_are_only_what_the_top_level_code_rebinds():
+    # At module scope a def, a class and an import are the module's own names -- what a top-level
+    # call resolves to. Only a rebinding shadows one: `db = make()` after `from pkg import db`, or
+    # a second def / class / import under a name one of them already took. A class's bases run
+    # here too. A module-level `del` only ends a name (`del _os` once it's used): not a rebinding.
+    # A def that declares a name `global`, at any depth, rebinds it when it runs.
+    m = _module(
+        "import json\n"
+        "import os.path\n"
+        "import os\n"  # `os` again, and the same package: not a rebinding
+        "import yaml as yaml\n"
+        "import yaml\n"  # the same module under the same name: not a rebinding
+        "from pkg import db\n"
+        "from lib import fetch, cached, Base\n"
+        "\n"
+        "def helper():\n"
+        "    local = 1\n"
+        "\n"
+        "class K:\n"
+        "    attr = 1\n"
+        "\n"
+        "db = make()\n"
+        "json: object\n"  # declares, doesn't bind: not a rebinding
+        "for i in range(3):\n"
+        "    helper()\n"
+        "\n"
+        "def fetch():\n"
+        "    pass\n"
+        "\n"
+        "try:\n"
+        "    from otherlib import cached\n"
+        "except ImportError:\n"
+        "    class Base:\n"
+        "        pass\n"
+        "\n"
+        "class Sub((w := make())):\n"
+        "    pass\n"
+        "\n"
+        "del K\n"
+        "\n"
+        "def init(make):\n"
+        "    def inner():\n"
+        "        global conf\n"
+        "        conf = make()\n"
+        "    inner()\n"
+    )
+    assert m.local_names == ["Base", "cached", "conf", "db", "fetch", "i", "w"]

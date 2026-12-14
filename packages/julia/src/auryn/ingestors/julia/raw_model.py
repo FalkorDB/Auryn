@@ -35,6 +35,9 @@ class RawCall:
     receiver: str | None = None
     """The receiver's own simple name when the callee is `recv.name(...)` and `recv` is a bare
     identifier ("obj" for `obj.f()`, "Base" for `Base.show()`); None for a bare `foo()`."""
+    lines: list[int] = field(default_factory=list)
+    """1-based line of the callee's last token at every call site with this (name, receiver) -- one
+    RawCall stands for all of them -- in source order: the CALLS edge's `lines` call-site evidence."""
 
 
 @dataclass

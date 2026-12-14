@@ -25,15 +25,21 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import subprocess
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
 import git
-
 from auryn.core import generated
+from auryn.core.dep_policy import effective_excluded_dirs
 from auryn.core.local_source import log_skipped_generated
-from auryn.core.source_filter import SourceFilter
+from auryn.core.source_filter import (
+    SourceFilter,
+    is_storable_path,
+    log_skipped_unstorable,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -52,33 +58,63 @@ def cache_home() -> Path:
     return Path(env) if env else DEFAULT_CACHE_ROOT
 
 
+def refuse_option_like(rev: str) -> None:
+    """Refuse a revision git would read as an option -- `--output=<file>` makes `git diff`
+    overwrite that file -- with the error git raises for any other bad revision. Checked here
+    rather than with git's `--end-of-options`: that flag only exists from git 2.24, and this has
+    to hold with whatever git is installed."""
+    if rev.startswith("-"):
+        raise git.GitCommandError(("git", "diff", rev), 129, f"fatal: bad revision '{rev}'")
+
+
 def parse_name_status(out: str, suffix: str) -> dict:
-    """Parse `git diff --name-status -M` output into {modified, added, deleted, renamed} of
+    """Parse `git diff -M --name-status -z` output into {modified, added, deleted, renamed} of
     `suffix` paths -- shared by GitRepoCache (commit-to-commit) and the working-tree source
     (worktree-vs-base). A rename crossing the suffix boundary degrades to add/delete of the
-    matching side."""
+    matching side.
+
+    `-z` because without it git C-quotes any path with a non-ASCII byte under the default
+    core.quotePath (`café.ts` -> `"caf\\303\\251.ts"`), which then failed the suffix match: such
+    files silently dropped out of every incremental change set. With `-z` paths come raw, NUL-
+    separated: `STATUS\\0path\\0`, or `STATUS\\0old\\0new\\0` for a rename/copy. A path that can't be
+    stored (a non-UTF-8 name, which the full listing skips too: see is_storable_path) is then left
+    out here as well -- it would otherwise reach graph queries as an id the client can't encode."""
     modified: list[str] = []
     added: list[str] = []
     deleted: list[str] = []
     renamed: list[tuple[str, str]] = []
-    for line in out.splitlines():
-        parts = line.split("\t")
-        code = parts[0][0] if parts and parts[0] else ""
-        if code == "R" and len(parts) >= 3:
-            old_p, new_p = parts[1], parts[2]
-            if old_p.endswith(suffix) and new_p.endswith(suffix):
+
+    def keep(p: str) -> bool:
+        return p.endswith(suffix) and is_storable_path(p)
+
+    tokens = out.split("\0")
+    i = 0
+    while i < len(tokens):
+        status = tokens[i]
+        if not status:  # trailing separator (or blank output)
+            i += 1
+            continue
+        code = status[0]
+        if code in ("R", "C"):
+            old_p, new_p = (tokens[i + 1:i + 3] + ["", ""])[:2]
+            i += 3
+            if code == "R" and keep(old_p) and keep(new_p):
                 renamed.append((old_p, new_p))
-            elif old_p.endswith(suffix):
+            elif code == "R" and keep(old_p):
                 deleted.append(old_p)
-            elif new_p.endswith(suffix):
+            elif keep(new_p):  # a copy only adds its destination
                 added.append(new_p)
-        elif len(parts) >= 2 and parts[1].endswith(suffix):
-            if code in ("A", "C"):
-                added.append(parts[1])
-            elif code == "D":
-                deleted.append(parts[1])
-            else:  # M, T (type change) -> re-process content
-                modified.append(parts[1])
+            continue
+        path = tokens[i + 1] if i + 1 < len(tokens) else ""
+        i += 2
+        if not keep(path):
+            continue
+        if code == "A":
+            added.append(path)
+        elif code == "D":
+            deleted.append(path)
+        else:  # M, T (type change) -> re-process content
+            modified.append(path)
     return {"modified": modified, "added": added, "deleted": deleted, "renamed": renamed}
 
 
@@ -91,19 +127,57 @@ def repos_cache_dir(cache_root: Path | None = None) -> Path:
     return (cache_root or cache_home()) / "repos"
 
 
+def clean_git_env() -> dict:
+    """The environment with Git's location overrides removed, so a `git` subprocess honors the repository
+    and work tree it is given instead of an inherited GIT_DIR / GIT_WORK_TREE / GIT_INDEX_FILE /
+    GIT_OBJECT_DIRECTORY / GIT_COMMON_DIR / GIT_NAMESPACE -- all set inside a git hook, one of Auryn's
+    triggers."""
+    env = dict(os.environ)
+    for var in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+                "GIT_COMMON_DIR", "GIT_NAMESPACE"):
+        env.pop(var, None)
+    return env
+
+
+def _local_repo_root(repo_uri: str) -> Path | None:
+    """The repository at local path `repo_uri` (its top folder, or a bare repository's own), or
+    None when `repo_uri` is a URL or a folder that isn't the top of a repository."""
+    if not os.path.isdir(repo_uri):
+        return None
+    try:
+        repo = git.Repo(repo_uri)  # no parent search: a subfolder is not the repository
+    except (git.InvalidGitRepositoryError, git.NoSuchPathError):
+        return None
+    return Path(os.path.realpath(repo.working_tree_dir or repo.git_dir))
+
+
 class GitRepoCache:
-    """Wraps a bare local clone of `repo_uri`, cached under a path derived from
-    the URI itself (so no separate uri-to-path mapping needs to be persisted
-    anywhere)."""
+    """Reads a repository's commits: a local repository in place, from its own object store (a CI
+    checkout, a developer's clone -- no copy to keep in step); anything else through a bare local
+    clone, cached under a path derived from the URI itself (so no separate uri-to-path mapping
+    needs to be persisted anywhere)."""
 
     def __init__(self, repo_uri: str, cache_root: Path, file_filter: SourceFilter | None = None) -> None:
-        self._repo_uri = repo_uri
-        self._path = Path(cache_root) / hashlib.sha256(repo_uri.encode()).hexdigest()
+        local = _local_repo_root(repo_uri)
+        self._local = local is not None
+        if local is not None:
+            self._repo_uri = str(local)
+            self._path = local
+        else:
+            # A local path keys the cache by where it really is: "." (or a relative path) names a
+            # different folder from each working directory, and two must not share a clone.
+            if os.path.isdir(repo_uri):
+                repo_uri = os.path.realpath(repo_uri)
+            self._repo_uri = repo_uri
+            self._path = Path(cache_root) / hashlib.sha256(repo_uri.encode()).hexdigest()
         self._filter = file_filter or SourceFilter()
         self._blob_cache: dict[str, list[tuple[str, str]]] = {}  # sha -> all allowed (path, blob_sha)
 
     def fetch(self) -> None:
-        """Clones (first time) or fetches (otherwise) into the local bare cache."""
+        """Clones (first time) or fetches (otherwise) into the local bare cache. A local repository
+        is read in place: nothing to fetch."""
+        if self._local:
+            return
         if self._path.exists():
             repo = git.Repo(str(self._path))
             repo.remotes.origin.fetch()
@@ -132,7 +206,9 @@ class GitRepoCache:
         callers (the CLI, the viewer) don't need to know GitPython's exception
         types to handle "the user typed a ref that doesn't exist" gracefully."""
         repo = git.Repo(str(self._path))
-        target = ref or self.default_ref()
+        # a local repository: what is checked out -- also a detached HEAD (a CI checkout), which has
+        # no default branch to name
+        target = ref or ("HEAD" if self._local else self.default_ref())
         try:
             return repo.commit(target).hexsha
         except git.BadName as e:
@@ -177,10 +253,14 @@ class GitRepoCache:
         detect_generated = generated.detection_enabled()
         files: list[tuple[str, str]] = []
         skipped: list[tuple[str, str]] = []
+        unstorable: list[str] = []
         for item in commit.tree.traverse():
             if item.type != "blob":
                 continue
             if not self._filter.allows(item.path):  # user include/exclude (dirs + suffixes)
+                continue
+            if not is_storable_path(item.path):  # a non-UTF-8 name (GitPython: surrogateescape)
+                unstorable.append(item.path)
                 continue
             if detect_generated:
                 # Read only the head -- a generator banner is at the top -- so this stays cheap.
@@ -192,13 +272,16 @@ class GitRepoCache:
             files.append((item.path, item.hexsha))
         if skipped:
             log_skipped_generated(sorted(skipped))
+        log_skipped_unstorable(sorted(unstorable))
         self._blob_cache[sha] = files
         return files
 
     def list_files(self, sha: str, suffix: str, excluded_dir_names: set[str]) -> list[tuple[str, str]]:
         """Every blob at `sha` whose path ends with `suffix`, excluding anything under a directory
         named in `excluded_dir_names` -- returns (relative_path, blob_sha) pairs. A cheap suffix/dir
-        filter over the cached one-time tree traversal (`_all_files`)."""
+        filter over the cached one-time tree traversal (`_all_files`). With dependency ingestion on
+        (AURYN_INGEST_DEPS), dependency dirs (vendor, node_modules, ...) are kept."""
+        excluded_dir_names = effective_excluded_dirs(excluded_dir_names)
         return [
             (path, blob_sha) for path, blob_sha in self._all_files(sha)
             if path.endswith(suffix) and not (excluded_dir_names & set(path.split("/")[:-1]))
@@ -212,14 +295,27 @@ class GitRepoCache:
         counterpart of `list_files`, over the same cached one-time tree traversal."""
         from auryn.core.registry import glob_matches
 
+        excluded_dir_names = effective_excluded_dirs(excluded_dir_names)
         return [
             (path, blob_sha) for path, blob_sha in self._all_files(sha)
             if glob_matches(path, patterns) and not (excluded_dir_names & set(path.split("/")[:-1]))
         ]
 
     def read_blob(self, blob_sha: str) -> bytes:
-        repo = git.Repo(str(self._path))
-        return repo.odb.stream(bytes.fromhex(blob_sha)).read()
+        return self._reader().odb.stream(bytes.fromhex(blob_sha)).read()
+
+    def __getstate__(self) -> dict:  # a worker process gets the paths, not this process's readers
+        return {k: v for k, v in self.__dict__.items() if k != "_readers"}
+
+    def _reader(self) -> git.Repo:
+        """This thread's Repo, kept for the object reads. A new Repo per read starts a new
+        `git cat-file` process each time (~16 ms: 19.7 s of a 28 s Prometheus sync); one Repo per
+        thread, because its persistent cat-file process isn't safe to share."""
+        local = self.__dict__.setdefault("_readers", threading.local())
+        repo = getattr(local, "repo", None)
+        if repo is None:
+            repo = local.repo = git.Repo(str(self._path))
+        return repo
 
     def diff_changed_files(self, old_sha: str, new_sha: str, suffix: str) -> dict:
         """What changed between two commits, restricted to `suffix` files, as
@@ -232,7 +328,9 @@ class GitRepoCache:
         orchestrator intersects these paths with the live file listing (which is filtered),
         so an excluded or already-gone path simply drops out there."""
         repo = git.Repo(str(self._path))
-        out = repo.git.diff("-M", "--name-status", old_sha, new_sha)
+        for sha in (old_sha, new_sha):  # `old_sha` is read back from the graph: never an option
+            refuse_option_like(sha)
+        out = repo.git.diff("-M", "--name-status", "-z", old_sha, new_sha)
         return parse_name_status(out, suffix)
 
     def materialize(self, sha: str, dest_dir: Path) -> None:
@@ -252,7 +350,46 @@ class GitRepoCache:
             repo.archive(archive, treeish=sha)
             archive.seek(0)
             with tarfile.open(fileobj=archive) as tar:
-                tar.extractall(dest, filter="data")
+                # Leave out a non-UTF-8 name (see is_storable_path), as the listing does: a deep pass
+                # would only trip on it, and macOS/Windows can't even create it.
+                members, unstorable = [], []
+                for m in tar:
+                    (members if is_storable_path(m.name) else unstorable).append(m)
+                log_skipped_unstorable(sorted(m.name for m in unstorable))
+                tar.extractall(dest, members=members, filter="data")
+
+    def checkout_into(self, sha: str, dest_dir: Path) -> Path:
+        """Bring the PERSISTENT directory `dest_dir` to the tree at `sha` and return it -- for a deep pass whose
+        build state should outlive one sync (Lean's `.lake/`), where `working_tree`'s fresh temp copy would
+        rebuild from cold every time. Only the files that differ from the last checkout into `dest_dir` are
+        rewritten (an unchanged file keeps its mtime, so an incremental build stays incremental), files gone
+        from the tree are deleted, and anything untracked -- the build output -- is left alone. The index that
+        tracks it sits beside the directory (`<dest_dir>.index`), and the bare cache's HEAD is not touched.
+        The caller serialises concurrent use of one `dest_dir`."""
+        refuse_option_like(sha)
+        dest = Path(dest_dir)
+        dest.mkdir(parents=True, exist_ok=True)
+        env = {**clean_git_env(), "GIT_INDEX_FILE": str(dest.parent / f"{dest.name}.index")}
+        git_dir = git.Repo(str(self._path)).git_dir  # the bare cache itself, or a local repository's .git
+        # The whole tree, whatever sparse checkout the user's own repository is set to (its config is
+        # shared here). An index a sparse checkout once wrote marks the files it skipped: the marks
+        # are cleared, so read-tree writes those files too, and the index is kept -- it knows which
+        # files the last checkout wrote, so the ones the new tree drops are deleted.
+        git_cmd = ["git", "-c", "core.sparseCheckout=false", f"--git-dir={git_dir}", f"--work-tree={dest}"]
+        index = Path(env["GIT_INDEX_FILE"])
+        if index.exists():
+            flags = subprocess.run(git_cmd + ["ls-files", "-t", "-z"], env=env, capture_output=True, check=False)
+            if flags.returncode != 0:  # unreadable: nothing in it to keep
+                index.unlink()
+            skipped = [e[2:] for e in flags.stdout.split(b"\0") if e.startswith(b"S ")]
+            if skipped:
+                subprocess.run(git_cmd + ["update-index", "--no-skip-worktree", "-z", "--stdin"], env=env,
+                               input=b"\0".join(skipped) + b"\0", capture_output=True, check=False)
+        cmd = git_cmd + ["read-tree", "--reset", "-u", sha]
+        run = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
+        if run.returncode != 0:
+            raise git.GitCommandError(cmd, run.returncode, run.stderr, run.stdout)
+        return dest
 
     @contextmanager
     def working_tree(self, sha: str) -> Iterator[Path]:

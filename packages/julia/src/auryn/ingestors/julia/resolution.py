@@ -31,6 +31,9 @@ from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.ingestors.julia import ids
 from auryn.ingestors.julia.raw_model import RawFile, RawMethod, RawModule, RawType
 
+# Cap on call-site lines stored per CALLS edge (as the Python ingestor caps them).
+_MAX_CALL_LINES = 20
+
 _IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_!]*")
 # Tokens that appear in type text but never name a project type.
 _NON_TYPE_TOKENS = frozenset({"where", "Union", "Type", "Vararg"})
@@ -151,11 +154,19 @@ def resolve(raw_files: list[RawFile], project_id: str) -> Iterator[GraphNode | G
     for te in type_entries:
         yield from _emit_extends(te, type_index)
         yield from _emit_field_depends(te, type_index)
+    # A Method id has no file in it (module + name + parameter types), so two files can define the same
+    # one; their CALLS merge on one edge and a line means nothing without its file -> no `lines` there.
+    files_by_mid: dict[str, set[str]] = defaultdict(set)
+    mids: list[str] = []
     for me in method_entries:
         fid = functions[(me.scope_id, me.raw.name)][0]
         mid = ids.method_id(fid, [p.type for p in me.raw.parameters])
+        mids.append(mid)
+        files_by_mid[mid].add(me.file_id)
+    for me, mid in zip(method_entries, mids, strict=True):
         yield from _emit_dispatch_and_depends(mid, me, type_index)
-        yield from _emit_calls(mid, me, function_index, project_modules, emitted_externs)
+        yield from _emit_calls(mid, me, function_index, project_modules, emitted_externs,
+                               with_lines=len(files_by_mid[mid]) == 1)
 
 
 # -- walk ----------------------------------------------------------------------------------
@@ -320,15 +331,19 @@ def _external_function_node(call, qualified: str, eid: str) -> GraphNode:
 
 
 def _emit_calls(mid: str, me: _MethodEntry, function_index, project_modules: set[str],
-                emitted_externs: set[str]) -> Iterator[GraphNode | GraphEdge]:
-    emitted: set[str] = set()
+                emitted_externs: set[str], with_lines: bool = True) -> Iterator[GraphNode | GraphEdge]:
+    # One CALLS edge per (caller, target), carrying the line of every call site that reached it.
+    edges: dict[str, GraphEdge] = {}
+    sites: dict[str, set[int]] = {}
     for call in me.raw.calls:
         target = _resolve_call(call.name, function_index, me.scope_id)
         if target is not None:
-            if target in emitted:
+            if target in edges:
+                sites[target].update(call.lines)
                 continue
-            emitted.add(target)
-            yield GraphEdge("CALLS", "Method", {"id": mid}, "Function", {"id": target}, {"resolution": "name"})
+            sites[target] = set(call.lines)
+            edges[target] = GraphEdge("CALLS", "Method", {"id": mid}, "Function", {"id": target},
+                                      {"resolution": "name"})
             continue
         # Unresolved: the callee names no project generic function. A module-qualified callee whose
         # receiver IS a project module is an intra-project dangling ref (the module lacks the
@@ -339,13 +354,19 @@ def _emit_calls(mid: str, me: _MethodEntry, function_index, project_modules: set
             continue
         qualified = _qualified_call_name(call)
         eid = ids.extern_function_key(qualified)
-        if eid in emitted:
+        if eid in edges:
+            sites[eid].update(call.lines)
             continue
-        emitted.add(eid)
+        sites[eid] = set(call.lines)
         if eid not in emitted_externs:
             emitted_externs.add(eid)
             yield _external_function_node(call, qualified, eid)
-        yield GraphEdge("CALLS", "Method", {"id": mid}, "Function", {"id": eid}, {"resolution": "external"})
+        edges[eid] = GraphEdge("CALLS", "Method", {"id": mid}, "Function", {"id": eid}, {"resolution": "external"})
+    for key, edge in edges.items():
+        # A conflated caller gets an explicit None, not an omitted key: the writer's `SET r += props`
+        # never removes a key, so an omitted `lines` would leave a stale one on a resynced edge.
+        edge.properties["lines"] = sorted(sites[key])[:_MAX_CALL_LINES] if with_lines else None
+        yield edge
 
 
 # -- helpers -------------------------------------------------------------------------------

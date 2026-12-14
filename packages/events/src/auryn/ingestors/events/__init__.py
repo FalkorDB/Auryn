@@ -6,6 +6,6 @@ has no call edge in the graph. See stitch.py."""
 from auryn.core.registry import GraphEnrichment, register_graph_enrichment
 from auryn.ingestors.events.stitch import run as _run
 
-register_graph_enrichment(GraphEnrichment(name="message-bus", run=_run))
+register_graph_enrichment(GraphEnrichment(name="message-bus", run=_run, pure=True))
 
 __all__ = ["_run"]

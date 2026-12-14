@@ -1,0 +1,399 @@
+"""`auryn graph copy/expire/info/delete`, `AURYN_GRAPH` and `tests-for --merge-base`: the pieces a
+CI job uses to give a pull request its own graph."""
+
+from __future__ import annotations
+
+import json
+from uuid import uuid4
+
+import git
+from click.testing import CliRunner
+
+from auryn import cli
+from auryn.core import ingest, project, test_impact
+from auryn.core.graph_client import GraphWriter
+
+
+def _run(monkeypatch, conn, *args):
+    monkeypatch.setattr(cli, "connect_client", lambda cfg: conn)
+    monkeypatch.setattr(cli, "_resolve_connection", lambda *a: None)
+    res = CliRunner().invoke(cli.cli, list(args))
+    return res
+
+
+def test_copy_expire_info_delete(monkeypatch, falkordb_connection):
+    src, dst = f"g_main_{uuid4().hex[:8]}", f"g_pr_{uuid4().hex[:8]}"
+    falkordb_connection.select_graph(src).query("CREATE (:Project {id: 'p', name: 'repo', commit_sha: 'abc'})")
+    try:
+        res = _run(monkeypatch, falkordb_connection, "graph", "copy", src, dst, "--expire", "1h")
+        assert res.exit_code == 0, res.output
+        info = json.loads(_run(monkeypatch, falkordb_connection, "graph", "info", dst, "--json").output)
+        assert info["projects"] == [{"name": "repo", "commit": "abc", "copied_from": src, "copied_from_commit": "abc"}]
+        assert 3500 < info["expires_in"] <= 3600
+        # the source keeps no expiry and no copy marks
+        src_info = json.loads(_run(monkeypatch, falkordb_connection, "graph", "info", src, "--json").output)
+        assert src_info["expires_in"] is None and src_info["projects"][0]["copied_from"] is None
+        assert _run(monkeypatch, falkordb_connection, "graph", "copy", src, dst).exit_code != 0  # exists
+        assert _run(monkeypatch, falkordb_connection, "graph", "copy", src, dst, "--replace").exit_code == 0
+        assert _run(monkeypatch, falkordb_connection, "graph", "expire", dst, "2d").exit_code == 0
+        assert json.loads(_run(monkeypatch, falkordb_connection, "graph", "info", dst, "--json").output)["expires_in"] > 86400
+        assert _run(monkeypatch, falkordb_connection, "graph", "delete", dst).exit_code == 0
+        assert dst not in falkordb_connection.list_graphs()
+        assert _run(monkeypatch, falkordb_connection, "graph", "delete", dst).exit_code != 0
+        assert _run(monkeypatch, falkordb_connection, "graph", "delete", dst, "--missing-ok").exit_code == 0
+    finally:
+        for g in (src, dst):
+            if g in falkordb_connection.list_graphs():
+                falkordb_connection.select_graph(g).delete()
+
+
+def test_copy_replace_never_loses_the_target(monkeypatch, falkordb_connection):
+    """--replace copies beside TARGET and renames over it: a copy that fails leaves TARGET as it was
+    (and no stray graph); SOURCE == TARGET is refused, not deleted."""
+    src, dst = f"g_main_{uuid4().hex[:8]}", f"g_pr_{uuid4().hex[:8]}"
+    falkordb_connection.select_graph(src).query("CREATE (:Project {id: 'p', name: 'repo', commit_sha: 'new'})")
+    falkordb_connection.select_graph(dst).query("CREATE (:Project {id: 'p', name: 'repo', commit_sha: 'old'})")
+    conn = falkordb_connection.connection
+    real = conn.execute_command
+
+    def failing_copy(*args, **kw):
+        if args[0] == "GRAPH.COPY":
+            raise RuntimeError("out of memory")
+        return real(*args, **kw)
+
+    try:
+        res = _run(monkeypatch, falkordb_connection, "graph", "copy", src, src, "--replace")
+        assert res.exit_code != 0 and "same graph" in res.output
+        assert src in falkordb_connection.list_graphs()
+        monkeypatch.setattr(conn, "execute_command", failing_copy)
+        assert _run(monkeypatch, falkordb_connection, "graph", "copy", src, dst, "--replace").exit_code != 0
+        monkeypatch.setattr(conn, "execute_command", real)
+        assert sorted(g for g in falkordb_connection.list_graphs() if g.startswith(dst)) == [dst]
+        assert falkordb_connection.select_graph(dst).query("MATCH (p:Project) RETURN p.commit_sha").result_set == [["old"]]
+        res = _run(monkeypatch, falkordb_connection, "graph", "copy", src, dst, "--replace")
+        assert res.exit_code == 0, res.output
+        assert sorted(g for g in falkordb_connection.list_graphs() if g.startswith(dst)) == [dst]
+        assert falkordb_connection.select_graph(dst).query("MATCH (p:Project) RETURN p.commit_sha").result_set == [["new"]]
+        # a NEW target whose stamping fails is not left half-made (no provenance, no expiry)
+        new = f"{dst}_new"
+        real_select = falkordb_connection.select_graph
+
+        def failing_stamp(name):
+            g = real_select(name)
+            if name.startswith(new):
+                g.query = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("timeout"))
+            return g
+
+        monkeypatch.setattr(falkordb_connection, "select_graph", failing_stamp)
+        assert _run(monkeypatch, falkordb_connection, "graph", "copy", src, new).exit_code != 0
+        monkeypatch.setattr(falkordb_connection, "select_graph", real_select)
+        assert not [g for g in falkordb_connection.list_graphs() if g.startswith(new)]
+    finally:
+        for g in falkordb_connection.list_graphs():
+            if g.startswith((src, dst)):
+                falkordb_connection.select_graph(g).delete()
+
+
+def test_staged_update_published_by_rename(monkeypatch, falkordb_connection):
+    """Update main on the side and swap it in: the published graph is never half-updated, and the
+    staging graph's copy marks and expiry don't follow it."""
+    main, stage = f"g_main_{uuid4().hex[:8]}", f"g_stage_{uuid4().hex[:8]}"
+    falkordb_connection.select_graph(main).query("CREATE (:Project {id: 'p', name: 'repo', commit_sha: 'old'})")
+    try:
+        assert _run(monkeypatch, falkordb_connection, "graph", "copy", main, stage, "--expire", "1h").exit_code == 0
+        falkordb_connection.select_graph(stage).query("MATCH (p:Project) SET p.commit_sha = 'new'")
+        assert _run(monkeypatch, falkordb_connection, "graph", "rename", stage, main).exit_code != 0  # exists
+        res = _run(monkeypatch, falkordb_connection, "graph", "rename", stage, main, "--replace")
+        assert res.exit_code == 0, res.output
+        assert stage not in falkordb_connection.list_graphs()
+        info = json.loads(_run(monkeypatch, falkordb_connection, "graph", "info", main, "--json").output)
+        assert info == {"graph": main, "expires_in": None,
+                        "projects": [{"name": "repo", "commit": "new", "copied_from": None, "copied_from_commit": None}]}
+        assert _run(monkeypatch, falkordb_connection, "graph", "rename", stage, main).exit_code != 0  # no source
+    finally:
+        for g in (main, stage):
+            if g in falkordb_connection.list_graphs():
+                falkordb_connection.select_graph(g).delete()
+
+
+def test_auryn_graph_pins_every_default(monkeypatch, tmp_path):
+    monkeypatch.setenv("AURYN_GRAPH", "pr-42")
+    assert project.default_graph_name(tmp_path) == "pr-42"
+    assert project.graph_name_for_repo("https://github.com/o/r.git") == "pr-42"
+    assert cli._graph_of(tmp_path) == "pr-42"
+
+
+def test_tests_for_from_the_merge_base(monkeypatch, graph, tmp_path):
+    """main moved on after the branch left it: --merge-base selects for the branch's own change only."""
+    root = tmp_path / "r"
+    (root / "pkg").mkdir(parents=True)
+    (root / "pkg" / "__init__.py").write_text("")
+    lib = "def a():\n    return 1\n\n\ndef b():\n    return 2\n"
+    (root / "pkg" / "lib.py").write_text(lib)
+    (root / "tests").mkdir()
+    (root / "tests" / "test_lib.py").write_text("from pkg.lib import a, b\n\n\ndef test_a():\n    a()\n\n\ndef test_b():\n    b()\n")
+    repo = git.Repo.init(str(root), initial_branch="main")
+    with repo.config_writer() as cw:  # a CI runner has no git identity
+        cw.set_value("user", "name", "T"); cw.set_value("user", "email", "t@example.com")
+    actor = git.Actor("T", "t@example.com")
+    repo.git.add(A=True)
+    repo.index.commit("init", author=actor, committer=actor)
+    repo.git.checkout("-b", "feature")
+    (root / "pkg" / "lib.py").write_text(lib.replace("return 1", "return 10"))
+    repo.git.commit("-am", "branch edits a", author="T <t@example.com>")
+    repo.git.checkout("main")
+    (root / "pkg" / "lib.py").write_text(lib.replace("return 2", "return 20"))
+    repo.git.commit("-am", "main edits b", author="T <t@example.com>")
+    repo.git.checkout("feature")
+    ingest.ingest_directory(GraphWriter(graph), str(root), project_name="r", deep="off", embed="off")
+    test_impact.ingest_coverage(graph, {"tests/test_lib.py::test_a": {"pkg/lib.py": {2}},
+                                         "tests/test_lib.py::test_b": {"pkg/lib.py": {6}}})
+    monkeypatch.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
+    res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--merge-base", "main", "--head", "HEAD"])
+    assert res.exit_code == 0, res.output
+    assert res.stdout.split() == ["tests/test_lib.py::test_a"]
+    plain = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", "main", "--head", "HEAD"])
+    assert sorted(plain.stdout.split()) == ["tests/test_lib.py::test_a", "tests/test_lib.py::test_b"]  # main's own change undone shows up too
+
+
+def test_tests_for_reads_the_head_commit_not_the_checkout(monkeypatch, graph, tmp_path):
+    """--base/--head: the new side is read from --head through git, whatever is checked out. An
+    import added for a changed function selects only that function's tests, even with the old commit
+    on disk; read from the disk, the import looked like module-level code and ran the file's tests."""
+    root = tmp_path / "r"
+    (root / "pkg").mkdir(parents=True)
+    (root / "pkg" / "__init__.py").write_text("")
+    lib = "def a():\n    return 1\n\n\ndef b():\n    return 2\n"
+    (root / "pkg" / "lib.py").write_text(lib)
+    (root / "tests").mkdir()
+    (root / "tests" / "test_lib.py").write_text("from pkg.lib import a, b\n\n\ndef test_a():\n    a()\n\n\ndef test_b():\n    b()\n")
+    repo = git.Repo.init(str(root), initial_branch="main")
+    with repo.config_writer() as cw:  # a CI runner has no git identity
+        cw.set_value("user", "name", "T"); cw.set_value("user", "email", "t@example.com")
+    repo.git.add(A=True)
+    repo.index.commit("init", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    base = repo.head.commit.hexsha
+    ingest.ingest_directory(GraphWriter(graph), str(root), project_name="r", deep="off", embed="off")
+    test_impact.ingest_coverage(graph, {"tests/test_lib.py::test_a": {"pkg/lib.py": {2}},
+                                         "tests/test_lib.py::test_b": {"pkg/lib.py": {6}}})
+    (root / "pkg" / "lib.py").write_text("import os\n\n\n" + lib.replace("return 1", "return len(os.sep)"))
+    repo.git.commit("-am", "a uses os", author="T <t@example.com>")
+    head = repo.head.commit.hexsha
+    ingest.ingest_directory(GraphWriter(graph), str(root), project_name="r", deep="off", embed="off")  # the graph at head
+    repo.git.checkout(base)  # the old side on disk
+    monkeypatch.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
+    res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", head])
+    assert res.exit_code == 0, res.output
+    assert res.stdout.split() == ["tests/test_lib.py::test_a"]
+
+
+def test_copy_checks_expire_first_and_sets_it_before_publishing(monkeypatch, falkordb_connection):
+    """A bad --expire fails before anything is copied; a failure setting a good one leaves TARGET
+    as it was (the expiry is set on the staging copy, before the rename)."""
+    src, dst = f"g_main_{uuid4().hex[:8]}", f"g_pr_{uuid4().hex[:8]}"
+    falkordb_connection.select_graph(src).query("CREATE (:Project {id: 'p', name: 'repo', commit_sha: 'new'})")
+    falkordb_connection.select_graph(dst).query("CREATE (:Project {id: 'p', name: 'repo', commit_sha: 'old'})")
+    conn = falkordb_connection.connection
+    real = conn.execute_command
+
+    def failing_expire(*args, **kw):
+        if args[0] == "EXPIRE":
+            raise RuntimeError("backend refused")
+        return real(*args, **kw)
+
+    def old_target():
+        return falkordb_connection.select_graph(dst).query("MATCH (p:Project) RETURN p.commit_sha").result_set
+
+    try:
+        res = _run(monkeypatch, falkordb_connection, "graph", "copy", src, dst, "--replace", "--expire", "tomorrow")
+        assert res.exit_code != 0 and old_target() == [["old"]]
+        monkeypatch.setattr(conn, "execute_command", failing_expire)
+        assert _run(monkeypatch, falkordb_connection, "graph", "copy", src, dst, "--replace", "--expire", "1h").exit_code != 0
+        monkeypatch.setattr(conn, "execute_command", real)
+        assert old_target() == [["old"]]
+        assert sorted(g for g in falkordb_connection.list_graphs() if g.startswith(dst)) == [dst]
+    finally:
+        for g in falkordb_connection.list_graphs():
+            if g.startswith((src, dst)):
+                falkordb_connection.select_graph(g).delete()
+
+
+def test_rename_onto_itself_is_refused_before_any_write(monkeypatch, falkordb_connection):
+    stage = f"g_stage_{uuid4().hex[:8]}"
+    falkordb_connection.select_graph(stage).query("CREATE (:Project {id: 'p', name: 'repo', _copied_from: $s})", {"s": stage})
+    falkordb_connection.connection.execute_command("EXPIRE", stage, 3600)
+    try:
+        res = _run(monkeypatch, falkordb_connection, "graph", "rename", stage, stage, "--replace")
+        assert res.exit_code != 0 and "same graph" in res.output
+        assert falkordb_connection.select_graph(stage).query("MATCH (p:Project) RETURN p._copied_from").result_set == [[stage]]
+        assert falkordb_connection.connection.execute_command("TTL", stage) > 0
+    finally:
+        falkordb_connection.select_graph(stage).delete()
+
+
+def _two_test_repo(tmp_path):
+    root = tmp_path / "r"
+    (root / "pkg").mkdir(parents=True)
+    (root / "pkg" / "__init__.py").write_text("")
+    (root / "pkg" / "lib.py").write_text("def a():\n    return 1\n\n\ndef b():\n    return 2\n")
+    (root / "tests").mkdir()
+    (root / "tests" / "test_lib.py").write_text("from pkg.lib import a, b\n\n\ndef test_a():\n    a()\n\n\ndef test_b():\n    b()\n")
+    (root / "Makefile").write_text("all:\n")
+    repo = git.Repo.init(str(root), initial_branch="main")
+    with repo.config_writer() as cw:
+        cw.set_value("user", "name", "T"); cw.set_value("user", "email", "t@example.com")
+    repo.git.add(A=True)
+    repo.index.commit("init", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    return root, repo
+
+
+def test_tests_for_plain_output_never_reads_run_all_as_no_tests(monkeypatch, graph, tmp_path):
+    """A root Makefile changed: every test. Plain output prints nothing and exits 3, also with a
+    runner's list (it may be one runner's of several), never an empty "no tests" success."""
+    root, repo = _two_test_repo(tmp_path)
+    ingest.ingest_directory(GraphWriter(graph), str(root), project_name="r", deep="off", embed="off")
+    test_impact.ingest_coverage(graph, {"tests/test_lib.py::test_a": {"pkg/lib.py": {2}}})
+    base = repo.head.commit.hexsha
+    (root / "Makefile").write_text("all:\n\techo hi\n")
+    repo.git.commit("-am", "build", author="T <t@example.com>")
+    monkeypatch.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
+    res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", "HEAD"])
+    assert res.exit_code == 3 and res.stdout == "" and "run every test" in res.stderr
+    listing = tmp_path / "list.txt"
+    listing.write_text("tests/test_lib.py::test_a\ntests/test_lib.py::test_b\n")
+    res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", "HEAD",
+                                       "--test-list", str(listing), "--test-list-format", "ids"])
+    assert res.exit_code == 3 and res.stdout == "" and "run every test" in res.stderr
+    as_json = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", "HEAD", "--json"])
+    assert as_json.exit_code == 0 and json.loads(as_json.stdout)["run_all"] == ["Makefile"]
+
+
+def test_coverage_ingest_reads_every_input_before_writing(monkeypatch, graph, tmp_path):
+    # the list drops test_b, but the manifest can't be read: test_b keeps its mark and its edges
+    root, _ = _two_test_repo(tmp_path)
+    ingest.ingest_directory(GraphWriter(graph), str(root), project_name="r", deep="off", embed="off")
+    test_impact.ingest_coverage(graph, {"tests/test_lib.py::test_a": {"pkg/lib.py": {2}},
+                                         "tests/test_lib.py::test_b": {"pkg/lib.py": {6}}})
+    before = sorted(graph.query("MATCH (t)-[:COVERS]->(f) RETURN t.name, f.name").result_set)
+    listing = tmp_path / "list.txt"
+    listing.write_text("tests/test_lib.py::test_a\n")
+    monkeypatch.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
+    res = CliRunner().invoke(cli.cli, ["coverage", "ingest", "--path", str(root), "--test-list", str(listing),
+                                       "--manifest", str(tmp_path / "missing.json")])
+    assert res.exit_code != 0 and "couldn't read coverage" in res.output
+    assert sorted(graph.query("MATCH (t)-[:COVERS]->(f) RETURN t.name, f.name").result_set) == before
+    # likewise an unreadable --order-check: nothing written
+    manifest = tmp_path / "m.json"
+    manifest.write_text("{}")
+    res = CliRunner().invoke(cli.cli, ["coverage", "ingest", "--path", str(root), "--test-list", str(listing),
+                                       "--manifest", str(manifest), "--order-check", str(tmp_path / "missing.json")])
+    assert res.exit_code != 0
+    assert sorted(graph.query("MATCH (t)-[:COVERS]->(f) RETURN t.name, f.name").result_set) == before
+
+
+def test_auryn_graph_wins_over_a_registered_graph(monkeypatch, tmp_path):
+    """`AURYN_GRAPH` isolates a CI job: `sync` and `forget` of a repository registered on the main
+    graph must use the pinned graph, and `forget` keeps the registration (it is the main graph's)."""
+    from auryn.core import app_config, lifecycle
+    from auryn.core.app_config import RepoRegistration
+
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    app_config.register_repo(RepoRegistration(local_dir=str(repo_dir), graph_name="main", project_name="repo"))
+    monkeypatch.setenv("AURYN_GRAPH", "pr-42")
+    assert project.repo_graph_name(app_config.get_repo(str(repo_dir)), repo_dir) == "pr-42"
+    from auryn.core.graph_client import FalkorDBConfig
+    seen = {}
+    monkeypatch.setattr(cli, "_resolve_connection", lambda *a: FalkorDBConfig())
+    monkeypatch.setattr(cli, "_migrate_schema_if_stale", lambda *a: None)
+    monkeypatch.setattr(cli, "connect", lambda config: seen.setdefault("sync", config.graph_name))
+    monkeypatch.setattr(ingest, "ingest_directory", lambda *a, **k: None)
+    monkeypatch.setattr(cli, "_echo_ingest_report", lambda *a, **k: False)
+    res = CliRunner().invoke(cli.cli, ["sync", str(repo_dir)])
+    assert res.exit_code == 0, res.output
+    assert seen["sync"] == "pr-42"
+
+    monkeypatch.setattr(cli, "connect_client", lambda config: None)
+    def plan(client, graph_name, project):
+        seen["forget"] = graph_name
+        raise lifecycle.ForgetError("stop here")
+    monkeypatch.setattr(lifecycle, "plan_forget", plan)
+    CliRunner().invoke(cli.cli, ["forget", str(repo_dir), "--yes"])
+    assert seen["forget"] == "pr-42"
+    assert app_config.get_repo(str(repo_dir)).graph_name == "main"
+
+
+def test_repo_graph_names_the_project_in_a_shared_graph(monkeypatch, falkordb_connection, tmp_path):
+    import click
+    import pytest
+
+    g = f"g_shared_{uuid4().hex[:8]}"
+    falkordb_connection.select_graph(g).query("CREATE (:Project {id: 'python://aa', name: 'aa'}), "
+                                               "(:Project {id: 'go://bb', name: 'bb'})")
+    monkeypatch.setattr(cli, "connect_client", lambda cfg: falkordb_connection)
+    monkeypatch.setattr(cli, "_resolve_connection", lambda *a: None)
+    try:
+        for name in ("aa", "zz"):
+            git.Repo.init(str(tmp_path / name))
+        assert cli._repo_graph(str(tmp_path / "aa"), g, None, None, None, None, False)[2] == "aa"
+        assert cli._repo_graph(str(tmp_path / "zz"), g, None, None, None, None, False, "bb")[2] == "bb"
+        with pytest.raises(click.ClickException, match="--project"):
+            cli._repo_graph(str(tmp_path / "zz"), g, None, None, None, None, False)
+    finally:
+        falkordb_connection.select_graph(g).delete()
+
+
+def test_a_target_created_meanwhile_is_not_overwritten_without_replace(monkeypatch, falkordb_connection):
+    """Two jobs publish to one absent graph: both pass the existence check; the second must not
+    overwrite the first's (RENAMENX), and a `graph rename` that loses keeps SOURCE as it was."""
+    src, dst, stage = (f"g_{k}_{uuid4().hex[:8]}" for k in ("main", "pr", "stage"))
+    falkordb_connection.select_graph(src).query("CREATE (:Project {id: 'p', name: 'repo', commit_sha: 'new'})")
+    falkordb_connection.select_graph(dst).query("CREATE (:Project {id: 'p', name: 'repo', commit_sha: 'first'})")
+    falkordb_connection.select_graph(stage).query(
+        "CREATE (:Project {id: 'p', name: 'repo', _copied_from: $d, _copied_from_sha: 'x'})", {"d": dst})
+    falkordb_connection.connection.execute_command("EXPIRE", stage, 3600)
+    real = falkordb_connection.list_graphs
+    monkeypatch.setattr(falkordb_connection, "list_graphs", lambda: [g for g in real() if g != dst])  # the race
+    try:
+        res = _run(monkeypatch, falkordb_connection, "graph", "copy", src, dst)
+        assert res.exit_code != 0 and "created meanwhile" in res.output
+        res = _run(monkeypatch, falkordb_connection, "graph", "rename", stage, dst)
+        assert res.exit_code != 0 and "created meanwhile" in res.output
+        monkeypatch.setattr(falkordb_connection, "list_graphs", real)
+        assert falkordb_connection.select_graph(dst).query("MATCH (p:Project) RETURN p.commit_sha").result_set == [["first"]]
+        assert sorted(g for g in real() if g.startswith(dst)) == [dst]
+        assert falkordb_connection.select_graph(stage).query(
+            "MATCH (p:Project) RETURN p._copied_from, p._copied_from_sha").result_set == [[dst, "x"]]
+        assert falkordb_connection.connection.execute_command("TTL", stage) > 0
+    finally:
+        for g in real():
+            if g.startswith((src, dst, stage)):
+                falkordb_connection.select_graph(g).delete()
+
+
+def test_a_rename_that_raises_keeps_source_as_it_was(monkeypatch, falkordb_connection):
+    """RENAME failing on the server (SOURCE still there): its stamps and expiry come back (CodeRabbit #1025)."""
+    dst, stage = (f"g_{k}_{uuid4().hex[:8]}" for k in ("pr", "stage"))
+    falkordb_connection.select_graph(stage).query(
+        "CREATE (:Project {id: 'p', name: 'repo', _copied_from: $d, _copied_from_sha: 'x'})", {"d": dst})
+    conn = falkordb_connection.connection
+    conn.execute_command("EXPIRE", stage, 3600)
+    real = conn.execute_command
+
+    def failing_rename(*args, **kw):
+        if args[0] in ("RENAME", "RENAMENX"):
+            raise RuntimeError("server error")
+        return real(*args, **kw)
+
+    monkeypatch.setattr(conn, "execute_command", failing_rename)
+    try:
+        res = _run(monkeypatch, falkordb_connection, "graph", "rename", stage, dst)
+        assert res.exit_code != 0
+        assert falkordb_connection.select_graph(stage).query(
+            "MATCH (p:Project) RETURN p._copied_from, p._copied_from_sha").result_set == [[dst, "x"]]
+        assert real("TTL", stage) > 0
+    finally:
+        monkeypatch.setattr(conn, "execute_command", real)
+        for g in falkordb_connection.list_graphs():
+            if g.startswith((dst, stage)):
+                falkordb_connection.select_graph(g).delete()

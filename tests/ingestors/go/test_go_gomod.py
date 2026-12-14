@@ -34,6 +34,14 @@ def test_import_path_for_dir_and_owning_module():
     assert gomod.import_path_for_dir("services/api", mm) == "github.com/acme/api"   # nested wins
     assert gomod.owning_module_dir("services/api/handlers", mm.keys()) == "services/api"
     assert gomod.import_path_for_dir("x", {}) == "x"  # no go.mod -> repo-relative dir
+    # Go vendoring: <module>/vendor/<import-path> IS the package <import-path>, so a vendored
+    # dependency is keyed by its own import path -- that's what lets an app call into it resolve
+    # to the vendored package (app -> dependency reachability) instead of a `.../vendor/...` key.
+    assert gomod.import_path_for_dir("vendor/golang.org/x/net/http2", mm) == "golang.org/x/net/http2"
+    # module-less repo: no modules -> no Go vendoring, so `vendor/x/y` stays an ordinary dir.
+    assert gomod.import_path_for_dir("vendor/x/y", {}) == "vendor/x/y"
+    # a `vendor/` NOT directly under a module root is an ordinary package named vendor, not Go's.
+    assert gomod.import_path_for_dir("store/vendor/foo", mm) == "github.com/acme/root/store/vendor/foo"
 
 
 # -- end-to-end --------------------------------------------------------------------------

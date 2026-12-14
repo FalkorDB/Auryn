@@ -1,5 +1,5 @@
 """Unit tests for the project-wide Ruby resolution pass (no FalkorDB): RawFile list -> graph
-nodes/edges. Exercises the class/module tier (HAS_CLASS/HAS_MODULE, nested + reopened namespaces),
+nodes/edges. Exercises the class/module tier (HAS_TYPE/HAS_MODULE, nested + reopened namespaces),
 member attachment (HAS_METHOD/HAS_FUNCTION/HAS_FIELD/HAS_CONST/HAS_PARAMETER), the singleton flag,
 EXTENDS (superclass) and INCLUDES (mixin) to project namespaces only, the require graph (IMPORTS),
 name-based CALLS resolution (command/self/super/constant/`.new`, cross-ancestor dispatch, the
@@ -42,11 +42,11 @@ def test_class_module_tier_and_nesting():
     nodes, edges = _resolve({
         "app.rb": "module Outer\n class Inner\n end\n module Deep\n end\nend\nclass Top\nend",
     })
-    has_class = _edges(edges, "HAS_CLASS")
+    has_type = _edges(edges, "HAS_TYPE")
     has_module = _edges(edges, "HAS_MODULE")
-    assert ("~", "class/top") in has_class            # top-level class hangs off Project
+    assert ("~", "class/top") in has_type            # top-level class hangs off Project
     assert ("~", "module/outer") in has_module        # top-level module hangs off Project
-    assert ("module/outer", "class/outer.inner") in has_class    # nested class -> parent module
+    assert ("module/outer", "class/outer.inner") in has_type    # nested class -> parent module
     assert ("module/outer", "module/outer.deep") in has_module   # nested module -> parent module
     classes = _nodes(nodes, "Class")
     assert classes["Inner"].properties["qualified_name"] == "Outer::Inner"
@@ -237,3 +237,37 @@ def test_doc_property_reaches_nodes():
     assert _nodes(nodes, "Class")["Store"].properties["doc"] == "Store persists widgets."
     assert _nodes(nodes, "Method")["put"].properties["doc"] == "put stores a value."
     assert _nodes(nodes, "Module")["Greet"].properties["doc"] == "A greeter."
+
+
+def test_two_call_shapes_to_one_target_union_into_one_edge():
+    # `helper`, `helper()`/`helper 1` (command) and `self.helper` (self) are different call shapes that
+    # resolve to the one method: ONE edge whose `lines` is every site, sorted -- a call whose method
+    # token sits on a continuation line is attributed to that line.
+    _, edges = _resolve({
+        "app.rb": (
+            "class Foo\n"
+            "  def helper(x = 1); x; end\n"
+            "  def run\n"
+            "    helper\n"                  # 4
+            "    self.helper(2)\n"          # 5
+            "    self\n"
+            "      .helper(3)\n"            # 7
+            "    helper(4)\n"               # 8
+            "  end\n"
+            "end\n"
+        ),
+    })
+    calls = [e for e in edges if e.rel_type == "CALLS"]
+    assert len(calls) == 1
+    assert calls[0].properties["lines"] == [4, 5, 7, 8]
+
+
+def test_calls_of_a_method_defined_in_two_files_carry_no_lines():
+    # A reopened class defines the same Method id from two files: their CALLS merge on one edge, and a
+    # line without its file would be a lie -> no `lines`.
+    _, edges = _resolve({
+        "a.rb": "class Foo\n  def helper; end\n  def run\n    helper\n  end\nend\n",
+        "b.rb": "class Foo\n  def helper; end\n  def run\n    helper\n  end\nend\n",
+    })
+    calls = [e for e in edges if e.rel_type == "CALLS"]
+    assert calls and all(e.properties["lines"] is None for e in calls)  # explicit None, not omitted

@@ -54,12 +54,52 @@ def parse_routes(decorator: str) -> list[RouteInfo]:
     path = _first_str_arg(expr)
     if path is None:
         return []
+    # A test double (`requests_mock.get(...)`) mimics the verb methods; Flask's `route` is no verb.
+    if attr in _METHOD_VERBS and _is_mock_receiver(expr.func.value):
+        return []
+    # The dotted target of a `@patcher.patch("pkg.mod.func")` test decorator is not an HTTP route.
+    # Only for `patch`: a path without a leading slash ("{item_id}", "items.json") is kept on the
+    # other verbs, since a router prefix completes it. The trade-off: a real `router.patch("items.json")`
+    # under a prefix is dropped too, because "items.json" is also a valid dotted Python name. That
+    # route is rare; hundreds of `@mock.patch("pkg.mod")` decorators in a test suite are not.
+    if attr == "patch" and _is_dotted_name(path):
+        return []
     if attr in _METHOD_VERBS:
         return [RouteInfo(attr.upper(), path, "fastapi")]
     if attr == "route":
         methods = _methods_kwarg(expr) or ["GET"]
         return [RouteInfo(m, path, "flask") for m in methods]
     return []
+
+
+def _is_dotted_name(path: str) -> bool:
+    """`pkg.mod.func`: two or more Python identifiers (non-ASCII ones included) joined by dots."""
+    parts = path.split(".")
+    return len(parts) > 1 and all(p.isidentifier() for p in parts)
+
+
+# Known test-double names, matched whole: a router that merely ends in `_mock` stays a router.
+_MOCK_NAMES = frozenset({"mock", "mocker", "respx", "respx_mock", "requests_mock", "httpx_mock"})
+
+
+def _is_mock_receiver(node: ast.expr) -> bool:
+    """True when the object the verb is called on is a test double: `mock`, `unittest.mock`,
+    `mocker`, `requests_mock`, `self.requests_mock`, ... Only that immediate receiver counts,
+    and only as a bare name, `unittest.mock`, or a `self.`/`cls.` attribute, so `mock.router`
+    and `api.mock` are still routers. Whole names only, so `mock_app` and `api_mock` keep their routes."""
+    if isinstance(node, ast.Name):
+        return _is_mock_name(node.id)
+    if not isinstance(node, ast.Attribute) or not _is_mock_name(node.attr):
+        return False
+    owner = node.value
+    if isinstance(owner, ast.Name):
+        return owner.id in ("self", "cls") or (owner.id == "unittest" and node.attr == "mock")
+    return False
+
+
+def _is_mock_name(name: str) -> bool:
+    # Python names are case-sensitive: `Mock` or `MOCKER` is someone's own object, not the double.
+    return name in _MOCK_NAMES
 
 
 def _first_str_arg(call: ast.Call) -> str | None:
