@@ -115,21 +115,24 @@ def _warn(graph: str, target: str, langs: set[str], built: int, current: int) ->
     )
 
 
-def check_graph(writer, project_name: str, current_version: int = GRAPH_SCHEMA_VERSION) -> bool:
+def check_graph(writer, project_name: str, current_version: int = GRAPH_SCHEMA_VERSION, *,
+                rows: list | None = ...) -> bool:
     """Before an ingest of `project_name` into `writer`'s graph: True if the graph is current for it
     (so the ingest may stamp it), False -- with the once-per-graph warning -- if it was built under an
     older schema that changed one of its languages, which an incremental resync can't fix. A project new
     to the graph is current. One built before graphs carried a version is judged by this machine's
-    stamp, as before."""
-    try:
-        rows = writer.ro_query("MATCH (p:Project) WHERE p.name = $n RETURN p.id, p._schema_version",
-                               {"n": project_name}).result_set
-    except Exception:  # noqa: BLE001 -- not an Auryn graph yet, or unreadable: nothing to judge
-        return True
+    stamp, as before. `rows` -- (id, _schema_version, ...) of the project's :Project nodes, None when
+    unreadable -- is the caller's read when it has one; otherwise it's read here."""
+    if rows is ...:
+        try:
+            rows = writer.ro_query("MATCH (p:Project) WHERE p.name = $n RETURN p.id, p._schema_version",
+                                   {"n": project_name}).result_set
+        except Exception:  # noqa: BLE001 -- not an Auryn graph yet, or unreadable: nothing to judge
+            return True
     if not rows:
         return True
-    langs = {pid.split("://", 1)[0] for pid, _ in rows}
-    versions = [v for _, v in rows]
+    langs = {r[0].split("://", 1)[0] for r in rows}
+    versions = [r[1] for r in rows]
     built = None if None in versions else min(versions)
     machine = load_config().schema_version
     stale = _stale_languages(langs, built, machine, current_version)

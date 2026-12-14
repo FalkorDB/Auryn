@@ -54,6 +54,8 @@ def _repo(tmp_path):
     (root / "pkg" / "tests" / "test_lib.py").write_text(TESTS)
     (root / "setup.cfg").write_text("[metadata]\nname = pkg\n")
     repo = git.Repo.init(str(root), initial_branch="main")
+    with repo.config_writer() as cw:  # a CI runner has no git identity
+        cw.set_value("user", "name", "T"); cw.set_value("user", "email", "t@example.com")
     repo.git.add(A=True)
     repo.index.commit("init", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
     return root, repo
@@ -241,6 +243,8 @@ def test_coverage_survives_a_go_resync_that_deletes_and_rebuilds_the_file(graph,
     (root / "lib.go").write_text(GO_LIB)
     (root / "lib_test.go").write_text(GO_TEST)
     repo = git.Repo.init(str(root), initial_branch="main")
+    with repo.config_writer() as cw:  # a CI runner has no git identity
+        cw.set_value("user", "name", "T"); cw.set_value("user", "email", "t@example.com")
     repo.git.add(A=True)
     actor = git.Actor("T", "t@example.com")
     repo.index.commit("init", author=actor, committer=actor)
@@ -363,6 +367,8 @@ def test_coverage_follows_a_rust_function_whose_signature_changed(graph, tmp_pat
     lib = "pub fn f(x: u32) -> u32 {\n    x + 1\n}\n\n#[test]\nfn t() {\n    assert_eq!(f(1), 2);\n}\n"
     (root / "src" / "lib.rs").write_text(lib)
     repo = git.Repo.init(root)
+    with repo.config_writer() as cw:  # a CI runner has no git identity
+        cw.set_value("user", "name", "T"); cw.set_value("user", "email", "t@example.com")
     repo.git.add(A=True)
     repo.index.commit("a", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
     _ingest(graph, root)
@@ -703,6 +709,8 @@ def test_a_go_test_and_function_renamed_keep_their_coverage(graph, tmp_path):
     (root / "lib.go").write_text(GO_LIB)
     (root / "lib_test.go").write_text(GO_TEST)
     repo = git.Repo.init(str(root), initial_branch="main")
+    with repo.config_writer() as cw:  # a CI runner has no git identity
+        cw.set_value("user", "name", "T"); cw.set_value("user", "email", "t@example.com")
     _commit(repo, "init")
     _ingest(graph, root)
     test_impact.ingest_coverage(graph, {".::TestArea": {"lib.go": {4, 8}}})

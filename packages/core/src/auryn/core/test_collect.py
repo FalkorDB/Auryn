@@ -476,7 +476,8 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                 + ("" if workers <= 1 else " (install pytest-xdist to use every CPU)"))
         env["PYTHONPATH"] = os.pathsep.join(filter(None, [tmp, env.get("PYTHONPATH")]))
         try:  # progress goes past pytest's captured output, straight to our stderr
-            fd = os.dup(sys.stderr.fileno())
+            # (POSIX only: Windows can't hand a child process a file descriptor -- no progress lines there)
+            fd = None if os.name == "nt" else os.dup(sys.stderr.fileno())
         except (AttributeError, OSError, ValueError):  # stderr isn't a file (an in-process test runner)
             fd = None
         if fd is not None:
@@ -570,7 +571,7 @@ def _go_build_tests(go, module, pkgs, cwd, env, timeout, tmp, errors, runner) ->
         res = _sh(go + ["test", "-c", "-cover", f"-coverpkg={module}/...", "-o", dest + os.sep,
                         *[_go_arg(p) for p in rd]], cwd, env, timeout)
         for pkg, name in rd.items():
-            b = os.path.join(dest, name + ".test")
+            b = os.path.join(dest, name + (".test.exe" if os.name == "nt" else ".test"))  # go adds .exe on Windows
             if os.path.exists(b):
                 bins[pkg] = b
             else:  # its own error lines, or the whole tail when go named none

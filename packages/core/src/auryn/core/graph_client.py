@@ -663,6 +663,11 @@ class GraphWriter:
             # its "nothing to relabel" meaning.
             self._ensure_shared_node_index(
                 None if catalog is None else [(label, "NODE") for kind, label, _ in rows if kind == "index"])
+        # Test-impact reads start from `MATCH (t:Entity) WHERE t.is_test = true` on every resync; the
+        # index makes that a seek -- nothing read on a graph without coverage -- instead of a scan of
+        # every node. Created only AFTER _ensure_shared_node_index: any :Entity index is its done-marker.
+        if (SHARED_NODE_LABEL, "is_test") not in ranges:
+            self._create_range_index(SHARED_NODE_LABEL, "is_test")
 
     def _read_catalog(self):
         """The node range indexes and unique constraints that exist, as (kind, label, detail) rows

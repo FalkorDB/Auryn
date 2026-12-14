@@ -130,6 +130,21 @@ def test_setup_schema_raises_resultset_size(graph):
     assert graph.execute_command("GRAPH.CONFIG", "GET", "RESULTSET_SIZE") == ["RESULTSET_SIZE", -1]
 
 
+def test_setup_schema_indexes_is_test_so_a_graph_without_coverage_reads_nothing(graph, monkeypatch):
+    """Every resync's coverage snapshot starts from `MATCH (t:Entity) WHERE t.is_test = true`: without
+    an index it scans every node (the bench's no-op resync went from 47 to 3,258 records read)."""
+    writer = GraphWriter(graph)
+    writer.merge_node(GraphNode("Function", {"id": "f"}, {}))
+    writer.setup_schema([NodeSchema(label="Function")])
+    plan = str(graph.explain("MATCH (t:Entity) WHERE t.is_test = true RETURN t.id"))
+    assert "Index Scan" in plan and "Label Scan" not in plan
+
+    created = []
+    monkeypatch.setattr(writer, "_create_range_index", lambda label, prop: created.append((label, prop)))
+    writer.setup_schema([NodeSchema(label="Function")])  # #928: nothing re-created once it exists
+    assert created == []
+
+
 def test_read_fingerprints_reads_past_falkordbs_default_resultset_size_cap(graph):
     """End-to-end: setup_schema() raises RESULTSET_SIZE (see above), so
     read_fingerprints -- which issues one plain, unordered query per label rather

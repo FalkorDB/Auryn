@@ -427,8 +427,11 @@ def _ingest_from_source(
     back on the rebuilt nodes, by id, once the ingest is done."""
     from auryn.core import schema_migration, test_impact
 
-    current = schema_migration.check_graph(writer, project_name)
-    coverage = test_impact.snapshot_coverage(writer, _changed_paths(writer, source, target_sha, project_name))
+    # One read of the project's :Project nodes serves both: the schema it was built under, and the
+    # commit(s) it is at (which files this sync changes).
+    projects = _project_rows(writer, project_name)
+    current = schema_migration.check_graph(writer, project_name, rows=projects)
+    coverage = test_impact.snapshot_coverage(writer, _changed_paths(source, target_sha, projects))
     try:
         report = _ingest_from_source_inner(
             writer, source, target_sha, source_uri=source_uri, project_name=project_name,
@@ -444,18 +447,25 @@ def _ingest_from_source(
     return report
 
 
-def _changed_paths(writer, source, target_sha: str, project_name: str) -> set[str] | None:
-    """The files that differ between the commit(s) the project's graph is at and `target_sha`
-    (both sides of a rename), or None when that can't be told: a first ingest, a working tree, a
-    commit no longer there. None means "every file" to the coverage snapshot."""
-    if not hasattr(source, "diff_changed_files"):
-        return None
+def _project_rows(writer, project_name: str) -> list | None:
+    """(id, _schema_version, commit_sha) of each of the project's :Project nodes; None when the graph
+    can't be read (a first ingest has no graph yet)."""
     try:
-        shas = {r[0] for r in writer.ro_query("MATCH (p:Project) WHERE p.name = $n RETURN DISTINCT p.commit_sha",
-                                              {"n": project_name}).result_set}
-    except Exception:  # noqa: BLE001 -- a first ingest has no graph yet
+        return writer.ro_query("MATCH (p:Project) WHERE p.name = $n RETURN p.id, p._schema_version, p.commit_sha",
+                               {"n": project_name}).result_set
+    except Exception:  # noqa: BLE001 -- no graph yet, or unreadable: nothing to judge
         return None
-    if not shas or None in shas:
+
+
+def _changed_paths(source, target_sha: str, projects: list | None) -> set[str] | None:
+    """The files that differ between the commit(s) the project's graph is at (`projects`, from
+    _project_rows) and `target_sha` (both sides of a rename), or None when that can't be told: a
+    first ingest, a working tree, a commit no longer there. None means "every file" to the coverage
+    snapshot; an empty set (the graph is already at `target_sha`) means nothing to snapshot."""
+    if not hasattr(source, "diff_changed_files") or not projects:
+        return None
+    shas = {sha for _, _, sha in projects}
+    if None in shas:
         return None
     paths: set[str] = set()
     for sha in shas - {target_sha}:

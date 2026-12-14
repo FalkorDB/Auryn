@@ -511,6 +511,8 @@ def snapshot_coverage(graph, paths: set[str] | None = None) -> CoverageSnapshot:
     them would be every edge in the graph, re-read and re-checked on every sync (FalkorDB: 1.37M,
     13 of an 18 s sync)."""
     snap = CoverageSnapshot(paths=paths)
+    if paths is not None and not paths:  # the graph is already at the target commit: nothing is rebuilt
+        return snap
     try:
         rows = graph.ro_query("MATCH (t:Entity) WHERE t.is_test = true RETURN t.id, t.test_ids, t.last_failed").result_set
     except ResponseError as e:
@@ -686,7 +688,9 @@ def read_pytest_json(path: str, repo_root: str, imports: str | None = None,
     def files(report):
         for fname, fdata in json.load(open(report)).get("files", {}).items():
             real = os.path.realpath(fname if os.path.isabs(fname) else os.path.join(repo_root, fname))
-            yield (real[len(root):] if real.startswith(root) else fname), fdata.get("contexts") or {}
+            # repository-relative, with `/` as the graph's paths are (Windows reports `\`)
+            rel = real[len(root):] if real.startswith(root) else fname
+            yield rel.replace(os.sep, "/"), fdata.get("contexts") or {}
 
     out: dict[str, dict[str, set[int]]] = defaultdict(lambda: defaultdict(set))
     outside: dict[str, set[int]] = defaultdict(set)

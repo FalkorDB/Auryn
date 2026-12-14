@@ -404,6 +404,7 @@ def test_coverage_flag_keeps_the_projects_own_rustflags(tmp_path):
         {"RUSTFLAGS": "-D warnings -C instrument-coverage"}, [])
 
 
+@pytest.mark.skipif(os.name == "nt", reason="fakes the test binary with a shell script")
 def test_cargo_binary_that_cannot_start_is_an_error(monkeypatch, tmp_path):
     """A test binary that fails to start lists nothing: that is an error, not zero tests."""
     import json as _json

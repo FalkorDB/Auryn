@@ -86,6 +86,8 @@ def test_tests_for_from_the_merge_base(monkeypatch, graph, tmp_path):
     (root / "tests").mkdir()
     (root / "tests" / "test_lib.py").write_text("from pkg.lib import a, b\n\n\ndef test_a():\n    a()\n\n\ndef test_b():\n    b()\n")
     repo = git.Repo.init(str(root), initial_branch="main")
+    with repo.config_writer() as cw:  # a CI runner has no git identity
+        cw.set_value("user", "name", "T"); cw.set_value("user", "email", "t@example.com")
     actor = git.Actor("T", "t@example.com")
     repo.git.add(A=True)
     repo.index.commit("init", author=actor, committer=actor)
@@ -119,6 +121,8 @@ def test_tests_for_reads_the_head_commit_not_the_checkout(monkeypatch, graph, tm
     (root / "tests").mkdir()
     (root / "tests" / "test_lib.py").write_text("from pkg.lib import a, b\n\n\ndef test_a():\n    a()\n\n\ndef test_b():\n    b()\n")
     repo = git.Repo.init(str(root), initial_branch="main")
+    with repo.config_writer() as cw:  # a CI runner has no git identity
+        cw.set_value("user", "name", "T"); cw.set_value("user", "email", "t@example.com")
     repo.git.add(A=True)
     repo.index.commit("init", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
     base = repo.head.commit.hexsha
