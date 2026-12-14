@@ -339,3 +339,47 @@ def test_receive_and_type_switch_bindings_shadow_a_generic_callee():
     run = next(f for f in rf.functions if f.name == "run")
     assert [c.name for c in run.calls] == []
     assert run.call_sites == []
+
+
+def test_generic_call_survives_later_or_sibling_block_shadowing():
+    # #1003: lexical value bindings only shadow after their declaration and within their own scope.
+    rf = _parse("""
+        package p
+        func F[T any]() {}
+        func G[T any]() {}
+        type T int
+        func before_and_after() {
+            F[T]()
+            F := []func(){}
+            F[T]()
+        }
+        func sibling_blocks(cond bool) {
+            if cond {
+                F := []func(){}
+                F[T]()
+            }
+            F[T]()
+            _ = func(G []func()) {
+                G[T]()
+            }
+            G[T]()
+        }
+        func rhs_before_bind() {
+            F := F[T]()
+            _ = F
+        }
+    """)
+    by_name = {f.name: f for f in rf.functions}
+
+    ba = by_name["before_and_after"]
+    assert [(c.name, c.lines) for c in ba.calls] == [("F", [7])]
+    assert ba.call_sites == [("F", 7)]
+
+    sb = by_name["sibling_blocks"]
+    assert {(c.name, tuple(c.lines)) for c in sb.calls} == {("F", (16,)), ("G", (20,))}
+    assert set(sb.call_sites) == {("F", 16), ("G", 20)}
+
+    rb = by_name["rhs_before_bind"]
+    assert [(c.name, c.lines) for c in rb.calls] == [("F", [23])]
+    assert rb.call_sites == [("F", 23)]
+

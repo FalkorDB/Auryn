@@ -483,40 +483,137 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 if a.type == "identifier":
                     forward_cands.append((cname, crecv, j, txt(a)))
 
-        def defer_generic_site(operand, type_name):
-            # Only the deep pass can corroborate this against sibling declarations and SCIP.
-            site = callee_site(operand, type_names, value_names)
-            if site is not None:
-                deferred_generic_sites.append((*site, type_name))
+        def bind_values(names, cur_types: set[str], cur_values: set[str]) -> None:
+            for nm in names:
+                if nm and nm != "_":
+                    cur_values.add(nm)
+                    cur_types.discard(nm)
 
-        # Include lexical value bindings before classifying any ambiguous brackets.
-        # Using a function-wide set is conservative across sibling blocks and literals.
-        stack = [body]
-        while stack:
-            binding = stack.pop()
-            if binding.type in ("var_spec", "const_spec", "parameter_declaration", "variadic_parameter_declaration"):
-                value_names.update(declaration_names(binding))
-            elif binding.type in ("short_var_declaration", "range_clause", "receive_statement",
-                                  "type_switch_statement") and any(c.type == ":=" for c in binding.children):
-                # `x := ...`, `for x := range`, `case x := <-ch`, `switch x := v.(type)`
-                lhs = fieldn(binding, "alias" if binding.type == "type_switch_statement" else "left")
-                value_names.update(txt(c) for c in (lhs.named_children if lhs else ()) if c.type == "identifier")
-            elif binding.type in ("type_spec", "type_alias"):
-                type_names.add(txt(fieldn(binding, "name")))
-            stack.extend(binding.named_children)
+        def bind_type(name: str, cur_types: set[str], cur_values: set[str]) -> None:
+            if name and name != "_":
+                cur_types.add(name)
+                cur_values.discard(name)
 
-        stack = [body]
-        while stack:
-            n = stack.pop()
-            if n.type == "call_expression":
+        def lhs_identifiers(lhs) -> list[str]:
+            if lhs is None:
+                return []
+            if lhs.type == "identifier":
+                return [txt(lhs)]
+            return [txt(c) for c in lhs.named_children if c.type == "identifier"]
+
+        # #1003: walk the body in lexical source order with per-block scopes so a value binding
+        # only shadows `F[T]()` after its declaration and within its own lexical block (never
+        # before the declaration or across sibling blocks / closures).
+        _BLOCK_SCOPES = frozenset({
+            "block",
+            "if_statement",
+            "for_statement",
+            "expression_switch_statement",
+            "expression_case",
+            "type_case",
+            "communication_case",
+            "default_case",
+        })
+
+        def walk(n, cur_types: set[str], cur_values: set[str]) -> None:
+            nt = n.type
+            if nt in _BLOCK_SCOPES:
+                inner_types, inner_values = set(cur_types), set(cur_values)
+                for child in n.children:
+                    walk(child, inner_types, inner_values)
+                return
+            if nt == "type_switch_statement":
+                inner_types, inner_values = set(cur_types), set(cur_values)
+                init_node = fieldn(n, "initializer")
+                val_node = fieldn(n, "value")
+                alias_node = fieldn(n, "alias")
+                if init_node is not None:
+                    walk(init_node, inner_types, inner_values)
+                if val_node is not None:
+                    walk(val_node, inner_types, inner_values)
+                if alias_node is not None and any(c.type == ":=" for c in n.children):
+                    bind_values(lhs_identifiers(alias_node), inner_types, inner_values)
+                skip = {c for c in (init_node, val_node, alias_node) if c is not None}
+                for child in n.children:
+                    if child not in skip:
+                        walk(child, inner_types, inner_values)
+                return
+            if nt == "func_literal":
+                inner_types, inner_values = set(cur_types), set(cur_values)
+                fn_params = parameters(fieldn(n, "parameters")) + parameters(fieldn(n, "result"))
+                bind_values((p.name for p in fn_params if p.name), inner_types, inner_values)
+                for child in n.children:
+                    walk(child, inner_types, inner_values)
+                return
+            if nt == "short_var_declaration":  # `x := new(T)` / `x := &T{}` -> x's owner type
+                left, right = fieldn(n, "left"), fieldn(n, "right")
+                if left is not None and right is not None:
+                    names, rhs = left.named_children, right.named_children
+                    for i, nm in enumerate(names):
+                        if nm.type == "identifier" and i < len(rhs):
+                            sub = subrouter_def(rhs[i])  # `x := base.PathPrefix("/api").Subrouter()`
+                            if sub is not None:
+                                sk = txt(nm)
+                                if sk in subrouters and subrouters[sk] != sub:
+                                    subrouters[sk] = None  # sibling blocks mount the SAME var at different
+                                    # prefixes -- a function-wide entry would mis-prefix one; drop (don't guess)
+                                elif sk not in subrouters:
+                                    subrouters[sk] = sub
+                            t = local_var_type(rhs[i])
+                            if not t:
+                                continue
+                            key_nm = txt(nm)
+                            if key_nm in ambiguous_vars:
+                                continue
+                            if key_nm in local_vars and local_vars[key_nm] != t:
+                                # sibling blocks declare the same name with DIFFERENT types -- one
+                                # function-wide entry would mis-type at least one use site, so leave it
+                                # UNRESOLVED rather than guess the traversal-first decl (CodeRabbit #898).
+                                del local_vars[key_nm]
+                                ambiguous_vars.add(key_nm)
+                            elif key_nm not in local_vars:
+                                local_vars[key_nm] = t
+                if right is not None:
+                    walk(right, cur_types, cur_values)
+                if left is not None and any(c.type == ":=" for c in n.children):
+                    bind_values(lhs_identifiers(left), cur_types, cur_values)
+                return
+            if nt in ("range_clause", "receive_statement"):
+                left, right = fieldn(n, "left"), fieldn(n, "right")
+                if right is not None:
+                    walk(right, cur_types, cur_values)
+                if left is not None and any(c.type == ":=" for c in n.children):
+                    bind_values(lhs_identifiers(left), cur_types, cur_values)
+                return
+            if nt in ("var_spec", "const_spec"):
+                val_node = fieldn(n, "value")
+                type_node = fieldn(n, "type")
+                if type_node is not None:
+                    walk(type_node, cur_types, cur_values)
+                if val_node is not None:
+                    walk(val_node, cur_types, cur_values)
+                bind_values(declaration_names(n), cur_types, cur_values)
+                return
+            if nt in ("type_spec", "type_alias"):
+                bind_type(txt(fieldn(n, "name")), cur_types, cur_values)
+                for child in n.children:
+                    walk(child, cur_types, cur_values)
+                return
+
+            if nt == "call_expression":
                 fn = fieldn(n, "function")
-                site = callee_site(fn, type_names, value_names)  # deep gate: unwraps parens, covers new()/chained/complex receivers
+                site = callee_site(fn, cur_types, cur_values)  # deep gate: unwraps parens, covers new()/chained/complex receivers
                 if site is not None:
                     call_sites.append(site)
                 call_line = site[1] if site is not None else n.start_point[0] + 1
                 base = without_parens(fn)
                 if base is not None and base.type in ("index_expression", "index_list_expression"):
-                    fn = indexed_callee(base, type_names, value_names, defer=defer_generic_site)
+                    def defer_here(operand, type_name):
+                        # Only the deep pass can corroborate this against sibling declarations and SCIP.
+                        dsite = callee_site(operand, cur_types, cur_values)
+                        if dsite is not None:
+                            deferred_generic_sites.append((*dsite, type_name))
+                    fn = indexed_callee(base, cur_types, cur_values, defer=defer_here)
                 if fn is not None and fn.type == "identifier":
                     name = txt(fn)
                     if name == "new":
@@ -555,53 +652,27 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                                                 http_url=http_url, http_method=http_method)
                             calls.append(seen[key])
                         seen[key].lines.append(call_line)
-            elif n.type == "type_conversion_expression":
+            elif nt == "type_conversion_expression":
                 # `F[T](x)` / `x.M[T](y)` parse as a conversion over a generic_type, NOT a call_expression;
                 # record the generic callee's site so require_call_site accepts scip-go's resolution (SCIP
                 # decides function-vs-type: a real generic type conversion resolves to a non-callable symbol).
                 gt = n.named_children[0] if n.named_children else None
                 if gt is not None and gt.type == "generic_type":
-                    # No value-name filter here: over-recording is safe (SCIP decides), and the
-                    # function-wide `value_names` would drop a real `G[int](x)` shadowed only later.
-                    site = callee_site(gt, type_names, value_names)
+                    site = callee_site(gt, cur_types, cur_values)
                     if site is not None:
                         call_sites.append(site)
-            elif n.type == "composite_literal":
+            elif nt == "composite_literal":
                 construct_refs.extend(type_refs(fieldn(n, "type")))
-            elif n.type == "short_var_declaration":  # `x := new(T)` / `x := &T{}` -> x's owner type
-                left, right = fieldn(n, "left"), fieldn(n, "right")
-                if left is not None and right is not None:
-                    names, rhs = left.named_children, right.named_children
-                    for i, nm in enumerate(names):
-                        if nm.type == "identifier" and i < len(rhs):
-                            sub = subrouter_def(rhs[i])  # `x := base.PathPrefix("/api").Subrouter()`
-                            if sub is not None:
-                                sk = txt(nm)
-                                if sk in subrouters and subrouters[sk] != sub:
-                                    subrouters[sk] = None  # sibling blocks mount the SAME var at different
-                                    # prefixes -- a function-wide entry would mis-prefix one; drop (don't guess)
-                                elif sk not in subrouters:
-                                    subrouters[sk] = sub
-                            t = local_var_type(rhs[i])
-                            if not t:
-                                continue
-                            key_nm = txt(nm)
-                            if key_nm in ambiguous_vars:
-                                continue
-                            if key_nm in local_vars and local_vars[key_nm] != t:
-                                # sibling blocks declare the same name with DIFFERENT types -- one
-                                # function-wide entry would mis-type at least one use site, so leave it
-                                # UNRESOLVED rather than guess the traversal-first decl (CodeRabbit #898).
-                                del local_vars[key_nm]
-                                ambiguous_vars.add(key_nm)
-                            elif key_nm not in local_vars:
-                                local_vars[key_nm] = t
-            elif n.type == "assignment_statement":  # `api = r.Group("/v2")` reassigns an existing var;
+            elif nt == "assignment_statement":  # `api = r.Group("/v2")` reassigns an existing var;
                 left = fieldn(n, "left")             # a router var reassigned this way can't carry ONE prefix
                 for nm in (left.named_children if left is not None else []):
                     if nm.type == "identifier":
                         reassigned_vars.add(txt(nm))
-            stack.extend(n.children)
+
+            for child in n.children:
+                walk(child, cur_types, cur_values)
+
+        walk(body, set(type_names), set(value_names))
 
         # A subrouter var later reassigned via `=` has no single mount prefix -> drop it (don't guess),
         # order-independently (the `=` may be walked before the `:=`).
