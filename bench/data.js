@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797261831080,
+  "lastUpdate": 1797262868324,
   "repoUrl": "https://github.com/FalkorDB/Auryn",
   "entries": {
     "Auryn benchmarks": [
@@ -20277,6 +20277,255 @@ window.BENCHMARK_DATA = {
           {
             "name": "Hook startup — Wall time (not gated)",
             "value": 0.2027,
+            "unit": "s"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "galshubeli93@gmail.com",
+            "name": "Gal Shubeli",
+            "username": "galshubeli"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6eeed0d4e7fa44a67ffd50e2e7034a99a2e7af9e",
+          "message": "fix(lifecycle): shared-graph forget left the repo's seams, \".\"-ids and registry entry (#818)\n\n* fix(lifecycle): shared-graph forget left the repo's seams, \".\"-ids and registry entry\n\n`forget --project P` in a shared graph deleted only `<lang>://P/...`:\n- the registry entry was matched on the stored project_name, which is empty for a repo\n  indexed under its folder's name (always, through the MCP index tools), so it and its\n  resync trigger stayed;\n- the repo's extern placeholders, pyapi/javaapi routes, topics and HTTP seams stayed, and\n  so did ids continuing the project id with \".\" (PL/SQL tables, C++/Rust top-level items);\n- endpoints it served kept resolved:true, and an endpoint whose only caller it was survived:\n  the HTTP stitch GC ran after re-adding its own EXPOSES edge.\n\nForget now owns both the \"/\" and \".\" ranges (nested projects excluded; successor upper\nbound, since FalkorDB's index scan can stop short of a chr(0xFFFF) bound), reclaims the\nout-of-prefix neighbours left with no edge, re-runs the post hooks, and matches registry\nentries on registered_project_name. The HTTP stitch GCs right after clearing its layer.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(http): an endpoint a k8s Ingress still routes to is not an orphan\n\nWith the GC moved ahead of resolving, an Ingress-only endpoint (ROUTES, no SERVES because its\nbackend workload is not in the graph) lost the stitch-matched handler that used to keep it, and\nwas deleted with its ROUTES edge. Count ROUTES as a referrer. (Copilot review on #818.)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(lifecycle): forget reclaims seams in bounded batches; post hooks get an empty source\n\n- _reclaim_unreferenced sends its seam ids one _LIST_CHUNK slice at a time: a repo can hold\n  thousands of placeholders, and main bounds every repo-sized IN/UNWIND list since #975.\n- _rerun_post_hooks passed source=None. On main, grpc-contract lists its .proto files from the\n  source and the new graphql-schema hook lists files too, so both raised (logged) on every forget.\n  They now get a source that lists no files and take their graph-only path.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(lifecycle): register the project name the graph holds\n\nA local `ingest repo .` names its project \".\" (and a `repo.git` folder names it \"repo\"), but\nthe registration stored no name, so registered_project_name fell back to the folder's name:\n`forget --graph G --project .` left the entry and its resync trigger, and a commit-hook sync\nre-ingested the repo as a second project. `ingest repo` (CLI and MCP) now passes the report's\nproject name, and wire_trigger stores it whenever it differs from the folder's.\n(Copilot + CodeRabbit review on #818.)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* docs(changelog): shared-graph forget\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* test: call _unhook_repo with its new (path, graph_opt, plan) signature\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(lifecycle): forget keeps GraphQL contracts other repos declare and recomputes resolved\n\nA GraphQL operation records its owners in `declared_by`, not in an edge, so the\nseam reclaim deleted an operation a remaining repo still declares once the\nforgotten repo's caller/resolver edges were gone. The reclaim now leaves\nownership-backed seams to the owning hook.\n\nThe GraphQL hook stopped at its gate on forget's empty source, so an endpoint\nwhose last resolver was forgotten stayed resolved. An empty source now runs the\ngraph-wide rebuild, and forget hands the hooks the forgotten repo's folder as\nthe source identity, so that repo's own declarations are dropped.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(lifecycle): post hooks get only the forgotten project's own registered folders\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(forget): worktrees forgotten together don't keep shared hooks for each other; keep-registration message\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\nCo-authored-by: Roi Lipman <roilipman@gmail.com>",
+          "timestamp": "2026-12-14T17:38:53+02:00",
+          "tree_id": "493e05a3c5fbe72a3d538b8edfd4162b332a58c5",
+          "url": "https://github.com/FalkorDB/Auryn/commit/6eeed0d4e7fa44a67ffd50e2e7034a99a2e7af9e"
+        },
+        "date": 1797262867743,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Deep pass (SCIP) — DB read queries",
+            "value": 166,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB records read",
+            "value": 16334,
+            "unit": "records"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB items written",
+            "value": 717,
+            "unit": "items"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB write queries",
+            "value": 71,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — CPU instructions",
+            "value": 2373653900,
+            "unit": "instr"
+          },
+          {
+            "name": "Deep pass (SCIP) — Python peak memory",
+            "value": 3817538,
+            "unit": "bytes"
+          },
+          {
+            "name": "Deep pass (SCIP) — Wall time (not gated)",
+            "value": 1.3231,
+            "unit": "s"
+          },
+          {
+            "name": "Embeddings — DB read queries",
+            "value": 36,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — DB records read",
+            "value": 7473,
+            "unit": "records"
+          },
+          {
+            "name": "Embeddings — DB items written",
+            "value": 1069,
+            "unit": "items"
+          },
+          {
+            "name": "Embeddings — DB write queries",
+            "value": 109,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — CPU instructions",
+            "value": 339116607,
+            "unit": "instr"
+          },
+          {
+            "name": "Embeddings — Python peak memory",
+            "value": 3106916,
+            "unit": "bytes"
+          },
+          {
+            "name": "Embeddings — Wall time (not gated)",
+            "value": 0.2982,
+            "unit": "s"
+          },
+          {
+            "name": "Cold ingest — DB read queries",
+            "value": 286,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — DB records read",
+            "value": 24292,
+            "unit": "records"
+          },
+          {
+            "name": "Cold ingest — DB items written",
+            "value": 51425,
+            "unit": "items"
+          },
+          {
+            "name": "Cold ingest — DB write queries",
+            "value": 309,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — CPU instructions",
+            "value": 6736074058,
+            "unit": "instr"
+          },
+          {
+            "name": "Cold ingest — Python peak memory",
+            "value": 24738517,
+            "unit": "bytes"
+          },
+          {
+            "name": "Cold ingest — Wall time (not gated)",
+            "value": 3.8034,
+            "unit": "s"
+          },
+          {
+            "name": "Agent queries (MCP) — Answer size",
+            "value": 109205,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — DB read queries",
+            "value": 198,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — DB records read",
+            "value": 49298,
+            "unit": "records"
+          },
+          {
+            "name": "Agent queries (MCP) — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "Agent queries (MCP) — DB write queries",
+            "value": 0,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — CPU instructions",
+            "value": 526230425,
+            "unit": "instr"
+          },
+          {
+            "name": "Agent queries (MCP) — Python peak memory",
+            "value": 4204790,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — Wall time (not gated)",
+            "value": 0.4709,
+            "unit": "s"
+          },
+          {
+            "name": "One-commit resync — DB read queries",
+            "value": 195,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — DB records read",
+            "value": 28298,
+            "unit": "records"
+          },
+          {
+            "name": "One-commit resync — DB items written",
+            "value": 73,
+            "unit": "items"
+          },
+          {
+            "name": "One-commit resync — DB write queries",
+            "value": 81,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — CPU instructions",
+            "value": 1838241217,
+            "unit": "instr"
+          },
+          {
+            "name": "One-commit resync — Python peak memory",
+            "value": 3435561,
+            "unit": "bytes"
+          },
+          {
+            "name": "One-commit resync — Wall time (not gated)",
+            "value": 0.9847,
+            "unit": "s"
+          },
+          {
+            "name": "No-op resync — DB read queries",
+            "value": 31,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — DB records read",
+            "value": 65,
+            "unit": "records"
+          },
+          {
+            "name": "No-op resync — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "No-op resync — DB write queries",
+            "value": 1,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — CPU instructions",
+            "value": 789597190,
+            "unit": "instr"
+          },
+          {
+            "name": "No-op resync — Python peak memory",
+            "value": 222780,
+            "unit": "bytes"
+          },
+          {
+            "name": "No-op resync — Wall time (not gated)",
+            "value": 0.1002,
+            "unit": "s"
+          },
+          {
+            "name": "Hook startup — CPU instructions",
+            "value": 990209143,
+            "unit": "instr"
+          },
+          {
+            "name": "Hook startup — Wall time (not gated)",
+            "value": 0.1999,
             "unit": "s"
           }
         ]
