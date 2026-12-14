@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797262868324,
+  "lastUpdate": 1797263173539,
   "repoUrl": "https://github.com/FalkorDB/Auryn",
   "entries": {
     "Auryn benchmarks": [
@@ -20526,6 +20526,255 @@ window.BENCHMARK_DATA = {
           {
             "name": "Hook startup — Wall time (not gated)",
             "value": 0.1999,
+            "unit": "s"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "galshubeli93@gmail.com",
+            "name": "Gal Shubeli",
+            "username": "galshubeli"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e3addf0b5f39e6b95585307bd73ff006f794e1d6",
+          "message": "feat(events): link Go publishers and subscribers through the message-bus stitch (#815)\n\n* feat(events): link Go publishers and subscribers through the message-bus stitch\n\nThe stitch's patterns were lowercase-only, so a Go service never got a Topic,\nPUBLISHES_TO or SUBSCRIBES_TO edge: Go's broker APIs are capitalised\n(`nc.Publish(\"order.placed\", data)`) and its Kafka clients name the topic in a\ncomposite literal (`kafka.Message{Topic: \"orders\"}`).\n\nGo callables (`go://` ids) now also get a Go pattern set: NATS/JetStream,\ngo-redis, RabbitMQ amqp091 (routing key on publish, queue on consume), and the\nKafka clients kafka-go, sarama, confluent-kafka-go (subscribe side) and franz-go.\nThe set never runs on other languages. The precision rules are unchanged:\ncomments stripped, complete string literals only, `_valid_topic`, plus\n`expvar.Publish` and NATS's queue-group argument excluded.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(events): read Go broker calls argument by argument; Go set replaces the capitalised pair on go:// callables\n\nAfter merging main (#899 added a capitalised Publish/Subscribe pair for all languages), Go\ncallables ran both sets, so amqp091's exchange still became a topic. On go:// callables the\nGo set now replaces that pair; other languages keep it.\n\nThe Go set is rewritten around a string/rune/bracket-aware argument scanner (_go_args):\n- amqp091 Publish/PublishWithContext: routing key by argument count, not by literal booleans\n- a topic is only a whole string-literal argument (no strings.ToUpper(\"x\") capture)\n- composite literals: only the literal's own top-level Topic/GroupTopics fields; GroupTopics only on readers\n- braces/commas inside strings, raw strings and runes no longer truncate a literal\n- ctx held in a field (s.ctx), trailing commas, mixed literal/variable channel lists\n\nAdds CHANGELOG entry.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(events): Go stitch reads only broker literals and real code, restores main's receivers\n\n- Composite literals count only under the client's own package name (kafka./sarama./kgo.),\n  so `pb.Message{Topic: \"x\"}` no longer mints a PUBLISHES_TO edge.\n- Five-argument Publish is amqp091 only when the 3rd/4th args are plain flags; JetStream's\n  variadic options (`nats.MsgId(..)`, a spread) keep the subject in slot 0.\n- Expression receivers (`s.conn().Publish(..)`, `conns[i].Subscribe(..)`) match again, as on main.\n- Context args: `ctx1`/`ctxTimeout` and `context.WithValue(..)` are skipped again, as on main.\n- Go-aware lexing: every comment is dropped (trailing ones no longer join an argument or field)\n  while `\"/*\"`/`\"//\"` in strings survive; calls/literals inside a string are not code.\n- Pre-filter keys on `Topic`, so `Topic : \"x\"` reaches the extractor.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(events): Go stitch keeps amqp091 bool-expression flags, masks shared scans, skips sliced lists\n\n- A 5-arg Publish/PublishWithContext is amqp091 unless slots 3-5 hold a string or a JetStream\n  option (`nats.`/`jetstream.` call, a spread): `!mandatory` flags read the routing key again,\n  not the exchange.\n- On Go, a shared-pattern match (`.publish(`, `.subscribe(`, ...) that starts inside a string\n  literal is not code: `/* bus.publish(\"x\") */` in a raw string mints nothing.\n- A `[]string{...}` list counts only when it is the whole argument/field: `[]string{..}[1:]`\n  yields no topics instead of all of them.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\nCo-authored-by: Roi Lipman <roilipman@gmail.com>",
+          "timestamp": "2026-12-14T17:42:57+02:00",
+          "tree_id": "0f44d83e1e0d62365e3898418a5f76e07514c40c",
+          "url": "https://github.com/FalkorDB/Auryn/commit/e3addf0b5f39e6b95585307bd73ff006f794e1d6"
+        },
+        "date": 1797263172167,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Deep pass (SCIP) — DB read queries",
+            "value": 166,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB records read",
+            "value": 16334,
+            "unit": "records"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB items written",
+            "value": 717,
+            "unit": "items"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB write queries",
+            "value": 71,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — CPU instructions",
+            "value": 2381583010,
+            "unit": "instr"
+          },
+          {
+            "name": "Deep pass (SCIP) — Python peak memory",
+            "value": 3792209,
+            "unit": "bytes"
+          },
+          {
+            "name": "Deep pass (SCIP) — Wall time (not gated)",
+            "value": 1.6905,
+            "unit": "s"
+          },
+          {
+            "name": "Embeddings — DB read queries",
+            "value": 36,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — DB records read",
+            "value": 7473,
+            "unit": "records"
+          },
+          {
+            "name": "Embeddings — DB items written",
+            "value": 1069,
+            "unit": "items"
+          },
+          {
+            "name": "Embeddings — DB write queries",
+            "value": 109,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — CPU instructions",
+            "value": 339151730,
+            "unit": "instr"
+          },
+          {
+            "name": "Embeddings — Python peak memory",
+            "value": 3106916,
+            "unit": "bytes"
+          },
+          {
+            "name": "Embeddings — Wall time (not gated)",
+            "value": 0.385,
+            "unit": "s"
+          },
+          {
+            "name": "Cold ingest — DB read queries",
+            "value": 286,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — DB records read",
+            "value": 24292,
+            "unit": "records"
+          },
+          {
+            "name": "Cold ingest — DB items written",
+            "value": 51425,
+            "unit": "items"
+          },
+          {
+            "name": "Cold ingest — DB write queries",
+            "value": 309,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — CPU instructions",
+            "value": 6744402388,
+            "unit": "instr"
+          },
+          {
+            "name": "Cold ingest — Python peak memory",
+            "value": 24656514,
+            "unit": "bytes"
+          },
+          {
+            "name": "Cold ingest — Wall time (not gated)",
+            "value": 4.8752,
+            "unit": "s"
+          },
+          {
+            "name": "Agent queries (MCP) — Answer size",
+            "value": 109205,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — DB read queries",
+            "value": 198,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — DB records read",
+            "value": 49298,
+            "unit": "records"
+          },
+          {
+            "name": "Agent queries (MCP) — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "Agent queries (MCP) — DB write queries",
+            "value": 0,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — CPU instructions",
+            "value": 526247765,
+            "unit": "instr"
+          },
+          {
+            "name": "Agent queries (MCP) — Python peak memory",
+            "value": 4203957,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — Wall time (not gated)",
+            "value": 0.605,
+            "unit": "s"
+          },
+          {
+            "name": "One-commit resync — DB read queries",
+            "value": 195,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — DB records read",
+            "value": 28298,
+            "unit": "records"
+          },
+          {
+            "name": "One-commit resync — DB items written",
+            "value": 73,
+            "unit": "items"
+          },
+          {
+            "name": "One-commit resync — DB write queries",
+            "value": 81,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — CPU instructions",
+            "value": 1845663936,
+            "unit": "instr"
+          },
+          {
+            "name": "One-commit resync — Python peak memory",
+            "value": 3438721,
+            "unit": "bytes"
+          },
+          {
+            "name": "One-commit resync — Wall time (not gated)",
+            "value": 1.2479,
+            "unit": "s"
+          },
+          {
+            "name": "No-op resync — DB read queries",
+            "value": 31,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — DB records read",
+            "value": 65,
+            "unit": "records"
+          },
+          {
+            "name": "No-op resync — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "No-op resync — DB write queries",
+            "value": 1,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — CPU instructions",
+            "value": 796501948,
+            "unit": "instr"
+          },
+          {
+            "name": "No-op resync — Python peak memory",
+            "value": 223685,
+            "unit": "bytes"
+          },
+          {
+            "name": "No-op resync — Wall time (not gated)",
+            "value": 0.1285,
+            "unit": "s"
+          },
+          {
+            "name": "Hook startup — CPU instructions",
+            "value": 990209847,
+            "unit": "instr"
+          },
+          {
+            "name": "Hook startup — Wall time (not gated)",
+            "value": 0.2334,
             "unit": "s"
           }
         ]
