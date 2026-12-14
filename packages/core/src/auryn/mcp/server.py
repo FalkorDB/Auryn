@@ -444,8 +444,18 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         name: str, kind: str | None = None, limit: int = 20, include_tests: bool = False,
         budget: int = compact.DEFAULT_BUDGET, format: str | None = None, graph: str | None = None,
     ) -> Any:
-        """Find symbols by name (substring; exact names first), optionally by `kind` (Function, Method, Class, ...). Text: `L<line>  name(signature)` under each file; `format="json"` adds ids and line ranges. For meaning, use search_code."""
+        """Find symbols by name (substring; exact names first), optionally by `kind` (Function, Method, Class, ..., any case). Text: `L<line>  name(signature)` under each file; `format="json"` adds ids and line ranges. For meaning, use search_code."""
         g, gname = _read_graph(graph)
+        if kind is not None:
+            resolved = gq.resolve_kind(g, kind)
+            if resolved is None:  # a kind this graph holds no nodes of (or a system label): say which it has
+                kinds = gq.node_kinds(g)
+                hint = (f"no node kind {kind!r} in this graph -- its kinds: {', '.join(kinds)}" if kinds
+                        else f"no node kind {kind!r}: this graph holds no nodes yet")
+                if _check_format(format):
+                    return _json({"graph": gname, "name": name, "kind": kind, "results": [], "hint": hint})
+                return hint
+            kind = resolved
         if _check_format(format):
             results, capped = gq.locate_nodes(g, kind, name, limit, include_tests=include_tests)
             hint = {"hint": gq.LOCATE_CAPPED_HINT} if capped else {}
@@ -584,13 +594,15 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         graph: str | None = None,
         tests_per_symbol: int = 20,
     ) -> dict[str, Any]:
-        """Blast radius of a whole diff: a git range (`base`/`head`), raw `diff` text, or (omit all) the uncommitted changes. Returns changed symbols, callers, endpoints and tests reached. Measured covering tests are capped at `tests_per_symbol` ids per symbol (0 = every id)."""
+        """Blast radius of a whole diff: a git range (`base`/`head`), raw `diff` text, or (omit all) the uncommitted changes. Returns changed symbols, callers, endpoints and tests reached. Only `+`/`-` lines count; a path may carry the repo's folder in front. Measured covering tests are capped at `tests_per_symbol` ids per symbol (0 = every id)."""
         from auryn.core import impact as impact_mod
 
         g, gname = _read_graph(graph)
+        repo = None
         if diff is None:
             repo = str(resolve_project_root())
             try:
+                repo = impact_mod.git_toplevel(repo)  # git_diff's paths are relative to the top
                 diff = impact_mod.git_diff(repo, base, head)
             except Exception as e:
                 return {"graph": gname, "error": f"couldn't compute git diff in {repo}: {type(e).__name__}: {e}"}
@@ -600,7 +612,7 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
                     "changed_symbols": [], "impact": {"total_affected": 0},
                     "hint": "empty diff -- nothing changed in the given range."}
         # a function the whole suite runs is covered by every test: cap the ids, keep the counts
-        report = impact_mod.impact_of_diff(g, changed, max_depth=max_depth)
+        report = impact_mod.impact_of_diff(g, changed, max_depth=max_depth, repo=repo)
         if tests_per_symbol > 0:
             report = impact_mod.cap_measured_tests(report, per_symbol=tests_per_symbol)
         return {"graph": gname, "base": base, "head": head, **report}

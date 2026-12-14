@@ -33,9 +33,9 @@ def _isolated_home(monkeypatch, tmp_path):
 def _seed(graph) -> None:
     graph.query(
         """
-        CREATE (a:Procedure {id: 'a', name: 'TransferEmployee'}),
-               (b:Procedure {id: 'b', name: 'LogChange'}),
-               (t:Table {id: 't', name: 'AUDIT_LOG'})
+        CREATE (a:Procedure:Entity {id: 'a', name: 'TransferEmployee'}),
+               (b:Procedure:Entity {id: 'b', name: 'LogChange'}),
+               (t:Table:Entity {id: 't', name: 'AUDIT_LOG'})
         CREATE (a)-[:CALLS]->(b), (b)-[:WRITES]->(t)
         """
     )
@@ -89,6 +89,61 @@ def test_locate_finds_seeded_node(falkordb_connection, graph):
     assert result.is_error is False
     assert result.structured_content["graph"] == graph.name
     assert result.structured_content["results"][0]["name"] == "TransferEmployee"
+
+
+def test_locate_takes_kind_in_any_case_and_hints_at_an_unknown_one(falkordb_connection, graph):
+    _seed(graph)
+    server = create_server(falkordb_connection, graph.name)
+
+    params = {"name": "Transfer", "format": "json"}
+    found = _call_tool(server, "locate", {**params, "kind": "procedure"}).structured_content
+    assert [r["name"] for r in found["results"]] == ["TransferEmployee"] and "hint" not in found
+    assert "TransferEmployee" in _call_tool(server, "locate", {"name": "Transfer", "kind": "procedure"}).content[0].text
+
+    unknown = _call_tool(server, "locate", {**params, "kind": "Entity"}).structured_content
+    assert unknown["results"] == []
+    assert unknown["hint"] == "no node kind 'Entity' in this graph -- its kinds: Procedure, Table"
+    text = _call_tool(server, "locate", {"name": "Transfer", "kind": "Entity"}).content[0].text
+    assert text == unknown["hint"]
+
+
+def test_json_locate_ranks_the_exact_name_first(falkordb_connection, graph):
+    # Regression: the JSON answer read in storage order, so `limit` dropped an exact name stored
+    # after longer names that contain it.
+    graph.query(
+        """
+        CREATE (:Function:Entity {id: 'python://pay/charges', name: 'charges'}),
+               (:Function:Entity {id: 'python://pay/submit_charge', name: 'submit_charge'}),
+               (:Function:Entity {id: 'python://pay/charge', name: 'charge'})
+        """
+    )
+    server = create_server(falkordb_connection, graph.name)
+    got = _call_tool(server, "locate", {"name": "charge", "limit": 1, "format": "json"}).structured_content
+    assert [r["id"] for r in got["results"]] == ["python://pay/charge"]
+
+
+@pytest.mark.parametrize("name, expected", [
+    # an exact-name placeholder stored first must not displace the real definition
+    ("charge", "python://pay/charge"),
+    # no exact name: the prefix match beats a substring match stored first
+    ("charg", "python://pay/charges"),
+])
+def test_json_locate_uses_the_text_ranking_before_the_limit(falkordb_connection, graph, name, expected):
+    # Regression: JSON locate kept name_search's storage order (exact, then id), so `limit=1`
+    # returned an extern:// placeholder or `submit_charge` where the text answer ranks first.
+    graph.query(
+        """
+        CREATE (:Function:Entity {id: 'extern://python/pay::charge', name: 'charge', resolved: false}),
+               (:Function:Entity {id: 'python://pay/submit_charge', name: 'submit_charge'}),
+               (:Function:Entity {id: 'python://pay/charges', name: 'charges'}),
+               (:Function:Entity {id: 'python://pay/charge', name: 'charge'})
+        """
+    )
+    server = create_server(falkordb_connection, graph.name)
+    for include_tests in (True, False):
+        got = _call_tool(server, "locate", {"name": name, "limit": 1, "format": "json",
+                                            "include_tests": include_tests}).structured_content
+        assert [r["id"] for r in got["results"]] == [expected]
 
 
 def _seed_probe_flood(graph, tests: int) -> None:
@@ -496,7 +551,7 @@ def test_invalid_direction_surfaces_as_a_tool_error(falkordb_connection, graph):
 
 def _seed_named(conn, name: str, proc: str):
     g = conn.select_graph(name)
-    g.query("CREATE (:Procedure {id:'x', name:$n})", {"n": proc})
+    g.query("CREATE (:Procedure:Entity {id:'x', name:$n})", {"n": proc})  # :Entity, as the writer sets
     return g
 
 

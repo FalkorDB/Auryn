@@ -273,6 +273,14 @@ def emit_streaming(plan: StreamPlan, load_fn, proj_id: str):
         del rf, buf
 
 
+def _overlay_name(call) -> str:
+    """The name of the callable the fast pass targets at a call site -- what the deep overlay retires a fast
+    edge by (`CallableLocation.call_cols`). `new X()` targets X's `constructor`, not a callable named `X`, so
+    a wrong constructor guess (`import {Real as Foo}` beside an unrelated project class `Foo`) is retired
+    once SCIP identifies the call."""
+    return "constructor" if call.is_new else call.name
+
+
 def callable_locations(files, proj_id: str):
     """Every project callable's SCIP-join location (graph id, file, 1-based line span, name, called
     names) -- the bridge the deep (scip-typescript / SCIP) pass needs. Reuses the SAME id builders as
@@ -295,7 +303,7 @@ def callable_locations(files, proj_id: str):
                 ids.function_id(mid, fn.name, _param_names(fn)), "Function", rel,
                 fn.line_start, fn.line_end, fn.name, frozenset(c.name for c in fn.calls),
                 frozenset((c.name, c.line) for c in fn.calls),
-                frozenset((c.line, c.col, c.name) for c in fn.calls)))
+                frozenset((c.line, c.col, _overlay_name(c)) for c in fn.calls)))
         for c in rf.classes:
             cid = ids.class_id(mid, c.name)
             for m in c.methods:
@@ -303,7 +311,7 @@ def callable_locations(files, proj_id: str):
                     ids.method_id(cid, m.name, _param_names(m)), "Method", rel,
                     m.line_start, m.line_end, m.name, frozenset(cc.name for cc in m.calls),
                     frozenset((cc.name, cc.line) for cc in m.calls),
-                    frozenset((cc.line, cc.col, cc.name) for cc in m.calls)))
+                    frozenset((cc.line, cc.col, _overlay_name(cc)) for cc in m.calls)))
         for it in rf.interfaces:
             iid = ids.interface_id(mid, it.name)
             for m in it.methods:
