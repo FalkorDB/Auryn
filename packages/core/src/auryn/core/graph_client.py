@@ -631,15 +631,18 @@ def pair_slices(pairs, first: str, second: str, params: dict) -> list[dict]:
     return [{**params, first: sorted({a for a, _ in c}), second: sorted({b for _, b in c})} for c in chunks]
 
 
-def write_chunked(writer, cypher: str, params: dict, chunk: str) -> None:
+def write_chunked(writer, cypher: str, params: dict, chunk: str) -> list:
     """Run a write whose list parameter `params[chunk]` may be repo-sized one _LIST_CHUNK slice at a time,
     serially -- the write-side twin of ro_rows_chunked (an `IN $list` SET/DELETE has the same keys x rows
     cost, and FalkorDB runs one write per graph at a time, so slices gain nothing from concurrency). The
     write must act on each list item independently (a plain `x IN $list` or `UNWIND $list`); an empty
-    list writes nothing."""
+    list writes nothing. Returns every slice's rows, concatenated (empty for a write that RETURNs none)."""
     values = list(params.get(chunk) or ())
+    rows: list = []
     for i in range(0, len(values), _LIST_CHUNK):
-        writer.query(cypher, {**params, chunk: values[i:i + _LIST_CHUNK]})
+        res = writer.query(cypher, {**params, chunk: values[i:i + _LIST_CHUNK]})
+        rows.extend(getattr(res, "result_set", None) or ())
+    return rows
 
 
 class GraphWriter:

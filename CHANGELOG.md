@@ -213,7 +213,9 @@ All notable changes to Auryn are documented here. The format is based on
   operation's `CALLS_API`, which the GraphQL hook owns, is left to the hook). The HTTP stitch
   also collects orphaned endpoints before it re-resolves, so an endpoint whose last caller is gone
   is removed; an endpoint an Ingress routes to (with or without a backend) is kept, and a handler
-  that both declares a route and matches it by MVC convention keeps its declared edge.
+  that both declares a route and matches it by MVC convention keeps its declared edge. A delta resync
+  now checks that a placeholder or endpoint has no referrer in the same statement that deletes it, so
+  another repo's concurrent resync can't lose a reference it just added.
 - **The background deep pass keeps the dependency setting of the ingest that queued it.** The deepen
   daemon replays each request as a full ingest under its own environment, which it inherits from the
   ingest that started it. So `--include-deps` / `--no-include-deps` could be undone (or a plain

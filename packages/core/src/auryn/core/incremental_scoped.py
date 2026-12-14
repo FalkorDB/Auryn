@@ -1437,21 +1437,26 @@ def _reclaim_orphans(writer: GraphWriter, candidates: set[tuple[str, str]]) -> i
     read/diff never sees the node itself; `candidates` are the placeholders whose last inbound edge
     this resync may have removed (from the delta) or DETACH-deleted (from a removed file).
 
-    Each check/delete is an id-indexed seek over the bounded candidate set -- no scan, and a no-op
-    unless a reference was genuinely the last. reconcile_linkages runs first, so a placeholder
-    already folded into a real definer is gone and simply isn't found here."""
-    reclaimed = 0
+    The no-referrer check and the delete are ONE statement per slice: FalkorDB runs one write per graph
+    at a time, so a placeholder that gains an edge (another repo's concurrent resync -- different repo
+    roots take different sync locks) is either seen as referenced and kept, or deleted before that edge
+    can exist; it is never deleted on a stale count, taking the new edge with it. An id-indexed seek over
+    the bounded candidate set, chunked (#975), and a no-op unless a reference was genuinely the last.
+    reconcile_linkages runs first, so a placeholder already folded into a real definer is gone and
+    simply isn't matched here."""
+    by_label: dict[str, list[str]] = {}
     for eid, label in candidates:
-        # count(r) reflects the post-write state (the removed/detached edge is already gone). 0 rows
-        # -> the node no longer exists (absorbed by reconcile); one row with count 0 -> a genuine
-        # orphan to delete; count>0 -> still referenced elsewhere, keep.
-        rows = writer.ro_query(
-            f"MATCH (n:{label}) WHERE n.id = $id OPTIONAL MATCH ()-[r]->(n) RETURN count(r)",
-            {"id": eid},
-        ).result_set
-        if rows and rows[0][0] == 0:
-            writer.query(f"MATCH (n:{label}) WHERE n.id = $id DETACH DELETE n", {"id": eid})
-            reclaimed += 1
+        by_label.setdefault(label, []).append(eid)
+    reclaimed = 0
+    for label, ids in by_label.items():
+        rows = write_chunked(
+            writer,
+            f"MATCH (n:{label}) WHERE n.id IN $ids AND NOT ()-->(n) "
+            "WITH n, n.id AS nid DETACH DELETE n RETURN count(nid)",
+            {"ids": sorted(set(ids))},
+            "ids",
+        )
+        reclaimed += sum(r[0] for r in rows)
     return reclaimed
 
 
