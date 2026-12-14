@@ -25,7 +25,7 @@ except ImportError:  # native Windows -- no fcntl; syncs there stay unserialized
     fcntl = None
 
 from auryn.core.home import run_dir
-from auryn.core.project import default_graph_name
+from auryn.core.project import directory_key
 
 logger = logging.getLogger(__name__)
 
@@ -43,8 +43,10 @@ def sync_lock(local_dir: Path, *, queue_one: bool = True) -> Iterator[bool]:
         yield True
         return
     run_dir().mkdir(parents=True, exist_ok=True)
-    # basename + a hash of the path -- its tail, so a very long basename still fits a file name
-    stem = run_dir() / f"sync-{default_graph_name(local_dir)[-200:]}"
+    # basename + a hash of the path -- its tail, so a very long basename still fits a file name.
+    # The directory's own name, never the graph's: under a pinned graph ($AURYN_GRAPH) every
+    # directory would share one lock, and a process holding one would wait forever on another.
+    stem = run_dir() / f"sync-{directory_key(local_dir)[-200:]}"
     with open(f"{stem}.queued", "w") as queued, open(f"{stem}.lock", "w") as running:
         if queue_one:
             try:

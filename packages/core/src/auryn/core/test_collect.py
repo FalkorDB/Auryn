@@ -39,6 +39,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -177,7 +178,11 @@ def detect(repo_root: str) -> list[Runner]:
 
 # -- running -----------------------------------------------------------------------------------
 def _env(r: Runner, extra: dict[str, str] | None = None) -> dict[str, str]:
-    env = dict(os.environ)
+    """The environment the project's tests run in: ours without Auryn's own settings. A pinned
+    graph, a home or a backend set for this job ($AURYN_GRAPH, $AURYN_HOME, ...) belong to the
+    job, not to the tests -- a project that tests Auryn-aware code would see them and behave
+    unlike its own CI. A runner's `env` (.auryn/tests.toml) may still set any of them."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("AURYN_")}
     env.update(r.env)
     env.update(extra or {})
     return env
@@ -185,8 +190,37 @@ def _env(r: Runner, extra: dict[str, str] | None = None) -> dict[str, str]:
 
 def _sh(cmd: list[str] | str, cwd: str, env: dict, timeout: int | None = None,
         pass_fds: tuple[int, ...] = ()) -> subprocess.CompletedProcess:
-    return subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout,
-                          shell=isinstance(cmd, str), check=False, pass_fds=pass_fds)
+    """Run `cmd` to the end; its output read from files, not pipes. A process the command leaves
+    running (a server or a worker pool a test started) keeps any pipe it inherited open, and
+    reading a pipe to its end would wait for that process too -- for ever, if it never exits.
+    The command runs in a process group of its own (POSIX), killed with whatever it left behind
+    once the command ends or runs out of time."""
+    with tempfile.TemporaryFile("w+", errors="replace") as out, tempfile.TemporaryFile("w+", errors="replace") as err:
+        proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+                                text=True, shell=isinstance(cmd, str), pass_fds=pass_fds,
+                                start_new_session=os.name != "nt")
+        try:
+            code = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _kill_group(proc)
+            proc.wait()
+            raise
+        finally:
+            _kill_group(proc)  # a timeout, an interrupt -- or what a finished command left running
+        out.seek(0)
+        err.seek(0)
+        return subprocess.CompletedProcess(cmd, code, out.read(), err.read())
+
+
+def _kill_group(proc: subprocess.Popen) -> None:
+    if os.name == "nt":
+        if proc.poll() is None:
+            proc.kill()
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):  # the group is gone already
+        pass
 
 
 def _tool(r: Runner, default: str) -> list[str]:
@@ -515,6 +549,7 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             with open(os.path.join(tmp, "auryn_progress.py"), "w") as fh:
                 fh.write(_PROGRESS_PLUGIN)
             env["AURYN_PROGRESS_FD"] = str(fd)
+            env["AURYN_PROGRESS_EVERY"] = str(_every())  # _env leaves Auryn's own settings out
             run = run + ["-p", "auryn_progress"]
         shutil.copyfile(coverage_reader.__file__, os.path.join(tmp, _READER))
         # what each test module's import runs: a short collect-only pass, beside the test run

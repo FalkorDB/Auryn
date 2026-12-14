@@ -34,6 +34,13 @@ def _stable_name(base: str, seed: str) -> str:
     return f"{base}-{hashlib.sha256(seed.encode()).hexdigest()[:8]}"
 
 
+def directory_key(root: Path) -> str:
+    """A stable, collision-resistant name for the directory ``root`` itself: its sanitized
+    basename plus 8 hex of a hash of its absolute path. Unlike `default_graph_name` it never
+    follows `AURYN_GRAPH`: two directories pinned to one graph are still two directories."""
+    return _stable_name(root.name, str(root))
+
+
 def default_graph_name(root: Path | None = None) -> str:
     """A stable, collision-resistant graph name for ``root`` (default: the resolved project
     root): the sanitized basename plus 8 hex of a hash of the absolute path. Deterministic, so
@@ -41,8 +48,7 @@ def default_graph_name(root: Path | None = None) -> str:
     set, is the graph instead (a CI job pinned to its own graph)."""
     if os.environ.get("AURYN_GRAPH"):
         return os.environ["AURYN_GRAPH"]
-    root = root or resolve_project_root()
-    return _stable_name(root.name, str(root))
+    return directory_key(root or resolve_project_root())
 
 
 def pinned_graph() -> str | None:

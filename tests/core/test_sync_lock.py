@@ -241,3 +241,20 @@ def test_the_vector_pass_runs_after_the_lock_with_the_callers_embed_mode(tmp_pat
 
     assert res.exit_code == 0, res.output
     assert events == ["lock", ("ingest", embed, True), "unlock", ("embed", embed)]
+
+
+def test_a_pinned_graph_does_not_merge_two_repos_locks(tmp_path, monkeypatch):
+    # A CI job pins its graph ($AURYN_GRAPH): the lock is still the directory's, or holding one
+    # repo's lock would wait for ever on another's -- in the same process
+    monkeypatch.setenv("AURYN_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("AURYN_GRAPH", "pinned")
+    turns: list = []
+
+    def both():
+        with sync_lock(tmp_path / "a") as a, sync_lock(tmp_path / "b", queue_one=False) as b:
+            turns.append((a, b))
+
+    t = threading.Thread(target=both, daemon=True)
+    t.start()
+    t.join(timeout=10)
+    assert turns == [(True, True)], "the second repo's lock waited on the first's"

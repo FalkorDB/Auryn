@@ -713,3 +713,64 @@ def test_go_a_failed_test_with_no_profile_is_still_recorded_as_failed(tmp_path):
     })
     res = test_collect.collect(str(tmp_path))
     assert res.failed == [".::TestExit"] and res.coverage == {".::TestExit": {}}
+
+
+def test_the_tests_run_without_auryns_own_settings(monkeypatch):
+    # the job's pinned graph and home are the job's: the project's tests never see them, unless
+    # its .auryn/tests.toml sets them
+    monkeypatch.setenv("AURYN_GRAPH", "pinned-by-the-job")
+    monkeypatch.setenv("AURYN_HOME", "/job/home")
+    monkeypatch.setenv("SOME_PROJECT_SETTING", "kept")
+    env = test_collect._env(test_collect.Runner(name="t", kind="pytest", root="", env={"AURYN_HOME": "/asked/for"}))
+    assert "AURYN_GRAPH" not in env
+    assert env["AURYN_HOME"] == "/asked/for"
+    assert env["SOME_PROJECT_SETTING"] == "kept"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="process groups are POSIX")
+def test_a_process_the_command_leaves_running_holds_up_nothing_and_is_stopped(tmp_path):
+    # a test that starts a server and never stops it: the server inherits the command's output;
+    # the run still ends when the command does, with its output, and the server is gone
+    pidfile = tmp_path / "pid"
+    script = textwrap.dedent(f"""
+        import subprocess, sys
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+        open({str(pidfile)!r}, "w").write(str(p.pid))
+        print("done")
+    """)
+    import threading
+    res: list = []
+    t = threading.Thread(target=lambda: res.append(test_collect._sh([sys.executable, "-c", script], str(tmp_path), dict(os.environ))),
+                         daemon=True)
+    t.start()
+    t.join(timeout=30)
+    assert res, "the run waited on the process the command left running"
+    assert res[0].returncode == 0 and res[0].stdout.strip() == "done"
+    pid = int(pidfile.read_text())
+    for _ in range(50):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            break
+        import time
+        time.sleep(0.1)
+    else:
+        os.kill(pid, 9)
+        pytest.fail("the process the command left running is still running")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="process groups are POSIX")
+def test_a_command_out_of_time_is_stopped_with_its_children(tmp_path):
+    pidfile = tmp_path / "pid"
+    script = textwrap.dedent(f"""
+        import subprocess, sys, time
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+        open({str(pidfile)!r}, "w").write(str(p.pid))
+        time.sleep(600)
+    """)
+    with pytest.raises(subprocess.TimeoutExpired):
+        test_collect._sh([sys.executable, "-c", script], str(tmp_path), dict(os.environ), timeout=3)
+    import time
+    time.sleep(0.5)
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(pidfile.read_text()), 0)
