@@ -38,7 +38,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import queue
 import re
+import threading
 from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -134,6 +136,32 @@ def _innermost(spans: list[Span], line: int) -> Span | None:
     body = [s for s in spans if s.lo < line <= s.hi]
     pool = body or [s for s in spans if s.lo <= line <= s.hi and (s.lo == s.hi or not s.path.endswith(".py"))]
     return min(pool, key=lambda s: s.hi - s.lo) if pool else None
+
+
+class _Owners:
+    """`_innermost` for the lines of many tests in the same files: each (file, line) worked out once
+    (a suite's tests run the same lines over and over; each lookup scans the file's callables)."""
+
+    def __init__(self, spans: dict[str, list[Span]]):
+        self.spans = spans
+        self.memo: dict[str, dict[int, str | None]] = {}
+
+    def ids(self, path: str, lines: Iterable[int]) -> set[str]:
+        """The ids of the innermost callables running these lines of `path`."""
+        file_spans = self.spans.get(path)
+        if not file_spans:
+            return set()
+        memo = self.memo.setdefault(path, {})
+        out = set()
+        for line in lines:
+            try:
+                sid = memo[line]
+            except KeyError:
+                s = _innermost(file_spans, line)
+                sid = memo[line] = s.id if s is not None else None
+            if sid is not None:
+                out.add(sid)
+        return out
 
 
 # -- body hash: the same code under another name -----------------------------------------------
@@ -360,6 +388,47 @@ _KEEP_IN_SNAPSHOT = ("CASE WHEN n.is_test = true THEN true WHEN n._lost_tests IS
                      "OR n._order_scope IS NOT NULL THEN false END")
 
 
+_COVERS_BATCH = 5000  # COVERS edges per write: 2,000 -> 5,000 -> 10,000 took 5.2 -> 4.6 -> 4.4 s on 203k (Auryn)
+_ADD_COVERS = {  # True: the test's edges were just deleted -- no edge to find first
+    True: f"UNWIND $pairs AS p MATCH (t:Entity {{id: p[0]}}), (f:Entity {{id: p[1]}}) CREATE (t)-[:{COVERS}]->(f)",
+    False: f"UNWIND $pairs AS p MATCH (t:Entity {{id: p[0]}}), (f:Entity {{id: p[1]}}) MERGE (t)-[:{COVERS}]->(f)",
+}
+
+
+class _Writer:
+    """Writes run on a thread of their own, one at a time and in the order given (`_write`, with its
+    timeout), while the caller goes on preparing the next. The first error stops the writing and is
+    raised when the block ends; a bounded queue keeps the caller from running far ahead."""
+
+    def __init__(self, graph, depth: int = 8):
+        self.graph, self.error = graph, None
+        self.queue: queue.Queue = queue.Queue(depth)
+        self.thread = threading.Thread(target=self._run, name="auryn-covers-writer", daemon=True)
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def put(self, cypher: str, params: dict) -> None:
+        if self.error is not None:
+            raise self.error
+        self.queue.put((cypher, params))
+
+    def _run(self) -> None:
+        while (job := self.queue.get()) is not None:
+            if self.error is None:
+                try:
+                    _write(self.graph, *job)
+                except BaseException as e:  # noqa: BLE001 -- handed to the caller
+                    self.error = e
+
+    def __exit__(self, *exc) -> None:
+        self.queue.put(None)
+        self.thread.join()
+        if self.error is not None and exc[0] is None:
+            raise self.error
+
+
 def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
                     source_root: str | None = None, failed: Iterable[str] = (),
                     everywhere: dict[str, Iterable[int]] | None = None, complete: bool = False,
@@ -380,12 +449,9 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
     spans = callable_spans(graph, project)
     shared = sorted({sp.id for path, lines in (everywhere or {}).items() if spans.get(path)
                      for line in lines if (sp := _innermost(spans[path], line)) is not None})
-    for chunk in _chunks(shared):
-        _write(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) "
-                      "SET n._order_dependent = true, n.is_test = coalesce(n.is_test, false)", {"ids": chunk})
     resolver = _TestResolver(graph, spans, source_root, project)
     report = IngestReport(tests=len(coverage))
-    per_node: dict[str, set[str]] = defaultdict(set)
+    runs: dict[str, list[dict[str, Iterable[int]]]] = defaultdict(list)  # test node -> its runs' files
     ids_of: dict[str, set[str]] = defaultdict(set)
     cases: set[str] = set()  # nodes run under parameter cases: which of them were recorded before is not kept
     for runner_id, files in coverage.items():
@@ -396,14 +462,7 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
         ids_of[node_id].add(_PARAMS.sub("", runner_id))
         if _PARAMS.sub("", runner_id) != runner_id:
             cases.add(node_id)
-        for path, lines in files.items():
-            file_spans = spans.get(path)
-            if not file_spans:
-                continue
-            for line in lines:
-                s = _innermost(file_spans, line)
-                if s is not None and s.id != node_id:
-                    per_node[node_id].add(s.id)
+        runs[node_id].append(files)
     known = dict(graph.ro_query(
         "UNWIND $ids AS id MATCH (t:Entity {id: id}) RETURN t.id, t.test_ids",
         {"ids": list(ids_of)}).result_set)
@@ -416,17 +475,44 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
                and (complete or n not in cases)]
     rows = [{"id": n, "test_ids": sorted(ids_of[n] | set(known.get(n) or ())), "failed": n in failing}
             for n in ids_of]
-    for chunk in _chunks(rows):
-        _write(graph, "UNWIND $rows AS r MATCH (t:Entity {id: r.id}) "
-                      "SET t.is_test = true, t.test_ids = r.test_ids, t.last_failed = r.failed", {"rows": chunk})
-    for chunk in _chunks(replace):
-        _write(graph, f"UNWIND $ids AS id MATCH (t:Entity {{id: id}})-[c:{COVERS}]->() DELETE c", {"ids": chunk})
-    pairs = [[t, f] for t, fs in per_node.items() for f in sorted(fs)]
-    for chunk in _chunks(pairs):
-        _write(graph, f"UNWIND $pairs AS p MATCH (t:Entity {{id: p[0]}}), (f:Entity {{id: p[1]}}) "
-                      f"MERGE (t)-[:{COVERS}]->(f)", {"pairs": chunk})
-    report.nodes, report.edges, report.everywhere = len(rows), len(pairs), len(shared)
-    _stamp_body_hashes(graph, set(ids_of) | {f for fs in per_node.values() for f in fs})
+    # The writes go out from a thread of their own, in order, while the lines are mapped to functions
+    # here: the server writes one graph serially, but it needn't wait for the mapping, nor it for them.
+    covered: set[str] = set()
+    pairs = 0
+    with _Writer(graph) as writer:
+        for chunk in _chunks(shared):
+            writer.put("UNWIND $ids AS id MATCH (n:Entity {id: id}) "
+                       "SET n._order_dependent = true, n.is_test = coalesce(n.is_test, false)", {"ids": chunk})
+        for chunk in _chunks(rows):
+            writer.put("UNWIND $rows AS r MATCH (t:Entity {id: r.id}) "
+                       "SET t.is_test = true, t.test_ids = r.test_ids, t.last_failed = r.failed", {"rows": chunk})
+        for chunk in _chunks(replace):
+            writer.put(f"UNWIND $ids AS id MATCH (t:Entity {{id: id}})-[c:{COVERS}]->() DELETE c", {"ids": chunk})
+        # A replaced test's edges were all deleted just above (the writes run in order), and a test's
+        # functions are a set: CREATE adds each edge once, without MERGE's check for one already
+        # there. A test whose edges stay (failed, part of its cases) adds to them: MERGE.
+        replaced = set(replace)
+        owners = _Owners(spans)
+        batch = {True: [], False: []}
+        for node_id, node_runs in runs.items():
+            ran: set[str] = set()
+            for files in node_runs:
+                for path, lines in files.items():
+                    ran |= owners.ids(path, lines)
+            ran.discard(node_id)
+            covered |= ran
+            pairs += len(ran)
+            buf = batch[node_id in replaced]
+            buf.extend([node_id, f] for f in sorted(ran))
+            for fresh in (True, False):
+                while len(batch[fresh]) >= _COVERS_BATCH:
+                    writer.put(_ADD_COVERS[fresh], {"pairs": batch[fresh][:_COVERS_BATCH]})
+                    del batch[fresh][:_COVERS_BATCH]
+        for fresh in (True, False):
+            for chunk in _chunks(batch[fresh], _COVERS_BATCH):
+                writer.put(_ADD_COVERS[fresh], {"pairs": chunk})
+    report.nodes, report.edges, report.everywhere = len(rows), pairs, len(shared)
+    _stamp_body_hashes(graph, set(ids_of) | covered)
     # no longer waiting: `_lost_tests` goes, and the `is_test = false` that kept it in the snapshot
     unlost = f"REMOVE n._lost_tests SET n.is_test = {_KEEP_IN_SNAPSHOT}"
     if complete and project is None:
@@ -437,7 +523,7 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
         for chunk in _chunks(mine):
             _write(graph, f"UNWIND $ids AS id MATCH (n:Entity {{id: id}}) {unlost}", {"ids": chunk})
     else:
-        for chunk in _chunks(sorted({f for fs in per_node.values() for f in fs})):
+        for chunk in _chunks(sorted(covered)):
             _write(graph, f"UNWIND $ids AS id MATCH (n:Entity {{id: id}}) WHERE n._lost_tests IS NOT NULL {unlost}",
                    {"ids": chunk})
     return report
@@ -502,6 +588,7 @@ def mark_order_dependent(graph, first: dict[str, dict[str, Iterable[int]]],
     {"process": ids, "scope": ids}; a flag, once set, stays."""
     spans = callable_spans(graph, project)
     common = {_PARAMS.sub("", r) for r in first} & {_PARAMS.sub("", r) for r in second}
+    owners = _Owners(spans)
 
     def covering(coverage) -> dict[str, set[str]]:
         out: dict[str, set[str]] = defaultdict(set)
@@ -510,13 +597,8 @@ def mark_order_dependent(graph, first: dict[str, dict[str, Iterable[int]]],
             if rid not in common:
                 continue
             for path, lines in files.items():
-                file_spans = spans.get(path)
-                if not file_spans:
-                    continue
-                for line in lines:
-                    sp = _innermost(file_spans, line)
-                    if sp is not None:
-                        out[sp.id].add(rid)
+                for sid in owners.ids(path, lines):
+                    out[sid].add(rid)
         return out
 
     def files(rids: set[str]) -> set[str]:
