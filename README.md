@@ -127,7 +127,7 @@ No file dumps, no guessing — id-backed answers you can cite. Each repo gets it
 | Tool | | What it does |
 |---|---|---|
 | `auryn_status` | read | Is there a graph yet, and what's in it? **Called first.** |
-| `index_repository` / `ingest_repository` | **write** | Build or update the graph for a local dir or git repo. |
+| `index_repository` | **write** | Build or update the graph for a local directory. |
 | `locate` | read | Find a node by name → its `id`. The entry point: other tools take the `id` it returns. |
 | `search_code` | read | Find a node by meaning (semantic/vector) when you don't know the name. On by default — the vector index builds automatically in the background. |
 | `related` | read | The **set** of nodes connected to one node — callers/callees (`CALLS`), sub/supertypes (`EXTENDS`/`IMPLEMENTS`), change-impact. `direction` in/out/both, `edge_types` (blank = any edge), `max_depth` for transitive. |
@@ -135,7 +135,7 @@ No file dumps, no guessing — id-backed answers you can cite. Each repo gets it
 | `get_entities` | read | Full records (or just the attributes you name) for a list of ids — the hydrate step after a traversal returns ids. |
 | `get_schema` / `run_cypher` | read | The meta-model, and arbitrary **read-only** Cypher for aggregates. |
 
-`list_graphs` / `use_graph` switch between multiple graphs on one instance. `AURYN_MCP_TOOLS=all` adds the natural-language `ask` tool plus graph-admin tools (`ingest_repository`, `impact_of_diff`).
+`AURYN_MCP_TOOLS=all` adds the natural-language `ask` tool, `ingest_repository` (build from a git repo), `list_graphs` / `use_graph` (switch between multiple graphs on one instance), `impact_of_diff` and `reachable_cves`.
 
 </details>
 
@@ -165,7 +165,7 @@ Blast radius: the two callers on the left. Closure: everything it reaches on the
 
 - **Stored in a graph database.** The graph lives in [FalkorDB](https://www.falkordb.com/) and stays loaded, so caller and impact lookups are a query, not a file scan.
 - **Incremental resync.** On a commit or branch switch, Auryn re-parses only the changed files and the code they affect. On Django that is about 150x faster than a full re-ingest. See [ADR 0002](docs/adr/0002-incremental-resync.md).
-- **Two levels of analysis.** Every language gets a fast structural pass. Python (Jedi) and C# (Roslyn) also get a deep semantic pass, inline or in the background, so calls land on the code that actually runs.
+- **Two levels of analysis.** Every language gets a fast structural pass. Python (Jedi), C# (Roslyn), Rust (rust-analyzer), TypeScript/JavaScript, Go, Java and C++ (SCIP indexers) and Lean 4 (`lake`) also get a deep semantic pass, inline or in the background, so calls land on the code that actually runs.
 - **Search plus structure.** Semantic search is on by default — embeddings build in the background after each ingest, off the critical path, so the graph is queryable immediately while the vector index fills in. Semantic search finds the code; the graph returns what that code calls, imports and depends on.
 - **Cross-repo references.** When code points at a symbol in another repository, Auryn records it and links it once that repo is ingested. See [ADR 0004](docs/adr/0004-cross-repo-symbol-resolution.md).
 - **One vocabulary for every language.** Every ingestor writes the same node and edge types, so a single query follows a request from a TypeScript button, through a C# API, to the PL/SQL procedure and table it writes.
@@ -188,10 +188,12 @@ Seventeen languages plus live SQL and Oracle schemas, all **auto-detected** by `
 | Source | Plugin | Engine |
 |---|---|---|
 | Python | `python` | tree-sitter → Jedi (deep) |
-| TypeScript / JavaScript | `typescript` | tree-sitter |
+| TypeScript / JavaScript | `typescript` | tree-sitter → scip-typescript (deep) |
 | C# | `csharp` | Roslyn (deep), tree-sitter fallback |
-| Java · C · C++ · CUDA | `java` `c` `cpp` `cuda` | tree-sitter |
-| Go · Rust · PHP · Julia | `go` `rust` `php` `julia` | tree-sitter |
+| Java · C++ | `java` `cpp` | tree-sitter → scip-java / scip-clang (deep, opt-in) |
+| C · CUDA | `c` `cuda` | tree-sitter |
+| Go · Rust | `go` `rust` | tree-sitter → scip-go / rust-analyzer (deep) |
+| PHP · Julia | `php` `julia` | tree-sitter |
 | Ruby · Kotlin · Swift · Bash | `ruby` `kotlin` `swift` `bash` | tree-sitter |
 | Lean 4 | `lean` | line scanner → Lean itself via `lake` (deep) |
 | PL/SQL files | `oracle` | vendored ANTLR |
@@ -199,7 +201,7 @@ Seventeen languages plus live SQL and Oracle schemas, all **auto-detected** by `
 | SQL schema (live DB) | `sql` `sql-all` | SQLAlchemy, any dialect |
 | Cross-language links | `http` `orm` `grpc` `graphql` `events` | HTTP call → endpoint, ORM model → table, gRPC call → handler, GraphQL operation → resolver, publisher → subscriber |
 
-The deep C# engine needs the [.NET SDK](https://dotnet.microsoft.com/) on `PATH`. Without it, C# falls back to tree-sitter automatically.
+The deep C# engine needs the [.NET SDK](https://dotnet.microsoft.com/) on `PATH`. Without it, C# falls back to tree-sitter automatically. The SCIP engines run when their indexer is found (`scip-typescript`, `scip-go` and `rust-analyzer` on `PATH`, or `AURYN_SCIP_TYPESCRIPT` / `AURYN_SCIP_GO` / `AURYN_RUST_ANALYZER`); deep Java runs the project's build and deep C++ runs Clang with the flags in an existing `compile_commands.json`, so they need `AURYN_SCIP_JAVA` / `AURYN_SCIP_CLANG` set and are never found on `PATH`. Without its engine, a language keeps the fast pass.
 
 The deep Lean engine is **opt-in**, like deep Java and C++: `lake build` runs the project's lakefile and builds its code (for a git URL, code from that remote), so set `AURYN_LEAN_LAKE` to a `lake` binary from [elan](https://github.com/leanprover/elan) (e.g. `~/.elan/bin/lake`) to enable it; it is never auto-discovered on `PATH`. It runs `lake build` in each Lake project: a local directory **in place**, writing the project's own `.lake/`; a git URL in a checkout kept under the cache (`lean-builds/`), so the next commit rebuilds only what changed (`AURYN_LEAN_BUILD_CACHE=0` builds in a fresh temporary copy instead). Without the opt-in, Lean keeps the fast scanner and `auryn_status` says why.
 
