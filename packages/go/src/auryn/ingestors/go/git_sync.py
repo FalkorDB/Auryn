@@ -21,7 +21,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
-from auryn.core.graph_model import GraphNode
+from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.core.graph_sync import stream_apply
 from auryn.core.parallel import parse_blobs_ordered
 from auryn.core.registry import LanguageIngestResult
@@ -392,11 +392,19 @@ def _deep_sync_at(writer, source, target_sha: str, files, module_map, modules, p
     # "deep" claim.
     project_node = _project_node(proj_id, project_name, repo_uri, target_sha, ref, "fast")
 
+    # A fast edge that survives (a same-named call deep couldn't resolve keeps it) but whose exact pair deep
+    # also wrote is emitted once, as the deep edge: two writes of one key would count it added every sync.
+    deep_pairs = {(e.rel_type, str(e.from_key.get("id")), str(e.to_key.get("id")))
+                  for e in itertools.chain(deep.edges, deep.impl_edges)}
+
     def make_target():  # re-iterable: stream_apply runs it once for nodes, once for edges
         yield project_node
         for item in resolution.resolve(files, proj_id, module_map):
             if _is_name_calls_edge(item) and should_drop_name_edge(item, deep, loc_by_id):
                 continue  # deep identified this call -> drop the fast name-edge (deep edge replaces it)
+            if isinstance(item, GraphEdge) and (
+                    item.rel_type, str(item.from_key.get("id")), str(item.to_key.get("id"))) in deep_pairs:
+                continue
             yield item
         yield from deep.edges
         yield from deep.impl_edges  # interface-dispatch bridge (concrete method -> interface method)

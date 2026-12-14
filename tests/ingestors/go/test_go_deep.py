@@ -1036,3 +1036,62 @@ def test_an_unresolved_cross_module_call_keeps_its_fast_edge_beside_a_resolved_o
     _per_module(monkeypatch, {"app": app_idx, "b": b_idx, "c": c_idx})
     deep = _gs._deep_resolve_modules("/repo", [_Mod("app"), _Mod("b"), _Mod("c")], locs)
     assert "Get" in deep.seen_by_caller.get(run.id, set())
+
+
+def test_an_unlinked_foreign_interface_call_keeps_the_fast_edge_beside_a_resolved_one():
+    # run() calls SetAnnotations on lib's ObjectMeta (links) and on an interface no index defines (doesn't).
+    # The interface call has no deep replacement, so it must be `unlinked` like any unresolved call -- else
+    # the resolved one retires the fast `SetAnnotations` edge (Copilot, PR #994).
+    from auryn.core.scip_resolve import DeepCalls, PendingRef, link_indexes
+    locs, run, set_ann = _two_module_locations()
+    sym = "scip-go gomod example.com/lib `example.com/lib/meta`/ObjectMeta#SetAnnotations()."
+    foreign = "scip-go gomod example.com/other `example.com/other`/Setter#SetAnnotations."
+    lib = DeepCalls([], {}, set(), {}, defs={sym: set_ann})
+    app = DeepCalls([], {}, set(), {"external": 1, "resolved": 0},
+                    pending=[PendingRef(run.id, run.label, sym, 8, "SetAnnotations", False),
+                             PendingRef(run.id, run.label, foreign, 9, "SetAnnotations", True)])
+    link_indexes([lib, app], locs)
+    assert [(e.from_key["id"], e.to_key["id"]) for e in app.edges] == [(run.id, set_ann.id)]
+    assert app.unlinked == {run.id: {"SetAnnotations"}}
+    assert app.metrics["external"] == 0  # the interface term was never counted external
+
+
+def test_a_kept_fast_edge_that_deep_also_wrote_is_emitted_once(graph, monkeypatch, tmp_path):
+    # run() calls b.Get() and c.Get(); c fails to index, so the fast `Get` edges are kept -- including
+    # run -> b.Get, which the cross-module link also writes as a deep edge. One edge per pair is emitted,
+    # and the deep one wins, so a re-sync at the same state writes nothing (CodeRabbit, PR #994).
+    from auryn.core.graph_sync import stream_apply as real_stream_apply
+    for rel, src in {"app/main.go": _CALLER_SRC, "b/get.go": _GET_SRC % b"b", "c/get.go": _GET_SRC % b"c"}.items():
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_bytes(src)
+    for mod, path in {"app": "example.com/app", "b": "example.com/b", "c": "example.com/c"}.items():
+        (tmp_path / mod / "go.mod").write_text(f"module {path}\n\ngo 1.21\n")
+    files = [parse_source(_CALLER_SRC, "app/main.go"), parse_source(_GET_SRC % b"b", "b/get.go"),
+             parse_source(_GET_SRC % b"c", "c/get.go")]
+    locs = resolution.callable_locations(files, project_id("dup"))
+    run = next(loc for loc in locs if loc.name == "run")
+    b_get = next(loc for loc in locs if loc.name == "Get" and loc.rel_path.startswith("b/"))
+    app_idx = _scip_index("main.go", [_occ_at(_B_GET, _CALLER_SRC, 8, "Get"),
+                                      _occ_at(_C_GET, _CALLER_SRC, 9, "Get")])
+    b_idx = _scip_index("get.go", [_occ_at(_B_GET, _GET_SRC % b"b", 2, "Get", is_def=True)])
+
+    def fake_run(root, containment_root=None, patterns=()):
+        if os.path.basename(root) == "c":
+            raise scip_go.ScipGoUnavailable("c won't load")
+        return {"app": app_idx, "b": b_idx}[os.path.basename(root)]
+
+    monkeypatch.setattr("auryn.ingestors.go.scip_go.run_scip", fake_run)
+    monkeypatch.setattr("auryn.ingestors.go.scip_go.ensure_tool", lambda: None)
+    emitted = []
+
+    def spy(writer, proj_id, labels, make_target, *a, **kw):
+        emitted[:] = [(i.rel_type, i.from_key["id"], i.to_key["id"]) for i in make_target()
+                      if getattr(i, "rel_type", None) == "CALLS"]
+        return real_stream_apply(writer, proj_id, labels, make_target, *a, **kw)
+
+    monkeypatch.setattr(_gs, "stream_apply", spy)
+    ingest.ingest_directory(GraphWriter(graph), str(tmp_path), project_name="dup", deep="inline")
+    assert emitted.count(("CALLS", run.id, b_get.id)) == 1
+    resolutions = graph.query("MATCH (a {id: $a})-[c:CALLS]->(b {id: $b}) RETURN c.resolution",
+                              {"a": run.id, "b": b_get.id}).result_set
+    assert resolutions == [["resolved"]]

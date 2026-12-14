@@ -143,7 +143,7 @@ class PendingRef:
     symbol: str      # version-free (`unversioned_symbol`)
     line: int        # 1-based call-site line
     seen_name: str   # the name `seen_by_caller` carries for this call
-    iface_term: bool  # an interface-method term reference: no side effect at all unless it resolves
+    iface_term: bool  # an interface-method term reference: not seen/counted unless it resolves (if not, `unlinked`)
 
 
 # A method/function descriptor in SCIP is `<name> '(' <disambiguator>? ')' '.'` -- it always ends `).`.
@@ -600,8 +600,9 @@ def link_indexes(results: "list[DeepCalls]", locations, *, emit_self_calls: bool
         for ref in dc.pending:
             target = defined.get(ref.symbol)
             if target is None:
-                if not ref.iface_term:
-                    dc.unlinked.setdefault(ref.caller_id, set()).add(ref.seen_name)
+                # an interface term too: it has no deep replacement, so a same-named resolved call of this
+                # caller must not retire the fast edge it would have kept
+                dc.unlinked.setdefault(ref.caller_id, set()).add(ref.seen_name)
                 continue
             dc.seen_by_caller.setdefault(ref.caller_id, set()).add(ref.seen_name)
             if not ref.iface_term:
