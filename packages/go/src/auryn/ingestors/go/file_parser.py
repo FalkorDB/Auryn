@@ -772,9 +772,11 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         bound = set(param_names) | {p.name for p in parameters(result) if p.name}
         if receiver is not None and receiver.name:
             bound.add(receiver.name)
+        tparams = type_param_names(node)
+        bound |= tparams  # a type parameter shadows a same-named package var too
         deferred_generic_sites: list[tuple[str, int, str]] = []
         calls, construct_refs, call_sites, routes, local_vars, subrouters, router_forwards = collect_calls(
-            fieldn(node, "body"), param_names, package_types | type_param_names(node), value_names,
+            fieldn(node, "body"), param_names, package_types | tparams, value_names,
             deferred_generic_sites, bound)
         ls, le = lines(node)
         refs = signature_refs(fieldn(node, "parameters"), result)
