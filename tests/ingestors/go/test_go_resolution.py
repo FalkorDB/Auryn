@@ -1,8 +1,9 @@
 """Unit tests for the project-wide Go resolution pass (no FalkorDB): RawFile list -> graph
 nodes/edges. Exercises the FLAT package tier (no HAS_SUBPACKAGE), method attachment to the
 receiver type, EMBEDS (struct + interface embedding), DEPENDS_ON (param/return, field, cross-
-package qualified, construction), CALLS resolution (bare same-package func, receiver/param-typed
-method, package-qualified cross-package func), and the deliberate absence of IMPLEMENTS."""
+package qualified, construction), CALLS resolution (bare same-package func, receiver/param/
+package-var-typed method, package-qualified cross-package func), and the deliberate absence of
+IMPLEMENTS."""
 
 from __future__ import annotations
 
@@ -134,6 +135,136 @@ def test_call_on_param_typed_interface():
     })
     calls = _edges(edges, "CALLS")
     assert ("model.func.Use(Repository)", "model.interface.Repository.method.Size()") in calls
+
+
+def test_call_on_package_var_typed_receiver():
+    nodes, edges = _resolve({
+        "bus/bus.go": (
+            "package bus\n"
+            'import (\n"net/http"\nnats "github.com/nats-io/nats.go"\n)\n'
+            "type Cache interface { Put(k string) }\n"
+            "var nc *nats.Conn\n"
+            "var (\nclient *http.Client\ncache Cache\n)\n"
+            'func Send() { nc.Publish("orders", nil); client.Do(nil); cache.Put("k") }\n'
+        ),
+    })
+    calls = _edges(edges, "CALLS")
+    nats_publish = "extern://go/github.com/nats-io/nats.go.Conn.Publish"
+    assert calls[("bus.func.Send()", nats_publish)] == {"resolution": "external", "lines": [12]}
+    assert _node_by_id(nodes, nats_publish).properties["origin"] == "external"
+    assert _node_by_id(nodes, "extern://go/net/http.Client.Do").properties["origin"] == "stdlib"
+    assert calls[("bus.func.Send()", "bus.interface.Cache.method.Put(string)")] == {"resolution": "name", "lines": [12]}
+
+
+def test_param_shadows_a_package_var():
+    _, edges = _resolve({
+        "bus/bus.go": (
+            "package bus\n"
+            'import (\n"net/http"\n"sync"\n)\n'
+            "var c *http.Client\n"
+            "func Send(c *sync.Mutex) { c.Lock() }\n"
+        ),
+    })
+    assert {t for (_f, t) in _edges(edges, "CALLS")} == {"extern://go/sync.Mutex.Lock"}
+
+
+def test_pointer_package_var_reaches_the_project_method():
+    # Copilot/CodeRabbit #821: `var store *Store` and an imported `var remote *model.Store` both
+    # resolve to the project method (the `*` is stripped before the project-type lookup).
+    _, edges = _resolve({
+        "model/store.go": "package model\ntype Store struct {}\nfunc (s *Store) Put(k string) {}\n",
+        "bus/bus.go": (
+            "package bus\n"
+            'import "model"\n'
+            "type Store struct {}\n"
+            "func (s *Store) Put(k string) {}\n"
+            "var store *Store\n"
+            "var remote *model.Store\n"
+            'func Send() { store.Put("k"); remote.Put("k") }\n'
+        ),
+    })
+    calls = _edges(edges, "CALLS")
+    assert {t for (f, t) in calls if f == "bus.func.Send()"} == {
+        "bus.struct.Store.method.Put(string)", "model.struct.Store.method.Put(string)"}
+
+
+def test_a_local_binding_shadows_a_package_var():
+    # Copilot #821: an untyped local, a named result and a nested func-literal param named like a
+    # package var are NOT that var -- their calls get no edge rather than `net/http.Client.Lock`.
+    _, edges = _resolve({
+        "bus/bus.go": (
+            "package bus\n"
+            'import "net/http"\n'
+            "var c *http.Client\n"
+            "func mk() int { return 0 }\n"
+            "func Local() { c := mk(); c.Lock() }\n"
+            "func Named() (c int) { c.Lock(); return }\n"
+            "func Nested() { f := func(c int) { c.Lock() }; f(1) }\n"
+            "func Uses() { c.Do(nil) }\n"
+        ),
+    })
+    calls = _edges(edges, "CALLS")
+    assert not any(t.endswith(".Lock") for (_f, t) in calls)
+    assert ("bus.func.Uses()", "extern://go/net/http.Client.Do") in calls
+
+
+def test_a_local_type_shadows_a_package_var():
+    # Copilot/CodeRabbit #821: a local `type c = ...` names a type, not the package var `c`, so
+    # `c.Lock(...)` (a method expression) must not resolve through `var c *sync.Mutex`.
+    _, edges = _resolve({
+        "bus/bus.go": (
+            "package bus\n"
+            'import "sync"\n'
+            "var c *sync.Mutex\n"
+            "type Other struct{}\n"
+            "func (Other) Lock() {}\n"
+            "func Run() { type c = Other; c.Lock(c{}) }\n"
+            "func Uses() { c.Unlock() }\n"
+        ),
+    })
+    calls = _edges(edges, "CALLS")
+    assert not any(t == "extern://go/sync.Mutex.Lock" for (_f, t) in calls)
+    assert ("bus.func.Uses()", "extern://go/sync.Mutex.Unlock") in calls
+
+
+def test_a_type_parameter_shadows_a_package_var():
+    # Copilot/CodeRabbit #821: in `func Run[c interface{ Lock() }](v c)`, `c` names the type parameter.
+    _, edges = _resolve({
+        "bus/bus.go": (
+            "package bus\n"
+            'import "sync"\n'
+            "var c *sync.Mutex\n"
+            "func Run[c interface{ Lock() }](v c) { c.Lock(v) }\n"
+            "func Uses() { c.Unlock() }\n"
+        ),
+    })
+    calls = _edges(edges, "CALLS")
+    assert not any(t == "extern://go/sync.Mutex.Lock" for (_f, t) in calls)
+    assert ("bus.func.Uses()", "extern://go/sync.Mutex.Unlock") in calls
+
+
+def test_a_package_var_beats_a_same_named_field():
+    # Copilot #821: a bare `mu` in a method is the package var; Go has no implicit field access.
+    _, edges = _resolve({
+        "bus/bus.go": (
+            "package bus\n"
+            'import "sync"\n'
+            "var mu *sync.Mutex\n"
+            "type Worker struct { mu *sync.RWMutex }\n"
+            "func (w *Worker) Run() { mu.Lock() }\n"
+        ),
+    })
+    assert {t for (_f, t) in _edges(edges, "CALLS")} == {"extern://go/sync.Mutex.Lock"}
+
+
+def test_package_var_of_a_sibling_file_is_not_used():
+    # Only the func's own file types its package vars: an incremental resync re-parses just the
+    # files it re-emits, so a var from an untouched sibling file would resolve differently there.
+    _, edges = _resolve({
+        "bus/lock.go": 'package bus\nimport "sync"\nvar mu *sync.Mutex\n',
+        "bus/send.go": 'package bus\nimport "sync"\nfunc Send(wg *sync.WaitGroup) { mu.Lock(); wg.Done() }\n',
+    })
+    assert {t for (_f, t) in _edges(edges, "CALLS")} == {"extern://go/sync.WaitGroup.Done"}
 
 
 def test_no_implements_edge_emitted():
