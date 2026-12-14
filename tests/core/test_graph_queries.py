@@ -627,6 +627,54 @@ class TestDetectCommunities:
         self._seed(graph)
         assert gq.detect_communities(graph)["communities"] == gq.detect_communities(graph)["communities"]
 
+def test_all_nodes_and_edges_keeps_only_edges_between_returned_nodes(graph, monkeypatch):
+    # #975: edges are fetched from the page's nodes in id slices; the far endpoint is tested in Cypher for
+    # a page up to one slice and in Python above it. Either way an edge leaving the page is dropped.
+    import auryn.core.graph_client as gc
+
+    graph.query(
+        "CREATE (a:Function:Entity {id:'a'}), (b:Function:Entity {id:'b'}), (c:Function:Entity {id:'c'}) "
+        "CREATE (a)-[:CALLS {line: 3}]->(b), (b)-[:CALLS]->(c), (c)-[:CALLS]->(a)"
+    )
+
+    def edges(limit):
+        out = gq.all_nodes_and_edges(graph, limit=limit)
+        return {n["id"] for n in out["nodes"]}, {(e["from"], e["type"], e["to"]) for e in out["edges"]}, out
+
+    ids, full, _ = edges(10)
+    assert full == {("a", "CALLS", "b"), ("b", "CALLS", "c"), ("c", "CALLS", "a")}
+    monkeypatch.setattr(gc, "_LIST_CHUNK", 1)
+    assert edges(10)[1] == full
+    page, kept, out = edges(2)
+    assert out["truncated"] is True and len(page) == 2
+    assert kept == {e for e in full if e[0] in page and e[2] in page}
+    monkeypatch.setattr(gq, "_LIST_WARN", 1)                     # a "large" page: far end tested in Python
+    assert edges(2)[1] == kept and edges(10)[1] == full
+
+
+def test_run_read_query_resolves_edge_endpoints_it_did_not_return(graph):
+    # the follow-up lookup of edge endpoints by internal id (UNWIND + id seek, #975)
+    graph.query("CREATE (:Function:Entity {id:'x'})-[:CALLS]->(:Function:Entity {id:'y'})")
+    res = gq.run_read_query(graph, "MATCH ()-[r:CALLS]->() RETURN r")
+    assert {n["id"] for n in res["nodes"]} == {"x", "y"}
+    assert [(e["from"], e["to"]) for e in res["edges"]] == [("x", "y")]
+
+
+def test_edge_endpoint_lookup_is_chunked(graph, monkeypatch):
+    # the endpoints come from every returned edge, before the row cap: a repo-sized list, so it is
+    # read in slices like any other (#975)
+    from auryn.core import graph_client as gc
+    graph.query("CREATE (:Function:Entity {id:'x'})-[:CALLS]->(:Function:Entity {id:'y'})"
+                "-[:CALLS]->(:Function:Entity {id:'z'})")
+    monkeypatch.setattr(gc, "_LIST_CHUNK", 1)
+    sizes = []
+    real = gc.ro_rows_each
+    monkeypatch.setattr(gq, "ro_rows_chunked", lambda r, q, p, k: (sizes.extend(len(s[k]) for s in gc.list_slices(p, k)),
+                                                                   real(r, q, gc.list_slices(p, k)))[1])
+    res = gq.run_read_query(graph, "MATCH ()-[r:CALLS]->() RETURN r")
+    assert {n["id"] for n in res["nodes"]} == {"x", "y", "z"} and len(res["edges"]) == 2
+    assert sizes == [1, 1, 1]
+
 
 def test_returned_entities_never_include_embedding(graph):
     """The `embedding` vector is stored on nodes for semantic search but must never ride along
@@ -823,3 +871,45 @@ class TestRunReadQueryTabular:
         # tabular view carries both the (compacted) node and the scalar, keyed by column
         assert res["rows"][0]["name"] == "charge"
         assert res["rows"][0]["n"]["id"] == "f1"
+
+
+def test_read_past_tests_restarts_in_order_after_an_unordered_first_read():
+    # An unordered first read is an arbitrary subset: its highest key bounds nothing, so a production
+    # symbol with a LOWER id than every test it returned must still be found. Reading on restarts in key
+    # order (cursor ()) instead of continuing after the highest key seen (CodeRabbit, #1013).
+    from auryn.core import graph_queries as gq
+
+    nodes = {1: "prod", **{i: f"test{i}" for i in range(2, 12)}}
+    cursors = []
+
+    def read(cursor, size):
+        cursors.append(cursor)
+        if cursor is None:  # unordered: the engine happened to return the high-id tests
+            return [(nodes[i], (i,)) for i in range(11, 11 - size, -1)]
+        after = cursor[0] if cursor else 0
+        return [(nodes[i], (i,)) for i in sorted(nodes) if i > after][:size]
+
+    def classify(batch):
+        return [(n, n.startswith("test")) for n in batch]
+
+    kept, hidden, capped = gq.read_past_tests(read, classify, limit=1, size=3, include_tests=False,
+                                              first_ordered=False)
+    assert (kept, hidden, capped) == (["prod"], 2, False)  # the restart recounts: tests 2, 3 only
+    assert cursors == [None, ()]
+
+    # Every match a test: the cap stops a full read short of the end -- reported, not exhaustive.
+    everything_tests = [(f"test{i}", (i,)) for i in range(1, 100)]
+    kept, hidden, capped = gq.read_past_tests(
+        lambda c, s: [r for r in everything_tests if r[1] > (c or (0,))][:s],
+        classify, limit=1, size=3, include_tests=False)
+    assert (kept, hidden, capped) == ([], 3 * gq.LOCATE_MAX_READS, True)
+    kept, hidden, capped = gq.read_past_tests(  # a short read is the end: exhaustive, not capped
+        lambda c, s: [r for r in everything_tests[:4] if r[1] > (c or (0,))][:s],
+        classify, limit=1, size=3, include_tests=False)
+    assert (kept, hidden, capped) == ([], 4, False)
+
+    cursors.clear()  # an ordered first read continues after its highest key
+    kept, _hidden, _capped = gq.read_past_tests(
+        lambda c, s: [(nodes[i], (i,)) for i in sorted(nodes) if i > (c[0] if c else 0)][:s],
+        classify, limit=1, size=3, include_tests=False)
+    assert kept == ["prod"]

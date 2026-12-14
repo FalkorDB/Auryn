@@ -40,6 +40,16 @@ def test_deep_failure_is_surfaced_and_returned(capsys):
     assert "timed out" in combined.lower()             # actionable: the FalkorDB-timeout hint
 
 
+def test_a_language_whose_whole_pass_failed_is_surfaced_and_returned(capsys):
+    # #975: a read timeout failed the whole Python pass, the summary printed "python: ERROR ..." and the
+    # CLI still exited 0. An errored language is a failure too, alongside any deep failure.
+    errored = {"language": "python", "error": "ResponseError: Query timed out"}
+    failed = _echo_ingest_report(_Report([errored, _lang("rust", "error"), _lang("go", "inline")]))
+    assert sorted(failed) == ["python", "rust"]        # drives the caller's non-zero exit
+    combined = "".join(capsys.readouterr())
+    assert "ingestion FAILED for python" in combined
+
+
 def test_deep_success_is_quiet_and_returns_empty(capsys):
     assert _echo_ingest_report(_Report([_lang("python", "inline")])) == []
     assert "FAILED" not in "".join(capsys.readouterr())
@@ -68,6 +78,7 @@ def test_deep_pass_exception_leaves_error_status_and_a_shallow_graph(graph, tmp_
     report = ingest.ingest_directory(GraphWriter(graph), str(root), cache_root=tmp_path / "cache", deep="inline")
     py = next(lang for lang in report.languages if lang.language == "python")
     assert py.deep_status == "error"   # the deep failure is captured (and will exit non-zero in the CLI)...
+    assert "Query timed out" in py.deep_error  # ...with its reason (the deepen daemon's drop stamp shows it)
     assert py.result is not None       # ...while the fast graph still landed (shallow but usable)
     assert _echo_ingest_report(report) == ["python"]   # ...and the CLI surfaces + signals it
 
