@@ -32,7 +32,7 @@ from auryn.ingestors.typescript.plugin import FILE_SUFFIXES as _FILE_SUFFIXES
 from auryn.ingestors.typescript.raw_model import RawFile
 from auryn.ingestors.typescript.schema import NODE_SCHEMAS
 
-_PARSE_CACHE_VERSION = 10
+_PARSE_CACHE_VERSION = 11
 """Bump if RawFile's shape (or what parse_source extracts) changes. Part of the cache dir
 name, so a bump starts a fresh cache rather than unpickling a stale shape. v2: callable/type
 dataclasses gained the shared `doc` property (leading comment). v3: RawCall gained `line` (the
@@ -46,7 +46,8 @@ absent and crash module-scope resolution. v8: RawImport gained `renamed` (`{ A a
 name) and a qualified heritage name (`mod.Base`) is no longer reduced to its qualifier -- a v7 pickle
 would lack the attribute and keep the wrong base name. v10: namespace bodies are extracted and their
 members carry `namespace` (part of their ids) -- an older pickle would miss every namespace member. (v9
-is left to a concurrent TS parser change, so no two of them share a cache dir whatever the merge order.)"""
+was left to a concurrent TS parser change.) v11: `super(...)` / `super.m()` calls are recorded (receiver
+"super") -- a v10 pickle would miss them; v9 was skipped because it sorts below main's v10."""
 
 logger = logging.getLogger(__name__)
 

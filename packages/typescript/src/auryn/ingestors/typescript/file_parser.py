@@ -21,7 +21,8 @@ Every node type / field name below was confirmed empirically against tree-sitter
   type_arguments so [value] is already the bare base) + `implements_clause` (type_identifier
   / generic_type children); interfaces use `extends_type_clause` ([type] children).
 - calls: `call_expression` [function] (identifier | member_expression [object]/[property]) and
-  `new_expression` [constructor]; `super(...)` is a `super` node and is ignored.
+  `new_expression` [constructor]; `super(...)` (a `super` callee) is recorded as a call of `constructor` with
+  receiver "super", and `super.m()` as `m` with receiver "super" -- resolution maps "super" to the base class.
 - namespaces: `namespace N {...}` is an `internal_module` ([name], [body] statement_block), `module N {...}` a
   `module` (wrapped in an `expression_statement` when bare at top level); their bodies hold ordinary
   declarations (functions, classes, nested namespaces), which are extracted under their simple names. An
@@ -274,12 +275,14 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             return None, None
         if fn.type == "identifier":
             return txt(fn), None
+        if fn.type == "super":  # `super(...)`: the base class's constructor (resolution maps "super" to it)
+            return "constructor", "super"
         if fn.type == "member_expression":
             prop = field(fn, "property")
             obj = field(fn, "object")
             recv = None
-            if obj is not None and obj.type == "this":
-                recv = "this"
+            if obj is not None and obj.type in ("this", "super"):
+                recv = obj.type
             elif obj is not None and obj.type == "identifier":
                 recv = txt(obj)
             return (txt(prop) if prop is not None else None), recv
@@ -489,6 +492,17 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
 
     http_client_vars = _configured_client_vars()
 
+    def _rebinds_super(n, body) -> bool:
+        """True if `super` at call `n` belongs to a class or object method nested inside `body` (a
+        `class Inner extends Other { constructor() { super() } }` declared in an outer method): resolution
+        maps "super" to the OUTER class's base, so such a call would get a wrong edge."""
+        p = n.parent
+        while p is not None and p != body:
+            if p.type in ("class_body", "method_definition"):
+                return True
+            p = p.parent
+        return False
+
     def collect_calls(body, prune=None) -> list:
         if body is None:
             return []
@@ -512,6 +526,8 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 while callee is not None and callee.type in _TRANSPARENT_CALLEES:
                     callee = next((c for c in callee.named_children if c.type in _CALLEE_EXPR_NODES), None)
                 nm, recv = _callee(callee)
+                if recv == "super" and _rebinds_super(n, body):
+                    nm = None  # a nested class's / object method's `super`: not this callable's base class
                 if nm:
                     line = _callee_line(callee)
                     col = _callee_col(callee)

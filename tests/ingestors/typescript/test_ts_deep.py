@@ -8,6 +8,8 @@ tool actually being available."""
 
 from __future__ import annotations
 
+import dataclasses
+
 import subprocess
 from pathlib import Path
 
@@ -81,6 +83,47 @@ def _tsns():
 
 def _short(i):
     return i.rsplit("/", 1)[-1]
+
+
+def test_super_calls_reach_the_base_class():
+    # `super(2)` -> Base's constructor; `super.m()` -> Base.m (not Child.m itself).
+    calls = {(_short(e.from_key["id"]), _short(e.to_key["id"]))
+             for e in resolution.resolve(_tsns(), project_id("p"))
+             if type(e).__name__ == "GraphEdge" and e.rel_type == "CALLS"}
+    assert ("a.ts.class.Child.method.constructor()", "a.ts.class.Base.method.constructor(n)") in calls
+    assert ("a.ts.class.Child.method.m()", "a.ts.class.Base.method.m()") in calls
+    assert ("a.ts.class.Child.method.m()", "a.ts.class.Child.method.m()") not in calls
+
+
+def test_deep_pass_keeps_the_super_edge():
+    # scip-typescript records no occurrence for `super(...)`, so the fast edge is the only one the call gets:
+    # the overlay must keep it, even though Child's constructor also makes a deep-resolved constructor call
+    # (`new Other()`).
+    from auryn.core.deep_sync import should_drop_name_edge
+
+    files = _tsns()
+    locs = resolution.callable_locations(files, project_id("p"))
+    deep = resolve_calls((_FIX / "tsns.scip").read_bytes(), locs, require_call_site=True, emit_self_calls=True)
+    loc_by_id = {loc.id: loc for loc in locs}
+    edge = next((e for e in resolution.resolve(files, project_id("p"))
+                 if type(e).__name__ == "GraphEdge" and e.rel_type == "CALLS"
+                 and _short(e.to_key["id"]) == "a.ts.class.Base.method.constructor(n)"), None)
+    assert edge is not None and _short(edge.from_key["id"]) == "a.ts.class.Child.method.constructor()"
+    # Make the overlay's coverage guard live for this caller (deep analyzed Child's constructor), so the
+    # assertion tests the keep rule, not an uncovered caller: `super(...)` must still not be dropped.
+    deep = dataclasses.replace(deep, covered_ids=deep.covered_ids | {edge.from_key["id"]})
+    assert edge.from_key["id"] in deep.covered_ids
+    # deep identified `new Other()` in the same constructor as a `constructor` call (#995), so the by-name rule
+    # alone would drop it; the fast pass flags it deep-blind and the overlay keeps it.
+    assert edge.properties.get("_deep_blind") is True
+    assert not should_drop_name_edge(edge, deep, loc_by_id)
+    assert should_drop_name_edge(dataclasses.replace(edge, properties={**edge.properties, "_deep_blind": None}),
+                                 deep, loc_by_id)
+    # `super.m()` is not blind: scip-typescript records it, so its deep edge replaces the fast one.
+    m_edge = next(e for e in resolution.resolve(files, project_id("p"))
+                  if type(e).__name__ == "GraphEdge" and e.rel_type == "CALLS"
+                  and _short(e.to_key["id"]) == "a.ts.class.Base.method.m()")
+    assert "_deep_blind" not in m_edge.properties
 
 
 def test_namespace_members_are_callables_the_deep_pass_resolves():
