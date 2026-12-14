@@ -1,123 +1,75 @@
-"""Graph-schema-version migration (#851).
+"""Graph-schema-version upgrade notice (#851, #860).
 
-A breaking change to the graph's label / relationship-type vocabulary (a bump of
-graph_model.GRAPH_SCHEMA_VERSION -- a rename/split/removal, e.g. #849's Typedef->TypeAlias) makes an
-already-ingested graph incompatible: an *incremental* resync re-emits only changed files, so nodes
-written under the old label linger and queries silently return a half-migrated graph.
+A breaking change to the graph's vocabulary or id scheme (a bump of graph_model.GRAPH_SCHEMA_VERSION --
+#849's Typedef->TypeAlias, #860's Rust file-module ids) makes an already-ingested graph incompatible: an
+*incremental* resync re-emits only changed files, so nodes written under the old scheme linger. And
+ingesting an unchanged repo again is skipped (its stored commit matches), so it keeps its old ids.
 
-Detection is PURELY a version comparison -- the running Auryn stamps the generation it ingests under
-in `app_config.Config.schema_version`; when that trails `GRAPH_SCHEMA_VERSION`, the machine last
-ingested under an incompatible Auryn. The graph's own labels/edges are never inspected (that would be
-fragile -- a graph can lack a renamed label yet still be stale).
+Auryn never deletes a graph to fix this: a rebuild can't be known to restore what the graph held (a
+project ingested from a remote URI, files left out by filters, a source that has moved). Instead, the
+first ingest/sync after an upgrade lists the graphs on the target DB that hold a language changed since
+the machine's stamp (graph_model.languages_changed) and warns, once per graph, with the manual steps:
+`auryn forget` the repo, then ingest it again. The stamp then advances, so the notice is shown once.
 
-What happens on a stale machine, the first time any ingest/sync runs:
-  * LOCAL backend (bundled falkordb-lite): delete each registered graph and re-ingest every
-    registered repo from scratch -- a clean rebuild under the new vocabulary. Disk hooks and the
-    registry survive (they are files/config, not graph nodes; a re-ingest re-wires triggers
-    idempotently). This is the "force a single re-ingest" the user asked for.
-  * REMOTE / shared backend (any --host, or a remote backend): NEVER destroy someone else's DB. Warn
-    that a manual re-ingest is needed, and do NOT advance the (local-graph) stamp.
-
-The stamp is advanced only after a FULLY successful local rebuild, so a failed/partial migration
-retries next time rather than marking an incomplete graph as done. A machine-wide inter-process lock
-serializes the destructive rebuild across the burst of hook-triggered `sync` processes an upgrade can
-spawn, and the version is re-checked after the lock is taken (another process may have just migrated).
+The stamp records the configured backend. A command aimed at another DB with an explicit `--host` warns
+about that DB's graphs but leaves the stamp, so the configured backend's graphs still get their notice.
 """
 
 from __future__ import annotations
 
-import contextlib
 import logging
-import threading
 
 from auryn.core.app_config import load_config, set_schema_version
-from auryn.core.graph_model import GRAPH_SCHEMA_VERSION
-
-try:
-    import fcntl
-except ImportError:  # native Windows -- no fcntl; the migration runs unserialized there, as sync does
-    fcntl = None
+from auryn.core.graph_model import GRAPH_SCHEMA_VERSION, languages_changed
 
 logger = logging.getLogger("auryn.ingest")
 
-# Re-entry guard (in-process): the re-ingests a migration launches must not themselves trigger one.
-_state = threading.local()
-_remote_warned = False  # warn about an un-migratable remote graph once per process, not every command
+# The manual way to bring one repo's graph to the new schema.
+MANUAL_STEPS = ("`auryn forget <repo dir>` with the same connection flags (add `--project <name>` in a "
+                "graph shared by several repos, so the others stay) -- this drops that repo's graph, "
+                "embeddings included -- then ingest it again (with the filters you used)")
+
+_warned: set[tuple[str, str]] = set()  # (target, graph) already warned about in this process
 
 
-@contextlib.contextmanager
-def _migration_lock():
-    """Machine-wide exclusive lock so a burst of hook-triggered `sync` processes after an upgrade
-    don't each delete-and-rebuild concurrently. Blocking (waits for the holder); best-effort where
-    fcntl is unavailable (Windows)."""
-    if fcntl is None:
-        yield
-        return
-    from auryn.core.home import run_dir
-
-    run_dir().mkdir(parents=True, exist_ok=True)
-    lock_path = run_dir() / "schema-migration.lock"
-    with open(lock_path, "w") as fh:
-        fcntl.flock(fh, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(fh, fcntl.LOCK_UN)
+def affected_graphs(graph_languages: dict[str, set[str]], since: int,
+                    current: int = GRAPH_SCHEMA_VERSION) -> list[str]:
+    """The graphs (of `graph_languages`: graph -> the languages of its Project nodes) holding a
+    language whose graphs changed between schema versions `since` and `current`."""
+    changed = languages_changed(since, current)
+    return sorted(g for g, langs in graph_languages.items()
+                  if langs and (changed is None or langs & changed))
 
 
-def migrate_schema_if_stale(*, is_local: bool, local_migrate, current_version: int = GRAPH_SCHEMA_VERSION) -> bool:
-    """Bring this machine up to date if it last ingested under an older, schema-incompatible Auryn.
-    No-op (returns False) once the stored version is current, or while a migration is already running.
-
-    `is_local` is whether the DB this command targets is the bundled local one we may safely destroy
-    (the caller decides: default/no `--host` AND a local backend; any explicit `--host` is remote).
-    `local_migrate(repos) -> bool` performs the destructive local rebuild and returns True iff EVERY
-    graph was rebuilt cleanly; it is injected so this module stays connection-agnostic and testable.
-    Returns True iff a full local migration completed (and the stamp advanced)."""
-    global _remote_warned
-    if getattr(_state, "active", False):
-        return False
+def warn_if_stale(read_graph_languages, *, target: str, stamps: bool,
+                  current_version: int = GRAPH_SCHEMA_VERSION) -> list[str]:
+    """If this machine last ingested under an older, schema-incompatible Auryn, warn once per affected
+    graph on the target DB and (when `stamps`: the command targets the configured backend) advance the
+    stamp. `read_graph_languages()` -> {graph: languages of its projects} reads the target DB; it is
+    called only when the stamp is behind. Returns the graphs warned about. Never deletes anything."""
     cfg = load_config()
     if cfg.schema_version >= current_version:
-        return False
-
-    if not is_local:
-        # A shared DB is never auto-destroyed; and we must NOT advance the (local-graph) stamp from a
-        # remote-targeting command, or the next LOCAL command would skip its own needed migration.
-        if not _remote_warned:
-            _remote_warned = True
-            logger.warning(
-                "Auryn's graph schema changed (this machine is stamped v%d, Auryn is now v%d), but this "
-                "targets a REMOTE/shared DB -- NOT migrating it (a shared DB is never destroyed "
-                "automatically). Re-ingest your graph(s) to adopt the new schema; until then incremental "
-                "resyncs may leave stale nodes and queries can be incomplete.",
-                cfg.schema_version, current_version,
-            )
-        return False
-
-    if not cfg.repos:
-        set_schema_version(current_version)  # nothing ingested on this machine yet -> just adopt it
-        return False
-
-    with _migration_lock():
-        cfg = load_config()  # re-check under the lock: another process may have just migrated
-        if cfg.schema_version >= current_version:
-            return False
-        _state.active = True
-        try:
-            logger.warning(
-                "Auryn's graph schema changed (v%d -> v%d). Re-ingesting %d local repo(s) from scratch so "
-                "the graph matches the new schema (one-time migration; hooks and registry are kept).",
-                cfg.schema_version, current_version, len(cfg.repos),
-            )
-            fully_migrated = bool(local_migrate(cfg.repos))
-            if fully_migrated:
-                set_schema_version(current_version)  # advance ONLY after a clean, complete rebuild
-            else:
-                logger.warning(
-                    "Schema migration did not complete for every repo -- NOT advancing the stored version; "
-                    "it will retry on the next ingest/sync. Fix the reported repo(s) or `auryn forget` a dead one."
-                )
-            return fully_migrated
-        finally:
-            _state.active = False
+        return []
+    try:
+        graphs = read_graph_languages()
+    except Exception as e:  # noqa: BLE001 -- an unreadable DB must not break the ingest; retry next time
+        logger.warning("Auryn's graph schema changed (v%d -> v%d), but the graphs on %s couldn't be listed "
+                       "to check which need re-ingesting (%s); will check again next time.",
+                       cfg.schema_version, current_version, target, e)
+        return []
+    changed = languages_changed(cfg.schema_version, current_version)
+    stale = [g for g in affected_graphs(graphs, cfg.schema_version, current_version)
+             if (target, g) not in _warned]
+    for g in stale:
+        langs = graphs[g] if changed is None else graphs[g] & changed
+        _warned.add((target, g))
+        logger.warning(
+            "Auryn's graph schema changed (v%d -> v%d): graph %r on %s holds %s, whose graph changed. "
+            "It is NOT rebuilt automatically, and ingesting again alone keeps the old ids (an unchanged "
+            "repo is skipped); until it is rebuilt, resyncs may leave stale nodes and queries can be "
+            "incomplete. To rebuild it, for each repo in it run %s.",
+            cfg.schema_version, current_version, g, target, ", ".join(sorted(langs)), MANUAL_STEPS,
+        )
+    if stamps:
+        set_schema_version(current_version)
+    return stale
