@@ -1,0 +1,91 @@
+name: test-impact
+
+# Auryn selecting Auryn's own tests, with the auryn-test-impact action. It runs beside the `tests`
+# workflow, which still runs the whole suite and stays the required check; this one shows what
+# Auryn would run instead, and isn't required.
+#   push to main   -> keeps main's graph at the pushed commit and re-records the coverage of the
+#                     tests the push changed (every test's on the first run or a build-file change)
+#   weekly         -> re-records every test's coverage: the backstop for what coverage can't see
+#   pull request   -> selects and runs the tests it affects
+# The graph lives in the Actions cache (embedded FalkorDB): no server, no secrets.
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "0 2 * * 0"       # Sunday 02:00 UTC
+  workflow_dispatch:
+  pull_request:
+    types: [opened, synchronize, reopened, closed]   # "closed" clears the PR's cache entries
+
+permissions:
+  contents: read
+  actions: write              # to replace the graph's cache entry, not pile them up
+
+concurrency:
+  group: test-impact-${{ github.event.pull_request.number || github.ref }}
+  # a new push replaces a PR's run; on main runs queue, so a push never cancels the update (or the
+  # weekly full refresh) that saves the graph
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # As in tests.yml: leave out the tests that need Docker or the .NET SDK (the `integration` job
+  # runs them), and the one that needs a FalkorDB server on localhost:6379. Coverage collection
+  # skips them (PYTEST_ADDOPTS) and so does the selected run (EXCLUDED: pytest runs a test id it's
+  # given explicitly even from an --ignore'd file).
+  EXCLUDED: >-
+    tests/ingestors/plsql/test_plsql_ingestor.py
+    tests/ingestors/sql/test_sql_live_engines.py
+    tests/ingestors/csharp/test_roslyn.py
+    tests/core/test_clone_into_cwd.py
+  PYTEST_ADDOPTS: >-
+    --ignore=tests/ingestors/plsql/test_plsql_ingestor.py
+    --ignore=tests/ingestors/sql/test_sql_live_engines.py
+    --ignore=tests/ingestors/csharp/test_roslyn.py
+    --deselect=tests/core/test_clone_into_cwd.py
+
+jobs:
+  test-impact:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+
+      # tests/test_claude_plugin.py compares the plugin's skill with that of the release it pins.
+      - name: Fetch the release tag the Claude Code plugin pins
+        if: github.event.action != 'closed'
+        run: |
+          pin=$(grep -o 'falkordb-auryn\[embedded\]==[0-9.]*' claude-plugin/.mcp.json | cut -d= -f3)
+          git fetch --depth=1 origin "refs/tags/v${pin}:refs/tags/v${pin}"
+
+      - name: Install uv (with cache)
+        if: github.event.action != 'closed'
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Sync workspace
+        if: github.event.action != 'closed'
+        run: uv sync --frozen
+
+      # .auryn/tests.toml runs pytest with the workspace's Python (uv run python).
+      - id: auryn
+        uses: FalkorDB/auryn-test-impact@f8734052812593bb6000f05aaf5de48ae2ea1e58  # v1.0.1
+        # On a pull request a failure falls back to the whole suite (next step); on main it must
+        # show, or main's graph goes stale unnoticed.
+        continue-on-error: ${{ github.event_name == 'pull_request' }}
+        with:
+          auryn-version: 1.1.1   # bumped deliberately, with the plugin's pin
+
+      - name: Run the selected tests
+        if: github.event_name == 'pull_request' && github.event.action != 'closed'
+        env:
+          TESTS_FILE: ${{ steps.auryn.outputs.tests-file }}   # one test id per line
+          ALL: ${{ steps.auryn.outcome != 'success' || steps.auryn.outputs.run-all == 'true' }}
+        run: |
+          if [ "$ALL" = true ]; then uv run pytest -n 2
+          elif [ -s "$TESTS_FILE" ]; then
+            # one id per line (ids can hold spaces: parameter cases), minus the excluded files
+            grep -v -F -f <(tr ' ' '\n' <<<"$EXCLUDED" | sed '/^$/d') "$TESTS_FILE" > selected.txt || true
+            if [ -s selected.txt ]; then xargs -r -d '\n' -a selected.txt uv run pytest -n 2
+            else echo "No tests affected (outside the excluded files)."; fi
+          else echo "No tests affected."; fi
