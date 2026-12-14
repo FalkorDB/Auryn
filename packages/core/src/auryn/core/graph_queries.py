@@ -956,9 +956,6 @@ def related(
     if not 1 <= max_depth <= MAX_ALLOWED_DEPTH:
         raise ValueError(f"max_depth must be between 1 and {MAX_ALLOWED_DEPTH}, got {max_depth!r}")
 
-    if direction == "in" and edge_types and {str(t).upper() for t in edge_types} == {"CALLS"}:
-        return _callers_across_dispatch(graph, center, node_id, max_depth, limit)
-
     tp = (":" + _validated_rel_type_pattern(edge_types)) if edge_types else ""
     specs: list[tuple[str, str]] = []
     if direction in ("in", "both"):
@@ -989,7 +986,7 @@ def related(
                 prev["direction"] = "both"  # a node reached both inward and outward
 
     related_nodes = _attach_file_paths(graph, sorted(seen.values(), key=lambda r: (r.get("name") or "")))
-    return {
+    result = {
         "center": center,
         "direction": direction,
         "edge_types": list(edge_types) if edge_types else "any",
@@ -998,6 +995,9 @@ def related(
         "total": len(related_nodes),
         "truncated": truncated,
     }
+    if direction == "in" and edge_types and {str(t).upper() for t in edge_types} == {"CALLS"} and not truncated:
+        return _callers_across_dispatch(graph, result, node_id, max_depth, limit)
+    return result
 
 
 _DISPATCH_CHUNK = 2000
@@ -1006,74 +1006,112 @@ _DISPATCH_CHUNK = 2000
 # plus a method-level IMPLEMENTS edge where the deep pass writes one (Go). A call through an
 # interface-typed receiver resolves to that method, not to `n`, so its callers are callers of `n` too.
 # A constructor is never dispatched: a caller of the base constructor (every subclass's `super()`) does
-# not reach a subclass constructor. Ancestors are collected (DISTINCT) before their methods are scanned --
-# matching the whole ancestor path and methods in one pattern is ~200x slower on a large class graph.
-_NOT_DISPATCHED = ["constructor", "__init__", "<init>"]
+# not reach a subclass constructor. (Java/C#/C++ constructors are named after their own type, so two
+# never share a name; these are the languages whose constructors do.) Ancestors are collected
+# (DISTINCT) before their methods are scanned -- matching the whole ancestor path and methods in one
+# pattern is ~200x slower on a large class graph.
+_NOT_DISPATCHED = ["constructor", "__init__", "__new__", "<init>", "__construct", "init", "initialize"]
+# Owner labels whose methods have no body to `super()`-call (see `_callers_across_dispatch`).
+_INTERFACE_LABELS = ["Interface", "Trait", "Protocol"]
 _DISPATCH_SOURCES = (
     "MATCH (n:Entity) WHERE n.id IN $ids AND NOT n.name IN $ctors "
     "MATCH (o)-[:HAS_METHOD]->(n) WITH DISTINCT o, n "
     "MATCH (o)-[:IMPLEMENTS|EXTENDS*1..4]->(t) WITH DISTINCT t, n "
-    "MATCH (t)-[:HAS_METHOD]->(s) WHERE s.name = n.name AND s <> n RETURN DISTINCT s.id "
-    "UNION MATCH (n:Entity) WHERE n.id IN $ids MATCH (n)-[:IMPLEMENTS]->(s) RETURN DISTINCT s.id"
+    "MATCH (t)-[:HAS_METHOD]->(s) WHERE s.name = n.name AND s <> n "
+    "RETURN DISTINCT n.id, t.id, s.id, s.name, any(l IN labels(t) WHERE l IN $ifaces), "
+    "size([(s)-[:HAS_PARAMETER]->(x) | x]), size([(n)-[:HAS_PARAMETER]->(x) | x])"
 )
-_CALLERS_OF = "MATCH (n:Entity) WHERE n.id IN $ids MATCH (m)-[:CALLS]->(n) RETURN DISTINCT m, n.id"
+# Go's deep pass writes the concrete -> interface method link itself: exact, no name matching.
+_METHOD_IMPLEMENTS = "MATCH (n:Entity) WHERE n.id IN $ids MATCH (n)-[:IMPLEMENTS]->(s) RETURN DISTINCT s.id"
+# One row per DISTINCT caller (with the targets it calls), capped in the database: a hot method's
+# whole caller set is never shipped to Python when `limit` is small.
+_CALLERS_OF = ("MATCH (n:Entity) WHERE n.id IN $ids MATCH (m)-[:CALLS]->(n) "
+               "RETURN m, collect(DISTINCT n.id) LIMIT $cap")
 
 
-def _callers_across_dispatch(graph: Graph, center: dict, node_id: str, max_depth: int, limit: int) -> dict:
-    """`related(direction="in", edge_types=["CALLS"])`: callers up to `max_depth` levels, where each
-    level also takes the callers of the interface/base methods a reached method implements (see
-    `_DISPATCH_SOURCES`). Crossing to the interface method does not use up a level. A caller found
-    only that way carries `via_dispatch: true`."""
+def _dispatch_sources(graph: Graph, ids: list[str]) -> tuple[set[str], dict[str, str]]:
+    """(interface sources, base-class sources -> their name) for the methods `ids`. Same-name methods
+    on an ancestor are the dispatch candidates; when that ancestor OVERLOADS the name (several
+    methods), only those with the same parameter count as the reached method are kept -- a call to
+    `read(string)` must not count for the override of `read(int)`."""
+    ifaces: set[str] = set()
+    bases: dict[str, str] = {}
+    by_pair: dict[tuple[str, str], list[tuple]] = {}
+    for i in range(0, len(ids), _DISPATCH_CHUNK):
+        rows = graph.ro_query(_DISPATCH_SOURCES, {"ids": ids[i:i + _DISPATCH_CHUNK], "ctors": _NOT_DISPATCHED,
+                                                  "ifaces": _INTERFACE_LABELS},
+                              timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set
+        for nid, tid, sid, sname, is_iface, s_arity, n_arity in rows:
+            by_pair.setdefault((nid, tid), []).append((sid, sname, is_iface, s_arity, n_arity))
+        for (sid,) in graph.ro_query(_METHOD_IMPLEMENTS, {"ids": ids[i:i + _DISPATCH_CHUNK]},
+                                     timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set:
+            ifaces.add(sid)
+    for cands in by_pair.values():
+        if len(cands) > 1:  # an overload set on that ancestor: keep the same-arity ones only
+            cands = [c for c in cands if c[3] == c[4]]
+        for sid, sname, is_iface, _sa, _na in cands:
+            if is_iface:
+                ifaces.add(sid)
+            else:
+                bases[sid] = sname
+    return ifaces, bases
 
-    def _rows(cypher: str, ids: list[str]) -> list:
-        out: list = []
-        for i in range(0, len(ids), _DISPATCH_CHUNK):
-            out.extend(graph.ro_query(cypher, {"ids": ids[i:i + _DISPATCH_CHUNK], "ctors": _NOT_DISPATCHED},
-                                      timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set)
-        return out
 
-    seen: dict[str, dict] = {}
-    visited = {node_id}
+def _callers_across_dispatch(graph: Graph, direct: dict, node_id: str, max_depth: int, limit: int) -> dict:
+    """`related(direction="in", edge_types=["CALLS"])`: the plain caller walk (`direct`, already
+    computed and NOT truncated), plus the callers reached across interface / base-class dispatch, up to
+    `limit` in all. Each level of the walk below also takes the callers of the interface/base methods a
+    reached method may have been called through (`_dispatch_sources`); that hop does not use up a level.
+    A caller NOT in the plain walk carries `via_dispatch: true` -- so a caller with any direct path is
+    never flagged, and one reached only through a dispatch-only caller is. Direct callers come first,
+    so `limit` never drops one in favour of a dispatch-only caller.
+
+    A same-name METHOD calling a base-CLASS method is taken for a `super.m()` call from a sibling
+    override, which can't reach this override, and is left out (an interface method has no body to
+    call that way)."""
+    seen: dict[str, dict] = {r["id"]: r for r in direct["related"]}
+    added: dict[str, dict] = {}
+    expanded = {node_id}
     frontier = [node_id]
     truncated = False
     for _ in range(max_depth):
-        if not frontier:
+        if not frontier or truncated:
             break
-        dispatch = {sid for (sid,) in _rows(_DISPATCH_SOURCES, frontier)} - set(frontier)
-        direct_targets = set(frontier)
+        ifaces, bases = _dispatch_sources(graph, frontier)
+        targets = sorted(set(frontier) | ifaces | set(bases))
         nxt: list[str] = []
-        this_level: set[str] = set()
-        for node, target in _rows(_CALLERS_OF, frontier + sorted(dispatch)):
-            rec = serialize_node_min(node)
-            if rec["id"] in visited:
-                prev = seen.get(rec["id"])
-                if rec["id"] in this_level and prev.get("via_dispatch") and target in direct_targets:
-                    prev.pop("via_dispatch")
-                continue
-            if len(seen) >= limit:
+        cap = limit + len(seen) + len(added) + 1
+        for i in range(0, len(targets), _DISPATCH_CHUNK):
+            rows = graph.ro_query(_CALLERS_OF, {"ids": targets[i:i + _DISPATCH_CHUNK], "cap": cap},
+                                  timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set
+            if len(rows) >= cap:
                 truncated = True
-                break
-            rec["direction"] = "in"
-            if target not in direct_targets:
+            for node, called in rows:
+                rec = serialize_node_min(node)
+                rid = rec["id"]
+                if rec.get("label") == "Method" and all(
+                        c in bases and bases[c] == rec.get("name") for c in called):
+                    continue  # a sibling override's `super.m()`, not a call that can reach this one
+                if rid not in expanded:
+                    expanded.add(rid)
+                    nxt.append(rid)
+                if rid in seen or rid in added:
+                    continue
+                if len(seen) + len(added) >= limit:
+                    truncated = True
+                    break
+                rec["direction"] = "in"
                 rec["via_dispatch"] = True
-            seen[rec["id"]] = rec
-            visited.add(rec["id"])
-            this_level.add(rec["id"])
-            nxt.append(rec["id"])
-        if truncated:
-            break
+                added[rid] = rec
+            if truncated:
+                break
         frontier = nxt
 
-    related_nodes = _attach_file_paths(graph, sorted(seen.values(), key=lambda r: (r.get("name") or "")))
-    return {
-        "center": center,
-        "direction": "in",
-        "edge_types": ["CALLS"],
-        "max_depth": max_depth,
-        "related": related_nodes,
-        "total": len(related_nodes),
-        "truncated": truncated,
-    }
+    if not added:
+        return {**direct, "truncated": direct["truncated"] or truncated}
+    related_nodes = sorted([*seen.values(), *_attach_file_paths(graph, list(added.values()))],
+                           key=lambda r: (r.get("name") or ""))
+    return {**direct, "related": related_nodes, "total": len(related_nodes), "truncated": truncated}
 
 
 def get_entities(graph: Graph, ids: Sequence[str], fields: Sequence[str] | None = None) -> dict:
