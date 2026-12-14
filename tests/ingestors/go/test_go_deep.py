@@ -137,6 +137,96 @@ func new() {}
     assert {("helper", 4), ("helper", 5), ("F", 6), ("new", 7), ("M", 8)} <= sites
 
 
+def test_call_sites_cover_bracketed_generic_calls():
+    """`F[T]()` / `pkg.F[T]()` / `F[K, V](a, b)` parse as a call over an index expression (#970): each needs
+    its exact call site or require_call_site drops scip-go's edge -- but indexing a func value is no site."""
+    src = b"""package app
+
+import sets "example.com/acme/proj/sets"
+
+func gen[T any](i int, fs []func()) {
+\tEmpty[T]()
+\tsets.New[string]()
+\tfetch[T, int](i, i)
+\tfs[i]()
+}
+
+func Empty[T any]() {}
+
+func fetch[K, V any](k K, v V) {}
+"""
+    locs = resolution.callable_locations([parse_source(src, "app/gen.go")], _PROJ)
+    sites = set(next(loc for loc in locs if loc.name == "gen").called_sites)
+    assert sites == {("Empty", 6), ("New", 7), ("fetch", 8)}
+
+
+def test_callable_locations_pick_up_type_arguments_declared_in_sibling_files():
+    src = b"""package app
+
+func Empty[T any]() {}
+
+func run() {
+    Empty[Widget]()
+    Empty[Foreign]()
+}
+
+func index(Empty []func(), Widget int) {
+    Empty[Widget]()
+}
+"""
+    locs = resolution.callable_locations([
+        parse_source(src, "app/calls.go"),
+        parse_source(b"package app\ntype Widget struct{}\n", "app/types.go"),
+        parse_source(b"package app\ntype Foreign struct{}\n", "other/types.go"),
+        parse_source(b"package app_test\ntype Foreign struct{}\n", "app/types_test.go"),
+    ], _PROJ)
+    run = next(loc for loc in locs if loc.name == "run")
+    assert run.called_sites == frozenset({("Empty", 6)})
+    assert not next(loc for loc in locs if loc.name == "index").called_sites
+
+    empty = next(loc for loc in locs if loc.name == "Empty")
+    symbol = "scip-go gomod ex 0 `ex/app`/Empty()."
+    index = _scip_index("app/calls.go", [_scip_occ(symbol, 2, is_def=True), _scip_occ(symbol, 5)])
+    result = resolve_calls(index, locs, require_call_site=True)
+    assert [(edge.from_key["id"], edge.to_key["id"]) for edge in result.edges] == [(run.id, empty.id)]
+
+
+def test_sibling_type_argument_sites_cover_every_callee_form_and_stay_deep_only():
+    """A sibling-declared type argument behind `*`, a qualified callee and a method body all get a deferred
+    site; a same-directory file of another package (`//go:build ignore` + `package main`) and the external
+    test package don't count as this package; a local value shadowing the type name is no site; and the fast pass gets no name-CALLS for any of them."""
+    src = b"""package app
+
+import sets "example.com/acme/proj/sets"
+
+type Box struct{}
+
+func (b Box) run() {
+    Empty[*Widget]()
+    sets.New[Widget]()
+    Empty[Tool]()
+}
+
+func Empty[T any]() {}
+
+func shadow(Widget []func()) { Empty[Widget]() }
+"""
+    calls = parse_source(src, "app/calls.go")
+    locs = resolution.callable_locations([
+        calls,
+        parse_source(b"package app\ntype Widget struct{}\n", "app/types.go"),
+        parse_source(b"//go:build ignore\n\npackage main\ntype Tool struct{}\n", "app/gen.go"),
+        parse_source(b"package app_test\n\nfunc ext() { Empty[Widget]() }\n", "app/ext_test.go"),
+    ], _PROJ)
+    run = next(loc for loc in locs if loc.name == "run")
+    assert run.label == "Method"
+    assert run.called_sites == frozenset({("Empty", 8), ("New", 9)})
+    assert not next(loc for loc in locs if loc.name == "ext").called_sites
+    assert not next(loc for loc in locs if loc.name == "shadow").called_sites  # a value, not the sibling type
+    # The ambiguity is settled only by the deep pass: no fast name-call is recorded for these brackets.
+    assert not next(fn for fn in calls.functions if fn.name == "run").calls
+
+
 # -- the resolver: receiver-typed method dispatch + cross-package resolution ----------------------
 
 def test_resolve_calls_resolves_what_the_name_pass_cannot():
@@ -183,7 +273,7 @@ def _depth(graph, name):
 
 
 def test_deep_falls_back_to_treesitter_when_unavailable(graph, monkeypatch):
-    def _boom(_root, containment_root=None):
+    def _boom(_root, containment_root=None, patterns=()):
         raise scip_go.ScipGoUnavailable("forced: no scip-go in this test")
 
     monkeypatch.setattr(scip_go, "run_scip", _boom)
@@ -249,6 +339,40 @@ def test_deep_inline_resolves_calls_end_to_end(graph, tmp_path):
     assert real == [[1]]
 
 
+@pytest.mark.skipif(not _scip_go_available(),
+                    reason="requires a working scip-go (go install github.com/scip-code/scip-go/cmd/scip-go@latest)")
+def test_deep_inline_resolves_bracketed_generic_calls(graph, tmp_path):
+    # #970: calls with explicit type arguments and 0 or 2+ args get a deep (scip-go) CALLS edge.
+    proj = tmp_path / "gengo"
+    (proj / "sets").mkdir(parents=True)
+    (proj / "app").mkdir()
+    (proj / "go.mod").write_text("module example.com/gen\n\ngo 1.22\n")
+    (proj / "sets" / "sets.go").write_text(
+        "package sets\n\nfunc New[T comparable]() map[T]struct{} { return map[T]struct{}{} }\n")
+    (proj / "app" / "types.go").write_text("package app\n\ntype Widget struct{}\n")
+    (proj / "app" / "app.go").write_text(
+        "package app\n\n"
+        'import "example.com/gen/sets"\n\n'
+        "func Empty[T any]() (t T) { return }\n\n"
+        "func fetch[K, V any](k K, v V) {}\n\n"
+        "func Sibling() { _ = Empty[Widget]() }\n\n"
+        "func Run[T any]() {\n"
+        "\t_ = sets.New[string]()\n"
+        "\t_ = Empty[T]()\n"
+        "\tfetch[T, int](Empty[T](), 1)\n"
+        "}\n")
+    ingest.ingest_directory(GraphWriter(graph), str(proj), project_name="gengo", deep="inline")
+    assert _depth(graph, "gengo") == "deep"
+    hit = graph.query(
+        "MATCH (:Function {name:'Run'})-[:CALLS {resolution:'resolved'}]->(f:Function) RETURN f.name"
+    ).result_set
+    assert sorted(r[0] for r in hit) == ["Empty", "New", "fetch"]
+    sibling = graph.query(
+        "MATCH (:Function {name:'Sibling'})-[:CALLS {resolution:'resolved'}]->(f:Function) RETURN f.name"
+    ).result_set
+    assert sibling == [["Empty"]]
+
+
 # -- multi-module deep pass (#895 review: containment, cross-module retention, path_prefix) --------------
 import dataclasses
 
@@ -288,13 +412,15 @@ def test_deep_resolve_modules_unions_edges_and_guards_repo_root(monkeypatch):
     locs = [_loc("svca.fn.A", "A", "svca/a.go"), _loc("svca.fn.hA", "hA", "svca/a.go"),
             _loc("svcb.fn.B", "B", "svcb/b.go"), _loc("svcb.fn.hB", "hB", "svcb/b.go")]
     seen_calls = []
+    emit_flags = []
 
-    def fake_run(root, containment_root=None):
+    def fake_run(root, containment_root=None, patterns=()):
         seen_calls.append(("run", containment_root))
         return b"idx:" + os.path.basename(root).encode()
 
-    def fake_resolve(scip_bytes, locations, require_call_site=True, path_prefix=""):
+    def fake_resolve(scip_bytes, locations, require_call_site=True, path_prefix="", emit_implements=False):
         seen_calls.append(("resolve", path_prefix))
+        emit_flags.append(emit_implements)  # guard: the deep pass must keep forwarding emit_implements=True
         if path_prefix == "svca":
             return _DeepCalls([_calls_edge("svca.fn.A", "svca.fn.hA")], {"svca.fn.A": {"hA"}},
                               {"svca.fn.A", "svca.fn.hA"}, {"resolved": 1})
@@ -309,18 +435,169 @@ def test_deep_resolve_modules_unions_edges_and_guards_repo_root(monkeypatch):
     assert sorted(p for t, p in seen_calls if t == "resolve") == ["svca", "svcb"]
     # the tool-trust check must use the WHOLE repo checkout, not the per-module dir (security #895)
     assert all(c == "/repo/checkout" for t, c in seen_calls if t == "run")
+    # every module's resolve is asked for IMPLEMENTS (the interface-dispatch bridge, #915)
+    assert emit_flags == [True, True]
+
+
+class _ModReq:
+    def __init__(self, d, reqs):
+        self.dir = d
+        self.requires = reqs
+
+
+def test_deep_indexes_vendored_deps_when_present(monkeypatch):
+    # With --include-deps the parse set includes vendored files (a location with a vendor/ path), so scip-go
+    # must be told to index each required module's packages too -- its default ./... skips vendor/, leaving
+    # every call INTO a dependency unresolved (the app->dep reachability gap this fix closes).
+    from auryn.ingestors.go.gomod import GoRequire
+    mods = [_ModReq("", [GoRequire("github.com/acme/dep", "v1.0.0", False),
+                         GoRequire("golang.org/x/text", "v0.3.0", True)])]
+    locs = [_loc("app.fn.A", "A", "main.go"),
+            _loc("dep.fn.X", "X", "vendor/github.com/acme/dep/x.go")]  # a VENDORED callable -> has_vendored
+    seen = {}
+
+    def fake_run(root, containment_root=None, patterns=()):
+        seen["patterns"] = patterns
+        return b"idx"
+
+    monkeypatch.setattr("auryn.ingestors.go.scip_go.run_scip", fake_run)
+    monkeypatch.setattr("auryn.core.scip_resolve.resolve_calls",
+                        lambda *a, **k: _DeepCalls([], {}, set(), {"resolved": 0}))
+    _gs._deep_resolve_modules("/repo", mods, locs)
+    assert seen["patterns"] == ("github.com/acme/dep/...", "golang.org/x/text/...")
+
+
+def test_deep_skips_dep_indexing_without_vendored_code(monkeypatch):
+    # No vendored code in the graph (the default -- no --include-deps) -> no dep patterns, so we don't pay
+    # to index dependencies whose nodes aren't even present. Byte-identical to the pre-fix behaviour.
+    from auryn.ingestors.go.gomod import GoRequire
+    mods = [_ModReq("", [GoRequire("github.com/acme/dep", "v1.0.0", False)])]
+    locs = [_loc("app.fn.A", "A", "main.go")]  # no vendor/ path
+    seen = {}
+
+    def fake_run(root, containment_root=None, patterns=()):
+        seen["patterns"] = patterns
+        return b"idx"
+
+    monkeypatch.setattr("auryn.ingestors.go.scip_go.run_scip", fake_run)
+    monkeypatch.setattr("auryn.core.scip_resolve.resolve_calls",
+                        lambda *a, **k: _DeepCalls([], {}, set(), {"resolved": 0}))
+    _gs._deep_resolve_modules("/repo", mods, locs)
+    assert seen["patterns"] == ()
+
+
+def test_deep_does_not_treat_a_myvendor_dir_as_vendored(monkeypatch):
+    # "vendor/" must match a DIRECTORY component, not a substring: an ordinary `myvendor/helper.go` holds no
+    # vendored dep code, so it must NOT trigger dependency indexing (CodeRabbit).
+    from auryn.ingestors.go.gomod import GoRequire
+    mods = [_ModReq("", [GoRequire("github.com/acme/dep", "v1.0.0", False)])]
+    locs = [_loc("app.fn.A", "A", "myvendor/helper.go")]  # "vendor" is a SUBSTRING, not a path segment
+    seen = {}
+
+    def fake_run(root, containment_root=None, patterns=()):
+        seen["patterns"] = patterns
+        return b"idx"
+
+    monkeypatch.setattr("auryn.ingestors.go.scip_go.run_scip", fake_run)
+    monkeypatch.setattr("auryn.core.scip_resolve.resolve_calls",
+                        lambda *a, **k: _DeepCalls([], {}, set(), {"resolved": 0}))
+    _gs._deep_resolve_modules("/repo", mods, locs)
+    assert seen["patterns"] == ()
+
+
+def test_deep_does_not_treat_a_nested_vendor_package_as_vendored(monkeypatch):
+    # Go vendors a module's deps ONLY at its root (`<module>/vendor/...`). An ordinary package directory
+    # that happens to be named `vendor` deeper in the tree (`store/vendor/helper.go`) is NOT vendored
+    # dependency code, so it must not trigger dependency indexing (Copilot). The check is module-relative.
+    from auryn.ingestors.go.gomod import GoRequire
+    mods = [_ModReq("", [GoRequire("github.com/acme/dep", "v1.0.0", False)])]
+    locs = [_loc("app.fn.A", "A", "store/vendor/helper.go")]  # `vendor` is NOT at the module root
+    seen = {}
+
+    def fake_run(root, containment_root=None, patterns=()):
+        seen["patterns"] = patterns
+        return b"idx"
+
+    monkeypatch.setattr("auryn.ingestors.go.scip_go.run_scip", fake_run)
+    monkeypatch.setattr("auryn.core.scip_resolve.resolve_calls",
+                        lambda *a, **k: _DeepCalls([], {}, set(), {"resolved": 0}))
+    _gs._deep_resolve_modules("/repo", mods, locs)
+    assert seen["patterns"] == ()
+
+
+def test_deep_gates_dep_indexing_per_module(monkeypatch):
+    # Only the module that OWNS vendored code gets its requires expanded: a vendored `svca` must not force a
+    # non-vendored `svcb` to index its dependency packages (Copilot/CodeRabbit).
+    from auryn.ingestors.go.gomod import GoRequire
+    mods = [_ModReq("svca", [GoRequire("github.com/acme/dep", "v1.0.0", False)]),
+            _ModReq("svcb", [GoRequire("golang.org/x/text", "v0.3.0", False)])]
+    locs = [_loc("svca.dep.X", "X", "svca/vendor/github.com/acme/dep/x.go"),  # svca HAS vendored code
+            _loc("svcb.fn.B", "B", "svcb/b.go")]                               # svcb does NOT
+    seen = {}
+
+    def fake_run(root, containment_root=None, patterns=()):
+        seen[os.path.basename(root)] = patterns
+        return b"idx"
+
+    monkeypatch.setattr("auryn.ingestors.go.scip_go.run_scip", fake_run)
+    monkeypatch.setattr("auryn.core.scip_resolve.resolve_calls",
+                        lambda *a, **k: _DeepCalls([], {}, set(), {"resolved": 0}))
+    _gs._deep_resolve_modules("/repo", mods, locs)
+    assert seen["svca"] == ("github.com/acme/dep/...",)  # owns vendored code -> requires expanded
+    assert seen["svcb"] == ()                            # no vendored code -> not expanded
+
+
+def test_deep_resolve_modules_runs_scip_in_parallel(monkeypatch):
+    # The per-module scip-go subprocesses run CONCURRENTLY -> wall time ~= the slowest module, not the sum.
+    import threading
+    import time
+    mods = [_Mod(f"svc{i}") for i in range(4)]
+    locs = [_loc(f"svc{i}.fn.A", "A", f"svc{i}/a.go") for i in range(4)]
+    lock = threading.Lock()
+    live = [0]
+    peak = [0]
+
+    def fake_run(root, containment_root=None, patterns=()):
+        with lock:
+            live[0] += 1
+            peak[0] = max(peak[0], live[0])
+        time.sleep(0.25)
+        with lock:
+            live[0] -= 1
+        return b"idx"
+
+    def fake_resolve(scip_bytes, locations, require_call_site=True, path_prefix="", emit_implements=False):
+        return _DeepCalls([_calls_edge(f"{path_prefix}.fn.A", f"{path_prefix}.fn.B")], {}, set(), {})
+
+    monkeypatch.setattr("auryn.ingestors.go.scip_go.run_scip", fake_run)
+    monkeypatch.setattr("auryn.core.scip_resolve.resolve_calls", fake_resolve)
+    # Force concurrency so the test is deterministic regardless of the runner's CPU count (the
+    # real default is min(modules, cpu_count), which is 1 on a single-core CI box) -- CodeRabbit/Copilot.
+    monkeypatch.setenv("AURYN_SCIP_GO_CONCURRENCY", "4")
+    t0 = time.monotonic()
+    deep = _gs._deep_resolve_modules("/repo", mods, locs)
+    elapsed = time.monotonic() - t0
+    assert peak[0] >= 2                 # several modules indexed at once (concurrency engaged)
+    assert elapsed < 0.25 * len(mods) * 0.7   # comfortably under the sequential sum (1.0s)
+    assert len(deep.edges) == 4         # every module's result still merged
+
+    # the AURYN_SCIP_GO_CONCURRENCY=1 override forces the old sequential path (peak stays 1)
+    peak[0] = 0
+    monkeypatch.setenv("AURYN_SCIP_GO_CONCURRENCY", "1")
+    _gs._deep_resolve_modules("/repo", mods, locs)
+    assert peak[0] == 1
 
 
 def test_deep_resolve_modules_skips_a_module_that_fails_to_index(monkeypatch):
     mods = [_Mod("svca"), _Mod("svcb")]
     locs = [_loc("svca.fn.A", "A", "svca/a.go"), _loc("svca.fn.hA", "hA", "svca/a.go")]
 
-    def fake_run(root, containment_root=None):
+    def fake_run(root, containment_root=None, patterns=()):
         if root.endswith("svcb"):
             raise scip_go.ScipGoUnavailable("svcb won't load")
         return b"ok"
 
-    def fake_resolve(scip_bytes, locations, require_call_site=True, path_prefix=""):
+    def fake_resolve(scip_bytes, locations, require_call_site=True, path_prefix="", emit_implements=False):
         return _DeepCalls([_calls_edge("svca.fn.A", "svca.fn.hA")], {"svca.fn.A": {"hA"}},
                           {"svca.fn.A", "svca.fn.hA"}, {"resolved": 1})
 
@@ -329,10 +606,13 @@ def test_deep_resolve_modules_skips_a_module_that_fails_to_index(monkeypatch):
     deep = _gs._deep_resolve_modules("/repo", mods, locs)
     assert deep is not None  # one module failing doesn't sink the pass
     assert [(e.from_key["id"], e.to_key["id"]) for e in deep.edges] == [("svca.fn.A", "svca.fn.hA")]
+    # the PARTIAL result is flagged so _deep_sync_at keeps depth=fast (not "deep"): the skipped module's
+    # deep-only IMPLEMENTS would otherwise be silently dropped while claiming full depth (#915).
+    assert deep.metrics["skipped_modules"] == 1
 
     # but if EVERY module fails, return None (full fast fallback)
     monkeypatch.setattr("auryn.ingestors.go.scip_go.run_scip",
-                        lambda root, containment_root=None: (_ for _ in ()).throw(scip_go.ScipGoUnavailable("x")))
+                        lambda root, containment_root=None, patterns=(): (_ for _ in ()).throw(scip_go.ScipGoUnavailable("x")))
     assert _gs._deep_resolve_modules("/repo", mods, locs) is None
 
 
@@ -343,10 +623,10 @@ def test_cross_module_fast_edge_is_retained(monkeypatch):
     mods = [_Mod("svca"), _Mod("svcb")]
     locs = [_loc("svca.fn.A", "A", "svca/a.go"), _loc("svcb.fn.Bar", "Bar", "svcb/b.go")]
 
-    def fake_run(root, containment_root=None):
+    def fake_run(root, containment_root=None, patterns=()):
         return b"ok"
 
-    def fake_resolve(scip_bytes, locations, require_call_site=True, path_prefix=""):
+    def fake_resolve(scip_bytes, locations, require_call_site=True, path_prefix="", emit_implements=False):
         if path_prefix == "svca":
             return _DeepCalls([], {"svca.fn.A": {"Bar", "Printf"}}, {"svca.fn.A"}, {"external": 2})
         return _DeepCalls([], {}, {"svcb.fn.Bar"}, {})
@@ -396,8 +676,16 @@ def _scip_occ(symbol, line0, is_def=False):
     return body
 
 
-def _scip_index(path, occs):
-    return _lf(2, _lf(1, path.encode()) + b"".join(_lf(2, o) for o in occs))
+def _scip_sym_info(symbol, implements=()):
+    body = _lf(1, symbol.encode())
+    for impl in implements:
+        body += _lf(4, _lf(1, impl.encode()) + _vi((3 << 3) | 0) + _vi(0x1))  # Relationship{symbol, is_impl}
+    return body
+
+
+def _scip_index(path, occs, symbols=()):
+    doc = _lf(1, path.encode()) + b"".join(_lf(2, o) for o in occs) + b"".join(_lf(3, s) for s in symbols)
+    return _lf(2, doc)
 
 
 _IFACE_SRC = b"""package app
@@ -430,3 +718,110 @@ def test_term_occurrence_resolves_through_the_go_interface_location():
             _scip_occ(term, 7)]               # the g.Hello() dispatch, line 8 (inside useGreeter)
     deep = resolve_calls(_scip_index("app/svc.go", occs), locs, require_call_site=True)
     assert (useg.id, hello.id) in {(e.from_key["id"], e.to_key["id"]) for e in deep.edges}
+
+
+def test_run_scip_forces_vendor_mode_only_when_indexing_deps(monkeypatch):
+    # When dep patterns are passed (the graph has vendored code), scip-go must resolve those import paths
+    # to the VENDORED tree, not the module cache, or the SCIP paths won't join the vendored nodes (cubic
+    # #909). We force that with GOFLAGS=-mod=vendor -- but only for the dep-indexing run, and preserving
+    # the caller's other GOFLAGS. Clear the ambient GOFLAGS so the test doesn't depend on the dev's env.
+    from auryn.core import scip_runner
+
+    monkeypatch.delenv("GOFLAGS", raising=False)
+    captured = {}
+    monkeypatch.setattr(scip_go, "_tool_command", lambda: ["scip-go"])
+    monkeypatch.setattr(scip_runner, "is_inside", lambda *a, **k: False)
+
+    def fake_run_indexer(argv, *, cwd, out_path, timeout, tool, unavailable, env):
+        captured["argv"] = list(argv)
+        captured["env"] = dict(env)
+        return b"idx"
+
+    monkeypatch.setattr(scip_runner, "run_indexer", fake_run_indexer)
+
+    scip_go.run_scip("/repo/mod", patterns=("github.com/acme/dep/...",))
+    assert "./..." in captured["argv"] and "github.com/acme/dep/..." in captured["argv"]
+    assert captured["env"]["GOFLAGS"] == "-mod=vendor"  # forced to the vendored tree
+
+    scip_go.run_scip("/repo/mod")  # no deps -> no forced vendor mode (a non-vendored repo has no vendor/)
+    assert "GOFLAGS" not in captured["env"]
+
+    # the caller's other GOFLAGS are preserved; only -mod is overridden (our -mod=vendor wins).
+    monkeypatch.setenv("GOFLAGS", "-tags=integration -mod=mod")
+    scip_go.run_scip("/repo/mod", patterns=("x/y/...",))
+    assert captured["env"]["GOFLAGS"] == "-tags=integration -mod=vendor"
+
+
+_IFACE_IMPL_SRC = b"""package app
+
+type Greeter interface {
+\tHello() string
+}
+
+type HTMLGreeter struct{}
+
+func (h HTMLGreeter) Hello() string { return sink() }
+
+func sink() string { return "x" }
+
+func useGreeter(g Greeter) string { return g.Hello() }
+"""
+
+
+def test_emit_implements_bridges_interface_dispatch_to_the_concrete_impl():
+    # The end-to-end interface-dispatch reachability bridge on a real Go fixture: the `g.Hello()` dispatch
+    # resolves only to the bodiless interface spec (Greeter.Hello), which reaches nothing; the concrete
+    # HTMLGreeter.Hello carries the body that reaches sink(). The IMPLEMENTS edge SCIP emits from the
+    # implementation relationship lets reachability cross the dispatch (useGreeter -> sink).
+    from auryn.core.scip_resolve import resolve_calls
+    locs = resolution.callable_locations([parse_source(_IFACE_IMPL_SRC, "app/svc.go")], _PROJ)
+    spec = next(loc for loc in locs if loc.name == "Hello" and loc.is_interface_method)
+    impl = next(loc for loc in locs if loc.name == "Hello" and not loc.is_interface_method)
+    sink = next(loc for loc in locs if loc.name == "sink")
+    useg = next(loc for loc in locs if loc.name == "useGreeter")
+    spec_term = "scip-go gomod ex 0 `ex/app`/Greeter#Hello."
+    impl_meth = "scip-go gomod ex 0 `ex/app`/HTMLGreeter#Hello()."
+    sink_fn = "scip-go gomod ex 0 `ex/app`/sink()."
+    occs = [
+        _scip_occ(spec_term, 3, is_def=True),   # interface spec Hello, line 4
+        _scip_occ(impl_meth, 8, is_def=True),   # concrete HTMLGreeter.Hello, line 9
+        _scip_occ(sink_fn, 8),                  # sink() call inside the concrete body, line 9
+        _scip_occ(sink_fn, 10, is_def=True),    # sink def, line 11
+        _scip_occ(spec_term, 12),               # g.Hello() dispatch inside useGreeter, line 13
+    ]
+    symbols = [_scip_sym_info(impl_meth, implements=[spec_term])]
+    deep = resolve_calls(_scip_index("app/svc.go", occs, symbols), locs,
+                         require_call_site=True, emit_implements=True)
+    calls = {(e.from_key["id"], e.to_key["id"]) for e in deep.edges}
+    impls = {(e.rel_type, e.from_key["id"], e.to_key["id"]) for e in deep.impl_edges}
+    # the dispatch resolves to the spec; the concrete body reaches sink; IMPLEMENTS bridges spec<->impl
+    assert (useg.id, spec.id) in calls
+    assert (impl.id, sink.id) in calls
+    assert ("IMPLEMENTS", impl.id, spec.id) in impls
+    # reachability over CALLS u IMPLEMENTS (crossable either way): useGreeter -> sink
+    adj = {}
+    for a, b in calls:
+        adj.setdefault(a, set()).add(b)
+    for _, a, b in impls:
+        adj.setdefault(a, set()).add(b)
+        adj.setdefault(b, set()).add(a)
+    seen, stack = set(), [useg.id]
+    while stack:
+        n = stack.pop()
+        if n in seen:
+            continue
+        seen.add(n)
+        stack.extend(adj.get(n, ()))
+    assert sink.id in seen  # bridged
+    # and WITHOUT the bridge it does not reach -- the dispatch is a dead-end at the spec
+    adj_calls = {}
+    for a, b in calls:
+        adj_calls.setdefault(a, set()).add(b)
+    seen2, stack2 = set(), [useg.id]
+    while stack2:
+        n = stack2.pop()
+        if n in seen2:
+            continue
+        seen2.add(n)
+        stack2.extend(adj_calls.get(n, ()))
+    assert sink.id not in seen2

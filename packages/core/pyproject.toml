@@ -28,7 +28,9 @@ llm = ["anthropic>=0.40"]
 # (no separate server, no Docker) via falkordblite. Imported lazily -- and auto-installed
 # on demand (opt-out) -- in graph_client.connect_client only when a config requests
 # embedded mode, so the normal server path never carries it. Powers `auryn quickstart`.
-embedded = ["falkordblite>=0.10"]
+# falkordblite ships only for Linux and Apple-silicon macOS, so elsewhere (native Windows, Intel macOS)
+# the extra installs nothing instead of failing the whole install; use a remote FalkorDB there.
+embedded = ["falkordblite>=0.13.1; sys_platform == 'linux' or (sys_platform == 'darwin' and platform_machine == 'arm64')"]
 # Plugins, for a custom install: `pip install "auryn-core[python,http]"`. Each extra is named
 # after its package (`auryn-<name>`) and pinned to this release's version (release.yml stamps
 # the pins with the version). `pip install falkordb-auryn` installs all of them.
@@ -47,6 +49,7 @@ ruby = ["auryn-ruby==0.1.0"]
 kotlin = ["auryn-kotlin==0.1.0"]
 swift = ["auryn-swift==0.1.0"]
 julia = ["auryn-julia==0.1.0"]
+lean = ["auryn-lean==0.1.0"]                   # Lean 4 (deep pass needs elan/lake)
 bash = ["auryn-bash==0.1.0"]
 # database schemas
 sql = ["auryn-sql==0.1.0"]                     # relational-DB schemas (SQLAlchemy; SQLite works out of the box)
@@ -57,6 +60,7 @@ oracle-live = ["auryn-oracle[live]==0.1.0"]    # + oracledb for the live `oracle
 http = ["auryn-http==0.1.0"]                   # HTTP client call <-> server endpoint
 orm = ["auryn-orm==0.1.0"]                     # ORM model <-> DB table
 grpc = ["auryn-grpc==0.1.0"]                   # gRPC client call <-> server handler
+graphql = ["auryn-graphql==0.1.0"]             # GraphQL client operation <-> resolver
 events = ["auryn-events==0.1.0"]               # message publisher <-> subscriber (Kafka/Rabbit/NATS/...)
 # deployment
 docker = ["auryn-docker==0.1.0"]               # Dockerfiles + the `deploy` stitch (ADR 0007)
@@ -82,12 +86,14 @@ all = [
     "auryn-kotlin==0.1.0",
     "auryn-swift==0.1.0",
     "auryn-julia==0.1.0",
+    "auryn-lean==0.1.0",
     "auryn-bash==0.1.0",
     "auryn-sql[all]==0.1.0",
     "auryn-oracle[live]==0.1.0",
     "auryn-http==0.1.0",
     "auryn-orm==0.1.0",
     "auryn-grpc==0.1.0",
+    "auryn-graphql==0.1.0",
     "auryn-events==0.1.0",
     "auryn-docker==0.1.0",
     "auryn-compose==0.1.0",

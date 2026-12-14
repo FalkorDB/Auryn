@@ -17,6 +17,8 @@ from __future__ import annotations
 import os
 import re
 
+from auryn.core.dep_policy import ingest_deps_enabled
+
 # A generator banner is always at the very top; scan only the head so this stays cheap on listing.
 HEAD_BYTES = 4096
 
@@ -93,7 +95,10 @@ def is_generated(rel_path: str, head: bytes) -> str | None:
     so a caller can read just the head rather than the whole blob."""
     posix = rel_path.replace("\\", "/")
     parts = posix.split("/")
-    if _VENDORED_DIRS.intersection(parts[:-1]):
+    # Vendored dirs are dropped by default, but KEPT when dependency ingestion is on
+    # (AURYN_INGEST_DEPS) -- that's the whole point of ingesting deps. Genuinely generated
+    # files (banners, generated filenames) are still dropped below, vendored or not.
+    if not ingest_deps_enabled() and _VENDORED_DIRS.intersection(parts[:-1]):
         return "vendored dir"
     # gRPC service stubs are the RPC contract surface -- keep them (but not when vendored, checked
     # above), overriding both the generated-filename and the DO-NOT-EDIT banner below.

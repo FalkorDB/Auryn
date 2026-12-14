@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import posixpath
 
-from auryn.core.graph_client import GraphWriter
+from auryn.core.graph_client import GraphWriter, ro_rows_chunked
 from auryn.core.graph_model import GraphNode
 from auryn.core.incremental_scoped import ChangeSet, ScopedSpec, incremental_sync
 from auryn.ingestors.typescript import ids, resolution
@@ -67,6 +67,17 @@ def _ts_referenced_names(rf) -> set[str]:
                 names.add("constructor")
             if getattr(call, "is_jsx", False):
                 names.add("render")
+            # Registered handler refs (`addService(desc, {m: handler})`) resolve cross-file: seeding the
+            # handler's simple name lets read_index load its id, so a re-emitted registrar binds a handler
+            # defined in another file (its Module's handler_registrations stores the resolved id). This
+            # seeds the symbol INDEX, not the affected-file closure (that walks edges, and the registration
+            # is a property, not an edge): a handler ADDED elsewhere that newly collides with this name does
+            # not re-emit an untouched registrar -- the standard "adding a symbol pulls no callers"
+            # limitation (ADR 0002-v2), shared by edge-based seams. A rename/move edits the registrar's own
+            # reference, so it is re-emitted; a delete leaves a dead id the stitch simply no-ops.
+            for _binding, hname in getattr(call, "handler_args", ()):
+                if hname:
+                    names.add(hname)
 
     def callable_(c) -> None:
         calls_(c.calls)
@@ -120,29 +131,35 @@ def read_graph_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], 
         return index
 
     for label in ("Class", "Interface", "Enum", "TypeAlias"):
-        for name, nid in writer.ro_query(
+        for name, nid in ro_rows_chunked(
+            writer,
             f"MATCH (t:{label}) WHERE t.id >= $lo AND t.id < $hi AND t.name IN $names RETURN t.name, t.id",
             {"lo": lo, "hi": hi, "names": name_list},
-        ).result_set:
+            "names",
+        ):
             if not excluded(nid):
                 index.types.append((name, label, nid))
                 if label == "Class":
                     index.classes.append((name, nid))
 
-    for name, nid in writer.ro_query(
+    for name, nid in ro_rows_chunked(
+        writer,
         "MATCH (f:Function) WHERE f.id >= $lo AND f.id < $hi AND f.name IN $names RETURN f.name, f.id",
         {"lo": lo, "hi": hi, "names": name_list},
-    ).result_set:
+        "names",
+    ):
         if not excluded(nid):
             index.functions.append((name, nid))
 
     # methods_of_class / method_index cover CLASS methods only (interface methods aren't call
     # targets) -- exactly what _build_scope collects -- so read them via Class-[:HAS_METHOD].
-    for cid, mname, mid in writer.ro_query(
+    for cid, mname, mid in ro_rows_chunked(
+        writer,
         "MATCH (c:Class)-[:HAS_METHOD]->(m:Method) WHERE c.id >= $lo AND c.id < $hi AND m.name IN $names "
         "RETURN c.id, m.name, m.id",
         {"lo": lo, "hi": hi, "names": name_list},
-    ).result_set:
+        "names",
+    ):
         if not excluded(cid):
             index.methods.append((cid, mname, mid))
     return index

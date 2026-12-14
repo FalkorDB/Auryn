@@ -7,6 +7,8 @@ against a real captured index."""
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from auryn.core.scip_resolve import CallableLocation, _simple_name, resolve_calls
 
 # -- a minimal SCIP protobuf encoder (inverse of core.scip's reader) -----------------------------
@@ -40,9 +42,25 @@ def _occ(symbol: str, line0: int, *, is_def: bool = False, col: int = 0) -> byte
     return body
 
 
-def _index(path: str, occs: list[bytes]) -> bytes:
+def _sym_info(symbol: str, implements: list[str] = ()) -> bytes:
+    # SymbolInformation{symbol(1), relationships(4)} with each relationship flagged is_implementation(3).
+    body = _len_field(1, symbol.encode())
+    for impl in implements:
+        rel = _len_field(1, impl.encode()) + _varint_field(3, 0x1)  # Relationship{symbol(1), is_implementation(3)}
+        body += _len_field(4, rel)
+    return body
+
+
+def _index(path: str, occs: list[bytes], symbols: list[bytes] = ()) -> bytes:
     doc = _len_field(1, path.encode()) + b"".join(_len_field(2, o) for o in occs)
+    doc += b"".join(_len_field(3, s) for s in symbols)  # Document.symbols(3)
     return _len_field(2, doc)
+
+
+def _term(name: str, owner: str, pkg_path: str = "") -> str:
+    # an interface-method TERM descriptor -- `<owner>#<name>.` (ends `.`, not `).`); shares its shape with a
+    # struct field, so it maps to a location only when that location set is_interface_method.
+    return f"scip x pkg v {pkg_path}{owner}#{name}."
 
 
 def _sym(name: str, pkg_path: str = "") -> str:
@@ -63,6 +81,115 @@ def _loc(node_id: str, name: str, line_start: int, line_end: int,
 def _edges(locations: list[CallableLocation], occs: list[bytes], **kw) -> set[tuple[str, str]]:
     return {(e.from_key["id"], e.to_key["id"])
             for e in resolve_calls(_index(_FILE, occs), locations, **kw).edges}
+
+
+def test_declaration_ranges_distinguish_same_line_definitions_and_callers():
+    left = replace(_loc("left", "same", 1, 1), source_range=((0, 0), (0, 20)))
+    right = replace(_loc("right", "same", 1, 1), source_range=((0, 30), (0, 50)))
+    caller = replace(_loc("caller", "caller", 2, 2), source_range=((1, 0), (1, 30)))
+    occurrences = [
+        _occ(_sym("same", "left/"), 0, is_def=True, col=3),
+        _occ(_sym("same", "right/"), 0, is_def=True, col=33),
+        _occ(_sym("caller"), 1, is_def=True, col=3),
+        _occ(_sym("same", "right/"), 1, col=20),
+        _occ(_sym("same", "left/"), 1, col=30),  # declaration end, outside the caller
+    ]
+    assert _edges([left, right, caller], occurrences) == {("caller", "right")}
+
+
+def test_conflicting_definition_of_a_positioned_symbol_remains_ambiguous():
+    target = replace(_loc("target", "target", 1, 1), source_range=((0, 0), (0, 20)))
+    same_line_sibling = replace(_loc("sibling", "target", 1, 1), source_range=((0, 30), (0, 50)))
+    caller = replace(_loc("caller", "caller", 2, 2), source_range=((1, 0), (1, 30)))
+    other = replace(target, id="other", rel_path="src/other.rs")
+    other_doc = _index(other.rel_path, [_occ(_sym("target"), 0, is_def=True, col=3)])
+    locations = [target, same_line_sibling, caller, other]
+    for duplicates in ((3, 25), (25, 3), (3, 33)):
+        occurrences = [_occ(_sym("target"), 0, is_def=True, col=col) for col in duplicates]
+        occurrences += [_occ(_sym("caller"), 1, is_def=True, col=3), _occ(_sym("target"), 1, col=20)]
+        conflicting_doc = _index(_FILE, occurrences)
+        for index in (conflicting_doc, other_doc + conflicting_doc, conflicting_doc + other_doc):
+            result = resolve_calls(index, locations)
+            assert not result.edges
+            assert result.covered_ids == {"caller"}
+            assert result.metrics["ambiguous"] == 1
+            assert result.seen_by_caller == {}
+
+
+def test_positioned_definitions_keep_existing_cross_document_routing():
+    old = _loc("old", "target", 1, 1)
+    other = replace(old, id="other", rel_path="src/other.rs")
+    caller = _loc("caller", "caller", 2, 2)
+    definition = _occ(_sym("target"), 0, is_def=True, col=3)
+    index = _index(_FILE, [definition, _occ(_sym("target"), 1, col=20)])
+    index += _index(other.rel_path, [definition])
+    positions = [
+        replace(old, source_range=((0, 0), (0, 20))),
+        replace(other, source_range=((0, 0), (0, 20))),
+        replace(caller, source_range=((1, 0), (1, 30))),
+    ]
+    baseline = resolve_calls(index, [old, other, caller]).edges
+    assert [(edge.from_key["id"], edge.to_key["id"]) for edge in baseline] == [("caller", "other")]
+    assert resolve_calls(index, positions).edges == baseline
+
+
+def test_overlapping_positioned_definitions_veto_cross_document_match():
+    target = replace(_loc("target", "target", 1, 1), source_range=((0, 0), (0, 20)))
+    sibling = replace(target, id="sibling", source_range=((0, 10), (0, 25)))
+    other = replace(target, id="other", rel_path="src/other.rs")
+    caller = replace(_loc("caller", "caller", 2, 2), source_range=((1, 0), (1, 30)))
+    other_doc = _index(other.rel_path, [_occ(_sym("target"), 0, is_def=True, col=3)])
+    locations = [target, sibling, other, caller]
+    # Column 15 matches both declarations. Column 30 has no declaration anchor.
+    for column, expected in ((15, []), (30, [("caller", "other")])):
+        doc = _index(_FILE, [
+            _occ(_sym("target"), 0, is_def=True, col=column),
+            _occ(_sym("caller"), 1, is_def=True, col=3),
+            _occ(_sym("target"), 1, col=20),
+        ])
+        for index in (doc + other_doc, other_doc + doc):
+            result = resolve_calls(index, locations)
+            assert [(edge.from_key["id"], edge.to_key["id"]) for edge in result.edges] == expected
+
+
+def test_positioned_pins_that_disagree_across_documents_remain_ambiguous():
+    # Each document holds two same-line `target` declarations, and the one SCIP symbol's column pins a
+    # DIFFERENT one in each. Neither per-line set conflicts, so without a cross-document check the last
+    # document would win and reversing the order would flip the call target.
+    a_left = replace(_loc("a_left", "target", 1, 1), source_range=((0, 0), (0, 20)))
+    a_right = replace(_loc("a_right", "target", 1, 1), source_range=((0, 30), (0, 50)))
+    b_left = replace(a_left, id="b_left", rel_path="src/other.rs")
+    b_right = replace(a_right, id="b_right", rel_path="src/other.rs")
+    caller = replace(_loc("caller", "caller", 2, 2), source_range=((1, 0), (1, 30)))
+    doc_a = _index(_FILE, [
+        _occ(_sym("target"), 0, is_def=True, col=3),  # pins a_left
+        _occ(_sym("caller"), 1, is_def=True, col=3),
+        _occ(_sym("target"), 1, col=20),
+    ])
+    doc_b = _index(b_left.rel_path, [_occ(_sym("target"), 0, is_def=True, col=33)])  # pins b_right
+    for index in (doc_a + doc_b, doc_b + doc_a):
+        result = resolve_calls(index, [a_left, a_right, b_left, b_right, caller])
+        assert not result.edges
+        assert result.metrics["ambiguous"] == 1
+
+
+def test_a_column_pin_and_a_line_match_that_disagree_do_not_depend_on_document_order():
+    # One document pins `target` by column among two same-line candidates; another holds a single line-only
+    # match. They select different ids, so the symbol stays ambiguous in BOTH document orders.
+    a_left = replace(_loc("a_left", "target", 1, 1), source_range=((0, 0), (0, 20)))
+    a_right = replace(_loc("a_right", "target", 1, 1), source_range=((0, 30), (0, 50)))
+    single = replace(_loc("single", "target", 1, 1), rel_path="src/other.rs")
+    caller = replace(_loc("caller", "caller", 2, 2), source_range=((1, 0), (1, 30)))
+    doc_a = _index(_FILE, [
+        _occ(_sym("target"), 0, is_def=True, col=3),  # pins a_left
+        _occ(_sym("caller"), 1, is_def=True, col=3),
+        _occ(_sym("target"), 1, col=20),
+    ])
+    doc_b = _index(single.rel_path, [_occ(_sym("target"), 0, is_def=True, col=3)])  # line-only: single
+    for index in (doc_a + doc_b, doc_b + doc_a):
+        result = resolve_calls(index, [a_left, a_right, single, caller])
+        assert not result.edges
+        assert result.metrics["ambiguous"] == 1
 
 
 def test_require_call_site_keeps_real_calls_and_filters_value_references():
@@ -155,6 +282,28 @@ def test_resolve_calls_is_empty_without_matching_locations():
     assert resolve_calls(_index(_FILE, [_occ(_sym("x"), 0)]), []).edges == []
 
 
+def test_excluded_reference_ranges_preserve_union_and_half_open_boundaries():
+    caller = CallableLocation("caller", "Function", _FILE, 1, 6, "caller", frozenset(),
+                              excluded_reference_ranges=(
+                                  ((2, 7), (2, 10)),  # overlaps the next range
+                                  ((2, 3), (2, 8)),
+                                  ((2, 4), (2, 5)),   # contained in the previous range
+                                  ((2, 3), (2, 8)),   # duplicate
+                                  ((2, 10), (3, 2)),  # adjacent, extending to the next line
+                                  ((3, 4), (3, 8)),   # disjoint, with a same-line end
+                              ))
+    positions = {
+        "before": (2, 2), "start": (2, 3), "contained_tail": (2, 6), "overlap": (2, 9),
+        "adjacent": (2, 10), "next_line": (3, 1), "gap": (3, 2), "second_start": (3, 4),
+        "after": (3, 8),
+    }
+    occs = [_occ(_sym("caller"), 0, is_def=True)]
+    occs.extend(_occ(_sym(name), line, col=col) for name, (line, col) in positions.items())
+    deep = resolve_calls(_index(_FILE, occs), [caller])
+    assert deep.seen_by_caller == {"caller": {"before", "gap", "after"}}
+    assert deep.metrics["external"] == 3
+
+
 # -- column-precise gate (call_cols): aliased calls + same-line disambiguation (#802 v2) ----------
 
 def test_column_precise_resolves_an_aliased_call_that_line_precise_cannot():
@@ -208,6 +357,73 @@ def test_column_precise_splits_a_call_from_a_same_line_value_reference():
     # line-precise only: (run, 3) in called_sites passes BOTH refs -> the value reference spuriously resolves.
     no_cols = _loc("caller", "caller", 1, 10, sites={("run", 3)})
     assert _edges([no_cols, a_run, b_run], occs, require_call_site=True) == {("caller", "a_run"), ("caller", "b_run")}
+
+
+# -- method-level IMPLEMENTS (emit_implements): the interface-dispatch reachability bridge ---------
+
+def _iface_loc(node_id: str, name: str, line_start: int, line_end: int) -> CallableLocation:
+    # a flagged interface-method SPEC location -- the only shape the interface side of an implements pair maps
+    return CallableLocation(node_id, "Method", _FILE, line_start, line_end, name,
+                            frozenset(), is_interface_method=True)
+
+
+def _impl_edges(locations, occs, symbols, **kw):
+    dc = resolve_calls(_index(_FILE, occs, symbols), locations, emit_implements=True, **kw)
+    return {(e.rel_type, e.from_key["id"], e.to_key["id"]) for e in dc.impl_edges}
+
+
+def test_emit_implements_bridges_a_concrete_method_to_its_interface_method():
+    # `Impl#Render().` is_implementation of `Iface#Render.`: both map to a location (the interface spec is
+    # flagged), so a concrete -> interface IMPLEMENTS edge is emitted -- the bridge reachability crosses when
+    # an interface-dispatched call resolves only to the bodiless interface spec.
+    iface = _iface_loc("iface.Render", "Render", 2, 2)
+    concrete = _loc("impl.Render", "Render", 10, 12)
+    occs = [
+        _occ(_term("Render", "Iface"), 1, is_def=True),     # interface spec def, line 2 (flagged loc)
+        _occ(_sym("Render", "Impl#"), 9, is_def=True),      # concrete method def, line 10
+    ]
+    symbols = [_sym_info(_sym("Render", "Impl#"), implements=[_term("Render", "Iface")])]
+    assert _impl_edges([iface, concrete], occs, symbols) == {
+        ("IMPLEMENTS", "impl.Render", "iface.Render")}
+
+
+def test_emit_implements_skips_a_type_level_pair_whose_symbols_are_not_callables():
+    # scip-go ALSO reports a type-level `Impl#` is_implementation `Iface#` pair. Types aren't callables, so
+    # neither maps to a location -> no edge (the method-level pair is the only one that bridges dispatch).
+    iface = _iface_loc("iface.Render", "Render", 2, 2)
+    concrete = _loc("impl.Render", "Render", 10, 12)
+    occs = [
+        _occ(_term("Render", "Iface"), 1, is_def=True),
+        _occ(_sym("Render", "Impl#"), 9, is_def=True),
+    ]
+    symbols = [_sym_info("scip x pkg v Impl#", implements=["scip x pkg v Iface#"])]  # TYPE-level pair
+    assert _impl_edges([iface, concrete], occs, symbols) == set()
+
+
+def test_emit_implements_is_a_no_op_for_a_language_that_does_not_flag_interface_methods():
+    # Without a flagged interface-method location, the interface-term symbol maps to nothing, so the pair is
+    # dropped -- scoping method-level IMPLEMENTS to Go (the only flagging language) by construction.
+    concrete = _loc("impl.Render", "Render", 10, 12)          # a plain (unflagged) location
+    unflagged_iface = _loc("iface.Render", "Render", 2, 2)    # NOT is_interface_method
+    occs = [
+        _occ(_term("Render", "Iface"), 1, is_def=True),
+        _occ(_sym("Render", "Impl#"), 9, is_def=True),
+    ]
+    symbols = [_sym_info(_sym("Render", "Impl#"), implements=[_term("Render", "Iface")])]
+    assert _impl_edges([unflagged_iface, concrete], occs, symbols) == set()
+
+
+def test_emit_implements_defaults_off():
+    # The opt-in is off by default: the Go deep pass passes emit_implements=True; other languages don't, and
+    # must see no impl_edges even when the index carries implementation relationships.
+    iface = _iface_loc("iface.Render", "Render", 2, 2)
+    concrete = _loc("impl.Render", "Render", 10, 12)
+    occs = [
+        _occ(_term("Render", "Iface"), 1, is_def=True),
+        _occ(_sym("Render", "Impl#"), 9, is_def=True),
+    ]
+    symbols = [_sym_info(_sym("Render", "Impl#"), implements=[_term("Render", "Iface")])]
+    assert resolve_calls(_index(_FILE, occs, symbols), [iface, concrete]).impl_edges == []
 
 
 def test_simple_name_strips_rust_analyzer_impl_self_type():
@@ -275,3 +491,41 @@ def test_term_without_a_flagged_location_is_a_complete_no_op():
     assert deep.edges == []
     assert deep.seen_by_caller.get("caller", set()) == set()  # the fast edge is KEPT, not dropped
     assert deep.metrics["external"] == 0 and deep.metrics["ambiguous"] == 0
+
+
+def test_a_deep_calls_edge_carries_its_reference_lines():
+    # #950: a resolved deep edge keeps call-site evidence like the fast passes -- the 1-based line of every
+    # gated reference to its target, sorted and de-duplicated; a filtered value reference adds none.
+    caller = _loc("caller", "caller", 1, 12, {("target", 3), ("target", 7)})
+    target = _loc("target", "target", 20, 21)
+    occs = [
+        _occ(_sym("caller"), 0, is_def=True),
+        _occ(_sym("target"), 6),            # line 7
+        _occ(_sym("target"), 2),            # line 3
+        _occ(_sym("target"), 2, col=9),     # line 3 again (a second call on the line)
+        _occ(_sym("target"), 9),            # line 10 -- a value reference, gated out
+        _occ(_sym("target"), 19, is_def=True),
+    ]
+    edges = resolve_calls(_index(_FILE, occs), [caller, target], require_call_site=True).edges
+    assert [(e.from_key["id"], e.to_key["id"], e.properties["lines"]) for e in edges] == [("caller", "target", [3, 7])]
+
+
+def test_a_deep_edge_from_a_caller_defined_in_two_files_carries_no_lines():
+    # One caller id in two files (two `fn main`): the fast passes give its edges `lines: None`, and the deep
+    # edge must agree rather than cite one file's line on the shared node.
+    caller_a = _loc("main", "main", 1, 5, {("target", 3)})
+    caller_b = replace(caller_a, rel_path="src/other.ts")
+    target = _loc("target", "target", 20, 21)
+    occs = [_occ(_sym("main"), 0, is_def=True), _occ(_sym("target"), 2), _occ(_sym("target"), 19, is_def=True)]
+    edges = resolve_calls(_index(_FILE, occs), [caller_a, caller_b, target], require_call_site=True).edges
+    assert [(e.from_key["id"], e.to_key["id"], e.properties["lines"]) for e in edges] == [("main", "target", None)]
+
+
+def test_a_deep_edge_from_a_caller_flagged_multi_file_carries_no_lines():
+    # A producer that keeps ONE location per id (C++ free functions, a repeated Java type) flags an id with
+    # bodies in several files: the deep edge must give `lines: None` like the fast pass, not keep one file's.
+    caller = replace(_loc("run", "run", 1, 5, {("target", 3)}), multi_file=True)
+    target = _loc("target", "target", 20, 21)
+    occs = [_occ(_sym("run"), 0, is_def=True), _occ(_sym("target"), 2), _occ(_sym("target"), 19, is_def=True)]
+    edges = resolve_calls(_index(_FILE, occs), [caller, target], require_call_site=True).edges
+    assert [(e.from_key["id"], e.to_key["id"], e.properties["lines"]) for e in edges] == [("run", "target", None)]

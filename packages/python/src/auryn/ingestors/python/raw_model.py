@@ -71,6 +71,11 @@ class RawCall:
     # The stripped source line of a MODULE-scope call (its caller, a Module/Package node, stores no
     # `source`), kept so the CALLS edge can carry citable code; None for calls inside a def.
     code: str | None = None
+    # HTTP-client call (`requests.post(url)`, `httpx.get(url)`, a Session/Client var): the request's
+    # route (interpolations/host rendered as `{param}`) and verb. Drives the CALLS_API seam (ADR 0006)
+    # so a Python service's outbound call links to the handler's route-keyed APIEndpoint; None otherwise.
+    http_url: str | None = None
+    http_method: str | None = None
 
 
 @dataclass

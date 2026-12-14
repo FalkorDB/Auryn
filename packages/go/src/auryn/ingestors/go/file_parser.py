@@ -182,7 +182,53 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
 
     # -- call / construction extraction -----------------------------------------------------
 
-    def callee_site(fn):
+    def declaration_names(node) -> set[str]:
+        return {txt(c) for c in node.children_by_field_name("name") if c.type == "identifier"}
+
+    def without_parens(node):
+        while node is not None and node.type == "parenthesized_expression":
+            node = next((c for c in node.named_children if c.type != "comment"), None)
+        return node
+
+    def indexed_callee(node, type_names: set[str], value_names: set[str], *, defer=None):
+        """Treat ambiguous single brackets as type arguments only with evidence.
+
+        Tree-sitter uses the same node for F[T]() and callbacks[i](). In the
+        parser-only pass, a known type and an unshadowed name (or imported
+        qualifier) distinguish a named call from invoking an indexed value.
+        Ambiguous forms are left unresolved rather than inventing a CALLS edge.
+        `defer(operand, name)` receives an unshadowed single type argument this file doesn't declare,
+        so the deep pass can keep the call site if a sibling file of the package declares it (#1003).
+        """
+        operand = without_parens(fieldn(node, "operand"))
+        if operand is None:
+            return None
+        if operand.type == "identifier":
+            if txt(operand) in value_names:
+                return None
+        elif operand.type == "selector_expression":
+            qualifier = fieldn(operand, "operand")
+            if qualifier is None or qualifier.type != "identifier":
+                return None
+            if txt(qualifier) not in import_names or txt(qualifier) in value_names:
+                return None
+        else:
+            return None
+        if node.type == "index_list_expression":  # multiple indices cannot index a Go value
+            return operand
+        arg = without_parens(fieldn(node, "index"))
+        while arg is not None and arg.type == "unary_expression" and txt(fieldn(arg, "operator")) == "*":
+            arg = without_parens(fieldn(arg, "operand"))
+        if arg is not None and arg.type in ("identifier", "type_identifier"):
+            name = txt(arg)
+            if name not in value_names:
+                if name in type_names:
+                    return operand
+                if defer is not None:
+                    defer(operand, name)
+        return None
+
+    def callee_site(fn, type_names, value_names):
         """(callee simple name, 1-based callee-identifier line) for the deep call-site gate -- unwrapping
         parentheses and generic instantiation so `(helper)()`, `(s.store.Put)()` and the callee of a generic
         call all yield a site. None when the callee isn't a plain named identifier/selector (an IIFE,
@@ -200,6 +246,8 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 fn = fn.named_children[0] if fn.named_children else None
             elif t == "generic_type":                     # `F[T]` / `x.M[T]` -- descend to the base name
                 fn = fieldn(fn, "type")
+            elif t in ("index_expression", "index_list_expression"):
+                fn = indexed_callee(fn, type_names, value_names)
             elif t == "qualified_type":                   # `pkg.F` / `x.M` -- the final component is the callee
                 fn = fn.named_children[-1] if fn.named_children else None
             else:
@@ -287,6 +335,31 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             return (txt(fld) if fld is not None else None, txt(op))
         return (None, None)
 
+    def unwrap_handler(node, depth=0):
+        """Peel any middleware wrappers around a route's handler arg down to the function-reference
+        they wrap -- the dominant real-world Go idiom `r.HandleFunc(path, a.sessionRequired(a.handleX))`
+        / `a.attachSession(a.handleX, false)` (and nested wrappers) registers the REAL handler inside
+        the wrapper call. A bare handler ref is returned unchanged; for a wrapper CALL, try each argument
+        -- PREFERRING a `recv.Method` / closure / nested-wrapper arg over a bare identifier -- and return
+        the FIRST that unwraps to a handler ref. Trying the rest matters: a leading config/policy arg,
+        whether a value (`auth.Require(policy, a.handleX)`) or a dead-ending call (`Require(loadPolicy(),
+        handleX)`), must not discard the valid later handler. Returns the handler-ref node (identifier /
+        selector_expression / func_literal), or None when nothing handler-shaped survives (so
+        route_registration rejects `cache.Get("k", compute())`)."""
+        if node is None or depth > 8:  # bound pathological nesting
+            return None
+        if node.type in ("identifier", "selector_expression", "func_literal"):
+            return node
+        if node.type == "call_expression":
+            args = call_args(node)
+            ordered = ([a for a in args if a.type in ("selector_expression", "func_literal", "call_expression")]
+                       + [a for a in args if a.type == "identifier"])
+            for a in ordered:
+                h = unwrap_handler(a, depth + 1)
+                if h is not None:
+                    return h
+        return None
+
     def http_client(recv, field, args):
         """(url, method) for a net/http client call, else (None, None). `http.Get(url)` ->
         (url, GET); `http.NewRequest(method, url, ...)` / `...WithContext(ctx, method, url, ...)`."""
@@ -330,10 +403,39 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         route = route_str(args[0])
         if route is None:
             return None  # dynamic/non-literal route -> don't guess
-        if args[1].type not in ("identifier", "selector_expression", "func_literal"):
-            return None  # the arg after the path isn't a handler -> not a route registration
-        hname, hrecv = handler_ref(args[1])
-        return RawRoute(http_method=verb, route=route, handler_name=hname, handler_receiver=hrecv)
+        handler_node = unwrap_handler(args[1])
+        if handler_node is None:
+            return None  # the arg after the path isn't a handler (even through a middleware wrapper)
+        hname, hrecv = handler_ref(handler_node)
+        return RawRoute(http_method=verb, route=route, handler_name=hname, handler_receiver=hrecv,
+                        router_receiver=recv)
+
+    def subrouter_def(rhs):
+        """For a `x := <sub>` whose RHS mounts a subrouter/group, return (base_router_var, prefix),
+        else None. Handles gorilla/mux `base.PathPrefix("/api").Subrouter()` and gin/echo/chi-style
+        `base.Group("/api")`. `base_router_var` chains so nested mounts compose their prefixes."""
+        if rhs is None or rhs.type != "call_expression":
+            return None
+        fn = fieldn(rhs, "function")
+        if fn is None or fn.type != "selector_expression":
+            return None
+        fld = txt(fieldn(fn, "field"))
+        operand = fieldn(fn, "operand")
+        if fld == "Subrouter":  # gorilla/mux: base.PathPrefix("/x").Subrouter()
+            if operand is not None and operand.type == "call_expression":
+                ifn = fieldn(operand, "function")
+                if ifn is not None and ifn.type == "selector_expression" and txt(fieldn(ifn, "field")) == "PathPrefix":
+                    base = fieldn(ifn, "operand")
+                    iargs = call_args(operand)
+                    lit = route_str(iargs[0]) if iargs else None
+                    if lit is not None:
+                        return (txt(base) if base is not None and base.type == "identifier" else None, lit)
+        elif fld == "Group":  # gin / echo: base.Group("/x")
+            gargs = call_args(rhs)
+            lit = route_str(gargs[0]) if gargs else None
+            if lit is not None:
+                return (txt(operand) if operand is not None and operand.type == "identifier" else None, lit)
+        return None
 
     def local_var_type(rhs):
         """The owner type a local-var RHS denotes, for `x := …`: `new(T)` -> T, `&T{…}`/`T{…}` -> T.
@@ -352,8 +454,9 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             return simple_type_name(fieldn(rhs, "type"))
         return None
 
-    def collect_calls(body):
-        """(calls, construct_refs, call_sites, routes, local_vars) from a function/method body. A selector call keeps its
+    def collect_calls(body, param_names, type_names, value_names, deferred_generic_sites):
+        """(calls, construct_refs, call_sites, routes, local_vars, subrouters, router_forwards) from a function/method
+        body (`param_names` = this body's parameter names, for router-forward capture). A selector call keeps its
         operand identifier as the receiver; construction (`T{}`, `&T{}`, `new(T)`) yields type refs, not
         calls (Go has no constructor to CALL). `call_sites` records (name, callee-identifier line) for EVERY
         syntactic call -- chained-selector (`svc.store.Put()`), parenthesized (`(helper)()`), a shadowed
@@ -365,18 +468,55 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         call_sites: list[tuple[str, int]] = []
         routes: list[RawRoute] = []
         local_vars: dict[str, str] = {}
+        subrouters: dict[str, tuple[str | None, str]] = {}  # var -> (base router var, path prefix)
+        reassigned_vars: set = set()  # vars reassigned via `=` -> their mount can't be a single prefix (drop)
+        forward_cands: list[tuple[str, str | None, int, str]] = []  # (callee, recv, arg_index, arg_var) candidates
         ambiguous_vars: set = set()  # names declared with conflicting types across sibling blocks
         if body is None:
-            return calls, construct_refs, call_sites, routes, local_vars
-        seen: set = set()
+            return calls, construct_refs, call_sites, routes, local_vars, [], []
+        seen: dict = {}  # call shape -> its RawCall, which collects every site's line
+
+        def record_forwards(cname, crecv, call_node):
+            """Record each bare-identifier positional arg of a call as a candidate router forward; the
+            post-walk filter keeps only those naming a local subrouter var or this body's parameter."""
+            for j, a in enumerate(call_args(call_node)):
+                if a.type == "identifier":
+                    forward_cands.append((cname, crecv, j, txt(a)))
+
+        def defer_generic_site(operand, type_name):
+            # Only the deep pass can corroborate this against sibling declarations and SCIP.
+            site = callee_site(operand, type_names, value_names)
+            if site is not None:
+                deferred_generic_sites.append((*site, type_name))
+
+        # Include lexical value bindings before classifying any ambiguous brackets.
+        # Using a function-wide set is conservative across sibling blocks and literals.
+        stack = [body]
+        while stack:
+            binding = stack.pop()
+            if binding.type in ("var_spec", "const_spec", "parameter_declaration", "variadic_parameter_declaration"):
+                value_names.update(declaration_names(binding))
+            elif binding.type in ("short_var_declaration", "range_clause", "receive_statement",
+                                  "type_switch_statement") and any(c.type == ":=" for c in binding.children):
+                # `x := ...`, `for x := range`, `case x := <-ch`, `switch x := v.(type)`
+                lhs = fieldn(binding, "alias" if binding.type == "type_switch_statement" else "left")
+                value_names.update(txt(c) for c in (lhs.named_children if lhs else ()) if c.type == "identifier")
+            elif binding.type in ("type_spec", "type_alias"):
+                type_names.add(txt(fieldn(binding, "name")))
+            stack.extend(binding.named_children)
+
         stack = [body]
         while stack:
             n = stack.pop()
             if n.type == "call_expression":
                 fn = fieldn(n, "function")
-                site = callee_site(fn)  # deep gate: unwraps parens, covers new()/chained/complex receivers
+                site = callee_site(fn, type_names, value_names)  # deep gate: unwraps parens, covers new()/chained/complex receivers
                 if site is not None:
                     call_sites.append(site)
+                call_line = site[1] if site is not None else n.start_point[0] + 1
+                base = without_parens(fn)
+                if base is not None and base.type in ("index_expression", "index_list_expression"):
+                    fn = indexed_callee(base, type_names, value_names, defer=defer_generic_site)
                 if fn is not None and fn.type == "identifier":
                     name = txt(fn)
                     if name == "new":
@@ -385,10 +525,12 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                             first = next((a for a in args.named_children), None)
                             construct_refs.extend(type_refs(first))
                     elif name and name not in _BUILTIN_FUNCS:
+                        record_forwards(name, None, n)  # `registerX(apiv2)` -> propagate a mount prefix
                         key = (name, None)
                         if key not in seen:
-                            seen.add(key)
-                            calls.append(RawCall(name=name, receiver=None))
+                            seen[key] = RawCall(name=name, receiver=None)
+                            calls.append(seen[key])
+                        seen[key].lines.append(call_line)
                 elif fn is not None and fn.type == "selector_expression":
                     operand = fieldn(fn, "operand")
                     name = txt(fieldn(fn, "field"))
@@ -396,6 +538,9 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                     # ADR 0006 HTTP seam: a route registration (`r.GET("/x", h)`) or a client call
                     # (`http.Get(url)`). Both ride on top of the normal CALLS capture below.
                     args = call_args(n)
+                    if recv is not None:  # `a.registerX(apiv2)`; skip a chained `cfg.api.registerX(v2)`
+                        record_forwards(name, recv, n)  # (recv None here means an unrepresentable receiver,
+                        # NOT a free function -- recording it would mis-resolve to a same-named package func)
                     route = route_registration(recv, name, args)
                     if route is not None:
                         routes.append(route)
@@ -406,16 +551,19 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                         # (name, recv) key would keep only the first and drop the other CALLS_API (#898).
                         key = (name, recv, http_url, http_method) if http_url else (name, recv)
                         if key not in seen:
-                            seen.add(key)
-                            calls.append(RawCall(name=name, receiver=recv,
-                                                 http_url=http_url, http_method=http_method))
+                            seen[key] = RawCall(name=name, receiver=recv,
+                                                http_url=http_url, http_method=http_method)
+                            calls.append(seen[key])
+                        seen[key].lines.append(call_line)
             elif n.type == "type_conversion_expression":
                 # `F[T](x)` / `x.M[T](y)` parse as a conversion over a generic_type, NOT a call_expression;
                 # record the generic callee's site so require_call_site accepts scip-go's resolution (SCIP
                 # decides function-vs-type: a real generic type conversion resolves to a non-callable symbol).
                 gt = n.named_children[0] if n.named_children else None
                 if gt is not None and gt.type == "generic_type":
-                    site = callee_site(gt)
+                    # No value-name filter here: over-recording is safe (SCIP decides), and the
+                    # function-wide `value_names` would drop a real `G[int](x)` shadowed only later.
+                    site = callee_site(gt, type_names, value_names)
                     if site is not None:
                         call_sites.append(site)
             elif n.type == "composite_literal":
@@ -426,6 +574,14 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                     names, rhs = left.named_children, right.named_children
                     for i, nm in enumerate(names):
                         if nm.type == "identifier" and i < len(rhs):
+                            sub = subrouter_def(rhs[i])  # `x := base.PathPrefix("/api").Subrouter()`
+                            if sub is not None:
+                                sk = txt(nm)
+                                if sk in subrouters and subrouters[sk] != sub:
+                                    subrouters[sk] = None  # sibling blocks mount the SAME var at different
+                                    # prefixes -- a function-wide entry would mis-prefix one; drop (don't guess)
+                                elif sk not in subrouters:
+                                    subrouters[sk] = sub
                             t = local_var_type(rhs[i])
                             if not t:
                                 continue
@@ -440,8 +596,27 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                                 ambiguous_vars.add(key_nm)
                             elif key_nm not in local_vars:
                                 local_vars[key_nm] = t
+            elif n.type == "assignment_statement":  # `api = r.Group("/v2")` reassigns an existing var;
+                left = fieldn(n, "left")             # a router var reassigned this way can't carry ONE prefix
+                for nm in (left.named_children if left is not None else []):
+                    if nm.type == "identifier":
+                        reassigned_vars.add(txt(nm))
             stack.extend(n.children)
-        return calls, construct_refs, call_sites, routes, local_vars
+
+        # A subrouter var later reassigned via `=` has no single mount prefix -> drop it (don't guess),
+        # order-independently (the `=` may be walked before the `:=`).
+        for v in reassigned_vars & subrouters.keys():
+            subrouters[v] = None
+
+        # Export the mounts + the forwards that name a router this body knows (a local subrouter var or
+        # a parameter). resolution.py reconstructs each route's full prefix from these -- uniformly for
+        # the intra-function case (mount + registration in one body) and the inter-procedural case (the
+        # mount forwarded into a helper's router parameter), where this body alone can't see the prefix.
+        subrouter_list = [(var, base, lit) for var, sub in subrouters.items() if sub is not None
+                          for (base, lit) in [sub]]
+        known = subrouters.keys() | set(param_names)
+        router_forwards = [fwd for fwd in forward_cands if fwd[3] in known]
+        return calls, construct_refs, call_sites, routes, local_vars, subrouter_list, router_forwards
 
     # -- functions / methods ----------------------------------------------------------------
 
@@ -458,12 +633,52 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             name=txt(name) if name is not None else "",
             type_name=simple_type_name(type_node) or "",
             is_pointer=type_node is not None and type_node.type == "pointer_type",
+            type_arity=receiver_arity(type_node),
         )
+
+    def type_param_names(node) -> set[str]:
+        """Every type parameter a function body can name: each name of its own grouped list
+        (`[K, V any]` binds both) and, for a method, those its generic receiver binds
+        (`func (s *Set[T])`). Evidence that `F[T]()` is a generic call, not an index."""
+        names: set[str] = set()
+        tp = fieldn(node, "type_parameters")
+        for decl in tp.named_children if tp is not None else ():
+            if decl.type == "type_parameter_declaration":
+                names.update(txt(c) for c in decl.children_by_field_name("name"))
+        recv = fieldn(node, "receiver")
+        pd = next((c for c in recv.named_children if c.type == "parameter_declaration"), None) if recv else None
+        t = _param_type_node(pd) if pd is not None else None
+        while t is not None and t.type in ("pointer_type", "parenthesized_type"):
+            t = next((c for c in t.named_children if c.type != "comment"), None)
+        if t is not None and t.type == "generic_type":
+            args = fieldn(t, "type_arguments") or next(
+                (c for c in t.named_children if c.type == "type_arguments"), None)
+            for arg in args.named_children if args is not None else ():
+                names.update(txt(c) for c in arg.named_children if c.type == "type_identifier")
+        return names
+
+    def receiver_arity(node) -> int:
+        """How many generic args the receiver type carries (`*Stack[T, U]` -> 2; 0 when not generic)."""
+        while node is not None and node.type in ("pointer_type", "parenthesized_type"):
+            node = next((c for c in node.named_children if c.type != "comment"), None)
+        if node is None or node.type != "generic_type":
+            return 0
+        args = fieldn(node, "type_arguments") or next(
+            (c for c in node.named_children if c.type == "type_arguments"), None)
+        return sum(c.type != "comment" for c in args.named_children) if args is not None else 0
 
     def build_function(node, receiver) -> RawFunction:
         params = parameters(fieldn(node, "parameters"))
         result = fieldn(node, "result")
-        calls, construct_refs, call_sites, routes, local_vars = collect_calls(fieldn(node, "body"))
+        param_names = [p.name for p in params if p.name]
+        value_names = package_values | set(param_names)
+        value_names.update(p.name for p in parameters(result) if p.name)
+        if receiver is not None:
+            value_names.add(receiver.name)
+        deferred_generic_sites: list[tuple[str, int, str]] = []
+        calls, construct_refs, call_sites, routes, local_vars, subrouters, router_forwards = collect_calls(
+            fieldn(node, "body"), param_names, package_types | type_param_names(node), value_names,
+            deferred_generic_sites)
         ls, le = lines(node)
         refs = signature_refs(fieldn(node, "parameters"), result)
         refs.extend(construct_refs)
@@ -475,8 +690,11 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             type_refs=refs,
             calls=calls,
             routes=routes,
+            subrouters=subrouters,
+            router_forwards=router_forwards,
             local_vars=local_vars,
             call_sites=call_sites,
+            deferred_generic_sites=deferred_generic_sites,
             source=txt(node),
             doc=leading_comment(node, source),
             line_start=ls,
@@ -610,6 +828,26 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         return out
 
     # -- top level --------------------------------------------------------------------------
+
+    package_types = set(_BUILTIN_TYPES - {"true", "false", "nil", "iota"})
+    package_values: set[str] = set()
+    import_names: set[str] = set()
+    for node in tree.root_node.named_children:
+        if node.type == "type_declaration":
+            package_types.update(txt(fieldn(c, "name")) for c in node.named_children
+                                 if c.type in ("type_spec", "type_alias"))
+        if node.type in ("import_declaration", "var_declaration", "const_declaration"):
+            stack = list(node.named_children)
+            while stack:
+                spec = stack.pop()
+                if spec.type == "import_spec":
+                    imp = build_import(spec)
+                    package_name = imp.alias or imp.path.rsplit("/", 1)[-1]
+                    import_names.add(package_name)
+                elif spec.type in ("var_spec", "const_spec"):
+                    package_values.update(declaration_names(spec))
+                else:
+                    stack.extend(spec.named_children)
 
     for child in tree.root_node.children:
         t = child.type

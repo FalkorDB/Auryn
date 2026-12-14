@@ -23,7 +23,7 @@ import uuid
 from collections import defaultdict
 from dataclasses import dataclass
 
-from auryn.core.graph_client import SHARED_NODE_LABEL, GraphWriter
+from auryn.core.graph_client import SHARED_NODE_LABEL, GraphWriter, ro_rows_chunked, write_chunked
 from auryn.core.graph_model import GraphNode
 
 logger = logging.getLogger(__name__)
@@ -181,11 +181,13 @@ def _canonical_rows(writer: GraphWriter, keys, present, meta: dict) -> dict[str,
     if not keys:
         return found
     for label in present:
-        rows = writer.ro_query(
+        rows = ro_rows_chunked(
+            writer,
             f"MATCH (n:{label}) WHERE n.linkage_key IN $ls "
             "RETURN n.linkage_key, n.id, n.resolved, n.defined, n.origin, n.qualified_name, n.decorators",
             {"ls": keys},
-        ).result_set
+            "ls",
+        )
         for row in rows:
             link, nid, resolved, defined, origin, qname, decorators = _padded(row, 7)
             if resolved is not False and defined is not False:
@@ -201,11 +203,13 @@ def _reexport_tables(writer: GraphWriter, pkgkeys) -> dict[str, str]:
     pkgkeys = sorted(set(pkgkeys))
     if not pkgkeys:
         return table
-    rows = writer.ro_query(
+    rows = ro_rows_chunked(
+        writer,
         "MATCH (p:Package) WHERE p.linkage_key IN $pk AND p.reexports IS NOT NULL "
         "RETURN p.linkage_key, p.reexports",
         {"pk": pkgkeys},
-    ).result_set
+        "pk",
+    )
     for row in rows:
         pk, entries = _padded(row, 2)
         if isinstance(entries, (list, tuple)):
@@ -315,10 +319,12 @@ def _revalidate_alias_edges(writer: GraphWriter, real_linkages, present) -> None
     # Only packages some healed edge's re-export chain passed through (`_alias_used`, set when the
     # edge was healed) can invalidate one, so an ingest that touches none of them never pays for the
     # scan of alias-healed CALLS edges below.
-    touched = {str(r[0]) for r in writer.ro_query(
+    touched = {str(r[0]) for r in ro_rows_chunked(
+        writer,
         "MATCH (p:Package) WHERE p.linkage_key IN $ls AND p._alias_used = true RETURN p.linkage_key",
         {"ls": sorted(pkg_keys)},
-    ).result_set}
+        "ls",
+    )}
     if not touched:
         return
     rows = writer.ro_query(
@@ -342,8 +348,8 @@ def _revalidate_alias_edges(writer: GraphWriter, real_linkages, present) -> None
     exact = _canonical_rows(writer, aliases, present, meta)
     via = _alias_candidates(writer, [a for a in aliases if not exact.get(a)], present, meta)
     used = sorted({pk for a, (_, chain) in via.items() for pk in (a.rsplit("::", 1)[0], *chain)})
-    if used:
-        writer.query("MATCH (p:Package) WHERE p.linkage_key IN $pk SET p._alias_used = true", {"pk": used})
+    write_chunked(writer, "MATCH (p:Package) WHERE p.linkage_key IN $pk SET p._alias_used = true",
+                  {"pk": used}, "pk")
     for caller, target, label, alias, mixed, lines, alias_lines in stale:
         if exact.get(alias):
             rows_now, pkgs_now, still_alias = exact[alias], [], False
@@ -447,11 +453,13 @@ def reconcile_linkages(writer: GraphWriter, real_linkages, placeholder_ids) -> R
     meta: dict[str, tuple[object, object]] = {}  # node id -> (qualified_name, decorators)
     present = _present(writer, LINKABLE_LABELS)
     for label in present:
-        rows = writer.ro_query(
+        rows = ro_rows_chunked(
+            writer,
             f"MATCH (n:{label}) WHERE n.linkage_key IN $ls "
             "RETURN n.linkage_key, n.id, n.resolved, n.defined, n.origin, n.qualified_name, n.decorators",
             {"ls": linkages},
-        ).result_set
+            "ls",
+        )
         for row in rows:
             link, nid, resolved, defined, origin, qname, decorators = _padded(row, 7)
             by_link.setdefault(str(link), []).append((str(nid), resolved, defined, origin))
@@ -550,12 +558,14 @@ def reconcile_linkages(writer: GraphWriter, real_linkages, placeholder_ids) -> R
     canonical_set = set(canonical_links)
     discovered: dict[str, str] = {}  # placeholder linkage_key -> one placeholder node id, by matched def name
     for label in present if def_names else ():
-        rows = writer.ro_query(
+        rows = ro_rows_chunked(
+            writer,
             f"MATCH (n:{label}) WHERE n.name IN $names AND n.linkage_key IS NOT NULL "
             "AND coalesce(n.resolved, true) = false "  # placeholders only (a real def is never a B-candidate)
             "RETURN n.linkage_key, n.id, n.origin",
             {"names": def_names},
-        ).result_set
+            "names",
+        )
         for link, nid, origin in rows:
             link, nid = str(link), str(nid)
             if link in this_ingest or link in canonical_set:
@@ -572,11 +582,13 @@ def reconcile_linkages(writer: GraphWriter, real_linkages, placeholder_ids) -> R
     if discovered:
         groups: dict[str, list[tuple[str, object, object, object]]] = defaultdict(list)
         for label in present:
-            rows = writer.ro_query(
+            rows = ro_rows_chunked(
+                writer,
                 f"MATCH (n:{label}) WHERE n.linkage_key IN $ls "
                 "RETURN n.linkage_key, n.id, n.resolved, n.defined, n.origin",
                 {"ls": list(discovered)},
-            ).result_set
+                "ls",
+            )
             for link, nid, resolved, defined, origin in rows:
                 groups[str(link)].append((str(nid), resolved, defined, origin))
         for link, nid in discovered.items():
@@ -600,12 +612,14 @@ def reconcile_linkages(writer: GraphWriter, real_linkages, placeholder_ids) -> R
         wanted = sorted({p[2] for _, p in ph_parsed if p is not None and p[0] in _FILE_PATH_KEYED_LANGS})
         cands_by_name: dict[str, list[tuple[str, str]]] = defaultdict(list)  # name -> [(linkage_key, node id)]
         for label in present if wanted else ():
-            rows = writer.ro_query(
+            rows = ro_rows_chunked(
+                writer,
                 f"MATCH (n:{label}) WHERE n.name IN $names AND n.linkage_key IS NOT NULL "
                 "AND coalesce(n.resolved, true) <> false AND coalesce(n.defined, true) <> false "
                 "RETURN n.name, n.linkage_key, n.id",
                 {"names": wanted},
-            ).result_set
+                "names",
+            )
             for nm, link, nid in rows:
                 cands_by_name[str(nm)].append((str(link), str(nid)))
         still_unresolved: list[str] = []

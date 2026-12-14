@@ -24,6 +24,7 @@ Go-specific choices (deliberate deviations from Java):
 from __future__ import annotations
 
 _KIND_SLUG = {"Struct": "struct", "Interface": "interface", "TypeAlias": "type"}
+TYPE_KINDS = tuple(_KIND_SLUG)  # every RawType.kind a type id can carry
 
 
 def project_id(project_name: str) -> str:
