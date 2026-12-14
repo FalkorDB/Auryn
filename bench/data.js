@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797260231890,
+  "lastUpdate": 1797260591133,
   "repoUrl": "https://github.com/FalkorDB/Auryn",
   "entries": {
     "Auryn benchmarks": [
@@ -19032,6 +19032,255 @@ window.BENCHMARK_DATA = {
           {
             "name": "Hook startup — Wall time (not gated)",
             "value": 0.2137,
+            "unit": "s"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "galshubeli93@gmail.com",
+            "name": "Gal Shubeli",
+            "username": "galshubeli"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "8d19f26a0dd3ae01c56d87f56d29bc383a2079a0",
+          "message": "fix(go): a method call into another module of the same repo gets its CALLS edge (#978) (#994)\n\n* fix(go): a method call into another module of the same repo gets its CALLS edge (#978)\n\nscip-go indexes each Go module on its own, so a call from one module into a sibling module of the\nsame repo (a go.work workspace; Kubernetes' main module calling staging/src/k8s.io/*) is external in\nthe caller's index. A plain function call kept its fast edge, but a method call the fast pass cannot\nsee (`pod.ObjectMeta.SetAnnotations()`, `f().M()`) got no edge at all.\n\nWith more than one module, the deep pass now first collects what every index defines (a\ndefinition-only pass), then resolves each module's references against the other modules'\ndefinitions (`foreign_defs`, matched without the version field scip-go writes differently per\nmodule). A symbol two modules both define stays unresolved. One module -> unchanged.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(go): PR #994 review -- one parse per module, unpinned symbols resolve nowhere, changelog\n\n- Each module's index is resolved right after scip-go writes it, as before this PR, and keeps its\n  unresolved calls to project callable names (`pending_names`). `link_indexes` then resolves those\n  against the other modules' definitions. No index is held after its parse or parsed a second time\n  (the definition-only pass is gone).\n- A symbol any module defines but couldn't pin is left out of the cross-module definitions, so a\n  third module can't resolve it to another module's callable.\n- Tests: an IMPLEMENTS pair across modules, the unpinned-symbol rule, one parse per module.\n- CHANGELOG entry.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(go): PR #994 review -- keep fast edges of unresolved same-name calls, veto unlocated defs\n\n- link_indexes records pending calls that resolve in no module (DeepCalls.unlinked); the Go\n  module merge no longer retires a caller's fast name-edges for a name while one of its\n  same-named calls is still unresolved (e.g. into a module that failed to index) -- Naseem77.\n- A callable an index defines but no fast-pass location holds is exported with the unpinned\n  symbols, so another module's copy of the same version-free symbol isn't taken as the only\n  definition (CodeRabbit). Single-index behaviour is unchanged.\n- Narrow the pending_names docstring (external calls sharing a project name are kept too) and\n  qualify the Kubernetes figure in the CHANGELOG.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(go): PR #994 review -- an unlinked interface call keeps its fast edge; one edge per deep pair\n\n- link_indexes: a foreign interface-method term that resolves in no module is\n  recorded in `unlinked` like any unresolved pending call, so a same-named call\n  of the same caller that did resolve no longer retires the fast edge (Copilot).\n- Go deep overlay: a fast edge kept beside a deep edge for the same pair (e.g.\n  run -> b.Get kept because c.Get could not resolve) is emitted once, as the\n  deep edge; two writes of one key re-counted it as added on every sync\n  (CodeRabbit).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(go): PR #994 review -- a call to a same-line ambiguous def blocks fast-edge retirement\n\nIn a multi-module deep pass, a call whose def this index could not pin (two\nsame-named defs on one line) is recorded in `unlinked`, like a pending call\nno index resolved. A same-named call that links across modules no longer\nretires the fast edge the ambiguous call still needs (CodeRabbit).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\nCo-authored-by: Roi Lipman <roilipman@gmail.com>",
+          "timestamp": "2026-12-14T17:00:14+02:00",
+          "tree_id": "b0784dfce4f162f3c10d5ee9d1bae607de0a7197",
+          "url": "https://github.com/FalkorDB/Auryn/commit/8d19f26a0dd3ae01c56d87f56d29bc383a2079a0"
+        },
+        "date": 1797260590324,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Deep pass (SCIP) — DB read queries",
+            "value": 166,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB records read",
+            "value": 16334,
+            "unit": "records"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB items written",
+            "value": 717,
+            "unit": "items"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB write queries",
+            "value": 71,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — CPU instructions",
+            "value": 2365432588,
+            "unit": "instr"
+          },
+          {
+            "name": "Deep pass (SCIP) — Python peak memory",
+            "value": 3820052,
+            "unit": "bytes"
+          },
+          {
+            "name": "Deep pass (SCIP) — Wall time (not gated)",
+            "value": 2.0342,
+            "unit": "s"
+          },
+          {
+            "name": "Embeddings — DB read queries",
+            "value": 36,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — DB records read",
+            "value": 7473,
+            "unit": "records"
+          },
+          {
+            "name": "Embeddings — DB items written",
+            "value": 1069,
+            "unit": "items"
+          },
+          {
+            "name": "Embeddings — DB write queries",
+            "value": 109,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — CPU instructions",
+            "value": 339154546,
+            "unit": "instr"
+          },
+          {
+            "name": "Embeddings — Python peak memory",
+            "value": 3106916,
+            "unit": "bytes"
+          },
+          {
+            "name": "Embeddings — Wall time (not gated)",
+            "value": 0.4366,
+            "unit": "s"
+          },
+          {
+            "name": "Cold ingest — DB read queries",
+            "value": 286,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — DB records read",
+            "value": 24292,
+            "unit": "records"
+          },
+          {
+            "name": "Cold ingest — DB items written",
+            "value": 51425,
+            "unit": "items"
+          },
+          {
+            "name": "Cold ingest — DB write queries",
+            "value": 309,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — CPU instructions",
+            "value": 6725317326,
+            "unit": "instr"
+          },
+          {
+            "name": "Cold ingest — Python peak memory",
+            "value": 23832579,
+            "unit": "bytes"
+          },
+          {
+            "name": "Cold ingest — Wall time (not gated)",
+            "value": 5.6828,
+            "unit": "s"
+          },
+          {
+            "name": "Agent queries (MCP) — Answer size",
+            "value": 109205,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — DB read queries",
+            "value": 189,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — DB records read",
+            "value": 48958,
+            "unit": "records"
+          },
+          {
+            "name": "Agent queries (MCP) — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "Agent queries (MCP) — DB write queries",
+            "value": 0,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — CPU instructions",
+            "value": 518398296,
+            "unit": "instr"
+          },
+          {
+            "name": "Agent queries (MCP) — Python peak memory",
+            "value": 4126879,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — Wall time (not gated)",
+            "value": 0.6759,
+            "unit": "s"
+          },
+          {
+            "name": "One-commit resync — DB read queries",
+            "value": 195,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — DB records read",
+            "value": 28298,
+            "unit": "records"
+          },
+          {
+            "name": "One-commit resync — DB items written",
+            "value": 73,
+            "unit": "items"
+          },
+          {
+            "name": "One-commit resync — DB write queries",
+            "value": 81,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — CPU instructions",
+            "value": 1831892433,
+            "unit": "instr"
+          },
+          {
+            "name": "One-commit resync — Python peak memory",
+            "value": 3440104,
+            "unit": "bytes"
+          },
+          {
+            "name": "One-commit resync — Wall time (not gated)",
+            "value": 1.5137,
+            "unit": "s"
+          },
+          {
+            "name": "No-op resync — DB read queries",
+            "value": 31,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — DB records read",
+            "value": 65,
+            "unit": "records"
+          },
+          {
+            "name": "No-op resync — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "No-op resync — DB write queries",
+            "value": 1,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — CPU instructions",
+            "value": 785461268,
+            "unit": "instr"
+          },
+          {
+            "name": "No-op resync — Python peak memory",
+            "value": 223387,
+            "unit": "bytes"
+          },
+          {
+            "name": "No-op resync — Wall time (not gated)",
+            "value": 0.1582,
+            "unit": "s"
+          },
+          {
+            "name": "Hook startup — CPU instructions",
+            "value": 990259198,
+            "unit": "instr"
+          },
+          {
+            "name": "Hook startup — Wall time (not gated)",
+            "value": 0.3047,
             "unit": "s"
           }
         ]
