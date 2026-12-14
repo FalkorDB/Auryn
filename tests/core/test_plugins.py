@@ -139,7 +139,7 @@ def test_install_command_pip_fallback_targets_sys_executable(monkeypatch):
     # no uv: fall back to the interpreter's own pip, which always targets the running interpreter.
     monkeypatch.setattr(plugins.shutil, "which", lambda name: None)
     cmd = plugins._install_command("pkg")
-    assert cmd == [plugins.sys.executable, "-m", "pip", "install", "pkg"]
+    assert cmd == [plugins.sys.executable, "-P", "-m", "pip", "install", "pkg"]
 
 
 class _FakePip:

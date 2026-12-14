@@ -2,8 +2,8 @@
 grammar handling: package clause, imports (incl. aliased), struct fields + embedding (anonymous
 fields, incl. `*T`), interface method specs + embedded interfaces, functions (return types,
 params, multi-name params, variadic), methods with pointer/value receivers, type aliases and
-named types, consts (single + block), and call/construction extraction (bare, selector with
-receiver, `new(T)`, composite literals)."""
+named types, consts (single + block), typed package-level vars, and call/construction extraction
+(bare, selector with receiver, `new(T)`, composite literals)."""
 
 from __future__ import annotations
 
@@ -155,6 +155,27 @@ def test_consts_single_and_block():
     consts = {c.name: c.value for c in rf.consts}
     assert set(consts) == {"MaxItems", "A", "B"}
     assert consts["MaxItems"] == "100"
+
+
+def test_typed_package_vars_single_and_block():
+    rf = _parse(
+        """
+        package p
+        var client *http.Client
+        var a, b Store = Store{}, Store{}
+        var (
+            nc *nats.Conn
+            count = 3
+        )
+        var w = kafka.NewWriter()
+        var _ io.Reader = (*Store)(nil)
+        func f() { var local *http.Client; _ = local }
+        """
+    )
+    # Only names with a WRITTEN type: `count`/`w` have none, `_` is blank, `local` is not package-level.
+    assert {v.name: v.type for v in rf.vars} == {
+        "client": "*http.Client", "a": "Store", "b": "Store", "nc": "*nats.Conn",
+    }
 
 
 def test_call_and_construction_extraction():
@@ -339,3 +360,72 @@ def test_receive_and_type_switch_bindings_shadow_a_generic_callee():
     run = next(f for f in rf.functions if f.name == "run")
     assert [c.name for c in run.calls] == []
     assert run.call_sites == []
+
+
+def test_generic_call_survives_later_or_sibling_block_shadowing():
+    # #1003: lexical value bindings only shadow after their declaration and within their own scope.
+    rf = _parse("""
+        package p
+        func F[T any]() {}
+        func G[T any]() {}
+        type T int
+        func before_and_after() {
+            F[T]()
+            F := []func(){}
+            F[T]()
+        }
+        func sibling_blocks(cond bool) {
+            if cond {
+                F := []func(){}
+                F[T]()
+            }
+            F[T]()
+            _ = func(G []func()) {
+                G[T]()
+            }
+            G[T]()
+        }
+        func rhs_before_bind() {
+            F := F[T]()
+            _ = F
+        }
+    """)
+    by_name = {f.name: f for f in rf.functions}
+
+    ba = by_name["before_and_after"]
+    assert [(c.name, c.lines) for c in ba.calls] == [("F", [7])]
+    assert ba.call_sites == [("F", 7)]
+
+    sb = by_name["sibling_blocks"]
+    assert {(c.name, tuple(c.lines)) for c in sb.calls} == {("F", (16,)), ("G", (20,))}
+    assert set(sb.call_sites) == {("F", 16), ("G", 20)}
+
+    rb = by_name["rhs_before_bind"]
+    assert [(c.name, c.lines) for c in rb.calls] == [("F", [23])]
+    assert rb.call_sites == [("F", 23)]
+
+
+
+def test_calls_in_an_assigned_range_or_receive_target_are_kept():
+    # A `=` range/receive assigns into an existing expression, which can itself call: `idx()` runs.
+    rf = _parse("""
+        package p
+        func idx() int { return 0 }
+        func run(a []int, xs []int, ch chan int) {
+            for a[idx()] = range xs {}
+            select {
+            case a[idx()] = <-ch:
+            }
+        }
+    """)
+    run = next(f for f in rf.functions if f.name == "run")
+    assert [(c.name, c.lines) for c in run.calls] == [("idx", [5, 7])]
+
+
+def test_a_very_deep_expression_does_not_hit_the_recursion_limit():
+    # The body walk keeps its own stack: a generated 3,000-term sum nests deeper than Python's
+    # default recursion limit, and the call after it must still be found.
+    terms = " + ".join(["1"] * 3000)
+    rf = _parse(f"package p\nfunc g() int {{ return 0 }}\nfunc f() int {{\n_ = {terms}\nreturn g()\n}}\n")
+    f = next(fn for fn in rf.functions if fn.name == "f")
+    assert [(c.name, c.lines) for c in f.calls] == [("g", [5])]

@@ -8,6 +8,8 @@ tool actually being available."""
 
 from __future__ import annotations
 
+import dataclasses
+
 import subprocess
 from pathlib import Path
 
@@ -71,6 +73,112 @@ def test_symbol_helpers_handle_overload_disambiguators():
     assert _simple_name("scip-java maven . . minimized/Methods#`<init>`().") == "<init>"
     assert not _is_callable_symbol("scip-java maven . . minimized/Methods#field.")   # a term, not a call
     assert not _is_callable_symbol("rust-analyzer cargo c 1.0 via_dyn().(x)")        # a parameter
+
+
+# Fixture fixtures/tsns_src (indexed with `scip-typescript index` into fixtures/tsns.scip).
+def _tsns():
+    src = _FIX / "tsns_src" / "src"
+    return [parse_source((src / f).read_bytes(), f"src/{f}") for f in ("a.ts", "b.ts")]
+
+
+def _short(i):
+    return i.rsplit("/", 1)[-1]
+
+
+def test_super_calls_reach_the_base_class():
+    # `super(2)` -> Base's constructor; `super.m()` -> Base.m (not Child.m itself).
+    calls = {(_short(e.from_key["id"]), _short(e.to_key["id"]))
+             for e in resolution.resolve(_tsns(), project_id("p"))
+             if type(e).__name__ == "GraphEdge" and e.rel_type == "CALLS"}
+    assert ("a.ts.class.Child.method.constructor()", "a.ts.class.Base.method.constructor(n)") in calls
+    assert ("a.ts.class.Child.method.m()", "a.ts.class.Base.method.m()") in calls
+    assert ("a.ts.class.Child.method.m()", "a.ts.class.Child.method.m()") not in calls
+
+
+def test_deep_pass_keeps_the_super_edge():
+    # scip-typescript records no occurrence for `super(...)`, so the fast edge is the only one the call gets:
+    # the overlay must keep it, even though Child's constructor also makes a deep-resolved constructor call
+    # (`new Other()`).
+    from auryn.core.deep_sync import should_drop_name_edge
+
+    files = _tsns()
+    locs = resolution.callable_locations(files, project_id("p"))
+    deep = resolve_calls((_FIX / "tsns.scip").read_bytes(), locs, require_call_site=True, emit_self_calls=True)
+    loc_by_id = {loc.id: loc for loc in locs}
+    edge = next((e for e in resolution.resolve(files, project_id("p"))
+                 if type(e).__name__ == "GraphEdge" and e.rel_type == "CALLS"
+                 and _short(e.to_key["id"]) == "a.ts.class.Base.method.constructor(n)"), None)
+    assert edge is not None and _short(edge.from_key["id"]) == "a.ts.class.Child.method.constructor()"
+    # Make the overlay's coverage guard live for this caller (deep analyzed Child's constructor), so the
+    # assertion tests the keep rule, not an uncovered caller: `super(...)` must still not be dropped.
+    deep = dataclasses.replace(deep, covered_ids=deep.covered_ids | {edge.from_key["id"]})
+    assert edge.from_key["id"] in deep.covered_ids
+    # deep identified `new Other()` in the same constructor as a `constructor` call (#995), so the by-name rule
+    # alone would drop it; the fast pass flags it deep-blind and the overlay keeps it.
+    assert edge.properties.get("_deep_blind") is True
+    assert not should_drop_name_edge(edge, deep, loc_by_id)
+    assert should_drop_name_edge(dataclasses.replace(edge, properties={**edge.properties, "_deep_blind": None}),
+                                 deep, loc_by_id)
+    # `super.m()` is not blind: scip-typescript records it, so its deep edge replaces the fast one.
+    m_edge = next(e for e in resolution.resolve(files, project_id("p"))
+                  if type(e).__name__ == "GraphEdge" and e.rel_type == "CALLS"
+                  and _short(e.to_key["id"]) == "a.ts.class.Base.method.m()")
+    assert "_deep_blind" not in m_edge.properties
+
+
+def test_namespace_members_are_callables_the_deep_pass_resolves():
+    # `export namespace Ev { export function signal() }` -- VS Code's `Event.any`, `ThemeIcon.asClassName`.
+    # Each member (nested namespaces and `const f = () =>` included) is a Function, and the deep pass
+    # resolves `Ev.signal(...)` / `Ev.Inner.deep()` to it. (`Ev.twice(1)` gets no deep edge: SCIP names a
+    # `const` arrow as a term, not a callable -- the same as for a top-level one.)
+    files = _tsns()
+    a = files[0]
+    assert {f.name for f in a.functions} == {"signal", "helper", "twice", "deep"}
+    assert not a.module_calls  # the members' bodies belong to the members, not to module-scope code
+    locs = resolution.callable_locations(files, project_id("p"))
+    deep = resolve_calls((_FIX / "tsns.scip").read_bytes(), locs, require_call_site=True, emit_self_calls=True)
+    pairs = {(_short(e.from_key["id"]), _short(e.to_key["id"])) for e in deep.edges}
+    # ids carry the namespace path (`Ev.Inner.deep`); `name` stays simple, which is what the SCIP join matches
+    assert {f.namespace for f in a.functions if f.name == "deep"} == {"Ev.Inner"}
+    assert {("b.ts.func.use()", "a.ts.func.Ev.signal(x)"), ("b.ts.func.use()", "a.ts.func.Ev.Inner.deep()"),
+            ("a.ts.func.Ev.signal(x)", "a.ts.func.Ev.helper(x)"),
+            ("a.ts.func.Ev.Inner.deep()", "a.ts.func.Ev.signal(x)"),
+            ("a.ts.func.Ev.twice(x)", "a.ts.func.Ev.signal(x)")} <= pairs
+
+
+def test_new_expression_resolves_to_the_constructor():
+    # scip-typescript names a constructor `<constructor>` and points `new Foo(1)` at it; the fast pass names
+    # the method `constructor`. The two must match, else the call counts as external and gets no deep edge.
+    # `new Bar()` (no explicit constructor) checks that an implicit constructor is not counted either. Fixture: fixtures/tsctor_src, indexed with `scip-typescript index` into fixtures/tsctor.scip.
+    src = _FIX / "tsctor_src" / "src"
+    files = [parse_source((src / f).read_bytes(), f"src/{f}") for f in ("a.ts", "b.ts")]
+    locs = resolution.callable_locations(files, project_id("p"))
+    deep = resolve_calls((_FIX / "tsctor.scip").read_bytes(), locs, require_call_site=True, emit_self_calls=True)
+    pairs = {(e.from_key["id"].rsplit("/", 1)[-1], e.to_key["id"].rsplit("/", 1)[-1]) for e in deep.edges}
+    assert ("b.ts.func.make()", "a.ts.class.Foo.method.constructor(x)") in pairs
+    assert ("b.ts.func.make()", "a.ts.class.Foo.method.m()") in pairs
+    assert deep.metrics["external"] == 0  # `new Bar()` has no constructor: a type reference, not counted
+
+
+def test_overlay_retires_a_wrong_fast_constructor_guess():
+    # d.ts: `import {Real as Foo} from './c'; new Foo(2)`. The fast pass resolves `new Foo` by class name and
+    # guesses the unrelated project class Foo (a.ts); SCIP ties the call to Real's constructor. The overlay
+    # drops a fast edge by its TARGET's name (`constructor`), so the call site must report that name -- else
+    # the wrong guess survives beside the deep edge.
+    from auryn.core.deep_sync import is_name_calls_edge, should_drop_name_edge
+
+    src = _FIX / "tsctor_src" / "src"
+    files = [parse_source((src / f).read_bytes(), f"src/{f}") for f in ("a.ts", "b.ts", "c.ts", "d.ts")]
+    proj = project_id("p")
+    locs = resolution.callable_locations(files, proj)
+    deep = resolve_calls((_FIX / "tsctor.scip").read_bytes(), locs, require_call_site=True, emit_self_calls=True)
+    tail = lambda e: (e.from_key["id"].rsplit("/", 1)[-1], e.to_key["id"].rsplit("/", 1)[-1])  # noqa: E731
+    assert ("d.ts.func.build()", "c.ts.class.Real.method.constructor(n)") in {tail(e) for e in deep.edges}
+    loc_by_id = {loc.id: loc for loc in locs}
+    fast = [it for it in resolution.resolve(files, proj) if is_name_calls_edge(it)]
+    kept = {tail(e) for e in fast if not should_drop_name_edge(e, deep, loc_by_id)}
+    assert not any(frm == "d.ts.func.build()" for frm, _ in kept), kept  # the wrong a.ts Foo guess is retired
+    assert ("b.ts.func.make()", "a.ts.class.Foo.method.constructor(x)") not in kept  # replaced by its deep edge
 
 
 # -- callable_locations parity (deep edges must land on the fast pass's node ids) ----------------

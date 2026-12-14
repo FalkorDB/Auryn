@@ -818,3 +818,20 @@ def test_ask_uses_a_class_named_as_a_place_to_pick_the_method(graph):
     )
     text = ask_mod.ask(graph, "who calls save in Store")
     assert text.startswith("callers of pkg.svc.Store.save"), text
+
+
+def test_trace_lists_the_tables_its_orm_models_map_to(graph):
+    """`ask`'s trace answer names the tables the closure's ORM models map to (Class -MAPS_TO-> Table),
+    on their own line: MAPS_TO says which table a model stands for, not whether it is read or written."""
+    graph.query(
+        """
+        CREATE (m:Module {id:'m', name:'svc', file_path:'svc.py'}),
+               (f:Function {id:'f', name:'place_order', qualified_name:'svc.place_order', line_start:3}),
+               (o:Class {id:'o', name:'Order', qualified_name:'models.Order', line_start:1}),
+               (t:Table {id:'sql://db/table/orders', name:'orders'})
+        CREATE (m)-[:HAS_FUNCTION]->(f), (f)-[:CALLS]->(o), (o)-[:MAPS_TO]->(t)
+        """
+    )
+    text = compact.trace(graph, "place_order")
+    assert "uses ORM models mapped to 1 table(s): orders" in text
+    assert "reads " not in text and "writes " not in text

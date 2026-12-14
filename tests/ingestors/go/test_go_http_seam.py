@@ -479,6 +479,46 @@ def test_non_routing_edit_stays_incremental():
     assert _forces_full(files, ["util.go"]) is False
 
 
+def test_forwarding_a_non_router_stays_incremental():
+    # Passing `ctx`, a string, a callback, a map of ints on to another function forwards no route prefix
+    files = {"engine.go": (
+        "package promql\nimport (\n  \"context\"\n)\n"
+        "func (e *Engine) Exec(ctx context.Context, q string, f func(int) error, m map[string][]int, "
+        "c <-chan error, xs ...[]byte) {\n"
+        "  trace.SpanFromContext(ctx)\n  run(q, f, m, c, xs)\n}\n"
+    )}
+    assert _forces_full(files, ["engine.go"]) is False
+    # `context` from another import path is not the standard library's
+    files["engine.go"] = files["engine.go"].replace('"context"', 'context "example.com/m/routes"')
+    assert _forces_full(files, ["engine.go"]) is True
+
+
+def test_forwarding_a_router_parameter_down_a_chain_forces_full_recompute():
+    # The middle of A -> B -> C: B passes its router parameter on; the prefix it carries comes from A.
+    files = {"mid.go": (
+        "package api\nfunc (a *API) mid(r *mux.Router) {\n  a.registerBoards(r)\n}\n"
+    )}
+    assert _forces_full(files, ["mid.go"]) is True
+
+
+def test_forwarding_any_parameter_not_clearly_a_non_router_forces_full_recompute():
+    # an alias of a router, a project struct, a pointer, `any`: not looked into, so a full recompute
+    # (the classification of project types was replaced by this conservative rule, CodeRabbit #1025)
+    for typ in ("Api", "*Options", "Labels", "any", "*int", "*testing.T"):
+        files = {"mid.go": f'package api\nimport "testing"\nfunc middle(r {typ}) {{\n  register(r)\n}}\n'}
+        assert _forces_full(files, ["mid.go"]) is True, typ
+
+
+def test_forwarding_a_reassigned_subrouter_forces_full_recompute():
+    # `r = root` drops r's mount from the parsed subrouters, but r still carries a router across
+    # files: a full recompute emits the helper's routes without the old prefix (CodeRabbit #1025)
+    files = {"api.go": (
+        "package api\nfunc setup(root *mux.Router) {\n"
+        "  r := root.PathPrefix(\"/old\").Subrouter()\n  r = root\n  register(r)\n}\n"
+    )}
+    assert _forces_full(files, ["api.go"]) is True
+
+
 def test_wrapper_with_leading_config_call_still_finds_the_handler():
     # `auth.Require(loadPolicy(), a.handleX)` -- first arg is a CALL that dead-ends; unwrap must keep
     # trying the remaining args and land on a.handleX rather than dropping the route (CodeRabbit #907).

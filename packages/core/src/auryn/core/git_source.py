@@ -26,6 +26,7 @@ import hashlib
 import logging
 import os
 import subprocess
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -138,19 +139,45 @@ def clean_git_env() -> dict:
     return env
 
 
+def _local_repo_root(repo_uri: str) -> Path | None:
+    """The repository at local path `repo_uri` (its top folder, or a bare repository's own), or
+    None when `repo_uri` is a URL or a folder that isn't the top of a repository."""
+    if not os.path.isdir(repo_uri):
+        return None
+    try:
+        repo = git.Repo(repo_uri)  # no parent search: a subfolder is not the repository
+    except (git.InvalidGitRepositoryError, git.NoSuchPathError):
+        return None
+    return Path(os.path.realpath(repo.working_tree_dir or repo.git_dir))
+
+
 class GitRepoCache:
-    """Wraps a bare local clone of `repo_uri`, cached under a path derived from
-    the URI itself (so no separate uri-to-path mapping needs to be persisted
-    anywhere)."""
+    """Reads a repository's commits: a local repository in place, from its own object store (a CI
+    checkout, a developer's clone -- no copy to keep in step); anything else through a bare local
+    clone, cached under a path derived from the URI itself (so no separate uri-to-path mapping
+    needs to be persisted anywhere)."""
 
     def __init__(self, repo_uri: str, cache_root: Path, file_filter: SourceFilter | None = None) -> None:
-        self._repo_uri = repo_uri
-        self._path = Path(cache_root) / hashlib.sha256(repo_uri.encode()).hexdigest()
+        local = _local_repo_root(repo_uri)
+        self._local = local is not None
+        if local is not None:
+            self._repo_uri = str(local)
+            self._path = local
+        else:
+            # A local path keys the cache by where it really is: "." (or a relative path) names a
+            # different folder from each working directory, and two must not share a clone.
+            if os.path.isdir(repo_uri):
+                repo_uri = os.path.realpath(repo_uri)
+            self._repo_uri = repo_uri
+            self._path = Path(cache_root) / hashlib.sha256(repo_uri.encode()).hexdigest()
         self._filter = file_filter or SourceFilter()
         self._blob_cache: dict[str, list[tuple[str, str]]] = {}  # sha -> all allowed (path, blob_sha)
 
     def fetch(self) -> None:
-        """Clones (first time) or fetches (otherwise) into the local bare cache."""
+        """Clones (first time) or fetches (otherwise) into the local bare cache. A local repository
+        is read in place: nothing to fetch."""
+        if self._local:
+            return
         if self._path.exists():
             repo = git.Repo(str(self._path))
             repo.remotes.origin.fetch()
@@ -179,7 +206,9 @@ class GitRepoCache:
         callers (the CLI, the viewer) don't need to know GitPython's exception
         types to handle "the user typed a ref that doesn't exist" gracefully."""
         repo = git.Repo(str(self._path))
-        target = ref or self.default_ref()
+        # a local repository: what is checked out -- also a detached HEAD (a CI checkout), which has
+        # no default branch to name
+        target = ref or ("HEAD" if self._local else self.default_ref())
         try:
             return repo.commit(target).hexsha
         except git.BadName as e:
@@ -273,8 +302,20 @@ class GitRepoCache:
         ]
 
     def read_blob(self, blob_sha: str) -> bytes:
-        repo = git.Repo(str(self._path))
-        return repo.odb.stream(bytes.fromhex(blob_sha)).read()
+        return self._reader().odb.stream(bytes.fromhex(blob_sha)).read()
+
+    def __getstate__(self) -> dict:  # a worker process gets the paths, not this process's readers
+        return {k: v for k, v in self.__dict__.items() if k != "_readers"}
+
+    def _reader(self) -> git.Repo:
+        """This thread's Repo, kept for the object reads. A new Repo per read starts a new
+        `git cat-file` process each time (~16 ms: 19.7 s of a 28 s Prometheus sync); one Repo per
+        thread, because its persistent cat-file process isn't safe to share."""
+        local = self.__dict__.setdefault("_readers", threading.local())
+        repo = getattr(local, "repo", None)
+        if repo is None:
+            repo = local.repo = git.Repo(str(self._path))
+        return repo
 
     def diff_changed_files(self, old_sha: str, new_sha: str, suffix: str) -> dict:
         """What changed between two commits, restricted to `suffix` files, as
@@ -329,7 +370,22 @@ class GitRepoCache:
         dest = Path(dest_dir)
         dest.mkdir(parents=True, exist_ok=True)
         env = {**clean_git_env(), "GIT_INDEX_FILE": str(dest.parent / f"{dest.name}.index")}
-        cmd = ["git", f"--git-dir={self._path}", f"--work-tree={dest}", "read-tree", "--reset", "-u", sha]
+        git_dir = git.Repo(str(self._path)).git_dir  # the bare cache itself, or a local repository's .git
+        # The whole tree, whatever sparse checkout the user's own repository is set to (its config is
+        # shared here). An index a sparse checkout once wrote marks the files it skipped: the marks
+        # are cleared, so read-tree writes those files too, and the index is kept -- it knows which
+        # files the last checkout wrote, so the ones the new tree drops are deleted.
+        git_cmd = ["git", "-c", "core.sparseCheckout=false", f"--git-dir={git_dir}", f"--work-tree={dest}"]
+        index = Path(env["GIT_INDEX_FILE"])
+        if index.exists():
+            flags = subprocess.run(git_cmd + ["ls-files", "-t", "-z"], env=env, capture_output=True, check=False)
+            if flags.returncode != 0:  # unreadable: nothing in it to keep
+                index.unlink()
+            skipped = [e[2:] for e in flags.stdout.split(b"\0") if e.startswith(b"S ")]
+            if skipped:
+                subprocess.run(git_cmd + ["update-index", "--no-skip-worktree", "-z", "--stdin"], env=env,
+                               input=b"\0".join(skipped) + b"\0", capture_output=True, check=False)
+        cmd = git_cmd + ["read-tree", "--reset", "-u", sha]
         run = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
         if run.returncode != 0:
             raise git.GitCommandError(cmd, run.returncode, run.stderr, run.stdout)
