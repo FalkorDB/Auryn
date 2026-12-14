@@ -129,20 +129,10 @@ def _rust_satisfied_linkage_keys(raws) -> set[str]:  # unused (spec sets satisfi
 
 def _rust_type_defs(raw, proj_id: str) -> list[tuple[str, str, str]]:
     """(type_id, kind, name) of every type (aliases included) the file defines, nested modules too --
-    the SAME ids the emitter computes (the file's scope root is its crate, keyed from the path alone)."""
-    out: list[tuple[str, str, str]] = []
-
-    def walk(scope, scope_id: str, root_id: str, dotted: str) -> None:
-        for rt in getattr(scope, "types", []):
-            out.append((ids.type_id(scope_id, rt.kind, rt.name, rt.type_parameters), rt.kind, rt.name))
-        for m in getattr(scope, "modules", []):
-            child = f"{dotted}.{m.name}" if dotted else m.name
-            walk(m, ids.module_id(root_id, child), root_id, child)
-
-    ct = cargo.crate_target_for_path(raw.path)
-    cid = ids.crate_id(proj_id, ct.package_dir, ct.kind, ct.name)
-    walk(raw, cid, cid, "")
-    return out
+    the SAME ids the emitter computes (`resolution.iter_scopes`: its crate plus its file-module path)."""
+    return [(ids.type_id(sid, rt.kind, rt.name, rt.type_parameters), rt.kind, rt.name)
+            for scope, sid, _ in resolution.iter_scopes(raw, _crate_id_of(raw, proj_id))
+            for rt in getattr(scope, "types", [])]
 
 
 def _rust_module_names(raw) -> set[str]:
@@ -172,19 +162,10 @@ def _rust_function_defs(raw, proj_id: str) -> list[tuple[str, str, str]]:
     """(function_id, name, crate name) of every free function the file defines, nested modules too -- the
     SAME ids the emitter computes. The crate name is the one a crate-qualified call matches (resolution
     `_scope_parts`)."""
-    out: list[tuple[str, str, str]] = []
-    ct = cargo.crate_target_for_path(raw.path)
-    cid = ids.crate_id(proj_id, ct.package_dir, ct.kind, ct.name)
-    crate = ct.name.lower()
-    stack = [(raw, cid, "")]
-    while stack:
-        scope, scope_id, dotted = stack.pop()
-        for fn in getattr(scope, "functions", []):
-            out.append((ids.function_id(scope_id, fn.name, [p.type for p in fn.parameters]), fn.name, crate))
-        for m in getattr(scope, "modules", []):
-            child = f"{dotted}.{m.name}" if dotted else m.name
-            stack.append((m, ids.module_id(cid, child), child))
-    return out
+    crate = cargo.crate_target_for_path(raw.path).name.lower()
+    return [(ids.function_id(sid, fn.name, [p.type for p in fn.parameters]), fn.name, crate)
+            for scope, sid, _ in resolution.iter_scopes(raw, _crate_id_of(raw, proj_id))
+            for fn in getattr(scope, "functions", [])]
 
 
 def _path_ref_caller_files(writer: GraphWriter, proj_id: str, emit_raws, touched_fids,
@@ -481,6 +462,88 @@ def _unknown_receiver_caller_files(writer: GraphWriter, proj_id: str, emit_raws,
     return out
 
 
+def _same_name_rebind_files(writer: GraphWriter, proj_id: str, emit_raws) -> set[str]:
+    """Files whose name-bound edges a NEW definition can re-decide while it shares its name with an
+    existing one (#860). A reference resolves by name and, among same-named candidates, by the module the
+    referrer reads (resolution `_lexical_scopes`) -- else by id order. So a new `helper` / `Cfg` in another
+    module can take an untouched referrer from the same-named item it is bound to: one that imports the new
+    module, reads it through a glob, or knew no better than id order. No id it pointed at goes away, so
+    the reverse-dependency closure misses it. Pull every file bound to a same-named item: the callers of
+    a same-named free function; the referrers (DEPENDS_ON -- a field's through its type), implementers,
+    sub-traits and IMPLEMENTS authors of a same-named type, the impl files that attach methods to it, and
+    its methods' callers. The graph is still the pre-edit one here."""
+    lo, hi = proj_id + "/", proj_id + "/" + chr(0xFFFF)
+    type_defs = {tid: name for raw in emit_raws for tid, _, name in _rust_type_defs(raw, proj_id)}
+    fn_defs = {fid: name for raw in emit_raws for fid, name, _ in _rust_function_defs(raw, proj_id)}
+    if not type_defs and not fn_defs:
+        return set()
+    existing = {str(i) for (i,) in ro_rows_chunked(  # repo-sized on a big change (#975)
+        writer, f"MATCH (n:{SHARED_NODE_LABEL}) WHERE n.id IN $ids RETURN n.id",
+        {"ids": sorted(type_defs.keys() | fn_defs.keys())}, "ids")}
+    type_names = sorted({n for i, n in type_defs.items() if i not in existing})
+    fn_names = sorted({n for i, n in fn_defs.items() if i not in existing})
+    # Every list here is as long as the change, so each read is sliced by name (#975). A new id is by
+    # definition absent from this pre-edit graph, so every same-named node found is an existing one.
+    out: set[str] = set()
+    if fn_names:
+        out |= {str(f) for (f,) in ro_rows_chunked(
+            writer, "MATCH (fn:Function) WHERE fn.id >= $lo AND fn.id < $hi AND fn.name IN $names "
+            "MATCH (x)-[:CALLS]->(fn) MATCH (f:File)-[:DEFINES]->(x) RETURN DISTINCT f.id",
+            {"lo": lo, "hi": hi, "names": fn_names}, "names")}
+    if type_names:
+        same = ("MATCH (t) WHERE (t:Struct OR t:Enum OR t:Interface OR t:TypeAlias) AND t.id >= $lo "
+                "AND t.id < $hi AND t.name IN $names ")
+        for tail in (
+            "MATCH (x)-[:DEPENDS_ON|EXTENDS]->(t) MATCH (f:File)-[:DEFINES]->(x) RETURN DISTINCT f.id",
+            "MATCH (o)-[:HAS_FIELD]->(:Field)-[:DEPENDS_ON]->(t) MATCH (f:File)-[:DEFINES]->(o) RETURN DISTINCT f.id",
+            "MATCH (t)-[:HAS_METHOD]->(m) MATCH (f:File)-[:DEFINES]->(m) RETURN DISTINCT f.id",
+            "MATCH (t)-[:HAS_METHOD]->(m)<-[:CALLS]-(x) MATCH (f:File)-[:DEFINES]->(x) RETURN DISTINCT f.id",
+            "MATCH (t)-[r:IMPLEMENTS]-() WHERE r._src_file IS NOT NULL RETURN DISTINCT r._src_file",
+        ):
+            out |= {str(f) for (f,) in ro_rows_chunked(
+                writer, same + tail, {"lo": lo, "hi": hi, "names": type_names}, "names")}
+    return out
+
+
+def _path_module_caller_files(writer: GraphWriter, proj_id: str, emit_raws, touched_fids) -> set[str]:
+    """Files whose references through a `#[path]` module an edit re-decides (#860): `logical::f()` under
+    `#[path = "actual.rs"] mod logical;` reads `actual`'s items (resolution `path_module_aliases`). When a
+    touched file adds, drops or retargets such a declaration, no id the reference reached need go away:
+    pull the callers whose resolution refs name the module, and every referrer of an item in the module
+    the declaration loaded before or loads now. The graph is still the pre-edit one here."""
+    before = {(str(declared), str(target)) for _fid, pairs in ro_rows_chunked(
+        writer, "MATCH (f:File) WHERE f.id IN $fids AND f._path_modules IS NOT NULL RETURN f.id, f._path_modules",
+        {"fids": list(touched_fids)}, "fids") for declared, target in (str(p).split("\t", 1) for p in pairs)}
+    after = {pair for raw in emit_raws for pair in resolution.path_module_aliases(raw, proj_id)}
+    changed = before ^ after
+    if not changed:
+        return set()
+    # A path call records the module it leads with (`logical::f()`) and the function it names (also for
+    # `crate::logical::f()`): the declared modules' names, and the free functions of every loaded module.
+    names = {resolution._scope_parts(declared)[2][-1] for declared, _ in changed
+             if resolution._scope_parts(declared)[2]}
+    targets = sorted({t for _, t in changed})
+    out: set[str] = set()
+    for target in targets:
+        bounds = {"lo": target + ".", "hi": target + "." + chr(0xFFFF)}
+        names |= {str(n) for (n,) in writer.ro_query(
+            "MATCH (fn:Function) WHERE fn.id >= $lo AND fn.id < $hi RETURN DISTINCT fn.name", bounds).result_set}
+        # Its referrers: a definition's file through DEFINES; a field's through its owner (fields have no
+        # DEFINES edge); an impl's through the file stamped on IMPLEMENTS (a methodless impl defines nothing)
+        # or, for an inherent impl, through the files defining its methods (`impl logical::X { fn f }`).
+        for tail in (
+            "MATCH (x)-[:CALLS|DEPENDS_ON|IMPLEMENTS|EXTENDS]->(t) MATCH (f:File)-[:DEFINES]->(x) RETURN DISTINCT f.id",
+            "MATCH (o)-[:HAS_FIELD]->(:Field)-[:DEPENDS_ON]->(t) MATCH (f:File)-[:DEFINES]->(o) RETURN DISTINCT f.id",
+            "MATCH (t)-[:HAS_METHOD]->(m) MATCH (f:File)-[:DEFINES]->(m) RETURN DISTINCT f.id",
+            "MATCH (t)-[r:IMPLEMENTS]-() WHERE r._src_file IS NOT NULL RETURN DISTINCT r._src_file",
+        ):
+            out |= {str(f) for (f,) in writer.ro_query(
+                "MATCH (t) WHERE t.id >= $lo AND t.id < $hi " + tail, bounds).result_set}
+    names |= {fid_name for raw in emit_raws for fid, fid_name, _ in _rust_function_defs(raw, proj_id)
+              if any(fid.startswith(t + ".") for t in targets)}
+    return out | resolution_ref_caller_files(writer, proj_id, names)
+
+
 def _rust_displaced_caller_files(writer: GraphWriter, proj_id: str, emit_raws, removed_file_ids=()) -> set[str]:
     """Files whose alias-bound edges an edit can change WITHOUT removing any symbol id -- the two cases
     the reverse-dependency closure can't see:
@@ -505,6 +568,8 @@ def _rust_displaced_caller_files(writer: GraphWriter, proj_id: str, emit_raws, r
       `slot.read()`; removing it binds the call again.
     - a method call on a receiver of unknown type, decided by every project method of its name
       (`_unknown_receiver_caller_files`): adding, removing or reshaping one re-decides it.
+    - a reference bound to a free function or type that a NEW same-named definition in another module
+      can take over (`_same_name_rebind_files`, #860).
 
     The aliases considered are those the emit files define after the edit AND those they defined before
     it (a renamed or removed alias's methodless impl must lose its edge too).
@@ -536,17 +601,22 @@ def _rust_displaced_caller_files(writer: GraphWriter, proj_id: str, emit_raws, r
                     "MATCH (x)-[:DEPENDS_ON]->(a:TypeAlias) WHERE a.id IN $ids "
                     "MATCH (f:File)-[:DEFINES]->(x) RETURN DISTINCT f.id", {"ids": displaced}, "ids")}
     module_names = set().union(*(_rust_module_names(raw) for raw in emit_raws)) if emit_raws else set()
+    # a file is a module by its path alone (`src/late.rs` is `late`, no `mod late;` needed): new ones count too
+    path_modules = {seg for raw in emit_raws for seg in cargo.module_path_for_path(raw.path)}
     added_modules: set[str] = set()
-    if module_names:  # module names no file declared before the edit: `extern://rust/qf::write` -> mod qf
+    if module_names or path_modules:  # module names no file declared before the edit: `extern://rust/qf::write` -> mod qf
+        candidates = module_names | path_modules
         known = {str(n) for (n,) in ro_rows_chunked(
             writer, "MATCH (m:Module) WHERE m.name IN $names AND m.id >= $lo AND m.id < $hi RETURN DISTINCT m.name",
-            {"names": sorted(module_names), "lo": lo, "hi": hi}, "names")}
-        added_modules = module_names - known
+            {"names": sorted(candidates), "lo": lo, "hi": hi}, "names")}
+        added_modules = candidates - known
         out |= _placeholder_caller_files(writer, added_modules)
     out |= _path_ref_caller_files(writer, proj_id, emit_raws, [*emit_file_ids, *removed_file_ids],
                                   module_names, added_modules)
     out |= _specialized_caller_files(writer, proj_id, emit_raws, [*emit_file_ids, *removed_file_ids])
     out |= _unknown_receiver_caller_files(writer, proj_id, emit_raws, [*emit_file_ids, *removed_file_ids])
+    out |= _same_name_rebind_files(writer, proj_id, emit_raws)
+    out |= _path_module_caller_files(writer, proj_id, emit_raws, [*emit_file_ids, *removed_file_ids])
     if not alias_ids:
         return out
     # Follow each alias's (old) chain to the concrete types it named; collect their impl files.
@@ -582,8 +652,7 @@ def _rust_defined_symbol_ids(raw, proj_id: str) -> list[tuple[str, str]]:
     TYPE ALIASES are omitted for the same reason: `type P = Pool;` -> `type P = Other;` keeps the
     alias id but retargets every call/impl bound through it, so its referencers must re-resolve."""
     out: list[tuple[str, str]] = []
-
-    def walk(scope, scope_id: str, root_id: str, dotted: str) -> None:
+    for scope, scope_id, _ in resolution.iter_scopes(raw, _crate_id_of(raw, proj_id)):
         for rt in getattr(scope, "types", []):
             if rt.kind == "TypeAlias":
                 continue
@@ -592,15 +661,6 @@ def _rust_defined_symbol_ids(raw, proj_id: str) -> list[tuple[str, str]]:
             out.append((ids.function_id(scope_id, fn.name, [p.type for p in fn.parameters]), "Function"))
         for rc in getattr(scope, "consts", []):
             out.append((ids.const_id(scope_id, rc.name), "Const"))
-        for m in getattr(scope, "modules", []):
-            child = f"{dotted}.{m.name}" if dotted else m.name
-            walk(m, ids.module_id(root_id, child), root_id, child)
-
-    # The file's scope root is its crate (issue #5), keyed from the path alone -- identical to what
-    # resolution._resolve computes, so these ids match the emitted ones (the v2 narrowing's premise).
-    ct = cargo.crate_target_for_path(raw.path)
-    cid = ids.crate_id(proj_id, ct.package_dir, ct.kind, ct.name)
-    walk(raw, cid, cid, "")
     return out
 
 
@@ -638,11 +698,13 @@ def read_rust_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], n
         "AND t.id >= $lo AND t.id < $hi RETURN t.id, fld.name, fld.type", {"lo": lo, "hi": hi},
     ).result_set:
         fields_by_tid[str(tid)].append(RawField(name=str(fname), type=str(ftype) if ftype is not None else ""))
-    for tid, label, tname, tparams, aliased, alias_specialization in _distinct_rows(ro_rows_chunked(
+    for tid, label, tname, tparams, aliased, alias_specialization, scope_id, uses in _distinct_rows(ro_rows_chunked(
         writer,
         f"MATCH (file:File)-[:DEFINES]->(t) WHERE file.id IN $fids "
         f"AND (t:Struct OR t:Enum OR t:Interface OR t:TypeAlias) "
-        f"RETURN DISTINCT t.id, {semantic_label('t')}, t.name, t.type_parameters, t.aliased, t.alias_specialization",
+        f"OPTIONAL MATCH (scope)-[:HAS_TYPE]->(t) "
+        f"RETURN DISTINCT t.id, {semantic_label('t')}, t.name, t.type_parameters, t.aliased, t.alias_specialization, "
+        f"scope.id, t._uses",
         {"fids": seed_file_ids}, "fids",
     )):
         if ".externtype." in str(tid):
@@ -658,6 +720,10 @@ def read_rust_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], n
             [str(p) for p in tparams] if tparams else (),
             str(aliased) if aliased is not None else "",  # a TypeAlias's target, so calls through it resolve
             str(alias_specialization) if alias_specialization is not None else "",
+            # its owning scope (the HAS_TYPE source), so a lexical lookup binds it as a full ingest would (#860)
+            scope_id=str(scope_id) if scope_id is not None else "",
+            # the imports a struct's field types / an alias's target read (`_uses`), so they resolve as in a full ingest
+            uses=[str(u) for u in uses] if uses else (),
         ))
 
     # Free functions defined by the surviving files -> name -> [(func_id, scope_id)] (scope = the
@@ -700,6 +766,15 @@ def read_rust_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], n
         if mname is not None:
             idx.project_module_names.add(str(mname))
     idx.crate_names = resolution._crate_names(fid[len(proj_id) + len("/file/"):] for fid in seed_file_ids)
+    # The surviving files' `#[path]` module declarations, so an emit file's `logical::f()` reads the
+    # file the declaration loads as in a full ingest (resolution `path_module_aliases`).
+    seeded = set(seed_file_ids)
+    for fid, pairs in writer.ro_query(
+        "MATCH (f:File) WHERE f.id >= $lo AND f.id < $hi AND f._path_modules IS NOT NULL "
+        "RETURN f.id, f._path_modules", {"lo": lo, "hi": hi},
+    ).result_set:
+        if str(fid) in seeded:
+            idx.path_modules.extend(tuple(str(p).split("\t", 1)) for p in pairs)
     return idx
 
 
