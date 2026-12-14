@@ -9,6 +9,7 @@ All notable changes to Auryn are documented here. The format is based on
 ### Added
 - `auryn install --no-agents` sets up only the backend and leaves every agent's config alone. Without it, an install run with a scratch `AURYN_HOME` or from a throwaway environment rewrote each agent's user-wide MCP entry and Claude Code's hooks to that environment, which broke them once it was deleted. A custom `AURYN_HOME` without `--no-agents` now prints a note (#1038).
 - **`auryn impact` shows measured test coverage.** When coverage was ingested (`auryn coverage ingest`), the impact report (CLI, `--json` and the MCP `impact_of_diff` tool) lists the tests whose run executed each changed symbol, by runner id: `tests_covering_measured`, and `tests_covering_by_symbol` keyed by symbol id. The CLI labels them apart from tests matched by name, and measured coverage clears the "no test coverage" flag. The MCP answer gives each symbol's count and at most 20 test ids by default (`tests_per_symbol=0` lists every id, also for raw diff text); the CLI and `--json` list them all (#1029).
+- `auryn forget --keep-registration` (#1028) deletes a repo's graph data but keeps its registration (graph name, project name, trigger, filters, disabled hooks) and its resync hooks, so `auryn sync <dir>` rebuilds it into the same graph and project -- e.g. after a schema upgrade, where a plain re-ingest of a repo in a shared graph used to land in the default per-repo graph.
 - **Test-impact analysis: run only the tests a change needs.** `auryn coverage collect` runs the suite once with per-test coverage (pytest, Go, Rust) and `auryn coverage ingest` stores it as `COVERS` edges from each test to the functions it ran. `auryn tests-for --merge-base origin/main` then prints the tests a branch needs: those covering a changed function, changed and new tests, and for a function no test covers yet, the tests of its nearest callers in the call graph. A config or build file selects the tests under its folder; it runs everything when the file sits at the repo root, when a submodule moves, or when code that runs at import time changes. Coverage survives resyncs, re-attached by id to the rebuilt nodes. `--fail-on-uncovered` flags changed functions no test runs. New `auryn graph copy|rename|expire|delete|info` commands manage per-branch graphs in CI. This is the engine behind the `FalkorDB/auryn-test-impact` GitHub Action.
 - `auryn coverage collect --tests FILE` re-records only the tests listed in FILE (one id per line, `-` for stdin; what `tests-for` prints). Every runner still lists all its tests, so test marks stay right, and every other test keeps its coverage. A push to the main branch can re-record just what it changed instead of running the whole suite. pytest gets the ids through a file and a plugin, so a large subset doesn't hit the command-line limit.
 - **Lean 4 support (`auryn-lean`).** Each declaration is a node: `Theorem` (theorem, lemma,
@@ -212,6 +213,13 @@ All notable changes to Auryn are documented here. The format is based on
   also collects orphaned endpoints before it re-resolves, so an endpoint whose last caller is gone
   is removed; an endpoint an Ingress routes to (with or without a backend) is kept, and a handler
   that both declares a route and matches it by MVC convention keeps its declared edge.
+- **The background deep pass keeps the dependency setting of the ingest that queued it.** The deepen
+  daemon replays each request as a full ingest under its own environment, which it inherits from the
+  ingest that started it. So `--include-deps` / `--no-include-deps` could be undone (or a plain
+  ingest's default overridden) by a daemon started earlier with another setting, and dependency
+  directories (`vendor/`, `node_modules/`, ...) were kept or dropped against the request. The request
+  now carries the producer's setting, and the replay uses exactly that -- or none, so the config default
+  applies -- then restores the daemon's own.
 - **No false "schema changed" warning on a fresh machine.** A shared graph now carries the
   schema version it was built under, and an ingest warns only when *that graph* is older,
   naming it. Before, the check used the machine's own stamp, so every fresh CI runner warned
