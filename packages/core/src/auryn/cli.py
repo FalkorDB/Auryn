@@ -1573,8 +1573,12 @@ def forget(path, graph_opt, project, host, port, username, password, ssl, keep_r
     try:
         lifecycle.execute_forget(client, plan)
     except Exception:
-        if local_dir:  # still registered, but no longer resynced on commit
-            click.echo(f"The resync hooks of {local_dir} are already removed -- run `auryn forget` again "
+        if local_dir:  # still registered; resynced on commit only through hooks a sibling still runs
+            from auryn.core import hooks
+
+            state = ("still run by another registered worktree, so its commits still resync it"
+                     if hooks.is_installed(local_dir) else "already removed")
+            click.echo(f"The resync hooks of {local_dir} are {state} -- run `auryn forget` again "
                        "to finish.", err=True)
         raise
     if local_dir:

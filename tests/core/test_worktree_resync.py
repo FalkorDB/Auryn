@@ -7,6 +7,8 @@ what it was asked to sync, so no graph or server is needed.
 
 from __future__ import annotations
 
+import os
+import re
 import subprocess
 import sys
 import time
@@ -61,6 +63,8 @@ def _wait_for_runs(log: Path, n: int) -> list[tuple[Path, list[str]]]:
     runs = []
     for line in log.read_text().splitlines() if log.exists() else []:
         cwd, args = line.split("|", 1)
+        if os.name == "nt":  # git-for-windows' sh prints `/c/Users/...`; the real interpreter gets C:\Users\...
+            cwd = re.sub(r"^/([a-zA-Z])/", r"\1:/", cwd)
         runs.append((Path(cwd), args.split()))
     return runs
 
@@ -114,10 +118,13 @@ def test_sync_if_registered_resyncs_only_a_registered_worktree(monkeypatch, tmp_
     set_resync_trigger("commit")
     register_repo(RepoRegistration(local_dir=str(main), graph_name="g-main"))
 
+    def run_files():  # no run directory at all where the sync lock takes no file (Windows)
+        return sorted(run_dir().iterdir()) if run_dir().exists() else []
+
     assert _sync(monkeypatch, "--if-registered", str(main)) == [main]
-    run = sorted(run_dir().iterdir())
+    run = run_files()
     assert _sync(monkeypatch, "--if-registered", str(other)) == []
-    assert sorted(run_dir().iterdir()) == run  # no lock file for the unregistered worktree
+    assert run_files() == run  # no lock file for the unregistered worktree
     assert _sync(monkeypatch, str(other)) == [other]  # by hand, without the flag, as before
 
 
@@ -265,3 +272,116 @@ def test_forget_rewrites_a_kept_legacy_block(monkeypatch, tmp_path):
 
     text = (hooks.hooks_dir(main) / "post-commit").read_text()
     assert "--if-registered" in text and str(other) not in text
+
+
+def _wire_both(monkeypatch, tmp_path):
+    monkeypatch.setenv("AURYN_HOME", str(tmp_path / "home"))
+    from auryn.core.app_config import set_resync_trigger
+
+    main, other = _repo_with_worktree(tmp_path)
+    set_resync_trigger("commit")
+    lifecycle.wire_trigger(str(main), "g-main")
+    lifecycle.wire_trigger(str(other), "g-wt")
+    return main, other
+
+
+def test_forgetting_a_worktree_with_its_own_hooks_path_keeps_the_common_hooks(monkeypatch, tmp_path):
+    """Regression: a worktree whose own `core.hooksPath` moved off the shared `.git/hooks` still
+    sweeps that directory on forget, and took the block its registered sibling commits through."""
+    from auryn.cli import _unhook_repo
+    from auryn.core import hooks
+
+    main, other = _wire_both(monkeypatch, tmp_path)
+    _git(main, "config", "extensions.worktreeConfig", "true")
+    _git(other, "config", "--worktree", "core.hooksPath", ".husky")
+    assert hooks.hooks_dir(other).resolve() != hooks.hooks_dir(main).resolve()
+
+    _unhook_repo(str(other), None, None, "g-wt")
+
+    assert hooks.is_installed(str(main))
+
+
+@pytest.mark.skipif(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+                    reason="file modes don't stop writes on Windows or as root")
+def test_forget_stops_when_a_shared_hook_it_must_rewrite_is_read_only(monkeypatch, tmp_path):
+    """Regression: the failed rewrite of a hook a sibling still runs was taken as "no sibling", and
+    the uninstall that followed deleted the sibling's hook (its directory was writable)."""
+    import click
+
+    from auryn.cli import _unhook_repo
+    from auryn.core import hooks
+
+    main, other = _wire_both(monkeypatch, tmp_path)
+    hook = hooks.hooks_dir(main) / "post-commit"
+    before = hook.read_text()
+    hook.chmod(0o555)
+    try:
+        with pytest.raises(click.ClickException):
+            _unhook_repo(str(other), None, None, "g-wt")
+        assert hook.read_text() == before
+    finally:
+        hook.chmod(0o755)
+
+
+def test_forget_stops_on_a_kept_hook_whose_block_lost_its_end_marker(monkeypatch, tmp_path):
+    """Regression: the rewrite kept the old `sync <forgotten worktree>` line under an unclosed begin
+    marker, so the sibling's next commit rebuilt the graph just forgotten."""
+    import click
+
+    from auryn.cli import _unhook_repo
+    from auryn.core import hooks
+
+    main, other = _wire_both(monkeypatch, tmp_path)
+    hook = hooks.hooks_dir(main) / "post-commit"
+    legacy = f"#!/bin/sh\n# >>> auryn resync >>>\n(python -m auryn sync {other} &)\necho mine\n"
+    hook.write_text(legacy)
+
+    with pytest.raises(click.ClickException, match="end marker"):
+        _unhook_repo(str(other), None, None, "g-wt")
+    assert hook.read_text() == legacy
+
+
+@pytest.mark.skipif(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+                    reason="directory modes don't stop deletes on Windows or as root")
+def test_forget_stops_when_a_shared_external_hooks_dir_cant_be_cleaned(monkeypatch, tmp_path):
+    """Regression: with a shared `core.hooksPath`, the block an earlier version put there was cleaned
+    best effort, so a failure went unnoticed and `forget` went on -- leaving a `sync <worktree>`
+    line that rebuilt the forgotten graph on the next commit."""
+    import click
+
+    from auryn.cli import _unhook_repo
+    from auryn.core import hooks
+
+    main, other = _wire_both(monkeypatch, tmp_path)
+    ext = tmp_path / "ext-hooks"
+    ext.mkdir()
+    (ext / "post-commit").write_text(f"#!/bin/sh\n# >>> auryn resync >>>\n(sync {other} &)\n# <<< auryn resync <<<\n")
+    _git(main, "config", "core.hooksPath", str(ext))
+    ext.chmod(0o555)
+    try:
+        with pytest.raises(click.ClickException):
+            _unhook_repo(str(other), None, None, "g-wt")
+    finally:
+        ext.chmod(0o755)
+    assert hooks.has_block(ext)
+
+
+def test_a_failed_forget_of_a_worktree_says_its_shared_hooks_still_run(monkeypatch, tmp_path):
+    """The hooks a sibling still runs stay, so a delete that fails after them leaves the worktree
+    resynced on commit -- not "already removed", as the message said."""
+    from auryn.core.app_config import get_repo
+
+    main, other = _wire_both(monkeypatch, tmp_path)
+    monkeypatch.setattr("auryn.cli._resolve_connection", lambda *a, **k: None)
+    monkeypatch.setattr("auryn.cli.connect_client", lambda config: None)
+    monkeypatch.setattr(lifecycle, "plan_forget", lambda client, graph, project: lifecycle.ForgetPlan(
+        graph_name=graph, mode="drop_graph", project_name=None, languages=["python"], nodes=3))
+
+    def fails(client, plan):
+        raise RuntimeError("connection lost")
+
+    monkeypatch.setattr(lifecycle, "execute_forget", fails)
+    res = CliRunner().invoke(cli, ["forget", str(other), "--yes"])
+
+    assert res.exit_code != 0 and get_repo(str(other))
+    assert "still run by another registered worktree" in res.output

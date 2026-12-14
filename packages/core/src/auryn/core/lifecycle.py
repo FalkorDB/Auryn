@@ -283,31 +283,42 @@ def _in_work_tree(path, top) -> bool:
 
 
 def unwire_commit_hooks(local_dir) -> bool:
-    """Take the resync block out of `local_dir`'s git hooks, unless another repo registered with
-    the `commit` trigger runs the same hooks -- a linked worktree of the same repo, a directory
-    registered inside the same work tree -- and still needs it. Returns whether it came out.
+    """Take the resync block out of `local_dir`'s git hooks, except from a hooks directory that
+    another repo registered with the `commit` trigger runs -- a linked worktree of the same repo, a
+    directory registered inside the same work tree -- and still needs. Every directory the
+    uninstall sweeps is checked (a worktree with its own `core.hooksPath` still sweeps the common
+    `.git/hooks` its siblings run). Returns whether nothing was kept.
 
     A kept block is rewritten in the current form: one written before `sync --if-registered` names
-    a directory -- possibly `local_dir`, whose `sync` would then rebuild the graph just forgotten."""
+    a directory -- possibly `local_dir`, whose `sync` would then rebuild the graph just forgotten.
+    So a kept hook whose begin marker lost its end marker (the old line under it would survive the
+    rewrite), or one we can't rewrite, raises before anything is removed."""
     import subprocess
 
     from auryn.core import hooks
     from auryn.core.app_config import load_config
 
     try:
-        shared = hooks.hooks_dir(local_dir).resolve()
+        swept = hooks.swept_dirs(local_dir)
     except (OSError, subprocess.CalledProcessError):  # gone, or no longer a git repo: nothing to take out
         return False
     cfg = load_config()
+    users = {}  # hooks dir a registered sibling runs (and Auryn writes to) -> that sibling
     for r in cfg.repos:
         if r.local_dir == str(local_dir) or (r.trigger or cfg.resync_trigger) != "commit":
             continue
-        try:
-            if hooks.hooks_dir(r.local_dir).resolve() == shared:
-                if hooks.is_installed(local_dir):
-                    hooks.install(local_dir, commit_hook_command())
-                return False
+        try:  # a sibling we can't ask (gone, no longer a repo) needs no hooks
+            if hooks.owns_hooks_dir(r.local_dir):  # Auryn writes no block to a redirected one
+                users.setdefault(hooks.hooks_dir(r.local_dir).resolve(), r.local_dir)
         except (OSError, subprocess.CalledProcessError):
             continue
-    hooks.uninstall(local_dir)
-    return True
+    kept = [d for d in swept if d.resolve() in users]
+    for d in kept:
+        bad = hooks.unclosed_block(d)
+        if bad:
+            raise ValueError(f"{bad}: an auryn begin marker without its end marker -- remove it by hand")
+    for d in kept:  # errors propagate: `forget` stops before the sibling's hooks are touched
+        if hooks.has_block(d):
+            hooks.install(users[d.resolve()], commit_hook_command())
+    hooks.uninstall(local_dir, keep=kept)
+    return not kept
