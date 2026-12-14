@@ -6,6 +6,6 @@ call and a server's handler Method to the shared contract across languages. See 
 from auryn.core.registry import GraphEnrichment, register_graph_enrichment
 from auryn.ingestors.grpc.stitch import run as _run
 
-register_graph_enrichment(GraphEnrichment(name="grpc-contract", run=_run))
+register_graph_enrichment(GraphEnrichment(name="grpc-contract", run=_run, pure=True))
 
 __all__ = ["_run"]

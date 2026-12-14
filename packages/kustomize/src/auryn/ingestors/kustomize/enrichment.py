@@ -8,6 +8,6 @@ from auryn.ingestors.kustomize.stitch import run as _run
 
 # order 150 > docker/compose/k8s/terraform/helm arms, so any BUILDS_IMAGE edges already exist when
 # image `resolved` is recomputed over the shared hub.
-register_graph_enrichment(GraphEnrichment(name="deploy-kustomize", run=_run, order=150))
+register_graph_enrichment(GraphEnrichment(name="deploy-kustomize", run=_run, order=150, pure=True))
 
 __all__ = ["_run"]

@@ -16,7 +16,7 @@ from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.ingestors.c import ids
 from auryn.ingestors.c.raw_model import RawFile, RawFunction
 
-_TYPE_PRECEDENCE = {"Typedef": 3, "Struct": 2, "Union": 1, "Enum": 0}
+_TYPE_PRECEDENCE = {"TypeAlias": 3, "Struct": 2, "Union": 1, "Enum": 0}
 
 # ADR 0004: a curated C standard-library / POSIX name set, so a call to one is surfaced with
 # origin="libc" (a terminal external that never resolves to an ingested repo) rather than
@@ -50,6 +50,10 @@ _LIBC = frozenset({
 
 def _c_origin(name: str) -> str:
     return "libc" if name in _LIBC else "external"
+
+
+# Cap on call-site lines stored per CALLS edge (as the Python ingestor caps them).
+_MAX_CALL_LINES = 20
 
 
 @dataclass
@@ -171,7 +175,7 @@ def _type_index(files: list[RawFile], proj_id: str) -> dict[str, tuple[str, str]
         for en in rf.enums:
             offer(en.name, "Enum", ids.enum_id(proj_id, en.name))
         for td in rf.typedefs:
-            offer(td.name, "Typedef", ids.typedef_id(proj_id, td.name))
+            offer(td.name, "TypeAlias", ids.typedef_id(proj_id, td.name))
     return idx
 
 
@@ -258,11 +262,11 @@ def _emit_types(files: list[RawFile], proj_id: str, items: list, defined_elsewhe
         fid = ids.file_id(proj_id, rf.path)
         for td in rf.typedefs:
             tid = ids.typedef_id(proj_id, td.name)
-            typedefs.setdefault(tid, GraphNode("Typedef", {"id": tid}, {
+            typedefs.setdefault(tid, GraphNode("TypeAlias", {"id": tid}, {
                 "name": td.name, "qualified_name": td.name, "underlying": td.underlying,
                 "source": td.source, "doc": td.doc, **_loc(rf.path, td.line_start, td.line_end),
             }))
-            items.append(GraphEdge("DEFINES", "File", {"id": fid}, "Typedef", {"id": tid}))
+            items.append(GraphEdge("DEFINES", "File", {"id": fid}, "TypeAlias", {"id": tid}))
     items.extend(typedefs.values())
 
 
@@ -363,17 +367,34 @@ def _emit_functions(files: list[RawFile], scope: _Scope, items: list) -> None:
     # also dedup. Spans the whole loop (not per-fn) so two files defining the same extern name -- the
     # same func_id -- can't re-emit its edges.
     seen_calls: set[tuple[str, str]] = set()
+    # Call-site lines (`lines`, #950) belong to the file whose BODY holds the call. A caller id defined
+    # by more than one file (two .c defining the same extern, or one also defined in an untouched file on
+    # the incremental path) has no single body: it carries no lines, so full == incremental.
+    definers: dict[str, int] = {}
+    for rf in files:
+        fid = scope.file_ids[rf.path]
+        for fn in rf.functions:
+            if fn.is_definition:
+                fn_id = _func_id(fn, fid, scope.proj_id)
+                definers[fn_id] = definers.get(fn_id, 0) + 1
+    edge_lines: dict[tuple[str, str], tuple[GraphEdge, set[int]]] = {}
     for rf in files:
         fid = scope.file_ids[rf.path]
         for fn in rf.functions:
             func_id = _func_id(fn, fid, scope.proj_id)
             if fn.is_definition:
+                single_body = definers[func_id] == 1 and (fn.is_static or fn.name not in scope.defined_elsewhere_funcs)
                 for callee in fn.calls:
                     target = _resolve_call(callee, rf, fid, scope)
                     if target is not None:
                         if (func_id, target) not in seen_calls:
                             seen_calls.add((func_id, target))
-                            items.append(GraphEdge("CALLS", "Function", {"id": func_id}, "Function", {"id": target}, {"resolution": "name"}))
+                            edge = GraphEdge("CALLS", "Function", {"id": func_id}, "Function", {"id": target}, {"resolution": "name"})
+                            items.append(edge)
+                            edge_lines[(func_id, target)] = (edge, set())
+                        edge_lines[(func_id, target)][1].update(fn.call_lines.get(callee, ()))
+                        if not single_body:
+                            edge_lines[(func_id, target)][0].properties["lines"] = None
                     else:
                         # Unresolved: a libc/system symbol (malloc/memcpy/fork) or a function from
                         # another repo not in this ingest -> a placeholder Function keyed by its
@@ -385,12 +406,23 @@ def _emit_functions(files: list[RawFile], scope: _Scope, items: list) -> None:
                         if eid not in scope.emitted_externs:
                             scope.emitted_externs.add(eid)
                             items.append(_external_function_node(callee))
-                        items.append(GraphEdge("CALLS", "Function", {"id": func_id}, "Function", {"id": eid}, {"resolution": "external"}))
+                        edge = GraphEdge("CALLS", "Function", {"id": func_id}, "Function", {"id": eid}, {"resolution": "external"})
+                        items.append(edge)
+                        edge_lines[(func_id, eid)] = (edge, set(fn.call_lines.get(callee, ())))
+                        if not single_body:
+                            edge.properties["lines"] = None
             for ref in (fn.return_type, *(p.type for p in fn.params)):
                 hit = scope.type_index.get(_bare(ref))
                 if hit is not None:
                     label, tid = hit
                     items.append(GraphEdge("REFERENCES", "Function", {"id": func_id}, label, {"id": tid}, {"resolution": "name"}))
+
+    # An explicit None (not an omitted key) for a caller with no single body: the writer merges with
+    # `SET r += props`, which never removes an absent key, so a caller going from one body to two on a
+    # later resync would keep its stale lines; a null property is dropped by the graph.
+    for edge, lines_ in edge_lines.values():
+        if "lines" not in edge.properties:
+            edge.properties["lines"] = sorted(lines_)[:_MAX_CALL_LINES] or None
 
     # REFERENCES from struct/union fields to named types.
     for rf in files:

@@ -19,7 +19,7 @@ layout. Bracketed notes are for the designer, not body copy.*
 **Subheadline:**
 > Auryn turns any repository into a queryable knowledge graph and hands it to your coding
 > assistant through MCP. It answers "who calls this", "what breaks if I change it", and "what does this
-> endpoint actually do" by *following real edges and citing them* — no embeddings, no guessing.
+> endpoint actually do" by *following real edges and citing them* — no guessing.
 
 **Primary CTA:** `auryn install`  → **Get started**
 **Secondary CTA:** `View on GitHub` · `Read the docs`
@@ -28,7 +28,7 @@ layout. Bracketed notes are for the designer, not body copy.*
 Consider a subtle live/animated force-directed graph in the same palette.]
 
 **Under the hero (trust strip):**
-`Open source` · `Runs on your machine` · `Real graph database, real Cypher` · `7 languages` · `Works with Claude Code`
+`Open source` · `Runs on your machine` · `Real graph database, real Cypher` · `17 languages` · `Works with Claude Code`
 
 ---
 
@@ -50,7 +50,7 @@ structural answer with ids and file paths, without pulling whole files into cont
    own) and registers Auryn with your coding agent, user-scoped. Nothing is written into your repo.
 2. **Index on demand** — the first time you ask a structural question, the agent builds the graph for
    that repo (`index_repository`). One-time cost; every query after is cheap.
-3. **Trace & cite** — the agent uses graph tools — *locate → who-calls → impact → path* — and answers
+3. **Trace & cite** — the agent uses graph tools — *locate → related → path_between* — and answers
    with evidence: node ids, file paths, and a confidence tag on every edge.
 
 [Design: three cards, each with a small graph-motif icon. Show a real command / tool name in mono.]
@@ -63,12 +63,13 @@ structural answer with ids and file paths, without pulling whole files into cont
 
 - **Structure, not similarity.** Follows real call/import/dependency edges. Results are exact and
   complete-by-construction — not the top-k nearest vectors.
-- **Every edge is sourced.** Relations are tagged `resolved`, `inferred`, or `unresolved`; types as
+- **Every call is sourced.** Call edges are tagged by provenance (e.g. `resolved`, `inferred`, `name`, `external`); types as
   `annotated`, `inferred`, or `unresolved`. The agent trusts the strong ones and tells you when it's guessing.
-- **7 languages, one graph.** Python, TypeScript/JavaScript, C#, Java, C, PL/SQL, and SQL — auto-detected
-  and ingested in a single pass.
+- **17 languages, one graph.** Python, TypeScript/JavaScript, C#, Java, Kotlin, C, C++, CUDA, Go, Rust, PHP, Julia, Ruby, Swift, Bash, Lean 4 and PL/SQL — auto-detected
+  and ingested in a single pass. Live SQL schemas are one more command (`auryn run --graph-name <the repo's graph> sql`; it defaults to a graph named `auryn`).
 - **Deep where it counts.** Real semantic analysis — Roslyn (C#, incl. DI resolution), Jedi (Python),
-  an ANTLR PL/SQL grammar — not just syntax.
+  rust-analyzer and SCIP indexers (Rust, TypeScript/JS, Go, Java, C++), Lean itself (`lake`), an ANTLR
+  PL/SQL grammar — not just syntax. (Deep Java, C++ and Lean are opt-in.)
 - **Cross-tier tracing.** Follows a UI event into the controller and on into the database procedure it
   calls: **UI → C# → PL/SQL → tables**, one unbroken trace.
 - **A real graph database.** FalkorDB under the hood — run arbitrary read-only Cypher, scale to hundreds
@@ -106,4 +107,4 @@ agent's tools — so what you see is exactly what it queries.
 **Heading:** Give your assistant a map.
 `auryn install`  → **Get started** · `Star on GitHub`
 
-**Footer badges:** Open source (Apache-2.0) · On-device · No telemetry
+**Footer badges:** Open source (MIT) · On-device · No telemetry

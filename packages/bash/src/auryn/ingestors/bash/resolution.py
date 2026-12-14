@@ -29,6 +29,10 @@ from auryn.ingestors.bash import ids
 from auryn.ingestors.bash.raw_model import RawFile
 
 
+# Cap on call-site lines stored per CALLS edge (as the Python ingestor caps them).
+_MAX_CALL_LINES = 20
+
+
 @dataclass
 class GraphIndex:
     """The symbol table reconstructable from the graph for every file NOT being re-emitted -- the
@@ -111,32 +115,43 @@ def _resolve(
     emitted_externs: set[str] = set()  # placeholder ids emitted this pass (dedup, ADR 0004)
 
     for rf in raw_files:
+        # One CALLS edge per (caller, target), carrying the line of every call site that reached it.
+        # Keyed by caller id across the file: a function redefined in the same file shares one id, so its
+        # definitions' sites must land on one edge (the writer's `SET r += props` would keep only the last).
+        edges_by_caller: dict[str, dict[str, GraphEdge]] = {}
         for fn in rf.functions:
             from_id = func_id_by[(rf.path, fn.name)]
-            emitted: set[str] = set()
+            edges = edges_by_caller.setdefault(from_id, {})
             for call in fn.calls:
                 targets = sorted(func_ids_by_name.get(call.name, []))
                 if targets:  # resolved to a project function (bare-name, project-wide)
                     target_id = targets[0]
-                    if target_id == from_id or target_id in emitted:
+                    if target_id == from_id:
                         continue
-                    emitted.add(target_id)
-                    yield GraphEdge("CALLS", "Function", {"id": from_id}, "Function", {"id": target_id},
-                                    {"resolution": "name"})
+                    if target_id in edges:
+                        edges[target_id].properties["lines"].extend(call.lines)
+                        continue
+                    edges[target_id] = GraphEdge(
+                        "CALLS", "Function", {"id": from_id}, "Function", {"id": target_id},
+                        {"resolution": "name", "lines": list(call.lines)})
                     continue
                 # external command -> upgradable placeholder Function (ADR 0004).
                 eid = ids.extern_function_key(call.name)
-                if eid in emitted:
+                if eid in edges:
+                    edges[eid].properties["lines"].extend(call.lines)
                     continue
-                emitted.add(eid)
                 if eid not in emitted_externs:
                     emitted_externs.add(eid)
                     yield GraphNode("Function", {"id": eid}, {
                         "name": call.name, "qualified_name": call.name, "resolved": False,
                         "origin": "external", "linkage_key": eid,
                     })
-                yield GraphEdge("CALLS", "Function", {"id": from_id}, "Function", {"id": eid},
-                                {"resolution": "external"})
+                edges[eid] = GraphEdge("CALLS", "Function", {"id": from_id}, "Function", {"id": eid},
+                                       {"resolution": "external", "lines": list(call.lines)})
+        for edges in edges_by_caller.values():
+            for edge in edges.values():
+                edge.properties["lines"] = sorted(set(edge.properties["lines"]))[:_MAX_CALL_LINES]
+                yield edge
 
     # -- source / . includes -> IMPORTS -----------------------------------------------------
     for rf in raw_files:

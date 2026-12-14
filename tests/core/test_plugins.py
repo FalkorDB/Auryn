@@ -235,3 +235,110 @@ def test_ensure_importable_raises_when_install_fails(monkeypatch):
     monkeypatch.setattr(plugins, "install_plugin", lambda *a, **k: False)  # install "fails"
     with pytest.raises(ImportError, match="Auto-install of 'still-missing"):
         plugins.ensure_importable("still_missing_mod", "still-missing>=1", auto_install=True)
+
+
+# ── a >= floor is enforced on an already-installed dependency ────────────────
+def _fake_installed(monkeypatch, versions: dict[str, str]):
+    def version(name):
+        if name in versions:
+            return versions[name]
+        raise plugins.importlib.metadata.PackageNotFoundError(name)
+
+    monkeypatch.setattr(plugins.importlib.metadata, "version", version)
+
+
+def test_ensure_importable_upgrades_an_installed_version_below_the_floor(monkeypatch):
+    # falkordblite 0.10 imports fine, but can't start its server on Ubuntu 22.04: upgrade it.
+    _fake_installed(monkeypatch, {"json-dist": "0.10.0"})
+    installed: list[str] = []
+    monkeypatch.setattr(plugins, "install_plugin", lambda spec, label="plugin": installed.append(spec) or True)
+    import json as json_mod
+
+    assert plugins.ensure_importable("json", "json-dist>=0.13.1", auto_install=True) is json_mod
+    assert installed == ["json-dist>=0.13.1"]
+
+
+def test_an_upgrade_of_an_already_imported_module_asks_for_a_restart(monkeypatch, caplog):
+    # json is already in sys.modules: the upgraded files on disk aren't what's running.
+    _fake_installed(monkeypatch, {"json-dist": "0.10.0"})
+    monkeypatch.setattr(plugins, "install_plugin", lambda spec, label="plugin": True)
+    with caplog.at_level("WARNING", logger=plugins.logger.name):
+        plugins.ensure_importable("json", "json-dist>=0.13.1", auto_install=True)
+    assert "restart Auryn" in caplog.text
+
+
+def test_ensure_importable_leaves_a_satisfying_version_alone(monkeypatch):
+    _fake_installed(monkeypatch, {"json-dist": "0.13.1"})
+    monkeypatch.setattr(plugins, "install_plugin", lambda *a, **k: pytest.fail("must not reinstall"))
+    plugins.ensure_importable("json", "json-dist>=0.13.1", auto_install=True)
+    _fake_installed(monkeypatch, {"json-dist": "1.0rc1"})  # a pre-release of a LATER release is fine
+    plugins.ensure_importable("json", "json-dist>=0.13.1", auto_install=True)
+
+
+def test_version_satisfies_follows_pep440_for_the_floor_release():
+    floor = (0, 13, 1)
+    assert plugins._satisfies("0.13.1", floor)
+    assert plugins._satisfies("0.13.1.post1", floor)
+    assert plugins._satisfies("0.13.1+local", floor)
+    assert plugins._satisfies("0.13.10", floor)
+    assert plugins._satisfies("1.0rc1", floor)
+    assert plugins._satisfies("0.13.1.0", floor)  # trailing zeros pad
+    assert not plugins._satisfies("0.13.1rc1", floor)
+    assert not plugins._satisfies("0.13.1.dev2", floor)
+    assert not plugins._satisfies("0.13.1b1", floor)
+    assert not plugins._satisfies("0.13.0", floor)
+    assert not plugins._satisfies("0.10.0", floor)
+
+
+def test_ensure_importable_keeps_an_old_version_with_a_warning_when_install_is_off(monkeypatch, caplog):
+    _fake_installed(monkeypatch, {"json-dist": "0.10.0"})
+    monkeypatch.setattr(plugins, "install_plugin", lambda *a, **k: pytest.fail("must not install when disabled"))
+    import json as json_mod
+
+    with caplog.at_level("WARNING", logger=plugins.logger.name):
+        assert plugins.ensure_importable("json", "json-dist>=0.13.1", auto_install=False) is json_mod
+    # the full command for Auryn's own interpreter (uv pip --python <exe> / <exe> -m pip), not bare pip
+    command = plugins._shell_command(plugins._install_command("-U", "json-dist>=0.13.1"))
+    assert command in caplog.text
+    assert not command.endswith(" json-dist>=0.13.1")  # the spec itself is quoted: no redirect
+    assert plugins.sys.executable in caplog.text
+
+
+def test_shell_command_quotes_the_spec_for_posix_and_windows_shells():
+    argv = ["C:\\Program Files\\py.exe", "-m", "pip", "install", "-U", "falkordblite>=0.13.1"]
+    assert plugins._shell_command(argv, windows=True) == (
+        '"C:\\Program Files\\py.exe" -m pip install -U "falkordblite>=0.13.1"'
+    )
+    assert plugins._shell_command(["/usr/bin/python3", "-U", "falkordblite>=0.13.1"], windows=False) == (
+        "/usr/bin/python3 -U 'falkordblite>=0.13.1'"
+    )
+
+
+def test_ensure_importable_keeps_an_old_version_when_the_upgrade_fails(monkeypatch, caplog):
+    _fake_installed(monkeypatch, {"json-dist": "0.10.0"})
+    monkeypatch.setattr(plugins, "install_plugin", lambda *a, **k: False)
+    with caplog.at_level("WARNING", logger=plugins.logger.name):
+        plugins.ensure_importable("json", "json-dist>=0.13.1", auto_install=True)
+    assert "continuing with 0.10.0" in caplog.text
+
+
+def test_version_floor_parses_only_plain_minimums():
+    assert plugins._version_floor("falkordblite>=0.13.1") == ("falkordblite", (0, 13, 1))
+    assert plugins._version_floor("watchdog >= 4") == ("watchdog", (4,))
+    assert plugins._version_floor("json") is None
+    assert plugins._version_floor("pkg==1.0") is None
+    assert plugins._version_floor("pkg>=1.0,<2") is None
+
+
+def test_ensure_importable_keeps_an_old_version_when_the_installer_cannot_start(monkeypatch, caplog):
+    _fake_installed(monkeypatch, {"json-dist": "0.10.0"})
+
+    def broken_installer(*a, **k):
+        raise FileNotFoundError("uv launcher interpreter is missing")
+
+    monkeypatch.setattr(plugins, "install_plugin", broken_installer)
+    import json as json_mod
+
+    with caplog.at_level("WARNING", logger=plugins.logger.name):
+        assert plugins.ensure_importable("json", "json-dist>=0.13.1", auto_install=True) is json_mod
+    assert "Could not run the installer" in caplog.text and "continuing with 0.10.0" in caplog.text

@@ -6,6 +6,7 @@ tests/conftest.py."""
 from __future__ import annotations
 
 import pytest
+from redis.exceptions import ResponseError
 
 from auryn.core.graph_client import GraphWriter, _edge_fingerprint_query, _node_fingerprint_query
 from auryn.core.graph_model import GraphEdge, GraphNode, NodeSchema
@@ -126,7 +127,22 @@ def test_setup_schema_raises_resultset_size(graph):
     writer.merge_node(GraphNode("Project", {"id": "p"}, {}))  # establish the graph key so teardown can delete it
     writer.setup_schema([])
 
-    assert graph.execute_command("GRAPH.CONFIG", "GET", "RESULTSET_SIZE") == ["RESULTSET_SIZE", 1_000_000]
+    assert graph.execute_command("GRAPH.CONFIG", "GET", "RESULTSET_SIZE") == ["RESULTSET_SIZE", -1]
+
+
+def test_setup_schema_indexes_is_test_so_a_graph_without_coverage_reads_nothing(graph, monkeypatch):
+    """Every resync's coverage snapshot starts from `MATCH (t:Entity) WHERE t.is_test = true`: without
+    an index it scans every node (the bench's no-op resync went from 47 to 3,258 records read)."""
+    writer = GraphWriter(graph)
+    writer.merge_node(GraphNode("Function", {"id": "f"}, {}))
+    writer.setup_schema([NodeSchema(label="Function")])
+    plan = str(graph.explain("MATCH (t:Entity) WHERE t.is_test = true RETURN t.id"))
+    assert "Index Scan" in plan and "Label Scan" not in plan
+
+    created = []
+    monkeypatch.setattr(writer, "_create_range_index", lambda label, prop: created.append((label, prop)))
+    writer.setup_schema([NodeSchema(label="Function")])  # #928: nothing re-created once it exists
+    assert created == []
 
 
 def test_read_fingerprints_reads_past_falkordbs_default_resultset_size_cap(graph):
@@ -393,6 +409,116 @@ def test_merge_edges_skips_rows_with_a_missing_endpoint(graph, caplog):
 
     assert graph.query("MATCH ()-[r:EXTENDS]->() RETURN count(r)").result_set == [[1]]
     assert "missing endpoint" in caplog.text
+
+
+def test_merge_edges_samples_verified_missing_endpoints(graph, caplog):
+    writer = GraphWriter(graph)
+    writer.merge_nodes([
+        GraphNode("Method", {"id": "caller"}, {"source": "private body contents"}),
+        GraphNode("Method", {"id": "callee"}, {}),
+        GraphNode("Method", {"id": "valid-source"}, {}),
+        GraphNode("Function", {"id": "wrong-label"}, {}),
+        GraphNode("File", {"id": "file"}, {"path": "src/calls.rs"}),
+    ])
+    writer.merge_edge(GraphEdge("DEFINES", "File", {"id": "file"}, "Method", {"id": "caller"}))
+
+    def call(source, target):
+        return GraphEdge("CALLS", "Method", {"id": source}, "Method", {"id": target},
+                         {"source": "private edge contents"})
+
+    with caplog.at_level("WARNING"):
+        writer.merge_edges([
+            call("valid-source", "callee"),
+            call("caller", "wrong-label"),
+            call("missing-source", "callee"),
+            call("missing-both-source", "missing-both-target"),
+            call("caller", "long-target-" + "x" * 1000 + "private id tail"),
+            call("caller", "sampled-target"),
+            call("caller", "unsampled-target"),
+        ])
+
+    assert graph.query("MATCH ()-[r:CALLS]->() RETURN count(r)").result_set == [[1]]
+    assert "6 of 7 CALLS edges (Method -> Method)" in caplog.text
+    samples = [msg for msg in caplog.messages if "CALLS endpoint check" in msg]
+    assert len(samples) == 5
+    assert "missing=target source='caller' target='wrong-label' source_path='src/calls.rs'" in samples[0]
+    assert "missing=source source='missing-source' target='callee' source_path=None" in samples[1]
+    assert "missing=both source='missing-both-source' target='missing-both-target' source_path=None" in samples[2]
+    assert "long-target-" in samples[3]
+    assert "target='sampled-target'" in samples[4]
+    for excluded in ("valid-source", "unsampled-target", "private body contents", "private edge contents", "private id tail"):
+        assert excluded not in caplog.text
+
+
+def test_endpoint_lookup_is_best_effort_and_only_runs_after_a_skip(graph, caplog, monkeypatch):
+    writer = GraphWriter(graph)
+    writer.merge_nodes([GraphNode("Method", {"id": key}, {}) for key in ("caller", "callee")])
+    checked = []
+
+    def unavailable(cypher, params):
+        checked.append(params)
+        raise ResponseError("private driver details")
+
+    monkeypatch.setattr(writer, "ro_query", unavailable)
+    with caplog.at_level("WARNING"):
+        writer.merge_edges([GraphEdge("CALLS", "Method", {"id": "caller"}, "Method", {"id": "callee"})])
+        assert not checked
+        writer.merge_edges([GraphEdge("CALLS", "Method", {"id": "caller"}, "Method", {"id": "missing"})])
+
+    assert len(checked) == 1
+    assert "1 of 1 CALLS edges (Method -> Method)" in caplog.text
+    assert "private driver details" not in caplog.text
+    assert graph.query("MATCH ()-[r:CALLS]->() RETURN count(r)").result_set == [[1]]
+
+
+def test_endpoint_lookup_does_not_guess_from_a_short_write_count(graph, caplog, monkeypatch):
+    writer = GraphWriter(graph)
+    writer.merge_nodes([GraphNode("Method", {"id": key}, {}) for key in ("caller", "callee")])
+    # The count can describe an earlier graph state. A follow-up read with both
+    # endpoints present must leave it as an aggregate warning.
+    monkeypatch.setattr(writer, "_write_rows_counted", lambda *args: (0, 0))
+    with caplog.at_level("WARNING"):
+        writer.merge_edges([GraphEdge("CALLS", "Method", {"id": "caller"}, "Method", {"id": "callee"})])
+
+    assert "1 of 1 CALLS edges (Method -> Method)" in caplog.text
+    assert "endpoint check" not in caplog.text
+
+
+def test_endpoint_check_covers_every_edge_type_and_names_a_file_source(graph, caplog):
+    # Not CALLS-specific: any batched edge type with a skipped row gets the named check. A File
+    # source reports its own path (it has no DEFINES-parent of its own).
+    writer = GraphWriter(graph)
+    writer.merge_nodes([
+        GraphNode("File", {"id": "file"}, {"path": "src/mod.py"}),
+        GraphNode("Function", {"id": "defined"}, {}),
+    ])
+    with caplog.at_level("WARNING"):
+        writer.merge_edges([
+            GraphEdge("DEFINES", "File", {"id": "file"}, "Function", {"id": "defined"}),
+            GraphEdge("DEFINES", "File", {"id": "file"}, "Function", {"id": "never-written"}),
+        ])
+
+    assert "1 of 2 DEFINES edges (File -> Function)" in caplog.text
+    samples = [msg for msg in caplog.messages if "endpoint check" in msg]
+    assert samples == [
+        "merge_edges: DEFINES endpoint check (File -> Function) missing=target source='file' "
+        "target='never-written' source_path='src/mod.py'"
+    ]
+
+
+def test_endpoint_check_names_a_caller_that_carries_its_own_file(graph, caplog):
+    # Python callables record their file as a property (`file_path`) and hang off containment edges,
+    # not DEFINES: the check still names the caller's file.
+    writer = GraphWriter(graph)
+    writer.merge_nodes([GraphNode("Function", {"id": "py-caller"}, {"file_path": "pkg/mod.py"})])
+    with caplog.at_level("WARNING"):
+        writer.merge_edges([GraphEdge("CALLS", "Function", {"id": "py-caller"}, "Function", {"id": "gone"})])
+
+    samples = [msg for msg in caplog.messages if "endpoint check" in msg]
+    assert samples == [
+        "merge_edges: CALLS endpoint check (Function -> Function) missing=target source='py-caller' "
+        "target='gone' source_path='pkg/mod.py'"
+    ]
 
 
 def test_delete_nodes_batches_across_mixed_labels(graph):
@@ -727,3 +853,67 @@ def test_set_if_is_a_guarded_compare_and_set(graph):
     # guard FAILS (commit moved) -> no-op; returns False, value unchanged
     assert w.set_if("Project", "x", "depth", "fast", "commit_sha", "B") is False
     assert w.get_property("Project", {"id": "x"}, "depth") == "deep"
+
+
+def test_entity_backfill_is_retryable_after_failure(graph, monkeypatch):
+    # #857 review: the :Entity relabel is load-bearing (reads filter MATCH (n:Entity {id})), so its
+    # done-marker index must be created ONLY after the relabel succeeds -- a failed relabel must
+    # leave NO index, so the next run retries it instead of treating it as done.
+    from auryn.core.graph_client import SHARED_NODE_LABEL
+
+    # A pre-:Entity node: create via the RAW graph so the fixture's CREATE-stamp doesn't add the label.
+    graph._g.query("CREATE (:Foo {id: 'pre'})")
+    writer = GraphWriter(graph)
+
+    def entity_index_present() -> bool:
+        rows = graph._g.query(
+            "CALL db.indexes() YIELD label, entitytype RETURN label, entitytype"
+        ).result_set
+        return any(r[0] == SHARED_NODE_LABEL and r[1] == "NODE" for r in rows)
+
+    def has_entity_label() -> bool:
+        return graph._g.query(
+            "MATCH (n:Foo {id: 'pre'}) RETURN labels(n)"
+        ).result_set[0][0].count(SHARED_NODE_LABEL) > 0
+
+    # 1) the relabel fails -> no marker index, node still unlabelled, so a later run WILL retry
+    orig_write = writer._write
+    monkeypatch.setattr(writer, "_write",
+                        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("Query timed out")))
+    with pytest.raises(RuntimeError):
+        writer._ensure_shared_node_index()
+    assert not entity_index_present()
+    assert not has_entity_label()
+
+    # 2) retry (relabel succeeds) -> node relabelled AND the marker index now exists
+    monkeypatch.setattr(writer, "_write", orig_write)
+    writer._ensure_shared_node_index()
+    assert has_entity_label()
+    assert entity_index_present()
+
+    # 3) idempotent: a third run is a no-op (index present -> returns early, no error)
+    writer._ensure_shared_node_index()
+    assert entity_index_present()
+
+
+def test_invalidate_embeddings_best_effort_swallows_write_errors(graph, monkeypatch):
+    # In a `finally` after a partial write, a secondary invalidation failure must be logged, not
+    # raised -- re-raising would mask the original write error (#857 review).
+    writer = GraphWriter(graph)
+    monkeypatch.setattr(writer, "invalidate_embeddings",
+                        lambda items: (_ for _ in ()).throw(RuntimeError("server down")))
+    writer._invalidate_embeddings_best_effort([("Function", "x")])  # must NOT raise
+
+
+def test_setup_schema_waits_for_the_is_test_index_it_creates(graph, monkeypatch):
+    # FalkorDB populates a new index in the background: the first `is_test = true` read after the
+    # ingest that created it must not race the build. Only when it creates it: no read on a resync.
+    writer = GraphWriter(graph)
+    writer.merge_node(GraphNode("Function", {"id": "f"}, {}))
+    awaited = []
+    real = writer.await_indexes
+    monkeypatch.setattr(writer, "await_indexes", lambda label, **kw: awaited.append(label) or real(label, **kw))
+    writer.setup_schema([NodeSchema(label="Function")])
+    assert awaited == ["Entity"]
+    writer.setup_schema([NodeSchema(label="Function")])
+    assert awaited == ["Entity"]
