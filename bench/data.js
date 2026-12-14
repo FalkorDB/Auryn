@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797263683247,
+  "lastUpdate": 1797265279835,
   "repoUrl": "https://github.com/FalkorDB/Auryn",
   "entries": {
     "Auryn benchmarks": [
@@ -21024,6 +21024,255 @@ window.BENCHMARK_DATA = {
           {
             "name": "Hook startup — Wall time (not gated)",
             "value": 0.2488,
+            "unit": "s"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "galshubeli93@gmail.com",
+            "name": "Gal Shubeli",
+            "username": "galshubeli"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "0c8eb29683f211507393d30abadf7f2512abdc45",
+          "message": "fix(typescript): `super(...)` and `super.m()` calls reach the base class (#1000)\n\n* fix(typescript): `extends X` / `implements X` follow the file's import when several modules declare X\n\nHeritage edges looked the base name up project-wide and dropped it when the name was not unique.\nCommon base names are rarely unique in a large project (VS Code declares several `Disposable`\nclasses), so most classes got no EXTENDS edge. A base or interface name is now resolved the way the\nfile sees it: a type of that name declared in the same file, else the one the file imports under that\nname, else the project's only type of that name (as before).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(typescript): `super(...)` and `super.m()` calls reach the base class\n\nThe parser ignored `super` callees, so every subclass constructor lost its call to the base\nconstructor, and `super.m()` was never linked to the base method. scip-typescript records no\noccurrence for a `super(...)` call either, so the deep pass could not fill the gap. The parser now\nrecords `super(...)` as a call of `constructor` and `super.m()` as `m`, both with receiver \"super\",\nand resolution maps that receiver to the base class found through the file's import. A class\nwithout an explicit base constructor gets no guessed edge. Parse cache v8.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* docs(changelog): entry for this fix\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* docs(changelog): entry for this fix\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(typescript): heritage resolves renamed imports by exported name; no edge for qualified bases\n\n- RawImport gains `renamed` (local -> exported name); `{ Real as Base }` probes the module for `Real`\n  and falls back to the project's unique `Real`, never an unrelated `Base` (Copilot, CodeRabbit, review).\n- `implements` probes Interface first, `extends` Class first, so a merged class+interface declaration\n  keeps its IMPLEMENTS edge (Copilot).\n- simple_type_name returns None for a qualified (`mod.Base`, `Outer.Nested`) or call (`Mixin(B)`) base:\n  it used to return the qualifier, which the same-file lookup now linked as a false EXTENDS (CodeRabbit).\n- Parse cache v8.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(typescript): an unresolved or nested `super` call gets no edge\n\n- `super.m()` with no `m` on the direct base fell through to the unique-name fallback and could link an\n  unrelated `m` (Copilot, CodeRabbit, review); every unresolved `super` call now returns no edge.\n- A `super` inside a class / object method nested in a method body was attributed to the outer method and\n  resolved against the OUTER class's base (CodeRabbit, review); the parser now skips it.\n- test_deep_pass_keeps_the_super_edge makes the coverage guard live for the caller, so it tests the name\n  rule rather than passing because the caller was uncovered (CodeRabbit).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(deep): a hidden `_deep_blind` edge flag keeps a call the deep indexer can't see\n\nReplaces the TypeScript-only `receiver: \"super\"` marker from the merge. The deep overlay retires a\ncaller's fast name-CALLS by target name, so a `super(...)` edge (scip-typescript records no occurrence\nfor it) was dropped with nothing in its place whenever the same constructor made a `new X()` call SCIP\nidentified as a `constructor` call (#995).\n\n- core.deep_sync: `DEEP_BLIND_PROP = \"_deep_blind\"`; `should_drop_name_edge` never drops a flagged edge,\n  for every language's deep pass. Hidden like all resync bookkeeping, so the existing `_`-key stripping\n  keeps it out of returned entities and the advertised schema.\n- TypeScript fast pass: a constructor-call edge reached only by `super(...)` gets `_deep_blind: True`; one\n  a `new X()` also reaches gets None (so a resync clears a stale flag, as with `lines`); `super.m()` gets no\n  key (scip-typescript records it, so the deep edge replaces it). Full and incremental both emit through\n  `_emit_calls`, so they write it the same way.\n- Tests: the core rule (test_deep_sync), the flag per call kind (test_ts_resolution), and the overlay keeping\n  the `super(...)` edge on the fixture (test_ts_deep).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(typescript): `super.m()` takes the base method of the caller's static or instance kind\n\n`methods_of_class` was keyed by name only, so a class's `static m` and instance `m` collapsed to the last\none, and `super.m()` in a static method could reach the base's instance `m` (or the reverse). It is now\nkeyed by (name, is_static) and read through `_method_of`: `super.m()` takes only the base method of the\ncaller's kind (no edge if there is none of that kind); `super(...)`, `new X()` and a class component's\n`render` take the instance method; a typed receiver prefers the instance method, else the static one.\n\nThe incremental seed reads `is_static` back with each class method, so both paths key the same way. A\nstatic + instance pair with the same parameters shares one id (one node, the last declaration's\n`is_static`), so the full path keys that node by its last kind too, as the graph shows it.\n\nTests: test_super_method_takes_the_callers_static_or_instance_kind (fails before the fix) and the\nincremental==full case super_static_instance_body_edit.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* docs(changelog): super.m() follows the caller's static or instance kind\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(typescript): `this.m()` takes the method of the caller's static or instance kind\n\nIn a `static` method `this` is the constructor, so `this.m()` is a static `m`; in an instance method an\ninstance `m`. The lookup took whichever same-named method was declared last (or a unique-name guess). It\nnow looks in the caller's own class, then its direct base, for a method of the caller's kind only, with no\nedge when there is none -- the same rule as `super.m()`. Methods carry their own Class id (`_Callable.class_id`)\nso the lookup doesn't go through an ambiguous class name.\n\nTests: test_this_method_takes_the_callers_static_or_instance_kind (fails before the fix); the incremental==full\ncase super_static_instance_body_edit now also covers `this.m()` against a seeded base.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(typescript): `this.m()` keeps the name fallback; the kind only discards a wrong-kind candidate\n\nStopping `this.m()` at the direct base dropped the edge to a method inherited from a grandparent, which the\nname fallback on main finds. Now the caller's own class, then its direct base, decides only when it has an\n`m` at all (the caller's kind -> that edge; only the other kind -> no edge). With no `m` in either, the\nusual lookup runs as on main, and only a unique-name candidate of the wrong kind (static vs instance) is\ndiscarded. The kind of a candidate is read from `methods_of_class`, which the incremental seed rebuilds\nfrom the graph, so incremental == full.\n\nTests: test_this_method_inherited_from_a_grandparent_keeps_its_edge (fails on the previous commit; the\nright-kind edges match main); the incremental==full case super_static_instance_body_edit adds a\ngrandparent's `this.gm()` / wrong-kind `this.gs()`.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\nCo-authored-by: Roi Lipman <roilipman@gmail.com>",
+          "timestamp": "2026-12-14T18:16:42+02:00",
+          "tree_id": "787d891e68dc4c094713994524f6474cf1f81e4e",
+          "url": "https://github.com/FalkorDB/Auryn/commit/0c8eb29683f211507393d30abadf7f2512abdc45"
+        },
+        "date": 1797265278025,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Deep pass (SCIP) — DB read queries",
+            "value": 166,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB records read",
+            "value": 16334,
+            "unit": "records"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB items written",
+            "value": 717,
+            "unit": "items"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB write queries",
+            "value": 71,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — CPU instructions",
+            "value": 2385761204,
+            "unit": "instr"
+          },
+          {
+            "name": "Deep pass (SCIP) — Python peak memory",
+            "value": 3793349,
+            "unit": "bytes"
+          },
+          {
+            "name": "Deep pass (SCIP) — Wall time (not gated)",
+            "value": 1.799,
+            "unit": "s"
+          },
+          {
+            "name": "Embeddings — DB read queries",
+            "value": 36,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — DB records read",
+            "value": 7473,
+            "unit": "records"
+          },
+          {
+            "name": "Embeddings — DB items written",
+            "value": 1069,
+            "unit": "items"
+          },
+          {
+            "name": "Embeddings — DB write queries",
+            "value": 109,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — CPU instructions",
+            "value": 339135400,
+            "unit": "instr"
+          },
+          {
+            "name": "Embeddings — Python peak memory",
+            "value": 3106916,
+            "unit": "bytes"
+          },
+          {
+            "name": "Embeddings — Wall time (not gated)",
+            "value": 0.3789,
+            "unit": "s"
+          },
+          {
+            "name": "Cold ingest — DB read queries",
+            "value": 286,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — DB records read",
+            "value": 24292,
+            "unit": "records"
+          },
+          {
+            "name": "Cold ingest — DB items written",
+            "value": 51425,
+            "unit": "items"
+          },
+          {
+            "name": "Cold ingest — DB write queries",
+            "value": 309,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — CPU instructions",
+            "value": 6749297766,
+            "unit": "instr"
+          },
+          {
+            "name": "Cold ingest — Python peak memory",
+            "value": 24713223,
+            "unit": "bytes"
+          },
+          {
+            "name": "Cold ingest — Wall time (not gated)",
+            "value": 5.0588,
+            "unit": "s"
+          },
+          {
+            "name": "Agent queries (MCP) — Answer size",
+            "value": 109205,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — DB read queries",
+            "value": 198,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — DB records read",
+            "value": 49298,
+            "unit": "records"
+          },
+          {
+            "name": "Agent queries (MCP) — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "Agent queries (MCP) — DB write queries",
+            "value": 0,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — CPU instructions",
+            "value": 526513508,
+            "unit": "instr"
+          },
+          {
+            "name": "Agent queries (MCP) — Python peak memory",
+            "value": 4203397,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — Wall time (not gated)",
+            "value": 0.6061,
+            "unit": "s"
+          },
+          {
+            "name": "One-commit resync — DB read queries",
+            "value": 195,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — DB records read",
+            "value": 28298,
+            "unit": "records"
+          },
+          {
+            "name": "One-commit resync — DB items written",
+            "value": 73,
+            "unit": "items"
+          },
+          {
+            "name": "One-commit resync — DB write queries",
+            "value": 81,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — CPU instructions",
+            "value": 1844855072,
+            "unit": "instr"
+          },
+          {
+            "name": "One-commit resync — Python peak memory",
+            "value": 3437070,
+            "unit": "bytes"
+          },
+          {
+            "name": "One-commit resync — Wall time (not gated)",
+            "value": 1.3532,
+            "unit": "s"
+          },
+          {
+            "name": "No-op resync — DB read queries",
+            "value": 31,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — DB records read",
+            "value": 65,
+            "unit": "records"
+          },
+          {
+            "name": "No-op resync — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "No-op resync — DB write queries",
+            "value": 1,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — CPU instructions",
+            "value": 797209525,
+            "unit": "instr"
+          },
+          {
+            "name": "No-op resync — Python peak memory",
+            "value": 223854,
+            "unit": "bytes"
+          },
+          {
+            "name": "No-op resync — Wall time (not gated)",
+            "value": 0.1371,
+            "unit": "s"
+          },
+          {
+            "name": "Hook startup — CPU instructions",
+            "value": 990399148,
+            "unit": "instr"
+          },
+          {
+            "name": "Hook startup — Wall time (not gated)",
+            "value": 0.2591,
             "unit": "s"
           }
         ]
