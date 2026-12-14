@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797259533848,
+  "lastUpdate": 1797259702515,
   "repoUrl": "https://github.com/FalkorDB/Auryn",
   "entries": {
     "Auryn benchmarks": [
@@ -18036,6 +18036,255 @@ window.BENCHMARK_DATA = {
           {
             "name": "Hook startup — Wall time (not gated)",
             "value": 0.2192,
+            "unit": "s"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "galshubeli93@gmail.com",
+            "name": "Gal Shubeli",
+            "username": "galshubeli"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "3176203a0e194871f20bf0fcc25fc784090d0956",
+          "message": "fix(impact): map a diff to the symbols it really changed -- context lines, methods, repo paths (#816)\n\n* fix(impact): map a diff to the symbols it really changed -- context lines, methods, repo paths\n\n`impact_of_diff` read the hunk header's range, so a plain `git diff` counted the context lines\nas changed; it followed only `DEFINED_IN`, so a change inside a method mapped to its class (or,\nin Go and Rust, to nothing); and it matched paths exactly against every project, so a diff taken\nabove the repo mapped nothing and a path two repos share matched both.\n\n- parse_unified_diff counts only `+`/`-` lines; removed lines alone anchor at the line above\n  them; the hunk counts end a hunk, so a removed SQL comment is not a file header.\n- _file_symbols also follows `File -DEFINES->` and the members a type in the file declares;\n  _innermost drops a type whose changed lines are all inside its callables.\n- _resolve_paths strips leading folders toward a project indexed from that folder, and callers\n  that ran git pass `repo=` to pick among projects; an ambiguous path is flagged.\n- _project_of uses the graph's Project ids (C++/PHP ids go on with a `.`), and endpoints are\n  deduped by route, not by name.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(impact): repo= wins over a longer path of another project; report a handler's declared route, not its stitched aliases\n\n- _resolve_paths: with repo= known, search every candidate length for the\n  project indexed from that folder before the unscoped longest-match\n  fallback (a longer path only another project holds shadowed it).\n- Endpoints: a handler's http-stitch EXPOSES_ENDPOINT aliases (concrete\n  values, ANY verb) count only when it declares no route itself.\n- Regression test for nested types (HAS_NESTED_TYPE after #849).\n- CHANGELOG entry.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(impact): address review round on df2b79a9 (diff splitting, repo scope, member files, header ctors, non-HTTP endpoints)\n\n- parse_unified_diff splits on LF only (CR before LF dropped): a form feed or\n  U+2028 inside a changed line no longer ends the hunk early.\n- _resolve_paths: once `repo` is known to be indexed (a project from it, inside\n  it, or around it), a path its projects lack stays unmapped instead of falling\n  back to another repo's same-named file. Unknown repos keep the fallback.\n- Ruby and Swift callables carry `file_path` (the file declaring them), so a\n  reopened Ruby class's / Swift extension's members map to their own file, not\n  numerically against the type's file.\n- _innermost: a callable in the type's header (starts on the type's first line,\n  or holds one of the type's field spans -- Kotlin's primary constructor) no\n  longer hides the type; Kotlin Fields now carry line_start/line_end.\n- _route_key leaves non `VERB route` endpoint names (GraphQL fields) as-is, so\n  case-distinct fields are not merged.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* docs(impact): qualify the C# no-line-span case and path precedence; build the path set once\n\n- CHANGELOG + docs/cli.md: method mapping needs ingestor line spans; C#\n  without Roslyn has none, so its files are reported as unmapped.\n- docs/cli.md: describe the actual path precedence (as given first, the\n  project of the diffed folder preferred, then stripped prefixes) instead of\n  promising a single repo.\n- _resolve_paths builds set(wanted) once instead of per graph row.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(impact): honor Roslyn's `file`, scope fields to their file, declared routes win across handlers\n\n- _file_symbols: a symbol's own file is `file_path` or Roslyn's `file`, so a\n  partial C# class's methods map to the file declaring them instead of being\n  read against the class's file.\n- _field_spans only counts fields in the file being mapped; Ruby fields now\n  carry `file_path`, so a reopened class's field in b.rb no longer keeps the\n  class for an edit inside a method of a.rb.\n- _endpoint_names: a declared route wins over another handler's stitched alias\n  regardless of row order; stitched routes nobody declares are kept.\n- docs/cli.md: describe the deletion anchor and when a shared path is flagged.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\nCo-authored-by: Roi Lipman <roilipman@gmail.com>",
+          "timestamp": "2026-12-14T16:44:01+02:00",
+          "tree_id": "4569d4467331f120cebb3d8a8ed12561360af3fa",
+          "url": "https://github.com/FalkorDB/Auryn/commit/3176203a0e194871f20bf0fcc25fc784090d0956"
+        },
+        "date": 1797259701726,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Deep pass (SCIP) — DB read queries",
+            "value": 166,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB records read",
+            "value": 16334,
+            "unit": "records"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB items written",
+            "value": 713,
+            "unit": "items"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB write queries",
+            "value": 71,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — CPU instructions",
+            "value": 2351852191,
+            "unit": "instr"
+          },
+          {
+            "name": "Deep pass (SCIP) — Python peak memory",
+            "value": 3762529,
+            "unit": "bytes"
+          },
+          {
+            "name": "Deep pass (SCIP) — Wall time (not gated)",
+            "value": 1.6959,
+            "unit": "s"
+          },
+          {
+            "name": "Embeddings — DB read queries",
+            "value": 36,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — DB records read",
+            "value": 7473,
+            "unit": "records"
+          },
+          {
+            "name": "Embeddings — DB items written",
+            "value": 1069,
+            "unit": "items"
+          },
+          {
+            "name": "Embeddings — DB write queries",
+            "value": 109,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — CPU instructions",
+            "value": 339091194,
+            "unit": "instr"
+          },
+          {
+            "name": "Embeddings — Python peak memory",
+            "value": 3100015,
+            "unit": "bytes"
+          },
+          {
+            "name": "Embeddings — Wall time (not gated)",
+            "value": 0.4003,
+            "unit": "s"
+          },
+          {
+            "name": "Cold ingest — DB read queries",
+            "value": 286,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — DB records read",
+            "value": 24292,
+            "unit": "records"
+          },
+          {
+            "name": "Cold ingest — DB items written",
+            "value": 51316,
+            "unit": "items"
+          },
+          {
+            "name": "Cold ingest — DB write queries",
+            "value": 309,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — CPU instructions",
+            "value": 6719313515,
+            "unit": "instr"
+          },
+          {
+            "name": "Cold ingest — Python peak memory",
+            "value": 23829606,
+            "unit": "bytes"
+          },
+          {
+            "name": "Cold ingest — Wall time (not gated)",
+            "value": 4.9068,
+            "unit": "s"
+          },
+          {
+            "name": "Agent queries (MCP) — Answer size",
+            "value": 108858,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — DB read queries",
+            "value": 189,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — DB records read",
+            "value": 48958,
+            "unit": "records"
+          },
+          {
+            "name": "Agent queries (MCP) — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "Agent queries (MCP) — DB write queries",
+            "value": 0,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — CPU instructions",
+            "value": 517951527,
+            "unit": "instr"
+          },
+          {
+            "name": "Agent queries (MCP) — Python peak memory",
+            "value": 4128182,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — Wall time (not gated)",
+            "value": 0.5923,
+            "unit": "s"
+          },
+          {
+            "name": "One-commit resync — DB read queries",
+            "value": 195,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — DB records read",
+            "value": 28298,
+            "unit": "records"
+          },
+          {
+            "name": "One-commit resync — DB items written",
+            "value": 72,
+            "unit": "items"
+          },
+          {
+            "name": "One-commit resync — DB write queries",
+            "value": 81,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — CPU instructions",
+            "value": 1827846079,
+            "unit": "instr"
+          },
+          {
+            "name": "One-commit resync — Python peak memory",
+            "value": 3442020,
+            "unit": "bytes"
+          },
+          {
+            "name": "One-commit resync — Wall time (not gated)",
+            "value": 1.267,
+            "unit": "s"
+          },
+          {
+            "name": "No-op resync — DB read queries",
+            "value": 31,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — DB records read",
+            "value": 65,
+            "unit": "records"
+          },
+          {
+            "name": "No-op resync — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "No-op resync — DB write queries",
+            "value": 1,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — CPU instructions",
+            "value": 784722512,
+            "unit": "instr"
+          },
+          {
+            "name": "No-op resync — Python peak memory",
+            "value": 223155,
+            "unit": "bytes"
+          },
+          {
+            "name": "No-op resync — Wall time (not gated)",
+            "value": 0.1295,
+            "unit": "s"
+          },
+          {
+            "name": "Hook startup — CPU instructions",
+            "value": 990252229,
+            "unit": "instr"
+          },
+          {
+            "name": "Hook startup — Wall time (not gated)",
+            "value": 0.2358,
             "unit": "s"
           }
         ]
