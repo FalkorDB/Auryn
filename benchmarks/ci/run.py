@@ -1,4 +1,4 @@
-"""Measure one Auryn install: every harness stage, natively and under cachegrind, plus CLI startup.
+"""Measure one Auryn install: every harness stage, natively and under cachegrind, plus hook startup.
 
     python benchmarks/ci/run.py --python PATH/TO/venv/bin/python --corpus DIR --out result.json
 
@@ -43,11 +43,12 @@ _CHILD_SKIP = ("*/git,*/git-*,*/go,*/pkg/tool/*,*.test,*/redis-server,*/redis-cl
                "*/mvn,*/mvnw,*/java,*/javac")
 # The startup probe: what an agent pays on EVERY tool call, since the PreToolUse hook is a fresh
 # `auryn` process each time. Run from a directory no graph covers, so it measures the floor every
-# call pays -- interpreter, imports, CLI dispatch, the "nothing to add" exit -- not a graph lookup
-# (the queries stage covers lookups).
+# call pays -- interpreter, imports, dispatch, the "nothing to add" exit -- not a graph lookup
+# (the queries stage covers lookups). The command is the one `auryn install` registers, so the
+# probe takes the hook's own path (auryn/__main__.py runs it without the CLI).
 _HOOK_EVENT = json.dumps({"hook_event_name": "PreToolUse", "tool_name": "Grep",
                           "tool_input": {"pattern": "no_such_symbol_anywhere"}, "cwd": "/"})
-_HOOK_CODE = "import sys; sys.argv = ['auryn', 'hook', 'pre-tool-use']; from auryn.cli import cli; cli()"
+_HOOK_ARGS = ("-P", "-m", "auryn", "hook", "pre-tool-use")
 
 
 def _env(home: Path, workdir: Path) -> dict[str, str]:
@@ -142,7 +143,7 @@ def measure(python: str, corpus: Path, scratch: Path, *, valgrind: bool, tia_opt
         stages = json.loads(out.read_text())["stages"]
         started = time.perf_counter()
         # check=True: the hook always exits 0; a crash must not pass as a fast startup.
-        subprocess.run([python, "-c", _HOOK_CODE], input=_HOOK_EVENT, text=True, env=env,
+        subprocess.run([python, *_HOOK_ARGS], input=_HOOK_EVENT, text=True, env=env,
                        stdout=subprocess.DEVNULL, check=True)
         stages["startup"] = {"wall_s": round(time.perf_counter() - started, 4)}
         timings["startup"] = round(time.perf_counter() - started, 1)
@@ -160,7 +161,7 @@ def measure(python: str, corpus: Path, scratch: Path, *, valgrind: bool, tia_opt
     def _stage_instructions(stage: str) -> tuple[str, int | tuple[int, int]]:
         if stage == "startup":  # the whole hook process IS the measurement
             out = scratch / "cg-startup.out"
-            subprocess.run([*_valgrind(out, at_start=True), python, "-c", _HOOK_CODE], input=_HOOK_EVENT,
+            subprocess.run([*_valgrind(out, at_start=True), python, *_HOOK_ARGS], input=_HOOK_EVENT,
                            text=True, env=_env(scratch / "home-cg-startup", scratch / "work-cg-startup"),
                            stdout=subprocess.DEVNULL, check=True)
             return stage, _cachegrind_total(out)

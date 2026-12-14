@@ -19,6 +19,10 @@ It never blocks or rewrites a tool call (no permission decision, exit 0), it fai
 error, it never starts the local FalkorDB (it only talks to one that's already running, with
 sub-second socket timeouts), and the lookup is abandoned after ~0.8 s. A repo without a graph
 gets nothing.
+
+Most calls get nothing, so deciding that stays cheap: `python -m auryn hook pre-tool-use` runs
+`main` without the CLI (auryn/__main__.py), and nothing before the lookup imports the FalkorDB
+client. Keep this module's top-level imports to the standard library.
 """
 
 from __future__ import annotations
@@ -295,6 +299,11 @@ def nudge_text(graph, symbols: list[str], paths: list[str], roots: list[Path], c
 
 
 def _with_deadline(fn, seconds: float) -> str:
+    """`fn()`, or '' if `fn` raises or takes longer than `seconds`. The graph client (and the redis
+    library under it) is imported first, before the clock starts: the hook runs without the CLI
+    (see auryn/__main__.py), and on a slow machine that import alone could use up the budget."""
+    import auryn.core.graph_client  # noqa: F401
+
     box: list[str] = []
 
     def run():

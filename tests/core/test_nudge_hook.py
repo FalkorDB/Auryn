@@ -4,8 +4,10 @@ most twice per session, never blocking, silent without a graph, and robust to an
 
 from __future__ import annotations
 
+import io
 import json
 import os
+import runpy
 import subprocess
 import sys
 import time
@@ -124,6 +126,101 @@ def test_non_search_calls_are_ignored_without_touching_state(indexed):
                       ("Grep", {"pattern": "TODO|import os"})):
         assert nudge_hook.pre_tool_use(_event(repo, tool, tin), graph_provider=provider) == ""
     assert not (nudge_hook._state_dir() / "s1.json").exists()
+
+
+_HEAVY = {"auryn.cli", "click", "redis", "falkordb"}
+
+
+def _hook_imports(stdin: str, home: Path) -> tuple[subprocess.CompletedProcess, set[str]]:
+    """Run the hook command `auryn install` registers, under `-X importtime`: the finished process
+    and the modules it imported."""
+    from auryn.core.install import default_server_command
+    from auryn.core.session_hook import hook_command
+
+    cmd = hook_command(default_server_command(), nudge_hook.HOOK_ARGS)
+    proc = subprocess.run([cmd[0], "-X", "importtime", *cmd[1:]], input=stdin, capture_output=True,
+                          text=True, env=_hook_env(home), timeout=30)
+    return proc, {line.rsplit("|", 1)[-1].strip() for line in proc.stderr.splitlines()
+                  if line.startswith("import time:")}
+
+
+def test_a_call_with_nothing_to_say_loads_neither_the_cli_nor_the_graph_client(tmp_path):
+    """Claude Code runs the hook before every Grep, Glob, Bash and auryn tool call, and most calls
+    never reach the graph lookup. Deciding that must not import the CLI or the FalkorDB client: they
+    cost several times the hook's own work. Regression: `python -m auryn hook pre-tool-use` loaded
+    the whole CLI."""
+    repo = tmp_path / "plain"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    states = nudge_hook._state_dir()
+    states.mkdir(parents=True)
+    (states / "spent.json").write_text(json.dumps({"nudges": nudge_hook.MAX_NUDGES_PER_SESSION, "agents": {}}))
+    grep = {"command": "grep -rn sanitize_label ."}
+    for event in (
+        _event(repo, "Bash", {"command": "ls -la"}),                     # not a search
+        _event(repo, "Bash", grep, session="nograph"),                   # no graph: found out once,
+        _event(repo, "Bash", grep, session="nograph"),                   # then read from the state
+        _event(repo, "Grep", {"pattern": "sanitize_label"}, session="spent"),  # hint budget spent
+        _event(repo, "mcp__auryn__ask", {"question": "who calls save"}, session="used"),
+    ):
+        proc, mods = _hook_imports(json.dumps(event), tmp_path / "auryn-home")
+        assert proc.returncode == 0 and proc.stdout == ""
+        assert not mods & _HEAVY, (event["session_id"], event["tool_name"], sorted(mods & _HEAVY))
+    if os.name == "nt":
+        pytest.skip("the per-session state needs fcntl, so on Windows the hook fails open before "
+                    "writing it; the imports were checked above")
+
+    def state(session: str) -> dict:
+        return json.loads((states / f"{session}.json").read_text())
+
+    assert not (states / "s1.json").exists()
+    assert state("nograph")["graph"] == ""
+    assert state("spent")["agents"] == {"main": {"nudged": False, "tries": 0, "used": False}}
+    assert state("used")["agents"]["main"]["used"] is True
+
+
+def test_a_search_the_graph_may_answer_still_reaches_the_lookup(tmp_path, indexed):
+    # the other side: in an indexed repo the search goes on to the lookup, which loads the graph
+    # client first (no server is running here, so the lookup ends silent)
+    repo, _ = indexed
+    proc, mods = _hook_imports(json.dumps(_event(repo, "Grep", {"pattern": "sanitize_label"})),
+                               tmp_path / "auryn-home")
+    assert proc.returncode == 0 and proc.stdout == ""
+    assert "auryn.core.graph_client" in mods and "auryn.cli" not in mods
+    assert json.loads((nudge_hook._state_dir() / "s1.json").read_text())["agents"]["main"]["tries"] == 1
+
+
+def test_the_lookup_budget_is_not_spent_loading_the_graph_client(tmp_path, indexed):
+    # without the CLI, nothing loads redis before the lookup; it must be loaded before the
+    # deadline's thread starts, or on a slow machine the import alone could use up the budget
+    repo, _ = indexed
+    script = ("import json, sys, threading, types\n"
+              "from auryn.core import nudge_hook\n"
+              "started = []\n"
+              "class Clock(threading.Thread):\n"
+              "    def start(self):\n"
+              "        started.append('redis' in sys.modules)\n"
+              "        super().start()\n"
+              "nudge_hook.threading = types.SimpleNamespace(Thread=Clock)\n"
+              "nudge_hook.pre_tool_use(json.loads(sys.stdin.read()), graph_provider=lambda name: None)\n"
+              "print(json.dumps(started))\n")
+    proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=30,
+                          input=json.dumps(_event(repo, "Grep", {"pattern": "sanitize_label"})),
+                          env=_hook_env(tmp_path / "auryn-home"))
+    assert json.loads(proc.stdout) == [True]  # one lookup, started with redis already loaded
+
+
+def test_the_hook_command_prints_the_hint(indexed, monkeypatch, capsys):
+    # `python -m auryn hook pre-tool-use` prints what the hook returns, as the CLI did; the tests
+    # above only see calls that print nothing
+    repo, provider = indexed
+    monkeypatch.setattr(nudge_hook, "_live_graph", provider)
+    monkeypatch.setattr(sys, "argv", ["auryn", "hook", "pre-tool-use"])
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(_event(repo, "Grep", {"pattern": "sanitize_label"}))))
+    with pytest.raises(SystemExit) as done:
+        runpy.run_module("auryn", run_name="__main__")
+    assert done.value.code == 0
+    assert _context(capsys.readouterr().out).startswith("[auryn] `sanitize_label` is at pkg/util.py:7")
 
 
 # -- the nudge ---------------------------------------------------------------------------------
