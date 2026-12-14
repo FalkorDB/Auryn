@@ -317,3 +317,22 @@ def test_super_follows_the_imported_base_class():
     assert ("src/w.ts.class.W.method.dispose()", "src/lifecycle.ts.class.Disposable.method.dispose()") in calls
     assert ("src/local.ts.class.L.method.constructor()", "src/local.ts.class.Disposable.method.constructor()") in calls
     assert not any(b.startswith("src/other.ts") for _, b in calls)
+
+
+def test_renamed_import_qualified_base_and_merged_declaration():
+    # `{ Real as Base }`: the base is the module's `Real`, not a `Base` it (or another module) also declares.
+    # `implements X` takes the Interface of a merged `class X` + `interface X`. A qualified `extends m.Base`
+    # / `Outer.Nested` names no bare type, so no edge (never the qualifier's class).
+    _, edges = _resolve({
+        "src/a.ts": "export class Real {}\nexport class Base {}\nexport class Outer {}",
+        "src/other.ts": "export class Base {}\nexport class Real {}",
+        "src/w.ts": 'import { Real as Base } from "./a";\nexport class W extends Base {}',
+        "src/m.ts": "export class Disposable {}\nexport interface Disposable { dispose(): void }",
+        "src/x.ts": 'import { Disposable } from "./m";\nexport class X implements Disposable {}',
+        "src/q.ts": 'import { Outer } from "./a";\nexport class Q extends Outer.Nested {}',
+    })
+    ext = _edges(edges, "EXTENDS")
+    assert ("src/w.ts.class.W", "src/a.ts.class.Real") in ext
+    assert not any(a == "src/w.ts.class.W" and b != "src/a.ts.class.Real" for a, b in ext)
+    assert ("src/x.ts.class.X", "src/m.ts.iface.Disposable") in _edges(edges, "IMPLEMENTS")
+    assert not any(a == "src/q.ts.class.Q" for a, _ in ext)

@@ -572,13 +572,14 @@ def _emit_calls(scope: _Scope, items: list) -> None:
 
 def _emit_heritage(decl, owner_id: str, owner_label: str, rf, mid: str, scope: _Scope, items: list) -> None:
     for base in decl.extends:
-        hit = _resolve_type(base, rf, mid, scope)
+        hit = _resolve_type(base, rf, mid, scope, ("Class", "Interface") if owner_label == "Class"
+                            else ("Interface", "Class"))
         if hit is not None and hit[1] != owner_id:
             # class extends class; interface extends interface
             items.append(GraphEdge("EXTENDS", owner_label, {"id": owner_id}, hit[0], {"id": hit[1]}, _NAME))
     implements = getattr(decl, "implements", [])
     for iface in implements:
-        hit = _resolve_type(iface, rf, mid, scope)
+        hit = _resolve_type(iface, rf, mid, scope, ("Interface",))
         if hit is not None and hit[0] == "Interface":
             items.append(GraphEdge("IMPLEMENTS", owner_label, {"id": owner_id}, "Interface", {"id": hit[1]}, _NAME))
 
@@ -740,26 +741,30 @@ def _receiver_types(callable_obj, enclosing_class: str | None, base_id: str | No
     return out
 
 
-_TYPE_IDS = (("Class", ids.class_id), ("Interface", ids.interface_id))
+_TYPE_ID_MAKERS = {"Class": ids.class_id, "Interface": ids.interface_id}
 
 
-def _resolve_type(name: str, rf, mid: str, scope: _Scope):
-    """A type name as written in `rf` -> (label, id): the class/interface of that name declared in this
-    file, else the one this file imports under that name, else the project's only type of that name.
-    The by-name fallback alone misses every common base name (`extends Disposable` when several
-    modules declare a `Disposable`)."""
-    mods = [mid]
+def _resolve_type(name: str, rf, mid: str, scope: _Scope, labels=("Class", "Interface")):
+    """A type name as written in `rf` -> (label, id): the type of that name declared in this file, else
+    the one this file imports under that name (by its exported name: `{ Real as Base }` -> `Real`), else
+    the project's only type of that name. The by-name fallback alone misses every common base name
+    (`extends Disposable` when several modules declare a `Disposable`). `labels` is the probe order:
+    `implements` wants the Interface of a merged `class X` + `interface X`, `extends` the Class."""
+    probes = [(mid, name)]
+    fallback = name
     for imp in rf.imports:
         if name in imp.names and imp.kind in ("named", "default"):
+            exported = getattr(imp, "renamed", {}).get(name, name)
+            fallback = exported
             target = _resolve_import(imp.module, rf.path, scope.module_by_key)
             if target is not None:
-                mods.append(target)
-    for m in mods:
-        for label, make in _TYPE_IDS:
-            tid = make(m, name)
+                probes.append((target, exported))
+    for m, nm in probes:
+        for label in labels:
+            tid = _TYPE_ID_MAKERS[label](m, nm)
             if scope.type_ids.get(tid) == label:
                 return (label, tid)
-    return scope.type_index.get(name)
+    return scope.type_index.get(fallback)
 
 
 # -- module resolution --------------------------------------------------------------------
