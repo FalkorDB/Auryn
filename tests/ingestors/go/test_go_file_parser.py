@@ -383,3 +383,28 @@ def test_generic_call_survives_later_or_sibling_block_shadowing():
     assert [(c.name, c.lines) for c in rb.calls] == [("F", [23])]
     assert rb.call_sites == [("F", 23)]
 
+
+
+def test_calls_in_an_assigned_range_or_receive_target_are_kept():
+    # A `=` range/receive assigns into an existing expression, which can itself call: `idx()` runs.
+    rf = _parse("""
+        package p
+        func idx() int { return 0 }
+        func run(a []int, xs []int, ch chan int) {
+            for a[idx()] = range xs {}
+            select {
+            case a[idx()] = <-ch:
+            }
+        }
+    """)
+    run = next(f for f in rf.functions if f.name == "run")
+    assert [(c.name, c.lines) for c in run.calls] == [("idx", [5, 7])]
+
+
+def test_a_very_deep_expression_does_not_hit_the_recursion_limit():
+    # The body walk keeps its own stack: a generated 3,000-term sum nests deeper than Python's
+    # default recursion limit, and the call after it must still be found.
+    terms = " + ".join(["1"] * 3000)
+    rf = _parse(f"package p\nfunc g() int {{ return 0 }}\nfunc f() int {{\n_ = {terms}\nreturn g()\n}}\n")
+    f = next(fn for fn in rf.functions if fn.name == "f")
+    assert [(c.name, c.lines) for c in f.calls] == [("g", [5])]

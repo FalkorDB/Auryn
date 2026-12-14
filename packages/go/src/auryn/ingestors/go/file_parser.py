@@ -34,6 +34,7 @@ Every node type / field name below was confirmed empirically against tree-sitter
 
 from __future__ import annotations
 
+from functools import partial
 from pathlib import Path
 
 from auryn.core.docstrings import leading_comment
@@ -515,12 +516,16 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             "default_case",
         })
 
-        def walk(n, cur_types: set[str], cur_values: set[str]) -> None:
+        # An explicit stack, not recursion: a deep expression (a generated `a + b + ...` chain) must not
+        # hit Python's recursion limit. An entry is a node to visit with the scope it sees, or a
+        # deferred binding (a `partial`) that runs once the nodes pushed before it are walked -- so
+        # `x := F[T]()` classifies its right side before `x` shadows `F`.
+        def visit(n, cur_types: set[str], cur_values: set[str], todo: list) -> None:
             nt = n.type
             if nt in _BLOCK_SCOPES:
                 inner_types, inner_values = set(cur_types), set(cur_values)
                 for child in n.children:
-                    walk(child, inner_types, inner_values)
+                    todo.append((child, inner_types, inner_values))
                 return
             if nt == "type_switch_statement":
                 inner_types, inner_values = set(cur_types), set(cur_values)
@@ -528,22 +533,22 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 val_node = fieldn(n, "value")
                 alias_node = fieldn(n, "alias")
                 if init_node is not None:
-                    walk(init_node, inner_types, inner_values)
+                    todo.append((init_node, inner_types, inner_values))
                 if val_node is not None:
-                    walk(val_node, inner_types, inner_values)
+                    todo.append((val_node, inner_types, inner_values))
                 if alias_node is not None and any(c.type == ":=" for c in n.children):
-                    bind_values(lhs_identifiers(alias_node), inner_types, inner_values)
+                    todo.append(partial(bind_values, lhs_identifiers(alias_node), inner_types, inner_values))
                 skip = {c for c in (init_node, val_node, alias_node) if c is not None}
                 for child in n.children:
                     if child not in skip:
-                        walk(child, inner_types, inner_values)
+                        todo.append((child, inner_types, inner_values))
                 return
             if nt == "func_literal":
                 inner_types, inner_values = set(cur_types), set(cur_values)
                 fn_params = parameters(fieldn(n, "parameters")) + parameters(fieldn(n, "result"))
                 bind_values((p.name for p in fn_params if p.name), inner_types, inner_values)
                 for child in n.children:
-                    walk(child, inner_types, inner_values)
+                    todo.append((child, inner_types, inner_values))
                 return
             if nt == "short_var_declaration":  # `x := new(T)` / `x := &T{}` -> x's owner type
                 left, right = fieldn(n, "left"), fieldn(n, "right")
@@ -574,30 +579,32 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                             elif key_nm not in local_vars:
                                 local_vars[key_nm] = t
                 if right is not None:
-                    walk(right, cur_types, cur_values)
+                    todo.append((right, cur_types, cur_values))
                 if left is not None and any(c.type == ":=" for c in n.children):
-                    bind_values(lhs_identifiers(left), cur_types, cur_values)
+                    todo.append(partial(bind_values, lhs_identifiers(left), cur_types, cur_values))
                 return
             if nt in ("range_clause", "receive_statement"):
                 left, right = fieldn(n, "left"), fieldn(n, "right")
+                if left is not None and not any(c.type == ":=" for c in n.children):
+                    todo.append((left, cur_types, cur_values))  # `for a[idx()] = range xs`: calls in the target
                 if right is not None:
-                    walk(right, cur_types, cur_values)
+                    todo.append((right, cur_types, cur_values))
                 if left is not None and any(c.type == ":=" for c in n.children):
-                    bind_values(lhs_identifiers(left), cur_types, cur_values)
+                    todo.append(partial(bind_values, lhs_identifiers(left), cur_types, cur_values))
                 return
             if nt in ("var_spec", "const_spec"):
                 val_node = fieldn(n, "value")
                 type_node = fieldn(n, "type")
                 if type_node is not None:
-                    walk(type_node, cur_types, cur_values)
+                    todo.append((type_node, cur_types, cur_values))
                 if val_node is not None:
-                    walk(val_node, cur_types, cur_values)
-                bind_values(declaration_names(n), cur_types, cur_values)
+                    todo.append((val_node, cur_types, cur_values))
+                todo.append(partial(bind_values, declaration_names(n), cur_types, cur_values))
                 return
             if nt in ("type_spec", "type_alias"):
                 bind_type(txt(fieldn(n, "name")), cur_types, cur_values)
                 for child in n.children:
-                    walk(child, cur_types, cur_values)
+                    todo.append((child, cur_types, cur_values))
                 return
 
             if nt == "call_expression":
@@ -670,9 +677,17 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                         reassigned_vars.add(txt(nm))
 
             for child in n.children:
-                walk(child, cur_types, cur_values)
+                todo.append((child, cur_types, cur_values))
 
-        walk(body, set(type_names), set(value_names))
+        stack: list = [(body, set(type_names), set(value_names))]
+        while stack:
+            item = stack.pop()
+            if callable(item):
+                item()
+                continue
+            todo: list = []
+            visit(*item, todo)
+            stack.extend(reversed(todo))
 
         # A subrouter var later reassigned via `=` has no single mount prefix -> drop it (don't guess),
         # order-independently (the `=` may be walked before the `:=`).

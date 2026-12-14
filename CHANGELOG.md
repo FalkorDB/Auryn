@@ -197,6 +197,7 @@ All notable changes to Auryn are documented here. The format is based on
   `mcp__auryn__*` after `auryn install` and `mcp__plugin_auryn_auryn__*` from the plugin.
 
 ### Fixed
+- **Go: a local binding shadows a generic call only where it is in scope.** `F[T]()` is no longer dropped because a value named `F` is declared later in the function or in a sibling block or closure; the body is walked in source order with block scopes (#1003). The walk keeps its own stack, so a very deep generated expression can't hit Python's recursion limit, and calls inside a `for a[i()] = range` / `case a[i()] = <-ch` target are kept.
 - **No false "schema changed" warning on a fresh machine.** A shared graph now carries the
   schema version it was built under, and an ingest warns only when *that graph* is older,
   naming it. Before, the check used the machine's own stamp, so every fresh CI runner warned
