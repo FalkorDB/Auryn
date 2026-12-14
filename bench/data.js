@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797252032090,
+  "lastUpdate": 1797253157359,
   "repoUrl": "https://github.com/FalkorDB/Auryn",
   "entries": {
     "Auryn benchmarks": [
@@ -15546,6 +15546,255 @@ window.BENCHMARK_DATA = {
           {
             "name": "Hook startup — Wall time (not gated)",
             "value": 0.1939,
+            "unit": "s"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "swilly22@users.noreply.github.com",
+            "name": "Roi Lipman",
+            "username": "swilly22"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "fa4e0dd4d58c2e6342c8b2bafc8718c0b38bfc9c",
+          "message": "perf(coverage): read per-test coverage straight from the data file, in parallel (#1039)\n\n* perf(coverage): read pytest's per-test coverage straight from the data file, in parallel\n\n`coverage collect` turned the combined `.coverage` into `coverage json --show-contexts`: one process\nwriting every context name again for every line and region. On Auryn's own suite that is a 6.9 GB\nJSON, 170 s on one core, then 190 s more for read_pytest_json to load it back.\n\ncoverage_reader.py, run by the project's Python (where coverage.py is installed), reads the data\nthrough coverage.py's API instead: files in a spawn-safe process pool, each worker opening the data\nfile itself, the same files the report would include (report include/omit, `-i`: a file without a\nsource or that doesn't parse is skipped), each context's lines in a file written once, contexts\nthat ran the same lines grouped. A Python file is checked by compiling it rather than by the\nreport's full source analysis, which decided only whether it was reported. Auryn's suite: 9.5 s,\n4 MB. read_pytest_json reads that report or the JSON (the fallback when the reader can't run: an\nold coverage.py or Python), 0.4 s instead of 190 s, every rule kept (import contexts, first imports,\n`everywhere`); a test module's import-time lines are now worked out per module, not per test.\n\nDifferential on the same data (Auryn's suite, 3,299 tests): the read coverage and `everywhere` are\nidentical from both report shapes.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* perf(coverage): map each line to its function once; write COVERS while mapping\n\ningest_coverage looked up the innermost callable of every line of every test by scanning the\nfile's callables, the same lines over and over across a suite: now each (file, line) is worked out\nonce (_Owners, also used by mark_order_dependent). Its writes go out from a thread of their own, in\norder and each with the write timeout, while the mapping goes on (_Writer: the first error is\nraised, the writes after it are not sent). A test whose edges were just deleted (a full replace)\ngets its COVERS by CREATE -- its functions are a set, no edge can be there -- the others (a failed\nrun, part of a test's parameter cases) still MERGE. Batches of 5,000 edges: 2,000 / 5,000 / 10,000\ntook 5.2 / 4.6 / 4.4 s on Auryn's 203k; both MATCHes are index seeks (EXPLAIN).\n\nAuryn's suite, 203,405 COVERS on a real graph: 7.1 s -> 4.7 s. Differential, the old and the new\ncode on the same coverage, from a clean graph and again on top of it with failed runs: identical\nCOVERS edges, is_test / test_ids / last_failed, _order_dependent, _order_scope, _lost_tests and\n_body_hash.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* changelog: faster coverage collect\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* coverage reader: leave [paths] remapping to coverage json; forward only Exception from the writer thread\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-14T14:54:58+02:00",
+          "tree_id": "10e8102656fed1f14c030131780e3f932465440d",
+          "url": "https://github.com/FalkorDB/Auryn/commit/fa4e0dd4d58c2e6342c8b2bafc8718c0b38bfc9c"
+        },
+        "date": 1797253156745,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Deep pass (SCIP) — DB read queries",
+            "value": 166,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB records read",
+            "value": 16259,
+            "unit": "records"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB items written",
+            "value": 713,
+            "unit": "items"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB write queries",
+            "value": 71,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — CPU instructions",
+            "value": 2343252539,
+            "unit": "instr"
+          },
+          {
+            "name": "Deep pass (SCIP) — Python peak memory",
+            "value": 3762072,
+            "unit": "bytes"
+          },
+          {
+            "name": "Deep pass (SCIP) — Wall time (not gated)",
+            "value": 1.746,
+            "unit": "s"
+          },
+          {
+            "name": "Embeddings — DB read queries",
+            "value": 36,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — DB records read",
+            "value": 7448,
+            "unit": "records"
+          },
+          {
+            "name": "Embeddings — DB items written",
+            "value": 1069,
+            "unit": "items"
+          },
+          {
+            "name": "Embeddings — DB write queries",
+            "value": 109,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — CPU instructions",
+            "value": 339080117,
+            "unit": "instr"
+          },
+          {
+            "name": "Embeddings — Python peak memory",
+            "value": 3100015,
+            "unit": "bytes"
+          },
+          {
+            "name": "Embeddings — Wall time (not gated)",
+            "value": 0.3659,
+            "unit": "s"
+          },
+          {
+            "name": "Cold ingest — DB read queries",
+            "value": 286,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — DB records read",
+            "value": 24292,
+            "unit": "records"
+          },
+          {
+            "name": "Cold ingest — DB items written",
+            "value": 51216,
+            "unit": "items"
+          },
+          {
+            "name": "Cold ingest — DB write queries",
+            "value": 309,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — CPU instructions",
+            "value": 6711171501,
+            "unit": "instr"
+          },
+          {
+            "name": "Cold ingest — Python peak memory",
+            "value": 23868974,
+            "unit": "bytes"
+          },
+          {
+            "name": "Cold ingest — Wall time (not gated)",
+            "value": 4.9449,
+            "unit": "s"
+          },
+          {
+            "name": "Agent queries (MCP) — Answer size",
+            "value": 108858,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — DB read queries",
+            "value": 189,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — DB records read",
+            "value": 48958,
+            "unit": "records"
+          },
+          {
+            "name": "Agent queries (MCP) — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "Agent queries (MCP) — DB write queries",
+            "value": 0,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — CPU instructions",
+            "value": 516396078,
+            "unit": "instr"
+          },
+          {
+            "name": "Agent queries (MCP) — Python peak memory",
+            "value": 4128832,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — Wall time (not gated)",
+            "value": 0.5826,
+            "unit": "s"
+          },
+          {
+            "name": "One-commit resync — DB read queries",
+            "value": 195,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — DB records read",
+            "value": 28298,
+            "unit": "records"
+          },
+          {
+            "name": "One-commit resync — DB items written",
+            "value": 72,
+            "unit": "items"
+          },
+          {
+            "name": "One-commit resync — DB write queries",
+            "value": 81,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — CPU instructions",
+            "value": 1826335806,
+            "unit": "instr"
+          },
+          {
+            "name": "One-commit resync — Python peak memory",
+            "value": 3435409,
+            "unit": "bytes"
+          },
+          {
+            "name": "One-commit resync — Wall time (not gated)",
+            "value": 1.3032,
+            "unit": "s"
+          },
+          {
+            "name": "No-op resync — DB read queries",
+            "value": 31,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — DB records read",
+            "value": 65,
+            "unit": "records"
+          },
+          {
+            "name": "No-op resync — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "No-op resync — DB write queries",
+            "value": 1,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — CPU instructions",
+            "value": 783448748,
+            "unit": "instr"
+          },
+          {
+            "name": "No-op resync — Python peak memory",
+            "value": 223724,
+            "unit": "bytes"
+          },
+          {
+            "name": "No-op resync — Wall time (not gated)",
+            "value": 0.1366,
+            "unit": "s"
+          },
+          {
+            "name": "Hook startup — CPU instructions",
+            "value": 988701919,
+            "unit": "instr"
+          },
+          {
+            "name": "Hook startup — Wall time (not gated)",
+            "value": 0.2479,
             "unit": "s"
           }
         ]
