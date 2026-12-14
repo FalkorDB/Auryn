@@ -275,27 +275,23 @@ def impact_of_diff(
         }
     )
     tests = sorted({a["name"] for a in affected if _looks_like_test(a["name"], a["id"])})
-    # Measured per-test coverage recorded as `(t:Entity)-[:COVERS]->(c:Entity)` (#1025, #1029).
-    # Prefer the test runner IDs (`t.test_ids`) when present so callers get runnable identifiers;
-    # otherwise fall back to `t.name`.
-    measured_by_symbol: dict[str, set[str]] = {}
-    measured_all: set[str] = set()
-    for cid, cname, _tid, tname, tids in ro_rows_chunked(
+    # Measured coverage (#1029): the tests a coverage run saw execute each changed symbol, recorded as
+    # `(test)-[:COVERS]->(symbol)` by `auryn coverage ingest`, named by their runner ids (`test_ids`,
+    # what `tests-for` prints), else by name. Aggregated in the query -- one row per changed symbol,
+    # never one per test -- so a function every test runs can't overflow the server's result-size cap.
+    by_symbol: dict[str, set[str]] = {}
+    for cid, runner_ids in ro_rows_chunked(
         reader,
         f"MATCH (c:{SHARED_NODE_LABEL}) WHERE c.id IN $ids "
         f"MATCH (t:{SHARED_NODE_LABEL})-[:COVERS]->(c) "
-        "RETURN DISTINCT c.id, c.name, t.id, t.name, t.test_ids",
+        "UNWIND coalesce(t.test_ids, [t.name]) AS rid "
+        "RETURN c.id, collect(DISTINCT rid)",
         {"ids": changed_ids},
         "ids",
     ):
-        labels = [str(r) for r in (tids or ()) if r] or ([str(tname)] if tname else [])
-        if not labels:
-            continue
-        sym_key = str(cname or cid)
-        measured_by_symbol.setdefault(sym_key, set()).update(labels)
-        measured_all.update(labels)
-    tests_measured = sorted(measured_all)
-    tests_by_symbol = {k: sorted(v) for k, v in sorted(measured_by_symbol.items())}
+        by_symbol.setdefault(cid, set()).update(str(r) for r in runner_ids or () if r)
+    tests_by_symbol = {cid: sorted(rids) for cid, rids in sorted(by_symbol.items()) if rids}
+    tests_measured = sorted(set().union(*tests_by_symbol.values()))
     cross = sorted({_project_of(i) for i in affected_ids} - base_projects - {""})
 
     flags: list[str] = []

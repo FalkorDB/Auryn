@@ -11,6 +11,7 @@ from click.testing import CliRunner
 
 from auryn.cli import cli
 from auryn.core import graph_client
+from auryn.core import impact as impact_mod
 from auryn.core.impact import git_diff, git_toplevel, impact_of_diff, parse_unified_diff, symbols_in_ranges
 
 
@@ -401,7 +402,7 @@ def test_impact_of_diff_includes_measured_covers_edges(graph):
     imp = report["impact"]
     assert imp["tests_covering_measured"] == ["orders/tests/test_db.py::verify_db_pool"]
     assert imp["tests_covering_by_symbol"] == {
-        "get_connection": ["orders/tests/test_db.py::verify_db_pool"],
+        "orders://orders/db.get_connection": ["orders/tests/test_db.py::verify_db_pool"],
     }
     assert imp["tests_covering"] == ["test_place_order"]
 
@@ -419,7 +420,7 @@ def test_impact_of_diff_measured_covers_clears_no_coverage_flag(graph):
     imp = report["impact"]
     assert imp["tests_covering"] == []
     assert imp["tests_covering_measured"] == ["cancel_spec"]
-    assert imp["tests_covering_by_symbol"] == {"cancel_order": ["cancel_spec"]}
+    assert imp["tests_covering_by_symbol"] == {"orders://orders/svc.cancel_order": ["cancel_spec"]}
     assert not any("no test coverage" in f for f in report["flags"])
 
 
@@ -437,7 +438,7 @@ def test_render_impact_distinguishes_measured_coverage_from_name_matches(capsys)
             "api_endpoints_reached": [],
             "tests_covering": ["test_alpha_name"],
             "tests_covering_measured": ["tests/test_a.py::test_alpha_cov"],
-            "tests_covering_by_symbol": {"alpha": ["tests/test_a.py::test_alpha_cov"]},
+            "tests_covering_by_symbol": {"p/a": ["tests/test_a.py::test_alpha_cov"]},
             "cross_service_consumers": [],
             "affected": [],
         },
@@ -450,3 +451,59 @@ def test_render_impact_distinguishes_measured_coverage_from_name_matches(capsys)
     assert "tests (name):" in out
     assert "test_alpha_name" in out
 
+
+def test_measured_coverage_is_one_row_per_changed_symbol_not_per_test(graph, monkeypatch):
+    """A function every test runs has as many COVERS edges as the suite has tests; the server caps a
+    result at RESULTSET_SIZE records, so the read must aggregate per changed symbol (#1029 review)."""
+    graph.query(
+        "MATCH (gc:Entity {id: 'orders://orders/db.get_connection'}) "
+        "UNWIND range(1, 30) AS i "
+        "CREATE (t:Function:Entity {id: 'orders://t' + toString(i), name: 'test_' + toString(i), "
+        "is_test: true, test_ids: ['tests/test_x.py::test_' + toString(i)]})-[:COVERS]->(gc)"
+    )
+    seen: list[int] = []
+    real = impact_mod.ro_rows_chunked
+
+    def spy(reader, cypher, params, chunk):
+        rows = real(reader, cypher, params, chunk)
+        if "COVERS" in cypher:
+            seen.append(len(rows))
+        return rows
+
+    monkeypatch.setattr(impact_mod, "ro_rows_chunked", spy)
+    imp = impact_of_diff(graph, {"orders/db.py": [(10, 12)]})["impact"]
+    assert seen == [1]
+    assert len(imp["tests_covering_measured"]) == 30
+
+
+def test_same_named_changed_symbols_keep_their_own_coverage(graph):
+    """Two changed functions both named `run` (different modules) are keyed by id, not merged by name."""
+    graph.query(
+        "CREATE (a:Function:Entity {id: 'p://p/a.run', name: 'run', file_path: 'p/a.py', line_start: 1, line_end: 5}), "
+        "(b:Function:Entity {id: 'p://p/b.run', name: 'run', file_path: 'p/b.py', line_start: 1, line_end: 5}), "
+        "(:Function:Entity {id: 'p://t.ta', name: 'ta', test_ids: ['t.py::ta']})-[:COVERS]->(a), "
+        "(:Function:Entity {id: 'p://t.tb', name: 'tb', test_ids: ['t.py::tb']})-[:COVERS]->(b)"
+    )
+    imp = impact_of_diff(graph, {"p/a.py": [(2, 3)], "p/b.py": [(2, 3)]})["impact"]
+    assert imp["tests_covering_by_symbol"] == {"p://p/a.run": ["t.py::ta"], "p://p/b.run": ["t.py::tb"]}
+
+
+def test_render_impact_names_the_symbol_even_when_only_one_of_several_is_covered(capsys):
+    from auryn.cli import _render_impact
+
+    def render(by_symbol):
+        _render_impact({
+            "changed_symbols": [{"id": "p/a", "name": "alpha", "kind": "Function"},
+                                {"id": "p/b", "name": "beta", "kind": "Function"},
+                                {"id": "q/a", "name": "alpha", "kind": "Function"}],
+            "unmapped_files": [],
+            "impact": {"total_affected": 0, "tests_covering": [],
+                       "tests_covering_measured": sorted({t for ts in by_symbol.values() for t in ts}),
+                       "tests_covering_by_symbol": by_symbol},
+            "flags": [],
+        })
+        return capsys.readouterr().out
+
+    assert "    beta: t::x" in render({"p/b": ["t::x"]})  # three changed, one covered: still attributed
+    out = render({"p/a": ["t::x"], "q/a": ["t::y"]})
+    assert "    p/a: t::x" in out and "    q/a: t::y" in out  # same-named symbols told apart by id

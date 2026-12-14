@@ -331,12 +331,15 @@ def _render_impact(report: dict) -> None:
         if imp.get(key):
             click.echo(f"  {label + ':':14}" + ", ".join(imp[key]))
     measured = imp.get("tests_covering_measured") or []
-    by_symbol = imp.get("tests_covering_by_symbol") or {}
+    by_symbol = imp.get("tests_covering_by_symbol") or {}  # changed symbol id -> its covering tests
     if measured:
-        if len(by_symbol) > 1:
+        if len(syms) > 1 and by_symbol:  # say which changed symbol each test covers
+            names = {s["id"]: s["name"] for s in syms}
+            clash = {n for n in names.values() if list(names.values()).count(n) > 1}
             click.echo(f"  {'tests (measured):':18}" + f"{len(measured)} covering changed symbols")
-            for sym_name, sym_tests in sorted(by_symbol.items()):
-                click.echo(f"    {sym_name}: {', '.join(sym_tests)}")
+            for sid, sym_tests in sorted(by_symbol.items(), key=lambda kv: (names.get(kv[0], kv[0]), kv[0])):
+                name = names.get(sid, sid)
+                click.echo(f"    {sid if name in clash else name}: {', '.join(sym_tests)}")
         else:
             click.echo(f"  {'tests (measured):':18}" + ", ".join(measured))
     if imp.get("tests_covering"):
