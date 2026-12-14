@@ -331,7 +331,7 @@ def cap_measured_tests(report: dict, per_symbol: int = MEASURED_TESTS_PER_SYMBOL
     a function the whole suite runs has every test id of the suite. Each changed symbol keeps its
     count and at most `per_symbol` ids (`{"count", "tests"}`); `tests_covering_measured` keeps the
     union of those, with `tests_covering_measured_count` the real total, and a `tests_covering_truncated`
-    note points to `auryn tests-for` for the full list. A report under the cap only gains the counts.
+    note says how to ask for every id (`tests_per_symbol=0`). A report under the cap only gains the counts.
     The CLI and the Python API keep the full lists; this is for the MCP answer."""
     imp = report.get("impact") or {}
     by_symbol = imp.get("tests_covering_by_symbol")
@@ -345,7 +345,7 @@ def cap_measured_tests(report: dict, per_symbol: int = MEASURED_TESTS_PER_SYMBOL
         out_imp["tests_covering_measured"] = sorted({t for c in capped.values() for t in c["tests"]})
         out_imp["tests_covering_truncated"] = (
             f"at most {per_symbol} covering tests listed per symbol (see each symbol's count); "
-            "run `auryn tests-for` for the full list")
+            "call again with tests_per_symbol=0 for every id")
     return {**report, "impact": out_imp}
 
 

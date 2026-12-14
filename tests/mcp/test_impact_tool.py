@@ -58,7 +58,8 @@ def test_impact_of_diff_tool_empty_diff(falkordb_connection, graph):
 
 def test_impact_of_diff_tool_caps_measured_coverage_per_symbol(falkordb_connection, graph):
     """A function the whole suite runs: the MCP answer keeps the count, lists at most 20 test ids and
-    points to `auryn tests-for`; the Python API still returns every id."""
+    says how to get every id (`tests_per_symbol=0`, which works for raw diff text too); the Python API
+    still returns every id."""
     from auryn.core.impact import MEASURED_TESTS_PER_SYMBOL, impact_of_diff
 
     _seed(graph)
@@ -78,7 +79,11 @@ def test_impact_of_diff_tool_caps_measured_coverage_per_symbol(falkordb_connecti
     assert entry["tests"] == full["tests_covering_by_symbol"][sym][:MEASURED_TESTS_PER_SYMBOL]
     assert len(imp["tests_covering_measured"]) == MEASURED_TESTS_PER_SYMBOL
     assert imp["tests_covering_measured_count"] == 25
-    assert "auryn tests-for" in imp["tests_covering_truncated"]
+    assert "tests_per_symbol=0" in imp["tests_covering_truncated"]
+
+    uncapped = _call_tool(server, "impact_of_diff", {"diff": DIFF, "tests_per_symbol": 0}).structured_content["impact"]
+    assert uncapped["tests_covering_by_symbol"][sym] == full["tests_covering_by_symbol"][sym]
+    assert "tests_covering_truncated" not in uncapped
 
 
 def test_impact_of_diff_tool_under_the_cap_lists_every_covering_test(falkordb_connection, graph):
