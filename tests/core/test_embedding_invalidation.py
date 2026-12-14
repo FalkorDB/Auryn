@@ -12,7 +12,7 @@ pytest.importorskip("redislite.falkordb_client", reason="falkordblite (embedded 
 
 from auryn.core.embeddings.worker import embed_graph
 from auryn.core.graph_client import FalkorDBConfig, GraphWriter, connect_client
-from auryn.core.graph_model import GraphNode, NodeSchema
+from auryn.core.graph_model import GraphEdge, GraphNode, NodeSchema
 from auryn.core.graph_sync import compute_delta, stream_apply
 
 
@@ -88,3 +88,55 @@ def test_apply_delta_noop_on_unchanged_node_keeps_embedding(writer):
 
     writer.apply_delta(delta)
     assert _embedding(writer, "p/f1") is not None  # untouched
+
+def _class_embedding(writer, node_id):
+    return writer.ro_query("MATCH (n:Class {id: $id}) RETURN n.embedding", {"id": node_id}).result_set[0][0]
+
+
+def _member_graph(writer, rel_type):
+    owner = GraphNode("Class", {"id": "p/type"}, {"name": "Widget", "source": "class Widget:"})
+    untouched = GraphNode("Class", {"id": "p/untouched"}, {"name": "Other", "source": "class Other:"})
+    label = {"HAS_METHOD": "Method", "HAS_FIELD": "Field", "HAS_PROPERTY": "Property"}[rel_type]
+    member = GraphNode(label, {"id": "p/member"}, {"name": "length", "signature": "def length(self) -> int"})
+    writer.merge_nodes([owner, untouched, member])
+    return GraphEdge(rel_type, "Class", owner.key, label, member.key, {})
+
+
+@pytest.mark.parametrize("rel_type", ["HAS_METHOD", "HAS_FIELD", "HAS_PROPERTY"])
+@pytest.mark.parametrize("bulk", [False, True])
+def test_member_edges_only_refresh_the_owning_type(writer, rel_type, bulk):
+    edge = _member_graph(writer, rel_type)
+    delete = (edge.rel_type, edge.from_label, edge.from_key, edge.to_label, edge.to_key)
+    embed_graph(writer, FakeEmbedder())
+    original = _class_embedding(writer, "p/type")
+    untouched = _class_embedding(writer, "p/untouched")
+
+    (writer.merge_edges([edge]) if bulk else writer.merge_edge(edge))
+    assert _class_embedding(writer, "p/type") is None
+    assert _class_embedding(writer, "p/untouched") == untouched
+    assert embed_graph(writer, FakeEmbedder()).embedded == 1
+    with_member = _class_embedding(writer, "p/type")
+    assert with_member != original
+
+    (writer.merge_edges([edge]) if bulk else writer.merge_edge(edge))
+    assert _class_embedding(writer, "p/type") == with_member  # idempotent merge
+
+    (writer.delete_edges([delete]) if bulk else writer.delete_edge(*delete))
+    assert _class_embedding(writer, "p/type") is None
+    assert embed_graph(writer, FakeEmbedder()).embedded == 1
+    assert _class_embedding(writer, "p/type") == original
+
+
+def test_embedding_built_before_membership_changed_remains_pending(writer):
+    edge = _member_graph(writer, "HAS_METHOD")
+
+    class ChangeMembershipWhileEmbedding(FakeEmbedder):
+        def embed(self, texts):
+            writer.merge_edges([edge])
+            return super().embed(texts)
+
+    assert embed_graph(writer, ChangeMembershipWhileEmbedding()).embedded == 1
+    assert _class_embedding(writer, "p/type") is None
+    assert _class_embedding(writer, "p/untouched") is not None
+    assert embed_graph(writer, FakeEmbedder()).embedded == 1
+    assert _class_embedding(writer, "p/type") is not None

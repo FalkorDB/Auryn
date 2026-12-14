@@ -21,10 +21,11 @@ receiver may well be a std type; what stays ambiguous is dropped."""
 
 from __future__ import annotations
 
+import posixpath
 import re
 from collections import Counter, defaultdict
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 
 from auryn.core.graph_model import GraphEdge, GraphNode
@@ -32,7 +33,6 @@ from auryn.core.incremental_scoped import RESOLUTION_REFS, resolution_refs_value
 from auryn.ingestors.rust import cargo, ids
 from auryn.ingestors.rust.raw_model import RawCall, RawConst, RawFunction, RawImpl, RawType, SourceRange
 
-_IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 # ADR 0004 -- classifying an unresolved (nameable) call. A path whose leading segment is one of
 # these std crates is a terminal stdlib symbol (origin="stdlib"); anything else external is
 # origin="external" (the candidate a sibling repo could later define). A path rooted at one of
@@ -134,6 +134,7 @@ class _TypeEntry:
     file_id: str
     raw: RawType
     uses: tuple[str, ...] = ()  # its scope's `use` paths: a trait default method's path calls read them
+    _type_uses: tuple[str, ...] | None = None  # `_type_uses(raw, uses)`, computed once (`_type_uses_of`)
 
 
 @dataclass
@@ -207,16 +208,21 @@ class RustGraphIndex:
     # Crate names of the surviving files' crates (path-derived, like `_crate_names`): a `use dep::util as u`
     # is spelled out only for a workspace crate `dep`, so this set too must span the whole project.
     crate_names: set = field(default_factory=set)
+    # `(declared module scope id, loaded file's scope id)` of the surviving files' `#[path]` modules
+    # (`path_module_aliases`), read back from their File nodes' hidden `_path_modules`.
+    path_modules: list = field(default_factory=list)
 
 
 def make_type_stub(type_id: str, kind: str, name: str, fields: list, type_parameters=(),
-                   aliased: str = "", alias_specialization: str = "", scope_id: str = "") -> _TypeEntry:
+                   aliased: str = "", alias_specialization: str = "", scope_id: str = "",
+                   uses=()) -> _TypeEntry:
     """A lightweight `_TypeEntry` for a NON-emit type the seed provides: id/kind/name (to point an
     edge at it) + `fields` (name/type) so an emit method whose receiver is this type can still resolve
     field-typed calls + `type_parameters` so an emit method on this (generic) receiver still flags
-    dynamic dispatch exactly as a full ingest would (incremental == full, #792). Never emitted."""
+    dynamic dispatch exactly as a full ingest would (incremental == full, #792) + `uses` (a struct's
+    `_type_uses`) so its field types and alias target read names where it is declared. Never emitted."""
     return _TypeEntry(type_id=type_id, kind=kind, name=name, scope_id=scope_id, scope_label="",
-                      file_id="", raw=RawType(kind=kind, name=name, fields=fields,
+                      file_id="", uses=tuple(uses), raw=RawType(kind=kind, name=name, fields=fields,
                                               type_parameters=list(type_parameters), aliased=aliased,
                                               alias_specialization=alias_specialization))
 
@@ -342,7 +348,10 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
     for rf in raw_files:
         fid = ids.file_id(project_id, rf.path)
         file_ids[rf.path] = fid
-        yield GraphNode("File", {"id": fid}, {"name": _basename(rf.path), "path": _norm(rf.path)})
+        # `_path_modules`: the file's `#[path]` module declarations, for a resync's seed (hidden; None when
+        # there are none, so a resync clears a stale list).
+        yield GraphNode("File", {"id": fid}, {"name": _basename(rf.path), "path": _norm(rf.path), "_path_modules": [
+            f"{declared}\t{target}" for declared, target in path_module_aliases(rf, project_id)] or None})
         yield GraphEdge("HAS_FILE", "Project", {"id": project_id}, "File", {"id": fid})
 
         ct = cargo.crate_target_for_path(rf.path)
@@ -433,6 +442,12 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
             type_by_id[e.type_id] = e
             if e.kind == "Struct":
                 type_fields.setdefault(e.type_id, {f.name: f.type for f in e.raw.fields if f.type})
+    # A `#[path = "actual.rs"] mod logical;` module's items are keyed by their file's path (`actual`), but
+    # code names them through `logical`: index them under the declared module too.
+    module_aliases = [pair for rf in raw_files for pair in path_module_aliases(rf, project_id)]
+    if seed is not None:
+        module_aliases += seed.path_modules
+    _alias_scopes(type_index, module_aliases, lambda e, scope: replace(e, scope_id=scope), lambda e: e.scope_id)
 
     callables: list[_Callable] = []
     # name -> (owner_id, mid, owner_name, param_count, takes_self) -- param_count excludes `self`,
@@ -511,6 +526,7 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
             function_index[name].extend(entries)
         for name, entries in seed.method_by_name.items():
             method_index[name].extend(entries)
+    _alias_scopes(function_index, module_aliases, lambda c, scope: (c[0], scope), lambda c: c[1])
 
     # -- pass 1: nodes + structural edges (so pass 2's cross-refs have landing nodes) -------
     # Dedup NODES by id (keep first; files are sorted, so the winner is order-INDEPENDENT). A symbol
@@ -555,7 +571,7 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
     # -- pass 2: hierarchy, type references, calls -----------------------------------------
     for owner, impl, impl_file_id, impl_scope_id, impl_uses in impl_methods:
         if impl.trait_name:
-            trait = _resolve_target(impl.trait_name, type_index, impl_scope_id, uses=impl_uses)
+            trait = _resolve_target(impl.trait_name, type_index, impl_scope_id, impl.trait_path, impl_uses)
             if trait is not None and trait.kind == "Interface" and trait.type_id != owner.type_id:
                 # Stamp the authoring file: `impl Trait for Type` can live in a file that defines NEITHER
                 # the type NOR the trait (Rust's orphan rule allows it anywhere in the crate), and a
@@ -566,13 +582,14 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
                                 {"_src_file": impl_file_id})
     for e in c.types:
         if e.kind == "Interface":
-            for st in e.raw.supertraits:
-                target = _resolve_target(st, type_index, e.scope_id, uses=e.uses)
+            paths = e.raw.supertrait_paths or [None] * len(e.raw.supertraits)
+            for st, st_path in zip(e.raw.supertraits, paths):
+                target = _resolve_target(st, type_index, e.scope_id, st_path, e.uses)
                 if target is not None and target.kind == "Interface" and target.type_id != e.type_id:
                     yield GraphEdge("EXTENDS", "Interface", {"id": e.type_id}, "Interface", {"id": target.type_id})
         if e.kind == "TypeAlias":  # what the alias names (its right-hand side's project types)
             yield from _depends_on("TypeAlias", e.type_id, [e.raw.aliased], type_index, e.type_id,
-                                   scope_id=e.scope_id)
+                                   scope_id=e.scope_id, uses=_type_uses_of(e))
         # struct field type references.
         for f in e.raw.fields:
             fid = ids.field_id(e.type_id, f.name)
@@ -632,6 +649,46 @@ def file_scope(path: str, crate_id: str) -> tuple[str, str]:
     crate, so a full ingest, an incremental resync and the SCIP join all key a file's items alike."""
     dotted = ".".join(cargo.module_path_for_path(path))
     return (ids.module_id(crate_id, dotted) if dotted else crate_id), dotted
+
+
+def path_module_aliases(raw, project_id: str) -> list[tuple[str, str]]:
+    """`(declared module scope id, scope id of the file it loads)` for each `#[path = "x.rs"] mod m;` the
+    file declares at its top level (#860). Item ids stay path-derived (the loaded file's own module), so
+    a full ingest, a resync and the SCIP join key them alike; resolution reads the declared name through
+    this pair. A path is relative to the declaring file's directory. A file whose path names no module
+    (a crate root, an unconventional location) gets no pair: aliasing a crate root would put every
+    crate-root item under `m`."""
+    out = []
+    declarer = cargo.crate_target_for_path(raw.path)
+    crate_id = ids.crate_id(project_id, declarer.package_dir, declarer.kind, declarer.name)
+    _scope, dotted = file_scope(raw.path, crate_id)
+    for m in getattr(raw, "modules", ()):
+        if not (m.is_declaration and m.path_attr):
+            continue
+        declared = ids.module_id(crate_id, f"{dotted}.{m.name}" if dotted else m.name)
+        target = posixpath.normpath(posixpath.join(posixpath.dirname(_norm(raw.path)), m.path_attr.replace("\\", "/")))
+        loaded = cargo.crate_target_for_path(target)
+        target_scope, target_dotted = file_scope(
+            target, ids.crate_id(project_id, loaded.package_dir, loaded.kind, loaded.name))
+        if target_dotted and target_scope != declared:
+            out.append((declared, target_scope))
+    return out
+
+
+def _alias_scopes(index: dict, aliases, renamed, scope_of) -> None:
+    """Add to `index` (name -> entries) a copy of every entry inside an aliased module (or a module nested
+    in it) under the declared module's scope (`renamed(entry, scope)`), so a lookup by the declared path
+    (`logical::f()`) finds it the way it finds any module's items."""
+    if not aliases:
+        return
+    for entries in index.values():
+        extra = []
+        for e in entries:
+            scope = scope_of(e)
+            for declared, target in aliases:
+                if scope == target or scope.startswith(target + "."):
+                    extra.append(renamed(e, declared + scope[len(target):]))
+        entries.extend(extra)
 
 
 def iter_scopes(raw, crate_id: str):
@@ -711,6 +768,10 @@ def _emit_type(e: _TypeEntry) -> Iterator[GraphNode | GraphEdge]:
         "line_start": rt.line_start,
         "line_end": rt.line_end,
     }
+    if e.kind in ("Struct", "TypeAlias"):
+        # The imports its field types / alias target read (`_type_uses`), for a resync's seed stub; None,
+        # not absent, when empty, so a resync clears a stale list. Hidden (`_`) from query output.
+        props["_uses"] = list(_type_uses_of(e)) or None
     if e.kind == "Interface":
         props["supertraits"] = list(rt.supertraits)
     elif e.kind == "TypeAlias":
@@ -812,11 +873,18 @@ def _resolve_target(name: str | None, type_index: dict[str, list[_TypeEntry]], s
                     path: str | None = None, uses=()) -> _TypeEntry | None:
     """The project type `name` binds to. Read from a known lexical scope (`scope_id`, plus the written
     `path` and the scope's `uses`), the type that scope can see wins (`_lexical_scopes`); otherwise, or
-    when no candidate sits in a scope it sees, resolution is name-global."""
+    when no candidate sits in a scope it sees, resolution is name-global. A path written into the standard
+    library (`std::fmt::Result`, `fmt::Result` under `use std::fmt`, a `Result` under `use std::fmt::Result`)
+    names no project type at all."""
     if not name:
         return None
     matches = type_index.get(name)
     if not matches:
+        return None
+    if path and "::" in path:
+        if _std_rooted(path, uses):
+            return None
+    elif uses and name in _use_bindings(uses if isinstance(uses, tuple) else tuple(uses))[2]:
         return None
     if scope_id and len(matches) > 1:
         for scope in _lexical_scopes(name, scope_id, path, uses):
@@ -828,6 +896,15 @@ def _resolve_target(name: str | None, type_index: dict[str, list[_TypeEntry]], s
     # so an alias in an unrelated module (`type Model = BTreeMap<..>`) must not capture an `impl Model`
     # or a `Model::new()` that bound to a real `struct Model` before aliases were indexed.
     return min(matches, key=lambda m: (m.kind == "TypeAlias", m.type_id))
+
+
+def _std_rooted(path: str, uses) -> bool:
+    """Whether a written path leads into std/core/alloc, directly or through the `use` its head names."""
+    head = path.removeprefix("::").split("::", 1)[0]
+    if head in _STDLIB_ROOTS:
+        return True
+    bound = _use_path_for(head, uses) or _root_import_for(head, uses) if uses else None
+    return bool(bound) and bound.split("::", 1)[0] in _STDLIB_ROOTS
 
 
 def _resolve_impl_owner(impl, scope_id: str, uses, type_index) -> _TypeEntry | None:
@@ -872,8 +949,13 @@ def _lexical_scopes(name: str, scope_id: str, path: str | None, uses) -> list[st
     bound = path if path and "::" in path else _use_path_for(name, uses)
     if bound:
         segs = bound.removeprefix("::").split("::")[:-1]
-        return [s for s in dict.fromkeys((_module_scope_of(segs, scope_id),
-                                          _module_scope_of(segs, scope_id, rooted=True))) if s]
+        reads = [segs]
+        # a path through an imported name reads the module that `use` names: `use crate::a as m; m::Cfg`
+        head = _use_path_for(segs[0], uses) or _root_import_for(segs[0], uses) if segs else None
+        if head and segs[0] not in _PROJECT_PATH_ROOTS:
+            reads.insert(0, [*head.split("::"), *segs[1:]])
+        return [s for s in dict.fromkeys(scope for segs in reads for scope in (
+            _module_scope_of(segs, scope_id), _module_scope_of(segs, scope_id, rooted=True))) if s]
     out = [scope_id]
     for u in uses:
         if u.endswith("::*"):
@@ -943,9 +1025,9 @@ def _walk_alias(e: _TypeEntry | None, type_index: dict[str, list[_TypeEntry]],
         if not segs or (len(segs) == 1 and segs[0] in e.raw.type_parameters):
             return _AliasWalk(tuple(via), names=tuple(names))  # not a type path / its own parameter (`= T`)
         project_rooted = len(segs) > 1 and (segs[0] in _PROJECT_PATH_ROOTS or segs[0] in project_modules)
-        # Read from the alias's own module and its written path -- never its `use`s, which a resync's seed
-        # stub doesn't carry (incremental == full).
-        nxt = (_resolve_target(segs[-1], type_index, e.scope_id, "::".join(segs))
+        # Read from the alias's own module, its written path and the imports it reads (`_type_uses`, which a
+        # resync's seed stub carries too).
+        nxt = (_resolve_target(segs[-1], type_index, e.scope_id, "::".join(segs), _type_uses_of(e))
                if len(segs) == 1 or project_rooted else None)
         if nxt is None:
             # a project-rooted miss is intra-project dangling: no owner, and nothing foreign to name
@@ -966,23 +1048,24 @@ def _bind_type(e: _TypeEntry | None, type_index, project_modules=frozenset()) ->
 
 
 def _call_alias_deps(call, member_types: dict[str, str], type_index, project_modules,
-                     cal: "_Callable | None" = None) -> tuple[str, ...]:
+                     cal: "_Callable | None" = None, member_scopes=None) -> tuple[str, ...]:
     """Every alias a call site names through its path qualifier (`P::make()`) or its receiver's declared
     type (`x: Items`, `m: Vec<P>`), chains followed. The caller DEPENDS_ON each one WHATEVER the call
     resolves to -- a target, a placeholder, or nothing (`type P = (u8, u8); P::default()` is dropped) --
     so retargeting any link puts the caller in that alias's reverse-dependency closure and an
     incremental resync re-resolves the call exactly as a full recompute would."""
+    scope_id, uses = (cal.scope_id, cal.uses) if cal is not None else ("", ())
     if call.kind == "path":
-        names = [call.qualifier] if call.qualifier not in (None, "Self", "self") else []
+        refs = [(call.qualifier, call.path)] if call.qualifier not in (None, "Self", "self") else []
     elif call.kind == "method" and call.receiver not in (None, "self"):
-        names = _referenced_names(member_types.get(call.receiver))
+        refs = _type_refs(member_types.get(call.receiver))
+        scope_id, uses = (member_scopes or {}).get(call.receiver, (scope_id, uses))
     else:
         return ()
     out: list[str] = []
-    for name in names:
-        # read exactly as `_resolve_call` reads the same name, from the caller's lexical scope
-        tgt = (_resolve_target(name, type_index, cal.scope_id, call.path if call.kind == "path" else None, cal.uses)
-               if cal is not None else _resolve_target(name, type_index))
+    for name, path in refs:
+        # read exactly as `_resolve_call` reads the same name: from the lexical scope it is written in
+        tgt = _resolve_target(name, type_index, scope_id, path, uses)
         if tgt is not None and tgt.kind == "TypeAlias":
             out.extend(_walk_alias(tgt, type_index, project_modules).via)
     return tuple(dict.fromkeys(out))
@@ -1020,14 +1103,28 @@ def _use_path_for(name: str, uses) -> str | None:
     """The full path this file's `use` declarations bind `name` to -- `a::b::Name` for
     `use a::b::Name` / `use a::b::{Name, ...}` / `use a::b::Real as Name` -- or None (glob
     imports, prelude types). Lexicographically-first match, so the pick is order-independent."""
-    hits = []
+    return _use_bindings(uses if isinstance(uses, tuple) else tuple(uses))[0].get(name)
+
+
+@lru_cache(maxsize=4096)  # one entry per scope's `use` list, read for every name resolved in that scope
+def _use_bindings(uses: tuple[str, ...]) -> tuple[dict[str, str], dict[str, str], frozenset[str]]:
+    """`(name -> path, alias -> root, names bound into std)`: what `_use_path_for` and `_root_import_for`
+    read, indexed once per `use` list (lexicographically-first path per name), plus the names whose
+    binding leads into std/core/alloc (`_resolve_target` binds no project type to them)."""
+    paths: dict[str, str] = {}
+    roots: dict[str, str] = {}
     for u in uses:
         path, _, alias = u.partition(" as ")
         path = path.strip().removeprefix("::")  # `use ::dep::util` names the crate `dep`
-        bound = alias.strip() if alias else path.rsplit("::", 1)[-1]
-        if bound == name and "::" in path:
-            hits.append(path)
-    return min(hits) if hits else None
+        alias = alias.strip()
+        bound = alias if alias else path.rsplit("::", 1)[-1]
+        if "::" in path:
+            if bound not in paths or path < paths[bound]:
+                paths[bound] = path
+        elif alias and path and (alias not in roots or path < roots[alias]):
+            roots[alias] = path
+    std = frozenset(name for name, path in paths.items() if path.split("::", 1)[0] in _STDLIB_ROOTS)
+    return paths, roots, std
 
 
 def _foreign_type_qualified(impl, uses, type_index, project_modules) -> tuple[str | None, bool]:
@@ -1098,10 +1195,46 @@ def _foreign_method(name: str, method_index, *, owner_type_id: str | None = None
     return (next(iter(matches)) if len(matches) == 1 else None), False
 
 
-def _referenced_names(type_text: str | None) -> list[str]:
+@lru_cache(maxsize=16384)  # a project names the same few type texts over and over
+def _type_refs(type_text: str | None) -> tuple[tuple[str, str | None], ...]:
+    """`(name, written path)` for every identifier a type text names, in order: the last segment of a
+    module path carries the path as written (`crate::a::Cfg` -> `("Cfg", "crate::a::Cfg")`), so it
+    resolves by that path (#860); any other identifier -- a bare name, a path's leading segments, an
+    associated-type projection (`Self::Item`, `<T as Tr>::Out`) -- carries None and reads lexically."""
     if not type_text:
-        return []
-    return [n for n in _IDENTIFIER_RE.findall(type_text) if n not in _NON_TYPE_TOKENS]
+        return ()
+    out: list[tuple[str, str | None]] = []
+    for m in _PLAIN_PATH_RE.finditer(type_text):
+        segs = [seg for seg in m.group().split("::") if seg]
+        module_path = len(segs) > 1 and not any(seg[:1].isupper() for seg in segs[:-1])
+        out.extend((seg, m.group() if module_path and i == len(segs) - 1 else None)
+                   for i, seg in enumerate(segs) if seg not in _NON_TYPE_TOKENS)
+    return tuple(out)
+
+
+def _type_uses_of(e: _TypeEntry) -> tuple[str, ...]:
+    """`_type_uses` of a type entry, computed once per type (every method of the type reads it)."""
+    if e._type_uses is None:
+        e._type_uses = _type_uses(e.raw, e.uses)
+    return e._type_uses
+
+
+def _referenced_names(type_text: str | None) -> list[str]:
+    return [name for name, _path in _type_refs(type_text)]
+
+
+def _type_uses(rt: RawType, uses) -> tuple[str, ...]:
+    """The `use` paths a struct's field types or an alias's target read (the glob imports, and every
+    `use` binding a name they write): all a field-typed receiver, or a binding through the alias, needs
+    to resolve where the type is declared. Stored on the node (hidden `_uses`), so a resync's seed stub
+    reads it as a full ingest does."""
+    names = {n for text in (*(f.type for f in rt.fields), rt.aliased) for n in _referenced_names(text)}
+    out = []
+    for u in uses:
+        path, _, alias = u.partition(" as ")
+        if u.endswith("::*") or (alias.strip() or path.strip().rsplit("::", 1)[-1]) in names:
+            out.append(u)
+    return tuple(out)
 
 
 def _real_linkage(cal: _Callable, crate_name: str, dotted_by_id, type_by_id) -> str | None:
@@ -1222,9 +1355,7 @@ def _call_path_segments(call, uses, project_modules, workspace_crates=frozenset(
 def _root_import_for(name: str, uses) -> str | None:
     """The single segment a `use crate as c` / `use dep as d` binds `name` to (`_use_path_for` wants a
     `::` path). Returned whether or not `dep` is a workspace crate yet: the caller records it either way."""
-    hits = [path for p, _, alias in (u.partition(" as ") for u in uses)
-            if alias.strip() == name and (path := p.strip().removeprefix("::")) and "::" not in path]
-    return min(hits) if hits else None
+    return _use_bindings(uses if isinstance(uses, tuple) else tuple(uses))[1].get(name)
 
 
 def _qualified_function_candidates(segs, cands, project_modules, caller_crate_id: str,
@@ -1277,7 +1408,7 @@ def _qualified_function_candidates(segs, cands, project_modules, caller_crate_id
 
 def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index, function_index,
                   method_index, project_modules, caller_crate_id: str = "", path_refs: set[str] | None = None,
-                  workspace_crates=frozenset()):
+                  workspace_crates=frozenset(), member_scopes=None):
     """A resolved local target `(target_id, target_label, extra_props)`, an `_External` placeholder
     for a nameable out-of-project callee (ADR 0004), or None to drop (unnameable, or an
     intra-project dangling reference a resync should clean up rather than materialize).
@@ -1304,10 +1435,11 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
         cands = function_index.get(call.name)
         if not cands:
             return None  # a bare `foo()` -- no module/crate to name it by -> drop
-        for scope in _lexical_scopes(call.name, cal.scope_id, None, cal.uses):
-            seen = [c for c in cands if c[1] == scope]
-            if seen:
-                return sorted(seen)[0][0], "Function", {}
+        if len(cands) > 1:  # only a same-name tie needs the lexical read (as in `_resolve_target`)
+            for scope in _lexical_scopes(call.name, cal.scope_id, None, cal.uses):
+                seen = [c for c in cands if c[1] == scope]
+                if seen:
+                    return sorted(seen)[0][0], "Function", {}
         return sorted(cands)[0][0], "Function", {}
 
     if call.kind == "path":
@@ -1381,11 +1513,15 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
     if recv is not None:
         rtype = member_types.get(recv)
         if rtype is not None:
-            names = _referenced_names(rtype)
+            refs = _type_refs(rtype)
+            names = [tn for tn, _path in refs]
+            # read where the receiver's type is written: a field's in its struct's scope (`member_scopes`)
+            scope_id, uses = (member_scopes or {}).get(recv, (cal.scope_id, cal.uses))
             walks: dict[str, _AliasWalk] = {}  # receiver type name -> its alias walk (empty for a concrete type)
-            for tn in names:
-                owner, walks[tn] = _bind_type(_resolve_target(tn, type_index, cal.scope_id, uses=cal.uses),
-                                              type_index, project_modules)
+            for tn, tpath in refs:
+                owner, walk = _bind_type(_resolve_target(tn, type_index, scope_id, tpath, uses),
+                                         type_index, project_modules)
+                walks.setdefault(tn, walk)
                 if owner is not None:
                     mid, ambiguous = _method_on_type(owner.type_id, call.name, method_index, path_refs)
                     if ambiguous:
@@ -1514,10 +1650,23 @@ def _resolve_calls(cal: _Callable, type_fields, type_index, function_index, meth
     A plain stdlib/other-crate external (concrete receiver type, or a concrete path) is genuinely
     external and reconciles cross-repo, so it does NOT count. Generics in scope = the method's own +
     its enclosing impl block's + its owning type's (so `impl<T> Foo<T>` method params counted too)."""
-    member_types: dict[str, str] = {}
+    # A field's type reads names where its struct declares it -- that module and its `use`s -- not
+    # where the impl block sits (`impl crate::a::Cfg` in `b`); a parameter's, where the method does.
+    # `self.f.m()` reads the field alone (`field_types`); a bare `f.m()` reads a parameter `f` first,
+    # then a same-named field (`member_types`).
+    field_types: dict[str, str] = {}
+    field_scopes: dict[str, tuple[str, tuple[str, ...]]] = {}
     if cal.self_type_id:
-        member_types.update(type_fields.get(cal.self_type_id, {}))
-    member_types.update({p.name: p.type for p in cal.raw.parameters if p.type})
+        field_types = type_fields.get(cal.self_type_id, {})
+        owner = type_by_id.get(cal.self_type_id)
+        if owner is not None and owner.scope_id:
+            field_scopes = dict.fromkeys(field_types, (owner.scope_id, _type_uses_of(owner)))
+    member_types = dict(field_types)
+    member_scopes = dict(field_scopes)
+    for p in cal.raw.parameters:
+        if p.type:
+            member_types[p.name] = p.type
+            member_scopes.pop(p.name, None)
     generics = set(cal.raw.type_parameters) | set(cal.impl_generics)  # fn + enclosing-impl generics
     if cal.self_type_id:  # + the owning type's own generics (`struct Foo<T>` / `trait Bar<T>`)
         owner = type_by_id.get(cal.self_type_id)
@@ -1533,9 +1682,13 @@ def _resolve_calls(cal: _Callable, type_fields, type_index, function_index, meth
     unresolved = cal.raw.unresolved_macro_calls  # macro-internal calls never produce an edge
     path_refs: set[str] = set()
     for call in cal.raw.calls:
-        hit = _resolve_call(call, cal, member_types, type_index, function_index, method_index,
-                            project_modules, caller_crate_id, path_refs, workspace_crates)
-        for alias_id in _call_alias_deps(call, member_types, type_index, project_modules, cal):
+        if call.receiver_is_self_field:
+            receiver_types, receiver_scopes = field_types, field_scopes
+        else:
+            receiver_types, receiver_scopes = member_types, member_scopes
+        hit = _resolve_call(call, cal, receiver_types, type_index, function_index, method_index,
+                            project_modules, caller_crate_id, path_refs, workspace_crates, receiver_scopes)
+        for alias_id in _call_alias_deps(call, receiver_types, type_index, project_modules, cal, receiver_scopes):
             if alias_id not in emitted:
                 emitted.add(alias_id)
                 items.append(GraphEdge("DEPENDS_ON", cal.label, {"id": cal.id}, "TypeAlias", {"id": alias_id}))
@@ -1545,7 +1698,7 @@ def _resolve_calls(cal: _Callable, type_fields, type_index, function_index, meth
         # An edge IS emitted below, but count the site as unresolved when it can't name the concrete
         # callee -- a generic/dyn/impl dispatch (even one resolved to a project trait decl, whose real
         # impls stay unknown). Per call site, before dedup.
-        if _is_incomplete_dispatch(call, member_types, generics, in_trait):
+        if _is_incomplete_dispatch(call, receiver_types, generics, in_trait):
             unresolved += 1
         if isinstance(hit, _External):
             # Unresolved but nameable (stdlib / other-crate / external type): a placeholder node
@@ -1588,12 +1741,10 @@ _MAX_CALL_LINES = 20
 
 def _depends_on(source_label: str, source_id: str, type_texts, type_index, skip_type_id: str | None,
                 already: set[str] = frozenset(), *, scope_id: str = "", uses=()) -> Iterator[GraphEdge]:
-    names: set[str] = set()
-    for tt in type_texts:
-        names.update(_referenced_names(tt))
+    refs = dict.fromkeys(ref for tt in type_texts for ref in _type_refs(tt))
     emitted: set[str] = set(already)
-    for name in names:
-        target = _resolve_target(name, type_index, scope_id, uses=uses)
+    for name, path in refs:
+        target = _resolve_target(name, type_index, scope_id, path, uses)
         if target is None or target.type_id in emitted or target.type_id == skip_type_id:
             continue
         emitted.add(target.type_id)
