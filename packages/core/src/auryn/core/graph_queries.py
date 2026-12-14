@@ -1006,34 +1006,51 @@ _DISPATCH_CHUNK = 2000
 # plus a method-level IMPLEMENTS edge where the deep pass writes one (Go). A call through an
 # interface-typed receiver resolves to that method, not to `n`, so its callers are callers of `n` too.
 # A constructor is never dispatched: a caller of the base constructor (every subclass's `super()`) does
-# not reach a subclass constructor. (Java/C#/C++ constructors are named after their own type, so two
-# never share a name; these are the languages whose constructors do.) Ancestors are collected
-# (DISTINCT) before their methods are scanned -- matching the whole ancestor path and methods in one
-# pattern is ~200x slower on a large class graph.
-_NOT_DISPATCHED = ["constructor", "__init__", "__new__", "<init>", "__construct", "init", "initialize"]
+# not reach a subclass constructor. Constructors are matched by their kind -- `CONSTRUCTOR` (Java, C#,
+# C++, Kotlin, TS/JS, PHP) or `INITIALIZER` (Swift) -- on both ends, since a base may hold an ordinary
+# method named like the subclass (`Base.Derived()` vs the `Derived` constructor). Names are a fallback
+# only where an ingestor writes no constructor kind: Python's `__init__`/`__new__` (dunder names no other
+# language gives an ordinary method), and Ruby's `initialize` (Ruby ids only -- a TS or Swift method named `initialize`/`init` is ordinary).
+# Ancestors are collected (DISTINCT) before their methods are scanned -- matching the whole ancestor
+# path and methods in one pattern is ~200x slower on a large class graph.
+_CTOR_KINDS = ["CONSTRUCTOR", "INITIALIZER"]
+_NOT_DISPATCHED = ["__init__", "__new__"]
+_RUBY_CTOR = "initialize"
+_RUBY_SCHEME = "ruby://"
 # Owner labels whose methods have no body to `super()`-call (see `_callers_across_dispatch`).
 _INTERFACE_LABELS = ["Interface", "Trait", "Protocol"]
-# Java/C#/C++/Kotlin/TS mark a constructor `kind: 'CONSTRUCTOR'` -- matched as well as the names, since a
-# base may hold an ordinary method named like the subclass (`Base.Derived()` vs the `Derived` constructor).
+_IS_CTOR = ("(coalesce({v}.kind, '') IN $ctor_kinds OR {v}.name IN $ctors "
+            "OR ({v}.name = $ruby_ctor AND {v}.id STARTS WITH $ruby))")
+_CTOR_PARAMS = {"ctor_kinds": _CTOR_KINDS, "ctors": _NOT_DISPATCHED, "ruby_ctor": _RUBY_CTOR, "ruby": _RUBY_SCHEME}
 _DISPATCH_SOURCES = (
-    "MATCH (n:Entity) WHERE n.id IN $ids AND NOT n.name IN $ctors AND coalesce(n.kind, '') <> 'CONSTRUCTOR' "
+    "MATCH (n:Entity) WHERE n.id IN $ids AND NOT " + _IS_CTOR.format(v="n") + " "
     "MATCH (o)-[:HAS_METHOD]->(n) WITH DISTINCT o, n "
     "MATCH (o)-[:IMPLEMENTS|EXTENDS*1..4]->(t) WITH DISTINCT t, n "
-    "MATCH (t)-[:HAS_METHOD]->(s) WHERE s.name = n.name AND s <> n AND coalesce(s.kind, '') <> 'CONSTRUCTOR' "
+    "MATCH (t)-[:HAS_METHOD]->(s) WHERE s.name = n.name AND s <> n AND NOT " + _IS_CTOR.format(v="s") + " "
     "RETURN DISTINCT n.id, t.id, s.id, s.name, any(l IN labels(t) WHERE l IN $ifaces), "
     "size([(s)-[:HAS_PARAMETER]->(x) | x]), size([(n)-[:HAS_PARAMETER]->(x) | x])"
 )
-# Go's deep pass writes the concrete -> interface method link itself: exact, no name matching.
 # Languages where an override must repeat the base method's parameter list: there a same-named method
 # with another parameter count is an overload, never an override, even when the base has only one.
 # (Elsewhere -- TS/JS/Python/Ruby -- an override may add optional parameters. C++ is left out: an
 # override may leave a parameter unnamed, which the fast pass need not count.)
 _SAME_ARITY_OVERRIDE_SCHEMES = ("java://", "csharp://", "kotlin://")
+# Go's deep pass writes the concrete -> interface method link itself: exact, no name matching.
 _METHOD_IMPLEMENTS = "MATCH (n:Entity) WHERE n.id IN $ids MATCH (n)-[:IMPLEMENTS]->(s) RETURN DISTINCT s.id"
 # One row per DISTINCT caller (with the targets it calls), capped in the database: a hot method's
-# whole caller set is never shipped to Python when `limit` is small.
-_CALLERS_OF = ("MATCH (n:Entity) WHERE n.id IN $ids MATCH (m)-[:CALLS]->(n) "
-               "RETURN m, collect(DISTINCT n.id) LIMIT $cap")
+# whole caller set is never shipped to Python when `limit` is small. A sibling override's `super.m()`
+# is filtered out BEFORE the cap, so it never uses up a row: a caller is dropped when it is a Method
+# and EVERY target it calls here is a base-class method ($bases) of its own name on a type its owner
+# EXTENDS/IMPLEMENTS -- a real override calling up. A same-named method of an unrelated type
+# (`Helper.dispose`, `Composite.dispose(child)` calling `child.dispose()`) is an ordinary caller.
+_CALLERS_OF = (
+    "MATCH (n:Entity) WHERE n.id IN $ids MATCH (m)-[:CALLS]->(n) "
+    "WITH m, n, CASE WHEN n.id IN $bases AND n.name = m.name AND 'Method' IN labels(m) "
+    "THEN size([(m)<-[:HAS_METHOD]-()-[:IMPLEMENTS|EXTENDS*1..4]->()-[:HAS_METHOD]->(n) | 1]) > 0 "
+    "ELSE false END AS up "
+    "WITH m, collect(DISTINCT n.id) AS called, collect(up) AS ups WHERE NOT all(u IN ups WHERE u) "
+    "RETURN m, called LIMIT $cap"
+)
 
 
 def _dispatch_sources(graph: Graph, ids: list[str]) -> tuple[set[str], dict[str, str]]:
@@ -1046,8 +1063,8 @@ def _dispatch_sources(graph: Graph, ids: list[str]) -> tuple[set[str], dict[str,
     bases: dict[str, str] = {}
     by_pair: dict[tuple[str, str], list[tuple]] = {}
     for i in range(0, len(ids), _DISPATCH_CHUNK):
-        rows = graph.ro_query(_DISPATCH_SOURCES, {"ids": ids[i:i + _DISPATCH_CHUNK], "ctors": _NOT_DISPATCHED,
-                                                  "ifaces": _INTERFACE_LABELS},
+        rows = graph.ro_query(_DISPATCH_SOURCES, {"ids": ids[i:i + _DISPATCH_CHUNK], "ifaces": _INTERFACE_LABELS,
+                                                  **_CTOR_PARAMS},
                               timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set
         for nid, tid, sid, sname, is_iface, s_arity, n_arity in rows:
             by_pair.setdefault((nid, tid), []).append((sid, sname, is_iface, s_arity, n_arity))
@@ -1076,9 +1093,9 @@ def _callers_across_dispatch(graph: Graph, direct: dict, node_id: str, max_depth
     never flagged, and one reached only through a dispatch-only caller is. Direct callers come first,
     so `limit` never drops one in favour of a dispatch-only caller.
 
-    A same-name METHOD calling a base-CLASS method is taken for a `super.m()` call from a sibling
-    override, which can't reach this override, and is left out (an interface method has no body to
-    call that way)."""
+    A same-name METHOD of a subtype calling a base-CLASS method is taken for a `super.m()` call from a
+    sibling override, which can't reach this override, and is left out in the query (`_CALLERS_OF`), so it
+    never uses up the cap; an interface method has no body to call that way."""
     seen: dict[str, dict] = {r["id"]: r for r in direct["related"]}
     added: dict[str, dict] = {}
     expanded = {node_id}
@@ -1092,16 +1109,14 @@ def _callers_across_dispatch(graph: Graph, direct: dict, node_id: str, max_depth
         nxt: list[str] = []
         cap = limit + len(seen) + len(added) + 1
         for i in range(0, len(targets), _DISPATCH_CHUNK):
-            rows = graph.ro_query(_CALLERS_OF, {"ids": targets[i:i + _DISPATCH_CHUNK], "cap": cap},
+            rows = graph.ro_query(_CALLERS_OF, {"ids": targets[i:i + _DISPATCH_CHUNK], "cap": cap,
+                                                "bases": sorted(bases)},
                                   timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set
             if len(rows) >= cap:
                 truncated = True
             for node, called in rows:
                 rec = serialize_node_min(node)
                 rid = rec["id"]
-                if rec.get("label") == "Method" and all(
-                        c in bases and bases[c] == rec.get("name") for c in called):
-                    continue  # a sibling override's `super.m()`, not a call that can reach this one
                 if rid not in expanded:
                     expanded.add(rid)
                     nxt.append(rid)

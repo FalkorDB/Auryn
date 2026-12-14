@@ -48,15 +48,16 @@ def test_a_constructor_is_not_dispatched(graph):
     # Every subclass constructor calls the base constructor (`super()`); a caller of the base constructor
     # does not reach a subclass constructor, so those callers must not leak in.
     graph.query(
-        "CREATE (b:Class {id: 'B', name: 'Base'}), (bc:Method {id: 'B.ctor', name: 'constructor'}), "
+        "CREATE (b:Class {id: 'B', name: 'Base'}), (bc:Method {id: 'B.ctor', name: 'constructor', kind: 'CONSTRUCTOR'}), "
         "(b)-[:HAS_METHOD]->(bc), (s:Class {id: 'S', name: 'Sub'}), (s)-[:EXTENDS]->(b), "
-        "(sc:Method {id: 'S.ctor', name: 'constructor'}), (s)-[:HAS_METHOD]->(sc), (sc)-[:CALLS]->(bc), "
-        "(o:Class {id: 'O', name: 'Other'}), (o)-[:EXTENDS]->(b), "
-        "(oc:Method {id: 'O.ctor', name: 'constructor'}), (o)-[:HAS_METHOD]->(oc), (oc)-[:CALLS]->(bc), "
+        "(sc:Method {id: 'S.ctor', name: 'constructor', kind: 'CONSTRUCTOR'}), (s)-[:HAS_METHOD]->(sc), "
+        "(sc)-[:CALLS]->(bc), (o:Class {id: 'O', name: 'Other'}), (o)-[:EXTENDS]->(b), "
+        "(oc:Method {id: 'O.ctor', name: 'constructor', kind: 'CONSTRUCTOR'}), (o)-[:HAS_METHOD]->(oc), "
+        "(oc)-[:CALLS]->(bc), (z:Function {id: 'z', name: 'z'}), (z)-[:CALLS]->(bc), "
         "(mk:Function {id: 'mk', name: 'mk'}), (mk)-[:CALLS]->(sc)"
     )
     out = gq.related(graph, "S.ctor", "in", ["CALLS"], max_depth=2)
-    assert {r["id"] for r in out["related"]} == {"mk"}  # not O.ctor (it calls Base's constructor)
+    assert {r["id"] for r in out["related"]} == {"mk"}  # not O.ctor or z (they call Base's constructor)
 
 
 def test_a_method_level_implements_edge_is_followed(graph):
@@ -104,6 +105,35 @@ def test_a_sibling_overrides_super_call_is_not_a_caller(graph):
     assert {r["id"] for r in out["related"]} == {"u"}
 
 
+def test_a_same_named_method_of_an_unrelated_type_is_a_caller(graph):
+    # Helper.dispose / Composite.dispose(child: Base) calling `child.dispose()` delegate, they don't
+    # `super`-call: their type does not extend Base, so they reach S1's override like any caller.
+    graph.query(
+        "CREATE (b:Class {id: 'B', name: 'Base'}), (bm:Method {id: 'B.d', name: 'dispose'}), (b)-[:HAS_METHOD]->(bm), "
+        "(s1:Class {id: 'S1', name: 'S1'}), (s1)-[:EXTENDS]->(b), (m1:Method {id: 'S1.d', name: 'dispose'}), "
+        "(s1)-[:HAS_METHOD]->(m1), "
+        "(h:Class {id: 'H', name: 'Helper'}), (hm:Method {id: 'H.d', name: 'dispose'}), (h)-[:HAS_METHOD]->(hm), "
+        "(hm)-[:CALLS]->(bm), (top:Function {id: 'top', name: 'top'}), (top)-[:CALLS]->(hm)"
+    )
+    out = gq.related(graph, "S1.d", "in", ["CALLS"], max_depth=2)
+    assert {r["id"]: r.get("via_dispatch") for r in out["related"]} == {"H.d": True, "top": True}
+
+
+def test_sibling_super_calls_do_not_use_up_the_limit(graph):
+    # Five sibling overrides super-call Base.dispose; with limit=2 they must not fill the capped read and
+    # hide the one real caller.
+    q = ["CREATE (b:Class {id: 'B', name: 'Base'}), (bm:Method {id: 'B.d', name: 'dispose'}), (b)-[:HAS_METHOD]->(bm), "
+         "(s0:Class {id: 'S0', name: 'S0'}), (s0)-[:EXTENDS]->(b), (m0:Method {id: 'S0.d', name: 'dispose'}), "
+         "(s0)-[:HAS_METHOD]->(m0), (u:Function {id: 'u', name: 'u'}), (u)-[:CALLS]->(bm)"]
+    q += [f", (s{i}:Class {{id: 'S{i}', name: 'S{i}'}}), (s{i})-[:EXTENDS]->(b), "
+          f"(m{i}:Method {{id: 'S{i}.d', name: 'dispose'}}), (s{i})-[:HAS_METHOD]->(m{i}), (m{i})-[:CALLS]->(bm)"
+          for i in range(1, 6)]
+    graph.query("".join(q))
+    out = gq.related(graph, "S0.d", "in", ["CALLS"], limit=2)
+    assert [r["id"] for r in out["related"]] == ["u"]
+    assert out["truncated"] is False
+
+
 def test_an_interface_caller_of_the_same_name_is_kept(graph):
     # A composite's `dispose` calling `child.dispose()` through the interface does reach the override.
     _seed(graph)
@@ -128,14 +158,32 @@ def test_an_overloaded_base_method_dispatches_by_parameter_count(graph):
 
 
 def test_php_swift_and_ruby_constructors_are_not_dispatched(graph):
-    for ctor in ("__construct", "init", "initialize"):
+    # As their ingestors write them: PHP `__construct` kind CONSTRUCTOR, Swift `init` kind INITIALIZER,
+    # Ruby `initialize` with no constructor kind (matched by name, on Ruby ids only).
+    for ctor, kind, scheme in (("__construct", "CONSTRUCTOR", "php://p/"), ("init", "INITIALIZER", "swift://p/"),
+                               ("initialize", "METHOD", "ruby://p/")):
         graph.query(
-            f"CREATE (b:Class {{id: 'B{ctor}', name: 'Base'}}), (bc:Method {{id: 'B.{ctor}', name: '{ctor}'}}), "
-            f"(b)-[:HAS_METHOD]->(bc), (s:Class {{id: 'S{ctor}', name: 'Sub'}}), (s)-[:EXTENDS]->(b), "
-            f"(sc:Method {{id: 'S.{ctor}', name: '{ctor}'}}), (s)-[:HAS_METHOD]->(sc), "
-            f"(x:Function {{id: 'x{ctor}', name: 'x'}}), (x)-[:CALLS]->(bc)"
+            f"CREATE (b:Class {{id: '{scheme}B', name: 'Base'}}), "
+            f"(bc:Method {{id: '{scheme}B.{ctor}', name: '{ctor}', kind: '{kind}'}}), "
+            f"(b)-[:HAS_METHOD]->(bc), (s:Class {{id: '{scheme}S', name: 'Sub'}}), (s)-[:EXTENDS]->(b), "
+            f"(sc:Method {{id: '{scheme}S.{ctor}', name: '{ctor}', kind: '{kind}'}}), (s)-[:HAS_METHOD]->(sc), "
+            f"(x:Function {{id: '{scheme}x', name: 'x'}}), (x)-[:CALLS]->(bc)"
         )
-        assert gq.related(graph, f"S.{ctor}", "in", ["CALLS"])["related"] == []
+        assert gq.related(graph, f"{scheme}S.{ctor}", "in", ["CALLS"])["related"] == []
+
+
+def test_ordinary_init_and_initialize_methods_dispatch(graph):
+    # A TS `initialize()` / `init()` override is an ordinary METHOD: a call through the base reaches it.
+    for name in ("init", "initialize"):
+        graph.query(
+            f"CREATE (b:Class {{id: 'ts://p/B{name}', name: 'Base'}}), "
+            f"(bm:Method {{id: 'ts://p/B.{name}', name: '{name}', kind: 'METHOD'}}), (b)-[:HAS_METHOD]->(bm), "
+            f"(s:Class {{id: 'ts://p/S{name}', name: 'Sub'}}), (s)-[:EXTENDS]->(b), "
+            f"(sm:Method {{id: 'ts://p/S.{name}', name: '{name}', kind: 'METHOD'}}), (s)-[:HAS_METHOD]->(sm), "
+            f"(x:Function {{id: 'ts://p/x{name}', name: 'x'}}), (x)-[:CALLS]->(bm)"
+        )
+        out = gq.related(graph, f"ts://p/S.{name}", "in", ["CALLS"])
+        assert [(r["id"], r.get("via_dispatch")) for r in out["related"]] == [(f"ts://p/x{name}", True)]
 
 
 def test_direct_callers_win_the_limit(graph):
