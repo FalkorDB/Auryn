@@ -27,6 +27,7 @@ except ImportError:  # pragma: no cover
 def _home(tmp_path, monkeypatch):
     """Point every ~/.auryn path at a tmp dir and never let a test spawn a real daemon."""
     monkeypatch.setenv("AURYN_HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("AURYN_INGEST_DEPS", raising=False)  # a caller's own setting must not leak into payloads
     monkeypatch.setattr(daemon, "ensure_deepen_daemon", lambda: True)
     return tmp_path
 
@@ -375,3 +376,25 @@ def test_process_request_replays_with_the_carried_dep_setting(monkeypatch, tmp_p
     daemon._process_request(daemon._request_path("g-deps", "proj"), client=_FakeClient(), attempts={})
     assert seen["deps"] == "1"
     assert os.environ.get(dep_policy.ENV) == daemon_value       # the daemon's own value is restored
+
+
+@pytest.mark.parametrize("daemon_value", ["1", "0"])
+def test_process_request_without_a_carried_dep_setting_drops_the_daemons_own(monkeypatch, tmp_path, daemon_value):
+    # The daemon inherits the env of the ingest that spawned it. A daemon spawned by an `--include-deps`
+    # ingest (AURYN_INGEST_DEPS=1) must not replay a LATER plain ingest -- which set no override, so the
+    # config default applies -- with deps on; and its own value is back afterwards.
+    from auryn.core import dep_policy
+
+    seen = {}
+
+    def _fake_ingest(writer, path, **kw):
+        seen["deps"] = os.environ.get(dep_policy.ENV, "unset")
+        return _Report(languages=[_Lang("inline")])
+
+    monkeypatch.setattr(ingest_mod, "ingest_directory", _fake_ingest)
+    daemon.request_deepen("g-deps", str(tmp_path), "proj")      # the producer set no override
+    monkeypatch.setenv(dep_policy.ENV, daemon_value)            # ...the daemon's env has one
+
+    daemon._process_request(daemon._request_path("g-deps", "proj"), client=_FakeClient(), attempts={})
+    assert seen["deps"] == "unset"
+    assert os.environ.get(dep_policy.ENV) == daemon_value

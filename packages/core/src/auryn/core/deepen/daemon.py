@@ -285,7 +285,7 @@ def _process_request(req: Path, client, attempts: dict[str, int]):
         project_name = data.get("project_name")
         embed = data.get("embed")  # the producer's embed mode (None -> the ingest's default)
         workers = data.get("workers")  # the producer's --workers (None -> the daemon's own default)
-        deps = data.get("ingest_deps")  # the producer's AURYN_INGEST_DEPS (None -> the daemon's own setting)
+        deps = data.get("ingest_deps")  # the producer's AURYN_INGEST_DEPS (None -> it set none: the config default)
         if not isinstance(graph_name, str) or not graph_name or not isinstance(local_dir, str) or not local_dir:
             raise ValueError("request missing graph or local_dir")
     except (OSError, ValueError, KeyError, TypeError):
@@ -400,9 +400,15 @@ def _deepen(client, graph_name: str, local_dir: str, project_name: str | None, e
     _prev_workers = os.environ.get("AURYN_PARSE_WORKERS")
     if workers:
         os.environ["AURYN_PARSE_WORKERS"] = str(workers)
-    _prev_deps = os.environ.get(dep_policy.ENV)  # the producer's dependency setting, the same way
+    # The producer's dependency setting, the same way -- but ALWAYS scoped, not only when one is carried:
+    # the daemon inherits the env of whichever ingest spawned it, so a daemon started by an
+    # `--include-deps` ingest would otherwise replay a later plain ingest (no override, so the config
+    # default) with deps on. No carried value -> no override for this replay either.
+    _prev_deps = os.environ.get(dep_policy.ENV)
     if deps:
         os.environ[dep_policy.ENV] = str(deps)
+    else:
+        os.environ.pop(dep_policy.ENV, None)
     try:
         with sync_lock(resolve_project_root(local_dir), queue_one=False):
             # Replay with the PRODUCER's embed mode (carried in the request): honors an original
@@ -417,11 +423,10 @@ def _deepen(client, graph_name: str, local_dir: str, project_name: str | None, e
                 os.environ.pop("AURYN_PARSE_WORKERS", None)
             else:
                 os.environ["AURYN_PARSE_WORKERS"] = _prev_workers
-        if deps:
-            if _prev_deps is None:
-                os.environ.pop(dep_policy.ENV, None)
-            else:
-                os.environ[dep_policy.ENV] = _prev_deps
+        if _prev_deps is None:
+            os.environ.pop(dep_policy.ENV, None)
+        else:
+            os.environ[dep_policy.ENV] = _prev_deps
     # A whole-language failure (`error`, the fast pass included) fails the replay as much as a deep
     # pass that errored: both are retried, then recorded, never logged as deepened.
     errored = [r for r in report.languages if r.deep_status == "error" or r.error]

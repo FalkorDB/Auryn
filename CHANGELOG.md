@@ -197,6 +197,13 @@ All notable changes to Auryn are documented here. The format is based on
   `mcp__auryn__*` after `auryn install` and `mcp__plugin_auryn_auryn__*` from the plugin.
 
 ### Fixed
+- **The background deep pass keeps the dependency setting of the ingest that queued it.** The deepen
+  daemon replays each request as a full ingest under its own environment, which it inherits from the
+  ingest that started it. So `--include-deps` / `--no-include-deps` could be undone (or a plain
+  ingest's default overridden) by a daemon started earlier with another setting, and dependency
+  directories (`vendor/`, `node_modules/`, ...) were kept or dropped against the request. The request
+  now carries the producer's setting, and the replay uses exactly that -- or none, so the config default
+  applies -- then restores the daemon's own.
 - **No false "schema changed" warning on a fresh machine.** A shared graph now carries the
   schema version it was built under, and an ingest warns only when *that graph* is older,
   naming it. Before, the check used the machine's own stamp, so every fresh CI runner warned
