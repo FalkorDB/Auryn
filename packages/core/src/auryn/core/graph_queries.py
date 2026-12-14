@@ -1013,15 +1013,22 @@ _DISPATCH_CHUNK = 2000
 _NOT_DISPATCHED = ["constructor", "__init__", "__new__", "<init>", "__construct", "init", "initialize"]
 # Owner labels whose methods have no body to `super()`-call (see `_callers_across_dispatch`).
 _INTERFACE_LABELS = ["Interface", "Trait", "Protocol"]
+# Java/C#/C++/Kotlin/TS mark a constructor `kind: 'CONSTRUCTOR'` -- matched as well as the names, since a
+# base may hold an ordinary method named like the subclass (`Base.Derived()` vs the `Derived` constructor).
 _DISPATCH_SOURCES = (
-    "MATCH (n:Entity) WHERE n.id IN $ids AND NOT n.name IN $ctors "
+    "MATCH (n:Entity) WHERE n.id IN $ids AND NOT n.name IN $ctors AND coalesce(n.kind, '') <> 'CONSTRUCTOR' "
     "MATCH (o)-[:HAS_METHOD]->(n) WITH DISTINCT o, n "
     "MATCH (o)-[:IMPLEMENTS|EXTENDS*1..4]->(t) WITH DISTINCT t, n "
-    "MATCH (t)-[:HAS_METHOD]->(s) WHERE s.name = n.name AND s <> n "
+    "MATCH (t)-[:HAS_METHOD]->(s) WHERE s.name = n.name AND s <> n AND coalesce(s.kind, '') <> 'CONSTRUCTOR' "
     "RETURN DISTINCT n.id, t.id, s.id, s.name, any(l IN labels(t) WHERE l IN $ifaces), "
     "size([(s)-[:HAS_PARAMETER]->(x) | x]), size([(n)-[:HAS_PARAMETER]->(x) | x])"
 )
 # Go's deep pass writes the concrete -> interface method link itself: exact, no name matching.
+# Languages where an override must repeat the base method's parameter list: there a same-named method
+# with another parameter count is an overload, never an override, even when the base has only one.
+# (Elsewhere -- TS/JS/Python/Ruby -- an override may add optional parameters. C++ is left out: an
+# override may leave a parameter unnamed, which the fast pass need not count.)
+_SAME_ARITY_OVERRIDE_SCHEMES = ("java://", "csharp://", "kotlin://")
 _METHOD_IMPLEMENTS = "MATCH (n:Entity) WHERE n.id IN $ids MATCH (n)-[:IMPLEMENTS]->(s) RETURN DISTINCT s.id"
 # One row per DISTINCT caller (with the targets it calls), capped in the database: a hot method's
 # whole caller set is never shipped to Python when `limit` is small.
@@ -1033,7 +1040,8 @@ def _dispatch_sources(graph: Graph, ids: list[str]) -> tuple[set[str], dict[str,
     """(interface sources, base-class sources -> their name) for the methods `ids`. Same-name methods
     on an ancestor are the dispatch candidates; when that ancestor OVERLOADS the name (several
     methods), only those with the same parameter count as the reached method are kept -- a call to
-    `read(string)` must not count for the override of `read(int)`."""
+    `read(string)` must not count for the override of `read(int)` -- and in Java/C#/Kotlin, whose
+    overrides keep the base's parameter list, a lone base method of another count is not kept either."""
     ifaces: set[str] = set()
     bases: dict[str, str] = {}
     by_pair: dict[tuple[str, str], list[tuple]] = {}
@@ -1046,8 +1054,10 @@ def _dispatch_sources(graph: Graph, ids: list[str]) -> tuple[set[str], dict[str,
         for (sid,) in graph.ro_query(_METHOD_IMPLEMENTS, {"ids": ids[i:i + _DISPATCH_CHUNK]},
                                      timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set:
             ifaces.add(sid)
-    for cands in by_pair.values():
-        if len(cands) > 1:  # an overload set on that ancestor: keep the same-arity ones only
+    for (nid, _tid), cands in by_pair.items():
+        # an overload set on that ancestor, or a language whose overrides keep the parameter list:
+        # keep the same-arity ones only
+        if len(cands) > 1 or nid.startswith(_SAME_ARITY_OVERRIDE_SCHEMES):
             cands = [c for c in cands if c[3] == c[4]]
         for sid, sname, is_iface, _sa, _na in cands:
             if is_iface:

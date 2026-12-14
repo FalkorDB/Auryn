@@ -157,3 +157,46 @@ def test_dispatch_only_reach_is_flagged_at_every_level_and_a_direct_path_clears_
     out = gq.related(graph, "C.read", "in", ["CALLS"], max_depth=2)
     got = {r["id"]: r.get("via_dispatch", False) for r in out["related"]}
     assert got == {"direct": False, "viaI": True, "top": True, "both": False}
+
+
+def test_a_constructor_marked_by_kind_is_not_dispatched_whatever_its_name(graph):
+    # Java/C++: `Derived`'s constructor is named `Derived`; a base may hold an ordinary method of that
+    # name. Neither side of that pair dispatches to the other.
+    graph.query(
+        "CREATE (b:Class {id: 'B', name: 'Base'}), (s:Class {id: 'S', name: 'Derived'}), (s)-[:EXTENDS]->(b), "
+        "(bm:Method {id: 'B.Derived', name: 'Derived', kind: 'METHOD'}), (b)-[:HAS_METHOD]->(bm), "
+        "(sc:Method {id: 'S.Derived', name: 'Derived', kind: 'CONSTRUCTOR'}), (s)-[:HAS_METHOD]->(sc), "
+        "(bc:Method {id: 'B.Base', name: 'Base', kind: 'CONSTRUCTOR'}), (b)-[:HAS_METHOD]->(bc), "
+        "(sm:Method {id: 'S.Base', name: 'Base', kind: 'METHOD'}), (s)-[:HAS_METHOD]->(sm), "
+        "(x:Function {id: 'x', name: 'x'}), (x)-[:CALLS]->(bm), "
+        "(y:Function {id: 'y', name: 'y'}), (y)-[:CALLS]->(bc)"
+    )
+    assert gq.related(graph, "S.Derived", "in", ["CALLS"])["related"] == []  # not x: Base.Derived is a method
+    assert gq.related(graph, "S.Base", "in", ["CALLS"])["related"] == []  # not y: Base.Base is the constructor
+
+
+def _seed_lone_base_of_other_arity(graph, scheme: str) -> None:
+    # Base has one `read(int)`; the subclass declares `read(String, int)`.
+    graph.query(
+        f"CREATE (b:Class {{id: '{scheme}B', name: 'Base'}}), (s:Class {{id: '{scheme}S', name: 'Sub'}}), "
+        f"(s)-[:EXTENDS]->(b), "
+        f"(bm:Method {{id: '{scheme}B.read', name: 'read'}}), (b)-[:HAS_METHOD]->(bm), "
+        f"(bm)-[:HAS_PARAMETER]->(:Parameter {{id: '{scheme}p1'}}), "
+        f"(sm:Method {{id: '{scheme}S.read', name: 'read'}}), (s)-[:HAS_METHOD]->(sm), "
+        f"(sm)-[:HAS_PARAMETER]->(:Parameter {{id: '{scheme}p2'}}), (sm)-[:HAS_PARAMETER]->(:Parameter {{id: '{scheme}p3'}}), "
+        f"(x:Function {{id: '{scheme}x', name: 'x'}}), (x)-[:CALLS]->(bm)"
+    )
+
+
+def test_a_lone_base_method_of_another_arity_is_an_overload_in_java_csharp_kotlin(graph):
+    # Their overrides repeat the base's parameter list, so `Sub.read(String, int)` overloads, not overrides.
+    for scheme in ("java://p/", "csharp://p/", "kotlin://p/"):
+        _seed_lone_base_of_other_arity(graph, scheme)
+        assert gq.related(graph, f"{scheme}S.read", "in", ["CALLS"])["related"] == []
+
+
+def test_a_lone_base_method_of_another_arity_still_dispatches_in_typescript(graph):
+    # A TS override may add optional parameters: `read(a, b?)` overrides `read(a)`.
+    _seed_lone_base_of_other_arity(graph, "ts://p/")
+    out = gq.related(graph, "ts://p/S.read", "in", ["CALLS"])
+    assert [(r["id"], r.get("via_dispatch")) for r in out["related"]] == [("ts://p/x", True)]
