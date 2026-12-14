@@ -8,6 +8,8 @@ tool actually being available."""
 
 from __future__ import annotations
 
+import dataclasses
+
 import subprocess
 from pathlib import Path
 
@@ -107,6 +109,10 @@ def test_deep_pass_keeps_the_super_edge():
                  if type(e).__name__ == "GraphEdge" and e.rel_type == "CALLS"
                  and _short(e.to_key["id"]) == "a.ts.class.Base.method.constructor(n)"), None)
     assert edge is not None and _short(edge.from_key["id"]) == "a.ts.class.Child.method.constructor()"
+    # Make the overlay's coverage guard live for this caller (deep analyzed Child's constructor), so the
+    # assertion tests the name rule, not an uncovered caller: `super(...)` must still not be dropped.
+    deep = dataclasses.replace(deep, covered_ids=deep.covered_ids | {edge.from_key["id"]})
+    assert edge.from_key["id"] in deep.covered_ids
     assert not should_drop_name_edge(edge, deep, loc_by_id)
 
 

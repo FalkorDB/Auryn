@@ -336,3 +336,17 @@ def test_renamed_import_qualified_base_and_merged_declaration():
     assert not any(a == "src/w.ts.class.W" and b != "src/a.ts.class.Real" for a, b in ext)
     assert ("src/x.ts.class.X", "src/m.ts.iface.Disposable") in _edges(edges, "IMPLEMENTS")
     assert not any(a == "src/q.ts.class.Q" for a, _ in ext)
+
+
+def test_super_never_guesses_and_ignores_a_nested_class_super():
+    # `super.flush()` with no `flush` on the base: no edge (not the project's only `flush`). A `super()` in a
+    # class declared inside a method belongs to that nested class, not to the outer class's base.
+    _, edges = _resolve({
+        "src/a.ts": ("export class G { constructor() {} }\nexport class Other { constructor() {} }\n"
+                     "export class Unrelated { flush() {} }\n"
+                     "export class C extends G {\n  run() { super.flush(); }\n"
+                     "  make() { class Inner extends Other { constructor() { super(); } } return new Inner(); }\n}"),
+    })
+    calls = _edges(edges, "CALLS")
+    assert not any(b.endswith("Unrelated.method.flush()") for _, b in calls)
+    assert ("src/a.ts.class.C.method.make()", "src/a.ts.class.G.method.constructor()") not in calls

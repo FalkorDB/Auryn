@@ -671,10 +671,10 @@ def _resolve_call(call, receiver_types: dict[str, str], scope: _Scope, module_sc
         # occurrence for a `super(...)` call, so the deep pass never replaces that edge: it is the only one.
         cid = receiver_types.get("super")
         hit = scope.methods_of_class.get(cid, {}).get(call.name) if cid else None
-        if hit is not None:
-            return ("Method", hit, {})
-        if call.name == "constructor":
-            return None  # no explicit base constructor (or an unknown base): never a by-name guess
+        # No such method on the direct base (an inherited one, an external base, an unknown base, or no
+        # explicit base constructor): no edge, never a by-name guess. An inherited `super.m()` is left to
+        # the deep pass (scip-typescript does record it); the fast pass has no base chain for seeded classes.
+        return ("Method", hit, {}) if hit is not None else None
     if call.is_new:
         cid = scope.class_by_name.get(call.name)
         if cid is not None:

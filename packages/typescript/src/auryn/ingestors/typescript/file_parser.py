@@ -461,6 +461,17 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
 
     http_client_vars = _configured_client_vars()
 
+    def _rebinds_super(n, body) -> bool:
+        """True if `super` at call `n` belongs to a class or object method nested inside `body` (a
+        `class Inner extends Other { constructor() { super() } }` declared in an outer method): resolution
+        maps "super" to the OUTER class's base, so such a call would get a wrong edge."""
+        p = n.parent
+        while p is not None and p != body:
+            if p.type in ("class_body", "method_definition"):
+                return True
+            p = p.parent
+        return False
+
     def collect_calls(body, prune=None) -> list:
         if body is None:
             return []
@@ -484,6 +495,8 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 while callee is not None and callee.type in _TRANSPARENT_CALLEES:
                     callee = next((c for c in callee.named_children if c.type in _CALLEE_EXPR_NODES), None)
                 nm, recv = _callee(callee)
+                if recv == "super" and _rebinds_super(n, body):
+                    nm = None  # a nested class's / object method's `super`: not this callable's base class
                 if nm:
                     line = _callee_line(callee)
                     col = _callee_col(callee)
