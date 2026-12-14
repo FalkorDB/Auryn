@@ -136,3 +136,31 @@ def test_ingest_deps_config_round_trips(monkeypatch):
     assert load_config().ingest_deps is True          # persisted to ~/.auryn/config.toml and reloaded
     set_ingest_deps(False)
     assert load_config().ingest_deps is False
+
+
+@pytest.mark.parametrize("include_deps", [False, True])
+def test_working_tree_incremental_requires_a_complete_diff(tmp_path, monkeypatch, include_deps):
+    from types import SimpleNamespace
+
+    from auryn.core import incremental_scoped
+    from auryn.ingestors.python.incremental import PYTHON_SPEC
+
+    repo = git.Repo.init(str(tmp_path))
+    _build(tmp_path, {".gitignore": "vendor/\n", "main.py": "pass\n", "vendor/dep.py": "x = 1\n"})
+    repo.index.add([".gitignore", "main.py"])
+    base = repo.index.commit("init").hexsha
+    monkeypatch.setenv(dep_policy.ENV, "1" if include_deps else "0")
+    previous_sha = WorkingTreeSource(tmp_path).tree_sha()
+    _build(tmp_path, {"vendor/dep.py": "x = 2\n", "main.py": "x = 3\n"})
+    source = WorkingTreeSource(tmp_path)
+    current_sha = source.tree_sha()
+    assert previous_sha != current_sha
+    writer = SimpleNamespace(get_property=lambda _label, _key, prop: base if prop == "base_commit" else None)
+    incremental = incremental_scoped.ScopedSyncStats()
+    monkeypatch.setattr(incremental_scoped, "incremental_sync", lambda *args, **kwargs: incremental)
+
+    result = incremental_scoped.route_incremental(
+        writer, PYTHON_SPEC, source, current_sha, None, previous_sha,
+        project_name="example", repo_uri=str(tmp_path), logger=incremental_scoped.logger,
+    )
+    assert result is (None if include_deps else incremental)
