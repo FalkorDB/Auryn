@@ -448,7 +448,8 @@ def _deepen(client, graph_name: str, local_dir: str, project_name: str | None, e
             # scan that embeds nothing.
             report = ingest_directory(writer, local_dir, project_name=project_name, deep="inline", embed=embed,
                                       defer_embed=True)
-        embed_after_ingest(writer, "inline", embed)  # vector pass outside the lock, like the CLI/MCP syncs
+        if not _STOP["flag"]:  # after `auryn stop`, no new embed daemon: the next sync embeds the delta
+            embed_after_ingest(writer, "inline", embed)  # vector pass outside the lock, like the CLI/MCP syncs
     finally:
         if workers:
             if _prev_workers is None:

@@ -450,3 +450,17 @@ def test_a_deep_pass_dropped_after_stop_does_not_restart_falkordb(monkeypatch):
     exc = daemon.DeepPassFailed("g", type("R", (), {"languages": []})(), [])
     daemon._record_dropped("g", exc)
     assert connects == []
+
+
+def test_a_request_finishing_after_stop_starts_no_embed_daemon(monkeypatch, tmp_path):
+    """Copilot/CodeRabbit #824: a deepen request that outlives `auryn stop` must not spawn a fresh
+    embed daemon through the embed tail; the next sync embeds the delta."""
+    embeds = []
+    monkeypatch.setattr(ingest_mod, "ingest_directory", lambda *a, **k: _Report(languages=[_Lang("inline")]))
+    monkeypatch.setattr(ingest_mod, "embed_after_ingest", lambda *a, **k: embeds.append(1))
+    monkeypatch.setitem(daemon._STOP, "flag", True)
+    deepen_requests_dir().mkdir(parents=True, exist_ok=True)
+    req = daemon._request_path("g-stop", "proj")
+    req.write_text(json.dumps({"graph": "g-stop", "local_dir": str(tmp_path), "project_name": "proj"}))
+    daemon._process_request(req, client=_FakeClient(), attempts={})
+    assert embeds == []
