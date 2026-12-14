@@ -51,6 +51,7 @@ _MEMBER_EDGES = "HAS_METHOD|HAS_FUNCTION|HAS_PROCEDURE|HAS_TYPE|HAS_NESTED_TYPE"
 """Edges from a type to what it declares in its own body (a method, a nested type)."""
 
 _ROUTE_PARAM = re.compile(r"\{[^}]*\}")
+_STITCH_PROVENANCE = "http-stitch"  # the HTTP stitch's EXPOSES_ENDPOINT edges (auryn-http)
 
 
 # ── diff parsing ───────────────────────────────────────────────────────────────────────
@@ -251,18 +252,27 @@ def _resolve_paths(graph, paths, projects: dict[str, _Project], repo: str | None
             holders.setdefault(f, set()).add(_project_of(nid, pids))
     here = _parts(_resolved(repo)) if repo else None
 
+    def owners_of(p: str, k: int, t: str) -> set[str]:
+        stripped = _parts(p)[:k]
+        return {pid for pid in holders.get(t, ())
+                if not k or _indexed_from(projects.get(pid) or _Project(pid, None, None), stripped)}
+
     resolved: dict[str, tuple[str, set[str]]] = {}
     for p, ts in tries.items():
+        # The project indexed from `repo` (joined with the stripped folders) wins at any length:
+        # a longer path only another project holds must not shadow the repo's own shorter one.
+        if here is not None:
+            for k, t in enumerate(ts):
+                mine = {pid for pid in owners_of(p, k, t)
+                        if pid in projects and projects[pid].folder == here + _parts(p)[:k]}
+                if mine:
+                    resolved[p] = (t, mine)
+                    break
+            if p in resolved:
+                continue
         for k, t in enumerate(ts):
-            stripped = _parts(p)[:k]
-            owners = {
-                pid for pid in holders.get(t, ())
-                if not k or _indexed_from(projects.get(pid) or _Project(pid, None, None), stripped)
-            }
+            owners = owners_of(p, k, t)
             if owners:
-                if here is not None:
-                    owners = {pid for pid in owners if pid in projects
-                              and projects[pid].folder == here + stripped} or owners
                 resolved[p] = (t, owners)
                 break
     return resolved
@@ -466,7 +476,7 @@ def impact_of_diff(
     endpoints = _endpoint_names(ro_rows_chunked(
         reader,
         f"MATCH (m:{SHARED_NODE_LABEL}) WHERE m.id IN $ids "
-        "MATCH (m)-[:EXPOSES_ENDPOINT]->(e) RETURN DISTINCT e.id, e.name",
+        "MATCH (m)-[r:EXPOSES_ENDPOINT]->(e) RETURN DISTINCT m.id, e.id, e.name, r.provenance",
         {"ids": affected_ids + changed_ids},
         "ids",
     ))
@@ -506,13 +516,21 @@ def impact_of_diff(
 
 
 def _endpoint_names(rows) -> list[str]:
-    """The names of the endpoints in `rows` ((id, name) pairs), one per route. A handler exposes
-    the route it declares (`POST /api/orders/{order_id}/cancel`) and, once the HTTP stitch has
-    matched a call to it, the call site's endpoint too (`extern://http/...`, every parameter named
-    `{param}`); both are one route, reported by its declared name."""
-    names: dict[str, str] = {}
-    for eid, name in sorted(rows, key=lambda r: (str(r[0]).startswith("extern://"), str(r[1]))):
+    """The names of the endpoints in `rows` ((handler id, endpoint id, name, edge provenance)), one
+    per route. A handler exposes the route it declares (`GET /orders/{id}`) and, once the HTTP
+    stitch has matched calls to it, the call sites' endpoints too (`http-stitch` edges to
+    `GET /orders/42`, `ANY /orders/{param}`, ...): those are aliases of the declared route, so a
+    handler's stitched endpoints count only when it declares none. Two declarations of one route
+    (parameters named differently) are reported once, by the declared name."""
+    by_handler: dict = {}
+    for mid, eid, name, prov in rows:
         if name:
+            by_handler.setdefault(mid, []).append((eid, name, prov))
+    names: dict[str, str] = {}
+    for eps in by_handler.values():
+        declared = [e for e in eps if e[2] != _STITCH_PROVENANCE]
+        for eid, name, _prov in sorted(declared or eps,
+                                       key=lambda e: (str(e[0]).startswith("extern://"), str(e[1]))):
             names.setdefault(_route_key(name), name)
     return sorted(names.values())
 

@@ -534,3 +534,60 @@ def test_a_dependent_is_reported_with_its_own_name_and_kind(graph, monkeypatch):
                         lambda g, changed, projects, repo: ([{"id": "p/c", "name": "c", "kind": "Function"}], set(changed), {}))
     (dep,) = impact_of_diff(graph, {"p/x.py": [(1, 2)]})["impact"]["affected"]
     assert (dep["id"], dep["name"], dep["kind"]) == ("p/x", "caller", "Method")
+
+
+def test_impact_of_diff_prefers_the_repo_folder_over_a_longer_path_of_another_project(tmp_path):
+    """Review (#816): with `repo=` known, a longer path that only another project holds must not
+    win over the repo's own shorter path. alpha is indexed from /w/alpha/src and stores `app.py`;
+    beta from /w/beta stores `src/app.py`; a diff of `src/app.py` taken in /w/alpha is alpha's."""
+    g = _seeded(tmp_path, (
+        "CREATE (:Project {id:'python://alpha', name:'alpha', repo_uri:'/w/alpha/src'}),"
+        "(:Project {id:'python://beta', name:'beta', repo_uri:'/w/beta'}),"
+        "(ma:Module {id:'python://alpha/module/app', file_path:'app.py'}),"
+        "(mb:Module {id:'python://beta/module/src.app', file_path:'src/app.py'}),"
+        "(fa:Function {id:'python://alpha/module/app.func.run()', name:'run_alpha', line_start:1, line_end:5}),"
+        "(fb:Function {id:'python://beta/module/src.app.func.run()', name:'run_beta', line_start:1, line_end:5}) "
+        "CREATE (ma)-[:HAS_FUNCTION]->(fa), (mb)-[:HAS_FUNCTION]->(fb)"
+    ))
+    names = lambda r: sorted(s["name"] for s in r["changed_symbols"])  # noqa: E731
+    assert names(impact_of_diff(g, {"src/app.py": [(2, 2)]}, repo="/w/alpha")) == ["run_alpha"]
+    # no repo: the as-is path still wins, as before
+    assert names(impact_of_diff(g, {"src/app.py": [(2, 2)]})) == ["run_beta"]
+    # a repo no project was indexed from: the unscoped match still applies
+    assert names(impact_of_diff(g, {"src/app.py": [(2, 2)]}, repo="/w/gamma")) == ["run_beta"]
+
+
+def test_impact_of_diff_reports_a_handlers_declared_route_not_its_stitched_aliases(tmp_path):
+    """Review (#816): the HTTP stitch links a handler to call-site endpoints that name a concrete
+    value (`GET /orders/42`) or any verb (`ANY /orders/{param}`); they are the same route as the
+    handler's declaration, which is the one reported. A stitched endpoint of a handler that
+    declares none is still reported."""
+    g = _seeded(tmp_path, (
+        "CREATE (h:Function {id:'python://orders/module/api.func.get(id)', name:'get', file_path:'api.py', line_start:1, line_end:5}),"
+        "(h2:Function {id:'python://orders/module/api.func.legacy()', name:'legacy', file_path:'api.py', line_start:7, line_end:9}),"
+        "(own:APIEndpoint {id:'pyapi://orders#GET:/orders/{id}', name:'GET /orders/{id}'}),"
+        "(c1:APIEndpoint {id:'extern://http/GET:/orders/42', name:'GET /orders/42'}),"
+        "(c2:APIEndpoint {id:'extern://http/ANY:/orders/{param}', name:'ANY /orders/{param}'}),"
+        "(c3:APIEndpoint {id:'extern://http/GET:/legacy', name:'GET /legacy'}) "
+        "CREATE (h)-[:EXPOSES_ENDPOINT]->(own),"
+        "(h)-[:EXPOSES_ENDPOINT {provenance:'http-stitch'}]->(c1), (h)-[:EXPOSES_ENDPOINT {provenance:'http-stitch'}]->(c2),"
+        "(h2)-[:EXPOSES_ENDPOINT {provenance:'http-stitch'}]->(c3)"
+    ))
+    report = impact_of_diff(g, {"api.py": [(2, 2), (8, 8)]})
+    assert report["impact"]["api_endpoints_reached"] == ["GET /legacy", "GET /orders/{id}"]
+
+
+def test_impact_of_diff_maps_a_nested_type_method(tmp_path):
+    """Review (#816): a method of a nested class (Python `Module -HAS_TYPE-> Outer
+    -HAS_NESTED_TYPE-> Inner -HAS_METHOD-> work`) is the change, not `Outer`."""
+    g = _seeded(tmp_path, (
+        "CREATE (m:Module {id:'python://app/module/m', file_path:'m.py'}),"
+        "(o:Class {id:'python://app/module/m.class.Outer', name:'Outer', line_start:1, line_end:20}),"
+        "(i:Class {id:'python://app/module/m.class.Outer.class.Inner', name:'Inner', line_start:3, line_end:12}),"
+        "(w:Method {id:'python://app/module/m.class.Outer.class.Inner.method.work', name:'work', line_start:5, line_end:9}),"
+        "(r:Function {id:'python://app/module/m.func.run', name:'run', line_start:22, line_end:24}) "
+        "CREATE (m)-[:HAS_TYPE]->(o), (o)-[:HAS_NESTED_TYPE]->(i), (i)-[:HAS_METHOD]->(w), (r)-[:CALLS]->(w)"
+    ))
+    report = impact_of_diff(g, {"m.py": [(6, 6)]})
+    assert [s["name"] for s in report["changed_symbols"]] == ["work"]
+    assert report["impact"]["direct_callers"] == ["run"]
