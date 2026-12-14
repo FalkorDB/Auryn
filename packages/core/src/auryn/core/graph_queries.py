@@ -1943,8 +1943,7 @@ def find_symbol(graph: Graph, ref: str, limit: int = SYMBOL_LOOKUP_LIMIT) -> lis
     """Nodes a caller-supplied reference names, best tier first: an exact `id`, else an exact
     `qualified_name`, else an exact `name`, else a qualified name ending in `.ref`/`:ref`/`::ref`
     (so "GraphRAG.completion" finds `graphrag_sdk.api.main.GraphRAG.completion`), else a
-    `package.Function` whose package owns it (Go: "mfs.NewRoot"), else a case-insensitive name.
-    Returns the first non-empty tier (callers rank within it)."""
+    case-insensitive name. Returns the first non-empty tier (callers rank within it)."""
     ref = (ref or "").strip().strip("`")
     if not ref:
         return []
@@ -1964,34 +1963,12 @@ def find_symbol(graph: Graph, ref: str, limit: int = SYMBOL_LOOKUP_LIMIT) -> lis
          {"dot": "." + ref, "colon": ":" + ref}),
         ("toLower(n.name) = toLower($ref)", {"ref": ref}),
     ]
-    for i, (where, params) in enumerate(tiers):
+    for where, params in tiers:
         clause = f"({where}) AND {_LABEL_EXCLUSION}" if _LABEL_EXCLUSION else where
         rows = _symbol_rows(graph, clause, params, limit)
         if rows:
             return rows
-        if i == 2:  # before the loose case-insensitive name
-            rows = _package_function_rows(graph, ref, limit)
-            if rows:
-                return rows
     return []
-
-
-def _package_function_rows(graph: Graph, ref: str, limit: int) -> list[Node]:
-    """`mfs.NewRoot`: Go code names a function by its package. A Go function has no qualified name;
-    the package that owns it (HAS_FUNCTION) carries the package name."""
-    pkg, _, fn = ref.rpartition(".")
-    if not re.fullmatch(r"[A-Za-z_]\w*", pkg) or not re.fullmatch(r"[A-Za-z_]\w*", fn):
-        return []
-    exclusion = f" AND {_LABEL_EXCLUSION}" if _LABEL_EXCLUSION else ""
-    return [
-        row[0]
-        for row in graph.ro_query(
-            "MATCH (p:Package)-[:HAS_FUNCTION]->(n:Entity) WHERE n.name = $fn AND p.name = $pkg"
-            f"{exclusion} RETURN DISTINCT n LIMIT $limit",
-            {"fn": fn, "pkg": pkg, "limit": limit},
-            timeout=DEFAULT_QUERY_TIMEOUT_MS,
-        ).result_set
-    ]
 
 
 def walk_levels(

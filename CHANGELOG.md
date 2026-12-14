@@ -197,7 +197,7 @@ All notable changes to Auryn are documented here. The format is based on
   `mcp__auryn__*` after `auryn install` and `mcp__plugin_auryn_auryn__*` from the plugin.
 
 ### Fixed
-- **Go: a function is found by its package name (`mfs.NewRoot`).** Go code names a function `package.Function`, but a Go function node has no qualified name, so `ask` ("who calls mfs.NewRoot") and `who_calls("dspinner.New")` matched nothing. A `package.Function` reference now finds the function its package owns (`HAS_FUNCTION`), after the exact id, qualified name and name, before the case-insensitive name; a bare name is unchanged.
+- **Go: a function or method is found by the name Go code writes (`mfs.NewRoot`, `mfs.Root.Flush`).** A Go function or method node had no `qualified_name` (types did), so `related(node_id="dspinner.New")` and `ask("who calls mfs.NewRoot")` matched nothing. Go functions and methods now carry `qualified_name` = `<package clause>.<name>` (methods `<package>.<Type>.<name>`), so the exact qualified-name lookup finds them; `Root.Flush` matches by suffix, two packages sharing a name stay ambiguous, and a bare name is unchanged. Re-ingest an existing Go graph to add the names.
 - **No false "schema changed" warning on a fresh machine.** A shared graph now carries the
   schema version it was built under, and an ingest warns only when *that graph* is older,
   naming it. Before, the check used the machine's own stamp, so every fresh CI runner warned
