@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import git
 import pytest
-
 from auryn.core.git_source import GitRepoCache
 
 
@@ -153,3 +152,32 @@ def test_diff_changed_files_never_runs_a_sha_as_an_option(cache, origin_repo, tm
     first_commit_sha = list(git.Repo(str(origin_repo)).iter_commits("main"))[-1].hexsha
     changes = cache.diff_changed_files(first_commit_sha, cache.resolve_ref("main"), ".cs")
     assert (sorted(changes["added"]), changes["modified"]) == (["obj/Generated.cs", "sub/b.cs"], [])
+
+
+def test_two_repositories_ingested_as_dot_get_their_own_clone(tmp_path, monkeypatch):
+    """`ingest repo .` from two repositories: "." names a different one in each folder, so the
+    clone cache is keyed by the real path (a shared key fetched the first repo's commits for the
+    second, whose own were then "missing")."""
+    shas = {}
+    for name in ("a", "b"):
+        repo = git.Repo.init(tmp_path / name)
+        (tmp_path / name / "f.txt").write_text(name)
+        repo.index.add(["f.txt"])
+        shas[name] = repo.index.commit(name).hexsha
+    for name in ("a", "b"):
+        monkeypatch.chdir(tmp_path / name)
+        cache = GitRepoCache(".", tmp_path / "cache")
+        cache.fetch()
+        assert cache.resolve_ref(shas[name]) == shas[name]
+
+
+def test_blob_reads_reuse_one_repo_and_the_cache_still_pickles(cache, origin_repo):
+    import pickle
+
+    sha = cache.resolve_ref(None)
+    blob = next(b for _p, b in cache.list_files(sha, ".cs", set()))
+    first = cache._reader()
+    assert cache.read_blob(blob) == cache.read_blob(blob)
+    assert cache._reader() is first  # one cat-file process, not one per read
+    clone = pickle.loads(pickle.dumps(cache))
+    assert clone.read_blob(blob) == cache.read_blob(blob)

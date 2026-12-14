@@ -89,6 +89,10 @@ def test_fulltext_search_ranks_by_keywords(writer):
 def test_fulltext_search_empty_without_index(writer):
     _seed(writer)  # no embed pass and no lexical-index build -> no full-text index
     assert writer.fulltext_search("database", 5) == []
+    # FalkorDB answers a missing full-text index with no rows, not an error -- so search_code reads
+    # the index status on a miss to tell "no index" from "no match"
+    assert writer.fulltext_search("database", 5, raise_on_error=True) == []
+    assert writer.fulltext_index_status() is None
 
 
 def test_build_lexical_index_enables_search_without_embeddings(writer):
@@ -97,6 +101,7 @@ def test_build_lexical_index_enables_search_without_embeddings(writer):
     _seed(writer)
     assert writer.fulltext_search("database", 5) == []       # precondition: no index yet
     assert build_lexical_index(writer) is True               # builds label + full-text index, NO model
+    assert writer.fulltext_index_status() == "OPERATIONAL"
     hits = writer.fulltext_search("database connection", 5, return_properties=("name",))
     ids = [h["id"] for h in hits]
     assert "connect" in ids and "Connection" in ids          # lexical hits, no embedder involved

@@ -18,11 +18,16 @@ declarative spec. Correctness (incremental == full) is enforced by tests/sync/te
 
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 
 from auryn.core.graph_client import GraphWriter, ro_rows_chunked, semantic_label
 from auryn.core.graph_model import GraphNode
-from auryn.core.incremental_scoped import ChangeSet, ScopedSpec, incremental_sync_authored
+from auryn.core.incremental_scoped import (
+    ChangeSet,
+    ScopedSpec,
+    incremental_sync_authored,
+)
 from auryn.ingestors.go import ids, resolution
 from auryn.ingestors.go.file_parser import parse_source
 from auryn.ingestors.go.plugin import EXCLUDED_DIR_NAMES as _EXCLUDED_DIR_NAMES
@@ -192,6 +197,43 @@ def read_go_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], nam
     return idx
 
 
+# Types no router can be: Go's basic types, error, context.Context, function types, and slices, arrays,
+# maps and channels of those. A forwarded parameter of ANY other type may carry a route prefix into
+# another file -- a router, an alias of one, a struct embedding one, an interface a router satisfies --
+# and is not looked into: a wrong "maybe" costs a full recompute, a wrong "no" a stale prefix.
+_BASIC_TYPES = frozenset(
+    "bool string byte rune error uintptr int int8 int16 int32 int64 uint uint8 uint16 uint32 uint64 "
+    "float32 float64 complex64 complex128".split())
+_STDLIB_NON_ROUTERS = {("context", "Context")}  # (import path, type name)
+_ARRAY = re.compile(r"\[\d*\]")
+
+
+def _clearly_not_router(text: str, imports) -> bool:
+    t = (text or "").strip()
+    if not t:
+        return False
+    if t.startswith(("func(", "func (")):
+        return True
+    for prefix in ("...", "chan<- ", "<-chan ", "chan "):
+        if t.startswith(prefix):
+            return _clearly_not_router(t[len(prefix):], imports)
+    m = _ARRAY.match(t)
+    if m:
+        return _clearly_not_router(t[m.end():], imports)
+    if t.startswith("map["):
+        depth = 0
+        for i, ch in enumerate(t[3:], start=3):
+            depth += {"[": 1, "]": -1}.get(ch, 0)
+            if depth == 0:
+                return _clearly_not_router(t[4:i], imports) and _clearly_not_router(t[i + 1:], imports)
+        return False
+    if t in _BASIC_TYPES:
+        return True
+    pkg, _, name = t.partition(".")
+    return bool(name) and any(
+        (i.path, name) in _STDLIB_NON_ROUTERS and (i.alias or i.path.rsplit("/", 1)[-1]) == pkg for i in imports)
+
+
 def _routing_change_forces_full(changes: ChangeSet, source, target_sha: str) -> bool:
     """A changed Go file that participates in INTER-PROCEDURAL HTTP routing -> abandon the incremental
     resync for a full recompute, so cross-file subrouter prefixes stay full==incremental. A route's
@@ -207,18 +249,22 @@ def _routing_change_forces_full(changes: ChangeSet, source, target_sha: str) -> 
         return False
     present_set = set(present)
     blob_of = {path: blob for suf in _FILE_SUFFIXES
-               for path, blob in source.list_files(target_sha, suf, set(_EXCLUDED_DIR_NAMES))
-               if path in present_set}
+               for path, blob in source.list_files(target_sha, suf, set(_EXCLUDED_DIR_NAMES)) if path in present_set}
     for path, blob in blob_of.items():
         try:
             rf = parse_source(source.read_blob(blob), path)
         except Exception:
             return True  # can't analyze the change -> be safe and recompute fully
         for fn in rf.functions:
-            if fn.router_forwards:
-                return True  # forwards a (sub)router into another function -> prefix flows across files
-            local_subs = {v for (v, _b, _l) in fn.subrouters}
             params = {prm.name for prm in fn.parameters if prm.name}
+            param_type = {prm.name: prm.type for prm in fn.parameters if prm.name}
+            local_subs = {v for (v, _b, _l) in fn.subrouters}
+            # `router_forwards` lists every call passing along a local subrouter var (also one later
+            # reassigned) or a parameter: either may carry a prefix across files, unless the parameter's
+            # type is clearly no router (`ctx context.Context`, an `int`, a callback)
+            for (_c, _r, _i, arg) in fn.router_forwards:
+                if arg not in params or not _clearly_not_router(param_type.get(arg, ""), rf.imports):
+                    return True  # forwards a (sub)router into another function -> prefix flows across files
             if any(rt.router_receiver and rt.router_receiver not in local_subs and rt.router_receiver in params
                    for rt in fn.routes):
                 return True  # registers routes on a router PARAMETER -> its prefix comes from a caller
