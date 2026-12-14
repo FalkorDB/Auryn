@@ -1095,3 +1095,42 @@ def test_a_kept_fast_edge_that_deep_also_wrote_is_emitted_once(graph, monkeypatc
     resolutions = graph.query("MATCH (a {id: $a})-[c:CALLS]->(b {id: $b}) RETURN c.resolution",
                               {"a": run.id, "b": b_get.id}).result_set
     assert resolutions == [["resolved"]]
+
+
+_SAMELINE_SRC = b"""package main
+
+import "example.com/b"
+
+type A struct{}
+type B struct{}
+
+func (A) Get() {}; func (B) Get() {}
+
+func run(a A) {
+\ta.Get()
+\tb.Get()
+}
+"""
+_A_GET = "scip-go gomod example.com/app . `example.com/app`/A#Get()."
+_BB_GET = "scip-go gomod example.com/app . `example.com/app`/B#Get()."
+
+
+def test_a_call_to_a_same_line_ambiguous_def_keeps_its_fast_edge_beside_a_linked_one(monkeypatch):
+    # A.Get and B.Get share a line, so scip-go's defs can't be pinned and run's `a.Get()` stays with its fast
+    # edge. run's `b.Get()` (module b) links across modules -- that must not retire the `Get` fast edges
+    # (CodeRabbit, PR #994).
+    files = [parse_source(_SAMELINE_SRC, "app/main.go"), parse_source(_GET_SRC % b"b", "b/get.go")]
+    locs = resolution.callable_locations(files, _PROJ)
+    run = next(loc for loc in locs if loc.name == "run")
+    b_get = next(loc for loc in locs if loc.name == "Get" and loc.rel_path.startswith("b/"))
+    line = _SAMELINE_SRC.split(b"\n")[7]
+    defs = [_lf(1, _vi(7) + _vi(col) + _vi(col + 3)) + _lf(2, sym.encode()) + _vi(3 << 3) + _vi(1)
+            for sym, col in ((_A_GET, line.index(b"Get")), (_BB_GET, line.rindex(b"Get")))]
+    app_idx = _scip_index("main.go", defs + [_occ_at(_A_GET, _SAMELINE_SRC, 10, "Get"),
+                                             _occ_at(_B_GET, _SAMELINE_SRC, 11, "Get")])
+    b_idx = _scip_index("get.go", [_occ_at(_B_GET, _GET_SRC % b"b", 2, "Get", is_def=True)])
+    _per_module(monkeypatch, {"app": app_idx, "b": b_idx})
+    deep = _gs._deep_resolve_modules("/repo", [_Mod("app"), _Mod("b")], locs)
+    assert (run.id, b_get.id) in {(e.from_key["id"], e.to_key["id"]) for e in deep.edges}
+    assert deep.metrics["ambiguous"] == 1
+    assert "Get" not in deep.seen_by_caller.get(run.id, set())  # the fast `Get` edges survive

@@ -127,8 +127,9 @@ class DeepCalls:
     pending: list[PendingRef] = field(default_factory=list)  # calls to symbols this index doesn't define
     pending_impls: list[tuple] = field(default_factory=list)  # (implementer, implemented): each a
     # CallableLocation this index pinned, or the version-free symbol of one it doesn't define
-    # Filled by `link_indexes`: caller id -> the names of its pending calls that resolved in NO index. A
-    # same-named call that did resolve must not retire the fast edge this one still needs.
+    # caller id -> the names of its calls no index identified: pending calls that resolved in NO index
+    # (filled by `link_indexes`) and calls to a def this index couldn't pin (resolve_calls(pending_names=...)).
+    # A same-named call that did resolve must not retire the fast edge this one still needs.
     unlinked: dict[str, set[str]] = field(default_factory=dict)
 
 
@@ -439,6 +440,7 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
 
     edges: dict[tuple[str, str], GraphEdge] = {}
     seen_by_caller: dict[str, set[str]] = defaultdict(set)
+    ambiguous_calls: dict[str, set[str]] = {}  # caller id -> names of its calls to a same-line ambiguous def
     metrics = {"resolved": 0, "external": 0, "ambiguous": 0, "unattributed": 0}
     for doc in documents:
         path = _doc_path(doc.relative_path)
@@ -503,6 +505,8 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
             if target is None:
                 if occ.symbol in ambiguous_defs:
                     metrics["ambiguous"] += 1  # NOT identified: counts as unresolved, fast edge kept
+                    if pending_names is not None:  # ...even beside a same-named call another index resolves
+                        ambiguous_calls.setdefault(caller.id, set()).add(seen_name)
                     continue
                 if pending_names is not None and callee_name in pending_names:
                     pending.append(PendingRef(caller.id, caller.label, unversioned_symbol(occ.symbol), ref_line,
@@ -558,6 +562,7 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
                             for sym in ambiguous_defs | (unmatched_defs - symbol_to_loc.keys())}
         result.pending = pending
         result.pending_impls = pending_impls
+        result.unlinked = ambiguous_calls  # unidentified here: like an unlinked call, it keeps its fast edge
     return result
 
 
