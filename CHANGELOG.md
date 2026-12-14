@@ -212,6 +212,10 @@ All notable changes to Auryn are documented here. The format is based on
   directories (`vendor/`, `node_modules/`, ...) were kept or dropped against the request. The request
   now carries the producer's setting, and the replay uses exactly that -- or none, so the config default
   applies -- then restores the daemon's own.
+- **Answers name the file that defines a symbol, not a sibling file of its package.** (#911) A Java, Go or
+  Rust method or function that stores no file of its own got its file from the first container the
+  lookup returned, often another file of the same package or module, so `ask`, `locate`, `who_calls`
+  and `callees` printed the right line next to the wrong file. The nearest container now wins.
 - **No false "schema changed" warning on a fresh machine.** A shared graph now carries the
   schema version it was built under, and an ingest warns only when *that graph* is older,
   naming it. Before, the check used the machine's own stamp, so every fresh CI runner warned
