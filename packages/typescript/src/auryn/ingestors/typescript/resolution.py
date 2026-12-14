@@ -547,6 +547,9 @@ def _emit_calls(scope: _Scope, items: list) -> None:
     # Keyed across ALL callables sharing a caller id: overloads / redeclarations in one file share an id and
     # their edges merge on it, so each must carry the same union rather than whichever wrote last.
     edge_lines: dict[tuple, set[int]] = {}
+    # (caller id, target label, target id) -> True while every call site reaching it is a `super(...)`, False
+    # once any other constructor call (`new X()`) reaches it. Absent: no constructor call reaches it.
+    edge_blind: dict[tuple, bool] = {}
     edges: list[tuple[tuple, GraphEdge]] = []
     for call_owner in scope.callables:
         emitted: set[tuple] = set()
@@ -562,6 +565,9 @@ def _emit_calls(scope: _Scope, items: list) -> None:
             lines_key = (call_owner.node_id, label, target)
             if call.line:
                 edge_lines.setdefault(lines_key, set()).add(call.line)
+            is_super_ctor = call.receiver == "super" and call.name == "constructor"
+            if is_super_ctor or call.is_new:
+                edge_blind[lines_key] = edge_blind.get(lines_key, True) and is_super_ctor
             if key in emitted:
                 continue
             emitted.add(key)
@@ -574,6 +580,14 @@ def _emit_calls(scope: _Scope, items: list) -> None:
         # (edges merge with `SET r += props`, which never removes an absent key).
         recorded = edge_lines.get(lines_key)
         edge.properties["lines"] = sorted(recorded)[:_MAX_CALL_LINES] if recorded else None
+        if lines_key in edge_blind:
+            # scip-typescript records no occurrence for `super(...)`, so the deep pass can never identify or
+            # replace that call: `_deep_blind` (core.deep_sync.DEEP_BLIND_PROP) tells its overlay to keep the
+            # edge -- else a `new X()` in the same constructor, which SCIP identifies as a `constructor` call,
+            # would retire it with nothing in its place. Set on every constructor-call edge (None unless only
+            # `super(...)` reaches it), so a resync clears a stale flag as `lines` does. `super.m()` is not
+            # blind: scip-typescript records it, and its deep edge replaces the fast one.
+            edge.properties["_deep_blind"] = True if edge_blind[lines_key] else None
 
 
 # -- shared member emission ---------------------------------------------------------------
@@ -659,17 +673,6 @@ def _emit_type_edges(callable_obj, owner_id: str, owner_label: str, scope: _Scop
 
 # -- call resolution ----------------------------------------------------------------------
 
-_SUPER_CONSTRUCTOR = {"receiver": "super"}  # the extra props of a `super(...)` CALLS edge
-
-
-def is_super_constructor_call(item) -> bool:
-    """A fast `super(...)` CALLS edge, which the deep overlay must keep. scip-typescript records no
-    occurrence for `super(...)`, so the deep pass never identifies or replaces that call; but the overlay
-    retires a caller's name edges by their TARGET's name, and a `new X()` in the same constructor is
-    identified as a `constructor` call, which would retire the `super(...)` edge with nothing in its place.
-    (`super.m()` is not marked: scip-typescript does record it, so the deep edge replaces it.)"""
-    return (item.properties or {}).get("receiver") == "super"
-
 
 def _resolve_call(call, receiver_types: dict[str, str], scope: _Scope, module_scope: bool = False):
     """(target_label, target_id, extra_props) or None. `new X()` -> X's constructor;
@@ -694,9 +697,7 @@ def _resolve_call(call, receiver_types: dict[str, str], scope: _Scope, module_sc
         # No such method on the direct base (an inherited one, an external base, an unknown base, or no
         # explicit base constructor): no edge, never a by-name guess. An inherited `super.m()` is left to
         # the deep pass (scip-typescript does record it); the fast pass has no base chain for seeded classes.
-        if hit is None:
-            return None
-        return ("Method", hit, _SUPER_CONSTRUCTOR if call.name == "constructor" else {})
+        return ("Method", hit, {}) if hit is not None else None
     if call.is_new:
         cid = scope.class_by_name.get(call.name)
         if cid is not None:

@@ -243,8 +243,7 @@ def _deep_sync_at(writer, source, target_sha: str, file_refs, load_fn, plan, pro
     def make_target():  # a GENERATOR -- preserves emit_streaming's bounded memory
         yield project_node
         for item in resolution.emit_streaming(plan, load_fn, proj_id):
-            if (_is_name_calls_edge(item) and not resolution.is_super_constructor_call(item)
-                    and should_drop_name_edge(item, deep, loc_by_id)):
+            if _is_name_calls_edge(item) and should_drop_name_edge(item, deep, loc_by_id):
                 continue  # deep identified this call -> drop the fast name-edge (deep edge replaces it)
             yield item
         yield from deep.edges

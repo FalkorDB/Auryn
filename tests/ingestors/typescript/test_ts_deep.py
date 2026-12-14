@@ -113,15 +113,17 @@ def test_deep_pass_keeps_the_super_edge():
     # assertion tests the keep rule, not an uncovered caller: `super(...)` must still not be dropped.
     deep = dataclasses.replace(deep, covered_ids=deep.covered_ids | {edge.from_key["id"]})
     assert edge.from_key["id"] in deep.covered_ids
-    # The by-name rule alone would drop it: deep identified `new Other()` in the same constructor as a
-    # `constructor` call (#995). The overlay keeps the `super(...)` edge regardless.
-    assert should_drop_name_edge(edge, deep, loc_by_id)
-    assert resolution.is_super_constructor_call(edge)
-    # `super.m()` is not exempt: scip-typescript records it, so its deep edge replaces the fast one.
+    # deep identified `new Other()` in the same constructor as a `constructor` call (#995), so the by-name rule
+    # alone would drop it; the fast pass flags it deep-blind and the overlay keeps it.
+    assert edge.properties.get("_deep_blind") is True
+    assert not should_drop_name_edge(edge, deep, loc_by_id)
+    assert should_drop_name_edge(dataclasses.replace(edge, properties={**edge.properties, "_deep_blind": None}),
+                                 deep, loc_by_id)
+    # `super.m()` is not blind: scip-typescript records it, so its deep edge replaces the fast one.
     m_edge = next(e for e in resolution.resolve(files, project_id("p"))
                   if type(e).__name__ == "GraphEdge" and e.rel_type == "CALLS"
                   and _short(e.to_key["id"]) == "a.ts.class.Base.method.m()")
-    assert not resolution.is_super_constructor_call(m_edge)
+    assert "_deep_blind" not in m_edge.properties
 
 
 def test_new_expression_resolves_to_the_constructor():

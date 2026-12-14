@@ -338,6 +338,21 @@ def test_renamed_import_qualified_base_and_merged_declaration():
     assert not any(a == "src/q.ts.class.Q" for a, _ in ext)
 
 
+def test_only_a_super_constructor_call_is_deep_blind():
+    # `_deep_blind` (hidden) marks the calls scip-typescript can't see: `super(...)`. A `new X()` reaching the
+    # same constructor makes it visible (None, so a resync clears a stale flag); `super.m()` gets no key.
+    edges = resolution.resolve([parse_source(src.encode(), path) for path, src in {
+        "src/a.ts": ("export class B { constructor() {} m() {} }\n"
+                     "export class C extends B { constructor() { super(); } m() { super.m(); } }\n"
+                     "export class D extends B { constructor() { super(); new B(); } }"),
+    }.items()], project_id("p"))
+    blind = {(e.from_key["id"].rsplit("/", 1)[-1], e.to_key["id"].rsplit("/", 1)[-1]): e.properties.get("_deep_blind", "absent")
+             for e in edges if type(e).__name__ == "GraphEdge" and e.rel_type == "CALLS"}
+    assert blind[("a.ts.class.C.method.constructor()", "a.ts.class.B.method.constructor()")] is True
+    assert blind[("a.ts.class.C.method.m()", "a.ts.class.B.method.m()")] == "absent"
+    assert blind[("a.ts.class.D.method.constructor()", "a.ts.class.B.method.constructor()")] is None
+
+
 def test_super_never_guesses_and_ignores_a_nested_class_super():
     # `super.flush()` with no `flush` on the base: no edge (not the project's only `flush`). A `super()` in a
     # class declared inside a method belongs to that nested class, not to the outer class's base.
