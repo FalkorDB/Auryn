@@ -521,14 +521,21 @@ def test_progress_line_names_what_it_counts():
     assert progress_line(3, 10, 30.0, "test binaries").startswith("  building: 3 of 10 test binaries (30%)")
 
 
-@pytest.mark.parametrize("jobs", [1, 2])  # 2: through pytest-xdist, when installed
-def test_pytest_import_time_code_belongs_to_the_modules_tests(tmp_path, jobs):
+@pytest.mark.parametrize(("jobs", "addopts"), [
+    (1, ""),
+    (2, ""),                                # through pytest-xdist, when installed
+    (2, "addopts = -n auto --dist loadgroup\n"),  # the project's own xdist options (Auryn's)
+], ids=["one-process", "xdist", "xdist-in-addopts"])
+def test_pytest_import_time_code_belongs_to_the_modules_tests(tmp_path, jobs, addopts):
     """What runs while a test module is imported (attrs' tests build classes at module level) is
     part of its tests' run; the repository's modules imported for the first time then run their
-    import-time code once, for every test."""
+    import-time code once, for every test. Also when the project's addopts turn pytest-xdist on:
+    the import pass must still run in one process with pytest-cov recording there."""
     pytest.importorskip("pytest_cov")
+    if addopts:
+        pytest.importorskip("xdist")
     _write(tmp_path, {
-        "pytest.ini": "[pytest]\n",
+        "pytest.ini": "[pytest]\n" + addopts,
         "pkg/__init__.py": "",
         "pkg/lib.py": "def build():\n    return 1\n\n\ndef plain():\n    return 2\n",
         "pkg/reg.py": "def register():\n    return 3\n\n\nREG = register()\n",
