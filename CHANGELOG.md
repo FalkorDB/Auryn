@@ -216,6 +216,12 @@ All notable changes to Auryn are documented here. The format is based on
   Rust method or function that stores no file of its own got its file from the first container the
   lookup returned, often another file of the same package or module, so `ask`, `locate`, `who_calls`
   and `callees` printed the right line next to the wrong file. The nearest container now wins.
+- **A session in a folder of repos that share one graph gets that graph** (#900). An agent started in
+  a plain folder above several repos ingested with the same `--graph-name` (a multi-repo workspace)
+  used to get no graph: `auryn mcp` opened an empty `<folder>-<hash>` graph and the SessionStart hook
+  and grep nudge stayed silent. Now such a folder resolves to the graph of the registered repos below
+  it, when at least two lie below and all share one named graph; repos in different or default
+  graphs still give no graph, and a session inside a repo keeps that repo's own registration.
 - **No false "schema changed" warning on a fresh machine.** A shared graph now carries the
   schema version it was built under, and an ingest warns only when *that graph* is older,
   naming it. Before, the check used the machine's own stamp, so every fresh CI runner warned
