@@ -217,6 +217,26 @@ def test_stitch_gcs_endpoint_whose_last_caller_is_gone(graph):
     assert graph.query("MATCH (e:APIEndpoint {id:$eid}) RETURN count(e)", {"eid": eid}).result_set == [[0]]
 
 
+def test_stitch_keeps_an_endpoint_an_ingress_still_routes(graph):
+    # An Ingress whose backend workload isn't in the graph ROUTES to the endpoint with no SERVES. Its
+    # caller gone, the stitch-matched handler kept it alive while the GC ran after resolving; now the
+    # GC runs first, so the Ingress's ROUTES edge has to count as a referrer.
+    eid = _seed_caller(graph)
+    _seed_controller(graph)
+    graph.query(
+        "MATCH (e:APIEndpoint {id:$eid}) CREATE (:Ingress {id:'k8s://ops/ingress/web'})"
+        "-[:ROUTES {provenance:'k8s-stitch'}]->(e)",
+        {"eid": eid},
+    )
+    graph.query("MATCH (f:Function {id:'ts://ui/module/api.js.func.load'}) DETACH DELETE f")
+
+    report = stitch(GraphWriter(graph))
+
+    assert report["orphans_removed"] == 0
+    assert graph.query("MATCH (:Ingress)-[:ROUTES]->(e:APIEndpoint {id:$eid}) RETURN count(e)",
+                       {"eid": eid}).result_set == [[1]]
+
+
 def _seed_python_endpoint(graph, route="/charge", method="POST", proj="python://platform"):
     """A pyframework-style DECLARED endpoint: a Function handler (not a Method) EXPOSES a
     `pyapi://` APIEndpoint. This is how Python FastAPI/Flask routes land in the graph."""

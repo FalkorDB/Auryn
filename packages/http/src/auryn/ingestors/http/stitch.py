@@ -149,16 +149,18 @@ def _recompute_resolved(writer: GraphWriter) -> None:
 
 def _gc_orphan_endpoints(writer: GraphWriter) -> int:
     """Delete route-keyed endpoints left with no referrer at all: no caller (CALLS_API), no handler
-    (EXPOSES_ENDPOINT), and no deployment exposure (SERVES, a k8s Ingress -- ADR 0007). These are the
+    (EXPOSES_ENDPOINT), and no deployment exposure (a k8s Ingress's ROUTES, its backend's SERVES -- ADR
+    0007; an Ingress whose backend workload isn't in the graph has ROUTES alone). These are the
     residue of a removed route/call/Ingress: the `extern://http/` node lives outside any single
     project's id-prefix, so a project resync can't reclaim it -- this does. Scoped to `extern://http/`
     so it never touches a project-scoped endpoint another ingestor owns (e.g. pyframework's
     `Function`-exposed routes). An endpoint that is merely uncalled (declared, or Ingress-served, with
-    no caller) keeps its EXPOSES/SERVES and is NOT an orphan. Runs right after `_clear_prior_layer`,
+    no caller) keeps its EXPOSES/ROUTES/SERVES and is NOT an orphan. Runs right after `_clear_prior_layer`,
     so an EXPOSES edge seen here is a declared one, never this hook's own."""
     orphans = writer.ro_query(
         "MATCH (e:APIEndpoint) WHERE e.id STARTS WITH 'extern://http/' "
         "AND NOT ()-[:EXPOSES_ENDPOINT]->(e) AND NOT ()-[:CALLS_API]->(e) AND NOT ()-[:SERVES]->(e) "
+        "AND NOT ()-[:ROUTES]->(e) "
         "RETURN e.id"
     ).result_set
     ids = [r[0] for r in orphans]
