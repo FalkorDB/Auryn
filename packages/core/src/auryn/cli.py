@@ -1566,12 +1566,14 @@ def forget(path, graph_opt, project, host, port, username, password, ssl, keep_r
     if not yes and not click.confirm("Proceed?", default=False):
         click.echo("Aborted.")
         return
+    kept = None
     if keep_registration:  # the registration and its hooks stay, so `sync` rebuilds it as it was
         local_dirs, kept = [], _registered_dir(path, graph_opt, project, plan.graph_name)
     else:
         local_dirs = _unhook_repo(path, graph_opt, plan)
     try:
-        lifecycle.execute_forget(client, plan, source_roots=_forgotten_roots(local_dirs, plan))
+        lifecycle.execute_forget(client, plan, source_roots=_forgotten_roots(
+            local_dirs or ([kept] if keep_registration and kept else []), plan))
     except Exception:
         for local_dir in local_dirs:  # still registered, but no longer resynced on commit
             click.echo(f"The resync hooks of {local_dir} are already removed -- run `auryn forget` again "
@@ -1657,7 +1659,7 @@ def sync(path, host, port, username, password, ssl, deep) -> None:
     import dataclasses
 
     from auryn.core.app_config import get_repo
-    from auryn.core.ingest import ingest_directory
+    from auryn.core.ingest import embed_after_ingest, ingest_directory
     from auryn.core.project import repo_graph_name, resolve_project_root
     from auryn.core.sync_lock import sync_lock
 
@@ -1677,13 +1679,17 @@ def sync(path, host, port, username, password, ssl, deep) -> None:
         project = reg.project_name if reg else None
         config = dataclasses.replace(_resolve_connection(host, port, username, password, ssl), graph_name=graph)
         # An explicit --host is an ad-hoc connection the background daemon (which reconnects via
-        # the configured backend) might not match, so embed inline there; otherwise let it
-        # resolve to the default (background). The context manager holds the lock for any `--deep
-        # background` writers (as a finally would) and collects which failed, so a failed background
-        # pass is surfaced like an inline one (#857).
+        # the configured backend) might not match, so embed inline there; otherwise let it resolve to
+        # the default (background). The vector pass is DEFERRED past the lock (defer_embed ->
+        # embed_after_ingest below) so a slow inline embed can't block a queued resync. The context
+        # manager holds the lock for any `--deep background` writers (as a finally would) and collects
+        # which failed, so a failed background pass is surfaced like an inline one (#857).
+        embed = "inline" if host else None
+        writer = GraphWriter(connect(config))
         with _surfaced_background_deep() as bg:
-            report = ingest_directory(GraphWriter(connect(config)), str(root), project_name=project,
-                                      deep=deep, auto_install=False, embed=("inline" if host else None))
+            report = ingest_directory(writer, str(root), project_name=project, deep=deep,
+                                      auto_install=False, embed=embed, defer_embed=True)
+    embed_after_ingest(writer, deep, embed)  # lock released -> the vector pass is off the critical path
     if _echo_ingest_report(report, background_failures=bg["failed"]):
         raise SystemExit(1)  # a language or its deep pass failed -> signal it, don't exit 0 (#857, #975)
 
@@ -2100,18 +2106,22 @@ def ingest_dir(ctx: click.Context, path: str, project_name: str | None, solution
         # (core/sync_lock.py) -- e.g. a deep re-ingest while a commit hook fires.
         # The context manager holds the lock for `--deep background` writers, as `sync` does, and
         # collects any that failed so a failed background pass is surfaced like an inline one (#857).
+        eff_deep = _effective_deep(deep, ctx.obj.get("host"))
+        embed = "inline" if ctx.obj.get("host") else None
         with sync_lock(resolve_project_root(path), queue_one=False), _surfaced_background_deep() as bg:
             report = ingest.ingest_directory(
                 writer, path, project_name=project_name, solution_name=solution_name,
-                deep=_effective_deep(deep, ctx.obj.get("host")),
+                deep=eff_deep,
                 # Explicit --host is an ad-hoc connection the background daemon may not match -> inline.
-                embed=("inline" if ctx.obj.get("host") else None),
+                # The vector pass runs after the lock is released (embed_after_ingest below).
+                embed=embed, defer_embed=True,
                 include_dirs=include_dirs, exclude_dirs=exclude_dirs,
                 include_suffixes=include_suffixes, exclude_suffixes=exclude_suffixes,
                 enrichment_only=only_hooks, enrichment_skip=skip_hooks,
             )
     except ValueError as e:  # missing path / not a directory -- a clean CLI error, not a traceback
         raise click.ClickException(str(e)) from e
+    ingest.embed_after_ingest(writer, eff_deep, embed)  # lock released -> off the critical path
     failed = _echo_ingest_report(report, background_failures=bg["failed"])
     _wire_trigger(str(resolve_project_root(path)), graph, project_name, trigger or load_config().resync_trigger,
                   filters=dict(include_dirs=include_dirs, exclude_dirs=exclude_dirs,

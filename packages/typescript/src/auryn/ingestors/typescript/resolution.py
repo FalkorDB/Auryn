@@ -52,6 +52,8 @@ class _Scope:
     # "one function + one class" (ambiguous -> no edge) from "one function, no class")
     callables: list = field(default_factory=list)  # _Callable, filled during emission
     emitted_externs: set = field(default_factory=set)  # placeholder ids emitted this pass (ADR 0004)
+    type_ids: dict[str, str] = field(default_factory=dict)  # every type id -> its label, ambiguous names too
+    # (type_index keeps only unambiguous names; _resolve_type finds an imported / same-file type by its id)
     registrations: dict = field(default_factory=dict)  # registrar Module id -> [encoded handler_registrations
     # entries] (handlers that module WIRES via `addService(desc, {m: fn})`); stamped on the Module node
 
@@ -161,6 +163,7 @@ def _build_scope(files, module_ids, proj_id, seed: GraphIndex | None = None) -> 
         class_by_name={n: v[0] for n, v in class_by_name.items() if len(v) == 1},
         methods_of_class=methods_of_class,
         class_counts={n: len(v) for n, v in class_by_name.items()},
+        type_ids={nid: label for v in type_index.values() for label, nid in v},
         registrations=registrations,
     )
 
@@ -238,6 +241,7 @@ def build_plan(file_refs, load_fn, proj_id: str) -> StreamPlan:
         class_by_name={n: v[0] for n, v in class_by_name.items() if len(v) == 1},
         methods_of_class=methods_of_class,
         class_counts={n: len(v) for n, v in class_by_name.items()},
+        type_ids={nid: label for v in type_index.values() for label, nid in v},
         registrations=_resolve_registrations(raw_regs, method_index, func_index),
     )
     return StreamPlan(scope=scope, file_refs=file_refs, broken=sorted(broken))
@@ -336,7 +340,7 @@ def _emit_classes(files, scope: _Scope, items: list) -> None:
                 **_loc(rf.path, c.line_start, c.line_end),
             }))
             items.append(GraphEdge("HAS_TYPE", "Module", {"id": mid}, "Class", {"id": cid}))
-            _emit_heritage(c, cid, "Class", scope, items)
+            _emit_heritage(c, cid, "Class", rf, mid, scope, items)
             _emit_properties(c.properties, cid, "Class", rf, scope, items)
             for m in c.methods:
                 _emit_method(m, cid, c.name, rf, scope, items)
@@ -354,7 +358,7 @@ def _emit_interfaces(files, scope: _Scope, items: list) -> None:
                 "source": it.source, "doc": it.doc, **_loc(rf.path, it.line_start, it.line_end),
             }))
             items.append(GraphEdge("HAS_TYPE", "Module", {"id": mid}, "Interface", {"id": iid}))
-            _emit_heritage(it, iid, "Interface", scope, items)
+            _emit_heritage(it, iid, "Interface", rf, mid, scope, items)
             _emit_properties(it.properties, iid, "Interface", rf, scope, items)
             for m in it.methods:  # method_signature -- no body, so no CALLS
                 _emit_method(m, iid, it.name, rf, scope, items, owner_is_interface=True)
@@ -572,15 +576,16 @@ def _emit_calls(scope: _Scope, items: list) -> None:
 
 # -- shared member emission ---------------------------------------------------------------
 
-def _emit_heritage(decl, owner_id: str, owner_label: str, scope: _Scope, items: list) -> None:
+def _emit_heritage(decl, owner_id: str, owner_label: str, rf, mid: str, scope: _Scope, items: list) -> None:
     for base in decl.extends:
-        hit = scope.type_index.get(base)
+        hit = _resolve_type(base, rf, mid, scope, ("Class", "Interface") if owner_label == "Class"
+                            else ("Interface", "Class"))
         if hit is not None and hit[1] != owner_id:
             # class extends class; interface extends interface
             items.append(GraphEdge("EXTENDS", owner_label, {"id": owner_id}, hit[0], {"id": hit[1]}, _NAME))
     implements = getattr(decl, "implements", [])
     for iface in implements:
-        hit = scope.type_index.get(iface)
+        hit = _resolve_type(iface, rf, mid, scope, ("Interface",))
         if hit is not None and hit[0] == "Interface":
             items.append(GraphEdge("IMPLEMENTS", owner_label, {"id": owner_id}, "Interface", {"id": hit[1]}, _NAME))
 
@@ -728,6 +733,37 @@ def _receiver_types(callable_obj, enclosing_class: str | None) -> dict[str, str]
         if p.name and p.type_refs:
             out[p.name] = p.type_refs[0]
     return out
+
+
+_TYPE_ID_MAKERS = {"Class": ids.class_id, "Interface": ids.interface_id}
+
+
+def _resolve_type(name: str, rf, mid: str, scope: _Scope, labels=("Class", "Interface")):
+    """A type name as written in `rf` -> (label, id): the type of that name declared in this file, else
+    the one this file imports under that name (by its exported name: `{ Real as Base }` -> `Real`), else
+    the project's only type of that name -- except for an aliased import the resolver can't follow (a
+    package), whose binding is no project type. The by-name fallback alone misses every common base name
+    (`extends Disposable` when several modules declare a `Disposable`). `labels` is the probe order:
+    `implements` wants the Interface of a merged `class X` + `interface X`, `extends` the Class."""
+    probes = [(mid, name)]
+    fallback: str | None = name
+    for imp in rf.imports:
+        if name in imp.names and imp.kind in ("named", "default"):
+            exported = getattr(imp, "renamed", {}).get(name, name)
+            target = _resolve_import(imp.module, rf.path, scope.module_by_key)
+            if target is not None:
+                probes.append((target, exported))
+                fallback = exported
+            elif exported != name:
+                # `{ Real as Base } from "pkg"` (or a path the resolver can't follow): the binding is the
+                # package's `Real`, so neither a project `Real` nor a project `Base` is it -- no edge.
+                fallback = None
+    for m, nm in probes:
+        for label in labels:
+            tid = _TYPE_ID_MAKERS[label](m, nm)
+            if scope.type_ids.get(tid) == label:
+                return (label, tid)
+    return scope.type_index.get(fallback) if fallback is not None else None
 
 
 # -- module resolution --------------------------------------------------------------------

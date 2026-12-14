@@ -82,9 +82,17 @@ the caller-side unresolved endpoint is a placeholder `APIEndpoint`, not a bespok
 - **One node per endpoint** (no declared-vs-called duplication). `resolved` is a pure function of the
   graph — recomputed by the hook from whether *any* handler exposes the endpoint — so it's independent
   of ingest order and of which side wrote the node.
+- **Edge ownership.** A caller's `CALLS_API` edge belongs to the caller's ingestor: its resync, full or
+  delta, diffs that edge like any call, so a call removed from the code takes its edge (and the hook's
+  `INVOKES` built from it) with it. The other edges into an endpoint — `EXPOSES_ENDPOINT`, `SERVES`,
+  `ROUTES` — belong to the declaring ingestor or the hook that wrote them, never to a caller's resync.
+  The claim is by target, not type alone: only a `CALLS_API` into `extern://http/` is the ingestor's
+  (`graph_client.INGESTOR_OWNED_TARGETS`, applied by the full and both scoped diffs); the GraphQL hook's
+  `CALLS_API` into a `graphql://` operation stays the hook's.
 - **Shared-node lifecycle.** Because the endpoint id is route-keyed, it sits *outside* any single
   project's id-prefix, so a project's own resync can't reclaim it (the same property caller placeholders
-  already had). The hook GCs an endpoint once it has neither a caller nor a handler — the residue of a
-  route or call removed from the code, or of a forgotten repo. It does so right after clearing its own
-  `http-stitch` edges, so only a declared handler counts; a stitched one would be re-added each run.
+  already had). The hook GCs an endpoint once it has no caller, no declared handler and no Ingress
+  (`SERVES`/`ROUTES`) — the residue of a route or call removed from the code. The GC runs right after
+  the hook clears its own `EXPOSES_ENDPOINT` layer and before it re-resolves, so an edge the hook is
+  about to re-add can't keep a dead endpoint alive.
 - Non-goal (for now): request/response *body* shape inference; only the routing edge is synthesized.
