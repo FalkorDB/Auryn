@@ -52,8 +52,10 @@ def stitch(writer: GraphWriter) -> dict | None:
     try:
         if not writer.ro_query("MATCH (t:Table) RETURN t.id LIMIT 1").result_set:
             return None
-    except Exception:
-        return None
+    except Exception as e:
+        if "empty key" in str(e).lower():
+            return None
+        raise  # anything else is a failure: reported, so the next sync retries
 
     _clear_prior_layer(writer)
 

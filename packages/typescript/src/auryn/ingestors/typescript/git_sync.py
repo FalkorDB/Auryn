@@ -32,7 +32,7 @@ from auryn.ingestors.typescript.plugin import FILE_SUFFIXES as _FILE_SUFFIXES
 from auryn.ingestors.typescript.raw_model import RawFile
 from auryn.ingestors.typescript.schema import NODE_SCHEMAS
 
-_PARSE_CACHE_VERSION = 6
+_PARSE_CACHE_VERSION = 7
 """Bump if RawFile's shape (or what parse_source extracts) changes. Part of the cache dir
 name, so a bump starts a fresh cache rather than unpickling a stale shape. v2: callable/type
 dataclasses gained the shared `doc` property (leading comment). v3: RawCall gained `line` (the
@@ -45,6 +45,19 @@ subscript callees must not pass as bare at module scope) -- a v5 pickle would de
 absent and crash module-scope resolution."""
 
 logger = logging.getLogger(__name__)
+
+
+def _record_deep_unavailable(writer, proj_id: str, reason: str, sha: str) -> None:
+    """`GraphWriter.record_deep_unavailable`, skipped on an older auryn-core that lacks it (a plugin-only
+    upgrade), and a failed write is only logged: the reason is an auryn_status hint and must never cost
+    the tree-sitter fallback."""
+    record = getattr(writer, "record_deep_unavailable", None)
+    if record is None:
+        return
+    try:
+        record(proj_id, reason, sha)
+    except Exception:
+        logger.warning("Could not record why the deep pass is unavailable for %s", proj_id, exc_info=True)
 
 
 @dataclass
@@ -194,6 +207,8 @@ def _deep_sync_at(writer, source, target_sha: str, file_refs, load_fn, plan, pro
             scip_bytes = scip_typescript.run_scip(str(workdir))
     except scip_typescript.ScipTypescriptUnavailable as exc:
         logger.warning("typescript deep pass unavailable (%s); falling back to tree-sitter", exc)
+        # Why this project stays at depth "fast", for auryn_status (it shows the reason while depth is "fast").
+        _record_deep_unavailable(writer, proj_id, str(exc), target_sha)
         return _fall_back()
 
     locations = resolution.callable_locations(

@@ -26,10 +26,67 @@ def native_windows(monkeypatch):
 
 
 def test_supported_off_native_windows():
-    # Mirrors the real host: local is supported everywhere EXCEPT native Windows. On the POSIX
-    # runners (Linux/macOS/WSL2) that's True; on the native-Windows CI runner it's False -- either
-    # way local_backend_supported() must agree with platform_support.IS_NATIVE_WINDOWS.
-    assert local_backend_supported() is (not platform_support.IS_NATIVE_WINDOWS)
+    # Mirrors the real host: local is supported unless unsupported_platform() names a reason. On the
+    # Linux (glibc >= 2.34) / Apple-silicon runners that's True; on native Windows CI it's False.
+    assert local_backend_supported() is (platform_support.unsupported_platform() is None)
+    if platform_support.IS_NATIVE_WINDOWS:
+        assert not local_backend_supported()
+
+
+def test_intel_mac_is_gated_like_windows(monkeypatch, tmp_path):
+    # falkordblite has no x86_64-macOS build: the local path must stop with a clear message
+    # (pointing at a remote FalkorDB) instead of attempting an install that can't succeed.
+    monkeypatch.setattr(platform_support, "IS_NATIVE_WINDOWS", False)
+    monkeypatch.setattr(platform_support, "IS_INTEL_MAC", True)
+    monkeypatch.setattr(platform_support, "_rosetta", lambda: False)
+    assert not local_backend_supported()
+    message = platform_support.local_unsupported_message()
+    assert "Intel macOS" in message and "--backend remote" in message and "WSL2" not in message
+    monkeypatch.setenv("AURYN_HOME", str(tmp_path / "cg"))
+    with pytest.raises(RuntimeError, match="Intel macOS"):
+        sm.ensure_server(Backend(mode="local"))
+    cfg = sm.ensure_server(Backend(mode="remote", host="db.example", port=6400))
+    assert (cfg.host, cfg.port) == ("db.example", 6400)
+
+
+def test_rosetta_python_is_told_to_use_a_native_python(monkeypatch):
+    monkeypatch.setattr(platform_support, "IS_NATIVE_WINDOWS", False)
+    monkeypatch.setattr(platform_support, "IS_INTEL_MAC", True)
+    monkeypatch.setattr(platform_support, "_rosetta", lambda: True)
+    message = platform_support.local_unsupported_message()
+    assert "Rosetta" in message and "native arm64 Python" in message and "Intel macOS" not in message
+
+
+def test_old_glibc_linux_is_gated(monkeypatch):
+    monkeypatch.setattr(platform_support, "IS_NATIVE_WINDOWS", False)
+    monkeypatch.setattr(platform_support, "IS_INTEL_MAC", False)
+    monkeypatch.setattr(platform_support, "LINUX_GLIBC", (2, 31))  # Ubuntu 20.04
+    assert not local_backend_supported()
+    assert "glibc 2.31" in platform_support.local_unsupported_message()
+    monkeypatch.setattr(platform_support, "LINUX_GLIBC", (2, 35))  # Ubuntu 22.04
+    assert local_backend_supported()
+    monkeypatch.setattr(platform_support, "LINUX_GLIBC", None)  # musl / unknown: never blocked
+    assert local_backend_supported()
+
+
+def test_install_prompt_names_the_actual_platform(monkeypatch):
+    from auryn.cli import _prompt_backend
+
+    monkeypatch.setattr(platform_support, "IS_NATIVE_WINDOWS", False)
+    monkeypatch.setattr(platform_support, "IS_INTEL_MAC", True)
+    monkeypatch.setattr(platform_support, "_rosetta", lambda: False)
+    with pytest.raises(click.ClickException) as excinfo:
+        _prompt_backend(None, None, None, None, None, False, assume_yes=True)
+    assert "Intel macOS" in str(excinfo.value.message) and "WSL2" not in str(excinfo.value.message)
+
+
+def test_interactive_install_on_native_windows_still_offers_wsl2(native_windows, capsys):
+    from auryn.cli import _prompt_backend
+
+    backend = _prompt_backend(None, "db.example", 6400, "u", "p", False, assume_yes=False)
+    assert backend.mode == "remote"
+    out = capsys.readouterr().out
+    assert "Native Windows detected" in out and "WSL2" in out
 
 
 def test_ensure_server_local_raises_on_native_windows(native_windows, tmp_path, monkeypatch):

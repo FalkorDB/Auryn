@@ -24,7 +24,7 @@ trade-off as the Rust/Go/Java ingestors."""
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 
@@ -148,9 +148,13 @@ def resolve(raw_files, project_id: str) -> Iterator[GraphNode | GraphEdge]:
         yield from _emit_imports(rf, file_ids[rf.path], norm_index)
 
     emitted_externs: set[str] = set()
+    # A callable id has no file in it (owner + name + params; a class is reopened across files), so two
+    # definitions can share one; their CALLS merge on one edge and a line means nothing without its
+    # file -> no `lines` for a conflated caller.
+    definitions = Counter(cal.id for cal in callables)
     for cal in callables:
         yield from _emit_calls(cal, method_map, ancestors, function_index, by_qualified, by_simple,
-                               emitted_externs)
+                               emitted_externs, with_lines=definitions[cal.id] == 1)
 
 
 # -- collection ----------------------------------------------------------------------------
@@ -343,33 +347,48 @@ def _resolve_require(req, from_path: str, norm_index: dict[str, str]) -> str | N
     return norm_index[matches[0]] if matches else None
 
 
+# Cap on call-site lines stored per CALLS edge (as the Python ingestor caps them).
+_MAX_CALL_LINES = 20
+
+
 def _emit_calls(cal: _Callable, method_map, ancestors, function_index, by_qualified, by_simple,
-                emitted_externs: set[str]) -> Iterator[GraphNode | GraphEdge]:
-    emitted: set[str] = set()
+                emitted_externs: set[str], with_lines: bool = True) -> Iterator[GraphNode | GraphEdge]:
+    # One CALLS edge per (caller, target), carrying the line of every call site that reached it.
+    edges: dict[str, GraphEdge] = {}
+    sites: dict[str, set[int]] = {}
     for call in cal.raw.calls:
         hit = _resolve_call(call, cal, method_map, ancestors, function_index, by_qualified, by_simple)
         if hit is None:
             continue
         if isinstance(hit, _External):
-            if hit.eid in emitted:
+            if hit.eid in edges:
+                sites[hit.eid].update(call.lines)
                 continue
-            emitted.add(hit.eid)
+            sites[hit.eid] = set(call.lines)
             if hit.eid not in emitted_externs:
                 emitted_externs.add(hit.eid)
                 yield GraphNode("Function", {"id": hit.eid}, {
                     "name": hit.name, "qualified_name": hit.qualified, "resolved": False,
                     "origin": hit.origin, "linkage_key": hit.eid,
                 })
-            yield GraphEdge("CALLS", cal.label, {"id": cal.id}, "Function", {"id": hit.eid},
-                            {"resolution": "external", "receiver": hit.qualifier})
+            edges[hit.eid] = GraphEdge("CALLS", cal.label, {"id": cal.id}, "Function", {"id": hit.eid},
+                                       {"resolution": "external", "receiver": hit.qualifier})
             continue
         target_id, extra = hit
-        if target_id == cal.id or target_id in emitted:
+        if target_id == cal.id:
             continue
-        emitted.add(target_id)
+        if target_id in edges:
+            sites[target_id].update(call.lines)
+            continue
+        sites[target_id] = set(call.lines)
         target_label = "Function" if ".func." in target_id else "Method"
-        yield GraphEdge("CALLS", cal.label, {"id": cal.id}, target_label, {"id": target_id},
-                        {"resolution": "name", **extra})
+        edges[target_id] = GraphEdge("CALLS", cal.label, {"id": cal.id}, target_label, {"id": target_id},
+                                     {"resolution": "name", **extra})
+    for key, edge in edges.items():
+        # A conflated caller gets an explicit None, not an omitted key: the writer's `SET r += props`
+        # never removes a key, so an omitted `lines` would leave a stale one on a resynced edge.
+        edge.properties["lines"] = sorted(sites[key])[:_MAX_CALL_LINES] if with_lines else None
+        yield edge
 
 
 @dataclass

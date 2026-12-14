@@ -138,6 +138,9 @@ def callable_locations(raw_files: list[RawFile], project_id: str):
     pid_of_path: dict[str, str] = {}
     pkey_of_path: dict[str, str] = {}
     type_id_by_pkey_name: dict[tuple[str, str], str] = {}
+    # (package key, package clause, type name): the clause keeps a same-directory file of another package
+    # (`//go:build ignore` + `package main`) from vouching for a type argument of this one.
+    package_type_names: set[tuple[str, str, str]] = set()
     for rf in raw_files:
         if not rf.package:
             continue
@@ -147,6 +150,7 @@ def callable_locations(raw_files: list[RawFile], project_id: str):
         pkey_of_path[rf.path] = pkey
         for rt in rf.types:  # first-wins (setdefault), matching _resolve's type_by_import_path
             type_id_by_pkey_name.setdefault((pkey, rt.name), ids.type_id(pid, rt.kind, rt.name, rt.type_parameters))
+            package_type_names.add((pkey, rf.package, rt.name))
 
     out = []
     for rf in raw_files:
@@ -162,9 +166,11 @@ def callable_locations(raw_files: list[RawFile], project_id: str):
                 if owner_tid is None:  # receiver type not a project type (shouldn't happen in valid Go)
                     continue
                 cid, label = ids.method_id(owner_tid, rfn.name, ptypes), "Method"
+            sites = set(rfn.call_sites)
+            sites.update((name, line) for name, line, type_arg in rfn.deferred_generic_sites
+                         if (pkey, rf.package, type_arg) in package_type_names)
             out.append(CallableLocation(cid, label, rel, rfn.line_start, rfn.line_end, rfn.name,
-                                        frozenset(name for name, _ in rfn.call_sites),
-                                        frozenset(rfn.call_sites)))
+                                        frozenset(name for name, _ in sites), frozenset(sites)))
         # Interface method specs -> flagged locations, so a call through an interface-typed receiver
         # deep-resolves to the interface method (gRPC client dispatch). Id matches _emit_type's.
         for rt in rf.types:
@@ -384,6 +390,19 @@ def _resolve(raw_files: list[RawFile], project_id: str, seed: "GoGraphIndex | No
 
     resolver = _Resolver(project_import_paths, type_by_import_path, type_by_name,
                          func_by_name, method_by_name, qualifier_to_ip)
+    # An id several files define (`init`, two `func main` in one dir, build-tagged twins) merges all definers'
+    # CALLS onto one edge, and a line means nothing without its file: such edges carry no call-site lines.
+    id_counts: dict[str, int] = defaultdict(int)
+    for f in funcs:
+        id_counts[f.func_id] += 1
+    if seed is not None:  # the non-emit definers, which are not in `funcs`
+        for entries in seed.func_by_name.values():
+            for fid, _ in entries:
+                id_counts[fid] += 1
+        for entries in seed.method_by_name.values():
+            for _, mid in entries:
+                id_counts[mid] += 1
+    resolver.conflated = frozenset(i for i, n in id_counts.items() if n > 1)
     _apply_route_prefixes(funcs, resolver)  # ADR 0006: reconstruct each route's full (sub)router prefix
     for t in types:
         if t.raw is None:
@@ -411,6 +430,7 @@ class _Resolver:
         self.func_by_name = func_by_name
         self.method_by_name = method_by_name
         self.qualifier_to_ip = qualifier_to_ip  # unique clause-name/last-segment -> import path
+        self.conflated: frozenset = frozenset()  # callable ids defined by >1 file: their CALLS carry no `lines`
         self.emitted_externs: set[str] = set()  # placeholder ids emitted this pass (dedup, ADR 0004)
 
     def ip_for_qualifier(self, qualifier: str, import_paths: dict) -> str | None:
@@ -715,7 +735,25 @@ def _resolve_handler(route, f: _Func, member_types: dict, r: _Resolver):
     return (cands[0], "Method") if cands else None
 
 
+# Cap on call-site lines stored per CALLS edge (as the Python ingestor caps them).
+_MAX_CALL_LINES = 20
+
+
 def _emit_calls(f: _Func, r: _Resolver) -> Iterator[GraphNode | GraphEdge]:
+    """One CALLS edge per (caller, target), carrying the line of every call site that reached it (`lines`,
+    sorted, capped) -- the call-site evidence ask/locate/get_context cite (#950)."""
+    edge_lines: dict[str, set[int]] = {}
+    items = list(_emit_call_items(f, r, edge_lines))  # materialized: the lines land before any edge is consumed
+    conflated = f.func_id in r.conflated
+    for it in items:
+        if isinstance(it, GraphEdge) and it.rel_type == "CALLS":
+            # None (not omitted) when conflated: the writer's `SET r += props` never removes an omitted key, so a
+            # caller id that gains a second definer would keep its stale lines; a null property is dropped.
+            it.properties["lines"] = None if conflated else sorted(edge_lines[it.to_key["id"]])[:_MAX_CALL_LINES]
+    yield from items
+
+
+def _emit_call_items(f: _Func, r: _Resolver, edge_lines: dict[str, set[int]]) -> Iterator[GraphNode | GraphEdge]:
     member_types = _member_types(f)
     emitted: set[str] = set()
     http_emitted: set[str] = set()
@@ -733,9 +771,13 @@ def _emit_calls(f: _Func, r: _Resolver) -> Iterator[GraphNode | GraphEdge]:
         hit = _resolve_call(call, f, member_types, r)
         if hit is not None:
             target_id, target_label = hit
-            if target_id == f.func_id or target_id in emitted:
+            if target_id == f.func_id:
+                continue
+            if target_id in emitted:
+                edge_lines[target_id].update(call.lines)
                 continue
             emitted.add(target_id)
+            edge_lines[target_id] = set(call.lines)
             yield GraphEdge("CALLS", f.label, {"id": f.func_id}, target_label, {"id": target_id},
                             {"resolution": "name"})
             continue
@@ -749,8 +791,10 @@ def _emit_calls(f: _Func, r: _Resolver) -> Iterator[GraphNode | GraphEdge]:
             continue
         eid, label, props = ext
         if eid in emitted:
+            edge_lines[eid].update(call.lines)
             continue
         emitted.add(eid)
+        edge_lines[eid] = set(call.lines)
         if eid not in r.emitted_externs:
             r.emitted_externs.add(eid)
             yield GraphNode(label, {"id": eid}, props)

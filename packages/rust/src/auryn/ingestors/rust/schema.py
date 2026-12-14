@@ -39,6 +39,7 @@ NODE_SCHEMAS = [
     NodeSchema(label="Struct", indexed_properties=("name",)),
     NodeSchema(label="Enum", indexed_properties=("name",)),
     NodeSchema(label="Interface", indexed_properties=("name",)),
+    NodeSchema(label="TypeAlias", indexed_properties=("name",)),  # `type Name = Target;`
     NodeSchema(label="Function", indexed_properties=("name", "linkage_key")),  # linkage_key: ADR 0004 cross-repo
     NodeSchema(label="Method", indexed_properties=("name", "linkage_key")),  # linkage_key: ADR 0004 cross-repo
     NodeSchema(label="Field", indexed_properties=("name",)),
@@ -55,7 +56,7 @@ EDGE_SCHEMAS = [
     EdgeSchema(rel_type="HAS_MODULE"),     # Crate -> Module (crate-root `mod`)
     EdgeSchema(rel_type="HAS_SUBMODULE"),  # Module -> Module (nested `mod`)
     EdgeSchema(rel_type="HAS_FILE"),       # Project -> File
-    EdgeSchema(rel_type="HAS_TYPE"),       # Module|Crate -> Struct|Enum|Interface
+    EdgeSchema(rel_type="HAS_TYPE"),       # Module|Crate -> Struct|Enum|Interface|TypeAlias
     EdgeSchema(rel_type="HAS_FUNCTION"),   # Module|Crate -> Function (free functions)
     EdgeSchema(rel_type="HAS_METHOD"),     # Struct|Enum|Interface -> Method (impl/trait-block fns)
     EdgeSchema(rel_type="HAS_FIELD"),      # Struct -> Field
@@ -74,4 +75,4 @@ EDGE_SCHEMAS = [
 ]
 
 # Every label that can be an IMPLEMENTS/EXTENDS/HAS_TYPE/DEPENDS_ON type endpoint.
-TYPE_LABELS = ("Struct", "Enum", "Interface")
+TYPE_LABELS = ("Struct", "Enum", "Interface", "TypeAlias")

@@ -136,3 +136,9 @@ def test_long_head_is_capped_even_with_a_body():
     doc = build_document("Function", {"name": "f", "doc": "y" * (MAX_CHARS + 5_000), "source": "def f(): pass"})
     assert len(doc) <= MAX_CHARS
     assert doc.startswith("f\n")  # the name still leads the (now trimmed) head
+
+
+def test_lean_type_header_ignores_doc_comments_and_strings():
+    from auryn.core.embeddings.documents import _declaration_header
+    src = '/-- A structure that holds | values -/\n@[ext] inductive Box {α : Type} : Type where\n  | mk (x : α)'
+    assert _declaration_header(src, lean=True) == "inductive Box {α : Type} : Type"

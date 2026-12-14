@@ -20,7 +20,7 @@ guess -- the same trade-off as the Java/Rust/C# ingestors."""
 from __future__ import annotations
 
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 
@@ -167,6 +167,9 @@ def resolve(raw_files: list[RawFile], project_id: str) -> Iterator[GraphNode | G
     # Pass 2: cross-references. `emitted_externs` dedups placeholder nodes across the whole pass so N
     # callers of one stdlib/other-repo callable MERGE onto a single node (ADR 0004).
     emitted_externs: set[str] = set()
+    # A callable id several files define (a same-package top-level `fun main()` in two files, a repeated type)
+    # merges all definers' CALLS onto one edge, and a line means nothing without its file: no `lines` then.
+    conflated = {i for i, n in Counter(c.id for c in callables).items() if n > 1}
     for e in entries:
         yield from _emit_hierarchy(e, type_index)
         for f in e.raw_type.fields:
@@ -178,7 +181,8 @@ def resolve(raw_files: list[RawFile], project_id: str) -> Iterator[GraphNode | G
             member_types.update(type_fields.get(cal.owner_type_id, {}))
         member_types.update({p.name: p.type for p in cal.raw.parameters if p.type})
         yield from _emit_calls(cal, member_types, imports_by_file.get(cal.file_id, {}),
-                               type_index, method_index, function_index, type_by_id, emitted_externs)
+                               type_index, method_index, function_index, type_by_id, emitted_externs,
+                               cal.id not in conflated)
         type_texts = [cal.raw.return_type, *(p.type for p in cal.raw.parameters)]
         yield from _depends_on(cal.label, cal.id, type_texts, type_index, cal.package, cal.module, cal.owner_type_id)
     for scope_id, scope_label, pr, package, module in top_props:
@@ -511,9 +515,29 @@ def _extern_result(type_simple: str, member: str, imports: dict[str, str], recei
     )
 
 
+# Cap on call-site lines stored per CALLS edge (as the Python ingestor caps them).
+_MAX_CALL_LINES = 20
+
+
 def _emit_calls(cal: _Callable, member_types: dict[str, str], imports: dict[str, str],
-                type_index, method_index, function_index, type_by_id, emitted_externs: set[str]
-                ) -> Iterator[GraphNode | GraphEdge]:
+                type_index, method_index, function_index, type_by_id, emitted_externs: set[str],
+                with_lines: bool = True) -> Iterator[GraphNode | GraphEdge]:
+    """One CALLS edge per (caller, target), carrying the line of every call site that reached it (`lines`,
+    sorted, capped) -- the call-site evidence ask/locate/get_context cite (#950). `with_lines` is False when
+    several files define the caller's id. Materialized so the lines land before any edge is consumed."""
+    edge_lines: dict[str, set[int]] = {}
+    items = list(_emit_call_items(cal, member_types, imports, type_index, method_index, function_index,
+                                  emitted_externs, edge_lines))
+    for it in items:
+        if isinstance(it, GraphEdge):
+            # None (not omitted) when conflated: the writer's `SET r += props` never removes an omitted key, so a
+            # stale `lines` would survive a resync; a null property is dropped.
+            it.properties["lines"] = sorted(edge_lines[it.to_key["id"]])[:_MAX_CALL_LINES] if with_lines else None
+    yield from items
+
+
+def _emit_call_items(cal: _Callable, member_types, imports, type_index, method_index, function_index,
+                     emitted_externs, edge_lines: dict[str, set[int]]) -> Iterator[GraphNode | GraphEdge]:
     emitted: set[str] = set()  # dedup CALLS targets from this callable (project id or placeholder id)
     for call in cal.raw.calls:
         hit = _resolve_call(call, cal, member_types, imports, type_index, method_index, function_index)
@@ -521,16 +545,22 @@ def _emit_calls(cal: _Callable, member_types: dict[str, str], imports: dict[str,
             continue
         if hit[0] == "local":
             _, target_id, target_label, extra = hit
-            if target_id == cal.id or target_id in emitted:
+            if target_id == cal.id:
+                continue
+            if target_id in emitted:
+                edge_lines[target_id].update(call.lines)
                 continue
             emitted.add(target_id)
+            edge_lines[target_id] = set(call.lines)
             yield GraphEdge("CALLS", cal.label, {"id": cal.id}, target_label, {"id": target_id},
                             {"resolution": "name", **extra})
         else:  # ("extern", _Extern): a placeholder Method reached by an ordinary CALLS edge (ADR 0004)
             ext = hit[1]
             if ext.linkage in emitted:
+                edge_lines[ext.linkage].update(call.lines)
                 continue
             emitted.add(ext.linkage)
+            edge_lines[ext.linkage] = set(call.lines)
             if ext.linkage not in emitted_externs:
                 emitted_externs.add(ext.linkage)
                 yield _external_method_node(ext)

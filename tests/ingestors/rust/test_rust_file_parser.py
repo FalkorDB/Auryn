@@ -35,6 +35,40 @@ def test_uses_consts_and_module_kinds():
     assert by_mod["other"].is_declaration is True  # `mod other;` -- external file
 
 
+def test_nested_use_groups_expand_to_full_paths():
+    rf = _parse(
+        """
+        use {
+            ::std::collections::{
+                /* map imports */ hash_map::{self as maps, Entry, *},
+                BTreeMap /* rename */ as
+                    Map,
+            },
+            core::fmt::{self},
+        };
+        use ::{core::iter::empty};
+        """
+    )
+    assert rf.uses == [
+        "::std::collections::hash_map as maps",
+        "::std::collections::hash_map::Entry",
+        "::std::collections::hash_map::*",
+        "::std::collections::BTreeMap as Map",
+        "core::fmt",
+        "::core::iter::empty",
+    ]
+
+
+def test_malformed_use_group_does_not_bind_recovered_names():
+    rf = _parse("use std::{collections::{BTreeMap as Map, BTreeSet as}, fmt::Debug};")
+    assert rf.uses == ["std::collections::BTreeMap as Map", "std::fmt::Debug"]
+
+
+def test_use_group_with_missing_closing_brace_keeps_complete_alias():
+    rf = _parse("use std::collections::{BTreeMap as Map;")
+    assert rf.uses == ["std::collections::BTreeMap as Map"]
+
+
 def test_struct_named_tuple_unit_and_field_visibility():
     rf = _parse(
         """
