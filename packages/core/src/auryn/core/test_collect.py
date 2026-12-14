@@ -412,6 +412,8 @@ def _import_contexts(py, cwd, env, r, tmp, xdist: bool, log) -> tuple[str | None
                 # start and records no import contexts at all
                 *(["-n", "0", "--dist", "no"] if xdist else [])]
     res = _sh(cmd, cwd, ienv, r.timeout)
+    if xdist and res.returncode == 4:  # usage error: pytest-xdist installed but switched off (`-p no:xdist`)
+        res = _sh(cmd[:-4], cwd, ienv, r.timeout)
     if res.returncode == 0 and os.path.exists(data):
         rep = _coverage_report(py, cwd, ienv, data, js, tmp, r.timeout, 1)  # one test module's imports: small
         if rep.returncode == 0 and os.path.exists(js):

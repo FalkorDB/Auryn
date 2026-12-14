@@ -525,7 +525,8 @@ def test_progress_line_names_what_it_counts():
     (1, ""),
     (2, ""),                                # through pytest-xdist, when installed
     (2, "addopts = -n auto --dist loadgroup\n"),  # the project's own xdist options (Auryn's)
-], ids=["one-process", "xdist", "xdist-in-addopts"])
+    (1, "addopts = -p no:xdist\n"),        # installed but switched off: `-n` is unknown there
+], ids=["one-process", "xdist", "xdist-in-addopts", "xdist-switched-off"])
 def test_pytest_import_time_code_belongs_to_the_modules_tests(tmp_path, jobs, addopts):
     """What runs while a test module is imported (attrs' tests build classes at module level) is
     part of its tests' run; the repository's modules imported for the first time then run their
