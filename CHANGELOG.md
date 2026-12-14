@@ -514,6 +514,7 @@ All notable changes to Auryn are documented here. The format is based on
   unchanged.
 
 ### Changed
+- **`auryn coverage collect` is much faster after the tests.** pytest coverage is read straight from coverage.py's data file in parallel instead of through `coverage json --show-contexts`, which wrote a 6.9 GB file for Auryn's own 3,300 tests. Each line is mapped to its function once, and `COVERS` edges are written while the mapping goes on. On Auryn's suite the work after the tests fell from about 5.5 minutes to about 10 seconds (a full collection: 15 min → 9 min); the graph it writes is identical. Older coverage.py versions fall back to the JSON report.
 - **Third-party notices for the viewer's VivaGraphJS bundle.** The full licenses of the libraries
   bundled into `vivagraph.min.js` (ngraph.*, w-gl, amator) now ship next to it in `auryn-core`, a new
   `THIRD_PARTY_NOTICES.md` lists the vendored code, and the README credits VivaGraphJS by Andrei Kashcha.
