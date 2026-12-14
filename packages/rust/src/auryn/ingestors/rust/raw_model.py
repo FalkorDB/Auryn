@@ -55,6 +55,7 @@ class RawCall:
     lines: list[int] = field(default_factory=list)
     """1-based line of the callee identifier at every call site with this call's shape (one RawCall stands for
     all of them, see collect_calls), in source order -- the CALLS edge's `lines` call-site evidence."""
+    receiver_is_self_field: bool = False  # `self.store.m()`, even if a parameter is also named `store`
 
 
 @dataclass

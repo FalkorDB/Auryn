@@ -28,7 +28,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from auryn.core import progress
-from auryn.core.dep_policy import ingest_deps_enabled
 from auryn.core.graph_client import (
     SHARED_NODE_LABEL, GraphWriter, detach_delete, ro_rows_chunked, semantic_label, write_chunked,
 )
@@ -1466,12 +1465,6 @@ def route_incremental(writer, spec, source, target_sha, ref, current_sha, *, pro
     engine = incremental_sync_authored if spec.provenance_rels else incremental_sync
 
     if isinstance(source, WorkingTreeSource):
-        if ingest_deps_enabled():
-            # Dependencies ignored by git can still be part of this source's tree hash.
-            # A git diff cannot recover their edits or deletions; recompute from the
-            # existing filtered source instead of advancing the hash with stale nodes.
-            logger.info("Working-tree dependency sources require a full recompute")
-            return None
         base = writer.get_property("Project", {"id": proj_id}, "base_commit")
         if not base:
             return None

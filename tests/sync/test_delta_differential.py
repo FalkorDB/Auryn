@@ -1242,6 +1242,19 @@ def _build_rust(repo: GitRepo) -> list[str]:
     repo.write({"src/pq/mod.rs": pq_mod2.format("m1.rs")})
     shas.append(repo.commit("c55 retarget logical back to m1.rs"))
 
+    # A parameter named like the field: `self.child` keeps the field's type read where a::FxCfg declares
+    # it, the bare `child` its own type read where the method does.
+    fx_b2 = fx_b.replace("other: FxChild", "child: FxChild").replace("other.load()", "child.load()")
+    repo.write({"src/fx/a.rs": "use super::c::FxChild;\npub struct FxCfg {\n    pub child: FxChild,\n}\n",
+                "src/fx/b.rs": fx_b2})
+    shas.append(repo.commit("c56 param `child` shadows the field: self.child.load() is c's, child.load() b's"))
+
+    repo.write({"src/fx/b.rs": fx_b2 + "\n"})
+    shas.append(repo.commit("c57 edit b only -> the seeded a::FxCfg stub still types self.child, not the param"))
+
+    repo.write({"src/fx/a.rs": "use super::b::FxChild;\npub struct FxCfg {\n    pub child: FxChild,\n}\n"})
+    shas.append(repo.commit("c58 a imports b's FxChild -> untouched b's self.child.load() moves to b"))
+
     return shas
 
 

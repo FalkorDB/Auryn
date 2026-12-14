@@ -139,28 +139,17 @@ def test_ingest_deps_config_round_trips(monkeypatch):
 
 
 @pytest.mark.parametrize("include_deps", [False, True])
-def test_working_tree_incremental_requires_a_complete_diff(tmp_path, monkeypatch, include_deps):
-    from types import SimpleNamespace
-
-    from auryn.core import incremental_scoped
-    from auryn.ingestors.python.incremental import PYTHON_SPEC
+def test_working_tree_diff_includes_only_selected_ignored_dependencies(tmp_path, monkeypatch, include_deps):
+    from auryn.core.source_filter import SourceFilter
 
     repo = git.Repo.init(str(tmp_path))
-    _build(tmp_path, {".gitignore": "vendor/\n", "main.py": "pass\n", "vendor/dep.py": "x = 1\n"})
+    _build(tmp_path, {
+        ".gitignore": "vendor/\noutput/\n", "main.py": "pass\n", "vendor/dep.py": "x = 1\n",
+        "vendor/excluded/other.py": "pass\n", "output/result.py": "pass\n",
+    })
     repo.index.add([".gitignore", "main.py"])
     base = repo.index.commit("init").hexsha
     monkeypatch.setenv(dep_policy.ENV, "1" if include_deps else "0")
-    previous_sha = WorkingTreeSource(tmp_path).tree_sha()
-    _build(tmp_path, {"vendor/dep.py": "x = 2\n", "main.py": "x = 3\n"})
-    source = WorkingTreeSource(tmp_path)
-    current_sha = source.tree_sha()
-    assert previous_sha != current_sha
-    writer = SimpleNamespace(get_property=lambda _label, _key, prop: base if prop == "base_commit" else None)
-    incremental = incremental_scoped.ScopedSyncStats()
-    monkeypatch.setattr(incremental_scoped, "incremental_sync", lambda *args, **kwargs: incremental)
+    source = WorkingTreeSource(tmp_path, SourceFilter.build(exclude_dirs=["excluded"]))
 
-    result = incremental_scoped.route_incremental(
-        writer, PYTHON_SPEC, source, current_sha, None, previous_sha,
-        project_name="example", repo_uri=str(tmp_path), logger=incremental_scoped.logger,
-    )
-    assert result is (None if include_deps else incremental)
+    assert source.changed_since(base, ".py")["added"] == (["vendor/dep.py"] if include_deps else [])
