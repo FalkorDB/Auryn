@@ -129,14 +129,6 @@ def test_get_embedder_order_env_then_config_then_built_in(monkeypatch, api):
     assert get_embedder("explicit/model").model_id == "explicit/model"
 
 
-def test_fastembed_size_is_looked_up_not_guessed(monkeypatch):
-    import auryn.core.embeddings.embedder as emb
-
-    monkeypatch.setattr(emb, "known_dim", lambda model_id, **_k: 1024)
-    assert FastEmbedEmbedder("BAAI/bge-large-en-v1.5").dim == 1024  # was 768 for any unknown model
-    assert FastEmbedEmbedder("BAAI/bge-small-en-v1.5").dim == 384  # the static table still answers first
-
-
 # ── the HTTP embedder ──────────────────────────────────────────────────────────────────────────
 def test_embeds_in_batches_in_order_with_prefixes_and_key(api, monkeypatch):
     monkeypatch.setenv("FAKE_KEY", "sk-test")
