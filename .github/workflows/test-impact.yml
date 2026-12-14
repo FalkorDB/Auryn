@@ -23,7 +23,9 @@ permissions:
 
 concurrency:
   group: test-impact-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  # a new push replaces a PR's run; on main runs queue, so a push never cancels the update (or the
+  # weekly full refresh) that saves the graph
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   # As in tests.yml: leave out the tests that need Docker or the .NET SDK (the `integration` job
@@ -67,10 +69,12 @@ jobs:
 
       # .auryn/tests.toml runs pytest with the workspace's Python (uv run python).
       - id: auryn
-        uses: FalkorDB/auryn-test-impact@207bbf5aa465ed31486ecfee9a2b77690811a944  # v1.0.0
+        uses: FalkorDB/auryn-test-impact@f8734052812593bb6000f05aaf5de48ae2ea1e58  # v1.0.1
         # On a pull request a failure falls back to the whole suite (next step); on main it must
         # show, or main's graph goes stale unnoticed.
         continue-on-error: ${{ github.event_name == 'pull_request' }}
+        with:
+          auryn-version: 1.1.0   # bumped deliberately, with the plugin's pin
 
       - name: Run the selected tests
         if: github.event_name == 'pull_request' && github.event.action != 'closed'
