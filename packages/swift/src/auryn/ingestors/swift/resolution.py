@@ -84,6 +84,7 @@ class _Callable:
     raw: RawFunction
     decl_module: str = ""  # the module of the file this callable is DECLARED in (for an extension
     #   member, the extension's module, NOT the owner type's) -- the scope a bare ref resolves in.
+    file_path: str = ""  # the file DECLARING it (an extension member's, not its owner type's file)
 
 
 @dataclass
@@ -107,12 +108,14 @@ def resolve(raw_files, project_id: str) -> Iterator[GraphNode | GraphEdge]:
     # Each file's MODULE (target) is path-derived (swiftpm.module_for_path) and is the scope root for
     # its top-level types/functions, so two targets that both declare `Foo` stay distinct.
     file_ids: dict[str, str] = {}
+    path_of: dict[str, str] = {}        # file id -> its normalized rel path
     module_id_of: dict[str, str] = {}   # rf.path -> owning module id
     modules: dict[str, str] = {}        # module id -> module (target) name
     emitted_modules: set[str] = set()
     for rf in raw_files:
         fid = ids.file_id(project_id, rf.path)
         file_ids[rf.path] = fid
+        path_of[fid] = _norm(rf.path)
         yield GraphNode("File", {"id": fid}, {"name": _basename(rf.path), "path": _norm(rf.path)})
         yield GraphEdge("HAS_FILE", "Project", {"id": project_id}, "File", {"id": fid})
         mname = swiftpm.module_for_path(rf.path, project_name)
@@ -164,7 +167,8 @@ def resolve(raw_files, project_id: str) -> Iterator[GraphNode | GraphEdge]:
         if mid in seen_callables:
             return
         seen_callables.add(mid)
-        callables.append(_Callable(mid, "Method", owner.type_id, owner.type_id, owner.kind, m, decl_module=decl_module))
+        callables.append(_Callable(mid, "Method", owner.type_id, owner.type_id, owner.kind, m, decl_module=decl_module,
+                                   file_path=path_of[file_id]))
         method_index[m.name].append((owner.type_id, mid, owner.name))
 
     for e in entries:
@@ -181,7 +185,8 @@ def resolve(raw_files, project_id: str) -> Iterator[GraphNode | GraphEdge]:
             if fid in seen_callables:
                 continue
             seen_callables.add(fid)
-            callables.append(_Callable(fid, "Function", mid, None, None, fn, decl_module=mid))
+            callables.append(_Callable(fid, "Function", mid, None, None, fn, decl_module=mid,
+                                       file_path=_norm(rf.path)))
             function_index[fn.name].append((fid, mid))
 
     # -- properties (own + extension), and the per-type member->type map for receiver typing --
@@ -326,6 +331,7 @@ def _emit_callable_node(cal: _Callable, linkage_key: str | None) -> Iterator[Gra
         "doc": fn.doc,
         "line_start": fn.line_start,
         "line_end": fn.line_end,
+        "file_path": cal.file_path,  # the file its lines are in (an extension's, not its type's)
     }
     if linkage_key is not None:  # ADR 0004: a public/open callable is externally visible
         props["linkage_key"] = linkage_key

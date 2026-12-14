@@ -161,7 +161,7 @@ def ensure_deepen_daemon() -> bool:
     # detached child keeps its own dup'd fd for stdout/stderr.
     with open(deepen_log_path(), "ab") as log:
         subprocess.Popen(
-            [sys.executable, "-m", "auryn", "deepen-daemon"],
+            [sys.executable, "-P", "-m", "auryn", "deepen-daemon"],
             stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True, close_fds=True,
         )
     logger.info("Spawned background deepen daemon")
@@ -376,7 +376,7 @@ def _deepen(client, graph_name: str, local_dir: str, project_name: str | None, e
     resync can't interleave with the delta read+write. Raises on a deep-phase error so the caller
     retries (ingest_directory reports an error on the LanguageReport rather than raising)."""
     from auryn.core.graph_client import GraphWriter
-    from auryn.core.ingest import ingest_directory
+    from auryn.core.ingest import embed_after_ingest, ingest_directory
     from auryn.core.project import resolve_project_root
     from auryn.core.sync_lock import sync_lock
 
@@ -416,7 +416,9 @@ def _deepen(client, graph_name: str, local_dir: str, project_name: str | None, e
             # embed and now (the replay's incremental resync picks up the delta, and its embed tail
             # embeds the new nodes). Embedding is idempotent, so when nothing changed this is a cheap
             # scan that embeds nothing.
-            report = ingest_directory(writer, local_dir, project_name=project_name, deep="inline", embed=embed)
+            report = ingest_directory(writer, local_dir, project_name=project_name, deep="inline", embed=embed,
+                                      defer_embed=True)
+        embed_after_ingest(writer, "inline", embed)  # vector pass outside the lock, like the CLI/MCP syncs
     finally:
         if workers:
             if _prev_workers is None:
