@@ -112,6 +112,27 @@ def _git_repo(root: Path):
     return root
 
 
+def test_list_reports_deep_unavailable_only_at_the_current_commit_while_fast(falkordb_connection):
+    # `auryn list` shows why a project stayed shallow, but only while the stamp still holds: the Project
+    # is still `fast` and still at the commit the reason was recorded at.
+    client = falkordb_connection
+    gname = f"du_{uuid4().hex}"
+    client.select_graph(gname).query(
+        "CREATE (:Project {id: 'rust://p', name: 'p', commit_sha: 's1', depth: 'fast', "
+        "               deep_unavailable: 'no cargo', deep_unavailable_sha: 's1'}), "
+        "       (:Project {id: 'go://p', name: 'p', commit_sha: 's2', depth: 'fast', "
+        "               deep_unavailable: 'stale', deep_unavailable_sha: 's1'}), "
+        "       (:Project {id: 'java://p', name: 'p', commit_sha: 's1', depth: 'deep', "
+        "               deep_unavailable: 'deepened since', deep_unavailable_sha: 's1'}), "
+        "       (:Project {id: 'cpp://p', name: 'p', commit_sha: 's1', depth: 'fast'})")
+    try:
+        (info,) = [gi for gi in lifecycle.list_ingested(client) if gi.graph_name == gname]
+        (proj,) = info.projects
+        assert proj.deep_unavailable == {"rust": "no cargo"}
+    finally:
+        client.select_graph(gname).delete()
+
+
 def test_wire_trigger_commit_installs_git_hook(monkeypatch, tmp_path):
     monkeypatch.setenv("AURYN_HOME", str(tmp_path / "home"))
     from auryn.core import hooks
@@ -125,6 +146,23 @@ def test_wire_trigger_commit_installs_git_hook(monkeypatch, tmp_path):
     assert status == {"registered": True, "trigger": "commit", "hooks_installed": True}
     assert hooks.is_installed(str(repo))
     assert get_repo(str(repo)).graph_name == "g"
+
+
+def test_wire_trigger_under_a_pinned_graph_keeps_the_registered_graph(monkeypatch, tmp_path):
+    """`AURYN_GRAPH=pr-42 auryn ingest repo .` must not make pr-42 the checkout's graph: a later
+    unpinned `sync` still goes to the graph it had (CodeRabbit #1025)."""
+    monkeypatch.setenv("AURYN_HOME", str(tmp_path / "home"))
+    from auryn.core.app_config import get_repo, set_resync_trigger
+
+    repo = _git_repo(tmp_path / "r")
+    set_resync_trigger("manual")
+    lifecycle.wire_trigger(str(repo), "main-graph", "proj")
+    monkeypatch.setenv("AURYN_GRAPH", "pr-42")
+    lifecycle.wire_trigger(str(repo), "pr-42", None)  # no --project-name in the job either
+    assert (get_repo(str(repo)).graph_name, get_repo(str(repo)).project_name) == ("main-graph", "proj")
+    fresh = _git_repo(tmp_path / "fresh")  # never registered: no graph of its own is recorded
+    lifecycle.wire_trigger(str(fresh), "pr-42", "proj")
+    assert get_repo(str(fresh)).graph_name is None
 
 
 @pytest.mark.parametrize("skipped", [1, 4])
