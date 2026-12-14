@@ -599,6 +599,7 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         """Blast radius of a whole diff: a git range (`base`/`head`), raw `diff` text, or (omit all) the uncommitted changes. Returns changed symbols, callers, endpoints and tests reached. Only `+`/`-` lines count; a path may carry the repo's folder in front. The totals, endpoints, tests and cross-service consumers cover the whole blast radius; the `affected` list comes `limit` at a time (0 = all): when `next_offset` is set, call again with offset=next_offset. Measured covering tests are capped at `tests_per_symbol` ids per symbol (0 = every id)."""
         from auryn.core import impact as impact_mod
 
+        gq.check_page(limit, offset)  # before any early return: an empty diff refuses a bad page too
         g, gname = _read_graph(graph)
         repo = None
         if diff is None:

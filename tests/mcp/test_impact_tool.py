@@ -153,3 +153,16 @@ def test_impact_of_diff_tool_pages_affected_and_caps_measured_tests_together(fal
         pages.append([a["id"] for a in imp["affected"]])
         offset = c["next_offset"]
     assert [len(p) for p in pages] == [2, 1] and len(set(sum(pages, []))) == 3
+
+
+def test_impact_of_diff_tool_refuses_a_bad_page_on_an_empty_diff_too(falkordb_connection, graph):
+    # the empty-diff early return used to echo a negative offset back as a success
+    _seed(graph)
+    server = create_server(falkordb_connection, graph.name, tools="all")
+    for bad in ({"offset": -1}, {"limit": -1}):
+        try:
+            result = _call_tool(server, "impact_of_diff", {"diff": "", **bad})
+        except Exception as e:  # noqa: BLE001 -- the client raises a tool error
+            assert "non-negative" in str(e)
+        else:
+            assert result.is_error and "non-negative" in result.content[0].text

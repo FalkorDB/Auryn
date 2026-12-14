@@ -918,3 +918,51 @@ def test_endpoint_names_prefers_a_declared_route_across_handlers():
         ("h2", "csapi://shop#GET:/{tenant}/widgets/list", "GET /{tenant}/widgets/list", None),
     ]
     assert _endpoint_names(rows) == ["GET /legacy", "GET /{tenant}/widgets/list"]
+
+
+class _CantLiftCap:
+    """A graph whose connection may not change the server's config (a read-only ACL user)."""
+
+    def __init__(self, g):
+        self._g = g
+        self._graph = self
+
+    def __getattr__(self, name):
+        return getattr(self._g, name)
+
+    def execute_command(self, *args):
+        if args[:2] == ("GRAPH.CONFIG", "SET"):
+            from redis.exceptions import ResponseError
+            raise ResponseError("NOPERM this user has no permissions to run the 'graph.config' command")
+        return self._g.execute_command(*args)
+
+
+def _seed_fan_in(graph, n):
+    graph.query(
+        "CREATE (:Function:Entity {id: 'p://p/core.hub', name: 'hub', file_path: 'p/core.py', line_start: 1, line_end: 5})")
+    graph.query(
+        "MATCH (h:Entity {id: 'p://p/core.hub'}) UNWIND range(1, $n) AS i "
+        "CREATE (:Function:Entity {id: 'p://p/use.c' + toString(i), name: 'c' + toString(i)})-[:CALLS]->(h)",
+        {"n": n})
+
+
+def test_impact_lifts_the_server_result_cap(graph):
+    # a restart puts RESULTSET_SIZE's default back: one hop's callers past it were dropped without a word
+    _seed_fan_in(graph, 7)
+    graph.execute_command("GRAPH.CONFIG", "SET", "RESULTSET_SIZE", 3)
+    try:
+        report = impact_of_diff(graph, {"p/core.py": [(2, 3)]}, limit=0)
+    finally:
+        graph.execute_command("GRAPH.CONFIG", "SET", "RESULTSET_SIZE", -1)
+    assert report["impact"]["total_affected"] == 7 and "server_capped" not in report
+
+
+def test_impact_reports_a_server_cap_it_cannot_lift(graph):
+    _seed_fan_in(graph, 7)
+    graph.execute_command("GRAPH.CONFIG", "SET", "RESULTSET_SIZE", 3)
+    try:
+        report = impact_of_diff(_CantLiftCap(graph), {"p/core.py": [(2, 3)]}, limit=0)
+    finally:
+        graph.execute_command("GRAPH.CONFIG", "SET", "RESULTSET_SIZE", -1)
+    assert report["server_capped"] is True and report["truncated"] is True
+    assert any("RESULTSET_SIZE" in f and "incomplete" in f for f in report["flags"])

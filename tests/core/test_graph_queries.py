@@ -1047,3 +1047,73 @@ def test_read_past_tests_restarts_in_order_after_an_unordered_first_read():
         lambda c, s: [(nodes[i], (i,)) for i in sorted(nodes) if i > (c[0] if c else 0)][:s],
         classify, limit=1, size=3, include_tests=False)
     assert kept == ["prod"]
+
+
+def test_run_read_query_pages_edges_with_their_rows(graph):
+    # A page carries only the edges its rows hold (not every edge of the result, on every page), and
+    # the nodes those edges join, so it draws on its own; together the pages hold every edge once.
+    graph.query("UNWIND range(1, 6) AS i CREATE (:Function:Entity {id: 'f' + toString(i), n: i})")
+    graph.query("MATCH (a:Function), (b:Function) WHERE b.n = a.n + 1 CREATE (a)-[:CALLS]->(b)")
+    q = "MATCH (a:Function)-[r:CALLS]->(b:Function) RETURN r ORDER BY a.n"
+    seen, offset = [], 0
+    while offset is not None:
+        res = gq.run_read_query(graph, q, 2, offset=offset)
+        assert res["edge_count"] == 5 and len(res["edges"]) <= 2
+        ids = {n["id"] for n in res["nodes"]}
+        assert all(e["from"] in ids and e["to"] in ids for e in res["edges"])
+        seen += [(e["from"], e["to"]) for e in res["edges"]]
+        offset = res["next_offset"]
+    assert seen == [(f"f{i}", f"f{i + 1}") for i in range(1, 6)]
+
+
+def test_page_bounds_refuse_json_booleans():
+    # isinstance(False, int) is True: `"limit": false` would mean "all", `"offset": true` would skip one
+    for bad in ({"limit": False}, {"limit": True}, {"offset": True}, {"offset": 1.0}):
+        with pytest.raises(ValueError):
+            gq.check_page(bad.get("limit"), bad.get("offset"))
+    gq.check_page(0, 0)
+    gq.check_page(None, None)
+
+
+class _CantLiftCap:
+    """A graph whose connection may not change the server's config (a read-only ACL user)."""
+
+    def __init__(self, g):
+        self._g = g
+        self._graph = self
+
+    def __getattr__(self, name):
+        return getattr(self._g, name)
+
+    def execute_command(self, *args):
+        if args[:2] == ("GRAPH.CONFIG", "SET"):
+            from redis.exceptions import ResponseError
+            raise ResponseError("NOPERM this user has no permissions to run the 'graph.config' command")
+        return self._g.execute_command(*args)
+
+
+@pytest.fixture
+def server_cap_3(graph):
+    """The server's RESULTSET_SIZE set to 3, as a restart puts back its default (10,000); restored after."""
+    graph.execute_command("GRAPH.CONFIG", "SET", "RESULTSET_SIZE", 3)
+    try:
+        yield graph
+    finally:
+        graph.execute_command("GRAPH.CONFIG", "SET", "RESULTSET_SIZE", -1)
+
+
+def test_run_read_query_lifts_the_server_result_cap(server_cap_3):
+    graph = server_cap_3
+    graph.query("UNWIND range(1, 7) AS i CREATE (:Function:Entity {id: 'f' + toString(i), n: i})")
+    res = gq.run_read_query(graph, "MATCH (f:Function) RETURN f.n AS n ORDER BY n", 0)
+    assert res["row_count"] == 7 and res["truncated"] is False and "server_capped" not in res
+
+
+def test_run_read_query_reports_a_server_cap_it_cannot_lift(server_cap_3):
+    graph = server_cap_3
+    graph.query("UNWIND range(1, 7) AS i CREATE (:Function:Entity {id: 'f' + toString(i), n: i})")
+    res = gq.run_read_query(_CantLiftCap(graph), "MATCH (f:Function) RETURN f.n AS n ORDER BY n", 0)
+    assert res["row_count"] == 3                               # the server cut it ...
+    assert res["server_capped"] is True and res["truncated"] is True and "RESULTSET_SIZE" in res["note"]
+    small = gq.run_read_query(_CantLiftCap(graph), "MATCH (f:Function) RETURN f.n AS n ORDER BY n LIMIT 2", 0)
+    assert small["truncated"] is False and "server_capped" not in small   # ... under the cap is whole

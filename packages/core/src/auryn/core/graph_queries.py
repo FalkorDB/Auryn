@@ -33,6 +33,7 @@ from auryn.core.graph_client import (
     SHARED_EMBEDDING_LABEL,
     SHARED_NODE_LABEL,
     first_semantic_label,
+    read_cap,
     ro_rows_chunked,
     semantic_label,
 )
@@ -693,9 +694,11 @@ def _result_columns(result) -> list[str]:
 
 
 def check_page(limit: int | None, offset: int | None) -> None:
-    """Refuse a negative `limit`/`offset`: it would hand back a negative next_offset that pages forever."""
-    if (limit or 0) < 0 or (offset or 0) < 0:
-        raise ValueError("'limit' and 'offset' must be non-negative integers")
+    """Refuse a negative `limit`/`offset` -- it would hand back a negative next_offset that pages forever --
+    and one that isn't an int: a JSON `false`/`true` is an int to isinstance, and would mean "all" / "skip one"."""
+    for v in (limit, offset):
+        if v is not None and (type(v) is not int or v < 0):
+            raise ValueError("'limit' and 'offset' must be non-negative integers")
 
 
 def page_bounds(limit: int | None, offset: int | None, total: int) -> tuple[int, int, int | None]:
@@ -722,19 +725,27 @@ def run_read_query(graph: Graph, cypher: str, limit: int | None = DEFAULT_ALL_LI
     `rows` mirrors the result set row-for-row (each row keyed by column name when the header
     is available, else a positional list), with graph objects compacted and scalars passed
     through. `node_count`/`edge_count`/`row_count` count the whole result. `rows` and `nodes` are
-    one page of it: `limit` entries from `offset` (None or 0: all of them). `next_offset` is where
+    one page of it: `limit` entries from `offset` (None or 0: all of them); `edges` are the
+    relationships the page's rows hold, and `nodes` also carries their endpoints, so a page draws on
+    its own and no edge comes back on every page. `next_offset` is where
     the next page starts, None on the last; `truncated` says this page is not the whole result
     (a later page, or one with more after it). A negative `limit`/`offset` raises ValueError.
+    The server's RESULTSET_SIZE cap is lifted first (read_cap); when it can't be and the result
+    reaches it, `server_capped` is set and `truncated` too -- the rows past the cap are not there.
     The query runs again for each page, so a query paged across calls needs an ORDER BY to keep
     its rows in the same order."""
     check_page(limit, offset)
+    cap = read_cap(graph)
     result = graph.ro_query(cypher, timeout=DEFAULT_QUERY_TIMEOUT_MS)
+    server_capped = cap is not None and len(result.result_set) >= cap
 
     nodes_by_internal: dict = {}
     raw_edges: list = []
-    for row in result.result_set:
+    edge_row: list[int] = []  # the result row each raw edge came from: an edge is paged with its row
+    for i, row in enumerate(result.result_set):
         for cell in row:
             _collect_graph_objects(cell, nodes_by_internal, raw_edges)
+        edge_row.extend([i] * (len(raw_edges) - len(edge_row)))
 
     # resolve edge endpoints that weren't themselves returned as nodes
     missing = {
@@ -764,9 +775,9 @@ def run_read_query(graph: Graph, cypher: str, limit: int | None = DEFAULT_ALL_LI
         internal: node.properties.get("id") for internal, node in nodes_by_internal.items()
     }
 
-    edges = []
+    edges = []  # (row, edge): each distinct edge once, under the first row that holds it
     seen_edges = set()
-    for e in raw_edges:
+    for row_i, e in zip(edge_row, raw_edges):
         from_id = id_by_internal.get(e.src_node)
         to_id = id_by_internal.get(e.dest_node)
         if from_id is None or to_id is None:
@@ -775,14 +786,12 @@ def run_read_query(graph: Graph, cypher: str, limit: int | None = DEFAULT_ALL_LI
         if key in seen_edges:
             continue
         seen_edges.add(key)
-        edges.append(
-            {
-                "from": from_id,
-                "to": to_id,
-                "type": e.relation,
-                "properties": _visible_properties(dict(e.properties)),
-            }
-        )
+        edges.append((row_i, {
+            "from": from_id,
+            "to": to_id,
+            "type": e.relation,
+            "properties": _visible_properties(dict(e.properties)),
+        }))
 
     # Tabular view: the raw result set, so non-graph data (counts, aggregations, projected
     # properties) survives. Keyed by column name when the header lines up, else positional.
@@ -796,9 +805,21 @@ def run_read_query(graph: Graph, cypher: str, limit: int | None = DEFAULT_ALL_LI
         else:
             tabular_rows.append(cells)
 
-    return {
-        "nodes": renderable[start:end],
-        "edges": edges,
+    # The page's edges are those its rows hold (not every edge of the result, again on each page), and
+    # its nodes carry their endpoints, so the canvas can draw the page on its own.
+    page_edges = [edge for row_i, edge in edges if start <= row_i < end]
+    page_nodes = renderable[start:end]
+    on_page = {n["id"] for n in page_nodes}
+    by_id = {n["id"]: n for n in renderable}
+    for edge in page_edges:
+        for end_id in (edge["from"], edge["to"]):
+            if end_id not in on_page and end_id in by_id:
+                on_page.add(end_id)
+                page_nodes.append(by_id[end_id])
+
+    out = {
+        "nodes": page_nodes,
+        "edges": page_edges,
         "columns": columns,
         "rows": tabular_rows,
         "node_count": len(renderable),
@@ -806,8 +827,14 @@ def run_read_query(graph: Graph, cypher: str, limit: int | None = DEFAULT_ALL_LI
         "row_count": len(result.result_set),
         "offset": start,
         "next_offset": next_offset,
-        "truncated": start > 0 or next_offset is not None,  # this page is not the whole result
+        # this page is not the whole result: a later page, one with more after it, or the server's cap
+        "truncated": start > 0 or next_offset is not None or server_capped,
     }
+    if server_capped:
+        out["server_capped"] = True
+        out["note"] = (f"the server's RESULTSET_SIZE cap ({cap}) cut this result, and this connection can't "
+                       "lift it: rows past the cap are missing (set RESULTSET_SIZE -1 on the server)")
+    return out
 
 
 def node_detail(graph: Graph, node_id: str) -> dict | None:

@@ -279,7 +279,8 @@ def create_app(client: FalkorDB, host: str = "127.0.0.1") -> Flask:
         graph = client.select_graph(graph_name)
         try:
             limit, offset = body.get("limit", queries.DEFAULT_ALL_LIMIT), body.get("offset", 0)
-            if not isinstance(limit, int) or not isinstance(offset, int) or limit < 0 or offset < 0:
+            # type(), not isinstance: a JSON true/false is an int to isinstance ("limit": false would mean all)
+            if type(limit) is not int or type(offset) is not int or limit < 0 or offset < 0:
                 return jsonify({"error": "'limit' and 'offset' must be non-negative integers"}), 400
             return jsonify(queries.run_read_query(graph, cypher, limit, offset=offset))
         except Exception as e:  # noqa: BLE001 -- surface any query error as 400

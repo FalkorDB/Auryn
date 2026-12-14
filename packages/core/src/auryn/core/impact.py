@@ -31,6 +31,7 @@ from pathlib import Path
 from auryn.core.graph_client import (
     SHARED_NODE_LABEL,
     GraphWriter,
+    read_cap,
     ro_rows_chunked,
     semantic_label,
 )
@@ -472,6 +473,9 @@ def impact_of_diff(
     base_projects = {_project_of(i, pids) for i in changed_ids}
     pattern = "|".join(DEFAULT_IMPACT_EDGE_TYPES)  # edge types are our own constants -> safe to interpolate
     reader = graph if isinstance(graph, GraphWriter) else GraphWriter(graph)  # reads carry the query timeout
+    # The server's RESULTSET_SIZE cap would silently drop a hop's callers past it: lift it, and if this
+    # connection can't, watch every read for one that reached it, so the report says it is incomplete.
+    reader = _CapWatch(reader, read_cap(graph))
 
     # Breadth-first, one hop per query, from the changed symbols' :Entity id index (chunked
     # `c.id IN $ids` seeks, #975): each level's rows are distinct neighbours of the frontier, so no
@@ -549,13 +553,17 @@ def impact_of_diff(
     if next_offset is not None:
         flags.append(f"listing {len(affected)} of {total} affected nodes -- the next page starts at offset "
                      f"{next_offset}; the summaries above cover all {total}")
+    if reader.hit:
+        flags.append(f"incomplete: a read reached the server's RESULTSET_SIZE cap ({reader.cap}), which this "
+                     "connection can't lift -- the blast radius may be missing nodes (set RESULTSET_SIZE -1 "
+                     "on the server)")
     if ambiguous:
         flags.append(
             f"{len(ambiguous)} changed file(s) exist in more than one project of this graph and were "
             f"mapped in each: {', '.join(sorted(ambiguous))} -- put the repo's folder in front of a "
             "path to pick its project")
 
-    return {
+    report = {
         "changed_symbols": changed_syms,
         "unmapped_files": unmapped,
         "impact": {
@@ -573,8 +581,26 @@ def impact_of_diff(
         "flags": flags,
         "offset": start,
         "next_offset": next_offset,
-        "truncated": start > 0 or next_offset is not None,  # this page is not the whole list; see next_offset
+        # this page is not the whole list (see next_offset), or the server's cap cut a read
+        "truncated": start > 0 or next_offset is not None or reader.hit,
     }
+    if reader.hit:
+        report["server_capped"] = True
+    return report
+
+
+class _CapWatch:
+    """A reader that notes whether any read came back with as many rows as the server's RESULTSET_SIZE
+    `cap` (None: no cap) -- i.e. may have been cut short by it."""
+
+    def __init__(self, reader, cap: int | None) -> None:
+        self._reader, self.cap, self.hit = reader, cap, False
+
+    def ro_query(self, cypher: str, params: dict | None = None):
+        result = self._reader.ro_query(cypher, params)
+        if self.cap is not None and len(result.result_set) >= self.cap:
+            self.hit = True
+        return result
 
 
 def _endpoint_names(rows) -> list[str]:

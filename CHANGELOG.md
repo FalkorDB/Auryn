@@ -208,6 +208,10 @@ All notable changes to Auryn are documented here. The format is based on
   - Only the `affected` list is paged: `--limit`/`--offset` (MCP `limit`/`offset`), with `0` for all.
   - `run_cypher` (MCP and the viewer) takes `limit` and `offset` too; it was fixed at 1,000 rows.
   - Every paged answer returns `next_offset`, where the next page starts.
+  - A `run_cypher` page carries only the edges its rows hold, with their endpoints, instead of every edge each time.
+  - Both lift the server's `RESULTSET_SIZE` cap (a restart puts its 10,000 default back); a connection that
+    can't lift it gets `truncated` and `server_capped` when a read reaches the cap, never a silent cut.
+  - A negative or boolean `limit`/`offset` is refused, on an empty diff too.
   - Measured coverage (`tests_covering_by_symbol`) is per changed symbol, so it is not paged; the MCP
     tool's `tests_per_symbol` cap still trims its ids.
 - **Go: a call on a typed package-level var gets its CALLS edge.** `client.Do(req)` on `var client *http.Client` (or `nc.Publish(...)` on `var nc *nats.Conn`, `store.Put()` on `var store *Store`) got no edge, not even an `extern://go/...` placeholder. The fast pass now types a receiver by the explicitly typed package vars of the function's own file (a sibling file's var is not used, so an incremental resync resolves exactly as a full ingest). A local, a named result, a nested-function parameter or a local type of the same name shadows the var; the var shadows a same-named receiver field.
