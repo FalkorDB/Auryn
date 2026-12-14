@@ -184,9 +184,22 @@ class FastEmbedEmbedder:
         auto_install: bool | None = None,
     ) -> None:
         self.model_id = model_id
-        self.dim = dim if dim is not None else _KNOWN_DIMS.get(model_id, DEFAULT_LOCAL_DIM)
+        self._dim = dim if dim is not None else _KNOWN_DIMS.get(model_id)
         self._auto_install = auto_install
         self._model = None
+
+    @property
+    def dim(self) -> int:
+        """The model's vector size. Known models answer from the static table; any other fastembed
+        model is looked up in fastembed's registry on first use (not guessed: a wrong size builds an
+        index no vector fits)."""
+        if self._dim is None:
+            self._dim = known_dim(self.model_id, auto_install=self._auto_install)
+        return self._dim
+
+    @dim.setter
+    def dim(self, value: int) -> None:
+        self._dim = value
 
     def _ensure_model(self):
         if self._model is None:

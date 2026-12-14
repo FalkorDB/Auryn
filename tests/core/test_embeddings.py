@@ -37,6 +37,20 @@ def test_known_dim_static_table():
     assert known_dim("BAAI/bge-small-en-v1.5") == 384
 
 
+def test_fastembed_size_of_a_model_outside_the_table_is_looked_up(monkeypatch):
+    """Regression: any model outside the static table was given 768 dimensions, so
+    AURYN_EMBED_MODEL=BAAI/bge-large-en-v1.5 (1024) built an index none of its vectors fit."""
+    import auryn.core.embeddings.embedder as embedder_mod
+
+    looked_up = []
+    monkeypatch.setattr(embedder_mod, "known_dim", lambda model_id, **_k: looked_up.append(model_id) or 1024)
+    emb = FastEmbedEmbedder("BAAI/bge-large-en-v1.5")
+    assert looked_up == []  # construction stays cheap: no registry read until the size is needed
+    assert emb.dim == 1024
+    assert FastEmbedEmbedder("BAAI/bge-small-en-v1.5").dim == 384  # the table still answers first
+    assert looked_up == ["BAAI/bge-large-en-v1.5"]
+
+
 def test_fastembed_embed_shapes_vectors(monkeypatch):
     emb = FastEmbedEmbedder()
     fake = _FakeModel()
