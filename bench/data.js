@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797254607350,
+  "lastUpdate": 1797256839474,
   "repoUrl": "https://github.com/FalkorDB/Auryn",
   "entries": {
     "Auryn benchmarks": [
@@ -16293,6 +16293,255 @@ window.BENCHMARK_DATA = {
           {
             "name": "Hook startup — Wall time (not gated)",
             "value": 0.2664,
+            "unit": "s"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "dhillon.ashish15@gmail.com",
+            "name": "ashishdhillon",
+            "username": "ashishdhillon"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ddeb39e55c6dd422be23a155e737f0def42d23c3",
+          "message": "fix(server): terminate local daemon and redis-server on startup timeout (#1034)\n\n* fix(server): terminate local daemon and redis-server on startup timeout\n\nCloses #1006\n\n- Publish a provisional server.json record (starting=True, explicit pidfile) in run_server before blocking in open_embedded / RDB load, then update it to starting=False with server_pid once ready.\n- Ignore provisional (starting=True) records in _live and _start_daemon readiness checks.\n- On _start_daemon timeout, terminate both the spawned daemon pid and any redis-server pid discovered via server.json / pidfile (SIGTERM then SIGKILL fallback), and remove the provisional server.json and pidfile.\n- Add regression test in tests/core/test_server_manager.py.\n\n* fix(server): publish the real redis-server pid while the daemon starts; atomic record\n\nfalkordb-lite overrides serverconfig[\"pidfile\"] with its own temp-dir path, so the pidfile\nthis PR published never existed and a startup timeout inside open_embedded still left the\nredis-server running (CodeRabbit). The daemon now reads the pid falkordb-lite records in its\n`<db>.settings` registry (written once the server's socket is up, before the long load wait;\nan older file is ignored) and adds it to its provisional `starting` record from a small\nthread. The timeout cleanup and `auryn stop` both already kill `server_pid`, so no pidfile\nplumbing is needed. server.json is written via temp file + os.replace.\n\nTests: the timeout cleanup now exercises the `starting` guard (it used a 0s timeout, so the\npoll loop never ran); a test against the real falkordb-lite checks the record names the\nspawned redis-server while open_embedded is still blocked, and that a failed start stops it.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(server): never reap a starting daemon or clobber another daemon's record\n\n- ensure_server waits out a daemon whose record still says `starting` (its pid and\n  redis-server alive) instead of passing it to orphan reaping, which would kill a\n  still-loading server and spawn a second daemon.\n- run_server refuses to start while a live daemon is recorded, so it never\n  overwrites that record (and, on a failed start, deletes it).\n- The record is dropped only if it still names the owner: run_server's cleanup,\n  the timed-out-daemon cleanup and orphan reaping re-check the pid before unlinking.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(server): set ready under publish_lock on the failure path too\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(server): join the pid publisher before masking the stop signals\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Ashish Dhillon <ashishdhillon@Ashishs-MacBook-Neo.local>\nCo-authored-by: Roi Lipman <roilipman@gmail.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-14T15:53:49+02:00",
+          "tree_id": "f748a214e5490a3a1c1eea22e6a80e35c2816127",
+          "url": "https://github.com/FalkorDB/Auryn/commit/ddeb39e55c6dd422be23a155e737f0def42d23c3"
+        },
+        "date": 1797256838233,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Deep pass (SCIP) — DB read queries",
+            "value": 166,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB records read",
+            "value": 16259,
+            "unit": "records"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB items written",
+            "value": 713,
+            "unit": "items"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB write queries",
+            "value": 71,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — CPU instructions",
+            "value": 2343487084,
+            "unit": "instr"
+          },
+          {
+            "name": "Deep pass (SCIP) — Python peak memory",
+            "value": 3807279,
+            "unit": "bytes"
+          },
+          {
+            "name": "Deep pass (SCIP) — Wall time (not gated)",
+            "value": 1.853,
+            "unit": "s"
+          },
+          {
+            "name": "Embeddings — DB read queries",
+            "value": 36,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — DB records read",
+            "value": 7448,
+            "unit": "records"
+          },
+          {
+            "name": "Embeddings — DB items written",
+            "value": 1069,
+            "unit": "items"
+          },
+          {
+            "name": "Embeddings — DB write queries",
+            "value": 109,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — CPU instructions",
+            "value": 339084841,
+            "unit": "instr"
+          },
+          {
+            "name": "Embeddings — Python peak memory",
+            "value": 3100015,
+            "unit": "bytes"
+          },
+          {
+            "name": "Embeddings — Wall time (not gated)",
+            "value": 0.4085,
+            "unit": "s"
+          },
+          {
+            "name": "Cold ingest — DB read queries",
+            "value": 286,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — DB records read",
+            "value": 24292,
+            "unit": "records"
+          },
+          {
+            "name": "Cold ingest — DB items written",
+            "value": 51216,
+            "unit": "items"
+          },
+          {
+            "name": "Cold ingest — DB write queries",
+            "value": 309,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — CPU instructions",
+            "value": 6709858649,
+            "unit": "instr"
+          },
+          {
+            "name": "Cold ingest — Python peak memory",
+            "value": 23792189,
+            "unit": "bytes"
+          },
+          {
+            "name": "Cold ingest — Wall time (not gated)",
+            "value": 5.1982,
+            "unit": "s"
+          },
+          {
+            "name": "Agent queries (MCP) — Answer size",
+            "value": 108858,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — DB read queries",
+            "value": 189,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — DB records read",
+            "value": 48958,
+            "unit": "records"
+          },
+          {
+            "name": "Agent queries (MCP) — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "Agent queries (MCP) — DB write queries",
+            "value": 0,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — CPU instructions",
+            "value": 517398562,
+            "unit": "instr"
+          },
+          {
+            "name": "Agent queries (MCP) — Python peak memory",
+            "value": 4132044,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — Wall time (not gated)",
+            "value": 0.6365,
+            "unit": "s"
+          },
+          {
+            "name": "One-commit resync — DB read queries",
+            "value": 195,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — DB records read",
+            "value": 28298,
+            "unit": "records"
+          },
+          {
+            "name": "One-commit resync — DB items written",
+            "value": 72,
+            "unit": "items"
+          },
+          {
+            "name": "One-commit resync — DB write queries",
+            "value": 81,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — CPU instructions",
+            "value": 1827170878,
+            "unit": "instr"
+          },
+          {
+            "name": "One-commit resync — Python peak memory",
+            "value": 3435305,
+            "unit": "bytes"
+          },
+          {
+            "name": "One-commit resync — Wall time (not gated)",
+            "value": 1.3874,
+            "unit": "s"
+          },
+          {
+            "name": "No-op resync — DB read queries",
+            "value": 31,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — DB records read",
+            "value": 65,
+            "unit": "records"
+          },
+          {
+            "name": "No-op resync — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "No-op resync — DB write queries",
+            "value": 1,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — CPU instructions",
+            "value": 783282816,
+            "unit": "instr"
+          },
+          {
+            "name": "No-op resync — Python peak memory",
+            "value": 223692,
+            "unit": "bytes"
+          },
+          {
+            "name": "No-op resync — Wall time (not gated)",
+            "value": 0.1419,
+            "unit": "s"
+          },
+          {
+            "name": "Hook startup — CPU instructions",
+            "value": 988753187,
+            "unit": "instr"
+          },
+          {
+            "name": "Hook startup — Wall time (not gated)",
+            "value": 0.276,
             "unit": "s"
           }
         ]
