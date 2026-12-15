@@ -201,6 +201,7 @@ All notable changes to Auryn are documented here. The format is based on
   `mcp__auryn__*` after `auryn install` and `mcp__plugin_auryn_auryn__*` from the plugin.
 
 ### Fixed
+- **Go call-site evidence:** retain and combine line numbers for calls from multiple `init` declarations in the same file. Shared caller IDs spanning multiple files still omit ambiguous line numbers (#971).
 
 - **`auryn coverage collect` no longer hangs in CI.** The project's tests ran with the job's own
   Auryn settings: under the action's pinned graph (`AURYN_GRAPH`), every sync lock is one lock,
