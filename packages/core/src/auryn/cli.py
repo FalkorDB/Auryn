@@ -2670,7 +2670,9 @@ def embedder_reset(reembed, yes, host, port, username, password, ssl) -> None:
     from auryn.core.embeddings import configured_model, get_embedder
 
     if load_config().embed_endpoint is None:
-        click.echo("Already using the built-in model.")
+        override = configured_model()
+        click.echo(f"No embedding API is configured; embeddings use {override} (from AURYN_EMBED_MODEL in this "
+                   "environment)." if override else "Already using the built-in model.")
         return
     set_embed_endpoint(None)
     embedder = get_embedder()
@@ -2721,7 +2723,7 @@ def _offer_reembed(embedder, reembed, yes, host, port, username, password, ssl) 
                 stale.append((info.graph_name, writer))
     except Exception as exc:  # noqa: BLE001 -- the setting is saved; the graph check is a courtesy
         click.echo(f"Could not check your graphs ({type(exc).__name__}: {exc}). Graphs embedded with another "
-                   "model need `auryn embed --graph-name <graph> --reembed`.")
+                   "model need `auryn embed --graph-name <graph> --reembed`, with the same connection options you used here.")
         return
     if not stale:
         return
@@ -2731,7 +2733,7 @@ def _offer_reembed(embedder, reembed, yes, host, port, username, password, ssl) 
         reembed = True if yes else click.confirm(f"Re-embed them with {embedder.model_id} now?", default=True)
     if not reembed:
         click.echo("Semantic search on them stays off until you run, for each: "
-                   "auryn embed --graph-name <graph> --reembed")
+                   "auryn embed --graph-name <graph> --reembed (with the same connection options you used here)")
         return
     for name, writer in stale:
         click.echo(f"Re-embedding {name} ...")

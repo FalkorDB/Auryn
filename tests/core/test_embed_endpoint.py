@@ -709,7 +709,41 @@ def test_set_refuses_a_url_whose_query_holds_a_credential(no_graphs, query):
     assert load_config().embed_endpoint is None
 
 
-def test_a_harmless_query_such_as_an_api_version_is_kept():
+@pytest.mark.parametrize("query", ["api-version=2024-02-01", "author=team", "design=v2", "monkey=1"])
+def test_a_harmless_query_is_kept(query):
     from auryn.core.app_config import endpoint_url_problem
 
-    assert endpoint_url_problem("https://x.openai.azure.com/openai/deployments/d?api-version=2024-02-01") is None
+    assert endpoint_url_problem(f"https://x.openai.azure.com/openai/deployments/d?{query}") is None
+
+
+@pytest.mark.parametrize("query", ["apikey=1", "X-Amz-Signature=1", "client_secret=1", "password=1"])
+def test_more_credential_query_names_are_refused(query):
+    from auryn.core.app_config import endpoint_url_problem
+
+    assert "--api-key-env" in endpoint_url_problem(f"https://emb.example.com/v1?{query}")
+
+
+def test_a_url_fragment_is_refused():
+    from auryn.core.app_config import endpoint_url_problem
+
+    assert "fragment" in endpoint_url_problem("https://emb.example.com/v1#access_token=sk-1")
+
+
+def test_a_local_endpoint_never_goes_through_a_proxy(api, monkeypatch):
+    """A proxy from the environment would carry code `embedder set` said stays on this machine."""
+    import urllib.request
+
+    from auryn.core.embeddings import http
+
+    # The remote opener as an environment proxy would build it; nothing listens on :9, so using it fails.
+    proxied = urllib.request.build_opener(http._NoRedirect, urllib.request.ProxyHandler({"http": "http://127.0.0.1:9"}))
+    monkeypatch.setattr(http, "_OPENER", proxied)
+    emb, _ = _embedder(api.endpoint(), max_retries=0)
+    assert len(emb.embed(["a"])) == 1
+
+
+def test_reset_without_an_api_names_the_override(no_graphs, monkeypatch):
+    monkeypatch.setenv("AURYN_EMBED_MODEL", "BAAI/bge-small-en-v1.5")
+    result = _cli("reset")
+    assert result.exit_code == 0 and "BAAI/bge-small-en-v1.5" in result.output
+    assert "built-in" not in result.output

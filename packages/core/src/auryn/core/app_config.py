@@ -77,8 +77,15 @@ class EmbedEndpoint:
     document_prefix: str = ""  # ... and on the code they embed (e.g. "search_document: ")
 
 
-# Query parameter names that carry a credential (api-key, access_token, sig, ...): never saved to config.toml.
-_SECRET_QUERY_KEY = re.compile(r"key|token|secret|passw|auth|sig|credential", re.IGNORECASE)
+# Query parameter names that carry a credential: never saved to config.toml. Matched on whole
+# words of the name (api-key, access_token, X-Amz-Signature), so `author` or `design` pass.
+_SECRET_QUERY_WORDS = frozenset({"key", "apikey", "token", "secret", "password", "passwd", "pwd", "auth",
+                                 "authorization", "sig", "signature", "credential", "credentials"})
+
+
+def _is_secret_query_key(name: str) -> bool:
+    words = re.split(r"[^a-z0-9]+", name.lower())
+    return any(w in _SECRET_QUERY_WORDS for w in words) or name.lower().replace("-", "").replace("_", "") in _SECRET_QUERY_WORDS
 
 
 def endpoint_url_problem(url: str) -> str | None:
@@ -95,8 +102,10 @@ def endpoint_url_problem(url: str) -> str | None:
         return "it names no host"
     if "@" in parts.netloc:  # urllib can't send it anyway, and it would put a secret in config.toml
         return "it holds a user:password@ part -- pass the key with --api-key-env instead"
+    if parts.fragment:  # never sent, and a pasted `#access_token=...` would be saved in config.toml
+        return "it has a #fragment, which is never sent -- remove it"
     secret = next((k for k, _ in parse_qsl(parts.query, keep_blank_values=True)
-                   if _SECRET_QUERY_KEY.search(k)), None)
+                   if _is_secret_query_key(k)), None)
     if secret:  # it would be saved verbatim in config.toml
         return f"its query holds {secret}=, which looks like a credential -- pass the key with --api-key-env instead"
     return None

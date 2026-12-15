@@ -140,6 +140,9 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 _OPENER = urllib.request.build_opener(_NoRedirect)
+# A local endpoint never goes through a proxy: a proxy from the environment would carry code that
+# `embedder set` told the user stays on this machine.
+_LOCAL_OPENER = urllib.request.build_opener(_NoRedirect, urllib.request.ProxyHandler({}))
 
 
 class HttpEmbedder:
@@ -242,7 +245,8 @@ class HttpEmbedder:
         except ValueError as exc:  # not a URL urllib can send to (a hand-edited config)
             raise EmbeddingAPIError("bad_response", f"the API URL {self.host!r} is not usable: {exc}") from None
         try:
-            with _OPENER.open(request, timeout=timeout or self._timeout) as response:
+            opener = _LOCAL_OPENER if is_local_url(self._url) else _OPENER
+            with opener.open(request, timeout=timeout or self._timeout) as response:
                 raw = response.read()
         except urllib.error.HTTPError as exc:
             raise self._http_error(exc, key=key) from None
