@@ -156,15 +156,18 @@ class GraphContext:
 
     def embedder(self):
         """The vector embedder, or None if disabled/unavailable. Loaded at most once; a model
-        that can't load (offline / not installed) degrades related-search to lexical-only."""
+        that can't load (offline / not installed) degrades related-search to lexical-only. It is
+        built from the setting indexing reads (AURYN_EMBED_MODEL, see configured_model), so the
+        query is embedded with the configured indexing model. If that setting changed after the
+        graph was embedded, the two can still differ."""
         if not self.cfg.vector:
             return None
         if not self._embedder_tried:
             self._embedder_tried = True
             try:
-                from auryn.core.embeddings import embeddings_enabled, get_embedder
+                from auryn.core.embeddings import configured_model, embeddings_enabled, get_embedder
 
-                self._embedder = get_embedder() if embeddings_enabled() else None
+                self._embedder = get_embedder(configured_model()) if embeddings_enabled() else None
             except Exception:
                 self._embedder = None
         return self._embedder

@@ -360,3 +360,17 @@ def test_file_defined_symbols_suffix_fallback_runs(monkeypatch):
     # import), and every query carried the semantic_label expression.
     assert g.queries and all("[l IN labels(n)" in q for q in g.queries)
     assert out == [{"id": "id1", "name": "foo", "kind": "Function"}]
+
+
+def test_related_search_embeds_with_the_configured_model(monkeypatch):
+    """Regression: the hook built its embedder with the default model even when AURYN_EMBED_MODEL
+    picked another one for indexing, so its vector half searched the graph with the wrong model."""
+    import auryn.core.embeddings as embeddings
+
+    built_with = []
+    monkeypatch.setenv("AURYN_EMBED", "1")
+    monkeypatch.setenv("AURYN_EMBED_MODEL", "BAAI/bge-small-en-v1.5")
+    monkeypatch.setattr(embeddings, "get_embedder", lambda model_id=None, **_k: built_with.append(model_id) or object())
+
+    assert h.GraphContext(h.HookConfig(vector=True)).embedder() is not None
+    assert built_with == ["BAAI/bge-small-en-v1.5"]
