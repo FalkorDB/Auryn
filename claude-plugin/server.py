@@ -25,7 +25,9 @@ def _envs_root() -> Path:
 
 
 def _env_key(prefix: Path) -> str:
-    digest = hashlib.sha256((PLUGIN / "uv.lock").read_bytes())
+    # Skip old copies that could contain symlinks into uv's cache.
+    digest = hashlib.sha256(b"hardlink-v1\0")
+    digest.update((PLUGIN / "uv.lock").read_bytes())
     digest.update((prefix / "pyvenv.cfg").read_bytes())  # the base interpreter and its version
     return digest.hexdigest()[:16]
 
@@ -93,9 +95,7 @@ def main() -> None:
     try:
         env = durable_env()
     except OSError as exc:
-        print(f"auryn plugin: running from uv's temporary environment ({exc}); "
-              "a save watcher stops working after this session", file=sys.stderr)
-        env = None
+        raise SystemExit(f"auryn plugin: could not prepare the durable Python environment: {exc}") from exc
     if env is not None:
         _restart_from(env)
 

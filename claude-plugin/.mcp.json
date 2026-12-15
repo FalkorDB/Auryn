@@ -10,7 +10,8 @@
         "${CLAUDE_PLUGIN_ROOT}/server.py"
       ],
       "env": {
-        "AURYN_AUTO_INSTALL": "0"
+        "AURYN_AUTO_INSTALL": "0",
+        "UV_LINK_MODE": "hardlink"
       },
       "alwaysLoad": true
     }

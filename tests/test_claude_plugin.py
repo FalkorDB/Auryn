@@ -7,6 +7,7 @@
 - The marketplace entry points at the plugin folder, by the same name.
 """
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -18,6 +19,8 @@ import tomllib
 from pathlib import Path
 
 import pytest
+from packaging.tags import mac_platforms
+from packaging.utils import parse_wheel_filename
 
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN = ROOT / "claude-plugin"
@@ -61,6 +64,7 @@ def test_server_runs_the_locked_plugin_entry_point():
         f"{root}/server.py",
     ]
     assert server["env"]["AURYN_AUTO_INSTALL"] == "0"
+    assert server["env"]["UV_LINK_MODE"] == "hardlink"
     assert (PLUGIN / "server.py").is_file()
 
 
@@ -76,6 +80,19 @@ def test_plugin_lock_contains_pypi_wheels_and_the_pinned_release():
         for wheel in package["wheels"]:
             assert wheel["url"].startswith("https://files.pythonhosted.org/")
             assert wheel["hash"].startswith("sha256:")
+
+
+def test_locked_onnxruntime_supports_apple_silicon_macos_12():
+    packages = tomllib.loads((PLUGIN / "uv.lock").read_text())["package"]
+    # The lock also has a newer ONNX Runtime for non-macOS platforms.
+    (runtime,) = (package for package in packages if package["name"] == "onnxruntime"
+                  and "sys_platform == 'darwin'" in package["resolution-markers"])
+    platforms = set(mac_platforms(version=(12, 0), arch="arm64"))
+    assert any(
+        tag.interpreter == "cp312" and tag.platform in platforms
+        for wheel in runtime["wheels"]
+        for tag in parse_wheel_filename(wheel["url"].rsplit("/", 1)[-1])[3]
+    ), f"onnxruntime {runtime['version']} has no Python 3.12 wheel for Apple Silicon macOS 12"
 
 
 def test_plugin_skill_is_the_pinned_release_skill():
@@ -137,6 +154,36 @@ def test_server_environment_outlives_uv_isolated_environment(monkeypatch, tmp_pa
     assert ran.stdout.strip() == str(durable)
     monkeypatch.setattr(sys, "prefix", str(durable))
     assert server.durable_env() is None
+
+
+@pytest.mark.skipif(os.name != "posix", reason="the plugin copies its environment on POSIX only")
+def test_server_does_not_reuse_legacy_cache_linked_environment(monkeypatch, tmp_path):
+    source = tmp_path / "uv-isolated"
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", source], check=True)
+    cfg = (source / "pyvenv.cfg").read_bytes()
+    legacy_key = hashlib.sha256((PLUGIN / "uv.lock").read_bytes() + cfg).hexdigest()[:16]
+    legacy = tmp_path / "home" / "plugin-envs" / legacy_key
+    legacy.mkdir(parents=True)
+    (legacy / "pyvenv.cfg").write_bytes(cfg)
+    server = _plugin_server(monkeypatch, tmp_path)
+    monkeypatch.setattr(sys, "prefix", str(source))
+
+    durable = server.durable_env()
+
+    assert durable != legacy
+    assert legacy.is_dir()  # A running session may still be using the old path.
+    subprocess.run([durable / "bin" / "python", "-c", "import sys"], check=True)
+
+
+def test_server_fails_before_starting_with_a_temporary_interpreter(monkeypatch, tmp_path):
+    server = _plugin_server(monkeypatch, tmp_path)
+
+    def failed_copy():
+        raise OSError("no space left")
+
+    monkeypatch.setattr(server, "durable_env", failed_copy)
+    with pytest.raises(SystemExit, match="durable Python environment: no space left"):
+        server.main()
 
 
 def test_server_restarts_from_durable_environment(monkeypatch, tmp_path):
