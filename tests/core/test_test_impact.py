@@ -1091,3 +1091,207 @@ def test_a_failing_coverage_write_is_raised_not_lost():
             for _ in range(5):
                 w.put("after", {})
     assert g.sent == ["ok", "bad"]
+
+
+def _ts_repo(tmp_path):
+    """A TypeScript package whose tests are Jest/Vitest files: `it(...)` callbacks, no named test
+    functions, so each test file is one test, by its path."""
+    root = tmp_path / "ts"
+    (root / "src").mkdir(parents=True)
+    (root / "package.json").write_text('{"name": "ts", "devDependencies": {"jest": "*"}}\n')
+    (root / "src" / "math.ts").write_text(
+        "export const TABLE = [1, 2];\n"                          # 1  load-time code
+        "export function add(a: number, b: number) {\n"           # 2
+        "  return a + b;\n"                                       # 3
+        "}\n")                                                    # 4
+    (root / "src" / "other.ts").write_text("export function mul(a: number, b: number) {\n  return a * b;\n}\n")
+    (root / "src" / "consts.ts").write_text("export const ROUTES = { home: '/' };\n")  # no function at all
+    (root / "src" / "math.test.ts").write_text(
+        "import { add } from './math';\nimport { ROUTES } from './consts';\n\n"
+        "it('adds', () => {\n  expect(add(1, 2)).toBe(3);\n  expect(ROUTES.home).toBe('/');\n});\n")
+    (root / "src" / "other.test.ts").write_text(
+        "import { mul } from './other';\n\nit('multiplies', () => {\n  expect(mul(2, 3)).toBe(6);\n});\n")
+    (root / "src" / "table.test.ts").write_text(
+        "import { TABLE } from './math';\n\nit('has a table', () => {\n  expect(TABLE.length).toBe(2);\n});\n")
+    (root / "jest.config.js").write_text("module.exports = { testEnvironment: 'node' };\n")
+    repo = git.Repo.init(str(root), initial_branch="main")
+    with repo.config_writer() as cw:  # a CI runner has no git identity
+        cw.set_value("user", "name", "T"); cw.set_value("user", "email", "t@example.com")
+    repo.git.add(A=True)
+    repo.index.commit("init", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    return root, repo
+
+
+TS_COVERAGE = {  # per test file, as a Jest run with coverage records it
+    "src/math.test.ts": {"src/math.ts": {1, 2, 3}, "src/consts.ts": {1}},
+    "src/other.test.ts": {"src/other.ts": {1, 2}},
+    "src/table.test.ts": {"src/math.ts": {1}},  # loads math.ts, never calls add
+}
+
+
+def test_a_test_file_run_as_a_whole_is_one_test(graph, tmp_path):
+    """Jest and Vitest run test files, whose tests are callbacks: the file's Module node is the test
+    (its runner id is its path), and the code a file runs as it loads (a module of constants) is
+    covered through its own Module node."""
+    root, repo = _ts_repo(tmp_path)
+    _ingest(graph, root)
+    rep = test_impact.ingest_coverage(graph, TS_COVERAGE, source_root=str(root))
+    assert rep.unresolved == [] and rep.nodes == 3
+
+    def sel(changed):
+        return test_impact.select_tests(graph, changed, source_root=str(root)).tests
+
+    assert list(sel({"src/math.ts": [(3, 3)]})) == ["src/math.test.ts"]         # a function
+    assert sorted(sel({"src/math.ts": [(1, 1)]})) == ["src/math.test.ts", "src/table.test.ts"]  # load-time code
+    # one hunk over the constant and the function: its lines outside the function count too
+    assert sorted(sel({"src/math.ts": [(1, 3)]})) == ["src/math.test.ts", "src/table.test.ts"]
+    # a runner config no test loads: the fallback for a config at the top, every test
+    assert test_impact.select_tests(graph, {"jest.config.js": [(1, 1)]}, source_root=str(root)).run_all == ["jest.config.js"]
+    assert list(sel({"src/consts.ts": [(1, 1)]})) == ["src/math.test.ts"]       # a file with no function
+    consts = (root / "src" / "consts.ts").read_text()
+    (root / "src" / "consts.ts").write_text("// " + consts)  # commented out: still a change to its code
+    assert list(sel({"src/consts.ts": [(1, 1)]})) == ["src/math.test.ts"]
+    (root / "src" / "consts.ts").write_text(consts)
+    assert list(sel({"src/other.ts": [(2, 2)]})) == ["src/other.test.ts"]
+    assert sel({"src/math.test.ts": [(5, 5)]}) == {"src/math.test.ts": ["changed test file"]}
+    (root / "src" / "new.test.ts").write_text("it('is new', () => {});\n")
+    assert sel({"src/new.test.ts": [(1, 1)]}) == {"src/new.test.ts": ["new test file"]}
+    (root / "test.js").write_text("it('at the top', () => {});\n")  # Jest's naming takes a bare test.js too
+    assert sel({"test.js": [(1, 1)]}) == {"test.js": ["new test file"]}
+    assert sel({"src/gone.test.ts": [(1, 1)]}) == {}  # deleted: nothing to run
+    # a listed test file resolves to its Module node
+    listed = test_impact.select_tests(graph, {"src/other.ts": [(2, 2)]}, source_root=str(root),
+                                      test_list=["src/math.test.ts", "src/other.test.ts"])
+    assert list(listed.tests) == ["src/other.test.ts"] and listed.unlisted_tests == []
+    # a list of .ts test files speaks for .tsx ones too
+    tl = test_impact.TestList(["src/math.test.ts"], test_impact._TestResolver(graph, test_impact.callable_spans(graph)),
+                              test_impact.callable_spans(graph))
+    assert tl.covers("src/view.test.tsx")
+    # a test file deleted, the graph not resynced yet (or a list still naming it): nothing runs it,
+    # and the code it ran is reported
+    other = (root / "src" / "other.test.ts").read_text()
+    (root / "src" / "other.test.ts").unlink()
+    for kw in ({}, {"test_list": ["src/math.test.ts", "src/other.test.ts"]}):
+        gone = test_impact.select_tests(graph, {"src/other.test.ts": [(1, 5)], "src/other.ts": [(2, 2)]},
+                                        source_root=str(root), **kw)
+        assert "src/other.test.ts" not in gone.tests and gone.run_all == []
+        assert gone.removed_tests.get("src/other.test.ts")
+    (root / "src" / "other.test.ts").write_text(other)
+    # a test file the runner no longer lists stops being a test
+    mrep = test_impact.mark_tests(graph, ["src/math.test.ts", "src/other.test.ts"], str(root))
+    assert mrep.unmarked == ["src/table.test.ts"]
+    test_impact.ingest_coverage(graph, {"src/table.test.ts": TS_COVERAGE["src/table.test.ts"]}, source_root=str(root))
+    # the coverage survives a resync that rebuilds the files
+    (root / "src" / "math.ts").write_text((root / "src" / "math.ts").read_text().replace("a + b", "b + a"))
+    (root / "src" / "math.test.ts").write_text((root / "src" / "math.test.ts").read_text() + "\n// more\n")
+    (root / "src" / "new.test.ts").unlink()
+    repo.git.add(A=True)
+    repo.index.commit("edit", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    assert list(sel({"src/math.ts": [(3, 3)]})) == ["src/math.test.ts"]
+    assert list(sel({"src/consts.ts": [(1, 1)]})) == ["src/math.test.ts"]
+
+
+def test_a_python_module_of_constants_run_at_import_runs_every_test(graph, tmp_path):
+    """pytest imports every test module before the first test: a module of constants runs then,
+    for all of them, and coverage can't tell which test reads it. A change to it runs every test."""
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "consts.py").write_text("LIMIT = 3\nNAMES = ['a']\n")
+    repo.git.add(A=True)
+    repo.index.commit("consts", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE, everywhere={"pkg/consts.py": {1, 2}}, complete=True)
+    assert test_impact.select_tests(graph, {"pkg/consts.py": [(1, 1)]}, source_root=str(root)).run_all == ["pkg/consts.py"]
+
+
+def test_import_time_constants_no_test_is_known_to_run_run_every_test(graph, tmp_path):
+    """A constant beside a helper no test runs, and an `__init__.py` of constants (a Package node):
+    both run at import, no coverage says who reads them -- a change runs every test. Beside code a
+    test runs, the file's tests are selected as before."""
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "limits.py").write_text("LIMIT = 3\n\n\ndef unused():\n    return LIMIT\n")
+    (root / "pkg" / "settings").mkdir()
+    (root / "pkg" / "settings" / "__init__.py").write_text("NAMES = ['a']\n")
+    repo.git.add(A=True)
+    repo.index.commit("consts", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE, complete=True,
+                                everywhere={"pkg/limits.py": {1, 4}, "pkg/settings/__init__.py": {1}, "pkg/lib.py": {1}})
+    def sel(path, line):
+        return test_impact.select_tests(graph, {path: [(line, line)]}, source_root=str(root))
+    assert sel("pkg/limits.py", 1).run_all == ["pkg/limits.py"]
+    assert sel("pkg/settings/__init__.py", 1).run_all == ["pkg/settings/__init__.py"]
+    lib = sel("pkg/lib.py", 1)
+    assert lib.run_all == [] and lib.tests  # code there that tests run: their tests
+
+
+def test_the_order_check_sees_a_file_loaded_lazily(graph, tmp_path):
+    """A constants-only module imported inside two tests: whichever runs first loads it, so its
+    coverage names one test. Two runs in different orders flag the file; a change to it then runs
+    every test, although a test covers it. Loaded by the tests of one file together: that file's."""
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "consts.py").write_text("NAMES = ['a']\n")
+    (root / "pkg" / "shared.py").write_text("SIZE = 2\n")
+    repo.git.add(A=True)
+    repo.index.commit("consts", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE, complete=True)
+    area, perim = "pkg/tests/test_lib.py::test_area", "pkg/tests/test_lib.py::TestShapes::test_perimeter"
+    other = "pkg/tests/test_other.py::test_x"
+    flagged = test_impact.mark_order_dependent(
+        graph, {area: {"pkg/consts.py": {1}, "pkg/shared.py": {1}}, perim: {}, other: {}},
+        {area: {}, perim: {"pkg/shared.py": {1}}, other: {"pkg/consts.py": {1}}})
+    consts, shared = test_impact.module_nodes(graph)["pkg/consts.py"], test_impact.module_nodes(graph)["pkg/shared.py"]
+    assert flagged == {"process": [consts], "scope": [shared]}
+    test_impact.ingest_coverage(graph, {area: {"pkg/consts.py": {1}, "pkg/shared.py": {1}}})
+    assert test_impact.select_tests(graph, {"pkg/consts.py": [(1, 1)]}, source_root=str(root)).run_all == ["pkg/consts.py"]
+    s = test_impact.select_tests(graph, {"pkg/shared.py": [(1, 1)]}, source_root=str(root))
+    assert s.run_all == [] and sorted(s.tests) == [perim, area]
+
+
+def test_a_commented_out_constant_selects_the_tests_of_its_functions(graph, tmp_path):
+    """`LIMIT = 3` run at import, beside functions tests run: commenting it out selects those tests
+    (they read it), not nothing and not every test."""
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "lib.py").write_text("LIMIT = 3\n" + LIB)
+    repo.git.add(A=True)
+    repo.index.commit("limit", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    cov = {rid: {"pkg/lib.py": {line + 1 for line in files.get("pkg/lib.py", ())}, **{
+        p: ls for p, ls in files.items() if p != "pkg/lib.py"}} for rid, files in COVERAGE.items()}
+    test_impact.ingest_coverage(graph, cov, everywhere={"pkg/lib.py": {1}}, complete=True)
+    (root / "pkg" / "lib.py").write_text("# LIMIT = 3\n" + LIB)
+    s = test_impact.select_tests(graph, {"pkg/lib.py": [(1, 1)]}, source_root=str(root))
+    assert s.run_all == [] and sorted(s.tests) == sorted(COVERAGE)
+
+
+def test_a_deleted_test_file_a_stale_list_names(graph, tmp_path):
+    """No Module for it (never collected, or resynced away), but the runner's list still names it:
+    nothing runs it, and it is reported as removed."""
+    root, repo = _ts_repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, TS_COVERAGE, source_root=str(root))
+    s = test_impact.select_tests(graph, {"src/check.ts": [(1, 3)]}, source_root=str(root),
+                                 test_list=["src/math.test.ts", "src/check.ts"])
+    assert "src/check.ts" not in s.tests and s.removed_tests == {"src/check.ts": []}
+
+
+def test_istanbul_counts_a_function_entered_without_statements():
+    """An empty function called: istanbul counts the call (`f`), no statement: still covered."""
+    data = {"/r/src/a.js": {"path": "/r/src/a.js", "statementMap": {},
+                            "fnMap": {"0": {"decl": {"start": {"line": 2, "column": 9}}, "loc": {
+                                "start": {"line": 2, "column": 0}, "end": {"line": 4, "column": 1}}}},
+                            "s": {}, "f": {"0": 1}}}
+    assert test_impact.istanbul_lines(data, test_impact._RepoPaths("/r")) == {"src/a.js": {2}}
+
+
+def test_a_commented_out_constant_beside_a_changed_function(graph, tmp_path):
+    """Commenting out `TABLE` (line 1) while editing `add` (line 3): the tests that only loaded
+    TABLE still run."""
+    root, repo = _ts_repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, TS_COVERAGE, source_root=str(root))
+    text = (root / "src" / "math.ts").read_text()
+    (root / "src" / "math.ts").write_text(text.replace("export const TABLE", "// export const TABLE").replace("a + b", "b + a"))
+    s = test_impact.select_tests(graph, {"src/math.ts": [(1, 1), (3, 3)]}, source_root=str(root))
+    assert sorted(s.tests) == ["src/math.test.ts", "src/table.test.ts"]

@@ -1159,7 +1159,7 @@ def coverage_collect(path, graph_name, dry_run, only, jobs, tests_from, since, p
                      password, ssl) -> None:
     """Run the whole test suite, each test's coverage recorded apart, and ingest it: for the job that
     runs the suite on the main branch, in the environment the tests run in. Runners come from
-    `.auryn/tests.toml`, else are detected (pytest, Go modules, Cargo workspaces). Records which tests
+    `.auryn/tests.toml`, else are detected (pytest, Go modules, Cargo workspaces, Jest, Vitest). Records which tests
     failed (they run again on every change until they pass) and marks every listed test.
 
     The graph remembers the commit its coverage is of: HEAD, after a whole-suite run (or a --tests
@@ -1209,7 +1209,7 @@ def coverage_collect(path, graph_name, dry_run, only, jobs, tests_from, since, p
     rep = test_impact.ingest_coverage(graph, res.coverage, failed=res.failed, everywhere=res.everywhere,
                                       complete=complete, project=project)
     # the coverage is HEAD's only if every test it ran is in the graph, and the graph is at HEAD
-    whole = not rep.unresolved
+    whole = not rep.unresolved and not res.skipped
     if complete:
         _advance_coverage_commit(graph, root, project, clean=clean and whole, head=started_at)
     elif since and not only:
