@@ -6,6 +6,7 @@ thing the daemon does differently from the embed daemon: it re-runs the ingest w
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 from dataclasses import dataclass
@@ -26,6 +27,7 @@ except ImportError:  # pragma: no cover
 def _home(tmp_path, monkeypatch):
     """Point every ~/.auryn path at a tmp dir and never let a test spawn a real daemon."""
     monkeypatch.setenv("AURYN_HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("AURYN_INGEST_DEPS", raising=False)  # a caller's own setting must not leak into payloads
     monkeypatch.setattr(daemon, "ensure_deepen_daemon", lambda: True)
     return tmp_path
 
@@ -278,6 +280,30 @@ def test_run_deepen_daemon_is_single_flight():
         held.close()
 
 
+@pytest.mark.skipif(fcntl is None, reason="POSIX fcntl required for the run-lock")
+def test_run_deepen_daemon_exits_when_a_second_daemon_takes_its_lock_path(monkeypatch, tmp_path):
+    """Regression: wiping AURYN_HOME under a live daemon deleted its lock file, so the next ingest
+    started a second daemon while the first kept draining the same queue. The first now exits at
+    its next poll and leaves the pidfile the second one wrote."""
+    monkeypatch.setattr(daemon, "_IDLE_GRACE_SECONDS", 999.0)  # would never idle-exit
+    monkeypatch.setattr(daemon, "_POLL_SECONDS", 0.01)
+    done = threading.Event()
+    threading.Thread(target=lambda: (daemon.run_deepen_daemon(), done.set()), daemon=True).start()
+    deadline = time.monotonic() + 3.0
+    while not deepen_pid_path().exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert deepen_pid_path().exists(), "daemon did not start"
+
+    # The second daemon's pidfile and lock file, each moved in whole (pidfile first, as the second
+    # daemon writes it before this one can notice the new lock).
+    (tmp_path / "second.pid").write_text("4242")
+    (tmp_path / "second.lock").write_text("")
+    (tmp_path / "second.pid").replace(deepen_pid_path())
+    (tmp_path / "second.lock").replace(deepen_lock_path())
+    assert done.wait(timeout=3.0), "daemon kept running after its lock file was replaced"
+    assert deepen_pid_path().read_text() == "4242"
+
+
 def test_repos_sharing_a_graph_keep_separate_requests(tmp_path):
     # MCP can index several repos into ONE graph; each must keep its own pending deep request so one
     # doesn't overwrite another's (coalescing is per (graph, project), not per graph).
@@ -348,3 +374,93 @@ def test_process_request_replays_with_the_carried_embed_mode(monkeypatch, tmp_pa
     req.write_text(json.dumps({"graph": "g-emb", "local_dir": str(tmp_path), "project_name": "proj", "embed": "off"}))
     daemon._process_request(req, client=_FakeClient(), attempts={})
     assert seen["embed"] == "off"
+
+
+@pytest.mark.parametrize("daemon_value", [None, "0"])
+def test_process_request_replays_with_the_carried_dep_setting(monkeypatch, tmp_path, daemon_value):
+    # `auryn ingest --include-deps` sets AURYN_INGEST_DEPS=1 in the producer. A daemon started earlier
+    # without it (or with the opposite setting) must still replay THIS request with deps on, then put its
+    # own value back so the next request isn't affected.
+    from auryn.core import dep_policy
+
+    seen = {}
+
+    def _fake_ingest(writer, path, **kw):
+        seen["deps"] = os.environ.get(dep_policy.ENV)
+        return _Report(languages=[_Lang("inline")])
+
+    monkeypatch.setattr(ingest_mod, "ingest_directory", _fake_ingest)
+    monkeypatch.setenv(dep_policy.ENV, "1")
+    daemon.request_deepen("g-deps", str(tmp_path), "proj")      # the producer's env has deps on
+    if daemon_value is None:
+        monkeypatch.delenv(dep_policy.ENV)                      # the daemon's env lacks it...
+    else:
+        monkeypatch.setenv(dep_policy.ENV, daemon_value)        # ...or has the other setting
+
+    daemon._process_request(daemon._request_path("g-deps", "proj"), client=_FakeClient(), attempts={})
+    assert seen["deps"] == "1"
+    assert os.environ.get(dep_policy.ENV) == daemon_value       # the daemon's own value is restored
+
+
+@pytest.mark.parametrize("daemon_value", ["1", "0"])
+def test_process_request_without_a_carried_dep_setting_drops_the_daemons_own(monkeypatch, tmp_path, daemon_value):
+    # The daemon inherits the env of the ingest that spawned it. A daemon spawned by an `--include-deps`
+    # ingest (AURYN_INGEST_DEPS=1) must not replay a LATER plain ingest -- which set no override, so the
+    # config default applies -- with deps on; and its own value is back afterwards.
+    from auryn.core import dep_policy
+
+    seen = {}
+
+    def _fake_ingest(writer, path, **kw):
+        seen["deps"] = os.environ.get(dep_policy.ENV, "unset")
+        return _Report(languages=[_Lang("inline")])
+
+    monkeypatch.setattr(ingest_mod, "ingest_directory", _fake_ingest)
+    daemon.request_deepen("g-deps", str(tmp_path), "proj")      # the producer set no override
+    monkeypatch.setenv(dep_policy.ENV, daemon_value)            # ...the daemon's env has one
+
+    daemon._process_request(daemon._request_path("g-deps", "proj"), client=_FakeClient(), attempts={})
+    assert seen["deps"] == "unset"
+    assert os.environ.get(dep_policy.ENV) == daemon_value
+
+
+def test_stop_deepen_daemon_leaves_the_pidfile_of_a_replacement_daemon(monkeypatch):
+    """Regression: a daemon started while the stopper waited for the old one to exit had its
+    pidfile removed by the stopper, so the next `auryn stop` couldn't find it."""
+    deepen_pid_path().parent.mkdir(parents=True, exist_ok=True)
+    deepen_pid_path().write_text("4242")
+    alive = {4242: True, 4343: True}
+    monkeypatch.setattr(daemon, "_pid_alive", lambda pid: alive.get(pid, False))
+
+    def kill(pid, sig):  # the old daemon exits; a new one starts and writes its own pid
+        alive[pid] = False
+        deepen_pid_path().write_text("4343")
+
+    monkeypatch.setattr(daemon.os, "kill", kill)
+    assert daemon.stop_deepen_daemon() is True
+    assert deepen_pid_path().read_text() == "4343"
+
+
+def test_a_deep_pass_dropped_after_stop_does_not_restart_falkordb(monkeypatch):
+    """Copilot #824: a request that outlives `auryn stop`'s wait and then fails must not record the
+    drop, since recording connects through ensure_server and would start FalkorDB again."""
+    connects = []
+    monkeypatch.setattr(daemon, "_connect", lambda: connects.append(1))
+    monkeypatch.setitem(daemon._STOP, "flag", True)
+    exc = daemon.DeepPassFailed("g", type("R", (), {"languages": []})(), [])
+    daemon._record_dropped("g", exc)
+    assert connects == []
+
+
+def test_a_request_finishing_after_stop_starts_no_embed_daemon(monkeypatch, tmp_path):
+    """Copilot/CodeRabbit #824: a deepen request that outlives `auryn stop` must not spawn a fresh
+    embed daemon through the embed tail; the next sync embeds the delta."""
+    embeds = []
+    monkeypatch.setattr(ingest_mod, "ingest_directory", lambda *a, **k: _Report(languages=[_Lang("inline")]))
+    monkeypatch.setattr(ingest_mod, "embed_after_ingest", lambda *a, **k: embeds.append(1))
+    monkeypatch.setitem(daemon._STOP, "flag", True)
+    deepen_requests_dir().mkdir(parents=True, exist_ok=True)
+    req = daemon._request_path("g-stop", "proj")
+    req.write_text(json.dumps({"graph": "g-stop", "local_dir": str(tmp_path), "project_name": "proj"}))
+    daemon._process_request(req, client=_FakeClient(), attempts={})
+    assert embeds == []

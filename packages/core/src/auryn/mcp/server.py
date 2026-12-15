@@ -414,7 +414,9 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
             # forced inline for the same reason) -> deepen inline rather than queue a job it can't reach.
             _deep = "inline" if deep == "async" and embed == "inline" else deep
             try:
-                report = ingest.ingest_directory(GraphWriter(g), path, project_name=project_name, deep=_deep, embed=embed)
+                writer = GraphWriter(g)
+                report = ingest.ingest_directory(writer, path, project_name=project_name, deep=_deep, embed=embed,
+                                                 defer_embed=True)
             finally:
                 if _deep == "background":
                     # That pass still writes the subgraph after this call has answered: a thread
@@ -424,6 +426,9 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
                         if thread not in others:
                             turn.callback(thread.join)
                     threading.Thread(target=turn.pop_all().close, name="unlock-after-deep", daemon=True).start()
+        # Lock released (or handed to the unlock-after-deep thread) -> the vector pass, which can be slow
+        # inline on an ad-hoc --host, no longer blocks this repo's queued resyncs.
+        ingest.embed_after_ingest(writer, _deep, embed)
         # Shared with the CLI (lifecycle.wire_trigger) so the MCP can't skip the registry/hook
         # setup the CLI does -- honours the install-time [resync].trigger choice.
         resync = lifecycle.wire_trigger(str(resolve_project_root(path)), gname, project_name)
@@ -444,7 +449,7 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         # Parity with the CLI: wire the resync trigger onto a local checkout when the URI is one;
         # a remote clone-to-cache has no working tree to attach hooks/watcher to.
         local_dir = str(resolve_project_root(repo_uri)) if hooks.is_git_repo(repo_uri) else None
-        resync = lifecycle.wire_trigger(local_dir, gname, project_name)
+        resync = lifecycle.wire_trigger(local_dir, gname, report.project_name)  # the name the graph holds
         return {"graph": gname, "resync": resync, **report.to_dict()}
 
     # -- lookup --------------------------------------------------------------------
@@ -454,8 +459,18 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         name: str, kind: str | None = None, limit: int = 20, include_tests: bool = False,
         budget: int = compact.DEFAULT_BUDGET, format: str | None = None, graph: str | None = None,
     ) -> Any:
-        """Find symbols by name (substring; exact names first), optionally by `kind` (Function, Method, Class, ...). Text: `L<line>  name(signature)` under each file; `format="json"` adds ids and line ranges. For meaning, use search_code."""
+        """Find symbols by name (substring; exact names first), optionally by `kind` (Function, Method, Class, ..., any case). Text: `L<line>  name(signature)` under each file; `format="json"` adds ids and line ranges. For meaning, use search_code."""
         g, gname = _read_graph(graph)
+        if kind is not None:
+            resolved = gq.resolve_kind(g, kind)
+            if resolved is None:  # a kind this graph holds no nodes of (or a system label): say which it has
+                kinds = gq.node_kinds(g)
+                hint = (f"no node kind {kind!r} in this graph -- its kinds: {', '.join(kinds)}" if kinds
+                        else f"no node kind {kind!r}: this graph holds no nodes yet")
+                if _check_format(format):
+                    return _json({"graph": gname, "name": name, "kind": kind, "results": [], "hint": hint})
+                return hint
+            kind = resolved
         if _check_format(format):
             results, capped = gq.locate_nodes(g, kind, name, limit, include_tests=include_tests)
             hint = {"hint": gq.LOCATE_CAPPED_HINT} if capped else {}
@@ -584,7 +599,7 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         limit: int = gq.DEFAULT_TRAVERSAL_LIMIT,
         graph: str | None = None,
     ) -> dict[str, Any]:
-        """The SET of nodes connected to ONE node (id or name) -- the general traversal that covers callers/callees, subtypes/supertypes and change-impact. `direction`: "in" = nodes pointing AT it (callers, subtypes, what-breaks-if-it-changes); "out" = nodes it points at (callees, supertypes). `edge_types` blank = ANY edge; ["CALLS"] = calls, ["EXTENDS","IMPLEMENTS"] = type hierarchy. Raise `max_depth` for TRANSITIVE (e.g. all subtypes). Returns minimal records -- hydrate ids with get_entities."""
+        """The SET of nodes connected to ONE node (id or name) -- the general traversal that covers callers/callees, subtypes/supertypes and change-impact. `direction`: "in" = nodes pointing AT it (callers, subtypes, what-breaks-if-it-changes); "out" = nodes it points at (callees, supertypes). `edge_types` blank = ANY edge; ["CALLS"] = calls (direction "in" also counts calls made through an interface/base method it implements, marked via_dispatch), ["EXTENDS","IMPLEMENTS"] = type hierarchy. Raise `max_depth` for TRANSITIVE (e.g. all subtypes). Returns minimal records -- hydrate ids with get_entities."""
         g, gname = _read_graph(graph)
         deepening = _fast_projects(g)  # snapshot before the traversal (see _attach_deepening)
         node_id, ambiguous = _node_ref(g, gname, node_id, prefer_callable=False)
@@ -608,25 +623,31 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         diff: str | None = None,
         max_depth: int = 4,
         graph: str | None = None,
+        limit: int = 500,
+        offset: int = 0,
         tests_per_symbol: int = 20,
     ) -> dict[str, Any]:
-        """Blast radius of a whole diff: a git range (`base`/`head`), raw `diff` text, or (omit all) the uncommitted changes. Returns changed symbols, callers, endpoints and tests reached. Measured covering tests are capped at `tests_per_symbol` ids per symbol (0 = every id)."""
+        """Blast radius of a whole diff: a git range (`base`/`head`), raw `diff` text, or (omit all) the uncommitted changes. Returns changed symbols, callers, endpoints and tests reached. Only `+`/`-` lines count; a path may carry the repo's folder in front. The totals, endpoints, tests and cross-service consumers cover the whole blast radius; the `affected` list comes `limit` at a time (0 = all): when `next_offset` is set, call again with offset=next_offset. Measured covering tests are capped at `tests_per_symbol` ids per symbol (0 = every id)."""
         from auryn.core import impact as impact_mod
 
+        gq.check_page(limit, offset)  # before any early return: an empty diff refuses a bad page too
         g, gname = _read_graph(graph)
+        repo = None
         if diff is None:
             repo = str(resolve_project_root())
             try:
+                repo = impact_mod.git_toplevel(repo)  # git_diff's paths are relative to the top
                 diff = impact_mod.git_diff(repo, base, head)
             except Exception as e:
                 return {"graph": gname, "error": f"couldn't compute git diff in {repo}: {type(e).__name__}: {e}"}
         changed, _deleted = impact_mod.parse_unified_diff(diff)
         if not changed:
             return {"graph": gname, "base": base, "head": head,
-                    "changed_symbols": [], "impact": {"total_affected": 0},
+                    "changed_symbols": [], "impact": impact_mod._empty_impact(),
+                    "offset": offset, "next_offset": None, "truncated": False,
                     "hint": "empty diff -- nothing changed in the given range."}
         # a function the whole suite runs is covered by every test: cap the ids, keep the counts
-        report = impact_mod.impact_of_diff(g, changed, max_depth=max_depth)
+        report = impact_mod.impact_of_diff(g, changed, max_depth=max_depth, limit=limit, offset=offset, repo=repo)
         if tests_per_symbol > 0:
             report = impact_mod.cap_measured_tests(report, per_symbol=tests_per_symbol)
         return {"graph": gname, "base": base, "head": head, **report}
@@ -698,11 +719,12 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
     # -- escape hatch --------------------------------------------------------------
 
     @tool(read_only, "read")
-    def run_cypher(query: str, graph: str | None = None) -> dict[str, Any]:
-        """Run any READ-ONLY Cypher query; returns {nodes, edges} plus `columns`/`rows`. Call `get_schema` first."""
+    def run_cypher(query: str, graph: str | None = None, limit: int = gq.DEFAULT_ALL_LIMIT,
+                   offset: int = 0) -> dict[str, Any]:
+        """Run any READ-ONLY Cypher query; returns {nodes, edges} plus `columns`/`rows`. Call `get_schema` first. Results come `limit` rows at a time (0 = all); when `next_offset` is set, call again with offset=next_offset for the rest (add ORDER BY so the order holds between calls)."""
         g, gname = _read_graph(graph)
         # lean graph-view nodes so `MATCH (c:GitCommit) RETURN c` can't flood the window with
         # commit messages / changed_files; the tabular `rows` are already lean.
-        return {"graph": gname, **gq.run_read_query(g, query, lean=True)}
+        return {"graph": gname, **gq.run_read_query(g, query, limit, lean=True, offset=offset)}
 
     return server

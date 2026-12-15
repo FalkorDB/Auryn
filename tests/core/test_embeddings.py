@@ -6,6 +6,7 @@ so only the vector-shaping/plumbing logic is exercised.
 from __future__ import annotations
 
 from auryn.core.embeddings import build_document, get_embedder, known_dim
+from auryn.core.embeddings import embedder as embedder_mod
 from auryn.core.embeddings.documents import MAX_CHARS, is_embeddable
 from auryn.core.embeddings.embedder import DEFAULT_LOCAL_DIM, DEFAULT_LOCAL_MODEL, FastEmbedEmbedder
 
@@ -37,11 +38,29 @@ def test_known_dim_static_table():
     assert known_dim("BAAI/bge-small-en-v1.5") == 384
 
 
+def test_model_size_lookup_ignores_case_as_fastembed_does(monkeypatch):
+    """fastembed accepts `baai/bge-base-en-v1.5`; the size lookup must too, in the static table and
+    in the registry, or the worker's first dimension read fails before any vector is computed."""
+    assert FastEmbedEmbedder("baai/bge-base-en-v1.5").dim == 768
+    assert known_dim("baai/bge-small-en-v1.5") == known_dim("BAAI/bge-small-en-v1.5") == 384
+
+    class _FakeTextEmbedding:
+        @staticmethod
+        def list_supported_models():
+            return [{"model": "BAAI/bge-large-en-v1.5", "dim": 1024}]
+
+    class _FakeFastembed:
+        TextEmbedding = _FakeTextEmbedding
+
+    import auryn.core.plugins as plugins
+
+    monkeypatch.setattr(plugins, "ensure_importable", lambda *a, **k: _FakeFastembed)
+    assert known_dim("baai/bge-large-en-v1.5") == known_dim("BAAI/bge-large-en-v1.5") == 1024
+
+
 def test_fastembed_size_of_a_model_outside_the_table_is_looked_up(monkeypatch):
     """Regression: any model outside the static table was given 768 dimensions, so
     AURYN_EMBED_MODEL=BAAI/bge-large-en-v1.5 (1024) built an index none of its vectors fit."""
-    import auryn.core.embeddings.embedder as embedder_mod
-
     looked_up = []
     monkeypatch.setattr(embedder_mod, "known_dim", lambda model_id, **_k: looked_up.append(model_id) or 1024)
     emb = FastEmbedEmbedder("BAAI/bge-large-en-v1.5")

@@ -226,10 +226,22 @@ def mcp_serve(
     This is what Claude Code launches after `auryn install`; the graph defaults to one per
     repository (derived from CLAUDE_PROJECT_DIR), and for the local backend the FalkorDB daemon
     is started on demand. See auryn/mcp/server.py for the tool set."""
+    import contextlib
+    import threading
+
+    from auryn.core import lifecycle
     from auryn.core.project import default_graph_name, resolve_project_root
     from auryn.core.session_hook import graph_name_for
     from auryn.mcp.server import create_server
 
+    def refresh_hooks() -> None:
+        with contextlib.suppress(Exception):  # best effort: it must never take the server down
+            lifecycle.refresh_resync_hooks()
+
+    # This interpreter may be new (an upgraded `uvx` pin, a recreated venv): re-point the resync
+    # hooks of registered repos at it. Off the startup path (a git call or two per repo), and not a
+    # daemon thread, so a server that exits at once still finishes the hook files it started.
+    threading.Thread(target=refresh_hooks, name="refresh-resync-hooks").start()
     config = _resolve_connection(host, port, username, password, ssl)
     # The repo's registered graph first: a linked worktree (or a subdirectory) of an indexed repo
     # uses the graph its main checkout was indexed into, and a custom --graph-name ingest is found.
@@ -378,6 +390,9 @@ def _graph_of(folder) -> str:
 @click.option("--graph-name", default=None, help="Graph to resolve against. Default: the graph of that repository.")
 @click.option("--max-depth", default=4, type=int, show_default=True, help="Max reverse-dependency hops.")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Emit the raw JSON report (for a PR bot).")
+@click.option("--limit", default=500, type=click.IntRange(min=0), show_default=True,
+              help="Affected nodes to list (0 = all). The totals, endpoints, tests and --fail-on always cover the whole blast radius.")
+@click.option("--offset", default=0, type=click.IntRange(min=0), help="List affected nodes from this one on (the report's next_offset).")
 @click.option("--fail-on", type=click.Choice(["none", "any", "cross-service", "endpoint"]), default="none",
               show_default=True, help="Exit non-zero when the blast radius trips this (CI merge gate).")
 @click.option("--host", default=None, help="FalkorDB host. Default: the configured backend (local starts on demand).")
@@ -385,7 +400,7 @@ def _graph_of(folder) -> str:
 @click.option("--username", default=None, help="FalkorDB username, if auth is enabled.")
 @click.option("--password", default=None, help="FalkorDB password, if auth is enabled.")
 @click.option("--ssl", is_flag=True, default=False, help="Connect to FalkorDB over TLS.")
-def impact(base, head, staged, path, graph_name, max_depth, as_json, fail_on,
+def impact(base, head, staged, path, graph_name, max_depth, as_json, limit, offset, fail_on,
            host, port, username, password, ssl) -> None:
     """"What will this change break?" -- the blast radius of a diff. Diffs the working tree (or a
     git range via --base/--head, or --staged), maps changed lines to graph symbols, and reports
@@ -431,7 +446,8 @@ def impact(base, head, staged, path, graph_name, max_depth, as_json, fail_on,
         raise click.ClickException(
             f"{root} isn't indexed (no graph {graph_name!r}). Index it first: auryn ingest dir {root}")
     graph = client.select_graph(graph_name)
-    report = impact_mod.impact_of_diff(graph, changed, max_depth=max_depth)
+    report = impact_mod.impact_of_diff(graph, changed, max_depth=max_depth, limit=limit, offset=offset,
+                                       repo=str(root))
 
     if as_json:
         click.echo(_json.dumps(report, indent=2))
@@ -445,6 +461,10 @@ def impact(base, head, staged, path, graph_name, max_depth, as_json, fail_on,
         or (fail_on == "endpoint" and imp.get("api_endpoints_reached"))
     )
     if trip:
+        raise SystemExit(2)
+    if fail_on != "none" and report.get("server_capped"):  # a gate can't pass on a partial blast radius
+        click.echo("--fail-on: the server's result cap cut the impact reads, so the blast radius is "
+                   "incomplete -- failing rather than passing on it.", err=True)
         raise SystemExit(2)
 
 
@@ -573,9 +593,18 @@ def serve(port: int | None, db_path: str | None) -> None:
 
 @cli.command("stop")
 def stop() -> None:
-    """Stop the local bundled FalkorDB daemon if it's running (no-op for a remote backend)."""
-    from auryn.core.server_manager import stop_server
+    """Stop the background deepen and embed daemons, then the local bundled FalkorDB if it's running.
 
+    The daemons stop with either backend; FalkorDB only when it is the local one. They stop first
+    because they reconnect through ensure_server(), so one left running would start the local
+    FalkorDB again for its next queued request."""
+    from auryn.core.server_manager import stop_background_daemons, stop_server
+
+    for name, exited in stop_background_daemons():
+        click.echo(
+            f"Stopped the background {name} daemon." if exited
+            else f"Asked the background {name} daemon to stop; it exits after its current request."
+        )
     click.echo("Stopped the local FalkorDB." if stop_server() else "No local FalkorDB running.")
 
 
@@ -1537,17 +1566,23 @@ def stats(since, graph, group_by, as_json) -> None:
 @click.option("--graph", "graph_opt", default=None, help="Forget by graph name instead of a path.")
 @click.option("--project", default=None, help="In a shared multi-repo graph, the project to forget.")
 @_conn_options
+@click.option("--keep-registration", is_flag=True, default=False,
+              help="Delete the graph data but keep the repo's registration (graph name, project name, "
+                   "trigger, filters, disabled hooks) and resync hooks, so `auryn sync` rebuilds it as it was.")
 @click.option("--yes", is_flag=True, default=False, help="Skip the confirmation prompt.")
 @click.option("--dry-run", is_flag=True, default=False, help="Show what would be deleted, then stop.")
-def forget(path, graph_opt, project, host, port, username, password, ssl, yes, dry_run) -> None:
+def forget(path, graph_opt, project, host, port, username, password, ssl, keep_registration, yes, dry_run) -> None:
     """Delete an ingested repo from the graph -- the counter to `ingest`.
 
     Targets the repo at PATH (default: the current directory), or a graph by --graph. A
     dedicated graph (the default one-graph-per-repo) is dropped wholesale; in a shared graph,
     pass --project to remove just that repo's subgraph (inbound cross-repo edges are cleaned up
-    too). Your files are never touched."""
+    too, and so are the placeholders, routes and seams only it used). Pass --keep-registration to
+    drop the graph data while preserving the repo's saved registration (graph name, project name,
+    trigger, filters, disabled hooks): `auryn sync PATH` then rebuilds it into the same graph and
+    project (e.g. after a schema upgrade). Your files are never touched."""
     from auryn.core import lifecycle
-    from auryn.core.app_config import get_repo, unregister_repo
+    from auryn.core.app_config import get_repo, registered_project_name, unregister_repo
     from auryn.core.project import default_graph_name, pinned_graph, resolve_project_root
 
     client = connect_client(_resolve_connection(host, port, username, password, ssl))
@@ -1565,7 +1600,7 @@ def forget(path, graph_opt, project, host, port, username, password, ssl, yes, d
         if reg and reg.graph_name:
             graph_name = reg.graph_name
             if project is None:
-                project = reg.project_name or root.name
+                project = registered_project_name(reg)
         else:
             graph_name = default_graph_name(root)
     try:
@@ -1581,39 +1616,84 @@ def forget(path, graph_opt, project, host, port, username, password, ssl, yes, d
     if not yes and not click.confirm("Proceed?", default=False):
         click.echo("Aborted.")
         return
-    local_dir = _unhook_repo(path, graph_opt, project, plan.graph_name)
+    kept: list[str] = []
+    if keep_registration:  # the registrations and their hooks stay, so `sync` rebuilds them as they were
+        from auryn.core.app_config import get_repo as _get_repo
+
+        local_dirs, kept = [], [d for d in _target_dirs(path, graph_opt, plan) if _get_repo(d)]
+    else:
+        local_dirs = _unhook_repo(path, graph_opt, plan)
     try:
-        lifecycle.execute_forget(client, plan)
+        lifecycle.execute_forget(client, plan, source_roots=_forgotten_roots(local_dirs or kept, plan))
     except Exception:
-        if local_dir:  # still registered, but no longer resynced on commit
-            click.echo(f"The resync hooks of {local_dir} are already removed -- run `auryn forget` again "
+        from auryn.core import hooks
+
+        for local_dir in local_dirs:  # still registered; resynced on commit only through hooks a sibling still runs
+            state = ("kept, since another registered worktree still runs them"
+                     if hooks.is_installed(local_dir) else "already removed")
+            click.echo(f"The resync hooks of {local_dir} are {state} -- run `auryn forget` again "
                        "to finish.", err=True)
         raise
-    if local_dir:
+    for local_dir in local_dirs:
         unregister_repo(local_dir)
     click.echo(f"Forgot {target}.")
+    if keep_registration:
+        for k in kept:
+            click.echo(f"Kept the registration of {k}: `auryn sync {k}` rebuilds it into the same "
+                       "graph and project.")
+        if not kept:
+            click.echo("(no registered repo maps there, so there was no registration to keep)")
 
 
-def _unhook_repo(path, graph_opt, project, graph_name) -> str | None:
-    """Take a repo's resync block out of its git hooks ahead of `forget`'s delete, and return its
-    folder, whose registry entry goes once the delete is done (None when no repo maps there). A
-    hook we can't clean stops `forget` here, with nothing deleted, so running it again retries."""
-    from auryn.core import app_config, hooks
+def _target_dirs(path, graph_opt, plan) -> list[str]:
+    """The registered folders `forget` targets: PATH's own, or forgetting by --graph, every entry
+    that maps to the forgotten project. An entry stores no project name when it is the folder's
+    own, so the match is on the name the graph holds (`registered_project_name`), not on the
+    stored field -- which is empty for a repo indexed without `--project-name` and for every repo
+    the MCP index tools register. Such an entry would stay, and its hook or watcher re-ingest the
+    repo on the next commit or save."""
+    from auryn.core import app_config
     from auryn.core.project import resolve_project_root
 
     if not graph_opt:
-        local_dir = str(resolve_project_root(path))
-    else:  # forgot by --graph: find the registry entry that maps there
-        match = next((r for r in app_config.load_config().repos
-                      if r.graph_name == graph_name and (project is None or r.project_name == project)), None)
-        local_dir = match.local_dir if match else None
-    if local_dir:
+        return [str(resolve_project_root(path))]
+    return [r.local_dir for r in app_config.load_config().repos
+            if r.graph_name == plan.graph_name
+            and (plan.mode == "drop_graph" or app_config.registered_project_name(r) == plan.project_name)]
+
+
+def _forgotten_roots(local_dirs, plan) -> list[str]:
+    """The checkout folders that are the forgotten project's own source: only a folder registered
+    to that very project. `forget /path/A --project B` must not hand A's folder to the post hooks,
+    which would drop A's declarations; an unknown folder leaves its declarations behind instead."""
+    from auryn.core import app_config
+
+    if plan.mode == "drop_graph":
+        return list(local_dirs)
+    roots = []
+    for d in local_dirs:
+        reg = app_config.get_repo(d)
+        if reg is not None and app_config.registered_project_name(reg) == plan.project_name:
+            roots.append(d)
+    return roots
+
+
+def _unhook_repo(path, graph_opt, plan) -> list[str]:
+    """Take a repo's resync block out of its git hooks ahead of `forget`'s delete, and return its
+    folders, whose registry entries go once the delete is done (empty when no repo maps there). A
+    hook we can't clean stops `forget` here, with nothing deleted, so running it again retries.
+    Hooks that another registered worktree of the repo still runs stay (see
+    lifecycle.unwire_commit_hooks)."""
+    from auryn.core import lifecycle
+
+    local_dirs = _target_dirs(path, graph_opt, plan)
+    for local_dir in local_dirs:
         try:
-            hooks.uninstall(local_dir)
+            lifecycle.unwire_commit_hooks(local_dir, leaving=set(local_dirs) - {local_dir})
         except (OSError, ValueError) as e:  # a hook we may not write, or a stray marker
             raise click.ClickException(f"Could not remove the resync hooks from {local_dir} ({e}). Nothing was "
                                        "deleted: fix that, then run `auryn forget` again.") from e
-    return local_dir
+    return local_dirs
 
 
 @cli.command("sync")
@@ -1621,16 +1701,34 @@ def _unhook_repo(path, graph_opt, project, graph_name) -> str | None:
 @_conn_options
 @click.option("--deep", type=click.Choice(["off", "inline", "background"]), default="off",
               help="Deep pass (default: off = fast incremental, the freshness path).")
-def sync(path, host, port, username, password, ssl, deep) -> None:
+@click.option("--if-registered", is_flag=True, default=False,
+              help="Resync only what is registered with the commit trigger at PATH or inside its "
+                   "work tree, if anything. What the git hooks run.")
+def sync(path, host, port, username, password, ssl, deep, if_registered) -> None:
     """Resync a repo's graph incrementally — the target of the commit hook / save watcher, and
     runnable by hand. Re-ingests the working directory; only the change's blast radius is touched."""
     import dataclasses
 
     from auryn.core.app_config import get_repo
-    from auryn.core.ingest import ingest_directory
+    from auryn.core.ingest import embed_after_ingest, ingest_directory
     from auryn.core.project import repo_graph_name, resolve_project_root
     from auryn.core.sync_lock import sync_lock
 
+    if if_registered:  # the git hooks' form, run in whichever linked worktree committed
+        from auryn.core.lifecycle import commit_resync_targets
+
+        failed = []
+        for target in commit_resync_targets(resolve_project_root(path)):
+            try:  # one target failing (its folder gone, a language erroring) doesn't skip the rest
+                sync.callback(target, host, port, username, password, ssl, deep, if_registered=False)
+            except (Exception, SystemExit) as e:  # noqa: BLE001 -- reported below, after every target ran
+                if isinstance(e, SystemExit) and not e.code:
+                    continue
+                click.echo(f"Resync of {target} failed: {e}", err=True)
+                failed.append(target)
+        if failed:
+            raise SystemExit(1)
+        return
     _migrate_schema_if_stale(host, port, username, password, ssl)  # #851: one-time notice across a schema upgrade
     root = resolve_project_root(path)
     # One sync per repo at a time: the git hooks fire a burst of these (a rebase starts one per
@@ -1647,13 +1745,17 @@ def sync(path, host, port, username, password, ssl, deep) -> None:
         project = reg.project_name if reg else None
         config = dataclasses.replace(_resolve_connection(host, port, username, password, ssl), graph_name=graph)
         # An explicit --host is an ad-hoc connection the background daemon (which reconnects via
-        # the configured backend) might not match, so embed inline there; otherwise let it
-        # resolve to the default (background). The context manager holds the lock for any `--deep
-        # background` writers (as a finally would) and collects which failed, so a failed background
-        # pass is surfaced like an inline one (#857).
+        # the configured backend) might not match, so embed inline there; otherwise let it resolve to
+        # the default (background). The vector pass is DEFERRED past the lock (defer_embed ->
+        # embed_after_ingest below) so a slow inline embed can't block a queued resync. The context
+        # manager holds the lock for any `--deep background` writers (as a finally would) and collects
+        # which failed, so a failed background pass is surfaced like an inline one (#857).
+        embed = "inline" if host else None
+        writer = GraphWriter(connect(config))
         with _surfaced_background_deep() as bg:
-            report = ingest_directory(GraphWriter(connect(config)), str(root), project_name=project,
-                                      deep=deep, auto_install=False, embed=("inline" if host else None))
+            report = ingest_directory(writer, str(root), project_name=project, deep=deep,
+                                      auto_install=False, embed=embed, defer_embed=True)
+    embed_after_ingest(writer, deep, embed)  # lock released -> the vector pass is off the critical path
     if _echo_ingest_report(report, background_failures=bg["failed"]):
         raise SystemExit(1)  # a language or its deep pass failed -> signal it, don't exit 0 (#857, #975)
 
@@ -1695,6 +1797,7 @@ def _wire_trigger(local_dir, graph_name: str, project_name: str | None, trigger:
     wrapper over `lifecycle.wire_trigger` so the CLI and the MCP index tools share ONE
     implementation -- the MCP can't drift from the CLI (e.g. silently skip hook installation)."""
     from auryn.core import lifecycle
+    from auryn.core.home import resync_log_path
 
     status = lifecycle.wire_trigger(local_dir, graph_name, project_name, trigger, filters=filters)
     if not status["registered"]:
@@ -1702,7 +1805,7 @@ def _wire_trigger(local_dir, graph_name: str, project_name: str | None, trigger:
         return
     if status["trigger"] == "commit":
         if status.get("hooks_installed"):
-            click.echo("Resync on commit: git hooks installed.")
+            click.echo(f"Resync on commit: git hooks installed (a failed resync is logged to {resync_log_path()}).")
         else:
             click.echo(f"({status.get('note', 'commit hook skipped')})")
     elif status["trigger"] == "save":
@@ -2070,18 +2173,22 @@ def ingest_dir(ctx: click.Context, path: str, project_name: str | None, solution
         # (core/sync_lock.py) -- e.g. a deep re-ingest while a commit hook fires.
         # The context manager holds the lock for `--deep background` writers, as `sync` does, and
         # collects any that failed so a failed background pass is surfaced like an inline one (#857).
+        eff_deep = _effective_deep(deep, ctx.obj.get("host"))
+        embed = "inline" if ctx.obj.get("host") else None
         with sync_lock(resolve_project_root(path), queue_one=False), _surfaced_background_deep() as bg:
             report = ingest.ingest_directory(
                 writer, path, project_name=project_name, solution_name=solution_name,
-                deep=_effective_deep(deep, ctx.obj.get("host")),
+                deep=eff_deep,
                 # Explicit --host is an ad-hoc connection the background daemon may not match -> inline.
-                embed=("inline" if ctx.obj.get("host") else None),
+                # The vector pass runs after the lock is released (embed_after_ingest below).
+                embed=embed, defer_embed=True,
                 include_dirs=include_dirs, exclude_dirs=exclude_dirs,
                 include_suffixes=include_suffixes, exclude_suffixes=exclude_suffixes,
                 enrichment_only=only_hooks, enrichment_skip=skip_hooks,
             )
     except ValueError as e:  # missing path / not a directory -- a clean CLI error, not a traceback
         raise click.ClickException(str(e)) from e
+    ingest.embed_after_ingest(writer, eff_deep, embed)  # lock released -> off the critical path
     failed = _echo_ingest_report(report, background_failures=bg["failed"])
     _wire_trigger(str(resolve_project_root(path)), graph, project_name, trigger or load_config().resync_trigger,
                   filters=dict(include_dirs=include_dirs, exclude_dirs=exclude_dirs,
@@ -2169,7 +2276,10 @@ def ingest_repo(
         raise click.ClickException(str(e)) from e
     failed = _echo_ingest_report(report, background_failures=bg["failed"])
     local_dir = str(resolve_project_root(repo_uri)) if hooks.is_git_repo(repo_uri) else None
-    _wire_trigger(local_dir, graph, project_name, trigger or load_config().resync_trigger, filters=_filters)
+    # The project name the graph holds (derived from REPO_URI when none was given), so sync and
+    # forget find the same project.
+    _wire_trigger(local_dir, graph, report.project_name, trigger or load_config().resync_trigger,
+                  filters=_filters)
     if failed:
         raise SystemExit(1)  # a language or its deep pass failed -> signal it (#857, #975)
 

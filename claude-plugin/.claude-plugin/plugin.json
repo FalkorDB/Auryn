@@ -1,6 +1,6 @@
 {
   "name": "auryn",
-  "version": "1.1.1",
+  "version": "1.2.1",
   "description": "Code graph for Claude Code. Indexes your repository into a FalkorDB code graph and answers structural questions (where is X defined, who calls it, what breaks if it changes, how an endpoint runs end to end) in a few tool calls instead of grep and file reads.",
   "author": {
     "name": "FalkorDB",

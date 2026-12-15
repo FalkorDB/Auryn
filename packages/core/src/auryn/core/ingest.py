@@ -293,6 +293,7 @@ def ingest_directory(
     auto_install: bool | None = None,
     deep: str = "async",
     embed: str | None = None,
+    defer_embed: bool = False,
     include_dirs: tuple[str, ...] = (),
     exclude_dirs: tuple[str, ...] = (),
     include_suffixes: tuple[str, ...] = (),
@@ -309,7 +310,13 @@ def ingest_directory(
     hash of each file's bytes and the whole tree by a hash over all files (standing in
     for a commit sha), so re-ingesting an unchanged directory is a no-op and a changed
     file produces a precise delta. Raises ValueError if `path` is missing or not a
-    directory. See the module docstring for logging/error behavior."""
+    directory. See the module docstring for logging/error behavior.
+
+    `defer_embed=True` leaves out ONLY the post-ingest vector pass (the cheap lexical index is still
+    built) so a caller holding the per-repo `sync_lock` can run it after releasing the lock via
+    `embed_after_ingest` -- see there. `embed` itself is unchanged, so everything else that reads it
+    (the git-info detach decision, the embed mode carried into a queued deepen request) still sees
+    the caller's real mode."""
     started = time.monotonic()
     root = Path(path).expanduser()
     if not root.exists():
@@ -349,6 +356,7 @@ def ingest_directory(
         # no solution wrapper -- so it faithfully reproduces this ingest only when those are default.
         async_eligible=file_filter.is_empty() and not solution_name,
         embed=embed,
+        defer_embed=defer_embed,
         enrichment_only=enrichment_only,
         enrichment_skip=enrichment_skip,
     )
@@ -419,6 +427,7 @@ def _ingest_from_source(
     deep: str = "async",
     async_eligible: bool = True,
     embed: str | None = None,
+    defer_embed: bool = False,
     enrichment_only: tuple[str, ...] = (),
     enrichment_skip: tuple[str, ...] = (),
 ) -> RepoIngestReport:
@@ -437,7 +446,7 @@ def _ingest_from_source(
             writer, source, target_sha, source_uri=source_uri, project_name=project_name,
             solution_name=solution_name, ref=ref, cache_root=cache_root, started=started,
             auto_install=auto_install, deep=deep, async_eligible=async_eligible, embed=embed,
-            enrichment_only=enrichment_only, enrichment_skip=enrichment_skip)
+            defer_embed=defer_embed, enrichment_only=enrichment_only, enrichment_skip=enrichment_skip)
     finally:
         test_impact.restore_coverage(writer, coverage)
     # The graph records the schema it was built under -- only when it was current before and every
@@ -492,6 +501,7 @@ def _ingest_from_source_inner(
     deep: str = "async",
     async_eligible: bool = True,
     embed: str | None = None,
+    defer_embed: bool = False,
     enrichment_only: tuple[str, ...] = (),
     enrichment_skip: tuple[str, ...] = (),
 ) -> RepoIngestReport:
@@ -700,7 +710,9 @@ def _ingest_from_source_inner(
     # A non-pure hook that ran may have changed nodes, so the lexical backfill then runs too.
     impure_ran = any(not e.pure for e in select_enrichments(
         hooks, disabled=disabled, only=enrichment_only, skip=enrichment_skip))
-    lexical_ok = _maybe_embed(writer, deep, embed, lexical=not noop or impure_ran)
+    # `defer_embed`: the caller runs the vector pass itself once it drops the sync lock
+    # (embed_after_ingest) -- so only the lexical half runs here.
+    lexical_ok = _maybe_embed(writer, deep, "off" if defer_embed else embed, lexical=not noop or impure_ran)
     if (not noop and code_ok and deep_settled and lexical_ok
             and not any(isinstance(r, dict) and "error" in r for r in enrichments.values())):
         stamp.record()  # only a fully successful pass may let the next no-op skip it
@@ -733,6 +745,17 @@ def _build_lexical_index_safely(writer: GraphWriter) -> bool:
     except Exception:
         logger.debug("Lexical index build skipped (non-fatal)", exc_info=True)
         return False
+
+
+def embed_after_ingest(writer: GraphWriter, deep: str, embed: str | None = None) -> None:
+    """The post-ingest VECTOR pass for an `ingest_directory(..., defer_embed=True)`, to be called
+    OUTSIDE the per-repo sync lock. That pass can be slow and runs INLINE on an ad-hoc `--host` (or when
+    config says so); under the lock it would block a concurrent/queued resync (a commit hook, the save
+    watcher, a deepen replay) for the whole embed -- once deadlocking a follow-up deep pass. Embedding
+    only adds vectors to already-settled nodes and is guarded by each node's fingerprint, so it needs no
+    write lock (the default background mode already runs it lock-free in the embed daemon). Pass the
+    same `deep`/`embed` the ingest got. The lexical index was already built by the ingest itself."""
+    _maybe_embed(writer, deep, embed, lexical=False)
 
 
 def _maybe_embed(writer: GraphWriter, deep: str, embed: str | None = None, *, lexical: bool = True) -> bool:
@@ -1024,7 +1047,7 @@ def _spawn_git_info(writer: GraphWriter, repo_path: str | None, source_uri: str,
         try:
             from auryn.core.home import run_dir
             run_dir().mkdir(parents=True, exist_ok=True)
-            argv = [sys.executable, "-m", "auryn", "git-info", "sync", "--graph", graph_name,
+            argv = [sys.executable, "-P", "-m", "auryn", "git-info", "sync", "--graph", graph_name,
                     "--force-remote" if force_remote else "--no-force-remote",
                     "--source-uri", source_uri, str(repo_path)]
             # `with` closes the PARENT's fd right after Popen returns (the child already dup'd it) --
