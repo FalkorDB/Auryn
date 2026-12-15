@@ -8,8 +8,9 @@ Every node type / field name below was confirmed empirically against tree-sitter
 
 - top level (`source_file` children): `package_clause` (child `package_identifier`),
   `import_declaration` (-> `import_spec_list` -> `import_spec`, or a single `import_spec`),
-  `const_declaration` (-> `const_spec`), `var_declaration` (ignored), `type_declaration`, and
-  `function_declaration` / `method_declaration`.
+  `const_declaration` (-> `const_spec`), `var_declaration` (-> `var_spec`, or `var_spec_list` ->
+  `var_spec`: one or more `name` identifiers, optional field `type`, optional field `value`),
+  `type_declaration`, and `function_declaration` / `method_declaration`.
 - `import_spec`: field `path` (interpreted_string_literal, quotes stripped) + optional field
   `name` (package_identifier alias).
 - `type_declaration` children: `type_spec` (field `name` type_identifier, optional field
@@ -51,6 +52,7 @@ from auryn.ingestors.go.raw_model import (
     RawRoute,
     RawType,
     RawTypeMethod,
+    RawVar,
 )
 
 # Go predeclared type names / literals that never name a project type (dropped from type_refs).
@@ -455,7 +457,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             return simple_type_name(fieldn(rhs, "type"))
         return None
 
-    def collect_calls(body, param_names, type_names, value_names, deferred_generic_sites):
+    def collect_calls(body, param_names, type_names, value_names, deferred_generic_sites, bound=None):
         """(calls, construct_refs, call_sites, routes, local_vars, subrouters, router_forwards) from a function/method
         body (`param_names` = this body's parameter names, for router-forward capture). A selector call keeps its
         operand identifier as the receiver; construction (`T{}`, `&T{}`, `new(T)`) yields type refs, not
@@ -489,11 +491,15 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 if nm and nm != "_":
                     cur_values.add(nm)
                     cur_types.discard(nm)
+                    if bound is not None:  # also the body's OWN bindings, function-wide (RawFunction.local_values)
+                        bound.add(nm)
 
         def bind_type(name: str, cur_types: set[str], cur_values: set[str]) -> None:
             if name and name != "_":
                 cur_types.add(name)
                 cur_values.discard(name)
+                if bound is not None:  # a local type shadows a package var / import too (RawFunction.local_values)
+                    bound.add(name)
 
         def lhs_identifiers(lhs) -> list[str]:
             if lhs is None:
@@ -761,10 +767,17 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         value_names.update(p.name for p in parameters(result) if p.name)
         if receiver is not None:
             value_names.add(receiver.name)
+        # The function's OWN bindings (RawFunction.local_values): receiver, params, named results, plus
+        # every binding in its body (collect_calls adds those) -- even one that reuses a package var's name.
+        bound = set(param_names) | {p.name for p in parameters(result) if p.name}
+        if receiver is not None and receiver.name:
+            bound.add(receiver.name)
+        tparams = type_param_names(node)
+        bound |= tparams  # a type parameter shadows a same-named package var too
         deferred_generic_sites: list[tuple[str, int, str]] = []
         calls, construct_refs, call_sites, routes, local_vars, subrouters, router_forwards = collect_calls(
-            fieldn(node, "body"), param_names, package_types | type_param_names(node), value_names,
-            deferred_generic_sites)
+            fieldn(node, "body"), param_names, package_types | tparams, value_names,
+            deferred_generic_sites, bound)
         ls, le = lines(node)
         refs = signature_refs(fieldn(node, "parameters"), result)
         refs.extend(construct_refs)
@@ -779,6 +792,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             subrouters=subrouters,
             router_forwards=router_forwards,
             local_vars=local_vars,
+            local_values=frozenset(bound),
             call_sites=call_sites,
             deferred_generic_sites=deferred_generic_sites,
             source=txt(node),
@@ -913,6 +927,22 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 out.append(RawConst(name=txt(nm), value=value_text, line_start=ls, line_end=le))
         return out
 
+    def build_vars(node) -> list[RawVar]:
+        """The explicitly typed names of a `var` declaration (`var c *http.Client`, `var a, b T`).
+        A `var x = expr` has no written type and is skipped, as is the blank `_`."""
+        specs = [c for c in node.children if c.type == "var_spec"]
+        for lst in (c for c in node.children if c.type == "var_spec_list"):
+            specs.extend(c for c in lst.children if c.type == "var_spec")
+        out: list[RawVar] = []
+        for spec in specs:
+            type_node = fieldn(spec, "type")
+            if type_node is None:
+                continue
+            t = type_text(type_node)
+            out.extend(RawVar(name=txt(nm), type=t) for nm in spec.children_by_field_name("name")
+                       if txt(nm) != "_")
+        return out
+
     # -- top level --------------------------------------------------------------------------
 
     package_types = set(_BUILTIN_TYPES - {"true", "false", "nil", "iota"})
@@ -950,6 +980,8 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                             rf.imports.append(build_import(spec))
         elif t == "const_declaration":
             rf.consts.extend(build_consts(child))
+        elif t == "var_declaration":
+            rf.vars.extend(build_vars(child))
         elif t == "type_declaration":
             for c in child.children:
                 if c.type == "type_spec":

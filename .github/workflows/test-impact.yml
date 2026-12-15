@@ -1,8 +1,9 @@
 name: test-impact
 
-# Auryn selecting Auryn's own tests, with the auryn-test-impact action. It runs beside the `tests`
-# workflow, which still runs the whole suite and stays the required check; this one shows what
-# Auryn would run instead, and isn't required.
+# Auryn selecting Auryn's own tests, with the auryn-test-impact action. On a pull request this is
+# the required check that runs the PR's tests (every test when Auryn can't decide, except the
+# Docker/.NET/server tests excluded below); the `tests` workflow runs the whole suite, those
+# included, on every commit landing on main.
 #   push to main   -> keeps main's graph at the pushed commit and re-records the coverage of the
 #                     tests the push changed (every test's on the first run or a build-file change)
 #   weekly         -> re-records every test's coverage: the backstop for what coverage can't see
@@ -46,6 +47,7 @@ env:
 jobs:
   test-impact:
     runs-on: ubuntu-latest
+    timeout-minutes: 60  # a full collection takes ~5 min, the tests ~5: anything near this is a hang
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
 
@@ -69,12 +71,12 @@ jobs:
 
       # .auryn/tests.toml runs pytest with the workspace's Python (uv run python).
       - id: auryn
-        uses: FalkorDB/auryn-test-impact@f8734052812593bb6000f05aaf5de48ae2ea1e58  # v1.0.1
+        uses: FalkorDB/auryn-test-impact@86336fc79b9ef2192aeeb7383887cf5e254fc299  # v1.0.2
         # On a pull request a failure falls back to the whole suite (next step); on main it must
         # show, or main's graph goes stale unnoticed.
         continue-on-error: ${{ github.event_name == 'pull_request' }}
         with:
-          auryn-version: 1.1.1   # bumped deliberately, with the plugin's pin
+          auryn-version: 1.2.1   # bumped deliberately, with the plugin's pin
 
       - name: Run the selected tests
         if: github.event_name == 'pull_request' && github.event.action != 'closed'

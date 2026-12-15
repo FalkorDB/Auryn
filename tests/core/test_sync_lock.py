@@ -89,6 +89,7 @@ def test_a_waiting_sync_says_what_it_is_waiting_for(tmp_path, monkeypatch, caplo
 
 def test_another_repo_is_not_held_up(tmp_path, monkeypatch):
     monkeypatch.setenv("AURYN_HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("AURYN_GRAPH", raising=False)  # a pinned graph is one lock for every repo
     with sync_lock(tmp_path / "a") as a, sync_lock(tmp_path / "b") as b:
         assert (a, b) == (True, True)
 
@@ -199,3 +200,64 @@ def test_sync_holds_the_lock_until_a_background_deep_pass_is_done(tmp_path, monk
 
     assert isinstance(res.exception, RuntimeError) if ingest_fails else res.exit_code == 0, res.output
     assert events == ["ingest", "deep", "unlock"]
+
+
+@pytest.mark.parametrize("command", ["sync", "ingest dir"])
+@pytest.mark.parametrize("host, embed", [(None, None), ("db.example", "inline")])
+def test_the_vector_pass_runs_after_the_lock_with_the_callers_embed_mode(tmp_path, monkeypatch, command, host, embed):
+    """The post-ingest vector pass can be slow (inline on an ad-hoc --host), so `sync` / `ingest dir`
+    run it only once the per-repo lock is released (#910). Only that pass is deferred: the ingest
+    still gets the caller's REAL embed mode, because other decisions read it -- an ad-hoc --host keeps
+    the git-info sync in-process, and a queued deepen replay re-embeds with it."""
+    from auryn.core import ingest as ingest_mod
+    from auryn.core.graph_client import FalkorDBConfig
+
+    events = []
+
+    @contextlib.contextmanager
+    def recorded(local_dir, *, queue_one=True):
+        events.append("lock")
+        yield True
+        events.append("unlock")
+
+    def fake_ingest(writer, path, **k):
+        events.append(("ingest", k["embed"], k.get("defer_embed")))
+
+    monkeypatch.setattr(sync_lock_mod, "sync_lock", recorded)
+    monkeypatch.setattr("auryn.cli._migrate_schema_if_stale", lambda *a, **k: None)
+    monkeypatch.setattr("auryn.cli._resolve_connection", lambda *a, **k: FalkorDBConfig())
+    monkeypatch.setattr("auryn.cli.connect", lambda config: None)
+    monkeypatch.setattr("auryn.cli._ingest_writer", lambda ctx, graph: None)
+    monkeypatch.setattr(ingest_mod, "ingest_directory", fake_ingest)
+    monkeypatch.setattr(ingest_mod, "embed_after_ingest", lambda writer, deep, embed=None: events.append(("embed", embed)))
+    monkeypatch.setattr("auryn.cli._echo_ingest_report", lambda report, background_failures=None: [])
+    monkeypatch.setattr("auryn.cli._wire_trigger", lambda *a, **k: None)
+
+    host_args = ["--host", host] if host else []
+    if command == "sync":
+        args = ["sync", str(tmp_path), *host_args]
+    else:
+        args = ["ingest", *host_args, "dir", str(tmp_path)]
+    res = CliRunner().invoke(cli, args)
+
+    assert res.exit_code == 0, res.output
+    assert events == ["lock", ("ingest", embed, True), "unlock", ("embed", embed)]
+
+
+
+def test_a_pinned_graph_serializes_the_syncs_of_every_repo_written_to_it(tmp_path, monkeypatch):
+    # $AURYN_GRAPH: every directory writes the one graph, so their syncs take turns
+    monkeypatch.setenv("AURYN_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("AURYN_GRAPH", "pinned")
+    done = threading.Event()
+
+    def other_repo():
+        with sync_lock(tmp_path / "b", queue_one=False):
+            done.set()
+
+    with sync_lock(tmp_path / "a"):
+        t = threading.Thread(target=other_repo, daemon=True)
+        t.start()
+        assert not done.wait(timeout=0.5)
+    assert done.wait(timeout=10)
+    t.join(timeout=10)

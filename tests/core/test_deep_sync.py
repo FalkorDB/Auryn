@@ -44,3 +44,17 @@ def test_should_drop_name_edge_keeps_what_deep_did_not_identify():
     assert deep_sync.should_drop_name_edge(_name_edge("a", "b"), _deep({"a"}, {"a": set()}), loc_by_id) is False
     # the target is not a known project callable (extern / other-repo: loc_by_id miss) -> keep
     assert deep_sync.should_drop_name_edge(_name_edge("a", "x"), _deep({"a"}, {"a": {"x"}}), loc_by_id) is False
+
+
+def test_should_drop_name_edge_keeps_a_deep_blind_edge():
+    # A fast pass flags a call the deep indexer cannot see (TS `super(...)`) with the hidden DEEP_BLIND_PROP:
+    # even when deep identified another call of the same target name in that caller, the edge is kept.
+    loc_by_id = {"b": SimpleNamespace(name="b")}
+    deep = _deep(covered={"a"}, seen={"a": {"b"}})
+    blind = GraphEdge("CALLS", "Function", {"id": "a"}, "Function", {"id": "b"},
+                      {"resolution": "name", deep_sync.DEEP_BLIND_PROP: True})
+    assert deep_sync.DEEP_BLIND_PROP.startswith("_")  # hidden, like all resync bookkeeping
+    assert deep_sync.should_drop_name_edge(blind, deep, loc_by_id) is False
+    cleared = GraphEdge("CALLS", "Function", {"id": "a"}, "Function", {"id": "b"},
+                        {"resolution": "name", deep_sync.DEEP_BLIND_PROP: None})
+    assert deep_sync.should_drop_name_edge(cleared, deep, loc_by_id) is True
