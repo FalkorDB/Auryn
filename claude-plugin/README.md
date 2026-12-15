@@ -21,7 +21,8 @@ Then ask Claude a structural question, for example "What breaks if I change the 
 ## Requirements
 
 - [uv](https://docs.astral.sh/uv/getting-started/installation/) on your `PATH` and an installed Python 3.12. The plugin starts the server with `uv run` and does not download Python.
-- For the local backend, an Apple-silicon Mac running macOS 12 or later or Linux with glibc 2.34 or newer (Ubuntu 22.04+, Debian 12+, RHEL 9+). On native Windows, an Intel Mac or an older Linux, Auryn needs a remote FalkorDB, which you set up with `auryn install --backend remote`. That command also registers Auryn with Claude Code, so you don't need the plugin there (see the [main README](https://github.com/FalkorDB/Auryn#connect-your-agent)).
+- For the local backend, an Apple-silicon Mac running macOS 12 or later or Linux with glibc 2.34 or newer (Ubuntu 22.04+, Debian 12+, RHEL 9+).
+- The locked plugin cannot start on Intel Macs, even with a remote backend: patched releases of its `cryptography` dependency no longer publish Intel macOS wheels, and the plugin cannot build from source. Use `auryn install --backend remote` instead; it registers Auryn with Claude Code without the plugin. The same remote setup is needed on native Windows and older Linux versions that cannot run the local backend (see the [main README](https://github.com/FalkorDB/Auryn#connect-your-agent)).
 
 ## Your Auryn settings
 
