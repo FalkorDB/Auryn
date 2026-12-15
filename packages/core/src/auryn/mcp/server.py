@@ -181,8 +181,9 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
 
         try:
             conflict = model_conflict(writer, embedder)
-        except Exception:  # noqa: BLE001 -- the check is advice; a failure must not block a search
-            return None
+        except Exception as exc:  # noqa: BLE001 -- unknown model: keep keyword results, skip vectors
+            # Fail closed: a query vector from another model would fuse unrelated neighbours in.
+            return f"the graph's embedding model could not be checked ({type(exc).__name__})."
         if not conflict:
             return None
         return (f"this graph {conflict}, but search uses {embedder.model_id}. Run "

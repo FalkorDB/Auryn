@@ -88,6 +88,8 @@ def endpoint_url_problem(url: str) -> str | None:
         return "it must start with http:// or https://"
     if not parts.hostname:
         return "it names no host"
+    if "@" in parts.netloc:  # urllib can't send it anyway, and it would put a secret in config.toml
+        return "it holds a user:password@ part -- pass the key with --api-key-env instead"
     return None
 
 

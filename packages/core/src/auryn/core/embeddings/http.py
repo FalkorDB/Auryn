@@ -85,14 +85,16 @@ def endpoint_host(url: str) -> str:
 
 
 def redact_url(url: str) -> str:
-    """`url` without a ``user:password@`` part, for printing."""
+    """`url` safe to print or log: no ``user:password@`` part, and no query values (a query can
+    carry a key, ``?api-key=...``) -- only their names, ``?api-key=***``."""
     try:
         parts = urlsplit(url)
     except ValueError:
-        return url.split("@")[-1]
-    if "@" not in parts.netloc:
-        return url
-    return parts._replace(netloc=parts.netloc.rsplit("@", 1)[1]).geturl()
+        return url.split("@")[-1].split("?")[0]
+    netloc = parts.netloc.rsplit("@", 1)[-1]
+    query = "&".join(f"{pair.split('=', 1)[0]}=***" if "=" in pair else pair
+                     for pair in parts.query.split("&")) if parts.query else ""
+    return parts._replace(netloc=netloc, query=query, fragment="").geturl()
 
 
 def endpoint_model_id(endpoint: EmbedEndpoint) -> str:
@@ -113,10 +115,13 @@ def endpoint_model_id(endpoint: EmbedEndpoint) -> str:
 
 
 def embeddings_url(url: str) -> str:
-    """The request URL: the configured base plus ``/embeddings``, unless the user already gave the
-    full path."""
-    base = url.rstrip("/")
-    return base if base.endswith("/embeddings") else base + "/embeddings"
+    """The request URL: the configured base plus ``/embeddings`` on its PATH, unless the user already
+    gave the full path. A query string (``?api-version=...``) is kept, after the path."""
+    parts = urlsplit(url.strip())
+    path = parts.path.rstrip("/")
+    if not path.endswith("/embeddings"):
+        path += "/embeddings"
+    return parts._replace(path=path, fragment="").geturl()
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -231,6 +236,7 @@ class HttpEmbedder:
         key = self._api_key()
         if key:
             headers["Authorization"] = f"Bearer {key}"
+
         try:
             request = urllib.request.Request(self._url, data=body, headers=headers, method="POST")
         except ValueError as exc:  # not a URL urllib can send to (a hand-edited config)
@@ -239,18 +245,20 @@ class HttpEmbedder:
             with _OPENER.open(request, timeout=timeout or self._timeout) as response:
                 raw = response.read()
         except urllib.error.HTTPError as exc:
-            raise self._http_error(exc) from None
+            raise self._http_error(exc, key=key) from None
         except (urllib.error.URLError, TimeoutError, ConnectionError, OSError, http.client.HTTPException) as exc:
             reason = getattr(exc, "reason", exc)
             raise EmbeddingAPIError("unreachable", f"can't reach {self.host}: {reason}") from None
         return self._parse(raw, len(inputs))
 
-    def _http_error(self, exc: urllib.error.HTTPError) -> EmbeddingAPIError:
+    def _http_error(self, exc: urllib.error.HTTPError, *, key: str | None = None) -> EmbeddingAPIError:
         status = exc.code
         try:
             text = exc.read().decode("utf-8", "replace")
         except Exception:  # noqa: BLE001 -- the body is only for the message
             text = ""
+        if key:  # a provider may echo the key it rejected ("Incorrect API key provided: sk-..."): never pass it on
+            text = text.replace(key, "***")
         detail = _error_detail(text)
         where = f"({status}) by {self.host}" + (f": {detail}" if detail else "")
         if status in (401, 403):
@@ -260,19 +268,19 @@ class HttpEmbedder:
         if status == 429:
             return EmbeddingAPIError("rate", f"rate limited {where}", status=status,
                                      retry_after=_retry_after(exc.headers.get("Retry-After") if exc.headers else None))
-        if status in (400, 413, 422) and _TOO_LONG.search(text):
+        if status == 413 or (status in (400, 422) and _TOO_LONG.search(text)):
             return EmbeddingAPIError("too_long", f"text too long for the model {where}", status=status)
         if status >= 500:
             return EmbeddingAPIError("server", f"server error {where}", status=status)
         if status == 404:
             return EmbeddingAPIError(
-                "bad_response", f"nothing found at {self._url} {where} -- check the URL and the model name",
+                "bad_response", f"nothing found at {redact_url(self._url)} {where} -- check the URL and the model name",
                 status=status)
         return EmbeddingAPIError("bad_response", f"request rejected {where}", status=status)
 
     def _parse(self, raw: bytes, expected: int) -> list[list[float]]:
         not_api = EmbeddingAPIError(
-            "bad_response", f"{self._url} doesn't answer like an embeddings API (expected data[].embedding)")
+            "bad_response", f"{redact_url(self._url)} doesn't answer like an embeddings API (expected data[].embedding)")
         try:
             payload = json.loads(raw)
             data = payload["data"]

@@ -108,6 +108,7 @@ def test_endpoint_round_trips_and_keeps_the_embed_mode():
     'url = "not-a-url"\nmodel = "m"',  # no scheme, no host
     'url = "ftp://host/v1"\nmodel = "m"',  # not http(s)
     'url = "http://host:notaport/v1"\nmodel = "m"',  # bad port
+    'url = "https://u:p@host/v1"\nmodel = "m"',  # credentials in the URL
 ])
 def test_an_unusable_endpoint_falls_back_to_the_built_in_model(section):
     path = app_config.config_path()
@@ -583,3 +584,117 @@ def test_set_offers_no_reembed_while_auryn_embed_model_overrides_it(api, writer,
     assert "AURYN_EMBED_MODEL=BAAI/bge-small-en-v1.5 is set" in result.output
     assert called == [] and load_config().embed_endpoint is not None
     assert writer.recorded_embed_models() == {"toy-a"}  # the working local vectors were left alone
+
+
+# ── review round 2 ─────────────────────────────────────────────────────────────────────────────
+def test_embeddings_url_appends_to_the_path_and_keeps_the_query():
+    from auryn.core.embeddings.http import embeddings_url, endpoint_model_id
+
+    assert embeddings_url("https://h/v1") == "https://h/v1/embeddings"
+    assert embeddings_url("https://h/v1/?api-version=2") == "https://h/v1/embeddings?api-version=2"
+    assert embeddings_url("https://h/v1/embeddings?api-version=2") == "https://h/v1/embeddings?api-version=2"
+    assert endpoint_model_id(EmbedEndpoint(url="https://h/v1?api-version=2", model="m")) == "m@h/v1"
+
+
+def test_the_query_string_reaches_the_server(api):
+    emb, _ = _embedder(EmbedEndpoint(url=api.url + "?tenant=a", model="m"))
+    emb.embed(["a"])
+    assert api.requests[-1]["path"] == "/v1/embeddings?tenant=a"
+
+
+def test_error_messages_carry_no_url_credentials(api):
+    port = api.server.server_address[1]
+    api.script = [(404, {"error": "nope"}, {}), (200, b"<html/>", {})]
+    for _ in range(2):
+        emb, _ = _embedder(EmbedEndpoint(url=f"http://127.0.0.1:{port}/v1?api-key=k3y", model="m"))
+        with pytest.raises(EmbeddingAPIError) as err:
+            emb.embed(["a"])
+        assert "k3y" not in str(err.value)
+        assert "api-key=***" in str(err.value)
+
+
+def test_a_key_the_provider_echoes_back_is_redacted(api, monkeypatch):
+    monkeypatch.setenv("FAKE_KEY", "sk-live-123456")
+    api.script = [(401, {"error": {"message": "Incorrect API key provided: sk-live-123456"}}, {})]
+    emb, _ = _embedder(api.endpoint(api_key_env="FAKE_KEY"))
+    with pytest.raises(EmbeddingAPIError) as err:
+        emb.embed(["a"])
+    assert err.value.kind == "auth" and "sk-live-123456" not in str(err.value) and "***" in str(err.value)
+
+
+def test_413_splits_the_batch_whatever_its_body_says(api):
+    api.script = [(413, b"Request Entity Too Large", {})]
+    emb, _ = _embedder(api.endpoint())
+    assert len(emb.embed(["a", "b"])) == 2  # split in two, each half accepted
+    assert [len(r["body"]["input"]) for r in api.requests] == [2, 1, 1]
+
+
+@pytest.mark.parametrize("args, message", [
+    (["--url", "", "--model", "m"], "--url"),
+    (["--url", "http://localhost:1/v1", "--model", "  "], "--model is empty"),
+])
+def test_set_refuses_an_empty_url_or_model(no_graphs, args, message):
+    result = _cli("set", *args)
+    assert result.exit_code != 0 and message in result.output and "Nothing was saved" in result.output
+    assert load_config().embed_endpoint is None
+
+
+def test_set_warns_when_a_key_would_cross_the_network_in_clear(api, no_graphs, monkeypatch):
+    from auryn.core.embeddings import http
+
+    monkeypatch.setenv("FAKE_KEY", "sk-test")
+    monkeypatch.setattr(http, "is_local_url", lambda _url: False)  # pretend the fake http:// API is remote
+    result = _cli("set", "--url", api.url, "--model", "fake-embed", "--api-key-env", "FAKE_KEY", "--yes")
+    assert result.exit_code == 0, result.output
+    assert "plain http://" in result.output and "sk-test" not in result.output
+    assert load_config().embed_endpoint is not None  # a warning, not a refusal
+
+
+def test_a_successful_reembed_keeps_name_only_nodes_in_keyword_search(writer):
+    label = writer.SHARED_EMBEDDING_LABEL
+    writer.query("CREATE (:File {id:'f://ci.yml', name:'ci.yml'})")  # a name, nothing to embed
+    embed_graph(writer, Toy("toy-a"))
+    from auryn.core.embeddings.worker import build_lexical_index
+
+    build_lexical_index(writer)
+    reembed_all(writer, Toy("toy-b"))
+    assert writer.ro_query(f"MATCH (n:File:{label}) RETURN count(n)").result_set == [[1]]
+
+
+def test_a_failing_clear_still_restores_keyword_search(writer, monkeypatch):
+    label = writer.SHARED_EMBEDDING_LABEL
+    embed_graph(writer, Toy("toy-a"))
+
+    def clear_then_fail():
+        writer.query(f"MATCH (n:{label}) REMOVE n:{label}")
+        raise RuntimeError("db hiccup")
+
+    monkeypatch.setattr(writer, "clear_all_embeddings", clear_then_fail)
+    with pytest.raises(RuntimeError):
+        reembed_all(writer, Toy("toy-b"))
+    assert writer.ro_query(f"MATCH (n:Function:{label}) RETURN count(n)").result_set == [[1]]
+
+
+def test_hook_skips_vectors_when_the_model_check_fails(monkeypatch):
+    from auryn.core.embeddings import worker
+    from auryn.hooks.postuse_enrich import GraphContext
+
+    ctx = GraphContext.__new__(GraphContext)
+    ctx._model_ok = None
+    ctx.embedder = lambda: Toy("toy-b")
+
+    def boom(*_a, **_k):
+        raise RuntimeError("timeout")
+
+    monkeypatch.setattr(worker, "model_conflict", boom)
+    assert ctx.search_embedder(object()) is None  # unknown model: keyword only
+    assert ctx._model_ok is None  # not cached: the next call checks again
+
+
+def test_search_code_skips_vectors_when_the_model_check_fails(falkordb_connection, graph, monkeypatch):
+    from auryn.core.embeddings import worker
+
+    _seed_search(graph, Toy("toy-a"))
+    monkeypatch.setattr(worker, "model_conflict", lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("t")))
+    out = _search(falkordb_connection, graph, monkeypatch, Toy("toy-a"), "semantic")
+    assert out["results"] == [] and "could not be checked" in out["hint"]

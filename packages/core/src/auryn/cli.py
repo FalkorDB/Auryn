@@ -2606,15 +2606,18 @@ def embedder_set(url, model, api_key_env, query_prefix, document_prefix, reembed
     """Use your own embedding API. Tests it with one call before saving anything, and asks before
     code leaves this machine."""
     import time
+    from urllib.parse import urlsplit
 
     from auryn.core.app_config import EmbedEndpoint, endpoint_url_problem, set_embed_endpoint
     from auryn.core.embeddings import configured_model
     from auryn.core.embeddings.http import EmbeddingAPIError, HttpEmbedder, endpoint_host, is_local_url, redact_url
     from auryn.core.home import config_path
 
-    problem = endpoint_url_problem(url)
+    if not model.strip():
+        raise click.ClickException("--model is empty. Nothing was saved.")
+    problem = endpoint_url_problem(url) if url.strip() else "it is empty"
     if problem:
-        raise click.ClickException(f"--url {url!r}: {problem}. Nothing was saved.")
+        raise click.ClickException(f"--url {redact_url(url)!r}: {problem}. Nothing was saved.")
     endpoint = EmbedEndpoint(url=url.strip(), model=model.strip(), api_key_env=(api_key_env or "").strip() or None,
                              query_prefix=query_prefix, document_prefix=document_prefix)
     probe = HttpEmbedder(endpoint, timeout=30.0, max_retries=0)
@@ -2634,6 +2637,10 @@ def embedder_set(url, model, api_key_env, query_prefix, document_prefix, reembed
         click.confirm(
             f"Your code will be sent to {where} to make embeddings: every function, class and file "
             "Auryn embeds, and every change after this. Continue?", abort=True)
+    if endpoint.api_key_env and not is_local_url(endpoint.url) and urlsplit(endpoint.url).scheme.lower() == "http":
+        click.secho(f"Warning: {where} is plain http://, so the API key in ${endpoint.api_key_env} crosses the "
+                    "network unencrypted, readable by anyone who can see that traffic. Use https:// unless "
+                    "this network is trusted.", fg="yellow", err=True)
     if endpoint.api_key_env:
         click.echo(f"The key is read from ${endpoint.api_key_env} by every Auryn process. The MCP server your "
                    "agent starts, the background embedder and the git hooks need it in their environment too.")

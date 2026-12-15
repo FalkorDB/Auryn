@@ -311,7 +311,9 @@ of the model a graph records, so changing any of them counts as another model. `
 current embedder; `reset` removes the API. `AURYN_EMBED_MODEL`, when set, takes precedence over the
 API in every process that sees it: `set` then saves the API but offers no re-embed, and `reset`
 switches to that local model, not the built-in one. Unset it in your Auryn processes to use the API.
-Auryn never follows a redirect from the API (it would carry the key); give the final URL.
+Auryn never follows a redirect from the API (it would carry the key); give the final URL. A query
+string in the URL (`?api-version=...`) is kept after `/embeddings`. `set` warns when a key would go
+to a non-local `http://` URL unencrypted, but still allows it for trusted internal networks.
 
 If the API fails at search time, a hybrid `search_code` returns keyword matches and says why; a
 semantic one returns nothing, with a hint to try `mode="lexical"`. A rejected key or a used-up

@@ -423,17 +423,21 @@ def reembed_all(writer: GraphWriter, embedder: Embedder | None = None, *, batch_
     embedder = embedder or get_embedder()
     logger.info("Re-embedding whole graph with %s (dim=%d): dropping index + clearing vectors",
                 embedder.model_id, embedder.dim)
-    writer.drop_vector_index(writer.SHARED_EMBEDDING_LABEL, writer.EMBEDDING_PROPERTY)
-    writer.clear_all_embeddings()
     try:
-        return embed_graph(writer, embedder, batch_size=batch_size)
+        writer.drop_vector_index(writer.SHARED_EMBEDDING_LABEL, writer.EMBEDDING_PROPERTY)
+        writer.clear_all_embeddings()
+        stats = embed_graph(writer, embedder, batch_size=batch_size)
     except BaseException:
         # Clearing took the shared label the keyword index is built on. If the rebuild stops part
-        # way (an API that fails mid-run), put the label back on every content node so keyword
-        # search keeps working; the vectors written so far are recorded under the new model, so
-        # `auryn embed` finishes the job.
+        # way (an API that fails mid-run, or the clear itself), put the label back on every content
+        # node so keyword search keeps working; the vectors written so far are recorded under the
+        # new model, so `auryn embed` finishes the job.
         try:
             build_lexical_index(writer)
         except Exception:  # noqa: BLE001 -- don't hide the original failure
             logger.warning("Could not restore the keyword index after a failed re-embed", exc_info=True)
         raise
+    # Also after a successful rebuild: a node with a name but nothing to embed (a CI workflow File)
+    # lost the label in the clear and got no vector, so only this puts it back in keyword search.
+    build_lexical_index(writer)
+    return stats

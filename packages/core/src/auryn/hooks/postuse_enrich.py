@@ -186,8 +186,8 @@ class GraphContext:
                 from auryn.core.embeddings.worker import model_conflict
 
                 self._model_ok = model_conflict(writer, embedder) is None
-            except Exception:  # noqa: BLE001 -- unknown: search as before
-                self._model_ok = True
+            except Exception:  # noqa: BLE001 -- unknown model: lexical only this time, check again next call
+                return None
         return embedder if self._model_ok else None
 
 
