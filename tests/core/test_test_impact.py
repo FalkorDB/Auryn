@@ -231,6 +231,42 @@ def test_readers(tmp_path):
     assert test_impact.read_go_profiles(str(man), str(tmp_path)) == {"a::TestA": {"a/a.go": {3, 4, 5}}}
 
 
+def test_a_signature_that_runs_at_import_is_not_the_functions_code(tmp_path):
+    """Python evaluates a function's decorators and default values where it is defined: coverage
+    shows a multi-line signature as run at import. That is the module's code, not the function's;
+    credited to the function, a change to it would run every test."""
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "lib.py").write_text(textwrap.dedent("""\
+        import functools
+
+
+        @functools.cache
+        def area(
+            w: int = 1,
+            h: int = 2,
+        ) -> int:
+            return w * h
+
+
+        def setup(): return 1
+
+
+        DEFAULT = setup()
+        """))
+    cov = tmp_path / "cov.json"
+    test = "pkg/tests/test_lib.py::test_area"
+    # at import: line 1, the decorator, the def and its signature (4-8), a one-line function's def
+    # (12, its body too) and the module-level call (15); the test runs the body (9)
+    ran = {str(n): [""] for n in (1, 4, 5, 6, 7, 8, 12, 15)}
+    ran["9"] = [f"{test}|run"]
+    cov.write_text(json.dumps({"files": {str(tmp_path / "pkg/lib.py"): {"contexts": ran}}}))
+    everywhere: dict[str, set[int]] = {}
+    assert test_impact.read_pytest_json(str(cov), str(tmp_path), everywhere=everywhere) == {test: {"pkg/lib.py": {9}}}
+    assert everywhere == {"pkg/lib.py": {1, 12, 15}}
+    # without `everywhere`, what ran at import goes to every test: still not the signature
+    assert test_impact.read_pytest_json(str(cov), str(tmp_path)) == {test: {"pkg/lib.py": {1, 9, 12, 15}}}
+
+
 GO_LIB = "package m\n\nfunc Helper(x int) int {\n\treturn x + 1\n}\n\nfunc Area(w, h int) int {\n\treturn Helper(w) * h\n}\n"
 GO_TEST = 'package m\n\nimport "testing"\n\nfunc TestArea(t *testing.T) {\n\tif Area(1, 2) != 4 {\n\t\tt.Fatal()\n\t}\n}\n'
 

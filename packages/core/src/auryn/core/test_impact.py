@@ -858,6 +858,11 @@ def read_pytest_json(path: str, repo_root: str, imports: str | None = None,
                 if test is None:
                     test = test_of[ctx] = ctx.rsplit("|", 1)[0]
                 (out[test][rel] if test else outside[rel]).update(lines)
+    # A function's header (decorators, a signature over several lines and its default values) runs
+    # where the function is defined: at import, its module's code, not the function's. Credited to
+    # the function, every function with a multi-line signature would look like code every test runs.
+    for rel in [r for r in outside if r.endswith(".py")]:
+        outside[rel] -= _python_header_lines(_read(repo_root, rel))
     owners: dict[tuple[str, int], set[str] | None] = {}  # None: every test's
     if imports:
         first_imports = first_imports or {}
@@ -1624,6 +1629,27 @@ def _non_code_scope(path: str) -> str:
 
 
 _HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+def _python_header_lines(text: str | None) -> set[int]:
+    """Lines of a Python file's function headers: decorators, the `def` line and the rest of a
+    signature spread over several lines, up to the line its body starts on. Python runs them where
+    the function is defined (the default values, the annotations, the decorators), not when it is
+    called. A one-line function's body is on its `def` line, which is not counted."""
+    if not text:
+        return set()
+    import ast
+
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError):
+        return set()
+    out: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.body:
+            first = min([node.lineno] + [d.lineno for d in node.decorator_list])
+            out.update(range(first, node.body[0].lineno))
+    return out
 
 
 def _docstring_lines(path: str, text: str | None) -> set[int]:
