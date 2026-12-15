@@ -2620,16 +2620,7 @@ def embedder_set(url, model, api_key_env, query_prefix, document_prefix, reembed
         raise click.ClickException(f"--url {redact_url(url)!r}: {problem}. Nothing was saved.")
     endpoint = EmbedEndpoint(url=url.strip(), model=model.strip(), api_key_env=(api_key_env or "").strip() or None,
                              query_prefix=query_prefix, document_prefix=document_prefix)
-    probe = HttpEmbedder(endpoint, timeout=30.0, max_retries=0)
-    click.echo(f"Testing {endpoint.model} at {redact_url(endpoint.url)} ...")
-    started = time.monotonic()
-    try:
-        probe.embed(["def greet(name):\n    return f'hello {name}'"])
-    except EmbeddingAPIError as exc:
-        raise click.ClickException(f"{exc}. Nothing was saved.") from None
-    ms = round((time.monotonic() - started) * 1000)
-    click.echo(f"Connected: {endpoint.model}, {probe.dim} dimensions, {ms} ms per call.")
-
+    # Warn and ask before the test call: it already sends a code sample and the key.
     where = endpoint_host(endpoint.url)
     if is_local_url(endpoint.url):
         click.echo("Local server: your code stays on this machine.")
@@ -2644,6 +2635,16 @@ def embedder_set(url, model, api_key_env, query_prefix, document_prefix, reembed
     if endpoint.api_key_env:
         click.echo(f"The key is read from ${endpoint.api_key_env} by every Auryn process. The MCP server your "
                    "agent starts, the background embedder and the git hooks need it in their environment too.")
+
+    probe = HttpEmbedder(endpoint, timeout=30.0, max_retries=0)
+    click.echo(f"Testing {endpoint.model} at {redact_url(endpoint.url)} ...")
+    started = time.monotonic()
+    try:
+        probe.embed(["def greet(name):\n    return f'hello {name}'"])
+    except EmbeddingAPIError as exc:
+        raise click.ClickException(f"{exc}. Nothing was saved.") from None
+    ms = round((time.monotonic() - started) * 1000)
+    click.echo(f"Connected: {endpoint.model}, {probe.dim} dimensions, {ms} ms per call.")
 
     set_embed_endpoint(dataclasses.replace(endpoint, dim=probe.dim))
     click.echo(f"Saved to {config_path()}.")

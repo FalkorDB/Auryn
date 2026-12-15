@@ -387,6 +387,7 @@ def test_set_asks_before_code_leaves_the_machine(api, no_graphs, monkeypatch):
     declined = _cli("set", "--url", api.url, "--model", "fake-embed", input="n\n")
     assert declined.exit_code != 0 and "Your code will be sent to 127.0.0.1" in declined.output
     assert load_config().embed_endpoint is None
+    assert api.requests == []  # asked before the test call: declining sends nothing, key included
 
     accepted = _cli("set", "--url", api.url, "--model", "fake-embed", "--yes")
     assert accepted.exit_code == 0 and load_config().embed_endpoint is not None
@@ -698,3 +699,17 @@ def test_search_code_skips_vectors_when_the_model_check_fails(falkordb_connectio
     monkeypatch.setattr(worker, "model_conflict", lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("t")))
     out = _search(falkordb_connection, graph, monkeypatch, Toy("toy-a"), "semantic")
     assert out["results"] == [] and "could not be checked" in out["hint"]
+
+
+@pytest.mark.parametrize("query", ["api-key=sk-1", "access_token=t", "sig=abc", "x=1&Api_Key=sk"])
+def test_set_refuses_a_url_whose_query_holds_a_credential(no_graphs, query):
+    """config.toml would keep the key verbatim; the key belongs in --api-key-env."""
+    result = _cli("set", "--url", f"https://emb.example.com/v1?{query}", "--model", "m")
+    assert result.exit_code != 0 and "--api-key-env" in result.output and "Nothing was saved" in result.output
+    assert load_config().embed_endpoint is None
+
+
+def test_a_harmless_query_such_as_an_api_version_is_kept():
+    from auryn.core.app_config import endpoint_url_problem
+
+    assert endpoint_url_problem("https://x.openai.azure.com/openai/deployments/d?api-version=2024-02-01") is None

@@ -17,9 +17,10 @@ before ``install`` has ever run. Reading uses stdlib ``tomllib``; writing uses `
 from __future__ import annotations
 
 import contextlib
+import re
 import tomllib
 from dataclasses import dataclass, field, replace
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 from auryn.core.home import config_path
 
@@ -76,6 +77,10 @@ class EmbedEndpoint:
     document_prefix: str = ""  # ... and on the code they embed (e.g. "search_document: ")
 
 
+# Query parameter names that carry a credential (api-key, access_token, sig, ...): never saved to config.toml.
+_SECRET_QUERY_KEY = re.compile(r"key|token|secret|passw|auth|sig|credential", re.IGNORECASE)
+
+
 def endpoint_url_problem(url: str) -> str | None:
     """Why `url` can't be an embedding API's URL, or None when it can: an ``http(s)://`` URL with a
     host (and, if given, a valid port)."""
@@ -90,6 +95,10 @@ def endpoint_url_problem(url: str) -> str | None:
         return "it names no host"
     if "@" in parts.netloc:  # urllib can't send it anyway, and it would put a secret in config.toml
         return "it holds a user:password@ part -- pass the key with --api-key-env instead"
+    secret = next((k for k, _ in parse_qsl(parts.query, keep_blank_values=True)
+                   if _SECRET_QUERY_KEY.search(k)), None)
+    if secret:  # it would be saved verbatim in config.toml
+        return f"its query holds {secret}=, which looks like a credential -- pass the key with --api-key-env instead"
     return None
 
 
