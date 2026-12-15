@@ -1,0 +1,816 @@
+"""`auryn coverage collect` (core/test_collect.py): runner detection and real per-test collection
+on tiny projects, one per runner kind (each skipped when its toolchain is missing)."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+import textwrap
+
+import pytest
+from auryn.core import test_collect
+
+
+def _write(root, files):
+    for rel, text in files.items():
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(textwrap.dedent(text))
+
+
+def test_detection_from_build_files(tmp_path):
+    _write(tmp_path, {
+        "pyproject.toml": "[tool.pytest.ini_options]\naddopts = '-q'\n",
+        "sub/pytest.ini": "[pytest]\n",                      # under the root config: same runner
+        "go.mod": "module example.com/m\n", "exp/go.mod": "module example.com/m/exp\n",
+        "Cargo.toml": "[workspace]\nmembers = ['a']\n", "a/Cargo.toml": "[package]\nname = 'a'\n",
+        "node_modules/x/go.mod": "module x\n",               # dependencies are not the project's
+    })
+    got = [(r.name, r.kind, r.root) for r in test_collect.detect(str(tmp_path))]
+    assert got == [("pytest", "pytest", ""), ("go", "go", ""), ("cargo", "cargo", ""), ("go:exp", "go", "exp")]
+
+
+@pytest.mark.parametrize("files", [
+    {"pyproject.toml": "[project]\nname = 'x'\n\n[tool.pytest]\ntestpaths = ['tests']\n"},   # pytest 9 (attrs)
+    {"pytest.toml": "[pytest]\n"},
+    {".pytest.toml": "[pytest]\n"},
+])
+def test_detection_of_pytest_9_toml_configs(tmp_path, files):
+    _write(tmp_path, files)
+    assert [(r.kind, r.root) for r in test_collect.detect(str(tmp_path))] == [("pytest", "")]
+
+
+def test_a_pyproject_without_pytest_settings_is_no_runner(tmp_path):
+    _write(tmp_path, {"pyproject.toml": "[tool.pytest-foo]\nx = 1\n[tool.pytestx]\n"})
+    assert test_collect.detect(str(tmp_path)) == []
+
+
+def test_the_config_file_replaces_detection(tmp_path):
+    _write(tmp_path, {"go.mod": "module m\n", ".auryn/tests.toml": """\
+        [[runner]]
+        name = "flow"
+        root = "tests/flow"
+        list = "printf 'a\\\\nb\\\\n'"
+        run = "true"
+        jobs = 2
+    """})
+    (r,) = test_collect.runners(str(tmp_path))
+    assert (r.name, r.kind, r.root, r.jobs) == ("flow", "command", "tests/flow", 2)
+    _write(tmp_path, {".auryn/tests.toml": "[[runner]]\nkind = 'command'\n"})
+    with pytest.raises(ValueError):
+        test_collect.runners(str(tmp_path))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell commands")
+def test_a_command_runner_runs_each_test_and_reads_its_coverage(tmp_path):
+    _write(tmp_path, {
+        "lib.py": "a = 1\nb = 2\n",
+        "run_one.sh": """\
+            #!/bin/sh
+            # writes LCOV saying test $1 ran line 1 (t1) or 2 (t2); t2 fails
+            n=$(echo "$1" | tr -dc 0-9)
+            printf 'SF:lib.py\\nDA:%s,1\\nend_of_record\\n' "$n" > "$2"
+            [ "$n" = 1 ]
+        """,
+        ".auryn/tests.toml": """\
+            [[runner]]
+            name = "custom"
+            list = "printf 't1\\\\nt2\\\\n'"
+            run = "sh run_one.sh {id} {coverage_out}"
+        """,
+    })
+    res = test_collect.collect(str(tmp_path))
+    assert (res.listed, res.failed, res.errors) == (["t1", "t2"], ["t2"], [])
+    assert res.coverage == {"t1": {"lib.py": {1}}, "t2": {"lib.py": {2}}}
+
+
+def test_pytest_one_run_with_every_test_apart(tmp_path):
+    pytest.importorskip("pytest_cov")
+    _write(tmp_path, {
+        "pytest.ini": "[pytest]\n",
+        "pkg/__init__.py": "", "pkg/lib.py": "def one():\n    return 1\n\n\ndef two():\n    return 2\n",
+        "tests/test_lib.py": """\
+            from pkg.lib import one, two
+
+
+            def test_one():
+                assert one() == 1
+
+
+            class TestTwo:
+                def test_two(self):
+                    assert two() == 3
+        """,
+    })
+    runner = test_collect.Runner(name="pytest", kind="pytest", root="", command=sys.executable)
+    out = test_collect.Collected()
+    test_collect._pytest(str(tmp_path), runner, out, False, lambda m: None)
+    assert sorted(out.listed) == ["tests/test_lib.py::TestTwo::test_two", "tests/test_lib.py::test_one"]
+    assert out.coverage["tests/test_lib.py::test_one"]["pkg/lib.py"] >= {2}
+    assert 6 in out.coverage["tests/test_lib.py::TestTwo::test_two"]["pkg/lib.py"]
+    assert 2 not in out.coverage["tests/test_lib.py::TestTwo::test_two"]["pkg/lib.py"]
+    assert out.failed == ["tests/test_lib.py::TestTwo::test_two"]
+
+
+def test_pytest_code_without_a_source_file_is_skipped_not_fatal(tmp_path):
+    # attrs' tests exec generated code under a made-up file name inside the repository
+    pytest.importorskip("pytest_cov")
+    _write(tmp_path, {
+        "pytest.ini": "[pytest]\n",
+        "pkg/__init__.py": "", "pkg/lib.py": "def one():\n    return 1\n",
+        "tests/test_lib.py": """\
+            import os
+
+            from pkg.lib import one
+
+
+            def test_generated():
+                fake = os.path.join(os.path.dirname(__file__), "..", "__init__")
+                exec(compile("x = 1\\ny = 2\\n", os.path.abspath(fake), "exec"), {})
+                assert one() == 1
+        """,
+    })
+    runner = test_collect.Runner(name="pytest", kind="pytest", root="", command=sys.executable)
+    out = test_collect.Collected()
+    test_collect._pytest(str(tmp_path), runner, out, False, lambda m: None)
+    assert out.coverage["tests/test_lib.py::test_generated"]["pkg/lib.py"] >= {2}
+
+
+def test_pytest_subset_runs_only_the_tests_asked_for(tmp_path):
+    """A push re-records only the tests it changed: the rest are listed (so marks stay right) but
+    not run. Ids come in through a file and a plugin, never the command line; a parametrized test
+    matches its bare id."""
+    pytest.importorskip("pytest_cov")
+    _write(tmp_path, {
+        "pytest.ini": "[pytest]\n",
+        "pkg/__init__.py": "", "pkg/lib.py": "def one():\n    return 1\n\n\ndef two():\n    return 2\n",
+        "tests/test_lib.py": """\
+            import pytest
+            from pkg.lib import one, two
+
+
+            def test_one():
+                assert one() == 1
+
+
+            @pytest.mark.parametrize("x", [1, 2])
+            def test_two(x):
+                assert two() == 2
+        """,
+    })
+    os.environ.pop("AURYN_KEEP_TESTS", None)
+    sel = {"tests/test_lib.py::test_two", "tests/test_lib.py::gone"}
+    runner = test_collect.Runner(name="pytest", kind="pytest", root="", command=sys.executable,
+                                 want=test_collect._wanted(sel), subset=True)
+    out = test_collect.Collected()
+    test_collect._pytest(str(tmp_path), runner, out, False, lambda m: None)
+    assert len(out.listed) == 3                                   # all listed
+    assert sorted(out.coverage) == ["tests/test_lib.py::test_two[1]", "tests/test_lib.py::test_two[2]"]
+    assert out.failed == []
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell commands")
+def test_progress_lines_while_tests_run(tmp_path, monkeypatch):
+    """A recording of the whole suite takes minutes: a line every AURYN_PROGRESS_EVERY seconds says
+    how far it is (here every test; none after the last, whose result follows anyway)."""
+    monkeypatch.setenv("AURYN_PROGRESS_EVERY", "0")
+    _write(tmp_path, {
+        "run_one.sh": "#!/bin/sh\nprintf 'SF:lib.py\\nDA:1,1\\nend_of_record\\n' > \"$2\"\n",
+        "lib.py": "a = 1\n",
+        ".auryn/tests.toml": """\
+            [[runner]]
+            name = "custom"
+            list = "printf 't1\\\\nt2\\\\nt3\\\\n'"
+            run = "sh run_one.sh {id} {coverage_out}"
+            jobs = 1
+        """,
+    })
+    lines = []
+    test_collect.collect(str(tmp_path), log=lines.append)
+    progress = [ln for ln in lines if "coverage:" in ln]
+    assert [ln.split(" tests")[0].strip() for ln in progress] == ["coverage: 1 of 3", "coverage: 2 of 3"]
+    assert "so far, about" in progress[0]
+
+
+def test_pytest_progress_reaches_our_stderr(tmp_path, monkeypatch, capfd):
+    pytest.importorskip("pytest_cov")
+    monkeypatch.setenv("AURYN_PROGRESS_EVERY", "0")
+    _write(tmp_path, {
+        "pytest.ini": "[pytest]\n",
+        "tests/test_a.py": "def test_1():\n    pass\n\n\ndef test_2():\n    pass\n",
+    })
+    runner = test_collect.Runner(name="pytest", kind="pytest", root="", command=sys.executable)
+    test_collect._pytest(str(tmp_path), runner, test_collect.Collected(), False, lambda m: None)
+    assert "coverage: 1 of 2 tests (50%)" in capfd.readouterr().err
+
+
+def test_pytest_xdist_records_each_test_apart(tmp_path, monkeypatch, capfd):
+    """With pytest-xdist, the tests run in parallel processes and each keeps its own coverage."""
+    pytest.importorskip("pytest_cov")
+    pytest.importorskip("xdist")
+    monkeypatch.setenv("AURYN_PROGRESS_EVERY", "0")
+    _write(tmp_path, {
+        "pytest.ini": "[pytest]\n",
+        "pkg/__init__.py": "", "pkg/lib.py": "def one():\n    return 1\n\n\ndef two():\n    return 2\n",
+        "tests/test_lib.py": "from pkg.lib import one, two\n\n\ndef test_one():\n    assert one() == 1\n\n\n"
+                             "def test_two():\n    assert two() == 2\n\n\ndef test_three():\n    pass\n",
+    })
+    runner = test_collect.Runner(name="pytest", kind="pytest", root="", command=sys.executable, jobs=2)
+    out, lines = test_collect.Collected(), []
+    test_collect._pytest(str(tmp_path), runner, out, False, lines.append)
+    assert any("2 processes (pytest-xdist)" in ln for ln in lines)
+    assert 2 in out.coverage["tests/test_lib.py::test_one"]["pkg/lib.py"]
+    assert 6 not in out.coverage["tests/test_lib.py::test_one"]["pkg/lib.py"]
+    assert 6 in out.coverage["tests/test_lib.py::test_two"]["pkg/lib.py"]
+    assert "of 3 tests" in capfd.readouterr().err
+
+
+def test_pytest_xdist_refusing_changing_test_ids_falls_back_to_one_process(tmp_path, monkeypatch):
+    """marshmallow: parameter ids that differ between processes make xdist's workers refuse to run
+    ("Different tests were collected"); every test then runs in one process."""
+    pytest.importorskip("pytest_cov")
+    pytest.importorskip("xdist")
+    monkeypatch.setenv("AURYN_PROGRESS_EVERY", "0")
+    _write(tmp_path, {
+        "pytest.ini": "[pytest]\n",
+        "pkg/__init__.py": "", "pkg/lib.py": "def one():\n    return 1\n",
+        "tests/test_lib.py": """\
+            import os
+
+            import pytest
+
+            from pkg.lib import one
+
+
+            @pytest.mark.parametrize("x", [1, 2], ids=lambda x: f"{x}-{os.getpid()}")
+            def test_one(x):
+                assert one() == 1
+        """,
+    })
+    runner = test_collect.Runner(name="pytest", kind="pytest", root="", command=sys.executable, jobs=2)
+    out, lines = test_collect.Collected(), []
+    test_collect._pytest(str(tmp_path), runner, out, False, lines.append)
+    assert any("running them in one process" in ln for ln in lines)
+    assert out.coverage and all(2 in c["pkg/lib.py"] for c in out.coverage.values())
+
+
+def test_pytest_a_run_that_breaks_down_is_an_error_not_empty_coverage(tmp_path, monkeypatch):
+    pytest.importorskip("pytest_cov")
+    monkeypatch.setenv("AURYN_PROGRESS_EVERY", "0")
+    _write(tmp_path, {
+        "pytest.ini": "[pytest]\n",
+        "conftest.py": """\
+            def pytest_runtestloop(session):
+                if not session.config.option.collectonly:
+                    raise RuntimeError("broken")
+        """,
+        "tests/test_lib.py": "def test_one():\n    pass\n",
+    })
+    runner = test_collect.Runner(name="pytest", kind="pytest", root="", command=sys.executable, jobs=1)
+    with pytest.raises(ValueError, match="pytest exited with code 3"):
+        test_collect._pytest(str(tmp_path), runner, test_collect.Collected(), False, lambda m: None)
+
+
+def test_pytest_fail_fast_in_addopts_still_runs_every_test(tmp_path, monkeypatch):
+    # `-x` in addopts would stop at the first failure and leave the rest of the suite unrecorded
+    pytest.importorskip("pytest_cov")
+    monkeypatch.setenv("AURYN_PROGRESS_EVERY", "0")
+    _write(tmp_path, {
+        "pytest.ini": "[pytest]\naddopts = -x\n",
+        "tests/test_a.py": "def test_1():\n    assert False\n\n\ndef test_2():\n    pass\n\n\ndef test_3():\n    pass\n",
+    })
+    runner = test_collect.Runner(name="pytest", kind="pytest", root="", command=sys.executable, jobs=1)
+    out = test_collect.Collected()
+    test_collect._pytest(str(tmp_path), runner, out, False, lambda m: None)
+    assert sorted(out.coverage) == ["tests/test_a.py::test_1", "tests/test_a.py::test_2", "tests/test_a.py::test_3"]
+    assert out.failed == ["tests/test_a.py::test_1"]
+
+
+def test_pytest_a_run_that_stops_early_is_an_error(tmp_path, monkeypatch):
+    # however it stopped (a --stepwise, a plugin): tests it listed but never ran have no coverage
+    pytest.importorskip("pytest_cov")
+    monkeypatch.setenv("AURYN_PROGRESS_EVERY", "0")
+    _write(tmp_path, {
+        "pytest.ini": "[pytest]\n",
+        "conftest.py": """\
+            def pytest_collection_modifyitems(config, items):
+                if not config.option.collectonly:
+                    items[:] = items[:1]
+        """,
+        "tests/test_a.py": "def test_1():\n    pass\n\n\ndef test_2():\n    pass\n",
+    })
+    runner = test_collect.Runner(name="pytest", kind="pytest", root="", command=sys.executable, jobs=1)
+    with pytest.raises(ValueError, match="1 of the 2 tests"):
+        test_collect._pytest(str(tmp_path), runner, test_collect.Collected(), False, lambda m: None)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell script stands in for go")
+def test_go_a_failed_test_listing_is_an_error(tmp_path):
+    # a package that doesn't compile is missing from `go test -list`, which exits non-zero: the
+    # rest of the list is not the suite
+    _write(tmp_path, {
+        "go.mod": "module example.com/m\n",
+        "fakego.sh": "#!/bin/sh\necho TestA\necho 'ok  \texample.com/m\t0.1s'\n"
+                     "echo 'FAIL\texample.com/m/broken [build failed]'\nexit 1\n",
+    })
+    runner = test_collect.Runner(name="go", kind="go", root="", command=f"sh {tmp_path / 'fakego.sh'}")
+    out = test_collect.Collected()
+    test_collect._go(str(tmp_path), runner, out, False, lambda m: None)
+    assert any("go test -list exited with code 1" in e for e in out.errors), out.errors
+
+
+@pytest.mark.skipif(not shutil.which("go"), reason="needs go")
+def test_go_subset(tmp_path):
+    _write(tmp_path, {
+        "go.mod": "module example.com/m\n\ngo 1.21\n",
+        "lib.go": "package m\n\nfunc One() int {\n\treturn 1\n}\n",
+        "lib_test.go": 'package m\n\nimport "testing"\n\nfunc TestOne(t *testing.T) { One() }\n\nfunc TestTwo(t *testing.T) {}\n',
+        "sub/go.mod": "module example.com/m/sub\n\ngo 1.21\n",
+        "sub/s_test.go": 'package sub\n\nimport "testing"\n\nfunc TestSub(t *testing.T) {}\n',
+    })
+    res = test_collect.collect(str(tmp_path), tests={".::TestOne"})
+    assert res.errors == []                                       # sub lists none of them: fine
+    assert sorted(res.listed) == [".::TestOne", ".::TestTwo", "sub::TestSub"]
+    assert sorted(res.coverage) == [".::TestOne"]
+
+
+@pytest.mark.skipif(not shutil.which("go"), reason="needs go")
+def test_go_test_passing_without_a_profile_is_an_error(tmp_path):
+    # os.Exit(0) ends the binary before it writes -test.coverprofile: no coverage is not "ran nothing"
+    _write(tmp_path, {
+        "go.mod": "module example.com/m\n\ngo 1.21\n",
+        "lib_test.go": 'package m\n\nimport (\n\t"os"\n\t"testing"\n)\n\nfunc TestExit(t *testing.T) { os.Exit(0) }\n',
+    })
+    res = test_collect.collect(str(tmp_path))
+    assert any("wrote no coverage profile" in e for e in res.errors), res.errors
+
+
+@pytest.mark.skipif(not shutil.which("go"), reason="needs go")
+def test_go_builds_every_package_and_reports_a_broken_one(tmp_path):
+    # Binaries are named after their package: two `util` packages are built in separate rounds.
+    _write(tmp_path, {
+        "go.mod": "module example.com/m\n\ngo 1.21\n",
+        "a/util/u.go": "package util\n\nfunc A() int {\n\treturn 1\n}\n",
+        "a/util/u_test.go": 'package util\n\nimport "testing"\n\nfunc TestA(t *testing.T) { A() }\n',
+        "b/util/u.go": "package util\n\nfunc B() int {\n\treturn 2\n}\n",
+        "b/util/u_test.go": 'package util\n\nimport "testing"\n\nfunc TestB(t *testing.T) { B() }\n',
+        "cmd/tool/main.go": "package main\n\nfunc T() int {\n\treturn 4\n}\n\nfunc main() {}\n",
+        "cmd/tool/main_test.go": 'package main\n\nimport "testing"\n\nfunc TestT(t *testing.T) { T() }\n',
+        "w/v2/w.go": "package wire\n\nfunc W() int {\n\treturn 5\n}\n",
+        "w/v2/w_test.go": 'package wire\n\nimport "testing"\n\nfunc TestW(t *testing.T) { W() }\n',
+        "api/v1/a.go": "package v1\n\nfunc V() int {\n\treturn 6\n}\n",
+        "api/v1/a_test.go": 'package v1\n\nimport "testing"\n\nfunc TestV(t *testing.T) { V() }\n',
+        "c/c.go": "package c\n\nfunc C() int {\n\treturn 3\n}\n",
+        "c/c_test.go": 'package c\n\nimport "testing"\n\nfunc TestC(t *testing.T) { C() }\n',
+    })
+    res = test_collect.collect(str(tmp_path))
+    assert res.errors == []
+    # binaries named by import path, not package name: a main package, and a /v2 one named "wire"
+    assert sorted(res.coverage) == ["a/util::TestA", "api/v1::TestV", "b/util::TestB", "c::TestC",
+                                    "cmd/tool::TestT", "w/v2::TestW"]  # v1 is no major version
+    assert res.coverage["a/util::TestA"]["a/util/u.go"] and res.coverage["b/util::TestB"]["b/util/u.go"]
+
+    (tmp_path / "c" / "c.go").write_text("package c\n\nfunc C() int {\n\treturn undefined\n}\n")
+    res = test_collect.collect(str(tmp_path), tests={"a/util::TestA", "c::TestC"})
+    assert sorted(res.coverage) == ["a/util::TestA"]   # the broken package doesn't stop the others
+    assert any("go test -list exited" in e for e in res.errors)  # ...but nothing is ingested
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell commands")
+def test_command_runner_subset(tmp_path):
+    _write(tmp_path, {
+        "lib.py": "a = 1\nb = 2\n",
+        "run_one.sh": """\
+            #!/bin/sh
+            n=$(echo "$1" | tr -dc 0-9)
+            printf 'SF:lib.py\\nDA:%s,1\\nend_of_record\\n' "$n" > "$2"
+        """,
+        ".auryn/tests.toml": """\
+            [[runner]]
+            name = "custom"
+            list = "printf 't1\\\\nt2\\\\n'"
+            run = "sh run_one.sh {id} {coverage_out}"
+        """,
+    })
+    res = test_collect.collect(str(tmp_path), tests={"t2"})
+    assert (res.listed, res.errors) == (["t1", "t2"], [])
+    assert res.coverage == {"t2": {"lib.py": {2}}}
+
+
+@pytest.mark.skipif(not shutil.which("go"), reason="needs go")
+def test_go_each_test_alone_from_one_binary(tmp_path):
+    _write(tmp_path, {
+        "go.mod": "module example.com/m\n\ngo 1.21\n",
+        "lib.go": "package m\n\nfunc One() int {\n\treturn 1\n}\n\nfunc Two() int {\n\treturn 2\n}\n",
+        "lib_test.go": 'package m\n\nimport "testing"\n\nfunc TestOne(t *testing.T) {\n\tif One() != 1 {\n\t\tt.Fatal()\n\t}\n}\n\n'
+                       'func TestTwo(t *testing.T) {\n\tif Two() != 3 {\n\t\tt.Fatal()\n\t}\n}\n',
+        "sub/go.mod": "module example.com/m/sub\n\ngo 1.21\n",
+        "sub/s_test.go": 'package sub\n\nimport "testing"\n\nfunc TestSub(t *testing.T) {}\n',
+    })
+    res = test_collect.collect(str(tmp_path))
+    assert res.errors == []
+    assert sorted(res.listed) == [".::TestOne", ".::TestTwo", "sub::TestSub"]
+    assert res.coverage[".::TestOne"] == {"lib.go": {3, 4, 5}}
+    assert res.coverage[".::TestTwo"] == {"lib.go": {7, 8, 9}}
+    assert res.failed == [".::TestTwo"]
+
+
+def _llvm_tools():
+    if not shutil.which("cargo"):
+        return False
+    sysroot = subprocess.run(["rustc", "--print", "sysroot"], capture_output=True, text=True).stdout.strip()
+    return any(os.path.exists(os.path.join(d, "llvm-cov"))
+               for d in (os.path.join(sysroot, "lib", "rustlib", h, "bin") for h in os.listdir(os.path.join(sysroot, "lib", "rustlib"))))
+
+
+@pytest.mark.skipif(not _llvm_tools(), reason="needs cargo and llvm-tools")
+def test_cargo_each_test_alone_as_lcov(tmp_path):
+    _write(tmp_path, {
+        "Cargo.toml": '[package]\nname = "tiny"\nversion = "0.1.0"\nedition = "2021"\n',
+        "src/lib.rs": "mod store;\n\npub fn one() -> i32 {\n    1\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n"
+                      "    fn calls_one() {\n        assert_eq!(super::one(), 1);\n    }\n}\n",
+        "src/store.rs": "pub fn two() -> i32 {\n    2\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n"
+                        "    fn calls_two() {\n        assert_eq!(super::two(), 3);\n    }\n}\n",
+    })
+    res = test_collect.collect(str(tmp_path))
+    assert res.errors == []
+    assert sorted(res.listed) == ["src/lib.rs::tests::calls_one", "src/store.rs::tests::calls_two"]
+    # the project's own rustflags survive the coverage build
+    (tmp_path / ".cargo").mkdir()
+    (tmp_path / ".cargo" / "config.toml").write_text("[target.'cfg(all())']\nrustflags = ['--cfg', 'proj']\n")
+    (tmp_path / "src" / "lib.rs").write_text(
+        (tmp_path / "src" / "lib.rs").read_text() + '\n#[cfg(not(proj))]\ncompile_error!("project rustflags lost");\n')
+    again = test_collect.collect(str(tmp_path))
+    assert again.errors == [] and sorted(again.listed) == sorted(res.listed)
+    assert 4 in res.coverage["src/lib.rs::tests::calls_one"]["src/lib.rs"]
+    assert "src/store.rs" not in res.coverage["src/lib.rs::tests::calls_one"]
+    assert 2 in res.coverage["src/store.rs::tests::calls_two"]["src/store.rs"]
+    assert res.failed == ["src/store.rs::tests::calls_two"]
+
+
+def test_coverage_flag_keeps_the_projects_own_rustflags(tmp_path):
+    """RUSTFLAGS would REPLACE a project's config rustflags (FalkorDB links only with its
+    --allow-multiple-definition): the coverage flag goes where cargo joins it with them."""
+    from auryn.core import test_collect as tc
+
+    (tmp_path / ".cargo").mkdir()
+    cfg = tmp_path / ".cargo" / "config.toml"
+    home = {"CARGO_HOME": str(tmp_path / "nohome")}
+    cfg.write_text("[target.'cfg(target_os = \"linux\")']\nrustflags = ['-C', 'link-arg=-Wl,--allow-multiple-definition']\n")
+    assert tc._coverage_rustflags(str(tmp_path), home) == (
+        {}, ["--config", "target.'cfg(all())'.rustflags=['-C', 'instrument-coverage']"])
+    cfg.write_text("[build]\nrustflags = ['--cfg', 'x']\n")
+    assert tc._coverage_rustflags(str(tmp_path), home) == ({}, ["--config", "build.rustflags=['-C', 'instrument-coverage']"])
+    assert tc._coverage_rustflags(str(tmp_path), {**home, "RUSTFLAGS": "-D warnings"}) == (
+        {"RUSTFLAGS": "-D warnings -C instrument-coverage"}, [])
+
+
+@pytest.mark.skipif(os.name == "nt", reason="fakes the test binary with a shell script")
+def test_cargo_binary_that_cannot_start_is_an_error(monkeypatch, tmp_path):
+    """A test binary that fails to start lists nothing: that is an error, not zero tests."""
+    import json as _json
+    import subprocess
+
+    from auryn.core import test_collect as tc
+
+    exe = tmp_path / "lib-0123abcd"
+    exe.write_text("#!/bin/sh\necho 'error while loading shared libraries: libomp.so.5' >&2\nexit 127\n")
+    exe.chmod(0o755)
+    msg = {"reason": "compiler-artifact", "executable": str(exe), "profile": {"test": True},
+           "target": {"src_path": str(tmp_path / "src" / "lib.rs")}, "manifest_path": str(tmp_path / "Cargo.toml")}
+    real = tc._sh
+
+    def fake(cmd, cwd, env, timeout=None):
+        if cmd[:2] == ["cargo", "test"]:
+            return subprocess.CompletedProcess(cmd, 0, _json.dumps(msg) + "\n", "")
+        return real(cmd, cwd, env, timeout)
+
+    monkeypatch.setattr(tc, "_sh", fake)
+    monkeypatch.setattr(tc, "_llvm_tool", lambda *a: "true")
+    out = tc.Collected()
+    tc._cargo(str(tmp_path), tc.Runner(name="cargo", kind="cargo", root=""), out, False, lambda *_: None)
+    assert out.listed == []
+    assert len(out.errors) == 1 and "--list failed (exit 127)" in out.errors[0] and "libomp" in out.errors[0]
+
+
+def test_cargo_failed_build_is_an_error_even_when_some_binaries_built(monkeypatch, tmp_path):
+    """Coverage from the part of a suite that built would be wrong: a failed build is an error."""
+    import json as _json
+    import subprocess
+
+    import pytest
+    from auryn.core import test_collect as tc
+
+    built = _json.dumps({"reason": "compiler-artifact", "executable": str(tmp_path / "fuzz-0123abcd"),
+                         "profile": {"test": True}, "target": {"src_path": str(tmp_path / "fuzz" / "lib.rs")},
+                         "manifest_path": str(tmp_path / "fuzz" / "Cargo.toml")})
+    diag = _json.dumps({"reason": "compiler-message", "message": {
+        "level": "error", "rendered": "error[E0425]: cannot find value `x` in this scope\n --> src/lib.rs:3:5\n"}})
+    monkeypatch.setattr(tc, "_sh", lambda cmd, cwd, env, timeout=None: subprocess.CompletedProcess(
+        cmd, 101, built + "\n" + diag + "\n", "error: could not compile `x` due to 1 previous error\n"))
+    with pytest.raises(ValueError, match="(?s)building the test binaries failed:.*E0425.*src/lib.rs:3:5"):
+        tc._cargo(str(tmp_path), tc.Runner(name="cargo", kind="cargo", root=""), tc.Collected(), False, lambda *_: None)
+
+
+def test_progress_line_names_what_it_counts():
+    from auryn.core.test_collect import progress_line
+
+    assert progress_line(3, 10, 30.0).startswith("  coverage: 3 of 10 tests (30%)")
+    assert progress_line(3, 10, 30.0, "test binaries").startswith("  building: 3 of 10 test binaries (30%)")
+
+
+@pytest.mark.parametrize(("jobs", "addopts"), [
+    (1, ""),
+    (2, ""),                                # through pytest-xdist, when installed
+    (2, "addopts = -n auto --dist loadgroup\n"),  # the project's own xdist options (Auryn's)
+    (1, "addopts = -p no:xdist\n"),        # installed but switched off: `-n` is unknown there
+], ids=["one-process", "xdist", "xdist-in-addopts", "xdist-switched-off"])
+def test_pytest_import_time_code_belongs_to_the_modules_tests(tmp_path, jobs, addopts):
+    """What runs while a test module is imported (attrs' tests build classes at module level) is
+    part of its tests' run; the repository's modules imported for the first time then run their
+    import-time code once, for every test. Also when the project's addopts turn pytest-xdist on:
+    the import pass must still run in one process with pytest-cov recording there."""
+    pytest.importorskip("pytest_cov")
+    if addopts:
+        pytest.importorskip("xdist")
+    _write(tmp_path, {
+        "pytest.ini": "[pytest]\n" + addopts,
+        "pkg/__init__.py": "",
+        "pkg/lib.py": "def build():\n    return 1\n\n\ndef plain():\n    return 2\n",
+        "pkg/reg.py": "def register():\n    return 3\n\n\nREG = register()\n",
+        "conftest.py": "import pkg.lib\n",  # imported before collection, as most projects do
+        "tests/test_a.py": """\
+            from pkg.lib import build
+            import pkg.reg
+
+            BUILT = build()
+
+
+            def test_a():
+                assert BUILT == 1
+        """,
+        "tests/test_b.py": """\
+            from pkg.lib import plain
+
+
+            def test_b():
+                assert plain() == 2
+        """,
+    })
+    out = test_collect.collect(str(tmp_path), jobs=jobs)
+    assert out.errors == []
+    a, b = out.coverage["tests/test_a.py::test_a"], out.coverage["tests/test_b.py::test_b"]
+    assert 2 in a["pkg/lib.py"]                       # build() ran while test_a.py was imported
+    assert 2 not in b.get("pkg/lib.py", set())        # ... which isn't test_b's business
+    # pkg.reg's import-time code is every test's, kept once rather than in each test (first
+    # imported under test_a.py, so all it ran then counts for every test: more, never less)
+    assert 2 in out.everywhere["pkg/reg.py"] and 2 not in b.get("pkg/reg.py", set())
+
+
+@pytest.mark.skipif(os.name == "nt", reason="fakes the runner with a POSIX shell script")
+def test_pytest_collection_errors_are_an_error_not_a_shorter_list(tmp_path):
+    """A test module that fails to import drops its tests from `--collect-only`: the rest of the
+    list is not the suite. (Without --continue-on-collection-errors the run itself breaks too; with
+    it, the run exits 1 like a run with failed tests.)"""
+    _write(tmp_path, {
+        "pytest.ini": "[pytest]\naddopts = --continue-on-collection-errors\n",
+        "tests/test_ok.py": "def test_one():\n    pass\n",
+        "tests/test_broken.py": "import no_such_module\n\n\ndef test_two():\n    pass\n",
+    })
+    runner = test_collect.Runner(name="pytest", kind="pytest", root="", command=sys.executable, jobs=1)
+    out = test_collect.Collected()
+    with pytest.raises(ValueError, match="collect-only exited with code 1"):
+        test_collect._pytest(str(tmp_path), runner, out, False, lambda m: None)
+    assert out.listed == []
+
+
+def test_nested_pytest_import_time_code_is_every_tests(tmp_path):
+    """A pytest root below the repository's: what every test depends on still reaches `everywhere`,
+    under repository-relative paths."""
+    pytest.importorskip("pytest_cov")
+    _write(tmp_path, {
+        "sub/pytest.ini": "[pytest]\n",
+        "sub/pkg/__init__.py": "",
+        "sub/pkg/reg.py": "def register():\n    return 3\n\n\nREG = register()\n",
+        "sub/tests/test_a.py": "import pkg.reg\n\n\ndef test_a():\n    pass\n",
+    })
+    out = test_collect.collect(str(tmp_path), jobs=1)
+    assert out.errors == []
+    assert 2 in out.everywhere["sub/pkg/reg.py"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell commands")
+def test_command_runner_list_failure_is_an_error(tmp_path):
+    _write(tmp_path, {
+        "run_one.sh": "#!/bin/sh\nprintf 'SF:lib.py\\nDA:1,1\\nend_of_record\\n' > \"$2\"\n",
+        "lib.py": "a = 1\n",
+        ".auryn/tests.toml": """\
+            [[runner]]
+            name = "custom"
+            list = "printf 't1\\\\n'; exit 3"
+            run = "sh run_one.sh {id} {coverage_out}"
+        """,
+    })
+    res = test_collect.collect(str(tmp_path))
+    assert len(res.errors) == 1 and "list command exited with code 3" in res.errors[0]
+    assert res.coverage == {}
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell commands")
+def test_command_runner_passing_without_coverage_is_an_error(tmp_path):
+    """A test that passes but writes no {coverage_out} is a broken `run`, not a test that ran
+    nothing: empty coverage would replace what it covered. A failed one is still recorded failed."""
+    _write(tmp_path, {
+        "lib.py": "a = 1\n",
+        ".auryn/tests.toml": """\
+            [[runner]]
+            name = "custom"
+            list = "printf 't1\\\\nt2\\\\n'"
+            run = "[ {id} = t1 ]"
+        """,
+    })
+    res = test_collect.collect(str(tmp_path))
+    assert len(res.errors) == 1 and "1 tests passed but wrote no {coverage_out} (e.g. t1)" in res.errors[0]
+    assert res.coverage == {"t2": {}} and res.failed == ["t2"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="fakes the test binary with a shell script")
+@pytest.mark.parametrize("profdata, llvm_cov, wrote, error", [
+    ("false", "true", True, "llvm-profdata merge failed"),
+    ("true", "false", True, "llvm-cov export failed"),
+    ("true", "true", False, "passed but wrote no coverage profile"),
+])
+def test_cargo_coverage_that_cannot_be_read_is_an_error(monkeypatch, tmp_path, profdata, llvm_cov, wrote, error):
+    """llvm-profdata or llvm-cov failing, or a passing test with no profile, leaves no coverage:
+    an error, not a test that ran nothing."""
+    import json as _json
+    import subprocess
+
+    from auryn.core import test_collect as tc
+
+    exe = tmp_path / "lib-0123abcd"
+    touch = 'touch "$(dirname "$LLVM_PROFILE_FILE")/x.profraw"\n' if wrote else ""
+    exe.write_text('#!/bin/sh\nif [ "$1" = --list ]; then echo "t: test"; exit 0; fi\n' + touch)
+    exe.chmod(0o755)
+    msg = {"reason": "compiler-artifact", "executable": str(exe), "profile": {"test": True},
+           "target": {"src_path": str(tmp_path / "src" / "lib.rs")}, "manifest_path": str(tmp_path / "Cargo.toml")}
+    real = tc._sh
+
+    def fake(cmd, cwd, env, timeout=None):
+        if cmd[:2] == ["cargo", "test"]:
+            return subprocess.CompletedProcess(cmd, 0, _json.dumps(msg) + "\n", "")
+        return real(cmd, cwd, env, timeout)
+
+    monkeypatch.setattr(tc, "_sh", fake)
+    monkeypatch.setattr(tc, "_llvm_tool", lambda name, *a: profdata if name == "llvm-profdata" else llvm_cov)
+    with pytest.raises(ValueError, match=error):
+        tc._cargo(str(tmp_path), tc.Runner(name="cargo", kind="cargo", root="", jobs=1), tc.Collected(), False,
+                  lambda *_: None)
+
+
+# -- PR #1025 review, round 3 ---------------------------------------------------------------------
+
+def test_pytest_outcomes_are_checked_by_test_id_not_by_count(tmp_path, monkeypatch):
+    # the run swaps test_2 for test_3: two outcomes for two listed tests, but test_2 never ran
+    pytest.importorskip("pytest_cov")
+    monkeypatch.setenv("AURYN_PROGRESS_EVERY", "0")
+    _write(tmp_path, {
+        "pytest.ini": "[pytest]\n",
+        "conftest.py": """\
+            def pytest_collection_modifyitems(config, items):
+                drop = "test_3" if config.option.collectonly else "test_2"
+                items[:] = [i for i in items if i.name != drop]
+        """,
+        "tests/test_a.py": "def test_1():\n    pass\n\n\ndef test_2():\n    pass\n\n\ndef test_3():\n    pass\n",
+    })
+    runner = test_collect.Runner(name="pytest", kind="pytest", root="", command=sys.executable, jobs=1)
+    with pytest.raises(ValueError, match="tests/test_a.py::test_2"):
+        test_collect._pytest(str(tmp_path), runner, test_collect.Collected(), False, lambda m: None)
+
+
+def test_pytest_a_failed_test_with_no_coverage_is_still_recorded_as_failed(tmp_path, monkeypatch):
+    # an error at setup (a missing fixture) runs no line of the repository: its empty coverage
+    # carries the failure to ingest, which keeps its old edges and selects it again
+    pytest.importorskip("pytest_cov")
+    monkeypatch.setenv("AURYN_PROGRESS_EVERY", "0")
+    _write(tmp_path, {
+        "pytest.ini": "[pytest]\n",
+        "tests/test_a.py": "def test_1():\n    pass\n\n\ndef test_2(no_such_fixture):\n    pass\n",
+    })
+    runner = test_collect.Runner(name="pytest", kind="pytest", root="", command=sys.executable, jobs=1)
+    out = test_collect.Collected()
+    test_collect._pytest(str(tmp_path), runner, out, False, lambda m: None)
+    assert out.failed == ["tests/test_a.py::test_2"] and out.coverage["tests/test_a.py::test_2"] == {}
+
+
+@pytest.mark.skipif(not shutil.which("go"), reason="needs go")
+def test_go_a_failed_test_with_no_profile_is_still_recorded_as_failed(tmp_path):
+    _write(tmp_path, {
+        "go.mod": "module example.com/m\n\ngo 1.21\n",
+        "lib_test.go": 'package m\n\nimport (\n\t"os"\n\t"testing"\n)\n\nfunc TestExit(t *testing.T) { os.Exit(1) }\n',
+    })
+    res = test_collect.collect(str(tmp_path))
+    assert res.failed == [".::TestExit"] and res.coverage == {".::TestExit": {}}
+
+
+def test_the_tests_run_without_auryns_own_settings(monkeypatch):
+    # the job's pinned graph and home are the job's: the project's tests never see them, unless
+    # its .auryn/tests.toml sets them
+    monkeypatch.setenv("AURYN_GRAPH", "pinned-by-the-job")
+    monkeypatch.setenv("AURYN_HOME", "/job/home")
+    monkeypatch.setenv("SOME_PROJECT_SETTING", "kept")
+    env = test_collect._env(test_collect.Runner(name="t", kind="pytest", root="", env={"AURYN_HOME": "/asked/for"}))
+    assert "AURYN_GRAPH" not in env
+    assert env["AURYN_HOME"] == "/asked/for"
+    assert env["SOME_PROJECT_SETTING"] == "kept"
+
+
+
+def _alive(pid: int) -> bool:
+    """Running -- not gone, and not a zombie (killed, but in a container whose init doesn't reap)."""
+    st = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    return bool(st) and not st.startswith("Z")
+
+
+def _gone_soon(pid: int) -> bool:
+    import time
+    for _ in range(50):
+        if not _alive(pid):
+            return True
+        time.sleep(0.1)
+    os.kill(pid, 9)
+    return False
+
+
+_LEAVES_A_SLEEPER = """
+import subprocess, sys, time
+p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+open({pidfile!r}, "w").write(str(p.pid))
+print("done", flush=True)
+time.sleep({linger})
+"""
+
+
+@pytest.mark.skipif(os.name == "nt", reason="process groups are POSIX")
+def test_a_process_the_command_leaves_running_holds_up_nothing_and_is_stopped(tmp_path):
+    # a test that starts a server and never stops it: the server inherits the command's output;
+    # the run still ends when the command does, with its output, and the server is gone
+    import threading
+    pidfile = tmp_path / "pid"
+    script = _LEAVES_A_SLEEPER.format(pidfile=str(pidfile), linger=0)
+    res: list = []
+    t = threading.Thread(target=lambda: res.append(test_collect._sh([sys.executable, "-c", script], str(tmp_path), dict(os.environ))),
+                         daemon=True)
+    t.start()
+    t.join(timeout=30)
+    assert res, "the run waited on the process the command left running"
+    assert res[0].returncode == 0 and res[0].stdout.strip() == "done"
+    assert _gone_soon(int(pidfile.read_text())), "the process the command left running is still running"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="process groups are POSIX")
+def test_a_command_out_of_time_is_stopped_with_its_children(tmp_path):
+    pidfile = tmp_path / "pid"
+    script = _LEAVES_A_SLEEPER.format(pidfile=str(pidfile), linger=600)
+    with pytest.raises(subprocess.TimeoutExpired):
+        test_collect._sh([sys.executable, "-c", script], str(tmp_path), dict(os.environ), timeout=3)
+    assert _gone_soon(int(pidfile.read_text()))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="process groups are POSIX")
+def test_ctrl_c_stops_the_commands_running_in_worker_threads(tmp_path):
+    # go / cargo / command runners run their commands in worker threads, in process groups of
+    # their own that a terminal's Ctrl-C does not reach: the collector stops them itself
+    import signal
+    import threading
+    import time
+    pidfile = tmp_path / "pid"
+    script = _LEAVES_A_SLEEPER.format(pidfile=str(pidfile), linger=600)
+    ended: list = []
+
+    def worker():
+        try:
+            test_collect._sh([sys.executable, "-c", script], str(tmp_path), dict(os.environ), timeout=600)
+        except BaseException as e:
+            ended.append(type(e))
+
+    with pytest.raises(KeyboardInterrupt):
+        with test_collect._interruptible():
+            t = threading.Thread(target=worker, daemon=True)
+            t.start()
+            for _ in range(100):
+                if pidfile.exists() and pidfile.read_text():
+                    break
+                time.sleep(0.1)
+            os.kill(os.getpid(), signal.SIGINT)
+            time.sleep(5)  # the handler raises here
+    try:
+        t.join(timeout=10)
+        assert ended == [KeyboardInterrupt]
+        assert _gone_soon(int(pidfile.read_text()))
+        with pytest.raises(KeyboardInterrupt):  # and work still queued is refused
+            test_collect._sh([sys.executable, "-c", "pass"], str(tmp_path), dict(os.environ))
+    finally:
+        test_collect._stopping.clear()

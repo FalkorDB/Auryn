@@ -57,6 +57,7 @@ EDGE_SCHEMAS = [
     # Semantic layer.
     EdgeSchema(rel_type="EMBEDS"),      # Struct -> Struct|Interface ; Interface -> Interface (Go embedding)
     EdgeSchema(rel_type="CALLS"),       # Function|Method -> Function|Method; {resolution}
+    EdgeSchema(rel_type="CALLS_API"),   # Function|Method -> APIEndpoint (ADR 0006 client side; {resolution, provenance})
     # DEPENDS_ON spans two endpoint shapes (both "A depends on B"): a callable/field -> a type
     # (param/return/field refs, from resolution) AND a Module -> Module require (from go.mod, added
     # by the git_sync reconcile; carries {kind, resolution}).

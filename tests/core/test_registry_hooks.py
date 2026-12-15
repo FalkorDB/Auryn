@@ -154,7 +154,7 @@ def test_a_block_without_its_end_marker_does_not_take_the_users_lines_with_it(tm
     monkeypatch.setenv("AURYN_HOME", str(tmp_path / "home"))
     app_config.register_repo(app_config.RepoRegistration(local_dir=str(repo)))
     with pytest.raises(ClickException, match="Nothing was deleted"):  # `auryn forget` stops before its delete
-        _unhook_repo(str(repo), None, None, "g")
+        _unhook_repo(str(repo), None, None)
     assert app_config.get_repo(str(repo))
 
 
@@ -587,7 +587,7 @@ def test_a_hook_we_may_not_write_does_not_end_the_uninstall_sweep(monkeypatch, t
     assert [n for n in hooks.HOOKS if (d / n).exists()] == ["post-commit"]  # the rest are cleaned
 
     with pytest.raises(ClickException):  # `auryn forget`
-        _unhook_repo(str(repo), None, None, "g")
+        _unhook_repo(str(repo), None, None)
     assert app_config.get_repo(str(repo))
     app_config.set_resync_trigger("save")
     do_uninstall(adapters=[])
@@ -617,7 +617,8 @@ def test_forget_cleans_the_hooks_before_its_delete_so_it_can_be_run_again(monkey
     monkeypatch.setattr("auryn.cli.connect_client", lambda config: None)
     monkeypatch.setattr(lifecycle, "plan_forget", lambda client, graph, project: lifecycle.ForgetPlan(
         graph_name=graph, mode="drop_graph", project_name=None, languages=["python"], nodes=3))
-    monkeypatch.setattr(lifecycle, "execute_forget", lambda client, plan: deleted.append(plan.graph_name))
+    monkeypatch.setattr(lifecycle, "execute_forget",
+                        lambda client, plan, source_roots=(): deleted.append(plan.graph_name))
 
     first = CliRunner().invoke(cli, ["forget", str(repo), "--yes"])
     assert first.exit_code == 1 and "Nothing was deleted" in first.output
@@ -646,7 +647,7 @@ def test_a_forget_whose_delete_fails_says_the_hooks_are_already_gone(monkeypatch
     monkeypatch.setattr(lifecycle, "plan_forget", lambda client, graph, project: lifecycle.ForgetPlan(
         graph_name=graph, mode="drop_graph", project_name=None, languages=["python"], nodes=3))
 
-    def fails(client, plan):
+    def fails(client, plan, source_roots=()):
         raise RuntimeError("connection lost")
 
     monkeypatch.setattr(lifecycle, "execute_forget", fails)
@@ -675,3 +676,23 @@ def test_hook_fires_on_commit(tmp_path):
             break
         time.sleep(0.05)
     assert sentinel.exists(), "post-commit hook did not run the resync command"
+
+
+def test_forget_hands_the_post_hooks_only_the_forgotten_projects_folders(tmp_path, monkeypatch):
+    """`forget /path/A --project B`: A's folder is not B's source, so the post hooks must not get it
+    (they would drop A's declarations); B's own registered folder is passed."""
+    from types import SimpleNamespace
+
+    from auryn.cli import _forgotten_roots
+
+    monkeypatch.setenv("AURYN_HOME", str(tmp_path / "home"))
+    a, b = tmp_path / "A", tmp_path / "B"
+    a.mkdir()
+    b.mkdir()
+    app_config.register_repo(app_config.RepoRegistration(local_dir=str(a), graph_name="g", project_name="A"))
+    app_config.register_repo(app_config.RepoRegistration(local_dir=str(b), graph_name="g", project_name="B"))
+    plan = SimpleNamespace(mode="project", project_name="B", graph_name="g")
+    assert _forgotten_roots([str(a)], plan) == []
+    assert _forgotten_roots([str(b)], plan) == [str(b)]
+    assert _forgotten_roots([str(tmp_path / "unregistered")], plan) == []
+    assert _forgotten_roots([str(a)], SimpleNamespace(mode="drop_graph", project_name=None, graph_name="g")) == [str(a)]

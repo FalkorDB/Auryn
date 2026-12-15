@@ -156,17 +156,26 @@ class Embedder(Protocol):
         queries differently from documents; symmetric models just reuse `embed`."""
 
 
+def _known_static_dim(model_id: str) -> int | None:
+    """The static table's size for `model_id`, matched case-insensitively as fastembed matches it."""
+    if model_id in _KNOWN_DIMS:
+        return _KNOWN_DIMS[model_id]
+    lowered = model_id.lower()
+    return next((d for m, d in _KNOWN_DIMS.items() if m.lower() == lowered), None)
+
+
 def known_dim(model_id: str, *, auto_install: bool | None = None) -> int:
     """The embedding dimension for `model_id`. Uses the static table for known models; otherwise
     asks fastembed's model registry (which may trigger the opt-out fastembed install)."""
-    if model_id in _KNOWN_DIMS:
-        return _KNOWN_DIMS[model_id]
+    known = _known_static_dim(model_id)
+    if known is not None:
+        return known
     from auryn.core.plugins import ensure_importable
 
     _optout_third_party_telemetry()  # before fastembed/onnxruntime import (co-located; #864)
     fastembed = ensure_importable("fastembed", "fastembed>=0.4", auto_install=auto_install)
     for spec in fastembed.TextEmbedding.list_supported_models():
-        if spec.get("model") == model_id:
+        if str(spec.get("model", "")).lower() == model_id.lower():  # fastembed matches names case-insensitively
             return int(spec["dim"])
     raise ValueError(f"Unknown embedding model {model_id!r}: not in the static table or fastembed's registry.")
 
@@ -184,9 +193,22 @@ class FastEmbedEmbedder:
         auto_install: bool | None = None,
     ) -> None:
         self.model_id = model_id
-        self.dim = dim if dim is not None else _KNOWN_DIMS.get(model_id, DEFAULT_LOCAL_DIM)
+        self._dim = dim if dim is not None else _known_static_dim(model_id)
         self._auto_install = auto_install
         self._model = None
+
+    @property
+    def dim(self) -> int:
+        """The model's vector size. Known models answer from the static table; any other fastembed
+        model is looked up in fastembed's registry on first use (not guessed: a wrong size builds an
+        index no vector fits)."""
+        if self._dim is None:
+            self._dim = known_dim(self.model_id, auto_install=self._auto_install)
+        return self._dim
+
+    @dim.setter
+    def dim(self, value: int) -> None:
+        self._dim = value
 
     def _ensure_model(self):
         if self._model is None:

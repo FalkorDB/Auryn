@@ -32,7 +32,7 @@ from auryn.ingestors.typescript.plugin import FILE_SUFFIXES as _FILE_SUFFIXES
 from auryn.ingestors.typescript.raw_model import RawFile
 from auryn.ingestors.typescript.schema import NODE_SCHEMAS
 
-_PARSE_CACHE_VERSION = 8
+_PARSE_CACHE_VERSION = 12
 """Bump if RawFile's shape (or what parse_source extracts) changes. Part of the cache dir
 name, so a bump starts a fresh cache rather than unpickling a stale shape. v2: callable/type
 dataclasses gained the shared `doc` property (leading comment). v3: RawCall gained `line` (the
@@ -42,7 +42,13 @@ and silently gate out every nonzero-column call, so reparse is mandatory. v5: JS
 recorded as calls (RawCall.is_jsx) and RawFile gained `module_calls` -- a v4 pickle would silently
 miss every component usage and module-scope call. v6: RawCall gained `member_callee` (chained/
 subscript callees must not pass as bare at module scope) -- a v5 pickle would deserialize it
-absent and crash module-scope resolution. v8: `doc` keeps its indentation (core.docstrings)."""
+absent and crash module-scope resolution. v8: RawImport gained `renamed` (`{ A as B }` -> the exported
+name) and a qualified heritage name (`mod.Base`) is no longer reduced to its qualifier -- a v7 pickle
+would lack the attribute and keep the wrong base name. v10: namespace bodies are extracted and their
+members carry `namespace` (part of their ids) -- an older pickle would miss every namespace member. (v9
+was left to a concurrent TS parser change.) v11: `super(...)` / `super.m()` calls are recorded (receiver
+"super") -- a v10 pickle would miss them; v9 was skipped because it sorts below main's v10. v12: `doc`
+keeps its indentation (core.docstrings) -- an older pickle would hold the dedented doc."""
 
 logger = logging.getLogger(__name__)
 

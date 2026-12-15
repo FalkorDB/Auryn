@@ -28,7 +28,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from auryn.core import progress
-from auryn.core.graph_client import SHARED_NODE_LABEL, GraphWriter, ro_rows_chunked, semantic_label, write_chunked
+from auryn.core.graph_client import (
+    SHARED_NODE_LABEL, GraphWriter, detach_delete, ingestor_owns_edge, ro_rows_chunked, semantic_label,
+    write_chunked,
+)
 from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.core.graph_sync import compute_delta, edge_key, node_key, unstamped
 from auryn.core.instrument import phase
@@ -1144,6 +1147,8 @@ def read_authored_fingerprints(writer: GraphWriter, spec: ScopedSpec, emit_file_
             #     is ambiguous if those authors are split across emit/non-emit files.
             if rel in impl_rels and src not in emit_set:
                 continue
+            if not ingestor_owns_edge(rel, tid):
+                continue  # a seam hook's edge of a shared type (graph_client.INGESTOR_OWNED_TARGETS)
             edge_fps[edge_key(GraphEdge(rel, fl, {"id": fid}, tl, {"id": tid}, {}))] = fp
     # ... and the converse: a `type_impl_rels` edge an EMIT file authored is that file's to re-author,
     # even when its source type is owned by a file outside the emit set. Editing `impl Marker for Pool {}`
@@ -1313,7 +1318,9 @@ def read_scoped_fingerprints(writer: GraphWriter, spec: ScopedSpec, scope_ids: l
                     f"AND type(r) IN $lat RETURN type(r), {semantic_label('b')}, a.id, b.id, r._fingerprint",
                     {**params, "lat": lat},
                 ).result_set:
-                    if owned(from_id):
+                    # A seam hook's edge of a shared type (graph_client.INGESTOR_OWNED_TARGETS) is not
+                    # re-emitted by this resolve, so it must not be diffed (compute_delta would delete it).
+                    if owned(from_id) and ingestor_owns_edge(rel, to_id):
                         edge_fps[edge_key(GraphEdge(rel, label, {"id": from_id}, to_label, {"id": to_id}, {}))] = fp
             if con:
                 for rel, from_label, from_id, to_id, fp in writer.ro_query(
@@ -1344,7 +1351,7 @@ def _delete_subgraph(writer: GraphWriter, spec: ScopedSpec, scope_id: str) -> in
             ).result_set
         ]
         owned = [i for i in ids if i == scope_id or i.startswith(scope_id + sep)]
-        write_chunked(writer, f"MATCH (n:{label}) WHERE n.id IN $ids DETACH DELETE n", {"ids": owned}, "ids")
+        write_chunked(writer, f"MATCH (n:{label}) WHERE n.id IN $ids {detach_delete()}", {"ids": owned}, "ids")
         removed += len(owned)
     return removed
 
@@ -1357,9 +1364,9 @@ def _delete_node_subtree(writer: GraphWriter, spec: ScopedSpec, node_id: str) ->
     clo, chi = node_id + spec.child_sep, node_id + spec.child_sep + chr(0xFFFF)
     for label in spec.node_labels:
         writer.query(
-            f"MATCH (n:{label}) WHERE n.id >= $lo AND n.id < $hi DETACH DELETE n", {"lo": clo, "hi": chi}
+            f"MATCH (n:{label}) WHERE n.id >= $lo AND n.id < $hi {detach_delete()}", {"lo": clo, "hi": chi}
         )
-    writer.query(f"MATCH (n:{SHARED_NODE_LABEL} {{id: $id}}) DETACH DELETE n", {"id": node_id})
+    writer.query(f"MATCH (n:{SHARED_NODE_LABEL} {{id: $id}}) {detach_delete()}", {"id": node_id})
     return 1
 
 
@@ -1430,21 +1437,26 @@ def _reclaim_orphans(writer: GraphWriter, candidates: set[tuple[str, str]]) -> i
     read/diff never sees the node itself; `candidates` are the placeholders whose last inbound edge
     this resync may have removed (from the delta) or DETACH-deleted (from a removed file).
 
-    Each check/delete is an id-indexed seek over the bounded candidate set -- no scan, and a no-op
-    unless a reference was genuinely the last. reconcile_linkages runs first, so a placeholder
-    already folded into a real definer is gone and simply isn't found here."""
-    reclaimed = 0
+    The no-referrer check and the delete are ONE statement per slice: FalkorDB runs one write per graph
+    at a time, so a placeholder that gains an edge (another repo's concurrent resync -- different repo
+    roots take different sync locks) is either seen as referenced and kept, or deleted before that edge
+    can exist; it is never deleted on a stale count, taking the new edge with it. An id-indexed seek over
+    the bounded candidate set, chunked (#975), and a no-op unless a reference was genuinely the last.
+    reconcile_linkages runs first, so a placeholder already folded into a real definer is gone and
+    simply isn't matched here."""
+    by_label: dict[str, list[str]] = {}
     for eid, label in candidates:
-        # count(r) reflects the post-write state (the removed/detached edge is already gone). 0 rows
-        # -> the node no longer exists (absorbed by reconcile); one row with count 0 -> a genuine
-        # orphan to delete; count>0 -> still referenced elsewhere, keep.
-        rows = writer.ro_query(
-            f"MATCH (n:{label}) WHERE n.id = $id OPTIONAL MATCH ()-[r]->(n) RETURN count(r)",
-            {"id": eid},
-        ).result_set
-        if rows and rows[0][0] == 0:
-            writer.query(f"MATCH (n:{label}) WHERE n.id = $id DETACH DELETE n", {"id": eid})
-            reclaimed += 1
+        by_label.setdefault(label, []).append(eid)
+    reclaimed = 0
+    for label, ids in by_label.items():
+        rows = write_chunked(
+            writer,
+            f"MATCH (n:{label}) WHERE n.id IN $ids AND NOT ()-->(n) "
+            "WITH n, n.id AS nid DETACH DELETE n RETURN count(nid)",
+            {"ids": sorted(set(ids))},
+            "ids",
+        )
+        reclaimed += sum(r[0] for r in rows)
     return reclaimed
 
 

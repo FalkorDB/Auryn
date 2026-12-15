@@ -87,6 +87,27 @@ class RepoRegistration:
     project_name: str | None = None
     trigger: str | None = None  # None -> the install-wide [resync].trigger
     disabled_hooks: tuple[str, ...] = ()  # post hooks turned off for this repo (additive to install-wide)
+    # What the last ingest indexed, so a later re-ingest can cover the same files: its
+    # `--include-dir/--exclude-dir/--include-ext/--exclude-ext` lists (only the non-empty ones) and
+    # whether dependency source was ingested. None = not recorded (registered before Auryn kept them).
+    filters: tuple[tuple[str, tuple[str, ...]], ...] | None = None
+    include_deps: bool | None = None
+
+    def ingest_filters(self) -> dict[str, tuple[str, ...]] | None:
+        """The recorded filters as `ingest_directory` keywords (every key present), or None if unrecorded."""
+        if self.filters is None:
+            return None
+        recorded = dict(self.filters)
+        return {k: tuple(recorded.get(k, ())) for k in FILTER_KEYS}
+
+
+# The ingest file filters a registration records (the `ingest_directory` keyword names).
+FILTER_KEYS = ("include_dirs", "exclude_dirs", "include_suffixes", "exclude_suffixes")
+
+
+def recorded_filters(filters: dict | None) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """A registration's `filters` value for an ingest run with `filters` (None = no filters)."""
+    return tuple((k, tuple(filters[k])) for k in FILTER_KEYS if filters and filters.get(k))
 
 
 @dataclass(frozen=True)
@@ -102,8 +123,8 @@ class Config:
     # Per-ingest `--include-deps`/`--no-include-deps` (AURYN_INGEST_DEPS) overrides this (see dep_policy).
     # Graph-schema generation this machine last ingested under (graph_model.GRAPH_SCHEMA_VERSION).
     # 0 means "never stamped" (pre-#851, or a fresh install). When it trails the running Auryn's
-    # version, local graphs are schema-incompatible and get migrated (see schema_migration). Purely
-    # a version marker -- the graph itself is never inspected to decide this.
+    # version, the graphs holding a changed language are schema-incompatible, and the next ingest/sync
+    # warns about them once (see schema_migration).
     schema_version: int = 0
 
 
@@ -150,6 +171,9 @@ def load_config() -> Config:
             project_name=r.get("project_name"),
             trigger=r.get("trigger"),
             disabled_hooks=tuple(r.get("disabled_hooks", [])),
+            filters=(tuple((k, tuple(str(v) for v in r["filters"].get(k, ()))) for k in FILTER_KEYS
+                           if r["filters"].get(k)) if isinstance(r.get("filters"), dict) else None),
+            include_deps=r["include_deps"] if isinstance(r.get("include_deps"), bool) else None,
         )
         for r in data.get("repo", [])
         if r.get("local_dir") and isinstance(r["local_dir"], str)  # a folder: `local_dir = 123` names none
@@ -231,6 +255,8 @@ def save_config(config: Config) -> None:
                 "project_name": r.project_name,
                 "trigger": r.trigger,
                 "disabled_hooks": list(r.disabled_hooks) if r.disabled_hooks else None,
+                "filters": {k: list(v) for k, v in r.filters} if r.filters is not None else None,
+                "include_deps": r.include_deps,
             }.items() if v is not None}
             for r in config.repos
         ]
@@ -305,6 +331,14 @@ def unregister_repo(local_dir: str) -> RepoRegistration | None:
 
 def get_repo(local_dir: str) -> RepoRegistration | None:
     return next((r for r in load_config().repos if r.local_dir == local_dir), None)
+
+
+def registered_project_name(reg: RepoRegistration) -> str:
+    """The project a registered repo is ingested as: the stored `project_name`, else the folder's
+    own name -- what `ingest_directory` uses when no name was given, the case where none is stored."""
+    from pathlib import Path
+
+    return reg.project_name or Path(reg.local_dir).name or "repo"
 
 
 def effective_trigger(reg: RepoRegistration | None) -> str:

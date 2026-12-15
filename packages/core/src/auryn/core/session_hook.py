@@ -13,8 +13,10 @@ there is a graph.
 The repo is resolved by git: the worktree's top level, then the main checkout (the parent of the
 git *common* dir), so a linked worktree finds the graph its main checkout was indexed into. A
 graph "exists" when ~/.auryn/config.toml has a registration for one of those directories (every
-ingest writes one). This never contacts FalkorDB, so it stays fast, and it never fails: any error
-means "print nothing", exit 0.
+ingest writes one). A session opened in a plain folder above several repos that were ingested
+into one shared graph (`--graph-name`) gets that graph: a multi-repo workspace, where the agent
+starts above the repos. This never contacts FalkorDB, so it stays fast, and it never fails: any
+error means "print nothing", exit 0.
 """
 
 from __future__ import annotations
@@ -58,29 +60,89 @@ def repo_roots(cwd: Path) -> list[Path]:
     return roots
 
 
-def registered_graph(cwd: Path):
-    """(repo root, RepoRegistration) for the repo containing `cwd`, or None if it isn't indexed."""
+def _registrations() -> dict[Path, object]:
+    """Every registered repo, keyed by its resolved directory."""
     from auryn.core.app_config import load_config
 
-    repos = load_config().repos
-    if not repos:
-        return None
     by_dir = {}
-    for reg in repos:
+    for reg in load_config().repos:
         try:
             by_dir[Path(reg.local_dir).resolve()] = reg
         except Exception:
             continue
-    for root in repo_roots(cwd):
+    return by_dir
+
+
+def _shared_graph_below(cwd: Path, by_dir: dict) -> tuple[str, list[Path]] | None:
+    """The graph a folder of repos shares, and those repos' directories (nested repos before the
+    repos holding them), for a session opened in a plain folder that holds them (a multi-repo
+    workspace: `.../repos/a`, `.../repos/b`, each ingested with the same `--graph-name`). None
+    unless at least two registered repos lie below `cwd`, all in one explicitly named graph, and
+    `cwd` itself is not inside a git checkout: repos in their own default graphs, or in different
+    graphs, leave the session without a graph rather than a guess, and a session inside a repo is
+    that repo's, however its subfolders are indexed."""
+    here = cwd.resolve()
+    below = [(d, reg) for d, reg in by_dir.items() if here in d.parents]
+    if len(below) < 2:
+        return None
+    graphs = {reg.graph_name for _, reg in below}
+    if len(graphs) != 1 or None in graphs:
+        return None
+    if _git(cwd, "rev-parse", "--show-toplevel"):
+        return None
+    # Deepest first: a path in a repo nested inside another is made relative to the nested one.
+    return graphs.pop(), sorted((d for d, _ in below), key=lambda d: (-len(d.parts), str(d)))
+
+
+def _resolve(cwd: Path, roots: list[Path]):
+    """(root, RepoRegistration, shared repo dirs) for a session in `cwd`, or None. The shared repo
+    dirs are non-empty only when the graph is a folder's shared graph (see _shared_graph_below)."""
+    from auryn.core.app_config import RepoRegistration
+
+    by_dir = _registrations()
+    if not by_dir:
+        return None
+    for root in roots:
         reg = by_dir.get(root)
         if reg is not None:
-            return root, reg
+            return root, reg, []
+    shared = _shared_graph_below(cwd, by_dir)
+    if shared is not None:
+        here = cwd.resolve()
+        return here, RepoRegistration(local_dir=str(here), graph_name=shared[0]), shared[1]
     return None
+
+
+def registered_graph(cwd: Path):
+    """(root, RepoRegistration) for the repo containing `cwd`, or None if it isn't indexed.
+
+    A plain folder above several repos that share one graph counts too (see _shared_graph_below):
+    the root is then the folder itself, with a registration naming the shared graph. The folder's
+    own registration, or a registered folder above it, wins over that."""
+    found = _resolve(cwd, repo_roots(cwd))
+    return None if found is None else found[:2]
+
+
+def search_roots(cwd: Path) -> list[Path]:
+    """Directories a searched path is made relative to before it is matched against the graph,
+    most specific first: when the session's graph is a folder's shared graph, each repo below it
+    (graph paths are repo-relative), then the roots of the repo containing `cwd`."""
+    roots = repo_roots(cwd)
+    try:
+        found = _resolve(cwd, roots)
+    except Exception:
+        found = None
+    return [*(found[2] if found else []), *roots]
 
 
 def graph_name_for(cwd: Path) -> str | None:
     """The graph a session in `cwd` should query: the registered graph of its repo (worktrees map
-    to their main checkout's graph), or None when the repo was never indexed."""
+    to their main checkout's graph), or None when the repo was never indexed. `AURYN_GRAPH`, when
+    set, is the graph."""
+    from auryn.core.project import pinned_graph
+
+    if pinned_graph():
+        return pinned_graph()
     try:
         found = registered_graph(cwd)
     except Exception:
@@ -164,9 +226,9 @@ _HOOK_EVENTS = frozenset({HOOK_ARGS[-1], "pre-tool-use"})  # the events we regis
 
 
 def hook_command(server_command: list[str], event_args: tuple[str, ...] = HOOK_ARGS) -> list[str]:
-    """`<python> -m auryn hook <event>`, from the MCP server command `<python> -m auryn mcp`."""
+    """`<python> -P -m auryn hook <event>`, from the MCP server command `<python> -P -m auryn mcp`."""
     base = list(server_command[:-1]) if server_command and server_command[-1] == "mcp" else [
-        sys.executable, "-m", "auryn"]
+        sys.executable, "-P", "-m", "auryn"]
     return base + list(event_args)
 
 

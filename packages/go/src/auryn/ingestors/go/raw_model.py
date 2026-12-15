@@ -112,6 +112,12 @@ class RawFunction:
     real-world Go idiom). Only args naming a local subrouter var or this body's own parameter are kept."""
     local_vars: dict = field(default_factory=dict)  # name -> owner type for `x := new(T)`/`&T{}`/`T{}`;
     # lets resolution type a local-var receiver (e.g. an HTTP handler ref `svc.H` where `svc := new(S)`)
+    local_values: frozenset = frozenset()
+    """Every name this body binds (its receiver, parameters, results, `:=`/`var` locals, range and
+    nested-literal parameters, and local `type` declarations), function-wide. A selector call whose
+    operand is one of them is never a call through an imported package of the same name (`yaml := load();
+    yaml.Decode()`) nor on a same-named package-level var (`type c = T; c.M(c{})`), so resolution.py
+    dispatches it as neither -- function-wide is conservative: no edge, never a wrong one."""
     call_sites: list[tuple[str, int]] = field(default_factory=list)
     """(callee simple name, callee-identifier 1-based line) for EVERY syntactic call in this body -- the
     deep (SCIP) pass's line-precise call-site gate (`CallableLocation.called_sites`). UNLIKE `calls`, this
@@ -168,6 +174,15 @@ class RawConst:
 
 
 @dataclass
+class RawVar:
+    """A package-level `var name T` with an explicit type. Not a graph node: resolution reads it
+    only to type a call's receiver (`client.Do()` on `var client *http.Client`)."""
+
+    name: str
+    type: str  # type as written, e.g. "*http.Client"
+
+
+@dataclass
 class RawImport:
     path: str  # the import path with quotes stripped, e.g. "github.com/acme/proj/model"
     alias: str | None = None  # explicit alias (`m "..."`), else None (defaults to path's last seg)
@@ -184,3 +199,4 @@ class RawFile:
     types: list[RawType] = field(default_factory=list)
     functions: list[RawFunction] = field(default_factory=list)  # free funcs AND methods
     consts: list[RawConst] = field(default_factory=list)
+    vars: list[RawVar] = field(default_factory=list)  # package-level, explicitly typed only

@@ -8,8 +8,9 @@ Every node type / field name below was confirmed empirically against tree-sitter
 
 - top level (`source_file` children): `package_clause` (child `package_identifier`),
   `import_declaration` (-> `import_spec_list` -> `import_spec`, or a single `import_spec`),
-  `const_declaration` (-> `const_spec`), `var_declaration` (ignored), `type_declaration`, and
-  `function_declaration` / `method_declaration`.
+  `const_declaration` (-> `const_spec`), `var_declaration` (-> `var_spec`, or `var_spec_list` ->
+  `var_spec`: one or more `name` identifiers, optional field `type`, optional field `value`),
+  `type_declaration`, and `function_declaration` / `method_declaration`.
 - `import_spec`: field `path` (interpreted_string_literal, quotes stripped) + optional field
   `name` (package_identifier alias).
 - `type_declaration` children: `type_spec` (field `name` type_identifier, optional field
@@ -34,6 +35,7 @@ Every node type / field name below was confirmed empirically against tree-sitter
 
 from __future__ import annotations
 
+from functools import partial
 from pathlib import Path
 
 from auryn.core.docstrings import leading_comment
@@ -50,6 +52,7 @@ from auryn.ingestors.go.raw_model import (
     RawRoute,
     RawType,
     RawTypeMethod,
+    RawVar,
 )
 
 # Go predeclared type names / literals that never name a project type (dropped from type_refs).
@@ -454,7 +457,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             return simple_type_name(fieldn(rhs, "type"))
         return None
 
-    def collect_calls(body, param_names, type_names, value_names, deferred_generic_sites):
+    def collect_calls(body, param_names, type_names, value_names, deferred_generic_sites, bound=None):
         """(calls, construct_refs, call_sites, routes, local_vars, subrouters, router_forwards) from a function/method
         body (`param_names` = this body's parameter names, for router-forward capture). A selector call keeps its
         operand identifier as the receiver; construction (`T{}`, `&T{}`, `new(T)`) yields type refs, not
@@ -483,40 +486,147 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 if a.type == "identifier":
                     forward_cands.append((cname, crecv, j, txt(a)))
 
-        def defer_generic_site(operand, type_name):
-            # Only the deep pass can corroborate this against sibling declarations and SCIP.
-            site = callee_site(operand, type_names, value_names)
-            if site is not None:
-                deferred_generic_sites.append((*site, type_name))
+        def bind_values(names, cur_types: set[str], cur_values: set[str]) -> None:
+            for nm in names:
+                if nm and nm != "_":
+                    cur_values.add(nm)
+                    cur_types.discard(nm)
+                    if bound is not None:  # also the body's OWN bindings, function-wide (RawFunction.local_values)
+                        bound.add(nm)
 
-        # Include lexical value bindings before classifying any ambiguous brackets.
-        # Using a function-wide set is conservative across sibling blocks and literals.
-        stack = [body]
-        while stack:
-            binding = stack.pop()
-            if binding.type in ("var_spec", "const_spec", "parameter_declaration", "variadic_parameter_declaration"):
-                value_names.update(declaration_names(binding))
-            elif binding.type in ("short_var_declaration", "range_clause", "receive_statement",
-                                  "type_switch_statement") and any(c.type == ":=" for c in binding.children):
-                # `x := ...`, `for x := range`, `case x := <-ch`, `switch x := v.(type)`
-                lhs = fieldn(binding, "alias" if binding.type == "type_switch_statement" else "left")
-                value_names.update(txt(c) for c in (lhs.named_children if lhs else ()) if c.type == "identifier")
-            elif binding.type in ("type_spec", "type_alias"):
-                type_names.add(txt(fieldn(binding, "name")))
-            stack.extend(binding.named_children)
+        def bind_type(name: str, cur_types: set[str], cur_values: set[str]) -> None:
+            if name and name != "_":
+                cur_types.add(name)
+                cur_values.discard(name)
+                if bound is not None:  # a local type shadows a package var / import too (RawFunction.local_values)
+                    bound.add(name)
 
-        stack = [body]
-        while stack:
-            n = stack.pop()
-            if n.type == "call_expression":
+        def lhs_identifiers(lhs) -> list[str]:
+            if lhs is None:
+                return []
+            if lhs.type == "identifier":
+                return [txt(lhs)]
+            return [txt(c) for c in lhs.named_children if c.type == "identifier"]
+
+        # #1003: walk the body in lexical source order with per-block scopes so a value binding
+        # only shadows `F[T]()` after its declaration and within its own lexical block (never
+        # before the declaration or across sibling blocks / closures).
+        _BLOCK_SCOPES = frozenset({
+            "block",
+            "if_statement",
+            "for_statement",
+            "expression_switch_statement",
+            "expression_case",
+            "type_case",
+            "communication_case",
+            "default_case",
+        })
+
+        # An explicit stack, not recursion: a deep expression (a generated `a + b + ...` chain) must not
+        # hit Python's recursion limit. An entry is a node to visit with the scope it sees, or a
+        # deferred binding (a `partial`) that runs once the nodes pushed before it are walked -- so
+        # `x := F[T]()` classifies its right side before `x` shadows `F`.
+        def visit(n, cur_types: set[str], cur_values: set[str], todo: list) -> None:
+            nt = n.type
+            if nt in _BLOCK_SCOPES:
+                inner_types, inner_values = set(cur_types), set(cur_values)
+                for child in n.children:
+                    todo.append((child, inner_types, inner_values))
+                return
+            if nt == "type_switch_statement":
+                inner_types, inner_values = set(cur_types), set(cur_values)
+                init_node = fieldn(n, "initializer")
+                val_node = fieldn(n, "value")
+                alias_node = fieldn(n, "alias")
+                if init_node is not None:
+                    todo.append((init_node, inner_types, inner_values))
+                if val_node is not None:
+                    todo.append((val_node, inner_types, inner_values))
+                if alias_node is not None and any(c.type == ":=" for c in n.children):
+                    todo.append(partial(bind_values, lhs_identifiers(alias_node), inner_types, inner_values))
+                skip = {c for c in (init_node, val_node, alias_node) if c is not None}
+                for child in n.children:
+                    if child not in skip:
+                        todo.append((child, inner_types, inner_values))
+                return
+            if nt == "func_literal":
+                inner_types, inner_values = set(cur_types), set(cur_values)
+                fn_params = parameters(fieldn(n, "parameters")) + parameters(fieldn(n, "result"))
+                bind_values((p.name for p in fn_params if p.name), inner_types, inner_values)
+                for child in n.children:
+                    todo.append((child, inner_types, inner_values))
+                return
+            if nt == "short_var_declaration":  # `x := new(T)` / `x := &T{}` -> x's owner type
+                left, right = fieldn(n, "left"), fieldn(n, "right")
+                if left is not None and right is not None:
+                    names, rhs = left.named_children, right.named_children
+                    for i, nm in enumerate(names):
+                        if nm.type == "identifier" and i < len(rhs):
+                            sub = subrouter_def(rhs[i])  # `x := base.PathPrefix("/api").Subrouter()`
+                            if sub is not None:
+                                sk = txt(nm)
+                                if sk in subrouters and subrouters[sk] != sub:
+                                    subrouters[sk] = None  # sibling blocks mount the SAME var at different
+                                    # prefixes -- a function-wide entry would mis-prefix one; drop (don't guess)
+                                elif sk not in subrouters:
+                                    subrouters[sk] = sub
+                            t = local_var_type(rhs[i])
+                            if not t:
+                                continue
+                            key_nm = txt(nm)
+                            if key_nm in ambiguous_vars:
+                                continue
+                            if key_nm in local_vars and local_vars[key_nm] != t:
+                                # sibling blocks declare the same name with DIFFERENT types -- one
+                                # function-wide entry would mis-type at least one use site, so leave it
+                                # UNRESOLVED rather than guess the traversal-first decl (CodeRabbit #898).
+                                del local_vars[key_nm]
+                                ambiguous_vars.add(key_nm)
+                            elif key_nm not in local_vars:
+                                local_vars[key_nm] = t
+                if right is not None:
+                    todo.append((right, cur_types, cur_values))
+                if left is not None and any(c.type == ":=" for c in n.children):
+                    todo.append(partial(bind_values, lhs_identifiers(left), cur_types, cur_values))
+                return
+            if nt in ("range_clause", "receive_statement"):
+                left, right = fieldn(n, "left"), fieldn(n, "right")
+                if left is not None and not any(c.type == ":=" for c in n.children):
+                    todo.append((left, cur_types, cur_values))  # `for a[idx()] = range xs`: calls in the target
+                if right is not None:
+                    todo.append((right, cur_types, cur_values))
+                if left is not None and any(c.type == ":=" for c in n.children):
+                    todo.append(partial(bind_values, lhs_identifiers(left), cur_types, cur_values))
+                return
+            if nt in ("var_spec", "const_spec"):
+                val_node = fieldn(n, "value")
+                type_node = fieldn(n, "type")
+                if type_node is not None:
+                    todo.append((type_node, cur_types, cur_values))
+                if val_node is not None:
+                    todo.append((val_node, cur_types, cur_values))
+                todo.append(partial(bind_values, declaration_names(n), cur_types, cur_values))
+                return
+            if nt in ("type_spec", "type_alias"):
+                bind_type(txt(fieldn(n, "name")), cur_types, cur_values)
+                for child in n.children:
+                    todo.append((child, cur_types, cur_values))
+                return
+
+            if nt == "call_expression":
                 fn = fieldn(n, "function")
-                site = callee_site(fn, type_names, value_names)  # deep gate: unwraps parens, covers new()/chained/complex receivers
+                site = callee_site(fn, cur_types, cur_values)  # deep gate: unwraps parens, covers new()/chained/complex receivers
                 if site is not None:
                     call_sites.append(site)
                 call_line = site[1] if site is not None else n.start_point[0] + 1
                 base = without_parens(fn)
                 if base is not None and base.type in ("index_expression", "index_list_expression"):
-                    fn = indexed_callee(base, type_names, value_names, defer=defer_generic_site)
+                    def defer_here(operand, type_name):
+                        # Only the deep pass can corroborate this against sibling declarations and SCIP.
+                        dsite = callee_site(operand, cur_types, cur_values)
+                        if dsite is not None:
+                            deferred_generic_sites.append((*dsite, type_name))
+                    fn = indexed_callee(base, cur_types, cur_values, defer=defer_here)
                 if fn is not None and fn.type == "identifier":
                     name = txt(fn)
                     if name == "new":
@@ -555,53 +665,35 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                                                 http_url=http_url, http_method=http_method)
                             calls.append(seen[key])
                         seen[key].lines.append(call_line)
-            elif n.type == "type_conversion_expression":
+            elif nt == "type_conversion_expression":
                 # `F[T](x)` / `x.M[T](y)` parse as a conversion over a generic_type, NOT a call_expression;
                 # record the generic callee's site so require_call_site accepts scip-go's resolution (SCIP
                 # decides function-vs-type: a real generic type conversion resolves to a non-callable symbol).
                 gt = n.named_children[0] if n.named_children else None
                 if gt is not None and gt.type == "generic_type":
-                    # No value-name filter here: over-recording is safe (SCIP decides), and the
-                    # function-wide `value_names` would drop a real `G[int](x)` shadowed only later.
-                    site = callee_site(gt, type_names, value_names)
+                    site = callee_site(gt, cur_types, cur_values)
                     if site is not None:
                         call_sites.append(site)
-            elif n.type == "composite_literal":
+            elif nt == "composite_literal":
                 construct_refs.extend(type_refs(fieldn(n, "type")))
-            elif n.type == "short_var_declaration":  # `x := new(T)` / `x := &T{}` -> x's owner type
-                left, right = fieldn(n, "left"), fieldn(n, "right")
-                if left is not None and right is not None:
-                    names, rhs = left.named_children, right.named_children
-                    for i, nm in enumerate(names):
-                        if nm.type == "identifier" and i < len(rhs):
-                            sub = subrouter_def(rhs[i])  # `x := base.PathPrefix("/api").Subrouter()`
-                            if sub is not None:
-                                sk = txt(nm)
-                                if sk in subrouters and subrouters[sk] != sub:
-                                    subrouters[sk] = None  # sibling blocks mount the SAME var at different
-                                    # prefixes -- a function-wide entry would mis-prefix one; drop (don't guess)
-                                elif sk not in subrouters:
-                                    subrouters[sk] = sub
-                            t = local_var_type(rhs[i])
-                            if not t:
-                                continue
-                            key_nm = txt(nm)
-                            if key_nm in ambiguous_vars:
-                                continue
-                            if key_nm in local_vars and local_vars[key_nm] != t:
-                                # sibling blocks declare the same name with DIFFERENT types -- one
-                                # function-wide entry would mis-type at least one use site, so leave it
-                                # UNRESOLVED rather than guess the traversal-first decl (CodeRabbit #898).
-                                del local_vars[key_nm]
-                                ambiguous_vars.add(key_nm)
-                            elif key_nm not in local_vars:
-                                local_vars[key_nm] = t
-            elif n.type == "assignment_statement":  # `api = r.Group("/v2")` reassigns an existing var;
+            elif nt == "assignment_statement":  # `api = r.Group("/v2")` reassigns an existing var;
                 left = fieldn(n, "left")             # a router var reassigned this way can't carry ONE prefix
                 for nm in (left.named_children if left is not None else []):
                     if nm.type == "identifier":
                         reassigned_vars.add(txt(nm))
-            stack.extend(n.children)
+
+            for child in n.children:
+                todo.append((child, cur_types, cur_values))
+
+        stack: list = [(body, set(type_names), set(value_names))]
+        while stack:
+            item = stack.pop()
+            if callable(item):
+                item()
+                continue
+            todo: list = []
+            visit(*item, todo)
+            stack.extend(reversed(todo))
 
         # A subrouter var later reassigned via `=` has no single mount prefix -> drop it (don't guess),
         # order-independently (the `=` may be walked before the `:=`).
@@ -675,10 +767,17 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         value_names.update(p.name for p in parameters(result) if p.name)
         if receiver is not None:
             value_names.add(receiver.name)
+        # The function's OWN bindings (RawFunction.local_values): receiver, params, named results, plus
+        # every binding in its body (collect_calls adds those) -- even one that reuses a package var's name.
+        bound = set(param_names) | {p.name for p in parameters(result) if p.name}
+        if receiver is not None and receiver.name:
+            bound.add(receiver.name)
+        tparams = type_param_names(node)
+        bound |= tparams  # a type parameter shadows a same-named package var too
         deferred_generic_sites: list[tuple[str, int, str]] = []
         calls, construct_refs, call_sites, routes, local_vars, subrouters, router_forwards = collect_calls(
-            fieldn(node, "body"), param_names, package_types | type_param_names(node), value_names,
-            deferred_generic_sites)
+            fieldn(node, "body"), param_names, package_types | tparams, value_names,
+            deferred_generic_sites, bound)
         ls, le = lines(node)
         refs = signature_refs(fieldn(node, "parameters"), result)
         refs.extend(construct_refs)
@@ -693,6 +792,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             subrouters=subrouters,
             router_forwards=router_forwards,
             local_vars=local_vars,
+            local_values=frozenset(bound),
             call_sites=call_sites,
             deferred_generic_sites=deferred_generic_sites,
             source=txt(node),
@@ -828,6 +928,22 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 out.append(RawConst(name=txt(nm), value=value_text, line_start=ls, line_end=le))
         return out
 
+    def build_vars(node) -> list[RawVar]:
+        """The explicitly typed names of a `var` declaration (`var c *http.Client`, `var a, b T`).
+        A `var x = expr` has no written type and is skipped, as is the blank `_`."""
+        specs = [c for c in node.children if c.type == "var_spec"]
+        for lst in (c for c in node.children if c.type == "var_spec_list"):
+            specs.extend(c for c in lst.children if c.type == "var_spec")
+        out: list[RawVar] = []
+        for spec in specs:
+            type_node = fieldn(spec, "type")
+            if type_node is None:
+                continue
+            t = type_text(type_node)
+            out.extend(RawVar(name=txt(nm), type=t) for nm in spec.children_by_field_name("name")
+                       if txt(nm) != "_")
+        return out
+
     # -- top level --------------------------------------------------------------------------
 
     package_types = set(_BUILTIN_TYPES - {"true", "false", "nil", "iota"})
@@ -866,6 +982,8 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                             rf.imports.append(build_import(spec))
         elif t == "const_declaration":
             rf.consts.extend(build_consts(child))
+        elif t == "var_declaration":
+            rf.vars.extend(build_vars(child))
         elif t == "type_declaration":
             for c in child.children:
                 if c.type == "type_spec":
