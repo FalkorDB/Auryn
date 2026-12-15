@@ -16,7 +16,9 @@ from auryn.core.embeddings.embedder import (
     DEFAULT_LOCAL_MODEL,
     Embedder,
     FastEmbedEmbedder,
+    configured_endpoint,
     configured_model,
+    embedder_identity,
     embeddings_enabled,
     get_embedder,
     known_dim,
@@ -32,6 +34,8 @@ __all__ = [
     "known_dim",
     "embeddings_enabled",
     "configured_model",
+    "configured_endpoint",
+    "embedder_identity",
     "DEFAULT_LOCAL_MODEL",
     "DEFAULT_LOCAL_DIM",
 ]

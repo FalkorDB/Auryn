@@ -280,15 +280,20 @@ def embed(
     embedding model is auto-installed on first use (opt-out; AURYN_AUTO_INSTALL=0). See
     auryn/core/embeddings/."""
     from auryn.core.embeddings import configured_model, get_embedder
-    from auryn.core.embeddings.worker import embed_graph, reembed_all
+    from auryn.core.embeddings.http import EmbeddingAPIError
+    from auryn.core.embeddings.worker import EmbedModelMismatch, embed_graph, reembed_all
     from auryn.core.project import default_graph_name
 
     config = _resolve_connection(host, port, username, password, ssl)
     graph = connect_client(config).select_graph(graph_name or default_graph_name())
     run = reembed_all if reembed else embed_graph
     # Fall back to the AURYN_EMBED_MODEL override (what the auto-embed path honors) when --model is
-    # not given, so the CLI can pin a smaller model than the default on memory-constrained machines.
-    stats = run(GraphWriter(graph), get_embedder(model or configured_model()))
+    # not given; with neither, get_embedder uses the `[embeddings]` API from `auryn embedder set`,
+    # else the built-in model.
+    try:
+        stats = run(GraphWriter(graph), get_embedder(model or configured_model()))
+    except (EmbedModelMismatch, EmbeddingAPIError) as exc:
+        raise click.ClickException(str(exc)) from None
     # `index_ready` is False both when nothing was embedded (the index wasn't touched) and when the
     # build couldn't be confirmed (it outlasted the wait, or its state can't be read -- see
     # GraphWriter.await_indexes). `--reembed` DROPS the index up front, so "unchanged" would be wrong
@@ -1487,11 +1492,27 @@ def list_repos(host, port, username, password, ssl) -> None:
         return
     for gi in graphs:
         click.echo(f"graph {gi.graph_name}  ({gi.nodes} nodes, {gi.edges} edges)")
+        embedded_with = _embedded_with(GraphWriter(client.select_graph(gi.graph_name)))
+        if embedded_with:
+            click.echo(f"  embeddings: {embedded_with}")
         for p in gi.projects:
             shas = ", ".join(f"{lang} {sha}" for lang, sha in p.commit_shas.items())
             click.echo(f"  - {p.name}  [{', '.join(p.languages)}]  {shas}")
             for lang, why in sorted(p.deep_unavailable.items()):
                 click.secho(f"      {lang}: shallow (depth=fast) -- {why}", fg="yellow")
+
+
+def _embedded_with(writer) -> str | None:
+    """Which model made a graph's vectors, for `auryn list`: the recorded model, or the index's
+    vector size for a graph embedded before graphs recorded it. None when it has no vectors."""
+    try:
+        models = sorted(writer.recorded_embed_models())
+        if models:
+            return ", ".join(models)
+        dim = writer.vector_index_dim()
+        return f"{dim}-dimension vectors, model not recorded" if dim else None
+    except Exception:  # noqa: BLE001 -- a listing line must never break `list`
+        return None
 
 
 @cli.command("stats")
@@ -2559,9 +2580,175 @@ def _toggle_hook(name: str, *, disabled: bool, repo: str | None) -> None:
     click.echo(f"{'Disabled' if disabled else 'Enabled'} hook {name!r} ({scope}).")
 
 
+# ── embedder: the built-in local model, or the user's own embedding API ─────────────────────
+@click.group("embedder")
+def embedder_group() -> None:
+    """Choose what makes the embeddings behind semantic search: the built-in local model, or your
+    own embedding API (OpenAI, Ollama, vLLM, LM Studio, Hugging Face TEI, a LiteLLM proxy -- anything
+    that answers `POST <url>/embeddings`). The choice is saved in ~/.auryn/config.toml, which every
+    Auryn process reads: the CLI, the MCP server, the background embedder and the hooks."""
+
+
+@embedder_group.command("set")
+@click.option("--url", required=True, help="The API's base URL, e.g. http://localhost:11434/v1 or https://api.openai.com/v1.")
+@click.option("--model", required=True, help="The model name the API expects, e.g. nomic-embed-text or text-embedding-3-small.")
+@click.option("--api-key-env", default=None,
+              help="NAME of the environment variable that holds the API key (the key itself is never saved).")
+@click.option("--query-prefix", default="", help="Text put before each search question (some models need one, e.g. 'search_query: ').")
+@click.option("--document-prefix", default="", help="Text put before each piece of code embedded (e.g. 'search_document: ').")
+@click.option("--reembed/--no-reembed", default=None,
+              help="Re-embed graphs built with another model now. Default: ask.")
+@click.option("--yes", "-y", is_flag=True, default=False,
+              help="Don't ask: allow sending code to a remote API, and re-embed unless --no-reembed.")
+@_conn_options
+def embedder_set(url, model, api_key_env, query_prefix, document_prefix, reembed, yes,
+                 host, port, username, password, ssl) -> None:
+    """Use your own embedding API. Tests it with one call before saving anything, and asks before
+    code leaves this machine."""
+    import time
+    from urllib.parse import urlsplit
+
+    from auryn.core.app_config import EmbedEndpoint, endpoint_url_problem, set_embed_endpoint
+    from auryn.core.embeddings import configured_model
+    from auryn.core.embeddings.http import EmbeddingAPIError, HttpEmbedder, endpoint_host, is_local_url, redact_url
+    from auryn.core.home import config_path
+
+    if not model.strip():
+        raise click.ClickException("--model is empty. Nothing was saved.")
+    problem = endpoint_url_problem(url) if url.strip() else "it is empty"
+    if problem:
+        raise click.ClickException(f"--url {redact_url(url)!r}: {problem}. Nothing was saved.")
+    endpoint = EmbedEndpoint(url=url.strip(), model=model.strip(), api_key_env=(api_key_env or "").strip() or None,
+                             query_prefix=query_prefix, document_prefix=document_prefix)
+    # Warn and ask before the test call: it already sends a code sample and the key.
+    where = endpoint_host(endpoint.url)
+    if is_local_url(endpoint.url):
+        click.echo("Local server: your code stays on this machine.")
+    elif not yes:
+        click.confirm(
+            f"Your code will be sent to {where} to make embeddings: every function, class and file "
+            "Auryn embeds, and every change after this. Continue?", abort=True)
+    if endpoint.api_key_env and not is_local_url(endpoint.url) and urlsplit(endpoint.url).scheme.lower() == "http":
+        click.secho(f"Warning: {where} is plain http://, so the API key in ${endpoint.api_key_env} crosses the "
+                    "network unencrypted, readable by anyone who can see that traffic. Use https:// unless "
+                    "this network is trusted.", fg="yellow", err=True)
+    if endpoint.api_key_env:
+        click.echo(f"The key is read from ${endpoint.api_key_env} by every Auryn process. The MCP server your "
+                   "agent starts, the background embedder and the git hooks need it in their environment too.")
+
+    probe = HttpEmbedder(endpoint, timeout=30.0, max_retries=0)
+    click.echo(f"Testing {endpoint.model} at {redact_url(endpoint.url)} ...")
+    started = time.monotonic()
+    try:
+        probe.embed(["def greet(name):\n    return f'hello {name}'"])
+    except EmbeddingAPIError as exc:
+        raise click.ClickException(f"{exc}. Nothing was saved.") from None
+    ms = round((time.monotonic() - started) * 1000)
+    click.echo(f"Connected: {endpoint.model}, {probe.dim} dimensions, {ms} ms per call.")
+
+    set_embed_endpoint(dataclasses.replace(endpoint, dim=probe.dim))
+    click.echo(f"Saved to {config_path()}.")
+    override = configured_model()
+    if override:
+        # get_embedder() puts AURYN_EMBED_MODEL first, so this API is not used here yet. Re-embedding
+        # graphs with it now would leave them mismatched with every search run under the override.
+        click.echo(f"AURYN_EMBED_MODEL={override} is set in this environment and takes precedence: Auryn "
+                   "processes that see it keep using that local model. Unset it there, then run "
+                   "`auryn embedder set` again (or `auryn embed --reembed`) to move graphs to this API.")
+        return
+    _offer_reembed(HttpEmbedder(dataclasses.replace(endpoint, dim=probe.dim)), reembed, yes,
+                   host, port, username, password, ssl)
+
+
+@embedder_group.command("reset")
+@click.option("--reembed/--no-reembed", default=None, help="Re-embed graphs built with another model now. Default: ask.")
+@click.option("--yes", "-y", is_flag=True, default=False, help="Don't ask: re-embed unless --no-reembed.")
+@_conn_options
+def embedder_reset(reembed, yes, host, port, username, password, ssl) -> None:
+    """Go back to the built-in local model."""
+    from auryn.core.app_config import load_config, set_embed_endpoint
+    from auryn.core.embeddings import configured_model, get_embedder
+
+    if load_config().embed_endpoint is None:
+        override = configured_model()
+        click.echo(f"No embedding API is configured; embeddings use {override} (from AURYN_EMBED_MODEL in this "
+                   "environment)." if override else "Already using the built-in model.")
+        return
+    set_embed_endpoint(None)
+    embedder = get_embedder()
+    source = " (from AURYN_EMBED_MODEL in this environment)" if configured_model() else ""
+    click.echo(f"Removed the embedding API. Embeddings now use {embedder.model_id}{source}.")
+    _offer_reembed(embedder, reembed, yes, host, port, username, password, ssl)
+
+
+@embedder_group.command("show")
+def embedder_show() -> None:
+    """Show which embedder Auryn uses, and where that comes from."""
+    from auryn.core.embeddings import DEFAULT_LOCAL_MODEL, configured_endpoint, configured_model
+    from auryn.core.embeddings.http import redact_url
+
+    override = configured_model()
+    endpoint = configured_endpoint()
+    if override:
+        click.echo(f"Local model {override} (from AURYN_EMBED_MODEL in this environment).")
+        if endpoint is not None:
+            click.echo(f"  It overrides the embedding API in config.toml ({endpoint.model} at {redact_url(endpoint.url)}).")
+        return
+    if endpoint is None:
+        click.echo(f"Built-in local model {DEFAULT_LOCAL_MODEL}. Use `auryn embedder set` for your own API.")
+        return
+    click.echo(f"Embedding API: {endpoint.model} at {redact_url(endpoint.url)}")
+    click.echo(f"  dimensions: {endpoint.dim or 'not known yet'}")
+    if endpoint.api_key_env:
+        import os
+
+        state = "set" if os.environ.get(endpoint.api_key_env, "").strip() else "NOT set in this shell"
+        click.echo(f"  API key: ${endpoint.api_key_env} ({state})")
+    if endpoint.query_prefix or endpoint.document_prefix:
+        click.echo(f"  prefixes: query {endpoint.query_prefix!r}, document {endpoint.document_prefix!r}")
+
+
+def _offer_reembed(embedder, reembed, yes, host, port, username, password, ssl) -> None:
+    """After the embedder changed: find the graphs whose vectors another model made, then re-embed
+    them (asked, or as --reembed/--yes say), or print the command that does."""
+    from auryn.core.embeddings.worker import model_conflict, reembed_all
+    from auryn.core.lifecycle import list_ingested
+
+    try:
+        client = connect_client(_resolve_connection(host, port, username, password, ssl))
+        stale = []
+        for info in list_ingested(client):
+            writer = GraphWriter(client.select_graph(info.graph_name))
+            if model_conflict(writer, embedder):
+                stale.append((info.graph_name, writer))
+    except Exception as exc:  # noqa: BLE001 -- the setting is saved; the graph check is a courtesy
+        click.echo(f"Could not check your graphs ({type(exc).__name__}: {exc}). Graphs embedded with another "
+                   "model need `auryn embed --graph-name <graph> --reembed`, with the same connection options you used here.")
+        return
+    if not stale:
+        return
+    names = ", ".join(name for name, _ in stale)
+    click.echo(f"{len(stale)} graph(s) were embedded with another model: {names}.")
+    if reembed is None:
+        reembed = True if yes else click.confirm(f"Re-embed them with {embedder.model_id} now?", default=True)
+    if not reembed:
+        click.echo("Semantic search on them stays off until you run, for each: "
+                   "auryn embed --graph-name <graph> --reembed (with the same connection options you used here)")
+        return
+    for name, writer in stale:
+        click.echo(f"Re-embedding {name} ...")
+        try:
+            stats = reembed_all(writer, embedder)
+        except Exception as exc:  # noqa: BLE001 -- report and go on with the next graph
+            click.secho(f"  failed: {exc}", fg="red")
+            continue
+        click.echo(f"  {stats.embedded} node(s) embedded.")
+
+
 _attach_ingestor_commands()
 cli.add_command(run)
 cli.add_command(git_sync)
 cli.add_command(ingest_group)
 cli.add_command(hooks_group)
 cli.add_command(hook_group)
+cli.add_command(embedder_group)

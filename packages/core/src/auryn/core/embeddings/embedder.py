@@ -13,8 +13,9 @@ absence of the `embedding` property is itself the "needs embedding?" state.
 
 Default: `jinaai/jina-embeddings-v2-base-code` -- code-trained, 768-dim, 8192-token context (long
 enough to embed whole function/class bodies without truncation), Apache-2.0, and the only
-code-specific model in fastembed's ONNX roster. An external API embedder (e.g. voyage-code-3) can
-be added behind `get_embedder` later for higher quality, gated on data-egress consent.
+code-specific model in fastembed's ONNX roster. A user can instead point Auryn at their own
+embedding API (the ``[embeddings]`` url/model in config.toml, written by `auryn embedder set`):
+`get_embedder` then returns an `HttpEmbedder` (see http.py).
 """
 
 from __future__ import annotations
@@ -94,6 +95,18 @@ def configured_model() -> str | None:
     """An embedding-model override from the environment (AURYN_EMBED_MODEL), or None for the
     default local model. Kept here so the CLI and the auto-embed hook agree on the source."""
     return os.environ.get("AURYN_EMBED_MODEL", "").strip() or None
+
+
+def configured_endpoint():
+    """The user's own embedding API from ~/.auryn/config.toml (`auryn embedder set`), or None.
+    An unreadable config means None -- a broken file must never break an ingest or a search."""
+    try:
+        from auryn.core.app_config import load_config
+
+        return load_config().embed_endpoint
+    except Exception:  # noqa: BLE001
+        logger.debug("could not read the embedding endpoint from config", exc_info=True)
+        return None
 
 
 EMBED_MODES = ("inline", "background", "off")
@@ -239,7 +252,27 @@ class FastEmbedEmbedder:
 
 
 def get_embedder(model_id: str | None = None, *, auto_install: bool | None = None) -> Embedder:
-    """The configured embedder. Today always the local fastembed model; the seam is here so an
-    external provider (selected by a scheme prefix like `voyage:...`) can be added without
-    touching call sites."""
+    """The embedder to use. Every process resolves it the same way, so indexing, the embed daemon,
+    `search_code` and the hooks agree on one model:
+
+    1. `model_id` -- an explicit fastembed model (`auryn embed --model`).
+    2. AURYN_EMBED_MODEL -- a fastembed model for this environment.
+    3. The user's own embedding API from config.toml (`auryn embedder set`) -> `HttpEmbedder`.
+    4. The built-in local model.
+    """
+    model_id = model_id or configured_model()
+    if model_id is None:
+        endpoint = configured_endpoint()
+        if endpoint is not None:
+            from auryn.core.embeddings.http import HttpEmbedder
+
+            return HttpEmbedder(endpoint)
     return FastEmbedEmbedder(model_id or DEFAULT_LOCAL_MODEL, auto_install=auto_install)
+
+
+def embedder_identity(model_id: str | None = None):
+    """A hashable key that changes whenever `get_embedder(model_id)` would return a different
+    embedder -- for callers that keep one embedder alive across calls (the MCP server, the embed
+    daemon) and must notice `auryn embedder set` without a restart."""
+    model_id = model_id or configured_model()
+    return ("model", model_id) if model_id is not None else ("endpoint", configured_endpoint())

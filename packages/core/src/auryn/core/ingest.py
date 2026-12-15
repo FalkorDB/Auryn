@@ -810,8 +810,14 @@ def _maybe_embed(writer: GraphWriter, deep: str, embed: str | None = None, *, le
 
         stats = embed_graph(writer, get_embedder(configured_model()))
         logger.info("Embeddings: %d embedded, %d scanned (%s)", stats.embedded, stats.scanned, stats.model_id)
-    except Exception:
-        logger.exception("Embedding pass failed (ingest itself succeeded; run `auryn embed` to retry)")
+    except Exception as exc:
+        from auryn.core.embeddings.http import EmbeddingAPIError
+        from auryn.core.embeddings.worker import EmbedModelMismatch
+
+        if isinstance(exc, (EmbedModelMismatch, EmbeddingAPIError)):  # the message says it all
+            logger.warning("Embedding pass skipped (ingest itself succeeded): %s", exc)
+        else:
+            logger.exception("Embedding pass failed (ingest itself succeeded; run `auryn embed` to retry)")
     return lexical_ok
 
 
