@@ -7,10 +7,13 @@
 - The marketplace entry points at the plugin folder, by the same name.
 """
 
+import importlib.util
 import json
 import os
 import re
+import shutil
 import subprocess
+import sys
 import tomllib
 from pathlib import Path
 
@@ -98,3 +101,62 @@ def test_marketplace_lists_the_plugin():
     (entry,) = _json(ROOT / ".claude-plugin" / "marketplace.json")["plugins"]
     assert entry["name"] == _json(PLUGIN / ".claude-plugin" / "plugin.json")["name"]
     assert (ROOT / entry["source"]).resolve() == PLUGIN
+
+
+def _plugin_server(monkeypatch, tmp_path):
+    spec = importlib.util.spec_from_file_location("auryn_plugin_server", PLUGIN / "server.py")
+    server = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(server)
+    monkeypatch.setenv("AURYN_HOME", str(tmp_path / "home"))
+    return server
+
+
+@pytest.mark.skipif(os.name != "posix", reason="the plugin copies its environment on POSIX only")
+def test_server_environment_outlives_uv_isolated_environment(monkeypatch, tmp_path):
+    # uv deletes its --isolated environment when the server exits, but the save watcher and the
+    # resyncs it starts run `sys.executable` later, so the server must run from a durable copy.
+    source = tmp_path / "uv-isolated"
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", source], check=True)
+    script = source / "bin" / "tool"
+    script.write_text(f"#!{source}/bin/python\nimport sys\nprint(sys.prefix)\n")
+    script.chmod(0o755)
+    server = _plugin_server(monkeypatch, tmp_path)
+    monkeypatch.setattr(sys, "prefix", str(source))
+
+    durable = server.durable_env()
+
+    assert durable.parent == tmp_path / "home" / "plugin-envs"
+    assert script.read_text().startswith(f"#!{source}/bin/python")
+    assert server.durable_env() == durable
+    assert [p.name for p in durable.parent.iterdir()] == [durable.name]
+    shutil.rmtree(source)
+    ran = subprocess.run([durable / "bin" / "python", "-c", "import sys; print(sys.prefix)"],
+                         capture_output=True, text=True, check=True)
+    assert ran.stdout.strip() == str(durable)
+    ran = subprocess.run([durable / "bin" / "tool"], capture_output=True, text=True, check=True)
+    assert ran.stdout.strip() == str(durable)
+    monkeypatch.setattr(sys, "prefix", str(durable))
+    assert server.durable_env() is None
+
+
+def test_server_restarts_from_durable_environment(monkeypatch, tmp_path):
+    server = _plugin_server(monkeypatch, tmp_path)
+    durable = tmp_path / "durable"
+    old_bin = str(Path(sys.prefix) / "bin")
+    monkeypatch.setenv("PATH", os.pathsep.join([old_bin, "/usr/bin"]))
+    monkeypatch.setattr(server, "durable_env", lambda: durable)
+    monkeypatch.setattr(sys, "argv", [str(PLUGIN / "server.py")])
+    execs = []
+
+    def fake_execv(path, argv):
+        execs.append((path, argv))
+        raise SystemExit
+
+    monkeypatch.setattr(os, "execv", fake_execv)
+    with pytest.raises(SystemExit):
+        server.main()
+
+    python = str(durable / "bin" / "python")
+    assert execs == [(python, [python, str(PLUGIN / "server.py")])]
+    assert os.environ["PATH"] == os.pathsep.join([str(durable / "bin"), "/usr/bin"])
+    assert os.environ["VIRTUAL_ENV"] == str(durable)
