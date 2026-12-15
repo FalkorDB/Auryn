@@ -91,6 +91,7 @@ class Collected:
     errors: list[str] = field(default_factory=list)   # what went wrong, per runner
     commands: list[str] = field(default_factory=list)  # what ran (or, dry, would run)
     everywhere: dict[str, set[int]] = field(default_factory=dict)  # {path: lines} every test depends on
+    skipped: list[str] = field(default_factory=list)  # listed but not run (removed meanwhile): coverage partial
 
 
 def _tail(text: str, lines: int = 25) -> str:
@@ -1048,7 +1049,8 @@ def _jest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         # the json report goes to our folder, leaving the project's coverage folder alone
         run = jest + ["--ci", "--coverage", "--coverageProvider=babel", "--coverageReporters=json",
                       f"--coverageDirectory={os.path.join(tmp, 'all')}", "--reporters=default",
-                      f"--reporters={reporter}"] + ([f"--maxWorkers={r.jobs}"] if r.jobs else [])
+                      f"--reporters={reporter}",
+                     "--coverageThreshold={}"] + ([f"--maxWorkers={r.jobs}"] if r.jobs else [])
         out.commands += [shlex.join(listing), shlex.join(run)]
         if dry:
             return
@@ -1072,11 +1074,20 @@ def _jest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         os.makedirs(results)
         res = _sh(run, cwd, env, None)
         paths = test_impact._RepoPaths(repo_root)
-        got: dict[str, dict] = {}
+        got: dict[str, dict] = {}  # a file `projects` runs twice: both runs' lines, failed if either did
         for f in os.listdir(results):
             with open(os.path.join(results, f)) as fh:
                 d = json.load(fh)
-            got[_js_tests([d["test"]], repo_root, cwd)[0]] = d
+            rid = next(iter(_js_tests([d["test"]], repo_root, cwd)), None)
+            if rid is None:  # a test file outside the repository (a `roots` entry): not ours to record
+                continue
+            lines = test_impact.istanbul_lines(d["coverage"], paths)
+            if rid in got:
+                for p, ls in lines.items():
+                    got[rid]["lines"].setdefault(p, set()).update(ls)
+                got[rid]["failed"] = got[rid]["failed"] or d["failed"]
+            else:
+                got[rid] = {"lines": lines, "failed": d["failed"]}
         if ids and not got:  # jest ran no test file: a configuration error, not "no coverage"
             raise ValueError(f"jest exited with code {res.returncode} and ran none of the {len(ids)} test files "
                              f"it listed: {_tail(res.stderr or res.stdout)}")
@@ -1086,7 +1097,7 @@ def _jest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                              f"(e.g. {missing[0]}; --bail in the configuration?): {_tail(res.stderr or res.stdout)}")
         failed = 0
         for rid in ids:
-            out.coverage[rid] = test_impact.istanbul_lines(got[rid]["coverage"], paths)
+            out.coverage[rid] = got[rid]["lines"]
             if got[rid]["failed"]:
                 out.failed.append(rid)
                 failed += 1
@@ -1106,6 +1117,10 @@ def _vitest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         # the JSON report, by file; such a pair's coverage stays combined (more selected, never less).
         return vitest + ["run", path, "--coverage.enabled=true", "--coverage.reporter=json",
                          f"--coverage.reportsDirectory={dest}", "--coverage.reportOnFailure=true",
+                         # the suite's thresholds don't hold for one file: they'd fail a passing run
+                         "--coverage.thresholds.lines=0", "--coverage.thresholds.functions=0",
+                         "--coverage.thresholds.branches=0", "--coverage.thresholds.statements=0",
+                         "--coverage.thresholds.perFile=false",
                          "--reporter=dot", "--reporter=json", f"--outputFile.json={os.path.join(dest, 'results.json')}"]
     out.commands += [shlex.join(listing), shlex.join(run_cmd("<test file>", "<tmp>/<n>"))]
     if dry:
@@ -1147,7 +1162,7 @@ def _vitest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                 # the tests) is this file's
                 if mine and (res.returncode == 0 or others_failed):
                     ok = all(t.get("status") == "passed" for t in mine)
-                elif not mine:  # it didn't run (a prefix sibling did): neither outcome nor coverage is its
+                elif not mine and results:  # a prefix sibling ran instead: neither outcome nor coverage is its
                     return rid, None, True, "gone"
             f = os.path.join(dest, "coverage-final.json")
             if not os.path.exists(f):
@@ -1158,7 +1173,8 @@ def _vitest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         failed, missing, why = 0, [], ""
         for rid, cov, ok, text in _parallel(one, list(enumerate(ids)), r.jobs, log, what="test files"):
             if text == "gone":
-                log(f"  {rid}: not run (removed, or no report of it); its coverage is left as it was")
+                log(f"  {rid}: not run (removed, or a prefix sibling ran); its coverage is left as it was")
+                out.skipped.append(rid)
                 continue
             if cov is None:
                 missing.append(rid)

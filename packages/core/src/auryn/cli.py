@@ -1209,7 +1209,7 @@ def coverage_collect(path, graph_name, dry_run, only, jobs, tests_from, since, p
     rep = test_impact.ingest_coverage(graph, res.coverage, failed=res.failed, everywhere=res.everywhere,
                                       complete=complete, project=project)
     # the coverage is HEAD's only if every test it ran is in the graph, and the graph is at HEAD
-    whole = not rep.unresolved
+    whole = not rep.unresolved and not res.skipped
     if complete:
         _advance_coverage_commit(graph, root, project, clean=clean and whole, head=started_at)
     elif since and not only:

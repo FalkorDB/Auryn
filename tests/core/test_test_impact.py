@@ -1274,3 +1274,24 @@ def test_a_deleted_test_file_a_stale_list_names(graph, tmp_path):
     s = test_impact.select_tests(graph, {"src/check.ts": [(1, 3)]}, source_root=str(root),
                                  test_list=["src/math.test.ts", "src/check.ts"])
     assert "src/check.ts" not in s.tests and s.removed_tests == {"src/check.ts": []}
+
+
+def test_istanbul_counts_a_function_entered_without_statements():
+    """An empty function called: istanbul counts the call (`f`), no statement: still covered."""
+    data = {"/r/src/a.js": {"path": "/r/src/a.js", "statementMap": {},
+                            "fnMap": {"0": {"decl": {"start": {"line": 2, "column": 9}}, "loc": {
+                                "start": {"line": 2, "column": 0}, "end": {"line": 4, "column": 1}}}},
+                            "s": {}, "f": {"0": 1}}}
+    assert test_impact.istanbul_lines(data, test_impact._RepoPaths("/r")) == {"src/a.js": {2}}
+
+
+def test_a_commented_out_constant_beside_a_changed_function(graph, tmp_path):
+    """Commenting out `TABLE` (line 1) while editing `add` (line 3): the tests that only loaded
+    TABLE still run."""
+    root, repo = _ts_repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, TS_COVERAGE, source_root=str(root))
+    text = (root / "src" / "math.ts").read_text()
+    (root / "src" / "math.ts").write_text(text.replace("export const TABLE", "// export const TABLE").replace("a + b", "b + a"))
+    s = test_impact.select_tests(graph, {"src/math.ts": [(1, 1), (3, 3)]}, source_root=str(root))
+    assert sorted(s.tests) == ["src/math.test.ts", "src/table.test.ts"]

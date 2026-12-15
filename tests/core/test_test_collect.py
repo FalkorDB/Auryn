@@ -990,3 +990,34 @@ def test_vitest_a_file_gone_before_its_run_is_left_alone(tmp_path):
     out = test_collect.Collected()
     test_collect._vitest(str(tmp_path), runner, out, False, lambda m: None)
     assert "gone.test.ts" not in out.coverage and "gone.test.ts" not in out.failed
+
+
+def test_jest_a_file_run_twice_and_a_file_outside_the_repository(tmp_path):
+    """`projects` can run one file in two projects: both runs' lines count, failed if either failed.
+    A `roots` entry outside the repository: its results are not recorded, nor do they stop the run.
+    The suite's coverage thresholds are switched off: a subset never meets them."""
+    exit_line = 'sys.exit(1 if any(t.endswith("b.test.js") for t in run) else 0)'
+    extra = '''assert "--coverageThreshold={}" in sys.argv
+d = os.environ["AURYN_JEST_DIR"]
+json.dump({"test": tests[2], "failed": False, "coverage": {src: {
+    "path": src, "statementMap": {"0": {"start": {"line": 1}}}, "s": {"0": 1}}}}, open(os.path.join(d, "dup.json"), "w"))
+json.dump({"test": "/elsewhere/x.test.js", "failed": False, "coverage": {}}, open(os.path.join(d, "out.json"), "w"))
+''' + exit_line
+    _write(tmp_path, {"package.json": '{"devDependencies": {"jest": "*"}}', "src/lib.js": "a\nb\nc\n",
+                      "fakejest.py": _FAKE_JEST.replace(exit_line, extra)})
+    runner = test_collect.Runner(name="jest", kind="jest", root="", command=f"{sys.executable} {tmp_path / 'fakejest.py'}")
+    out = test_collect.Collected()
+    test_collect._jest(str(tmp_path), runner, out, False, lambda m: None)
+    assert out.coverage["src/c.test.js"] == {"src/lib.js": {1, 3}} and out.failed == ["src/b.test.js"]
+
+
+def test_vitest_a_failed_run_with_no_report_is_a_failure(tmp_path):
+    """Global setup failed: the report names no file, the file is there: it failed."""
+    fake = _FAKE_VITEST.replace('json.dump({"testResults": [{"name": os.path.join(root, "a.test.ts"), "status": "passed"}]},',
+                                'json.dump({"testResults": []},')
+    assert fake != _FAKE_VITEST
+    _write(tmp_path, {"package.json": '{"devDependencies": {"vitest": "*"}}', "fakevitest.py": fake, "a.test.ts": ""})
+    runner = test_collect.Runner(name="vitest", kind="vitest", root="", command=f"{sys.executable} {tmp_path / 'fakevitest.py'}")
+    out = test_collect.Collected()
+    test_collect._vitest(str(tmp_path), runner, out, False, lambda m: None)
+    assert out.failed == ["a.test.ts"] and out.skipped == []

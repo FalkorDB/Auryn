@@ -1053,6 +1053,9 @@ def istanbul_lines(data: dict, paths: _RepoPaths) -> dict[str, set[int]]:
         smap, fmap = fc.get("statementMap") or {}, fc.get("fnMap") or {}
         never = [_span(fn.get("loc") or {}, fn.get("decl")) for k, n in (fc.get("f") or {}).items()
                  if not n and (fn := fmap.get(k)) and fn.get("loc")]
+        for k, n in (fc.get("f") or {}).items():  # a function entered (an empty one has no statement)
+            if n and (fn := fmap.get(k)) and (fn.get("loc") or fn.get("decl")):
+                out[rel].add(_span(fn.get("loc") or fn.get("decl"), fn.get("decl"))[0][0])
         for k, n in (fc.get("s") or {}).items():
             loc = smap.get(k)
             if not n or not loc:
@@ -1981,7 +1984,9 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             # constant out is a change; and a hunk's lines outside its functions count)
             outside = [part for lo, hi in ranges for part in _outside_spans(lo, hi, file_spans or ())]
             touches = any(s.lo <= hi and s.hi >= lo for lo, hi in ranges for s in file_spans or ())
-            outside = [(lo, hi) for lo, hi in outside if not (touches and _only_imports(source_root, path, lo, hi))]
+            # (a range of only comments now held code before -- code_changes kept it -- so it stays)
+            outside = [(lo, hi) for lo, hi in outside if not (
+                touches and _only_imports(source_root, path, lo, hi) and not _only_comments(source_root, path, lo, hi))]
             loaded_by = graph.ro_query(
                 f"MATCH (m:Entity {{id: $id}}) OPTIONAL MATCH (t)-[:{COVERS}]->(m) "
                 "RETURN m._order_dependent, collect(DISTINCT t.test_ids), m._order_check, m._order_scope",

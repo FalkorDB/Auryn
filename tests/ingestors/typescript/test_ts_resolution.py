@@ -566,3 +566,11 @@ def test_esm_and_commonjs_typescript_files():
     mods = {n.properties["path"]: n.properties for n in nodes if n.label == "Module"}
     assert mods["src/a.mts"]["dialect"] == "ts" and mods["src/b.cts"]["dialect"] == "ts"
     assert any(a.startswith("src/b.cts") and b.startswith("src/a.mts") for a, b in _edges(edges, "IMPORTS"))
+
+
+def test_an_extensionless_import_never_picks_mts():
+    """TypeScript never omits `.mts`/`.cts`: `./a` beside a.js and a.mts is a.js."""
+    nodes, edges = _resolve({"src/a.js": "export function f() {}\n", "src/a.mts": "export function f() {}\n",
+                             "src/b.ts": "import { f } from './a';\nf();\n"})
+    targets = [b for a, b in _edges(edges, "IMPORTS") if a.startswith("src/b.ts")]
+    assert targets and all(t.startswith("src/a.js") for t in targets)
