@@ -1,8 +1,18 @@
 {
   "mcpServers": {
     "auryn": {
-      "command": "uvx",
-      "args": ["--python", "3.12", "--from", "falkordb-auryn[embedded]==1.3.0", "auryn", "mcp"],
+      "command": "uv",
+      "args": [
+        "run",
+        "--directory", "${CLAUDE_PLUGIN_ROOT}",
+        "--project", "${CLAUDE_PLUGIN_ROOT}",
+        "--frozen", "--isolated", "--no-dev", "--no-build", "--no-config", "--no-python-downloads",
+        "${CLAUDE_PLUGIN_ROOT}/server.py"
+      ],
+      "env": {
+        "AURYN_AUTO_INSTALL": "0",
+        "UV_LINK_MODE": "hardlink"
+      },
       "alwaysLoad": true
     }
   }
