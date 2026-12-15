@@ -621,6 +621,7 @@ All notable changes to Auryn are documented here. The format is based on
   unchanged.
 
 ### Changed
+- **Auryn branding in user-facing surfaces.** The viewer's page title and header read "Auryn" instead of "Code Graph", the MCP server instructions name the Auryn codegraph, the Claude plugin, marketplace and PyPI descriptions lead with "Auryn: the codegraph for ...", and the user-facing docs (CLI, portability, product page, plugin README, the source skill, demo READMEs) say "codegraph" (one word). The plugin's pinned skill copy picks up the wording at the next release sync (#1041).
 - **`auryn coverage collect` is much faster after the tests.** pytest coverage is read straight from coverage.py's data file in parallel instead of through `coverage json --show-contexts`, which wrote a 6.9 GB file for Auryn's own 3,300 tests. Each line is mapped to its function once, and `COVERS` edges are written while the mapping goes on. On Auryn's suite the work after the tests fell from about 5.5 minutes to about 10 seconds (a full collection: 15 min → 9 min); the graph it writes is identical. Older coverage.py versions fall back to the JSON report.
 - **Third-party notices for the viewer's VivaGraphJS bundle.** The full licenses of the libraries
   bundled into `vivagraph.min.js` (ngraph.*, w-gl, amator) now ship next to it in `auryn-core`, a new

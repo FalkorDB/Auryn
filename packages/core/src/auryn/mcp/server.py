@@ -47,7 +47,7 @@ from auryn.core.project import resolve_project_root
 from auryn.core.sync_lock import sync_lock
 
 INSTRUCTIONS = """\
-Code graph of this repo -- query it, don't grep, for structural questions. Four moves: \
+Auryn codegraph of this repo -- query it, don't grep, for structural questions. Four moves: \
 (1) FIND a node id: locate(name) or search_code(query). (2) EXPLORE an id with \
 related(node_id, direction, edge_types?, max_depth?) -> the SET of connected nodes (direction \
 "in"=points at it: callers, subtypes; "out"=it points at: callees, supertypes; edge_types \
