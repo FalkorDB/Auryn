@@ -1219,16 +1219,19 @@ def coverage_collect(path, graph_name, dry_run, only, jobs, tests_from, since, p
                + (f"; {len(rep.unresolved)} not found in the graph (e.g. {rep.unresolved[0]})" if rep.unresolved else ""))
 
 
-def _git(root, *args) -> str | None:
+def _git(root, *args, env: dict | None = None) -> str | None:
     import subprocess
 
-    r = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True)
+    r = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True,
+                       env={**os.environ, **env} if env else None)
     return r.stdout.strip() if r.returncode == 0 else None
 
 
 def _commit(root, ref) -> str | None:
-    """The full id of commit `ref`, None if this clone doesn't have it."""
-    return _git(root, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
+    """The full id of commit `ref`, None if this clone doesn't have it. Asked without fetching: in
+    a partial clone (CI's `--filter=blob:none` fetches) git would fetch a missing commit on the
+    spot, with its whole history -- slow, and it would make a missing coverage commit present."""
+    return _git(root, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", env={"GIT_NO_LAZY_FETCH": "1"})
 
 
 def _clean(root) -> bool:
