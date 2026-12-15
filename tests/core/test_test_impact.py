@@ -231,6 +231,68 @@ def test_readers(tmp_path):
     assert test_impact.read_go_profiles(str(man), str(tmp_path)) == {"a::TestA": {"a/a.go": {3, 4, 5}}}
 
 
+def test_a_signature_that_runs_at_import_is_not_the_functions_code(tmp_path):
+    """Python evaluates a function's decorators and default values where it is defined: coverage
+    shows a multi-line signature as run at import. That is the module's code, not the function's;
+    credited to the function, a change to it would run every test."""
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "lib.py").write_text(textwrap.dedent("""\
+        import functools
+
+
+        @functools.cache
+        def area(
+            w: int = 1,
+            h: int = 2,
+        ) -> int:
+            return w * h
+
+
+        def setup(): return 1
+
+
+        DEFAULT = setup()
+
+        match DEFAULT:
+            case 1:
+                def picked(
+                    x=1,
+                ):
+                    return x
+        """))
+    cov = tmp_path / "cov.json"
+    test = "pkg/tests/test_lib.py::test_area"
+    # at import: line 1, the decorator, the def and its signature (4-8), a one-line function's def
+    # (12, its body too), the module-level call (15) and a match picking a def (17-21); the test runs
+    # the body (9)
+    ran = {str(n): [""] for n in (1, 4, 5, 6, 7, 8, 12, 15, 17, 18, 19, 20, 21)}
+    ran["9"] = [f"{test}|run"]
+    cov.write_text(json.dumps({"files": {str(tmp_path / "pkg/lib.py"): {"contexts": ran}}}))
+    everywhere: dict[str, set[int]] = {}
+    assert test_impact.read_pytest_json(str(cov), str(tmp_path), everywhere=everywhere) == {test: {"pkg/lib.py": {9}}}
+    assert everywhere == {"pkg/lib.py": {1, 12, 15, 17, 18}}  # a def under `match` too
+    # a function defined inside another runs its header when that one runs: at import here
+    (tmp_path / "pkg" / "reg.py").write_text(textwrap.dedent("""\
+        def install():
+            def hook(
+                value=print("x"),
+            ):
+                return value
+            return hook
+
+
+        install()
+        """))
+    reg = tmp_path / "reg.json"
+    reg.write_text(json.dumps({"files": {str(tmp_path / "pkg/reg.py"): {"contexts": {
+        str(n): [""] for n in (1, 2, 3, 4, 6, 9)}}}}))
+    everywhere = {}
+    test_impact.read_pytest_json(str(reg), str(tmp_path), everywhere=everywhere)
+    assert everywhere == {"pkg/reg.py": {2, 3, 4, 6, 9}}  # all but install's own def line
+    # without `everywhere`, what ran at import goes to every test: still not the signature
+    assert test_impact.read_pytest_json(str(cov), str(tmp_path)) == {test: {"pkg/lib.py": {1, 9, 12, 15, 17, 18}}}
+
+
 GO_LIB = "package m\n\nfunc Helper(x int) int {\n\treturn x + 1\n}\n\nfunc Area(w, h int) int {\n\treturn Helper(w) * h\n}\n"
 GO_TEST = 'package m\n\nimport "testing"\n\nfunc TestArea(t *testing.T) {\n\tif Area(1, 2) != 4 {\n\t\tt.Fatal()\n\t}\n}\n'
 
@@ -427,10 +489,42 @@ def test_code_every_test_depends_on_runs_them_all(graph, tmp_path):
     rather than a COVERS edge from every test: a change to one runs every test."""
     root, _repo_ = _repo(tmp_path)
     _ingest(graph, root)
-    rep = test_impact.ingest_coverage(graph, COVERAGE, everywhere={"pkg/lib.py": {2}})
-    assert rep.everywhere == 1
+    rep = test_impact.ingest_coverage(graph, COVERAGE, everywhere={"pkg/lib.py": {2, 6}})
+    assert rep.everywhere == 2
     assert test_impact.select_tests(graph, {"pkg/lib.py": [(2, 2)]}).run_all == ["pkg/lib.py"]
+    # two of its functions changed: the file is listed once
+    assert test_impact.select_tests(graph, {"pkg/lib.py": [(2, 2), (6, 6)]}).run_all == ["pkg/lib.py"]
     assert test_impact.select_tests(graph, {"pkg/lib.py": [(15, 15)]}).run_all == []
+
+
+def test_a_whole_suite_run_recomputes_what_runs_at_import(graph, tmp_path):
+    """A complete run sees all the code that runs at import: a function it no longer shows there
+    loses its flag (a graph recorded by an older version, or code no longer run at import). A run
+    of part of the suite keeps it, and so does a flag two runs in different orders set."""
+    root, repo = _repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE, everywhere={"pkg/lib.py": {2}}, complete=True)
+    assert test_impact.select_tests(graph, {"pkg/lib.py": [(2, 2)]}).run_all == ["pkg/lib.py"]
+    test_impact.ingest_coverage(graph, COVERAGE, everywhere={})  # part of the suite
+    assert test_impact.select_tests(graph, {"pkg/lib.py": [(2, 2)]}).run_all == ["pkg/lib.py"]
+    test_impact.ingest_coverage(graph, COVERAGE, everywhere={}, complete=True)
+    assert test_impact.select_tests(graph, {"pkg/lib.py": [(2, 2)]}).run_all == []
+    assert graph.query("MATCH (f {name: 'helper'}) RETURN f.is_test").result_set == [[None]]
+    # a flag an older version set says nothing of where it came from: kept
+    graph.query("MATCH (f {name: 'perimeter'}) SET f._order_dependent = true, f.is_test = false")
+    test_impact.ingest_coverage(graph, COVERAGE, everywhere={}, complete=True)
+    assert test_impact.select_tests(graph, {"pkg/lib.py": [(15, 15)]}).run_all == ["pkg/lib.py"]
+    # flagged by two runs in different orders: kept by a complete run, also after a resync
+    area, other = "pkg/tests/test_lib.py::test_area", "pkg/tests/test_other.py::test_x"
+    test_impact.mark_order_dependent(graph, {area: {"pkg/lib.py": {2}}, other: {}},
+                                     {area: {}, other: {"pkg/lib.py": {2}}})
+    test_impact.ingest_coverage(graph, COVERAGE, everywhere={"pkg/lib.py": {2}}, complete=True)  # and at import
+    (root / "pkg" / "lib.py").write_text(LIB.replace("return x + 1", "return x + 2"))
+    repo.git.add(A=True)
+    repo.index.commit("edit", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE, everywhere={}, complete=True)
+    assert test_impact.select_tests(graph, {"pkg/lib.py": [(2, 2)]}).run_all == ["pkg/lib.py"]
 
 
 def test_a_module_test_and_a_same_named_method_resolve_apart(graph, tmp_path):
