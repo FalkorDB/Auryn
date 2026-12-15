@@ -75,21 +75,25 @@ This keeps your settings and Auryn's registrations with other agents. `auryn uni
   `deep="off"` does not make an untrusted repository safe to index. Auryn's background workers and resync hooks start Python with the repository as the working folder, so Python files in the repository can be loaded. Index only repositories you trust.
 - **When you index a repository**, Auryn writes the graph to your FalkorDB backend. With the local backend it starts FalkorDB on 127.0.0.1 and keeps graphs and config in `~/.auryn`. The default `commit` trigger adds Git hooks, `save` starts a watcher, and `manual` sets up neither. The hooks and the watcher use the server's copy in `~/.auryn/plugin-envs/`, so a save watcher keeps resyncing after the Claude Code session ends. Git hooks switch to the new copy when the updated MCP server starts. A running watcher keeps its original interpreter; to switch it to the new copy, stop the watcher as described below, then run `index_repository` in a save-triggered repository.
 
-  To remove one repository from Auryn, run `forget` from that repository:
+  To remove one repository from Auryn, run `forget` from that repository. Pass the command to the plugin's `server.py` so it runs from the durable copy: when another registered worktree shares the repository's Git hooks, `forget` rewrites them for that worktree with its own interpreter.
 
   ```bash
-  uv run --project /path/to/Auryn/claude-plugin --frozen --isolated \
-    --no-dev --no-build --no-config --no-python-downloads auryn forget .
+  UV_LINK_MODE=hardlink uv run --project /path/to/Auryn/claude-plugin --frozen --isolated \
+    --no-dev --no-build --no-config --no-python-downloads \
+    /path/to/Auryn/claude-plugin/server.py forget .
   ```
+
+  If you ran `forget` another way, for example with `auryn forget .`, reconnect the server from `/mcp`. On startup it re-points surviving hooks; check that `.git/hooks/post-commit` names a Python under `~/.auryn/plugin-envs/` before you commit.
 
   **`watch --stop` stops save-triggered resyncs for every repository**, not just the current one. Use it only when you want to stop or restart the shared watcher:
 
   ```bash
-  uv run --project /path/to/Auryn/claude-plugin --frozen --isolated \
-    --no-dev --no-build --no-config --no-python-downloads auryn watch --stop
+  UV_LINK_MODE=hardlink uv run --project /path/to/Auryn/claude-plugin --frozen --isolated \
+    --no-dev --no-build --no-config --no-python-downloads \
+    /path/to/Auryn/claude-plugin/server.py watch --stop
   ```
 
-  Use the locked CLI commands above rather than activating a copy in `~/.auryn/plugin-envs/`; those environments are internal and their activation scripts aren't relocated.
+  Use the commands above rather than activating a copy in `~/.auryn/plugin-envs/`; those environments are internal and their activation scripts aren't relocated.
 
 Parsing runs on your machine. With the local backend, your code and the graph stay on your machine; with a remote backend, the graph is stored on that FalkorDB server. If you turned on GitHub metadata collection, indexing also calls the GitHub API for the repository's public metadata. The `reachable_cves` tool, which the plugin shows only with `AURYN_MCP_TOOLS=all`, sends your dependencies' names and versions to the OSV vulnerability database (api.osv.dev). Auryn has no hosted service and sends no telemetry.
 

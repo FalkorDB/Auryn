@@ -6,6 +6,8 @@ workers) with `sys.executable`, and they outlive the server. So, before starting
 server copies that environment once to `~/.auryn/plugin-envs/<key>` (hard links where possible)
 and restarts itself from the copy. The key hashes the lockfile and the base interpreter, so a
 plugin update gets a new copy and a running process never sees its environment change.
+
+With arguments, it runs that Auryn CLI command from the copy instead of the MCP server.
 """
 
 import hashlib
@@ -114,10 +116,14 @@ def main() -> None:
 
     from auryn.cli import cli
 
-    # uv starts in the plugin directory. Auryn resolves relative tool paths against cwd.
-    if project_dir := os.environ.get("CLAUDE_PROJECT_DIR"):
-        os.chdir(project_dir)
-    cli(["mcp"], prog_name="auryn")
+    # Arguments run that Auryn command from the durable copy, so hooks it rewrites keep working.
+    args = sys.argv[1:]
+    if not args:
+        # uv starts in the plugin directory. Auryn resolves relative tool paths against cwd.
+        if project_dir := os.environ.get("CLAUDE_PROJECT_DIR"):
+            os.chdir(project_dir)
+        args = ["mcp"]
+    cli(args, prog_name="auryn")
 
 
 if __name__ == "__main__":

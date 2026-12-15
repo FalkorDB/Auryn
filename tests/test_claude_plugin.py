@@ -217,3 +217,27 @@ def test_server_restarts_from_durable_environment(monkeypatch, tmp_path):
     assert execs == [(python, [python, str(PLUGIN / "server.py")])]
     assert os.environ["PATH"] == os.pathsep.join([str(durable / "bin"), "/usr/bin"])
     assert os.environ["VIRTUAL_ENV"] == str(durable)
+
+
+@pytest.mark.parametrize(("argv", "expected", "in_project"), [
+    ([], ["mcp"], True),
+    (["forget", "."], ["forget", "."], False),
+])
+def test_server_runs_cli_from_durable_environment(monkeypatch, tmp_path, argv, expected, in_project):
+    # `forget` rewrites a sibling worktree's shared hooks with sys.executable, so the documented
+    # CLI commands must run from the durable copy, not uv's temporary environment.
+    server = _plugin_server(monkeypatch, tmp_path)
+    project, cwd = tmp_path / "project", tmp_path / "repo"
+    project.mkdir()
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(project))
+    monkeypatch.setattr(sys, "argv", [str(PLUGIN / "server.py"), *argv])
+    monkeypatch.setattr(server, "durable_env", lambda: None)
+    import auryn.cli
+
+    calls = []
+    monkeypatch.setattr(auryn.cli, "cli", lambda args, prog_name: calls.append((args, prog_name, Path.cwd())))
+    server.main()
+
+    assert calls == [(expected, "auryn", project if in_project else cwd)]
