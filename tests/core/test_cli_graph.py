@@ -28,7 +28,8 @@ def test_copy_expire_info_delete(monkeypatch, falkordb_connection):
         res = _run(monkeypatch, falkordb_connection, "graph", "copy", src, dst, "--expire", "1h")
         assert res.exit_code == 0, res.output
         info = json.loads(_run(monkeypatch, falkordb_connection, "graph", "info", dst, "--json").output)
-        assert info["projects"] == [{"name": "repo", "commit": "abc", "copied_from": src, "copied_from_commit": "abc"}]
+        assert info["projects"] == [{"name": "repo", "commit": "abc", "copied_from": src, "copied_from_commit": "abc",
+                                     "coverage_commit": None}]
         assert 3500 < info["expires_in"] <= 3600
         # the source keeps no expiry and no copy marks
         src_info = json.loads(_run(monkeypatch, falkordb_connection, "graph", "info", src, "--json").output)
@@ -108,7 +109,8 @@ def test_staged_update_published_by_rename(monkeypatch, falkordb_connection):
         assert stage not in falkordb_connection.list_graphs()
         info = json.loads(_run(monkeypatch, falkordb_connection, "graph", "info", main, "--json").output)
         assert info == {"graph": main, "expires_in": None,
-                        "projects": [{"name": "repo", "commit": "new", "copied_from": None, "copied_from_commit": None}]}
+                        "projects": [{"name": "repo", "commit": "new", "copied_from": None, "copied_from_commit": None,
+                                          "coverage_commit": None}]}
         assert _run(monkeypatch, falkordb_connection, "graph", "rename", stage, main).exit_code != 0  # no source
     finally:
         for g in (main, stage):
@@ -185,6 +187,89 @@ def test_tests_for_reads_the_head_commit_not_the_checkout(monkeypatch, graph, tm
     res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", head])
     assert res.exit_code == 0, res.output
     assert res.stdout.split() == ["tests/test_lib.py::test_a"]
+
+
+def _repo(root):
+    repo = git.Repo.init(str(root), initial_branch="main")
+    with repo.config_writer() as cw:  # a CI runner has no git identity
+        cw.set_value("user", "name", "T"); cw.set_value("user", "email", "t@example.com")
+    return repo
+
+
+def _commit_all(repo, msg):
+    repo.git.add(A=True)
+    repo.git.commit("-m", msg, author="T <t@example.com>")
+    return repo.head.commit.hexsha
+
+
+def test_tests_for_diffs_from_the_commit_the_coverage_is_of(monkeypatch, graph, tmp_path):
+    """The coverage was recorded at M0; main's M1 added f and its test, not recorded yet (or the
+    branch was rebased onto it). A branch off M1 edits f: from M1, f looks untested and no test
+    runs; from M0, the coverage's commit, test_f is a new test and runs."""
+    root = tmp_path / "r"
+    (root / "pkg").mkdir(parents=True)
+    (root / "pkg" / "__init__.py").write_text("")
+    (root / "pkg" / "lib.py").write_text("def a():\n    return 1\n")
+    (root / "tests").mkdir()
+    (root / "tests" / "test_lib.py").write_text("from pkg.lib import a\n\n\ndef test_a():\n    a()\n")
+    repo = _repo(root)
+    m0 = _commit_all(repo, "m0")
+    ingest.ingest_directory(GraphWriter(graph), str(root), project_name="r", deep="off", embed="off")
+    test_impact.ingest_coverage(graph, {"tests/test_lib.py::test_a": {"pkg/lib.py": {2}}}, complete=True)
+    cli._advance_coverage_commit(graph, root, None)
+    assert test_impact.coverage_commit(graph) == m0
+    (root / "pkg" / "f.py").write_text("def f():\n    return 1\n")
+    (root / "tests" / "test_f.py").write_text("from pkg.f import f\n\n\ndef test_f():\n    f()\n")
+    m1 = _commit_all(repo, "m1 adds f")
+    repo.git.checkout("-b", "feature")
+    (root / "pkg" / "f.py").write_text("def f():\n    return 2\n")
+    pr = _commit_all(repo, "edit f")
+    ingest.ingest_directory(GraphWriter(graph), str(root), project_name="r", deep="off", embed="off")  # synced to the PR
+    assert test_impact.coverage_commit(graph) == m0  # a sync leaves it alone
+    monkeypatch.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
+    res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", m1, "--head", pr, "--json"])
+    assert res.exit_code == 0, res.output
+    out = json.loads(res.stdout)
+    assert list(out["tests"]) == ["tests/test_f.py::test_f"] and out["diffed_from"] == m0 and not out["run_all"]
+    # recorded at the base: diffs from it, as before
+    test_impact.set_coverage_commit(graph, m1)
+    out = json.loads(CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", m1, "--head", pr,
+                                                  "--json"]).stdout)
+    assert out["diffed_from"] == m1 and out["tests"] == {}
+    # a commit this clone lacks: run everything rather than guess
+    test_impact.set_coverage_commit(graph, "1" * 40)
+    out = json.loads(CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", m1, "--head", pr,
+                                                  "--json"]).stdout)
+    assert out["run_all"] and "doesn't have" in out["run_all_reason"]
+    res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", m1, "--head", pr])
+    assert res.exit_code == 3
+
+
+def test_the_coverage_commit_moves_only_with_coverage_of_it(graph, tmp_path):
+    """A whole-suite run stamps HEAD, or forgets the commit on uncommitted changes; a run of the
+    tests the changes since C need moves it on only from C."""
+    root = tmp_path / "r"
+    root.mkdir()
+    (root / "lib.py").write_text("def a():\n    return 1\n")
+    repo = _repo(root)
+    c0 = _commit_all(repo, "c0")
+    ingest.ingest_directory(GraphWriter(graph), str(root), project_name="r", deep="off", embed="off")
+    cli._advance_coverage_commit(graph, root, None)
+    assert test_impact.coverage_commit(graph) == c0
+    (root / "lib.py").write_text("def a():\n    return 2\n")
+    c1 = _commit_all(repo, "c1")
+    cli._advance_coverage_commit(graph, root, None, since=c1)  # not the coverage's commit: stays
+    assert test_impact.coverage_commit(graph) == c0
+    cli._advance_coverage_commit(graph, root, None, since=c0)
+    assert test_impact.coverage_commit(graph) == c1
+    (root / "lib.py").write_text("def a():\n    return 3\n")  # uncommitted
+    (root / "lib2.py").write_text("x = 1\n")
+    c2 = _commit_all(repo, "c2")  # (a clean tree again)
+    (root / "lib.py").write_text("def a():\n    return 4\n")
+    cli._advance_coverage_commit(graph, root, None, since=c1)  # partial on a dirty tree: stays
+    assert test_impact.coverage_commit(graph) == c1 != c2
+    cli._advance_coverage_commit(graph, root, None)  # whole suite on a dirty tree: no commit's
+    assert test_impact.coverage_commit(graph) is None
 
 
 def test_copy_checks_expire_first_and_sets_it_before_publishing(monkeypatch, falkordb_connection):
