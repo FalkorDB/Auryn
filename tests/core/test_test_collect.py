@@ -838,18 +838,32 @@ def test_istanbul_coverage_counts_statements_not_functions_that_never_ran(tmp_pa
     not the function's code running."""
     from auryn.core import test_impact
     (tmp_path / "m.js").write_text("x\n" * 8)
+    def at(line, col, end_line, end_col):
+        return {"start": {"line": line, "column": col}, "end": {"line": end_line, "column": end_col}}
+    # V8's shape (Vitest): one whole-line statement per line; `mul` (lines 5-7) never ran, but V8
+    # marks the line declaring it
     data = {str(tmp_path / "m.js"): {
         "path": str(tmp_path / "m.js"),
-        "statementMap": {str(i): {"start": {"line": i, "column": 0}, "end": {"line": i + 1, "column": 1}} for i in range(1, 8)},
-        "s": {"1": 1, "2": 1, "3": 1, "4": 1, "5": 1, "6": 0, "7": 1},
-        "fnMap": {"0": {"name": "add", "decl": {"start": {"line": 2}}, "loc": {"start": {"line": 2}, "end": {"line": 4}}},
-                  "1": {"name": "mul", "decl": {"start": {"line": 5}}, "loc": {"start": {"line": 5}, "end": {"line": 6}}}},
+        "statementMap": {str(i): at(i, 0, i, 30) for i in range(1, 9)},
+        "s": {"1": 1, "2": 1, "3": 1, "4": 1, "5": 1, "6": 0, "7": 0, "8": 1},
+        "fnMap": {"0": {"name": "add", "decl": at(2, 9, 2, 12), "loc": at(2, 0, 4, 1)},
+                  "1": {"name": "mul", "decl": at(5, 9, 5, 12), "loc": at(5, 0, 7, 1)}},
         "f": {"0": 1, "1": 0}},
-        "/elsewhere/dep.js": {"path": "/elsewhere/dep.js", "statementMap": {"0": {"start": {"line": 1}}}, "s": {"0": 1}}}
-    assert test_impact.istanbul_lines(data, test_impact._RepoPaths(str(tmp_path))) == {"m.js": {1, 2, 3, 4, 7}}
+        "/elsewhere/dep.js": {"path": "/elsewhere/dep.js", "statementMap": {"0": at(1, 0, 1, 5)}, "s": {"0": 1}}}
+    assert test_impact.istanbul_lines(data, test_impact._RepoPaths(str(tmp_path))) == {"m.js": {1, 2, 3, 4, 8}}
+    # babel's shape: statements by position. `function add(a,b) { const unused = () => 0; return a+b; }`
+    # on one line, `unused` never called: the statements around it ran, its body didn't
+    one = {str(tmp_path / "m.js"): {
+        "path": str(tmp_path / "m.js"),
+        "statementMap": {"0": at(1, 20, 1, 43), "1": at(1, 41, 1, 42), "2": at(1, 44, 1, 55), "3": at(2, 0, 2, 9)},
+        "s": {"0": 1, "1": 0, "2": 1, "3": 1},
+        "fnMap": {"0": {"name": "add", "decl": at(1, 9, 1, 12), "loc": at(1, 0, 1, 57)},
+                  "1": {"name": "unused", "decl": at(1, 35, 1, 40), "loc": at(1, 35, 1, 42)}},
+        "f": {"0": 1, "1": 0}}}
+    assert test_impact.istanbul_lines(one, test_impact._RepoPaths(str(tmp_path))) == {"m.js": {1, 2}}
     f = tmp_path / "cov.json"
     f.write_text(__import__("json").dumps(data))
-    assert test_impact.read_coverage_file(str(f), test_impact._RepoPaths(str(tmp_path))) == {"m.js": {1, 2, 3, 4, 7}}
+    assert test_impact.read_coverage_file(str(f), test_impact._RepoPaths(str(tmp_path))) == {"m.js": {1, 2, 3, 4, 8}}
 
 
 _FAKE_JEST = '''\
@@ -919,3 +933,11 @@ def test_jest_and_vitest_for_real(tmp_path, kind):
     assert res.errors == [] and res.listed == ["src/math.test.js"] and res.failed == []
     lines = res.coverage["src/math.test.js"]["src/math.js"]
     assert 3 in lines and 6 not in lines and 5 not in lines  # add ran; mul (lines 5-7) never did
+
+
+def test_vitest_a_failed_listing_is_an_error(tmp_path):
+    _write(tmp_path, {"package.json": '{"devDependencies": {"vitest": "*"}}',
+                      "fakevitest.sh": "#!/bin/sh\necho '[{\"file\": \"/x/a.test.ts\"}]'\nexit 1\n"})
+    runner = test_collect.Runner(name="vitest", kind="vitest", root="", command=f"sh {tmp_path / 'fakevitest.sh'}")
+    with pytest.raises(ValueError, match="vitest list exited with code 1"):
+        test_collect._vitest(str(tmp_path), runner, test_collect.Collected(), False, lambda m: None)

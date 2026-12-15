@@ -1098,14 +1098,19 @@ def _vitest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
     vitest = _node_bin(repo_root, cwd, "vitest", r)
     listing = vitest + ["list", "--filesOnly", "--json"]
     def run_cmd(path, dest):
-        # each file alone (its own coverage), with the coverage provider the project configures
+        # each file alone (its own coverage), with the coverage provider the project configures. Vitest
+        # matches a file by prefix: `a.test.ts` also runs `a.test.tsx`. Each file's outcome comes from
+        # the JSON report, by file; such a pair's coverage stays combined (more selected, never less).
         return vitest + ["run", path, "--coverage.enabled=true", "--coverage.reporter=json",
-                         f"--coverage.reportsDirectory={dest}", "--coverage.reportOnFailure=true", "--reporter=dot"]
+                         f"--coverage.reportsDirectory={dest}", "--coverage.reportOnFailure=true",
+                         "--reporter=dot", "--reporter=json", f"--outputFile.json={os.path.join(dest, 'results.json')}"]
     out.commands += [shlex.join(listing), shlex.join(run_cmd("<test file>", "<tmp>/<n>"))]
     if dry:
         return
     env = _env(r, {"CI": "true"})
     lst = _sh(listing, cwd, env, r.timeout)
+    if lst.returncode != 0:  # what it printed may be part of the list
+        raise ValueError(f"vitest list exited with code {lst.returncode}: {_tail(lst.stderr or lst.stdout)}")
     text = lst.stdout[lst.stdout.find("["):] if "[" in lst.stdout else ""
     try:
         listed = [e["file"] for e in json.loads(text)]
@@ -1126,11 +1131,18 @@ def _vitest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                 res = _sh(run_cmd(os.path.join(repo_root, rid), dest), cwd, env, r.timeout)
             except subprocess.TimeoutExpired:
                 return rid, {}, False, ""
+            ok = res.returncode == 0
+            with contextlib.suppress(OSError, ValueError):  # this file's own outcome, when reported
+                with open(os.path.join(dest, "results.json")) as fh:
+                    mine = [t for t in json.load(fh).get("testResults", [])
+                            if os.path.realpath(t.get("name", "")) == os.path.realpath(os.path.join(repo_root, rid))]
+                if mine:
+                    ok = all(t.get("status") == "passed" for t in mine)
             f = os.path.join(dest, "coverage-final.json")
             if not os.path.exists(f):
-                return rid, None if res.returncode == 0 else {}, res.returncode == 0, res.stdout + res.stderr
+                return rid, None if ok else {}, ok, res.stdout + res.stderr
             with open(f) as fh:
-                return rid, test_impact.istanbul_lines(json.load(fh), paths), res.returncode == 0, ""
+                return rid, test_impact.istanbul_lines(json.load(fh), paths), ok, ""
 
         failed, missing, why = 0, [], ""
         for rid, cov, ok, text in _parallel(one, list(enumerate(ids)), r.jobs, log, what="test files"):

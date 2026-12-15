@@ -129,8 +129,8 @@ def module_nodes(graph, project: str | None = None) -> dict[str, str]:
     its own for a runner that runs a test file as a whole (Jest, Vitest: `it(...)` callbacks are no
     named functions), and stands for the code outside any function of its file: what runs when the
     file is loaded."""
-    return {path: mid for path, mid in graph.ro_query(
-        "MATCH (m:Module) WHERE m.path IS NOT NULL RETURN m.path, m.id").result_set
+    return {path: mid for path, mid in graph.ro_query(  # TypeScript's `path`, Python's `file_path`
+        "MATCH (m:Module) WITH m, coalesce(m.path, m.file_path) AS p WHERE p IS NOT NULL RETURN p, m.id").result_set
         if path and in_project(mid, project)}
 
 
@@ -281,7 +281,7 @@ _TEST_FILE = re.compile(r"(^|/)(tests?|testing)/|(^|/)test_[^/]*\.py$|_test\.(py
 
 # A JavaScript/TypeScript test file, as Jest's and Vitest's default patterns find them: its runner
 # id is its path (the runner runs the file as a whole).
-_JS_TEST_FILE = re.compile(r"(^|/)__tests__/.*\.[cm]?[jt]sx?$|[./](test|spec)\.[cm]?[jt]sx?$")
+_JS_TEST_FILE = re.compile(r"(^|/)__tests__/.*\.[cm]?[jt]sx?$|(^|[./])(test|spec)\.[cm]?[jt]sx?$")
 
 
 def looks_like_test_file(path: str) -> bool:
@@ -471,9 +471,13 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
 
     `project`: the project the coverage is of, in a graph shared by several repositories."""
     spans = callable_spans(graph, project)
-    shared = sorted({sp.id for path, lines in (everywhere or {}).items() if spans.get(path)
-                     for line in lines if (sp := _innermost(spans[path], line)) is not None})
     modules = module_nodes(graph, project)
+    # a module with no function, run at import (pytest collects every test module first): which
+    # test reads its constants coverage can't tell, so a change to it runs every test
+    shared = sorted({sp.id for path, lines in (everywhere or {}).items() if spans.get(path)
+                     for line in lines if (sp := _innermost(spans[path], line)) is not None}
+                    | {modules[path] for path, lines in (everywhere or {}).items()
+                       if lines and not spans.get(path) and path in modules})
     resolver = _TestResolver(graph, spans, source_root, project, modules)
     report = IngestReport(tests=len(coverage))
     runs: dict[str, list[dict[str, Iterable[int]]]] = defaultdict(list)  # test node -> its runs' files
@@ -594,6 +598,7 @@ def mark_tests(graph, runner_ids: Iterable[str], source_root: str | None = None,
         _write(graph, f"UNWIND $rows AS r MATCH (t:Entity {{id: r.id}}) SET t.is_test = true, t.test_ids = {ids}",
                {"rows": chunk})
     path_of = {sp.id: sp.path for ss in spans.values() for sp in ss}
+    path_of.update({mid: path for path, mid in listed.resolver_modules.items()})  # file-level tests
     stale = [] if not unmark else [(nid, tids) for nid, tids in graph.ro_query(
         "MATCH (t:Entity) WHERE t.is_test = true RETURN t.id, t.test_ids").result_set
         if nid not in listed.by_node and nid in path_of and listed.covers(path_of[nid])]
@@ -1017,16 +1022,32 @@ def istanbul_lines(data: dict, paths: _RepoPaths) -> dict[str, set[int]]:
         rel = paths.rel((fc or {}).get("path") or name)
         if not rel:
             continue
-        smap = fc.get("statementMap") or {}
-        lines = {int(smap[k]["start"]["line"]) for k, n in (fc.get("s") or {}).items() if n and k in smap}
-        fmap = fc.get("fnMap") or {}
-        for k, n in (fc.get("f") or {}).items():
-            fn = fmap.get(k)
-            if not n and fn:
-                lo = int((fn.get("decl") or fn["loc"])["start"]["line"])
-                lines -= set(range(min(lo, int(fn["loc"]["start"]["line"])), int(fn["loc"]["end"]["line"]) + 1))
-        out[rel] |= lines
+        smap, fmap = fc.get("statementMap") or {}, fc.get("fnMap") or {}
+        never = [_span(fn.get("loc") or {}, fn.get("decl")) for k, n in (fc.get("f") or {}).items()
+                 if not n and (fn := fmap.get(k)) and fn.get("loc")]
+        for k, n in (fc.get("s") or {}).items():
+            loc = smap.get(k)
+            if not n or not loc:
+                continue
+            st = _span(loc)
+            line = st[0][0]
+            # a statement inside a function that never ran; or V8's whole-line statement on a line
+            # such a function spans (it marks the line declaring one as run): not this test's
+            if any(f[0] <= st[0] and st[1] <= f[1] for f in never) or (
+                    st[0][1] == 0 and st[0][0] == st[1][0]
+                    and any(f[0][0] <= line < f[1][0] for f in never)):
+                continue
+            out[rel].add(line)
     return {k: v for k, v in out.items() if v}
+
+
+def _span(loc: dict, decl: dict | None = None) -> tuple[tuple[int, float], tuple[int, float]]:
+    """An istanbul location as ((line, column), (line, column)); a missing column spans the line."""
+    start = min(((d or {}).get("start") or {} for d in (loc, decl) if (d or {}).get("start")),
+                key=lambda p: (int(p.get("line", 0)), p.get("column") if p.get("column") is not None else 0))
+    end = loc.get("end") or start
+    col = lambda p, dflt: float(p["column"]) if p.get("column") is not None else dflt  # noqa: E731
+    return (int(start["line"]), col(start, 0.0)), (int(end["line"]), col(end, float("inf")))
 
 
 def read_coverage_file(path: str, paths: _RepoPaths) -> dict[str, set[int]]:
@@ -1276,6 +1297,7 @@ class TestList:
         self.by_file: dict[str, set[str]] = defaultdict(set)
         self.unresolved: list[str] = []
         self.suffixes: set[str] = set()  # the languages the list speaks for, by file suffix
+        self.resolver_modules = resolver.modules
         # a Go id names its package's folder, not a file
         self.go_dirs = {os.path.dirname(p) or "." for p in spans if p.endswith(".go")}
         path_of = {s.id: s.path for ss in spans.values() for s in ss}
@@ -1704,6 +1726,14 @@ def _tests_in_files(graph, spans: dict[str, list[Span]], files: Iterable[str],
     return out
 
 
+def _outside_spans(lo: int, hi: int, spans: Iterable[Span]) -> list[tuple[int, int]]:
+    """The parts of lines lo..hi outside every span."""
+    parts = [(lo, hi)]
+    for s in spans:
+        parts = [p for a, b in parts for p in ((a, min(b, s.lo - 1)), (max(a, s.hi + 1), b)) if p[0] <= p[1]]
+    return parts
+
+
 def _non_code_scope(path: str) -> str:
     """The folder whose tests a changed non-code file (config, build, data) can affect: its own,
     or for test data (`testdata/`, `data/`, `fixtures/`) the folder holding that."""
@@ -1902,19 +1932,23 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             ranges = [r for r in ranges if r != BUILD_CONSTRAINTS]
         file_spans = spans.get(path)
         if path in modules:  # code outside any function, run as the file loads: the tests that loaded it
-            inside = [any(s.lo <= hi and s.hi >= lo for s in file_spans or ()) for lo, hi in ranges]
-            outside = [(lo, hi) for (lo, hi), hit in zip(ranges, inside) if not hit
-                       and not _only_comments(source_root, path, lo, hi)
-                       and not (any(inside) and _only_imports(source_root, path, lo, hi))]
+            # (the hunks code_changes kept hold code on one side or the other: commenting a
+            # constant out is a change; and a hunk's lines outside its functions count)
+            outside = [part for lo, hi in ranges for part in _outside_spans(lo, hi, file_spans or ())]
+            touches = any(s.lo <= hi and s.hi >= lo for lo, hi in ranges for s in file_spans or ())
+            outside = [(lo, hi) for lo, hi in outside if not (touches and _only_imports(source_root, path, lo, hi))]
+            loaded_by = graph.ro_query(
+                f"MATCH (m:Module {{id: $id}}) OPTIONAL MATCH (t)-[:{COVERS}]->(m) "
+                "RETURN m._order_dependent, collect(DISTINCT t.test_ids)", {"id": modules[path]}).result_set
+            at_import, covering = (loaded_by[0][0], loaded_by[0][1]) if loaded_by else (None, [])
+            if outside and at_import and path not in sel.run_all:
+                sel.run_all.append(path)  # constants every test module may import (see ingest_coverage)
             if outside:
-                loaded_by = graph.ro_query(f"MATCH (t)-[:{COVERS}]->(:Module {{id: $id}}) RETURN DISTINCT t.test_ids",
-                                           {"id": modules[path]}).result_set
-                for (tids,) in loaded_by:
+                for tids in covering:
                     sel.add(tids, f"{path}:{outside[0][0]} outside any function")
-                if file_spans is None and not loaded_by and not looks_like_test_file(path):
-                    sel.uncovered.append(modules[path])  # code no test loads (yet)
-            if file_spans is None:  # code with no function: its load-time code is all there is
+            if file_spans is None and (covering or at_import):  # its load-time code is all there is
                 continue
+            # no test loads it (a runner's config, a script): the fallbacks below, as for a non-code file
         if file_spans is None and path in test_files:  # selected as a whole above
             continue
         if file_spans is None:

@@ -1111,6 +1111,9 @@ def _ts_repo(tmp_path):
         "it('adds', () => {\n  expect(add(1, 2)).toBe(3);\n  expect(ROUTES.home).toBe('/');\n});\n")
     (root / "src" / "other.test.ts").write_text(
         "import { mul } from './other';\n\nit('multiplies', () => {\n  expect(mul(2, 3)).toBe(6);\n});\n")
+    (root / "src" / "table.test.ts").write_text(
+        "import { TABLE } from './math';\n\nit('has a table', () => {\n  expect(TABLE.length).toBe(2);\n});\n")
+    (root / "jest.config.js").write_text("module.exports = { testEnvironment: 'node' };\n")
     repo = git.Repo.init(str(root), initial_branch="main")
     with repo.config_writer() as cw:  # a CI runner has no git identity
         cw.set_value("user", "name", "T"); cw.set_value("user", "email", "t@example.com")
@@ -1122,6 +1125,7 @@ def _ts_repo(tmp_path):
 TS_COVERAGE = {  # per test file, as a Jest run with coverage records it
     "src/math.test.ts": {"src/math.ts": {1, 2, 3}, "src/consts.ts": {1}},
     "src/other.test.ts": {"src/other.ts": {1, 2}},
+    "src/table.test.ts": {"src/math.ts": {1}},  # loads math.ts, never calls add
 }
 
 
@@ -1132,23 +1136,37 @@ def test_a_test_file_run_as_a_whole_is_one_test(graph, tmp_path):
     root, repo = _ts_repo(tmp_path)
     _ingest(graph, root)
     rep = test_impact.ingest_coverage(graph, TS_COVERAGE, source_root=str(root))
-    assert rep.unresolved == [] and rep.nodes == 2
+    assert rep.unresolved == [] and rep.nodes == 3
 
     def sel(changed):
         return test_impact.select_tests(graph, changed, source_root=str(root)).tests
 
     assert list(sel({"src/math.ts": [(3, 3)]})) == ["src/math.test.ts"]         # a function
-    assert list(sel({"src/math.ts": [(1, 1)]})) == ["src/math.test.ts"]         # load-time code
+    assert sorted(sel({"src/math.ts": [(1, 1)]})) == ["src/math.test.ts", "src/table.test.ts"]  # load-time code
+    # one hunk over the constant and the function: its lines outside the function count too
+    assert sorted(sel({"src/math.ts": [(1, 3)]})) == ["src/math.test.ts", "src/table.test.ts"]
+    # a runner config no test loads: the fallback for a config at the top, every test
+    assert test_impact.select_tests(graph, {"jest.config.js": [(1, 1)]}, source_root=str(root)).run_all == ["jest.config.js"]
     assert list(sel({"src/consts.ts": [(1, 1)]})) == ["src/math.test.ts"]       # a file with no function
+    consts = (root / "src" / "consts.ts").read_text()
+    (root / "src" / "consts.ts").write_text("// " + consts)  # commented out: still a change to its code
+    assert list(sel({"src/consts.ts": [(1, 1)]})) == ["src/math.test.ts"]
+    (root / "src" / "consts.ts").write_text(consts)
     assert list(sel({"src/other.ts": [(2, 2)]})) == ["src/other.test.ts"]
     assert sel({"src/math.test.ts": [(5, 5)]}) == {"src/math.test.ts": ["changed test file"]}
     (root / "src" / "new.test.ts").write_text("it('is new', () => {});\n")
     assert sel({"src/new.test.ts": [(1, 1)]}) == {"src/new.test.ts": ["new test file"]}
+    (root / "test.js").write_text("it('at the top', () => {});\n")  # Jest's naming takes a bare test.js too
+    assert sel({"test.js": [(1, 1)]}) == {"test.js": ["new test file"]}
     assert sel({"src/gone.test.ts": [(1, 1)]}) == {}  # deleted: nothing to run
     # a listed test file resolves to its Module node
     listed = test_impact.select_tests(graph, {"src/other.ts": [(2, 2)]}, source_root=str(root),
                                       test_list=["src/math.test.ts", "src/other.test.ts"])
     assert list(listed.tests) == ["src/other.test.ts"] and listed.unlisted_tests == []
+    # a test file the runner no longer lists stops being a test
+    mrep = test_impact.mark_tests(graph, ["src/math.test.ts", "src/other.test.ts"], str(root))
+    assert mrep.unmarked == ["src/table.test.ts"]
+    test_impact.ingest_coverage(graph, {"src/table.test.ts": TS_COVERAGE["src/table.test.ts"]}, source_root=str(root))
     # the coverage survives a resync that rebuilds the files
     (root / "src" / "math.ts").write_text((root / "src" / "math.ts").read_text().replace("a + b", "b + a"))
     (root / "src" / "math.test.ts").write_text((root / "src" / "math.test.ts").read_text() + "\n// more\n")
@@ -1158,3 +1176,15 @@ def test_a_test_file_run_as_a_whole_is_one_test(graph, tmp_path):
     _ingest(graph, root)
     assert list(sel({"src/math.ts": [(3, 3)]})) == ["src/math.test.ts"]
     assert list(sel({"src/consts.ts": [(1, 1)]})) == ["src/math.test.ts"]
+
+
+def test_a_python_module_of_constants_run_at_import_runs_every_test(graph, tmp_path):
+    """pytest imports every test module before the first test: a module of constants runs then,
+    for all of them, and coverage can't tell which test reads it. A change to it runs every test."""
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "consts.py").write_text("LIMIT = 3\nNAMES = ['a']\n")
+    repo.git.add(A=True)
+    repo.index.commit("consts", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE, everywhere={"pkg/consts.py": {1, 2}}, complete=True)
+    assert test_impact.select_tests(graph, {"pkg/consts.py": [(1, 1)]}, source_root=str(root)).run_all == ["pkg/consts.py"]
