@@ -2,7 +2,7 @@
 
 A tiny two-service system — an **`api`** and a **`worker`**, each a Python package with its own
 Dockerfile — showing the deployment tier the `auryn-docker` plugin builds and the `deploy`
-enrichment stitches onto the code graph.
+enrichment stitches onto the codegraph.
 
 ```
 sample/

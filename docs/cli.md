@@ -252,7 +252,7 @@ before.
 - `graph info NAME [--json]` — its commit, where it was copied from and at which commit, its expiry.
 
 ### `stats`
-How an agent is using the code graph: MCP tool-call counts by operation, error rate, and result
+How an agent is using the codegraph: MCP tool-call counts by operation, error rate, and result
 sizes — visibility into how well the graph is being used. Reads the local usage log only.
 - `--since 30m|24h|7d|<ISO>`, `--graph <name>`, `--by tool|op|session|graph`, `--json`.
 
