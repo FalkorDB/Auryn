@@ -412,8 +412,10 @@ def test_go_each_test_alone_from_one_binary(tmp_path):
     res = test_collect.collect(str(tmp_path))
     assert res.errors == []
     assert sorted(res.listed) == [".::TestOne", ".::TestTwo", "sub::TestSub"]
-    assert res.coverage[".::TestOne"] == {"lib.go": {3, 4, 5}}
-    assert res.coverage[".::TestTwo"] == {"lib.go": {7, 8, 9}}
+    # Go 1.27 starts a function's coverage block at its first statement; older Go starts it at
+    # the `{` on the declaration line (3, 7)
+    assert res.coverage[".::TestOne"] in ({"lib.go": {3, 4, 5}}, {"lib.go": {4, 5}})
+    assert res.coverage[".::TestTwo"] in ({"lib.go": {7, 8, 9}}, {"lib.go": {8, 9}})
     assert res.failed == [".::TestTwo"]
 
 
