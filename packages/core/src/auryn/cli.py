@@ -1378,8 +1378,9 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
         listed = (listed or []) + ids
     changed = test_impact.code_changes(diff, read(old_rev), read(new_rev)) if not missing else {}
     # the new side's files: head's, through git, when it's a commit -- not whatever is checked out
-    sel = test_impact.select_tests(graph, changed, source_root=read(new_rev) if (head and base) else str(root),
-                                   test_list=listed, project=project)
+    # (the index's, with --staged: a staged lockfile bump must be read from there)
+    sel = test_impact.select_tests(graph, changed, source_root=read(new_rev) if new_rev is not None else str(root),
+                                   test_list=listed, project=project, old_root=read(old_rev))
     run_all_reason = (missing or (f"{', '.join(sel.run_all)} changed" if sel.run_all else None))
     if missing:
         sel.run_all.append(f"(coverage commit {covered_at[:12]} not in this clone)")

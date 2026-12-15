@@ -432,7 +432,7 @@ function, changed and new tests, the tests known to run the nearest callers of a
 no coverage has seen, the tests of a file whose module-level code changed, and the tests under the
 folder of a changed config/data file (every test for one at the top of the repository), and every
 test for a change to once-per-process code (see `coverage ingest --order-check`), and every test of
-its package for a changed Go build directive (`//go:build`, `// +build`); docs (`*.md`, `*.rst`,
+its package for a changed Go build directive (`//go:build`, `// +build`), and for a JavaScript lockfile (`yarn.lock` from Yarn 2+, `package-lock.json` from npm 7+, `pnpm-lock.yaml`) the tests of the workspaces whose dependencies now resolve differently, plus the tests that run their code (when the change reaches the lockfile's root workspace, or the lockfile can't be read: every test, or for a lockfile in a subfolder every test under it); docs (`*.md`, `*.rst`,
 `README*`, `CHANGELOG*`, `docs/` -- but never a file under a tests or test-data folder, and never a
 `.txt` by its suffix alone), licence files, `.gitignore`/`.gitattributes` and lint/format configs (`.golangci.yml`,
 `.pre-commit-config.yaml`, `.flake8`, `ruff.toml`, `.eslintrc*`, ...) select nothing. Prints one
