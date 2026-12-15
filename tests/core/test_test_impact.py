@@ -463,9 +463,11 @@ def test_code_every_test_depends_on_runs_them_all(graph, tmp_path):
     rather than a COVERS edge from every test: a change to one runs every test."""
     root, _repo_ = _repo(tmp_path)
     _ingest(graph, root)
-    rep = test_impact.ingest_coverage(graph, COVERAGE, everywhere={"pkg/lib.py": {2}})
-    assert rep.everywhere == 1
+    rep = test_impact.ingest_coverage(graph, COVERAGE, everywhere={"pkg/lib.py": {2, 6}})
+    assert rep.everywhere == 2
     assert test_impact.select_tests(graph, {"pkg/lib.py": [(2, 2)]}).run_all == ["pkg/lib.py"]
+    # two of its functions changed: the file is listed once
+    assert test_impact.select_tests(graph, {"pkg/lib.py": [(2, 2), (6, 6)]}).run_all == ["pkg/lib.py"]
     assert test_impact.select_tests(graph, {"pkg/lib.py": [(15, 15)]}).run_all == []
 
 

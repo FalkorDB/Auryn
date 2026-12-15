@@ -1858,7 +1858,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
     # code that runs once per process: its coverage names only the first test to reach it
     for (fid,) in _rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n._order_dependent = true "
                                "RETURN n.id", ids):
-        sel.run_all.append(changed_spans[fid].path)
+        if changed_spans[fid].path not in sel.run_all:  # once per file, not per function
+            sel.run_all.append(changed_spans[fid].path)
     # setup shared by the tests of a class or module: every test in the files it is credited to
     scoped = dict(_rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n._order_scope IS NOT NULL "
                                "RETURN n.id, n._order_scope", ids))
