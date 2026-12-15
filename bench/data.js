@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797341865148,
+  "lastUpdate": 1797344915581,
   "repoUrl": "https://github.com/FalkorDB/Auryn",
   "entries": {
     "Auryn benchmarks": [
@@ -24510,6 +24510,255 @@ window.BENCHMARK_DATA = {
           {
             "name": "Hook startup — Wall time (not gated)",
             "value": 0.2828,
+            "unit": "s"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "swilly22@users.noreply.github.com",
+            "name": "Roi Lipman",
+            "username": "swilly22"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ca69c501f8ae15c193a7b76b10f6d5fedbb503f9",
+          "message": "feat(tia): Jest and Vitest -- a test file is a test (#1057)\n\n* feat(tia): Jest and Vitest -- a test file is a test\n\nJavaScript/TypeScript tests are callbacks (it/test), not named\nfunctions, and both runners select by file. So a test file is one test,\nby its repository-relative path, and its Module node carries the\ncoverage.\n\n- coverage collect detects Jest and Vitest (package.json dependency or\n  config file). Jest: one run, and a reporter writes each file's own\n  coverage (the babel provider keeps it per result). Vitest: one file\n  at a time, with reportOnFailure so a failing file still records.\n- Covered lines outside any function credit the file's Module node, in\n  every language: a change to a module of constants selects the tests\n  that loaded it, instead of nothing (a function-less file) or its whole\n  folder (taken for config).\n- A changed test file runs; a new one is found by Jest's and Vitest's\n  naming; a deleted one runs nothing (removed_tests reports it).\n- istanbul JSON is a coverage format. A function that never ran is not\n  covered because V8 marked the line declaring it (Vitest's default\n  provider does, which would credit a whole imported module).\n- --test-list takes jest --listTests' absolute paths.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(tia): review follow-ups for file-level tests\n\n- Python Module nodes carry file_path, not path: module_nodes reads both.\n- A Python module with no function whose lines run at import (every\n  test module imports first) is flagged like import-time code: a change\n  to it runs every test.\n- A function-less module no test loads (a runner's config) keeps the\n  non-code fallbacks: a root jest.config.js runs everything again.\n- Module coverage takes each hunk's lines outside functions, and keeps\n  hunks that comment code out (code_changes already judged both sides).\n- istanbul: a statement is dropped only when it lies inside a function\n  that never ran (or is V8's whole-line statement on such a function's\n  lines), not every statement sharing its line.\n- A bare test.js / spec.ts at the top is a test file; mark_tests unmarks\n  test files the runner no longer lists.\n- vitest list failing is an error; each file's outcome comes from the\n  JSON report, since Vitest matches a path by prefix.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(tia): review round 2 for file-level tests\n\n- Import-time lines outside functions flag the file's node in any file;\n  a change there runs every test when no test is known to run any of\n  the file's code (a constant beside an unused helper).\n- Python __init__.py files are Package nodes: file nodes are Module or\n  Package, and snapshots key them by id (two projects can share a path).\n- A test list's JS/TS suffixes are one language (.test.ts covers .tsx).\n- A deleted test file, still in the graph or named by a list, runs\n  nothing and is reported in removed_tests; no other path re-adds it.\n- Vitest: a non-zero exit no other file's failure explains fails the\n  file; the missing-provider hint names the provider the error names.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(tia): the order check sees a file loaded lazily\n\nmark_order_dependent resolves lines outside functions to the file's node,\nand selection honours its flags on a file with coverage: loaded under\ndifferent tests in two orders runs every test; loaded by one file's tests\ntogether selects that file's (Copilot).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(tia): review round 3 for file-level tests\n\n- TypeScript ingests .mts/.cts (plain TS grammar, .d.mts/.d.cts are\n  declarations, ./a.mjs resolves to a.mts): their tests carry coverage.\n- Jest: a non-zero exit no failed file explains (a globalTeardown that\n  threw) is an error, not a passing run.\n- Vitest: a file removed after the listing, or one the report doesn't\n  name (a prefix sibling ran), keeps its old outcome and coverage.\n- A deleted test file a stale list names is recognised and reported in\n  removed_tests, also with no Module or coverage.\n- A commented-out module constant beside covered functions selects the\n  tests of those functions.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(tia): review round 4 for file-level tests\n\n- Jest: a file run by two projects keeps both runs' lines (failed if\n  either failed); results outside the repository are skipped; coverage\n  thresholds are off for the instrumented run.\n- Vitest: thresholds off per file; a failed run with an empty report is\n  the file's failure, not a removed file; a file skipped as removed keeps\n  the coverage commit where it was.\n- istanbul: a function entered with no statement (an empty one) counts.\n- A range commented out beside an edited function is not taken for an\n  import-only change.\n- An extensionless import never resolves to .mts/.cts.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-15T16:25:37+02:00",
+          "tree_id": "1f387de87f74fe898dc23f0ecec29ee8dc22a3da",
+          "url": "https://github.com/FalkorDB/Auryn/commit/ca69c501f8ae15c193a7b76b10f6d5fedbb503f9"
+        },
+        "date": 1797344914493,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Deep pass (SCIP) — DB read queries",
+            "value": 166,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB records read",
+            "value": 16334,
+            "unit": "records"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB items written",
+            "value": 717,
+            "unit": "items"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB write queries",
+            "value": 71,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — CPU instructions",
+            "value": 2401388461,
+            "unit": "instr"
+          },
+          {
+            "name": "Deep pass (SCIP) — Python peak memory",
+            "value": 3817108,
+            "unit": "bytes"
+          },
+          {
+            "name": "Deep pass (SCIP) — Wall time (not gated)",
+            "value": 1.7837,
+            "unit": "s"
+          },
+          {
+            "name": "Embeddings — DB read queries",
+            "value": 38,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — DB records read",
+            "value": 7507,
+            "unit": "records"
+          },
+          {
+            "name": "Embeddings — DB items written",
+            "value": 1075,
+            "unit": "items"
+          },
+          {
+            "name": "Embeddings — DB write queries",
+            "value": 110,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — CPU instructions",
+            "value": 340043516,
+            "unit": "instr"
+          },
+          {
+            "name": "Embeddings — Python peak memory",
+            "value": 3107180,
+            "unit": "bytes"
+          },
+          {
+            "name": "Embeddings — Wall time (not gated)",
+            "value": 0.4277,
+            "unit": "s"
+          },
+          {
+            "name": "Cold ingest — DB read queries",
+            "value": 286,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — DB records read",
+            "value": 24292,
+            "unit": "records"
+          },
+          {
+            "name": "Cold ingest — DB items written",
+            "value": 51425,
+            "unit": "items"
+          },
+          {
+            "name": "Cold ingest — DB write queries",
+            "value": 309,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — CPU instructions",
+            "value": 6764386447,
+            "unit": "instr"
+          },
+          {
+            "name": "Cold ingest — Python peak memory",
+            "value": 24781789,
+            "unit": "bytes"
+          },
+          {
+            "name": "Cold ingest — Wall time (not gated)",
+            "value": 5.1202,
+            "unit": "s"
+          },
+          {
+            "name": "Agent queries (MCP) — Answer size",
+            "value": 109205,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — DB read queries",
+            "value": 210,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — DB records read",
+            "value": 49562,
+            "unit": "records"
+          },
+          {
+            "name": "Agent queries (MCP) — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "Agent queries (MCP) — DB write queries",
+            "value": 0,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — CPU instructions",
+            "value": 537516249,
+            "unit": "instr"
+          },
+          {
+            "name": "Agent queries (MCP) — Python peak memory",
+            "value": 4210762,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — Wall time (not gated)",
+            "value": 0.6524,
+            "unit": "s"
+          },
+          {
+            "name": "One-commit resync — DB read queries",
+            "value": 195,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — DB records read",
+            "value": 28298,
+            "unit": "records"
+          },
+          {
+            "name": "One-commit resync — DB items written",
+            "value": 73,
+            "unit": "items"
+          },
+          {
+            "name": "One-commit resync — DB write queries",
+            "value": 81,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — CPU instructions",
+            "value": 1871672326,
+            "unit": "instr"
+          },
+          {
+            "name": "One-commit resync — Python peak memory",
+            "value": 3471557,
+            "unit": "bytes"
+          },
+          {
+            "name": "One-commit resync — Wall time (not gated)",
+            "value": 1.3529,
+            "unit": "s"
+          },
+          {
+            "name": "No-op resync — DB read queries",
+            "value": 31,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — DB records read",
+            "value": 65,
+            "unit": "records"
+          },
+          {
+            "name": "No-op resync — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "No-op resync — DB write queries",
+            "value": 1,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — CPU instructions",
+            "value": 799966686,
+            "unit": "instr"
+          },
+          {
+            "name": "No-op resync — Python peak memory",
+            "value": 224249,
+            "unit": "bytes"
+          },
+          {
+            "name": "No-op resync — Wall time (not gated)",
+            "value": 0.1329,
+            "unit": "s"
+          },
+          {
+            "name": "Hook startup — CPU instructions",
+            "value": 997151468,
+            "unit": "instr"
+          },
+          {
+            "name": "Hook startup — Wall time (not gated)",
+            "value": 0.253,
             "unit": "s"
           }
         ]
