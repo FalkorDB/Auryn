@@ -2447,6 +2447,7 @@ def quickstart(path: str | None, db_path: str | None, graph_name: str, project_n
     click.echo(f"Embedded FalkorDB (serverless) at {db_file}")
 
     writer = GraphWriter(client.select_graph(graph_name))
+    deep = "inline" if deep == "async" else deep
     try:
         # Surface a failed `--deep background` pass too (warn only -- quickstart goes on to serve the
         # graph rather than exit non-zero like the ingest/sync commands do). See #857.
@@ -2455,15 +2456,23 @@ def quickstart(path: str | None, db_path: str | None, graph_name: str, project_n
                 writer, str(root), project_name=project_name,
                 # Serverless/embedded DB lives in THIS process -- a detached daemon (deep=async /
                 # background embed) couldn't reach it, so deepen AND embed inline here rather than
-                # enqueuing a job that would find nothing.
-                deep=("inline" if deep == "async" else deep),
-                embed="inline",
+                # enqueuing a job that would find nothing. The vector pass is deferred to the thread
+                # below, so the viewer opens on the built graph without waiting for it.
+                deep=deep,
+                embed="inline", defer_embed=True,
                 include_dirs=include_dirs, exclude_dirs=exclude_dirs,
                 include_suffixes=include_suffixes, exclude_suffixes=exclude_suffixes,
             )
     except ValueError as e:  # nothing ingestable / bad path -> clean CLI error
         raise click.ClickException(str(e)) from e
     _echo_ingest_report(report, background_failures=bg["failed"])
+
+    # Embed on a thread of this process (the only one that can reach the embedded DB) while the
+    # viewer serves. Until the vector index exists, the viewer's semantic search returns keyword
+    # matches only. Stopping the viewer stops the pass; the next run embeds what is left.
+    import threading
+    threading.Thread(target=ingest.embed_after_ingest, args=(writer, deep, "inline"),
+                     name="quickstart-embed", daemon=True).start()
 
     url = f"http://{host}:{port}"
     click.echo(f"Serving graph viewer on {url}  (graph: {graph_name})")
