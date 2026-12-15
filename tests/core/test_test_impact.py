@@ -1223,3 +1223,27 @@ def test_import_time_constants_no_test_is_known_to_run_run_every_test(graph, tmp
     assert sel("pkg/settings/__init__.py", 1).run_all == ["pkg/settings/__init__.py"]
     lib = sel("pkg/lib.py", 1)
     assert lib.run_all == [] and lib.tests  # code there that tests run: their tests
+
+
+def test_the_order_check_sees_a_file_loaded_lazily(graph, tmp_path):
+    """A constants-only module imported inside two tests: whichever runs first loads it, so its
+    coverage names one test. Two runs in different orders flag the file; a change to it then runs
+    every test, although a test covers it. Loaded by the tests of one file together: that file's."""
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "consts.py").write_text("NAMES = ['a']\n")
+    (root / "pkg" / "shared.py").write_text("SIZE = 2\n")
+    repo.git.add(A=True)
+    repo.index.commit("consts", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE, complete=True)
+    area, perim = "pkg/tests/test_lib.py::test_area", "pkg/tests/test_lib.py::TestShapes::test_perimeter"
+    other = "pkg/tests/test_other.py::test_x"
+    flagged = test_impact.mark_order_dependent(
+        graph, {area: {"pkg/consts.py": {1}, "pkg/shared.py": {1}}, perim: {}, other: {}},
+        {area: {}, perim: {"pkg/shared.py": {1}}, other: {"pkg/consts.py": {1}}})
+    consts, shared = test_impact.module_nodes(graph)["pkg/consts.py"], test_impact.module_nodes(graph)["pkg/shared.py"]
+    assert flagged == {"process": [consts], "scope": [shared]}
+    test_impact.ingest_coverage(graph, {area: {"pkg/consts.py": {1}, "pkg/shared.py": {1}}})
+    assert test_impact.select_tests(graph, {"pkg/consts.py": [(1, 1)]}, source_root=str(root)).run_all == ["pkg/consts.py"]
+    s = test_impact.select_tests(graph, {"pkg/shared.py": [(1, 1)]}, source_root=str(root))
+    assert s.run_all == [] and sorted(s.tests) == [perim, area]

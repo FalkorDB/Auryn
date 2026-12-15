@@ -637,7 +637,7 @@ def mark_order_dependent(graph, first: dict[str, dict[str, Iterable[int]]],
     {"process": ids, "scope": ids}; a flag, once set, stays."""
     spans = callable_spans(graph, project)
     common = {_PARAMS.sub("", r) for r in first} & {_PARAMS.sub("", r) for r in second}
-    owners = _Owners(spans)
+    owners = _Owners(spans, module_nodes(graph, project))  # a file's own load-time code too
 
     def covering(coverage) -> dict[str, set[str]]:
         out: dict[str, set[str]] = defaultdict(set)
@@ -1959,8 +1959,18 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             outside = [(lo, hi) for lo, hi in outside if not (touches and _only_imports(source_root, path, lo, hi))]
             loaded_by = graph.ro_query(
                 f"MATCH (m:Entity {{id: $id}}) OPTIONAL MATCH (t)-[:{COVERS}]->(m) "
-                "RETURN m._order_dependent, collect(DISTINCT t.test_ids)", {"id": modules[path]}).result_set
-            at_import, covering = (loaded_by[0][0], loaded_by[0][1]) if loaded_by else (None, [])
+                "RETURN m._order_dependent, collect(DISTINCT t.test_ids), m._order_check, m._order_scope",
+                {"id": modules[path]}).result_set
+            at_import, covering, once, shared = loaded_by[0] if loaded_by else (None, [], None, None)
+            if outside and once and path not in sel.run_all:
+                # the order check saw it load under different tests in two runs (imported lazily):
+                # its coverage names only whichever test loaded it first
+                sel.run_all.append(path)
+            if outside and shared:  # loaded by the tests of these files together: all of them
+                prefixes = tuple(f + "::" for f in shared)
+                sel.add([t for tids in _marked(graph, project) for t in tids if t.startswith(prefixes)]
+                        + _tests_in_files(graph, spans, shared, listed, project),
+                        f"{path}:{outside[0][0]} is set up once for the tests of {', '.join(shared)}")
             if outside and at_import and not covering and path not in sel.run_all and not _rows(
                     graph, f"UNWIND $ids AS id MATCH ()-[:{COVERS}]->(f:Entity {{id: id}}) RETURN f.id LIMIT 1",
                     [s.id for s in file_spans or ()]):
