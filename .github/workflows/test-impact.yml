@@ -1,8 +1,9 @@
 name: test-impact
 
 # Auryn selecting Auryn's own tests, with the auryn-test-impact action. On a pull request this is
-# the required check that runs the PR's tests (the whole suite when Auryn can't decide); the `tests`
-# workflow runs the whole suite on every commit landing on main.
+# the required check that runs the PR's tests (every test when Auryn can't decide, except the
+# Docker/.NET/server tests excluded below); the `tests` workflow runs the whole suite, those
+# included, on every commit landing on main.
 #   push to main   -> keeps main's graph at the pushed commit and re-records the coverage of the
 #                     tests the push changed (every test's on the first run or a build-file change)
 #   weekly         -> re-records every test's coverage: the backstop for what coverage can't see
