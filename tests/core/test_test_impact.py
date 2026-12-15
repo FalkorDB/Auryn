@@ -1163,6 +1163,20 @@ def test_a_test_file_run_as_a_whole_is_one_test(graph, tmp_path):
     listed = test_impact.select_tests(graph, {"src/other.ts": [(2, 2)]}, source_root=str(root),
                                       test_list=["src/math.test.ts", "src/other.test.ts"])
     assert list(listed.tests) == ["src/other.test.ts"] and listed.unlisted_tests == []
+    # a list of .ts test files speaks for .tsx ones too
+    tl = test_impact.TestList(["src/math.test.ts"], test_impact._TestResolver(graph, test_impact.callable_spans(graph)),
+                              test_impact.callable_spans(graph))
+    assert tl.covers("src/view.test.tsx")
+    # a test file deleted, the graph not resynced yet (or a list still naming it): nothing runs it,
+    # and the code it ran is reported
+    other = (root / "src" / "other.test.ts").read_text()
+    (root / "src" / "other.test.ts").unlink()
+    for kw in ({}, {"test_list": ["src/math.test.ts", "src/other.test.ts"]}):
+        gone = test_impact.select_tests(graph, {"src/other.test.ts": [(1, 5)], "src/other.ts": [(2, 2)]},
+                                        source_root=str(root), **kw)
+        assert "src/other.test.ts" not in gone.tests and gone.run_all == []
+        assert gone.removed_tests.get("src/other.test.ts")
+    (root / "src" / "other.test.ts").write_text(other)
     # a test file the runner no longer lists stops being a test
     mrep = test_impact.mark_tests(graph, ["src/math.test.ts", "src/other.test.ts"], str(root))
     assert mrep.unmarked == ["src/table.test.ts"]
@@ -1188,3 +1202,24 @@ def test_a_python_module_of_constants_run_at_import_runs_every_test(graph, tmp_p
     _ingest(graph, root)
     test_impact.ingest_coverage(graph, COVERAGE, everywhere={"pkg/consts.py": {1, 2}}, complete=True)
     assert test_impact.select_tests(graph, {"pkg/consts.py": [(1, 1)]}, source_root=str(root)).run_all == ["pkg/consts.py"]
+
+
+def test_import_time_constants_no_test_is_known_to_run_run_every_test(graph, tmp_path):
+    """A constant beside a helper no test runs, and an `__init__.py` of constants (a Package node):
+    both run at import, no coverage says who reads them -- a change runs every test. Beside code a
+    test runs, the file's tests are selected as before."""
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "limits.py").write_text("LIMIT = 3\n\n\ndef unused():\n    return LIMIT\n")
+    (root / "pkg" / "settings").mkdir()
+    (root / "pkg" / "settings" / "__init__.py").write_text("NAMES = ['a']\n")
+    repo.git.add(A=True)
+    repo.index.commit("consts", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE, complete=True,
+                                everywhere={"pkg/limits.py": {1, 4}, "pkg/settings/__init__.py": {1}, "pkg/lib.py": {1}})
+    def sel(path, line):
+        return test_impact.select_tests(graph, {path: [(line, line)]}, source_root=str(root))
+    assert sel("pkg/limits.py", 1).run_all == ["pkg/limits.py"]
+    assert sel("pkg/settings/__init__.py", 1).run_all == ["pkg/settings/__init__.py"]
+    lib = sel("pkg/lib.py", 1)
+    assert lib.run_all == [] and lib.tests  # code there that tests run: their tests

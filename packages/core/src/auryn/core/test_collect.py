@@ -1134,9 +1134,13 @@ def _vitest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             ok = res.returncode == 0
             with contextlib.suppress(OSError, ValueError):  # this file's own outcome, when reported
                 with open(os.path.join(dest, "results.json")) as fh:
-                    mine = [t for t in json.load(fh).get("testResults", [])
-                            if os.path.realpath(t.get("name", "")) == os.path.realpath(os.path.join(repo_root, rid))]
-                if mine:
+                    results = json.load(fh).get("testResults", [])
+                me = os.path.realpath(os.path.join(repo_root, rid))
+                mine = [t for t in results if os.path.realpath(t.get("name", "")) == me]
+                others_failed = any(t.get("status") != "passed" for t in results if t not in mine)
+                # a non-zero exit no other file's failure explains (an unhandled error reported after
+                # the tests) is this file's
+                if mine and (res.returncode == 0 or others_failed):
                     ok = all(t.get("status") == "passed" for t in mine)
             f = os.path.join(dest, "coverage-final.json")
             if not os.path.exists(f):
@@ -1156,8 +1160,10 @@ def _vitest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                 why = why or text
     if missing:
         out.errors.append(f"{r.name}: {len(missing)} test files passed but wrote no coverage (e.g. {missing[0]})")
-    if ids and failed == len(ids) and re.search(r"coverage-(v8|istanbul)|Cannot find dependency", why):
-        out.errors.append(f"{r.name}: the coverage provider is not installed (npm i -D @vitest/coverage-v8):{_tail(why)}")
+    m = re.search(r"@vitest/coverage-(v8|istanbul)", why) if ids and failed == len(ids) else None
+    if m or (ids and failed == len(ids) and "Cannot find dependency" in why):
+        pkg = m.group(0) if m else "@vitest/coverage-v8"
+        out.errors.append(f"{r.name}: the coverage provider is not installed (npm i -D {pkg}):{_tail(why)}")
     _check_runs(r, len(ids), failed, out)
 
 

@@ -941,3 +941,27 @@ def test_vitest_a_failed_listing_is_an_error(tmp_path):
     runner = test_collect.Runner(name="vitest", kind="vitest", root="", command=f"sh {tmp_path / 'fakevitest.sh'}")
     with pytest.raises(ValueError, match="vitest list exited with code 1"):
         test_collect._vitest(str(tmp_path), runner, test_collect.Collected(), False, lambda m: None)
+
+
+_FAKE_VITEST = '''\
+import json, os, sys
+root = os.path.dirname(os.path.abspath(__file__))
+if sys.argv[1] == "list":
+    print(json.dumps([{"file": os.path.join(root, "a.test.ts")}])); sys.exit(0)
+arg = lambda k: next(a.split("=", 1)[1] for a in sys.argv if a.startswith(k + "="))
+dest = arg("--coverage.reportsDirectory")
+os.makedirs(dest, exist_ok=True)
+json.dump({}, open(os.path.join(dest, "coverage-final.json"), "w"))
+json.dump({"testResults": [{"name": os.path.join(root, "a.test.ts"), "status": "passed"}]},
+          open(arg("--outputFile.json"), "w"))
+sys.exit(1)  # an unhandled error after the tests: the run fails, the file's tests passed
+'''
+
+
+def test_vitest_a_run_level_error_fails_the_file(tmp_path):
+    _write(tmp_path, {"package.json": '{"devDependencies": {"vitest": "*"}}', "fakevitest.py": _FAKE_VITEST})
+    runner = test_collect.Runner(name="vitest", kind="vitest", root="",
+                                 command=f"{sys.executable} {tmp_path / 'fakevitest.py'}")
+    out = test_collect.Collected()
+    test_collect._vitest(str(tmp_path), runner, out, False, lambda m: None)
+    assert out.failed == ["a.test.ts"]

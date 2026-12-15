@@ -129,9 +129,15 @@ def module_nodes(graph, project: str | None = None) -> dict[str, str]:
     its own for a runner that runs a test file as a whole (Jest, Vitest: `it(...)` callbacks are no
     named functions), and stands for the code outside any function of its file: what runs when the
     file is loaded."""
-    return {path: mid for path, mid in graph.ro_query(  # TypeScript's `path`, Python's `file_path`
-        "MATCH (m:Module) WITH m, coalesce(m.path, m.file_path) AS p WHERE p IS NOT NULL RETURN p, m.id").result_set
-        if path and in_project(mid, project)}
+    return {path: mid for mid, path in _file_node_rows(graph) if in_project(mid, project)}
+
+
+def _file_node_rows(graph) -> list[tuple[str, str]]:
+    """(id, repo-relative path) of every file's own node: a Module (TypeScript's `path`, Python's
+    `file_path`), or the Package an `__init__.py` is."""
+    return [(mid, path) for mid, path in graph.ro_query(
+        "MATCH (m) WHERE m:Module OR m:Package WITH m, coalesce(m.path, m.file_path) AS p "
+        "WHERE p IS NOT NULL RETURN m.id, p").result_set if mid and path]
 
 
 def _innermost(spans: list[Span], line: int) -> Span | None:
@@ -472,12 +478,11 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
     `project`: the project the coverage is of, in a graph shared by several repositories."""
     spans = callable_spans(graph, project)
     modules = module_nodes(graph, project)
-    # a module with no function, run at import (pytest collects every test module first): which
-    # test reads its constants coverage can't tell, so a change to it runs every test
-    shared = sorted({sp.id for path, lines in (everywhere or {}).items() if spans.get(path)
-                     for line in lines if (sp := _innermost(spans[path], line)) is not None}
-                    | {modules[path] for path, lines in (everywhere or {}).items()
-                       if lines and not spans.get(path) and path in modules})
+    # code run at import (pytest collects every test module first): which test depends on it
+    # coverage can't tell. A function there runs every test when it changes; so does a file's own
+    # load-time code (a constant) when no test is known to run any of the file's code
+    owners = _Owners(spans, modules)
+    shared = sorted({i for path, lines in (everywhere or {}).items() for i in owners.ids(path, lines)})
     resolver = _TestResolver(graph, spans, source_root, project, modules)
     report = IngestReport(tests=len(coverage))
     runs: dict[str, list[dict[str, Iterable[int]]]] = defaultdict(list)  # test node -> its runs' files
@@ -713,7 +718,7 @@ def snapshot_coverage(graph, paths: set[str] | None = None) -> CoverageSnapshot:
     if rows:
         snap.where = {s.id: (path, s.name) for path, spans in callable_spans(graph).items() for s in spans}
         # a file's Module node: a test of its own (a file-level runner's), or its load-time code
-        snap.where.update({mid: (path, None) for path, mid in module_nodes(graph).items()})
+        snap.where.update({mid: (path, None) for mid, path in _file_node_rows(graph)})
         if paths is None:
             snap.edges = {(t, f) for t, f in _rows(graph, _COVERS_OF, list(snap.tests), 100)}
         else:  # a test without a known file counts as changed: more read, never less
@@ -1319,10 +1324,18 @@ class TestList:
         """Whether the list speaks for this file's language: a repository with several runners may
         list the tests of only some; the others are still recognised by their names."""
         suffix = os.path.splitext(path)[1] or (".go" if path in self.go_dirs else "")
-        return suffix in self.suffixes
+        return _lang(suffix) in {_lang(x) for x in self.suffixes}
 
     def in_files(self, files: Iterable[str]) -> list[str]:
         return sorted({rid for f in files for rid in self.by_file.get(f, ())})
+
+
+_JS_FAMILY = {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"}
+
+
+def _lang(suffix: str) -> str:
+    """One language per suffix family: a Jest list of `.test.ts` files speaks for `.tsx` too."""
+    return ".js" if suffix in _JS_FAMILY else suffix
 
 
 # -- selection ---------------------------------------------------------------------------------
@@ -1898,18 +1911,25 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
     # a test file a runner runs as a whole (its Module node is the test): any change to it runs it,
     # and so does a new one, by its name
     file_tests = {mid: tids for mid, tids in _rows(
-        graph, "UNWIND $ids AS id MATCH (m:Module {id: id}) WHERE m.is_test = true RETURN m.id, m.test_ids",
+        graph, "UNWIND $ids AS id MATCH (m:Entity {id: id}) WHERE m.is_test = true RETURN m.id, m.test_ids",
         [modules[p] for p in changed if p in modules])}
-    test_files = set()
+    test_files, gone = set(), set()
     for path in changed:
         tids = file_tests.get(modules.get(path))
-        if tids:
+        deleted = source_root is not None and _read(source_root, path) is None
+        if deleted and (tids or looks_like_test_file(path)):
+            # a deleted test file (the graph not yet resynced, or a list naming it): nothing to run;
+            # the code it ran is reported, as a resync reports a removed test
+            gone.update(tids or [path])
+            for rid in tids or ():
+                sel.removed_tests.setdefault(rid, []).extend(r[0] for r in graph.ro_query(
+                    f"MATCH (:Entity {{id: $id}})-[:{COVERS}]->(f) RETURN f.id", {"id": modules[path]}).result_set)
+        elif tids:
             sel.add(tids, "changed test file")
         elif listed is not None and modules.get(path) in listed.by_node:
             sel.add(listed.by_node[modules[path]], "new test file")
         elif looks_like_test_file(path) and (listed is None or not listed.covers(path)):
-            if source_root is None or _read(source_root, path) is not None:  # a deleted one: removed_tests
-                sel.add([path], "new test file")
+            sel.add([path], "new test file")
         else:
             continue
         test_files.add(path)
@@ -1938,10 +1958,12 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             touches = any(s.lo <= hi and s.hi >= lo for lo, hi in ranges for s in file_spans or ())
             outside = [(lo, hi) for lo, hi in outside if not (touches and _only_imports(source_root, path, lo, hi))]
             loaded_by = graph.ro_query(
-                f"MATCH (m:Module {{id: $id}}) OPTIONAL MATCH (t)-[:{COVERS}]->(m) "
+                f"MATCH (m:Entity {{id: $id}}) OPTIONAL MATCH (t)-[:{COVERS}]->(m) "
                 "RETURN m._order_dependent, collect(DISTINCT t.test_ids)", {"id": modules[path]}).result_set
             at_import, covering = (loaded_by[0][0], loaded_by[0][1]) if loaded_by else (None, [])
-            if outside and at_import and path not in sel.run_all:
+            if outside and at_import and not covering and path not in sel.run_all and not _rows(
+                    graph, f"UNWIND $ids AS id MATCH ()-[:{COVERS}]->(f:Entity {{id: id}}) RETURN f.id LIMIT 1",
+                    [s.id for s in file_spans or ()]):
                 sel.run_all.append(path)  # constants every test module may import (see ingest_coverage)
             if outside:
                 for tids in covering:
@@ -1999,7 +2021,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         sel.add(tids, "failed last run")
     sel.changed = sorted(changed_spans)
     if not changed_spans:
-        return _drop_unlisted(sel, listed)
+        return _drop_unlisted(_drop_gone(sel, gone), listed)
     ids = list(changed_spans)
     props = dict((r[0], (r[1], r[2])) for r in graph.ro_query(
         "UNWIND $ids AS id MATCH (n:Entity {id: id}) RETURN n.id, n.is_test, n.test_ids", {"ids": ids}).result_set)
@@ -2067,7 +2089,14 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             sel.add(tids, f"reaches {s.name} over CALLS")
         if not reached:
             sel.uncovered.append(fid)
-    return _drop_unlisted(sel, listed)
+    return _drop_unlisted(_drop_gone(sel, gone), listed)
+
+
+def _drop_gone(sel: Selection, gone: set[str]) -> Selection:
+    """Test files deleted in the change: no path of the selection may name them."""
+    for rid in gone:
+        sel.tests.pop(rid, None)
+    return sel
 
 
 def _drop_unlisted(sel: Selection, listed: TestList | None) -> Selection:
