@@ -39,7 +39,10 @@ logger = logging.getLogger(__name__)
 # working tree, `.git` holds thousands of objects that aren't source and would only
 # add cost and noise to the content hash. GitRepoCache never sees these (it reads a
 # bare clone's tree), so skipping them keeps the two sources' file sets aligned.
-_ALWAYS_SKIPPED_DIRS = {".git"}
+# `.auryn` is Auryn's own folder in a repo: `auryn quickstart` keeps its graph file
+# there, and a file every run rewrites must not be part of `tree_sha`, or re-ingesting
+# an unchanged directory is never a no-op.
+_ALWAYS_SKIPPED_DIRS = {".git", ".auryn"}
 
 
 def log_skipped_generated(skipped: list[tuple[str, str]]) -> None:
@@ -100,8 +103,8 @@ class LocalDirectorySource:
 
     def _iter_candidate_files(self) -> Iterator[Path]:
         """Absolute paths of the files to consider, *before* the generated/vendored filter. The base
-        walks the whole tree, pruning only the always-skipped (`.git`) and user-excluded dirs -- a
-        plain directory has no ignore semantics, so everything under it is fair game.
+        walks the whole tree, pruning only the always-skipped (`.git`, `.auryn`) and user-excluded
+        dirs -- a plain directory has no ignore semantics, so everything under it is fair game.
         `WorkingTreeSource` overrides this to git-visible files only (honoring `.gitignore`)."""
         pruned = _ALWAYS_SKIPPED_DIRS | self._filter.exclude_dirs
         for dirpath, dirnames, filenames in os.walk(self._root):

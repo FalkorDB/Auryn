@@ -72,6 +72,22 @@ def test_git_internals_are_never_listed(tmp_path):
     assert source.list_files(_SHA, "config", set()) == []
 
 
+def test_auryn_own_folder_is_never_listed_or_hashed(tmp_path):
+    """Regression: `auryn quickstart PATH` keeps its graph in `PATH/.auryn/graph.db`, which used to
+    be part of `tree_sha` -- every run rewrote it, so reopening an unchanged directory rebuilt the
+    whole graph instead of taking the no-op path."""
+    _build(tmp_path, {"src/app.py": "pass\n"})
+    before = LocalDirectorySource(tmp_path).tree_sha()
+
+    _build(tmp_path, {".auryn/graph.db": "first", ".auryn/graph.db.settings": "dir ."})
+    source = LocalDirectorySource(tmp_path)
+    assert source.tree_sha() == before
+    assert source.list_files(_SHA, "", set()) == [("src/app.py", hashlib.sha256(b"pass\n").hexdigest())]
+
+    (tmp_path / ".auryn" / "graph.db").write_text("rewritten by the next run")
+    assert LocalDirectorySource(tmp_path).tree_sha() == before
+
+
 def test_content_hash_is_the_blob_key_and_read_blob_round_trips(tmp_path):
     _build(tmp_path, {"src/A.cs": "class A {}"})
     source = LocalDirectorySource(tmp_path)
@@ -175,3 +191,25 @@ def test_changed_since_never_runs_the_base_commit_as_an_option(tmp_path):
         WorkingTreeSource(root).changed_since(f"--output={victim}", ".py")
     assert not victim.exists()
     assert WorkingTreeSource(root).changed_since(repo.head.commit.hexsha, ".py")["modified"] == ["a.py"]
+
+
+def test_working_tree_hash_ignores_an_untracked_auryn_folder(tmp_path):
+    """`git ls-files --others` lists an untracked `.auryn/` that the repository doesn't gitignore --
+    the graph file of `auryn quickstart` -- so it must be skipped like `.git`, or each run's rewrite
+    of the graph changes the hash the next run compares against."""
+    root = tmp_path / "repo"
+    repo = git.Repo.init(str(root))
+    with repo.config_writer() as cw:
+        cw.set_value("user", "email", "test@example.com")
+        cw.set_value("user", "name", "Test")
+    _build(root, {"a.py": "x = 1\n"})
+    repo.index.add(["a.py"])
+    repo.index.commit("first commit")
+    before = WorkingTreeSource(root).tree_sha()
+
+    _build(root, {".auryn/graph.db": "first"})
+    assert ".auryn/graph.db" in repo.git.ls_files("--others", "--exclude-standard")
+    assert WorkingTreeSource(root).tree_sha() == before
+
+    (root / ".auryn" / "graph.db").write_text("rewritten by the next run")
+    assert WorkingTreeSource(root).tree_sha() == before
