@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797353700841,
+  "lastUpdate": 1797361739830,
   "repoUrl": "https://github.com/FalkorDB/Auryn",
   "entries": {
     "Auryn benchmarks": [
@@ -25506,6 +25506,255 @@ window.BENCHMARK_DATA = {
           {
             "name": "Hook startup — Wall time (not gated)",
             "value": 0.2049,
+            "unit": "s"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "gkorland@gmail.com",
+            "name": "Guy Korland",
+            "username": "gkorland"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "fdaf509ecc90fc7c362bbd9553a5a8f92a9b49d3",
+          "message": "Use a locked uv environment for the Claude Code plugin (#1060)\n\n* Use a locked uv environment for the Claude plugin\n\n* fix(claude-plugin): run the MCP server from a durable copy of its locked environment\n\nuv run --isolated deletes its environment when the MCP server exits, but the\ndetached save watcher (and the resyncs, background workers and Git hooks it\nstarts) run sys.executable later, so the first save after the session ended\ncould fail to spawn the interpreter and kill the watcher.\n\nserver.py now copies the locked environment once (hard links where possible)\nto ~/.auryn/plugin-envs/<hash of uv.lock and base interpreter> and re-execs\nfrom it. The launcher in .mcp.json keeps Anthropic's required --isolated form.\n\nCo-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>\n\n* fix(claude-plugin): keep locked plugin environments usable\n\nInstall packages without cache symlinks, invalidate older durable copies, and never write hooks from a temporary interpreter on POSIX. Lock a compatible ONNX Runtime wheel for macOS 12 while keeping the newer version elsewhere.\n\nCo-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>\n\n* fix(claude-plugin): quote relocated Python console scripts\n\nRewrite uv console script shebangs with a shell trampoline that survives spaces and literal shell characters in AURYN_HOME. Do not reuse environments with the old launcher format.\n\nCo-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>\n\n* fix(claude-plugin): restrict relocation to Python console scripts\n\nAvoid substituting unquoted paths into activation scripts or rewriting unrelated executables. The copied environment is internal and should be used through the locked launcher.\n\nCo-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>\n\n* docs(claude-plugin): clarify the Intel macOS wheel limitation\n\nExplain why the wheel-only lock cannot start on Intel macOS and direct those users to the ordinary remote-backend install. Keep patched cryptography and the no-build launcher.\n\nCo-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>\n\n* docs(claude-plugin): clarify cleanup and global watcher scope\n\nKeep cached interpreters while hooks or workers reference them. Separate removal of one registered repository from stopping its shared watcher.\n\nCo-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>\n\n* fix(claude-plugin): run documented CLI commands from the durable copy\n\n`forget` rewrites a sibling worktree's shared Git hooks with sys.executable.\nRun through server.py, the command uses the durable interpreter rather than\nuv's temporary one. Document the /mcp reconnect fallback.\n\nCo-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>\n\n* test(claude-plugin): cover CLI arguments across the durable restart\n\nAlso avoid naming a fixed hooks path in the README.\n\nCo-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>\n\n* chore(claude-plugin): pin Auryn 1.5.0\n\nMerge main and point the plugin at the current release: pyproject pin,\nplugin.json version, re-locked uv.lock, and Auryn's own test-impact pin.\nmcp stays at 2.0.1: auryn-core caps it below 2.1.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>\nCo-authored-by: Roi Lipman <roilipman@gmail.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-15T21:06:17+02:00",
+          "tree_id": "3b7e06bc22519add29a373723ab2f8159598fd25",
+          "url": "https://github.com/FalkorDB/Auryn/commit/fdaf509ecc90fc7c362bbd9553a5a8f92a9b49d3"
+        },
+        "date": 1797361738888,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Deep pass (SCIP) — DB read queries",
+            "value": 166,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB records read",
+            "value": 16334,
+            "unit": "records"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB items written",
+            "value": 717,
+            "unit": "items"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB write queries",
+            "value": 71,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — CPU instructions",
+            "value": 2404733268,
+            "unit": "instr"
+          },
+          {
+            "name": "Deep pass (SCIP) — Python peak memory",
+            "value": 3809000,
+            "unit": "bytes"
+          },
+          {
+            "name": "Deep pass (SCIP) — Wall time (not gated)",
+            "value": 1.7365,
+            "unit": "s"
+          },
+          {
+            "name": "Embeddings — DB read queries",
+            "value": 38,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — DB records read",
+            "value": 7507,
+            "unit": "records"
+          },
+          {
+            "name": "Embeddings — DB items written",
+            "value": 1075,
+            "unit": "items"
+          },
+          {
+            "name": "Embeddings — DB write queries",
+            "value": 110,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — CPU instructions",
+            "value": 340005608,
+            "unit": "instr"
+          },
+          {
+            "name": "Embeddings — Python peak memory",
+            "value": 3107180,
+            "unit": "bytes"
+          },
+          {
+            "name": "Embeddings — Wall time (not gated)",
+            "value": 0.4044,
+            "unit": "s"
+          },
+          {
+            "name": "Cold ingest — DB read queries",
+            "value": 286,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — DB records read",
+            "value": 24292,
+            "unit": "records"
+          },
+          {
+            "name": "Cold ingest — DB items written",
+            "value": 51425,
+            "unit": "items"
+          },
+          {
+            "name": "Cold ingest — DB write queries",
+            "value": 309,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — CPU instructions",
+            "value": 6780345737,
+            "unit": "instr"
+          },
+          {
+            "name": "Cold ingest — Python peak memory",
+            "value": 24818074,
+            "unit": "bytes"
+          },
+          {
+            "name": "Cold ingest — Wall time (not gated)",
+            "value": 4.983,
+            "unit": "s"
+          },
+          {
+            "name": "Agent queries (MCP) — Answer size",
+            "value": 109205,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — DB read queries",
+            "value": 210,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — DB records read",
+            "value": 49562,
+            "unit": "records"
+          },
+          {
+            "name": "Agent queries (MCP) — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "Agent queries (MCP) — DB write queries",
+            "value": 0,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — CPU instructions",
+            "value": 537628990,
+            "unit": "instr"
+          },
+          {
+            "name": "Agent queries (MCP) — Python peak memory",
+            "value": 4216577,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — Wall time (not gated)",
+            "value": 0.6195,
+            "unit": "s"
+          },
+          {
+            "name": "One-commit resync — DB read queries",
+            "value": 195,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — DB records read",
+            "value": 28298,
+            "unit": "records"
+          },
+          {
+            "name": "One-commit resync — DB items written",
+            "value": 73,
+            "unit": "items"
+          },
+          {
+            "name": "One-commit resync — DB write queries",
+            "value": 81,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — CPU instructions",
+            "value": 1874041931,
+            "unit": "instr"
+          },
+          {
+            "name": "One-commit resync — Python peak memory",
+            "value": 3471187,
+            "unit": "bytes"
+          },
+          {
+            "name": "One-commit resync — Wall time (not gated)",
+            "value": 1.3325,
+            "unit": "s"
+          },
+          {
+            "name": "No-op resync — DB read queries",
+            "value": 31,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — DB records read",
+            "value": 65,
+            "unit": "records"
+          },
+          {
+            "name": "No-op resync — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "No-op resync — DB write queries",
+            "value": 1,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — CPU instructions",
+            "value": 803199768,
+            "unit": "instr"
+          },
+          {
+            "name": "No-op resync — Python peak memory",
+            "value": 224418,
+            "unit": "bytes"
+          },
+          {
+            "name": "No-op resync — Wall time (not gated)",
+            "value": 0.1276,
+            "unit": "s"
+          },
+          {
+            "name": "Hook startup — CPU instructions",
+            "value": 997157128,
+            "unit": "instr"
+          },
+          {
+            "name": "Hook startup — Wall time (not gated)",
+            "value": 0.2642,
             "unit": "s"
           }
         ]
