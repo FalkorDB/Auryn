@@ -14,8 +14,9 @@ and the tests that run their code, instead of the whole suite.
 `affected_workspaces` answers None when it can't tell -- an unknown lockfile or format (Yarn 1,
 npm's lockfileVersion 1 and pnpm's 5.x record no usable workspace graph), a file with no
 workspaces, or one it can't read -- and the caller runs everything, as for any other build file at
-the top of the repository. A change reaching the root workspace (shared tooling: jest, typescript,
-babel) is reported as "", which runs everything too.
+the top of the repository (a nested lockfile: every test under its folder). A change reaching the
+lockfile's root workspace (shared tooling: jest, typescript, babel) is reported as "", which does
+the same.
 """
 
 from __future__ import annotations
@@ -33,7 +34,9 @@ LOCKFILES = ("yarn.lock", "package-lock.json", "pnpm-lock.yaml")
 @dataclass
 class LockGraph:
     ident: dict[str, str] = field(default_factory=dict)                         # node -> its identity
-    deps: dict[str, set[str]] = field(default_factory=lambda: defaultdict(set))  # node -> nodes it resolves to
+    # node -> (dependency name, node it resolves to): the name too, so two aliases swapping their
+    # pins is a change
+    deps: dict[str, set[tuple[str, str]]] = field(default_factory=lambda: defaultdict(set))
     workspaces: dict[str, str] = field(default_factory=dict)                    # node -> folder ("" = root)
 
 
@@ -85,7 +88,10 @@ def _yarn_berry(text: str) -> LockGraph | None:
                     cur["resolution"] = _unquote(v)
         elif indent == 4 and section in ("dependencies", "optionalDependencies", "peerDependencies"):
             name, _, rng = body.partition(":")
-            cur["deps"][_unquote(name)] = _unquote(rng)
+            if section == "peerDependencies":  # Yarn installs the regular one when no ancestor has it
+                cur["deps"].setdefault(_unquote(name), _unquote(rng))
+            else:
+                cur["deps"][_unquote(name)] = _unquote(rng)
     g = LockGraph()
     by_descriptor: dict[str, str] = {}
     ws_by_name: dict[str, str] = {}  # `b: "workspace:^"` names a workspace by its package name
@@ -105,7 +111,7 @@ def _yarn_berry(text: str) -> LockGraph | None:
             # a peer dependency is the consumer's choice: it may have no entry of its own
             target = by_descriptor.get(f"{name}@{rng}") or by_descriptor.get(f"{name}@npm:{rng}") or (
                 ws_by_name.get(name) if rng.startswith("workspace:") else None)
-            g.deps[e["node"]].add(target or f"unresolved:{name}@{rng}")
+            g.deps[e["node"]].add((name, target or f"unresolved:{name}@{rng}"))
     return g if g.workspaces else None
 
 
@@ -150,11 +156,24 @@ def _npm(text: str) -> LockGraph | None:
         for sec in secs:
             for name in (e.get(sec) or {}):
                 loc = locate(key, name)
-                g.deps[node].add(node_of(loc) if loc else f"unresolved:{name}")
+                g.deps[node].add((name, node_of(loc) if loc else f"unresolved:{name}"))
     return g if g.workspaces else None
 
 
 # -- pnpm v6+ ---------------------------------------------------------------------------------
+
+# A line the scanner below can read: `key:`, `key: value` or `- item`, a value that opens a
+# flow collection (`[`, `{`) closing on the same line.
+_PNPM_LINE = re.compile(r"^ *(- .*|-|[^\s#][^:]*:( .*)?)$")
+
+
+def _pnpm_readable(line: str) -> bool:
+    if not _PNPM_LINE.match(line):
+        return False
+    value = line.split(":", 1)[1].strip() if ":" in line and not line.lstrip().startswith("-") else ""
+    return not ((value.startswith("[") and not value.endswith("]"))
+                or (value.startswith("{") and not value.endswith("}")))
+
 
 def _pnpm(text: str) -> LockGraph | None:
     m = re.search(r"^lockfileVersion:\s*['\"]?(\d+)", text, re.M)
@@ -163,19 +182,25 @@ def _pnpm(text: str) -> LockGraph | None:
     g = LockGraph()
     top = node = section = dep = None
     importer = None
+    # A package is keyed with its peers and patch, `foo@1.0.0(react@18.2.0)(patch_hash=...)`: two
+    # such snapshots of one version are two nodes. Its resolution and integrity are the version's
+    # (v9 records them under `packages:` without the qualifiers).
+    info: dict[str, list[str]] = defaultdict(list)  # version key -> resolution, integrity...
 
     def target(name: str, version: str, here: str | None) -> str:
         v = _unquote(version)
         if v.startswith("link:"):  # another workspace
             return _ws(posixpath.join(here or "", v[5:]))
         v = v[4:] if v.startswith("npm:") else v
-        if "@" in v.lstrip("@"):  # an alias: `colour: chalk@5.0.0`
-            return "pkg:" + v.split("(")[0]
-        return f"pkg:{name}@{v.split('(')[0]}"
+        if "@" in v.split("(")[0].lstrip("@"):  # an alias: `colour: chalk@5.0.0`
+            return "pkg:" + v
+        return f"pkg:{name}@{v}"
 
     for line in text.splitlines():
         if not line.strip() or line.lstrip().startswith("#"):
             continue
+        if not _pnpm_readable(line):
+            return None  # syntax this scanner doesn't follow: don't trust a partial graph
         indent = len(line) - len(line.lstrip(" "))
         body = line.strip()
         if indent == 0:
@@ -191,23 +216,26 @@ def _pnpm(text: str) -> LockGraph | None:
                 name, _, rest = body.partition(":")
                 dep = _unquote(name)
                 if rest.strip():  # inline `name: version` (an older v6 layout)
-                    g.deps[node].add(target(dep, rest, importer))
+                    g.deps[node].add((dep, target(dep, rest, importer)))
             elif indent == 8 and node and dep and body.startswith("version:"):
-                g.deps[node].add(target(dep, body.split(":", 1)[1], importer))
+                g.deps[node].add((dep, target(dep, body.split(":", 1)[1], importer)))
         elif top in ("packages", "snapshots"):
             if indent == 2:
                 key = _unquote(body.rstrip(":").split(":")[0] if body.endswith("{}") else body.rstrip(":"))
-                key = key.lstrip("/").split("(")[0]
+                key = key.lstrip("/")
                 node = "pkg:" + key
-                g.ident.setdefault(node, key)
+                g.ident.setdefault(node, "")
                 section = None
             elif indent == 4:
                 section = body.rstrip(":") if body.endswith(":") else None
                 if body.startswith(("resolution:", "integrity:", "version:")) and node:
-                    g.ident[node] = g.ident.get(node, "") + " " + body
+                    info[node.split("(")[0]].append(body)
             elif indent == 6 and node and section in ("dependencies", "optionalDependencies"):
                 name, _, ver = body.partition(":")
-                g.deps[node].add(target(_unquote(name), ver, None))
+                g.deps[node].add((_unquote(name), target(_unquote(name), ver, None)))
+    for n in g.ident:
+        if n.startswith("pkg:"):
+            g.ident[n] = " ".join(sorted(info.get(n.split("(")[0], ())))
     return g if g.workspaces else None
 
 
@@ -236,8 +264,8 @@ def affected_workspaces(path: str, old: str | None, new: str | None) -> set[str]
                if a.ident.get(n) != b.ident.get(n) or a.deps.get(n, set()) != b.deps.get(n, set())}
     users: dict[str, set[str]] = defaultdict(set)  # node -> the nodes resolving to it, either side
     for g in (a, b):
-        for n, targets in g.deps.items():
-            for t in targets:
+        for n, edges in g.deps.items():
+            for _name, t in edges:
                 users[t].add(n)
     # up through installed packages only: a workspace using an affected workspace runs its code,
     # which coverage already ties to that workspace's tests (and the root would otherwise be

@@ -235,3 +235,52 @@ def test_pnpm_an_importer_switching_versions_and_an_alias():
                  "      colour:\n        specifier: npm:chalk@^5\n        version: chalk@5.0.0")
     bumped = alias.replace("supports-color@9.0.0", "supports-color@9.1.0").replace("supports-color: 9.0.0", "supports-color: 9.1.0")
     assert lockfiles.affected_workspaces("pnpm-lock.yaml", alias, bumped) == {"packages/a"}
+
+
+def test_yarn_a_peer_never_hides_the_regular_dependency_of_the_same_name():
+    """`left-pad` is both a dependency and a peer of `a`: Yarn installs the regular one."""
+    lock = bump(YARN, '    left-pad: "npm:^1.0.0"\n  languageName: unknown',
+                '    left-pad: "npm:^1.0.0"\n  peerDependencies:\n    left-pad: "*"\n  languageName: unknown')
+    new = bump(lock, "checksum: 10/bbb", "checksum: 10/bbb2")
+    assert lockfiles.affected_workspaces("yarn.lock", lock, new) == {"packages/a"}
+
+
+def _snapshot_of_chalk(qualifier):
+    lock = bump(PNPM, "        specifier: ^5\n        version: 5.0.0", f"        specifier: ^5\n        version: 5.0.0{qualifier}")
+    return bump(lock, "  chalk@5.0.0:\n    dependencies:", f"  chalk@5.0.0{qualifier}:\n    dependencies:")
+
+
+def test_pnpm_peer_qualified_versions_are_not_aliases():
+    lock = _snapshot_of_chalk("(react@18.2.0)")
+    new = bump(lock, "sha512-aaa", "sha512-aaa2")  # only chalk's integrity
+    assert lockfiles.affected_workspaces("pnpm-lock.yaml", lock, new) == {"packages/a"}
+    new = lock.replace("supports-color@9.0.0", "supports-color@9.1.0").replace("supports-color: 9.0.0", "supports-color: 9.1.0")
+    assert lockfiles.affected_workspaces("pnpm-lock.yaml", lock, new) == {"packages/a"}
+
+
+def test_pnpm_snapshots_of_one_version_stay_apart():
+    """chalk@5.0.0 for react 17 and for react 18 are both installed; a's switches between them."""
+    lock = _snapshot_of_chalk("(react@17.0.2)") + "\n  chalk@5.0.0(react@18.2.0):\n    dependencies:\n      supports-color: 9.1.0\n"
+    new = bump(lock, "version: 5.0.0(react@17.0.2)", "version: 5.0.0(react@18.2.0)")
+    assert lockfiles.affected_workspaces("pnpm-lock.yaml", lock, new) == {"packages/a"}
+
+
+def test_pnpm_a_new_patch_of_the_same_version():
+    lock = _snapshot_of_chalk("(patch_hash=aaa)")
+    new = lock.replace("(patch_hash=aaa)", "(patch_hash=bbb)")
+    assert lockfiles.affected_workspaces("pnpm-lock.yaml", lock, new) == {"packages/a"}
+
+
+def test_pnpm_two_aliases_swapping_their_pins():
+    two = bump(PNPM, "  lodash@4.17.21:\n    resolution: {integrity: sha512-ccc}\n",
+               "  lodash@4.17.21:\n    resolution: {integrity: sha512-ccc}\n\n  lodash@4.17.20:\n    resolution: {integrity: sha512-old}\n")
+    pins = ("      first:\n        specifier: npm:lodash@^4.17.21\n        version: lodash@{}\n"
+            "      second:\n        specifier: npm:lodash@~4.17.20\n        version: lodash@{}\n")
+    lock = bump(two, "      lodash:\n        specifier: ^4\n        version: 4.17.21\n", pins.format("4.17.21", "4.17.20"))
+    new = bump(two, "      lodash:\n        specifier: ^4\n        version: 4.17.21\n", pins.format("4.17.20", "4.17.21"))
+    assert lockfiles.affected_workspaces("pnpm-lock.yaml", lock, new) == {"packages/b"}
+
+
+def test_pnpm_syntax_the_scanner_doesnt_follow_cant_tell():
+    assert lockfiles.affected_workspaces("pnpm-lock.yaml", PNPM, PNPM + "\nextra: [\n") is None
+    assert lockfiles.affected_workspaces("pnpm-lock.yaml", PNPM, PNPM + "\nextra: [a, b]\n") == set()

@@ -2158,8 +2158,7 @@ def _select_workspace(graph, sel: Selection, spans: dict[str, list[Span]], modul
     files = sorted({p for p in spans if inside(p)} | {p for p in modules if inside(p)})
     sel.add(_tests_in_files(graph, spans, files, listed, project), why)
     # its test files that are tests as a whole (Jest, Vitest) though coverage hasn't marked them yet
-    sel.add([p for p in files if p not in spans and looks_like_test_file(p)
-             and (listed is None or not listed.covers(p))], why)
+    sel.add([p for p in files if looks_like_test_file(p) and (listed is None or not listed.covers(p))], why)
     if listed is not None:
         sel.add(sorted({rid for f, rids in listed.by_file.items() if inside(f) for rid in rids}), why)
     ids = [s.id for p, ss in spans.items() if inside(p) for s in ss] + [m for p, m in modules.items() if inside(p)]

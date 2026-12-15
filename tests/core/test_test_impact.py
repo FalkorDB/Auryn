@@ -1320,7 +1320,8 @@ def test_a_lockfile_change_runs_the_tests_of_the_workspaces_it_reaches(graph, tm
         (root / "packages" / ws / "src" / f"{ws}.ts").write_text(body)
         (root / "packages" / ws / "src" / f"{ws}.test.ts").write_text(test)
     # a workspace test file of callbacks only, no coverage recorded for it yet
-    (root / "packages" / "a" / "src" / "more.test.ts").write_text("it('more', () => {\n  expect(1).toBe(1);\n});\n")
+    (root / "packages" / "a" / "src" / "more.test.ts").write_text(  # a named helper: still a test as a whole
+        "function makeInput() {\n  return 1;\n}\nit('more', () => {\n  expect(makeInput()).toBe(1);\n});\n")
     (root / "package.json").write_text('{"name": "root", "workspaces": ["packages/*"]}\n')
     (root / "yarn.lock").write_text(YARN)
     repo = git.Repo.init(str(root), initial_branch="main")
