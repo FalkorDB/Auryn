@@ -243,6 +243,13 @@ def test_tests_for_diffs_from_the_commit_the_coverage_is_of(monkeypatch, graph, 
     assert out["run_all"] and "doesn't have" in out["run_all_reason"]
     res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", m1, "--head", pr])
     assert res.exit_code == 3
+    # --staged keeps the index as the new side when it diffs from the coverage's commit
+    test_impact.set_coverage_commit(graph, m0)
+    (root / "pkg" / "lib.py").write_text("def a():\n    return 3\n")
+    repo.git.add("pkg/lib.py")
+    (root / "pkg" / "lib.py").write_text("def a():\n    return 1\n")  # undone in the working tree only
+    out = json.loads(CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--staged", "--json"]).stdout)
+    assert "tests/test_lib.py::test_a" in out["tests"] and out["diffed_from"] == m0
 
 
 def test_the_coverage_commit_moves_only_with_coverage_of_it(graph, tmp_path):
@@ -270,6 +277,21 @@ def test_the_coverage_commit_moves_only_with_coverage_of_it(graph, tmp_path):
     assert test_impact.coverage_commit(graph) == c1 != c2
     cli._advance_coverage_commit(graph, root, None)  # whole suite on a dirty tree: no commit's
     assert test_impact.coverage_commit(graph) is None
+    cli._advance_coverage_commit(graph, root, None, since="0" * 40)  # unstamped, unknown --since: stays
+    assert test_impact.coverage_commit(graph) is None
+    repo.git.checkout("--", "lib.py")
+    (root / "extra_test.py").write_text("x = 1\n")  # untracked: a run could read it
+    cli._advance_coverage_commit(graph, root, None)
+    assert test_impact.coverage_commit(graph) is None
+    (root / "extra_test.py").unlink()
+    cli._advance_coverage_commit(graph, root, None, clean=False)  # a test the graph lacked: not HEAD's
+    assert test_impact.coverage_commit(graph) is None
+    graph.query("MATCH (p:Project) SET p.commit_sha = $c", {"c": c1})  # synced to another commit
+    cli._advance_coverage_commit(graph, root, None)
+    assert test_impact.coverage_commit(graph) is None
+    graph.query("MATCH (p:Project) SET p.commit_sha = $c", {"c": c2})  # synced to HEAD
+    cli._advance_coverage_commit(graph, root, None)
+    assert test_impact.coverage_commit(graph) == c2
 
 
 def test_copy_checks_expire_first_and_sets_it_before_publishing(monkeypatch, falkordb_connection):
