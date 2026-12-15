@@ -940,6 +940,7 @@ def test_jest_and_vitest_for_real(tmp_path, kind):
     assert 3 in lines and 6 not in lines and 5 not in lines  # add ran; mul (lines 5-7) never did
 
 
+@_POSIX_ONLY
 def test_vitest_a_failed_listing_is_an_error(tmp_path):
     _write(tmp_path, {"package.json": '{"devDependencies": {"vitest": "*"}}',
                       "fakevitest.sh": "#!/bin/sh\necho '[{\"file\": \"/x/a.test.ts\"}]'\nexit 1\n"})
