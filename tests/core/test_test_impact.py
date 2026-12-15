@@ -1295,3 +1295,44 @@ def test_a_commented_out_constant_beside_a_changed_function(graph, tmp_path):
     (root / "src" / "math.ts").write_text(text.replace("export const TABLE", "// export const TABLE").replace("a + b", "b + a"))
     s = test_impact.select_tests(graph, {"src/math.ts": [(1, 1), (3, 3)]}, source_root=str(root))
     assert sorted(s.tests) == ["src/math.test.ts", "src/table.test.ts"]
+
+
+def test_a_lockfile_change_runs_the_tests_of_the_workspaces_it_reaches(graph, tmp_path):
+    """yarn.lock moves a dependency of workspace a: a's tests run, and every test that runs a's
+    code (b's); c's don't. A change reaching the root workspace (shared tooling), an unreadable old
+    side or a Yarn 1 lockfile runs every test, as any build file at the top does."""
+    from tests.core.test_lockfiles import YARN, bump
+    root = tmp_path / "mono"
+    for ws, body, test in (
+            ("a", "export function pad(s: string) {\n  return ' ' + s;\n}\n",
+             "import { pad } from './a';\n\nit('pads', () => {\n  expect(pad('x')).toBe(' x');\n});\n"),
+            ("b", "import { pad } from '../../a/src/a';\nexport function show(s: string) {\n  return pad(s);\n}\n",
+             "import { show } from './b';\n\nit('shows', () => {\n  expect(show('x')).toBe(' x');\n});\n"),
+            ("c", "export function id(s: string) {\n  return s;\n}\n",
+             "import { id } from './c';\n\nit('ids', () => {\n  expect(id('x')).toBe('x');\n});\n")):
+        (root / "packages" / ws / "src").mkdir(parents=True)
+        (root / "packages" / ws / "package.json").write_text(f'{{"name": "{ws}"}}\n')
+        (root / "packages" / ws / "src" / f"{ws}.ts").write_text(body)
+        (root / "packages" / ws / "src" / f"{ws}.test.ts").write_text(test)
+    (root / "package.json").write_text('{"name": "root", "workspaces": ["packages/*"]}\n')
+    (root / "yarn.lock").write_text(YARN)
+    repo = git.Repo.init(str(root), initial_branch="main")
+    repo.git.add(A=True)
+    repo.index.commit("init", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, {
+        "packages/a/src/a.test.ts": {"packages/a/src/a.ts": {1, 2}},
+        "packages/b/src/b.test.ts": {"packages/b/src/b.ts": {2, 3}, "packages/a/src/a.ts": {1, 2}},
+        "packages/c/src/c.test.ts": {"packages/c/src/c.ts": {1, 2}},
+    }, source_root=str(root))
+
+    def sel(new, old=YARN):
+        (root / "yarn.lock").write_text(new)
+        return test_impact.select_tests(graph, {"yarn.lock": [(1, 1)]}, source_root=str(root),
+                                        old_root=lambda p: old if p == "yarn.lock" else None)
+
+    s = sel(bump(YARN, 'resolution: "left-pad@npm:1.3.0"', 'resolution: "left-pad@npm:1.3.1"'))
+    assert s.run_all == [] and sorted(s.tests) == ["packages/a/src/a.test.ts", "packages/b/src/b.test.ts"]
+    assert sel(bump(YARN, 'resolution: "jest@npm:30.0.0"', 'resolution: "jest@npm:30.1.0"')).run_all == ["yarn.lock"]
+    assert sel(YARN, old=None).run_all == ["yarn.lock"]
+    assert test_impact.select_tests(graph, {"yarn.lock": [(1, 1)]}, source_root=str(root)).run_all == ["yarn.lock"]

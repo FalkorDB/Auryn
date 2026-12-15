@@ -38,6 +38,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import posixpath
 import queue
 import re
 import threading
@@ -45,10 +46,10 @@ from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 
-from redis.exceptions import ResponseError
-
+from auryn.core import lockfiles
 from auryn.core.graph_client import lift_resultset_cap
 from auryn.core.impact import symbols_in_ranges
+from redis.exceptions import ResponseError
 
 COVERS = "COVERS"
 _FULL = (1, 10**9)
@@ -1923,12 +1924,14 @@ def _marked(graph, project: str | None, failed: bool = False) -> list[list[str]]
 
 
 def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: str | None = None,
-                 test_list: Iterable[str] | None = None, project: str | None = None) -> Selection:
+                 test_list: Iterable[str] | None = None, project: str | None = None, old_root=None) -> Selection:
     """See the module docstring. `source_root`, the checkout the diff's new side is in (or a reader
     of it, see `_read`), lets a change
     to comments outside any function select nothing. `test_list`, the runner's own list of its tests
     (`read_test_list`), says which functions are tests instead of their names and files. `project`:
-    the project the diff is of, in a graph shared by several repositories."""
+    the project the diff is of, in a graph shared by several repositories. `old_root`, the diff's
+    old side (as `source_root`), lets a JavaScript lockfile change run only the tests of the
+    workspaces whose dependencies moved (see lockfiles.py); without it, every test."""
     sel = Selection()
     spans = callable_spans(graph, project)
     modules = module_nodes(graph, project)
@@ -2022,6 +2025,14 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             symbols = [x for x in symbols_in_ranges(graph, {path: [_FULL]})[0] if in_project(x["id"], project)]
             if not symbols and not _is_doc(path):
                 scope = _non_code_scope(path)
+                if os.path.basename(path) in lockfiles.LOCKFILES and old_root is not None:
+                    ws = lockfiles.affected_workspaces(path, _read(old_root, path), _read(source_root, path))
+                    if ws is not None and "" not in ws:
+                        base = os.path.dirname(path)
+                        for w in sorted(ws):
+                            _select_workspace(graph, sel, spans, modules, posixpath.join(base, w) if base else w,
+                                              listed, project, f"{path}: the dependencies of {w} changed")
+                        continue
                 if not scope or _is_submodule(source_root, path):  # a new submodule commit: a dependency
                     sel.run_all.append(path)
                     continue
@@ -2135,6 +2146,19 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         if not reached:
             sel.uncovered.append(fid)
     return _drop_unlisted(_drop_gone(sel, gone), listed)
+
+
+def _select_workspace(graph, sel: Selection, spans: dict[str, list[Span]], modules: dict[str, str], folder: str,
+                      listed: TestList | None, project: str | None, why: str) -> None:
+    """A workspace's dependencies moved: its own tests, and every test that runs its code."""
+    inside = lambda p: p.startswith(folder + "/")
+    for tids in _marked(graph, project):
+        sel.add([r for r in tids if inside(r) or r.startswith(folder + "::")], why)
+    sel.add(_tests_in_files(graph, spans, [p for p in spans if inside(p)], listed, project), why)
+    ids = [s.id for p, ss in spans.items() if inside(p) for s in ss] + [m for p, m in modules.items() if inside(p)]
+    for (tids,) in _rows(graph, f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(:Entity {{id: id}}) "
+                                "RETURN DISTINCT t.test_ids", ids):
+        sel.add(tids, why)
 
 
 def _drop_gone(sel: Selection, gone: set[str]) -> Selection:
