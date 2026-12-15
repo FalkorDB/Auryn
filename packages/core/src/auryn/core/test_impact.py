@@ -673,6 +673,29 @@ def mark_order_dependent(graph, first: dict[str, dict[str, Iterable[int]]],
     return {"process": process, "scope": sorted(scope)}
 
 
+def _project_ids(graph, project: str | None) -> list[str]:
+    return [pid for (pid,) in graph.ro_query("MATCH (p:Project) RETURN p.id").result_set if in_project(pid, project)]
+
+
+def coverage_commit(graph, project: str | None = None) -> str | None:
+    """The commit the graph's coverage was recorded at, if known: every test's COVERS edges describe
+    the code as it was there. Selecting from an older one than a change's base would miss what
+    changed in between (a push still being recorded, a branch rebased onto newer commits), so
+    `tests-for` diffs from it. None: unknown (never recorded, or recorded on uncommitted changes)."""
+    shas = {sha for pid, sha in graph.ro_query("MATCH (p:Project) RETURN p.id, p._coverage_sha").result_set
+            if sha and in_project(pid, project)}
+    return shas.pop() if len(shas) == 1 else None
+
+
+def set_coverage_commit(graph, sha: str | None, project: str | None = None) -> None:
+    """Record (None: forget) the commit the coverage was recorded at, on the project's Project nodes:
+    a hidden property, which code syncs leave alone and graph copies carry."""
+    ids = _project_ids(graph, project)
+    if ids:
+        _write(graph, "UNWIND $ids AS id MATCH (p:Project {id: id}) SET p._coverage_sha = $sha",
+               {"ids": ids, "sha": sha})
+
+
 @dataclass
 class CoverageSnapshot:
     tests: dict[str, list[str]] = field(default_factory=dict)  # test node id -> runner ids
