@@ -62,7 +62,7 @@ This keeps your settings and Auryn's registrations with other agents. `auryn uni
 
 ## What it runs and downloads
 
-- **On first start**, `uv run` installs Auryn and its dependencies from the committed `uv.lock` into an isolated environment. uv deletes that environment when the server exits, so on macOS and Linux the server copies it once to `~/.auryn/plugin-envs/` and runs from the copy. The plugin tells uv to use hard links (or copies across filesystems), not symlinks, so clearing uv's package cache doesn't break Git hooks or running watchers. Different locks get separate copies. Delete older copies only when no Auryn process uses them. If `/mcp` shows that the first startup timed out, run `uv run --project /path/to/Auryn/claude-plugin --frozen --isolated --no-dev --no-build --no-config --no-python-downloads auryn --help` to warm the cache, then reconnect from `/mcp`.
+- **On first start**, `uv run` installs Auryn and its dependencies from the committed `uv.lock` into an isolated environment. uv deletes that environment when the server exits, so on macOS and Linux the server copies it once to `~/.auryn/plugin-envs/` and runs from the copy. The plugin tells uv to use hard links (or copies across filesystems), not symlinks, so clearing uv's package cache doesn't break Git hooks or running watchers. Different locks get separate copies. Delete an older copy only when no Auryn process uses it and no Git hook in an indexed repository still points to its interpreter. If `/mcp` shows that the first startup timed out, run `uv run --project /path/to/Auryn/claude-plugin --frozen --isolated --no-dev --no-build --no-config --no-python-downloads auryn --help` to warm the cache, then reconnect from `/mcp`.
 - **On first index**, the background embedder downloads a local embedding model (`jinaai/jina-embeddings-v2-base-code`) from Hugging Face, used by `search_code`. The lockfile already includes `fastembed` and `watchdog` (for the save resync trigger). The MCP server disables Auryn's on-demand Python package installation.
 - **Code indexers already on your machine.** For more exact call links, indexing runs `scip-go`, `scip-typescript` and `rust-analyzer` if they are on your `PATH`. Some of them work like a build:
   - `rust-analyzer` runs the crate's build scripts (`build.rs`) and procedural macros, and Cargo can download the crate's dependencies from crates.io.
@@ -73,15 +73,20 @@ This keeps your settings and Auryn's registrations with other agents. `auryn uni
   All of these run in the background "deep" pass. To index without them, ask Claude to index the repository with `deep="off"`. Resyncs after a commit or save don't run the deep pass.
 
   `deep="off"` does not make an untrusted repository safe to index. Auryn's background workers and resync hooks start Python with the repository as the working folder, so Python files in the repository can be loaded. Index only repositories you trust.
-- **When you index a repository**, Auryn writes the graph to your FalkorDB backend. With the local backend it starts FalkorDB on 127.0.0.1 and keeps graphs and config in `~/.auryn`. The default `commit` trigger adds Git hooks, `save` starts a watcher, and `manual` sets up neither. The hooks and the watcher use the server's copy in `~/.auryn/plugin-envs/`, so a save watcher keeps resyncing after the Claude Code session ends. After a plugin update, Git hooks switch to the new copy. A running watcher keeps its original interpreter; to switch it to the new copy, stop the watcher and run `index_repository` again.
+- **When you index a repository**, Auryn writes the graph to your FalkorDB backend. With the local backend it starts FalkorDB on 127.0.0.1 and keeps graphs and config in `~/.auryn`. The default `commit` trigger adds Git hooks, `save` starts a watcher, and `manual` sets up neither. The hooks and the watcher use the server's copy in `~/.auryn/plugin-envs/`, so a save watcher keeps resyncing after the Claude Code session ends. Git hooks switch to the new copy when the updated MCP server starts. A running watcher keeps its original interpreter; to switch it to the new copy, stop the watcher as described below, then run `index_repository` in a save-triggered repository.
 
-  To stop a save watcher or remove a repository's graph and hooks, run the locked CLI from the target repository:
+  To remove one repository from Auryn, run `forget` from that repository:
+
+  ```bash
+  uv run --project /path/to/Auryn/claude-plugin --frozen --isolated \
+    --no-dev --no-build --no-config --no-python-downloads auryn forget .
+  ```
+
+  **`watch --stop` stops save-triggered resyncs for every repository**, not just the current one. Use it only when you want to stop or restart the shared watcher:
 
   ```bash
   uv run --project /path/to/Auryn/claude-plugin --frozen --isolated \
     --no-dev --no-build --no-config --no-python-downloads auryn watch --stop
-  uv run --project /path/to/Auryn/claude-plugin --frozen --isolated \
-    --no-dev --no-build --no-config --no-python-downloads auryn forget .
   ```
 
   Use the locked CLI commands above rather than activating a copy in `~/.auryn/plugin-envs/`; those environments are internal and their activation scripts aren't relocated.
