@@ -55,7 +55,7 @@ jobs:
       - name: Fetch the release tag the Claude Code plugin pins
         if: github.event.action != 'closed'
         run: |
-          pin=$(grep -o 'falkordb-auryn\[embedded\]==[0-9.]*' claude-plugin/.mcp.json | cut -d= -f3)
+          pin=$(grep -o 'falkordb-auryn\[embedded\]==[0-9.]*' claude-plugin/pyproject.toml | cut -d= -f3)
           git fetch --depth=1 origin "refs/tags/v${pin}:refs/tags/v${pin}"
 
       - name: Install uv (with cache)

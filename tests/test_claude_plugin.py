@@ -1,8 +1,7 @@
 """The Claude Code plugin in claude-plugin/ and the marketplace that lists it.
 
 - The plugin's version and the falkordb-auryn version its server runs are the same release.
-- The server is pinned to an exact version (the directory blocks an unpinned uvx launcher), and every
-  `uvx` command the plugin's README gives runs that same falkordb-auryn version.
+- The server runs from a lockfile that pins Auryn and all of its dependencies.
 - The plugin's skill is the skill of that pinned release (git tag `v<version>`), file for file, so
   the skill only changes with a version bump, which is when users get it.
 - The marketplace entry points at the plugin folder, by the same name.
@@ -12,6 +11,7 @@ import json
 import os
 import re
 import subprocess
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -31,8 +31,8 @@ def _server() -> dict:
 
 
 def _pinned_version() -> str:
-    args = _server()["args"]
-    spec = args[args.index("--from") + 1]
+    project = tomllib.loads((PLUGIN / "pyproject.toml").read_text())["project"]
+    (spec,) = (dep for dep in project["dependencies"] if dep.startswith("falkordb-auryn"))
     match = PIN.match(spec)
     assert match, f"the server must run an exact falkordb-auryn version, got {spec!r}"
     return match["version"]
@@ -46,31 +46,33 @@ def test_plugin_version_is_the_pinned_release():
     assert _json(PLUGIN / ".claude-plugin" / "plugin.json")["version"] == _pinned_version()
 
 
-def test_server_runs_the_auryn_mcp_command():
+def test_server_runs_the_locked_plugin_entry_point():
     server = _server()
-    assert server["command"] == "uvx"
-    assert server["args"][-2:] == ["auryn", "mcp"]
+    root = "${CLAUDE_PLUGIN_ROOT}"
+    assert server["command"] == "uv"
+    assert server["args"] == [
+        "run",
+        "--directory", root,
+        "--project", root,
+        "--frozen", "--isolated", "--no-dev", "--no-build", "--no-config", "--no-python-downloads",
+        f"{root}/server.py",
+    ]
+    assert server["env"]["AURYN_AUTO_INSTALL"] == "0"
+    assert (PLUGIN / "server.py").is_file()
 
 
-def _readme_uvx_commands() -> list[str]:
-    """Every `uvx ...` command in the plugin README: inline code spans and lines of fenced blocks."""
-    text = (PLUGIN / "README.md").read_text()
-    commands = re.findall(r"`(uvx\s[^`]+)`", text)
-    for block in re.findall(r"```[^\n]*\n(.*?)```", text, flags=re.S):
-        commands += [line.strip() for line in block.splitlines() if re.match(r"\s*uvx\s", line)]
-    return commands
-
-
-def test_readme_uvx_commands_run_the_pinned_release():
-    commands = _readme_uvx_commands()
-    assert commands, "the plugin README gives no uvx command to check"
-    for command in commands:
-        specs = re.findall(r"falkordb-auryn(?:\[[a-z,-]+\])?(?:==[\w.]+)?", command)
-        assert specs, f"this uvx command doesn't run falkordb-auryn: {command!r}"
-        for spec in specs:
-            match = PIN.match(spec)
-            assert match and match["version"] == _pinned_version(), (
-                f"pin {spec!r} in claude-plugin/README.md to =={_pinned_version()}: {command!r}")
+def test_plugin_lock_contains_pypi_wheels_and_the_pinned_release():
+    packages = tomllib.loads((PLUGIN / "uv.lock").read_text())["package"]
+    (auryn,) = (package for package in packages if package["name"] == "falkordb-auryn")
+    assert auryn["version"] == _pinned_version()
+    for package in packages:
+        if package["source"] == {"virtual": "."}:
+            continue
+        assert package["source"] == {"registry": "https://pypi.org/simple"}
+        assert package["wheels"], f"{package['name']} has no locked wheel"
+        for wheel in package["wheels"]:
+            assert wheel["url"].startswith("https://files.pythonhosted.org/")
+            assert wheel["hash"].startswith("sha256:")
 
 
 def test_plugin_skill_is_the_pinned_release_skill():

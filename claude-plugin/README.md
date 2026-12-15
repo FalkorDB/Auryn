@@ -20,7 +20,7 @@ Then ask Claude a structural question, for example "What breaks if I change the 
 
 ## Requirements
 
-- [uv](https://docs.astral.sh/uv/getting-started/installation/) on your `PATH`. The plugin starts the server with `uvx`.
+- [uv](https://docs.astral.sh/uv/getting-started/installation/) on your `PATH` and an installed Python 3.12. The plugin starts the server with `uv run` and does not download Python.
 - For the local backend, an Apple-silicon Mac or Linux with glibc 2.34 or newer (Ubuntu 22.04+, Debian 12+, RHEL 9+). On native Windows, an Intel Mac or an older Linux, Auryn needs a remote FalkorDB, which you set up with `auryn install --backend remote`. That command also registers Auryn with Claude Code, so you don't need the plugin there (see the [main README](https://github.com/FalkorDB/Auryn#connect-your-agent)).
 
 ## Your Auryn settings
@@ -33,10 +33,11 @@ If you set Auryn up with `auryn install`, also remove what it added to Claude Co
 claude mcp remove -s user auryn
 ```
 
-Then the skill. `auryn install` copied it to a folder and recorded that folder in `~/.auryn/config.toml`. This command removes it the way `auryn uninstall` does: it reads the recorded folder, deletes the skill's `SKILL.md` there and then the folder if that leaves it empty. It keeps any other file in the folder, and leaves the folder alone if it is a link to a folder of your own. If Auryn recorded no skill, it deletes nothing. If you edited that `SKILL.md`, back it up first; the plugin brings its own copy.
+Then the skill. `auryn install` copied it to a folder and recorded that folder in `~/.auryn/config.toml`. This command removes it the way `auryn uninstall` does: it reads the recorded folder, deletes the skill's `SKILL.md` there and then the folder if that leaves it empty. It keeps any other file in the folder, and leaves the folder alone if it is a link to a folder of your own. If Auryn recorded no skill, it deletes nothing. If you edited that `SKILL.md`, back it up first; the plugin brings its own copy. For the commands below, use the `claude-plugin` directory from a checkout of the plugin source that includes its lockfile.
 
 ```bash
-uvx --python 3.12 --from "falkordb-auryn[embedded]==1.3.0" python -P - <<'EOF'
+uv run --project /path/to/Auryn/claude-plugin --frozen --isolated \
+  --no-dev --no-build --no-config --no-python-downloads python -P - <<'EOF'
 from pathlib import Path
 from auryn.core.agents import _remove_skill
 from auryn.core.app_config import load_config
@@ -60,8 +61,8 @@ This keeps your settings and Auryn's registrations with other agents. `auryn uni
 
 ## What it runs and downloads
 
-- **On first start**, `uvx` downloads `falkordb-auryn` (pinned to the version in `.mcp.json`) and its dependencies from PyPI, plus Python 3.12 if you don't have it, and uv caches them. Later starts take a few seconds. On a slow connection the first start can take longer than Claude Code's 30-second limit; if `/mcp` shows the server as failed, run the command from `.mcp.json` once in a terminal, then reconnect it from `/mcp` (Claude Code keeps skipping a server that failed until it reconnects).
-- **On first index**, Auryn installs `fastembed` from PyPI into the plugin's cached Python, and the background embedder downloads a local embedding model (`jinaai/jina-embeddings-v2-base-code`) from Hugging Face, used by `search_code`. Auryn installs optional Python packages like this the first time a feature needs one; the other one the plugin can need is `watchdog`, for the `save` resync trigger. To turn these installs off, set `AURYN_AUTO_INSTALL=0` in the environment you start Claude Code from; a feature whose package is missing then reports an error instead.
+- **On first start**, `uv run` installs Auryn and its dependencies from the committed `uv.lock` into an isolated environment. uv caches the downloaded wheels for later starts. If `/mcp` shows that the first startup timed out, run `uv run --project /path/to/Auryn/claude-plugin --frozen --isolated --no-dev --no-build --no-config --no-python-downloads auryn --help` to warm the cache, then reconnect from `/mcp`.
+- **On first index**, the background embedder downloads a local embedding model (`jinaai/jina-embeddings-v2-base-code`) from Hugging Face, used by `search_code`. The lockfile already includes `fastembed` and `watchdog` (for the save resync trigger). The MCP server disables Auryn's on-demand Python package installation.
 - **Code indexers already on your machine.** For more exact call links, indexing runs `scip-go`, `scip-typescript` and `rust-analyzer` if they are on your `PATH`. Some of them work like a build:
   - `rust-analyzer` runs the crate's build scripts (`build.rs`) and procedural macros, and Cargo can download the crate's dependencies from crates.io.
   - `scip-go` can download the module's dependencies through your Go proxy (proxy.golang.org by default). Auryn also sets `GOTOOLCHAIN=auto` unless you set it yourself, so Go can download the toolchain the module asks for. `GOTOOLCHAIN=local` stops that.
@@ -71,7 +72,16 @@ This keeps your settings and Auryn's registrations with other agents. `auryn uni
   All of these run in the background "deep" pass. To index without them, ask Claude to index the repository with `deep="off"`. Resyncs after a commit or save don't run the deep pass.
 
   `deep="off"` does not make an untrusted repository safe to index. Auryn's background workers and resync hooks start Python with the repository as the working folder, so Python files in the repository can be loaded. Index only repositories you trust.
-- **When you index a repository**, Auryn writes the graph to your FalkorDB backend. With the local backend it starts a FalkorDB server bound to 127.0.0.1 and keeps graphs and config in `~/.auryn`. With the default resync trigger (`commit`), it installs git hooks (`post-commit`, `post-checkout`, `post-merge`, `post-rewrite`) in that repository so the graph resyncs after each commit; the `save` trigger runs a folder watcher instead, and `manual` sets up nothing. The hooks and the watcher call the Python that `uvx` cached for this plugin version. After a plugin update, or after `uv cache clean`, restart Claude Code (or reconnect the server from `/mcp`) so the server runs from the current cache, then ask Claude to index each repository once more to point the hooks at it. With the `save` trigger, first stop the running watcher (`uvx --python 3.12 --from "falkordb-auryn[embedded]==1.3.0" auryn watch --stop`) so the new index starts a new one. To remove a repository's graph and its hooks, run `uvx --python 3.12 --from "falkordb-auryn[embedded]==1.3.0" auryn forget <path>`.
+- **When you index a repository**, Auryn writes the graph to your FalkorDB backend. With the local backend it starts FalkorDB on 127.0.0.1 and keeps graphs and config in `~/.auryn`. The default `commit` trigger adds Git hooks, `save` starts a watcher, and `manual` sets up neither. The interpreter used by the hooks and watcher exists for the lifetime of the MCP server. After it exits, Git hooks fall back to an `auryn` executable on `PATH` if available. For background resync between Claude Code sessions, use a persistent installation through `auryn install`. In the plugin, call `index_repository` again to refresh the graph and restart a save watcher if needed.
+
+  To stop a save watcher or remove a repository's graph and hooks, run the locked CLI from the target repository:
+
+  ```bash
+  uv run --project /path/to/Auryn/claude-plugin --frozen --isolated \
+    --no-dev --no-build --no-config --no-python-downloads auryn watch --stop
+  uv run --project /path/to/Auryn/claude-plugin --frozen --isolated \
+    --no-dev --no-build --no-config --no-python-downloads auryn forget .
+  ```
 
 Parsing runs on your machine. With the local backend, your code and the graph stay on your machine; with a remote backend, the graph is stored on that FalkorDB server. If you turned on GitHub metadata collection, indexing also calls the GitHub API for the repository's public metadata. The `reachable_cves` tool, which the plugin shows only with `AURYN_MCP_TOOLS=all`, sends your dependencies' names and versions to the OSV vulnerability database (api.osv.dev). Auryn has no hosted service and sends no telemetry.
 
