@@ -37,6 +37,7 @@ class FakeAPI:
         self.script: list[tuple[int, object, dict]] = []
         self.requests: list[dict] = []
         self.too_long_over: int | None = None  # answer 400 "too long" for any input longer than this
+        self.extra_length = 0  # advertise this many more body bytes than are sent (a cut-off answer)
         api = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -59,7 +60,7 @@ class FakeAPI:
                 for k, v in headers.items():
                     self.send_header(k, v)
                 self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Content-Length", str(len(raw) + api.extra_length))
                 self.end_headers()
                 self.wfile.write(raw)
 
@@ -104,6 +105,9 @@ def test_endpoint_round_trips_and_keeps_the_embed_mode():
     'url = "http://x/v1"',  # no model
     'model = "m"',  # no url
     'url = 3\nmodel = "m"',  # wrong type
+    'url = "not-a-url"\nmodel = "m"',  # no scheme, no host
+    'url = "ftp://host/v1"\nmodel = "m"',  # not http(s)
+    'url = "http://host:notaport/v1"\nmodel = "m"',  # bad port
 ])
 def test_an_unusable_endpoint_falls_back_to_the_built_in_model(section):
     path = app_config.config_path()
@@ -121,7 +125,7 @@ def test_get_embedder_order_env_then_config_then_built_in(monkeypatch, api):
     set_embed_endpoint(api.endpoint(dim=4))
     chosen = get_embedder()
     assert isinstance(chosen, HttpEmbedder)
-    assert chosen.model_id == f"fake-embed@127.0.0.1:{api.server.server_address[1]}"
+    assert chosen.model_id == f"fake-embed@127.0.0.1:{api.server.server_address[1]}/v1"
     assert embedder_identity() != before  # long-lived callers notice the change
 
     monkeypatch.setenv("AURYN_EMBED_MODEL", "BAAI/bge-small-en-v1.5")
@@ -406,7 +410,7 @@ def test_set_offers_to_reembed_graphs_of_another_model(api, writer, monkeypatch)
     assert result.exit_code == 0, result.output
     assert "1 graph(s) were embedded with another model: endpoint_test" in result.output
     assert "Re-embedding endpoint_test" in result.output
-    assert writer.recorded_embed_models() == {f"fake-embed@127.0.0.1:{api.server.server_address[1]}"}
+    assert writer.recorded_embed_models() == {f"fake-embed@127.0.0.1:{api.server.server_address[1]}/v1"}
 
 
 def test_daemon_drops_requests_a_retry_cant_fix():
@@ -416,3 +420,166 @@ def test_daemon_drops_requests_a_retry_cant_fix():
     assert _is_permanent(EmbedModelMismatch("x"))
     assert not _is_permanent(EmbeddingAPIError("rate", "x"))
     assert not _is_permanent(RuntimeError("db hiccup"))
+
+
+# ── review follow-ups ──────────────────────────────────────────────────────────────────────────
+def test_model_identity_covers_path_and_document_prefix_but_no_credentials():
+    from auryn.core.embeddings.http import endpoint_model_id, redact_url
+
+    base = EmbedEndpoint(url="http://proxy:4000/team-a/v1", model="m")
+    assert endpoint_model_id(base) == "m@proxy:4000/team-a/v1"
+    # the same request URL spelled in full, or with a trailing slash, is the same identity
+    assert endpoint_model_id(EmbedEndpoint(url="http://proxy:4000/team-a/v1/embeddings/", model="m")) == \
+        endpoint_model_id(base)
+    # another path on the same proxy, or another document prefix, is another vector space
+    assert endpoint_model_id(EmbedEndpoint(url="http://proxy:4000/team-b/v1", model="m")) != endpoint_model_id(base)
+    with_prefix = endpoint_model_id(EmbedEndpoint(url=base.url, model="m", document_prefix="search_document: "))
+    assert with_prefix != endpoint_model_id(base) and "search_document" not in with_prefix
+    # the query prefix changes only query vectors, never stored ones
+    assert endpoint_model_id(EmbedEndpoint(url=base.url, model="m", query_prefix="q: ")) == endpoint_model_id(base)
+    secret = EmbedEndpoint(url="https://user:s3cret@Api.Example.com/v1", model="m")
+    assert endpoint_model_id(secret) == "m@api.example.com/v1"
+    assert "s3cret" not in redact_url(secret.url)
+
+
+def test_a_redirect_is_refused_and_the_key_never_reaches_the_other_host(api, monkeypatch):
+    other = FakeAPI()
+    try:
+        monkeypatch.setenv("FAKE_KEY", "sk-test")
+        for code in (302, 307):
+            api.script = [(code, b"", {"Location": other.url + "/embeddings"})]
+            emb, sleeps = _embedder(api.endpoint(api_key_env="FAKE_KEY"))
+            with pytest.raises(EmbeddingAPIError) as err:
+                emb.embed(["a"])
+            assert err.value.kind == "bad_response" and "redirect" in str(err.value)
+            assert "sk-test" not in str(err.value) and sleeps == []
+        assert other.requests == []  # nothing, and so no Authorization header, went to the other host
+    finally:
+        other.server.shutdown()
+        other.server.server_close()
+
+
+def test_a_malformed_url_is_a_typed_error_not_a_traceback():
+    emb, _ = _embedder(EmbedEndpoint(url="not-a-url", model="m"), max_retries=0)
+    with pytest.raises(EmbeddingAPIError) as err:
+        emb.embed(["a"])
+    assert err.value.kind == "bad_response"
+
+
+def test_set_refuses_a_malformed_url_before_any_call(no_graphs):
+    result = _cli("set", "--url", "not-a-url", "--model", "m")
+    assert result.exit_code != 0 and not isinstance(result.exception, ValueError)
+    assert "http:// or https://" in result.output and "Nothing was saved" in result.output
+    assert load_config().embed_endpoint is None
+
+
+def test_retry_after_takes_seconds_or_an_http_date_and_is_never_cut_short(api):
+    from auryn.core.embeddings.http import _retry_after
+
+    assert _retry_after("7") == 7.0
+    assert _retry_after("Wed, 21 Oct 2015 07:28:30 GMT", now=1445412480.0) == 30.0  # 07:28:00 + 30 s
+    assert _retry_after("Wed, 21 Oct 2015 07:28:30 GMT", now=1445412600.0) == 0.0  # already past
+    assert _retry_after("soon") is None
+
+    api.script = [(429, {"error": "slow down"}, {"Retry-After": "600"})]
+    emb, sleeps = _embedder(api.endpoint())
+    with pytest.raises(EmbeddingAPIError) as err:
+        emb.embed(["a"])
+    assert err.value.kind == "rate" and sleeps == [] and len(api.requests) == 1  # no retry before 600 s
+
+
+def test_a_cut_off_answer_is_a_retryable_network_error(api):
+    api.extra_length = 100
+    emb, _ = _embedder(api.endpoint(), max_retries=0)
+    with pytest.raises(EmbeddingAPIError) as err:
+        emb.embed(["a"])
+    assert err.value.kind == "unreachable" and err.value.retryable
+
+
+@pytest.mark.parametrize("indices", [[1, 1], [0, 2], [0, None], [True, 0]])
+def test_answers_whose_indices_dont_pair_with_the_inputs_are_refused(api, indices):
+    api.script = [(200, {"data": [{"index": i, "embedding": [1.0, 0.0]} for i in indices]}, {})]
+    emb, _ = _embedder(api.endpoint())
+    with pytest.raises(EmbeddingAPIError) as err:
+        emb.embed(["a", "b"])
+    assert err.value.kind == "bad_response"
+
+
+def test_answers_without_indices_keep_input_order(api):
+    api.script = [(200, {"data": [{"embedding": [1.0, 0.0]}, {"embedding": [2.0, 0.0]}]}, {})]
+    emb, _ = _embedder(api.endpoint())
+    assert [v[0] for v in emb.embed(["a", "b"])] == [1.0, 2.0]
+
+
+def test_a_noop_run_under_another_model_reports_the_mismatch(writer):
+    embed_graph(writer, Toy("toy-a"))
+    with pytest.raises(EmbedModelMismatch, match="toy-a"):
+        embed_graph(writer, Toy("toy-b"))  # nothing left to embed, but the vectors are toy-a's
+    assert embed_graph(writer, Toy("toy-a")).embedded == 0  # the graph's own model: a clean no-op
+
+
+class _FailsAfterFirstBatch(Toy):
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.calls = 0
+
+    def embed(self, texts):
+        self.calls += 1
+        if self.calls > 1:
+            raise EmbeddingAPIError("quota", "quota or billing limit reached")
+        return super().embed(texts)
+
+
+def test_a_run_that_fails_part_way_has_already_recorded_its_model(writer):
+    _add_function(writer, "f2")
+    with pytest.raises(EmbeddingAPIError):
+        embed_graph(writer, _FailsAfterFirstBatch("toy-a"), batch_size=1)
+    written = writer.ro_query("MATCH (n) WHERE n.embedding IS NOT NULL RETURN count(n)").result_set[0][0]
+    assert written == 1 and writer.recorded_embed_models() == {"toy-a"}
+    with pytest.raises(EmbedModelMismatch):
+        embed_graph(writer, Toy("toy-b"))  # can't finish the job with another model
+    assert embed_graph(writer, Toy("toy-a")).embedded >= 1  # the same model resumes
+
+
+def test_a_failed_reembed_keeps_keyword_search(writer):
+    _add_function(writer, "f2")
+    embed_graph(writer, Toy("toy-a"))
+    label = writer.SHARED_EMBEDDING_LABEL
+    with pytest.raises(EmbeddingAPIError):
+        reembed_all(writer, _FailsAfterFirstBatch("toy-b"), batch_size=1)
+    labelled = writer.ro_query(f"MATCH (n:Function:{label}) RETURN count(n)").result_set[0][0]
+    assert labelled == 2  # every function is back under the keyword index's label
+    assert writer.recorded_embed_models() == {"toy-b"}  # and the half-built vectors name their model
+
+
+def test_model_metadata_reads_only_treat_a_missing_graph_as_empty(writer, monkeypatch):
+    from redis.exceptions import ResponseError
+
+    def boom(*_a, **_k):
+        raise ResponseError("Query timed out")
+
+    monkeypatch.setattr(writer, "ro_query", boom)
+    with pytest.raises(ResponseError):
+        writer.recorded_embed_models()
+    with pytest.raises(ResponseError):
+        writer.vector_index_dim()
+
+    def empty(*_a, **_k):
+        raise ResponseError("Invalid graph operation on empty key")
+
+    monkeypatch.setattr(writer, "ro_query", empty)
+    assert writer.recorded_embed_models() == set() and writer.vector_index_dim() is None
+
+
+def test_set_offers_no_reembed_while_auryn_embed_model_overrides_it(api, writer, monkeypatch):
+    import auryn.cli as cli_module
+
+    embed_graph(writer, Toy("toy-a"))
+    called = []
+    monkeypatch.setattr(cli_module, "_offer_reembed", lambda *a, **k: called.append(a))
+    monkeypatch.setenv("AURYN_EMBED_MODEL", "BAAI/bge-small-en-v1.5")
+    result = _cli("set", "--url", api.url, "--model", "fake-embed", "--yes")
+    assert result.exit_code == 0, result.output
+    assert "AURYN_EMBED_MODEL=BAAI/bge-small-en-v1.5 is set" in result.output
+    assert called == [] and load_config().embed_endpoint is not None
+    assert writer.recorded_embed_models() == {"toy-a"}  # the working local vectors were left alone

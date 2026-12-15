@@ -281,7 +281,9 @@ a model change); `--graph-name` + connection options. The local model auto-insta
 (opt-out; `AURYN_AUTO_INSTALL=0`). Without `--model` it uses `AURYN_EMBED_MODEL`, then the
 embedding API from `auryn embedder set`, then the built-in model. It refuses to add vectors to a
 graph that another model embedded (each graph records its model); `--reembed` rebuilds it with the
-new one. With the built-in model, semantic search is local-only: Auryn disables the telemetry that
+new one. A graph embedded before graphs recorded their model is checked by its vector size only, so
+after switching between two local models of the same size (`AURYN_EMBED_MODEL`) run `--reembed`
+yourself: the size can't tell which model made its vectors. With the built-in model, semantic search is local-only: Auryn disables the telemetry that
 onnxruntime and the Hugging Face hub ship on by default — it sets `ORT_DISABLE_TELEMETRY=1` and
 `HF_HUB_DISABLE_TELEMETRY=1` before the model loads and also calls onnxruntime's telemetry-disable
 API (the Windows TraceLogging path the env var doesn't cover), all automatically, no configuration
@@ -304,12 +306,18 @@ asks). The setting goes in the `[embeddings]` section of `~/.auryn/config.toml`,
 process: the CLI, the MCP server, the background embedder and the hooks. `--api-key-env` saves the
 *name* of the variable that holds the key, never the key; each of those processes needs the
 variable in its environment. Afterwards `set` lists graphs embedded with another model and offers
-to re-embed them (`--reembed` / `--no-reembed`). `show` prints the current embedder; `reset` goes
-back to the built-in model. `AURYN_EMBED_MODEL`, when set, overrides the API for that environment.
+to re-embed them (`--reembed` / `--no-reembed`). The URL, its path and `--document-prefix` are part
+of the model a graph records, so changing any of them counts as another model. `show` prints the
+current embedder; `reset` removes the API. `AURYN_EMBED_MODEL`, when set, takes precedence over the
+API in every process that sees it: `set` then saves the API but offers no re-embed, and `reset`
+switches to that local model, not the built-in one. Unset it in your Auryn processes to use the API.
+Auryn never follows a redirect from the API (it would carry the key); give the final URL.
 
-If the API fails at search time, `search_code` returns keyword matches and says why. A rejected
-key or a used-up quota stops the background embedder until the setting changes. `auryn list` shows
-the model each graph was embedded with.
+If the API fails at search time, a hybrid `search_code` returns keyword matches and says why; a
+semantic one returns nothing, with a hint to try `mode="lexical"`. A rejected key or a used-up
+quota makes the background embedder drop that graph's request (one log line) rather than retry;
+once the cause is fixed, run `auryn embed` (or re-ingest) to embed what was skipped. `auryn list`
+shows the model each graph was embedded with.
 
 ### `impact`
 "What will this change break?" — the blast radius of a diff. Diffs the working tree (or a git

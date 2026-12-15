@@ -1499,8 +1499,13 @@ class GraphWriter:
                 "WHERE label = $label AND entitytype = 'NODE' RETURN types, options",
                 {"label": self.SHARED_EMBEDDING_LABEL},
             ).result_set
-        except ResponseError:
-            return None
+        except ResponseError as exc:
+            # Only a never-written graph key means "no index". Any other error (a server-side
+            # timeout) must not pass for an empty graph: the model check would then let another
+            # model's vectors in.
+            if "empty key" in str(exc):
+                return None
+            raise
         for types, options in rows:
             if "VECTOR" in (types or {}).get(self.EMBEDDING_PROPERTY, ()):
                 dim = ((options or {}).get(self.EMBEDDING_PROPERTY) or {}).get("dimension")
@@ -1515,8 +1520,10 @@ class GraphWriter:
             rows = self.ro_query(
                 "MATCH (p:Project) WHERE p._embed_model IS NOT NULL RETURN DISTINCT p._embed_model"
             ).result_set
-        except ResponseError:
-            return set()
+        except ResponseError as exc:
+            if "empty key" in str(exc):  # a never-written graph; any other error is re-raised (see above)
+                return set()
+            raise
         return {r[0] for r in rows if isinstance(r[0], str) and r[0]}
 
     def stamp_embed_model(self, model_id: str) -> None:

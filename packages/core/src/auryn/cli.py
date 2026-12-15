@@ -2607,14 +2607,18 @@ def embedder_set(url, model, api_key_env, query_prefix, document_prefix, reembed
     code leaves this machine."""
     import time
 
-    from auryn.core.app_config import EmbedEndpoint, set_embed_endpoint
-    from auryn.core.embeddings.http import EmbeddingAPIError, HttpEmbedder, endpoint_host, is_local_url
+    from auryn.core.app_config import EmbedEndpoint, endpoint_url_problem, set_embed_endpoint
+    from auryn.core.embeddings import configured_model
+    from auryn.core.embeddings.http import EmbeddingAPIError, HttpEmbedder, endpoint_host, is_local_url, redact_url
     from auryn.core.home import config_path
 
+    problem = endpoint_url_problem(url)
+    if problem:
+        raise click.ClickException(f"--url {url!r}: {problem}. Nothing was saved.")
     endpoint = EmbedEndpoint(url=url.strip(), model=model.strip(), api_key_env=(api_key_env or "").strip() or None,
                              query_prefix=query_prefix, document_prefix=document_prefix)
     probe = HttpEmbedder(endpoint, timeout=30.0, max_retries=0)
-    click.echo(f"Testing {endpoint.model} at {endpoint.url} ...")
+    click.echo(f"Testing {endpoint.model} at {redact_url(endpoint.url)} ...")
     started = time.monotonic()
     try:
         probe.embed(["def greet(name):\n    return f'hello {name}'"])
@@ -2636,6 +2640,14 @@ def embedder_set(url, model, api_key_env, query_prefix, document_prefix, reembed
 
     set_embed_endpoint(dataclasses.replace(endpoint, dim=probe.dim))
     click.echo(f"Saved to {config_path()}.")
+    override = configured_model()
+    if override:
+        # get_embedder() puts AURYN_EMBED_MODEL first, so this API is not used here yet. Re-embedding
+        # graphs with it now would leave them mismatched with every search run under the override.
+        click.echo(f"AURYN_EMBED_MODEL={override} is set in this environment and takes precedence: Auryn "
+                   "processes that see it keep using that local model. Unset it there, then run "
+                   "`auryn embedder set` again (or `auryn embed --reembed`) to move graphs to this API.")
+        return
     _offer_reembed(HttpEmbedder(dataclasses.replace(endpoint, dim=probe.dim)), reembed, yes,
                    host, port, username, password, ssl)
 
@@ -2647,14 +2659,15 @@ def embedder_set(url, model, api_key_env, query_prefix, document_prefix, reembed
 def embedder_reset(reembed, yes, host, port, username, password, ssl) -> None:
     """Go back to the built-in local model."""
     from auryn.core.app_config import load_config, set_embed_endpoint
-    from auryn.core.embeddings import get_embedder
+    from auryn.core.embeddings import configured_model, get_embedder
 
     if load_config().embed_endpoint is None:
         click.echo("Already using the built-in model.")
         return
     set_embed_endpoint(None)
     embedder = get_embedder()
-    click.echo(f"Removed the embedding API. Embeddings now use {embedder.model_id}.")
+    source = " (from AURYN_EMBED_MODEL in this environment)" if configured_model() else ""
+    click.echo(f"Removed the embedding API. Embeddings now use {embedder.model_id}{source}.")
     _offer_reembed(embedder, reembed, yes, host, port, username, password, ssl)
 
 
@@ -2662,18 +2675,19 @@ def embedder_reset(reembed, yes, host, port, username, password, ssl) -> None:
 def embedder_show() -> None:
     """Show which embedder Auryn uses, and where that comes from."""
     from auryn.core.embeddings import DEFAULT_LOCAL_MODEL, configured_endpoint, configured_model
+    from auryn.core.embeddings.http import redact_url
 
     override = configured_model()
     endpoint = configured_endpoint()
     if override:
         click.echo(f"Local model {override} (from AURYN_EMBED_MODEL in this environment).")
         if endpoint is not None:
-            click.echo(f"  It overrides the embedding API in config.toml ({endpoint.model} at {endpoint.url}).")
+            click.echo(f"  It overrides the embedding API in config.toml ({endpoint.model} at {redact_url(endpoint.url)}).")
         return
     if endpoint is None:
         click.echo(f"Built-in local model {DEFAULT_LOCAL_MODEL}. Use `auryn embedder set` for your own API.")
         return
-    click.echo(f"Embedding API: {endpoint.model} at {endpoint.url}")
+    click.echo(f"Embedding API: {endpoint.model} at {redact_url(endpoint.url)}")
     click.echo(f"  dimensions: {endpoint.dim or 'not known yet'}")
     if endpoint.api_key_env:
         import os

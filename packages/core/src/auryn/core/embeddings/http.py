@@ -14,6 +14,8 @@ handled here).
 
 from __future__ import annotations
 
+import hashlib
+import http.client
 import json
 import logging
 import os
@@ -22,6 +24,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable
+from email.utils import parsedate_to_datetime
 from urllib.parse import urlsplit
 
 from auryn.core.app_config import EmbedEndpoint
@@ -38,6 +41,8 @@ _TOO_LONG = re.compile(
 )
 _QUOTA = re.compile(r"quota|billing|credit|insufficient", re.IGNORECASE)
 _MIN_CHARS = 256  # below this, cutting a "too long" text again won't help: give up on it
+
+_MAX_RETRY_AFTER = 60.0  # a longer Retry-After stops the run instead of sleeping through it
 
 _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "0.0.0.0"})
 
@@ -65,15 +70,46 @@ def is_local_url(url: str) -> bool:
 
 
 def endpoint_host(url: str) -> str:
-    """``host[:port]`` of the API, the part a user recognizes (``localhost:11434``, ``api.openai.com``)."""
-    return urlsplit(url).netloc or url
+    """``host[:port]`` of the API, the part a user recognizes (``localhost:11434``, ``api.openai.com``).
+    Never the ``user:password@`` part of a URL, so it is safe to print and to record in a graph."""
+    try:
+        parts = urlsplit(url)
+        host, port = (parts.hostname or "").lower(), parts.port
+    except ValueError:  # a bad port, an unbalanced IPv6 bracket
+        return url.split("@")[-1]
+    if not host:
+        return url.split("@")[-1]
+    if ":" in host:  # IPv6
+        host = f"[{host}]"
+    return f"{host}:{port}" if port else host
+
+
+def redact_url(url: str) -> str:
+    """`url` without a ``user:password@`` part, for printing."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return url.split("@")[-1]
+    if "@" not in parts.netloc:
+        return url
+    return parts._replace(netloc=parts.netloc.rsplit("@", 1)[1]).geturl()
 
 
 def endpoint_model_id(endpoint: EmbedEndpoint) -> str:
-    """The identity a graph records for vectors made by this API: the model AND where it runs, since
-    the same model name served elsewhere (another version, another quantization) is not promised to
-    give the same vectors."""
-    return f"{endpoint.model}@{endpoint_host(endpoint.url)}"
+    """The identity a graph records for vectors made by this API: everything that decides which
+    vector a piece of code gets. That is the model, where it runs (host and path: one proxy can serve
+    different models at ``/team-a/v1`` and ``/team-b/v1``, and the same model name served elsewhere
+    -- another version, another quantization -- is not promised to give the same vectors) and the
+    document prefix. A base URL and the same URL ending in ``/embeddings`` are one identity. The query
+    prefix is left out: it changes the query vector only, never a stored one. No credentials: a URL's
+    ``user:password@`` is dropped, and the prefix is recorded as a short hash."""
+    path = urlsplit(embeddings_url(endpoint.url)).path
+    path = path[: -len("/embeddings")].rstrip("/") if path.endswith("/embeddings") else path.rstrip("/")
+    identity = f"{endpoint.model}@{endpoint_host(endpoint.url)}{path}"
+    if endpoint.document_prefix:
+        digest = hashlib.sha256(endpoint.document_prefix.encode("utf-8")).hexdigest()[:8]
+        identity += f"#doc-prefix={digest}"
+    return identity
 
 
 def embeddings_url(url: str) -> str:
@@ -81,6 +117,24 @@ def embeddings_url(url: str) -> str:
     full path."""
     base = url.rstrip("/")
     return base if base.endswith("/embeddings") else base + "/embeddings"
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse every redirect. A request carries the API key in its ``Authorization`` header, and
+    urllib copies that header onto a redirected request whatever its host -- a redirect could hand
+    the key to another server. An embeddings API answers where it is configured; a redirect means
+    the URL is wrong, and the error says where to point it."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise EmbeddingAPIError(
+            "bad_response",
+            f"{endpoint_host(req.full_url)} redirected the request ({code}) to {endpoint_host(newurl)}; "
+            f"Auryn doesn't follow redirects (they would carry the API key) -- set the URL it redirects to",
+            status=code,
+        )
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
 
 
 class HttpEmbedder:
@@ -150,7 +204,9 @@ class HttpEmbedder:
             except EmbeddingAPIError as exc:
                 if not exc.retryable or attempt == self._max_retries:
                     raise
-                wait = min(exc.retry_after if exc.retry_after is not None else delay, 60.0)
+                if exc.retry_after is not None and exc.retry_after > _MAX_RETRY_AFTER:
+                    raise  # never retry before the API's time; the daemon tries the graph again later
+                wait = exc.retry_after if exc.retry_after is not None else delay
                 logger.warning("Embedding API: %s; retrying in %.0f s (%d/%d)", exc, wait, attempt + 1, self._max_retries)
                 self._sleep(wait)
                 delay = min(delay * 2, 30.0)
@@ -175,13 +231,16 @@ class HttpEmbedder:
         key = self._api_key()
         if key:
             headers["Authorization"] = f"Bearer {key}"
-        request = urllib.request.Request(self._url, data=body, headers=headers, method="POST")
         try:
-            with urllib.request.urlopen(request, timeout=timeout or self._timeout) as response:
+            request = urllib.request.Request(self._url, data=body, headers=headers, method="POST")
+        except ValueError as exc:  # not a URL urllib can send to (a hand-edited config)
+            raise EmbeddingAPIError("bad_response", f"the API URL {self.host!r} is not usable: {exc}") from None
+        try:
+            with _OPENER.open(request, timeout=timeout or self._timeout) as response:
                 raw = response.read()
         except urllib.error.HTTPError as exc:
             raise self._http_error(exc) from None
-        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError, http.client.HTTPException) as exc:
             reason = getattr(exc, "reason", exc)
             raise EmbeddingAPIError("unreachable", f"can't reach {self.host}: {reason}") from None
         return self._parse(raw, len(inputs))
@@ -221,9 +280,18 @@ class HttpEmbedder:
             raise not_api from None
         if not isinstance(data, list) or len(data) != expected:
             raise not_api
+        if not all(isinstance(d, dict) for d in data):
+            raise not_api
+        indices = [d.get("index") for d in data]
+        if all(i is None for i in indices):
+            rows = data  # no indices: the answer is in input order
+        elif all(isinstance(i, int) and not isinstance(i, bool) for i in indices) and sorted(indices) == list(
+                range(expected)):
+            rows = sorted(data, key=lambda d: d["index"])
+        else:
+            raise not_api  # duplicate, missing or out-of-range indices: no way to pair vectors with inputs
         try:
-            rows = sorted(data, key=lambda d: d.get("index", 0)) if all(isinstance(d, dict) for d in data) else None
-            vectors = [[float(x) for x in row["embedding"]] for row in rows] if rows is not None else None
+            vectors = [[float(x) for x in row["embedding"]] for row in rows]
         except (KeyError, TypeError, ValueError):
             vectors = None
         if not vectors or not all(vectors):
@@ -264,10 +332,18 @@ def _error_detail(text: str) -> str:
     return text[:200] + ("…" if len(text) > 200 else "")
 
 
-def _retry_after(value: str | None) -> float | None:
+def _retry_after(value: str | None, *, now: float | None = None) -> float | None:
+    """Seconds to wait from a ``Retry-After`` header: delay-seconds or an HTTP date."""
     if not value:
         return None
     try:
         return max(0.0, float(value))
     except ValueError:
-        return None  # an HTTP date: fall back to our own backoff
+        pass
+    try:
+        when = parsedate_to_datetime(value.strip())
+    except (TypeError, ValueError, IndexError):
+        return None  # unparseable: fall back to our own backoff
+    if when is None:
+        return None
+    return max(0.0, when.timestamp() - (time.time() if now is None else now))

@@ -19,6 +19,7 @@ from __future__ import annotations
 import contextlib
 import tomllib
 from dataclasses import dataclass, field, replace
+from urllib.parse import urlsplit
 
 from auryn.core.home import config_path
 
@@ -73,6 +74,21 @@ class EmbedEndpoint:
     api_key_env: str | None = None
     query_prefix: str = ""  # some models expect a marker on questions (e.g. "search_query: ")
     document_prefix: str = ""  # ... and on the code they embed (e.g. "search_document: ")
+
+
+def endpoint_url_problem(url: str) -> str | None:
+    """Why `url` can't be an embedding API's URL, or None when it can: an ``http(s)://`` URL with a
+    host (and, if given, a valid port)."""
+    try:
+        parts = urlsplit(url.strip())
+        parts.port  # noqa: B018 -- raises ValueError on a bad port
+    except ValueError as exc:
+        return f"not a valid URL ({exc})"
+    if parts.scheme.lower() not in ("http", "https"):
+        return "it must start with http:// or https://"
+    if not parts.hostname:
+        return "it names no host"
+    return None
 
 
 @dataclass(frozen=True)
@@ -152,6 +168,8 @@ def _parse_endpoint(section: object) -> EmbedEndpoint | None:
         return None
     url, model = section.get("url"), section.get("model")
     if not (isinstance(url, str) and url.strip() and isinstance(model, str) and model.strip()):
+        return None
+    if endpoint_url_problem(url) is not None:
         return None
     dim = section.get("dim")
     key_env = section.get("api_key_env")

@@ -338,17 +338,26 @@ def embed_graph(
 
     # Never mix two models' vectors in one index: check before the first write. An embedder that
     # learns its size from the first answer (an API without a configured dim) is checked once it has.
+    # A run with nothing to embed is checked too, so `auryn embed` under another model says the
+    # graph's vectors don't match instead of reporting a clean no-op.
     checked = False
-    if documents and embedder.dim:
+    if embedder.dim or not documents:
         check_compatible(writer, embedder)
         checked = True
 
     embedded = 0
+    stamped = False
     for chunk in _memory_aware_batches(documents, _batch_char_budget(), batch_size):
         vectors = _embed_batch(embedder, chunk)
         if not checked:
             check_compatible(writer, embedder)  # the first answer has set embedder.dim
             checked = True
+        if not stamped:
+            # Record the model BEFORE the first vector lands: if a later batch fails (quota, network),
+            # the vectors already written still name their model, so a retry with it resumes and a
+            # run with another model is refused instead of mixing into them.
+            writer.stamp_embed_model(embedder.model_id)
+            stamped = True
         embedded += writer.write_embeddings(
             [(kind_label, node_id, vec, fp)
              for (kind_label, node_id, _, fp), vec in zip(chunk, vectors)],
@@ -361,7 +370,6 @@ def embed_graph(
     # no-op run doesn't touch the schema.
     index_ready = False
     if embedded:
-        writer.stamp_embed_model(embedder.model_id)
         writer.create_vector_index(
             writer.SHARED_EMBEDDING_LABEL, writer.EMBEDDING_PROPERTY, embedder.dim
         )
@@ -417,4 +425,15 @@ def reembed_all(writer: GraphWriter, embedder: Embedder | None = None, *, batch_
                 embedder.model_id, embedder.dim)
     writer.drop_vector_index(writer.SHARED_EMBEDDING_LABEL, writer.EMBEDDING_PROPERTY)
     writer.clear_all_embeddings()
-    return embed_graph(writer, embedder, batch_size=batch_size)
+    try:
+        return embed_graph(writer, embedder, batch_size=batch_size)
+    except BaseException:
+        # Clearing took the shared label the keyword index is built on. If the rebuild stops part
+        # way (an API that fails mid-run), put the label back on every content node so keyword
+        # search keeps working; the vectors written so far are recorded under the new model, so
+        # `auryn embed` finishes the job.
+        try:
+            build_lexical_index(writer)
+        except Exception:  # noqa: BLE001 -- don't hide the original failure
+            logger.warning("Could not restore the keyword index after a failed re-embed", exc_info=True)
+        raise
