@@ -2,7 +2,7 @@
   "mcpServers": {
     "auryn": {
       "command": "uvx",
-      "args": ["--python", "3.12", "--from", "falkordb-auryn[embedded]==1.2.1", "auryn", "mcp"],
+      "args": ["--python", "3.12", "--from", "falkordb-auryn[embedded]==1.3.0", "auryn", "mcp"],
       "alwaysLoad": true
     }
   }

@@ -252,6 +252,7 @@ All notable changes to Auryn are documented here. The format is based on
   `mcp__auryn__*` after `auryn install` and `mcp__plugin_auryn_auryn__*` from the plugin.
 
 ### Fixed
+- **Test selection: a Python function whose signature spans several lines no longer runs every test when it changes.** Python evaluates decorators and default values when the module is imported, so coverage shows those signature lines as import-time code. `auryn coverage collect` credited them to the function, which then looked like code every test depends on, and any edit to it ran the whole suite. A function's header now counts as its module's code, as its `def` line already did. On GraphRAG-SDK's last 23 merged PRs, the PRs that ran the whole suite went from 13 to 3, and the test time saved from 43% to 70%. A whole-suite `coverage collect` now recomputes the flags it sets for import-time code, rather than only adding to them. Flags set by `coverage ingest --order-check` stay, and so do flags an earlier version set, whose origin isn't recorded. Re-record coverage into a fresh graph to drop those; the auryn-test-impact action does this by starting a new cache entry.
 - **Go call-site evidence:** retain and combine line numbers for calls from multiple `init` declarations in the same file. Shared caller IDs spanning multiple files still omit ambiguous line numbers (#971).
 
 - **`auryn coverage collect` no longer hangs in CI.** The project's tests ran with the job's own
