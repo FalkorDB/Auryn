@@ -580,6 +580,45 @@ def test_a_calls_edge_carries_every_call_site_line_of_its_target():
     assert calls[("app.func.caller(*S,*S)", "app.struct.S.method.Run()")]["lines"] == [6, 7]
 
 
+def test_same_file_init_declarations_union_call_sites():
+    _, edges = _resolve({
+        "app/a.go": (
+            "package app\n"
+            'import "fmt"\n'
+            "func helper() {}\n"
+            "func another() {}\n"
+            "func init() {\n"
+            "\thelper()\n"
+            '\tfmt.Println("first")\n'
+            "}\n"
+            "func init() {\n"
+            "\tanother()\n"
+            "\thelper()\n"
+            '\tfmt.Println("second")\n'
+            "}\n"
+        ),
+    })
+    calls = [e for e in edges if e.rel_type == "CALLS"]
+    assert len(calls) == 3
+    assert {e.to_key["id"]: e.properties["lines"] for e in calls} == {
+        _PROJ + "/package/app.func.helper()": [6, 11],
+        _PROJ + "/package/app.func.another()": [10],
+        "extern://go/fmt.Println": [7, 12],
+    }
+
+
+def test_incremental_init_declarations_keep_lines_unless_the_seed_defines_the_caller():
+    raw = parse_source(b"package app\nfunc helper() {}\nfunc init() { helper() }\nfunc init() { helper() }\n", "app/a.go")
+    caller = _PROJ + "/package/app.func.init()"
+    for seed, expected in (
+        (resolution.GoGraphIndex(), [3, 4]),
+        (resolution.GoGraphIndex(func_by_name={"init": [(caller, "app")]}), None),
+    ):
+        items = resolution.resolve_incremental([raw], _PROJ, seed)
+        calls = _edges([i for i in items if type(i).__name__ == "GraphEdge"], "CALLS")
+        assert calls[("app.func.init()", "app.func.helper()")]["lines"] == expected
+
+
 def test_a_caller_id_defined_in_several_files_carries_no_call_site_lines():
     # `init` is declared once per file and shares one id: its CALLS edges merge across files, and a line
     # without its file would be last-writer-wins (full != incremental), so no `lines` at all.
