@@ -292,6 +292,8 @@ def test_the_coverage_commit_moves_only_with_coverage_of_it(graph, tmp_path):
     graph.query("MATCH (p:Project) SET p.commit_sha = $c", {"c": c2})  # synced to HEAD
     cli._advance_coverage_commit(graph, root, None)
     assert test_impact.coverage_commit(graph) == c2
+    cli._advance_coverage_commit(graph, root, None, head=c1)  # HEAD moved while the run ran: not HEAD's
+    assert test_impact.coverage_commit(graph) is None
 
 
 def test_copy_checks_expire_first_and_sets_it_before_publishing(monkeypatch, falkordb_connection):

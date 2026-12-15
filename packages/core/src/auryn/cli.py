@@ -1171,7 +1171,10 @@ def coverage_collect(path, graph_name, dry_run, only, jobs, tests_from, since, p
 
     if since and tests_from is None:
         raise click.UsageError("--since goes with --tests")
-    clean = _clean(root := Path(path or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()).resolve())
+    root = Path(path or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()).resolve()
+    # the checkout the run starts from: its files a run may write don't count, nor a commit made
+    # while it runs (the coverage is of the commit it started at)
+    clean, started_at = _clean(root), _commit(root, "HEAD")
 
     try:
         found = test_collect.runners(str(root))
@@ -1188,7 +1191,7 @@ def coverage_collect(path, graph_name, dry_run, only, jobs, tests_from, since, p
             click.echo("No tests to run: nothing to record.")
             if since and not dry_run:
                 _, graph, project = _repo_graph(str(root), graph_name, host, port, username, password, ssl, project)
-                _advance_coverage_commit(graph, root, project, since=since, clean=clean)
+                _advance_coverage_commit(graph, root, project, since=since, clean=clean, head=started_at)
             return
     res = test_collect.collect(str(root), only=list(only) or None, dry_run=dry_run, jobs=jobs, log=log,
                                tests=tests)
@@ -1208,9 +1211,9 @@ def coverage_collect(path, graph_name, dry_run, only, jobs, tests_from, since, p
     # the coverage is HEAD's only if every test it ran is in the graph, and the graph is at HEAD
     whole = not rep.unresolved
     if complete:
-        _advance_coverage_commit(graph, root, project, clean=clean and whole)
+        _advance_coverage_commit(graph, root, project, clean=clean and whole, head=started_at)
     elif since and not only:
-        _advance_coverage_commit(graph, root, project, since=since, clean=clean and whole)
+        _advance_coverage_commit(graph, root, project, since=since, clean=clean and whole, head=started_at)
     click.echo(f"{len(res.listed)} tests listed, {len(res.coverage)} ran, {len(res.failed)} failed; "
                f"{rep.nodes} test functions, {rep.edges} COVERS edges; {len(mrep.unmarked)} tests no longer listed"
                + (f"; {len(rep.unresolved)} not found in the graph (e.g. {rep.unresolved[0]})" if rep.unresolved else ""))
@@ -1243,17 +1246,20 @@ def _graph_at(graph, project, head: str | None) -> bool:
     return not shas or shas == {head}
 
 
-def _advance_coverage_commit(graph, root, project, since=None, clean=None) -> None:
+def _advance_coverage_commit(graph, root, project, since=None, clean=None, head=None) -> None:
     """After recording: the coverage is now HEAD's -- for a whole-suite run, or (`since`) for a run of
     the tests the changes since `since` need when the coverage was `since`'s. It is no commit's when
     the run saw uncommitted changes (`clean`: the checkout's state before the run; also false when
     the run's tests weren't all in the graph), or the graph isn't at HEAD: a whole-suite run then
     forgets the commit, a partial one keeps it (its other tests' coverage is still of that commit,
-    and the diff from it still holds)."""
+    and the diff from it still holds). `head`: HEAD when the run started; a HEAD that moved since
+    makes the coverage no commit's too."""
     from auryn.core import test_impact
 
-    head = _commit(root, "HEAD")
-    ok = (_clean(root) if clean is None else clean) and head is not None and _graph_at(graph, project, head)
+    now = _commit(root, "HEAD")
+    head = head or now
+    ok = (_clean(root) if clean is None else clean) and head is not None and head == now \
+        and _graph_at(graph, project, head)
     if since is None:
         test_impact.set_coverage_commit(graph, head if ok else None, project)
         return
