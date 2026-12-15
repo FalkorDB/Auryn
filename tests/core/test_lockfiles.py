@@ -91,7 +91,8 @@ def test_yarn_a_transitive_bump_reaches_the_workspaces_using_it():
     new = bump(bump(YARN, 'resolution: "supports-color@npm:9.0.0"', 'resolution: "supports-color@npm:9.1.0"'),
                "checksum: 10/eee", "checksum: 10/fff")
     assert lockfiles.affected_workspaces("yarn.lock", YARN, new) == {"packages/b"}
-    # a direct dependency: its workspace (and, through the source graph, not the lockfile, b's tests)
+    # a direct dependency: its workspace; not b, which uses a (`workspace:^`): the tests that run
+    # a's code are found through coverage
     new = bump(YARN, 'resolution: "left-pad@npm:1.3.0"', 'resolution: "left-pad@npm:1.3.1"')
     assert lockfiles.affected_workspaces("yarn.lock", YARN, new) == {"packages/a"}
     # shared tooling at the root: "" -- every test
@@ -183,3 +184,54 @@ snapshots:
 def test_pnpm_workspaces():
     new = PNPM.replace("supports-color@9.0.0", "supports-color@9.1.0").replace("supports-color: 9.0.0", "supports-color: 9.1.0")
     assert lockfiles.affected_workspaces("pnpm-lock.yaml", PNPM, new) == {"packages/a"}
+
+
+OLD_LODASH = '\n"lodash@npm:4.17.20":\n  version: 4.17.20\n  resolution: "lodash@npm:4.17.20"\n  checksum: 10/old\n  languageName: node\n  linkType: hard\n'
+
+
+def test_yarn_a_dependency_moved_to_another_installed_version():
+    """Both lodash versions stay installed; c's `^4` descriptor now resolves to the other one."""
+    two = YARN + OLD_LODASH
+    moved = bump(two, '"lodash@npm:^4.0.0":\n  version: 4.17.21\n  resolution: "lodash@npm:4.17.21"\n  checksum: 10/ccc',
+                 '"lodash@npm:4.17.21":\n  version: 4.17.21\n  resolution: "lodash@npm:4.17.21"\n  checksum: 10/ccc')
+    moved = bump(moved, '"lodash@npm:4.17.20":', '"lodash@npm:4.17.20, lodash@npm:^4.0.0":')
+    assert lockfiles.affected_workspaces("yarn.lock", two, moved) == {"packages/c"}
+
+
+def test_a_lockfile_with_no_workspaces_cant_tell():
+    meta = "__metadata:\n  version: 8\n  cacheKey: 10\n"
+    assert lockfiles.affected_workspaces("yarn.lock", meta, meta) is None
+    pnpm5 = "lockfileVersion: 5.4\n\nimporters:\n\n  .:\n    dependencies:\n      chalk: 4.1.2\n"
+    assert lockfiles.affected_workspaces("pnpm-lock.yaml", pnpm5, pnpm5) is None
+
+
+def test_npm_peer_dependencies_and_install_locations():
+    lock = {"lockfileVersion": 3, "packages": {
+        "": {"name": "root"},
+        "packages/a": {"name": "a", "dependencies": {"tea-latte": "^1"}},
+        "packages/b": {"name": "b", "dependencies": {"x": "^1"}},
+        "node_modules/a": {"resolved": "packages/a", "link": True},
+        "node_modules/tea-latte": {"version": "1.0.0", "peerDependencies": {"tea": "^2"}},
+        "node_modules/tea": {"version": "2.0.0"},
+        "node_modules/x": {"version": "1.0.0", "dependencies": {"y": "^1"}},
+        "node_modules/y": {"version": "1.0.0"},
+        "node_modules/x/node_modules/y": {"version": "1.1.0"},
+    }}
+    new = json.loads(json.dumps(lock))
+    new["packages"]["node_modules/tea"]["version"] = "2.1.0"  # reached only through a peer dependency
+    assert lockfiles.affected_workspaces("package-lock.json", json.dumps(lock), json.dumps(new)) == {"packages/a"}
+    new = json.loads(json.dumps(lock))
+    del new["packages"]["node_modules/x/node_modules/y"]  # x now uses the hoisted y 1.0.0; 1.1.0 stays installed
+    new["packages"]["node_modules/z/node_modules/y"] = {"version": "1.1.0"}
+    assert lockfiles.affected_workspaces("package-lock.json", json.dumps(lock), json.dumps(new)) == {"packages/b"}
+
+
+def test_pnpm_an_importer_switching_versions_and_an_alias():
+    two = bump(PNPM, "  lodash@4.17.21:\n    resolution: {integrity: sha512-ccc}\n",
+               "  lodash@4.17.21:\n    resolution: {integrity: sha512-ccc}\n\n  lodash@4.17.20:\n    resolution: {integrity: sha512-old}\n")
+    moved = bump(two, "        specifier: ^4\n        version: 4.17.21", "        specifier: ^4\n        version: 4.17.20")
+    assert lockfiles.affected_workspaces("pnpm-lock.yaml", two, moved) == {"packages/b"}
+    alias = bump(PNPM, "      chalk:\n        specifier: ^5\n        version: 5.0.0",
+                 "      colour:\n        specifier: npm:chalk@^5\n        version: chalk@5.0.0")
+    bumped = alias.replace("supports-color@9.0.0", "supports-color@9.1.0").replace("supports-color: 9.0.0", "supports-color: 9.1.0")
+    assert lockfiles.affected_workspaces("pnpm-lock.yaml", alias, bumped) == {"packages/a"}

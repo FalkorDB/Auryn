@@ -1301,7 +1301,12 @@ def test_a_lockfile_change_runs_the_tests_of_the_workspaces_it_reaches(graph, tm
     """yarn.lock moves a dependency of workspace a: a's tests run, and every test that runs a's
     code (b's); c's don't. A change reaching the root workspace (shared tooling), an unreadable old
     side or a Yarn 1 lockfile runs every test, as any build file at the top does."""
-    from tests.core.test_lockfiles import YARN, bump
+    import importlib.util
+    from pathlib import Path
+    spec = importlib.util.spec_from_file_location("_lockfile_cases", Path(__file__).with_name("test_lockfiles.py"))
+    cases = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cases)
+    YARN, bump = cases.YARN, cases.bump
     root = tmp_path / "mono"
     for ws, body, test in (
             ("a", "export function pad(s: string) {\n  return ' ' + s;\n}\n",
@@ -1314,6 +1319,8 @@ def test_a_lockfile_change_runs_the_tests_of_the_workspaces_it_reaches(graph, tm
         (root / "packages" / ws / "package.json").write_text(f'{{"name": "{ws}"}}\n')
         (root / "packages" / ws / "src" / f"{ws}.ts").write_text(body)
         (root / "packages" / ws / "src" / f"{ws}.test.ts").write_text(test)
+    # a workspace test file of callbacks only, no coverage recorded for it yet
+    (root / "packages" / "a" / "src" / "more.test.ts").write_text("it('more', () => {\n  expect(1).toBe(1);\n});\n")
     (root / "package.json").write_text('{"name": "root", "workspaces": ["packages/*"]}\n')
     (root / "yarn.lock").write_text(YARN)
     repo = git.Repo.init(str(root), initial_branch="main")
@@ -1331,8 +1338,14 @@ def test_a_lockfile_change_runs_the_tests_of_the_workspaces_it_reaches(graph, tm
         return test_impact.select_tests(graph, {"yarn.lock": [(1, 1)]}, source_root=str(root),
                                         old_root=lambda p: old if p == "yarn.lock" else None)
 
-    s = sel(bump(YARN, 'resolution: "left-pad@npm:1.3.0"', 'resolution: "left-pad@npm:1.3.1"'))
-    assert s.run_all == [] and sorted(s.tests) == ["packages/a/src/a.test.ts", "packages/b/src/b.test.ts"]
+    pad = bump(YARN, 'resolution: "left-pad@npm:1.3.0"', 'resolution: "left-pad@npm:1.3.1"')
+    s = sel(pad)
+    assert s.run_all == [] and sorted(s.tests) == [
+        "packages/a/src/a.test.ts", "packages/a/src/more.test.ts", "packages/b/src/b.test.ts"]
+    # a function of the workspace runs once per process: its coverage names one test, so every test
+    graph.query("MATCH (f {name: 'pad'}) SET f._order_dependent = true")
+    assert sel(pad).run_all == ["yarn.lock"]
+    graph.query("MATCH (f {name: 'pad'}) REMOVE f._order_dependent")
     assert sel(bump(YARN, 'resolution: "jest@npm:30.0.0"', 'resolution: "jest@npm:30.1.0"')).run_all == ["yarn.lock"]
     assert sel(YARN, old=None).run_all == ["yarn.lock"]
     assert test_impact.select_tests(graph, {"yarn.lock": [(1, 1)]}, source_root=str(root)).run_all == ["yarn.lock"]

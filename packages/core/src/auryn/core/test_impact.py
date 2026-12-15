@@ -2031,7 +2031,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                         base = os.path.dirname(path)
                         for w in sorted(ws):
                             _select_workspace(graph, sel, spans, modules, posixpath.join(base, w) if base else w,
-                                              listed, project, f"{path}: the dependencies of {w} changed")
+                                              listed, project, f"{path}: the dependencies of {w} changed", path)
                         continue
                 if not scope or _is_submodule(source_root, path):  # a new submodule commit: a dependency
                     sel.run_all.append(path)
@@ -2149,13 +2149,28 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
 
 
 def _select_workspace(graph, sel: Selection, spans: dict[str, list[Span]], modules: dict[str, str], folder: str,
-                      listed: TestList | None, project: str | None, why: str) -> None:
-    """A workspace's dependencies moved: its own tests, and every test that runs its code."""
-    inside = lambda p: p.startswith(folder + "/")
+                      listed: TestList | None, project: str | None, why: str, lockfile: str) -> None:
+    """A workspace's dependencies moved: its own tests, and every test that runs its code -- as for
+    a change to all of that code, including what runs once per process or is shared setup."""
+    inside = lambda p: p.startswith(folder + "/")  # noqa: E731
     for tids in _marked(graph, project):
         sel.add([r for r in tids if inside(r) or r.startswith(folder + "::")], why)
-    sel.add(_tests_in_files(graph, spans, [p for p in spans if inside(p)], listed, project), why)
+    files = sorted({p for p in spans if inside(p)} | {p for p in modules if inside(p)})
+    sel.add(_tests_in_files(graph, spans, files, listed, project), why)
+    # its test files that are tests as a whole (Jest, Vitest) though coverage hasn't marked them yet
+    sel.add([p for p in files if p not in spans and looks_like_test_file(p)
+             and (listed is None or not listed.covers(p))], why)
+    if listed is not None:
+        sel.add(sorted({rid for f, rids in listed.by_file.items() if inside(f) for rid in rids}), why)
     ids = [s.id for p, ss in spans.items() if inside(p) for s in ss] + [m for p, m in modules.items() if inside(p)]
+    if _rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n._order_dependent = true RETURN n.id LIMIT 1", ids):
+        if lockfile not in sel.run_all:  # run once per process: its coverage names only the first test
+            sel.run_all.append(lockfile)
+    for _fid, scope in _rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n._order_scope IS NOT NULL "
+                                    "RETURN n.id, n._order_scope", ids):
+        prefixes = tuple(f + "::" for f in scope)
+        sel.add([t for tids in _marked(graph, project) for t in tids if t.startswith(prefixes)]
+                + _tests_in_files(graph, spans, scope, listed, project), why)
     for (tids,) in _rows(graph, f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(:Entity {{id: id}}) "
                                 "RETURN DISTINCT t.test_ids", ids):
         sel.add(tids, why)
