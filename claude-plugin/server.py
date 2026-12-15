@@ -27,7 +27,7 @@ def _envs_root() -> Path:
 
 def _env_key(prefix: Path) -> str:
     # Skip copies made before cache-safe links or quoted console scripts.
-    digest = hashlib.sha256(b"hardlink-v2\0")
+    digest = hashlib.sha256(b"hardlink-v3\0")
     digest.update((PLUGIN / "uv.lock").read_bytes())
     digest.update((prefix / "pyvenv.cfg").read_bytes())  # the base interpreter and its version
     return digest.hexdigest()[:16]
@@ -45,9 +45,7 @@ def _shell_shebang(quoted_python: bytes) -> bytes:
 
 
 def _retarget_scripts(env: Path, old: Path, new: Path) -> None:
-    """Console scripts and activate files in `env` name the environment's path `old`; point them
-    at `new`. Each is rewritten as a new file, so the hard-linked original is left as it was."""
-    old_bytes, new_bytes = os.fsencode(old), os.fsencode(new)
+    """Point uv's Python console scripts at `new` without modifying the hard-linked originals."""
     old_python = os.fsencode(old / "bin" / "python")
     # uv emits either a direct shebang or a single-quoted shell trampoline.
     old_shebangs = b"#!" + old_python + b"\n", _shell_shebang(
@@ -62,15 +60,11 @@ def _retarget_scripts(env: Path, old: Path, new: Path) -> None:
         content = script.read_bytes()
         for shebang in old_shebangs:
             if content.startswith(shebang):
-                updated = new_shebang + content[len(shebang):]
+                mode = script.stat().st_mode
+                script.unlink()
+                script.write_bytes(new_shebang + content[len(shebang):])
+                script.chmod(mode)
                 break
-        else:
-            updated = content.replace(old_bytes, new_bytes)
-        if updated != content:
-            mode = script.stat().st_mode
-            script.unlink()
-            script.write_bytes(updated)
-            script.chmod(mode)
 
 
 def durable_env() -> Path | None:

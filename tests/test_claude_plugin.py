@@ -144,7 +144,7 @@ def test_server_environment_outlives_uv_isolated_environment(monkeypatch, tmp_pa
     script.write_text(script_text)
     script.chmod(0o755)
     server = _plugin_server(monkeypatch, tmp_path)
-    home = tmp_path / "auryn's \\user home"
+    home = tmp_path / "auryn's \\user $home"
     monkeypatch.setenv("AURYN_HOME", str(home))
     monkeypatch.setattr(sys, "prefix", str(source))
 
@@ -152,6 +152,7 @@ def test_server_environment_outlives_uv_isolated_environment(monkeypatch, tmp_pa
 
     assert durable.parent == home / "plugin-envs"
     assert script.read_text() == script_text
+    assert (durable / "bin" / "activate").read_bytes() == (source / "bin" / "activate").read_bytes()
     assert server.durable_env() == durable
     assert [p.name for p in durable.parent.iterdir()] == [durable.name]
     shutil.rmtree(source)
@@ -165,7 +166,7 @@ def test_server_environment_outlives_uv_isolated_environment(monkeypatch, tmp_pa
 
 
 @pytest.mark.skipif(os.name != "posix", reason="the plugin copies its environment on POSIX only")
-@pytest.mark.parametrize("legacy_layout", [b"", b"hardlink-v1\0"])
+@pytest.mark.parametrize("legacy_layout", [b"", b"hardlink-v1\0", b"hardlink-v2\0"])
 def test_server_does_not_reuse_legacy_environment(monkeypatch, tmp_path, legacy_layout):
     source = tmp_path / "uv-isolated"
     subprocess.run([sys.executable, "-m", "venv", "--without-pip", source], check=True)

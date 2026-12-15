@@ -83,6 +83,8 @@ This keeps your settings and Auryn's registrations with other agents. `auryn uni
     --no-dev --no-build --no-config --no-python-downloads auryn forget .
   ```
 
+  Use the locked CLI commands above rather than activating a copy in `~/.auryn/plugin-envs/`; those environments are internal and their activation scripts aren't relocated.
+
 Parsing runs on your machine. With the local backend, your code and the graph stay on your machine; with a remote backend, the graph is stored on that FalkorDB server. If you turned on GitHub metadata collection, indexing also calls the GitHub API for the repository's public metadata. The `reachable_cves` tool, which the plugin shows only with `AURYN_MCP_TOOLS=all`, sends your dependencies' names and versions to the OSV vulnerability database (api.osv.dev). Auryn has no hosted service and sends no telemetry.
 
 ## Learn more
