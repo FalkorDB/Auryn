@@ -124,6 +124,16 @@ def callable_spans(graph, project: str | None = None) -> dict[str, list[Span]]:
     return dict(out)
 
 
+def module_nodes(graph, project: str | None = None) -> dict[str, str]:
+    """{repo-relative path: id} of the files the graph has a Module node for. A Module is a test of
+    its own for a runner that runs a test file as a whole (Jest, Vitest: `it(...)` callbacks are no
+    named functions), and stands for the code outside any function of its file: what runs when the
+    file is loaded."""
+    return {path: mid for path, mid in graph.ro_query(
+        "MATCH (m:Module) WHERE m.path IS NOT NULL RETURN m.path, m.id").result_set
+        if path and in_project(mid, project)}
+
+
 def _innermost(spans: list[Span], line: int) -> Span | None:
     """The innermost callable executing `line`. A def's own first line runs in its enclosing scope
     (Python defines a nested function there), so a span whose body holds the line wins over one
@@ -142,15 +152,18 @@ class _Owners:
     """`_innermost` for the lines of many tests in the same files: each (file, line) worked out once
     (a suite's tests run the same lines over and over; each lookup scans the file's callables)."""
 
-    def __init__(self, spans: dict[str, list[Span]]):
+    def __init__(self, spans: dict[str, list[Span]], modules: dict[str, str] | None = None):
         self.spans = spans
+        self.modules = modules or {}
         self.memo: dict[str, dict[int, str | None]] = {}
 
     def ids(self, path: str, lines: Iterable[int]) -> set[str]:
-        """The ids of the innermost callables running these lines of `path`."""
-        file_spans = self.spans.get(path)
+        """The ids of the innermost callables running these lines of `path`; for a line outside any
+        callable, the file's Module node, when it has one (code run as the file loads)."""
+        file_spans = self.spans.get(path) or []
+        module = self.modules.get(path)
         if not file_spans:
-            return set()
+            return {module} if module and any(True for _ in lines) else set()
         memo = self.memo.setdefault(path, {})
         out = set()
         for line in lines:
@@ -158,7 +171,7 @@ class _Owners:
                 sid = memo[line]
             except KeyError:
                 s = _innermost(file_spans, line)
-                sid = memo[line] = s.id if s is not None else None
+                sid = memo[line] = s.id if s is not None else module
             if sid is not None:
                 out.add(sid)
         return out
@@ -266,6 +279,15 @@ _PY_TEST_NAME = re.compile(r"^test")
 _TEST_FILE = re.compile(r"(^|/)(tests?|testing)/|(^|/)test_[^/]*\.py$|_test\.(py|go)$")
 
 
+# A JavaScript/TypeScript test file, as Jest's and Vitest's default patterns find them: its runner
+# id is its path (the runner runs the file as a whole).
+_JS_TEST_FILE = re.compile(r"(^|/)__tests__/.*\.[cm]?[jt]sx?$|[./](test|spec)\.[cm]?[jt]sx?$")
+
+
+def looks_like_test_file(path: str) -> bool:
+    return bool(_JS_TEST_FILE.search(path))
+
+
 def looks_like_test(span: Span) -> bool:
     """A test the coverage map has not seen yet: a test-named function in a test file."""
     name = _PY_TEST_NAME if span.path.endswith(".py") else _TEST_NAME
@@ -273,19 +295,21 @@ def looks_like_test(span: Span) -> bool:
 
 
 class _TestResolver:
-    def __init__(self, graph, spans: dict[str, list[Span]], root: str | None = None, project: str | None = None):
+    def __init__(self, graph, spans: dict[str, list[Span]], root: str | None = None, project: str | None = None,
+                 modules: dict[str, str] | None = None):
         self.graph = graph
         self.spans = spans
         self.root = root
         self.project = project
+        self.modules = module_nodes(graph, project) if modules is None else modules
         self.by_dir: dict[str, list[str]] = defaultdict(list)
         for path in spans:
             self.by_dir[os.path.dirname(path) or "."].append(path)
 
     def resolve(self, runner_id: str) -> str | None:
         where, names = _split_runner_id(runner_id)
-        if not names:
-            return None
+        if not names:  # a test file as a whole (Jest, Vitest): its Module node
+            return self.modules.get(where)
         files = [where] if where in self.spans else self.by_dir.get(where, [])
         cands = [s for f in files for s in self.spans[f] if s.name == names[-1]]
         if len(names) > 1 and not where.endswith(".rs"):
@@ -449,7 +473,8 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
     spans = callable_spans(graph, project)
     shared = sorted({sp.id for path, lines in (everywhere or {}).items() if spans.get(path)
                      for line in lines if (sp := _innermost(spans[path], line)) is not None})
-    resolver = _TestResolver(graph, spans, source_root, project)
+    modules = module_nodes(graph, project)
+    resolver = _TestResolver(graph, spans, source_root, project, modules)
     report = IngestReport(tests=len(coverage))
     runs: dict[str, list[dict[str, Iterable[int]]]] = defaultdict(list)  # test node -> its runs' files
     ids_of: dict[str, set[str]] = defaultdict(set)
@@ -506,7 +531,7 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
         # functions are a set: CREATE adds each edge once, without MERGE's check for one already
         # there. A test whose edges stay (failed, part of its cases) adds to them: MERGE.
         replaced = set(replace)
-        owners = _Owners(spans)
+        owners = _Owners(spans, modules)
         batch = {True: [], False: []}
         for node_id, node_runs in runs.items():
             ran: set[str] = set()
@@ -682,6 +707,8 @@ def snapshot_coverage(graph, paths: set[str] | None = None) -> CoverageSnapshot:
     snap.failed = {tid for tid, _, failed, is_test in rows if failed and is_test}
     if rows:
         snap.where = {s.id: (path, s.name) for path, spans in callable_spans(graph).items() for s in spans}
+        # a file's Module node: a test of its own (a file-level runner's), or its load-time code
+        snap.where.update({mid: (path, None) for path, mid in module_nodes(graph).items()})
         if paths is None:
             snap.edges = {(t, f) for t, f in _rows(graph, _COVERS_OF, list(snap.tests), 100)}
         else:  # a test without a known file counts as changed: more read, never less
@@ -973,17 +1000,45 @@ def _sniff(text: str) -> str:
         return "cobertura"
     if re.search(r"^(TN|SF):", head, re.M):
         return "lcov"
-    raise ValueError("unrecognized coverage file (expected LCOV, Cobertura XML or a Go coverprofile)")
+    if head.startswith("{") and ('"statementMap"' in head or head.rstrip() == "{}"):
+        return "istanbul"
+    raise ValueError("unrecognized coverage file (expected LCOV, Cobertura XML, istanbul JSON or a Go coverprofile)")
+
+
+def istanbul_lines(data: dict, paths: _RepoPaths) -> dict[str, set[int]]:
+    """An istanbul coverage map (`coverage-final.json`, what Jest and Vitest record) as {repo-relative
+    path: executed lines}: each statement that ran, by its first line (as istanbul's own LCOV
+    report counts it; a statement's last line can be deep inside a function it defines). The lines
+    of a function that never ran are not: V8's coverage (Vitest's default) counts the line that
+    declares it as run when the module loads, which would credit every function of an imported
+    module to the test."""
+    out: dict[str, set[int]] = defaultdict(set)
+    for name, fc in data.items():
+        rel = paths.rel((fc or {}).get("path") or name)
+        if not rel:
+            continue
+        smap = fc.get("statementMap") or {}
+        lines = {int(smap[k]["start"]["line"]) for k, n in (fc.get("s") or {}).items() if n and k in smap}
+        fmap = fc.get("fnMap") or {}
+        for k, n in (fc.get("f") or {}).items():
+            fn = fmap.get(k)
+            if not n and fn:
+                lo = int((fn.get("decl") or fn["loc"])["start"]["line"])
+                lines -= set(range(min(lo, int(fn["loc"]["start"]["line"])), int(fn["loc"]["end"]["line"]) + 1))
+        out[rel] |= lines
+    return {k: v for k, v in out.items() if v}
 
 
 def read_coverage_file(path: str, paths: _RepoPaths) -> dict[str, set[int]]:
-    """One test's coverage file -- LCOV (`DA:` lines), Cobertura XML (`<line hits>`) or a Go
-    coverprofile, told apart by content -- as {repo-relative path: executed lines}. Files outside
-    the repository are dropped; a Go block counts every line it spans."""
+    """One test's coverage file -- LCOV (`DA:` lines), Cobertura XML (`<line hits>`), istanbul JSON
+    or a Go coverprofile, told apart by content -- as {repo-relative path: executed lines}. Files
+    outside the repository are dropped; a Go block counts every line it spans."""
     with open(path, encoding="utf-8", errors="replace") as fh:
         text = fh.read()
     out: dict[str, set[int]] = defaultdict(set)
     kind = _sniff(text)
+    if kind == "istanbul":
+        return istanbul_lines(json.loads(text), paths)
     if kind == "go":
         for line in text.splitlines()[1:]:
             m = _GO_BLOCK.match(line)
@@ -1102,7 +1157,8 @@ def read_test_list(text: str, repo_root: str, fmt: str = "auto") -> list[str]:
         `dir::TestX`;
       * `cargo test -- --list 2>&1` (`Running <crate root>` lines, then `mod::path::name: test`):
         `file.rs::inline_mods::name`, the module path followed to the file that defines it;
-      * `ids`: one runner id per line, for any other runner (blank lines and `#` comments skipped).
+      * `ids`: one runner id per line, for any other runner (blank lines and `#` comments skipped);
+        an absolute path in the repository (`jest --listTests`) becomes repository-relative.
 
     `fmt` "auto" tells them apart by content."""
     fmt = _list_format(text) if fmt == "auto" else fmt
@@ -1124,7 +1180,11 @@ def read_test_list(text: str, repo_root: str, fmt: str = "auto") -> list[str]:
         return out
     if fmt == "cargo":
         return _cargo_ids(lines, repo_root)
-    return [ln.strip() for ln in lines if ln.strip() and not ln.lstrip().startswith("#")]
+    ids = [ln.strip() for ln in lines if ln.strip() and not ln.lstrip().startswith("#")]
+    # a file-level runner's absolute paths (`jest --listTests`): repository-relative, as its ids are
+    root = os.path.realpath(repo_root)
+    return [os.path.relpath(os.path.realpath(i), root).replace(os.sep, "/")
+            if os.path.isabs(i) and os.path.realpath(i).startswith(root + os.sep) else i for i in ids]
 
 
 def _crate_dirs(repo_root: str) -> dict[str, list[str]]:
@@ -1227,7 +1287,9 @@ class TestList:
                 self.unresolved.append(rid)
                 continue
             self.by_node[node].add(rid)
-            if node in path_of:
+            if resolver.modules.get(where) == node:
+                self.suffixes.add(os.path.splitext(where)[1])
+            elif node in path_of:
                 self.by_file[path_of[node]].add(rid)
                 self.suffixes.add(os.path.splitext(path_of[node])[1])
 
@@ -1800,8 +1862,27 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
     the project the diff is of, in a graph shared by several repositories."""
     sel = Selection()
     spans = callable_spans(graph, project)
-    listed = (TestList(test_list, _TestResolver(graph, spans, source_root, project), spans)
+    modules = module_nodes(graph, project)
+    listed = (TestList(test_list, _TestResolver(graph, spans, source_root, project, modules), spans)
               if test_list is not None else None)
+    # a test file a runner runs as a whole (its Module node is the test): any change to it runs it,
+    # and so does a new one, by its name
+    file_tests = {mid: tids for mid, tids in _rows(
+        graph, "UNWIND $ids AS id MATCH (m:Module {id: id}) WHERE m.is_test = true RETURN m.id, m.test_ids",
+        [modules[p] for p in changed if p in modules])}
+    test_files = set()
+    for path in changed:
+        tids = file_tests.get(modules.get(path))
+        if tids:
+            sel.add(tids, "changed test file")
+        elif listed is not None and modules.get(path) in listed.by_node:
+            sel.add(listed.by_node[modules[path]], "new test file")
+        elif looks_like_test_file(path) and (listed is None or not listed.covers(path)):
+            if source_root is None or _read(source_root, path) is not None:  # a deleted one: removed_tests
+                sel.add([path], "new test file")
+        else:
+            continue
+        test_files.add(path)
     if listed is not None:
         sel.unlisted_tests = listed.unresolved
         # a test the runner lists but the graph has no function for (a test framework whose tests
@@ -1820,6 +1901,22 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                                     listed, project), f"{path}: build constraints changed")
             ranges = [r for r in ranges if r != BUILD_CONSTRAINTS]
         file_spans = spans.get(path)
+        if path in modules:  # code outside any function, run as the file loads: the tests that loaded it
+            inside = [any(s.lo <= hi and s.hi >= lo for s in file_spans or ()) for lo, hi in ranges]
+            outside = [(lo, hi) for (lo, hi), hit in zip(ranges, inside) if not hit
+                       and not _only_comments(source_root, path, lo, hi)
+                       and not (any(inside) and _only_imports(source_root, path, lo, hi))]
+            if outside:
+                loaded_by = graph.ro_query(f"MATCH (t)-[:{COVERS}]->(:Module {{id: $id}}) RETURN DISTINCT t.test_ids",
+                                           {"id": modules[path]}).result_set
+                for (tids,) in loaded_by:
+                    sel.add(tids, f"{path}:{outside[0][0]} outside any function")
+                if file_spans is None and not loaded_by and not looks_like_test_file(path):
+                    sel.uncovered.append(modules[path])  # code no test loads (yet)
+            if file_spans is None:  # code with no function: its load-time code is all there is
+                continue
+        if file_spans is None and path in test_files:  # selected as a whole above
+            continue
         if file_spans is None:
             symbols = [x for x in symbols_in_ranges(graph, {path: [_FULL]})[0] if in_project(x["id"], project)]
             if not symbols and not _is_doc(path):

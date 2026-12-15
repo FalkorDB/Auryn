@@ -1091,3 +1091,70 @@ def test_a_failing_coverage_write_is_raised_not_lost():
             for _ in range(5):
                 w.put("after", {})
     assert g.sent == ["ok", "bad"]
+
+
+def _ts_repo(tmp_path):
+    """A TypeScript package whose tests are Jest/Vitest files: `it(...)` callbacks, no named test
+    functions, so each test file is one test, by its path."""
+    root = tmp_path / "ts"
+    (root / "src").mkdir(parents=True)
+    (root / "package.json").write_text('{"name": "ts", "devDependencies": {"jest": "*"}}\n')
+    (root / "src" / "math.ts").write_text(
+        "export const TABLE = [1, 2];\n"                          # 1  load-time code
+        "export function add(a: number, b: number) {\n"           # 2
+        "  return a + b;\n"                                       # 3
+        "}\n")                                                    # 4
+    (root / "src" / "other.ts").write_text("export function mul(a: number, b: number) {\n  return a * b;\n}\n")
+    (root / "src" / "consts.ts").write_text("export const ROUTES = { home: '/' };\n")  # no function at all
+    (root / "src" / "math.test.ts").write_text(
+        "import { add } from './math';\nimport { ROUTES } from './consts';\n\n"
+        "it('adds', () => {\n  expect(add(1, 2)).toBe(3);\n  expect(ROUTES.home).toBe('/');\n});\n")
+    (root / "src" / "other.test.ts").write_text(
+        "import { mul } from './other';\n\nit('multiplies', () => {\n  expect(mul(2, 3)).toBe(6);\n});\n")
+    repo = git.Repo.init(str(root), initial_branch="main")
+    with repo.config_writer() as cw:  # a CI runner has no git identity
+        cw.set_value("user", "name", "T"); cw.set_value("user", "email", "t@example.com")
+    repo.git.add(A=True)
+    repo.index.commit("init", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    return root, repo
+
+
+TS_COVERAGE = {  # per test file, as a Jest run with coverage records it
+    "src/math.test.ts": {"src/math.ts": {1, 2, 3}, "src/consts.ts": {1}},
+    "src/other.test.ts": {"src/other.ts": {1, 2}},
+}
+
+
+def test_a_test_file_run_as_a_whole_is_one_test(graph, tmp_path):
+    """Jest and Vitest run test files, whose tests are callbacks: the file's Module node is the test
+    (its runner id is its path), and the code a file runs as it loads (a module of constants) is
+    covered through its own Module node."""
+    root, repo = _ts_repo(tmp_path)
+    _ingest(graph, root)
+    rep = test_impact.ingest_coverage(graph, TS_COVERAGE, source_root=str(root))
+    assert rep.unresolved == [] and rep.nodes == 2
+
+    def sel(changed):
+        return test_impact.select_tests(graph, changed, source_root=str(root)).tests
+
+    assert list(sel({"src/math.ts": [(3, 3)]})) == ["src/math.test.ts"]         # a function
+    assert list(sel({"src/math.ts": [(1, 1)]})) == ["src/math.test.ts"]         # load-time code
+    assert list(sel({"src/consts.ts": [(1, 1)]})) == ["src/math.test.ts"]       # a file with no function
+    assert list(sel({"src/other.ts": [(2, 2)]})) == ["src/other.test.ts"]
+    assert sel({"src/math.test.ts": [(5, 5)]}) == {"src/math.test.ts": ["changed test file"]}
+    (root / "src" / "new.test.ts").write_text("it('is new', () => {});\n")
+    assert sel({"src/new.test.ts": [(1, 1)]}) == {"src/new.test.ts": ["new test file"]}
+    assert sel({"src/gone.test.ts": [(1, 1)]}) == {}  # deleted: nothing to run
+    # a listed test file resolves to its Module node
+    listed = test_impact.select_tests(graph, {"src/other.ts": [(2, 2)]}, source_root=str(root),
+                                      test_list=["src/math.test.ts", "src/other.test.ts"])
+    assert list(listed.tests) == ["src/other.test.ts"] and listed.unlisted_tests == []
+    # the coverage survives a resync that rebuilds the files
+    (root / "src" / "math.ts").write_text((root / "src" / "math.ts").read_text().replace("a + b", "b + a"))
+    (root / "src" / "math.test.ts").write_text((root / "src" / "math.test.ts").read_text() + "\n// more\n")
+    (root / "src" / "new.test.ts").unlink()
+    repo.git.add(A=True)
+    repo.index.commit("edit", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    assert list(sel({"src/math.ts": [(3, 3)]})) == ["src/math.test.ts"]
+    assert list(sel({"src/consts.ts": [(1, 1)]})) == ["src/math.test.ts"]

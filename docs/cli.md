@@ -354,7 +354,8 @@ Records which functions each test ran, from a per-test coverage run. The inputs:
 
 - `--manifest FILE`, any language: a JSON map `{test id: coverage file}` (or a list of files per
   test), one test's coverage per file, in a standard format: **LCOV** (coverage.py `coverage lcov`,
-  `llvm-cov export -format=lcov`, c8/Istanbul, coverlet), **Cobertura XML**, or a Go coverprofile.
+  `llvm-cov export -format=lcov`, c8/Istanbul, coverlet), **Cobertura XML**, **istanbul JSON**
+  (`coverage-final.json`), or a Go coverprofile.
   The format is read from each file's content, so formats can be mixed; relative file names are
   taken from the manifest's folder. Each file must hold one test's run: run each test alone (they run
   in parallel), or reset the counters between tests.
@@ -394,7 +395,15 @@ normally runs (its dependencies installed), on the commit the graph is at. Runne
 configuration or a top-level `conftest.py`; one run with per-test contexts), **Go** (every
 `go.mod`; each package's test binary built once, each test run alone), **Cargo** (a workspace or
 package; test binaries built once with `-C instrument-coverage` in `target/auryn-cov`, each test run
-alone and exported as LCOV; needs `rustup component add llvm-tools`). Tests run in parallel
+alone and exported as LCOV; needs `rustup component add llvm-tools`), **Jest** and **Vitest** (a
+`package.json` that depends on one, or a `jest.config.*` / `vitest.config.*`; the project's own
+binary in `node_modules/.bin`, so install the dependencies first). A Jest or Vitest test is a test
+**file**, by its repository-relative path: Jest runs the suite once and a reporter takes each file's
+coverage, Vitest runs each file alone (it needs a coverage provider, `@vitest/coverage-v8`). The
+file's Module node is the test, and the code a file runs as it loads (a module of constants) is
+covered through its own Module node: a change there selects the test files that loaded it. A
+changed test file runs; a new one is found by Jest's and Vitest's naming (`*.test.*`, `*.spec.*`,
+`__tests__/`). Tests run in parallel
 (`--jobs`, default the CPU count). `--dry-run` shows the runners and commands and runs nothing;
 `--runner NAME` runs only that one (the other runners' tests keep their marks). Nothing is ingested
 when a runner's list command fails, a configured runner lists no tests, a test passes without
@@ -408,7 +417,7 @@ coverage is worse than none.
 ```toml
 [[runner]]
 name = "flow"
-kind = "command"                         # or pytest | go | cargo (then `command` replaces the tool)
+kind = "command"                         # or pytest | go | cargo | jest | vitest (then `command` replaces the tool)
 root = "tests/flow"
 list = "python -m RLTest --list"         # prints one test id per line
 run = "./run_one.sh {id} {coverage_out}" # runs one test, writes its coverage (lcov | cobertura | go)
@@ -440,7 +449,7 @@ changes only, as a pull request shows them.
 
 `--test-list FILE` (`-` for stdin) is the runner's own list of its tests, taken in the environment
 that will run them: `pytest --collect-only -q`, `go test -list . ./...` (once per Go module),
-`cargo test -- --list 2>&1`, or one test id per line for any other runner (`--test-list-format`;
+`cargo test -- --list 2>&1`, `jest --listTests`, or one test id per line for any other runner (`--test-list-format`;
 `auto` reads it from the content). With it, a function is a test because the runner lists it, not
 because of its name: a new test is selected under every id the runner gives it (each subclass that
 inherits a test method), a test-named helper is ordinary code, and a listed test with no function in

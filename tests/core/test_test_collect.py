@@ -814,3 +814,108 @@ def test_ctrl_c_stops_the_commands_running_in_worker_threads(tmp_path):
             test_collect._sh([sys.executable, "-c", "pass"], str(tmp_path), dict(os.environ))
     finally:
         test_collect._stopping.clear()
+
+
+def test_detection_of_jest_and_vitest(tmp_path):
+    _write(tmp_path, {
+        "web/package.json": '{"devDependencies": {"jest": "^30"}}',
+        "web/packages/a/package.json": '{"devDependencies": {"jest": "^30"}}',   # inside web's: web's runner
+        "ui/package.json": '{"devDependencies": {"vitest": "^3", "jest": "^29"}}',  # vitest wins
+        "cfg/package.json": '{"name": "cfg"}', "cfg/vitest.config.mts": "export default {}\n",
+        "sec/package.json": '{"jest": {"testEnvironment": "node"}}',
+        "lib/package.json": '{"name": "lib"}',                                  # no test runner
+        "node_modules/x/package.json": '{"devDependencies": {"jest": "*"}}',
+    })
+    got = sorted((r.name, r.kind, r.why) for r in test_collect.detect(str(tmp_path)))
+    assert got == [("jest:sec", "jest", "package.json has a jest section"),
+                   ("jest:web", "jest", "package.json depends on jest"),
+                   ("vitest:cfg", "vitest", "vitest.config.mts"),
+                   ("vitest:ui", "vitest", "package.json depends on vitest")]
+
+
+def test_istanbul_coverage_counts_statements_not_functions_that_never_ran(tmp_path):
+    """V8's coverage (Vitest's default) marks the line declaring a function that never ran: it is
+    not the function's code running."""
+    from auryn.core import test_impact
+    (tmp_path / "m.js").write_text("x\n" * 8)
+    data = {str(tmp_path / "m.js"): {
+        "path": str(tmp_path / "m.js"),
+        "statementMap": {str(i): {"start": {"line": i, "column": 0}, "end": {"line": i + 1, "column": 1}} for i in range(1, 8)},
+        "s": {"1": 1, "2": 1, "3": 1, "4": 1, "5": 1, "6": 0, "7": 1},
+        "fnMap": {"0": {"name": "add", "decl": {"start": {"line": 2}}, "loc": {"start": {"line": 2}, "end": {"line": 4}}},
+                  "1": {"name": "mul", "decl": {"start": {"line": 5}}, "loc": {"start": {"line": 5}, "end": {"line": 6}}}},
+        "f": {"0": 1, "1": 0}},
+        "/elsewhere/dep.js": {"path": "/elsewhere/dep.js", "statementMap": {"0": {"start": {"line": 1}}}, "s": {"0": 1}}}
+    assert test_impact.istanbul_lines(data, test_impact._RepoPaths(str(tmp_path))) == {"m.js": {1, 2, 3, 4, 7}}
+    f = tmp_path / "cov.json"
+    f.write_text(__import__("json").dumps(data))
+    assert test_impact.read_coverage_file(str(f), test_impact._RepoPaths(str(tmp_path))) == {"m.js": {1, 2, 3, 4, 7}}
+
+
+_FAKE_JEST = '''\
+import json, os, sys
+root = os.path.dirname(os.path.abspath(__file__))
+tests = [os.path.join(root, "src", n) for n in ("a.test.js", "b.test.js", "c.test.js")]
+if "--listTests" in sys.argv:
+    print("\\n".join(tests)); sys.exit(0)
+assert "--coverageProvider=babel" in sys.argv and any(a.startswith("--reporters=") and a.endswith(".js") for a in sys.argv)
+run = [os.path.join(os.getcwd(), a) for a in sys.argv[sys.argv.index("--runTestsByPath") + 1:]] \\
+    if "--runTestsByPath" in sys.argv else tests
+run = [t for t in run if os.environ.get("SKIP", "") not in os.path.basename(t) or not os.environ.get("SKIP")]
+src = os.path.join(root, "src", "lib.js")
+for n, t in enumerate(run):
+    with open(os.path.join(os.environ["AURYN_JEST_DIR"], f"{n}.json"), "w") as fh:
+        json.dump({"test": t, "failed": t.endswith("b.test.js"), "coverage": {src: {
+            "path": src, "statementMap": {"0": {"start": {"line": n + 1}}}, "s": {"0": 1}}}}, fh)
+sys.exit(1 if any(t.endswith("b.test.js") for t in run) else 0)
+'''
+
+
+def test_jest_one_run_each_files_coverage_apart(tmp_path):
+    _write(tmp_path, {"package.json": '{"devDependencies": {"jest": "*"}}', "src/lib.js": "a\nb\nc\n",
+                      "fakejest.py": _FAKE_JEST})
+    cmd = f"{sys.executable} {tmp_path / 'fakejest.py'}"
+    runner = test_collect.Runner(name="jest", kind="jest", root="", command=cmd)
+    out = test_collect.Collected()
+    test_collect._jest(str(tmp_path), runner, out, False, lambda m: None)
+    assert out.errors == [] and out.listed == ["src/a.test.js", "src/b.test.js", "src/c.test.js"]
+    assert out.coverage == {"src/a.test.js": {"src/lib.js": {1}}, "src/b.test.js": {"src/lib.js": {2}},
+                            "src/c.test.js": {"src/lib.js": {3}}}
+    assert out.failed == ["src/b.test.js"]
+    # a subset: only those files, by path
+    sub = test_collect.Collected()
+    runner.want, runner.subset = (lambda rid: rid == "src/c.test.js"), True
+    test_collect._jest(str(tmp_path), runner, sub, False, lambda m: None)
+    assert list(sub.coverage) == ["src/c.test.js"] and sub.listed == out.listed
+    # a listed file without an outcome: the run stopped early, an error rather than missing coverage
+    gap = test_collect.Collected()
+    runner.want, runner.subset = (lambda rid: True), False
+    runner.env = {"SKIP": "c.test"}
+    with pytest.raises(ValueError, match="no outcome for 1 of the 3"):
+        test_collect._jest(str(tmp_path), runner, gap, False, lambda m: None)
+
+
+_NODE_MODULES = os.environ.get("AURYN_TEST_NODE_MODULES")  # a node_modules with jest, vitest, @vitest/coverage-v8
+
+
+@pytest.mark.skipif(not (_NODE_MODULES and shutil.which("node")), reason="needs node and AURYN_TEST_NODE_MODULES")
+@pytest.mark.parametrize("kind", ["jest", "vitest"])
+def test_jest_and_vitest_for_real(tmp_path, kind):
+    esm = kind == "vitest"
+    imp = ("import { add } from './math';\nimport { test, expect } from 'vitest';\n" if esm
+           else "const { add } = require('./math');\n")
+    _write(tmp_path, {
+        "package.json": '{"type": "module"}' if esm else "{}",
+        "src/math.js": ("export const TABLE = [1, 2];\nexport function add(a, b) {\n  return a + b;\n}\n"
+                        "export function mul(a, b) {\n  return a * b;\n}\n") if esm else
+                       ("const TABLE = [1, 2];\nfunction add(a, b) {\n  return a + b;\n}\n"
+                        "function mul(a, b) {\n  return a * b;\n}\nmodule.exports = { add, mul, TABLE };\n"),
+        "src/math.test.js": imp + "test('adds', () => {\n  expect(add(1, 2)).toBe(3);\n});\n",
+    })
+    os.symlink(_NODE_MODULES, tmp_path / "node_modules")
+    (tmp_path / "package.json").write_text(
+        '{"type": "module", "devDependencies": {"vitest": "*"}}' if esm else '{"devDependencies": {"jest": "*"}}')
+    res = test_collect.collect(str(tmp_path))
+    assert res.errors == [] and res.listed == ["src/math.test.js"] and res.failed == []
+    lines = res.coverage["src/math.test.js"]["src/math.js"]
+    assert 3 in lines and 6 not in lines and 5 not in lines  # add ran; mul (lines 5-7) never did

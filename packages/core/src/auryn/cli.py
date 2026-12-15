@@ -1154,7 +1154,7 @@ def coverage_collect(path, graph_name, dry_run, only, jobs, tests_from, project,
                      ssl) -> None:
     """Run the whole test suite, each test's coverage recorded apart, and ingest it: for the job that
     runs the suite on the main branch, in the environment the tests run in. Runners come from
-    `.auryn/tests.toml`, else are detected (pytest, Go modules, Cargo workspaces). Records which tests
+    `.auryn/tests.toml`, else are detected (pytest, Go modules, Cargo workspaces, Jest, Vitest). Records which tests
     failed (they run again on every change until they pass) and marks every listed test."""
     import os
     from pathlib import Path
