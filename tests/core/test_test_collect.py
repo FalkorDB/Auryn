@@ -866,6 +866,10 @@ def test_istanbul_coverage_counts_statements_not_functions_that_never_ran(tmp_pa
     assert test_impact.read_coverage_file(str(f), test_impact._RepoPaths(str(tmp_path))) == {"m.js": {1, 2, 3, 4, 8}}
 
 
+# The fake runners are POSIX command lines run through a shell; test-impact collection supports
+# Linux and macOS only (the GitHub Action runs on Linux).
+_POSIX_ONLY = pytest.mark.skipif(sys.platform == "win32", reason="test-impact collection is POSIX-only")
+
 _FAKE_JEST = '''\
 import json, os, sys
 root = os.path.dirname(os.path.abspath(__file__))
@@ -885,6 +889,7 @@ sys.exit(1 if any(t.endswith("b.test.js") for t in run) else 0)
 '''
 
 
+@_POSIX_ONLY
 def test_jest_one_run_each_files_coverage_apart(tmp_path):
     _write(tmp_path, {"package.json": '{"devDependencies": {"jest": "*"}}', "src/lib.js": "a\nb\nc\n",
                       "fakejest.py": _FAKE_JEST})
@@ -935,6 +940,7 @@ def test_jest_and_vitest_for_real(tmp_path, kind):
     assert 3 in lines and 6 not in lines and 5 not in lines  # add ran; mul (lines 5-7) never did
 
 
+@_POSIX_ONLY
 def test_vitest_a_failed_listing_is_an_error(tmp_path):
     _write(tmp_path, {"package.json": '{"devDependencies": {"vitest": "*"}}',
                       "fakevitest.sh": "#!/bin/sh\necho '[{\"file\": \"/x/a.test.ts\"}]'\nexit 1\n"})
@@ -958,6 +964,7 @@ sys.exit(1)  # an unhandled error after the tests: the run fails, the file's tes
 '''
 
 
+@_POSIX_ONLY
 def test_vitest_a_run_level_error_fails_the_file(tmp_path):
     _write(tmp_path, {"package.json": '{"devDependencies": {"vitest": "*"}}', "fakevitest.py": _FAKE_VITEST,
                       "a.test.ts": ""})
@@ -969,6 +976,7 @@ def test_vitest_a_run_level_error_fails_the_file(tmp_path):
 
 
 
+@_POSIX_ONLY
 def test_jest_an_exit_the_files_dont_explain_is_an_error(tmp_path):
     """Every file passed but jest exited non-zero (a globalTeardown that threw): not ingested."""
     exit_line = 'sys.exit(1 if any(t.endswith("b.test.js") for t in run) else 0)'
@@ -981,6 +989,7 @@ def test_jest_an_exit_the_files_dont_explain_is_an_error(tmp_path):
         test_collect._jest(str(tmp_path), runner, test_collect.Collected(), False, lambda m: None)
 
 
+@_POSIX_ONLY
 def test_vitest_a_file_gone_before_its_run_is_left_alone(tmp_path):
     """Listed, then removed (or Vitest ran only a prefix sibling): neither outcome nor coverage."""
     fake = _FAKE_VITEST.replace('"status": "passed"', '"status": "passed"').replace(
@@ -992,6 +1001,7 @@ def test_vitest_a_file_gone_before_its_run_is_left_alone(tmp_path):
     assert "gone.test.ts" not in out.coverage and "gone.test.ts" not in out.failed
 
 
+@_POSIX_ONLY
 def test_jest_a_file_run_twice_and_a_file_outside_the_repository(tmp_path):
     """`projects` can run one file in two projects: both runs' lines count, failed if either failed.
     A `roots` entry outside the repository: its results are not recorded, nor do they stop the run.
@@ -1011,6 +1021,7 @@ json.dump({"test": "/elsewhere/x.test.js", "failed": False, "coverage": {}}, ope
     assert out.coverage["src/c.test.js"] == {"src/lib.js": {1, 3}} and out.failed == ["src/b.test.js"]
 
 
+@_POSIX_ONLY
 def test_vitest_a_failed_run_with_no_report_is_a_failure(tmp_path):
     """Global setup failed: the report names no file, the file is there: it failed."""
     fake = _FAKE_VITEST.replace('json.dump({"testResults": [{"name": os.path.join(root, "a.test.ts"), "status": "passed"}]},',
