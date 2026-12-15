@@ -550,3 +550,19 @@ def test_this_method_inherited_from_a_grandparent_keeps_its_edge():
     assert (c + "i()", a + "g()") in calls
     assert (c + "s()", a + "sg()") in calls
     assert (c + "i()", a + "sg()") not in calls and (c + "s()", a + "g()") not in calls
+
+
+def test_esm_and_commonjs_typescript_files():
+    """`.mts`/`.cts` (and their `.d.mts`) are TypeScript: the plain grammar (a `<T>x` cast parses),
+    and an import of `./a.mjs` names the emitted file of `a.mts`."""
+    from auryn.ingestors.typescript import grammar
+    from auryn.ingestors.typescript.plugin import FILE_SUFFIXES
+    assert {".mts", ".cts"} <= set(FILE_SUFFIXES) and grammar.is_declaration("x.d.mts")
+    assert not grammar.new_parser("a.mts").parse(b"export const f = (x: unknown) => <number>x;\n").root_node.has_error
+    nodes, edges = _resolve({
+        "src/a.mts": "export function f(x: number) {\n  return x + 1;\n}\n",
+        "src/b.cts": "import { f } from './a.mjs';\nexport function g() {\n  return f(1);\n}\n",
+    })
+    mods = {n.properties["path"]: n.properties for n in nodes if n.label == "Module"}
+    assert mods["src/a.mts"]["dialect"] == "ts" and mods["src/b.cts"]["dialect"] == "ts"
+    assert any(a.startswith("src/b.cts") and b.startswith("src/a.mts") for a, b in _edges(edges, "IMPORTS"))

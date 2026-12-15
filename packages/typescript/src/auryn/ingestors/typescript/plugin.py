@@ -23,7 +23,7 @@ from auryn.core.registry import GitLanguage, register_git_language
 LANGUAGE = "typescript"
 # The whole JS/TS family in one language. `.d.ts` ends with `.ts`, so it is covered here and
 # flagged (is_declaration) at parse time rather than by a separate suffix.
-FILE_SUFFIXES = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
+FILE_SUFFIXES = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
 EXCLUDED_DIR_NAMES = frozenset(
     {
         ".git",

@@ -1247,3 +1247,30 @@ def test_the_order_check_sees_a_file_loaded_lazily(graph, tmp_path):
     assert test_impact.select_tests(graph, {"pkg/consts.py": [(1, 1)]}, source_root=str(root)).run_all == ["pkg/consts.py"]
     s = test_impact.select_tests(graph, {"pkg/shared.py": [(1, 1)]}, source_root=str(root))
     assert s.run_all == [] and sorted(s.tests) == [perim, area]
+
+
+def test_a_commented_out_constant_selects_the_tests_of_its_functions(graph, tmp_path):
+    """`LIMIT = 3` run at import, beside functions tests run: commenting it out selects those tests
+    (they read it), not nothing and not every test."""
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "lib.py").write_text("LIMIT = 3\n" + LIB)
+    repo.git.add(A=True)
+    repo.index.commit("limit", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    cov = {rid: {"pkg/lib.py": {line + 1 for line in files.get("pkg/lib.py", ())}, **{
+        p: ls for p, ls in files.items() if p != "pkg/lib.py"}} for rid, files in COVERAGE.items()}
+    test_impact.ingest_coverage(graph, cov, everywhere={"pkg/lib.py": {1}}, complete=True)
+    (root / "pkg" / "lib.py").write_text("# LIMIT = 3\n" + LIB)
+    s = test_impact.select_tests(graph, {"pkg/lib.py": [(1, 1)]}, source_root=str(root))
+    assert s.run_all == [] and sorted(s.tests) == sorted(COVERAGE)
+
+
+def test_a_deleted_test_file_a_stale_list_names(graph, tmp_path):
+    """No Module for it (never collected, or resynced away), but the runner's list still names it:
+    nothing runs it, and it is reported as removed."""
+    root, repo = _ts_repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, TS_COVERAGE, source_root=str(root))
+    s = test_impact.select_tests(graph, {"src/check.ts": [(1, 3)]}, source_root=str(root),
+                                 test_list=["src/math.test.ts", "src/check.ts"])
+    assert "src/check.ts" not in s.tests and s.removed_tests == {"src/check.ts": []}

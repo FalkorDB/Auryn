@@ -1090,6 +1090,9 @@ def _jest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             if got[rid]["failed"]:
                 out.failed.append(rid)
                 failed += 1
+        if res.returncode != 0 and not failed:  # e.g. a globalTeardown that threw: the run failed
+            raise ValueError(f"jest exited with code {res.returncode} though every test file passed: "
+                             f"{_tail(res.stderr or res.stdout)}")
         _check_runs(r, len(ids), failed, out)
 
 
@@ -1127,6 +1130,8 @@ def _vitest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         def one(k_id):
             k, rid = k_id
             dest = os.path.join(tmp, str(k))
+            if not os.path.exists(os.path.join(repo_root, rid)):  # removed since the listing
+                return rid, None, True, "gone"
             try:
                 res = _sh(run_cmd(os.path.join(repo_root, rid), dest), cwd, env, r.timeout)
             except subprocess.TimeoutExpired:
@@ -1142,6 +1147,8 @@ def _vitest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                 # the tests) is this file's
                 if mine and (res.returncode == 0 or others_failed):
                     ok = all(t.get("status") == "passed" for t in mine)
+                elif not mine:  # it didn't run (a prefix sibling did): neither outcome nor coverage is its
+                    return rid, None, True, "gone"
             f = os.path.join(dest, "coverage-final.json")
             if not os.path.exists(f):
                 return rid, None if ok else {}, ok, res.stdout + res.stderr
@@ -1150,6 +1157,9 @@ def _vitest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
 
         failed, missing, why = 0, [], ""
         for rid, cov, ok, text in _parallel(one, list(enumerate(ids)), r.jobs, log, what="test files"):
+            if text == "gone":
+                log(f"  {rid}: not run (removed, or no report of it); its coverage is left as it was")
+                continue
             if cov is None:
                 missing.append(rid)
             else:

@@ -1917,13 +1917,15 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
     for path in changed:
         tids = file_tests.get(modules.get(path))
         deleted = source_root is not None and _read(source_root, path) is None
-        if deleted and (tids or looks_like_test_file(path)):
+        named = path in (listed.by_file if listed is not None else {})  # a stale list may still name it
+        if deleted and (tids or named or looks_like_test_file(path)):
             # a deleted test file (the graph not yet resynced, or a list naming it): nothing to run;
             # the code it ran is reported, as a resync reports a removed test
             gone.update(tids or [path])
-            for rid in tids or ():
-                sel.removed_tests.setdefault(rid, []).extend(r[0] for r in graph.ro_query(
-                    f"MATCH (:Entity {{id: $id}})-[:{COVERS}]->(f) RETURN f.id", {"id": modules[path]}).result_set)
+            ran = [r[0] for r in graph.ro_query(f"MATCH (:Entity {{id: $id}})-[:{COVERS}]->(f) RETURN f.id",
+                                                {"id": modules[path]}).result_set] if path in modules else []
+            for rid in tids or [path]:
+                sel.removed_tests.setdefault(rid, []).extend(ran)
         elif tids:
             sel.add(tids, "changed test file")
         elif listed is not None and modules.get(path) in listed.by_node:
@@ -1971,10 +1973,15 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 sel.add([t for tids in _marked(graph, project) for t in tids if t.startswith(prefixes)]
                         + _tests_in_files(graph, spans, shared, listed, project),
                         f"{path}:{outside[0][0]} is set up once for the tests of {', '.join(shared)}")
-            if outside and at_import and not covering and path not in sel.run_all and not _rows(
-                    graph, f"UNWIND $ids AS id MATCH ()-[:{COVERS}]->(f:Entity {{id: id}}) RETURN f.id LIMIT 1",
-                    [s.id for s in file_spans or ()]):
-                sel.run_all.append(path)  # constants every test module may import (see ingest_coverage)
+            if outside and at_import and not covering and path not in sel.run_all:
+                # its constants ran at import: the tests running the file's functions read them;
+                # none known, every test module may import them (see ingest_coverage)
+                users = _rows(graph, f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(f:Entity {{id: id}}) "
+                                     "RETURN DISTINCT t.test_ids", [s.id for s in file_spans or ()])
+                for (tids,) in users:
+                    sel.add(tids, f"{path}:{outside[0][0]} outside any function, read by its functions")
+                if not users:
+                    sel.run_all.append(path)
             if outside:
                 for tids in covering:
                     sel.add(tids, f"{path}:{outside[0][0]} outside any function")

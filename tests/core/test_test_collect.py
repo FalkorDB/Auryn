@@ -959,9 +959,34 @@ sys.exit(1)  # an unhandled error after the tests: the run fails, the file's tes
 
 
 def test_vitest_a_run_level_error_fails_the_file(tmp_path):
-    _write(tmp_path, {"package.json": '{"devDependencies": {"vitest": "*"}}', "fakevitest.py": _FAKE_VITEST})
+    _write(tmp_path, {"package.json": '{"devDependencies": {"vitest": "*"}}', "fakevitest.py": _FAKE_VITEST,
+                      "a.test.ts": ""})
     runner = test_collect.Runner(name="vitest", kind="vitest", root="",
                                  command=f"{sys.executable} {tmp_path / 'fakevitest.py'}")
     out = test_collect.Collected()
     test_collect._vitest(str(tmp_path), runner, out, False, lambda m: None)
     assert out.failed == ["a.test.ts"]
+
+
+
+def test_jest_an_exit_the_files_dont_explain_is_an_error(tmp_path):
+    """Every file passed but jest exited non-zero (a globalTeardown that threw): not ingested."""
+    exit_line = 'sys.exit(1 if any(t.endswith("b.test.js") for t in run) else 0)'
+    assert exit_line in _FAKE_JEST
+    _write(tmp_path, {"package.json": '{"devDependencies": {"jest": "*"}}', "src/lib.js": "a\nb\nc\n",
+                      "fakejest.py": _FAKE_JEST.replace(exit_line, "sys.exit(1)")})
+    runner = test_collect.Runner(name="jest", kind="jest", root="", command=f"{sys.executable} {tmp_path / 'fakejest.py'}")
+    runner.want, runner.subset = (lambda rid: rid == "src/c.test.js"), True
+    with pytest.raises(ValueError, match="though every test file passed"):
+        test_collect._jest(str(tmp_path), runner, test_collect.Collected(), False, lambda m: None)
+
+
+def test_vitest_a_file_gone_before_its_run_is_left_alone(tmp_path):
+    """Listed, then removed (or Vitest ran only a prefix sibling): neither outcome nor coverage."""
+    fake = _FAKE_VITEST.replace('"status": "passed"', '"status": "passed"').replace(
+        'os.path.join(root, "a.test.ts")}]))', 'os.path.join(root, "a.test.ts")}, {"file": os.path.join(root, "gone.test.ts")}]))')
+    _write(tmp_path, {"package.json": '{"devDependencies": {"vitest": "*"}}', "fakevitest.py": fake, "a.test.ts": ""})
+    runner = test_collect.Runner(name="vitest", kind="vitest", root="", command=f"{sys.executable} {tmp_path / 'fakevitest.py'}")
+    out = test_collect.Collected()
+    test_collect._vitest(str(tmp_path), runner, out, False, lambda m: None)
+    assert "gone.test.ts" not in out.coverage and "gone.test.ts" not in out.failed
