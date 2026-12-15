@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797319409593,
+  "lastUpdate": 1797323595178,
   "repoUrl": "https://github.com/FalkorDB/Auryn",
   "entries": {
     "Auryn benchmarks": [
@@ -23514,6 +23514,255 @@ window.BENCHMARK_DATA = {
           {
             "name": "Hook startup — Wall time (not gated)",
             "value": 0.246,
+            "unit": "s"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "galshubeli93@gmail.com",
+            "name": "Gal Shubeli",
+            "username": "galshubeli"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "1e6d3ba48238e1a313ba732868f13b75d3997483",
+          "message": "feat(embeddings): bring your own embedding API (auryn embedder set) (#1045)\n\n* fix(search): `search_code` embeds the query with the configured model (AURYN_EMBED_MODEL)\n\nThe MCP server built its query embedder with get_embedder() and no model id, so search_code\nalways embedded the query with the default model, while ingest, `auryn embed` and the viewer\nuse configured_model(). On a graph embedded with another model the query vector had another\ndimension: semantic search found nothing and hybrid fell back to full-text only.\n\n_cached_embedder() now calls get_embedder(configured_model()).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(search): qualify the query-embedder docstring; CHANGELOG entry\n\nThe docstring now says the query vector matches the stored ones only when the\nserver runs with the AURYN_EMBED_MODEL the graph was embedded under (Copilot\nreview). Adds the missing CHANGELOG entry.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(embeddings): hook embeds with the configured model; fastembed size is looked up\n\n- hooks/postuse_enrich.py: with AURYN_HOOK_VECTOR=1, the related-search embedder was built with\n  get_embedder() and so always used the default model, even when AURYN_EMBED_MODEL picked another\n  one for indexing. It now calls get_embedder(configured_model()), as ingest, `auryn embed`, the\n  viewer and (PR #883) search_code do.\n- core/embeddings/embedder.py: FastEmbedEmbedder gave any model outside its 6-model table 768\n  dimensions, so e.g. BAAI/bge-large-en-v1.5 (1024) built an index none of its vectors fit. The\n  size now comes from known_dim (fastembed's registry) on first use; construction stays I/O-free.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* feat(embeddings): bring your own embedding API\n\nSemantic search can use the user's own embedding API instead of the built-in local model: any\nserver that answers `POST <url>/embeddings` with `{\"model\", \"input\"}` (OpenAI, Ollama, vLLM,\nLM Studio, Hugging Face TEI, a LiteLLM proxy). Auryn ships no provider-specific code.\n\n- `auryn embedder set --url --model [--api-key-env --query-prefix --document-prefix]` makes one\n  test call (nothing is saved if it fails), reads the vector size from it, asks before code leaves\n  the machine, and saves an `[embeddings]` section in ~/.auryn/config.toml. Only the NAME of the\n  key's variable is stored. `auryn embedder show` / `reset` complete the set.\n- core/embeddings/http.py: HttpEmbedder (stdlib urllib). Failures are EmbeddingAPIError with a\n  kind: rate limits, 5xx and network errors are retried with backoff (Retry-After honoured); a\n  rejected key, quota, a missing key variable or a non-API answer stop at once; a \"too long\" text\n  is found in its batch and cut.\n- get_embedder() resolves: explicit model > AURYN_EMBED_MODEL > the config API > built-in, so the\n  CLI, ingest, the embed daemon, search_code and the hook agree. embedder_identity() lets the MCP\n  server and the daemon pick up `auryn embedder set` without a restart.\n- Each graph records the model that made its vectors (`_embed_model` on its :Project nodes).\n  embed_graph refuses to mix two models in one graph (EmbedModelMismatch); a graph embedded\n  before the record is checked by its vector index's size, and against an API embedder at all.\n- search_code names a model mismatch instead of returning nothing, and says why when the vector\n  half of a hybrid search is skipped (keyword matches only). The hook goes lexical-only on a\n  mismatch and gives an API query 3 s. The daemon drops requests a retry can't fix.\n- `auryn embedder set` / `reset` list graphs embedded with another model and offer to re-embed;\n  `auryn list` shows each graph's model.\n- docs/cli.md, README privacy note, CHANGELOG.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* test(embeddings): drop the size test the fix branch already has\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(embeddings): look up a model's size case-insensitively, as fastembed does\n\nAddress review: the static table and the registry lookup both match model\nnames case-insensitively; hook docstring says what configured_model can\npromise; single import style for the embedder module in the tests.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(embeddings): harden the BYO embedding API per review\n\n- Never follow redirects: urllib copied the Bearer header to any host a\n  3xx pointed at. A redirect is now a typed bad_response naming the target.\n- Validate the URL (http(s) + host + valid port): a malformed config falls\n  back to the built-in model, `embedder set` refuses it up front, and a\n  bad URL reaching the client is an EmbeddingAPIError, not a ValueError.\n- The graph's model identity now covers the URL path and the document\n  prefix (hashed), drops user:password@, and keeps base and /embeddings\n  URLs equal -- two vector spaces behind one host no longer pass the guard.\n- Stamp the model BEFORE the first vector write, so a run that fails part\n  way can only be finished with the same model.\n- Check compatibility on no-op runs too, so `auryn embed` under another\n  model reports the mismatch instead of a clean no-op.\n- A failed reembed_all restores the keyword-index label on every content\n  node, so keyword search survives an API failing mid-rebuild.\n- recorded_embed_models/vector_index_dim treat only \"empty key\" as no data;\n  other ResponseErrors (server timeouts) propagate instead of passing the\n  model check.\n- `embedder set` with AURYN_EMBED_MODEL set saves the API but offers no\n  re-embed (the override would keep searching with the local model);\n  `reset` says when the override is what it switches to.\n- Parse HTTP-date Retry-After; never retry before the requested time\n  (a wait over 60 s stops the run for the daemon to retry later).\n- Catch http.client.HTTPException (truncated answers) as unreachable.\n- Require response indices to be a unique 0..n-1 mapping when present.\n- Docs: unrecorded-graph caveat, override semantics, hybrid-only keyword\n  fallback, dropped requests need `auryn embed` after the fix.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(embeddings): review round 2 -- redaction, URL building, lexical recovery\n\n- Append /embeddings to the URL path and keep its query string\n  (`.../v1?api-version=2` no longer becomes `...?api-version=2/embeddings`).\n- Error messages show the URL via redact_url (no user:pass@, query values\n  masked) and replace a key the provider echoes back with ***.\n- Reject a URL holding user:password@ (urllib can't send it, and it puts a\n  secret in config.toml) and an empty --model / --url at `embedder set`.\n- `embedder set` warns (does not refuse) when a key would go to a\n  non-local http:// URL in clear text.\n- HTTP 413 counts as \"too long\" from its status alone, so the batch splits.\n- reembed_all: the drop/clear is inside the recovery scope, and the\n  keyword-index label is restored after a successful rebuild too (name-only\n  nodes such as CI workflow Files lost it).\n- search_code and the PostToolUse hook fail closed when the model check\n  itself errors: keyword results only, and the hook re-checks next call.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(embeddings): ask before the test call; refuse a key in the URL's query\n\nembedder set now shows the remote-API confirmation and the plain-http key\nwarning before its test call, which already sends a code sample and the key.\nA URL whose query names a credential (api-key=, access_token=, sig=, ...) is\nrefused: config.toml would keep it verbatim; --api-key-env is the way.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(embeddings): local endpoints bypass proxies; match credential names by word; refuse URL fragments\n\n- A local endpoint is called without an environment proxy, so code the user\n  was told stays local never leaves through one.\n- Credential query names match on whole words (author=, design= pass).\n- A #fragment is refused: never sent, and a pasted token would be saved.\n- reset without an API names the AURYN_EMBED_MODEL override.\n- Deferred re-embed hints say to reuse the connection options.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(embeddings): every loopback address is local; camelCase credential names are refused\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\nCo-authored-by: Roi Lipman <roilipman@gmail.com>",
+          "timestamp": "2026-12-15T10:30:32+02:00",
+          "tree_id": "374865cc371ffc096d7ffdd77947b3c4505254fd",
+          "url": "https://github.com/FalkorDB/Auryn/commit/1e6d3ba48238e1a313ba732868f13b75d3997483"
+        },
+        "date": 1797323593832,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Deep pass (SCIP) — DB read queries",
+            "value": 166,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB records read",
+            "value": 16334,
+            "unit": "records"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB items written",
+            "value": 717,
+            "unit": "items"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB write queries",
+            "value": 71,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — CPU instructions",
+            "value": 2387779860,
+            "unit": "instr"
+          },
+          {
+            "name": "Deep pass (SCIP) — Python peak memory",
+            "value": 3839541,
+            "unit": "bytes"
+          },
+          {
+            "name": "Deep pass (SCIP) — Wall time (not gated)",
+            "value": 1.7764,
+            "unit": "s"
+          },
+          {
+            "name": "Embeddings — DB read queries",
+            "value": 38,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — DB records read",
+            "value": 7507,
+            "unit": "records"
+          },
+          {
+            "name": "Embeddings — DB items written",
+            "value": 1075,
+            "unit": "items"
+          },
+          {
+            "name": "Embeddings — DB write queries",
+            "value": 110,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — CPU instructions",
+            "value": 339959106,
+            "unit": "instr"
+          },
+          {
+            "name": "Embeddings — Python peak memory",
+            "value": 3107180,
+            "unit": "bytes"
+          },
+          {
+            "name": "Embeddings — Wall time (not gated)",
+            "value": 0.3825,
+            "unit": "s"
+          },
+          {
+            "name": "Cold ingest — DB read queries",
+            "value": 286,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — DB records read",
+            "value": 24292,
+            "unit": "records"
+          },
+          {
+            "name": "Cold ingest — DB items written",
+            "value": 51425,
+            "unit": "items"
+          },
+          {
+            "name": "Cold ingest — DB write queries",
+            "value": 309,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — CPU instructions",
+            "value": 6749105020,
+            "unit": "instr"
+          },
+          {
+            "name": "Cold ingest — Python peak memory",
+            "value": 24725573,
+            "unit": "bytes"
+          },
+          {
+            "name": "Cold ingest — Wall time (not gated)",
+            "value": 5.0508,
+            "unit": "s"
+          },
+          {
+            "name": "Agent queries (MCP) — Answer size",
+            "value": 109205,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — DB read queries",
+            "value": 210,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — DB records read",
+            "value": 49562,
+            "unit": "records"
+          },
+          {
+            "name": "Agent queries (MCP) — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "Agent queries (MCP) — DB write queries",
+            "value": 0,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — CPU instructions",
+            "value": 537687575,
+            "unit": "instr"
+          },
+          {
+            "name": "Agent queries (MCP) — Python peak memory",
+            "value": 4216145,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — Wall time (not gated)",
+            "value": 0.6235,
+            "unit": "s"
+          },
+          {
+            "name": "One-commit resync — DB read queries",
+            "value": 195,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — DB records read",
+            "value": 28298,
+            "unit": "records"
+          },
+          {
+            "name": "One-commit resync — DB items written",
+            "value": 73,
+            "unit": "items"
+          },
+          {
+            "name": "One-commit resync — DB write queries",
+            "value": 81,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — CPU instructions",
+            "value": 1844985265,
+            "unit": "instr"
+          },
+          {
+            "name": "One-commit resync — Python peak memory",
+            "value": 3445890,
+            "unit": "bytes"
+          },
+          {
+            "name": "One-commit resync — Wall time (not gated)",
+            "value": 1.3272,
+            "unit": "s"
+          },
+          {
+            "name": "No-op resync — DB read queries",
+            "value": 31,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — DB records read",
+            "value": 65,
+            "unit": "records"
+          },
+          {
+            "name": "No-op resync — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "No-op resync — DB write queries",
+            "value": 1,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — CPU instructions",
+            "value": 797065446,
+            "unit": "instr"
+          },
+          {
+            "name": "No-op resync — Python peak memory",
+            "value": 223901,
+            "unit": "bytes"
+          },
+          {
+            "name": "No-op resync — Wall time (not gated)",
+            "value": 0.1371,
+            "unit": "s"
+          },
+          {
+            "name": "Hook startup — CPU instructions",
+            "value": 997521249,
+            "unit": "instr"
+          },
+          {
+            "name": "Hook startup — Wall time (not gated)",
+            "value": 0.2491,
             "unit": "s"
           }
         ]
