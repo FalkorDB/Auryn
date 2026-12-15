@@ -30,9 +30,11 @@ env:
     tests/ingestors/csharp/test_roslyn.py
 
 jobs:
-  # Fast signal on every push/PR: the whole workspace suite on the embedded FalkorDB backend,
-  # no Docker, no .NET. This is the bulk of the 700+ tests.
+  # The whole workspace suite on the embedded FalkorDB backend, no Docker, no .NET. Runs on every
+  # commit landing on main (and in release.yml's gate), not on pull requests.
   test:
+    # Pull requests run only the tests Auryn selects (test-impact.yml); main runs everything.
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     services:
       # The suite runs against the in-process embedded FalkorDB by default, but one test
@@ -178,6 +180,8 @@ jobs:
   # The container/SDK-backed integration tests, isolated so their slower setup can't hold up
   # the fast signal above. ubuntu-latest ships a running Docker daemon (used by testcontainers).
   integration:
+    # Pull requests run only the tests Auryn selects (test-impact.yml); main runs everything.
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
@@ -221,6 +225,8 @@ jobs:
   #
   # Deliberately NOT a required check while stabilizing; flip it to required once it's reliably green.
   windows:
+    # Pull requests run only the tests Auryn selects (test-impact.yml); main runs everything.
+    if: github.event_name != 'pull_request'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
