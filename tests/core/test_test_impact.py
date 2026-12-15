@@ -469,6 +469,31 @@ def test_code_every_test_depends_on_runs_them_all(graph, tmp_path):
     assert test_impact.select_tests(graph, {"pkg/lib.py": [(15, 15)]}).run_all == []
 
 
+def test_a_whole_suite_run_recomputes_what_runs_at_import(graph, tmp_path):
+    """A complete run sees all the code that runs at import: a function it no longer shows there
+    loses its flag (a graph recorded by an older version, or code no longer run at import). A run
+    of part of the suite keeps it, and so does a flag two runs in different orders set."""
+    root, repo = _repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE, everywhere={"pkg/lib.py": {2}}, complete=True)
+    assert test_impact.select_tests(graph, {"pkg/lib.py": [(2, 2)]}).run_all == ["pkg/lib.py"]
+    test_impact.ingest_coverage(graph, COVERAGE, everywhere={})  # part of the suite
+    assert test_impact.select_tests(graph, {"pkg/lib.py": [(2, 2)]}).run_all == ["pkg/lib.py"]
+    test_impact.ingest_coverage(graph, COVERAGE, everywhere={}, complete=True)
+    assert test_impact.select_tests(graph, {"pkg/lib.py": [(2, 2)]}).run_all == []
+    assert graph.query("MATCH (f {name: 'helper'}) RETURN f.is_test").result_set == [[None]]
+    # flagged by two runs in different orders: kept by a complete run, also after a resync
+    area, other = "pkg/tests/test_lib.py::test_area", "pkg/tests/test_other.py::test_x"
+    test_impact.mark_order_dependent(graph, {area: {"pkg/lib.py": {2}}, other: {}},
+                                     {area: {}, other: {"pkg/lib.py": {2}}})
+    (root / "pkg" / "lib.py").write_text(LIB.replace("return x + 1", "return x + 2"))
+    repo.git.add(A=True)
+    repo.index.commit("edit", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE, everywhere={}, complete=True)
+    assert test_impact.select_tests(graph, {"pkg/lib.py": [(2, 2)]}).run_all == ["pkg/lib.py"]
+
+
 def test_a_module_test_and_a_same_named_method_resolve_apart(graph, tmp_path):
     """`file::test_x` is the module-level test even when a test class in the file has a `test_x`."""
     root, repo = _repo(tmp_path)

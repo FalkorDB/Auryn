@@ -479,7 +479,19 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
     # here: the server writes one graph serially, but it needn't wait for the mapping, nor it for them.
     covered: set[str] = set()
     pairs = 0
+    # The whole suite saw all the code that runs at import: the flags it set before are recomputed,
+    # not kept. A flag stays only when two runs in different orders set it (`_order_check`), which
+    # one run cannot disprove.
+    stale = []
+    if complete and everywhere is not None:
+        keep = set(shared)
+        stale = [i for (i,) in graph.ro_query(
+            "MATCH (n:Entity) WHERE n._order_dependent = true AND n._order_check IS NULL RETURN n.id").result_set
+            if in_project(i, project) and i not in keep]
     with _Writer(graph) as writer:
+        for chunk in _chunks(stale):
+            writer.put("UNWIND $ids AS id MATCH (n:Entity {id: id}) REMOVE n._order_dependent "
+                       f"SET n.is_test = {_KEEP_IN_SNAPSHOT}", {"ids": chunk})
         for chunk in _chunks(shared):
             writer.put("UNWIND $ids AS id MATCH (n:Entity {id: id}) "
                        "SET n._order_dependent = true, n.is_test = coalesce(n.is_test, false)", {"ids": chunk})
@@ -616,7 +628,8 @@ def mark_order_dependent(graph, first: dict[str, dict[str, Iterable[int]]],
             process.append(f)
     for chunk in _chunks(process):
         _write(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) "
-                      "SET n._order_dependent = true, n.is_test = coalesce(n.is_test, false)", {"ids": chunk})
+                      "SET n._order_dependent = true, n._order_check = true, n.is_test = coalesce(n.is_test, false)",
+               {"ids": chunk})
     for chunk in _chunks([{"id": f, "files": fs} for f, fs in scope.items()]):
         _write(graph, "UNWIND $rows AS r MATCH (n:Entity {id: r.id}) "
                       "SET n._order_scope = r.files, n.is_test = coalesce(n.is_test, false)", {"rows": chunk})
@@ -630,6 +643,7 @@ class CoverageSnapshot:
     failed: set[str] = field(default_factory=set)              # tests whose last run failed
     where: dict[str, tuple[str, str]] = field(default_factory=dict)  # node id -> (file, name)
     order_dependent: set[str] = field(default_factory=set)  # see mark_order_dependent
+    order_check: set[str] = field(default_factory=set)  # the ones two runs in different orders flagged
     order_scope: dict[str, list[str]] = field(default_factory=dict)
     lost: dict[str, list[str]] = field(default_factory=dict)  # function id -> removed tests that ran it
     hashes: dict[str, int] = field(default_factory=dict)  # node id -> _body_hash
@@ -672,8 +686,10 @@ def snapshot_coverage(graph, paths: set[str] | None = None) -> CoverageSnapshot:
             snap.scope_funcs = [i for i, (p, _) in snap.where.items() if p in paths]
             snap.edges = {(t, f) for t, f in _rows(graph, _COVERS_OF, snap.scope_tests, 100)}
             snap.edges |= {(t, f) for t, f in _rows(graph, _COVERED_BY, snap.scope_funcs, 100)}
-        snap.order_dependent = {r[0] for r in graph.ro_query(
-            "MATCH (n:Entity) WHERE n._order_dependent = true RETURN n.id").result_set}
+        flagged = graph.ro_query(
+            "MATCH (n:Entity) WHERE n._order_dependent = true RETURN n.id, n._order_check").result_set
+        snap.order_dependent = {i for i, _ in flagged}
+        snap.order_check = {i for i, checked in flagged if checked}
         snap.order_scope = dict(graph.ro_query(
             "MATCH (n:Entity) WHERE n._order_scope IS NOT NULL RETURN n.id, n._order_scope").result_set)
         snap.lost = {i: list(v or []) for i, v in graph.ro_query(
@@ -755,6 +771,8 @@ def restore_coverage(graph, snap: CoverageSnapshot) -> None:
     for chunk in _chunks(flags):
         _write(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n._order_dependent IS NULL "
                       "SET n._order_dependent = true, n.is_test = coalesce(n.is_test, false)", {"ids": chunk})
+    for chunk in _chunks(sorted({remap.get(n, n) for n in snap.order_check})):
+        _write(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) SET n._order_check = true", {"ids": chunk})
     for chunk in _chunks([{"id": remap.get(n, n), "files": fs} for n, fs in snap.order_scope.items()]):
         _write(graph, "UNWIND $rows AS r MATCH (n:Entity {id: r.id}) WHERE n._order_scope IS NULL "
                       "SET n._order_scope = r.files, n.is_test = coalesce(n.is_test, false)", {"rows": chunk})
