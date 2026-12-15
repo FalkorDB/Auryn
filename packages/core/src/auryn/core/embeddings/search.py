@@ -47,19 +47,24 @@ def hybrid_search(
     *,
     return_properties: tuple[str, ...] = DEFAULT_RETURN_PROPERTIES,
     candidates: int | None = None,
+    notes: list[str] | None = None,
 ) -> list[dict]:
     """Fused lexical + vector search. Pulls `candidates` (default max(3k, 20)) from each ranker,
     fuses by RRF, returns the top `k` rows (`id`, `kind`, the projected props, and a fused
     `score`), best-first. `embedder=None` or a model that can't load -> lexical-only; a graph
-    without a full-text index yet -> vector-only. Returns [] only when both rankers are empty."""
+    without a full-text index yet -> vector-only. Returns [] only when both rankers are empty.
+    When the vector ranker fails, the reason is appended to `notes` (if given) so the caller can
+    tell the user why the results are keyword matches only."""
     n = candidates or max(3 * k, 20)
     lexical = writer.fulltext_search(query, n, return_properties=return_properties)
     vector: list[dict] = []
     if embedder is not None:
         try:
             vector = writer.knn_search(embedder.embed_query(query), n, return_properties=return_properties)
-        except Exception:  # model unavailable (offline / not installed) -> lexical-only
+        except Exception as exc:  # model unavailable (offline / not installed, API down) -> lexical-only
             logger.debug("hybrid_search: vector ranker unavailable; lexical-only", exc_info=True)
+            if notes is not None:
+                notes.append(str(exc) or type(exc).__name__)
 
     fused = rrf_fuse([[r["id"] for r in lexical], [r["id"] for r in vector]])
 

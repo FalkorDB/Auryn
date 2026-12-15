@@ -12,7 +12,7 @@ The commands fall into seven groups:
 | **Hooks** | `hooks list`, `hooks new`, `hooks enable`, `hooks disable` |
 | **Keep fresh** | `sync`, `watch` |
 | **Manage what's ingested** | `list`, `forget`, `stats` |
-| **Use the graph** | `mcp`, `view`, `embed`, `impact`, `coverage`, `tests-for` |
+| **Use the graph** | `mcp`, `view`, `embed`, `embedder set`, `embedder show`, `embedder reset`, `impact`, `coverage`, `tests-for` |
 | **Agent hooks** | `hook session-start`, `hook pre-tool-use` |
 
 **Shared FalkorDB connection options** (on the connecting commands): `--host`, `--port`,
@@ -278,11 +278,48 @@ Build vector + full-text indexes for a graph's callables/types/files — what po
 `search_code` (hybrid: lexical + semantic) tool. Idempotent (only un-embedded nodes are
 processed). `--model` overrides the local embedding model; `--reembed` rebuilds everything (after
 a model change); `--graph-name` + connection options. The local model auto-installs on first use
-(opt-out; `AURYN_AUTO_INSTALL=0`). Semantic search is local-only: Auryn disables the telemetry that
+(opt-out; `AURYN_AUTO_INSTALL=0`). Without `--model` it uses `AURYN_EMBED_MODEL`, then the
+embedding API from `auryn embedder set`, then the built-in model. It refuses to add vectors to a
+graph that another model embedded (each graph records its model); `--reembed` rebuilds it with the
+new one. A graph embedded before graphs recorded their model is checked by its vector size only, so
+after switching between two local models of the same size (`AURYN_EMBED_MODEL`) run `--reembed`
+yourself: the size can't tell which model made its vectors. With the built-in model, semantic search is local-only: Auryn disables the telemetry that
 onnxruntime and the Hugging Face hub ship on by default — it sets `ORT_DISABLE_TELEMETRY=1` and
 `HF_HUB_DISABLE_TELEMETRY=1` before the model loads and also calls onnxruntime's telemetry-disable
 API (the Windows TraceLogging path the env var doesn't cover), all automatically, no configuration
 needed. To re-enable, export `ORT_DISABLE_TELEMETRY=0` yourself.
+
+### `embedder set` / `embedder show` / `embedder reset`
+Use your own embedding API instead of the built-in local model. Any server that answers
+`POST <url>/embeddings` with `{"model", "input"}` fits: OpenAI, Ollama, vLLM, LM Studio, Hugging Face
+TEI, or a LiteLLM proxy in front of another provider.
+
+```bash
+auryn embedder set --url http://localhost:11434/v1 --model nomic-embed-text \
+  --query-prefix "search_query: " --document-prefix "search_document: "
+auryn embedder set --url https://api.openai.com/v1 --model text-embedding-3-small --api-key-env OPENAI_API_KEY
+```
+
+`set` makes one test call and saves nothing if it fails. It reads the vector size from that call
+and asks before code is sent off this machine (`--yes` skips the question; a `localhost` URL never
+asks). The setting goes in the `[embeddings]` section of `~/.auryn/config.toml`, read by every Auryn
+process: the CLI, the MCP server, the background embedder and the hooks. `--api-key-env` saves the
+*name* of the variable that holds the key, never the key; each of those processes needs the
+variable in its environment. Afterwards `set` lists graphs embedded with another model and offers
+to re-embed them (`--reembed` / `--no-reembed`). The URL, its path and `--document-prefix` are part
+of the model a graph records, so changing any of them counts as another model. `show` prints the
+current embedder; `reset` removes the API. `AURYN_EMBED_MODEL`, when set, takes precedence over the
+API in every process that sees it: `set` then saves the API but offers no re-embed, and `reset`
+switches to that local model, not the built-in one. Unset it in your Auryn processes to use the API.
+Auryn never follows a redirect from the API (it would carry the key); give the final URL. A query
+string in the URL (`?api-version=...`) is kept after `/embeddings`. `set` warns when a key would go
+to a non-local `http://` URL unencrypted, but still allows it for trusted internal networks.
+
+If the API fails at search time, a hybrid `search_code` returns keyword matches and says why; a
+semantic one returns nothing, with a hint to try `mode="lexical"`. A rejected key or a used-up
+quota makes the background embedder drop that graph's request (one log line) rather than retry;
+once the cause is fixed, run `auryn embed` (or re-ingest) to embed what was skipped. `auryn list`
+shows the model each graph was embedded with.
 
 ### `impact`
 "What will this change break?" — the blast radius of a diff. Diffs the working tree (or a git

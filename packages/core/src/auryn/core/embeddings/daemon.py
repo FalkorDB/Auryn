@@ -245,7 +245,7 @@ def _recover_inflight() -> None:
 
 
 def _drain_loop(stop: dict, lock_file=None) -> None:
-    from auryn.core.embeddings import get_embedder
+    from auryn.core.embeddings import embedder_identity, get_embedder
 
     def done() -> bool:
         if stop["flag"]:
@@ -256,14 +256,17 @@ def _drain_loop(stop: dict, lock_file=None) -> None:
         return False
 
     _recover_inflight()  # re-queue anything a prior daemon crashed on before we start draining
-    # One embedder per model id, loaded on first use and reused -- requests carry their model so a
-    # custom-model graph is embedded with its own model, not the daemon's ambient one.
-    embedders: dict[str | None, object] = {}
+    # One embedder per model, loaded on first use and reused -- requests carry their model so a
+    # custom-model graph is embedded with its own model, not the daemon's ambient one. A request
+    # with no model uses the configured embedding API (or the built-in model); keyed by what that
+    # resolves to, so an `auryn embedder set` while the daemon runs takes effect on the next request.
+    embedders: dict[object, object] = {}
 
     def embedder_for(model: str | None):
-        if model not in embedders:
-            embedders[model] = get_embedder(model)
-        return embedders[model]
+        key = embedder_identity(model)
+        if key not in embedders:
+            embedders[key] = get_embedder(model)
+        return embedders[key]
 
     attempts: dict[str, int] = {}
     client = None  # resolved lazily; cached across requests, dropped on a connection error
@@ -325,7 +328,15 @@ def _process_request(req: Path, embedder_for, client, attempts: dict[str, int]):
         logger.info("Embedded graph %r: %d embedded, %d scanned", graph_name, stats.embedded, stats.scanned)
         inflight.unlink(missing_ok=True)
         attempts.pop(graph_name, None)
-    except Exception:
+    except Exception as exc:
+        if _is_permanent(exc):
+            # Retrying can't help (a rejected key, a used-up quota, a graph embedded with another
+            # model): say why once, drop the request. The nodes stay pending; the next ingest after
+            # the user fixes the setting asks again.
+            logger.error("Not embedding graph %r: %s", graph_name, exc)
+            inflight.unlink(missing_ok=True)
+            attempts.pop(graph_name, None)
+            return client
         attempts[graph_name] = attempts.get(graph_name, 0) + 1
         n = attempts[graph_name]
         if n < _MAX_ATTEMPTS:
@@ -338,6 +349,17 @@ def _process_request(req: Path, embedder_for, client, attempts: dict[str, int]):
             attempts.pop(graph_name, None)
         client = None  # a DB error may have poisoned the client -- re-resolve next time
     return client
+
+
+def _is_permanent(exc: Exception) -> bool:
+    """A failure a retry can't fix: the embedding API refused us for good, or the graph holds
+    another model's vectors."""
+    from auryn.core.embeddings.http import EmbeddingAPIError
+    from auryn.core.embeddings.worker import EmbedModelMismatch
+
+    if isinstance(exc, EmbedModelMismatch):
+        return True
+    return isinstance(exc, EmbeddingAPIError) and not exc.retryable
 
 
 def _connect():

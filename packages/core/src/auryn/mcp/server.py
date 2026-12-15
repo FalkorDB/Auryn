@@ -45,7 +45,7 @@ from auryn.core import hooks
 from auryn.core import ingest
 from auryn.core import lifecycle
 from auryn.core import usage
-from auryn.core.embeddings import configured_model, get_embedder, hybrid_search
+from auryn.core.embeddings import configured_model, embedder_identity, get_embedder, hybrid_search
 from auryn.core.explore_profile import TOOLS_ENV
 from auryn.core.graph_client import GraphWriter
 from auryn.core.project import default_graph_name, resolve_project_root
@@ -290,15 +290,31 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         return _handle(name), name
 
     def _cached_embedder():
-        """The query embedder, loaded once per server process (the model load is expensive) and
-        reused across search_code calls. It is built from the same setting indexing reads
-        (AURYN_EMBED_MODEL, see configured_model), so the query vector matches the stored ones when
-        the server runs with the setting the graph was embedded under. A graph records no model, so
-        a server started with a different setting still embeds queries with its own model.
-        Construction is lazy (no model download until embed)."""
-        if "embedder" not in state:
+        """The query embedder, kept per server process (a local model load is expensive) and
+        reused across search_code calls. It is resolved the way indexing resolves it (see
+        get_embedder: AURYN_EMBED_MODEL, then the `[embeddings]` API in config.toml, then the
+        built-in model), and rebuilt when that setting changes -- `auryn embedder set` takes effect
+        without restarting the server. Construction is lazy (no model download until embed)."""
+        key = embedder_identity()
+        if state.get("embedder_key") != key or "embedder" not in state:
             state["embedder"] = get_embedder(configured_model())
+            state["embedder_key"] = key
         return state["embedder"]
+
+    def _model_mismatch(writer, gname: str, embedder) -> str | None:
+        """Why the graph's vectors can't be searched with `embedder`, or None when they can (see
+        worker.model_conflict). Searching anyway would return nothing useful, silently."""
+        from auryn.core.embeddings.worker import model_conflict
+
+        try:
+            conflict = model_conflict(writer, embedder)
+        except Exception as exc:  # noqa: BLE001 -- unknown model: keep keyword results, skip vectors
+            # Fail closed: a query vector from another model would fuse unrelated neighbours in.
+            return f"the graph's embedding model could not be checked ({type(exc).__name__})."
+        if not conflict:
+            return None
+        return (f"this graph {conflict}, but search uses {embedder.model_id}. Run "
+                f"`auryn embed --graph-name {gname} --reembed`, or `auryn embedder set` to match the graph.")
 
     def _result_ids(payload: Any) -> set[str]:
         """Collect the entity IDs actually returned by structured and compact views."""
@@ -597,6 +613,7 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         rp = ("name", "qualified_name", "doc", "source")
         mode = (mode or "hybrid").lower()
         lexical_hint = None
+        vector_notes: list[str] = []  # why the semantic half of a hybrid search was skipped
         try:
             if mode == "lexical":
                 search_error = None
@@ -615,14 +632,25 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
                     elif search_error is not None:
                         raise search_error
             elif mode == "semantic":
-                hits = writer.knn_search(_cached_embedder().embed_query(query), k, return_properties=rp)
+                embedder = _cached_embedder()
+                mismatch = _model_mismatch(writer, gname, embedder)
+                if mismatch:
+                    return {"graph": gname, "query": query, "mode": mode, "results": [],
+                            "hint": f"semantic search unavailable: {mismatch} Try mode='lexical', or locate()."}
+                hits = writer.knn_search(embedder.embed_query(query), k, return_properties=rp)
             else:  # hybrid (default) -- degrades to lexical/vector internally if one ranker is down
                 mode = "hybrid"
                 try:
                     embedder = _cached_embedder()
-                except Exception:  # model can't even be constructed -> lexical-only hybrid
+                except Exception as e:  # model can't even be constructed -> lexical-only hybrid
                     embedder = None
-                hits = hybrid_search(writer, embedder, query, k, return_properties=rp)
+                    vector_notes.append(str(e) or type(e).__name__)
+                if embedder is not None:
+                    mismatch = _model_mismatch(writer, gname, embedder)
+                    if mismatch:
+                        embedder = None
+                        vector_notes.append(mismatch)
+                hits = hybrid_search(writer, embedder, query, k, return_properties=rp, notes=vector_notes)
         except Exception as e:  # e.g. semantic mode with the model unavailable -> degrade, don't crash
             fallback = "Try locate()." if mode == "lexical" else "Try mode='lexical', or locate()."
             return {
@@ -638,7 +666,11 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
             for h in hits
         ]
         out = {"graph": gname, "query": query, "mode": mode, "results": results}
-        if not results:
+        if vector_notes:
+            fallback = ("Showing keyword matches only." if results
+                        else "No keyword matches either -- try other keywords, or locate() a known name.")
+            out["hint"] = f"semantic search unavailable: {vector_notes[0].rstrip('.')}. {fallback}"
+        elif not results:
             if mode == "lexical":
                 out["hint"] = lexical_hint or "no keyword matches -- try other keywords, or locate() a known name."
             else:
