@@ -263,6 +263,24 @@ def test_a_signature_that_runs_at_import_is_not_the_functions_code(tmp_path):
     everywhere: dict[str, set[int]] = {}
     assert test_impact.read_pytest_json(str(cov), str(tmp_path), everywhere=everywhere) == {test: {"pkg/lib.py": {9}}}
     assert everywhere == {"pkg/lib.py": {1, 12, 15}}
+    # a function defined inside another runs its header when that one runs: at import here
+    (tmp_path / "pkg" / "reg.py").write_text(textwrap.dedent("""\
+        def install():
+            def hook(
+                value=print("x"),
+            ):
+                return value
+            return hook
+
+
+        install()
+        """))
+    reg = tmp_path / "reg.json"
+    reg.write_text(json.dumps({"files": {str(tmp_path / "pkg/reg.py"): {"contexts": {
+        str(n): [""] for n in (1, 2, 3, 4, 6, 9)}}}}))
+    everywhere = {}
+    test_impact.read_pytest_json(str(reg), str(tmp_path), everywhere=everywhere)
+    assert everywhere == {"pkg/reg.py": {2, 3, 4, 6, 9}}  # all but install's own def line
     # without `everywhere`, what ran at import goes to every test: still not the signature
     assert test_impact.read_pytest_json(str(cov), str(tmp_path)) == {test: {"pkg/lib.py": {1, 9, 12, 15}}}
 
@@ -484,10 +502,15 @@ def test_a_whole_suite_run_recomputes_what_runs_at_import(graph, tmp_path):
     test_impact.ingest_coverage(graph, COVERAGE, everywhere={}, complete=True)
     assert test_impact.select_tests(graph, {"pkg/lib.py": [(2, 2)]}).run_all == []
     assert graph.query("MATCH (f {name: 'helper'}) RETURN f.is_test").result_set == [[None]]
+    # a flag an older version set says nothing of where it came from: kept
+    graph.query("MATCH (f {name: 'perimeter'}) SET f._order_dependent = true, f.is_test = false")
+    test_impact.ingest_coverage(graph, COVERAGE, everywhere={}, complete=True)
+    assert test_impact.select_tests(graph, {"pkg/lib.py": [(15, 15)]}).run_all == ["pkg/lib.py"]
     # flagged by two runs in different orders: kept by a complete run, also after a resync
     area, other = "pkg/tests/test_lib.py::test_area", "pkg/tests/test_other.py::test_x"
     test_impact.mark_order_dependent(graph, {area: {"pkg/lib.py": {2}}, other: {}},
                                      {area: {}, other: {"pkg/lib.py": {2}}})
+    test_impact.ingest_coverage(graph, COVERAGE, everywhere={"pkg/lib.py": {2}}, complete=True)  # and at import
     (root / "pkg" / "lib.py").write_text(LIB.replace("return x + 1", "return x + 2"))
     repo.git.add(A=True)
     repo.index.commit("edit", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))

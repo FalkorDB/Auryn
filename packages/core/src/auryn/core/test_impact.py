@@ -479,22 +479,24 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
     # here: the server writes one graph serially, but it needn't wait for the mapping, nor it for them.
     covered: set[str] = set()
     pairs = 0
-    # The whole suite saw all the code that runs at import: the flags it set before are recomputed,
-    # not kept. A flag stays only when two runs in different orders set it (`_order_check`), which
-    # one run cannot disprove.
+    # The whole suite saw all the code that runs at import: the flags it set for that before
+    # (`_import_time`) are recomputed, not kept. One that two runs in different orders also set
+    # (`_order_check`) stays: one run cannot disprove it. So does one an older version set, whose
+    # origin is not recorded.
     stale = []
     if complete and everywhere is not None:
         keep = set(shared)
         stale = [i for (i,) in graph.ro_query(
-            "MATCH (n:Entity) WHERE n._order_dependent = true AND n._order_check IS NULL RETURN n.id").result_set
+            "MATCH (n:Entity) WHERE n._import_time = true RETURN n.id").result_set
             if in_project(i, project) and i not in keep]
     with _Writer(graph) as writer:
-        for chunk in _chunks(stale):
-            writer.put("UNWIND $ids AS id MATCH (n:Entity {id: id}) REMOVE n._order_dependent "
+        for chunk in _chunks(stale):  # two runs in different orders flagged it too: the flag stays
+            writer.put("UNWIND $ids AS id MATCH (n:Entity {id: id}) REMOVE n._import_time "
+                       "WITH n WHERE n._order_check IS NULL REMOVE n._order_dependent "
                        f"SET n.is_test = {_KEEP_IN_SNAPSHOT}", {"ids": chunk})
         for chunk in _chunks(shared):
-            writer.put("UNWIND $ids AS id MATCH (n:Entity {id: id}) "
-                       "SET n._order_dependent = true, n.is_test = coalesce(n.is_test, false)", {"ids": chunk})
+            writer.put("UNWIND $ids AS id MATCH (n:Entity {id: id}) SET n._order_dependent = true, "
+                       "n._import_time = true, n.is_test = coalesce(n.is_test, false)", {"ids": chunk})
         for chunk in _chunks(rows):
             writer.put("UNWIND $rows AS r MATCH (t:Entity {id: r.id}) "
                        "SET t.is_test = true, t.test_ids = r.test_ids, t.last_failed = r.failed", {"rows": chunk})
@@ -644,6 +646,7 @@ class CoverageSnapshot:
     where: dict[str, tuple[str, str]] = field(default_factory=dict)  # node id -> (file, name)
     order_dependent: set[str] = field(default_factory=set)  # see mark_order_dependent
     order_check: set[str] = field(default_factory=set)  # the ones two runs in different orders flagged
+    import_time: set[str] = field(default_factory=set)  # the ones a coverage run saw run at import
     order_scope: dict[str, list[str]] = field(default_factory=dict)
     lost: dict[str, list[str]] = field(default_factory=dict)  # function id -> removed tests that ran it
     hashes: dict[str, int] = field(default_factory=dict)  # node id -> _body_hash
@@ -686,10 +689,11 @@ def snapshot_coverage(graph, paths: set[str] | None = None) -> CoverageSnapshot:
             snap.scope_funcs = [i for i, (p, _) in snap.where.items() if p in paths]
             snap.edges = {(t, f) for t, f in _rows(graph, _COVERS_OF, snap.scope_tests, 100)}
             snap.edges |= {(t, f) for t, f in _rows(graph, _COVERED_BY, snap.scope_funcs, 100)}
-        flagged = graph.ro_query(
-            "MATCH (n:Entity) WHERE n._order_dependent = true RETURN n.id, n._order_check").result_set
-        snap.order_dependent = {i for i, _ in flagged}
-        snap.order_check = {i for i, checked in flagged if checked}
+        flagged = graph.ro_query("MATCH (n:Entity) WHERE n._order_dependent = true "
+                                 "RETURN n.id, n._order_check, n._import_time").result_set
+        snap.order_dependent = {i for i, _, _ in flagged}
+        snap.order_check = {i for i, checked, _ in flagged if checked}
+        snap.import_time = {i for i, _, imported in flagged if imported}
         snap.order_scope = dict(graph.ro_query(
             "MATCH (n:Entity) WHERE n._order_scope IS NOT NULL RETURN n.id, n._order_scope").result_set)
         snap.lost = {i: list(v or []) for i, v in graph.ro_query(
@@ -767,12 +771,13 @@ def restore_coverage(graph, snap: CoverageSnapshot) -> None:
     else:  # the same two reads as the snapshot, on the rebuilt ids: by node, not one read per edge
         now = {(t, f) for t, f in _rows(graph, _COVERS_OF, sorted({remap.get(t, t) for t in snap.scope_tests}), 100)}
         now |= {(t, f) for t, f in _rows(graph, _COVERED_BY, sorted({remap.get(f, f) for f in snap.scope_funcs}), 100)}
-    flags = sorted({remap.get(n, n) for n in snap.order_dependent})
+    # a flag and where it came from, in one write: a flag without its origin is kept for good
+    flags = [{"id": remap.get(n, n), "check": True if n in snap.order_check else None,
+              "imported": True if n in snap.import_time else None} for n in sorted(snap.order_dependent)]
     for chunk in _chunks(flags):
-        _write(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n._order_dependent IS NULL "
-                      "SET n._order_dependent = true, n.is_test = coalesce(n.is_test, false)", {"ids": chunk})
-    for chunk in _chunks(sorted({remap.get(n, n) for n in snap.order_check})):
-        _write(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) SET n._order_check = true", {"ids": chunk})
+        _write(graph, "UNWIND $rows AS r MATCH (n:Entity {id: r.id}) WHERE n._order_dependent IS NULL "
+                      "SET n._order_dependent = true, n._order_check = r.check, n._import_time = r.imported, "
+                      "n.is_test = coalesce(n.is_test, false)", {"rows": chunk})
     for chunk in _chunks([{"id": remap.get(n, n), "files": fs} for n, fs in snap.order_scope.items()]):
         _write(graph, "UNWIND $rows AS r MATCH (n:Entity {id: r.id}) WHERE n._order_scope IS NULL "
                       "SET n._order_scope = r.files, n.is_test = coalesce(n.is_test, false)", {"rows": chunk})
@@ -1650,7 +1655,7 @@ _HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 
 def _python_header_lines(text: str | None) -> set[int]:
-    """Lines of a Python file's function headers: decorators, the `def` line and the rest of a
+    """Lines of the headers of a Python file's module- and class-level functions: decorators, the `def` line and the rest of a
     signature spread over several lines, up to the line its body starts on. Python runs them where
     the function is defined (the default values, the annotations, the decorators), not when it is
     called. A one-line function's body is on its `def` line, which is not counted."""
@@ -1663,10 +1668,19 @@ def _python_header_lines(text: str | None) -> set[int]:
     except (SyntaxError, ValueError):
         return set()
     out: set[int] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.body:
+    # Functions of a module or a class body only: those run at import. A function defined inside
+    # another runs its header when that one is called -- at import, if it is called then.
+    todo = list(tree.body)
+    while todo:
+        node = todo.pop()
+        if isinstance(node, ast.ClassDef):
+            todo += node.body
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.body:
             first = min([node.lineno] + [d.lineno for d in node.decorator_list])
             out.update(range(first, node.body[0].lineno))
+        elif isinstance(node, (ast.If, ast.Try, ast.With, ast.For, ast.While)):  # a def under `if TYPE_CHECKING:` etc.
+            todo += [n for field in ("body", "orelse", "finalbody") for n in getattr(node, field, [])]
+            todo += [n for h in getattr(node, "handlers", []) for n in h.body]
     return out
 
 
