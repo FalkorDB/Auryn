@@ -1673,14 +1673,17 @@ def _python_header_lines(text: str | None) -> set[int]:
     todo = list(tree.body)
     while todo:
         node = todo.pop()
-        if isinstance(node, ast.ClassDef):
-            todo += node.body
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.body:
-            first = min([node.lineno] + [d.lineno for d in node.decorator_list])
-            out.update(range(first, node.body[0].lineno))
-        elif isinstance(node, (ast.If, ast.Try, ast.With, ast.For, ast.While)):  # a def under `if TYPE_CHECKING:` etc.
-            todo += [n for field in ("body", "orelse", "finalbody") for n in getattr(node, field, [])]
-            todo += [n for h in getattr(node, "handlers", []) for n in h.body]
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.body:
+                first = min([node.lineno] + [d.lineno for d in node.decorator_list])
+                out.update(range(first, node.body[0].lineno))
+            continue
+        # a class body, and a block at module or class level (`if TYPE_CHECKING:`, try, match, ...)
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.stmt):
+                todo.append(child)
+            elif isinstance(child, (ast.excepthandler, ast.match_case)):
+                todo += child.body
     return out
 
 

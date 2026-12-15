@@ -252,17 +252,25 @@ def test_a_signature_that_runs_at_import_is_not_the_functions_code(tmp_path):
 
 
         DEFAULT = setup()
+
+        match DEFAULT:
+            case 1:
+                def picked(
+                    x=1,
+                ):
+                    return x
         """))
     cov = tmp_path / "cov.json"
     test = "pkg/tests/test_lib.py::test_area"
     # at import: line 1, the decorator, the def and its signature (4-8), a one-line function's def
-    # (12, its body too) and the module-level call (15); the test runs the body (9)
-    ran = {str(n): [""] for n in (1, 4, 5, 6, 7, 8, 12, 15)}
+    # (12, its body too), the module-level call (15) and a match picking a def (17-21); the test runs
+    # the body (9)
+    ran = {str(n): [""] for n in (1, 4, 5, 6, 7, 8, 12, 15, 17, 18, 19, 20, 21)}
     ran["9"] = [f"{test}|run"]
     cov.write_text(json.dumps({"files": {str(tmp_path / "pkg/lib.py"): {"contexts": ran}}}))
     everywhere: dict[str, set[int]] = {}
     assert test_impact.read_pytest_json(str(cov), str(tmp_path), everywhere=everywhere) == {test: {"pkg/lib.py": {9}}}
-    assert everywhere == {"pkg/lib.py": {1, 12, 15}}
+    assert everywhere == {"pkg/lib.py": {1, 12, 15, 17, 18}}  # a def under `match` too
     # a function defined inside another runs its header when that one runs: at import here
     (tmp_path / "pkg" / "reg.py").write_text(textwrap.dedent("""\
         def install():
@@ -282,7 +290,7 @@ def test_a_signature_that_runs_at_import_is_not_the_functions_code(tmp_path):
     test_impact.read_pytest_json(str(reg), str(tmp_path), everywhere=everywhere)
     assert everywhere == {"pkg/reg.py": {2, 3, 4, 6, 9}}  # all but install's own def line
     # without `everywhere`, what ran at import goes to every test: still not the signature
-    assert test_impact.read_pytest_json(str(cov), str(tmp_path)) == {test: {"pkg/lib.py": {1, 9, 12, 15}}}
+    assert test_impact.read_pytest_json(str(cov), str(tmp_path)) == {test: {"pkg/lib.py": {1, 9, 12, 15, 17, 18}}}
 
 
 GO_LIB = "package m\n\nfunc Helper(x int) int {\n\treturn x + 1\n}\n\nfunc Area(w, h int) int {\n\treturn Helper(w) * h\n}\n"
