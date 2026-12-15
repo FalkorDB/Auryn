@@ -192,6 +192,7 @@ def _pnpm(text: str) -> LockGraph | None:
         if v.startswith("link:"):  # another workspace
             return _ws(posixpath.join(here or "", v[5:]))
         v = v[4:] if v.startswith("npm:") else v
+        v = v.lstrip("/")  # v6-v8 write an alias as `/is-odd@3.0.1`, as they key packages
         if "@" in v.split("(")[0].lstrip("@"):  # an alias: `colour: chalk@5.0.0`
             return "pkg:" + v
         return f"pkg:{name}@{v}"

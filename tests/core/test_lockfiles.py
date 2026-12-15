@@ -284,3 +284,12 @@ def test_pnpm_two_aliases_swapping_their_pins():
 def test_pnpm_syntax_the_scanner_doesnt_follow_cant_tell():
     assert lockfiles.affected_workspaces("pnpm-lock.yaml", PNPM, PNPM + "\nextra: [\n") is None
     assert lockfiles.affected_workspaces("pnpm-lock.yaml", PNPM, PNPM + "\nextra: [a, b]\n") == set()
+
+
+def test_pnpm_v6_aliases_with_a_leading_slash():
+    v6 = ("lockfileVersion: '6.0'\n\nimporters:\n\n  .:\n    dependencies:\n      jest:\n        specifier: ^30\n        version: 30.0.0\n\n"
+          "  packages/a:\n    dependencies:\n      odd:\n        specifier: npm:is-odd@^3\n        version: /is-odd@3.0.1\n\n"
+          "packages:\n\n  /is-odd@3.0.1:\n    resolution: {integrity: sha512-aaa}\n    dependencies:\n      is-number: 6.0.0\n\n"
+          "  /is-number@6.0.0:\n    resolution: {integrity: sha512-bbb}\n\n  /jest@30.0.0:\n    resolution: {integrity: sha512-ccc}\n")
+    new = v6.replace("sha512-bbb", "sha512-bbb2")
+    assert lockfiles.affected_workspaces("pnpm-lock.yaml", v6, new) == {"packages/a"}
