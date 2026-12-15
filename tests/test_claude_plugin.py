@@ -12,6 +12,7 @@ import importlib.util
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -129,21 +130,28 @@ def _plugin_server(monkeypatch, tmp_path):
 
 
 @pytest.mark.skipif(os.name != "posix", reason="the plugin copies its environment on POSIX only")
-def test_server_environment_outlives_uv_isolated_environment(monkeypatch, tmp_path):
+@pytest.mark.parametrize("source_name", ["uv-isolated", "uv isolated"])
+def test_server_environment_outlives_uv_isolated_environment(monkeypatch, tmp_path, source_name):
     # uv deletes its --isolated environment when the server exits, but the save watcher and the
     # resyncs it starts run `sys.executable` later, so the server must run from a durable copy.
-    source = tmp_path / "uv-isolated"
+    source = tmp_path / source_name
     subprocess.run([sys.executable, "-m", "venv", "--without-pip", source], check=True)
     script = source / "bin" / "tool"
-    script.write_text(f"#!{source}/bin/python\nimport sys\nprint(sys.prefix)\n")
+    python = str(source / "bin" / "python")
+    shebang = (f"#!/bin/sh\n'''exec' {shlex.quote(python)} \"$0\" \"$@\"\n' '''\n"
+               if " " in python else f"#!{python}\n")
+    script_text = shebang + "import sys\nprint(sys.prefix)\n"
+    script.write_text(script_text)
     script.chmod(0o755)
     server = _plugin_server(monkeypatch, tmp_path)
+    home = tmp_path / "auryn's \\user home"
+    monkeypatch.setenv("AURYN_HOME", str(home))
     monkeypatch.setattr(sys, "prefix", str(source))
 
     durable = server.durable_env()
 
-    assert durable.parent == tmp_path / "home" / "plugin-envs"
-    assert script.read_text().startswith(f"#!{source}/bin/python")
+    assert durable.parent == home / "plugin-envs"
+    assert script.read_text() == script_text
     assert server.durable_env() == durable
     assert [p.name for p in durable.parent.iterdir()] == [durable.name]
     shutil.rmtree(source)
@@ -157,11 +165,12 @@ def test_server_environment_outlives_uv_isolated_environment(monkeypatch, tmp_pa
 
 
 @pytest.mark.skipif(os.name != "posix", reason="the plugin copies its environment on POSIX only")
-def test_server_does_not_reuse_legacy_cache_linked_environment(monkeypatch, tmp_path):
+@pytest.mark.parametrize("legacy_layout", [b"", b"hardlink-v1\0"])
+def test_server_does_not_reuse_legacy_environment(monkeypatch, tmp_path, legacy_layout):
     source = tmp_path / "uv-isolated"
     subprocess.run([sys.executable, "-m", "venv", "--without-pip", source], check=True)
     cfg = (source / "pyvenv.cfg").read_bytes()
-    legacy_key = hashlib.sha256((PLUGIN / "uv.lock").read_bytes() + cfg).hexdigest()[:16]
+    legacy_key = hashlib.sha256(legacy_layout + (PLUGIN / "uv.lock").read_bytes() + cfg).hexdigest()[:16]
     legacy = tmp_path / "home" / "plugin-envs" / legacy_key
     legacy.mkdir(parents=True)
     (legacy / "pyvenv.cfg").write_bytes(cfg)

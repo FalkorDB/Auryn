@@ -10,6 +10,7 @@ plugin update gets a new copy and a running process never sees its environment c
 
 import hashlib
 import os
+import shlex
 import shutil
 import sys
 import tempfile
@@ -25,8 +26,8 @@ def _envs_root() -> Path:
 
 
 def _env_key(prefix: Path) -> str:
-    # Skip old copies that could contain symlinks into uv's cache.
-    digest = hashlib.sha256(b"hardlink-v1\0")
+    # Skip copies made before cache-safe links or quoted console scripts.
+    digest = hashlib.sha256(b"hardlink-v2\0")
     digest.update((PLUGIN / "uv.lock").read_bytes())
     digest.update((prefix / "pyvenv.cfg").read_bytes())  # the base interpreter and its version
     return digest.hexdigest()[:16]
@@ -39,18 +40,36 @@ def _link_or_copy(src: str, dst: str) -> None:
         shutil.copy2(src, dst)
 
 
+def _shell_shebang(quoted_python: bytes) -> bytes:
+    return b"#!/bin/sh\n'''exec' " + quoted_python + b" \"$0\" \"$@\"\n' '''\n"
+
+
 def _retarget_scripts(env: Path, old: Path, new: Path) -> None:
     """Console scripts and activate files in `env` name the environment's path `old`; point them
     at `new`. Each is rewritten as a new file, so the hard-linked original is left as it was."""
     old_bytes, new_bytes = os.fsencode(old), os.fsencode(new)
+    old_python = os.fsencode(old / "bin" / "python")
+    # uv emits either a direct shebang or a single-quoted shell trampoline.
+    old_shebangs = b"#!" + old_python + b"\n", _shell_shebang(
+        b"'" + old_python.replace(b"'", b"'\"'\"'") + b"'",
+    )
+    quoted = os.fsencode(shlex.quote(str(new / "bin" / "python")))
+    # Escape literal backslashes in both the shell command and Python's triple-quoted block.
+    new_shebang = _shell_shebang(quoted.replace(b"\\", b"'\\\\'"))
     for script in (env / "bin").iterdir():
         if script.is_symlink() or not script.is_file():
             continue
         content = script.read_bytes()
-        if old_bytes in content:
+        for shebang in old_shebangs:
+            if content.startswith(shebang):
+                updated = new_shebang + content[len(shebang):]
+                break
+        else:
+            updated = content.replace(old_bytes, new_bytes)
+        if updated != content:
             mode = script.stat().st_mode
             script.unlink()
-            script.write_bytes(content.replace(old_bytes, new_bytes))
+            script.write_bytes(updated)
             script.chmod(mode)
 
 
