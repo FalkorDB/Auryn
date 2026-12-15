@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import http.client
+import ipaddress
 import json
 import logging
 import os
@@ -66,7 +67,12 @@ class EmbeddingAPIError(RuntimeError):
 def is_local_url(url: str) -> bool:
     """True when the API runs on this machine, so the code it embeds never leaves it."""
     host = (urlsplit(url).hostname or "").lower()
-    return host in _LOCAL_HOSTS or host.endswith(".localhost")
+    if host in _LOCAL_HOSTS or host.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback  # all of 127.0.0.0/8, and ::1 however it is written
+    except ValueError:
+        return False
 
 
 def endpoint_host(url: str) -> str:

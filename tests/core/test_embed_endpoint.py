@@ -709,14 +709,15 @@ def test_set_refuses_a_url_whose_query_holds_a_credential(no_graphs, query):
     assert load_config().embed_endpoint is None
 
 
-@pytest.mark.parametrize("query", ["api-version=2024-02-01", "author=team", "design=v2", "monkey=1"])
+@pytest.mark.parametrize("query", ["api-version=2024-02-01", "author=team", "design=v2", "monkey=1", "authorName=x"])
 def test_a_harmless_query_is_kept(query):
     from auryn.core.app_config import endpoint_url_problem
 
     assert endpoint_url_problem(f"https://x.openai.azure.com/openai/deployments/d?{query}") is None
 
 
-@pytest.mark.parametrize("query", ["apikey=1", "X-Amz-Signature=1", "client_secret=1", "password=1"])
+@pytest.mark.parametrize("query", ["apikey=1", "X-Amz-Signature=1", "client_secret=1", "password=1",
+                                   "accessToken=1", "clientSecret=1", "authToken=1", "accesstoken=1", "subscriptionKey=1"])
 def test_more_credential_query_names_are_refused(query):
     from auryn.core.app_config import endpoint_url_problem
 
@@ -747,3 +748,10 @@ def test_reset_without_an_api_names_the_override(no_graphs, monkeypatch):
     result = _cli("reset")
     assert result.exit_code == 0 and "BAAI/bge-small-en-v1.5" in result.output
     assert "built-in" not in result.output
+
+
+@pytest.mark.parametrize("url", ["http://127.0.0.2:8080/v1", "http://[0:0:0:0:0:0:0:1]:8080/v1", "http://[::1]/v1"])
+def test_every_loopback_address_is_local(url):
+    from auryn.core.embeddings.http import is_local_url
+
+    assert is_local_url(url)

@@ -83,9 +83,15 @@ _SECRET_QUERY_WORDS = frozenset({"key", "apikey", "token", "secret", "password",
                                  "authorization", "sig", "signature", "credential", "credentials"})
 
 
+# All-lowercase compounds (accesstoken, clientsecret) carry no word break; match their endings.
+_COMPOUND_SECRET_ENDINGS = ("apikey", "token", "secret", "password", "passwd", "signature", "credential", "credentials")
+
+
 def _is_secret_query_key(name: str) -> bool:
-    words = re.split(r"[^a-z0-9]+", name.lower())
-    return any(w in _SECRET_QUERY_WORDS for w in words) or name.lower().replace("-", "").replace("_", "") in _SECRET_QUERY_WORDS
+    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", name)  # accessToken -> access Token
+    words = re.split(r"[^a-z0-9]+", spaced.lower())
+    joined = re.sub(r"[^a-z0-9]", "", name.lower())  # apikey, accesstoken, clientsecret
+    return any(w in _SECRET_QUERY_WORDS for w in words) or any(joined.endswith(w) for w in _COMPOUND_SECRET_ENDINGS)
 
 
 def endpoint_url_problem(url: str) -> str | None:
