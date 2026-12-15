@@ -361,6 +361,7 @@ def _emit_field(owner_id: str, owner_label: str, f) -> Iterator[GraphNode | Grap
     yield GraphNode("Field", {"id": fid}, {
         "name": f.name, "type": f.type, "accessibility": f.accessibility,
         "is_mutable": f.is_mutable, "annotations": [a.name for a in f.annotations],
+        "line_start": f.line_start, "line_end": f.line_end,
     })
     yield GraphEdge("HAS_FIELD", owner_label, {"id": owner_id}, "Field", {"id": fid})
 

@@ -1,8 +1,9 @@
 """Unit tests for the project-wide Go resolution pass (no FalkorDB): RawFile list -> graph
 nodes/edges. Exercises the FLAT package tier (no HAS_SUBPACKAGE), method attachment to the
 receiver type, EMBEDS (struct + interface embedding), DEPENDS_ON (param/return, field, cross-
-package qualified, construction), CALLS resolution (bare same-package func, receiver/param-typed
-method, package-qualified cross-package func), and the deliberate absence of IMPLEMENTS."""
+package qualified, construction), CALLS resolution (bare same-package func, receiver/param/
+package-var-typed method, package-qualified cross-package func), and the deliberate absence of
+IMPLEMENTS."""
 
 from __future__ import annotations
 
@@ -136,6 +137,136 @@ def test_call_on_param_typed_interface():
     assert ("model.func.Use(Repository)", "model.interface.Repository.method.Size()") in calls
 
 
+def test_call_on_package_var_typed_receiver():
+    nodes, edges = _resolve({
+        "bus/bus.go": (
+            "package bus\n"
+            'import (\n"net/http"\nnats "github.com/nats-io/nats.go"\n)\n'
+            "type Cache interface { Put(k string) }\n"
+            "var nc *nats.Conn\n"
+            "var (\nclient *http.Client\ncache Cache\n)\n"
+            'func Send() { nc.Publish("orders", nil); client.Do(nil); cache.Put("k") }\n'
+        ),
+    })
+    calls = _edges(edges, "CALLS")
+    nats_publish = "extern://go/github.com/nats-io/nats.go.Conn.Publish"
+    assert calls[("bus.func.Send()", nats_publish)] == {"resolution": "external", "lines": [12]}
+    assert _node_by_id(nodes, nats_publish).properties["origin"] == "external"
+    assert _node_by_id(nodes, "extern://go/net/http.Client.Do").properties["origin"] == "stdlib"
+    assert calls[("bus.func.Send()", "bus.interface.Cache.method.Put(string)")] == {"resolution": "name", "lines": [12]}
+
+
+def test_param_shadows_a_package_var():
+    _, edges = _resolve({
+        "bus/bus.go": (
+            "package bus\n"
+            'import (\n"net/http"\n"sync"\n)\n'
+            "var c *http.Client\n"
+            "func Send(c *sync.Mutex) { c.Lock() }\n"
+        ),
+    })
+    assert {t for (_f, t) in _edges(edges, "CALLS")} == {"extern://go/sync.Mutex.Lock"}
+
+
+def test_pointer_package_var_reaches_the_project_method():
+    # Copilot/CodeRabbit #821: `var store *Store` and an imported `var remote *model.Store` both
+    # resolve to the project method (the `*` is stripped before the project-type lookup).
+    _, edges = _resolve({
+        "model/store.go": "package model\ntype Store struct {}\nfunc (s *Store) Put(k string) {}\n",
+        "bus/bus.go": (
+            "package bus\n"
+            'import "model"\n'
+            "type Store struct {}\n"
+            "func (s *Store) Put(k string) {}\n"
+            "var store *Store\n"
+            "var remote *model.Store\n"
+            'func Send() { store.Put("k"); remote.Put("k") }\n'
+        ),
+    })
+    calls = _edges(edges, "CALLS")
+    assert {t for (f, t) in calls if f == "bus.func.Send()"} == {
+        "bus.struct.Store.method.Put(string)", "model.struct.Store.method.Put(string)"}
+
+
+def test_a_local_binding_shadows_a_package_var():
+    # Copilot #821: an untyped local, a named result and a nested func-literal param named like a
+    # package var are NOT that var -- their calls get no edge rather than `net/http.Client.Lock`.
+    _, edges = _resolve({
+        "bus/bus.go": (
+            "package bus\n"
+            'import "net/http"\n'
+            "var c *http.Client\n"
+            "func mk() int { return 0 }\n"
+            "func Local() { c := mk(); c.Lock() }\n"
+            "func Named() (c int) { c.Lock(); return }\n"
+            "func Nested() { f := func(c int) { c.Lock() }; f(1) }\n"
+            "func Uses() { c.Do(nil) }\n"
+        ),
+    })
+    calls = _edges(edges, "CALLS")
+    assert not any(t.endswith(".Lock") for (_f, t) in calls)
+    assert ("bus.func.Uses()", "extern://go/net/http.Client.Do") in calls
+
+
+def test_a_local_type_shadows_a_package_var():
+    # Copilot/CodeRabbit #821: a local `type c = ...` names a type, not the package var `c`, so
+    # `c.Lock(...)` (a method expression) must not resolve through `var c *sync.Mutex`.
+    _, edges = _resolve({
+        "bus/bus.go": (
+            "package bus\n"
+            'import "sync"\n'
+            "var c *sync.Mutex\n"
+            "type Other struct{}\n"
+            "func (Other) Lock() {}\n"
+            "func Run() { type c = Other; c.Lock(c{}) }\n"
+            "func Uses() { c.Unlock() }\n"
+        ),
+    })
+    calls = _edges(edges, "CALLS")
+    assert not any(t == "extern://go/sync.Mutex.Lock" for (_f, t) in calls)
+    assert ("bus.func.Uses()", "extern://go/sync.Mutex.Unlock") in calls
+
+
+def test_a_type_parameter_shadows_a_package_var():
+    # Copilot/CodeRabbit #821: in `func Run[c interface{ Lock() }](v c)`, `c` names the type parameter.
+    _, edges = _resolve({
+        "bus/bus.go": (
+            "package bus\n"
+            'import "sync"\n'
+            "var c *sync.Mutex\n"
+            "func Run[c interface{ Lock() }](v c) { c.Lock(v) }\n"
+            "func Uses() { c.Unlock() }\n"
+        ),
+    })
+    calls = _edges(edges, "CALLS")
+    assert not any(t == "extern://go/sync.Mutex.Lock" for (_f, t) in calls)
+    assert ("bus.func.Uses()", "extern://go/sync.Mutex.Unlock") in calls
+
+
+def test_a_package_var_beats_a_same_named_field():
+    # Copilot #821: a bare `mu` in a method is the package var; Go has no implicit field access.
+    _, edges = _resolve({
+        "bus/bus.go": (
+            "package bus\n"
+            'import "sync"\n'
+            "var mu *sync.Mutex\n"
+            "type Worker struct { mu *sync.RWMutex }\n"
+            "func (w *Worker) Run() { mu.Lock() }\n"
+        ),
+    })
+    assert {t for (_f, t) in _edges(edges, "CALLS")} == {"extern://go/sync.Mutex.Lock"}
+
+
+def test_package_var_of_a_sibling_file_is_not_used():
+    # Only the func's own file types its package vars: an incremental resync re-parses just the
+    # files it re-emits, so a var from an untouched sibling file would resolve differently there.
+    _, edges = _resolve({
+        "bus/lock.go": 'package bus\nimport "sync"\nvar mu *sync.Mutex\n',
+        "bus/send.go": 'package bus\nimport "sync"\nfunc Send(wg *sync.WaitGroup) { mu.Lock(); wg.Done() }\n',
+    })
+    assert {t for (_f, t) in _edges(edges, "CALLS")} == {"extern://go/sync.WaitGroup.Done"}
+
+
 def test_no_implements_edge_emitted():
     _, edges = _resolve({
         "model/repo.go": "package model\ntype Repository interface { Put(v string) error }",
@@ -203,6 +334,166 @@ def test_external_method_call_via_typed_param():
     assert ph.properties["origin"] == "stdlib"
     calls = _edges(edges, "CALLS")
     assert calls[("app.func.Use(io.Reader)", eid)] == {"resolution": "external", "lines": [3]}
+
+
+def _call_targets(edges, caller):
+    return {t for (f, t) in _edges(edges, "CALLS") if f == caller}
+
+
+def test_non_aliased_import_binds_the_package_name():
+    # Regression: a non-aliased import was keyed only by its LAST path segment, but Go code writes the
+    # package name, so `chi.NewRouter()` under `import "github.com/go-chi/chi/v5"` (keyed `v5`) got no
+    # placeholder. Same for every major-versioned module, a gopkg.in `.vN` path, and a `nats.go` /
+    # `go-redis` style repo name. The placeholder stays keyed by the FULL import path (ADR 0004).
+    nodes, edges = _resolve({
+        "app/main.go": (
+            "package app\n"
+            "import (\n"
+            '\t"github.com/go-chi/chi/v5"\n'
+            '\t"github.com/nats-io/nats.go"\n'
+            '\t"github.com/redis/go-redis/v9"\n'
+            '\t"gopkg.in/yaml.v3"\n'
+            ")\n"
+            "func Run() {\n"
+            "\tchi.NewRouter()\n"
+            '\tnats.Connect("nats://bus:4222")\n'
+            "\tredis.NewClient(nil)\n"
+            "\tyaml.Unmarshal(nil, nil)\n"
+            "}\n"
+        ),
+    })
+    expected = {
+        "extern://go/github.com/go-chi/chi/v5.NewRouter",
+        "extern://go/github.com/nats-io/nats.go.Connect",
+        "extern://go/github.com/redis/go-redis/v9.NewClient",
+        "extern://go/gopkg.in/yaml.v3.Unmarshal",
+    }
+    assert _call_targets(edges, "app.func.Run()") == expected
+    for eid in expected:
+        ph = _node_by_id(nodes, eid)
+        assert ph.properties["origin"] == "external" and ph.properties["linkage_key"] == eid
+
+
+def test_versioned_import_types_a_method_call():
+    # The same binding names the type of a param, so a method call on it gets a Method placeholder.
+    nodes, edges = _resolve({
+        "app/db.go": (
+            "package app\n"
+            'import "github.com/jackc/pgx/v5"\n'
+            "func Ping(conn *pgx.Conn) { conn.Ping(nil) }\n"
+        ),
+    })
+    eid = "extern://go/github.com/jackc/pgx/v5.Conn.Ping"
+    assert _node_by_id(nodes, eid).label == "Method"
+    assert _call_targets(edges, "app.func.Ping(*pgx.Conn)") == {eid}
+
+
+def test_assumed_package_name_never_displaces_a_stronger_key():
+    # The assumed name is a guess (only the imported package's own clause is authoritative):
+    # `k8s.io/apimachinery/pkg/apis/meta/v1` declares `package v1`, so its last segment stays bound;
+    # the exact last segment of `.../api/meta` keeps `meta` over the `meta` guessed for `.../meta/v1`;
+    # an aliased import binds its alias only, and two imports guessing the same name bind neither.
+    _, edges = _resolve({
+        "app/main.go": (
+            "package app\n"
+            "import (\n"
+            '\t"k8s.io/apimachinery/pkg/api/meta"\n'
+            '\t"k8s.io/apimachinery/pkg/apis/meta/v1"\n'
+            '\trouter "github.com/go-chi/chi/v5"\n'
+            '\t"github.com/go-redis/redis/v8"\n'
+            '\t"github.com/redis/go-redis/v9"\n'
+            ")\n"
+            "func Run() {\n"
+            "\tv1.Now()\n"
+            "\tmeta.Accessor(nil)\n"
+            "\trouter.NewRouter()\n"
+            "\tchi.NewMux()\n"
+            "\tredis.NewClient(nil)\n"
+            "}\n"
+        ),
+    })
+    assert _call_targets(edges, "app.func.Run()") == {
+        "extern://go/k8s.io/apimachinery/pkg/apis/meta/v1.Now",
+        "extern://go/k8s.io/apimachinery/pkg/api/meta.Accessor",
+        "extern://go/github.com/go-chi/chi/v5.NewRouter",
+    }
+
+
+def test_incremental_resolution_binds_the_same_package_name():
+    # resolve_incremental re-parses only the emit file and seeds the rest from the graph, which carries
+    # no import data (read_go_index), so the binding comes from the emit file alone and must name the
+    # same placeholder the full pass does.
+    files = {
+        "model/store.go": "package model\nfunc New() int { return 0 }\n",
+        "app/main.go": (
+            "package app\n"
+            "import (\n"
+            '\t"model"\n'
+            '\t"github.com/go-chi/chi/v5"\n'
+            ")\n"
+            "func Run() { chi.NewRouter(); model.New() }\n"
+        ),
+    }
+    raws = {path: parse_source(src.encode(), path) for path, src in files.items()}
+    nodes, full = _resolve(files)
+    new_id = _by_name(nodes, "Function", "New").key["id"]
+    seed = resolution.GoGraphIndex(project_import_paths={"model"}, func_by_name={"New": [(new_id, "model")]})
+    incremental = [i for i in resolution.resolve_incremental([raws["app/main.go"]], _PROJ, seed)
+                   if type(i).__name__ == "GraphEdge"]
+    expected = {"extern://go/github.com/go-chi/chi/v5.NewRouter", "model.func.New()"}
+    assert _call_targets(incremental, "app.func.Run()") == _call_targets(full, "app.func.Run()") == expected
+
+
+def test_project_clause_name_beats_an_assumed_external_name():
+    # CodeRabbit #822: project dir `types` declares `package meta`; the file also imports
+    # `k8s.io/.../meta/v1` (which declares `package v1`, but is ASSUMED to bind `meta`). The project
+    # package's clause name is authoritative, so `meta.Accessor` is the project function -- never an
+    # external `.../meta/v1.Accessor` placeholder. Full and incremental (graph-seeded clause) agree.
+    files = {
+        "types/meta.go": "package meta\nfunc Accessor(x int) int { return x }\n",
+        "app/main.go": (
+            "package app\n"
+            "import (\n"
+            '\t"types"\n'
+            '\t"k8s.io/apimachinery/pkg/apis/meta/v1"\n'
+            ")\n"
+            "func Run() { meta.Accessor(0); v1.Now() }\n"
+        ),
+    }
+    raws = {path: parse_source(src.encode(), path) for path, src in files.items()}
+    nodes, full = _resolve(files)
+    acc_id = _by_name(nodes, "Function", "Accessor").key["id"]
+    expected = {"types.func.Accessor(int)", "extern://go/k8s.io/apimachinery/pkg/apis/meta/v1.Now"}
+    assert _call_targets(full, "app.func.Run()") == expected
+    seed = resolution.GoGraphIndex(project_import_paths={"types"}, clause_by_import_path={"types": "meta"},
+                                   func_by_name={"Accessor": [(acc_id, "types")]})
+    incremental = [i for i in resolution.resolve_incremental([raws["app/main.go"]], _PROJ, seed)
+                   if type(i).__name__ == "GraphEdge"]
+    assert _call_targets(incremental, "app.func.Run()") == expected
+
+
+def test_a_local_value_shadowing_an_import_is_not_a_package_call():
+    # CodeRabbit #822: `yaml := load()` shadows `import "gopkg.in/yaml.v3"`, so `yaml.Decode()` is a
+    # method on the local value, never `extern://go/gopkg.in/yaml.v3.Decode` (nor `encoding/json`
+    # for the last-segment key). Function-wide shadowing is conservative: no edge rather than a wrong one.
+    _, edges = _resolve({
+        "app/a.go": (
+            "package app\n"
+            "import (\n"
+            '\t"encoding/json"\n'
+            '\t"gopkg.in/yaml.v3"\n'
+            ")\n"
+            "type D struct{}\n"
+            "func load() D { return D{} }\n"
+            "func Run() { yaml := load(); yaml.Decode() }\n"
+            "func Each(xs []D) { for _, json := range xs { json.Marshal() } }\n"
+            "func Keep() { yaml.Unmarshal(nil, nil); json.Marshal(nil) }\n"
+        ),
+    })
+    assert _call_targets(edges, "app.func.Run()") == {"app.func.load()"}
+    assert _call_targets(edges, "app.func.Each([]D)") == set()
+    assert _call_targets(edges, "app.func.Keep()") == {
+        "extern://go/gopkg.in/yaml.v3.Unmarshal", "extern://go/encoding/json.Marshal"}
 
 
 def test_real_callables_carry_linkage_key():
@@ -287,6 +578,45 @@ def test_a_calls_edge_carries_every_call_site_line_of_its_target():
     })
     calls = _edges(edges, "CALLS")
     assert calls[("app.func.caller(*S,*S)", "app.struct.S.method.Run()")]["lines"] == [6, 7]
+
+
+def test_same_file_init_declarations_union_call_sites():
+    _, edges = _resolve({
+        "app/a.go": (
+            "package app\n"
+            'import "fmt"\n'
+            "func helper() {}\n"
+            "func another() {}\n"
+            "func init() {\n"
+            "\thelper()\n"
+            '\tfmt.Println("first")\n'
+            "}\n"
+            "func init() {\n"
+            "\tanother()\n"
+            "\thelper()\n"
+            '\tfmt.Println("second")\n'
+            "}\n"
+        ),
+    })
+    calls = [e for e in edges if e.rel_type == "CALLS"]
+    assert len(calls) == 3
+    assert {e.to_key["id"]: e.properties["lines"] for e in calls} == {
+        _PROJ + "/package/app.func.helper()": [6, 11],
+        _PROJ + "/package/app.func.another()": [10],
+        "extern://go/fmt.Println": [7, 12],
+    }
+
+
+def test_incremental_init_declarations_keep_lines_unless_the_seed_defines_the_caller():
+    raw = parse_source(b"package app\nfunc helper() {}\nfunc init() { helper() }\nfunc init() { helper() }\n", "app/a.go")
+    caller = _PROJ + "/package/app.func.init()"
+    for seed, expected in (
+        (resolution.GoGraphIndex(), [3, 4]),
+        (resolution.GoGraphIndex(func_by_name={"init": [(caller, "app")]}), None),
+    ):
+        items = resolution.resolve_incremental([raw], _PROJ, seed)
+        calls = _edges([i for i in items if type(i).__name__ == "GraphEdge"], "CALLS")
+        assert calls[("app.func.init()", "app.func.helper()")]["lines"] == expected
 
 
 def test_a_caller_id_defined_in_several_files_carries_no_call_site_lines():
