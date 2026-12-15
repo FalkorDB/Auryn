@@ -276,9 +276,10 @@ END ledger_pkg;
 
 # Ingestor gaps, not stitch gaps -- the symbol has no tie to its file the stitch could follow, so a
 # line link falls back to the file:
-#   - Kotlin, Ruby and Swift top-level functions hang off the package/project with no DEFINED_IN;
+#   - Kotlin top-level functions hang off the package with no DEFINED_IN (Ruby and Swift callables carry
+#     their `file_path`, so a line link reaches them);
 #   - the C# fast pass records no line numbers.
-_LINE_FALLS_BACK_TO_FILE = {"kotlin", "ruby", "swift", "csharp"}
+_LINE_FALLS_BACK_TO_FILE = {"kotlin", "csharp"}
 # The PL/SQL file ingestor writes no File node and no line numbers: only names resolve.
 _NO_FILE = {"plsql"}
 

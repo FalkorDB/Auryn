@@ -506,9 +506,9 @@ def test_locate_shows_the_symbol_a_document_names_not_its_placeholder(graph, tmp
     _ingest(graph, tmp_path, {"pkg/billing.py": "def charge_card():\n    return 1\n",
                               "docs/guide.md": "# Pay\nRun `charge_card()`.\n"})
     assert graph.query("MATCH (p:CodeRef {name: 'charge_card'}) RETURN count(p)").result_set[0][0] == 1
-    assert [n["id"] for n in locate_nodes(graph, None, "charge_card")] == [
+    assert [n["id"] for n in locate_nodes(graph, None, "charge_card")[0]] == [
         "python://demo/module/pkg.billing.func.charge_card()"]
-    assert [n["id"] for n in locate_nodes(graph, "CodeRef", "charge_card")] == ["extern://doc/demo/charge_card"]
+    assert [n["id"] for n in locate_nodes(graph, "CodeRef", "charge_card")[0]] == ["extern://doc/demo/charge_card"]
 
 
 def test_a_file_name_or_an_abbreviation_that_names_nothing_gets_no_placeholder(graph, tmp_path):

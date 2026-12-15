@@ -915,7 +915,7 @@ def _most_scores(graph, labels: frozenset[str] | None, count_classes: bool, *, u
         # a nested type (a Java class) carries no file: take its container's, as compact does
         paths = gq.file_paths(graph, [r[0] for r in found if not r[2] and not gq.is_external({"id": r[0]})])
         for i, lbls, path, qn, resolved in found:
-            meta[i] = (first_semantic_label(lbls) or "", cx.is_test(path or paths.get(i), qn),
+            meta[i] = (first_semantic_label(lbls) or "", gq.is_test(path or paths.get(i), qn),
                        gq.is_external({"id": i, "resolved": resolved}))
 
     def counted(i: str) -> bool:

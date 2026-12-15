@@ -619,7 +619,7 @@ def _lexical(graph, query: str, also: cx.Hit | None = None, limit: int = 4,
     for h in cx.hits_by_id(graph, [f["id"] for f in found if f.get("id")]):
         pool[h.id] = h
     for w in words[:_NAME_SEARCHES]:
-        for h in cx.make_hits(graph, [(n, {}) for n in gq.name_search(graph, w, None, limit=_POOL_PER_SEARCH)]):
+        for h in cx.make_hits(graph, [(n, {}) for n, _key in gq.name_search(graph, w, None, limit=_POOL_PER_SEARCH)]):
             pool.setdefault(h.id, h)
     enough, need = _gates(words)
     for h in _comment_candidates(graph, words, need):
