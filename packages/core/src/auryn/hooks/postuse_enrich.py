@@ -158,7 +158,8 @@ class GraphContext:
         """The vector embedder, or None if disabled/unavailable. Loaded at most once; a model
         that can't load (offline / not installed) degrades related-search to lexical-only. It is
         built from the setting indexing reads (AURYN_EMBED_MODEL, see configured_model), so the
-        query vector comes from the model that made the stored ones."""
+        query is embedded with the configured indexing model. If that setting changed after the
+        graph was embedded, the two can still differ."""
         if not self.cfg.vector:
             return None
         if not self._embedder_tried:
