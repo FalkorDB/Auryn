@@ -83,7 +83,7 @@ This keeps your settings and Auryn's registrations with other agents. `auryn uni
     /path/to/Auryn/claude-plugin/server.py forget .
   ```
 
-  If you ran `forget` another way, for example with `auryn forget .`, reconnect the server from `/mcp`. On startup it re-points surviving hooks; check that `.git/hooks/post-commit` names a Python under `~/.auryn/plugin-envs/` before you commit.
+  If you ran `forget` another way, for example with `auryn forget .`, reconnect the server from `/mcp`. On startup it re-points surviving hooks; check that the surviving repository's post-commit hook (in its Git hooks directory, which `core.hooksPath` can change) names a Python under `~/.auryn/plugin-envs/` before you commit.
 
   **`watch --stop` stops save-triggered resyncs for every repository**, not just the current one. Use it only when you want to stop or restart the shared watcher:
 

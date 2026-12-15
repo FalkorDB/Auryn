@@ -196,13 +196,14 @@ def test_server_fails_before_starting_with_a_temporary_interpreter(monkeypatch, 
         server.main()
 
 
-def test_server_restarts_from_durable_environment(monkeypatch, tmp_path):
+@pytest.mark.parametrize("args", [[], ["forget", "."]])
+def test_server_restarts_from_durable_environment(monkeypatch, tmp_path, args):
     server = _plugin_server(monkeypatch, tmp_path)
     durable = tmp_path / "durable"
     old_bin = str(Path(sys.prefix) / "bin")
     monkeypatch.setenv("PATH", os.pathsep.join([old_bin, "/usr/bin"]))
     monkeypatch.setattr(server, "durable_env", lambda: durable)
-    monkeypatch.setattr(sys, "argv", [str(PLUGIN / "server.py")])
+    monkeypatch.setattr(sys, "argv", [str(PLUGIN / "server.py"), *args])
     execs = []
 
     def fake_execv(path, argv):
@@ -214,7 +215,7 @@ def test_server_restarts_from_durable_environment(monkeypatch, tmp_path):
         server.main()
 
     python = str(durable / "bin" / "python")
-    assert execs == [(python, [python, str(PLUGIN / "server.py")])]
+    assert execs == [(python, [python, str(PLUGIN / "server.py"), *args])]
     assert os.environ["PATH"] == os.pathsep.join([str(durable / "bin"), "/usr/bin"])
     assert os.environ["VIRTUAL_ENV"] == str(durable)
 
