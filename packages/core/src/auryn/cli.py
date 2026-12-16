@@ -303,6 +303,8 @@ def embed(
         index = "reset -- dropped, and no nodes to rebuild it from"
     elif stats.index_ready:  # also a zero-embed run that built a missing index over stored vectors
         index = "ready"
+    elif stats.index_created:  # that same repair, with the build not yet confirmed
+        index = "created, not ready yet -- searches may return nothing until it is"
     elif not stats.embedded:
         index = "unchanged"
     else:

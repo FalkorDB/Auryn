@@ -116,6 +116,26 @@ def test_embed_command_says_when_the_index_is_not_ready(monkeypatch, embedded, i
     assert said in res.output
 
 
+def test_embed_command_says_a_repaired_index_is_not_ready_rather_than_unchanged(monkeypatch):
+    """A run that embedded nothing but created the missing index (see embed_graph), whose build
+    isn't confirmed yet, did change the index: "unchanged" would hide that searches may be empty."""
+    from click.testing import CliRunner
+
+    from auryn.cli import cli
+    from auryn.core.embeddings.worker import EmbedStats
+
+    stats = EmbedStats(scanned=0, embedded=0, model_id="fake", dim=8, index_ready=False, index_created=True)
+    monkeypatch.setattr("auryn.cli._resolve_connection", lambda *conn: None)
+    monkeypatch.setattr("auryn.cli.connect_client", lambda config: SimpleNamespace(select_graph=lambda name: None))
+    monkeypatch.setattr("auryn.core.embeddings.get_embedder", lambda model: None)
+    monkeypatch.setattr("auryn.core.embeddings.worker.embed_graph", lambda writer, embedder: stats)
+
+    res = CliRunner().invoke(cli, ["embed", "--graph-name", "g"])
+
+    assert res.exit_code == 0, res.output
+    assert "vector index created, not ready yet" in res.output and "unchanged" not in res.output
+
+
 def test_embed_reembed_with_zero_nodes_is_not_reported_unchanged(monkeypatch):
     # --reembed DROPS the index up front, so with zero embeds it is reset, not "unchanged" (#761 review).
     from click.testing import CliRunner
@@ -229,9 +249,41 @@ def test_a_rerun_builds_the_missing_vector_index_over_stored_vectors(writer):
 
     stats = embed_graph(writer, emb)
 
-    assert stats.embedded == 0 and stats.index_ready
+    assert stats.embedded == 0 and stats.index_ready and stats.index_created
     assert writer.vector_index_dim() == 3
     assert writer.knn_search(emb.embed_query("connect"), 1)[0]["id"] == "f1"
+
+
+def test_a_repaired_index_whose_build_isnt_confirmed_is_reported_created(writer, monkeypatch):
+    _seed(writer)
+    emb = FakeEmbedder()
+    embed_graph(writer, emb)
+    writer.drop_vector_index(writer.SHARED_EMBEDDING_LABEL, writer.EMBEDDING_PROPERTY)
+    monkeypatch.setattr(writer, "await_indexes", lambda label: False)
+
+    stats = embed_graph(writer, emb)
+
+    assert stats.embedded == 0 and stats.index_created and not stats.index_ready
+    assert writer.vector_index_dim() == 3
+
+
+def test_no_index_is_built_over_stored_vectors_of_another_size(writer):
+    """With no vector index and no model record, nothing else compares the embedder to the stored
+    vectors: the repair must, or it builds an index the embedder's queries can't search."""
+    from auryn.core.embeddings.worker import EmbedModelMismatch
+
+    _seed(writer)
+    embed_graph(writer, FakeEmbedder())
+    writer.drop_vector_index(writer.SHARED_EMBEDDING_LABEL, writer.EMBEDDING_PROPERTY)
+    assert writer.recorded_embed_models() == set()  # no :Project, so no model record either
+
+    class WiderEmbedder(FakeEmbedder):
+        model_id = "wider-test-model"
+        dim = 4
+
+    with pytest.raises(EmbedModelMismatch, match=r"3-dimension vectors.*--reembed"):
+        embed_graph(writer, WiderEmbedder())
+    assert writer.vector_index_dim() is None
 
 
 def test_a_noop_run_with_the_index_in_place_leaves_the_schema_alone(writer, monkeypatch):

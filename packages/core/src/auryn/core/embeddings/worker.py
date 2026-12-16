@@ -167,12 +167,16 @@ def check_compatible(writer: GraphWriter, embedder: Embedder) -> None:
     model_conflict)."""
     conflict = model_conflict(writer, embedder)
     if conflict:
-        graph = getattr(getattr(writer, "_graph", None), "_name", None) or "this graph"
-        raise EmbedModelMismatch(
-            f"graph {graph!r} {conflict}, but the embedder is set to {embedder.model_id}. "
-            f"Run `auryn embed --graph-name {graph} --reembed` to rebuild it with {embedder.model_id}, "
-            f"or switch back to the graph's model."
-        )
+        raise _mismatch(writer, embedder, conflict)
+
+
+def _mismatch(writer: GraphWriter, embedder: Embedder, conflict: str) -> EmbedModelMismatch:
+    graph = getattr(getattr(writer, "_graph", None), "_name", None) or "this graph"
+    return EmbedModelMismatch(
+        f"graph {graph!r} {conflict}, but the embedder is set to {embedder.model_id}. "
+        f"Run `auryn embed --graph-name {graph} --reembed` to rebuild it with {embedder.model_id}, "
+        f"or switch back to the graph's model."
+    )
 
 
 @dataclass
@@ -182,6 +186,9 @@ class EmbedStats:
     model_id: str = ""
     dim: int = 0
     index_ready: bool = False
+    # A run that embedded nothing but built the missing index over vectors already stored (see
+    # embed_graph); lets the caller tell "created, still building" from "unchanged".
+    index_created: bool = False
 
     def to_dict(self) -> dict:
         return {
@@ -190,6 +197,7 @@ class EmbedStats:
             "model_id": self.model_id,
             "dim": self.dim,
             "index_ready": self.index_ready,
+            "index_created": self.index_created,
         }
 
 
@@ -371,10 +379,18 @@ def embed_graph(
     # batch landed but before this point (quickstart embeds on a thread that ends with the viewer).
     # The next run then has nothing left to embed, so it builds the index over the stored vectors.
     index_dim = embedder.dim if embedded else 0
+    index_created = False
     if not embedded and writer.vector_index_dim() is None:
-        index_dim = writer.stored_vector_dim() or 0
-        if index_dim:
-            logger.info("Building the missing vector index over the %d-dimension vectors already stored", index_dim)
+        stored_dim = writer.stored_vector_dim() or 0
+        # With no index and no model record, check_compatible had nothing to compare the embedder
+        # against: never build an index the embedder's query vectors can't search.
+        if stored_dim and embedder.dim and stored_dim != embedder.dim:
+            raise _mismatch(writer, embedder, f"holds {stored_dim}-dimension vectors, but "
+                                              f"{embedder.model_id} makes {embedder.dim}-dimension ones")
+        if stored_dim:
+            logger.info("Building the missing vector index over the %d-dimension vectors already stored", stored_dim)
+            index_dim = stored_dim
+            index_created = True
     index_ready = False
     if index_dim:
         writer.create_vector_index(
@@ -393,6 +409,7 @@ def embed_graph(
         model_id=embedder.model_id,
         dim=embedder.dim,
         index_ready=index_ready,
+        index_created=index_created,
     )
     logger.info("Embedding complete: %s", stats.to_dict())
     return stats
