@@ -646,6 +646,10 @@ def ask(graph, query: str, budget: int | None = None) -> str:
     q, named = plan.query, plan.named
     others = _other_names(graph, q, named, plan.sym)
     shown, rest = others[:MORE_NAMES], others[MORE_NAMES:]
+    answered = [plan.sym] + [h for _, h, _ in shown if h is not None]
+    follow = follow_words(graph, q, answered, [named] + [n for n, _, _ in others])
+    if follow:  # the block's share comes out of the budget, so the whole answer stays bounded
+        budget = max((budget or cx.DEFAULT_BUDGET) - len(follow) // cx.CHARS_PER_TOKEN, cx.MIN_BUDGET)
     # A question naming several symbols gets each of them answered, in the order it names them, with
     # an equal share of the budget: a note naming the others was seldom acted on, so an answer about
     # the first name alone left the agent to grep for the rest.
@@ -663,6 +667,8 @@ def ask(graph, query: str, budget: int | None = None) -> str:
             else:
                 lines = amb.splitlines()
                 text += f"\n  {name}: " + lines[0].split(";")[0] + "".join(f"\n    {ln.strip()}" for ln in lines[1:4])
+    if follow:
+        text += "\n\n" + follow
     return text
 
 
@@ -1511,6 +1517,190 @@ def where_answer(graph, q: str, budget: int | None) -> str | None:
         rest = max((budget or cx.DEFAULT_BUDGET) - len(text) // cx.CHARS_PER_TOKEN, cx.MIN_BUDGET)
         text += "\n\nthe first one, its callers and callees:\n" + neighbourhood(graph, top, rest)
     return text
+
+
+_FOLLOW_SCAN = 80     # bodies read: the answered symbols, their direct callers and callees, code naming them
+_FOLLOW_SHOWN = 5     # functions listed
+_FOLLOW_LINES = 3     # matching lines per function; the best one also gets the line after it
+_FOLLOW_CALLS = 2     # calls per function whose callee's name holds a question word
+_FOLLOW_CHARS = 2000  # the whole block, at most
+# Words that say what kind of symbol is meant, or nothing about the code at all.
+_KIND_WORDS = frozenset("""
+constructor constructors definition definitions declared declaration declarations implementation
+implementations defined trait traits struct structs interface interfaces enum enums
+they them their theirs some such only also very more most less much many other others both either
+same into onto upon via per each else ever lot lots kind kinds like need needs want wants make makes
+made making get gets got set sets being been have has had having
+""".split())
+
+# The calls that build an object: their owner's methods are the object's code.
+_CONSTRUCTORS = ["__init__", "__new__", "constructor", "__construct", "new", "New", "init"]
+_FILE_OF = ("OPTIONAL MATCH (f:File)-[:DEFINES]->(n) OPTIONAL MATCH (o)-[:HAS_METHOD]->(n) "
+            "OPTIONAL MATCH (g:File)-[:DEFINES]->(o) OPTIONAL MATCH (n)-[:DEFINED_IN]->(i:File) "
+            "WITH n, collect(coalesce(n.file_path, f.path, g.path, i.path))[0] AS fp ")
+
+
+def _name_tokens(name: str) -> set[str]:
+    """The lower-case words of a code name: `adopt_orphan_extensions` -> adopt, orphan, extensions."""
+    return {p.lower() for p in re.split(r"[^A-Za-z0-9]+|(?<=[a-z0-9])(?=[A-Z])", name) if p}
+
+
+def _follow_terms(q: str, answered: list, names: list[str]) -> tuple[list[str], list[str]]:
+    """The question's words that are not the answered names: (plain words, code names written out).
+    A word that names a project or a folder of an answered symbol says where it is, not what it does.
+    A capitalised word is a plain word here; a code-shaped name (snake_case, dotted, camelCase) that
+    is not an answered symbol is searched as written."""
+    strong, weak, _ = _candidate_groups(q)
+    own = {str(h.props.get("name") or "") for h in answered} | set(names)
+    places = set()
+    for h in answered:
+        places |= _name_tokens(_project_name(h.id))
+        places |= {t for seg in re.split(r"[/\\]", h.path or "")[:-1] for t in _name_tokens(seg)}
+    words, literals = [], []
+    for c in strong:
+        if "://" in c or c in own or any(c in n.split(".") or n in c.split(".") for n in own if n):
+            continue
+        if _tier(c, q) == 3:
+            if len(c) >= 4:
+                literals.append(c)
+        else:
+            weak.append(c)
+    for w in dict.fromkeys(x.lower() for x in weak):
+        if len(w) < 4 or w in _FILLER or w in _KIND_WORDS or w in _GRAMMAR or w in _DOMAIN or w in places:
+            continue
+        if any(_places(w, h) for h in answered):
+            continue
+        words.append(w)
+    return words, literals
+
+
+def _neighbour_ids(graph, answered: list) -> list[str]:
+    """The answered symbols, then for each of them in turn: its direct callers and callees, a type's
+    methods, the methods of an object a constructor call builds, and the functions whose code names it.
+    At most _FOLLOW_SCAN ids, taken from each answered symbol in turn so one busy symbol does not crowd
+    out the others."""
+    per: list[list[str]] = []
+    for h in answered:
+        ids: list[str] = []
+        queries = (
+            "MATCH (s:Entity {id: $id})-[:CALLS]-(n) RETURN DISTINCT n.id LIMIT 15",
+            "MATCH (s:Entity {id: $id})-[:HAS_METHOD]->(n) RETURN DISTINCT n.id LIMIT 15",
+            "MATCH (s:Entity {id: $id})-[:CALLS]->(c)<-[:HAS_METHOD]-(o)-[:HAS_METHOD]->(n) "
+            "WHERE c.name IN $ctor RETURN DISTINCT n.id LIMIT 10",
+            "MATCH (s:Entity {id: $id})-[:CALLS]->(c)-[:HAS_METHOD]->(n) "
+            "WHERE NOT (c:Function OR c:Method) RETURN DISTINCT n.id LIMIT 10",
+        )
+        for cy in queries:
+            ids += [r[0] for r in graph.ro_query(cy, {"id": h.id, "ctor": _CONSTRUCTORS},
+                                                 timeout=gq.DEFAULT_QUERY_TIMEOUT_MS).result_set]
+        name = str(h.props.get("name") or "")
+        if len(name) >= 4:
+            ids += [r[0] for r in graph.ro_query(
+                "MATCH (n) WHERE (n:Function OR n:Method) AND n.source CONTAINS $w RETURN n.id LIMIT 15",
+                {"w": name}, timeout=gq.DEFAULT_QUERY_TIMEOUT_MS).result_set]
+        per.append(list(dict.fromkeys(ids)))
+    order = [h.id for h in answered]
+    for k in range(max((len(p) for p in per), default=0)):
+        order += [p[k] for p in per if k < len(p)]
+    return list(dict.fromkeys(order))[:_FOLLOW_SCAN]
+
+
+def follow_words(graph, q: str, answered: list, names: list[str]) -> str | None:
+    """The question's other words, followed one hop: a "how/where is X done" question names X, but the
+    answer is the code next to it ("how does sync_to_async handle contextvars": the lines of the class
+    it returns that handle contextvars). The words that are not the answered names are searched in
+    the code of the answered symbols, their direct callers and callees, the methods of a type (or of
+    the object a constructor call builds), and the functions that name them. The functions with the
+    most of those words are listed with their matching lines (the best one with the line after it),
+    and the calls they make to a function whose name holds one of the words. None when no word is
+    left or matches."""
+    words, literals = _follow_terms(q, answered, names)
+    if not words and not literals:
+        return None
+    groups = [_word_forms(w) for w in words] + [[lit] for lit in literals]
+    n_words = len(words)
+    ids = _neighbour_ids(graph, answered)
+    rows = graph.ro_query(
+        "MATCH (n:Entity) WHERE n.id IN $ids AND n.source IS NOT NULL " + _FILE_OF +
+        "RETURN n.id, coalesce(n.qualified_name, n.name), fp, n.line_start, n.source, n.name",
+        {"ids": ids}, timeout=gq.DEFAULT_QUERY_TIMEOUT_MS).result_set
+    # The answered names are taken out of each line first: `adopt_orphan_extensions` in a line says
+    # nothing about the question's word "orphan"; `orphan_type_extensions` does.
+    own = sorted({str(h.props.get("name") or "") for h in answered if len(str(h.props.get("name") or "")) >= 3},
+                 key=len, reverse=True)
+    strip = re.compile("|".join(re.escape(n) for n in own), re.I) if own else None
+    rank = {nid: k for k, nid in enumerate(ids)}
+    found_rows = []
+    for nid, label, path, start, src, name in rows:
+        lines = str(src or "").splitlines()
+        hits = []
+        for k, t in enumerate(lines):
+            text = strip.sub(" ", t) if strip else t
+            low = text.lower()
+            got = {i for i in range(n_words) if any(v in low for v in groups[i])}
+            got |= {i for i in range(n_words, len(groups)) if groups[i][0] in text}
+            if got:
+                hits.append((k, got))
+        if hits:
+            found_rows.append((nid, label, path, start or 1, lines, hits, str(name or "").lower()))
+    if not found_rows:
+        return None
+    # A word found in few of these bodies says more than one found in all of them (`type` in Rust):
+    # each word weighs 1 / the number of bodies holding it; a code name written out weighs double.
+    df = [0] * len(groups)
+    for row in found_rows:
+        for i in set().union(*(g for _, g in row[5])):
+            df[i] += 1
+    weight = [(2.0 if i >= n_words else 1.0) / max(1, df[i]) for i in range(len(groups))]
+    scored = []
+    for nid, label, path, start, lines, hits, name in found_rows:
+        matched = set().union(*(g for _, g in hits))
+        score = sum(weight[i] for i in matched)
+        test = gq.is_test(path, label)
+        in_name = sum(1 for i in range(n_words) if any(v in name for v in groups[i]))
+        scored.append((score * (0.5 if test else 1.0), in_name, test, rank.get(nid, 99),
+                       nid, label, path, start, lines, hits, len(matched)))
+    scored.sort(key=lambda s: (-s[0], -s[1], s[2], s[3]))
+    best = scored[0][0]
+    scored = [s for s in scored if s[0] >= best / 3][:_FOLLOW_SHOWN]
+    terms = words + literals
+    out = [f"the question's other words ({', '.join(terms)}) in the code of these symbols, their direct "
+           f"callers and callees:"]
+    calls = _named_calls(graph, [s[4] for s in scored], groups[:n_words], {s[4] for s in scored})
+    for _s, _n, _t, _r, nid, label, path, start, lines, hits, n in scored:
+        block = [f"  {_where(nid, path)}:{start}  {label}  [{n}/{len(terms)}]"]
+        body = [h for h in hits if h[0] > 0] or hits  # the declaration line only when nothing else matches
+        top = sorted(sorted(body, key=lambda h: -sum(weight[i] for i in h[1]))[:_FOLLOW_LINES],
+                     key=lambda h: h[0])
+        lead = max(top, key=lambda h: sum(weight[i] for i in h[1]))[0]
+        last = -1
+        for k, _g in top:
+            for j in ((k, k + 1) if k == lead else (k,)):
+                if last < j < len(lines) and lines[j].strip():
+                    block.append(f"      {start + j}: {lines[j].strip()[:140]}")
+                    last = j
+        for cname, cpath, cline, cid in calls.get(nid, [])[:_FOLLOW_CALLS]:
+            block.append(f"      calls {cname}  {_where(cid, cpath)}" + (f":{cline}" if cline else ""))
+        if sum(len(x) + 1 for x in out + block) > _FOLLOW_CHARS:
+            break
+        out.extend(block)
+    return "\n".join(out) if len(out) > 1 else None
+
+
+def _named_calls(graph, ids: list[str], groups: list[list[str]], skip: set[str]) -> dict[str, list]:
+    """caller id -> [(callee name, file, line, id)] for calls whose callee's name holds a question word."""
+    if not groups or not ids:
+        return {}
+    rows = graph.ro_query(
+        "UNWIND $ids AS i MATCH (s:Entity {id: i})-[:CALLS]->(n) WITH s, n " + _FILE_OF.replace("WITH n,", "WITH s, n,") +
+        "RETURN s.id, n.id, n.name, fp, n.line_start", {"ids": ids}, timeout=gq.DEFAULT_QUERY_TIMEOUT_MS).result_set
+    out: dict[str, list] = {}
+    for sid, nid, name, path, line in rows:
+        low = str(name or "").lower()
+        if nid in skip or gq.is_external({"id": nid}) or not any(any(v in low for v in f) for f in groups):
+            continue
+        out.setdefault(sid, []).append((name, path, line, nid))
+    return out
 
 
 def _no_symbol(graph, q: str, cands: list[str], budget: int | None) -> str:
