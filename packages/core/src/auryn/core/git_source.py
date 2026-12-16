@@ -27,7 +27,7 @@ import logging
 import os
 import subprocess
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -67,7 +67,7 @@ def refuse_option_like(rev: str) -> None:
         raise git.GitCommandError(("git", "diff", rev), 129, f"fatal: bad revision '{rev}'")
 
 
-def parse_name_status(out: str, suffix: str) -> dict:
+def parse_name_status(out: str, suffix: str, exclude: Callable[[str], bool] | None = None) -> dict:
     """Parse `git diff -M --name-status -z` output into {modified, added, deleted, renamed} of
     `suffix` paths -- shared by GitRepoCache (commit-to-commit) and the working-tree source
     (worktree-vs-base). A rename crossing the suffix boundary degrades to add/delete of the
@@ -78,14 +78,16 @@ def parse_name_status(out: str, suffix: str) -> dict:
     files silently dropped out of every incremental change set. With `-z` paths come raw, NUL-
     separated: `STATUS\\0path\\0`, or `STATUS\\0old\\0new\\0` for a rename/copy. A path that can't be
     stored (a non-UTF-8 name, which the full listing skips too: see is_storable_path) is then left
-    out here as well -- it would otherwise reach graph queries as an id the client can't encode."""
+    out here as well -- it would otherwise reach graph queries as an id the client can't encode.
+    A path for which `exclude` returns True is left out the same way (a source's never-listed paths),
+    so a rename out of or into such a path degrades to an add or a delete."""
     modified: list[str] = []
     added: list[str] = []
     deleted: list[str] = []
     renamed: list[tuple[str, str]] = []
 
     def keep(p: str) -> bool:
-        return p.endswith(suffix) and is_storable_path(p)
+        return p.endswith(suffix) and is_storable_path(p) and not (exclude and exclude(p))
 
     tokens = out.split("\0")
     i = 0

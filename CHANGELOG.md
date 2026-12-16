@@ -204,6 +204,7 @@ All notable changes to Auryn are documented here. The format is based on
   `mcp__auryn__*` after `auryn install` and `mcp__plugin_auryn_auryn__*` from the plugin.
 
 ### Fixed
+- **`auryn quickstart PATH` no longer rebuilds an unchanged repository each time it is reopened.** Its graph file lives in `PATH/.auryn/`, and when the repository doesn't gitignore that folder, the file was part of the content hash a re-ingest compares to decide whether anything changed. Each run rewrote the graph, so the next run parsed, deep-analyzed and embedded every file again. Auryn's own `.auryn/` folder at the repository root is now skipped like `.git`, in a git working tree and in a plain directory, and incremental resyncs don't report its files as changed; a `.auryn/` folder deeper in the tree is still ingested.
 - **Python: calls late in a long method keep their `CALLS` edges.** Jedi stops inferring inside a
   function once it has inferred 300 nodes there, and counts for the life of a Script. The deep pass
   asks all of a file's queries on one Script, so a method the file asks about a lot ran out part
