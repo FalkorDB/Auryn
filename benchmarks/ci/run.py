@@ -16,6 +16,7 @@ import os
 import platform
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -23,12 +24,21 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 # Mirrors harness.STAGES / harness.UNMEASURED (this script runs under any Python, without Auryn).
-STAGES = ("ingest_cold", "resync_noop", "resync_edit", "deep_prep", "deep", "embed", "queries")
+STAGES = ("ingest_cold", "resync_noop", "resync_edit", "deep_prep", "deep", "embed", "queries",
+          "tia_ingest", "tia_collect", "tia_select")
 UNMEASURED = ("deep_prep",)
 _PREVIOUS = dict(zip(STAGES[1:], STAGES[:-1]))  # each stage starts from the one before's snapshot
 # Cachegrind start order, the critical path first. Every measured stage must appear here (.index
 # raises if not).
-_LONGEST_FIRST = ("ingest_cold", "deep", "resync_edit", "startup", "queries", "embed", "resync_noop")
+_LONGEST_FIRST = ("tia_collect", "ingest_cold", "tia_select", "deep", "resync_edit", "tia_ingest", "startup",
+                  "queries", "embed", "resync_noop")
+# Stages whose child processes are measured too: tia_collect's test runs (pytest with coverage, Auryn's
+# plugins, the coverage reader). Every child runs under valgrind with instrumentation off; Python ones
+# switch it on themselves (tia_child/sitecustomize.py). Programs that never do are skipped outright,
+# for speed: git, the Go toolchain and Go's test binaries, shells, and the embedded database.
+_TIA_STAGES = ("tia_ingest", "tia_collect", "tia_select")
+_TRACE_CHILDREN = ("tia_collect",)
+_CHILD_SKIP = "*/git,*/git-*,*/go,*/pkg/tool/*,*.test,*/redis-server,*/redis-cli,*/sh,*/bash,*/dash,*/uname,*/env"
 # The startup probe: what an agent pays on EVERY tool call, since the PreToolUse hook is a fresh
 # `auryn` process each time. Run from a directory no graph covers, so it measures the floor every
 # call pays -- interpreter, imports, CLI dispatch, the "nothing to add" exit -- not a graph lookup
@@ -71,28 +81,58 @@ def _build_vgmark(out_dir: Path) -> Path | None:
     return lib
 
 
-def _cachegrind_total(out_file: Path) -> int:
-    """Instructions executed while instrumentation was on, from a cachegrind output file."""
+def _cachegrind_total(out_file: Path, *, child: bool = False) -> int:
+    """Instructions executed while instrumentation was on, from a cachegrind output file. Only a
+    child's file may have none (one that never switched instrumentation on, or exited before it
+    could): a stage process's missing count is a broken measurement, not zero work."""
     if out_file.exists():
         for line in out_file.read_text(errors="replace").splitlines():
             if line.startswith("summary:"):
                 return int(line.split(":", 1)[1].split()[0])
+        if child:
+            return 0
     raise RuntimeError(f"no instruction count in {out_file}")
 
 
-def _valgrind(out_file: Path, *, at_start: bool) -> list[str]:
-    return ["valgrind", "--tool=cachegrind", "--cache-sim=no", "--branch-sim=no", "--trace-children=no",
+def _valgrind(out_file: Path, *, at_start: bool, children: bool = False) -> list[str]:
+    trace = ["--trace-children=yes", f"--trace-children-skip={_CHILD_SKIP}"] if children else ["--trace-children=no"]
+    return ["valgrind", "--tool=cachegrind", "--cache-sim=no", "--branch-sim=no", *trace,
             f"--instr-at-start={'yes' if at_start else 'no'}", f"--cachegrind-out-file={out_file}", "-q"]
 
 
-def measure(python: str, corpus: Path, scratch: Path, *, valgrind: bool) -> dict:
+def _split_children(out_dir: Path, stage: str) -> tuple[int, int]:
+    """(the stage process's instructions, its children's), from the per-process files of a traced run:
+    the stage's own file is the one whose command is the harness."""
+    own, children = None, 0
+    for f in sorted(out_dir.glob(f"cg-{stage}.*.out")):
+        cmd = next((ln for ln in f.read_text(errors="replace").splitlines() if ln.startswith("cmd:")), "")
+        if "harness.py" in cmd:
+            own = _cachegrind_total(f)
+        else:
+            children += _cachegrind_total(f, child=True)
+    if own is None:
+        raise RuntimeError(f"no cachegrind output of the {stage} process in {out_dir}")
+    if children == 0:  # the test runs it started went unmeasured: that is no speedup
+        raise RuntimeError(f"no test process of the {stage} stage was measured in {out_dir}")
+    return own, children
+
+
+def measure(python: str, corpus: Path, scratch: Path, *, valgrind: bool, tia_optional: bool = False) -> dict:
     scratch.mkdir(parents=True, exist_ok=True)
+    # The test-impact stages run the projects' tests with `python` from PATH, as CI would: the
+    # measured install's own (its pytest, coverage.py and Auryn's plugins). Not resolved: a venv's
+    # python is a link to the base interpreter, whose directory has none of them.
+    os.environ["PATH"] = os.pathsep.join([str(Path(python).absolute().parent), os.environ.get("PATH", "")])
     vgmark = _build_vgmark(scratch) if valgrind else None
 
     def native() -> dict:
         out = scratch / "native.json"
         env = _env(scratch / "home-native", scratch / "work-native")
         env["BENCH_SNAPSHOTS"] = str(scratch / "snapshots")
+        if tia_optional:
+            env["BENCH_TIA_OPTIONAL"] = "1"
+        else:  # the PR's side: the real corpus's TIA stages must run, not silently drop out
+            env["BENCH_REQUIRE_TIA"] = "1"
         # stderr passes through: a failing stage's traceback belongs in the CI log.
         subprocess.run([python, str(HERE / "harness.py"), "native", str(corpus), str(out)],
                        env=env, check=True, stdout=subprocess.DEVNULL)
@@ -115,23 +155,26 @@ def measure(python: str, corpus: Path, scratch: Path, *, valgrind: bool) -> dict
         finally:
             timings[f"cachegrind:{stage}"] = round(time.perf_counter() - t0, 1)
 
-    def _stage_instructions(stage: str) -> tuple[str, int]:
+    def _stage_instructions(stage: str) -> tuple[str, int | tuple[int, int]]:
         if stage == "startup":  # the whole hook process IS the measurement
             out = scratch / "cg-startup.out"
             subprocess.run([*_valgrind(out, at_start=True), python, "-c", _HOOK_CODE], input=_HOOK_EVENT,
                            text=True, env=_env(scratch / "home-cg-startup", scratch / "work-cg-startup"),
                            stdout=subprocess.DEVNULL, check=True)
             return stage, _cachegrind_total(out)
-        out = scratch / f"cg-{stage}.out"
+        children = stage in _TRACE_CHILDREN
+        out = scratch / (f"cg-{stage}.%p.out" if children else f"cg-{stage}.out")
         env = _env(scratch / f"home-cg-{stage}", scratch / f"work-cg-{stage}")
         env["BENCH_VGMARK"] = str(vgmark)
+        if children:
+            env["BENCH_CHILD_VGMARK"] = str(vgmark)  # read by tia_child/sitecustomize.py in each child
         previous = _PREVIOUS.get(stage)
         if previous:  # start from the state the native pass saved after the previous stage
             env["BENCH_RESTORE"] = str(scratch / "snapshots" / previous)
-        subprocess.run([*_valgrind(out, at_start=False), python, str(HERE / "harness.py"), f"cachegrind:{stage}",
-                        str(corpus), str(scratch / f"cg-{stage}.json")], env=env, check=True,
+        subprocess.run([*_valgrind(out, at_start=False, children=children), python, str(HERE / "harness.py"),
+                        f"cachegrind:{stage}", str(corpus), str(scratch / f"cg-{stage}.json")], env=env, check=True,
                        stdout=subprocess.DEVNULL)
-        return stage, _cachegrind_total(out)
+        return stage, (_split_children(scratch, stage) if children else _cachegrind_total(out))
 
     # Native first, ALONE: its wall times feed the history charts, and they mean nothing measured on a
     # CPU shared with valgrind. Then every cachegrind process at once (instruction counts don't care
@@ -142,10 +185,26 @@ def measure(python: str, corpus: Path, scratch: Path, *, valgrind: bool) -> dict
     t0 = time.perf_counter()
     stages = native()
     with ThreadPoolExecutor(max_workers=8) as pool:
-        order = sorted((*(s for s in STAGES if s not in UNMEASURED), "startup"), key=_LONGEST_FIRST.index)
-        f_instr = [pool.submit(stage_instructions, st) for st in order] if vgmark else []
-        instr = dict(f.result() for f in f_instr)
+        order = sorted((*(s for s in STAGES if s not in UNMEASURED and s in stages), "startup"),
+                       key=_LONGEST_FIRST.index)
+        f_instr = [(st, pool.submit(stage_instructions, st)) for st in order] if vgmark else []
+        instr = {}
+        for st, f in f_instr:
+            try:
+                instr.update([f.result()])
+            except Exception as e:
+                # the base side's TIA stages are optional (--tia-optional) under valgrind too: a failure
+                # drops them from the baseline, as in the native pass, not every other stage
+                if not (tia_optional and st in _TIA_STAGES):
+                    raise
+                print(f"bench: {st} failed under cachegrind on the base side; TIA stages dropped: {e}",
+                      file=sys.stderr)
+                for tia_stage in _TIA_STAGES:
+                    stages.pop(tia_stage, None)
+        instr = {st: n for st, n in instr.items() if st in stages or st not in _TIA_STAGES}
     for stage, n in instr.items():
+        if isinstance(n, tuple):  # a stage whose test-runner processes were measured too
+            n, stages.setdefault(stage, {})["runner_instructions"] = n
         stages.setdefault(stage, {})["instructions"] = n
     return {
         "env": {"python": subprocess.run([python, "-c", "import sys; print(sys.version.split()[0])"],
@@ -165,9 +224,12 @@ def main() -> None:
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--scratch", type=Path, default=None)
     ap.add_argument("--no-valgrind", action="store_true")
+    ap.add_argument("--tia-optional", action="store_true",
+                    help="the base side: a failing test-impact stage drops those stages, not the whole baseline")
     args = ap.parse_args()
     scratch = args.scratch or Path(tempfile.mkdtemp(prefix="auryn-bench-run-"))
-    result = measure(args.python, args.corpus.resolve(), scratch.resolve(), valgrind=not args.no_valgrind)
+    result = measure(args.python, args.corpus.resolve(), scratch.resolve(), valgrind=not args.no_valgrind,
+                     tia_optional=args.tia_optional)
     args.out.write_text(json.dumps(result, indent=2, sort_keys=True))
     print(json.dumps(result, indent=2, sort_keys=True))
 

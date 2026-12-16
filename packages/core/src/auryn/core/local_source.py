@@ -40,6 +40,17 @@ logger = logging.getLogger(__name__)
 # add cost and noise to the content hash. GitRepoCache never sees these (it reads a
 # bare clone's tree), so skipping them keeps the two sources' file sets aligned.
 _ALWAYS_SKIPPED_DIRS = {".git"}
+# `.auryn` at the repository root is Auryn's own folder: `auryn quickstart` keeps its
+# graph file there, and a file every run rewrites must not be part of `tree_sha`, or
+# re-ingesting an unchanged directory is never a no-op. Only the root one is Auryn's:
+# a nested `sub/.auryn/` is the user's and is listed like any other directory.
+_ROOT_SKIPPED_DIRS = {".auryn"}
+
+
+def _under_root_skipped_dir(rel: str) -> bool:
+    """True for a repo-relative POSIX path inside a root-only skipped folder (`.auryn/...`)."""
+    head, sep, _ = rel.partition("/")
+    return bool(sep) and head in _ROOT_SKIPPED_DIRS
 
 
 def log_skipped_generated(skipped: list[tuple[str, str]]) -> None:
@@ -100,13 +111,16 @@ class LocalDirectorySource:
 
     def _iter_candidate_files(self) -> Iterator[Path]:
         """Absolute paths of the files to consider, *before* the generated/vendored filter. The base
-        walks the whole tree, pruning only the always-skipped (`.git`) and user-excluded dirs -- a
-        plain directory has no ignore semantics, so everything under it is fair game.
+        walks the whole tree, pruning only the always-skipped (`.git`, the root `.auryn`) and
+        user-excluded dirs -- a plain directory has no ignore semantics, so everything under it is
+        fair game.
         `WorkingTreeSource` overrides this to git-visible files only (honoring `.gitignore`)."""
         pruned = _ALWAYS_SKIPPED_DIRS | self._filter.exclude_dirs
+        pruned_at_root = pruned | _ROOT_SKIPPED_DIRS
         for dirpath, dirnames, filenames in os.walk(self._root):
             # Prune skipped dirs in place so os.walk never descends into them.
-            dirnames[:] = [d for d in dirnames if d not in pruned]
+            skip = pruned_at_root if Path(dirpath) == self._root else pruned
+            dirnames[:] = [d for d in dirnames if d not in skip]
             for name in filenames:
                 path = Path(dirpath) / name
                 if path.is_file():  # skip broken symlinks, sockets, fifos
@@ -232,7 +246,7 @@ class WorkingTreeSource(LocalDirectorySource):
             return
         pruned = _ALWAYS_SKIPPED_DIRS | self._filter.exclude_dirs
         for rel in rels:
-            if pruned.intersection(rel.split("/")[:-1]):
+            if pruned.intersection(rel.split("/")[:-1]) or _under_root_skipped_dir(rel):
                 continue
             path = self._root / rel
             if path.is_file():  # a submodule gitlink or a tracked-but-deleted path is not a file
@@ -250,9 +264,12 @@ class WorkingTreeSource(LocalDirectorySource):
 
         repo = self._repo()
         refuse_option_like(base_commit)  # read back from the graph: never let it run as an option
-        changes = parse_name_status(repo.git.diff("-M", "--name-status", "-z", base_commit), suffix)
+        # The root `.auryn/` is never listed (see _iter_candidate_files), so it is never a change
+        # either: reporting its files would delete or add symbols the graph never had.
+        changes = parse_name_status(repo.git.diff("-M", "--name-status", "-z", base_commit), suffix,
+                                    exclude=_under_root_skipped_dir)
         # -z: unquoted names (see parse_name_status), so `café.ts` matches its suffix.
         for rel in repo.git.ls_files("--others", "--exclude-standard", "-z").split("\0"):
-            if rel and rel.endswith(suffix) and is_storable_path(rel):
+            if rel and rel.endswith(suffix) and is_storable_path(rel) and not _under_root_skipped_dir(rel):
                 changes["added"].append(rel)
         return changes

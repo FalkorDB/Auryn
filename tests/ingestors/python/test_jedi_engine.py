@@ -1158,3 +1158,34 @@ def test_a_call_with_several_possible_callees_binds_none_of_them(tmp_path, oracl
     assert not {dst for src, dst in calls if src == go}, calls
     holder = "python://demo/module/pkg.m.class.holder"
     assert fields[ids.attribute_id(holder, "value")] == "NoneType | str"
+
+
+@pytest.mark.parametrize("oracle_kind", ["inline", "precomputed"])
+def test_a_long_method_binds_its_last_self_call(tmp_path, oracle_kind):
+    """Regression: one Script answers every query of a file, and Jedi caps how much it infers in
+    one function for the Script's whole life, so past about 300 queries in a method every later
+    call in it -- here the final `self.target()` -- came back unbound and drew no CALLS edge."""
+    body = "".join(f"        v{i} = self.helper()\n" for i in range(320))
+    modules = _materialize(tmp_path, {
+        "app.py": (
+            "class C:\n"
+            "    def run(self):\n"
+            f"{body}"
+            "        self.target()\n"
+            "\n"
+            "    def helper(self):\n"
+            "        return 1\n"
+            "\n"
+            "    def target(self):\n"
+            "        pass\n"
+        ),
+    })
+    if oracle_kind == "inline":
+        oracle = JediOracle(str(tmp_path), modules)
+    else:
+        oracle = build_precomputed_oracle(str(tmp_path), modules, workers=1)
+    items = list(resolution.resolve(modules, _PROJ, oracle=oracle))
+
+    callees = {str(e.to_key["id"]) for e in _edges_of(items, "CALLS")
+               if e.from_key["id"] == "python://demo/module/app.class.c.method.run(self)"}
+    assert "python://demo/module/app.class.c.method.target(self)" in callees
