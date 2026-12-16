@@ -77,7 +77,7 @@ def _node_ids(text: str) -> list[tuple[int, int]]:
             end -= 1  # sentence punctuation, or the quote the id was wrapped in
         spans.append((m.start(), end))
     return spans
-_TOKEN = re.compile(r"[A-Za-z_][\w.:/]*\w|[A-Za-z_]")
+_TOKEN = re.compile(r"[A-Za-z_][\w.:/\\]*\w|[A-Za-z_]")
 
 _PATH = re.compile(r"\bpath\b|\bchain\b|->|\bbetween\b|\bfrom\b.+\bto\b|\bhow (does|do|can)\b.+\b(reach|get to|call)\b")
 # "does A reach B" asks for a path too, except in a question about a change ("if X changes, does
@@ -126,8 +126,8 @@ _MOST = re.compile(r"\b(most|largest|biggest|widest)\b[\w\s-]*\b(implement\w*|su
 # ranked by the types above it, not below
 _MOST_UP = re.compile(r"\b(implements?|implementing|extends?|extending|inherits?|inheriting|derives?|deriving)"
                       r"\s+(from\s+)?(the\s+)?most\b")
-# A code-like name: snake_case, dotted, `a::b` or camelCase -- not a plain word.
-_CODE_NAME = re.compile(r"[_.:]|[a-z][A-Z]")
+# A code-like name: snake_case, dotted, `a::b`, `A\B` or camelCase -- not a plain word.
+_CODE_NAME = re.compile(r"[_.:\\]|[a-z][A-Z]")
 
 # "where are inputs parsed", "how is the comment option handled": a question about where something
 # is done. When it names no symbol, its plain words are not names to look up (`inputs` matching four
@@ -235,7 +235,7 @@ _CONTAINER_LABELS = frozenset({"Solution", "Project", "Module", "Package", "File
 
 def _is_strong(c: str, query: str) -> bool:
     """A candidate that is unmistakably a code name: an id, `backticked`, dotted, snake_case, CamelCase."""
-    return ("://" in c or f"`{c}`" in query or bool(re.search(r"[_.:]|[a-z][A-Z]", c))
+    return ("://" in c or f"`{c}`" in query or bool(re.search(r"[_.:\\]|[a-z][A-Z]", c))
             or (c[:1].isupper() and c.lower() not in _GRAMMAR and c.lower() not in _DOMAIN))
 
 
@@ -637,6 +637,10 @@ def ask(graph, query: str, budget: int | None = None) -> str:
         text = where_answer(graph, plan.query, budget)
         if text:
             return text
+    if plan.kind in _ONE_SYMBOL_KINDS:
+        better = _better_named(graph, plan.query, (plan.sym, plan.named) if plan.sym is not None else None, budget)
+        if better:
+            return better
     if plan.kind not in _SYMBOL_KINDS:
         return answer(graph, plan, budget)
     q, named = plan.query, plan.named
@@ -688,6 +692,93 @@ def _other_names(graph, q: str, named: str, sym: cx.Hit) -> list[tuple[str, cx.H
             seen.add(hit.id)
         out.append((c, hit, amb))
     return out
+
+
+def _tier(c: str, q: str) -> int:
+    """How surely a candidate names code: 3 written as code (an id, `backticked`, snake_case, dotted,
+    `A::b`, `A\\B`, camelCase), 2 only capitalised ("Model", "Atlas"), 1 a plain word."""
+    if "://" in c or f"`{c}`" in q or re.search(r"[_.:\\]|[a-z][A-Z]", c):
+        return 3
+    return 2 if c[:1].isupper() else 1
+
+
+def _better_named(graph, q: str, found: tuple[cx.Hit, str] | None, budget: int | None) -> str | None:
+    """When the answer would be about a plainer word than a code name the question writes, the code
+    name's own answer: its candidates when it names several symbols, else the code that mentions it
+    (a config key, a string), else the names close to it. None when the pick stands. So
+    `sync_to_async` (two overloads) no longer loses to the word "context", nor
+    `metric_threshold_config` (a schema key) to "Atlas" from "Atlas API"."""
+    hit, picked = found if found else (None, None)
+    top = _tier(picked, q) if picked else 0
+    # A code name written as a place ("who calls area in com.geo.Detail"), or one that places the
+    # picked symbol, says where the subject is: it is not a rival subject.
+    names = [c for c in _named(q) if _tier(c, q) > top and not _cued(c, q)
+             and not (hit is not None and _places(c, hit))]
+    if not names:
+        return None
+    for tier in (3, 2):
+        group = [c for c in names if _tier(c, q) == tier]
+        for c in group:
+            try:
+                pool, total = cx.resolve_hits(graph, c, prefer_callable=True)
+            except cx.SymbolNotFound:
+                continue
+            if len(pool) > 1 or gq.lookup_truncated(total):
+                return cx.ambiguous_text(c, pool, total=total)
+        if tier == 3:
+            missing = [c for c in group if _not_a_symbol(graph, c)]
+            text = _mentions_answer(graph, missing, budget) if missing else None
+            if text:
+                return text
+            if missing and picked and _tier(picked, q) == 1:
+                near = _no_symbol(graph, q, [re.split(r"::|\\|\.", c)[-1] for c in missing], budget)
+                return f"no symbol named {', '.join(missing)} in the graph, and no code mentions it.\n{near}"
+    return None
+
+
+def _not_a_symbol(graph, c: str) -> bool:
+    """True when no symbol of the graph has the name `c`."""
+    try:
+        cx.resolve_hits(graph, c, prefer_callable=True)
+    except cx.SymbolNotFound:
+        return True
+    return False
+
+
+def _mentions_answer(graph, names: list[str], budget: int | None) -> str | None:
+    """Code names the graph has no symbol for (a config key, a string, a field written in a tag):
+    the functions and types whose code mentions them, with the lines."""
+    names = [n for n in names if len(n) >= 4 and "://" not in n]
+    if not names:
+        return None
+    rows = graph.ro_query(
+        "MATCH (n) WHERE (n:Function OR n:Method OR n:Class OR n:Struct OR n:Interface OR n:Trait OR n:Enum) "
+        "AND any(w IN $w WHERE n.source CONTAINS w) "
+        "WITH n LIMIT $cap "
+        "OPTIONAL MATCH (f:File)-[:DEFINES]->(n) OPTIONAL MATCH (n)-[:DEFINED_IN]->(i:File) "
+        "WITH n, collect(coalesce(n.file_path, f.path, i.path))[0] AS fp "
+        "RETURN n.id, coalesce(n.qualified_name, n.name), fp, n.line_start, n.source",
+        {"w": names, "cap": _USES_SCAN}, timeout=gq.DEFAULT_QUERY_TIMEOUT_MS,
+    ).result_set
+    hits = []
+    for nid, label, path, start, src in rows:
+        lines = [(k, t) for k, t in enumerate((src or "").splitlines()) if any(w in t for w in names)]
+        if lines:
+            hits.append((gq.is_test(path, label), path or "", start or 1, nid, label, lines))
+    if not hits:
+        return None
+    hits.sort(key=lambda h: (h[0], h[1], h[2]))
+    out = [f"no symbol is named {', '.join(names)}; it is in the code of {len(hits)} function(s) or type(s), "
+           f"{sum(1 for h in hits if h[0])} of them tests:"]
+    limit = cx.budget_chars(budget)
+    for shown, (_t, path, start, nid, label, lines) in enumerate(hits):
+        if shown >= _USES_SHOWN or sum(len(x) + 1 for x in out) > limit:
+            out.append(f"  ... {len(hits) - shown} more")
+            break
+        out.append(f"  {'/'.join(p for p in (_project_name(nid), path) if p)}:{start}  {label}")
+        for k, t in lines[:_USES_LINES]:
+            out.append(f"      {start + k}: {t.strip()[:160]}")
+    return "\n".join(out)
 
 
 def _answer_for(graph, plan: Plan, budget: int | None) -> str:
