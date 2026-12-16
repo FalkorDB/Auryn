@@ -54,7 +54,7 @@ _JARS = {
     "apiguardian": ("org/apiguardian/apiguardian-api/1.1.2/apiguardian-api-1.1.2.jar",
                     "b509448ac506d607319f182537f0b35d71007582ec741832a1f111e5b5b70b38"),
 }
-_AGENT_CLASSES = ("Agent", "Listener", "Keep", "Ids")
+_AGENT_CLASSES = ("Agent", "Listener", "Keep", "Ids", "Wrap")  # Rec: in rec.jar, on the bootstrap path
 
 
 @dataclass
@@ -155,6 +155,9 @@ def _build(dest: Path, javac: str, major: int, sources: list[Path], jars: dict[s
             for f in sorted((classes / "auryn" / "junit").iterdir()):
                 if f.stem.split("$")[0] in _AGENT_CLASSES:
                     z.write(f, f"auryn/junit/{f.name}")
+        with zipfile.ZipFile(out / "rec.jar", "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\r\n\r\n")
+            z.write(classes / "auryn" / "junit" / "Rec.class", "auryn/junit/Rec.class")
         with zipfile.ZipFile(out / "analyze.jar", "w", zipfile.ZIP_DEFLATED) as z:
             for f in sorted((classes / "auryn" / "junit").iterdir()):
                 if f.stem.split("$")[0] == "Analyze":

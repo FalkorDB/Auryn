@@ -34,10 +34,22 @@ import org.junit.platform.launcher.TestPlan;
  * analysis credits it to every test that ran code of that class.
  *
  * DIR receives, per JVM, `<id>.exec` (JaCoCo's format, one session per dump) and `<id>.events`:
- * `L id` for every test the plan lists, `F id` for a failed one, `S id` for a skipped one.
+ * `L id` for every test the plan lists, `F id` for a failed one, `S id` for a skipped one, and
+ * `P method<TAB>id` for a method an exception left while the test ran (see {@link Wrap}).
  */
 public final class Listener implements TestExecutionListener {
     private static final String OUT = System.getProperty("auryn.out");
+    /** Whether Agent installed Wrap (and Rec is on the bootstrap class path). */
+    private static final boolean WRAPPED = wrapped();
+
+    private static boolean wrapped() {
+        try {
+            Class.forName("auryn.junit.Rec", false, null);
+            return true;
+        } catch (ClassNotFoundException | LinkageError e) {
+            return false;
+        }
+    }
 
     private TestPlan plan;
     private OutputStream exec;
@@ -65,6 +77,9 @@ public final class Listener implements TestExecutionListener {
                 }
             }
             agent().reset();  // what ran before the first test (discovery) is no test's
+            if (WRAPPED) {
+                Rec.drain();
+            }
         } catch (IOException | IllegalStateException e) {
             System.err.println("auryn: not recording coverage: " + e);
             exec = null;
@@ -114,6 +129,14 @@ public final class Listener implements TestExecutionListener {
             agent.setSessionId(String.join("\n", since));
             exec.write(agent.getExecutionData(true));
             exec.flush();
+            if (WRAPPED) {  // the methods an exception left meanwhile, for the same tests
+                for (String m : Rec.drain()) {
+                    for (String t2 : since) {
+                        events.write("P " + m + "\t" + t2 + "\n");
+                    }
+                }
+                events.flush();
+            }
         } catch (IOException e) {
             System.err.println("auryn: couldn't write coverage: " + e);
         }

@@ -1113,6 +1113,22 @@ _JAVA = {
             public static int two() {
                 return 2;
             }
+
+            public static int checked(int x) {
+                return Guard.positive(x);
+            }
+        }
+        """,
+    "src/main/java/org/ex/Guard.java": """\
+        package org.ex;
+
+        class Guard {
+            static int positive(int x) {
+                if (x < 0) {
+                    throw new IllegalArgumentException("negative");
+                }
+                return x;
+            }
         }
         """,
     "src/test/java/org/ex/BaseTest.java": """\
@@ -1131,6 +1147,7 @@ _JAVA = {
         package org.ex;
 
         import static org.junit.jupiter.api.Assertions.assertEquals;
+        import static org.junit.jupiter.api.Assertions.assertThrows;
 
         import org.junit.jupiter.api.Nested;
         import org.junit.jupiter.api.Test;
@@ -1144,6 +1161,11 @@ _JAVA = {
             @Test
             void broken() {
                 assertEquals(3, Lib.two());
+            }
+
+            @Test
+            void rejects() {
+                assertThrows(IllegalArgumentException.class, () -> Lib.checked(-1));
             }
 
             @Nested
@@ -1168,12 +1190,14 @@ def test_maven_junit_collect_and_subset(tmp_path, monkeypatch):
     lib, t = "src/main/java/org/ex/Lib.java", "src/test/java/org/ex/LibTest.java::LibTest::"
     res = test_collect.collect(str(proj))
     assert res.errors == []
-    assert sorted(res.listed) == [t + "Inner::deep", t + "broken", t + "inherited", t + "one"]
+    assert sorted(res.listed) == [t + "Inner::deep", t + "broken", t + "inherited", t + "one", t + "rejects"]
     assert res.failed == [t + "broken"]
     assert res.coverage[t + "one"][lib] >= {7} and 11 not in res.coverage[t + "one"][lib]
     assert 11 in res.coverage[t + "inherited"][lib] and 7 not in res.coverage[t + "inherited"][lib]
     assert 7 in res.coverage[t + "Inner::deep"][lib]
     assert 4 in res.coverage[t + "one"][lib] and 4 in res.coverage[t + "broken"][lib]  # the class's static init
+    # `checked` only passes Guard's exception on: JaCoCo alone shows none of it run
+    assert 15 in res.coverage[t + "rejects"][lib]
     sub = test_collect.collect(str(proj), tests={t + "Inner::deep"})
     assert sub.errors == []
     assert sorted(sub.listed) == sorted(res.listed)              # every test is still listed

@@ -35,8 +35,8 @@ import org.jacoco.core.data.ExecutionDataStore;
  *
  *   java -cp ... auryn.junit.Analyze SPEC OUT.json
  *
- * SPEC lists one `classes DIR` (compiled classes of the project: the only ones analyzed) or
- * `exec FILE` per line. OUT.json is `{"tests": {id: {"pkg/Source.java": [lines]}}}`, a source named
+ * SPEC lists one `classes DIR` (compiled classes of the project: the only ones analyzed), `exec
+ * FILE` or `events FILE` (the Listener's, for its `P` records) per line. OUT.json is `{"tests": {id: {"pkg/Source.java": [lines]}}}`, a source named
  * by its package path, as class files name it. A static initializer's lines go to every test that
  * ran code of its class. Each distinct (class, probes) pair is analyzed once.
  */
@@ -59,11 +59,14 @@ public final class Analyze {
     public static void main(String[] args) throws Exception {
         List<File> classDirs = new ArrayList<>();
         List<File> execs = new ArrayList<>();
+        List<File> eventFiles = new ArrayList<>();
         for (String line : Files.readAllLines(new File(args[0]).toPath(), StandardCharsets.UTF_8)) {
             if (line.startsWith("classes ")) {
                 classDirs.add(new File(line.substring(8)));
             } else if (line.startsWith("exec ")) {
                 execs.add(new File(line.substring(5)));
+            } else if (line.startsWith("events ")) {
+                eventFiles.add(new File(line.substring(7)));
             }
         }
         Map<String, File> classFiles = new HashMap<>();
@@ -97,6 +100,28 @@ public final class Analyze {
         }
         pool.shutdown();
 
+        // tests -> the methods an exception left while they ran (JaCoCo shows none of their code run
+        // when the exception came from a call they made): each method's first line, so it counts
+        Map<String, Map<String, Set<Integer>>> passed = new HashMap<>();
+        Map<String, String[]> firstLines = new HashMap<>();
+        for (File f : eventFiles) {
+            for (String line : Files.readAllLines(f.toPath(), StandardCharsets.UTF_8)) {
+                int tab = line.indexOf('\t');
+                if (!line.startsWith("P ") || tab < 0) {
+                    continue;
+                }
+                String method = line.substring(2, tab);
+                String[] at = firstLines.computeIfAbsent(method, m -> firstLine(m, classFiles));
+                if (at != null) {
+                    passed.computeIfAbsent(line.substring(tab + 1), k -> new HashMap<>())
+                            .computeIfAbsent(at[0], k -> new TreeSet<>()).add(Integer.parseInt(at[1]));
+                }
+            }
+        }
+        for (String t : passed.keySet()) {
+            byTest.computeIfAbsent(t, k -> new ArrayList<>());
+        }
+
         Map<String, Set<Integer>> init = new HashMap<>();  // class -> its static initializer's lines
         for (Map.Entry<String, ExecutionData> e : todo.entrySet()) {
             Lines l = cache.get(e.getKey());
@@ -124,6 +149,9 @@ public final class Analyze {
                     }
                     s.addAll(init.getOrDefault(d.getName(), new TreeSet<>()));
                 }
+                for (Map.Entry<String, Set<Integer>> p : passed.getOrDefault(t.getKey(), new HashMap<>()).entrySet()) {
+                    files.computeIfAbsent(p.getKey(), k -> new TreeSet<>()).addAll(p.getValue());
+                }
                 w.write((firstTest ? "" : ",") + "\n" + str(t.getKey()) + ": {");
                 firstTest = false;
                 boolean firstFile = true;
@@ -142,6 +170,48 @@ public final class Analyze {
             }
             w.write("\n}}\n");
         }
+    }
+
+    /** {source path, first line} of `owner.nameDesc` (as Wrap names a method), from its class file;
+     * null when the class is not the project's or the method has no line numbers. */
+    private static String[] firstLine(String method, Map<String, File> classFiles) {
+        int paren = method.indexOf('(');
+        int dot = method.lastIndexOf('.', paren);
+        if (paren < 0 || dot < 0) {
+            return null;
+        }
+        String owner = method.substring(0, dot), name = method.substring(dot + 1, paren), desc = method.substring(paren);
+        File f = classFiles.get(owner);
+        if (f == null) {
+            return null;
+        }
+        try (java.io.InputStream in = new java.io.FileInputStream(f)) {
+            org.objectweb.asm.tree.ClassNode cn = new org.objectweb.asm.tree.ClassNode();
+            new org.objectweb.asm.ClassReader(in).accept(cn, 0);
+            if (cn.sourceFile == null) {
+                return null;
+            }
+            for (org.objectweb.asm.tree.MethodNode mn : cn.methods) {
+                if (!mn.name.equals(name) || !mn.desc.equals(desc)) {
+                    continue;
+                }
+                int first = Integer.MAX_VALUE;
+                for (org.objectweb.asm.tree.AbstractInsnNode n = mn.instructions.getFirst(); n != null; n = n.getNext()) {
+                    if (n instanceof org.objectweb.asm.tree.LineNumberNode) {
+                        first = Math.min(first, ((org.objectweb.asm.tree.LineNumberNode) n).line);
+                    }
+                }
+                if (first == Integer.MAX_VALUE) {
+                    return null;
+                }
+                int slash = owner.lastIndexOf('/');
+                String pkg = slash < 0 ? "" : owner.substring(0, slash);
+                return new String[] {(pkg.isEmpty() ? "" : pkg + "/") + cn.sourceFile, Integer.toString(first)};
+            }
+        } catch (IOException e) {
+            return null;
+        }
+        return null;
     }
 
     private static void index(File root, File dir, Map<String, File> out) {

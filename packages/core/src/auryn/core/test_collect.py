@@ -1300,8 +1300,10 @@ def _jvm(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         env = _env(r)
         t = junit_tools.tools(env, log)
         sources = _jvm_source_index(repo_root)
-        args = [f"-javaagent:{t.jacoco_agent}=output=none,includes={_jvm_includes(repo_root, cwd)}",
-                f"-javaagent:{t.auryn_agent}", f"-Dauryn.out={rec}"]
+        includes = _jvm_includes(repo_root, cwd)
+        # JaCoCo's agent first: Auryn's wraps the classes JaCoCo instrumented (see Wrap.java)
+        args = [f"-javaagent:{t.jacoco_agent}=output=none,includes={includes}",
+                f"-javaagent:{t.auryn_agent}={includes}", f"-Dauryn.out={rec}"]
         keep: list[str] = []
         if r.subset:
             keep = sorted(filter(None, (_jvm_test_id(repo_root, rid) for rid in (r.tests or ()))))
@@ -1324,6 +1326,7 @@ def _jvm(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         with open(spec, "w") as fh:
             fh.writelines(f"classes {d}\n" for d in _jvm_class_dirs(cwd))
             fh.writelines(f"exec {os.path.join(rec, f)}\n" for f in sorted(os.listdir(rec)) if f.endswith(".exec"))
+            fh.writelines(f"events {os.path.join(rec, f)}\n" for f in sorted(os.listdir(rec)) if f.endswith(".events"))
         ana = _sh([t.java, "-cp", os.pathsep.join(t.analyze_classpath), "auryn.junit.Analyze", spec, cov], cwd, env, None)
         if ana.returncode != 0:
             raise ValueError(f"analyzing the coverage failed: {_tail(ana.stderr or ana.stdout)}")
