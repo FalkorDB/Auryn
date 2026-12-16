@@ -109,3 +109,16 @@ def test_a_hierarchy_question_with_an_ambiguous_type_keeps_the_candidate_list(gr
     )
     answer = ask_mod.ask(graph, "which classes inherit from Transport")
     assert answer.startswith("'Transport' matches 2 symbols; call again"), answer
+
+
+def test_another_name_for_the_answered_symbol_is_not_answered_again(graph):
+    # `Save` names two symbols, and the rest of the question settles it on the one already answered
+    graph.query(
+        """
+        CREATE (:Entity:Method {id: 'go://p/package/pkg.struct.Store.method.save()', name: 'save',
+                                qualified_name: 'pkg.Store.save', file_path: 'pkg/store.go', line_start: 10}),
+               (:Entity:Function {id: 'go://p/package/other.func.save()', name: 'save', qualified_name: 'other.save',
+                                  file_path: 'other/x.go', line_start: 3})
+        """
+    )
+    assert ask_mod.ask(graph, "pkg.Store.save and Save") == ask_mod.ask(graph, "pkg.Store.save")

@@ -949,12 +949,14 @@ def _other_names(graph, q: str, named: str, sym: cx.Hit) -> list[tuple[str, cx.H
         if hit is None:
             pool, total = pools[c]
             chosen, cands = _break_tie(graph, c, pool, total, q, anchors)
-            if len(chosen) == 1 and chosen[0].id not in seen:
+            if len(chosen) == 1 and chosen[0].id in seen:  # another name for a symbol already answered
+                out[k] = None
+            elif len(chosen) == 1:
                 seen.add(chosen[0].id)
                 out[k] = (c, chosen[0], None)
             else:
                 out[k] = (c, None, (chosen, cands, total))
-    return out
+    return [o for o in out if o is not None]
 
 
 def _settle(pool: list[cx.Hit], anchors: list[cx.Hit], total: int | None = None) -> cx.Hit | None:
