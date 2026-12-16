@@ -943,6 +943,36 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                        if txt(nm) != "_")
         return out
 
+    def literal_functions(node) -> list[RawFunction]:
+        """The function literals of a package-level `var` declaration, each a Function: its body is
+        code no other function holds (a handler var, a cobra command's `Run: func(...) {...}`, a table
+        of funcs). A literal that is the variable's whole value is named after it (`handler`: Go
+        functions and package vars share one namespace); one nested in a value is `<var>.func<N>`,
+        as Go names closures (`glob` for the blank `_`). A literal inside another stays in its body."""
+        specs = [c for c in node.children if c.type == "var_spec"]
+        for lst in (c for c in node.children if c.type == "var_spec_list"):
+            specs.extend(c for c in lst.children if c.type == "var_spec")
+        out: list[RawFunction] = []
+        for spec in specs:
+            names = [txt(n) for n in spec.children_by_field_name("name")]
+            value = fieldn(spec, "value")
+            exprs = [c for c in value.named_children if c.type != "comment"] if value is not None else []
+            for i, expr in enumerate(exprs):
+                base = names[i] if i < len(names) and names[i] != "_" else "glob"
+                found, stack = [], [expr]
+                while stack:  # outermost literals, in source order
+                    n = stack.pop()
+                    if n.type == "func_literal":
+                        found.append(n)
+                    else:
+                        stack.extend(reversed(n.named_children))
+                whole = len(found) == 1 and found[0] is expr and base != "glob"
+                for k, lit in enumerate(found):
+                    fn = build_function(lit, receiver=None)
+                    fn.name = base if whole else f"{base}.func{k + 1}"
+                    out.append(fn)
+        return out
+
     # -- top level --------------------------------------------------------------------------
 
     package_types = set(_BUILTIN_TYPES - {"true", "false", "nil", "iota"})
@@ -982,6 +1012,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             rf.consts.extend(build_consts(child))
         elif t == "var_declaration":
             rf.vars.extend(build_vars(child))
+            rf.functions.extend(literal_functions(child))
         elif t == "type_declaration":
             for c in child.children:
                 if c.type == "type_spec":

@@ -589,6 +589,19 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
 
         if body.type == "enum_body":
             rt.enum_members = enum_members(body)
+            # a constant with a body (`START { int read() {...} }`) is an anonymous subclass of the
+            # enum (javac's `Enum$1`): a nested Class named after the constant, extending the enum,
+            # so its methods are nodes with their calls -- the per-state bodies of an enum state
+            # machine are most of its code
+            for c in body.children:
+                cbody = field(c, "body") if c.type == "enum_constant" else None
+                if cbody is not None:
+                    cls, cls_ls_le = RawType(kind="Class", name=txt(field(c, "name")), package=package,
+                                             superclass=rt.name, source=txt(c)), lines(c)
+                    cls.line_start, cls.line_end = cls_ls_le
+                    for member in cbody.children:
+                        dispatch_member(member, cls, generics)
+                    rt.nested_types.append(cls)
             decls = next((c for c in body.children if c.type == "enum_body_declarations"), None)
             if decls is not None:
                 for member in decls.children:
