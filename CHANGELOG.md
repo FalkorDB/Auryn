@@ -205,6 +205,12 @@ All notable changes to Auryn are documented here. The format is based on
 
 ### Fixed
 - **`auryn quickstart` opens the viewer as soon as the graph is built.** It used to compute every embedding first, which on a mid-size repo kept the viewer closed for minutes. The vector pass now runs on a thread of the quickstart process, the only one that can reach its embedded database, while the viewer serves. Until it finishes, the viewer's semantic search returns keyword matches; stopping the viewer stops the pass, and the next run embeds what is left.
+- **Python: calls late in a long method keep their `CALLS` edges.** Jedi stops inferring inside a
+  function once it has inferred 300 nodes there, and counts for the life of a Script. The deep pass
+  asks all of a file's queries on one Script, so a method the file asks about a lot ran out part
+  way through: every later call in it, a plain `self._helper()` included, got no answer and no
+  edge, and the callee could look like code nothing calls. Each query now starts with a full
+  budget, as it would on its own Script; what the Script already inferred stays cached.
 - **The MCP server works with mcp 2.2 and later**, whose fixes cover advisories in the SDK's OAuth and HTTP clients and its StreamableHTTP sessions (none reached Auryn's stdio server). Since mcp 2.1 an exception in a tool reached the agent as a bare "Error executing tool X", so Auryn capped mcp below 2.1 to keep its errors readable. Tool errors now go out as the SDK's `ToolError`, which mcp passes through on every version: the agent still reads "no symbol ... try locate(...)" or FalkorDB's Cypher syntax error. An unexpected failure keeps its type in the message and its traceback in the server log (#1065).
 - Auto-install now recognizes every file type the language plugins read: `.mts` and `.cts` (TypeScript), `.ipp`, `.tpp` and `.inl` (C++), and `.cshtml` (C#) were missing from the catalog, so a repository with only those files never got its plugin. A test now checks that the catalog covers each plugin's file types.
 - Test-impact analysis no longer fetches a missing commit's whole history to check that it exists. In a partial clone (what CI's `--filter=blob:none` fetches make), git fetched it on the spot; a missing coverage commit then looked present, and the check took seconds.
