@@ -129,11 +129,35 @@ _MOST_UP = re.compile(r"\b(implements?|implementing|extends?|extending|inherits?
 # A code-like name: snake_case, dotted, `a::b` or camelCase -- not a plain word.
 _CODE_NAME = re.compile(r"[_.:]|[a-z][A-Z]")
 
+# "where are inputs parsed", "how is the comment option handled": a question about where something
+# is done. When it names no symbol, its plain words are not names to look up (`inputs` matching four
+# properties is no answer): the code that mentions them is.
+_WHERE = re.compile(
+    r"^\s*(where|how)\b|\bwhere (is|are|do|does|did)\b"
+    r"|\b(which|what) (code|function|functions|method|methods|file|files|place)\b")
+# words a where-question uses that say nothing about the code
+_FILLER = frozenset("""
+like such etc also done handle handles handled handling work works working happen implemented
+defined logic stuff thing things part parts
+""".split())
+
+
+def _named(query: str) -> list[str]:
+    """The strings in the question that name code: `backticked` ones and code-shaped identifiers."""
+    return _candidate_groups(query)[0]
+
 
 def _candidates(query: str) -> list[str]:
     """Symbol-like strings in the question, most likely first: `backticked`, then identifiers
     that look like code (snake_case, dotted, CamelCase), then other words, then words that
     usually describe the question but may also be a name (`route`, `trace`)."""
+    named, weak, last = _candidate_groups(query)
+    return list(dict.fromkeys(named + weak + last))
+
+
+def _candidate_groups(query: str) -> tuple[list[str], list[str], list[str]]:
+    """The question's candidates in three groups (see _candidates): the code names, the other words,
+    and the words that usually describe the question."""
     # Node ids first: a generic type's id holds a backtick (`pagetree`1`), which the backtick
     # pass below would otherwise split on.
     text = query
@@ -161,7 +185,7 @@ def _candidates(query: str) -> list[str]:
             last.append(tok)
         elif len(tok) >= 3:
             weak.append(tok)
-    return list(dict.fromkeys(out + strong + weak + last))
+    return list(dict.fromkeys(out + strong)), weak, last
 
 
 # Words that exclude a place or offer several ("excluding nova", "not in nova", "oslo.utils or
@@ -601,7 +625,18 @@ def answer(graph, plan: Plan, budget: int | None = None) -> str:
 
 
 def ask(graph, query: str, budget: int | None = None) -> str:
-    return answer(graph, route(graph, query), budget)
+    plan = route(graph, query)
+    if plan.kind in _ONE_SYMBOL_KINDS and _WHERE.search(plan.query.lower()) and not _named(plan.query):
+        text = where_answer(graph, plan.query, budget)
+        if text:
+            return text
+    return answer(graph, plan, budget)
+
+
+# The plan kinds read from one name of the question (not a route, a path or a type hierarchy): a
+# where/how question that names no code gets the code that mentions its words instead.
+_ONE_SYMBOL_KINDS = frozenset({"none", "ambiguous", "endpoints", "trace", "callees", "callers", "impact",
+                               "neighbourhood"})
 
 
 # -- answers ------------------------------------------------------------------------------------
@@ -1018,6 +1053,85 @@ def _endpoint_by_route(graph, method: str, route: str) -> str | None:
         timeout=gq.DEFAULT_QUERY_TIMEOUT_MS,
     ).result_set
     return rows[0][0] if rows else None
+
+
+_PROJECT = re.compile(r"^[A-Za-z0-9+.-]+://[^/]+")
+
+
+def _project_name(node_id: str) -> str:
+    """The project part of a node id: `app` for `python://app/...`; empty for an id with no scheme."""
+    m = _PROJECT.match(node_id or "")
+    return m.group(0).split("://", 1)[1] if m else ""
+
+
+_WHERE_LIST = 8  # functions listed
+_WHERE_SHOWN = 3  # of those, how many show the lines that mention the words
+_WHERE_LINES = 3  # lines shown per function
+
+
+def _word_forms(word: str) -> list[str]:
+    """The word and its bare forms (`inputs` -> `input`, `parsed` -> `parse`), so the code's
+    `getInputList` or `parse(` matches the question's `inputs` or `parsed`."""
+    forms = {word}
+    for end, keep in (("ing", ""), ("ed", ""), ("ed", "e"), ("es", ""), ("s", "")):
+        if word.endswith(end) and len(word) - len(end) + len(keep) >= 4:
+            forms.add(word[: -len(end)] + keep)
+    return sorted(forms)
+
+
+def where_answer(graph, q: str, budget: int | None) -> str | None:
+    """A where/how question that names no symbol: the functions whose code mentions the most of its
+    words, with the lines that mention them, then the callers and callees of the best one. None
+    when no function mentions any word."""
+    _, weak, _ = _candidate_groups(q)
+    words = list(dict.fromkeys(w.lower() for w in weak if w.lower() not in _FILLER))
+    if not words:
+        return None
+    groups = [_word_forms(w) for w in words]
+    rows = graph.ro_query(
+        "MATCH (n) WHERE (n:Function OR n:Method) AND n.source IS NOT NULL "
+        "WITH n, toLower(n.name) AS nm, toLower(n.source) AS src "
+        "WITH n, [i IN range(0, size($g) - 1) WHERE any(v IN $g[i] WHERE src CONTAINS v)] AS hit, "
+        "size([f IN $g WHERE any(v IN f WHERE nm CONTAINS v)]) AS in_name "
+        "WHERE size(hit) > 0 "
+        "RETURN n.id, n.name, n.qualified_name, n.signature, n.file_path, n.line_start, hit, in_name "
+        "ORDER BY size(hit) DESC, in_name DESC, size(n.source) ASC LIMIT 60",
+        {"g": groups},
+        timeout=gq.DEFAULT_QUERY_TIMEOUT_MS,
+    ).result_set
+    if not rows:
+        return None
+    rows = [r for r in rows if not gq.is_test(r[4], r[2])] or rows
+    best = rows[0][6]
+    rows = [r for r in rows if len(r[6]) >= max(1, len(best) // 2)][:_WHERE_LIST]
+
+    out = [f"no function is named in the question, so these are the functions whose code mentions the "
+           f"most of its words ({', '.join(words)}):"]
+    sources = {}
+    shown = [r[0] for r in rows[:_WHERE_SHOWN]]
+    for nid, src in graph.ro_query("MATCH (n) WHERE n.id IN $ids RETURN n.id, n.source", {"ids": shown},
+                                   timeout=gq.DEFAULT_QUERY_TIMEOUT_MS).result_set:
+        sources[nid] = src or ""
+    for nid, name, qn, sig, path, line, hit, _ in rows:
+        where = "/".join(p for p in (_project_name(nid), path) if p)
+        label = cx._with_signature(qn or name, {"name": name, "signature": sig})
+        out.append(f"  {where}:{line}  {label}  [{len(hit)}/{len(words)}: {', '.join(words[i] for i in hit)}]")
+        # the body lines (not the declaration, shown above) that mention the most words
+        scored = [(sum(any(v in t.lower() for v in groups[i]) for i in hit), k, t)
+                  for k, t in enumerate(sources.get(nid, "").splitlines()) if k > 0]
+        picked = sorted(sorted((x for x in scored if x[0]), key=lambda x: -x[0])[:_WHERE_LINES],
+                        key=lambda x: x[1])
+        for _, k, t in picked:
+            out.append(f"      {(line or 1) + k}: {t.strip()[:160]}")
+    text = "\n".join(out)
+    try:
+        top, _ = cx.resolve(graph, rows[0][0])
+    except cx.SymbolNotFound:
+        top = None
+    if top is not None:
+        rest = max((budget or cx.DEFAULT_BUDGET) - len(text) // cx.CHARS_PER_TOKEN, cx.MIN_BUDGET)
+        text += "\n\nthe first one, its callers and callees:\n" + neighbourhood(graph, top, rest)
+    return text
 
 
 def _no_symbol(graph, q: str, cands: list[str], budget: int | None) -> str:
