@@ -433,7 +433,8 @@ class _TestResolver:
         if len(names) == 1:
             return cls
         # its own, then a superclass's (the nearest), then an interface's default method: a class's
-        # method wins over an interface's whatever their depth
+        # method wins over an interface's whatever their depth, and a test over a same-named helper
+        fallback = None
         for q in ("MATCH (:Class {id: $id})-[:HAS_METHOD]->(m {name: $name}) RETURN m.id, m.annotations, 0",
                   "MATCH p = (:Class {id: $id})-[:EXTENDS*1..8]->(:Class)-[:HAS_METHOD]->(m {name: $name}) "
                   "RETURN m.id, m.annotations, length(p)",
@@ -444,8 +445,10 @@ class _TestResolver:
                 nearest = min(r[2] for r in rows)
                 rows = sorted((r for r in rows if r[2] == nearest),
                               key=lambda r: (not _jvm_test_annotated(r[1]), r[0]))
-                return rows[0][0]
-        return None
+                if _jvm_test_annotated(rows[0][1]):
+                    return rows[0][0]
+                fallback = fallback or rows[0][0]  # a same-named helper: an inherited test wins over it
+        return fallback
 
     def _class(self, files: list[str], cls: str) -> str | None:
         """A whole test class, for a runner that measures coverage per class (one server or fixture
@@ -2088,6 +2091,8 @@ def _inert_value(text: str) -> bool:
     if not eq:
         return True
     value = re.sub(r",\s*[A-Za-z_$][\w$]*\s*=", ",", value)  # the next declarator's name: `int A = 1, B = 2`
+    if re.search(r"\+\+|--|(?<![=!<>])=(?!=)", value):  # `counter++`, `x = y`, `n += 1`: it writes
+        return False
     value = _NUMBER.sub(" ", value.replace('""', " "))
     if re.search(r"(?<![\w$])(new|this|super|switch|throw)(?![\w$])", value):
         return False
@@ -2095,16 +2100,31 @@ def _inert_value(text: str) -> bool:
     return re.fullmatch(r"[\s{},;+\-*~|&^<>!?:=]*", value) is not None
 
 
-def _old_declaration(text: str | None, name: str) -> str | None:
-    """The statement declaring `name` in a file's old text (to the `;` that ends it), or None."""
-    if text is None:
-        return None
-    m = re.search(rf"(?<![\w$.]){re.escape(name)}\s*(=(?!=)|;|,)", text)
-    if not m:
-        return None
-    start = max(text.rfind(c, 0, m.start()) for c in ";{}") + 1
-    end = text.find(";", m.start())
-    return text[start:end + 1 if end >= 0 else len(text)]
+def _inert_statements(text: str) -> bool:
+    """Whether every statement in `text` (old lines a change replaced or deleted) is a declaration
+    with an inert value (see _inert_value): no call, no method or class body, no block."""
+    code = _COMMENT.sub(" ", _STRING.sub('""', text))
+    for stmt in code.split(";"):
+        if not stmt.strip():
+            continue
+        head = stmt.partition("=")[0]
+        if "(" in stmt or "{" in head or "}" in head or not _inert_value(stmt):
+            return False
+    return True
+
+
+def _old_side_inert(old_lines: list[str], new_lines: list[str], lo: int, hi: int) -> bool:
+    """Whether the old lines a change at new lines lo..hi replaced or deleted -- a deletion is
+    anchored next to it -- were inert declarations too: `= register()` turned `= 0`, or a deleted
+    `static int SIDE = register();` beside an unchanged field, stops a side effect."""
+    import difflib
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False).get_opcodes():
+        if tag == "equal" or i1 == i2:
+            continue
+        near = j1 + 1 <= hi and j2 >= lo if j2 > j1 else lo - 1 <= j1 <= hi  # a deletion: its anchor
+        if near and not _inert_statements("\n".join(old_lines[i1:i2])):
+            return False
+    return True
 
 
 def _readers(graph, names: set[str], project: str | None) -> list[str]:
@@ -2120,7 +2140,8 @@ def _readers(graph, names: set[str], project: str | None) -> list[str]:
 
 def _select_declarations(graph, sel: "Selection", path: str, ranges: list[tuple[int, int]],
                          file_spans: list[Span], decls: list[Span], source_root, project: str | None,
-                         all_decls: dict[str, list[Span]] | None = None, old_root=None) -> list[tuple[int, int]]:
+                         all_decls: dict[str, list[Span]] | None = None, old_root=None,
+                         modules: dict[str, str] | None = None) -> list[tuple[int, int]]:
     """The changed lines outside every function that lie in value declarations which run nothing
     (see _inert_value): the tests of the functions that read what they declare are selected -- and
     of those that read a declaration whose value names one of them (`LIMIT = BASE * 3`), however
@@ -2134,14 +2155,17 @@ def _select_declarations(graph, sel: "Selection", path: str, ranges: list[tuple[
         return ranges
     lines = text.splitlines()
     old_text = _read(old_root, path) if old_root is not None else None
+    old_lines = old_text.splitlines() if old_text is not None else None
 
     def inert(d: Span) -> bool:
-        old = _old_declaration(old_text, d.name)
-        return _inert_value("\n".join(lines[d.lo - 1:d.hi])) and (old is None or _inert_value(old))
+        return _inert_value("\n".join(lines[d.lo - 1:d.hi]))
 
     rest: list[tuple[int, int]] = []
     hit_decls: dict[str, Span] = {}
     for lo, hi in ranges:
+        if old_lines is not None and not _old_side_inert(old_lines, lines, lo, hi):
+            rest.append((lo, hi))  # what it replaced or deleted ran code: the file's rules
+            continue
         run = None
         for k in range(lo, max(hi, lo) + 1):
             inside_fn = any(s.lo <= k <= s.hi for s in file_spans)
@@ -2156,7 +2180,7 @@ def _select_declarations(graph, sel: "Selection", path: str, ranges: list[tuple[
         if run is not None:
             rest.append((run, max(hi, lo)))
     for d in hit_decls.values():
-        names, all_inert = _dependent_names(d, all_decls or {path: decls}, source_root)
+        names, impure = _dependent_names(d, all_decls or {path: decls}, source_root)
         readers = _readers(graph, names, project)
         via = "" if names == {d.name} else f" (or {', '.join(sorted(names - {d.name}))}, which name it)"
         why = f"{path}:{d.lo} changes {d.name}{via}, read by code they run"
@@ -2167,16 +2191,27 @@ def _select_declarations(graph, sel: "Selection", path: str, ranges: list[tuple[
         for (tids,) in _rows(graph, "UNWIND $ids AS id MATCH (t:Entity {id: id}) WHERE t.is_test = true "
                                     "RETURN t.test_ids", readers):
             sel.add(tids, why)
-        if not all_inert:  # a value computed from it runs code: the file's own rules too
-            rest.append((d.lo, d.hi))
+        # a value computed from it runs code as its class loads: the tests that loaded that class
+        for dep_path in sorted({dp for dp, _ in impure}):
+            if dep_path == path:
+                rest.append((d.lo, d.hi))  # the file's own rules
+            elif modules and dep_path in modules:
+                for (tids,) in _rows(graph, f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(:Entity {{id: id}}) "
+                                            "RETURN DISTINCT t.test_ids", [modules[dep_path]]):
+                    sel.add(tids, f"{path}:{d.lo} changes {d.name}, which {dep_path} computes a value from as it loads")
+            else:
+                rest.append((d.lo, d.hi))
     return sorted(set(rest))
 
 
-def _dependent_names(d: Span, all_decls: dict[str, list[Span]], source_root) -> tuple[set[str], bool]:
+def _dependent_names(d: Span, all_decls: dict[str, list[Span]], source_root
+                     ) -> tuple[set[str], list[tuple[str, Span]]]:
     """`d`'s name, and those of the declarations whose value names it, transitively: a constant one
-    is computed from (javac inlines it: no class the reader loads shows the dependency); and whether
-    every such value is inert (see _inert_value)."""
-    names, todo, all_inert = {d.name}, [d.name], True
+    is computed from (javac inlines it: no class the reader loads shows the dependency); and those
+    of them whose value is not inert (see _inert_value), with their files. Declarations are told
+    apart by node, not name: `State.VALUE = register(Config.VALUE)` is checked too."""
+    names, todo, impure = {d.name}, [d.name], []
+    seen = {d.id}
     texts: dict[str, list[str] | None] = {}
     while todo:
         name = todo.pop()
@@ -2190,11 +2225,15 @@ def _dependent_names(d: Span, all_decls: dict[str, list[Span]], source_root) -> 
                 continue
             for s in spans:
                 decl = "\n".join(lines[s.lo - 1:s.hi])
-                if s.name not in names and word.search(_STRING.sub('""', decl)):
+                if s.id in seen or not word.search(_STRING.sub('""', decl).partition("=")[2]):
+                    continue
+                seen.add(s.id)
+                if not _inert_value(decl):
+                    impure.append((path, s))
+                if s.name not in names:
                     names.add(s.name)
                     todo.append(s.name)
-                    all_inert = all_inert and _inert_value(decl)
-    return names, all_inert
+    return names, impure
 
 
 def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: str | None = None,
@@ -2259,7 +2298,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         file_spans = spans.get(path)
         if path in decl_spans and ranges:
             ranges = _select_declarations(graph, sel, path, ranges, file_spans or [], decl_spans[path],
-                                          source_root, project, decl_spans, old_root)
+                                          source_root, project, decl_spans, old_root, modules)
             if not ranges:
                 continue
         if path in modules:  # code outside any function, run as the file loads: the tests that loaded it

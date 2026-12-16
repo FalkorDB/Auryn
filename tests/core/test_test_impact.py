@@ -1683,3 +1683,45 @@ def test_a_new_base_test_runs_under_a_subclass_with_a_same_named_helper(graph, t
     _ingest(graph, root)
     sel = test_impact.select_tests(graph, {"src/test/java/org/ex/BaseTest.java": [(6, 8)]}, str(root))
     assert "src/test/java/org/ex/LibTest.java::LibTest::added" in sel.tests
+
+
+def test_field_changes_that_write_delete_side_effects_or_feed_another_class_keep_the_load_rules(graph, tmp_path):
+    """`counter++` writes; a deleted `SIDE = register()` beside an unchanged field stops a side
+    effect; `State.VALUE = register(Config.VALUE)` runs code in another class as it loads: each
+    selects the tests that loaded the class, not only the readers."""
+    pytest.importorskip("auryn.ingestors.java")
+    root = _java_repo(tmp_path)
+    conf, state = "src/main/java/org/ex/Config.java", "src/main/java/org/ex/State.java"
+    conf_text = ("package org.ex;\n\npublic class Config {\n    static int counter;\n    static final int VALUE = 1;\n"
+                 "    static int BUMP = counter++;\n    static final int KEEP = 2;\n}\n")
+    state_text = ("package org.ex;\n\npublic class State {\n    static int state;\n"
+                  "    static final int VALUE = register(Config.VALUE);\n\n"
+                  "    static int register(int x) {\n        state = x;\n        return x;\n    }\n\n"
+                  "    static int read() {\n        return state;\n    }\n}\n")
+    (root / conf).write_text(conf_text)
+    (root / state).write_text(state_text)
+    _ingest(graph, root)
+    loads_conf, loads_state = ("src/test/java/org/ex/LibTest.java::LibTest::doubles",
+                               "src/test/java/org/ex/LibTest.java::LibTest::Inner::deep")
+    test_impact.ingest_coverage(graph, {loads_conf: {conf: {6}}, loads_state: {state: {5, 13}}})
+    old = tmp_path / "old"
+    (old / conf).parent.mkdir(parents=True, exist_ok=True)
+
+    def picks(line, old_text):
+        (old / conf).write_text(old_text)
+        return sorted(test_impact.select_tests(graph, {conf: [(line, line)]}, str(root), old_root=str(old)).tests)
+    assert loads_conf in picks(6, conf_text.replace("counter++", "0"))            # BUMP writes counter
+    deleted = conf_text.replace("    static final int KEEP = 2;\n", "    static final int KEEP = 2;\n    static int SIDE = Lib.twice(1);\n")
+    assert loads_conf in picks(7, deleted)                                        # SIDE = ...(...) deleted after KEEP
+    assert loads_state in picks(5, conf_text.replace("VALUE = 1", "VALUE = 3"))  # State.VALUE = register(Config.VALUE)
+    assert picks(7, conf_text.replace("KEEP = 2", "KEEP = 5")) == []             # an unread literal: nothing
+
+
+def test_an_inherited_test_resolves_over_a_same_named_helper(graph, tmp_path):
+    pytest.importorskip("auryn.ingestors.java")
+    root = _java_repo(tmp_path, JAVA_TESTS.replace("    void helper() {\n    }\n", "    void inherited(int n) {\n    }\n"))
+    _ingest(graph, root)
+    rep = test_impact.ingest_coverage(graph, JAVA_IDS)
+    assert rep.unresolved == []
+    marked = graph.query("MATCH (c)-[:HAS_METHOD]->(t {is_test: true, name: 'inherited'}) RETURN c.name").result_set
+    assert marked == [["BaseTest"]]

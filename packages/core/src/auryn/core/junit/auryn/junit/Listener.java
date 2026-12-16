@@ -67,6 +67,8 @@ public final class Listener implements TestExecutionListener {
     private Set<String> since = new LinkedHashSet<>();
     /** The containers started and not yet finished, innermost last. */
     private final Deque<TestIdentifier> open = new ArrayDeque<>();
+    /** The tests running now, by unique id: a container with one inside is not in setup or teardown. */
+    private final Map<String, TestIdentifier> live = new HashMap<>();
     /** Whether a container started or finished since the last dump: container code may have run. */
     private boolean gap;
 
@@ -121,6 +123,7 @@ public final class Listener implements TestExecutionListener {
             dump();  // the container's own setup: @BeforeAll, a class's extensions
         }
         String id = id(t);
+        live.put(t.getUniqueId(), t);
         if (id != null) {
             running.merge(id, 1, Integer::sum);
             since.add(id);
@@ -156,13 +159,14 @@ public final class Listener implements TestExecutionListener {
                 for (String id : under(t)) {
                     event('S', id);
                 }
-            } else if (isTestOrMethod(t)) {
-                event('R', id(t));  // a factory that made no test still ran
+            } else if (isTestOrMethod(t) && !hasTests(t)) {
+                event('R', id(t));  // a factory that made no test still ran; one that made tests has their outcomes
             }
             return;
         }
         String id = id(t);
         if (id == null) {
+            live.remove(t.getUniqueId());
             return;
         }
         if (failed) {
@@ -174,21 +178,19 @@ public final class Listener implements TestExecutionListener {
         if (running.get(id) <= 0) {
             running.remove(id);
         }
-        dump();
+        dump();  // the test still counts as live: its class is not in teardown yet
+        live.remove(t.getUniqueId());
     }
 
     /** Writes what ran since the last dump, as one session named after the tests it ran for: those
-     * that ran meanwhile, or, when none did, every test under the innermost open containers -- one
-     * when classes run one at a time; each class open at once when they run in parallel (their
-     * setups overlap: more tests credited, never fewer). */
+     * that ran meanwhile, and every test under each open container in its setup or teardown (no
+     * open container and no running test inside it) -- with classes run in parallel, one class's
+     * `@BeforeAll` can overlap another's test: both are credited, more tests rather than fewer. */
     private void dump() {
-        Set<String> credit = since;
-        if (credit.isEmpty()) {
-            credit = new LinkedHashSet<>();
-            for (TestIdentifier c : open) {
-                if (innermost(c)) {
-                    credit.addAll(under(c));
-                }
+        Set<String> credit = new LinkedHashSet<>(since);
+        for (TestIdentifier c : open) {
+            if (idle(c)) {
+                credit.addAll(under(c));
             }
         }
         gap = false;
@@ -214,18 +216,42 @@ public final class Listener implements TestExecutionListener {
         since = new LinkedHashSet<>(running.keySet());  // still running: they ran in the next interval too
     }
 
-    /** Whether no other open container is inside `c`. */
-    private boolean innermost(TestIdentifier c) {
+    /** Whether neither another open container nor a running test is inside `c`: what runs now in
+     * it is its own setup or teardown. */
+    private boolean idle(TestIdentifier c) {
         for (TestIdentifier o : open) {
-            for (Optional<String> p = o.getParentId(); p.isPresent() && plan != null; ) {
-                if (p.get().equals(c.getUniqueId())) {
-                    return false;
-                }
-                TestIdentifier parent = plan.getTestIdentifier(p.get());
-                p = parent.getParentId();
+            if (inside(o, c)) {
+                return false;
+            }
+        }
+        for (TestIdentifier t : live.values()) {
+            if (inside(t, c)) {
+                return false;
             }
         }
         return true;
+    }
+
+    private boolean inside(TestIdentifier x, TestIdentifier c) {
+        for (Optional<String> p = x.getParentId(); p.isPresent() && plan != null; ) {
+            if (p.get().equals(c.getUniqueId())) {
+                return true;
+            }
+            p = plan.getTestIdentifier(p.get()).getParentId();
+        }
+        return false;
+    }
+
+    /** Whether a test is under `c` (a template's invocations, once registered). */
+    private boolean hasTests(TestIdentifier c) {
+        if (plan != null) {
+            for (TestIdentifier d : plan.getDescendants(c)) {
+                if (d.isTest()) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     /** A test, or a method that is a container until it runs (parameterized, repeated, factory). */

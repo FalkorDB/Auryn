@@ -596,9 +596,12 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             for c in body.children:
                 cbody = field(c, "body") if c.type == "enum_constant" else None
                 if cbody is not None:
-                    # its own id (`START$body`): a nested `class Start` would share `start` (ids are lower case)
+                    # its own id (`START$body`): a nested `class Start` would share `start` (ids are lower
+                    # case), and so would constants `A` and `a`: the upper-case letters' positions too
                     const = txt(field(c, "name"))
-                    cls, cls_ls_le = RawType(kind="Class", name=const, package=package, id_name=const + "$body",
+                    upper = ",".join(str(i) for i, ch in enumerate(const) if ch.isupper())
+                    cls, cls_ls_le = RawType(kind="Class", name=const, package=package,
+                                             id_name=f"{const}$body" + (f"${upper}" if upper else ""),
                                              superclass=rt.name, source=txt(c)), lines(c)
                     cls.line_start, cls.line_end = cls_ls_le
                     for member in cbody.children:

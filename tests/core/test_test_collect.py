@@ -1250,6 +1250,19 @@ _JAVA = {
             }
         }
         """,
+    "src/test/java/org/ex/AbortTest.java": """\
+        package org.ex;
+
+        import org.junit.jupiter.api.Assumptions;
+        import org.junit.jupiter.api.RepeatedTest;
+
+        class AbortTest {
+            @RepeatedTest(2)
+            void never() {
+                Assumptions.assumeTrue(false);
+            }
+        }
+        """,
     "src/test/java/org/ex/BaseTest.java": """\
         package org.ex;
 
@@ -1313,7 +1326,9 @@ def test_maven_junit_collect_and_subset(tmp_path, monkeypatch):
     setup, never = ex + "SetupTest.java::SetupTest::", ex + "BrokenSetupTest.java::BrokenSetupTest::never"
     param, plain = ex + "Specs.java::ParamTest::param", "src/test/java/PlainTest.java::PlainTest::plain"
     assert sorted(res.listed) == sorted([t + "Inner::deep", t + "broken", t + "inherited", t + "one", t + "rejects",
-                                         setup + "a", setup + "b", never, param, plain])
+                                         setup + "a", setup + "b", never, param, plain,
+                                         ex + "AbortTest.java::AbortTest::never"])
+    assert ex + "AbortTest.java::AbortTest::never" not in res.coverage  # every repetition aborted: it didn't run
     assert sorted(res.failed) == sorted([t + "broken", never])  # a failed @BeforeAll fails its tests
     fixture = "src/main/java/org/ex/Fixture.java"
     for name in ("a", "b"):  # @BeforeAll and @AfterAll run for every test of the class
