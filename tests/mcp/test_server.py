@@ -1183,8 +1183,12 @@ def test_a_tool_error_message_reaches_the_agent(falkordb_connection, graph):
     missing = _call_tool(server, "path_between", {"from_id": "a", "to_id": "no-such-id"})
     assert "no symbol 'no-such-id'" in _error_text(missing) and "locate(" in _error_text(missing)
 
+    from redis.exceptions import ResponseError
+
+    with pytest.raises(ResponseError) as direct:
+        graph.ro_query("MATCH (n RETURN n")
     bad_cypher = _call_tool(server, "run_cypher", {"query": "MATCH (n RETURN n"})
-    assert _error_text(bad_cypher).startswith("Error executing tool run_cypher: ")  # FalkorDB's own text follows
+    assert str(direct.value) in _error_text(bad_cypher)  # FalkorDB's own diagnostic, word for word
 
 
 def test_an_unexpected_tool_failure_keeps_its_type_and_message(falkordb_connection, graph, monkeypatch):
