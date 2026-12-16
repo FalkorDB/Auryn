@@ -242,7 +242,9 @@ def main(argv: list[str] | None = None) -> int:
         for metrics in base.get("stages", {}).values():
             metrics.pop("instructions", None)
     rows = compare(base, head)
-    scen = lambda r: (r or {}).get("stages", {}).get("tia_select", {}).get("scenarios")  # noqa: E731
+    def scen(r):
+        return (r or {}).get("stages", {}).get("tia_select", {}).get("scenarios")
+
     text = render(rows, base_ok=base is not None, accepted=args.accept, changed=output_changed(base, head),
                   head_env=head.get("env", {}), base_scenarios=scen(base), head_scenarios=scen(head))
     print(text)

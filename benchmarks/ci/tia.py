@@ -232,8 +232,9 @@ def _failing(repo: pathlib.Path) -> list[str]:
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", GOTOOLCHAIN="local", GOFLAGS="-count=1")
     env.pop("PYTEST_ADDOPTS", None)
     if _kind(repo) == "go":
-        res = subprocess.run(["go", "test", "-json", "./..."], cwd=repo, env=env, capture_output=True, text=True)
-        module = re.search(r"^module\s+(\S+)", (repo / "go.mod").read_text(), re.M).group(1)
+        res = subprocess.run(["go", "test", "-json", "./..."], cwd=repo, env=env, capture_output=True, text=True,
+                             check=False)  # failing tests are the point
+        module = re.search(r"^module\s+(\S+)", (repo / "go.mod").read_text(), re.MULTILINE).group(1)
         failed = set()
         for line in res.stdout.splitlines():
             if not line.startswith("{"):
@@ -247,8 +248,9 @@ def _failing(repo: pathlib.Path) -> list[str]:
             raise RuntimeError(f"go test failed without a failing test (a build error?):\n{res.stderr[-2000:]}")
         return sorted(failed)
     res = subprocess.run([shutil.which("python") or sys.executable, "-m", "pytest", "-q", "-rf",
-                          "-p", "no:cacheprovider", "--no-header"], cwd=repo, env=env, capture_output=True, text=True)
-    failed = sorted(set(re.findall(r"^FAILED (\S+)", res.stdout, re.M)))
+                          "-p", "no:cacheprovider", "--no-header"], cwd=repo, env=env, capture_output=True, text=True,
+                         check=False)
+    failed = sorted(set(re.findall(r"^FAILED (\S+)", res.stdout, re.MULTILINE)))
     if res.returncode not in (0, 1) or (res.returncode == 1 and not failed):
         raise RuntimeError(f"pytest exited {res.returncode} without a failing test:\n{res.stdout[-2000:]}")
     return failed

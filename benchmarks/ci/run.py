@@ -36,8 +36,7 @@ _LONGEST_FIRST = ("tia_collect", "ingest_cold", "tia_select", "deep", "resync_ed
 # switch it on themselves (tia_child/sitecustomize.py). Programs that never do are skipped outright,
 # for speed: git, the Go toolchain and Go's test binaries, shells, and the embedded database.
 _TRACE_CHILDREN = ("tia_collect",)
-_CHILD_SKIP = ",".join(("*/git", "*/git-*", "*/go", "*/pkg/tool/*", "*.test", "*/redis-server", "*/redis-cli",
-                        "*/sh", "*/bash", "*/dash", "*/uname", "*/env"))
+_CHILD_SKIP = "*/git,*/git-*,*/go,*/pkg/tool/*,*.test,*/redis-server,*/redis-cli,*/sh,*/bash,*/dash,*/uname,*/env"
 # The startup probe: what an agent pays on EVERY tool call, since the PreToolUse hook is a fresh
 # `auryn` process each time. Run from a directory no graph covers, so it measures the floor every
 # call pays -- interpreter, imports, CLI dispatch, the "nothing to add" exit -- not a graph lookup
