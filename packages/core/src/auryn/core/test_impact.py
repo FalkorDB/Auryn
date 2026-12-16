@@ -2190,7 +2190,9 @@ def _select_declarations(graph, sel: "Selection", path: str, ranges: list[tuple[
         # a static field only: an instance field is set as each object is made (its constructor's
         # coverage holds it) and a serializer may read it without any code naming it
         decl = "\n".join(lines[d.lo - 1:d.hi])
-        return bool(re.search(r"(?<![\w$])static(?![\w$])", decl)) and _inert_value(decl)
+        # serialization reads serialVersionUID without any code naming it
+        return (bool(re.search(r"(?<![\w$])static(?![\w$])", decl)) and d.name != "serialVersionUID"
+                and _inert_value(decl))
 
     rest: list[tuple[int, int]] = []
     hit_decls: dict[str, Span] = {}

@@ -1303,7 +1303,10 @@ def _jvm(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         includes = _jvm_includes(repo_root, cwd)
         # JaCoCo's agent first: Auryn's wraps the classes JaCoCo instrumented (see Wrap.java)
         args = [f"-javaagent:{t.jacoco_agent}=output=none,includes={includes}",
-                f"-javaagent:{t.auryn_agent}={includes}", f"-Dauryn.out={rec}"]
+                f"-javaagent:{t.auryn_agent}={includes}", f"-Dauryn.out={rec}",
+                # one test at a time: coverage is read from probes every test shares (a system
+                # property overrides junit-platform.properties)
+                "-Djunit.jupiter.execution.parallel.enabled=false"]
         keep: list[str] = []
         if r.subset:
             keep = sorted(filter(None, (_jvm_test_id(repo_root, rid) for rid in (r.tests or ()))))
@@ -1353,8 +1356,9 @@ def _jvm(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                            if any(n.split("$")[0] + ext in sources for ext in (".java", ".kt", ".groovy", ".scala"))
                            or (n.endswith("Kt") and n[:-2] + ".kt" in sources))
         if elsewhere:
-            raise ValueError(f"{len(elsewhere)} project classes ran from a build directory not read "
-                             f"(a custom build directory isn't supported yet), e.g. {elsewhere[0]}")
+            raise ValueError(f"{len(elsewhere)} project classes ran whose coverage can't be read -- built in a "
+                             "directory not read (a custom build directory isn't supported yet), without debug "
+                             f"info (-g:none), or changed since the run -- e.g. {elsewhere[0]}")
         rid_of = {jid: _jvm_runner_id(jid, sources, test_sources, repo_root) for jid in listed}
         unplaced = sorted(j for j, rid in rid_of.items() if rid is None)
         if unplaced:  # generated tests (under target/ or build/), say: left out, nothing would select them

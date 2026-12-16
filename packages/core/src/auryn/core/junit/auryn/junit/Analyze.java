@@ -121,6 +121,8 @@ public final class Analyze {
                     }
                     if (!found.isEmpty()) {
                         cache.put(e.getKey(), found);
+                    } else {  // no class file with its id (rebuilt, transformed) or no debug info
+                        UNMATCHED.add(d.getName());
                     }
                     return null;
                 }));
@@ -360,7 +362,7 @@ public final class Analyze {
 
     /** Classes that ran but whose class file isn't in any class directory read (a JDK or library
      * class -- or a project class built somewhere else, which collection rejects). */
-    private static final Set<String> UNMATCHED = new TreeSet<>();
+    private static final Set<String> UNMATCHED = new java.util.concurrent.ConcurrentSkipListSet<>();
 
     private static void read(File f, Map<String, List<ExecutionData>> byTest, Map<String, List<File>> classFiles,
                              Map<String, List<String>> keyed) throws IOException {
