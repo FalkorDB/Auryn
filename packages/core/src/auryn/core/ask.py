@@ -19,6 +19,7 @@ from typing import NamedTuple
 
 from auryn.core import compact as cx
 from auryn.core import graph_queries as gq
+from auryn.core import text_search
 from auryn.core.embeddings.documents import TYPE_LABELS
 from auryn.core.graph_client import first_semantic_label
 
@@ -636,8 +637,84 @@ def answer(graph, plan: Plan, budget: int | None = None) -> str:
 
 
 def ask(graph, query: str, budget: int | None = None) -> str:
-    plan = route(graph, query)
-    if plan.kind in _ONE_SYMBOL_KINDS and _WHERE.search(plan.query.lower()) and not _named(plan.query):
+    """The compact answer to a question. A code name the question writes that the graph has no
+    symbol for is answered through its nearest existing name (`parseBool` for `parseBoolOrDefault`),
+    and one with no near name gets a text search of the projects' files: the answer is never empty."""
+    q = (query or "").strip()
+    if not q:
+        raise ValueError("ask needs a question or a symbol name")
+    q, swaps, missing = _near_question(graph, q)
+    cap = int(cx.budget_chars(budget) * ANSWER_CAP)
+    terms = missing + [t for t in _DASHED.findall(q) if re.search(r"\d", t)]
+    found_text = text_search.block(graph, terms) if terms else None
+    if found_text:
+        budget = max((budget or cx.DEFAULT_BUDGET) - len(found_text) // cx.CHARS_PER_TOKEN, cx.MIN_BUDGET)
+    text = _graph_answer(graph, q, budget, missing)
+    if not found_text and missing and "no symbol is named" not in text:
+        found_text = _mentions_answer(graph, missing, budget)  # no project folder here: the graph's code
+    head = "".join(f"no symbol is named {a}; the nearest name in the graph is {b}:\n" for a, b in swaps)
+    if text.startswith(_NOTHING) and found_text:
+        return head + found_text
+    # The follow-words block ends the graph's answer: the cut falls on the lists before it.
+    follow_at = text.find("\n\n" + _FOLLOW_HEAD)
+    body, follow = (text[:follow_at], text[follow_at:]) if follow_at >= 0 else (text, "")
+    room = cap - len(head) - len(follow) - (len(found_text) + 2 if found_text else 0)
+    return head + _clip(body, max(room, 800)) + follow + (f"\n\n{found_text}" if found_text else "")
+
+
+_NOTHING = "no symbol in "
+# `CVE-2023-25568`, `inputs_2-create`: an identifier joined by dashes, searched as text
+_DASHED = re.compile(r"(?<![\w-])[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)+(?![\w-])")
+
+
+def _near_question(graph, q: str) -> tuple[str, list[tuple[str, str]], list[str]]:
+    """The question with each code name the graph has no symbol for replaced by its nearest existing
+    name, the (name, nearest) pairs, and the code names with no near name either."""
+    swaps, missing = [], []
+    for c in _named(q):
+        if _tier(c, q) < 3 or "://" in c or not _not_a_symbol(graph, c):
+            continue
+        near = _near_name(graph, c)
+        if near:
+            swaps.append((c, near))
+            q = re.sub(r"(?<![\w.])" + re.escape(c) + r"(?![\w])", near, q)
+        elif len(c) >= 4:
+            missing.append(c)
+    return q, swaps, missing
+
+
+def _near_name(graph, c: str) -> str | None:
+    """The nearest existing name for a code name the graph has no symbol for: a code-shaped part of a
+    dotted name (`gitContext` of `Build.gitContext`, `outputSchema` of `outputSchema.parse`), else
+    the longest leading part of its last segment that is itself code-shaped and a name (`parseBool`
+    of `parseBoolOrDefault`, `metric_threshold` of `metric_threshold_rule`), else the shortest name
+    that starts with it."""
+    segs = [s for s in re.split(r"::|\\|\.|/|#", c) if s]
+    last = segs[-1] if segs else c
+    tries = [s for s in ([last] if len(segs) > 1 else []) + list(reversed(segs[:-1]))
+             if len(s) >= 4 and re.search(r"_|[a-z0-9][A-Z]", s)]
+    bounds = [m.start() for m in re.finditer(r"(?<=[a-z0-9])(?=[A-Z])|_", last)]
+    tries += [last[:b] for b in reversed(bounds)
+              if len(last[:b]) >= 5 and re.search(r"[a-z0-9]_[a-zA-Z0-9]|[a-z0-9][A-Z]", last[:b])]
+    for t in tries:
+        if not _not_a_symbol(graph, t):
+            return t
+    if len(last) >= 5:
+        rows = graph.ro_query(
+            "MATCH (n:Entity) WHERE n.name STARTS WITH $c AND size(n.name) > size($c) AND NOT n:Parameter "
+            "RETURN n.name ORDER BY size(n.name) LIMIT 1", {"c": last}, timeout=gq.DEFAULT_QUERY_TIMEOUT_MS).result_set
+        if rows:
+            return str(rows[0][0])
+    return None
+
+
+def _graph_answer(graph, q: str, budget: int | None, missing: list[str]) -> str:
+    """The graph's answer to `q`. `missing`: the code names of `q` with no symbol and no near name."""
+    plan = route(graph, q)
+    # A where/how question that names no symbol the graph has (only words, or code names it lacks):
+    # the code that mentions its words.
+    if plan.kind in _ONE_SYMBOL_KINDS and _WHERE.search(plan.query.lower()) and not [
+            c for c in _named(plan.query) if c not in missing and not _not_a_symbol(graph, c)]:
         text = where_answer(graph, plan.query, budget)
         if text:
             return text
@@ -647,6 +724,8 @@ def ask(graph, query: str, budget: int | None = None) -> str:
             return better
     if plan.kind == "ambiguous" and plan.tie is not None:
         return _tie_with_follow(graph, plan.query, *plan.tie, budget)
+    if plan.kind == "none":
+        return _no_symbol_answer(graph, plan.query, plan.cands, budget)
     if plan.kind not in _SYMBOL_KINDS:
         return answer(graph, plan, budget)
     q, named = plan.query, plan.named
@@ -697,12 +776,15 @@ _MEMBER_EDGES = "HAS_METHOD|HAS_FIELD|HAS_PROPERTY|HAS_CONST|HAS_FUNCTION"
 
 def _tie_pool(graph, c: str, pool: list, total: int) -> list:
     """The candidates of a name several symbols share: the lookup's pool plus the fields, properties
-    and constants of the same name in any case (`maxSize` for `MaxSize`), which a lookup that prefers
-    callables sets aside. Tests and outside placeholders only when nothing else is left."""
+    and constants of the same name (in any case for a name of several words: `maxSize` for
+    `MaxSize`), which a lookup that prefers callables sets aside. Tests and outside placeholders only
+    when nothing else is left."""
     bare = re.split(r"::|\\|\.|#", c)[-1]
     where = " OR ".join(f"n:{lbl}" for lbl in _TIE_MEMBER_LABELS)
+    # any case only for a name of several words: `maxItems` is `MaxItems`, but a field `node` is not `Node`
+    same = "toLower(n.name) = toLower($n)" if len(_name_tokens(bare)) > 1 else "n.name = $n"
     rows = graph.ro_query(
-        f"MATCH (n:Entity) WHERE toLower(n.name) = toLower($n) AND ({where}) RETURN n LIMIT 20",
+        f"MATCH (n:Entity) WHERE {same} AND ({where}) RETURN n LIMIT 20",
         {"n": bare}, timeout=gq.DEFAULT_QUERY_TIMEOUT_MS).result_set
     seen = {h.id for h in pool}
     merged = list(pool) + [h for h in cx.make_hits(graph, [(r[0], {}) for r in rows]) if h.id not in seen]
@@ -807,8 +889,22 @@ def _tie_answer(graph, q: str, c: str, chosen: list, cands: list, total: int, bu
     head = (f"{c!r} matches {more}{count} symbols and the question does not say which one; the first "
             f"{len(chosen)} {'is' if len(chosen) == 1 else 'are'} answered (pass an id to ask about one alone):")
     parts = ["\n".join([head] + [f"  {h.qualified}  {h.label}  {h.location()}  id={h.id}" for h in chosen])]
-    parts += [_answer_for(graph, _symbol_plan(q, words, h, c), each) for h in chosen]
+    parts += [_clip(_answer_for(graph, _symbol_plan(q, words, h, c), each), cx.budget_chars(each))
+              for h in chosen]
     return "\n\n".join(parts) + tail
+
+
+def _clip(text: str, chars: int) -> str:
+    """`text` cut at a line end to at most `chars` characters, saying how many lines were cut."""
+    if len(text) <= chars:
+        return text
+    head = text[: max(chars - 110, 0)].rsplit("\n", 1)[0]
+    cut = text.count("\n") - head.count("\n")
+    return head + f"\n  ... {cut} more line(s) cut to keep the answer short (ask about one symbol for all of it)"
+
+
+# The whole answer, at most: this many times the budget's characters (12,000 at the default budget).
+ANSWER_CAP = 1.5
 
 
 # How many more symbols than the first one a question naming several gets answers for; past that, a note.
@@ -910,7 +1006,7 @@ def _better_named(graph, q: str, found: tuple[cx.Hit, str] | None, budget: int |
             if text:
                 return text
             if missing and picked and _tier(picked, q) == 1:
-                near = _no_symbol(graph, q, [re.split(r"::|\\|\.", c)[-1] for c in missing], budget)
+                near = _no_symbol_answer(graph, q, [re.split(r"::|\\|\.", c)[-1] for c in missing], budget)
                 return f"no symbol named {', '.join(missing)} in the graph, and no code mentions it.\n{near}"
     return None
 
@@ -1656,6 +1752,7 @@ _FOLLOW_SHOWN = 5     # functions listed
 _FOLLOW_LINES = 3     # matching lines per function; the best one also gets the line after it
 _FOLLOW_CALLS = 2     # calls per function whose callee's name holds a question word
 _FOLLOW_CHARS = 2000  # the whole block, at most
+_FOLLOW_HEAD = "the question's other words"
 # Words that say what kind of symbol is meant, or nothing about the code at all.
 _KIND_WORDS = frozenset("""
 constructor constructors definition definitions declared declaration declarations implementation
@@ -1797,7 +1894,7 @@ def follow_words(graph, q: str, answered: list, names: list[str]) -> str | None:
     best = scored[0][0]
     scored = [s for s in scored if s[0] >= best / 3][:_FOLLOW_SHOWN]
     terms = words + literals
-    out = [f"the question's other words ({', '.join(terms)}) in the code of these symbols, their direct "
+    out = [f"{_FOLLOW_HEAD} ({', '.join(terms)}) in the code of these symbols, their direct "
            f"callers and callees:"]
     calls = _named_calls(graph, [s[4] for s in scored], groups[:n_words], {s[4] for s in scored})
     for _s, _n, _t, _r, nid, label, path, start, lines, hits, n in scored:
@@ -1834,6 +1931,12 @@ def _named_calls(graph, ids: list[str], groups: list[list[str]], skip: set[str])
             continue
         out.setdefault(sid, []).append((name, path, line, nid))
     return out
+
+
+def _no_symbol_answer(graph, q: str, cands: list[str], budget: int | None) -> str:
+    """No candidate resolved: the functions whose code mentions the question's words, else the names
+    that contain its longest words, else a note (which `ask` replaces with its text search, if any)."""
+    return where_answer(graph, q, budget) or _no_symbol(graph, q, cands, budget)
 
 
 def _no_symbol(graph, q: str, cands: list[str], budget: int | None) -> str:
