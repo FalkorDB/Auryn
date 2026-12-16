@@ -76,7 +76,7 @@ jobs:
         # show, or main's graph goes stale unnoticed.
         continue-on-error: ${{ github.event_name == 'pull_request' }}
         with:
-          auryn-version: 1.5.0   # bumped deliberately, with the plugin's pin
+          auryn-version: 1.6.0   # bumped deliberately, with the plugin's pin
 
       - name: Run the selected tests
         if: github.event_name == 'pull_request' && github.event.action != 'closed'
