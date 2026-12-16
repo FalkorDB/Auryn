@@ -355,3 +355,38 @@ def test_type_variables_follow_their_declaration_and_never_shadow_a_qualified_ty
         ("q", "put"): (True, "p.Store"), ("s", "put"): (True, None),
         ("x", "run"): (True, None), ("k", "kk"): (True, None), ("y", "yy"): (True, "p.Store"),
     }
+
+
+def test_an_enum_constant_body_is_a_nested_class_with_its_methods():
+    """`START { int read() {...} }` is an anonymous subclass of the enum (javac's `State$1`): a
+    nested Class named after the constant, extending the enum, its methods and their calls kept."""
+    rf = _parse(
+        """
+        package org.ex;
+        enum State {
+            START {
+                int read(int x) {
+                    return helper(x) + 1;
+                }
+            },
+            PLAIN,
+            END(2) {
+                int read(int x) { return x - 1; }
+            };
+            State() {}
+            State(int n) {}
+            int read(int x) { return x; }
+            static int helper(int x) { return x; }
+        }
+        """
+    )
+    (state,) = rf.types
+    assert [m.name for m in state.enum_members] == ["START", "PLAIN", "END"]
+    bodies = {t.name: t for t in state.nested_types}
+    assert sorted(bodies) == ["END", "START"]  # PLAIN has no body
+    start = bodies["START"]
+    assert start.kind == "Class" and start.superclass == "State"
+    assert (start.line_start, start.line_end) == (4, 8)
+    (read,) = start.methods
+    assert (read.name, read.line_start, read.line_end) == ("read", 5, 7)
+    assert [c.name for c in read.calls] == ["helper"]

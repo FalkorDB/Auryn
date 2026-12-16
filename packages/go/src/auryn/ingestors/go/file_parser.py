@@ -35,6 +35,8 @@ Every node type / field name below was confirmed empirically against tree-sitter
 
 from __future__ import annotations
 
+import re
+
 from functools import partial
 from pathlib import Path
 
@@ -89,6 +91,10 @@ def parse_file(path: str) -> RawFile:
 def parse_source(source: bytes, path_label: str) -> RawFile:
     tree = new_parser().parse(source)
     rf = RawFile(path=path_label)
+    # every character but letters and digits written as `_XX` (its code): `a-b.go` and `a_b.go` stay apart
+    file_stem = re.sub(r"[^A-Za-z0-9]", lambda m: "_%02x" % ord(m.group(0)),
+                       path_label.replace("\\", "/").rsplit("/", 1)[-1].removesuffix(".go"))
+    blank_count = 0  # the blank `_` vars' function literals, numbered through the file
 
     def txt(node) -> str:
         return source[node.start_byte : node.end_byte].decode("utf-8", "replace") if node else ""
@@ -943,6 +949,42 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                        if txt(nm) != "_")
         return out
 
+    def literal_functions(node) -> list[RawFunction]:
+        """The function literals of a package-level `var` declaration, each a Function: its body is
+        code no other function holds (a handler var, a cobra command's `Run: func(...) {...}`, a table
+        of funcs). A literal that is the variable's whole value is named after it (`handler`: Go
+        functions and package vars share one namespace); one nested in a value is `<var>.func<N>`,
+        as Go names closures. The blank `_`'s are `glob.<file>.func<N>`, numbered through the file (Go
+        numbers them `glob..func<N>` through the package): two `var _ = register(func() {...})` stay two
+        functions, in any file. A literal inside another stays in its body."""
+        specs = [c for c in node.children if c.type == "var_spec"]
+        for lst in (c for c in node.children if c.type == "var_spec_list"):
+            specs.extend(c for c in lst.children if c.type == "var_spec")
+        out: list[RawFunction] = []
+        nonlocal blank_count
+        for spec in specs:
+            names = [txt(n) for n in spec.children_by_field_name("name")]
+            value = fieldn(spec, "value")
+            exprs = [c for c in value.named_children if c.type != "comment"] if value is not None else []
+            for i, expr in enumerate(exprs):
+                blank = not (i < len(names) and names[i] != "_")
+                base = f"glob.{file_stem}" if blank else names[i]
+                found, stack = [], [expr]
+                while stack:  # outermost literals, in source order
+                    n = stack.pop()
+                    if n.type == "func_literal":
+                        found.append(n)
+                    else:
+                        stack.extend(reversed(n.named_children))
+                whole = len(found) == 1 and found[0] is expr and not blank
+                for k, lit in enumerate(found):
+                    fn = build_function(lit, receiver=None)
+                    if blank:
+                        blank_count += 1
+                    fn.name = base if whole else f"{base}.func{blank_count if blank else k + 1}"
+                    out.append(fn)
+        return out
+
     # -- top level --------------------------------------------------------------------------
 
     package_types = set(_BUILTIN_TYPES - {"true", "false", "nil", "iota"})
@@ -982,6 +1024,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             rf.consts.extend(build_consts(child))
         elif t == "var_declaration":
             rf.vars.extend(build_vars(child))
+            rf.functions.extend(literal_functions(child))
         elif t == "type_declaration":
             for c in child.children:
                 if c.type == "type_spec":

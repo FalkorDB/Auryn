@@ -109,6 +109,7 @@ class RawType:
     doc: str = ""  # shared `doc` property: the leading comment above the declaration, cleaned
     line_start: int = 0
     line_end: int = 0
+    id_name: str = ""  # what its id is made from, when not its name (an enum constant's body)
 
 
 @dataclass

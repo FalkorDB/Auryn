@@ -135,10 +135,26 @@ def module_nodes(graph, project: str | None = None) -> dict[str, str]:
 
 def _file_node_rows(graph) -> list[tuple[str, str]]:
     """(id, repo-relative path) of every file's own node: a Module (TypeScript's `path`, Python's
-    `file_path`), or the Package an `__init__.py` is."""
-    return [(mid, path) for mid, path in graph.ro_query(
+    `file_path`), or the Package an `__init__.py` is; for a file with neither, its File node (Java,
+    C#, C, Go...). That node stands for the code outside any function: a field initializer, a
+    static block, an enum constant's body or an anonymous class Java has no method node for."""
+    rows = [(mid, path) for mid, path in graph.ro_query(
         "MATCH (m) WHERE m:Module OR m:Package WITH m, coalesce(m.path, m.file_path) AS p "
         "WHERE p IS NOT NULL RETURN m.id, p").result_set if mid and path]
+    # by project and path: in a graph several repositories share, each has its own `src/State.java`
+    have = {(_project_of(mid), path) for mid, path in rows}
+    for fid, path in graph.ro_query(
+            "MATCH (f:File) WITH f, coalesce(f.path, f.file_path) AS p WHERE p IS NOT NULL "
+            "RETURN f.id, p ORDER BY f.id").result_set:
+        if fid and path and (_project_of(fid), path) not in have:
+            have.add((_project_of(fid), path))
+            rows.append((fid, path))
+    return rows
+
+
+def _project_of(node_id: str) -> str | None:
+    """The project in a node id (`scheme://<project>/...`), as in_project reads it."""
+    return node_id.split("://", 1)[1].split("/", 1)[0] if "://" in node_id else None
 
 
 def _innermost(spans: list[Span], line: int) -> Span | None:
@@ -236,6 +252,75 @@ def runner_id_for(span: Span) -> str | None:
     return None
 
 
+# JVM sources (Java, Kotlin, Groovy, Scala): a test is a method a JUnit Platform engine runs, known
+# by `path::Class::method` (`path::Outer::Inner::method` for a nested class), the class chain read
+# from the graph (HAS_NESTED_TYPE), as test_collect's JUnit runner names it.
+JVM_SOURCES = (".java", ".kt", ".groovy", ".scala")
+_JVM_TEST_ANNOTATIONS = {"Test", "ParameterizedTest", "RepeatedTest", "TestFactory", "TestTemplate",
+                         "Property", "Example"}  # JUnit 5, and jqwik's
+
+
+_JVM_TYPE = "(k:Class OR k:Interface OR k:Record)"
+
+
+_JVM_LIFECYCLE = {"BeforeEach", "AfterEach", "BeforeAll", "AfterAll", "Before", "After", "BeforeClass", "AfterClass"}
+
+
+def _jvm_lifecycle(annotations) -> bool:
+    return any(str(a).lstrip("@").rsplit(".", 1)[-1] in _JVM_LIFECYCLE for a in annotations or ())
+
+
+def _jvm_test_annotated(annotations) -> bool:
+    """Whether one of a method's annotations is a test annotation, by its simple name or fully
+    qualified (`@org.junit.jupiter.api.Test`)."""
+    return any(str(a).lstrip("@").rsplit(".", 1)[-1] in _JVM_TEST_ANNOTATIONS for a in annotations or ())
+
+
+def jvm_test_ids(graph, node_ids: list[str], project: str | None = None) -> dict[str, list[str]]:
+    """{node id: runner ids} for the JVM methods among `node_ids` that are tests: annotated `@Test`
+    (or another JUnit Platform test annotation), in a class or interface defined in a file. JUnit runs
+    such a method under its own class and under every class that extends or implements it (an
+    abstract base's test, an interface's default test): one id each. One of them may override it --
+    or define a same-named helper of another signature: its id then selects more than the change
+    needs, never less."""
+    out: dict[str, list[str]] = {}
+    tests = {}
+    for mid, ann, name in _rows(graph, "UNWIND $ids AS id MATCH (m:Entity {id: id}) RETURN m.id, m.annotations, m.name",
+                                node_ids):
+        if _jvm_test_annotated(ann) and in_project(mid, project):
+            tests[mid] = name
+    if not tests:
+        return out
+    chain_of = ("MATCH p = (top)-[:HAS_NESTED_TYPE*0..6]->(k) WHERE NOT ()-[:HAS_NESTED_TYPE]->(top) "
+                "MATCH (f)-[:DEFINES]->(top) ")
+    for mid, path, chain in _rows(
+            graph, "UNWIND $ids AS id MATCH (k)-[:HAS_METHOD]->(m:Entity {id: id}) WHERE " + _JVM_TYPE + " WITH k, m "
+                   + chain_of + "RETURN m.id, coalesce(f.path, f.file_path), [n IN nodes(p) | n.name]", list(tests)):
+        if path and path.endswith(JVM_SOURCES):
+            out.setdefault(mid, []).append("::".join([path, *chain, tests[mid]]))
+    for mid, path, chain, sid in _rows(
+            graph, "UNWIND $ids AS id MATCH (b)-[:HAS_METHOD]->(m:Entity {id: id}) "
+                   "MATCH (k)-[:EXTENDS|IMPLEMENTS*1..8]->(b) WHERE (k:Class OR k:Record) WITH DISTINCT k, m " + chain_of
+                   + "RETURN m.id, coalesce(f.path, f.file_path), [n IN nodes(p) | n.name], k.id", list(tests)):
+        if path and path.endswith(JVM_SOURCES) and in_project(sid, project):
+            out.setdefault(mid, []).append("::".join([path, *chain, tests[mid]]))
+    return {mid: sorted(set(ids)) for mid, ids in out.items()}
+
+
+def jvm_inherited_test_ids(graph, files: list[str], project: str | None = None) -> list[str]:
+    """Runner ids of the tests the classes defined in `files` inherit (`class ExtraTest extends
+    BaseTest {}` runs every test of BaseTest, and of the interfaces it implements, under its name)."""
+    out = []
+    for path, chain, name, ann, kid in _rows(
+            graph, "UNWIND $ids AS path MATCH (f)-[:DEFINES]->(top) WHERE coalesce(f.path, f.file_path) = path "
+                   "AND NOT ()-[:HAS_NESTED_TYPE]->(top) MATCH p = (top)-[:HAS_NESTED_TYPE*0..6]->(k) "
+                   "WHERE k:Class OR k:Record MATCH (k)-[:EXTENDS|IMPLEMENTS*1..8]->()-[:HAS_METHOD]->(m) "
+                   "RETURN DISTINCT path, [n IN nodes(p) | n.name], m.name, m.annotations, k.id", files):
+        if _jvm_test_annotated(ann) and in_project(kid, project):
+            out.append("::".join([path, *chain, name]))
+    return sorted(set(out))
+
+
 # A Rust test function: `#[test]`, `#[tokio::test]` and the like, `#[rstest]`, `#[test_case(..)]`.
 _RUST_TEST_ATTR = re.compile(r"\s*#\[\s*((\w+::)*test|rstest|test_case)\b")
 _RUST_MOD = re.compile(r"\s*(pub(\([^)]*\))?\s+)?mod\s+(\w+)\s*\{")
@@ -317,6 +402,8 @@ class _TestResolver:
         where, names = _split_runner_id(runner_id)
         if not names:  # a test file as a whole (Jest, Vitest): its Module node
             return self.modules.get(where)
+        if where.endswith(JVM_SOURCES):
+            return self._jvm(where, names)
         files = [where] if where in self.spans else self.by_dir.get(where, [])
         cands = [s for f in files for s in self.spans[f] if s.name == names[-1]]
         if len(names) > 1 and not where.endswith(".rs"):
@@ -345,6 +432,44 @@ class _TestResolver:
         if not cands and len(names) == 1:
             return self._class(files, names[0])
         return None
+
+    def _jvm(self, path: str, names: list[str]) -> str | None:
+        """`path::Outer::Inner::method`: the class defined in `path`, its nested classes by name, then
+        the method -- its own, else the nearest one it inherits (an abstract base's test, which JUnit
+        runs under each subclass). `path::Class` alone is the class (an engine running it as one test).
+        Overloads share the id: the one carrying a test annotation stands for them."""
+        rows = [r for r in self.graph.ro_query(
+            "MATCH (f)-[:DEFINES]->(c {name: $top}) WHERE (c:Class OR c:Record) AND coalesce(f.path, f.file_path) = $path "
+            "AND NOT ()-[:HAS_NESTED_TYPE]->(c) RETURN c.id", {"top": names[0], "path": path}).result_set
+                if in_project(r[0], self.project)]
+        if len(rows) != 1:
+            return None
+        cls = rows[0][0]
+        for inner in names[1:-1] if len(names) > 1 else ():
+            rows = self.graph.ro_query("MATCH ({id: $id})-[:HAS_NESTED_TYPE]->(k {name: $name}) "
+                                       "WHERE k:Class OR k:Record RETURN k.id",
+                                       {"id": cls, "name": inner}).result_set
+            if len(rows) != 1:
+                return None
+            cls = rows[0][0]
+        if len(names) == 1:
+            return cls
+        # its own, then a superclass's (the nearest), then an interface's default method: a class's
+        # method wins over an interface's whatever their depth, and a test over a same-named helper
+        fallback = None
+        for q in ("MATCH ({id: $id})-[:HAS_METHOD]->(m {name: $name}) RETURN m.id, m.annotations, 0",
+                  "MATCH p = ({id: $id})-[:EXTENDS*1..8]->(:Class)-[:HAS_METHOD]->(m {name: $name}) "
+                  "RETURN m.id, m.annotations, length(p)",
+                  "MATCH p = ({id: $id})-[:EXTENDS|IMPLEMENTS*1..8]->(:Interface)-[:HAS_METHOD]->(m {name: $name}) "
+                  "RETURN m.id, m.annotations, length(p)"):
+            rows = self.graph.ro_query(q, {"id": cls, "name": names[-1]}).result_set
+            if rows:
+                # a test at any depth over a nearer same-named helper (`Middle.inherited(int)`), then nearest
+                rows = sorted(rows, key=lambda r: (not _jvm_test_annotated(r[1]), r[2], r[0]))
+                if _jvm_test_annotated(rows[0][1]):
+                    return rows[0][0]
+                fallback = fallback or rows[0][0]  # a same-named helper: an inherited test wins over it
+        return fallback
 
     def _class(self, files: list[str], cls: str) -> str | None:
         """A whole test class, for a runner that measures coverage per class (one server or fixture
@@ -1678,10 +1803,12 @@ def _statement_import_lines(path: str, text: str | None, inert: set[int]) -> set
     return out
 
 
-def _is_new(span: Span, ranges: list[tuple[int, int]]) -> bool:
+def _is_new(span: Span, ranges: list[tuple[int, int]], inert: set[int] | None = None) -> bool:
     """Whether the change added the whole function (a new or moved function): every line of its
-    span is a changed line."""
-    return all(any(lo <= k <= hi for lo, hi in ranges) for k in range(span.lo, span.hi + 1))
+    span is a changed line, or an inert one (code_changes leaves out the blank and comment lines of
+    added code)."""
+    inert = inert or set()
+    return all(k in inert or any(lo <= k <= hi for lo, hi in ranges) for k in range(span.lo, span.hi + 1))
 
 
 def _tests_reaching(graph, fid: str) -> list[list[str]]:
@@ -1745,6 +1872,10 @@ def _tests_in_files(graph, spans: dict[str, list[Span]], files: Iterable[str],
                                          "RETURN t.test_ids", [sp.id for f in files for sp in spans.get(f, ())])
               for r in tids[0] or ()]
     out = marked + [rid for f in files for s in spans.get(f, ()) if looks_like_test(s) for rid in [runner_id_for(s)] if rid]
+    jvm = [s.id for f in files if f.endswith(JVM_SOURCES) for s in spans.get(f, ())]
+    out += [rid for ids in jvm_test_ids(graph, jvm, project).values() for rid in ids] if jvm else []
+    jvm_files = [f for f in files if f.endswith(JVM_SOURCES)]
+    out += jvm_inherited_test_ids(graph, jvm_files, project) if jvm_files else []
     py = [f for f in files if f.endswith(".py") and _TEST_FILE.search(f)]
     if py:
         own: dict[tuple[str, str], set[str]] = defaultdict(set)
@@ -1869,9 +2000,24 @@ def code_changes(diff_text: str, read_old, read_new) -> dict[str, list[tuple[int
         if hunk is None or new_path is None or new_path in deleted:
             return
         a, c, d, removed, added = hunk[:5]
-        code = is_code("old", old_path, a, removed) or is_code("new", new_path, c, added)
-        if code:
+        if is_code("old", old_path, a, removed):  # code went (or was commented out): the whole hunk
             keep.setdefault(new_path, []).append((c, c if d == 0 else c + d - 1))
+        elif d and is_code("new", new_path, c, added):
+            # only added code: its own lines, not the doc comment or blank line written beside it --
+            # outside any function those would count as a change to the file's load-time code
+            lines = inert("new", new_path)
+            if lines is None:  # no source to place each added line in the hunk (context lines too): all of it
+                keep.setdefault(new_path, []).append((c, c + d - 1))
+            run = None
+            for k in range(c, c + d) if lines is not None else ():
+                code_line = k not in lines
+                if code_line and run is None:
+                    run = k
+                elif not code_line and run is not None:
+                    keep.setdefault(new_path, []).append((run, k - 1))
+                    run = None
+            if run is not None:
+                keep.setdefault(new_path, []).append((run, c + d - 1))
         if new_path.endswith(".go") and any(_GO_DIRECTIVE.match(t) for t in removed + added):
             keep.setdefault(new_path, []).append(BUILD_CONSTRAINTS)
 
@@ -1923,6 +2069,252 @@ def _marked(graph, project: str | None, failed: bool = False) -> list[list[str]]
     return [list(tids or ()) for tid, tids in graph.ro_query(q).result_set if in_project(tid, project)]
 
 
+# Value declarations an ingestor gives a line span (a Java field, a Rust const, a C# property): a
+# change to one outside every function is a change to what reads it, not to the whole file.
+_VALUE_DECLS = ("Field", "Const", "Property")
+
+
+def declaration_spans(graph, project: str | None = None) -> dict[str, list[Span]]:
+    """{repo-relative path: [Span]} of the value declarations with a line span, found through the
+    file that defines them or the type that does (as callable_spans finds functions)."""
+    is_decl = " OR ".join(f"d:{label}" for label in _VALUE_DECLS)
+    ret = "d.id, d.name, {path}, d.line_start, d.line_end"
+    queries = (
+        f"MATCH (f:File)-[:DEFINES]->(d) WHERE ({is_decl}) AND d.line_start > 0 "
+        "RETURN " + ret.format(path="coalesce(f.path, f.file_path)"),
+        f"MATCH (f:File)-[:DEFINES]->(t)-[]->(d) WHERE ({is_decl}) AND d.line_start > 0 "
+        "RETURN " + ret.format(path="coalesce(f.path, f.file_path)"),
+    )
+    seen: set[str] = set()
+    out: dict[str, list[Span]] = defaultdict(list)
+    for q in queries:
+        for did, name, path, lo, hi in graph.ro_query(q).result_set:
+            if did in seen or not path or lo is None or hi is None or not name or not in_project(did, project):
+                continue
+            seen.add(did)
+            out[path].append(Span(did, name, path, int(lo), int(hi), None, None))
+    return dict(out)
+
+
+_STRING = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'')
+
+
+_NUMBER = re.compile(r"(?<![\w$])(0[xXbB][0-9a-fA-F_]+[lL]?|(\d[\d_]*)?\.?\d[\d_]*([eE][+-]?\d+)?[lLfFdD]?)(?![\w$])")
+_COMMENT = re.compile(r"//[^\n]*|/\*.*?\*/", re.S)
+
+
+def _inert_value(text: str) -> bool:
+    """Whether a declaration's code runs nothing and nothing acts on it but the code that reads it:
+    its value is literals, operators and plain names of other values -- no call or construction, no
+    `a.b` (it can load another class, and run its static initializer), no `/` or `%` (a divisor
+    turned zero throws as the class loads), no indexing -- and no annotation (`@`: a framework may
+    inject it, register it as a test extension, mock it). No value at all is inert too."""
+    code = _COMMENT.sub(" ", _STRING.sub('""', text))
+    if "@" in code:
+        return False
+    _, eq, value = code.partition("=")
+    if not eq:
+        return True
+    value = re.sub(r",\s*[A-Za-z_$][\w$]*\s*=", ",", value)  # the next declarator's name: `int A = 1, B = 2`
+    if re.search(r"\+\+|--|(?<![=!<>])=(?!=)", value):  # `counter++`, `x = y`, `n += 1`: it writes
+        return False
+    value = _NUMBER.sub(" ", value.replace('""', " "))
+    if re.search(r"(?<![\w$])(new|this|super|switch|throw)(?![\w$])", value):
+        return False
+    value = re.sub(r"[A-Za-z_$][\w$]*", " ", value)
+    return re.fullmatch(r"[\s{},;+\-*~|&^<>!?:=]*", value) is not None
+
+
+def _inert_statements(text: str) -> bool:
+    """Whether every statement in `text` (old lines a change replaced or deleted) is a declaration
+    with an inert value (see _inert_value): no call, no method or class body, no block."""
+    code = _COMMENT.sub(" ", _STRING.sub('""', text))
+    for stmt in code.split(";"):
+        if not stmt.strip():
+            continue
+        head, eq, _ = stmt.partition("=")
+        if "(" in stmt or "{" in head or "}" in head or not _inert_value(stmt):
+            return False
+        # no value: a whole declaration (`static int x`), not a fragment of a longer statement
+        if not eq and not re.fullmatch(r"\s*([\w$<>\[\],.?]+\s+)+[A-Za-z_$][\w$]*\s*", stmt):
+            return False
+    return True
+
+
+def _old_side_inert(old_lines: list[str], new_lines: list[str], lo: int, hi: int) -> bool:
+    """Whether the old lines a change at new lines lo..hi replaced or deleted -- a deletion is
+    anchored next to it -- were inert declarations too: `= register()` turned `= 0`, or a deleted
+    `static int SIDE = register();` beside an unchanged field, stops a side effect."""
+    import difflib
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False).get_opcodes():
+        if tag == "equal" or i1 == i2:
+            continue
+        near = j1 + 1 <= hi and j2 >= lo if j2 > j1 else lo - 1 <= j1 <= hi  # a deletion: its anchor
+        if near and not _inert_statements("\n".join(old_lines[i1:i2])):
+            return False
+    return True
+
+
+def _readers(graph, names: set[str], project: str | None) -> list[str]:
+    """Ids of the functions whose code names one of `names` (a whole word): what reads a declaration."""
+    out: list[str] = []
+    for name in sorted(names):
+        word = re.compile(rf"(?<![\w$]){re.escape(name)}(?![\w$])")
+        out += [fid for fid, src in graph.ro_query(
+            "MATCH (n) WHERE (n:Function OR n:Method) AND n.source CONTAINS $name RETURN n.id, n.source",
+            {"name": name}).result_set if src and word.search(src) and in_project(fid, project)]
+    return out
+
+
+def _select_declarations(graph, sel: "Selection", path: str, ranges: list[tuple[int, int]],
+                         file_spans: list[Span], decls: list[Span], source_root, project: str | None,
+                         all_decls: dict[str, list[Span]] | None = None, old_root=None,
+                         modules: dict[str, str] | None = None,
+                         all_spans: dict[str, list[Span]] | None = None) -> list[tuple[int, int]]:
+    """The changed lines outside every function that lie in value declarations which run nothing
+    (see _inert_value): the tests of the functions that read what they declare are selected -- and
+    of those that read a declaration whose value names one of them (`LIMIT = BASE * 3`), however
+    deep; the other lines are returned, for the rules about code outside any function. Every
+    declaration on a line counts (`int A = 1, B = 2;`). Its old value must be inert too (`= register()`
+    turned `= 0` stops a side effect), and so must every value computed from it: otherwise its lines
+    are returned as well, and the file's own rules run on top of the readers. Without the old side
+    (`old_root`), only the new side is checked: what the old value did, nothing tells."""
+    text = _read(source_root, path)
+    if not decls or text is None:
+        return ranges
+    lines = text.splitlines()
+    old_text = _read(old_root, path) if old_root is not None else None
+    old_lines = old_text.splitlines() if old_text is not None else None
+
+    def inert(d: Span) -> bool:
+        # a static field only: an instance field is set as each object is made (its constructor's
+        # coverage holds it) and a serializer may read it without any code naming it
+        decl = "\n".join(lines[d.lo - 1:d.hi])
+        # serialization reads serialVersionUID without any code naming it
+        return (bool(re.search(r"(?<![\w$])static(?![\w$])", decl)) and d.name != "serialVersionUID"
+                and _inert_value(decl))
+
+    rest: list[tuple[int, int]] = []
+    hit_decls: dict[str, Span] = {}
+    # every declaration a change touches: its readers run, inert or not (javac inlines `6 / 2` too)
+    touched = {d.id: d for lo, hi in ranges for d in decls if d.lo <= hi and d.hi >= lo
+               and not any(s.lo <= d.lo <= s.hi for s in file_spans)}
+    for lo, hi in ranges:
+        if old_lines is not None and not _old_side_inert(old_lines, lines, lo, hi):
+            rest.append((lo, hi))  # what it replaced or deleted ran code: the file's rules
+            continue
+        run = None
+        for k in range(lo, max(hi, lo) + 1):
+            inside_fn = any(s.lo <= k <= s.hi for s in file_spans)
+            on = [] if inside_fn else [d for d in decls if d.lo <= k <= d.hi]
+            if on and all(inert(d) for d in on):
+                hit_decls.update((d.id, d) for d in on)
+                if run is not None:
+                    rest.append((run, k - 1))
+                    run = None
+            elif run is None:
+                run = k
+        if run is not None:
+            rest.append((run, max(hi, lo)))
+    texts: dict[str, list[str] | None] = {}
+    java_files = sorted({f for f in (modules or {}) if f.endswith(".java")})
+    for d in {**touched, **hit_decls}.values():  # a non-inert one keeps the file's rules too (in rest)
+        names, impure = _dependent_names(d, all_decls or {path: decls}, source_root, texts)
+        # a reader outside any method -- an annotation (`@Timeout(Config.SECONDS)`), a static block,
+        # an initializer that runs code -- runs as its class loads: count its file like an impure value
+        impure += [(f, None) for f in _outside_readers(names, all_spans or {path: file_spans},
+                                                       all_decls or {path: decls}, source_root, texts, java_files)]
+        readers = _readers(graph, names, project)
+        via = "" if names == {d.name} else f" (or {', '.join(sorted(names - {d.name}))}, which name it)"
+        why = f"{path}:{d.lo} changes {d.name}{via}, read by code they run"
+        for (tids,) in _rows(graph, f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(:Entity {{id: id}}) "
+                                    "RETURN DISTINCT t.test_ids", readers):
+            sel.add(tids, why)
+        # a test that reads it itself: coverage holds no edge from a test to itself
+        for (tids,) in _rows(graph, "UNWIND $ids AS id MATCH (t:Entity {id: id}) WHERE t.is_test = true "
+                                    "RETURN t.test_ids", readers):
+            sel.add(tids, why)
+        # a value computed from it runs code as its class loads: the tests that loaded that class
+        for dep_path in sorted({dp for dp, _ in impure}):
+            if dep_path == path:
+                rest.append((d.lo, d.hi))  # the file's own rules
+            elif modules and dep_path in modules:
+                for (tids,) in _rows(graph, f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(:Entity {{id: id}}) "
+                                            "RETURN DISTINCT t.test_ids", [modules[dep_path]]):
+                    sel.add(tids, f"{path}:{d.lo} changes {d.name}, which {dep_path} uses as it loads")
+                sel.add(_tests_in_files(graph, all_spans or {}, [dep_path], None, project),
+                        f"{path}:{d.lo} changes {d.name}, which {dep_path} uses as it loads")
+            else:
+                rest.append((d.lo, d.hi))
+    return sorted(set(rest))
+
+
+def _jvm_lines(path: str, source_root, texts: dict[str, list[str] | None]) -> list[str] | None:
+    if path not in texts:
+        text = _read(source_root, path)
+        texts[path] = text.splitlines() if text is not None else None
+    return texts[path]
+
+
+def _outside_readers(names: set[str], all_spans: dict[str, list[Span]], all_decls: dict[str, list[Span]],
+                     source_root, texts: dict[str, list[str] | None], files: Iterable[str] = ()) -> list[str]:
+    """The Java files that name one of `names` outside every method and every inert declaration:
+    in an annotation, a static or instance block, an initializer that runs code -- code that runs
+    as the class loads or that a framework reads, which no method reader stands for."""
+    words = re.compile("(?<![\\w$])(" + "|".join(re.escape(n) for n in sorted(names)) + ")(?![\\w$])")
+    out = []
+    for path in sorted(set(all_spans) | set(all_decls) | set(files)):  # a file of only a static block too
+        if not path.endswith(".java"):
+            continue
+        lines = _jvm_lines(path, source_root, texts)
+        if lines is None:
+            continue
+        code = _COMMENT.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), _STRING.sub('""', "\n".join(lines)))
+        if not words.search(code):
+            continue
+        inside = [(s.lo, s.hi) for s in all_spans.get(path, ())]
+        inside += [(s.lo, s.hi) for s in all_decls.get(path, ())
+                   if _inert_value("\n".join(lines[s.lo - 1:s.hi]))]
+        for k, ln in enumerate(code.split("\n"), start=1):
+            if words.search(ln) and not any(a <= k <= b for a, b in inside) and not re.match(r"\s*import\b", ln):
+                out.append(path)
+                break
+    return out
+
+
+def _dependent_names(d: Span, all_decls: dict[str, list[Span]], source_root,
+                     texts: dict[str, list[str] | None] | None = None) -> tuple[set[str], list[tuple[str, Span]]]:
+    """`d`'s name, and those of the declarations whose value names it, transitively: a constant one
+    is computed from (javac inlines it: no class the reader loads shows the dependency); and those
+    of them whose value is not inert (see _inert_value), with their files. Declarations are told
+    apart by node, not name: `State.VALUE = register(Config.VALUE)` is checked too."""
+    names, todo, impure = {d.name}, [d.name], []
+    seen = {d.id}
+    texts = {} if texts is None else texts
+    while todo:
+        name = todo.pop()
+        word = re.compile(rf"(?<![\w$]){re.escape(name)}(?![\w$])")
+        for path, spans in all_decls.items():
+            if path not in texts:
+                text = _read(source_root, path)
+                texts[path] = text.splitlines() if text is not None else None
+            lines = texts[path]
+            if lines is None:
+                continue
+            for s in spans:
+                decl = "\n".join(lines[s.lo - 1:s.hi])
+                if s.id in seen or not word.search(_STRING.sub('""', decl).partition("=")[2]):
+                    continue
+                seen.add(s.id)
+                # an instance field runs as each object is made; a serializer may read it unnamed
+                if not _inert_value(decl) or not re.search(r"(?<![\w$])static(?![\w$])", decl):
+                    impure.append((path, s))
+                if s.name not in names:
+                    names.add(s.name)
+                    todo.append(s.name)
+    return names, impure
+
+
 def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: str | None = None,
                  test_list: Iterable[str] | None = None, project: str | None = None, old_root=None) -> Selection:
     """See the module docstring. `source_root`, the checkout the diff's new side is in (or a reader
@@ -1935,6 +2327,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
     sel = Selection()
     spans = callable_spans(graph, project)
     modules = module_nodes(graph, project)
+    decl_spans = declaration_spans(graph, project)
     listed = (TestList(test_list, _TestResolver(graph, spans, source_root, project, modules), spans)
               if test_list is not None else None)
     # a test file a runner runs as a whole (its Module node is the test): any change to it runs it,
@@ -1982,6 +2375,11 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                                     listed, project), f"{path}: build constraints changed")
             ranges = [r for r in ranges if r != BUILD_CONSTRAINTS]
         file_spans = spans.get(path)
+        if path in decl_spans and ranges and path.endswith(".java"):  # Java's rules, see _inert_value
+            ranges = _select_declarations(graph, sel, path, ranges, file_spans or [], decl_spans[path],
+                                          source_root, project, decl_spans, old_root, modules, spans)
+            if not ranges:
+                continue
         if path in modules:  # code outside any function, run as the file loads: the tests that loaded it
             # (the hunks code_changes kept hold code on one side or the other: commenting a
             # constant out is a change; and a hunk's lines outside its functions count)
@@ -2023,6 +2421,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             continue
         if file_spans is None:
             symbols = [x for x in symbols_in_ranges(graph, {path: [_FULL]})[0] if in_project(x["id"], project)]
+            if symbols and path.endswith(JVM_SOURCES):  # a class with no method of its own may inherit tests
+                sel.add(jvm_inherited_test_ids(graph, [path], project), f"{path} changed (inherited tests)")
             if not symbols and not _is_doc(path):
                 scope = _non_code_scope(path)
                 if os.path.basename(path) in lockfiles.LOCKFILES and old_root is not None:
@@ -2042,6 +2442,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 sel.add(_tests_in_files(graph, spans, [p for p in spans if p.startswith(scope + "/")], listed,
                                         project), f"{path} changed")
             continue
+        if path.endswith(JVM_SOURCES) and old_root is not None and _read(old_root, path) is None:
+            sel.add(jvm_inherited_test_ids(graph, [path], project), f"{path} is new (inherited tests)")
         hits = {(lo, hi): [s for s in file_spans if s.lo <= hi and s.hi >= lo] for lo, hi in ranges}
         file_changed = any(hits.values())
         for (lo, hi), hit in hits.items():
@@ -2105,6 +2507,9 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
     in_test_class = dict(graph.ro_query(
         "UNWIND $ids AS id MATCH (k:Entity)-[:HAS_METHOD]->(:Entity {id: id}) WHERE k.is_test = true "
         "RETURN id, k.test_ids", {"ids": ids}).result_set)
+    annotations = dict(_rows(graph, "UNWIND $ids AS id MATCH (m:Entity {id: id}) WHERE m.annotations IS NOT NULL "
+                                    "RETURN m.id, m.annotations", [f for f, x in changed_spans.items()
+                                                                  if x.path.endswith(JVM_SOURCES)]))
     for fid, s in changed_spans.items():
         is_test, test_ids = props.get(fid, (None, None))
         if is_test:
@@ -2124,6 +2529,11 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             if rid:
                 sel.add([rid], "new test")
                 continue
+        if guess and s.path.endswith(JVM_SOURCES):
+            rids = jvm_test_ids(graph, [fid], project).get(fid)
+            if rids:
+                sel.add(rids, "new test")
+                continue
         if guess and looks_like_test(s):
             rid = runner_id_for(s)
             if rid:
@@ -2132,9 +2542,20 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 sel.uncovered.append(fid)
             sel.add(_inherited_runner_ids(graph, fid, s.name), "new test (inherited)")
             continue
+        if s.path.endswith(JVM_SOURCES) and _jvm_lifecycle(annotations.get(fid)):
+            # setup or teardown, new or with no coverage yet: every test of its class runs it
+            # its class's, and those of every class that extends or implements it (an abstract base's hook)
+            files = [s.path] + [f for (f,) in _rows(
+                graph, "UNWIND $ids AS id MATCH (k)-[:HAS_METHOD]->(:Entity {id: id}) "
+                       "MATCH (sub)-[:EXTENDS|IMPLEMENTS*1..8]->(k) MATCH (f)-[:DEFINES|HAS_NESTED_TYPE*1..6]->(sub) "
+                       "WHERE f.path IS NOT NULL OR f.file_path IS NOT NULL "
+                       "RETURN DISTINCT coalesce(f.path, f.file_path)", [fid]) if f]
+            sel.add(_tests_in_files(graph, spans, sorted(set(files)), listed, project),
+                    f"{s.name} sets up its class's tests")
+            continue
         if fid in covered:
             continue
-        if not _is_new(s, changed.get(s.path, [])):
+        if not _is_new(s, changed.get(s.path, []), inert_lines(s.path, _read(source_root, s.path))):
             # existing code no test ran: the tests that ran its (unchanged) callers did not enter it
             # before and do not now -- what could make them (an edited caller, a changed constant)
             # is in the diff too and selects its own tests. Flagged, not walked.

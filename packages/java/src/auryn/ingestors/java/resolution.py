@@ -317,7 +317,7 @@ def _flatten(rt: RawType, file_id: str, scope_root: str, parent_type_id: str | N
     see _scope_root), which the package tier and default-package types nest under, so two modules'
     identically-named packages/types stay distinct."""
     if parent_type_id is not None:
-        tid = ids.type_id(parent_type_id, rt.kind, rt.name, rt.type_parameters)
+        tid = ids.type_id(parent_type_id, rt.kind, rt.id_name or rt.name, rt.type_parameters)
         scope_id, scope_label = parent_type_id, None
     elif package:
         scope_id = ids.package_id(scope_root, package)
@@ -471,6 +471,7 @@ def _emit_field(type_id: str, type_label: str, f) -> Iterator[GraphNode | GraphE
         "name": f.name, "type": f.type, "accessibility": f.accessibility,
         "is_static": "static" in f.modifiers, "is_final": "final" in f.modifiers,
         "annotations": [a.name for a in f.annotations],
+        "line_start": f.line_start, "line_end": f.line_end,
     })
     yield GraphEdge("HAS_FIELD", type_label, {"id": type_id}, "Field", {"id": fid})
 
