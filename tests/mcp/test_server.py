@@ -1167,3 +1167,37 @@ def test_deepening_owns_ids_embedded_in_a_synthesized_id(falkordb_connection, gr
     server = create_server(falkordb_connection, graph.name, tools="all")
     note = _call_tool(server, "related", {"node_id": "GET /items"}).structured_content["deepening"]
     assert note["project_ids"] == ["python://demo"]
+
+
+def _error_text(result) -> str:
+    assert result.is_error is True
+    return " ".join(c.text for c in result.content if getattr(c, "type", "") == "text")
+
+
+def test_a_tool_error_message_reaches_the_agent(falkordb_connection, graph):
+    # Since mcp 2.1 a tool exception other than ToolError reaches the client as a bare
+    # "Error executing tool X". Auryn's messages say how to recover, so they must get through.
+    _seed(graph)
+    server = create_server(falkordb_connection, graph.name, tools="all")
+
+    missing = _call_tool(server, "path_between", {"from_id": "a", "to_id": "no-such-id"})
+    assert "no symbol 'no-such-id'" in _error_text(missing) and "locate(" in _error_text(missing)
+
+    from redis.exceptions import ResponseError
+
+    with pytest.raises(ResponseError) as direct:
+        graph.ro_query("MATCH (n RETURN n")
+    bad_cypher = _call_tool(server, "run_cypher", {"query": "MATCH (n RETURN n"})
+    assert str(direct.value) in _error_text(bad_cypher)  # FalkorDB's own diagnostic, word for word
+
+
+def test_an_unexpected_tool_failure_keeps_its_type_and_message(falkordb_connection, graph, monkeypatch):
+    _seed(graph)
+    server = create_server(falkordb_connection, graph.name, tools="all")
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("the backend went away")
+
+    monkeypatch.setattr(gq, "graph_schema", boom)
+    text = _error_text(_call_tool(server, "get_schema", {}))
+    assert "RuntimeError: the backend went away" in text
