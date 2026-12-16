@@ -116,6 +116,26 @@ def test_embed_command_says_when_the_index_is_not_ready(monkeypatch, embedded, i
     assert said in res.output
 
 
+def test_embed_command_says_a_repaired_index_is_not_ready_rather_than_unchanged(monkeypatch):
+    """A run that embedded nothing but created the missing index (see embed_graph), whose build
+    isn't confirmed yet, did change the index: "unchanged" would hide that searches may be empty."""
+    from click.testing import CliRunner
+
+    from auryn.cli import cli
+    from auryn.core.embeddings.worker import EmbedStats
+
+    stats = EmbedStats(scanned=0, embedded=0, model_id="fake", dim=8, index_ready=False, index_created=True)
+    monkeypatch.setattr("auryn.cli._resolve_connection", lambda *conn: None)
+    monkeypatch.setattr("auryn.cli.connect_client", lambda config: SimpleNamespace(select_graph=lambda name: None))
+    monkeypatch.setattr("auryn.core.embeddings.get_embedder", lambda model: None)
+    monkeypatch.setattr("auryn.core.embeddings.worker.embed_graph", lambda writer, embedder: stats)
+
+    res = CliRunner().invoke(cli, ["embed", "--graph-name", "g"])
+
+    assert res.exit_code == 0, res.output
+    assert "vector index created, not ready yet" in res.output and "unchanged" not in res.output
+
+
 def test_embed_reembed_with_zero_nodes_is_not_reported_unchanged(monkeypatch):
     # --reembed DROPS the index up front, so with zero embeds it is reset, not "unchanged" (#761 review).
     from click.testing import CliRunner
@@ -215,6 +235,72 @@ def test_embed_graph_is_idempotent(writer):
     embed_graph(writer, emb)
     stats2 = embed_graph(writer, emb)  # nothing pending now
     assert stats2.scanned == 0 and stats2.embedded == 0
+
+
+def test_a_rerun_builds_the_missing_vector_index_over_stored_vectors(writer):
+    """A run stopped after its last batch landed but before the index was created (quickstart's
+    embed thread ends with the viewer) leaves vectors and no index. The next run has nothing to
+    embed, but must still build the index, or semantic search never works on that graph."""
+    _seed(writer)
+    emb = FakeEmbedder()
+    embed_graph(writer, emb)
+    writer.drop_vector_index(writer.SHARED_EMBEDDING_LABEL, writer.EMBEDDING_PROPERTY)
+    assert writer.vector_index_dim() is None and writer.stored_vector_dim() == 3
+
+    stats = embed_graph(writer, emb)
+
+    assert stats.embedded == 0 and stats.index_ready and stats.index_created
+    assert writer.vector_index_dim() == 3
+    assert writer.knn_search(emb.embed_query("connect"), 1)[0]["id"] == "f1"
+
+
+def test_a_repaired_index_whose_build_isnt_confirmed_is_reported_created(writer, monkeypatch):
+    _seed(writer)
+    emb = FakeEmbedder()
+    embed_graph(writer, emb)
+    writer.drop_vector_index(writer.SHARED_EMBEDDING_LABEL, writer.EMBEDDING_PROPERTY)
+    monkeypatch.setattr(writer, "await_indexes", lambda label: False)
+
+    stats = embed_graph(writer, emb)
+
+    assert stats.embedded == 0 and stats.index_created and not stats.index_ready
+    assert writer.vector_index_dim() == 3
+
+
+def test_no_index_is_built_over_stored_vectors_of_another_size(writer):
+    """With no vector index and no model record, nothing else compares the embedder to the stored
+    vectors: the repair must, or it builds an index the embedder's queries can't search."""
+    from auryn.core.embeddings.worker import EmbedModelMismatch
+
+    _seed(writer)
+    embed_graph(writer, FakeEmbedder())
+    writer.drop_vector_index(writer.SHARED_EMBEDDING_LABEL, writer.EMBEDDING_PROPERTY)
+    assert writer.recorded_embed_models() == set()  # no :Project, so no model record either
+
+    class WiderEmbedder(FakeEmbedder):
+        model_id = "wider-test-model"
+        dim = 4
+
+    with pytest.raises(EmbedModelMismatch, match=r"3-dimension vectors.*--reembed"):
+        embed_graph(writer, WiderEmbedder())
+    assert writer.vector_index_dim() is None
+
+
+def test_a_noop_run_with_the_index_in_place_leaves_the_schema_alone(writer, monkeypatch):
+    _seed(writer)
+    emb = FakeEmbedder()
+    embed_graph(writer, emb)
+    created = []
+    monkeypatch.setattr(writer, "create_vector_index", lambda *a, **k: created.append(a))
+    stats = embed_graph(writer, emb)
+    assert stats.embedded == 0 and not stats.index_ready and created == []
+
+
+def test_a_run_on_a_graph_without_vectors_creates_no_index(writer):
+    emb = FakeEmbedder()
+    writer.query("CREATE (:Parameter {id:'p1', name:'x'})")
+    stats = embed_graph(writer, emb)
+    assert stats.embedded == 0 and not stats.index_ready and writer.vector_index_dim() is None
 
 
 def test_cleared_node_is_reembedded(writer):

@@ -1512,6 +1512,21 @@ class GraphWriter:
                 return int(dim) if dim is not None else None
         return None
 
+    def stored_vector_dim(self) -> int | None:
+        """The size of a vector already stored in the graph, or None when it holds none. One
+        label-scoped read that stops at the first embedded node, so it's cheap even on a big graph.
+        Lets the embed worker build a missing vector index over vectors an interrupted run wrote."""
+        try:
+            rows = self.ro_query(
+                f"MATCH (n:{self.SHARED_EMBEDDING_LABEL}) WHERE n.{self.EMBEDDING_PROPERTY} IS NOT NULL "
+                f"RETURN n.{self.EMBEDDING_PROPERTY} LIMIT 1"
+            ).result_set
+        except ResponseError as exc:
+            if "empty key" in str(exc):  # a never-written graph; any other error is re-raised (see above)
+                return None
+            raise
+        return len(rows[0][0]) if rows and rows[0][0] is not None else None
+
     def recorded_embed_models(self) -> set[str]:
         """The embedding model(s) the graph's vectors were made with, as recorded on its :Project
         nodes when they were embedded (`stamp_embed_model`). Empty for a graph embedded before
