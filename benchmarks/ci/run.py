@@ -16,6 +16,7 @@ import os
 import platform
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -35,6 +36,7 @@ _LONGEST_FIRST = ("tia_collect", "ingest_cold", "tia_select", "deep", "resync_ed
 # plugins, the coverage reader). Every child runs under valgrind with instrumentation off; Python ones
 # switch it on themselves (tia_child/sitecustomize.py). Programs that never do are skipped outright,
 # for speed: git, the Go toolchain and Go's test binaries, shells, and the embedded database.
+_TIA_STAGES = ("tia_ingest", "tia_collect", "tia_select")
 _TRACE_CHILDREN = ("tia_collect",)
 _CHILD_SKIP = "*/git,*/git-*,*/go,*/pkg/tool/*,*.test,*/redis-server,*/redis-cli,*/sh,*/bash,*/dash,*/uname,*/env"
 # The startup probe: what an agent pays on EVERY tool call, since the PreToolUse hook is a fresh
@@ -185,8 +187,21 @@ def measure(python: str, corpus: Path, scratch: Path, *, valgrind: bool, tia_opt
     with ThreadPoolExecutor(max_workers=8) as pool:
         order = sorted((*(s for s in STAGES if s not in UNMEASURED and s in stages), "startup"),
                        key=_LONGEST_FIRST.index)
-        f_instr = [pool.submit(stage_instructions, st) for st in order] if vgmark else []
-        instr = dict(f.result() for f in f_instr)
+        f_instr = [(st, pool.submit(stage_instructions, st)) for st in order] if vgmark else []
+        instr = {}
+        for st, f in f_instr:
+            try:
+                instr.update([f.result()])
+            except Exception as e:
+                # the base side's TIA stages are optional (--tia-optional) under valgrind too: a failure
+                # drops them from the baseline, as in the native pass, not every other stage
+                if not (tia_optional and st in _TIA_STAGES):
+                    raise
+                print(f"bench: {st} failed under cachegrind on the base side; TIA stages dropped: {e}",
+                      file=sys.stderr)
+                for tia_stage in _TIA_STAGES:
+                    stages.pop(tia_stage, None)
+        instr = {st: n for st, n in instr.items() if st in stages or st not in _TIA_STAGES}
     for stage, n in instr.items():
         if isinstance(n, tuple):  # a stage whose test-runner processes were measured too
             n, stages.setdefault(stage, {})["runner_instructions"] = n
