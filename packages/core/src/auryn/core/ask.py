@@ -847,16 +847,34 @@ _NO_CALLERS = re.compile(r"^no callers(?: in the graph)?(?: \(.*\))?$", re.M)
 
 
 def _with_uses(graph, sym: cx.Hit, text: str, budget: int | None) -> str:
-    """A function no call edge reaches may still be used: passed as a callback, or called through a
-    static or dynamic form the graph does not resolve (`Context.gitContext()`). Then the code that
-    names it follows."""
-    if not _NO_CALLERS.search(text):
+    """A function's callers answer, completed with the code that names it without a call edge (passed as
+    a callback, a call the graph did not resolve, a reference) and the tests that name it, so the answer
+    covers every place a grep for the name finds: an agent otherwise greps the names an answer covered,
+    to see every line and the tests, before changing them."""
+    found = _uses(graph, sym)
+    if not found or not found[0]:
         return text
-    uses = uses_answer(graph, sym, budget, head=False)
-    if not uses:
+    uses = found[0]
+    callers = {r[0] for r in graph.ro_query(
+        "MATCH (c)-[:CALLS]->(n:Entity {id: $id}) RETURN DISTINCT c.id", {"id": sym.id},
+        timeout=gq.DEFAULT_QUERY_TIMEOUT_MS).result_set}
+    # Test callers are hidden in the callers answer ("N in tests hidden"), so they belong here too.
+    extra = [u for u in uses if u[2] not in callers or u[0]]
+    if not extra:
         return text
-    return (text + "\nno call edge reaches it, but code names it (a call the graph did not resolve, "
-            "or a reference):\n" + uses)
+    if _NO_CALLERS.search(text):
+        head = ["no call edge reaches it, but code names it (a call the graph did not resolve, or a reference):"]
+        return text + "\n" + "\n".join(_render_uses(extra, budget, head))
+    # Next to call edges a bare text match on a common name (`json`) is mostly other symbols: list only
+    # the sure places (its folder, or the name with its owner/package) and count the rest.
+    sure = [u for u in extra if not u[1]]
+    other = len(extra) - len(sure)
+    tail = (f"; {other} more function(s) hold the word {found[4]!r} and may be other symbols" if other else "")
+    if not sure:
+        return text + ("\n" + tail[2:] if other else "")
+    head = [f"also named outside the callers above ({len(sure)} sure: references, calls the graph did not "
+            f"resolve, tests{tail}):"]
+    return text + "\n" + "\n".join(_render_uses(sure, budget, head))
 
 
 # -- answers ------------------------------------------------------------------------------------
@@ -885,7 +903,9 @@ _MEMBER_LABELS = frozenset({"Property", "Field", "EnumMember", "Const", "Constan
 # Containers are named in imports and paths, not used: their mentions say nothing about where they matter.
 _NO_USES_LABELS = frozenset({"Namespace", "Package", "Module", "File", "Project", "Crate", "Solution", "Folder"})
 _USES_SCAN = 800  # functions whose code holds the name, read at most
-_USES_SHOWN = 8   # functions listed
+_USES_SHOWN = 8   # functions listed with their lines in a long list
+_USES_ALL = 20    # a list this short is shown whole
+_USES_FILES = 40  # places named on the "also in" / "in tests" lines
 _USES_LINES = 2   # lines shown per function
 
 
@@ -896,12 +916,10 @@ def _qualifier(sym: cx.Hit) -> str | None:
     return parts[-2] if len(parts) >= 2 and parts[-2] != parts[-1] else None
 
 
-def uses_answer(graph, sym: cx.Hit, budget: int | None, *, head: bool = True) -> str | None:
-    """Where a type, enum, constant or field is used: the functions whose code mentions it, with the
-    lines. Uses of these are not calls, so a callers answer said "no callers" for an enum used in
-    hundreds of places. It is a text match on the name, so a same-named symbol elsewhere can show
-    up; the answer says so. None when no function mentions it. `head`: open with the symbol's own
-    line (and doc line)."""
+def _uses(graph, sym: cx.Hit):
+    """The code that names `sym`, as (uses, scan capped, qualifier, home folder, name, how), where uses =
+    [(is_test, unsure, id, label, path, start, lines)] sorted: non-test first, sure first. None when
+    the name is too short or names a container."""
     name = re.split(r"[\\.:]", str(sym.props.get("name") or ""))[-1].lstrip("$")
     if len(name) < 2:
         return None
@@ -939,7 +957,7 @@ def uses_answer(graph, sym: cx.Hit, budget: int | None, *, head: bool = True) ->
     for nid, nm, qn, path, start, src, is_fn in rows:
         if is_fn:
             for k, t in enumerate((src or "").splitlines()):
-                if k > 0 and pat.search(t):
+                if pat.search(t):
                     in_functions.add((path, (start or 1) + k))
     for nid, nm, qn, path, start, src, is_fn in rows:
         if nid == sym.id:
@@ -947,48 +965,77 @@ def uses_answer(graph, sym: cx.Hit, budget: int | None, *, head: bool = True) ->
         # The symbol's own definition line (a method's declaration inside its type's body) is no use.
         own = (sym.path, sym.line) if sym.path and sym.line else None
         lines = [(k, t) for k, t in enumerate((src or "").splitlines())
-                 if k > 0 and pat.search(t) and (is_fn or (path, (start or 1) + k) not in in_functions)
+                 # a signature line counts too (`func f(r ProvideManyRouter)`); the symbol's own is skipped below
+                 if pat.search(t) and (is_fn or (path, (start or 1) + k) not in in_functions)
                  and (path, (start or 1) + k) != own]
         if lines:
             near = bool(home and path and path.rsplit("/", 1)[0] == home
                         and _project_name(nid) == _project_name(sym.id))
             sure = near or bool(qpat and any(qpat.search(t) for _, t in lines))
             uses.append((gq.is_test(path, qn), not sure, nid, qn or nm, path, start or 1, lines))
-    if not uses:
-        return None
     uses.sort(key=lambda u: (u[0], u[1], u[4] or "", u[5]))
-    sure_n = sum(1 for u in uses if not u[1])
-    uses = [(t, nid, label, path, start, lines) for t, _unsure, nid, label, path, start, lines in uses]
-    tests = sum(1 for u in uses if u[0])
-    sites = sum(len(u[5]) for u in uses)
-    capped = " (at least)" if len(rows) >= _USES_SCAN else ""
-    lead = head
-    head = [cx.center_line(sym)] if lead else []
-    doc = str(sym.props.get("doc") or "").strip().splitlines()
-    if doc and lead:
-        head.append(f"doc: {doc[0][:160]}")
     how = "after `::`, `->` or `.`" if sym.label in _MEMBER_LABELS else "as a whole word"
+    return uses, len(rows) >= _USES_SCAN, qual, home, name, how
+
+
+def _where(nid: str, path: str | None) -> str:
+    """`project/path` for a node and its file, as the answers print a place."""
+    return "/".join(p for p in (_project_name(nid), path) if p)
+
+
+def _render_uses(uses: list, budget: int | None, out: list[str]) -> list[str]:
+    """Non-test uses with their lines, all of them when the list is short (_USES_ALL), else the first
+    _USES_SHOWN and the files of the rest on one line; then the test uses on one line. A list never
+    shorter than a grep for the name: every file is named."""
+    limit = cx.budget_chars(budget)
+    main = [u for u in uses if not u[0]]
+    tests = [u for u in uses if u[0]]
+    show = len(main) if len(main) <= _USES_ALL else _USES_SHOWN
+    shown = 0
+    for _t, _u, nid, label, path, start, lines in main[:show]:
+        if sum(len(x) + 1 for x in out) > limit:
+            break
+        out.append(f"  {_where(nid, path)}:{start}  {label}")
+        for k, t in lines[:_USES_LINES]:
+            out.append(f"      {start + k}: {t.strip()[:160]}")
+        shown += 1
+    rest = main[shown:]
+    if rest:
+        out.append(f"  also in ({len(rest)}): " + ", ".join(f"{_where(u[2], u[4])}:{u[5] + u[6][0][0]}" for u in rest[:_USES_FILES])
+                   + (f", +{len(rest) - _USES_FILES} more" if len(rest) > _USES_FILES else ""))
+    if tests:
+        out.append(f"  in tests ({len(tests)}): " + ", ".join(f"{_where(u[2], u[4])}:{u[5] + u[6][0][0]}" for u in tests[:_USES_FILES])
+                   + (f", +{len(tests) - _USES_FILES} more" if len(tests) > _USES_FILES else ""))
+    return out
+
+
+def uses_answer(graph, sym: cx.Hit, budget: int | None, *, head: bool = True) -> str | None:
+    """Where a type, enum, constant or field is used: the functions whose code mentions it, with the
+    lines. Uses of these are not calls, so a callers answer said "no callers" for an enum used in
+    hundreds of places. It is a text match on the name, so a same-named symbol elsewhere can show
+    up; the answer says so. None when no function mentions it. `head`: open with the symbol's own
+    line (and doc line)."""
+    found = _uses(graph, sym)
+    if not found or not found[0]:
+        return None
+    uses, scan_capped, qual, home, name, how = found
+    sure_n = sum(1 for u in uses if not u[1])
+    tests = sum(1 for u in uses if u[0])
+    sites = sum(len(u[6]) for u in uses)
+    capped = " (at least)" if scan_capped else ""
+    out = [cx.center_line(sym)] if head else []
+    doc = str(sym.props.get("doc") or "").strip().splitlines()
+    if doc and head:
+        out.append(f"doc: {doc[0][:160]}")
     if qual:
         sure = f"{sure_n} name {qual!r} with it or sit in its folder (listed first); "
     elif home:
         sure = f"{sure_n} sit in its folder (listed first); "
     else:
         sure = ""
-    head.append(f"used{capped} in {sites} line(s) of {len(uses)} function(s) or type(s), {tests} of them tests; "
-                f"{sure}the rest match the name {name!r} {how} and may be another symbol of that name:")
-    limit = cx.budget_chars(budget)
-    out, shown = head, 0
-    for _test, nid, label, path, start, lines in uses:
-        if shown >= _USES_SHOWN or sum(len(x) + 1 for x in out) > limit:
-            break
-        where = "/".join(p for p in (_project_name(nid), path) if p)
-        out.append(f"  {where}:{start}  {label}")
-        for k, t in lines[:_USES_LINES]:
-            out.append(f"      {start + k}: {t.strip()[:160]}")
-        shown += 1
-    if shown < len(uses):
-        out.append(f"  ... {len(uses) - shown} more function(s)")
-    return "\n".join(out)
+    out.append(f"used{capped} in {sites} line(s) of {len(uses)} function(s) or type(s), {tests} of them tests; "
+               f"{sure}the rest match the name {name!r} {how} and may be another symbol of that name:")
+    return "\n".join(_render_uses(uses, budget, out))
 
 
 def endpoints_answer(graph, sym: cx.Hit, budget: int | None, max_depth: int = 8) -> str:
