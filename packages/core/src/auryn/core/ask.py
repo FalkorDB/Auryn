@@ -1002,6 +1002,8 @@ def _better_named(graph, q: str, found: tuple[cx.Hit, str] | None, budget: int |
                 return _tie_with_follow(graph, q, c, pool, total, budget)
         if tier == 3:
             missing = [c for c in group if _not_a_symbol(graph, c)]
+            if len(missing) < len(group):  # a code name that exists is answered; the missing get the text search
+                return None
             text = _mentions_answer(graph, missing, budget) if missing else None
             if text:
                 return text

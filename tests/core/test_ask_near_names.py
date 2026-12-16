@@ -114,3 +114,17 @@ def test_a_long_answer_is_cut_at_a_line_end(graph):
     cut = ask_mod._clip(text, 500)
     assert len(cut) <= 500 and cut.endswith("cut to keep the answer short (ask about one symbol for all of it)")
     assert ask_mod._clip("short", 500) == "short"
+
+
+def test_a_missing_name_does_not_hide_one_that_exists(graph):
+    _graph(graph)
+    graph.query("CREATE (:Entity:Class {id: 'ts://kit/module/src/util.ts.class.Util', name: 'Util', qualified_name: 'Util', "
+                "file_path: 'src/util.ts', line_start: 150}), "
+                "(:Entity:Function {id: 'ts://kit/module/src/opts.ts.func.opts()', name: 'opts', qualified_name: 'opts', "
+                "file_path: 'src/opts.ts', line_start: 5, source: 'function opts() {\\n  return {fallbackMode: 1};\\n}'})")
+    util = ask_mod.cx.resolve_hits(graph, "Util")[0][0]
+    q = "where is the Util flag read (fallbackMode, parseBool)"
+    # the answer is about the plainer `Util`: a missing code name beside one that exists must not take it over
+    assert ask_mod._better_named(graph, q, (util, "Util"), None) is None
+    only_missing = ask_mod._better_named(graph, "where is the Util flag fallbackMode read", (util, "Util"), None)
+    assert only_missing.startswith("no symbol is named fallbackMode; it is in the code of 1"), only_missing
