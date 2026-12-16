@@ -260,7 +260,7 @@ _JVM_TEST_ANNOTATIONS = {"Test", "ParameterizedTest", "RepeatedTest", "TestFacto
                          "Property", "Example"}  # JUnit 5, and jqwik's
 
 
-_JVM_TYPE = "(k:Class OR k:Interface)"
+_JVM_TYPE = "(k:Class OR k:Interface OR k:Record)"
 
 
 def _jvm_test_annotated(annotations) -> bool:
@@ -293,11 +293,25 @@ def jvm_test_ids(graph, node_ids: list[str], project: str | None = None) -> dict
             out.setdefault(mid, []).append("::".join([path, *chain, tests[mid]]))
     for mid, path, chain, sid in _rows(
             graph, "UNWIND $ids AS id MATCH (b)-[:HAS_METHOD]->(m:Entity {id: id}) "
-                   "MATCH (k:Class)-[:EXTENDS|IMPLEMENTS*1..8]->(b) WITH DISTINCT k, m " + chain_of
+                   "MATCH (k)-[:EXTENDS|IMPLEMENTS*1..8]->(b) WHERE (k:Class OR k:Record) WITH DISTINCT k, m " + chain_of
                    + "RETURN m.id, coalesce(f.path, f.file_path), [n IN nodes(p) | n.name], k.id", list(tests)):
         if path and path.endswith(JVM_SOURCES) and in_project(sid, project):
             out.setdefault(mid, []).append("::".join([path, *chain, tests[mid]]))
     return {mid: sorted(set(ids)) for mid, ids in out.items()}
+
+
+def jvm_inherited_test_ids(graph, files: list[str], project: str | None = None) -> list[str]:
+    """Runner ids of the tests the classes defined in `files` inherit (`class ExtraTest extends
+    BaseTest {}` runs every test of BaseTest, and of the interfaces it implements, under its name)."""
+    out = []
+    for path, chain, name, ann, kid in _rows(
+            graph, "UNWIND $ids AS path MATCH (f)-[:DEFINES]->(top) WHERE coalesce(f.path, f.file_path) = path "
+                   "AND NOT ()-[:HAS_NESTED_TYPE]->(top) MATCH p = (top)-[:HAS_NESTED_TYPE*0..6]->(k) "
+                   "WHERE k:Class OR k:Record MATCH (k)-[:EXTENDS|IMPLEMENTS*1..8]->()-[:HAS_METHOD]->(m) "
+                   "RETURN DISTINCT path, [n IN nodes(p) | n.name], m.name, m.annotations, k.id", files):
+        if _jvm_test_annotated(ann) and in_project(kid, project):
+            out.append("::".join([path, *chain, name]))
+    return sorted(set(out))
 
 
 # A Rust test function: `#[test]`, `#[tokio::test]` and the like, `#[rstest]`, `#[test_case(..)]`.
@@ -418,14 +432,15 @@ class _TestResolver:
         runs under each subclass). `path::Class` alone is the class (an engine running it as one test).
         Overloads share the id: the one carrying a test annotation stands for them."""
         rows = [r for r in self.graph.ro_query(
-            "MATCH (f)-[:DEFINES]->(c:Class {name: $top}) WHERE coalesce(f.path, f.file_path) = $path "
+            "MATCH (f)-[:DEFINES]->(c {name: $top}) WHERE (c:Class OR c:Record) AND coalesce(f.path, f.file_path) = $path "
             "AND NOT ()-[:HAS_NESTED_TYPE]->(c) RETURN c.id", {"top": names[0], "path": path}).result_set
                 if in_project(r[0], self.project)]
         if len(rows) != 1:
             return None
         cls = rows[0][0]
         for inner in names[1:-1] if len(names) > 1 else ():
-            rows = self.graph.ro_query("MATCH (:Class {id: $id})-[:HAS_NESTED_TYPE]->(k:Class {name: $name}) RETURN k.id",
+            rows = self.graph.ro_query("MATCH ({id: $id})-[:HAS_NESTED_TYPE]->(k {name: $name}) "
+                                       "WHERE k:Class OR k:Record RETURN k.id",
                                        {"id": cls, "name": inner}).result_set
             if len(rows) != 1:
                 return None
@@ -435,10 +450,10 @@ class _TestResolver:
         # its own, then a superclass's (the nearest), then an interface's default method: a class's
         # method wins over an interface's whatever their depth, and a test over a same-named helper
         fallback = None
-        for q in ("MATCH (:Class {id: $id})-[:HAS_METHOD]->(m {name: $name}) RETURN m.id, m.annotations, 0",
-                  "MATCH p = (:Class {id: $id})-[:EXTENDS*1..8]->(:Class)-[:HAS_METHOD]->(m {name: $name}) "
+        for q in ("MATCH ({id: $id})-[:HAS_METHOD]->(m {name: $name}) RETURN m.id, m.annotations, 0",
+                  "MATCH p = ({id: $id})-[:EXTENDS*1..8]->(:Class)-[:HAS_METHOD]->(m {name: $name}) "
                   "RETURN m.id, m.annotations, length(p)",
-                  "MATCH p = (:Class {id: $id})-[:EXTENDS|IMPLEMENTS*1..8]->(:Interface)-[:HAS_METHOD]->(m {name: $name}) "
+                  "MATCH p = ({id: $id})-[:EXTENDS|IMPLEMENTS*1..8]->(:Interface)-[:HAS_METHOD]->(m {name: $name}) "
                   "RETURN m.id, m.annotations, length(p)"):
             rows = self.graph.ro_query(q, {"id": cls, "name": names[-1]}).result_set
             if rows:
@@ -1853,6 +1868,8 @@ def _tests_in_files(graph, spans: dict[str, list[Span]], files: Iterable[str],
     out = marked + [rid for f in files for s in spans.get(f, ()) if looks_like_test(s) for rid in [runner_id_for(s)] if rid]
     jvm = [s.id for f in files if f.endswith(JVM_SOURCES) for s in spans.get(f, ())]
     out += [rid for ids in jvm_test_ids(graph, jvm, project).values() for rid in ids] if jvm else []
+    jvm_files = [f for f in files if f.endswith(JVM_SOURCES)]
+    out += jvm_inherited_test_ids(graph, jvm_files, project) if jvm_files else []
     py = [f for f in files if f.endswith(".py") and _TEST_FILE.search(f)]
     if py:
         own: dict[tuple[str, str], set[str]] = defaultdict(set)
@@ -2107,8 +2124,11 @@ def _inert_statements(text: str) -> bool:
     for stmt in code.split(";"):
         if not stmt.strip():
             continue
-        head = stmt.partition("=")[0]
+        head, eq, _ = stmt.partition("=")
         if "(" in stmt or "{" in head or "}" in head or not _inert_value(stmt):
+            return False
+        # no value: a whole declaration (`static int x`), not a fragment of a longer statement
+        if not eq and not re.fullmatch(r"\s*([\w$<>\[\],.?]+\s+)+[A-Za-z_$][\w$]*\s*", stmt):
             return False
     return True
 
@@ -2141,7 +2161,8 @@ def _readers(graph, names: set[str], project: str | None) -> list[str]:
 def _select_declarations(graph, sel: "Selection", path: str, ranges: list[tuple[int, int]],
                          file_spans: list[Span], decls: list[Span], source_root, project: str | None,
                          all_decls: dict[str, list[Span]] | None = None, old_root=None,
-                         modules: dict[str, str] | None = None) -> list[tuple[int, int]]:
+                         modules: dict[str, str] | None = None,
+                         all_spans: dict[str, list[Span]] | None = None) -> list[tuple[int, int]]:
     """The changed lines outside every function that lie in value declarations which run nothing
     (see _inert_value): the tests of the functions that read what they declare are selected -- and
     of those that read a declaration whose value names one of them (`LIMIT = BASE * 3`), however
@@ -2162,6 +2183,9 @@ def _select_declarations(graph, sel: "Selection", path: str, ranges: list[tuple[
 
     rest: list[tuple[int, int]] = []
     hit_decls: dict[str, Span] = {}
+    # every declaration a change touches: its readers run, inert or not (javac inlines `6 / 2` too)
+    touched = {d.id: d for lo, hi in ranges for d in decls if d.lo <= hi and d.hi >= lo
+               and not any(s.lo <= d.lo <= s.hi for s in file_spans)}
     for lo, hi in ranges:
         if old_lines is not None and not _old_side_inert(old_lines, lines, lo, hi):
             rest.append((lo, hi))  # what it replaced or deleted ran code: the file's rules
@@ -2179,8 +2203,23 @@ def _select_declarations(graph, sel: "Selection", path: str, ranges: list[tuple[
                 run = k
         if run is not None:
             rest.append((run, max(hi, lo)))
+    texts: dict[str, list[str] | None] = {}
+    for d in touched.values():
+        if d.id in hit_decls:
+            continue
+        readers = _readers(graph, {d.name}, project)
+        for (tids,) in _rows(graph, f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(:Entity {{id: id}}) "
+                                    "RETURN DISTINCT t.test_ids", readers):
+            sel.add(tids, f"{path}:{d.lo} changes {d.name}, read by code they run")
+        for (tids,) in _rows(graph, "UNWIND $ids AS id MATCH (t:Entity {id: id}) WHERE t.is_test = true "
+                                    "RETURN t.test_ids", readers):
+            sel.add(tids, f"{path}:{d.lo} changes {d.name}, which they read")
     for d in hit_decls.values():
-        names, impure = _dependent_names(d, all_decls or {path: decls}, source_root)
+        names, impure = _dependent_names(d, all_decls or {path: decls}, source_root, texts)
+        # a reader outside any method -- an annotation (`@Timeout(Config.SECONDS)`), a static block,
+        # an initializer that runs code -- runs as its class loads: count its file like an impure value
+        impure += [(f, None) for f in _outside_readers(names, all_spans or {path: file_spans},
+                                                       all_decls or {path: decls}, source_root, texts)]
         readers = _readers(graph, names, project)
         via = "" if names == {d.name} else f" (or {', '.join(sorted(names - {d.name}))}, which name it)"
         why = f"{path}:{d.lo} changes {d.name}{via}, read by code they run"
@@ -2198,21 +2237,56 @@ def _select_declarations(graph, sel: "Selection", path: str, ranges: list[tuple[
             elif modules and dep_path in modules:
                 for (tids,) in _rows(graph, f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(:Entity {{id: id}}) "
                                             "RETURN DISTINCT t.test_ids", [modules[dep_path]]):
-                    sel.add(tids, f"{path}:{d.lo} changes {d.name}, which {dep_path} computes a value from as it loads")
+                    sel.add(tids, f"{path}:{d.lo} changes {d.name}, which {dep_path} uses as it loads")
+                sel.add(_tests_in_files(graph, all_spans or {}, [dep_path], None, project),
+                        f"{path}:{d.lo} changes {d.name}, which {dep_path} uses as it loads")
             else:
                 rest.append((d.lo, d.hi))
     return sorted(set(rest))
 
 
-def _dependent_names(d: Span, all_decls: dict[str, list[Span]], source_root
-                     ) -> tuple[set[str], list[tuple[str, Span]]]:
+def _jvm_lines(path: str, source_root, texts: dict[str, list[str] | None]) -> list[str] | None:
+    if path not in texts:
+        text = _read(source_root, path)
+        texts[path] = text.splitlines() if text is not None else None
+    return texts[path]
+
+
+def _outside_readers(names: set[str], all_spans: dict[str, list[Span]], all_decls: dict[str, list[Span]],
+                     source_root, texts: dict[str, list[str] | None]) -> list[str]:
+    """The Java files that name one of `names` outside every method and every inert declaration:
+    in an annotation, a static or instance block, an initializer that runs code -- code that runs
+    as the class loads or that a framework reads, which no method reader stands for."""
+    words = re.compile("(?<![\\w$])(" + "|".join(re.escape(n) for n in sorted(names)) + ")(?![\\w$])")
+    out = []
+    for path in sorted(set(all_spans) | set(all_decls)):
+        if not path.endswith(".java"):
+            continue
+        lines = _jvm_lines(path, source_root, texts)
+        if lines is None:
+            continue
+        code = _COMMENT.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), _STRING.sub('""', "\n".join(lines)))
+        if not words.search(code):
+            continue
+        inside = [(s.lo, s.hi) for s in all_spans.get(path, ())]
+        inside += [(s.lo, s.hi) for s in all_decls.get(path, ())
+                   if _inert_value("\n".join(lines[s.lo - 1:s.hi]))]
+        for k, ln in enumerate(code.split("\n"), start=1):
+            if words.search(ln) and not any(a <= k <= b for a, b in inside) and not re.match(r"\s*import\b", ln):
+                out.append(path)
+                break
+    return out
+
+
+def _dependent_names(d: Span, all_decls: dict[str, list[Span]], source_root,
+                     texts: dict[str, list[str] | None] | None = None) -> tuple[set[str], list[tuple[str, Span]]]:
     """`d`'s name, and those of the declarations whose value names it, transitively: a constant one
     is computed from (javac inlines it: no class the reader loads shows the dependency); and those
     of them whose value is not inert (see _inert_value), with their files. Declarations are told
     apart by node, not name: `State.VALUE = register(Config.VALUE)` is checked too."""
     names, todo, impure = {d.name}, [d.name], []
     seen = {d.id}
-    texts: dict[str, list[str] | None] = {}
+    texts = {} if texts is None else texts
     while todo:
         name = todo.pop()
         word = re.compile(rf"(?<![\w$]){re.escape(name)}(?![\w$])")
@@ -2296,9 +2370,9 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                                     listed, project), f"{path}: build constraints changed")
             ranges = [r for r in ranges if r != BUILD_CONSTRAINTS]
         file_spans = spans.get(path)
-        if path in decl_spans and ranges:
+        if path in decl_spans and ranges and path.endswith(".java"):  # Java's rules, see _inert_value
             ranges = _select_declarations(graph, sel, path, ranges, file_spans or [], decl_spans[path],
-                                          source_root, project, decl_spans, old_root, modules)
+                                          source_root, project, decl_spans, old_root, modules, spans)
             if not ranges:
                 continue
         if path in modules:  # code outside any function, run as the file loads: the tests that loaded it
@@ -2342,6 +2416,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             continue
         if file_spans is None:
             symbols = [x for x in symbols_in_ranges(graph, {path: [_FULL]})[0] if in_project(x["id"], project)]
+            if symbols and path.endswith(JVM_SOURCES):  # a class with no method of its own may inherit tests
+                sel.add(jvm_inherited_test_ids(graph, [path], project), f"{path} changed (inherited tests)")
             if not symbols and not _is_doc(path):
                 scope = _non_code_scope(path)
                 if os.path.basename(path) in lockfiles.LOCKFILES and old_root is not None:

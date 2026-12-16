@@ -1334,8 +1334,12 @@ def _jvm(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             raise ValueError(f"{shlex.join(run)} exited with code {res.returncode} and ran no JUnit Platform test "
                              f"(JUnit 4 needs junit-vintage-engine): {_tail(res.stdout + res.stderr)}")
         spec, cov = os.path.join(tmp, "spec"), os.path.join(tmp, "coverage.json")
+        class_dirs = _jvm_class_dirs(cwd)
+        if not class_dirs:  # a build directory of its own: no class file to read coverage against
+            raise ValueError("found no compiled classes (target/classes, build/classes/...) after the build: "
+                             "a custom build directory isn't supported yet, and its coverage would read as none")
         with open(spec, "w") as fh:
-            fh.writelines(f"classes {d}\n" for d in _jvm_class_dirs(cwd))
+            fh.writelines(f"classes {d}\n" for d in class_dirs)
             fh.writelines(f"exec {os.path.join(rec, f)}\n" for f in sorted(os.listdir(rec)) if f.endswith(".exec"))
             fh.writelines(f"events {os.path.join(rec, f)}\n" for f in sorted(os.listdir(rec)) if f.endswith(".events"))
         ana = _sh([t.java, "-cp", os.pathsep.join(t.analyze_classpath), "auryn.junit.Analyze", spec, cov], cwd, env, None)
@@ -1367,6 +1371,9 @@ def _jvm(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             if jid in failed:
                 out.failed.append(rid)
                 n_failed += 1
+        if ran and not r.subset and not any(out.coverage.get(rid_of[j]) for j in ran):
+            raise ValueError(f"{len(ran)} tests ran and none covered a line of the compiled classes "
+                             f"({', '.join(class_dirs)}): the classes the tests ran are elsewhere")
         _check_runs(r, len(ran), n_failed, out)
 
 

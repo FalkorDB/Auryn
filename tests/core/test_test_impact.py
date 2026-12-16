@@ -1725,3 +1725,37 @@ def test_an_inherited_test_resolves_over_a_same_named_helper(graph, tmp_path):
     assert rep.unresolved == []
     marked = graph.query("MATCH (c)-[:HAS_METHOD]->(t {is_test: true, name: 'inherited'}) RETURN c.name").result_set
     assert marked == [["BaseTest"]]
+
+
+def test_a_field_read_outside_any_method_or_changed_to_code_still_selects_its_tests(graph, tmp_path):
+    """A literal read only by an annotation or a static block runs as its class loads; a value that
+    runs code (javac inlines `6 / 2` too) still selects its readers."""
+    pytest.importorskip("auryn.ingestors.java")
+    root = _java_repo(tmp_path)
+    conf, user = "src/main/java/org/ex/Conf2.java", "src/main/java/org/ex/User.java"
+    conf_text = ("package org.ex;\n\npublic class Conf2 {\n    static final int SECONDS = 5;\n"
+                 "    static final int HALF = 6 / 2;\n\n    static int half() {\n        return HALF;\n    }\n}\n")
+    user_text = ("package org.ex;\n\npublic class User {\n    static {\n"
+                 "        System.setProperty(\"s\", \"\" + Conf2.SECONDS);\n    }\n\n"
+                 "    static int one() {\n        return 1;\n    }\n}\n")
+    (root / conf).write_text(conf_text)
+    (root / user).write_text(user_text)
+    _ingest(graph, root)
+    loads_user, reads_half = ("src/test/java/org/ex/LibTest.java::LibTest::doubles",
+                              "src/test/java/org/ex/LibTest.java::LibTest::Inner::deep")
+    test_impact.ingest_coverage(graph, {loads_user: {user: {5, 9}}, reads_half: {conf: {8}}})
+    assert loads_user in test_impact.select_tests(graph, {conf: [(4, 4)]}, str(root)).tests   # SECONDS, in User's static block
+    assert reads_half in test_impact.select_tests(graph, {conf: [(5, 5)]}, str(root)).tests   # HALF = 6 / 2
+
+
+def test_a_new_class_with_only_inherited_tests_runs_them(graph, tmp_path):
+    pytest.importorskip("auryn.ingestors.java")
+    root = _java_repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, JAVA_IDS)
+    extra = "src/test/java/org/ex/ExtraTest.java"
+    (root / extra).write_text("package org.ex;\n\nclass ExtraTest extends BaseTest {\n}\n")
+    _ingest(graph, root)
+    sel = test_impact.select_tests(graph, {extra: [(1, 4)]}, str(root))
+    assert extra + "::ExtraTest::inherited" in sel.tests
+
