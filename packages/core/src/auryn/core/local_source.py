@@ -47,6 +47,12 @@ _ALWAYS_SKIPPED_DIRS = {".git"}
 _ROOT_SKIPPED_DIRS = {".auryn"}
 
 
+def _under_root_skipped_dir(rel: str) -> bool:
+    """True for a repo-relative POSIX path inside a root-only skipped folder (`.auryn/...`)."""
+    head, sep, _ = rel.partition("/")
+    return bool(sep) and head in _ROOT_SKIPPED_DIRS
+
+
 def log_skipped_generated(skipped: list[tuple[str, str]]) -> None:
     """One INFO line naming what was dropped as generated/vendored -- never a silent cut."""
     sample = ", ".join(f"{p} [{r}]" for p, r in skipped[:5])
@@ -240,8 +246,7 @@ class WorkingTreeSource(LocalDirectorySource):
             return
         pruned = _ALWAYS_SKIPPED_DIRS | self._filter.exclude_dirs
         for rel in rels:
-            dirs = rel.split("/")[:-1]
-            if pruned.intersection(dirs) or (dirs and dirs[0] in _ROOT_SKIPPED_DIRS):
+            if pruned.intersection(rel.split("/")[:-1]) or _under_root_skipped_dir(rel):
                 continue
             path = self._root / rel
             if path.is_file():  # a submodule gitlink or a tracked-but-deleted path is not a file
@@ -259,9 +264,12 @@ class WorkingTreeSource(LocalDirectorySource):
 
         repo = self._repo()
         refuse_option_like(base_commit)  # read back from the graph: never let it run as an option
-        changes = parse_name_status(repo.git.diff("-M", "--name-status", "-z", base_commit), suffix)
+        # The root `.auryn/` is never listed (see _iter_candidate_files), so it is never a change
+        # either: reporting its files would delete or add symbols the graph never had.
+        changes = parse_name_status(repo.git.diff("-M", "--name-status", "-z", base_commit), suffix,
+                                    exclude=_under_root_skipped_dir)
         # -z: unquoted names (see parse_name_status), so `café.ts` matches its suffix.
         for rel in repo.git.ls_files("--others", "--exclude-standard", "-z").split("\0"):
-            if rel and rel.endswith(suffix) and is_storable_path(rel):
+            if rel and rel.endswith(suffix) and is_storable_path(rel) and not _under_root_skipped_dir(rel):
                 changes["added"].append(rel)
         return changes

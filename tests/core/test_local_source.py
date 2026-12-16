@@ -230,3 +230,33 @@ def test_working_tree_hash_ignores_an_untracked_auryn_folder(tmp_path):
     nested = WorkingTreeSource(root)
     assert nested.tree_sha() != before
     assert "sub/.auryn/task.py" in [p for p, _ in nested.list_files(_SHA, ".py", set())]
+
+
+def test_changed_since_leaves_out_the_root_auryn_folder(tmp_path):
+    """The listing never includes the root `.auryn/`, so `changed_since` must not report its files
+    either -- tracked (modified, deleted, renamed in or out) or untracked -- or the incremental
+    engine would act on paths the graph never had. A nested `sub/.auryn/` is the user's and is
+    reported like any other path."""
+    root = tmp_path / "repo"
+    repo = git.Repo.init(str(root))
+    with repo.config_writer() as cw:
+        cw.set_value("user", "email", "test@example.com")
+        cw.set_value("user", "name", "Test")
+    _build(root, {"a.py": "x = 1\n", ".auryn/tracked.py": "t = 1\n", ".auryn/gone.py": "g = 1\n",
+                  ".auryn/moved.py": "m = 1\n", "out.py": "o = 1\n"})
+    repo.index.add(["a.py", ".auryn/tracked.py", ".auryn/gone.py", ".auryn/moved.py", "out.py"])
+    repo.index.commit("first commit")
+    base = repo.head.commit.hexsha
+
+    (root / ".auryn" / "tracked.py").write_text("t = 2\n")
+    (root / ".auryn" / "gone.py").unlink()
+    repo.git.mv(".auryn/moved.py", "moved.py")  # a rename out of .auryn/ is an add
+    repo.git.mv("out.py", ".auryn/out.py")  # a rename into .auryn/ is a delete
+    _build(root, {".auryn/untracked.py": "u = 1\n", "sub/.auryn/task.py": "s = 1\n"})
+
+    changes = WorkingTreeSource(root).changed_since(base, ".py")
+
+    assert changes["modified"] == []
+    assert changes["renamed"] == []
+    assert sorted(changes["added"]) == ["moved.py", "sub/.auryn/task.py"]
+    assert changes["deleted"] == ["out.py"]
