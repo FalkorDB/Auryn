@@ -91,6 +91,17 @@ def test_prose_words_do_not_become_the_end_of_a_path(seeded, question, kind, nam
     assert (plan.kind, plan.sym.props["name"]) == (kind, name)
 
 
+@pytest.mark.parametrize("explore", [True, False])
+@pytest.mark.parametrize("label", ["Section", "Document"])
+def test_a_document_heading_is_not_the_end_of_a_path(seeded, label, explore):
+    # The docs layer names a README section after its heading: "Django" is then an exact,
+    # Capitalised name, but a path is between code, so the question stays about what sanitize calls
+    seeded.query(f"CREATE (:{label} {{id:'README.rst#django', name:'Django', path:'README.rst'}})")
+    plan = ask_mod.route(seeded, "What does pkg.util.sanitize call, all the way down? "
+                                 "List every function in Django it ends up reaching.", explore=explore)
+    assert (plan.kind, plan.sym.props["name"], plan.depth) == ("callees", "sanitize", gq.MAX_ALLOWED_DEPTH)
+
+
 @pytest.mark.parametrize(("question", "kind", "depth"), [
     ("List every function that route reaches.", "callees", 3),
     ("what is reachable from route?", "callees", 3),

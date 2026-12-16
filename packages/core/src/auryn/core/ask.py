@@ -447,6 +447,8 @@ def route(graph, query: str, *, explore: bool = False) -> Plan:
     return Plan("neighbourhood", q, cands, sym=sym, named=named)
 
 
+_DOC_LABELS = frozenset({"Document", "Section"})  # the docs layer's nodes (ingestors/docs/schema.py)
+
 _PATH_SLOTS = (
     # an end may be placed ("from fetch_image in images to images")
     re.compile(r"\bfrom\s+(\S+)(?:\s+in\s+\S+)?\s+to\s+(\S+)"),
@@ -461,7 +463,10 @@ def _path_end(hit: cx.Hit, named: str, ticked: frozenset[str], low: str) -> bool
     camelCase), or the symbol's exact name (same case) that is either Capitalised (`Store`) or sits
     in the path phrase itself ("path from route to sanitize"). A word that matches a symbol only in
     another case ("Django" -> a method `django`) or a plain word elsewhere in a long question ("they
-    call it", "the retrieval strategy") is prose, not the second end of a path."""
+    call it", "the retrieval strategy") is prose, not the second end of a path. Nor is a document or
+    one of its sections, which the docs layer names after its heading ("Django"): a path is between code."""
+    if hit.label in _DOC_LABELS:
+        return False
     if named in ticked or _CODE_NAME.search(named):
         return True
     if str(hit.props.get("name") or "") != named:
