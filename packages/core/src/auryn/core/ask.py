@@ -1866,7 +1866,8 @@ def follow_words(graph, q: str, answered: list, names: list[str]) -> str | None:
     # nothing about the question's word "orphan"; `orphan_type_extensions` does.
     own = sorted({str(h.props.get("name") or "") for h in answered if len(str(h.props.get("name") or "")) >= 3},
                  key=len, reverse=True)
-    strip = re.compile("|".join(re.escape(n) for n in own), re.I) if own else None
+    # whole names only: answering `run` leaves "truncate" whole
+    strip = re.compile(r"(?<!\w)(?:" + "|".join(re.escape(n) for n in own) + r")(?!\w)", re.I) if own else None
     rank = {nid: k for k, nid in enumerate(ids)}
     found_rows = []
     for nid, label, path, start, src, name in rows:

@@ -83,3 +83,17 @@ def test_the_block_is_bounded(graph):
     answer = ask_mod.ask(graph, "how does wrap_sync handle contextvars")
     block = answer[answer.index("the question's other words"):]
     assert len(block) <= ask_mod._FOLLOW_CHARS
+
+
+def test_an_answered_name_inside_a_longer_word_is_left_whole(graph):
+    # answering `run`, the word "truncate" still matches: only whole answered names are taken out
+    graph.query(
+        """
+        CREATE (:Entity:Function {id: 'python://app/lib.jobs.run', name: 'run', qualified_name: 'lib.jobs.run',
+                                  file_path: 'lib/jobs.py', line_start: 1,
+                                  source: 'def run(log):\\n    log.truncate(100)\\n    return log'})
+        """
+    )
+    answer = ask_mod.ask(graph, "how does `run` truncate the log")
+    assert "the question's other words (truncate)" in answer, answer
+    assert "2: log.truncate(100)" in answer
