@@ -1743,10 +1743,12 @@ def _statement_import_lines(path: str, text: str | None, inert: set[int]) -> set
     return out
 
 
-def _is_new(span: Span, ranges: list[tuple[int, int]]) -> bool:
+def _is_new(span: Span, ranges: list[tuple[int, int]], inert: set[int] | None = None) -> bool:
     """Whether the change added the whole function (a new or moved function): every line of its
-    span is a changed line."""
-    return all(any(lo <= k <= hi for lo, hi in ranges) for k in range(span.lo, span.hi + 1))
+    span is a changed line, or an inert one (code_changes leaves out the blank and comment lines of
+    added code)."""
+    inert = inert or set()
+    return all(k in inert or any(lo <= k <= hi for lo, hi in ranges) for k in range(span.lo, span.hi + 1))
 
 
 def _tests_reaching(graph, fid: str) -> list[list[str]]:
@@ -1936,9 +1938,22 @@ def code_changes(diff_text: str, read_old, read_new) -> dict[str, list[tuple[int
         if hunk is None or new_path is None or new_path in deleted:
             return
         a, c, d, removed, added = hunk[:5]
-        code = is_code("old", old_path, a, removed) or is_code("new", new_path, c, added)
-        if code:
+        if is_code("old", old_path, a, removed):  # code went (or was commented out): the whole hunk
             keep.setdefault(new_path, []).append((c, c if d == 0 else c + d - 1))
+        elif d and is_code("new", new_path, c, added):
+            # only added code: its own lines, not the doc comment or blank line written beside it --
+            # outside any function those would count as a change to the file's load-time code
+            lines = inert("new", new_path)
+            run = None
+            for k in range(c, c + d):
+                code_line = (k not in lines) if lines is not None else not _inert_line(new_path, added[k - c])
+                if code_line and run is None:
+                    run = k
+                elif not code_line and run is not None:
+                    keep.setdefault(new_path, []).append((run, k - 1))
+                    run = None
+            if run is not None:
+                keep.setdefault(new_path, []).append((run, c + d - 1))
         if new_path.endswith(".go") and any(_GO_DIRECTIVE.match(t) for t in removed + added):
             keep.setdefault(new_path, []).append(BUILD_CONSTRAINTS)
 
@@ -1990,6 +2005,89 @@ def _marked(graph, project: str | None, failed: bool = False) -> list[list[str]]
     return [list(tids or ()) for tid, tids in graph.ro_query(q).result_set if in_project(tid, project)]
 
 
+# Value declarations an ingestor gives a line span (a Java field, a Rust const, a C# property): a
+# change to one outside every function is a change to what reads it, not to the whole file.
+_VALUE_DECLS = ("Field", "Const", "Property")
+
+
+def declaration_spans(graph, project: str | None = None) -> dict[str, list[Span]]:
+    """{repo-relative path: [Span]} of the value declarations with a line span, found through the
+    file that defines them or the type that does (as callable_spans finds functions)."""
+    is_decl = " OR ".join(f"d:{label}" for label in _VALUE_DECLS)
+    ret = "d.id, d.name, {path}, d.line_start, d.line_end"
+    queries = (
+        f"MATCH (f:File)-[:DEFINES]->(d) WHERE ({is_decl}) AND d.line_start > 0 "
+        "RETURN " + ret.format(path="coalesce(f.path, f.file_path)"),
+        f"MATCH (f:File)-[:DEFINES]->(t)-[]->(d) WHERE ({is_decl}) AND d.line_start > 0 "
+        "RETURN " + ret.format(path="coalesce(f.path, f.file_path)"),
+    )
+    seen: set[str] = set()
+    out: dict[str, list[Span]] = defaultdict(list)
+    for q in queries:
+        for did, name, path, lo, hi in graph.ro_query(q).result_set:
+            if did in seen or not path or lo is None or hi is None or not name or not in_project(did, project):
+                continue
+            seen.add(did)
+            out[path].append(Span(did, name, path, int(lo), int(hi), None, None))
+    return dict(out)
+
+
+_STRING = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'')
+
+
+def _inert_value(text: str) -> bool:
+    """Whether a declaration's code runs nothing and nothing acts on it but the code that reads it:
+    no call or construction with arguments (`(` outside strings) and no annotation (`@`: a framework
+    may inject it, register it as a test extension, mock it)."""
+    code = _STRING.sub('""', text)
+    return "(" not in code and "@" not in code
+
+
+def _readers(graph, names: set[str], project: str | None) -> list[str]:
+    """Ids of the functions whose code names one of `names` (a whole word): what reads a declaration."""
+    out: list[str] = []
+    for name in sorted(names):
+        word = re.compile(rf"(?<![\w$]){re.escape(name)}(?![\w$])")
+        out += [fid for fid, src in graph.ro_query(
+            "MATCH (n) WHERE (n:Function OR n:Method) AND n.source CONTAINS $name RETURN n.id, n.source",
+            {"name": name}).result_set if src and word.search(src) and in_project(fid, project)]
+    return out
+
+
+def _select_declarations(graph, sel: "Selection", path: str, ranges: list[tuple[int, int]],
+                         file_spans: list[Span], decls: list[Span], source_root, project: str | None
+                         ) -> list[tuple[int, int]]:
+    """The changed lines outside every function that lie in value declarations which run nothing
+    (see _inert_value): the tests of the functions that read what they declare are selected; the
+    other lines are returned, for the rules about code outside any function."""
+    text = _read(source_root, path)
+    if not decls or text is None:
+        return ranges
+    lines = text.splitlines()
+    rest: list[tuple[int, int]] = []
+    hit_decls: dict[str, Span] = {}
+    for lo, hi in ranges:
+        run = None
+        for k in range(lo, max(hi, lo) + 1):
+            inside_fn = any(s.lo <= k <= s.hi for s in file_spans)
+            d = None if inside_fn else next((d for d in decls if d.lo <= k <= d.hi), None)
+            if d is not None and _inert_value("\n".join(lines[d.lo - 1:d.hi])):
+                hit_decls[d.id] = d
+                if run is not None:
+                    rest.append((run, k - 1))
+                    run = None
+            elif run is None:
+                run = k
+        if run is not None:
+            rest.append((run, max(hi, lo)))
+    for d in hit_decls.values():
+        readers = _readers(graph, {d.name}, project)
+        for (tids,) in _rows(graph, f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(:Entity {{id: id}}) "
+                                    "RETURN DISTINCT t.test_ids", readers):
+            sel.add(tids, f"{path}:{d.lo} changes {d.name}, read by code they run")
+    return rest
+
+
 def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: str | None = None,
                  test_list: Iterable[str] | None = None, project: str | None = None, old_root=None) -> Selection:
     """See the module docstring. `source_root`, the checkout the diff's new side is in (or a reader
@@ -2002,6 +2100,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
     sel = Selection()
     spans = callable_spans(graph, project)
     modules = module_nodes(graph, project)
+    decl_spans = declaration_spans(graph, project)
     listed = (TestList(test_list, _TestResolver(graph, spans, source_root, project, modules), spans)
               if test_list is not None else None)
     # a test file a runner runs as a whole (its Module node is the test): any change to it runs it,
@@ -2049,6 +2148,11 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                                     listed, project), f"{path}: build constraints changed")
             ranges = [r for r in ranges if r != BUILD_CONSTRAINTS]
         file_spans = spans.get(path)
+        if path in decl_spans and ranges:
+            ranges = _select_declarations(graph, sel, path, ranges, file_spans or [], decl_spans[path],
+                                          source_root, project)
+            if not ranges:
+                continue
         if path in modules:  # code outside any function, run as the file loads: the tests that loaded it
             # (the hunks code_changes kept hold code on one side or the other: commenting a
             # constant out is a change; and a hunk's lines outside its functions count)
@@ -2206,7 +2310,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             continue
         if fid in covered:
             continue
-        if not _is_new(s, changed.get(s.path, [])):
+        if not _is_new(s, changed.get(s.path, []), inert_lines(s.path, _read(source_root, s.path))):
             # existing code no test ran: the tests that ran its (unchanged) callers did not enter it
             # before and do not now -- what could make them (an edited caller, a changed constant)
             # is in the diff too and selects its own tests. Flagged, not walked.

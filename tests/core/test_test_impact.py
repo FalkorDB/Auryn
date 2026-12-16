@@ -343,6 +343,28 @@ def test_hunks_that_touch_only_comments_or_docstrings_are_not_code():
     assert code(go_old, {"m.py": "x = 2\n# a\n"}) == {"m.py": [(1, 1)]}
 
 
+def test_added_code_counts_without_the_comments_and_blank_lines_beside_it():
+    """A hunk that only adds code keeps just its code lines: the doc comment above a new method and
+    the blank line after it are no change to the code outside every function. A hunk that takes
+    code away still counts whole (commented-out code is a change)."""
+    import difflib
+
+    old = "class A {\n    int f() { return 1; }\n}\n"
+    new = "class A {\n    int f() { return 1; }\n\n    /** Doc. */\n    int g() {\n\n        return 2;\n    }\n}\n"
+    gone = "class A {\n    // int f() { return 1; }\n\n    /** Doc. */\n}\n"
+
+    def code(after):
+        d = "\n".join(difflib.unified_diff(old.splitlines(), after.splitlines(), "a/A.java", "b/A.java", n=0,
+                                           lineterm=""))
+        return test_impact.code_changes(d, {"A.java": old}.get, {"A.java": after}.get)
+
+    assert code(new) == {"A.java": [(5, 5), (7, 8)]}
+    assert code(gone) == {"A.java": [(2, 4)]}
+    span = test_impact.Span("g", "g", "A.java", 5, 8, None, None)
+    assert test_impact._is_new(span, [(5, 5), (7, 8)], test_impact.inert_lines("A.java", new))
+    assert not test_impact._is_new(span, [(5, 5), (7, 8)])
+
+
 def test_inert_lines_follow_each_languages_syntax():
     """What a test cannot depend on: comments in the file's own syntax, docstrings, lint
     suppressions. `#` starts a Rust attribute or a C directive, not a comment, and a line starting
@@ -1482,3 +1504,39 @@ def test_java_code_outside_any_method_node_is_covered_through_the_file(graph, tm
     test_impact.ingest_coverage(graph, {only_body: {state: {6}}, via_run: {state: {18}}})
     sel = test_impact.select_tests(graph, {state: [(6, 6)]}, str(root))
     assert only_body in sel.tests
+
+
+JAVA_CONF = """\
+package org.ex;
+
+public class Conf {
+    static final String[] NAMES = {"a",
+        "b"};
+    static final int LIMIT = 3;
+    static final Object LOCK = new Object();
+
+    static boolean known(String n) {
+        for (String x : NAMES) if (x.equals(n)) return true;
+        return false;
+    }
+
+    static int limit() {
+        return 1;
+    }
+}
+"""
+
+
+def test_a_changed_java_field_selects_the_tests_that_run_its_readers(graph, tmp_path):
+    """A field's change is a change to the code that reads it, not to its whole file -- unless its
+    initializer runs code (it runs when the class loads) or an annotation lets a framework act on it."""
+    pytest.importorskip("auryn.ingestors.java")
+    root = _java_repo(tmp_path)
+    conf = "src/main/java/org/ex/Conf.java"
+    (root / conf).write_text(JAVA_CONF)
+    _ingest(graph, root)
+    reads, other = "src/test/java/org/ex/LibTest.java::LibTest::doubles", "src/test/java/org/ex/LibTest.java::LibTest::Inner::deep"
+    test_impact.ingest_coverage(graph, {reads: {conf: {4, 7, 10}}, other: {conf: {4, 7, 15}}})
+    assert sorted(test_impact.select_tests(graph, {conf: [(5, 5)]}, str(root)).tests) == [reads]   # NAMES
+    assert sorted(test_impact.select_tests(graph, {conf: [(6, 6)]}, str(root)).tests) == []        # LIMIT: unread
+    assert sorted(test_impact.select_tests(graph, {conf: [(7, 7)]}, str(root)).tests) == sorted([reads, other])
