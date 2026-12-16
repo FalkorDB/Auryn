@@ -1106,7 +1106,7 @@ def test_junit_class_dirs_of_maven_and_gradle_modules(tmp_path):
     for d in ("target/classes", "target/test-classes", "mod/target/classes", "app/build/classes/java/main",
               "app/build/classes/kotlin/test", "app/build/tmp/x", "target/generated-sources"):
         (tmp_path / d).mkdir(parents=True)
-    got = sorted(os.path.relpath(d, tmp_path) for d in test_collect._jvm_class_dirs(str(tmp_path)))
+    got = sorted(os.path.relpath(d, tmp_path).replace(os.sep, "/") for d in test_collect._jvm_class_dirs(str(tmp_path)))
     assert got == ["app/build/classes/java/main", "app/build/classes/kotlin/test", "mod/target/classes",
                    "target/classes", "target/test-classes"]
 

@@ -1286,8 +1286,12 @@ def _jvm(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
     if r.command:
         tool = shlex.split(r.command)
     else:
-        wrapper = os.path.join(cwd, "gradlew" if gradle else "mvnw")
-        tool = [wrapper] if os.path.exists(wrapper) else ["gradle" if gradle else "mvn"]
+        # on Windows the wrapper is gradlew.bat / mvnw.cmd, and `mvn` is mvn.cmd: found by which()
+        names = (["gradlew.bat"] if gradle else ["mvnw.cmd"]) if os.name == "nt" else []
+        names.append("gradlew" if gradle else "mvnw")
+        wrapper = next((os.path.join(cwd, n) for n in names if os.path.exists(os.path.join(cwd, n))), None)
+        name = "gradle" if gradle else "mvn"
+        tool = [wrapper] if wrapper else [shutil.which(name) or name]
     with tempfile.TemporaryDirectory(prefix="auryn-cov-") as tmp:
         rec, init = os.path.join(tmp, "rec"), os.path.join(tmp, "auryn-init.gradle")
         if gradle:

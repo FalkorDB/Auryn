@@ -82,7 +82,9 @@ def test_auryn_own_folder_is_never_listed_or_hashed(tmp_path):
     _build(tmp_path, {".auryn/graph.db": "first", ".auryn/graph.db.settings": "dir ."})
     source = LocalDirectorySource(tmp_path)
     assert source.tree_sha() == before
-    assert source.list_files(_SHA, "", set()) == [("src/app.py", hashlib.sha256(b"pass\n").hexdigest())]
+    # the bytes as written (Windows text mode writes \r\n)
+    written = (tmp_path / "src" / "app.py").read_bytes()
+    assert source.list_files(_SHA, "", set()) == [("src/app.py", hashlib.sha256(written).hexdigest())]
 
     (tmp_path / ".auryn" / "graph.db").write_text("rewritten by the next run")
     assert LocalDirectorySource(tmp_path).tree_sha() == before
