@@ -17,13 +17,19 @@ detected from build files:
   * jest / vitest -- a `package.json` that depends on Jest or Vitest (or a `jest.config.*` /
     `vitest.config.*` beside one), not inside another one's folder. A test is a test file, by its
     path: Jest runs the suite once and a reporter takes each file's coverage; Vitest runs each file
-    alone. The project's own binary runs (`node_modules/.bin`), so install the dependencies first.
+    alone. The project's own binary runs (`node_modules/.bin`), so install the dependencies first;
+  * maven / gradle -- a `pom.xml`, or a `settings.gradle(.kts)` / `build.gradle(.kts)`, not inside
+    another one's folder: the build's `test` task runs once, its JUnit Platform tests (JUnit 5,
+    Kotlin, Spock, ...) recording each test method's coverage apart. JaCoCo's agent and a listener
+    of Auryn's join the test JVM as Java agents (junit_tools), so the build needs no change. A test
+    is `path::Class::method` (`path::Outer::Inner::method` for a nested class); every invocation
+    of a parameterized test counts as its method.
 
 `.auryn/tests.toml`, when present, lists the runners instead (detection is off):
 
     [[runner]]
     name = "flow"            # any name
-    kind = "command"         # pytest | go | cargo | jest | vitest | command
+    kind = "command"         # pytest | go | cargo | jest | vitest | maven | gradle | command
     root = "tests/flow"      # folder it runs in, from the repository root
     list = "python -m RLTest --list"           # prints one test id per line (command only)
     run = "./run_one.sh {id} {coverage_out}"   # runs one test, writes its coverage file
@@ -32,8 +38,9 @@ detected from build files:
     timeout = 600            # seconds per test
     env = { FOO = "1" }
 
-`kind = "pytest" | "go" | "cargo" | "jest" | "vitest"` entries take `root`, `jobs`, `timeout`,
-`env`, and `command` to replace the tool (`"uv run python"`, `"cargo +1.85"`, `"npx jest"`).
+`kind = "pytest" | "go" | "cargo" | "jest" | "vitest" | "maven" | "gradle"` entries take `root`,
+`jobs`, `timeout`, `env`, and `command` to replace the tool (`"uv run python"`, `"cargo +1.85"`,
+`"npx jest"`, `"./mvnw -Pci"`, `"./gradlew -p app"`).
 """
 
 from __future__ import annotations
@@ -56,7 +63,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
-from auryn.core import coverage_reader, test_impact
+from auryn.core import coverage_reader, junit_tools, test_impact
 
 CONFIG = os.path.join(".auryn", "tests.toml")
 _SKIP_DIRS = {".git", "node_modules", "target", "vendor", ".venv", "venv", "__pycache__", "build", "dist", ".tox"}
@@ -65,7 +72,7 @@ _SKIP_DIRS = {".git", "node_modules", "target", "vendor", ".venv", "venv", "__py
 @dataclass
 class Runner:
     name: str
-    kind: str                       # pytest | go | cargo | jest | vitest | command
+    kind: str                       # pytest | go | cargo | jest | vitest | maven | gradle | command
     root: str                       # repository-relative folder ("" for the root)
     command: str | None = None      # replaces the tool: python / go / cargo
     list: str | None = None         # command runners: prints the test ids
@@ -77,6 +84,7 @@ class Runner:
     why: str = ""                   # what detected it
     want: object = field(default=lambda rid: True, repr=False)  # which listed tests to run
     subset: bool = False            # only some tests run (`want`): listing none of them is fine
+    tests: set[str] | None = field(default=None, repr=False)  # the ids `want` keeps, for a subset run
 
     def describe(self) -> str:
         where = self.root or "."
@@ -114,7 +122,7 @@ def runners(repo_root: str) -> list[Runner]:
         out = []
         for i, r in enumerate(data.get("runner", [])):
             kind = r.get("kind", "command")
-            if kind not in ("pytest", "go", "cargo", "jest", "vitest", "command"):
+            if kind not in ("pytest", "go", "cargo", "jest", "vitest", "maven", "gradle", "command"):
                 raise ValueError(f"{CONFIG}: runner {i}: unknown kind {kind!r}")
             if kind == "command" and not (r.get("list") and r.get("run")):
                 raise ValueError(f"{CONFIG}: runner {i}: a command runner needs `list` and `run`")
@@ -166,6 +174,7 @@ def detect(repo_root: str) -> list[Runner]:
     py_roots: list[str] = []
     cargo_roots: list[str] = []
     js_roots: list[str] = []
+    jvm_roots: list[str] = []
     for rel, files in _walk(repo_root):
         here = os.path.join(repo_root, rel)
         under = lambda roots: any(rel == r or rel.startswith(r + "/") or r == "" for r in roots)  # noqa: E731
@@ -179,12 +188,26 @@ def detect(repo_root: str) -> list[Runner]:
         if js:
             js_roots.append(rel)
             found.append(Runner(name=js[0] + (f":{rel}" if rel else ""), kind=js[0], root=rel, why=js[1]))
+        jvm = _jvm_build(files) if not under(jvm_roots) else None
+        if jvm:
+            jvm_roots.append(rel)
+            found.append(Runner(name=jvm[0] + (f":{rel}" if rel else ""), kind=jvm[0], root=rel, why=jvm[1]))
         if "Cargo.toml" in files and not under(cargo_roots):
             cargo_roots.append(rel)
             found.append(Runner(name="cargo" + (f":{rel}" if rel else ""), kind="cargo", root=rel,
                                 why="Cargo.toml" + (" (workspace)" if "[workspace]" in _read(
                                     os.path.join(here, "Cargo.toml")) else "")))
     return found
+
+
+def _jvm_build(files: set[str]) -> tuple[str, str] | None:
+    """("gradle" | "maven", why) for the folder of a build; a Gradle wrapper wins over a pom beside it."""
+    gradle = sorted(files & {"settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts"})
+    if gradle and ("gradlew" in files or "pom.xml" not in files):
+        return "gradle", gradle[0]
+    if "pom.xml" in files:
+        return "maven", "pom.xml"
+    return None
 
 
 def _js_runner(dirpath: str, files: set[str]) -> tuple[str, str] | None:
@@ -399,13 +422,14 @@ def _collect(repo_root, only, dry_run, jobs, log, tests) -> Collected:
             continue
         r.want = _wanted(tests)
         r.subset = tests is not None
+        r.tests = tests
         if jobs:
             r.jobs = jobs
         log(f"{r.describe()}")
         start = len(out.commands)
         try:
             {"pytest": _pytest, "go": _go, "cargo": _cargo, "jest": _jest, "vitest": _vitest,
-             "command": _command}[r.kind](repo_root, r, out, dry_run, log)
+             "maven": _jvm, "gradle": _jvm, "command": _command}[r.kind](repo_root, r, out, dry_run, log)
         except (OSError, subprocess.SubprocessError, ValueError) as e:
             out.errors.append(f"{r.name}: {e}")
         if dry_run:
@@ -1234,3 +1258,186 @@ def _command(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
     if missing:  # empty coverage would replace what these tests covered
         out.errors.append(f"{r.name}: {len(missing)} tests passed but wrote no {{coverage_out}} (e.g. {missing[0]})")
     _check_runs(r, len(ids), failed, out)
+
+
+# -- JUnit Platform, through Maven or Gradle ---------------------------------------------------
+_JVM_SOURCES = (".java", ".kt", ".groovy", ".scala")
+_JAVA_PACKAGE = re.compile(r"^\s*package\s+([\w.]+)", re.M)
+
+# Applied with --init-script: every Test task runs (never up to date or from the build cache), carries
+# on past failing tests, and starts its JVMs with Auryn's agents.
+_GRADLE_INIT = """\
+allprojects {
+    tasks.withType(Test).configureEach {
+        jvmArgs(%s)
+        // the project's own `jacoco` plugin would load a second JaCoCo agent, which fails the JVM
+        doFirst { def j = extensions.findByName('jacoco'); if (j != null) j.enabled = false }
+        ignoreFailures = true
+        outputs.upToDateWhen { false }
+        outputs.cacheIf { false }
+    }
+}
+"""
+
+
+def _jvm(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
+    cwd = os.path.join(repo_root, r.root)
+    gradle = r.kind == "gradle"
+    if r.command:
+        tool = shlex.split(r.command)
+    else:
+        wrapper = os.path.join(cwd, "gradlew" if gradle else "mvnw")
+        tool = [wrapper] if os.path.exists(wrapper) else ["gradle" if gradle else "mvn"]
+    with tempfile.TemporaryDirectory(prefix="auryn-cov-") as tmp:
+        rec, init = os.path.join(tmp, "rec"), os.path.join(tmp, "auryn-init.gradle")
+        if gradle:
+            run = tool + ["test", "--continue", "--init-script", init]
+        else:  # the project's own JaCoCo plugin would load a second agent
+            run = tool + ["-B", "test", "-Dmaven.test.failure.ignore=true", "-Djacoco.skip=true"]
+        out.commands.append(shlex.join(run) + "  # with JaCoCo's and Auryn's agents in the test JVMs")
+        if dry:
+            return
+        env = _env(r)
+        t = junit_tools.tools(env, log)
+        sources = _jvm_source_index(repo_root)
+        args = [f"-javaagent:{t.jacoco_agent}=output=none,includes={_jvm_includes(repo_root, cwd)}",
+                f"-javaagent:{t.auryn_agent}", f"-Dauryn.out={rec}"]
+        keep: list[str] = []
+        if r.subset:
+            keep = sorted(filter(None, (_jvm_test_id(repo_root, rid) for rid in (r.tests or ()))))
+            with open(os.path.join(tmp, "keep"), "w") as fh:
+                fh.write("".join(k + "\n" for k in keep))
+            args.append(f"-Dauryn.keep={os.path.join(tmp, 'keep')}")
+        if gradle:
+            with open(init, "w") as fh:
+                fh.write(_GRADLE_INIT % ", ".join(json.dumps(a) for a in args))
+        else:  # every JVM Maven starts, the surefire forks too, whatever argLine the pom sets
+            env["JAVA_TOOL_OPTIONS"] = " ".join(filter(None, [env.get("JAVA_TOOL_OPTIONS", ""), *args]))
+        log(f"  running {'the test task' if gradle else 'mvn test'} once, each test's coverage apart"
+            + (f" ({len(keep)} tests asked for)" if r.subset else ""))
+        res = _sh(run, cwd, env, None)
+        listed, failed, skipped = _jvm_events(rec)
+        if not listed:
+            raise ValueError(f"{shlex.join(run)} exited with code {res.returncode} and ran no JUnit Platform test "
+                             f"(JUnit 4 needs junit-vintage-engine): {_tail(res.stdout + res.stderr)}")
+        spec, cov = os.path.join(tmp, "spec"), os.path.join(tmp, "coverage.json")
+        with open(spec, "w") as fh:
+            fh.writelines(f"classes {d}\n" for d in _jvm_class_dirs(cwd))
+            fh.writelines(f"exec {os.path.join(rec, f)}\n" for f in sorted(os.listdir(rec)) if f.endswith(".exec"))
+        ana = _sh([t.java, "-cp", os.pathsep.join(t.analyze_classpath), "auryn.junit.Analyze", spec, cov], cwd, env, None)
+        if ana.returncode != 0:
+            raise ValueError(f"analyzing the coverage failed: {_tail(ana.stderr or ana.stdout)}")
+        with open(cov) as fh:
+            tests = json.load(fh)["tests"]
+        rid_of = {jid: _jvm_runner_id(jid, sources) for jid in listed}
+        unplaced = sorted(j for j, rid in rid_of.items() if rid is None)
+        if unplaced:
+            log(f"  {len(unplaced)} tests whose source file wasn't found are left out (e.g. {unplaced[0]})")
+        out.listed += sorted({rid for rid in rid_of.values() if rid})
+        ran = [j for j in listed if rid_of[j] and j not in skipped and (not r.subset or j in keep)]
+        n_failed = 0
+        for jid in ran:
+            rid = rid_of[jid]
+            lines = out.coverage.setdefault(rid, {})
+            for src, ls in tests.get(jid, {}).items():
+                path = _jvm_source(src, sources)
+                if path:
+                    lines.setdefault(path, set()).update(ls)
+            if jid in failed:
+                out.failed.append(rid)
+                n_failed += 1
+        if res.returncode != 0 and not n_failed:
+            raise ValueError(f"{shlex.join(run)} exited with code {res.returncode} though every test passed: "
+                             f"{_tail(res.stdout + res.stderr)}")
+        _check_runs(r, len(ran), n_failed, out)
+
+
+def _jvm_events(rec: str) -> tuple[list[str], set[str], set[str]]:
+    """The tests the JVMs listed (each once), failed and skipped, from the agents' `.events` files."""
+    listed: dict[str, None] = {}
+    failed: set[str] = set()
+    skipped: set[str] = set()
+    for f in sorted(os.listdir(rec)) if os.path.isdir(rec) else []:
+        if f.endswith(".events"):
+            with open(os.path.join(rec, f), encoding="utf-8") as fh:
+                for line in fh:
+                    kind, _, jid = line.rstrip("\n").partition(" ")
+                    if kind == "L":
+                        listed[jid] = None
+                    elif kind == "F":
+                        failed.add(jid)
+                    elif kind == "S":
+                        skipped.add(jid)
+    return list(listed), failed, skipped
+
+
+def _jvm_source_index(repo_root: str) -> dict[str, list[str]]:
+    """JVM source files by package path and name (`org/x/Foo.java` -> its repository paths): how
+    class files and test ids name them."""
+    index: dict[str, list[str]] = defaultdict(list)
+    for rel, files in _walk(repo_root):
+        for f in files:
+            if f.endswith(_JVM_SOURCES):
+                path = f"{rel}/{f}" if rel else f
+                m = _JAVA_PACKAGE.search(_read(os.path.join(repo_root, path))[:8192])
+                pkg = m.group(1).replace(".", "/") + "/" if m else ""
+                index[pkg + f].append(path)
+                index["*/" + f].append(path)  # by name alone: a Kotlin class in a file of another name
+    return index
+
+
+def _jvm_source(src: str, index: dict[str, list[str]]) -> str | None:
+    paths = index.get(src, [])
+    return paths[0] if len(paths) == 1 else None
+
+
+def _jvm_runner_id(jid: str, index: dict[str, list[str]]) -> str | None:
+    """`org.x.FooTest$Inner#method` -> `src/test/java/org/x/FooTest.java::FooTest::Inner::method`."""
+    cls, _, method = jid.partition("#")
+    top, *inner = cls.split("$")
+    pkg, _, name = top.rpartition(".")
+    for ext in _JVM_SOURCES:
+        path = _jvm_source((pkg.replace(".", "/") + "/" if pkg else "") + name + ext, index)
+        if path:
+            return "::".join([path, name, *inner, *([method] if method else [])])
+    return None
+
+
+def _jvm_test_id(repo_root: str, rid: str) -> str | None:
+    """The inverse of `_jvm_runner_id`: the id JUnit is told to run, the package read from the file."""
+    path, names = test_impact._split_runner_id(rid)
+    if not path.endswith(_JVM_SOURCES) or not names:
+        return None
+    m = _JAVA_PACKAGE.search(_read(os.path.join(repo_root, path))[:8192])
+    cls = (m.group(1) + "." if m else "") + "$".join(names[:-1] if len(names) > 1 else names)
+    return f"{cls}#{names[-1]}" if len(names) > 1 else cls
+
+
+def _jvm_includes(repo_root: str, cwd: str) -> str:
+    """JaCoCo's `includes`: the project's own top-level packages (`org.x.*:com.y.*`), so a JVM the
+    build starts for itself (Maven's, a compiler's) instruments none of its own classes."""
+    tops = set()
+    for rel, files in _walk(cwd):
+        for f in files:
+            if f.endswith(_JVM_SOURCES):
+                m = _JAVA_PACKAGE.search(_read(os.path.join(cwd, rel, f))[:8192])
+                if m:
+                    tops.add(".".join(m.group(1).split(".")[:2]))
+    return ":".join(sorted(t + ".*" for t in tops)) or "*"
+
+
+def _jvm_class_dirs(cwd: str) -> list[str]:
+    """The build's compiled classes: Maven's `target/classes` and `target/test-classes`, Gradle's
+    `build/classes/<language>/<source set>`, in every module."""
+    found = []
+    for dirpath, dirnames, _ in os.walk(cwd):
+        dirnames[:] = [d for d in dirnames if d not in (".git", "node_modules", ".gradle") and not d.startswith(".")]
+        parts = dirpath.replace(os.sep, "/").split("/")
+        if parts[-2:-1] == ["target"] and parts[-1] in ("classes", "test-classes"):
+            found.append(dirpath)
+            dirnames[:] = []
+        elif len(parts) >= 4 and parts[-4:-2] == ["build", "classes"]:
+            found.append(dirpath)
+            dirnames[:] = []
+    return found
+

@@ -1350,3 +1350,135 @@ def test_a_lockfile_change_runs_the_tests_of_the_workspaces_it_reaches(graph, tm
     assert sel(bump(YARN, 'resolution: "jest@npm:30.0.0"', 'resolution: "jest@npm:30.1.0"')).run_all == ["yarn.lock"]
     assert sel(YARN, old=None).run_all == ["yarn.lock"]
     assert test_impact.select_tests(graph, {"yarn.lock": [(1, 1)]}, source_root=str(root)).run_all == ["yarn.lock"]
+
+
+# -- JUnit Platform (Java, Kotlin): ids `path::Class::method` resolved through the graph -----------
+JAVA_LIB = """\
+package org.ex;
+
+public class Lib {
+    public static int twice(int x) {
+        return x * 2;
+    }
+}
+"""
+JAVA_BASE = """\
+package org.ex;
+
+import org.junit.jupiter.api.Test;
+
+public abstract class BaseTest {
+    @Test
+    void inherited() {
+        Lib.twice(1);
+    }
+}
+"""
+JAVA_TESTS = """\
+package org.ex;
+
+import org.junit.jupiter.api.Nested;
+import org.junit.jupiter.api.Test;
+
+class LibTest extends BaseTest {
+    @Test
+    void doubles() {
+        Lib.twice(2);
+    }
+
+    void helper() {
+    }
+
+    @Nested
+    class Inner {
+        @Test
+        void deep() {
+            Lib.twice(3);
+        }
+    }
+}
+"""
+JAVA_IDS = {
+    "src/test/java/org/ex/LibTest.java::LibTest::doubles": {"src/main/java/org/ex/Lib.java": {5}},
+    "src/test/java/org/ex/LibTest.java::LibTest::Inner::deep": {"src/main/java/org/ex/Lib.java": {5}},
+    "src/test/java/org/ex/LibTest.java::LibTest::inherited": {"src/main/java/org/ex/Lib.java": {5}},
+}
+
+
+def _java_repo(tmp_path, tests=JAVA_TESTS):
+    root = tmp_path / "jproj"
+    for rel, text in {"src/main/java/org/ex/Lib.java": JAVA_LIB, "src/test/java/org/ex/BaseTest.java": JAVA_BASE,
+                      "src/test/java/org/ex/LibTest.java": tests, "pom.xml": "<project/>\n"}.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(text)
+    return root
+
+
+def test_junit_ids_resolve_to_methods_nested_classes_and_inherited_tests(graph, tmp_path):
+    pytest.importorskip("auryn.ingestors.java")
+    root = _java_repo(tmp_path)
+    _ingest(graph, root)
+    rep = test_impact.ingest_coverage(graph, JAVA_IDS)
+    assert rep.unresolved == []
+    tests = dict(graph.query("MATCH (t {is_test: true}) RETURN t.name, t.test_ids").result_set)
+    assert sorted(tests) == ["deep", "doubles", "inherited"]
+    assert tests["inherited"] == ["src/test/java/org/ex/LibTest.java::LibTest::inherited"]  # run under the subclass
+    sel = test_impact.select_tests(graph, {"src/main/java/org/ex/Lib.java": [(5, 5)]}, str(root))
+    assert sorted(sel.tests) == sorted(JAVA_IDS)
+
+
+def test_a_new_junit_test_is_selected_by_its_annotation(graph, tmp_path):
+    """JUnit tests are found by `@Test`, not by name: a new one runs, a new helper does not."""
+    pytest.importorskip("auryn.ingestors.java")
+    root = _java_repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, JAVA_IDS)
+    added = JAVA_TESTS.replace("    void helper() {\n    }\n",
+                               "    void helper() {\n    }\n\n    @Test\n    void triples() {\n        Lib.twice(3);\n    }\n\n"
+                               "    void helper2() {\n    }\n")
+    (root / "src/test/java/org/ex/LibTest.java").write_text(added)
+    _ingest(graph, root)
+    lines = [i + 1 for i, ln in enumerate(added.splitlines()) if "triples" in ln or "helper2" in ln]
+    sel = test_impact.select_tests(graph, {"src/test/java/org/ex/LibTest.java": [(lines[0] - 1, lines[-1] + 1)]},
+                                   str(root))
+    assert "src/test/java/org/ex/LibTest.java::LibTest::triples" in sel.tests
+    assert not any("helper2" in t for t in sel.tests)
+
+
+JAVA_STATE = """\
+package org.ex;
+
+enum State {
+    START {
+        int read(int x) {
+            return x + 1;
+        }
+    },
+    END {
+        int read(int x) {
+            return x - 1;
+        }
+    };
+
+    abstract int read(int x);
+
+    static int run(int x) {
+        return x;
+    }
+}
+"""
+
+
+def test_java_code_outside_any_method_node_is_covered_through_the_file(graph, tmp_path):
+    """An enum constant's body (or an anonymous class) has no method node: a test that ran only that
+    code is credited to the file's own node, and a change there selects it."""
+    pytest.importorskip("auryn.ingestors.java")
+    root = _java_repo(tmp_path)
+    (root / "src/main/java/org/ex/State.java").write_text(JAVA_STATE)
+    _ingest(graph, root)
+    state = "src/main/java/org/ex/State.java"
+    only_body, via_run = ["src/test/java/org/ex/LibTest.java::LibTest::doubles",
+                                          "src/test/java/org/ex/LibTest.java::LibTest::Inner::deep"]
+    test_impact.ingest_coverage(graph, {only_body: {state: {6}}, via_run: {state: {18}}})
+    sel = test_impact.select_tests(graph, {state: [(6, 6)]}, str(root))
+    assert only_body in sel.tests

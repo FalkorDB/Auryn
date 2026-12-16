@@ -1032,3 +1032,149 @@ def test_vitest_a_failed_run_with_no_report_is_a_failure(tmp_path):
     out = test_collect.Collected()
     test_collect._vitest(str(tmp_path), runner, out, False, lambda m: None)
     assert out.failed == ["a.test.ts"] and out.skipped == []
+
+
+# -- JUnit Platform through Maven or Gradle ----------------------------------------------------
+def test_detection_of_maven_and_gradle_builds(tmp_path):
+    _write(tmp_path, {
+        "pom.xml": "<project/>\n", "core/pom.xml": "<project/>\n",       # a module: the root build runs it
+        "app/settings.gradle.kts": "\n", "app/lib/build.gradle.kts": "\n",
+        "both/pom.xml": "<project/>\n", "both/build.gradle": "\n", "both/gradlew": "",  # the wrapper wins
+    })
+    got = sorted((r.kind, r.root) for r in test_collect.detect(str(tmp_path)))
+    assert got == [("maven", "")]  # everything below the root pom is its build's
+    os.remove(tmp_path / "pom.xml")
+    got = sorted((r.kind, r.root) for r in test_collect.detect(str(tmp_path)))
+    assert got == [("gradle", "app"), ("gradle", "both"), ("maven", "core")]
+
+
+def test_junit_ids_map_to_source_files_and_back(tmp_path):
+    _write(tmp_path, {
+        "src/test/java/org/ex/LibTest.java": "package org.ex;\nclass LibTest {}\n",
+        "src/test/kotlin/org/ex/Specs.kt": "package org.ex\nclass KSpec\n",       # a class in a file of another name
+        "src/main/java/org/ex/Lib.java": "package org.ex;\npublic class Lib {}\n",
+        "target/classes/org/ex/Lib.java": "package org.ex;\n",                  # build output: not a source
+    })
+    index = test_collect._jvm_source_index(str(tmp_path))
+    rid = test_collect._jvm_runner_id("org.ex.LibTest$Inner#deep", index)
+    assert rid == "src/test/java/org/ex/LibTest.java::LibTest::Inner::deep"
+    assert test_collect._jvm_test_id(str(tmp_path), rid) == "org.ex.LibTest$Inner#deep"
+    assert test_collect._jvm_runner_id("org.ex.LibTest#doubles", index) == "src/test/java/org/ex/LibTest.java::LibTest::doubles"
+    assert test_collect._jvm_runner_id("org.ex.Missing#x", index) is None
+    assert test_collect._jvm_source("org/ex/Lib.java", index) == "src/main/java/org/ex/Lib.java"
+    assert test_collect._jvm_includes(str(tmp_path), str(tmp_path)) == "org.ex.*"
+
+
+def test_junit_events_list_each_test_once(tmp_path):
+    (tmp_path / "a.events").write_text("L x.ATest#one\nL x.ATest#two\nF x.ATest#two\n")
+    (tmp_path / "b.events").write_text("L x.ATest#one\nS x.BTest#skip\nL x.BTest#skip\n")  # a second fork
+    listed, failed, skipped = test_collect._jvm_events(str(tmp_path))
+    assert listed == ["x.ATest#one", "x.ATest#two", "x.BTest#skip"]
+    assert failed == {"x.ATest#two"} and skipped == {"x.BTest#skip"}
+
+
+def test_junit_class_dirs_of_maven_and_gradle_modules(tmp_path):
+    for d in ("target/classes", "target/test-classes", "mod/target/classes", "app/build/classes/java/main",
+              "app/build/classes/kotlin/test", "app/build/tmp/x", "target/generated-sources"):
+        (tmp_path / d).mkdir(parents=True)
+    got = sorted(os.path.relpath(d, tmp_path) for d in test_collect._jvm_class_dirs(str(tmp_path)))
+    assert got == ["app/build/classes/java/main", "app/build/classes/kotlin/test", "mod/target/classes",
+                   "target/classes", "target/test-classes"]
+
+
+_POM = """\
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.ex</groupId><artifactId>ex</artifactId><version>1</version>
+  <properties>
+    <maven.compiler.release>11</maven.compiler.release>
+    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+  </properties>
+  <dependencies>
+    <dependency><groupId>org.junit.jupiter</groupId><artifactId>junit-jupiter</artifactId>
+      <version>5.10.2</version><scope>test</scope></dependency>
+  </dependencies>
+  <build><plugins><plugin><groupId>org.apache.maven.plugins</groupId>
+    <artifactId>maven-surefire-plugin</artifactId><version>3.2.5</version></plugin></plugins></build>
+</project>
+"""
+_JAVA = {
+    "pom.xml": _POM,
+    "src/main/java/org/ex/Lib.java": """\
+        package org.ex;
+
+        public class Lib {
+            static final int[] TABLE = {1, 2};
+
+            public static int one() {
+                return 1;
+            }
+
+            public static int two() {
+                return 2;
+            }
+        }
+        """,
+    "src/test/java/org/ex/BaseTest.java": """\
+        package org.ex;
+
+        import org.junit.jupiter.api.Test;
+
+        abstract class BaseTest {
+            @Test
+            void inherited() {
+                Lib.two();
+            }
+        }
+        """,
+    "src/test/java/org/ex/LibTest.java": """\
+        package org.ex;
+
+        import static org.junit.jupiter.api.Assertions.assertEquals;
+
+        import org.junit.jupiter.api.Nested;
+        import org.junit.jupiter.api.Test;
+
+        class LibTest extends BaseTest {
+            @Test
+            void one() {
+                assertEquals(1, Lib.one());
+            }
+
+            @Test
+            void broken() {
+                assertEquals(3, Lib.two());
+            }
+
+            @Nested
+            class Inner {
+                @Test
+                void deep() {
+                    Lib.one();
+                }
+            }
+        }
+        """,
+}
+
+
+@pytest.mark.skipif(not (shutil.which("mvn") and shutil.which("javac")), reason="needs Maven and a JDK")
+def test_maven_junit_collect_and_subset(tmp_path, monkeypatch):
+    """One `mvn test` run, each test's own coverage: a nested class's test, a test inherited from an
+    abstract base (named under the subclass), a failure; then a subset run of just one test."""
+    monkeypatch.setenv("AURYN_HOME", str(tmp_path / "home"))   # the downloaded jars
+    proj = tmp_path / "proj"
+    _write(proj, _JAVA)
+    lib, t = "src/main/java/org/ex/Lib.java", "src/test/java/org/ex/LibTest.java::LibTest::"
+    res = test_collect.collect(str(proj))
+    assert res.errors == []
+    assert sorted(res.listed) == [t + "Inner::deep", t + "broken", t + "inherited", t + "one"]
+    assert res.failed == [t + "broken"]
+    assert res.coverage[t + "one"][lib] >= {7} and 11 not in res.coverage[t + "one"][lib]
+    assert 11 in res.coverage[t + "inherited"][lib] and 7 not in res.coverage[t + "inherited"][lib]
+    assert 7 in res.coverage[t + "Inner::deep"][lib]
+    assert 4 in res.coverage[t + "one"][lib] and 4 in res.coverage[t + "broken"][lib]  # the class's static init
+    sub = test_collect.collect(str(proj), tests={t + "Inner::deep"})
+    assert sub.errors == []
+    assert sorted(sub.listed) == sorted(res.listed)              # every test is still listed
+    assert sorted(sub.coverage) == [t + "Inner::deep"] and sub.failed == []

@@ -135,10 +135,21 @@ def module_nodes(graph, project: str | None = None) -> dict[str, str]:
 
 def _file_node_rows(graph) -> list[tuple[str, str]]:
     """(id, repo-relative path) of every file's own node: a Module (TypeScript's `path`, Python's
-    `file_path`), or the Package an `__init__.py` is."""
-    return [(mid, path) for mid, path in graph.ro_query(
+    `file_path`), or the Package an `__init__.py` is; for a file with neither, its File node (Java,
+    C#, C, Go...). That node stands for the code outside any function: a field initializer, a
+    static block, an enum constant's body or an anonymous class Java has no method node for."""
+    rows = [(mid, path) for mid, path in graph.ro_query(
         "MATCH (m) WHERE m:Module OR m:Package WITH m, coalesce(m.path, m.file_path) AS p "
         "WHERE p IS NOT NULL RETURN m.id, p").result_set if mid and path]
+    have = {path for _, path in rows}
+    seen: set[str] = set()
+    for fid, path in graph.ro_query(
+            "MATCH (f:File) WITH f, coalesce(f.path, f.file_path) AS p WHERE p IS NOT NULL "
+            "RETURN f.id, p ORDER BY f.id").result_set:
+        if fid and path and path not in have and path not in seen:
+            seen.add(path)
+            rows.append((fid, path))
+    return rows
 
 
 def _innermost(spans: list[Span], line: int) -> Span | None:
@@ -236,6 +247,27 @@ def runner_id_for(span: Span) -> str | None:
     return None
 
 
+# JVM sources (Java, Kotlin, Groovy, Scala): a test is a method a JUnit Platform engine runs, known
+# by `path::Class::method` (`path::Outer::Inner::method` for a nested class), the class chain read
+# from the graph (HAS_NESTED_TYPE), as test_collect's JUnit runner names it.
+JVM_SOURCES = (".java", ".kt", ".groovy", ".scala")
+_JVM_TEST_ANNOTATIONS = {"Test", "ParameterizedTest", "RepeatedTest", "TestFactory", "TestTemplate",
+                         "Property", "Example"}  # JUnit 5, and jqwik's
+
+
+def jvm_test_ids(graph, node_ids: list[str], project: str | None = None) -> dict[str, str]:
+    """{node id: runner id} for the JVM methods among `node_ids` that are tests: annotated `@Test`
+    (or another JUnit Platform test annotation), in a class defined in a file."""
+    out: dict[str, str] = {}
+    for mid, path, chain, ann in _rows(
+            graph, "UNWIND $ids AS id MATCH (f)-[:DEFINES]->(c:Class) WHERE NOT ()-[:HAS_NESTED_TYPE]->(c) "
+                   "MATCH p = (c)-[:HAS_NESTED_TYPE*0..6]->(k:Class)-[:HAS_METHOD]->(m:Entity {id: id}) "
+                   "RETURN m.id, coalesce(f.path, f.file_path), [n IN nodes(p) | n.name], m.annotations", node_ids):
+        if path and path.endswith(JVM_SOURCES) and in_project(mid, project) and set(ann or ()) & _JVM_TEST_ANNOTATIONS:
+            out.setdefault(mid, "::".join([path, *chain[:-1], chain[-1]]))
+    return out
+
+
 # A Rust test function: `#[test]`, `#[tokio::test]` and the like, `#[rstest]`, `#[test_case(..)]`.
 _RUST_TEST_ATTR = re.compile(r"\s*#\[\s*((\w+::)*test|rstest|test_case)\b")
 _RUST_MOD = re.compile(r"\s*(pub(\([^)]*\))?\s+)?mod\s+(\w+)\s*\{")
@@ -317,6 +349,8 @@ class _TestResolver:
         where, names = _split_runner_id(runner_id)
         if not names:  # a test file as a whole (Jest, Vitest): its Module node
             return self.modules.get(where)
+        if where.endswith(JVM_SOURCES):
+            return self._jvm(where, names)
         files = [where] if where in self.spans else self.by_dir.get(where, [])
         cands = [s for f in files for s in self.spans[f] if s.name == names[-1]]
         if len(names) > 1 and not where.endswith(".rs"):
@@ -344,6 +378,37 @@ class _TestResolver:
             return self._inherited(files, names[-2], names[-1])
         if not cands and len(names) == 1:
             return self._class(files, names[0])
+        return None
+
+    def _jvm(self, path: str, names: list[str]) -> str | None:
+        """`path::Outer::Inner::method`: the class defined in `path`, its nested classes by name, then
+        the method -- its own, else the nearest one it inherits (an abstract base's test, which JUnit
+        runs under each subclass). `path::Class` alone is the class (an engine running it as one test).
+        Overloads share the id: the one carrying a test annotation stands for them."""
+        rows = [r for r in self.graph.ro_query(
+            "MATCH (f)-[:DEFINES]->(c:Class {name: $top}) WHERE coalesce(f.path, f.file_path) = $path "
+            "AND NOT ()-[:HAS_NESTED_TYPE]->(c) RETURN c.id", {"top": names[0], "path": path}).result_set
+                if in_project(r[0], self.project)]
+        if len(rows) != 1:
+            return None
+        cls = rows[0][0]
+        for inner in names[1:-1] if len(names) > 1 else ():
+            rows = self.graph.ro_query("MATCH (:Class {id: $id})-[:HAS_NESTED_TYPE]->(k:Class {name: $name}) RETURN k.id",
+                                       {"id": cls, "name": inner}).result_set
+            if len(rows) != 1:
+                return None
+            cls = rows[0][0]
+        if len(names) == 1:
+            return cls
+        for q in ("MATCH (:Class {id: $id})-[:HAS_METHOD]->(m {name: $name}) RETURN m.id, m.annotations, 0",
+                  "MATCH p = (:Class {id: $id})-[:EXTENDS*1..8]->(:Class)-[:HAS_METHOD]->(m {name: $name}) "
+                  "RETURN m.id, m.annotations, length(p)"):
+            rows = self.graph.ro_query(q, {"id": cls, "name": names[-1]}).result_set
+            if rows:
+                nearest = min(r[2] for r in rows)
+                rows = sorted((r for r in rows if r[2] == nearest),
+                              key=lambda r: (not set(r[1] or ()) & _JVM_TEST_ANNOTATIONS, r[0]))
+                return rows[0][0]
         return None
 
     def _class(self, files: list[str], cls: str) -> str | None:
@@ -1745,6 +1810,8 @@ def _tests_in_files(graph, spans: dict[str, list[Span]], files: Iterable[str],
                                          "RETURN t.test_ids", [sp.id for f in files for sp in spans.get(f, ())])
               for r in tids[0] or ()]
     out = marked + [rid for f in files for s in spans.get(f, ()) if looks_like_test(s) for rid in [runner_id_for(s)] if rid]
+    jvm = [s.id for f in files if f.endswith(JVM_SOURCES) for s in spans.get(f, ())]
+    out += list(jvm_test_ids(graph, jvm, project).values()) if jvm else []
     py = [f for f in files if f.endswith(".py") and _TEST_FILE.search(f)]
     if py:
         own: dict[tuple[str, str], set[str]] = defaultdict(set)
@@ -2121,6 +2188,11 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         guess = listed is None or not listed.covers(s.path)
         if guess and s.path.endswith(".rs"):
             rid = rust_test_id(s.path, _read(source_root, s.path), s.lo, s.name)
+            if rid:
+                sel.add([rid], "new test")
+                continue
+        if guess and s.path.endswith(JVM_SOURCES):
+            rid = jvm_test_ids(graph, [fid], project).get(fid)
             if rid:
                 sel.add([rid], "new test")
                 continue
