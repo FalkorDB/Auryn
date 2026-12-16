@@ -22,6 +22,7 @@ Besides the usual counts, these stages report:
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import io
 import json
@@ -149,8 +150,16 @@ class Tia:
         return ["--host", "127.0.0.1", "--port", str(self.port)]
 
     def _ingest(self, project: str, ref: str, graph: str) -> None:
-        self.cli("ingest", *self._conn(), "repo", str(self.root / project), "--ref", ref, "--project-name", project,
-                 "--trigger", "manual", "--deep", "off", graph=graph)
+        out = self.cli("ingest", *self._conn(), "repo", str(self.root / project), "--ref", ref, "--project-name",
+                       project, "--trigger", "manual", "--deep", "off", graph=graph)
+        # A failed language exits non-zero; a failed post-ingest hook is only reported, in the summary's
+        # `enrichments: {...}` line -- and would read as less work.
+        for line in out.splitlines():
+            if line.strip().startswith("enrichments: "):
+                hooks = ast.literal_eval(line.strip()[len("enrichments: "):])
+                failed = {k: v["error"] for k, v in hooks.items() if isinstance(v, dict) and v.get("error")}
+                if failed:
+                    raise RuntimeError(f"ingest of {project} at {ref[:12]}: hooks failed: {failed}")
 
     # -- the stages ---------------------------------------------------------------------------------
 

@@ -105,7 +105,8 @@ jobs:
         if: steps.install.outputs.python
         run: |
           python3 head/benchmarks/ci/run.py --python "${{ steps.install.outputs.python }}" \
-            --corpus ~/bench-corpus --out ${{ matrix.side }}.json --scratch "$RUNNER_TEMP/m" > /dev/null \
+            --corpus ~/bench-corpus --out ${{ matrix.side }}.json --scratch "$RUNNER_TEMP/m" \
+            ${{ matrix.side == 'base' && '--tia-optional' || '' }} > /dev/null \
             || { [ "${{ matrix.side }}" = base ] && rm -f base.json \
                  && echo "::warning::base measurement failed -- no baseline this run"; }
 

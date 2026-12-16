@@ -110,7 +110,7 @@ def _split_children(out_dir: Path, stage: str) -> tuple[int, int]:
     return own, children
 
 
-def measure(python: str, corpus: Path, scratch: Path, *, valgrind: bool) -> dict:
+def measure(python: str, corpus: Path, scratch: Path, *, valgrind: bool, tia_optional: bool = False) -> dict:
     scratch.mkdir(parents=True, exist_ok=True)
     # The test-impact stages run the projects' tests with `python` from PATH, as CI would: the
     # measured install's own (its pytest, coverage.py and Auryn's plugins). Not resolved: a venv's
@@ -122,6 +122,8 @@ def measure(python: str, corpus: Path, scratch: Path, *, valgrind: bool) -> dict
         out = scratch / "native.json"
         env = _env(scratch / "home-native", scratch / "work-native")
         env["BENCH_SNAPSHOTS"] = str(scratch / "snapshots")
+        if tia_optional:
+            env["BENCH_TIA_OPTIONAL"] = "1"
         # stderr passes through: a failing stage's traceback belongs in the CI log.
         subprocess.run([python, str(HERE / "harness.py"), "native", str(corpus), str(out)],
                        env=env, check=True, stdout=subprocess.DEVNULL)
@@ -200,9 +202,12 @@ def main() -> None:
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--scratch", type=Path, default=None)
     ap.add_argument("--no-valgrind", action="store_true")
+    ap.add_argument("--tia-optional", action="store_true",
+                    help="the base side: a failing test-impact stage drops those stages, not the whole baseline")
     args = ap.parse_args()
     scratch = args.scratch or Path(tempfile.mkdtemp(prefix="auryn-bench-run-"))
-    result = measure(args.python, args.corpus.resolve(), scratch.resolve(), valgrind=not args.no_valgrind)
+    result = measure(args.python, args.corpus.resolve(), scratch.resolve(), valgrind=not args.no_valgrind,
+                     tia_optional=args.tia_optional)
     args.out.write_text(json.dumps(result, indent=2, sort_keys=True))
     print(json.dumps(result, indent=2, sort_keys=True))
 

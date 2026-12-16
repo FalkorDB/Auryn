@@ -172,6 +172,11 @@ def test_metrics_repeat_and_an_injected_regression_fails_the_gate(corpus, tmp_pa
     (tmp_path / "miss.json").write_text(json.dumps(miss))
     assert compare.main(["--head", str(tmp_path / "miss.json"), "--accept"]) == 1
 
+    # The base side (--tia-optional): a TIA stage that breaks leaves out the TIA stages, not the baseline.
+    broken = _OVERSELECT.replace("sel = _real(*a, **kw)", "raise RuntimeError('an older Auryn')")
+    base = _run(corpus, tmp_path, "base-broken", prelude=broken, BENCH_TIA_OPTIONAL="1")["stages"]
+    assert "tia_select" not in base and "tia_collect" in base and "queries" in base
+
 
 def _result(**stages):
     return {"env": {"instructions": True}, "stages": stages}
@@ -251,8 +256,10 @@ def test_a_missing_or_shallow_deep_project_fails_the_run(corpus, tmp_path):
 
 
 def test_instructions_are_not_compared_across_valgrind_versions(tmp_path):
-    base = {"env": {"valgrind": "valgrind-3.22.0"}, "stages": {"ingest_cold": {"instructions": 1_000_000_000}}}
-    head = {"env": {"valgrind": "valgrind-3.23.0"}, "stages": {"ingest_cold": {"instructions": 2_000_000_000}}}
+    base = {"env": {"valgrind": "valgrind-3.22.0"}, "stages": {"ingest_cold": {"instructions": 1_000_000_000},
+                                                               "tia_collect": {"runner_instructions": 10**11}}}
+    head = {"env": {"valgrind": "valgrind-3.23.0"}, "stages": {"ingest_cold": {"instructions": 2_000_000_000},
+                                                               "tia_collect": {"runner_instructions": 2 * 10**11}}}
     (tmp_path / "b.json").write_text(json.dumps(base))
     (tmp_path / "h.json").write_text(json.dumps(head))
     assert compare.main(["--base", str(tmp_path / "b.json"), "--head", str(tmp_path / "h.json")]) == 0

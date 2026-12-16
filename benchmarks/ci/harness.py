@@ -364,6 +364,10 @@ def main() -> None:
     to_run = [measured] if (measured and restore) else list(STAGES)
     if not tia.present:  # a corpus without test-impact projects (an older one; a test's)
         to_run = [s for s in to_run if s not in TIA_STAGES]
+    # On the base side (run.py --tia-optional), a TIA stage that fails -- an older Auryn without some
+    # command the stages use -- drops the TIA stages from the baseline, not every other stage's: the
+    # rest is still compared. On the PR's side a failure fails the run, as for any stage.
+    tia_optional = bool(os.environ.get("BENCH_TIA_OPTIONAL"))
     for stage in to_run:
         if stage == "resync_edit":
             edit()
@@ -387,7 +391,18 @@ def main() -> None:
         gc.disable()
         started = time.perf_counter()
         marks.start(stage)
-        answer = run(stage)
+        try:
+            answer = run(stage)
+        except Exception as e:
+            if not (tia_optional and stage in TIA_STAGES):
+                raise
+            marks.stop(stage)
+            gc.enable()
+            gc.unfreeze()
+            if stage_meter:
+                tracemalloc.stop()
+            print(f"bench: {stage} failed on this side, test-impact stages left out: {e}", file=sys.stderr)
+            break
         gc.collect()
         marks.stop(stage)
         gc.enable()

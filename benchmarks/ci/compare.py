@@ -241,6 +241,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"valgrind differs ({vg[0]} vs {vg[1]}): instruction counts not compared this run")
         for metrics in base.get("stages", {}).values():
             metrics.pop("instructions", None)
+            metrics.pop("runner_instructions", None)
     rows = compare(base, head)
     def scen(r):
         return (r or {}).get("stages", {}).get("tia_select", {}).get("scenarios")
