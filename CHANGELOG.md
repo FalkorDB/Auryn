@@ -205,6 +205,7 @@ All notable changes to Auryn are documented here. The format is based on
 
 ### Fixed
 - **`auryn quickstart` opens the viewer as soon as the graph is built.** It used to compute every embedding first, which on a mid-size repo kept the viewer closed for minutes. The vector pass now runs on a thread of the quickstart process, the only one that can reach its embedded database, while the viewer serves. Until it finishes, the viewer's semantic search returns keyword matches; stopping the viewer stops the pass, and the next run embeds what is left.
+- **`auryn quickstart PATH` no longer rebuilds an unchanged repository each time it is reopened.** Its graph file lives in `PATH/.auryn/`, and when the repository doesn't gitignore that folder, the file was part of the content hash a re-ingest compares to decide whether anything changed. Each run rewrote the graph, so the next run parsed, deep-analyzed and embedded every file again. Auryn's own `.auryn/` folder at the repository root is now skipped like `.git`, in a git working tree and in a plain directory, and incremental resyncs don't report its files as changed; a `.auryn/` folder deeper in the tree is still ingested.
 - **Python: calls late in a long method keep their `CALLS` edges.** Jedi stops inferring inside a
   function once it has inferred 300 nodes there, and counts for the life of a Script. The deep pass
   asks all of a file's queries on one Script, so a method the file asks about a lot ran out part
