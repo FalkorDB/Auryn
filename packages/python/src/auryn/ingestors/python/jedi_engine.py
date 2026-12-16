@@ -85,6 +85,19 @@ def _callee_name(full_name: str, module_name: str, module_path: str, dotted_by_f
     return dotted + full_name[len(module_name):]
 
 
+def _new_query(script: "jedi.Script") -> "jedi.Script":
+    """`script`, with a full inference budget for the next query. Jedi stops inferring inside a
+    function once it has inferred 300 nodes there, and keeps that count for the Script's life: a
+    cap made for one query per Script. One Script answers every query of a file, so a function the
+    file asks about a lot (or whose `self.x = ...` lines other queries infer) ran out of budget
+    part way through, and every later query in it came back empty -- a plain `self._helper()`
+    call included. What the Script already inferred stays cached; only the count starts again."""
+    counts = getattr(getattr(script, "_inference_state", None), "inferred_element_counts", None)
+    if isinstance(counts, dict):
+        counts.clear()
+    return script
+
+
 class JediOracle:
     """Implements resolution.SemanticOracle over a materialized source directory. `modules` are
     the parsed modules of the same ingest: callee names are re-anchored at the dotted names the
@@ -110,7 +123,7 @@ class JediOracle:
         if not line:
             return None
         try:
-            return _inferred_type(self._script(module_path).infer(line, col))
+            return _inferred_type(_new_query(self._script(module_path)).infer(line, col))
         except Exception as e:  # jedi can raise on odd positions; degrade to unresolved
             logger.debug("jedi.infer failed at %s:%d:%d (%s)", module_path, line, col, e)
         return None
@@ -224,7 +237,7 @@ def _goto_callee(script: "jedi.Script", line: int, col: int, project: "jedi.Proj
     first = None
     root = Path(project.path).resolve()
     for _ in range(_ALIAS_HOPS + 1):  # the call site's own goto, then one per alias followed
-        named = [d for d in script.goto(line, col, follow_imports=True) if d.full_name]
+        named = [d for d in _new_query(script).goto(line, col, follow_imports=True) if d.full_name]
         if not named:
             # nothing at the call site, or an alias whose right-hand side leads nowhere: never
             # answer with the alias statement, whose name may be a project def it rebinds
@@ -305,7 +318,7 @@ def _infer_one(script: "jedi.Script", type_positions, call_positions, project: "
         if not line:
             continue
         try:
-            inferred = _inferred_type(script.infer(line, col))
+            inferred = _inferred_type(_new_query(script).infer(line, col))
             if inferred is not None:
                 types[(line, col)] = inferred
         except Exception:

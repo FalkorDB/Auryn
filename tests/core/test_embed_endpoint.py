@@ -287,6 +287,23 @@ def test_a_graph_from_before_the_record_is_checked_by_size_and_source(writer, ap
     assert model_conflict(writer, HttpEmbedder(api.endpoint(dim=4))) == "was embedded with a local model"
 
 
+def test_the_missing_index_is_not_rebuilt_for_an_api_over_unrecorded_local_vectors(writer, api):
+    """Vectors from before the model record, and no index (a run stopped before building it): the
+    repair must apply model_conflict's local-vs-API guard, not only the size check, or it builds
+    the index for a same-size API embedder that can't share the local model's vector space."""
+    embed_graph(writer, Toy("toy-a"))
+    writer.query("MATCH (p:Project) REMOVE p._embed_model")
+    writer.drop_vector_index(writer.SHARED_EMBEDDING_LABEL, writer.EMBEDDING_PROPERTY)
+    assert writer.vector_index_dim() is None and writer.stored_vector_dim() == 4
+
+    with pytest.raises(EmbedModelMismatch, match="was embedded with a local model.*--reembed"):
+        embed_graph(writer, HttpEmbedder(api.endpoint(dim=4)))
+    assert writer.vector_index_dim() is None
+
+    stats = embed_graph(writer, Toy("toy-a"))  # the local model the vectors came from is fine
+    assert stats.index_created and writer.vector_index_dim() == 4
+
+
 def test_an_api_without_a_configured_size_is_checked_after_its_first_answer(writer, api):
     embed_graph(writer, Toy("toy-a", dim=3))
     writer.query("MATCH (p:Project) REMOVE p._embed_model")

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import logging
 import os
 import re
 import threading
@@ -33,6 +34,7 @@ import git
 import pydantic_core
 from falkordb import FalkorDB
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp_types import CallToolResult, TextContent, ToolAnnotations
 from redis.exceptions import ResponseError
 
@@ -50,6 +52,8 @@ from auryn.core.explore_profile import TOOLS_ENV
 from auryn.core.graph_client import GraphWriter
 from auryn.core.project import default_graph_name, resolve_project_root
 from auryn.core.sync_lock import sync_lock
+
+logger = logging.getLogger(__name__)
 
 INSTRUCTIONS = """\
 Auryn codegraph of this repo -- query it, don't grep, for structural questions. Four moves: \
@@ -484,8 +488,17 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
                         # "empty key" must still surface its real "no symbol" error, not this hint.
                         # Answer with the hint auryn_status gives, which names the recovery step.
                         gname = kwargs.get("graph") or state["name"]
-                        raise ValueError(f"{empty_hint} (graph {gname!r} holds no data)") from None
-                    raise
+                        raise ToolError(f"{empty_hint} (graph {gname!r} holds no data)") from None
+                    # Every message reaches the agent as a ToolError: since mcp 2.1 any other
+                    # exception shows only "Error executing tool X", and Auryn's errors say how to
+                    # recover (a missing id, "call locate() first", a Cypher syntax error). An
+                    # unexpected one keeps its type in the text and its traceback in the log.
+                    if isinstance(e, ToolError):
+                        raise
+                    if isinstance(e, (ValueError, ResponseError)):
+                        raise ToolError(str(e)) from e
+                    logger.exception("tool %s failed", fn.__name__)
+                    raise ToolError(f"{type(e).__name__}: {e}") from e
                 finally:
                     payload = result.structured_content if isinstance(result, CallToolResult) else result
                     eff = payload["graph"] if isinstance(payload, dict) and isinstance(payload.get("graph"), str) else (

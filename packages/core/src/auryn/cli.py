@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import dataclasses
 import io
+import re
 import os
 import sys
 import weakref
@@ -300,10 +301,12 @@ def embed(
     # even with zero embeds -- the index is gone until a later run rebuilds it.
     if reembed and not stats.embedded:
         index = "reset -- dropped, and no nodes to rebuild it from"
+    elif stats.index_ready:  # also a zero-embed run that built a missing index over stored vectors
+        index = "ready"
+    elif stats.index_created:  # that same repair, with the build not yet confirmed
+        index = "created, not ready yet -- searches may return nothing until it is"
     elif not stats.embedded:
         index = "unchanged"
-    elif stats.index_ready:
-        index = "ready"
     else:
         index = "not ready yet -- searches may return nothing until it is"
     click.echo(
@@ -1148,20 +1151,33 @@ def coverage_ingest(pytest_json, manifest, go_profiles, lcov, test_list, order_c
               help="Only these tests: a file of test ids, one per line ('-' for stdin), as `tests-for` "
                    "prints them. Every other test keeps the coverage it has. For the main branch: "
                    "re-record what a push changed.")
+@click.option("--since", "since", default=None,
+              help="With --tests: they are the tests the changes since this commit need, as `tests-for "
+                   "--json` reports it (`diffed_from`). When the coverage was recorded there, it is then "
+                   "the coverage of HEAD.")
 @_project_option
 @_conn_options
-def coverage_collect(path, graph_name, dry_run, only, jobs, tests_from, project, host, port, username, password,
-                     ssl) -> None:
+def coverage_collect(path, graph_name, dry_run, only, jobs, tests_from, since, project, host, port, username,
+                     password, ssl) -> None:
     """Run the whole test suite, each test's coverage recorded apart, and ingest it: for the job that
     runs the suite on the main branch, in the environment the tests run in. Runners come from
-    `.auryn/tests.toml`, else are detected (pytest, Go modules, Cargo workspaces). Records which tests
-    failed (they run again on every change until they pass) and marks every listed test."""
+    `.auryn/tests.toml`, else are detected (pytest, Go modules, Cargo workspaces, Jest, Vitest). Records which tests
+    failed (they run again on every change until they pass) and marks every listed test.
+
+    The graph remembers the commit its coverage is of: HEAD, after a whole-suite run (or a --tests
+    --since run) on a clean checkout. `tests-for` diffs from there."""
     import os
     from pathlib import Path
 
     from auryn.core import test_collect, test_impact
 
+    if since and tests_from is None:
+        raise click.UsageError("--since goes with --tests")
     root = Path(path or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()).resolve()
+    # the checkout the run starts from: its files a run may write don't count, nor a commit made
+    # while it runs (the coverage is of the commit it started at)
+    clean, started_at = _clean(root), _commit(root, "HEAD")
+
     try:
         found = test_collect.runners(str(root))
     except (OSError, ValueError) as e:
@@ -1175,6 +1191,9 @@ def coverage_collect(path, graph_name, dry_run, only, jobs, tests_from, project,
             tests = {line.strip() for line in fh if line.strip()}
         if not tests:
             click.echo("No tests to run: nothing to record.")
+            if since and not dry_run:
+                _, graph, project = _repo_graph(str(root), graph_name, host, port, username, password, ssl, project)
+                _advance_coverage_commit(graph, root, project, since=since, clean=clean, head=started_at)
             return
     res = test_collect.collect(str(root), only=list(only) or None, dry_run=dry_run, jobs=jobs, log=log,
                                tests=tests)
@@ -1188,11 +1207,70 @@ def coverage_collect(path, graph_name, dry_run, only, jobs, tests_from, project,
     # --runner: the other runners' tests are missing from the list, not gone; and --tests or
     # --runner: the coverage is only part of the suite's
     mrep = test_impact.mark_tests(graph, res.listed, str(root), unmark=not only, project=project)
+    complete = not only and tests is None
     rep = test_impact.ingest_coverage(graph, res.coverage, failed=res.failed, everywhere=res.everywhere,
-                                      complete=not only and tests is None, project=project)
+                                      complete=complete, project=project)
+    # the coverage is HEAD's only if every test it ran is in the graph, and the graph is at HEAD
+    whole = not rep.unresolved and not res.skipped
+    if complete:
+        _advance_coverage_commit(graph, root, project, clean=clean and whole, head=started_at)
+    elif since and not only:
+        _advance_coverage_commit(graph, root, project, since=since, clean=clean and whole, head=started_at)
     click.echo(f"{len(res.listed)} tests listed, {len(res.coverage)} ran, {len(res.failed)} failed; "
                f"{rep.nodes} test functions, {rep.edges} COVERS edges; {len(mrep.unmarked)} tests no longer listed"
                + (f"; {len(rep.unresolved)} not found in the graph (e.g. {rep.unresolved[0]})" if rep.unresolved else ""))
+
+
+def _git(root, *args, env: dict | None = None) -> str | None:
+    import subprocess
+
+    r = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True,
+                       env={**os.environ, **env} if env else None)
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def _commit(root, ref) -> str | None:
+    """The full id of commit `ref`, None if this clone doesn't have it. Asked without fetching: in
+    a partial clone (CI's `--filter=blob:none` fetches) git would fetch a missing commit on the
+    spot, with its whole history -- slow, and it would make a missing coverage commit present."""
+    return _git(root, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", env={"GIT_NO_LAZY_FETCH": "1"})
+
+
+def _clean(root) -> bool:
+    """No uncommitted change, untracked files included (a test or fixture a run would read)."""
+    return _git(root, "status", "--porcelain") == ""
+
+
+def _graph_at(graph, project, head: str | None) -> bool:
+    """Whether the graph's code is HEAD's: the commit its last sync recorded (`ingest repo`), when it
+    recorded one (a directory ingest records a content hash, which says nothing either way)."""
+    from auryn.core import test_impact
+
+    shas = {sha for pid, sha in graph.ro_query("MATCH (p:Project) RETURN p.id, p.commit_sha").result_set
+            if test_impact.in_project(pid, project) and sha and re.fullmatch(r"[0-9a-f]{40}", sha)}
+    return not shas or shas == {head}
+
+
+def _advance_coverage_commit(graph, root, project, since=None, clean=None, head=None) -> None:
+    """After recording: the coverage is now HEAD's -- for a whole-suite run, or (`since`) for a run of
+    the tests the changes since `since` need when the coverage was `since`'s. It is no commit's when
+    the run saw uncommitted changes (`clean`: the checkout's state before the run; also false when
+    the run's tests weren't all in the graph), or the graph isn't at HEAD: a whole-suite run then
+    forgets the commit, a partial one keeps it (its other tests' coverage is still of that commit,
+    and the diff from it still holds). `head`: HEAD when the run started; a HEAD that moved since
+    makes the coverage no commit's too."""
+    from auryn.core import test_impact
+
+    now = _commit(root, "HEAD")
+    head = head or now
+    ok = (_clean(root) if clean is None else clean) and head is not None and head == now \
+        and _graph_at(graph, project, head)
+    if since is None:
+        test_impact.set_coverage_commit(graph, head if ok else None, project)
+        return
+    stamped, base = test_impact.coverage_commit(graph, project), _commit(root, since)
+    if ok and stamped and base and stamped == base:
+        test_impact.set_coverage_commit(graph, head, project)
 
 
 @cli.command("tests-for")
@@ -1236,6 +1314,19 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
                 raise click.UsageError("give --base or --merge-base, not both")
             base = subprocess.run(["git", "-C", str(root), "merge-base", merge_base, head or "HEAD"],
                                   capture_output=True, text=True, check=True).stdout.strip()
+        # The coverage describes the code at the commit it was recorded at. When that isn't the
+        # change's base (a push still being recorded, a branch rebased onto newer commits), the
+        # change since base misses what changed between the two: diff from the coverage's commit.
+        covered_at = test_impact.coverage_commit(graph, project)
+        missing = None
+        if covered_at and covered_at != _commit(root, base or "HEAD"):
+            if _commit(root, covered_at):
+                click.echo(f"# the coverage is of {covered_at[:12]}: diffing from there, not from "
+                           f"{base or 'HEAD'}", err=True)
+                base = covered_at
+            else:
+                missing = (f"the coverage is of commit {covered_at[:12]}, which this clone doesn't have "
+                           f"(fetch it to select tests)")
         diff = impact_mod.git_diff(str(root), base, head, staged=staged)
     except subprocess.CalledProcessError as e:
         reason = ((e.stderr or "").strip().splitlines() or [str(e)])[0]
@@ -1287,10 +1378,14 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
         if not ids:
             raise click.ClickException(f"--test-list {one} names no tests (format {test_list_format})")
         listed = (listed or []) + ids
-    changed = test_impact.code_changes(diff, read(old_rev), read(new_rev))
+    changed = test_impact.code_changes(diff, read(old_rev), read(new_rev)) if not missing else {}
     # the new side's files: head's, through git, when it's a commit -- not whatever is checked out
-    sel = test_impact.select_tests(graph, changed, source_root=read(new_rev) if (head and base) else str(root),
-                                   test_list=listed, project=project)
+    # (the index's, with --staged: a staged lockfile bump must be read from there)
+    sel = test_impact.select_tests(graph, changed, source_root=read(new_rev) if new_rev is not None else str(root),
+                                   test_list=listed, project=project, old_root=read(old_rev))
+    run_all_reason = (missing or (f"{', '.join(sel.run_all)} changed" if sel.run_all else None))
+    if missing:
+        sel.run_all.append(f"(coverage commit {covered_at[:12]} not in this clone)")
     for rid, fns in sorted(sel.removed_tests.items()):
         click.echo(f"# removed test {rid} (ran {len(fns)} functions)", err=True)
     if sel.not_listed:
@@ -1305,13 +1400,14 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
             "MATCH (t:Entity) WHERE t.is_test = true RETURN t.id, size(coalesce(t.test_ids, []))").result_set
             if test_impact.in_project(tid, project))
         click.echo(_json.dumps({"tests": sel.tests, "run_all": sel.run_all, "uncovered": sel.uncovered,
-                                "known_tests": known,
+                                "known_tests": known, "run_all_reason": run_all_reason,
+                                "diffed_from": _commit(root, old_rev) if old_rev else None,
                                 "changed": sel.changed, "unlisted_tests": sel.unlisted_tests,
                                 "removed_tests": sel.removed_tests, "not_listed": sel.not_listed}, indent=2))
     else:
         ids = sorted(sel.tests)
         if sel.run_all:  # never a list: empty reads as "no test needed", one runner's as the whole suite
-            click.echo(f"# run every test: {', '.join(sel.run_all)} changed (exit 3)", err=True)
+            click.echo(f"# run every test: {run_all_reason} (exit 3)", err=True)
             raise SystemExit(3)
         for rid in ids:
             click.echo(rid)
@@ -1465,18 +1561,20 @@ def graph_info(name, as_json, host, port, username, password, ssl) -> None:
     if name not in client.list_graphs():
         raise click.ClickException(f"no graph {name!r}")
     rows = client.select_graph(name).ro_query(
-        "MATCH (p:Project) RETURN DISTINCT p.name, p.commit_sha, p._copied_from, p._copied_from_sha "
-        "ORDER BY p.name").result_set  # one Project node per language: show each once
+        "MATCH (p:Project) RETURN p.name, p.commit_sha, p._copied_from, p._copied_from_sha, "
+        "collect(DISTINCT p._coverage_sha) ORDER BY p.name").result_set  # one Project node per language: show each once
     ttl = client.connection.execute_command("TTL", name)
     info = {"graph": name, "expires_in": None if ttl < 0 else ttl,
-            "projects": [{"name": n, "commit": c, "copied_from": f, "copied_from_commit": fc} for n, c, f, fc in rows]}
+            "projects": [{"name": n, "commit": c, "copied_from": f, "copied_from_commit": fc, "coverage_commit": cc[0] if len(cc) == 1 else None}
+                         for n, c, f, fc, cc in rows]}
     if as_json:
         click.echo(_json.dumps(info, indent=2))
         return
     click.echo(f"{name}: " + ("no expiry" if ttl < 0 else f"expires in {ttl}s"))
     for p in info["projects"]:
         click.echo(f"  {p['name']} at {p['commit']}" + (f", copied from {p['copied_from']} at {p['copied_from_commit']}"
-                                                         if p["copied_from"] else ""))
+                                                         if p["copied_from"] else "")
+                   + (f", coverage of {p['coverage_commit']}" if p["coverage_commit"] else ""))
 
 
 @cli.command("list")
@@ -2355,6 +2453,7 @@ def quickstart(path: str | None, db_path: str | None, graph_name: str, project_n
     click.echo(f"Embedded FalkorDB (serverless) at {db_file}")
 
     writer = GraphWriter(client.select_graph(graph_name))
+    deep = "inline" if deep == "async" else deep
     try:
         # Surface a failed `--deep background` pass too (warn only -- quickstart goes on to serve the
         # graph rather than exit non-zero like the ingest/sync commands do). See #857.
@@ -2363,15 +2462,23 @@ def quickstart(path: str | None, db_path: str | None, graph_name: str, project_n
                 writer, str(root), project_name=project_name,
                 # Serverless/embedded DB lives in THIS process -- a detached daemon (deep=async /
                 # background embed) couldn't reach it, so deepen AND embed inline here rather than
-                # enqueuing a job that would find nothing.
-                deep=("inline" if deep == "async" else deep),
-                embed="inline",
+                # enqueuing a job that would find nothing. The vector pass is deferred to the thread
+                # below, so the viewer opens on the built graph without waiting for it.
+                deep=deep,
+                embed="inline", defer_embed=True,
                 include_dirs=include_dirs, exclude_dirs=exclude_dirs,
                 include_suffixes=include_suffixes, exclude_suffixes=exclude_suffixes,
             )
     except ValueError as e:  # nothing ingestable / bad path -> clean CLI error
         raise click.ClickException(str(e)) from e
     _echo_ingest_report(report, background_failures=bg["failed"])
+
+    # Embed on a thread of this process (the only one that can reach the embedded DB) while the
+    # viewer serves. Until the vector index exists, the viewer's semantic search returns keyword
+    # matches only. Stopping the viewer stops the pass; the next run embeds what is left.
+    import threading
+    threading.Thread(target=ingest.embed_after_ingest, args=(writer, deep, "inline"),
+                     name="quickstart-embed", daemon=True).start()
 
     url = f"http://{host}:{port}"
     click.echo(f"Serving graph viewer on {url}  (graph: {graph_name})")

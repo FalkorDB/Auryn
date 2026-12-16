@@ -13,13 +13,17 @@ detected from build files:
     each test runs alone (`-test.run '^Name$'`), in parallel;
   * cargo -- a `Cargo.toml` that is not part of an enclosing workspace: test binaries are built
     once with `-C instrument-coverage` (in their own target folder), each test runs alone
-    (`--exact`), and its profile is exported as LCOV.
+    (`--exact`), and its profile is exported as LCOV;
+  * jest / vitest -- a `package.json` that depends on Jest or Vitest (or a `jest.config.*` /
+    `vitest.config.*` beside one), not inside another one's folder. A test is a test file, by its
+    path: Jest runs the suite once and a reporter takes each file's coverage; Vitest runs each file
+    alone. The project's own binary runs (`node_modules/.bin`), so install the dependencies first.
 
 `.auryn/tests.toml`, when present, lists the runners instead (detection is off):
 
     [[runner]]
     name = "flow"            # any name
-    kind = "command"         # pytest | go | cargo | command
+    kind = "command"         # pytest | go | cargo | jest | vitest | command
     root = "tests/flow"      # folder it runs in, from the repository root
     list = "python -m RLTest --list"           # prints one test id per line (command only)
     run = "./run_one.sh {id} {coverage_out}"   # runs one test, writes its coverage file
@@ -28,8 +32,8 @@ detected from build files:
     timeout = 600            # seconds per test
     env = { FOO = "1" }
 
-`kind = "pytest" | "go" | "cargo"` entries take `root`, `jobs`, `timeout`, `env`, and `command`
-to replace the tool (`"uv run python"`, `"cargo +1.85"`).
+`kind = "pytest" | "go" | "cargo" | "jest" | "vitest"` entries take `root`, `jobs`, `timeout`,
+`env`, and `command` to replace the tool (`"uv run python"`, `"cargo +1.85"`, `"npx jest"`).
 """
 
 from __future__ import annotations
@@ -61,7 +65,7 @@ _SKIP_DIRS = {".git", "node_modules", "target", "vendor", ".venv", "venv", "__py
 @dataclass
 class Runner:
     name: str
-    kind: str                       # pytest | go | cargo | command
+    kind: str                       # pytest | go | cargo | jest | vitest | command
     root: str                       # repository-relative folder ("" for the root)
     command: str | None = None      # replaces the tool: python / go / cargo
     list: str | None = None         # command runners: prints the test ids
@@ -87,6 +91,7 @@ class Collected:
     errors: list[str] = field(default_factory=list)   # what went wrong, per runner
     commands: list[str] = field(default_factory=list)  # what ran (or, dry, would run)
     everywhere: dict[str, set[int]] = field(default_factory=dict)  # {path: lines} every test depends on
+    skipped: list[str] = field(default_factory=list)  # listed but not run (removed meanwhile): coverage partial
 
 
 def _tail(text: str, lines: int = 25) -> str:
@@ -109,7 +114,7 @@ def runners(repo_root: str) -> list[Runner]:
         out = []
         for i, r in enumerate(data.get("runner", [])):
             kind = r.get("kind", "command")
-            if kind not in ("pytest", "go", "cargo", "command"):
+            if kind not in ("pytest", "go", "cargo", "jest", "vitest", "command"):
                 raise ValueError(f"{CONFIG}: runner {i}: unknown kind {kind!r}")
             if kind == "command" and not (r.get("list") and r.get("run")):
                 raise ValueError(f"{CONFIG}: runner {i}: a command runner needs `list` and `run`")
@@ -160,6 +165,7 @@ def detect(repo_root: str) -> list[Runner]:
     found: list[Runner] = []
     py_roots: list[str] = []
     cargo_roots: list[str] = []
+    js_roots: list[str] = []
     for rel, files in _walk(repo_root):
         here = os.path.join(repo_root, rel)
         under = lambda roots: any(rel == r or rel.startswith(r + "/") or r == "" for r in roots)  # noqa: E731
@@ -169,12 +175,34 @@ def detect(repo_root: str) -> list[Runner]:
             found.append(Runner(name="pytest" + (f":{rel}" if rel else ""), kind="pytest", root=rel, why=why))
         if "go.mod" in files:
             found.append(Runner(name="go" + (f":{rel}" if rel else ""), kind="go", root=rel, why="go.mod"))
+        js = _js_runner(here, files) if "package.json" in files and not under(js_roots) else None
+        if js:
+            js_roots.append(rel)
+            found.append(Runner(name=js[0] + (f":{rel}" if rel else ""), kind=js[0], root=rel, why=js[1]))
         if "Cargo.toml" in files and not under(cargo_roots):
             cargo_roots.append(rel)
             found.append(Runner(name="cargo" + (f":{rel}" if rel else ""), kind="cargo", root=rel,
                                 why="Cargo.toml" + (" (workspace)" if "[workspace]" in _read(
                                     os.path.join(here, "Cargo.toml")) else "")))
     return found
+
+
+def _js_runner(dirpath: str, files: set[str]) -> tuple[str, str] | None:
+    """("vitest" | "jest", why) for a package.json folder whose tests one of them runs."""
+    try:
+        pkg = json.loads(_read(os.path.join(dirpath, "package.json")) or "{}")
+    except ValueError:
+        return None
+    deps = {**(pkg.get("dependencies") or {}), **(pkg.get("devDependencies") or {})} if isinstance(pkg, dict) else {}
+    for kind in ("vitest", "jest"):
+        conf = sorted(f for f in files if re.fullmatch(rf"{kind}\.config\.[cm]?[jt]s|{kind}\.config\.json", f))
+        if kind in deps:
+            return kind, f"package.json depends on {kind}"
+        if conf:
+            return kind, conf[0]
+        if kind == "jest" and isinstance(pkg, dict) and "jest" in pkg:
+            return kind, "package.json has a jest section"
+    return None
 
 
 # -- running -----------------------------------------------------------------------------------
@@ -376,7 +404,8 @@ def _collect(repo_root, only, dry_run, jobs, log, tests) -> Collected:
         log(f"{r.describe()}")
         start = len(out.commands)
         try:
-            {"pytest": _pytest, "go": _go, "cargo": _cargo, "command": _command}[r.kind](repo_root, r, out, dry_run, log)
+            {"pytest": _pytest, "go": _go, "cargo": _cargo, "jest": _jest, "vitest": _vitest,
+             "command": _command}[r.kind](repo_root, r, out, dry_run, log)
         except (OSError, subprocess.SubprocessError, ValueError) as e:
             out.errors.append(f"{r.name}: {e}")
         if dry_run:
@@ -969,6 +998,201 @@ def _cargo(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
 
 
 # command: the repository says how to list its tests and run one
+def _node_bin(repo_root: str, cwd: str, name: str, r: Runner) -> list[str]:
+    """The project's own `name` (node_modules/.bin, in its folder or one above, up to the repository's
+    root: a workspace hoists it), else `npx --no-install name`."""
+    if r.command:
+        return shlex.split(r.command)
+    d = cwd
+    while True:
+        b = os.path.join(d, "node_modules", ".bin", name)
+        if os.path.exists(b):
+            return [b]
+        if os.path.samefile(d, repo_root) or os.path.dirname(d) == d:
+            return ["npx", "--no-install", name]
+        d = os.path.dirname(d)
+
+
+# A Jest reporter: each test file's own coverage (Jest keeps it per file, in its result) and whether
+# any of its tests failed, one JSON file per test file in $AURYN_JEST_DIR.
+_JEST_REPORTER = """\
+const fs = require('fs'), path = require('path');
+class AurynReporter {
+  constructor() { this.dir = process.env.AURYN_JEST_DIR; this.n = 0; }
+  onTestResult(test, r) {
+    fs.writeFileSync(path.join(this.dir, `${this.n++}.json`), JSON.stringify({
+      test: r.testFilePath, failed: !!(r.numFailingTests || r.testExecError), coverage: r.coverage || {}}));
+  }
+}
+module.exports = AurynReporter;
+"""
+
+
+def _js_tests(paths: list[str], repo_root: str, cwd: str) -> list[str]:
+    """Test files a runner listed (absolute, or relative to its folder) -> repository-relative paths."""
+    out = []
+    for p in paths:
+        full = os.path.realpath(p if os.path.isabs(p) else os.path.join(cwd, p))
+        rel = os.path.relpath(full, os.path.realpath(repo_root)).replace(os.sep, "/")
+        if not rel.startswith("../"):
+            out.append(rel)
+    return out
+
+
+def _jest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
+    cwd = os.path.join(repo_root, r.root)
+    jest = _node_bin(repo_root, cwd, "jest", r)
+    listing = jest + ["--listTests"]
+    with tempfile.TemporaryDirectory(prefix="auryn-cov-") as tmp:
+        reporter, results = os.path.join(tmp, "auryn-reporter.js"), os.path.join(tmp, "results")
+        # the babel provider: per-file coverage is in each result (V8's is merged at the end only);
+        # the json report goes to our folder, leaving the project's coverage folder alone
+        run = jest + ["--ci", "--coverage", "--coverageProvider=babel", "--coverageReporters=json",
+                      f"--coverageDirectory={os.path.join(tmp, 'all')}", "--reporters=default",
+                      f"--reporters={reporter}",
+                     "--coverageThreshold={}"] + ([f"--maxWorkers={r.jobs}"] if r.jobs else [])
+        out.commands += [shlex.join(listing), shlex.join(run)]
+        if dry:
+            return
+        env = _env(r, {"AURYN_JEST_DIR": results, "CI": "true"})
+        lst = _sh(listing, cwd, env, r.timeout)
+        if lst.returncode != 0:
+            raise ValueError(f"jest --listTests exited with code {lst.returncode}: {_tail(lst.stderr or lst.stdout)}")
+        ids = _js_tests([ln.strip() for ln in lst.stdout.splitlines() if ln.strip().startswith(("/", "."))
+                         or os.path.isabs(ln.strip())], repo_root, cwd)
+        out.listed += ids
+        if r.subset:
+            ids = [i for i in ids if r.want(i)]
+            if not ids:
+                log("  none of the tests asked for is listed here")
+                return
+            run += ["--runTestsByPath"] + [os.path.relpath(os.path.join(repo_root, i), cwd) for i in ids]
+        log(f"  {len(ids)} test files {'to run' if r.subset else 'listed'}; running them once, each file's "
+            f"coverage apart")
+        with open(reporter, "w") as fh:
+            fh.write(_JEST_REPORTER)
+        os.makedirs(results)
+        res = _sh(run, cwd, env, None)
+        paths = test_impact._RepoPaths(repo_root)
+        got: dict[str, dict] = {}  # a file `projects` runs twice: both runs' lines, failed if either did
+        for f in os.listdir(results):
+            with open(os.path.join(results, f)) as fh:
+                d = json.load(fh)
+            rid = next(iter(_js_tests([d["test"]], repo_root, cwd)), None)
+            if rid is None:  # a test file outside the repository (a `roots` entry): not ours to record
+                continue
+            lines = test_impact.istanbul_lines(d["coverage"], paths)
+            if rid in got:
+                for p, ls in lines.items():
+                    got[rid]["lines"].setdefault(p, set()).update(ls)
+                got[rid]["failed"] = got[rid]["failed"] or d["failed"]
+            else:
+                got[rid] = {"lines": lines, "failed": d["failed"]}
+        if ids and not got:  # jest ran no test file: a configuration error, not "no coverage"
+            raise ValueError(f"jest exited with code {res.returncode} and ran none of the {len(ids)} test files "
+                             f"it listed: {_tail(res.stderr or res.stdout)}")
+        missing = [i for i in ids if i not in got]
+        if missing:
+            raise ValueError(f"jest reported no outcome for {len(missing)} of the {len(ids)} test files it listed "
+                             f"(e.g. {missing[0]}; --bail in the configuration?): {_tail(res.stderr or res.stdout)}")
+        failed = 0
+        for rid in ids:
+            out.coverage[rid] = got[rid]["lines"]
+            if got[rid]["failed"]:
+                out.failed.append(rid)
+                failed += 1
+        if res.returncode != 0 and not failed:  # e.g. a globalTeardown that threw: the run failed
+            raise ValueError(f"jest exited with code {res.returncode} though every test file passed: "
+                             f"{_tail(res.stderr or res.stdout)}")
+        _check_runs(r, len(ids), failed, out)
+
+
+def _vitest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
+    cwd = os.path.join(repo_root, r.root)
+    vitest = _node_bin(repo_root, cwd, "vitest", r)
+    listing = vitest + ["list", "--filesOnly", "--json"]
+    def run_cmd(path, dest):
+        # each file alone (its own coverage), with the coverage provider the project configures. Vitest
+        # matches a file by prefix: `a.test.ts` also runs `a.test.tsx`. Each file's outcome comes from
+        # the JSON report, by file; such a pair's coverage stays combined (more selected, never less).
+        return vitest + ["run", path, "--coverage.enabled=true", "--coverage.reporter=json",
+                         f"--coverage.reportsDirectory={dest}", "--coverage.reportOnFailure=true",
+                         # the suite's thresholds don't hold for one file: they'd fail a passing run
+                         "--coverage.thresholds.lines=0", "--coverage.thresholds.functions=0",
+                         "--coverage.thresholds.branches=0", "--coverage.thresholds.statements=0",
+                         "--coverage.thresholds.perFile=false",
+                         "--reporter=dot", "--reporter=json", f"--outputFile.json={os.path.join(dest, 'results.json')}"]
+    out.commands += [shlex.join(listing), shlex.join(run_cmd("<test file>", "<tmp>/<n>"))]
+    if dry:
+        return
+    env = _env(r, {"CI": "true"})
+    lst = _sh(listing, cwd, env, r.timeout)
+    if lst.returncode != 0:  # what it printed may be part of the list
+        raise ValueError(f"vitest list exited with code {lst.returncode}: {_tail(lst.stderr or lst.stdout)}")
+    text = lst.stdout[lst.stdout.find("["):] if "[" in lst.stdout else ""
+    try:
+        listed = [e["file"] for e in json.loads(text)]
+    except (ValueError, KeyError, TypeError):
+        raise ValueError(f"vitest list exited with code {lst.returncode}, no JSON list (Vitest 2.1+ needed): "
+                         f"{_tail(lst.stderr or lst.stdout)}") from None
+    ids = list(dict.fromkeys(_js_tests(listed, repo_root, cwd)))
+    out.listed += ids
+    ids = [i for i in ids if r.want(i)]
+    log(f"  {len(ids)} test files {'to run' if r.subset else 'listed'}; running each alone, "
+        f"{r.jobs or os.cpu_count()} at a time")
+    paths = test_impact._RepoPaths(repo_root)
+    with tempfile.TemporaryDirectory(prefix="auryn-cov-") as tmp:
+        def one(k_id):
+            k, rid = k_id
+            dest = os.path.join(tmp, str(k))
+            if not os.path.exists(os.path.join(repo_root, rid)):  # removed since the listing
+                return rid, None, True, "gone"
+            try:
+                res = _sh(run_cmd(os.path.join(repo_root, rid), dest), cwd, env, r.timeout)
+            except subprocess.TimeoutExpired:
+                return rid, {}, False, ""
+            ok = res.returncode == 0
+            with contextlib.suppress(OSError, ValueError):  # this file's own outcome, when reported
+                with open(os.path.join(dest, "results.json")) as fh:
+                    results = json.load(fh).get("testResults", [])
+                me = os.path.realpath(os.path.join(repo_root, rid))
+                mine = [t for t in results if os.path.realpath(t.get("name", "")) == me]
+                others_failed = any(t.get("status") != "passed" for t in results if t not in mine)
+                # a non-zero exit no other file's failure explains (an unhandled error reported after
+                # the tests) is this file's
+                if mine and (res.returncode == 0 or others_failed):
+                    ok = all(t.get("status") == "passed" for t in mine)
+                elif not mine and results:  # a prefix sibling ran instead: neither outcome nor coverage is its
+                    return rid, None, True, "gone"
+            f = os.path.join(dest, "coverage-final.json")
+            if not os.path.exists(f):
+                return rid, None if ok else {}, ok, res.stdout + res.stderr
+            with open(f) as fh:
+                return rid, test_impact.istanbul_lines(json.load(fh), paths), ok, ""
+
+        failed, missing, why = 0, [], ""
+        for rid, cov, ok, text in _parallel(one, list(enumerate(ids)), r.jobs, log, what="test files"):
+            if text == "gone":
+                log(f"  {rid}: not run (removed, or a prefix sibling ran); its coverage is left as it was")
+                out.skipped.append(rid)
+                continue
+            if cov is None:
+                missing.append(rid)
+            else:
+                out.coverage[rid] = cov
+            if not ok:
+                out.failed.append(rid)
+                failed += 1
+                why = why or text
+    if missing:
+        out.errors.append(f"{r.name}: {len(missing)} test files passed but wrote no coverage (e.g. {missing[0]})")
+    m = re.search(r"@vitest/coverage-(v8|istanbul)", why) if ids and failed == len(ids) else None
+    if m or (ids and failed == len(ids) and "Cannot find dependency" in why):
+        pkg = m.group(0) if m else "@vitest/coverage-v8"
+        out.errors.append(f"{r.name}: the coverage provider is not installed (npm i -D {pkg}):{_tail(why)}")
+    _check_runs(r, len(ids), failed, out)
+
+
 def _command(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
     cwd = os.path.join(repo_root, r.root)
     out.commands += [r.list, r.run]
