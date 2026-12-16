@@ -256,10 +256,12 @@ def _failing(repo: pathlib.Path) -> list[str]:
         if res.returncode != 0 and not failed:
             raise RuntimeError(f"go test failed without a failing test (a build error?):\n{res.stderr[-2000:]}")
         return sorted(failed)
-    res = subprocess.run([shutil.which("python") or sys.executable, "-m", "pytest", "-q", "-rf",
+    res = subprocess.run([shutil.which("python") or sys.executable, "-m", "pytest", "-q", "-rfE",
                           "-p", "no:cacheprovider", "--no-header"], cwd=repo, env=env, capture_output=True, text=True,
                          check=False)
-    failed = sorted(set(re.findall(r"^FAILED (\S+)", res.stdout, re.MULTILINE)))
+    # Failures and errors both: a test that errors in fixture setup or teardown fails too. A collection
+    # error names a file, not a test, and pytest exits 2 for it -- that raises below.
+    failed = sorted(set(re.findall(r"^(?:FAILED|ERROR) (\S+::\S+)", res.stdout, re.MULTILINE)))
     if res.returncode not in (0, 1) or (res.returncode == 1 and not failed):
         raise RuntimeError(f"pytest exited {res.returncode} without a failing test:\n{res.stdout[-2000:]}")
     return failed

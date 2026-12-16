@@ -253,8 +253,10 @@ def main(argv: list[str] | None = None) -> int:
         args.summary.write_text(text)
     if args.history:
         args.history.write_text(json.dumps(history(head), indent=2))
-    # A broken invariant fails even with no baseline, and the label doesn't accept it.
-    failed = any(r.status == "broken" for r in rows) or (
+    # A broken invariant fails even with no baseline, and the label doesn't accept it -- nor a lost one:
+    # an invariant the base measured and the PR didn't must not slip through as a mere regression.
+    failed = any(r.status == "broken" or (r.status == "missing" and METRICS[r.metric].invariant)
+                 for r in rows) or (
         base is not None and not args.accept and any(r.status in FAILING for r in rows))
     return 1 if failed else 0
 

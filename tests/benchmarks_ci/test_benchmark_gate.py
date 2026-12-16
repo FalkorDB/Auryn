@@ -242,6 +242,10 @@ def test_tests_run_and_selected_gate_on_any_growth_and_a_miss_is_never_accepted(
     args = ["--base", str(tmp_path / "b.json"), "--head", str(tmp_path / "h.json")]
     assert compare.main([*args, "--accept"]) == 1
     assert compare.main(["--head", str(tmp_path / "h.json")]) == 1  # no baseline: still fails
+    del head["stages"]["tia_select"]["tests_missed"]  # lost on the PR: the label can't accept that either
+    (tmp_path / "h.json").write_text(json.dumps(head))
+    assert compare.main([*args, "--accept"]) == 1
+    head["stages"]["tia_select"]["tests_missed"] = 1
     rows = compare.compare(base, head)
     text = compare.render(rows, base_ok=True, accepted=True, changed=[], head_env={"instructions": True},
                           head_scenarios={"bug": {"selected": 0, "failing": 1, "missed": ["t.py::test_x"]}})
@@ -267,3 +271,23 @@ def test_instructions_are_not_compared_across_valgrind_versions(tmp_path):
     (tmp_path / "b.json").write_text(json.dumps(base))
     (tmp_path / "h.json").write_text(json.dumps(head))
     assert compare.main(["--base", str(tmp_path / "b.json"), "--head", str(tmp_path / "h.json")]) == 0
+
+
+def test_a_test_erroring_in_a_fixture_counts_as_failing(tmp_path):
+    spec = importlib.util.spec_from_file_location("bench_tia", ROOT / "benchmarks" / "ci" / "tia.py")
+    tia = importlib.util.module_from_spec(spec)
+    sys.path.insert(0, str(ROOT / "benchmarks" / "ci"))
+    try:
+        spec.loader.exec_module(tia)
+    finally:
+        sys.path.pop(0)
+    (tmp_path / "pytest.ini").write_text("[pytest]\n")
+    (tmp_path / "test_x.py").write_text(
+        "import pytest\n\n"
+        "@pytest.fixture\ndef broken():\n    raise RuntimeError('setup')\n\n"
+        "@pytest.fixture\ndef broken_after():\n    yield\n    raise RuntimeError('teardown')\n\n"
+        "def test_ok():\n    pass\n\n"
+        "def test_fails():\n    assert False\n\n"
+        "def test_setup(broken):\n    pass\n\n"
+        "def test_teardown(broken_after):\n    pass\n")
+    assert tia._failing(tmp_path) == ["test_x.py::test_fails", "test_x.py::test_setup", "test_x.py::test_teardown"]
