@@ -1,6 +1,6 @@
 """A question that names several symbols ("providing.Exchange NotifyNewBlocks and where Provide is called;
 NewPinnedProvider; mfs NewRoot") gets an answer for each of them (up to three), in the question's order;
-past three, a note names the rest. It used to answer the first name only."""
+past three, each of the rest gets one line saying where it is. It used to answer the first name only."""
 
 from __future__ import annotations
 
@@ -40,7 +40,9 @@ def test_past_three_symbols_a_note_names_the_rest(graph, monkeypatch):
     monkeypatch.setattr(ask_mod, "MORE_NAMES", 1)
     answer = ask_mod.ask(graph, "NotifyNewBlocks, Provide and NewRoot")
     assert "\n\nProvide" in answer and "\n\nNewRoot" not in answer
-    assert answer.splitlines()[-1].endswith("other calls (several can run at the same time): NewRoot"), answer
+    # past the cut each name still gets where it is, in one line
+    tail = answer.split("also named in the question")[1]
+    assert "\n  NewRoot: NewRoot  Function" in tail, answer
 
 
 def test_a_question_about_one_symbol_has_one_answer(graph):

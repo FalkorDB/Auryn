@@ -655,9 +655,14 @@ def ask(graph, query: str, budget: int | None = None) -> str:
         text += "\n\n" + (_answer_for(graph, _symbol_plan(q, plan.cands, hit, name), each) if hit is not None
                           else amb)
     if rest:
-        text += (f"\nnote: this answer covers {', '.join([named] + [n for n, _, _ in shown])}; "
-                 f"ask about the rest in other calls (several can run at the same time): "
-                 f"{', '.join(n for n, _, _ in rest)}")
+        text += ("\n\nalso named in the question (where each is; ask about one for its callers or uses, "
+                 "several calls can run at the same time):")
+        for name, hit, amb in rest:
+            if hit is not None:
+                text += f"\n  {name}: {hit.qualified}  {hit.label}  {hit.location() if hit.path else '(no file)'}"
+            else:
+                lines = amb.splitlines()
+                text += f"\n  {name}: " + lines[0].split(";")[0] + "".join(f"\n    {ln.strip()}" for ln in lines[1:4])
     return text
 
 
@@ -679,19 +684,52 @@ def _other_names(graph, q: str, named: str, sym: cx.Hit) -> list[tuple[str, cx.H
     the list."""
     out: list = []
     seen = {sym.id}
+    pools: dict[str, tuple] = {}
     for c in _named(q):
         if c == named or c in named.split(".") or named in c.split("."):
             continue
         try:
-            hit, amb = cx.resolve(graph, c, prefer_callable=True)
+            pool, total = cx.resolve_hits(graph, c, prefer_callable=True)
         except cx.SymbolNotFound:
             continue
+        if len(pool) == 1 and not gq.lookup_truncated(total):
+            hit, amb = pool[0], None
+        else:
+            hit, amb = None, cx.ambiguous_text(c, pool, total=total)
+            pools[c] = (pool, total)
         if hit is not None:
             if hit.id in seen:
                 continue
             seen.add(hit.id)
         out.append((c, hit, amb))
+    # An ambiguous name the rest of the question settles: the one candidate in the file of a symbol
+    # already answered ("providing.Exchange NotifyNewBlocks"), or overloads of one name.
+    anchors = [sym] + [h for _, h, _ in out if h is not None]
+    for k, (c, hit, _amb) in enumerate(out):
+        if hit is None and c in pools:
+            pick = _settle(pools[c][0], anchors, pools[c][1])
+            if pick is not None and pick.id not in seen:
+                seen.add(pick.id)
+                out[k] = (c, pick, None)
     return out
+
+
+def _settle(pool: list[cx.Hit], anchors: list[cx.Hit], total: int | None = None) -> cx.Hit | None:
+    """The one candidate of an ambiguous name that the question settles, or None: overloads of one
+    function (ids equal up to the signature; the first is answered), else the one candidate that
+    sits in the file of a symbol the question names unambiguously. Never when the lookup set other
+    symbols of the name aside: a non-callable of the same name may be the one meant (a config field
+    `Announce`, say, next to an interface method and its mock)."""
+    if total is not None and total > len(pool):
+        return None
+    live = [h for h in pool if not h.test and not h.external] or pool
+    if len(live) == 1:
+        return live[0]
+    if len({h.id.split("(", 1)[0] for h in live}) == 1:
+        return min(live, key=lambda h: h.line or 0)
+    files = {a.path for a in anchors if a.path}
+    near = [h for h in live if h.path in files]
+    return near[0] if len(near) == 1 else None
 
 
 def _tier(c: str, q: str) -> int:
@@ -724,6 +762,9 @@ def _better_named(graph, q: str, found: tuple[cx.Hit, str] | None, budget: int |
             except cx.SymbolNotFound:
                 continue
             if len(pool) > 1 or gq.lookup_truncated(total):
+                pick = _settle(pool, [], total) if not gq.lookup_truncated(total) else None
+                if pick is not None:
+                    return _answer_for(graph, _symbol_plan(q, _candidates(q), pick, c), budget)
                 return cx.ambiguous_text(c, pool, total=total)
         if tier == 3:
             missing = [c for c in group if _not_a_symbol(graph, c)]
@@ -787,14 +828,35 @@ def _answer_for(graph, plan: Plan, budget: int | None) -> str:
     callers". An interface, trait or protocol keeps the call answer: what implements it is a
     type-hierarchy question."""
     sym = plan.sym
-    used = sym.label not in gq.CALLABLE_LABELS and sym.label not in _ABSTRACT_LABELS
-    if plan.kind == "callers" and used:
-        text = uses_answer(graph, sym, budget)
-        if text:
-            return text
-    if plan.kind == "neighbourhood" and used:
-        return uses_answer(graph, sym, budget) or answer(graph, plan, budget)
+    callable_ = sym.label in gq.CALLABLE_LABELS
+    abstract = sym.label in _ABSTRACT_LABELS
+    if plan.kind == "callers":
+        if not callable_ and not abstract:
+            text = uses_answer(graph, sym, budget)
+            if text:
+                return text
+        return _with_uses(graph, sym, answer(graph, plan, budget), budget)
+    if plan.kind == "neighbourhood" and not abstract:
+        if not callable_:
+            return uses_answer(graph, sym, budget) or answer(graph, plan, budget)
+        return _with_uses(graph, sym, answer(graph, plan, budget), budget)
     return answer(graph, plan, budget)
+
+
+_NO_CALLERS = re.compile(r"^no callers(?: in the graph)?(?: \(.*\))?$", re.M)
+
+
+def _with_uses(graph, sym: cx.Hit, text: str, budget: int | None) -> str:
+    """A function no call edge reaches may still be used: passed as a callback, or called through a
+    static or dynamic form the graph does not resolve (`Context.gitContext()`). Then the code that
+    names it follows."""
+    if not _NO_CALLERS.search(text):
+        return text
+    uses = uses_answer(graph, sym, budget, head=False)
+    if not uses:
+        return text
+    return (text + "\nno call edge reaches it, but code names it (a call the graph did not resolve, "
+            "or a reference):\n" + uses)
 
 
 # -- answers ------------------------------------------------------------------------------------
@@ -834,11 +896,12 @@ def _qualifier(sym: cx.Hit) -> str | None:
     return parts[-2] if len(parts) >= 2 and parts[-2] != parts[-1] else None
 
 
-def uses_answer(graph, sym: cx.Hit, budget: int | None) -> str | None:
+def uses_answer(graph, sym: cx.Hit, budget: int | None, *, head: bool = True) -> str | None:
     """Where a type, enum, constant or field is used: the functions whose code mentions it, with the
     lines. Uses of these are not calls, so a callers answer said "no callers" for an enum used in
     hundreds of places. It is a text match on the name, so a same-named symbol elsewhere can show
-    up; the answer says so. None when no function mentions it."""
+    up; the answer says so. None when no function mentions it. `head`: open with the symbol's own
+    line (and doc line)."""
     name = re.split(r"[\\.:]", str(sym.props.get("name") or ""))[-1].lstrip("$")
     if len(name) < 2:
         return None
@@ -881,8 +944,11 @@ def uses_answer(graph, sym: cx.Hit, budget: int | None) -> str | None:
     for nid, nm, qn, path, start, src, is_fn in rows:
         if nid == sym.id:
             continue
+        # The symbol's own definition line (a method's declaration inside its type's body) is no use.
+        own = (sym.path, sym.line) if sym.path and sym.line else None
         lines = [(k, t) for k, t in enumerate((src or "").splitlines())
-                 if k > 0 and pat.search(t) and (is_fn or (path, (start or 1) + k) not in in_functions)]
+                 if k > 0 and pat.search(t) and (is_fn or (path, (start or 1) + k) not in in_functions)
+                 and (path, (start or 1) + k) != own]
         if lines:
             near = bool(home and path and path.rsplit("/", 1)[0] == home
                         and _project_name(nid) == _project_name(sym.id))
@@ -896,9 +962,10 @@ def uses_answer(graph, sym: cx.Hit, budget: int | None) -> str | None:
     tests = sum(1 for u in uses if u[0])
     sites = sum(len(u[5]) for u in uses)
     capped = " (at least)" if len(rows) >= _USES_SCAN else ""
-    head = [cx.center_line(sym)]
+    lead = head
+    head = [cx.center_line(sym)] if lead else []
     doc = str(sym.props.get("doc") or "").strip().splitlines()
-    if doc:
+    if doc and lead:
         head.append(f"doc: {doc[0][:160]}")
     how = "after `::`, `->` or `.`" if sym.label in _MEMBER_LABELS else "as a whole word"
     if qual:

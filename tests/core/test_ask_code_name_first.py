@@ -31,9 +31,18 @@ def _graph(graph) -> None:
 
 def test_an_ambiguous_code_name_beats_a_plain_word(graph):
     _graph(graph)
+    # two overloads of one name in one file: the first is answered, not the word "context"
     answer = ask_mod.ask(graph, "sync_to_async in a: where is it defined and how does it handle context")
-    assert answer.startswith("'sync_to_async' matches 2"), answer
+    assert answer.startswith("a.sync.sync_to_async  a/sync.py:10"), answer
     assert "F.context" not in answer
+
+
+def test_a_code_name_for_two_different_symbols_gets_its_candidates(graph):
+    _graph(graph)
+    graph.query("CREATE (:Entity:Function {id: 'python://b/module/b.func.sync_to_async()', name: 'sync_to_async', "
+                "qualified_name: 'b.sync_to_async', file_path: 'b/x.py', line_start: 3})")
+    answer = ask_mod.ask(graph, "sync_to_async: where is it defined and how does it handle context")
+    assert answer.startswith("'sync_to_async' matches 3"), answer
 
 
 def test_a_code_name_that_is_no_symbol_gets_the_code_that_mentions_it(graph):
