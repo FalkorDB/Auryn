@@ -677,7 +677,8 @@ def _near_question(graph, q: str) -> tuple[str, list[tuple[str, str]], list[str]
         near = _near_name(graph, c)
         if near:
             swaps.append((c, near))
-            q = re.sub(r"(?<![\w.])" + re.escape(c) + r"(?![\w])", near, q)
+            # put in as written: a PHP name's backslashes are no escapes
+            q = re.sub(r"(?<![\w.])" + re.escape(c) + r"(?![\w])", lambda _m, near=near: near, q)
         elif len(c) >= 4:
             missing.append(c)
     return q, swaps, missing

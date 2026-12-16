@@ -138,3 +138,11 @@ def test_a_doc_heading_is_no_nearest_name(graph):
     )
     answer = ask_mod.ask(graph, "who calls parseConfigFile")
     assert "nearest name" not in answer, answer
+
+
+def test_a_nearest_name_with_a_backslash_is_put_in_as_written(graph):
+    # a PHP name holds backslashes; swapped into the question, they are not read as escapes
+    graph.query("CREATE (:Entity:Namespace {id: $id, name: $name})",
+                {"id": "php://r/ns.Queue\\Worker", "name": "Queue\\Worker"})
+    answer = ask_mod.ask(graph, "how does App\\Queue work")
+    assert answer.startswith("no symbol is named App\\Queue; the nearest name in the graph is Queue\\Worker:"), answer
