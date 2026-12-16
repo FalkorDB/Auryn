@@ -176,6 +176,10 @@ def test_metrics_repeat_and_an_injected_regression_fails_the_gate(corpus, tmp_pa
     broken = _OVERSELECT.replace("sel = _real(*a, **kw)", "raise RuntimeError('an older Auryn')")
     base = _run(corpus, tmp_path, "base-broken", prelude=broken, BENCH_TIA_OPTIONAL="1")["stages"]
     assert "tia_select" not in base and "tia_collect" in base and "queries" in base
+    # ...and so does one that breaks after the stage ran: running the suite at a scenario's commit.
+    late = "import tia\ndef missed(self, result):\n    raise RuntimeError('go build failed')\ntia.Tia.missed = missed\n"
+    base = _run(corpus, tmp_path, "base-late", prelude=late, BENCH_TIA_OPTIONAL="1")["stages"]
+    assert "tia_select" not in base and "tia_collect" in base
 
 
 def _result(**stages):
