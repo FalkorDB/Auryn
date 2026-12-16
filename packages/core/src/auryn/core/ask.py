@@ -646,9 +646,10 @@ def ask(graph, query: str, budget: int | None = None) -> str:
     # an equal share of the budget: a note naming the others was seldom acted on, so an answer about
     # the first name alone left the agent to grep for the rest.
     each = (budget or cx.DEFAULT_BUDGET) // (1 + len(shown)) if shown else budget
-    text = answer(graph, plan, each)
+    text = _answer_for(graph, plan, each)
     for name, hit, amb in shown:
-        text += "\n\n" + (answer(graph, _symbol_plan(q, plan.cands, hit, name), each) if hit is not None else amb)
+        text += "\n\n" + (_answer_for(graph, _symbol_plan(q, plan.cands, hit, name), each) if hit is not None
+                          else amb)
     if rest:
         text += (f"\nnote: this answer covers {', '.join([named] + [n for n, _, _ in shown])}; "
                  f"ask about the rest in other calls (several can run at the same time): "
@@ -689,6 +690,22 @@ def _other_names(graph, q: str, named: str, sym: cx.Hit) -> list[tuple[str, cx.H
     return out
 
 
+def _answer_for(graph, plan: Plan, budget: int | None) -> str:
+    """The answer for a plan about one symbol. A type, enum, constant or field is used, not called,
+    so a callers question or a bare name gets where it is used (uses_answer) rather than "no
+    callers". An interface, trait or protocol keeps the call answer: what implements it is a
+    type-hierarchy question."""
+    sym = plan.sym
+    used = sym.label not in gq.CALLABLE_LABELS and sym.label not in _ABSTRACT_LABELS
+    if plan.kind == "callers" and used:
+        text = uses_answer(graph, sym, budget)
+        if text:
+            return text
+    if plan.kind == "neighbourhood" and used:
+        return uses_answer(graph, sym, budget) or answer(graph, plan, budget)
+    return answer(graph, plan, budget)
+
+
 # -- answers ------------------------------------------------------------------------------------
 
 
@@ -707,6 +724,113 @@ def neighbourhood(graph, sym: cx.Hit, budget: int | None) -> str:
         parts.append(cx.render([line], hits, budget=(total - 100) // 2,
                                narrow=f'{"who_calls" if noun == "callers" else "callees"}(...)'))
     return "\n".join(parts)
+
+
+# A member is used through its owner or an instance (`Packages::INERTIA`, `$this->roster`, `cfg.timeout`),
+# so its name only counts after an access operator; a type, enum or constant counts as a whole word.
+_MEMBER_LABELS = frozenset({"Property", "Field", "EnumMember", "Const", "Constant", "Variable", "Attribute"})
+# Containers are named in imports and paths, not used: their mentions say nothing about where they matter.
+_NO_USES_LABELS = frozenset({"Namespace", "Package", "Module", "File", "Project", "Crate", "Solution", "Folder"})
+_USES_SCAN = 800  # functions whose code holds the name, read at most
+_USES_SHOWN = 8   # functions listed
+_USES_LINES = 2   # lines shown per function
+
+
+def _qualifier(sym: cx.Hit) -> str | None:
+    """The owner or package name written before the symbol in code: `Packages` for
+    `Laravel\\Roster\\Enums\\Packages::INERTIA`-style members, `providing` for `providing.Exchange`."""
+    parts = [p for p in re.split(r"::|\\|\.|/", str(sym.qualified or "")) if p]
+    return parts[-2] if len(parts) >= 2 and parts[-2] != parts[-1] else None
+
+
+def uses_answer(graph, sym: cx.Hit, budget: int | None) -> str | None:
+    """Where a type, enum, constant or field is used: the functions whose code mentions it, with the
+    lines. Uses of these are not calls, so a callers answer said "no callers" for an enum used in
+    hundreds of places. It is a text match on the name, so a same-named symbol elsewhere can show
+    up; the answer says so. None when no function mentions it."""
+    name = re.split(r"[\\.:]", str(sym.props.get("name") or ""))[-1].lstrip("$")
+    if len(name) < 2:
+        return None
+    if sym.label in _MEMBER_LABELS:
+        pat = re.compile(r"(?:::|->|\?\.|\.)\s*\$?" + re.escape(name) + r"(?!\w)")
+    else:
+        pat = re.compile(r"(?<![\w$])" + re.escape(name) + r"(?!\w)")
+    if sym.label in _NO_USES_LABELS:
+        return None
+    # The defining file: the node's own file_path, else the File that DEFINES it or its owner (PHP
+    # methods carry no file_path), so the answer has a path and test code can be told apart.
+    rows = graph.ro_query(
+        "MATCH (n) WHERE (n:Function OR n:Method OR n:Class OR n:Struct OR n:Interface OR n:Trait "
+        "OR n:Enum OR n:Record OR n:Object) AND n.source CONTAINS $name "
+        "WITH n LIMIT $cap "
+        "OPTIONAL MATCH (f:File)-[:DEFINES]->(n) "
+        "OPTIONAL MATCH (o)-[:HAS_METHOD]->(n) "
+        "OPTIONAL MATCH (g:File)-[:DEFINES]->(o) "
+        "OPTIONAL MATCH (o)-[:DEFINED_IN]->(h:File) "
+        "OPTIONAL MATCH (n)-[:DEFINED_IN]->(i:File) "
+        "WITH n, collect(coalesce(n.file_path, f.path, g.path, h.path, i.path))[0] AS fp "
+        "RETURN n.id, n.name, n.qualified_name, fp, n.line_start, n.source, (n:Function OR n:Method)",
+        {"name": name, "cap": _USES_SCAN},
+        timeout=gq.DEFAULT_QUERY_TIMEOUT_MS,
+    ).result_set
+    # A use that names the owner or package (`providing.Exchange`, `Packages::INERTIA`) or sits in the
+    # symbol's own folder is surely this symbol; a bare name elsewhere may be another one. Sure ones first.
+    qual = _qualifier(sym)
+    qpat = re.compile(r"(?<![\w$])" + re.escape(qual) + r"\s*(?:::|->|\\|\.)\s*\$?" + re.escape(name) + r"(?!\w)") if qual else None
+    home = (sym.path or "").rsplit("/", 1)[0] if sym.path and "/" in sym.path else None
+    uses = []
+    # Type bodies are read too, for class-level code (`private $map = [... Packages::INERTIA]`); a line a
+    # function body also holds is counted once, with the function.
+    in_functions: set[tuple] = set()
+    for nid, nm, qn, path, start, src, is_fn in rows:
+        if is_fn:
+            for k, t in enumerate((src or "").splitlines()):
+                if k > 0 and pat.search(t):
+                    in_functions.add((path, (start or 1) + k))
+    for nid, nm, qn, path, start, src, is_fn in rows:
+        if nid == sym.id:
+            continue
+        lines = [(k, t) for k, t in enumerate((src or "").splitlines())
+                 if k > 0 and pat.search(t) and (is_fn or (path, (start or 1) + k) not in in_functions)]
+        if lines:
+            near = bool(home and path and path.rsplit("/", 1)[0] == home
+                        and _project_name(nid) == _project_name(sym.id))
+            sure = near or bool(qpat and any(qpat.search(t) for _, t in lines))
+            uses.append((gq.is_test(path, qn), not sure, nid, qn or nm, path, start or 1, lines))
+    if not uses:
+        return None
+    uses.sort(key=lambda u: (u[0], u[1], u[4] or "", u[5]))
+    sure_n = sum(1 for u in uses if not u[1])
+    uses = [(t, nid, label, path, start, lines) for t, _unsure, nid, label, path, start, lines in uses]
+    tests = sum(1 for u in uses if u[0])
+    sites = sum(len(u[5]) for u in uses)
+    capped = " (at least)" if len(rows) >= _USES_SCAN else ""
+    head = [cx.center_line(sym)]
+    doc = str(sym.props.get("doc") or "").strip().splitlines()
+    if doc:
+        head.append(f"doc: {doc[0][:160]}")
+    how = "after `::`, `->` or `.`" if sym.label in _MEMBER_LABELS else "as a whole word"
+    if qual:
+        sure = f"{sure_n} name {qual!r} with it or sit in its folder (listed first); "
+    elif home:
+        sure = f"{sure_n} sit in its folder (listed first); "
+    else:
+        sure = ""
+    head.append(f"used{capped} in {sites} line(s) of {len(uses)} function(s) or type(s), {tests} of them tests; "
+                f"{sure}the rest match the name {name!r} {how} and may be another symbol of that name:")
+    limit = cx.budget_chars(budget)
+    out, shown = head, 0
+    for _test, nid, label, path, start, lines in uses:
+        if shown >= _USES_SHOWN or sum(len(x) + 1 for x in out) > limit:
+            break
+        where = "/".join(p for p in (_project_name(nid), path) if p)
+        out.append(f"  {where}:{start}  {label}")
+        for k, t in lines[:_USES_LINES]:
+            out.append(f"      {start + k}: {t.strip()[:160]}")
+        shown += 1
+    if shown < len(uses):
+        out.append(f"  ... {len(uses) - shown} more function(s)")
+    return "\n".join(out)
 
 
 def endpoints_answer(graph, sym: cx.Hit, budget: int | None, max_depth: int = 8) -> str:
