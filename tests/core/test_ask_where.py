@@ -72,6 +72,24 @@ def test_a_where_question_that_names_a_function_is_unchanged(graph):
         assert "run" in answer, (q, answer)  # its callers
 
 
+def test_a_call_question_about_a_function_written_as_a_plain_word_keeps_its_callers(graph):
+    # `parse` is a plain word, not a code name, but the question asks for its callers
+    _graph(graph)
+    graph.query(
+        """
+        MATCH (s:Entity {name: 'splitList'})
+        CREATE (p:Entity:Function {id: 'ts://lib/module/src/parse.ts.func.parse()', name: 'parse',
+                                   file_path: 'src/parse.ts', line_start: 1, source: 'function parse(raw, opts) {}'}),
+               (s)-[:CALLS {resolution: 'resolved', lines: [32]}]->(p)
+        """
+    )
+    for q in ("which functions call parse", "where is parse called"):
+        answer = ask_mod.ask(graph, q)
+        assert "no function is named" not in answer, (q, answer)
+        assert answer.startswith("callers of"), (q, answer)
+        assert "Util.splitList" in answer, (q, answer)
+
+
 def test_a_where_question_no_code_mentions_falls_back(graph):
     _graph(graph)
     answer = ask_mod.ask(graph, "where are the zebras kept")

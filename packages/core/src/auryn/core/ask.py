@@ -714,8 +714,10 @@ def _graph_answer(graph, q: str, budget: int | None, missing: list[str]) -> str:
     if plan.kind == "ambiguous" and plan.tie is None:  # a type-hierarchy question's type: its candidate list
         return answer(graph, plan, budget)
     # A where/how question that names no symbol the graph has (only words, or code names it lacks):
-    # the code that mentions its words.
-    if plan.kind in _ONE_SYMBOL_KINDS and _WHERE.search(plan.query.lower()) and not [
+    # the code that mentions its words. A call question about a function it writes as a plain word
+    # ("which functions call save", "where is render called") keeps its callers, callees or impact.
+    traversal = plan.kind in _SYMBOL_KINDS - {"neighbourhood"} and plan.sym.label in gq.CALLABLE_LABELS
+    if plan.kind in _ONE_SYMBOL_KINDS and not traversal and _WHERE.search(plan.query.lower()) and not [
             c for c in _named(plan.query) if c not in missing and not _not_a_symbol(graph, c)]:
         text = where_answer(graph, plan.query, budget)
         if text:
