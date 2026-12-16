@@ -211,9 +211,11 @@ def _without_ids(query: str) -> str:
 
 def _cued(word: str, query: str, *, every: bool = False) -> bool:
     """True when the question writes `word` as a place: after "in/under/inside/within" (quoted or
-    not) or inside parentheses -- at any mention, or with `every`, at all of them."""
+    not) or inside parentheses that hold no list -- at any mention, or with `every`, at all of them."""
     query = _without_ids(query)
-    spans = [(m.start(), m.end()) for m in re.finditer(r"\([^)]*\)", query)]
+    # "(A, B, C)" lists subjects; "(oslo.utils)" or "(nova fileutils)" says where one is
+    spans = [(m.start(), m.end()) for m in re.finditer(r"\([^)]*\)", query)
+             if not re.search(r",|\b(?:and|or)\b", m.group(0))]
     hits = list(re.finditer(r"(?<![\w.])" + re.escape(word) + _WORD_END, query))
 
     def placed(m) -> bool:
@@ -315,7 +317,8 @@ def _resolve_first(graph, cands: list[str], n: int = 1, *, prefer_callable: bool
     A name in `stop_on` (one the question `ticked`) that is ambiguous ends the search before any
     weaker word is tried: the question is about that name. After a ticked code name that isn't in
     the graph (`Gson.toJson`), plain words are passed over: one later in the question ("object") is
-    not what it asks, while another code name (`delete_if_exists`) still is."""
+    not what it asks, while another code name (`delete_if_exists`) still is. The ambiguity is
+    (the text, its candidates, the lookup's total)."""
     cache: dict[str, tuple[list[cx.Hit], int] | None] = {}
 
     def lookup(c: str):
@@ -371,14 +374,14 @@ def _resolve_first(graph, cands: list[str], n: int = 1, *, prefer_callable: bool
         if hit is not None and accept is not None and not accept(hit, c):
             continue
         if hit is None and c in stop_on and not found:
-            return found, cx.ambiguous_text(c, pool, total=total)
+            return found, (c, pool, total)
         if hit is not None:
             if all(h.id != hit.id for h, _ in found):
                 found.append((hit, c))
             if len(found) >= n:
                 break
         elif ambiguous is None:
-            ambiguous = cx.ambiguous_text(c, pool, total=total)
+            ambiguous = (c, pool, total)
     return found, ambiguous
 
 
@@ -398,6 +401,7 @@ class Plan:
     depth: int = 1
     direction: str = "upstream"  # impact only
     text: str | None = None  # the candidate list of an ambiguous name
+    tie: tuple | None = field(default=None, repr=False, compare=False)  # ambiguous: (name, candidates, total)
     named: str | None = None  # the text in the question that named `sym`
     edge_types: tuple[str, ...] | None = None  # a path over these edges only (inheritance chains)
     labels: frozenset[str] | None = None  # most: the kinds of type ranked
@@ -440,7 +444,7 @@ def route(graph, query: str, *, explore: bool = False) -> Plan:
     found, ambiguous = _resolve_first(graph, cands, 1, query=q, skip_external=explore, stop_on=ticked)
     if not found:
         if ambiguous:
-            return Plan("ambiguous", q, cands, text=ambiguous)
+            return Plan("ambiguous", q, cands, text=cx.ambiguous_text(*ambiguous), tie=ambiguous)
         return Plan("none", q, cands)
     sym, named = found[0]
     return _symbol_plan(q, cands, sym, named)
@@ -641,12 +645,15 @@ def ask(graph, query: str, budget: int | None = None) -> str:
         better = _better_named(graph, plan.query, (plan.sym, plan.named) if plan.sym is not None else None, budget)
         if better:
             return better
+    if plan.kind == "ambiguous" and plan.tie is not None:
+        return _tie_with_follow(graph, plan.query, *plan.tie, budget)
     if plan.kind not in _SYMBOL_KINDS:
         return answer(graph, plan, budget)
     q, named = plan.query, plan.named
     others = _other_names(graph, q, named, plan.sym)
     shown, rest = others[:MORE_NAMES], others[MORE_NAMES:]
     answered = [plan.sym] + [h for _, h, _ in shown if h is not None]
+    answered += [h for _, h, tie in shown if h is None for h in tie[0]]
     follow = follow_words(graph, q, answered, [named] + [n for n, _, _ in others])
     if follow:  # the block's share comes out of the budget, so the whole answer stays bounded
         budget = max((budget or cx.DEFAULT_BUDGET) - len(follow) // cx.CHARS_PER_TOKEN, cx.MIN_BUDGET)
@@ -655,18 +662,18 @@ def ask(graph, query: str, budget: int | None = None) -> str:
     # the first name alone left the agent to grep for the rest.
     each = (budget or cx.DEFAULT_BUDGET) // (1 + len(shown)) if shown else budget
     text = _answer_for(graph, plan, each)
-    for name, hit, amb in shown:
+    for name, hit, tie in shown:
         text += "\n\n" + (_answer_for(graph, _symbol_plan(q, plan.cands, hit, name), each) if hit is not None
-                          else amb)
+                          else _tie_answer(graph, q, name, *tie, each))
     if rest:
         text += ("\n\nalso named in the question (where each is; ask about one for its callers or uses, "
                  "several calls can run at the same time):")
-        for name, hit, amb in rest:
+        for name, hit, tie in rest:
             if hit is not None:
                 text += f"\n  {name}: {hit.qualified}  {hit.label}  {hit.location() if hit.path else '(no file)'}"
             else:
-                lines = amb.splitlines()
-                text += f"\n  {name}: " + lines[0].split(";")[0] + "".join(f"\n    {ln.strip()}" for ln in lines[1:4])
+                text += f"\n  {name}: names {len(tie[1])} symbols" + "".join(
+                    f"\n    {h.qualified}  {h.label}  {h.location()}" for h in tie[1][:_TIE_SHOWN])
     if follow:
         text += "\n\n" + follow
     return text
@@ -679,15 +686,140 @@ _ONE_SYMBOL_KINDS = frozenset({"none", "ambiguous", "endpoints", "trace", "calle
 # ... and of those, the ones that answer about one symbol
 _SYMBOL_KINDS = _ONE_SYMBOL_KINDS - {"none", "ambiguous"}
 
+# -- a name several symbols share ---------------------------------------------------------------
+
+_TIE_SHOWN = 3    # candidates answered when the question does not tell them apart
+_TIE_LISTED = 8   # other candidates named with their place
+# Members a lookup sets aside for callables: a field of the same name may be the one meant.
+_TIE_MEMBER_LABELS = ("Field", "Property", "Const", "Constant", "Variable", "EnumMember")
+_MEMBER_EDGES = "HAS_METHOD|HAS_FIELD|HAS_PROPERTY|HAS_CONST|HAS_FUNCTION"
+
+
+def _tie_pool(graph, c: str, pool: list, total: int) -> list:
+    """The candidates of a name several symbols share: the lookup's pool plus the fields, properties
+    and constants of the same name in any case (`maxSize` for `MaxSize`), which a lookup that prefers
+    callables sets aside. Tests and outside placeholders only when nothing else is left."""
+    bare = re.split(r"::|\\|\.|#", c)[-1]
+    where = " OR ".join(f"n:{lbl}" for lbl in _TIE_MEMBER_LABELS)
+    rows = graph.ro_query(
+        f"MATCH (n:Entity) WHERE toLower(n.name) = toLower($n) AND ({where}) RETURN n LIMIT 20",
+        {"n": bare}, timeout=gq.DEFAULT_QUERY_TIMEOUT_MS).result_set
+    seen = {h.id for h in pool}
+    merged = list(pool) + [h for h in cx.make_hits(graph, [(r[0], {}) for r in rows]) if h.id not in seen]
+    return [h for h in merged if not h.test and not h.external] or merged
+
+
+def _tie_scores(graph, cands: list, c: str, q: str) -> dict[str, int]:
+    """How strongly the rest of the question points at each candidate: one point per question word
+    that names its project or a whole segment of its path or qualified name (a folder, a package:
+    "server", "mfs"), two per other code name of the question that is its sibling (a member of the
+    same type or package, or a symbol of the same file: `AppendAnnounce` next to the field
+    `Announce`). Words that say where the callers are ("from nova") or describe the question
+    (`request`, `method`) don't count, and none counts when the question excludes or offers several
+    places ("excluding nova", "oslo.utils or nova")."""
+    own = _name_tokens(c) | {c.lower()}
+    words = [w for w in _candidates(q) if w != c and "://" not in w and len(w) >= 3
+             and w.lower() not in own and w.lower() not in _GRAMMAR and w.lower() not in _DOMAIN
+             and not _caller_place(w, q)]
+    # Like `_narrow`: an excluded or alternative place, or a place the question writes that places
+    # none of them ("(oslo utils)": `oslo` alone names nothing), leaves the choice open.
+    placed = {w for w in words if any(_places(w, h) for h in cands)}
+    if any(_negated(w, q) and (w in placed or _is_strong(w, q) or _cued(w, q)) for w in words) or any(
+            _cued(w, q) and w not in placed for w in words if w.lower() not in _FILLER):
+        return {h.id: 0 for h in cands}
+    scores = {h.id: sum(1 for w in words if _places(w, h) or w.lower() == _project_name(h.id).lower())
+              for h in cands}
+    # siblings: the other code names, not those that already count as a place of a candidate
+    named = set(_named(q))
+    bare = list(dict.fromkeys(re.split(r"::|\\|\.|#", w)[-1] for w in words
+                              if w in named and not any(_places(w, h) for h in cands)))
+    if not bare:
+        return scores
+    siblings = dict(graph.ro_query(
+        f"UNWIND $ids AS i MATCH (o)-[:{_MEMBER_EDGES}]->(n:Entity {{id: i}}) "
+        f"MATCH (o)-[:{_MEMBER_EDGES}]->(s) WHERE s.name IN $names AND s.id <> i "
+        "RETURN i, count(DISTINCT s.name)", {"ids": [h.id for h in cands], "names": bare},
+        timeout=gq.DEFAULT_QUERY_TIMEOUT_MS).result_set)
+    files: dict[str, set] = {}
+    for path, name in graph.ro_query(
+            "MATCH (s:Entity) WHERE s.name IN $names AND s.file_path IS NOT NULL AND NOT (s:Module OR s:Package "
+            "OR s:Namespace OR s:File OR s:Project) RETURN s.file_path, s.name",
+            {"names": bare}, timeout=gq.DEFAULT_QUERY_TIMEOUT_MS).result_set:
+        files.setdefault(path, set()).add(name)
+    for h in cands:
+        near = len(files.get(h.path or "", set()) - {h.props.get("name")})
+        scores[h.id] += 2 * max(int(siblings.get(h.id, 0)), near)
+    return scores
+
+
+def _break_tie(graph, c: str, pool: list, total: int, q: str, anchors: list) -> tuple[list, list]:
+    """(the candidates to answer, all candidates) for a name several symbols share. The question
+    settles it when the name is overloads of one function or one candidate sits in the file of a
+    symbol it names (`_settle`), or when its other words point at one candidate more than at the rest
+    (`_tie_scores`). Otherwise the first _TIE_SHOWN candidates, best pointed at first."""
+    cands = _tie_pool(graph, c, pool, total)
+    if len(cands) == 1:
+        return cands, cands
+    pick = _settle(cands, anchors) if not gq.lookup_truncated(total) else None
+    if pick is not None:  # overloads of one function are one candidate
+        one = len({h.id.split("(", 1)[0] for h in cands}) == 1
+        return [pick], [pick] if one else cands
+    scores = _tie_scores(graph, cands, c, q)
+    ranked = sorted(cands, key=lambda h: (-scores.get(h.id, 0), h.label in _CONTAINER_LABELS,
+                                          h.label not in gq.CALLABLE_LABELS, h.path or "~", h.line or 0))
+    top = scores.get(ranked[0].id, 0)
+    # a lookup that filled its row cap may have left the one meant out: then no candidate is the one
+    if top > 0 and scores.get(ranked[1].id, 0) < top and not gq.lookup_truncated(total):
+        return [ranked[0]], ranked
+    return ranked[:_TIE_SHOWN], ranked
+
+
+def _tie_with_follow(graph, q: str, c: str, pool: list, total: int, budget: int | None) -> str:
+    """A question whose subject is a name several symbols share: the tie answer, then the question's
+    other words followed from the symbols answered."""
+    chosen, cands = _break_tie(graph, c, pool, total, q, [])
+    follow = follow_words(graph, q, chosen, [c])
+    if follow:
+        budget = max((budget or cx.DEFAULT_BUDGET) - len(follow) // cx.CHARS_PER_TOKEN, cx.MIN_BUDGET)
+    text = _tie_answer(graph, q, c, chosen, cands, total, budget)
+    return text + ("\n\n" + follow if follow else "")
+
+
+def _tie_answer(graph, q: str, c: str, chosen: list, cands: list, total: int, budget: int | None) -> str:
+    """The answer for a name several symbols share: never a list to pick from. The one candidate the
+    question settles (with the others named), else the first few, each with an equal share of the
+    budget."""
+    more = "at least " if gq.lookup_truncated(total) else ""
+    count = max(len(cands), total) if more else len(cands)
+    rest = [h for h in cands if h not in chosen]
+    words = _candidates(q)
+    tail = ""
+    if rest:
+        tail = (f"\nother symbols named {c!r}: " + ", ".join(f"{h.qualified} {h.location()}" for h in rest[:_TIE_LISTED])
+                + (f", +{len(rest) - _TIE_LISTED} more" if len(rest) > _TIE_LISTED else ""))
+    if len(chosen) == 1 and not more:
+        text = _answer_for(graph, _symbol_plan(q, words, chosen[0], c), budget)
+        if rest:
+            text = (f"{c!r} names {more}{count} symbols; the question's words point at this one "
+                    f"(pass an id to ask about another):\n{text}{tail}")
+        return text
+    each = (budget or cx.DEFAULT_BUDGET) // len(chosen)
+    head = (f"{c!r} matches {more}{count} symbols and the question does not say which one; the first "
+            f"{len(chosen)} {'is' if len(chosen) == 1 else 'are'} answered (pass an id to ask about one alone):")
+    parts = ["\n".join([head] + [f"  {h.qualified}  {h.label}  {h.location()}  id={h.id}" for h in chosen])]
+    parts += [_answer_for(graph, _symbol_plan(q, words, h, c), each) for h in chosen]
+    return "\n\n".join(parts) + tail
+
+
 # How many more symbols than the first one a question naming several gets answers for; past that, a note.
 MORE_NAMES = 2
 
 
-def _other_names(graph, q: str, named: str, sym: cx.Hit) -> list[tuple[str, cx.Hit | None, str | None]]:
+def _other_names(graph, q: str, named: str, sym: cx.Hit) -> list[tuple[str, cx.Hit | None, tuple | None]]:
     """The other code names of the question that are in the graph, in question order, as (name, hit,
-    None) for one symbol or (name, None, candidate list) for an ambiguous name. Names of the answered
-    symbol (or a part of a dotted name) are left out, and so is a second name for a symbol already in
-    the list."""
+    None) for one symbol or (name, None, (chosen, candidates, total)) for a name several symbols share
+    that the question does not settle (`_break_tie`). Names of the answered symbol (or a part of a
+    dotted name) are left out, and so is a second name for a symbol already in the list."""
     out: list = []
     seen = {sym.id}
     pools: dict[str, tuple] = {}
@@ -699,24 +831,27 @@ def _other_names(graph, q: str, named: str, sym: cx.Hit) -> list[tuple[str, cx.H
         except cx.SymbolNotFound:
             continue
         if len(pool) == 1 and not gq.lookup_truncated(total):
-            hit, amb = pool[0], None
-        else:
-            hit, amb = None, cx.ambiguous_text(c, pool, total=total)
-            pools[c] = (pool, total)
-        if hit is not None:
+            hit = pool[0]
             if hit.id in seen:
                 continue
             seen.add(hit.id)
-        out.append((c, hit, amb))
-    # An ambiguous name the rest of the question settles: the one candidate in the file of a symbol
-    # already answered ("providing.Exchange NotifyNewBlocks"), or overloads of one name.
+        else:
+            hit = None
+            pools[c] = (pool, total)
+        out.append((c, hit, None))
+    # A name several symbols share: the rest of the question may settle it (the one candidate in the
+    # file of a symbol already answered, overloads of one name, or the words around it), else the
+    # first few candidates are answered.
     anchors = [sym] + [h for _, h, _ in out if h is not None]
-    for k, (c, hit, _amb) in enumerate(out):
-        if hit is None and c in pools:
-            pick = _settle(pools[c][0], anchors, pools[c][1])
-            if pick is not None and pick.id not in seen:
-                seen.add(pick.id)
-                out[k] = (c, pick, None)
+    for k, (c, hit, _) in enumerate(out):
+        if hit is None:
+            pool, total = pools[c]
+            chosen, cands = _break_tie(graph, c, pool, total, q, anchors)
+            if len(chosen) == 1 and chosen[0].id not in seen:
+                seen.add(chosen[0].id)
+                out[k] = (c, chosen[0], None)
+            else:
+                out[k] = (c, None, (chosen, cands, total))
     return out
 
 
@@ -748,7 +883,7 @@ def _tier(c: str, q: str) -> int:
 
 def _better_named(graph, q: str, found: tuple[cx.Hit, str] | None, budget: int | None) -> str | None:
     """When the answer would be about a plainer word than a code name the question writes, the code
-    name's own answer: its candidates when it names several symbols, else the code that mentions it
+    name's own answer: the one or few symbols it names (`_tie_answer`), else the code that mentions it
     (a config key, a string), else the names close to it. None when the pick stands. So
     `sync_to_async` (two overloads) no longer loses to the word "context", nor
     `metric_threshold_config` (a schema key) to "Atlas" from "Atlas API"."""
@@ -768,10 +903,7 @@ def _better_named(graph, q: str, found: tuple[cx.Hit, str] | None, budget: int |
             except cx.SymbolNotFound:
                 continue
             if len(pool) > 1 or gq.lookup_truncated(total):
-                pick = _settle(pool, [], total) if not gq.lookup_truncated(total) else None
-                if pick is not None:
-                    return _answer_for(graph, _symbol_plan(q, _candidates(q), pick, c), budget)
-                return cx.ambiguous_text(c, pool, total=total)
+                return _tie_with_follow(graph, q, c, pool, total, budget)
         if tier == 3:
             missing = [c for c in group if _not_a_symbol(graph, c)]
             text = _mentions_answer(graph, missing, budget) if missing else None
@@ -1658,8 +1790,9 @@ def follow_words(graph, q: str, answered: list, names: list[str]) -> str | None:
         score = sum(weight[i] for i in matched)
         test = gq.is_test(path, label)
         in_name = sum(1 for i in range(n_words) if any(v in name for v in groups[i]))
-        scored.append((score * (0.5 if test else 1.0), in_name, test, rank.get(nid, 99),
+        scored.append((score, in_name, test, rank.get(nid, 99),
                        nid, label, path, start, lines, hits, len(matched)))
+    scored = [s for s in scored if not s[2]] or scored  # tests only when nothing else matches
     scored.sort(key=lambda s: (-s[0], -s[1], s[2], s[3]))
     best = scored[0][0]
     scored = [s for s in scored if s[0] >= best / 3][:_FOLLOW_SHOWN]
