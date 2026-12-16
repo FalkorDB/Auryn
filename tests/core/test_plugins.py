@@ -45,6 +45,24 @@ def test_catalog_covers_bundled_languages_and_has_no_phantom_packages():
     assert not phantom, f"catalog references non-existent packages: {sorted(phantom)}"
 
 
+def test_catalog_lists_every_suffix_a_language_plugin_reads():
+    # A suffix missing here is never auto-installed for, and a lean install that picks plugins
+    # from this catalog (the test-impact action) leaves those files out (.mts, .ipp, .cshtml were).
+    from importlib.metadata import entry_points
+
+    from auryn.core.registry import discover_git_languages
+
+    languages = discover_git_languages()
+    missing = {
+        f"{ep.dist.name}: {suffix}"
+        for ep in entry_points(group="auryn.languages")
+        if ep.dist.name in set(plugins.PLUGIN_PACKAGES.values()) and ep.name in languages
+        for suffix in languages[ep.name].file_suffixes
+        if suffix not in plugins.PLUGIN_PACKAGES
+    }
+    assert not missing, sorted(missing)
+
+
 def test_csharp_is_catalogued():
     # .cs must be in the catalog so ingesting C# on a lean install auto-pulls auryn-csharp
     # (which carries the bundled Roslyn extractor) with no user interaction -- parity with .java etc.

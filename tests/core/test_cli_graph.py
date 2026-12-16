@@ -506,3 +506,18 @@ def test_a_rename_that_raises_keeps_source_as_it_was(monkeypatch, falkordb_conne
         for g in falkordb_connection.list_graphs():
             if g.startswith((dst, stage)):
                 falkordb_connection.select_graph(g).delete()
+
+
+def test_a_commit_check_never_fetches(tmp_path, monkeypatch):
+    """`_commit` asks git with lazy fetching off: in a partial clone a missing commit would be
+    fetched with its whole history."""
+    import subprocess
+
+    seen = {}
+
+    def fake(cmd, **kw):
+        seen["env"] = kw.get("env")
+        return subprocess.CompletedProcess(cmd, 1, "", "")
+    monkeypatch.setattr(subprocess, "run", fake)
+    assert cli._commit(tmp_path, "deadbeef") is None
+    assert seen["env"]["GIT_NO_LAZY_FETCH"] == "1"

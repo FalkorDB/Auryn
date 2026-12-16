@@ -1219,16 +1219,19 @@ def coverage_collect(path, graph_name, dry_run, only, jobs, tests_from, since, p
                + (f"; {len(rep.unresolved)} not found in the graph (e.g. {rep.unresolved[0]})" if rep.unresolved else ""))
 
 
-def _git(root, *args) -> str | None:
+def _git(root, *args, env: dict | None = None) -> str | None:
     import subprocess
 
-    r = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True)
+    r = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True,
+                       env={**os.environ, **env} if env else None)
     return r.stdout.strip() if r.returncode == 0 else None
 
 
 def _commit(root, ref) -> str | None:
-    """The full id of commit `ref`, None if this clone doesn't have it."""
-    return _git(root, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
+    """The full id of commit `ref`, None if this clone doesn't have it. Asked without fetching: in
+    a partial clone (CI's `--filter=blob:none` fetches) git would fetch a missing commit on the
+    spot, with its whole history -- slow, and it would make a missing coverage commit present."""
+    return _git(root, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", env={"GIT_NO_LAZY_FETCH": "1"})
 
 
 def _clean(root) -> bool:
@@ -1375,8 +1378,9 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
         listed = (listed or []) + ids
     changed = test_impact.code_changes(diff, read(old_rev), read(new_rev)) if not missing else {}
     # the new side's files: head's, through git, when it's a commit -- not whatever is checked out
-    sel = test_impact.select_tests(graph, changed, source_root=read(new_rev) if (head and base) else str(root),
-                                   test_list=listed, project=project)
+    # (the index's, with --staged: a staged lockfile bump must be read from there)
+    sel = test_impact.select_tests(graph, changed, source_root=read(new_rev) if new_rev is not None else str(root),
+                                   test_list=listed, project=project, old_root=read(old_rev))
     run_all_reason = (missing or (f"{', '.join(sel.run_all)} changed" if sel.run_all else None))
     if missing:
         sel.run_all.append(f"(coverage commit {covered_at[:12]} not in this clone)")
