@@ -11,8 +11,9 @@ name: release
 #   * Manually (workflow_dispatch)         -> pick TestPyPI (dry run) or PyPI, and a version.
 #
 # AFTER A PyPI RELEASE: point the Claude Code plugin at it, in one PR. In claude-plugin/, set
-# `version` in .claude-plugin/plugin.json, the `falkordb-auryn[embedded]==` pin in .mcp.json and the
-# pins in README.md to the new version, and copy the skill from the release tag
+# `version` in .claude-plugin/plugin.json and the `falkordb-auryn[embedded]==` pin in
+# pyproject.toml to the new version. Refresh uv.lock with `uv --no-config lock --no-sources
+# --default-index https://pypi.org/simple` from claude-plugin/, and copy the skill from the release tag
 # (`git show vX.Y.Z:packages/core/src/auryn/assets/skills/auryn/SKILL.md`) into skills/auryn/.
 # tests/test_claude_plugin.py checks all of it. Users get a plugin update only when `version`
 # changes, and the pin must already exist on PyPI. Check the plugin with
