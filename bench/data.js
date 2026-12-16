@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797427670283,
+  "lastUpdate": 1797441023132,
   "repoUrl": "https://github.com/FalkorDB/Auryn",
   "entries": {
     "Auryn benchmarks": [
@@ -27873,6 +27873,380 @@ window.BENCHMARK_DATA = {
           {
             "name": "TIA: tests-for per change — Wall time (not gated)",
             "value": 15.1076,
+            "unit": "s"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "swilly22@users.noreply.github.com",
+            "name": "Roi Lipman",
+            "username": "swilly22"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "d4119933243951133a5f1d486e94a6bf40ff4b67",
+          "message": "feat(tia): JUnit tests on Maven and Gradle (#1069)\n\n* feat(tia): JUnit tests on Maven and Gradle\n\ncoverage collect detects Maven/Gradle builds and records each JUnit\nPlatform test's coverage in one test run (JaCoCo agent + an Auryn agent\nwhose listener dumps coverage per test; a separate analyzer maps it to\nlines). Test ids path::Class[::Inner]::method resolve through the graph\n(nested types, inherited tests); new tests are found by @Test. Code\noutside any callable is credited to the file's File node when it has\nno Module node (enum constant bodies, initializers, anonymous classes).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* docs(changelog): jsoup replay result\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(java,go): give code no function held a node\n\nJava enum-constant bodies become nested classes with their methods; Go\npackage-level function literals become Functions. Their coverage was\ncredited to the whole file (selecting every test that ran any such code\nin it), and their calls were missing from the graph. Adds\nbenchmarks/tia/outside_functions.py to measure what coverage no function\nnode holds when validating a language or runner.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(tia): a changed field selects its readers' tests; doc comments beside added code are no change\n\n- code_changes keeps only the code lines of a hunk that removed no code:\n  the doc comment and blank line written beside a new method were read\n  as a change to the file's load-time code (every test loading it).\n- A changed line outside every function inside a value declaration\n  (Field/Const/Property with a line span) selects the tests of the\n  functions that name it; an initializer that runs code or an annotated\n  declaration keeps the file-level answer. Java fields now carry spans.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(tia): a method an exception passes through still selects the test (JUnit)\n\nJaCoCo marks code run with probes at the end of each straight run of\ncode, so a run an exception leaves halfway counts as not run: a method\nthat only passes an exception on (the test expects it, assertThrows)\nlooked never entered, and a change to it didn't select the test. The\njsoup replay found one such miss once the file-level rule stopped\nmasking it.\n\nAuryn's agent now wraps each project method (constructors excepted) in\na handler that records the method and rethrows, using the asm JaCoCo's\nagent already relocates; Rec sits on the bootstrap class path so every\nclass loader reaches it. The listener writes `P method<TAB>test` events\nwith each dump, and the analyzer credits the method's first line to\nthe test.\n\njsoup replay over 40 commits: no missed test; the 21 code commits ran\n38% of the suite's time (62% saved).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(tia): JUnit review fixes -- setup and teardown coverage, inherited and interface tests, field dependencies\n\n- @BeforeAll/@AfterAll coverage goes to every test of the container; a failed or skipped\n  container fails or skips its tests\n- a parameterized test is skipped only when none of its invocations ran; a parameterized\n  method container is filtered by --tests like a test\n- any nonzero build exit fails collection (test failures don't fail the build)\n- a test class is placed by its class file's SourceFile; two modules' same-named classes\n  resolve to their own module, and an ambiguity fails instead of dropping coverage\n- default-package classes are instrumented next to packages; agent paths with spaces are quoted\n- a new test in an abstract base or an interface default method gets one id per inheriting class;\n  coverage ids resolve through interfaces\n- a changed field selects the readers of every field on its line and of fields computed from it\n- file nodes of two projects with the same path are both kept\n- the analyzer skips null results and always shuts its pool down\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(tia): a lost JUnit recording or outcome fails collection; fully qualified test annotations count\n\n- the listener and filter leave a .broken marker when a coverage dump, event or close fails;\n  collection rejects such a recording instead of taking lost coverage for none\n- every test that should have run needs a recorded outcome (R/F), or collection fails\n- @org.junit.jupiter.api.Test is a test annotation like @Test\n- the test project pins maven-compiler-plugin (maven.compiler.release)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(tia): JUnit review round 3 -- parallel setup credit, stricter field rule, unique Go blank literals\n\n- setup coverage outside any test goes to every innermost open container (parallel classes)\n- parameterized/factory methods are listed before they run; a failed or skipped container\n  reaches them; a factory that made no test still ran\n- byte-identical class files in two modules are each credited; a class reached only through\n  an exception exit gets its static initializer's lines\n- a field change selects readers alone only when its new and old values are literals,\n  operators and plain names, and so is every value computed from it; else the file's rules\n  run too; a test that reads the field itself is selected\n- an inherited test gets an id under every subclass, a same-named helper notwithstanding\n- default-package classes of another name than their file are instrumented\n- Go: a blank var's literals are glob.<file>.func<N>; a var named glob is not blank\n- Java: an enum constant's body class has its own id (START$body)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(tia): JUnit review round 4 -- conservative field rule, lifecycle credit beside running tests\n\n- a field change narrows to readers only when the old lines it replaced or deleted (by diff, not\n  by name) were inert declarations too; ++/--/assignments are not inert\n- dependent declarations are told apart by node; one that runs code as its class loads selects\n  the tests that loaded that class, in any file\n- a container in setup or teardown is credited on every dump, beside running tests\n- a template whose invocations all aborted is skipped, not run\n- an inherited test resolves over a same-named helper; enum bodies differing only in case\n  get distinct ids\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(tia): JUnit review round 5 -- readers outside methods, Java-only narrowing, records, inherited-only classes\n\n- a field's narrowing to its readers is Java-only, and counts any file naming it outside a\n  method or inert declaration (an annotation, a static block, an initializer that runs code)\n  by that file's load rules\n- a changed declaration that runs code still selects its readers (javac inlines 6 / 2 too)\n- an old fragment of a longer statement is not an inert declaration\n- record test classes resolve and are selected; a class whose tests are all inherited runs them\n- enum constant bodies get ids no declared class can have (START-body-0,..)\n- collection fails when no compiled classes are found, or a full run covers nothing\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(tia): JUnit review round 6 -- long session names, static-only narrowing, static-block files\n\n- a dump crediting many tests names them in the events file (K lines) instead of a session id\n  past JaCoCo's writeUTF limit\n- narrowing to readers applies to static fields only; every Java file is scanned for readers\n  outside methods, one of only a static block included\n- a non-inert change's readers include those of values computed from it\n- an inherited test wins over a nearer same-named helper\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(tia): JUnit review round 7 -- lifecycle methods, dependent initializers, new classes\n\n- every declaration a change touches goes through the same dependent-initializer and\n  outside-reader checks, inert or not\n- a dependent instance field is not inert\n- a new or uncovered @BeforeEach/@BeforeAll/... selects its class's tests\n- a new class runs the tests it inherits even when it defines methods of its own\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(tia): fail JUnit collection when any module's compiled classes aren't found\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(tia): an added hunk with no source text is kept whole; check only modules whose tests ran\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(tia): JUnit review round 9 -- classes run from unread build dirs, generated tests, base lifecycle hooks\n\n- the analyzer lists classes that ran from no class directory read; a project one fails collection\n- a test whose source file isn't in the repository (generated) fails collection, not dropped\n- a lifecycle hook in a base or interface selects the tests of its subclasses\n- Go blank-literal names encode the file name without collisions (a-b.go vs a_b.go)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(tia): read multi-release class files (META-INF/versions/N) as their classes\n\nTheir coverage was dropped: jsoup's Java 11 classes ran unmatched. Found by the new check\nthat a project class ran from no class directory read.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(tia): JUnit review round 10 -- unreadable classes fail collection, no parallel runs, serialVersionUID\n\n- a class that ran whose class file doesn't match its run id, or has no debug info, is listed\n  as unmatched (a project one fails collection) instead of dropped\n- test JVMs run with JUnit's parallel execution off: probes are shared by every test\n- serialVersionUID is never narrowed to readers (serialization reads it unnamed)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-16T19:03:50+02:00",
+          "tree_id": "c7b93e0f41e8932f0a0b3137bb612f2c7536f8c1",
+          "url": "https://github.com/FalkorDB/Auryn/commit/d4119933243951133a5f1d486e94a6bf40ff4b67"
+        },
+        "date": 1797441022050,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Deep pass (SCIP) — DB read queries",
+            "value": 166,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB records read",
+            "value": 16334,
+            "unit": "records"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB items written",
+            "value": 717,
+            "unit": "items"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB write queries",
+            "value": 71,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — CPU instructions",
+            "value": 2408565243,
+            "unit": "instr"
+          },
+          {
+            "name": "Deep pass (SCIP) — Python peak memory",
+            "value": 3812017,
+            "unit": "bytes"
+          },
+          {
+            "name": "Deep pass (SCIP) — Wall time (not gated)",
+            "value": 1.817,
+            "unit": "s"
+          },
+          {
+            "name": "Embeddings — DB read queries",
+            "value": 38,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — DB records read",
+            "value": 7507,
+            "unit": "records"
+          },
+          {
+            "name": "Embeddings — DB items written",
+            "value": 1075,
+            "unit": "items"
+          },
+          {
+            "name": "Embeddings — DB write queries",
+            "value": 110,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — CPU instructions",
+            "value": 340382404,
+            "unit": "instr"
+          },
+          {
+            "name": "Embeddings — Python peak memory",
+            "value": 3107180,
+            "unit": "bytes"
+          },
+          {
+            "name": "Embeddings — Wall time (not gated)",
+            "value": 0.384,
+            "unit": "s"
+          },
+          {
+            "name": "Cold ingest — DB read queries",
+            "value": 286,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — DB records read",
+            "value": 24292,
+            "unit": "records"
+          },
+          {
+            "name": "Cold ingest — DB items written",
+            "value": 51575,
+            "unit": "items"
+          },
+          {
+            "name": "Cold ingest — DB write queries",
+            "value": 309,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — CPU instructions",
+            "value": 6774459136,
+            "unit": "instr"
+          },
+          {
+            "name": "Cold ingest — Python peak memory",
+            "value": 24834789,
+            "unit": "bytes"
+          },
+          {
+            "name": "Cold ingest — Wall time (not gated)",
+            "value": 5.1743,
+            "unit": "s"
+          },
+          {
+            "name": "Agent queries (MCP) — Answer size",
+            "value": 109205,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — DB read queries",
+            "value": 210,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — DB records read",
+            "value": 49562,
+            "unit": "records"
+          },
+          {
+            "name": "Agent queries (MCP) — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "Agent queries (MCP) — DB write queries",
+            "value": 0,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — CPU instructions",
+            "value": 530491955,
+            "unit": "instr"
+          },
+          {
+            "name": "Agent queries (MCP) — Python peak memory",
+            "value": 4113455,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — Wall time (not gated)",
+            "value": 0.6125,
+            "unit": "s"
+          },
+          {
+            "name": "One-commit resync — DB read queries",
+            "value": 195,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — DB records read",
+            "value": 28298,
+            "unit": "records"
+          },
+          {
+            "name": "One-commit resync — DB items written",
+            "value": 73,
+            "unit": "items"
+          },
+          {
+            "name": "One-commit resync — DB write queries",
+            "value": 81,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — CPU instructions",
+            "value": 1880087072,
+            "unit": "instr"
+          },
+          {
+            "name": "One-commit resync — Python peak memory",
+            "value": 3460678,
+            "unit": "bytes"
+          },
+          {
+            "name": "One-commit resync — Wall time (not gated)",
+            "value": 1.4113,
+            "unit": "s"
+          },
+          {
+            "name": "No-op resync — DB read queries",
+            "value": 31,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — DB records read",
+            "value": 65,
+            "unit": "records"
+          },
+          {
+            "name": "No-op resync — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "No-op resync — DB write queries",
+            "value": 1,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — CPU instructions",
+            "value": 807222616,
+            "unit": "instr"
+          },
+          {
+            "name": "No-op resync — Python peak memory",
+            "value": 224175,
+            "unit": "bytes"
+          },
+          {
+            "name": "No-op resync — Wall time (not gated)",
+            "value": 0.1395,
+            "unit": "s"
+          },
+          {
+            "name": "Hook startup — CPU instructions",
+            "value": 997478025,
+            "unit": "instr"
+          },
+          {
+            "name": "Hook startup — Wall time (not gated)",
+            "value": 0.2525,
+            "unit": "s"
+          },
+          {
+            "name": "TIA: coverage collect — DB read queries",
+            "value": 220,
+            "unit": "queries"
+          },
+          {
+            "name": "TIA: coverage collect — DB records read",
+            "value": 37321,
+            "unit": "records"
+          },
+          {
+            "name": "TIA: coverage collect — DB items written",
+            "value": 4391,
+            "unit": "items"
+          },
+          {
+            "name": "TIA: coverage collect — DB write queries",
+            "value": 17,
+            "unit": "queries"
+          },
+          {
+            "name": "TIA: coverage collect — CPU instructions",
+            "value": 2102566565,
+            "unit": "instr"
+          },
+          {
+            "name": "TIA: coverage collect — Python peak memory",
+            "value": 4863455,
+            "unit": "bytes"
+          },
+          {
+            "name": "TIA: coverage collect — Test-runner CPU instructions",
+            "value": 112310351754,
+            "unit": "instr"
+          },
+          {
+            "name": "TIA: coverage collect — Tests run",
+            "value": 190,
+            "unit": "tests"
+          },
+          {
+            "name": "TIA: coverage collect — Wall time (not gated)",
+            "value": 25.105,
+            "unit": "s"
+          },
+          {
+            "name": "TIA: ingest at a commit — DB read queries",
+            "value": 177,
+            "unit": "queries"
+          },
+          {
+            "name": "TIA: ingest at a commit — DB records read",
+            "value": 9452,
+            "unit": "records"
+          },
+          {
+            "name": "TIA: ingest at a commit — DB items written",
+            "value": 32496,
+            "unit": "items"
+          },
+          {
+            "name": "TIA: ingest at a commit — DB write queries",
+            "value": 250,
+            "unit": "queries"
+          },
+          {
+            "name": "TIA: ingest at a commit — CPU instructions",
+            "value": 5185068783,
+            "unit": "instr"
+          },
+          {
+            "name": "TIA: ingest at a commit — Python peak memory",
+            "value": 21552800,
+            "unit": "bytes"
+          },
+          {
+            "name": "TIA: ingest at a commit — Wall time (not gated)",
+            "value": 4.8915,
+            "unit": "s"
+          },
+          {
+            "name": "TIA: tests-for per change — DB read queries",
+            "value": 1715,
+            "unit": "queries"
+          },
+          {
+            "name": "TIA: tests-for per change — DB records read",
+            "value": 340798,
+            "unit": "records"
+          },
+          {
+            "name": "TIA: tests-for per change — DB items written",
+            "value": 11801,
+            "unit": "items"
+          },
+          {
+            "name": "TIA: tests-for per change — DB write queries",
+            "value": 530,
+            "unit": "queries"
+          },
+          {
+            "name": "TIA: tests-for per change — CPU instructions",
+            "value": 15191760755,
+            "unit": "instr"
+          },
+          {
+            "name": "TIA: tests-for per change — Python peak memory",
+            "value": 36940569,
+            "unit": "bytes"
+          },
+          {
+            "name": "TIA: tests-for per change — Failing tests not selected",
+            "value": 0,
+            "unit": "tests"
+          },
+          {
+            "name": "TIA: tests-for per change — Tests selected",
+            "value": 42,
+            "unit": "tests"
+          },
+          {
+            "name": "TIA: tests-for per change — Wall time (not gated)",
+            "value": 18.2242,
             "unit": "s"
           }
         ]
