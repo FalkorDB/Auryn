@@ -208,6 +208,9 @@ def _jvm_tool(cwd: str, gradle: bool, path: str | None, windows: bool = os.name 
     names.append("gradlew" if gradle else "mvnw")
     wrapper = next((os.path.join(cwd, n) for n in names if os.path.exists(os.path.join(cwd, n))), None)
     name = "gradle" if gradle else "mvn"
+    if path:  # a relative entry is relative to where the build runs, not to the collector
+        path = os.pathsep.join(os.path.join(cwd, d) if d and not os.path.isabs(d) else d
+                               for d in path.split(os.pathsep))
     return [wrapper] if wrapper else [shutil.which(name, path=path) or name]
 
 

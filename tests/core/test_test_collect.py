@@ -1373,11 +1373,12 @@ def test_jvm_tool_prefers_the_platform_wrapper_then_the_runner_path(tmp_path):
     proj, bin_dir = tmp_path / "p", tmp_path / "bin"
     proj.mkdir()
     bin_dir.mkdir()
-    mvn = bin_dir / "mvn"
+    mvn = bin_dir / ("mvn.cmd" if os.name == "nt" else "mvn")  # which() needs a PATHEXT suffix on Windows
     mvn.write_text("#!/bin/sh\n")
     mvn.chmod(0o755)
-    # no wrapper: `mvn` from the runner's PATH, not the collector's
-    assert test_collect._jvm_tool(str(proj), False, str(bin_dir), windows=False) == [str(mvn)]
+    # no wrapper: `mvn` from the runner's PATH, not the collector's; a relative entry from the build's folder
+    assert os.path.samefile(test_collect._jvm_tool(str(proj), False, str(bin_dir), windows=False)[0], mvn)
+    assert os.path.samefile(test_collect._jvm_tool(str(proj), False, os.path.join("..", "bin"), windows=False)[0], mvn)
     assert test_collect._jvm_tool(str(proj), False, str(tmp_path / "none"), windows=False) == ["mvn"]
     # Windows' wrapper wins there; the POSIX one elsewhere
     (proj / "gradlew").write_text("")
