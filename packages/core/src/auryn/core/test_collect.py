@@ -1461,6 +1461,9 @@ def _jvm_test_id(repo_root: str, rid: str) -> str | None:
     return f"{cls}#{names[-1]}" if len(names) > 1 else cls
 
 
+_JVM_TYPE_DECL = re.compile(r"(?<![\w$@])(?:class|interface|enum|record|object)\s+([A-Za-z_$][\w$]*)")
+
+
 def _jvm_includes(repo_root: str, cwd: str) -> str:
     """JaCoCo's `includes`: the project's own top-level packages (`org.x.*:com.y.*`), so a JVM the
     build starts for itself (Maven's, a compiler's) instruments none of its own classes."""
@@ -1471,9 +1474,10 @@ def _jvm_includes(repo_root: str, cwd: str) -> str:
                 m = _JAVA_PACKAGE.search(_read(os.path.join(cwd, rel, f))[:8192])
                 if m:
                     tops.add(".".join(m.group(1).split(".")[:2]) + ".*")
-                else:  # the default package: the file's class, and its nested and local classes
+                else:  # the default package: every class the file declares, with its nested and local ones
                     stem = f.rsplit(".", 1)[0]
-                    tops.update((stem, stem + "$*"))
+                    names = {stem, stem + "Kt"} | set(_JVM_TYPE_DECL.findall(_read(os.path.join(cwd, rel, f))))
+                    tops.update(n for name in names for n in (name, name + "$*"))
     return ":".join(sorted(tops)) or "*"
 
 

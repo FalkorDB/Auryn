@@ -1611,3 +1611,75 @@ def test_a_fully_qualified_junit_annotation_marks_a_test():
     assert test_impact._jvm_test_annotated(["org.junit.jupiter.api.Test"])
     assert test_impact._jvm_test_annotated(["Override", "ParameterizedTest"])
     assert not test_impact._jvm_test_annotated(["Override"]) and not test_impact._jvm_test_annotated(None)
+
+
+JAVA_INIT = """\
+package org.ex;
+
+public class Init {
+    static int state;
+    static final int BASE = 1;
+    static final int SIDE = register(BASE);
+    static final int[] TABLE = new int[2];
+    static final int DIV = 10 / BASE;
+    static final int READY = 0;
+
+    static int register(int x) {
+        state = x;
+        return x;
+    }
+
+    static int read() {
+        return state;
+    }
+}
+"""
+
+
+def test_a_field_whose_value_or_old_value_or_dependent_runs_code_keeps_the_file_rules(graph, tmp_path):
+    """Only a value of literals, operators and plain names is a value its readers alone see: a
+    construction, a division, a value computed from it that runs code, or an old value that did
+    (`= register()` turned `= 0`) leave the class-load rules on too."""
+    pytest.importorskip("auryn.ingestors.java")
+    root = _java_repo(tmp_path)
+    init = "src/main/java/org/ex/Init.java"
+    (root / init).write_text(JAVA_INIT)
+    _ingest(graph, root)
+    loads = "src/test/java/org/ex/LibTest.java::LibTest::doubles"  # ran the class's initializer only
+    test_impact.ingest_coverage(graph, {loads: {init: {6, 7, 8, 17}}})
+
+    def picks(line, old=None):
+        old_root = None
+        if old is not None:
+            (tmp_path / "old" / init).parent.mkdir(parents=True, exist_ok=True)
+            (tmp_path / "old" / init).write_text(old)
+            old_root = str(tmp_path / "old")
+        return sorted(test_impact.select_tests(graph, {init: [(line, line)]}, str(root), old_root=old_root).tests)
+    assert picks(7) == [loads]   # TABLE: a construction
+    assert picks(8) == [loads]   # DIV: a division
+    assert picks(5) == [loads]   # BASE: SIDE, computed from it, calls register()
+    assert picks(9) == []        # READY: a literal nothing reads
+    assert picks(9, JAVA_INIT.replace("READY = 0", "READY = register(2)")) == [loads]  # it called register()
+
+
+def test_a_test_that_reads_a_changed_field_itself_is_selected(graph, tmp_path):
+    pytest.importorskip("auryn.ingestors.java")
+    root = _java_repo(tmp_path, JAVA_TESTS.replace("        Lib.twice(2);", "        Lib.twice(Calc.B);"))
+    calc = "src/main/java/org/ex/Calc.java"
+    (root / calc).write_text(JAVA_CALC)
+    _ingest(graph, root)
+    t = "src/test/java/org/ex/LibTest.java::LibTest::doubles"
+    test_impact.ingest_coverage(graph, {t: {"src/main/java/org/ex/Lib.java": {5}}})
+    assert t in test_impact.select_tests(graph, {calc: [(4, 4)]}, str(root)).tests
+
+
+def test_a_new_base_test_runs_under_a_subclass_with_a_same_named_helper(graph, tmp_path):
+    pytest.importorskip("auryn.ingestors.java")
+    root = _java_repo(tmp_path, JAVA_TESTS.replace("    void helper() {\n    }\n", "    void added(int n) {\n    }\n"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, JAVA_IDS)
+    base = JAVA_BASE.replace("    @Test\n    void inherited()", "    @Test\n    void added() {\n    }\n\n    @Test\n    void inherited()")
+    (root / "src/test/java/org/ex/BaseTest.java").write_text(base)
+    _ingest(graph, root)
+    sel = test_impact.select_tests(graph, {"src/test/java/org/ex/BaseTest.java": [(6, 8)]}, str(root))
+    assert "src/test/java/org/ex/LibTest.java::LibTest::added" in sel.tests

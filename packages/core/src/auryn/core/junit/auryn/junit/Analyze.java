@@ -86,7 +86,7 @@ public final class Analyze {
             read(f, byTest, classFiles);
         }
 
-        Map<String, Lines> cache = new ConcurrentHashMap<>();
+        Map<String, List<Lines>> cache = new ConcurrentHashMap<>();
         Map<String, ExecutionData> todo = new LinkedHashMap<>();
         for (List<ExecutionData> hits : byTest.values()) {
             for (ExecutionData d : hits) {
@@ -99,10 +99,17 @@ public final class Analyze {
             for (Map.Entry<String, ExecutionData> e : todo.entrySet()) {
                 jobs.add(pool.submit(() -> {
                     ExecutionData d = e.getValue();
-                    File f = fileFor(d, classFiles, ids);
-                    Lines l = f == null ? null : analyze(d, f, rootOf.get(f));
-                    if (l != null) {  // null: no debug info, or the class file changed since the run
-                        cache.put(e.getKey(), l);
+                    // every class file with its id: two modules can compile byte-identical classes,
+                    // and which one ran isn't recorded, so each is credited
+                    List<Lines> found = new ArrayList<>();
+                    for (File f : filesFor(d, classFiles, ids)) {
+                        Lines l = analyze(d, f, rootOf.get(f));
+                        if (l != null) {  // null: no debug info
+                            found.add(l);
+                        }
+                    }
+                    if (!found.isEmpty()) {
+                        cache.put(e.getKey(), found);
                     }
                     return null;
                 }));
@@ -117,6 +124,7 @@ public final class Analyze {
         // tests -> the methods an exception left while they ran (JaCoCo shows none of their code run
         // when the exception came from a call they made): each method's first line, so it counts
         Map<String, Map<String, Set<Integer>>> passed = new HashMap<>();
+        Map<String, Set<String>> passedOwners = new HashMap<>();  // test -> classes it left by an exception
         Map<String, List<String[]>> firstLines = new HashMap<>();
         Map<String, Set<String>> testClasses = new TreeMap<>();  // test class -> its source files
         for (File f : eventFiles) {
@@ -135,6 +143,11 @@ public final class Analyze {
                     continue;
                 }
                 String method = line.substring(2, tab);
+                int paren = method.indexOf('(');
+                int dot = paren < 0 ? -1 : method.lastIndexOf('.', paren);
+                if (dot > 0) {
+                    passedOwners.computeIfAbsent(line.substring(tab + 1), k -> new TreeSet<>()).add(method.substring(0, dot));
+                }
                 // every class file of that name: which one ran isn't recorded, so all are credited
                 for (String[] at : firstLines.computeIfAbsent(method, m -> firstLine(m, classFiles, rootOf))) {
                     passed.computeIfAbsent(line.substring(tab + 1), k -> new HashMap<>())
@@ -146,13 +159,16 @@ public final class Analyze {
             byTest.computeIfAbsent(t, k -> new ArrayList<>());
         }
 
-        Map<Long, Set<Integer>> init = new HashMap<>();  // class id -> its static initializer's lines
+        // class id, and class name -> its static initializer's lines, by source
+        Map<Long, Map<String, Set<Integer>>> init = new HashMap<>();
+        Map<String, Map<String, Set<Integer>>> initByName = new HashMap<>();
         for (Map.Entry<String, ExecutionData> e : todo.entrySet()) {
-            Lines l = cache.get(e.getKey());
-            if (l != null && l.init.length > 0) {
-                Set<Integer> s = init.computeIfAbsent(e.getValue().getId(), k -> new TreeSet<>());
+            for (Lines l : cache.getOrDefault(e.getKey(), new ArrayList<>())) {
                 for (int n : l.init) {
-                    s.add(n);
+                    init.computeIfAbsent(e.getValue().getId(), k -> new HashMap<>())
+                            .computeIfAbsent(l.source, k -> new TreeSet<>()).add(n);
+                    initByName.computeIfAbsent(e.getValue().getName(), k -> new HashMap<>())
+                            .computeIfAbsent(l.source, k -> new TreeSet<>()).add(n);
                 }
             }
         }
@@ -163,18 +179,21 @@ public final class Analyze {
             for (Map.Entry<String, List<ExecutionData>> t : byTest.entrySet()) {
                 Map<String, Set<Integer>> files = new LinkedHashMap<>();
                 for (ExecutionData d : t.getValue()) {
-                    Lines l = cache.get(key(d));
-                    if (l == null) {
-                        continue;
+                    for (Lines l : cache.getOrDefault(key(d), new ArrayList<>())) {
+                        Set<Integer> s = files.computeIfAbsent(l.source, k -> new TreeSet<>());
+                        for (int n : l.own) {
+                            s.add(n);
+                        }
                     }
-                    Set<Integer> s = files.computeIfAbsent(l.source, k -> new TreeSet<>());
-                    for (int n : l.own) {
-                        s.add(n);
-                    }
-                    s.addAll(init.getOrDefault(d.getId(), new TreeSet<>()));
+                    merge(files, init.get(d.getId()));
                 }
                 for (Map.Entry<String, Set<Integer>> p : passed.getOrDefault(t.getKey(), new HashMap<>()).entrySet()) {
                     files.computeIfAbsent(p.getKey(), k -> new TreeSet<>()).addAll(p.getValue());
+                }
+                // a class the test reached only through a method an exception left: its static
+                // initializer ran for the test too (or before it, for another: as for every class)
+                for (String owner : passedOwners.getOrDefault(t.getKey(), new TreeSet<>())) {
+                    merge(files, initByName.get(owner));
                 }
                 w.write((firstTest ? "" : ",") + "\n" + str(t.getKey()) + ": {");
                 firstTest = false;
@@ -278,9 +297,18 @@ public final class Analyze {
         return out;
     }
 
-    /** The class file JaCoCo recorded `d` from: of those with its name, the one with its id. */
-    private static File fileFor(ExecutionData d, Map<String, List<File>> classFiles, Map<File, Long> ids)
+    private static void merge(Map<String, Set<Integer>> into, Map<String, Set<Integer>> from) {
+        if (from != null) {
+            for (Map.Entry<String, Set<Integer>> e : from.entrySet()) {
+                into.computeIfAbsent(e.getKey(), k -> new TreeSet<>()).addAll(e.getValue());
+            }
+        }
+    }
+
+    /** The class files JaCoCo may have recorded `d` from: those with its name and its id. */
+    private static List<File> filesFor(ExecutionData d, Map<String, List<File>> classFiles, Map<File, Long> ids)
             throws IOException {
+        List<File> out = new ArrayList<>();
         for (File f : classFiles.getOrDefault(d.getName(), new ArrayList<>())) {
             Long id = ids.get(f);
             if (id == null) {
@@ -288,10 +316,10 @@ public final class Analyze {
                 ids.put(f, id);
             }
             if (id == d.getId()) {
-                return f;
+                out.add(f);
             }
         }
-        return null;
+        return out;
     }
 
     private static void index(File root, File dir, Map<String, List<File>> out, Map<File, File> rootOf) {

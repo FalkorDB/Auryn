@@ -451,11 +451,14 @@ def test_package_level_function_literals_are_functions():
         "}\n"
         "\n"
         "var _ = func() {}\n"
+        "var glob = func() {}\n"
+        "var _ = register(func() {})\n"
         "var plain = 3\n"
         "\n"
         "func helper(x int) int { return x }\n"
     )
     got = [(f.name, f.line_start, f.line_end) for f in rf.functions]
-    assert got == [("handler", 3, 5), ("cmd.func1", 8, 11), ("cmd.func2", 12, 12), ("glob.func1", 15, 15),
-                   ("helper", 18, 18)]
+    # a var named glob is no blank; each blank literal has its own name
+    assert got == [("handler", 3, 5), ("cmd.func1", 8, 11), ("cmd.func2", 12, 12), ("glob.t.func1", 15, 15),
+                   ("glob", 16, 16), ("glob.t.func2", 17, 17), ("helper", 20, 20)]
     assert [c.name for c in rf.functions[0].calls] == ["helper"]

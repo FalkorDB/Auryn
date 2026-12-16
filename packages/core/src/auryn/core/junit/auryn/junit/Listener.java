@@ -21,6 +21,7 @@ import java.util.UUID;
 import org.jacoco.agent.rt.IAgent;
 import org.jacoco.agent.rt.RT;
 import org.junit.platform.engine.TestExecutionResult;
+import org.junit.platform.engine.support.descriptor.MethodSource;
 import org.junit.platform.launcher.TestExecutionListener;
 import org.junit.platform.launcher.TestIdentifier;
 import org.junit.platform.launcher.TestPlan;
@@ -83,7 +84,7 @@ public final class Listener implements TestExecutionListener {
                     StandardCharsets.UTF_8));
             for (TestIdentifier root : testPlan.getRoots()) {
                 for (TestIdentifier t : testPlan.getDescendants(root)) {
-                    if (t.isTest()) {
+                    if (isTestOrMethod(t)) {  // a parameterized method too: listed even if it never runs
                         event('L', id(t));
                     }
                 }
@@ -155,6 +156,8 @@ public final class Listener implements TestExecutionListener {
                 for (String id : under(t)) {
                     event('S', id);
                 }
+            } else if (isTestOrMethod(t)) {
+                event('R', id(t));  // a factory that made no test still ran
             }
             return;
         }
@@ -175,11 +178,18 @@ public final class Listener implements TestExecutionListener {
     }
 
     /** Writes what ran since the last dump, as one session named after the tests it ran for: those
-     * that ran meanwhile, or, when none did, every test under the innermost open container. */
+     * that ran meanwhile, or, when none did, every test under the innermost open containers -- one
+     * when classes run one at a time; each class open at once when they run in parallel (their
+     * setups overlap: more tests credited, never fewer). */
     private void dump() {
         Set<String> credit = since;
-        if (credit.isEmpty() && !open.isEmpty()) {
-            credit = new LinkedHashSet<>(under(open.peekLast()));
+        if (credit.isEmpty()) {
+            credit = new LinkedHashSet<>();
+            for (TestIdentifier c : open) {
+                if (innermost(c)) {
+                    credit.addAll(under(c));
+                }
+            }
         }
         gap = false;
         if (credit.isEmpty()) {
@@ -204,12 +214,32 @@ public final class Listener implements TestExecutionListener {
         since = new LinkedHashSet<>(running.keySet());  // still running: they ran in the next interval too
     }
 
-    /** The ids of the tests under a container (a dynamic container's: those registered so far). */
+    /** Whether no other open container is inside `c`. */
+    private boolean innermost(TestIdentifier c) {
+        for (TestIdentifier o : open) {
+            for (Optional<String> p = o.getParentId(); p.isPresent() && plan != null; ) {
+                if (p.get().equals(c.getUniqueId())) {
+                    return false;
+                }
+                TestIdentifier parent = plan.getTestIdentifier(p.get());
+                p = parent.getParentId();
+            }
+        }
+        return true;
+    }
+
+    /** A test, or a method that is a container until it runs (parameterized, repeated, factory). */
+    private static boolean isTestOrMethod(TestIdentifier t) {
+        return t.isTest() || t.getSource().orElse(null) instanceof MethodSource;
+    }
+
+    /** The ids of the tests under a container (a dynamic container's: those registered so far), and
+     * of the methods under it that make their tests as they run. */
     private Set<String> under(TestIdentifier c) {
         Set<String> ids = new LinkedHashSet<>();
         if (plan != null) {
             for (TestIdentifier d : plan.getDescendants(c)) {
-                if (d.isTest()) {
+                if (isTestOrMethod(d)) {
                     String id = id(d);
                     if (id != null) {
                         ids.add(id);
@@ -217,7 +247,7 @@ public final class Listener implements TestExecutionListener {
                 }
             }
         }
-        if (c.isTest()) {
+        if (isTestOrMethod(c)) {
             ids.add(id(c));
         }
         ids.remove(null);

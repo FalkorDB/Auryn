@@ -1096,7 +1096,8 @@ def test_junit_sources_of_same_named_classes_in_two_modules_stay_apart(tmp_path)
     assert rid == "b/src/test/java/org/ex/Specs.java::UtilTest::t"
     assert test_collect._jvm_test_id(root, rid) == "org.ex.UtilTest#t"
     # the default package is instrumented next to the packages
-    assert test_collect._jvm_includes(root, root) == "Plain:Plain$*:org.ex.*"
+    (tmp_path / "src/main/java/Plain.java").write_text("class Plain {}\nclass Guard {}\n")  # and a class of another name
+    assert test_collect._jvm_includes(root, root) == "Guard:Guard$*:Plain:Plain$*:PlainKt:PlainKt$*:org.ex.*"
 
 
 def test_junit_class_dirs_of_maven_and_gradle_modules(tmp_path):

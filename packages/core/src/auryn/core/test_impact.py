@@ -272,10 +272,10 @@ def _jvm_test_annotated(annotations) -> bool:
 def jvm_test_ids(graph, node_ids: list[str], project: str | None = None) -> dict[str, list[str]]:
     """{node id: runner ids} for the JVM methods among `node_ids` that are tests: annotated `@Test`
     (or another JUnit Platform test annotation), in a class or interface defined in a file. JUnit runs
-    such a method under its own class and under every class that extends or implements it without
-    defining a method of that name (an abstract base's test, an interface's default test): one id
-    each. A method defined in between may override it: then the id selects that override, more than
-    the change needs, never less."""
+    such a method under its own class and under every class that extends or implements it (an
+    abstract base's test, an interface's default test): one id each. One of them may override it --
+    or define a same-named helper of another signature: its id then selects more than the change
+    needs, never less."""
     out: dict[str, list[str]] = {}
     tests = {}
     for mid, ann, name in _rows(graph, "UNWIND $ids AS id MATCH (m:Entity {id: id}) RETURN m.id, m.annotations, m.name",
@@ -293,8 +293,7 @@ def jvm_test_ids(graph, node_ids: list[str], project: str | None = None) -> dict
             out.setdefault(mid, []).append("::".join([path, *chain, tests[mid]]))
     for mid, path, chain, sid in _rows(
             graph, "UNWIND $ids AS id MATCH (b)-[:HAS_METHOD]->(m:Entity {id: id}) "
-                   "MATCH (k:Class)-[:EXTENDS|IMPLEMENTS*1..8]->(b) WHERE NOT (k)-[:HAS_METHOD]->({name: m.name}) "
-                   "WITH DISTINCT k, m " + chain_of
+                   "MATCH (k:Class)-[:EXTENDS|IMPLEMENTS*1..8]->(b) WITH DISTINCT k, m " + chain_of
                    + "RETURN m.id, coalesce(f.path, f.file_path), [n IN nodes(p) | n.name], k.id", list(tests)):
         if path and path.endswith(JVM_SOURCES) and in_project(sid, project):
             out.setdefault(mid, []).append("::".join([path, *chain, tests[mid]]))
@@ -2072,12 +2071,40 @@ def declaration_spans(graph, project: str | None = None) -> dict[str, list[Span]
 _STRING = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'')
 
 
+_NUMBER = re.compile(r"(?<![\w$])(0[xXbB][0-9a-fA-F_]+[lL]?|(\d[\d_]*)?\.?\d[\d_]*([eE][+-]?\d+)?[lLfFdD]?)(?![\w$])")
+_COMMENT = re.compile(r"//[^\n]*|/\*.*?\*/", re.S)
+
+
 def _inert_value(text: str) -> bool:
     """Whether a declaration's code runs nothing and nothing acts on it but the code that reads it:
-    no call or construction with arguments (`(` outside strings) and no annotation (`@`: a framework
-    may inject it, register it as a test extension, mock it)."""
-    code = _STRING.sub('""', text)
-    return "(" not in code and "@" not in code
+    its value is literals, operators and plain names of other values -- no call or construction, no
+    `a.b` (it can load another class, and run its static initializer), no `/` or `%` (a divisor
+    turned zero throws as the class loads), no indexing -- and no annotation (`@`: a framework may
+    inject it, register it as a test extension, mock it). No value at all is inert too."""
+    code = _COMMENT.sub(" ", _STRING.sub('""', text))
+    if "@" in code:
+        return False
+    _, eq, value = code.partition("=")
+    if not eq:
+        return True
+    value = re.sub(r",\s*[A-Za-z_$][\w$]*\s*=", ",", value)  # the next declarator's name: `int A = 1, B = 2`
+    value = _NUMBER.sub(" ", value.replace('""', " "))
+    if re.search(r"(?<![\w$])(new|this|super|switch|throw)(?![\w$])", value):
+        return False
+    value = re.sub(r"[A-Za-z_$][\w$]*", " ", value)
+    return re.fullmatch(r"[\s{},;+\-*~|&^<>!?:=]*", value) is not None
+
+
+def _old_declaration(text: str | None, name: str) -> str | None:
+    """The statement declaring `name` in a file's old text (to the `;` that ends it), or None."""
+    if text is None:
+        return None
+    m = re.search(rf"(?<![\w$.]){re.escape(name)}\s*(=(?!=)|;|,)", text)
+    if not m:
+        return None
+    start = max(text.rfind(c, 0, m.start()) for c in ";{}") + 1
+    end = text.find(";", m.start())
+    return text[start:end + 1 if end >= 0 else len(text)]
 
 
 def _readers(graph, names: set[str], project: str | None) -> list[str]:
@@ -2093,16 +2120,25 @@ def _readers(graph, names: set[str], project: str | None) -> list[str]:
 
 def _select_declarations(graph, sel: "Selection", path: str, ranges: list[tuple[int, int]],
                          file_spans: list[Span], decls: list[Span], source_root, project: str | None,
-                         all_decls: dict[str, list[Span]] | None = None) -> list[tuple[int, int]]:
+                         all_decls: dict[str, list[Span]] | None = None, old_root=None) -> list[tuple[int, int]]:
     """The changed lines outside every function that lie in value declarations which run nothing
     (see _inert_value): the tests of the functions that read what they declare are selected -- and
     of those that read a declaration whose value names one of them (`LIMIT = BASE * 3`), however
     deep; the other lines are returned, for the rules about code outside any function. Every
-    declaration on a line counts (`int A = 1, B = 2;`)."""
+    declaration on a line counts (`int A = 1, B = 2;`). Its old value must be inert too (`= register()`
+    turned `= 0` stops a side effect), and so must every value computed from it: otherwise its lines
+    are returned as well, and the file's own rules run on top of the readers. Without the old side
+    (`old_root`), only the new side is checked: what the old value did, nothing tells."""
     text = _read(source_root, path)
     if not decls or text is None:
         return ranges
     lines = text.splitlines()
+    old_text = _read(old_root, path) if old_root is not None else None
+
+    def inert(d: Span) -> bool:
+        old = _old_declaration(old_text, d.name)
+        return _inert_value("\n".join(lines[d.lo - 1:d.hi])) and (old is None or _inert_value(old))
+
     rest: list[tuple[int, int]] = []
     hit_decls: dict[str, Span] = {}
     for lo, hi in ranges:
@@ -2110,7 +2146,7 @@ def _select_declarations(graph, sel: "Selection", path: str, ranges: list[tuple[
         for k in range(lo, max(hi, lo) + 1):
             inside_fn = any(s.lo <= k <= s.hi for s in file_spans)
             on = [] if inside_fn else [d for d in decls if d.lo <= k <= d.hi]
-            if on and all(_inert_value("\n".join(lines[d.lo - 1:d.hi])) for d in on):
+            if on and all(inert(d) for d in on):
                 hit_decls.update((d.id, d) for d in on)
                 if run is not None:
                     rest.append((run, k - 1))
@@ -2120,19 +2156,27 @@ def _select_declarations(graph, sel: "Selection", path: str, ranges: list[tuple[
         if run is not None:
             rest.append((run, max(hi, lo)))
     for d in hit_decls.values():
-        names = _dependent_names(d, all_decls or {path: decls}, source_root)
+        names, all_inert = _dependent_names(d, all_decls or {path: decls}, source_root)
         readers = _readers(graph, names, project)
         via = "" if names == {d.name} else f" (or {', '.join(sorted(names - {d.name}))}, which name it)"
+        why = f"{path}:{d.lo} changes {d.name}{via}, read by code they run"
         for (tids,) in _rows(graph, f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(:Entity {{id: id}}) "
                                     "RETURN DISTINCT t.test_ids", readers):
-            sel.add(tids, f"{path}:{d.lo} changes {d.name}{via}, read by code they run")
-    return rest
+            sel.add(tids, why)
+        # a test that reads it itself: coverage holds no edge from a test to itself
+        for (tids,) in _rows(graph, "UNWIND $ids AS id MATCH (t:Entity {id: id}) WHERE t.is_test = true "
+                                    "RETURN t.test_ids", readers):
+            sel.add(tids, why)
+        if not all_inert:  # a value computed from it runs code: the file's own rules too
+            rest.append((d.lo, d.hi))
+    return sorted(set(rest))
 
 
-def _dependent_names(d: Span, all_decls: dict[str, list[Span]], source_root) -> set[str]:
+def _dependent_names(d: Span, all_decls: dict[str, list[Span]], source_root) -> tuple[set[str], bool]:
     """`d`'s name, and those of the declarations whose value names it, transitively: a constant one
-    is computed from (javac inlines it: no class the reader loads shows the dependency)."""
-    names, todo = {d.name}, [d.name]
+    is computed from (javac inlines it: no class the reader loads shows the dependency); and whether
+    every such value is inert (see _inert_value)."""
+    names, todo, all_inert = {d.name}, [d.name], True
     texts: dict[str, list[str] | None] = {}
     while todo:
         name = todo.pop()
@@ -2145,10 +2189,12 @@ def _dependent_names(d: Span, all_decls: dict[str, list[Span]], source_root) -> 
             if lines is None:
                 continue
             for s in spans:
-                if s.name not in names and word.search(_STRING.sub('""', "\n".join(lines[s.lo - 1:s.hi]))):
+                decl = "\n".join(lines[s.lo - 1:s.hi])
+                if s.name not in names and word.search(_STRING.sub('""', decl)):
                     names.add(s.name)
                     todo.append(s.name)
-    return names
+                    all_inert = all_inert and _inert_value(decl)
+    return names, all_inert
 
 
 def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: str | None = None,
@@ -2213,7 +2259,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         file_spans = spans.get(path)
         if path in decl_spans and ranges:
             ranges = _select_declarations(graph, sel, path, ranges, file_spans or [], decl_spans[path],
-                                          source_root, project, decl_spans)
+                                          source_root, project, decl_spans, old_root)
             if not ranges:
                 continue
         if path in modules:  # code outside any function, run as the file loads: the tests that loaded it

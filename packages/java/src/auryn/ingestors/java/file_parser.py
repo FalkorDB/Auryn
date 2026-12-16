@@ -596,7 +596,9 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             for c in body.children:
                 cbody = field(c, "body") if c.type == "enum_constant" else None
                 if cbody is not None:
-                    cls, cls_ls_le = RawType(kind="Class", name=txt(field(c, "name")), package=package,
+                    # its own id (`START$body`): a nested `class Start` would share `start` (ids are lower case)
+                    const = txt(field(c, "name"))
+                    cls, cls_ls_le = RawType(kind="Class", name=const, package=package, id_name=const + "$body",
                                              superclass=rt.name, source=txt(c)), lines(c)
                     cls.line_start, cls.line_end = cls_ls_le
                     for member in cbody.children:
