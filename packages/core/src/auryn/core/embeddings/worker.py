@@ -142,16 +142,19 @@ class EmbedModelMismatch(RuntimeError):
     `auryn embed --reembed` (rebuild with the new model) or switching back to the graph's model."""
 
 
-def model_conflict(writer: GraphWriter, embedder: Embedder) -> str | None:
+def model_conflict(writer: GraphWriter, embedder: Embedder, *, stored_dim: int | None = None) -> str | None:
     """Why `writer`'s graph can't take (or be searched with) `embedder`'s vectors, or None when it
     can. Three cases: the graph records another model; its vector index has another size (a graph
     embedded before graphs recorded their model); or it holds unrecorded vectors and `embedder` is
     an embedding API -- vectors from before the record were always made by a local model, and two
-    models of the same size (jina and nomic are both 768) still don't share a vector space."""
+    models of the same size (jina and nomic are both 768) still don't share a vector space.
+
+    `stored_dim` stands in for the index's size when the graph has vectors but no index yet (the
+    size of one stored vector), so a caller about to build that index applies the same checks."""
     others = sorted(writer.recorded_embed_models() - {embedder.model_id})
     if others:
         return f"was embedded with {', '.join(others)}"
-    index_dim = writer.vector_index_dim()
+    index_dim = writer.vector_index_dim() or stored_dim
     if not index_dim:
         return None
     dim = embedder.dim
@@ -382,11 +385,12 @@ def embed_graph(
     index_created = False
     if not embedded and writer.vector_index_dim() is None:
         stored_dim = writer.stored_vector_dim() or 0
-        # With no index and no model record, check_compatible had nothing to compare the embedder
-        # against: never build an index the embedder's query vectors can't search.
-        if stored_dim and embedder.dim and stored_dim != embedder.dim:
-            raise _mismatch(writer, embedder, f"holds {stored_dim}-dimension vectors, but "
-                                              f"{embedder.model_id} makes {embedder.dim}-dimension ones")
+        # With no index, check_compatible had no size to compare the embedder against: apply the
+        # same checks to the stored vectors (their size; unrecorded local vectors vs an embedding
+        # API), and never build an index the embedder's query vectors can't search.
+        conflict = model_conflict(writer, embedder, stored_dim=stored_dim) if stored_dim else None
+        if conflict:
+            raise _mismatch(writer, embedder, conflict)
         if stored_dim:
             logger.info("Building the missing vector index over the %d-dimension vectors already stored", stored_dim)
             index_dim = stored_dim
