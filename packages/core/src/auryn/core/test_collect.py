@@ -1325,7 +1325,11 @@ def _jvm(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         # nonzero exit is something else -- a module that didn't compile -- and its results are partial.
         if res.returncode != 0:
             raise ValueError(f"{shlex.join(run)} exited with code {res.returncode}: {_tail(res.stdout + res.stderr)}")
-        listed, failed, skipped = _jvm_events(rec)
+        broken = sorted(f for f in os.listdir(rec) if f.endswith(".broken")) if os.path.isdir(rec) else []
+        if broken:
+            with open(os.path.join(rec, broken[0]), encoding="utf-8") as fh:
+                raise ValueError(f"the recording is incomplete ({fh.read().strip()}): no coverage was replaced")
+        listed, failed, skipped, finished = _jvm_events(rec)
         if not listed:
             raise ValueError(f"{shlex.join(run)} exited with code {res.returncode} and ran no JUnit Platform test "
                              f"(JUnit 4 needs junit-vintage-engine): {_tail(res.stdout + res.stderr)}")
@@ -1346,6 +1350,12 @@ def _jvm(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             log(f"  {len(unplaced)} tests whose source file wasn't found are left out (e.g. {unplaced[0]})")
         out.listed += sorted({rid for rid in rid_of.values() if rid})
         ran = [j for j in listed if rid_of[j] and j not in skipped and (not r.subset or j in keep)]
+        # every test that should have run has an outcome: one without (a test JVM that died, a
+        # fork that never reported) has no coverage to tell from a test that covered nothing
+        lost = [j for j in ran if j not in finished]
+        if lost:
+            raise ValueError(f"{len(lost)} tests have no recorded outcome (did a test JVM die?), e.g. {lost[0]}: "
+                             f"{_tail(res.stdout + res.stderr)}")
         n_failed = 0
         for jid in ran:
             rid = rid_of[jid]
@@ -1360,9 +1370,9 @@ def _jvm(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         _check_runs(r, len(ran), n_failed, out)
 
 
-def _jvm_events(rec: str) -> tuple[list[str], set[str], set[str]]:
-    """The tests the JVMs listed (each once), failed and skipped, from the agents' `.events` files.
-    A parameterized test is skipped only when none of its invocations ran."""
+def _jvm_events(rec: str) -> tuple[list[str], set[str], set[str], set[str]]:
+    """The tests the JVMs listed (each once), failed, skipped and ran, from the agents' `.events`
+    files. A parameterized test is skipped only when none of its invocations ran."""
     listed: dict[str, None] = {}
     failed: set[str] = set()
     skipped: set[str] = set()
@@ -1380,7 +1390,7 @@ def _jvm_events(rec: str) -> tuple[list[str], set[str], set[str]]:
                         skipped.add(jid)
                     elif kind == "R":
                         ran.add(jid)
-    return list(listed), failed, skipped - ran
+    return list(listed), failed, skipped - ran, ran
 
 
 def _jvm_source_index(repo_root: str) -> dict[str, list[str]]:

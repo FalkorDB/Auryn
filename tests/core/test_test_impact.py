@@ -1605,3 +1605,9 @@ def test_file_nodes_of_two_projects_with_the_same_path_are_both_kept():
             return R()
     assert test_impact.module_nodes(G(), "b") == {"src/State.java": "java://b/src/State.java"}
     assert test_impact.module_nodes(G(), "a") == {"src/State.java": "java://a/src/State.java"}
+
+
+def test_a_fully_qualified_junit_annotation_marks_a_test():
+    assert test_impact._jvm_test_annotated(["org.junit.jupiter.api.Test"])
+    assert test_impact._jvm_test_annotated(["Override", "ParameterizedTest"])
+    assert not test_impact._jvm_test_annotated(["Override"]) and not test_impact._jvm_test_annotated(None)

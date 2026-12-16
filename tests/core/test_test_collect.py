@@ -1068,12 +1068,13 @@ def test_junit_ids_map_to_source_files_and_back(tmp_path):
 def test_junit_events_list_each_test_once(tmp_path):
     (tmp_path / "a.events").write_text("L x.ATest#one\nL x.ATest#two\nF x.ATest#two\n")
     (tmp_path / "b.events").write_text("L x.ATest#one\nS x.BTest#skip\nL x.BTest#skip\n")  # a second fork
-    listed, failed, skipped = test_collect._jvm_events(str(tmp_path))
+    listed, failed, skipped, _ = test_collect._jvm_events(str(tmp_path))
     assert listed == ["x.ATest#one", "x.ATest#two", "x.BTest#skip"]
     assert failed == {"x.ATest#two"} and skipped == {"x.BTest#skip"}
     # a parameterized test: one invocation aborted, another ran -- it ran
     (tmp_path / "c.events").write_text("L x.CTest#param\nS x.CTest#param\nR x.CTest#param\nR x.ATest#one\n")
-    assert test_collect._jvm_events(str(tmp_path))[2] == {"x.BTest#skip"}
+    _, _, skipped, ran = test_collect._jvm_events(str(tmp_path))
+    assert skipped == {"x.BTest#skip"} and ran == {"x.CTest#param", "x.ATest#one"}
 
 
 def test_junit_sources_of_same_named_classes_in_two_modules_stay_apart(tmp_path):
@@ -1120,7 +1121,9 @@ _POM = """\
       <version>5.10.2</version><scope>test</scope></dependency>
   </dependencies>
   <build><plugins><plugin><groupId>org.apache.maven.plugins</groupId>
-    <artifactId>maven-surefire-plugin</artifactId><version>3.2.5</version></plugin></plugins></build>
+    <artifactId>maven-surefire-plugin</artifactId><version>3.2.5</version></plugin>
+    <plugin><groupId>org.apache.maven.plugins</groupId>
+    <artifactId>maven-compiler-plugin</artifactId><version>3.13.0</version></plugin></plugins></build>
 </project>
 """
 _JAVA = {

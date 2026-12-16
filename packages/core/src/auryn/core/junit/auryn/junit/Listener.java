@@ -93,7 +93,7 @@ public final class Listener implements TestExecutionListener {
                 Rec.drain();
             }
         } catch (IOException | IllegalStateException e) {
-            System.err.println("auryn: not recording coverage: " + e);
+            broken("not recording coverage", e);
             exec = null;
         }
     }
@@ -199,7 +199,7 @@ public final class Listener implements TestExecutionListener {
                 events.flush();
             }
         } catch (IOException e) {
-            System.err.println("auryn: couldn't write coverage: " + e);
+            broken("couldn't write coverage", e);  // the probes are reset: this interval is lost
         }
         since = new LinkedHashSet<>(running.keySet());  // still running: they ran in the next interval too
     }
@@ -233,7 +233,7 @@ public final class Listener implements TestExecutionListener {
             exec.close();
             events.close();
         } catch (IOException e) {
-            System.err.println("auryn: couldn't close coverage files: " + e);
+            broken("couldn't close coverage files", e);
         }
         exec = null;
     }
@@ -260,7 +260,19 @@ public final class Listener implements TestExecutionListener {
             events.write(kind + " " + id + "\n");
             events.flush();
         } catch (IOException e) {
-            System.err.println("auryn: couldn't write a test event: " + e);
+            broken("couldn't write a test event", e);
+        }
+    }
+
+    /** Leaves `DIR/<id>.broken`: the collector rejects a recording with one, rather than take a
+     * test whose coverage or outcome was lost for a test that covered nothing. */
+    static void broken(String what, Exception e) {
+        System.err.println("auryn: " + what + ": " + e);
+        try (Writer w = new OutputStreamWriter(new FileOutputStream(new File(OUT, UUID.randomUUID() + ".broken")),
+                StandardCharsets.UTF_8)) {
+            w.write(what + ": " + e + "\n");
+        } catch (IOException e2) {
+            System.err.println("auryn: couldn't mark the recording broken: " + e2);
         }
     }
 

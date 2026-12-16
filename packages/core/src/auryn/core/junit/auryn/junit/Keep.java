@@ -70,7 +70,7 @@ public final class Keep implements PostDiscoveryFilter {
             listed.write("L " + id + "\n");
             listed.flush();
         } catch (IOException e) {
-            System.err.println("auryn: couldn't list a test: " + e);
+            Listener.broken("couldn't list a test", e);
         }
     }
 

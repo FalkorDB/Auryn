@@ -263,6 +263,12 @@ _JVM_TEST_ANNOTATIONS = {"Test", "ParameterizedTest", "RepeatedTest", "TestFacto
 _JVM_TYPE = "(k:Class OR k:Interface)"
 
 
+def _jvm_test_annotated(annotations) -> bool:
+    """Whether one of a method's annotations is a test annotation, by its simple name or fully
+    qualified (`@org.junit.jupiter.api.Test`)."""
+    return any(str(a).lstrip("@").rsplit(".", 1)[-1] in _JVM_TEST_ANNOTATIONS for a in annotations or ())
+
+
 def jvm_test_ids(graph, node_ids: list[str], project: str | None = None) -> dict[str, list[str]]:
     """{node id: runner ids} for the JVM methods among `node_ids` that are tests: annotated `@Test`
     (or another JUnit Platform test annotation), in a class or interface defined in a file. JUnit runs
@@ -274,7 +280,7 @@ def jvm_test_ids(graph, node_ids: list[str], project: str | None = None) -> dict
     tests = {}
     for mid, ann, name in _rows(graph, "UNWIND $ids AS id MATCH (m:Entity {id: id}) RETURN m.id, m.annotations, m.name",
                                 node_ids):
-        if set(ann or ()) & _JVM_TEST_ANNOTATIONS and in_project(mid, project):
+        if _jvm_test_annotated(ann) and in_project(mid, project):
             tests[mid] = name
     if not tests:
         return out
@@ -438,7 +444,7 @@ class _TestResolver:
             if rows:
                 nearest = min(r[2] for r in rows)
                 rows = sorted((r for r in rows if r[2] == nearest),
-                              key=lambda r: (not set(r[1] or ()) & _JVM_TEST_ANNOTATIONS, r[0]))
+                              key=lambda r: (not _jvm_test_annotated(r[1]), r[0]))
                 return rows[0][0]
         return None
 
