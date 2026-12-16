@@ -349,6 +349,9 @@ public final class Analyze {
                 index(root, f, out, rootOf);
             } else if (f.getName().endsWith(".class")) {
                 String rel = root.toPath().relativize(f.toPath()).toString().replace(File.separatorChar, '/');
+                // a multi-release build's `META-INF/versions/11/org/x/Foo.class` is class org/x/Foo too:
+                // the run's CRC id picks which of them ran (see fileFor)
+                rel = rel.replaceFirst("^META-INF/versions/\\d+/", "");
                 out.computeIfAbsent(rel.substring(0, rel.length() - ".class".length()), k -> new ArrayList<>()).add(f);
                 rootOf.put(f, root);
             }
