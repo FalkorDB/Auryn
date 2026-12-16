@@ -1106,7 +1106,7 @@ def test_junit_class_dirs_of_maven_and_gradle_modules(tmp_path):
     for d in ("target/classes", "target/test-classes", "mod/target/classes", "app/build/classes/java/main",
               "app/build/classes/kotlin/test", "app/build/tmp/x", "target/generated-sources"):
         (tmp_path / d).mkdir(parents=True)
-    got = sorted(os.path.relpath(d, tmp_path) for d in test_collect._jvm_class_dirs(str(tmp_path)))
+    got = sorted(os.path.relpath(d, tmp_path).replace(os.sep, "/") for d in test_collect._jvm_class_dirs(str(tmp_path)))
     assert got == ["app/build/classes/java/main", "app/build/classes/kotlin/test", "mod/target/classes",
                    "target/classes", "target/test-classes"]
 
@@ -1367,3 +1367,26 @@ def test_a_jvm_module_built_elsewhere_is_reported(tmp_path):
     dirs = test_collect._jvm_class_dirs(str(tmp_path))
     ran = {str(tmp_path / m / "src/test/java/XTest.java") for m in ("a", "b")}  # examples: not in this run
     assert test_collect._jvm_modules_without_classes(str(tmp_path), dirs, ran) == ["b"]
+
+
+def test_jvm_tool_prefers_the_platform_wrapper_then_the_runner_path(tmp_path):
+    proj, bin_dir = tmp_path / "p", tmp_path / "bin"
+    proj.mkdir()
+    bin_dir.mkdir()
+    mvn = bin_dir / ("mvn.cmd" if os.name == "nt" else "mvn")  # which() needs a PATHEXT suffix on Windows
+    mvn.write_text("#!/bin/sh\n")
+    mvn.chmod(0o755)
+    # no wrapper: `mvn` from the runner's PATH, not the collector's; a relative entry from the build's folder
+    assert os.path.samefile(test_collect._jvm_tool(str(proj), False, str(bin_dir), windows=False)[0], mvn)
+    assert os.path.samefile(test_collect._jvm_tool(str(proj), False, os.path.join("..", "bin"), windows=False)[0], mvn)
+    assert test_collect._jvm_tool(str(proj), False, str(tmp_path / "none"), windows=False) == ["mvn"]
+    # Windows' wrapper wins there; the POSIX one elsewhere
+    (proj / "gradlew").write_text("")
+    (proj / "gradlew.bat").write_text("")
+    assert test_collect._jvm_tool(str(proj), True, None, windows=True) == [str(proj / "gradlew.bat")]
+    assert test_collect._jvm_tool(str(proj), True, None, windows=False) == [str(proj / "gradlew")]
+
+
+def test_a_gradle_wrapper_for_windows_only_still_means_gradle():
+    assert test_collect._jvm_build({"pom.xml", "build.gradle", "gradlew.bat"})[0] == "gradle"
+    assert test_collect._jvm_build({"pom.xml", "build.gradle"})[0] == "maven"
