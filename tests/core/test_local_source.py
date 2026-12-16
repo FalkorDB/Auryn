@@ -88,6 +88,17 @@ def test_auryn_own_folder_is_never_listed_or_hashed(tmp_path):
     assert LocalDirectorySource(tmp_path).tree_sha() == before
 
 
+def test_a_nested_auryn_folder_is_the_users_and_is_listed_and_hashed(tmp_path):
+    """Only the root `.auryn/` is Auryn's; `sub/.auryn/task.py` is user source and stays listed."""
+    _build(tmp_path, {"src/app.py": "pass\n"})
+    before = LocalDirectorySource(tmp_path).tree_sha()
+
+    _build(tmp_path, {"sub/.auryn/task.py": "x = 1\n"})
+    source = LocalDirectorySource(tmp_path)
+    assert source.tree_sha() != before
+    assert [p for p, _ in source.list_files(_SHA, ".py", set())] == ["src/app.py", "sub/.auryn/task.py"]
+
+
 def test_content_hash_is_the_blob_key_and_read_blob_round_trips(tmp_path):
     _build(tmp_path, {"src/A.cs": "class A {}"})
     source = LocalDirectorySource(tmp_path)
@@ -213,3 +224,9 @@ def test_working_tree_hash_ignores_an_untracked_auryn_folder(tmp_path):
 
     (root / ".auryn" / "graph.db").write_text("rewritten by the next run")
     assert WorkingTreeSource(root).tree_sha() == before
+
+    # A nested `.auryn/` is the user's, not Auryn's: it stays in the working set and the hash.
+    _build(root, {"sub/.auryn/task.py": "x = 2\n"})
+    nested = WorkingTreeSource(root)
+    assert nested.tree_sha() != before
+    assert "sub/.auryn/task.py" in [p for p, _ in nested.list_files(_SHA, ".py", set())]
