@@ -1759,3 +1759,33 @@ def test_a_new_class_with_only_inherited_tests_runs_them(graph, tmp_path):
     sel = test_impact.select_tests(graph, {extra: [(1, 4)]}, str(root))
     assert extra + "::ExtraTest::inherited" in sel.tests
 
+
+
+def test_static_block_files_instance_fields_and_non_inert_chains(graph, tmp_path):
+    """A class of only a static block reads a constant as it loads; an instance field is the file's
+    (its constructors run it); `BASE = 6 / 2` still reaches what reads `LIMIT = BASE * 3`."""
+    pytest.importorskip("auryn.ingestors.java")
+    root = _java_repo(tmp_path)
+    conf, boot, model = "src/main/java/org/ex/K.java", "src/main/java/org/ex/Boot.java", "src/main/java/org/ex/Model.java"
+    (root / conf).write_text("package org.ex;\n\npublic class K {\n    static final int VALUE = 1;\n"
+                             "    static final int BASE = 6 / 2;\n    static final int LIMIT = BASE * 3;\n\n"
+                             "    static int limit() {\n        return LIMIT;\n    }\n}\n")
+    (root / boot).write_text("package org.ex;\n\nclass Boot {\n    static {\n        System.setProperty(\"v\", \"\" + K.VALUE);\n    }\n}\n")
+    (root / model).write_text("package org.ex;\n\npublic class Model {\n    public int status = 1;\n}\n")
+    _ingest(graph, root)
+    a, b = "src/test/java/org/ex/LibTest.java::LibTest::doubles", "src/test/java/org/ex/LibTest.java::LibTest::Inner::deep"
+    test_impact.ingest_coverage(graph, {a: {boot: {5}, model: {4}}, b: {conf: {9}}})
+    assert a in test_impact.select_tests(graph, {conf: [(4, 4)]}, str(root)).tests    # Boot's static block
+    assert b in test_impact.select_tests(graph, {conf: [(5, 5)]}, str(root)).tests    # BASE -> LIMIT -> limit()
+    assert a in test_impact.select_tests(graph, {model: [(4, 4)]}, str(root)).tests   # an instance field: covered
+
+
+def test_an_inherited_test_resolves_over_a_nearer_helper(graph, tmp_path):
+    pytest.importorskip("auryn.ingestors.java")
+    root = _java_repo(tmp_path, JAVA_TESTS.replace("class LibTest extends BaseTest {", "class LibTest extends Middle {"))
+    (root / "src/test/java/org/ex/Middle.java").write_text(
+        "package org.ex;\n\nabstract class Middle extends BaseTest {\n    void inherited(int n) {\n    }\n}\n")
+    _ingest(graph, root)
+    assert test_impact.ingest_coverage(graph, JAVA_IDS).unresolved == []
+    marked = graph.query("MATCH (c)-[:HAS_METHOD]->(t {is_test: true, name: 'inherited'}) RETURN c.name").result_set
+    assert marked == [["BaseTest"]]

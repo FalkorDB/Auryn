@@ -199,7 +199,7 @@ public final class Listener implements TestExecutionListener {
         }
         try {
             IAgent agent = agent();
-            agent.setSessionId(String.join("\n", credit));
+            agent.setSessionId(sessionName(credit));
             exec.write(agent.getExecutionData(true));
             exec.flush();
             if (WRAPPED) {  // the methods an exception left meanwhile, for the same tests
@@ -214,6 +214,26 @@ public final class Listener implements TestExecutionListener {
             broken("couldn't write coverage", e);  // the probes are reset: this interval is lost
         }
         since = new LinkedHashSet<>(running.keySet());  // still running: they ran in the next interval too
+    }
+
+    private int sessions;
+    /** The longest session name written as is (`-Dauryn.sessionMax`, for tests). */
+    private static final int SESSION_MAX = Integer.getInteger("auryn.sessionMax", 16000);
+
+    /** A dump's session name: its tests' ids, or -- past what JaCoCo's format holds (a session id is
+     * written with writeUTF: 64 KB), as when a container's setup counts for thousands of tests --
+     * `@N`, with `K @N<TAB>id` lines in the events file naming them. */
+    private String sessionName(Set<String> credit) throws IOException {
+        String joined = String.join("\n", credit);
+        if (joined.length() < SESSION_MAX) {
+            return joined;
+        }
+        String key = "@" + (++sessions);
+        for (String id : credit) {
+            events.write("K " + key + "\t" + id + "\n");
+        }
+        events.flush();
+        return key;
     }
 
     /** Whether neither another open container nor a running test is inside `c`: what runs now in

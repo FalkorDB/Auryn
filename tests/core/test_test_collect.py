@@ -1343,6 +1343,11 @@ def test_maven_junit_collect_and_subset(tmp_path, monkeypatch):
     assert 4 in res.coverage[t + "one"][lib] and 4 in res.coverage[t + "broken"][lib]  # the class's static init
     # `checked` only passes Guard's exception on: JaCoCo alone shows none of it run
     assert 15 in res.coverage[t + "rejects"][lib]
+    # sessions past JaCoCo's session-name limit are named in the events file instead: same coverage
+    monkeypatch.setenv("JAVA_TOOL_OPTIONS", "-Dauryn.sessionMax=10")
+    keyed = test_collect.collect(str(proj))
+    monkeypatch.delenv("JAVA_TOOL_OPTIONS")
+    assert keyed.errors == [] and keyed.coverage == res.coverage
     sub = test_collect.collect(str(proj), tests={t + "Inner::deep"})
     assert sub.errors == []
     assert sorted(sub.listed) == sorted(res.listed)              # every test is still listed

@@ -457,9 +457,8 @@ class _TestResolver:
                   "RETURN m.id, m.annotations, length(p)"):
             rows = self.graph.ro_query(q, {"id": cls, "name": names[-1]}).result_set
             if rows:
-                nearest = min(r[2] for r in rows)
-                rows = sorted((r for r in rows if r[2] == nearest),
-                              key=lambda r: (not _jvm_test_annotated(r[1]), r[0]))
+                # a test at any depth over a nearer same-named helper (`Middle.inherited(int)`), then nearest
+                rows = sorted(rows, key=lambda r: (not _jvm_test_annotated(r[1]), r[2], r[0]))
                 if _jvm_test_annotated(rows[0][1]):
                     return rows[0][0]
                 fallback = fallback or rows[0][0]  # a same-named helper: an inherited test wins over it
@@ -2179,7 +2178,10 @@ def _select_declarations(graph, sel: "Selection", path: str, ranges: list[tuple[
     old_lines = old_text.splitlines() if old_text is not None else None
 
     def inert(d: Span) -> bool:
-        return _inert_value("\n".join(lines[d.lo - 1:d.hi]))
+        # a static field only: an instance field is set as each object is made (its constructor's
+        # coverage holds it) and a serializer may read it without any code naming it
+        decl = "\n".join(lines[d.lo - 1:d.hi])
+        return bool(re.search(r"(?<![\w$])static(?![\w$])", decl)) and _inert_value(decl)
 
     rest: list[tuple[int, int]] = []
     hit_decls: dict[str, Span] = {}
@@ -2204,10 +2206,12 @@ def _select_declarations(graph, sel: "Selection", path: str, ranges: list[tuple[
         if run is not None:
             rest.append((run, max(hi, lo)))
     texts: dict[str, list[str] | None] = {}
+    java_files = sorted({f for f in (modules or {}) if f.endswith(".java")})
     for d in touched.values():
         if d.id in hit_decls:
             continue
-        readers = _readers(graph, {d.name}, project)
+        # its lines stay for the file's rules; its readers, and those of what is computed from it, too
+        readers = _readers(graph, _dependent_names(d, all_decls or {path: decls}, source_root, texts)[0], project)
         for (tids,) in _rows(graph, f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(:Entity {{id: id}}) "
                                     "RETURN DISTINCT t.test_ids", readers):
             sel.add(tids, f"{path}:{d.lo} changes {d.name}, read by code they run")
@@ -2219,7 +2223,7 @@ def _select_declarations(graph, sel: "Selection", path: str, ranges: list[tuple[
         # a reader outside any method -- an annotation (`@Timeout(Config.SECONDS)`), a static block,
         # an initializer that runs code -- runs as its class loads: count its file like an impure value
         impure += [(f, None) for f in _outside_readers(names, all_spans or {path: file_spans},
-                                                       all_decls or {path: decls}, source_root, texts)]
+                                                       all_decls or {path: decls}, source_root, texts, java_files)]
         readers = _readers(graph, names, project)
         via = "" if names == {d.name} else f" (or {', '.join(sorted(names - {d.name}))}, which name it)"
         why = f"{path}:{d.lo} changes {d.name}{via}, read by code they run"
@@ -2253,13 +2257,13 @@ def _jvm_lines(path: str, source_root, texts: dict[str, list[str] | None]) -> li
 
 
 def _outside_readers(names: set[str], all_spans: dict[str, list[Span]], all_decls: dict[str, list[Span]],
-                     source_root, texts: dict[str, list[str] | None]) -> list[str]:
+                     source_root, texts: dict[str, list[str] | None], files: Iterable[str] = ()) -> list[str]:
     """The Java files that name one of `names` outside every method and every inert declaration:
     in an annotation, a static or instance block, an initializer that runs code -- code that runs
     as the class loads or that a framework reads, which no method reader stands for."""
     words = re.compile("(?<![\\w$])(" + "|".join(re.escape(n) for n in sorted(names)) + ")(?![\\w$])")
     out = []
-    for path in sorted(set(all_spans) | set(all_decls)):
+    for path in sorted(set(all_spans) | set(all_decls) | set(files)):  # a file of only a static block too
         if not path.endswith(".java"):
             continue
         lines = _jvm_lines(path, source_root, texts)

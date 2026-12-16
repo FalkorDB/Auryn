@@ -80,10 +80,21 @@ public final class Analyze {
         }
         Map<File, Long> ids = new ConcurrentHashMap<>();
 
+        // a long session's tests, named in the events file next to its exec file (see Listener)
+        Map<String, List<String>> keyed = new HashMap<>();
+        for (File f : eventFiles) {
+            for (String line : Files.readAllLines(f.toPath(), StandardCharsets.UTF_8)) {
+                int tab = line.indexOf('\t');
+                if (line.startsWith("K ") && tab > 0) {
+                    keyed.computeIfAbsent(f.getName().replace(".events", "") + line.substring(2, tab),
+                            k -> new ArrayList<>()).add(line.substring(tab + 1));
+                }
+            }
+        }
         // tests -> the (class, probes) they hit
         Map<String, List<ExecutionData>> byTest = new LinkedHashMap<>();
         for (File f : execs) {
-            read(f, byTest, classFiles);
+            read(f, byTest, classFiles, keyed);
         }
 
         Map<String, List<Lines>> cache = new ConcurrentHashMap<>();
@@ -338,12 +349,18 @@ public final class Analyze {
         }
     }
 
-    private static void read(File f, Map<String, List<ExecutionData>> byTest, Map<String, List<File>> classFiles)
-            throws IOException {
+    private static void read(File f, Map<String, List<ExecutionData>> byTest, Map<String, List<File>> classFiles,
+                             Map<String, List<String>> keyed) throws IOException {
+        String jvm = f.getName().replace(".exec", "");
         try (InputStream in = new BufferedInputStream(new FileInputStream(f))) {
             ExecutionDataReader r = new ExecutionDataReader(in);
             String[][] tests = {new String[0]};
-            r.setSessionInfoVisitor(info -> tests[0] = info.getId().isEmpty() ? new String[0] : info.getId().split("\n"));
+            r.setSessionInfoVisitor(info -> {
+                String id = info.getId();
+                List<String> named = id.startsWith("@") ? keyed.get(jvm + id) : null;
+                tests[0] = named != null ? named.toArray(new String[0])
+                        : id.isEmpty() ? new String[0] : id.split("\n");
+            });
             r.setExecutionDataVisitor(d -> {
                 if (d.hasHits() && classFiles.containsKey(d.getName())) {
                     for (String t : tests[0]) {
